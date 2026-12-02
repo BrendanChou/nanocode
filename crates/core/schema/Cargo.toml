@@ -11,12 +11,16 @@ autotests = false
 autobenches = false
 
 [dependencies]
+nanocode-compression.workspace = true
 nanocode-sys.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 nanocode-url.workspace = true
 unicode-normalization.workspace = true
 memchr.workspace = true
+
+[build-dependencies]
+nanocode-compression.workspace = true
 
 [lints]
 workspace = true

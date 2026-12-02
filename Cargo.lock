@@ -1199,6 +1199,7 @@ name = "nanocode-schema"
 version = "0.7.0"
 dependencies = [
  "memchr",
+ "nanocode-compression",
  "nanocode-sys",
  "nanocode-url",
  "serde",

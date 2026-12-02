@@ -78,8 +78,8 @@ fn table_set(table: usize) -> CodePointSet {
     let intervals: Vec<Interval> = (first..end)
         .map(|pair| {
             Interval::new(
-                read_word(PROPERTY_RANGES, pair * 2),
-                read_word(PROPERTY_RANGES, pair * 2 + 1),
+                read_word(&PROPERTY_RANGES, pair * 2),
+                read_word(&PROPERTY_RANGES, pair * 2 + 1),
             )
         })
         .collect();
@@ -103,13 +103,13 @@ fn table_contains(table: usize, code_point: u32) -> bool {
     let mut high = TABLE_OFFSETS[table + 1] as usize;
     while low < high {
         let middle = low + (high - low) / 2;
-        if read_word(PROPERTY_RANGES, middle * 2 + 1) < code_point {
+        if read_word(&PROPERTY_RANGES, middle * 2 + 1) < code_point {
             low = middle + 1;
         } else {
             high = middle;
         }
     }
-    low < TABLE_OFFSETS[table + 1] as usize && read_word(PROPERTY_RANGES, low * 2) <= code_point
+    low < TABLE_OFFSETS[table + 1] as usize && read_word(&PROPERTY_RANGES, low * 2) <= code_point
 }
 
 fn decode_folds(source_first: bool) -> Box<[(u32, u32)]> {

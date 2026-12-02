@@ -1,4 +1,28 @@
-pub(super) const PROPERTY_RANGES: &[u8] = include_bytes!("unicode-properties.bin");
+use std::sync::LazyLock;
+
+use nanocode_compression::inflate::{InflateStatus, inflate_all};
+
+const PACKED_RANGES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/unicode-properties.bin.deflate"));
+const RANGE_BYTES: usize = 8;
+const RAW_WINDOW_BITS: i32 = -15;
+
+pub(super) static PROPERTY_RANGES: LazyLock<Box<[u8]>> = LazyLock::new(|| {
+    let bytes = TABLE_OFFSETS[TABLE_OFFSETS.len() - 1] as usize * RANGE_BYTES;
+    match inflate_all(RAW_WINDOW_BITS, PACKED_RANGES, bytes) {
+        Ok((InflateStatus::StreamEnd, ranges)) if ranges.len() == bytes => {
+            ranges.into_boxed_slice()
+        }
+        Ok((_, ranges)) => panic!(
+            "the packed Unicode property ranges inflate to {} of {bytes} bytes",
+            ranges.len()
+        ),
+        Err(error) => panic!(
+            "the packed Unicode property ranges do not inflate: {}",
+            error.as_str()
+        ),
+    }
+});
 pub(super) const CASE_FOLDS: &[u8] = include_bytes!("unicode-folds.bin");
 pub(super) const TABLE_OFFSETS: [u32; 368] = [
     0, 761, 1225, 1383, 2013, 2144, 2762, 3395, 4029, 4046, 4950, 5333, 6132, 6816, 6957, 7763,
