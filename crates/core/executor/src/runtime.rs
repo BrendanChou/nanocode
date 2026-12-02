@@ -497,6 +497,7 @@ fn park_on<F: Future>(future: F) -> F::Output {
     let waker = Waker::from(parked.clone());
     let mut context = Context::from_waker(&waker);
     let mut future = std::pin::pin!(future);
+    let reactor = reactor::shared().ok();
     loop {
         {
             let _budget = Budget::enter();
@@ -505,6 +506,15 @@ fn park_on<F: Future>(future: F) -> F::Output {
             }
         }
         while !parked.notified.swap(false, Ordering::Acquire) {
+            if let Some(reactor) = reactor {
+                if reactor.try_turn(
+                    None,
+                    || parked.notified.load(Ordering::SeqCst),
+                    || {},
+                ) {
+                    continue;
+                }
+            }
             std::thread::park();
         }
     }
