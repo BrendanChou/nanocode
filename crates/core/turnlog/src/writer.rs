@@ -2802,6 +2802,9 @@ fn packed(
         packer.write(&line)?;
         let kept = sealed(&record, &blobs);
         archived.count(start, base + tail.len() + line.len(), kept);
+        if tail.len() + line.len() > tail.capacity() && line.len() >= tail.len() {
+            tail.reserve_exact(line.len());
+        }
         tail.extend_from_slice(&line);
         line.clear();
         starts.push_back((start, kept || head_kept()));
@@ -6150,7 +6153,7 @@ impl Writing {
         let encode = |error: serde_json::Error| {
             StoreError::NotCommitted(format!("encode the cached fold of {state}: {error}"))
         };
-        let value = serde_json::value::to_raw_value(snapshot).map_err(encode)?;
+        let value = nanocode_durability_core::exact::raw_value(snapshot).map_err(encode)?;
         if crate::sim::mutated(crate::sim::Mutation::CacheInline) {
             self.push(Record::Host {
                 key: crate::fold::cache_key(state),

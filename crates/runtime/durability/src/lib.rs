@@ -17,6 +17,8 @@ mod shared_store;
 pub mod sim;
 mod state;
 
+pub use nanocode_durability_core::exact;
+
 pub mod facts {
     pub use nanocode_durability_core::{
         Append, Base, BlobRef, BlockRef, ContentRef, DIGEST_BYTES, Decision, Digest, Divergence,

@@ -1,4 +1,5 @@
 mod blob;
+pub mod exact;
 mod fact;
 mod fact_log;
 mod kv;

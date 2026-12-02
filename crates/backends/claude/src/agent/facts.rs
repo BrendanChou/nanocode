@@ -6,7 +6,7 @@ use nanocode_durability::facts::{
 };
 
 fn raw(value: &impl Serialize) -> Result<Box<serde_json::value::RawValue>> {
-    serde_json::value::to_raw_value(value).map_err(provider_error)
+    nanocode_durability_core::exact::raw_value(value).map_err(provider_error)
 }
 
 fn decided(decision: ClaudeDecision) -> OwnedFact<ClaudeDecision> {

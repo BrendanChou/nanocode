@@ -536,14 +536,14 @@ pub(crate) fn encoded(recording: &Recording<'_>) -> Result<Encoded, String> {
             None
         } else {
             Some(
-                serde_json::value::to_raw_value(&Stored {
+                crate::durability::exact::raw_value(&Stored {
                     event,
                     compact: None,
                 })
                 .map_err(|error| format!("encode agent event: {error}"))?,
             )
         };
-        let live = serde_json::value::to_raw_value(&Envelope {
+        let live = crate::durability::exact::raw_value(&Envelope {
             event,
             annotation: recording.annotation,
         })

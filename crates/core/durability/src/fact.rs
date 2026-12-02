@@ -817,7 +817,7 @@ impl<F: DurableFold> Folded<F> {
     }
 
     pub fn snapshot(&self) -> Result<Snapshot, FoldError> {
-        let state = serde_json::value::to_raw_value(&self.state)
+        let state = crate::exact::raw_value(&self.state)
             .map_err(|error| FoldError::Encode(error.to_string()))?;
         Ok(Snapshot {
             family: F::FAMILY.to_owned(),

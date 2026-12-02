@@ -305,22 +305,34 @@ pub fn encode(records: &[Record]) -> Result<String, StoreError> {
 }
 
 pub(crate) fn encode_all<'a>(
-    records: impl IntoIterator<Item = &'a Record>,
+    records: impl IntoIterator<Item = &'a Record> + Clone,
 ) -> Result<Vec<u8>, StoreError> {
-    let mut body = Vec::new();
+    let encode = |error: serde_json::Error| {
+        StoreError::NotCommitted(format!("encode turn log record: {error}"))
+    };
+    let mut bytes = 0;
+    for record in records.clone() {
+        bytes += usize::from(bytes > 0)
+            + nanocode_durability_core::exact::length(record).map_err(encode)?;
+    }
+    let mut body = Vec::with_capacity(bytes);
     for record in records {
         if !body.is_empty() {
             body.push(b'\n');
         }
-        serde_json::to_writer(&mut body, record).map_err(|error| {
-            StoreError::NotCommitted(format!("encode turn log record: {error}"))
-        })?;
+        serde_json::to_writer(&mut body, record).map_err(encode)?;
     }
+    assert_eq!(
+        body.len(),
+        bytes,
+        "encoded records fill their measured body"
+    );
+    assert_eq!(body.capacity(), bytes, "an encoded body is allocated once");
     Ok(body)
 }
 
 pub(crate) fn write(record: &Record, out: &mut Vec<u8>) -> Result<(), StoreError> {
-    serde_json::to_writer(out, record)
+    nanocode_durability_core::exact::write(record, out)
         .map_err(|error| StoreError::NotCommitted(format!("encode turn log record: {error}")))
 }
 

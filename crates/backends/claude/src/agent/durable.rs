@@ -331,7 +331,7 @@ impl Effect<'_> {
     pub(super) fn completion(&self, output: &impl Serialize) -> Result<JournalWrite> {
         Ok(JournalWrite::Complete {
             step_id: self.step.clone(),
-            output: serde_json::value::to_raw_value(output).map_err(provider_error)?,
+            output: nanocode_durability_core::exact::raw_value(output).map_err(provider_error)?,
             records: Vec::new(),
         })
     }
@@ -355,8 +355,8 @@ impl Effect<'_> {
             content: std::mem::take(&mut response.content),
             output_config: None,
         };
-        let record =
-            serde_json::to_string(&message).map(|json| EncodedPayload::from_json(Arc::from(json)));
+        let record = nanocode_durability_core::exact::string(&message)
+            .map(|json| EncodedPayload::from_json(Arc::from(json)));
         let output = record.as_ref().map_err(provider_error).and_then(|record| {
             serde_json::value::to_raw_value(&Receipt {
                 content_record: record.reference(),
@@ -1093,7 +1093,7 @@ impl State {
         let admitted = if let Some(effect) = &effect {
             effect
                 .begin_tool(
-                    serde_json::value::to_raw_value(&Call {
+                    nanocode_durability_core::exact::raw_value(&Call {
                         id,
                         input: &input,
                         name,

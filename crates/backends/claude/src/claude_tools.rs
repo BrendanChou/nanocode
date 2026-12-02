@@ -833,8 +833,8 @@ impl Call {
                     )),
                     _ => context,
                 };
-                let raw =
-                    serde_json::value::to_raw_value(&input).map_err(|error| error.to_string())?;
+                let raw = nanocode_durability_core::exact::raw_value(&input)
+                    .map_err(|error| error.to_string())?;
                 let output = runtime
                     .execute_tool(&name, ToolInput::Function(raw), context)
                     .await
