@@ -635,6 +635,7 @@ default_table='
 1 canary_memory_admitted_base_kept canary:1:1 --scenario memory --mutation admitted_base_kept
 1 canary_memory_committed_keys_owned canary:1:1 --scenario memory --mutation committed_keys_owned
 1 canary_memory_shelved_keys_whole canary:1:1 --scenario memory --mutation shelved_keys_whole
+1 canary_memory_restore_reads_history canary:2:2 --scenario memory --mutation restore_reads_history
 8 one_log_facts pass --scenario one_log_facts
 2 one_log_facts_twice pass --scenario one_log_facts --twice
 1 canary_one_log_facts_fold_reads_unlogged canary:8 --scenario one_log_facts --mutation fold_reads_unlogged

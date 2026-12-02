@@ -14,6 +14,8 @@ use nanocode::turnlog::{Compaction, Extension, LogHost, tagged_row};
 use nanocode_durability_core::{StoreError, StoreFuture};
 use nanocode_sync::Atom;
 
+use super::reads::Reads;
+
 const SLOT_BYTES: u64 = 17;
 const SNAPSHOT_TAG: char = 's';
 
@@ -47,7 +49,7 @@ pub(crate) struct DiskLog {
     root: PathBuf,
     row_bytes_max: u64,
     largest: Arc<AtomicU64>,
-    reads: Arc<AtomicU64>,
+    reads: Arc<Reads>,
     tails: Atom<BTreeMap<String, Tail>>,
 }
 
@@ -178,7 +180,7 @@ impl DiskLog {
         root: PathBuf,
         row_bytes_max: u64,
         largest: Arc<AtomicU64>,
-        reads: Arc<AtomicU64>,
+        reads: Arc<Reads>,
     ) -> Result<Self, String> {
         std::fs::create_dir_all(&root).map_err(|error| format!("disk log dir: {error}"))?;
         assert!(row_bytes_max > 0, "a row holds bytes");
@@ -315,18 +317,24 @@ impl LogHost for DiskLog {
         from: u64,
         to: u64,
     ) -> StoreFuture<'a, Result<Vec<(u64, String)>, StoreError>> {
-        self.reads.fetch_add(1, Ordering::AcqRel);
-        Box::pin(async move { self.rows(scope, from, to) })
+        self.reads.called();
+        Box::pin(async move {
+            let rows = self.rows(scope, from, to)?;
+            self.reads.returned_rows(&rows);
+            Ok(rows)
+        })
     }
 
     fn load<'a>(
         &'a self,
         scope: &'a str,
     ) -> StoreFuture<'a, Result<Vec<(u64, String)>, StoreError>> {
-        self.reads.fetch_add(1, Ordering::AcqRel);
+        self.reads.called();
         Box::pin(async move {
             let tail = self.tail(scope);
-            self.rows(scope, tail.snapshot.unwrap_or(0), tail.end)
+            let rows = self.rows(scope, tail.snapshot.unwrap_or(0), tail.end)?;
+            self.reads.returned_rows(&rows);
+            Ok(rows)
         })
     }
 

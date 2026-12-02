@@ -37,6 +37,7 @@ use crate::{
 
 mod disklog;
 mod pglog;
+mod reads;
 mod rebuilt;
 mod scan;
 mod thought;
@@ -54,10 +55,12 @@ pub const TRANSIENT_CONSTANT_BYTES: usize = 4 << 20;
 pub const REOPEN_GROWTH_MAX: usize = 2;
 const PLATEAU_GROWTH_NUMERATOR: usize = 5;
 const PLATEAU_GROWTH_DENOMINATOR: usize = 4;
-const HOST_LIMITS: [&str; 11] = [
+const HOST_LIMITS: [&str; 12] = [
     "PREFIX", "REPLAY", "BUDGET", "WRITE", "REOPEN", "FLAT", "BUILD", "READS", "SLOPE", "TAIL",
-    "REPARSE",
+    "REPARSE", "REREAD",
 ];
+const READ_LIMITS: [&str; 5] = ["PREFIX", "REPLAY", "WRITE", "READS", "REREAD"];
+const REREAD_ROWS_PER_MESSAGE: u64 = 2;
 const REBUILT_FIELD: &str = "rebuilt=on";
 
 pub(crate) const SESSION: &str = "0190f5a2-7c1e-7000-8000-00000000a11c";
@@ -289,6 +292,7 @@ enum Verdict {
     Retained,
     Limits,
     Peak,
+    Reads,
     Report,
     Measure,
 }
@@ -306,6 +310,7 @@ struct Case {
     slope: Option<u64>,
     row_bytes: Option<u64>,
     reads_per_turn: Option<u64>,
+    reread: bool,
     released: bool,
     threads: bool,
     ahead: bool,
@@ -331,6 +336,7 @@ impl Gated {
             Some((combo, "report")) => (combo, Verdict::Report),
             Some((combo, "measure")) => (combo, Verdict::Measure),
             Some((combo, "limits")) => (combo, Verdict::Limits),
+            Some((combo, "reads")) => (combo, Verdict::Reads),
             Some(_) => return None,
             None => (first, Verdict::Full),
         };
@@ -353,6 +359,7 @@ impl Gated {
                 ("slope_ppm", ppm) => case.slope = Some(ppm.parse().ok()?),
                 ("row_bytes", bytes) => case.row_bytes = Some(bytes.parse().ok()?),
                 ("reads_per_turn", reads) => case.reads_per_turn = Some(reads.parse().ok()?),
+                ("reread", "on") => case.reread = true,
                 ("threads", "on") => case.threads = true,
                 ("rebuilt", "on") => case.rebuilt = true,
                 _ => return None,
@@ -392,7 +399,7 @@ impl Gated {
     fn gated(&self) -> bool {
         matches!(
             self.verdict,
-            Verdict::Full | Verdict::Retained | Verdict::Limits | Verdict::Peak
+            Verdict::Full | Verdict::Retained | Verdict::Limits | Verdict::Peak | Verdict::Reads
         )
     }
 
@@ -427,6 +434,7 @@ struct Options {
     slope: Option<u64>,
     row_bytes: u64,
     reads_per_turn: Option<u64>,
+    reread: bool,
     released: bool,
     ahead: bool,
     seed: u64,
@@ -466,6 +474,7 @@ impl Options {
             slope: None,
             row_bytes: CLOUDFLARE_VALUE_BYTES,
             reads_per_turn: None,
+            reread: false,
             seed: 1,
             only: Vec::new(),
             gate: false,
@@ -571,6 +580,7 @@ impl Options {
         options.slope = case.slope.or(options.slope);
         options.row_bytes = case.row_bytes.unwrap_or(options.row_bytes);
         options.reads_per_turn = case.reads_per_turn.or(options.reads_per_turn);
+        options.reread |= case.reread;
         options.threads |= case.threads;
         assert!(options.rounds > 0, "a case runs at least one round");
         options
@@ -611,8 +621,18 @@ fn verdict(options: &Options, entry: Option<&Gated>, combo: &str, report: &Repor
         .iter()
         .map(|(turn, heap)| format!("{turn}={heap}"))
         .collect();
+    let rereads: Vec<String> = report
+        .rereads
+        .iter()
+        .map(|reread| {
+            format!(
+                "{}={}r/{}B/{}m",
+                reread.turn, reread.read.rows, reread.read.bytes, reread.messages
+            )
+        })
+        .collect();
     println!(
-        "{combo:<14} largest durable write {} B (limit {}), budget {}, slope {} ppm, reopen heap {}, tail past due {} B, {}{:016x}",
+        "{combo:<14} largest durable write {} B (limit {}), budget {}, slope {} ppm, reopen heap {}, first-turn reads {}, tail past due {} B, {}{:016x}",
         report.write_max,
         report.write_limit,
         report
@@ -625,6 +645,11 @@ fn verdict(options: &Options, entry: Option<&Gated>, combo: &str, report: &Repor
             "-".to_owned()
         } else {
             reopens.join(" ")
+        },
+        if rereads.is_empty() {
+            "-".to_owned()
+        } else {
+            rereads.join(" ")
         },
         report.tail_past,
         rebuilt::DIGEST_MARK,
@@ -647,6 +672,12 @@ fn verdict(options: &Options, entry: Option<&Gated>, combo: &str, report: &Repor
         println!("{line}  MEMORY {breaches_text} VIOLATION{suffix}");
         return limited;
     }
+    if entry.is_some_and(|only| only.verdict == Verdict::Reads) {
+        let limited = breaches.iter().any(|breach| READ_LIMITS.contains(breach));
+        let suffix = if limited { "" } else { " (reads only)" };
+        println!("{line}  MEMORY {breaches_text} VIOLATION{suffix}");
+        return limited;
+    }
     if entry.is_some_and(|only| only.verdict == Verdict::Peak) && !Report::peak_gated(&breaches) {
         println!("{line}  MEMORY {breaches_text} VIOLATION (peak only)");
         return false;
@@ -658,7 +689,7 @@ fn verdict(options: &Options, entry: Option<&Gated>, combo: &str, report: &Repor
 pub fn main(args: &[String]) -> ExitCode {
     let Some(options) = Options::parse(args) else {
         eprintln!(
-            "usage: nanocode-sim --memory [--memory-gate | --memory-gate-retained] [--only 'BACKEND/MODE[=retained|=limits|=report|=measure] [peak_bytes=N margin_bytes=N] [turns=N] [rounds=N] [profile=P] [rule=index] [compact=N] [budget=N] [reopen_bytes=N] [row_bytes=N] [formats=released] [layout=written_ahead] [rebuilt=on]',...] [--mutation {}] [--turns N] [--rounds N] [--size-profile mixed|tools|chat|agent|thinking|record|response|input] [--memory-budget N] [--reopen-bytes N] [--row-bytes N] [--compact N] [--released] [--min-bytes N] [--max-bytes N] [--seed S] [--retained-k K] [--retained-m M] [--verbose]",
+            "usage: nanocode-sim --memory [--memory-gate | --memory-gate-retained] [--only 'BACKEND/MODE[=retained|=limits|=reads|=report|=measure] [peak_bytes=N margin_bytes=N] [turns=N] [rounds=N] [profile=P] [rule=index] [compact=N] [budget=N] [reopen_bytes=N] [row_bytes=N] [formats=released] [layout=written_ahead] [rebuilt=on] [reread=on]',...] [--mutation {}] [--turns N] [--rounds N] [--size-profile mixed|tools|chat|agent|thinking|record|response|input] [--memory-budget N] [--reopen-bytes N] [--row-bytes N] [--compact N] [--released] [--min-bytes N] [--max-bytes N] [--seed S] [--retained-k K] [--retained-m M] [--verbose]",
             MemoryMutation::names()
         );
         return ExitCode::FAILURE;
@@ -751,10 +782,11 @@ pub enum MemoryMutation {
     ShelvedKeysWhole,
     EstimatePerCommitPages,
     DeclineKeepsCommitSize,
+    RestoreReadsHistory,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 30] = [
+    const ALL: [Self; 31] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -785,6 +817,7 @@ impl MemoryMutation {
         Self::ShelvedKeysWhole,
         Self::EstimatePerCommitPages,
         Self::DeclineKeepsCommitSize,
+        Self::RestoreReadsHistory,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -825,6 +858,7 @@ impl MemoryMutation {
             Self::ShelvedKeysWhole => "shelved_keys_whole",
             Self::EstimatePerCommitPages => "estimate_per_commit_pages",
             Self::DeclineKeepsCommitSize => "decline_keeps_commit_size",
+            Self::RestoreReadsHistory => "restore_reads_history",
         }
     }
 
@@ -843,6 +877,7 @@ impl MemoryMutation {
                 entry.case.reopen.is_some() && entry.gated() && entry.combo != "claude/cold"
             }
             Self::RestoredOwnersHeld => entry.combo == "claude/cold" && entry.gated(),
+            Self::RestoreReadsHistory => entry.case.reread && entry.gated(),
             Self::CommittedKeysOwned | Self::ShelvedKeysWhole => entry.case.slope.is_some(),
             Self::EstimatePerCommitPages | Self::DeclineKeepsCommitSize => {
                 entry.case.reopen.is_some() && entry.gated()
@@ -942,6 +977,7 @@ impl MemoryMutation {
             Self::CommittedKeysOwned | Self::ShelvedKeysWhole => &["SLOPE"],
             Self::ResumableReadsHistory => &["TRANSIENT", "PEAK"],
             Self::RecordsUnkept | Self::BatchReadsDropped => &["READS"],
+            Self::RestoreReadsHistory => &["REREAD"],
         }
     }
 
@@ -961,7 +997,9 @@ impl MemoryMutation {
             | Self::ShelvedKeysWhole
             | Self::EstimatePerCommitPages
             | Self::DeclineKeepsCommitSize => ClaudeMutation::None,
-            Self::FirstTurnRehydrates => ClaudeMutation::FirstTurnRehydratesConversation,
+            Self::FirstTurnRehydrates | Self::RestoreReadsHistory => {
+                ClaudeMutation::FirstTurnRehydratesConversation
+            }
             Self::BufferRequestBody => ClaudeMutation::BufferRequestBody,
             Self::ModelOutInline => ClaudeMutation::ModelOutInline,
             Self::ThreadReadsHistory => ClaudeMutation::ThreadReadsHistory,
@@ -1008,7 +1046,8 @@ impl MemoryMutation {
             | Self::MergedResident
             | Self::RestoredOwnersHeld
             | Self::AdmittedBaseKept
-            | Self::CommittedKeysOwned => TurnLogMutation::None,
+            | Self::CommittedKeysOwned
+            | Self::RestoreReadsHistory => TurnLogMutation::None,
             Self::ShelvedKeysWhole => TurnLogMutation::ShelvedKeysWhole,
         }
     }
@@ -1226,8 +1265,25 @@ struct Report {
     rebuilt_differs: bool,
     reads_max: u64,
     reads_limit: Option<u64>,
+    rereads: Vec<Reread>,
+    reread: bool,
     tail_past: u64,
     reparsed: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Reread {
+    turn: u64,
+    read: reads::Read,
+    messages: usize,
+}
+
+impl Reread {
+    fn over(self) -> bool {
+        assert!(self.turn > 0, "a reopen follows a first turn");
+        assert!(self.messages > 0, "a reopened turn sends messages");
+        self.read.rows > REREAD_ROWS_PER_MESSAGE * self.messages as u64
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1367,6 +1423,9 @@ impl Report {
         }
         if self.reads_limit.is_some_and(|limit| self.reads_max > limit) {
             breaches.push("READS");
+        }
+        if self.reread && self.rereads.iter().any(|reread| reread.over()) {
+            breaches.push("REREAD");
         }
         if let Some(limit) = self.slope_limit
             && self.slope_ppm().is_some_and(|ppm| ppm > limit)
@@ -1518,14 +1577,14 @@ struct Stores {
     session: Option<SessionStore>,
     log: Option<Arc<OneLog>>,
     largest: Arc<AtomicU64>,
-    reads: Arc<AtomicU64>,
+    reads: Arc<reads::Reads>,
 }
 
 impl Stores {
     async fn open(mode: &Mode, disk: &Disk, options: &Options) -> Result<Self, String> {
         let budget = options.budget;
         let largest = Arc::new(AtomicU64::new(0));
-        let reads = Arc::new(AtomicU64::new(0));
+        let reads = Arc::new(reads::Reads::default());
         if !mode.durable {
             return Ok(Self {
                 session: None,
@@ -1566,8 +1625,8 @@ impl Stores {
         self.largest.load(Ordering::Acquire)
     }
 
-    fn reads(&self) -> u64 {
-        self.reads.load(Ordering::Acquire)
+    fn reads(&self) -> reads::Read {
+        self.reads.read()
     }
 
     async fn flush(self) -> Result<(), String> {
@@ -1602,7 +1661,7 @@ async fn referred(log: &OneLog) -> References {
 
 async fn logged(
     disk: &Disk,
-    (largest, reads): (&Arc<AtomicU64>, &Arc<AtomicU64>),
+    (largest, reads): (&Arc<AtomicU64>, &Arc<reads::Reads>),
     options: &Options,
 ) -> Result<Arc<OneLog>, String> {
     let key = LOG_SCOPE.len().max(nanocode::turnlog::CHILD_SCOPE_CHARS) + SEQ_DIGITS;
@@ -1654,6 +1713,7 @@ async fn run(
         slope_limit: options.slope,
         write_limit: options.row_bytes,
         reads_limit: options.reads_per_turn,
+        reread: options.reread,
         ..Report::default()
     };
     let reparsed = nanocode::claude::sim::records_reparsed();
@@ -1673,8 +1733,15 @@ async fn run(
             turned(&runtime, session, mode, &model, &mut agent, turn).await?
         };
         report.write_max = stores.largest_write();
-        let reads = stores.reads() - reads;
-        report.reads_max = report.reads_max.max(reads);
+        let reads = stores.reads().since(reads);
+        report.reads_max = report.reads_max.max(reads.calls);
+        if marks.contains(&turn) {
+            report.rereads.push(Reread {
+                turn,
+                read: reads,
+                messages: model.messages(),
+            });
+        }
         report.tail_past = report.tail_past.max(nanocode_turnlog::sim::tail_past());
         let end = Heap::count();
         let retained = end.live.saturating_sub(baseline);
@@ -1683,11 +1750,14 @@ async fn run(
         report.turns = turn + 1;
         if options.verbose {
             println!(
-                "  turn {turn}: history {:.2} MiB retained {:.2} MiB transient {:.2} MiB peak {} B host reads {reads}",
+                "  turn {turn}: history {:.2} MiB retained {:.2} MiB transient {:.2} MiB peak {} B host reads {} rows {} bytes {}",
                 model.history() as f64 / MIB,
                 retained as f64 / MIB,
                 transient as f64 / MIB,
-                end.peak
+                end.peak,
+                reads.calls,
+                reads.rows,
+                reads.bytes
             );
         }
         if options.stop_on_breach && report.caught(options) {

@@ -19,7 +19,9 @@
 # rebuilt=on reruns the line from a copy of the simulator with another modified time: a run whose durable
 # bytes differ breaches BUILD.
 # reads_per_turn=N gates the turn log's host reads in any one turn at N, so they stay flat as the history grows.
-# A combo=limits line gates only PREFIX, REPLAY and the host limits (BUDGET, WRITE, REOPEN, FLAT, READS, TAIL, REPARSE).
+# A combo=limits line gates only PREFIX, REPLAY and the host limits (BUDGET, WRITE, REOPEN, FLAT, READS, TAIL, REPARSE, REREAD).
+# reread=on gates the rows the first turn after each reopen reads at 2 per message of its request (REREAD).
+# A combo=reads line gates only PREFIX, REPLAY, WRITE, READS and REREAD, for a combo whose tail bound is still open.
 # A combo=peak line gates everything but RETAINED and TRANSIENT, for a combo whose retained and
 # transient bounds are still open: Gemini keeps its contents as parsed values rather than one owner JSON.
 # nc-build runs the lines in this order, so peak_bytes holds for a line only in its place here.
@@ -42,6 +44,7 @@ claude/warm=limits turns=60 rounds=2 profile=agent compact=32 budget=67108864 fo
 claude/warm=limits turns=512 rounds=2 profile=agent compact=32 budget=67108864 formats=released reopen_bytes=33554432
 claude/log=report profile=thinking turns=6 rounds=6 rule=index budget=16777216 peak_bytes=12512810 margin_bytes=6518
 claude/warm=report turns=512 rounds=2 profile=agent compact=32 reopen_bytes=33554432
+claude/warm=reads turns=1600 rounds=2 profile=agent compact=32 reread=on
 claude/log=report turns=20 row_bytes=65536
 claude/log=measure profile=thinking turns=45 rounds=10 rule=index budget=67108864 formats=released peak_bytes=25165824 margin_bytes=0
 claude/warm=measure turns=3200 rounds=2 profile=agent compact=32 budget=67108864 formats=released reopen_bytes=33554432

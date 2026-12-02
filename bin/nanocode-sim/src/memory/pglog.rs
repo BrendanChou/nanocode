@@ -17,6 +17,8 @@ use nanocode_durability_core::{
 use nanocode_store_sql::{PgOptions, PgPool, PgSql};
 use nanocode_turnlog::{LogHost, SqlLog};
 
+use super::reads::Reads;
+
 const ENV: &str = "NANOCODE_MEMORY_PG";
 const CONNECTIONS: usize = 2;
 
@@ -41,14 +43,11 @@ fn runtime() -> &'static nanocode_executor::Runtime {
 struct Pg {
     sql: PgSql,
     largest: Arc<AtomicU64>,
-    reads: Arc<AtomicU64>,
+    reads: Arc<Reads>,
 }
 
 impl Pg {
-    fn connect(
-        url: &str,
-        (largest, reads): (Arc<AtomicU64>, Arc<AtomicU64>),
-    ) -> Result<Self, String> {
+    fn connect(url: &str, (largest, reads): (Arc<AtomicU64>, Arc<Reads>)) -> Result<Self, String> {
         let options = PgOptions::parse(url).map_err(|error| format!("{ENV}: {error}"))?;
         let pool = PgPool::new(options, CONNECTIONS);
         Ok(Self {
@@ -83,9 +82,9 @@ impl Pg {
         if access == SqlAccess::Write {
             self.wrote(statements);
         } else {
-            self.reads.fetch_add(1, Ordering::AcqRel);
+            self.reads.called();
         }
-        std::thread::scope(|scope| {
+        let results = std::thread::scope(|scope| {
             scope
                 .spawn(|| {
                     runtime().block_on(async {
@@ -97,7 +96,18 @@ impl Pg {
                 })
                 .join()
                 .unwrap_or_else(|_| Err(StoreError::Backend(format!("{operation} panicked"))))
-        })
+        })?;
+        if access != SqlAccess::Write {
+            let rows = results.iter().flatten();
+            let bytes = rows
+                .clone()
+                .flatten()
+                .flatten()
+                .map(|cell| cell.len() as u64)
+                .sum();
+            self.reads.returned(rows.count() as u64, bytes);
+        }
+        Ok(results)
     }
 }
 
@@ -149,7 +159,7 @@ impl Sql for Pg {
 pub async fn log(
     url: &str,
     largest: &Arc<AtomicU64>,
-    reads: &Arc<AtomicU64>,
+    reads: &Arc<Reads>,
 ) -> Result<Arc<dyn LogHost>, String> {
     let (server, _) = url
         .rsplit_once('/')
@@ -161,7 +171,7 @@ pub async fn log(
     );
     let admin = Pg::connect(
         url,
-        (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))),
+        (Arc::new(AtomicU64::new(0)), Arc::new(Reads::default())),
     )?;
     let create: &'static str = Box::leak(format!("CREATE DATABASE {name}").into_boxed_str());
     admin
