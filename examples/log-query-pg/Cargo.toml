@@ -1,0 +1,33 @@
+[package]
+name = "nanocode-log-query-pg"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Postgres 18 demo and scale benchmark for read-only SQL and multitenant RLS over Nanocode turn logs"
+autotests = false
+autobenches = false
+
+[[bin]]
+name = "log-query-pg"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+nanocode-durability-core.workspace = true
+nanocode-executor.workspace = true
+nanocode-log-query.workspace = true
+nanocode-log-query-runtime.workspace = true
+nanocode-partitions.workspace = true
+nanocode-platform.workspace = true
+nanocode-store-sql = { path = "../../crates/integrations/store-sql" }
+nanocode-sync.workspace = true
+nanocode-tool-host.workspace = true
+nanocode-turnlog.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

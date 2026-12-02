@@ -32,6 +32,7 @@ nanocode-gatelog.workspace = true
 nanocode-gates.workspace = true
 nanocode-subagents.workspace = true
 nanocode-turnlog.workspace = true
+nanocode-log-query-runtime.workspace = true
 nanocode-agent-config.workspace = true
 nanocode-agent-core.workspace = true
 nanocode-code-mode = { path = "../runtime/code-mode", version = "0.7.0"   }

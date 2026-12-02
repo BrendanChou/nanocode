@@ -73,6 +73,11 @@ default_table='
 8 mpp pass --scenario mpp
 2 mpp_twice pass --scenario mpp --twice
 8 sync pass --scenario sync
+8 log_query pass --scenario log_query
+2 log_query_twice pass --scenario log_query --twice
+1 canary_log_query_skip_exclusion canary --scenario log_query --mutation skip_exclusion
+1 canary_log_query_drop_event canary --scenario log_query --mutation drop_event
+1 canary_log_query_allow_write canary --scenario log_query --mutation allow_write
 2 sync_twice pass --scenario sync --twice
 8 streams pass --scenario streams
 2 streams_twice pass --scenario streams --twice

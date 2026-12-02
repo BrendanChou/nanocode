@@ -26,6 +26,7 @@ members = [
     "crates/core/board-fold",
     "crates/core/cost-fold",
     "crates/core/live-fold",
+    "crates/core/log-query",
     "crates/core/partitions",
     "crates/runtime/scope",
     "crates/core/dispatch",
@@ -34,6 +35,7 @@ members = [
     "crates/runtime/board-sync",
     "crates/runtime/gates",
     "crates/runtime/live",
+    "crates/runtime/log-query",
     "crates/runtime/hands",
     "crates/backends/antigravity",
     "crates/backends/antigravity/client",
@@ -116,6 +118,7 @@ members = [
     "examples/claims-pg",
     "examples/dispatch-pg",
     "examples/scoped-api",
+    "examples/log-query-pg",
 ]
 default-members = ["crates/nanocode"]
 exclude = ["crates/patches", "bin/nanocode-front"]
@@ -191,12 +194,14 @@ nanocode-subagents = { version = "0.7.0", path = "crates/runtime/subagents" }
 nanocode-board-fold = { version = "0.7.0", path = "crates/core/board-fold" }
 nanocode-cost-fold = { version = "0.7.0", path = "crates/core/cost-fold" }
 nanocode-live-fold = { version = "0.7.0", path = "crates/core/live-fold" }
+nanocode-log-query = { version = "0.7.0", path = "crates/core/log-query" }
 nanocode-partitions = { version = "0.7.0", path = "crates/core/partitions" }
 nanocode-dispatch = { version = "0.7.0", path = "crates/core/dispatch" }
 nanocode-board = { version = "0.7.0", path = "crates/runtime/board" }
 nanocode-dispatcher = { version = "0.7.0", path = "crates/runtime/dispatcher" }
 nanocode-board-sync = { version = "0.7.0", path = "crates/runtime/board-sync" }
 nanocode-live = { version = "0.7.0", path = "crates/runtime/live" }
+nanocode-log-query-runtime = { version = "0.7.0", path = "crates/runtime/log-query" }
 nanocode-gates = { version = "0.7.0", path = "crates/runtime/gates" }
 nanocode-scope = { version = "0.7.0", path = "crates/runtime/scope" }
 nanocode-hands = { version = "0.7.0", path = "crates/runtime/hands" }

@@ -30,6 +30,7 @@ pub(super) mod tag {
     pub const CLOSE_COMPLETE: u8 = b'3';
     pub const COMMAND_COMPLETE: u8 = b'C';
     pub const DATA_ROW: u8 = b'D';
+    pub const DESCRIBE: u8 = b'D';
     pub const EMPTY_QUERY: u8 = b'I';
     pub const ERROR: u8 = b'E';
     pub const EXECUTE: u8 = b'E';
@@ -41,6 +42,7 @@ pub(super) mod tag {
     pub const PARSE: u8 = b'P';
     pub const PARSE_COMPLETE: u8 = b'1';
     pub const PASSWORD: u8 = b'p';
+    pub const PORTAL_SUSPENDED: u8 = b's';
     pub const QUERY: u8 = b'Q';
     pub const READY: u8 = b'Z';
     pub const ROW_DESCRIPTION: u8 = b'T';
@@ -274,10 +276,21 @@ pub(super) fn bind(out: &mut Vec<u8>, statement: &str, parameters: &[&str]) -> R
     Ok(())
 }
 
+pub(super) fn describe_portal(out: &mut Vec<u8>) {
+    frame(out, Some(tag::DESCRIBE), |out| {
+        out.push(b'P');
+        cstr(out, "");
+    });
+}
+
 pub(super) fn execute(out: &mut Vec<u8>) {
+    execute_limit(out, 0);
+}
+
+pub(super) fn execute_limit(out: &mut Vec<u8>, max_rows: i32) {
     frame(out, Some(tag::EXECUTE), |out| {
         cstr(out, "");
-        out.extend_from_slice(&0_i32.to_be_bytes());
+        out.extend_from_slice(&max_rows.to_be_bytes());
     });
 }
 
@@ -402,6 +415,19 @@ impl<'a> Body<'a> {
 
     pub(super) const fn rest(&self) -> &'a [u8] {
         self.0
+    }
+
+    pub(super) fn row_description(mut self) -> Result<Vec<String>, PgError> {
+        let count = usize::try_from(self.i16()?).map_err(|_| {
+            PgError::Protocol("a row description with a negative column count".to_owned())
+        })?;
+        let mut names = Vec::with_capacity(count);
+        for _ in 0..count {
+            let name = self.cstr()?.to_owned();
+            let _ = self.take(18)?;
+            names.push(name);
+        }
+        Ok(names)
     }
 
     pub(super) fn row(mut self) -> Result<SqlRow, PgError> {

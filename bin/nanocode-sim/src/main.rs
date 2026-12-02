@@ -48,16 +48,17 @@ mod hands;
 mod heldawait;
 mod holds;
 mod host;
+mod hostinterrupt;
 mod httpd;
 mod httpserver;
 mod imports;
 mod inboxstress;
 mod interpdrop;
 mod kvlease;
-mod writeset;
 mod lease;
 mod live;
 mod log;
+mod log_query;
 mod longthread;
 mod machines;
 mod memory;
@@ -73,7 +74,6 @@ mod pgpool;
 mod plog;
 mod refusals;
 mod repocache;
-mod hostinterrupt;
 mod requestclose;
 mod resident;
 mod retention;
@@ -112,7 +112,6 @@ mod threadscope;
 mod threadsessions;
 mod threadstamps;
 mod threadstore;
-mod trials;
 mod threadtail;
 mod threadturns;
 mod threadwakes;
@@ -124,6 +123,7 @@ mod tidy_probes;
 mod tidy_stamps;
 mod tidy_switches;
 mod tidy_wiring;
+mod trials;
 mod turnlog;
 mod turns;
 mod wakes;
@@ -137,6 +137,7 @@ mod workspacehost;
 mod workspacesql;
 mod workspacestack;
 mod world;
+mod writeset;
 
 use std::{collections::BTreeMap, ops::Range, process::ExitCode};
 
@@ -167,15 +168,16 @@ use crate::{
     hands::{HandsMutation, HandsStats},
     heldawait::{HeldAwaitMutation, HeldAwaitStats},
     holds::{HoldsMutation, HoldsStats},
+    hostinterrupt::{HostInterruptMutation, HostInterruptStats},
     httpd::WireMutation,
     httpserver::{HttpServerMutation, HttpServerStats},
     imports::{ImportsMutation, ImportsStats},
     inboxstress::{InboxStressMutation, InboxStressStats},
     interpdrop::{InterpDropMutation, InterpDropStats},
     kvlease::{KvLeaseMutation, KvLeaseStats},
-    writeset::{WriteSetArgs, WriteSetMutation, WriteSetStats},
     lease::{LeaseMutation, LeaseStats},
     live::{LiveMutation, LiveStats},
+    log_query::{LogQueryMutation, LogQueryStats},
     longthread::{LongThreadMutation, LongThreadStats},
     memory::{MemoryMutation, MemoryStats},
     migrated::{MigratedMutation, MigratedStats},
@@ -188,7 +190,6 @@ use crate::{
     pgpool::{PgPoolMutation, PgPoolStats},
     plog::{PlogMutation, PlogStats},
     repocache::{RepoCacheMutation, RepoCacheStats},
-    hostinterrupt::{HostInterruptMutation, HostInterruptStats},
     requestclose::{RequestCloseMutation, RequestCloseStats},
     retention::{RetentionMutation, RetentionStats},
     scale::{ScaleConfig, ScaleLoad, ScaleMutation, ScaleStats},
@@ -212,6 +213,7 @@ use crate::{
     workspacehost::{WorkspaceHostMutation, WorkspaceHostStats},
     workspacesql::{WorkspaceSqlMutation, WorkspaceSqlStats},
     workspacestack::{WorkspaceStackMutation, WorkspaceStackStats},
+    writeset::{WriteSetArgs, WriteSetMutation, WriteSetStats},
 };
 
 const DEFAULT_OPS: u64 = 1000;
@@ -233,6 +235,7 @@ enum Scenario {
     Hands,
     CellCalls,
     Live,
+    LogQuery,
     LongThread,
     Retention,
     RequestClose,
@@ -315,6 +318,7 @@ struct Args {
     cancel: bool,
     cell_calls: CellCallsMutation,
     live: LiveMutation,
+    log_query: LogQueryMutation,
     long_thread: LongThreadMutation,
     retention: RetentionMutation,
     request_close: RequestCloseMutation,
@@ -562,6 +566,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut cancel = false;
     let mut cell_calls = CellCallsMutation::None;
     let mut live = LiveMutation::None;
+    let mut log_query = LogQueryMutation::None;
     let mut long_thread = LongThreadMutation::None;
     let mut retention = RetentionMutation::None;
     let mut request_close = RequestCloseMutation::None;
@@ -701,6 +706,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "hands" => Scenario::Hands,
                     "cell_calls" => Scenario::CellCalls,
                     "live" => Scenario::Live,
+                    "log_query" => Scenario::LogQuery,
                     "long_thread" => Scenario::LongThread,
                     "retention" => Scenario::Retention,
                     "request_close" => Scenario::RequestClose,
@@ -819,6 +825,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
             controlplane = ControlplaneMutation::parse(name)?;
         }
         (Scenario::Cost, Some(name)) => cost = CostMutation::parse(name)?,
+        (Scenario::LogQuery, Some(name)) => log_query = LogQueryMutation::parse(name)?,
         (Scenario::Plog, Some(name)) => plog = PlogMutation::parse(name)?,
         (Scenario::Secrets, Some(name)) => secrets = SecretsMutation::parse(name)?,
         (Scenario::Wakes, Some(name)) => wakes = WakesMutation::parse(name)?,
@@ -922,6 +929,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         cancel,
         cell_calls,
         live,
+        log_query,
         long_thread,
         retention,
         request_close,
@@ -1074,6 +1082,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::Cost {
         return cost::replay(seed, args.cost);
+    }
+    if args.scenario == Scenario::LogQuery {
+        return log_query::replay(seed, args.log_query);
     }
     if args.scenario == Scenario::Plog {
         return plog::replay(seed, args.plog);
@@ -1547,6 +1558,7 @@ fn mutations() -> ExitCode {
     add("board", BoardMutation::names());
     add("controlplane", ControlplaneMutation::names());
     add("cost", CostMutation::names());
+    add("log_query", log_query::names());
     add("plog", plog::names());
     add("secrets", secrets::names());
     add("wakes", wakes::names());
@@ -1652,6 +1664,7 @@ struct Totals {
     board_totals: BoardStats,
     controlplane_totals: ControlplaneStats,
     cost_totals: CostStats,
+    log_query_totals: LogQueryStats,
     plog_totals: PlogStats,
     secrets_totals: SecretsStats,
     wakes_totals: WakesStats,
@@ -1729,6 +1742,7 @@ impl Totals {
         self.board_totals.add(&other.board_totals);
         self.controlplane_totals.add(&other.controlplane_totals);
         self.cost_totals.add(&other.cost_totals);
+        self.log_query_totals.add(&other.log_query_totals);
         self.plog_totals.add(&other.plog_totals);
         self.secrets_totals.add(&other.secrets_totals);
         self.wakes_totals.add(&other.wakes_totals);
@@ -1938,6 +1952,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.cost_totals,
+        ),
+        Scenario::LogQuery => log_query::judge(
+            seed,
+            args.log_query,
+            args.twice,
+            args.options.verbose,
+            &mut totals.log_query_totals,
         ),
         Scenario::Plog => plog::judge(
             seed,
@@ -2422,6 +2443,7 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::Controlplane
             && args.controlplane != ControlplaneMutation::None)
         || (args.scenario == Scenario::Cost && args.cost != CostMutation::None)
+        || (args.scenario == Scenario::LogQuery && args.log_query != LogQueryMutation::None)
         || (args.scenario == Scenario::Plog && args.plog != PlogMutation::None)
         || (args.scenario == Scenario::Secrets && args.secrets != SecretsMutation::None)
         || (args.scenario == Scenario::Wakes && args.wakes != WakesMutation::None)
@@ -2550,6 +2572,7 @@ fn main() -> ExitCode {
         board_totals,
         controlplane_totals,
         cost_totals,
+        log_query_totals,
         plog_totals,
         secrets_totals,
         wakes_totals,
@@ -2810,6 +2833,16 @@ fn main() -> ExitCode {
             args.twice,
             args.cost,
             &cost_totals,
+        );
+    }
+    if args.scenario == Scenario::LogQuery {
+        return log_query::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.log_query,
+            &log_query_totals,
         );
     }
     if args.scenario == Scenario::HandRouter {

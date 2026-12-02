@@ -25,6 +25,9 @@ const AUTHENTICATION_SASL_CONTINUE: i32 = 11;
 const AUTHENTICATION_SASL_FINAL: i32 = 12;
 const IDLE: u8 = b'I';
 const BEGIN: &str = "BEGIN";
+const BEGIN_READ_ONLY: &str = "BEGIN TRANSACTION READ ONLY";
+const SET_WORK_MEM: &str = "SELECT set_config('work_mem', $1::text, true)";
+const READONLY_PLANNER: &str = "SELECT set_config('jit', 'off', true), set_config('random_page_cost', '1.1', true), set_config('cursor_tuple_fraction', '0.001', true)";
 const UNSYNCED: &str = "SET LOCAL synchronous_commit = off";
 const COMMIT: &str = "COMMIT";
 const ROLLBACK: &str = "ROLLBACK";
@@ -584,6 +587,231 @@ impl PgConnection {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "bounded read-only query protocol parameters"
+    )]
+    pub(super) async fn query_readonly(
+        &mut self,
+        setup_sql: &[String],
+        settings: &[(String, String)],
+        bounds: PgBounds,
+        work_mem_kb: Option<u32>,
+        max_rows: u32,
+        max_bytes: u32,
+        sql: &str,
+        params: &[&str],
+    ) -> Result<nanocode_log_query::QueryResult, PgError> {
+        self.enter()?;
+        self.out.clear();
+        let (parsed, parses) = match self.encode_readonly_pipeline(
+            setup_sql,
+            settings,
+            bounds,
+            work_mem_kb,
+            max_rows,
+            sql,
+            params,
+        ) {
+            Ok(meta) => meta,
+            Err(error) => {
+                self.phase = Phase::Ready;
+                return Err(error);
+            }
+        };
+        self.flush().await?;
+        let setup_error = self.read_readonly_setup(&parsed, &parses).await?;
+        let (query_outcome, status) = self.read_readonly_result(max_rows, max_bytes).await?;
+        self.phase = Phase::Ready;
+        if status != IDLE {
+            let _ = self.simple(ROLLBACK).await;
+        }
+        if let Some(error) = setup_error {
+            return Err(PgError::Database(error));
+        }
+        query_outcome.map_err(PgError::Database)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "bounded read-only query protocol parameters"
+    )]
+    fn encode_readonly_pipeline(
+        &mut self,
+        setup_sql: &[String],
+        settings: &[(String, String)],
+        bounds: PgBounds,
+        work_mem_kb: Option<u32>,
+        max_rows: u32,
+        sql: &str,
+        params: &[&str],
+    ) -> Result<(Vec<StatementKey>, Vec<Option<usize>>), PgError> {
+        let mut parsed = Vec::new();
+        let mut parses = Vec::new();
+        let bound_values = bounds.settings();
+        let bound_refs: Vec<&str> = bound_values.iter().map(String::as_str).collect();
+        let work_mem_val = work_mem_kb.map(|kb| format!("{kb}kB"));
+        self.send(BEGIN_READ_ONLY, Bound::Text(&[]), &mut parsed, &mut parses)?;
+        self.send(
+            BOUND_LOCAL,
+            Bound::Text(&bound_refs),
+            &mut parsed,
+            &mut parses,
+        )?;
+        self.send(READONLY_PLANNER, Bound::Text(&[]), &mut parsed, &mut parses)?;
+        if let Some(work_mem) = work_mem_val.as_deref() {
+            self.send(
+                SET_WORK_MEM,
+                Bound::Text(&[work_mem]),
+                &mut parsed,
+                &mut parses,
+            )?;
+        }
+        for (key, value) in settings {
+            let stmt = crate::postgres::readonly::set_local_config_statement(key, value);
+            self.send(
+                stmt.sql,
+                Bound::Text(&stmt.params),
+                &mut parsed,
+                &mut parses,
+            )?;
+        }
+        for statement in setup_sql {
+            wire::parse(&mut self.out, "", statement, std::iter::empty())?;
+            parses.push(None);
+            wire::bind(&mut self.out, "", &[])?;
+            wire::execute(&mut self.out);
+        }
+        wire::sync(&mut self.out);
+        let fetch_limit = i32::try_from(max_rows.saturating_add(1)).unwrap_or(i32::MAX);
+        wire::parse(
+            &mut self.out,
+            "",
+            sql,
+            std::iter::repeat_n(wire::TEXT_OID, params.len()),
+        )?;
+        wire::bind(&mut self.out, "", params)?;
+        wire::describe_portal(&mut self.out);
+        wire::execute_limit(&mut self.out, fetch_limit);
+        wire::parse(&mut self.out, "", ROLLBACK, std::iter::empty())?;
+        wire::bind(&mut self.out, "", &[])?;
+        wire::execute(&mut self.out);
+        wire::sync(&mut self.out);
+        Ok((parsed, parses))
+    }
+
+    async fn read_readonly_setup(
+        &mut self,
+        parsed: &[StatementKey],
+        parses: &[Option<usize>],
+    ) -> Result<Option<DatabaseError>, PgError> {
+        let mut parse_completes = parses.iter();
+        let first = self.statements.len();
+        let mut error = None;
+        loop {
+            let (code, range) = self.receive().await?;
+            let body = self.inbox.body(range);
+            match code {
+                tag::PARSE_COMPLETE => {
+                    let Some(&parse) = parse_completes.next() else {
+                        return Err(self.broken(unexpected(code, "after every readonly parse")));
+                    };
+                    if let Some(at) = parse
+                        && let Some(key) = parsed.get(at)
+                    {
+                        let previous = self.statements.insert(key.clone(), first + at);
+                        assert!(
+                            previous.is_none(),
+                            "a statement is prepared once per connection"
+                        );
+                    }
+                }
+                tag::ERROR => {
+                    let db_error = body.error().map_err(|err| self.broken(err))?;
+                    error.get_or_insert(db_error);
+                }
+                tag::READY => return Ok(error),
+                tag::NOTIFICATION => {
+                    let item = notification(body).map_err(|err| self.broken(err))?;
+                    self.notifications.push_back(item);
+                }
+                tag::BIND_COMPLETE
+                | tag::CLOSE_COMPLETE
+                | tag::COMMAND_COMPLETE
+                | tag::DATA_ROW
+                | tag::EMPTY_QUERY
+                | tag::NO_DATA
+                | tag::NOTICE
+                | tag::PARAMETER_STATUS
+                | tag::PARAMETER_DESCRIPTION
+                | tag::ROW_DESCRIPTION => {}
+                code => return Err(self.broken(unexpected(code, "reading readonly setup"))),
+            }
+        }
+    }
+
+    async fn read_readonly_result(
+        &mut self,
+        max_rows: u32,
+        max_bytes: u32,
+    ) -> Result<(Result<nanocode_log_query::QueryResult, DatabaseError>, u8), PgError> {
+        let (mut columns, mut rows, mut truncated) = (Vec::new(), Vec::new(), false);
+        let (mut total_bytes, mut error) = (0usize, None);
+        let row_cap = usize::try_from(max_rows).unwrap_or(usize::MAX);
+        let byte_cap = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+        loop {
+            let (code, range) = self.receive().await?;
+            let body = self.inbox.body(range);
+            match code {
+                tag::ROW_DESCRIPTION => {
+                    columns = body.row_description().map_err(|err| self.broken(err))?;
+                }
+                tag::DATA_ROW => {
+                    let row = body.row().map_err(|err| self.broken(err))?;
+                    push_bounded_row(
+                        row,
+                        &mut rows,
+                        &mut total_bytes,
+                        &mut truncated,
+                        row_cap,
+                        byte_cap,
+                    );
+                }
+                tag::PORTAL_SUSPENDED => truncated = true,
+                tag::ERROR => {
+                    let db_error = body.error().map_err(|err| self.broken(err))?;
+                    error.get_or_insert(db_error);
+                }
+                tag::READY => {
+                    let status = body.rest().first().copied().unwrap_or_default();
+                    let outcome = error.map_or(
+                        Ok(nanocode_log_query::QueryResult {
+                            columns,
+                            rows,
+                            truncated,
+                        }),
+                        Err,
+                    );
+                    return Ok((outcome, status));
+                }
+                tag::NOTIFICATION => {
+                    let item = notification(body).map_err(|err| self.broken(err))?;
+                    self.notifications.push_back(item);
+                }
+                tag::PARSE_COMPLETE
+                | tag::BIND_COMPLETE
+                | tag::CLOSE_COMPLETE
+                | tag::COMMAND_COMPLETE
+                | tag::EMPTY_QUERY
+                | tag::NO_DATA
+                | tag::NOTICE
+                | tag::PARAMETER_STATUS
+                | tag::PARAMETER_DESCRIPTION => {}
+                code => return Err(self.broken(unexpected(code, "reading a read-only query"))),
+            }
+        }
+    }
+
     pub async fn simple(&mut self, sql: &str) -> Result<Vec<Vec<SqlRow>>, PgError> {
         self.enter()?;
         self.out.clear();
@@ -739,4 +967,28 @@ fn unexpected(code: u8, during: &str) -> PgError {
 
 fn unexpected_authentication(kind: i32) -> PgError {
     PgError::Authentication(format!("unexpected authentication message {kind}"))
+}
+
+fn push_bounded_row(
+    row: SqlRow,
+    rows: &mut Vec<SqlRow>,
+    total_bytes: &mut usize,
+    truncated: &mut bool,
+    row_cap: usize,
+    byte_cap: usize,
+) {
+    if rows.len() >= row_cap {
+        *truncated = true;
+        return;
+    }
+    let row_bytes: usize = row
+        .iter()
+        .map(|cell| cell.as_ref().map_or(4, String::len))
+        .sum();
+    if !rows.is_empty() && total_bytes.saturating_add(row_bytes) > byte_cap {
+        *truncated = true;
+        return;
+    }
+    *total_bytes = total_bytes.saturating_add(row_bytes);
+    rows.push(row);
 }

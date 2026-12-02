@@ -188,6 +188,7 @@ dependencies = [
  "nanocode-gates",
  "nanocode-home",
  "nanocode-io",
+ "nanocode-log-query-runtime",
  "nanocode-platform",
  "nanocode-process-contracts",
  "nanocode-scope",
@@ -947,6 +948,52 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocode-log-query"
+version = "0.7.0"
+dependencies = [
+ "nanocode-durability-core",
+ "nanocode-partitions",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-turnlog",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-log-query-pg"
+version = "0.7.0"
+dependencies = [
+ "nanocode-durability-core",
+ "nanocode-executor",
+ "nanocode-log-query",
+ "nanocode-log-query-runtime",
+ "nanocode-partitions",
+ "nanocode-platform",
+ "nanocode-store-sql",
+ "nanocode-sync",
+ "nanocode-tool-host",
+ "nanocode-turnlog",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-log-query-runtime"
+version = "0.7.0"
+dependencies = [
+ "nanocode-durability-core",
+ "nanocode-log-query",
+ "nanocode-partitions",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-tool-host",
+ "nanocode-tools",
+ "nanocode-turnlog",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nanocode-machine"
 version = "0.7.0"
 dependencies = [
@@ -1280,6 +1327,8 @@ dependencies = [
  "nanocode-io",
  "nanocode-live",
  "nanocode-live-fold",
+ "nanocode-log-query",
+ "nanocode-log-query-runtime",
  "nanocode-machine",
  "nanocode-mpp",
  "nanocode-partitions",
@@ -1334,6 +1383,7 @@ dependencies = [
  "nanocode-durability-core",
  "nanocode-executor",
  "nanocode-io",
+ "nanocode-log-query",
  "nanocode-partitions",
  "nanocode-platform",
  "nanocode-sync",

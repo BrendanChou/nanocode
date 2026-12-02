@@ -1,0 +1,448 @@
+use std::{num::NonZeroU32, ops::Range, process::ExitCode, sync::Arc};
+
+use nanocode_log_query::{
+    MemoryLogIndex, PrefixClassifier, QueryBounds, QueryContext, ReadOnlySql, ReadPolicy,
+    ScopeMeta, TenantContext, TenantPolicy, sim as log_sim, validate_readonly_sql,
+};
+use nanocode_log_query_runtime::LogProjector;
+use nanocode_sync::block_on;
+use nanocode_turnlog::{
+    EffectClass, LogHost, Outcome, Record, Status,
+    parted::{ModelParts, PartStore, PartedLog},
+    standalone_row,
+};
+use serde_json::{json, value::RawValue};
+
+use crate::rng::{FNV_OFFSET, Rng, fnv};
+
+pub use log_sim::Mutation as LogQueryMutation;
+
+pub fn names() -> String {
+    LogQueryMutation::ALL
+        .iter()
+        .map(|mutation| mutation.name())
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LogQueryStats {
+    pub seeds: u64,
+    pub appended: u64,
+    pub projected: u64,
+    pub queries: u64,
+}
+
+impl LogQueryStats {
+    pub const fn add(&mut self, other: &Self) {
+        self.seeds += other.seeds;
+        self.appended += other.appended;
+        self.projected += other.projected;
+        self.queries += other.queries;
+    }
+}
+
+pub struct LogQueryOutcome {
+    pub digest: u64,
+    pub wrong: Option<String>,
+    pub stats: LogQueryStats,
+    pub shape: String,
+}
+
+fn simulate(seed: u64, mutation: LogQueryMutation) -> LogQueryOutcome {
+    log_sim::set_mutation(mutation);
+    let mut rng = Rng::derive(seed, "log_query");
+    let parts = u32::try_from(rng.range(2, 9)).unwrap_or(4);
+    let scopes_n = usize::try_from(rng.range(4, 13)).unwrap_or(6);
+    let turns_n = usize::try_from(rng.range(8, 25)).unwrap_or(12);
+    let batch_size = usize::try_from(rng.range(1, 7)).unwrap_or(4);
+    let shape = format!("parts={parts} scopes={scopes_n} turns={turns_n} batch={batch_size}");
+    let mut stats = LogQueryStats {
+        seeds: 1,
+        ..LogQueryStats::default()
+    };
+
+    let result = block_on(run_seed_async(
+        &mut rng, parts, scopes_n, turns_n, batch_size, &mut stats,
+    ));
+    log_sim::set_mutation(LogQueryMutation::None);
+    let (digest, wrong) = match result {
+        Ok(digest) => (digest, None),
+        Err(message) => (0, Some(message)),
+    };
+    LogQueryOutcome {
+        digest,
+        wrong,
+        stats,
+        shape,
+    }
+}
+
+async fn run_seed_async(
+    rng: &mut Rng,
+    parts: u32,
+    scopes_n: usize,
+    turns_n: usize,
+    batch_size: usize,
+    stats: &mut LogQueryStats,
+) -> Result<u64, String> {
+    let count = NonZeroU32::new(parts).ok_or_else(|| "zero partitions".to_owned())?;
+    let model = Arc::new(ModelParts::new());
+    model
+        .migrate(count)
+        .await
+        .map_err(|err| format!("model migrate failed: {err}"))?;
+    model
+        .prepare(count)
+        .await
+        .map_err(|err| format!("model prepare failed: {err}"))?;
+    let plog = Arc::new(PartedLog::new(model, count));
+    let classifier = Arc::new(
+        PrefixClassifier::new(ScopeMeta::included("acme", "thread"))
+            .rule("globex/", ScopeMeta::included("globex", "thread"))
+            .rule("assistant/", ScopeMeta::excluded("acme", "assistant")),
+    );
+    let index = MemoryLogIndex::new();
+    let projector = LogProjector::memory(Arc::clone(&plog), index.clone())
+        .with_classifier(classifier)
+        .with_batch_size(batch_size);
+
+    let mut scopes = Vec::with_capacity(scopes_n);
+    for idx in 0..scopes_n {
+        let name = if idx.is_multiple_of(3) {
+            format!("assistant/s{idx}")
+        } else if idx % 3 == 1 {
+            format!("globex/s{idx}")
+        } else {
+            format!("acme/s{idx}")
+        };
+        scopes.push(name);
+    }
+
+    let mut seqs = vec![0u64; scopes_n];
+    let mut expected_acme_events = 0usize;
+    let mut first_acme_scope: Option<String> = None;
+
+    for turn_idx in 0..turns_n {
+        let slot =
+            usize::try_from(rng.range(0, u64::try_from(scopes_n.saturating_sub(1)).unwrap_or(0)))
+                .unwrap_or(0);
+        let scope = scopes
+            .get(slot)
+            .ok_or_else(|| "missing scope slot".to_owned())?;
+        let seq = seqs
+            .get_mut(slot)
+            .ok_or_else(|| "missing seq slot".to_owned())?;
+        *seq += 1;
+        let current_seq = *seq;
+        let at = 1_764_700_000_000_u64 + u64::try_from(turn_idx).unwrap_or(0) * 1000;
+        let marker = format!("needle_{turn_idx}");
+        let row = encode_records(current_seq, at, &format!("t{turn_idx}"), &marker)?;
+        plog.append(scope, &[(current_seq, row)])
+            .await
+            .map_err(|err| format!("append failed: {err}"))?;
+        stats.appended += 1;
+        if scope.starts_with("acme/") {
+            expected_acme_events += 5;
+            if first_acme_scope.is_none() {
+                first_acme_scope = Some(scope.to_owned());
+            }
+        }
+        if turn_idx.is_multiple_of(3) {
+            let p = projector
+                .project_all_once()
+                .await
+                .map_err(|err| format!("project_all_once failed: {err}"))?;
+            stats.projected += p.events;
+        }
+    }
+
+    let drained = projector
+        .drain_all()
+        .await
+        .map_err(|err| format!("drain_all failed: {err}"))?;
+    stats.projected += drained.events;
+
+    let policy = TenantPolicy::new(|_ctx| {
+        Ok(TenantContext {
+            tenant: Some("acme".to_owned()),
+            exclude_kinds: vec!["assistant".to_owned()],
+            ..TenantContext::default()
+        })
+    });
+    let setup = policy
+        .session(&QueryContext::default())
+        .map_err(|err| format!("policy session failed: {err}"))?;
+    let bounds = QueryBounds::default();
+
+    let events_res = index
+        .query(
+            &setup,
+            bounds,
+            "SELECT scope, seq, kind, text FROM nanocode_log_events ORDER BY seq ASC",
+            &[],
+        )
+        .await
+        .map_err(|err| format!("query events failed: {err}"))?;
+    stats.queries += 1;
+
+    for row in &events_res.rows {
+        let scope = row.first().and_then(Option::as_deref).unwrap_or_default();
+        if scope.starts_with("assistant/") {
+            return Err(format!("excluded assistant scope leaked: {scope}"));
+        }
+        if scope.starts_with("globex/") {
+            return Err(format!("other tenant scope leaked: {scope}"));
+        }
+    }
+
+    let count_res = index
+        .query(
+            &setup,
+            bounds,
+            "SELECT COUNT(*) FROM nanocode_log_events",
+            &[],
+        )
+        .await
+        .map_err(|err| format!("count events failed: {err}"))?;
+    stats.queries += 1;
+    let actual_events = count_res
+        .rows
+        .first()
+        .and_then(|row| row.first())
+        .and_then(Option::as_deref)
+        .and_then(|text| text.parse::<usize>().ok())
+        .unwrap_or(0);
+    if actual_events != expected_acme_events {
+        return Err(format!(
+            "projected event count mismatch: expected {expected_acme_events}, got {actual_events}"
+        ));
+    }
+
+    let search = index.search(&setup, "needle", None, None, 50);
+    stats.queries += 1;
+    for row in &search.rows {
+        let scope = row.first().and_then(Option::as_deref).unwrap_or_default();
+        if !scope.starts_with("acme/") {
+            return Err(format!("search leaked non-acme scope: {scope}"));
+        }
+    }
+    let search_digest = check_search_functions(&index, &setup, bounds, stats).await?;
+
+    if let Some(target) = first_acme_scope {
+        index.set_scope_meta(
+            &target,
+            ScopeMeta::excluded("acme", "thread"),
+            9_999_999_999_999,
+        );
+        let after = index
+            .query(
+                &setup,
+                bounds,
+                "SELECT scope FROM nanocode_log_sessions ORDER BY scope ASC",
+                &[],
+            )
+            .await
+            .map_err(|err| format!("post-exclude query failed: {err}"))?;
+        stats.queries += 1;
+        for row in &after.rows {
+            if row.first().and_then(Option::as_deref) == Some(target.as_str()) {
+                return Err(format!(
+                    "dynamically excluded scope still visible: {target}"
+                ));
+            }
+        }
+    }
+
+    check_readonly_guard()?;
+
+    let mut digest = FNV_OFFSET;
+    digest = fnv(digest, &(actual_events as u64).to_le_bytes());
+    digest = fnv(digest, &stats.appended.to_le_bytes());
+    digest = fnv(digest, &stats.projected.to_le_bytes());
+    digest = fnv(digest, &search_digest.to_le_bytes());
+    Ok(digest)
+}
+
+async fn check_search_functions(
+    index: &MemoryLogIndex,
+    setup: &nanocode_log_query::SessionSetup,
+    bounds: QueryBounds,
+    stats: &mut LogQueryStats,
+) -> Result<u64, String> {
+    let queries = [
+        "SELECT scope, turn_id, snippet, rank FROM nanocode_log_search_events('needle -excludedterm', '', '', 50)",
+        "SELECT scope, turn_id, snippet, rank FROM nanocode_log_search_turns('\"prompt\" OR needle', '', 50)",
+        "SELECT scope, turn_id, snippet FROM nanocode_log_grep_events('needle_', '', '', 50)",
+    ];
+    let mut sum = 0u64;
+    for sql in queries {
+        let res = index
+            .query(setup, bounds, sql, &[])
+            .await
+            .map_err(|err| format!("search function failed ({sql}): {err}"))?;
+        stats.queries += 1;
+        sum = sum.wrapping_add(u64::try_from(res.rows.len()).unwrap_or(0));
+        for row in &res.rows {
+            let scope = row.first().and_then(Option::as_deref).unwrap_or_default();
+            if !scope.starts_with("acme/") {
+                return Err(format!("search function leaked scope {scope} ({sql})"));
+            }
+        }
+    }
+    Ok(sum)
+}
+
+fn check_readonly_guard() -> Result<(), String> {
+    let allowed = [
+        "SELECT scope, text FROM nanocode_log_events WHERE text LIKE '%DELETE%' LIMIT 5",
+        "WITH recent AS (SELECT scope FROM nanocode_log_sessions) SELECT * FROM recent",
+        "SELECT $$DELETE FROM nanocode_log_turns; DROP TABLE x$$ AS literal",
+        "-- leading comment
+SELECT COUNT(*) FROM nanocode_log_turns;",
+    ];
+    for sql in allowed {
+        validate_readonly_sql(sql)
+            .map_err(|err| format!("valid read-only sql rejected ({sql}): {err}"))?;
+    }
+    let refused = [
+        "DELETE FROM nanocode_log_turns",
+        "INSERT INTO nanocode_log_events VALUES ('a',1,0,'','x','','','','','',0)",
+        "UPDATE nanocode_log_scopes SET excluded = false",
+        "DROP TABLE nanocode_log_events",
+        "SELECT 1; DELETE FROM nanocode_log_turns",
+        "SET ROLE postgres",
+        "EXPLAIN ANALYZE SELECT * FROM nanocode_log_events",
+    ];
+    for sql in refused {
+        if validate_readonly_sql(sql).is_ok() {
+            return Err(format!("unsafe sql was allowed: {sql}"));
+        }
+    }
+    Ok(())
+}
+
+fn encode_records(seq: u64, at: u64, turn: &str, marker: &str) -> Result<String, String> {
+    let raw = |value: serde_json::Value| -> Result<Box<RawValue>, String> {
+        RawValue::from_string(value.to_string()).map_err(|err| err.to_string())
+    };
+    let records = vec![
+        Record::Event {
+            at,
+            event: raw(json!({ "text": format!("event {marker}") }))?,
+            seq,
+            turn: Some(turn.to_owned()),
+        },
+        Record::Admitted {
+            digest: format!("d{seq}"),
+            first: seq,
+            hand: None,
+            metadata: raw(json!({ "actor": "sim" }))?,
+            prompt: raw(json!({ "text": format!("prompt {marker}") }))?,
+            turn: turn.to_owned(),
+        },
+        Record::Call {
+            call_id: format!("c{seq}"),
+            effect: EffectClass::None,
+            input: raw(json!({ "text": format!("call {marker}") }))?,
+            tool: "sim_tool".to_owned(),
+            turn: Some(turn.to_owned()),
+        },
+        Record::Model {
+            response: raw(json!({ "text": format!("answer {marker}") }))?,
+            turn: turn.to_owned(),
+        },
+        Record::Status {
+            status: Status::Finished {
+                last: seq,
+                outcome: Outcome::Completed,
+                result: raw(json!({ "text": format!("done {marker}") }))?,
+            },
+            turn: turn.to_owned(),
+        },
+    ];
+    standalone_row(&records).map_err(|err| format!("encode row failed: {err}"))
+}
+
+pub fn run_seed(seed: u64, mutation: LogQueryMutation) -> LogQueryOutcome {
+    std::panic::catch_unwind(|| simulate(seed, mutation)).unwrap_or_else(|panic| {
+        log_sim::set_mutation(LogQueryMutation::None);
+        let message = panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+            .unwrap_or_default();
+        LogQueryOutcome {
+            digest: 0,
+            wrong: Some(format!("panic: {message}")),
+            stats: LogQueryStats::default(),
+            shape: String::new(),
+        }
+    })
+}
+
+pub fn judge(
+    seed: u64,
+    mutation: LogQueryMutation,
+    twice: bool,
+    verbose: bool,
+    totals: &mut LogQueryStats,
+) -> Option<String> {
+    let first = run_seed(seed, mutation);
+    totals.add(&first.stats);
+    if verbose {
+        println!(
+            "seed {seed} digest {:016x} {} stats={:?}",
+            first.digest, first.shape, first.stats
+        );
+    }
+    if first.wrong.is_some() || !twice {
+        return first
+            .wrong
+            .map(|message| format!("{} :: {message}", first.shape));
+    }
+    let second = run_seed(seed, mutation);
+    (second.digest != first.digest || second.wrong.is_some()).then(|| {
+        format!(
+            "{} :: nondeterminism: digest {:016x} then {:016x}",
+            first.shape, first.digest, second.digest
+        )
+    })
+}
+
+pub fn replay(seed: u64, mutation: LogQueryMutation) -> String {
+    let mut command = format!("nanocode-sim --scenario log_query --seed {seed}");
+    if mutation != LogQueryMutation::None {
+        command.push_str(" --mutation ");
+        command.push_str(mutation.name());
+    }
+    command
+}
+
+pub fn report(
+    seeds: &Range<u64>,
+    passed: u64,
+    failed: u64,
+    twice: bool,
+    mutation: LogQueryMutation,
+    totals: &LogQueryStats,
+) -> ExitCode {
+    println!(
+        "RESULT seeds={}..{} scenario=log_query mutation={} passed={passed} failed={failed} twice={twice} stats={totals:?}",
+        seeds.start,
+        seeds.end,
+        mutation.name()
+    );
+    match mutation {
+        LogQueryMutation::None if failed == 0 => ExitCode::SUCCESS,
+        LogQueryMutation::None => ExitCode::FAILURE,
+        _ if failed > 0 => {
+            println!("MUTATION {} caught by {failed} seeds", mutation.name());
+            ExitCode::SUCCESS
+        }
+        _ => {
+            println!("MUTATION {} NOT caught", mutation.name());
+            ExitCode::FAILURE
+        }
+    }
+}

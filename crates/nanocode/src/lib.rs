@@ -269,6 +269,7 @@ pub use nanocode_agent::{
     SubagentUpdates, Unselected, admit_prompt,
 };
 
+pub use nanocode_log_query_runtime as log_query;
 pub use nanocode_scope as scope;
 
 pub mod gates {
