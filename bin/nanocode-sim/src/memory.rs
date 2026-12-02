@@ -59,7 +59,7 @@ const HOST_LIMITS: [&str; 12] = [
     "PREFIX", "REPLAY", "BUDGET", "WRITE", "REOPEN", "FLAT", "BUILD", "READS", "SLOPE", "TAIL",
     "REPARSE", "REREAD",
 ];
-const READ_LIMITS: [&str; 5] = ["PREFIX", "REPLAY", "WRITE", "READS", "REREAD"];
+const READ_LIMITS: [&str; 6] = ["PREFIX", "REPLAY", "WRITE", "READS", "REREAD", "TAIL"];
 const REREAD_ROWS_PER_MESSAGE: u64 = 2;
 const REBUILT_FIELD: &str = "rebuilt=on";
 
@@ -784,10 +784,11 @@ pub enum MemoryMutation {
     EstimatePerCommitPages,
     DeclineKeepsCommitSize,
     RestoreReadsHistory,
+    EstimatedDeclinesUnmeasured,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 32] = [
+    const ALL: [Self; 33] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -820,6 +821,7 @@ impl MemoryMutation {
         Self::EstimatePerCommitPages,
         Self::DeclineKeepsCommitSize,
         Self::RestoreReadsHistory,
+        Self::EstimatedDeclinesUnmeasured,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -860,6 +862,7 @@ impl MemoryMutation {
             Self::CommittedKeysOwned => "committed_keys_owned",
             Self::ShelvedKeysWhole => "shelved_keys_whole",
             Self::EstimatePerCommitPages => "estimate_per_commit_pages",
+            Self::EstimatedDeclinesUnmeasured => "estimated_declines_unmeasured",
             Self::DeclineKeepsCommitSize => "decline_keeps_commit_size",
             Self::RestoreReadsHistory => "restore_reads_history",
         }
@@ -880,7 +883,9 @@ impl MemoryMutation {
                 entry.case.reopen.is_some() && entry.gated() && entry.combo != "claude/cold"
             }
             Self::RestoredOwnersHeld => entry.combo == "claude/cold" && entry.gated(),
-            Self::RestoreReadsHistory => entry.case.reread && entry.gated(),
+            Self::RestoreReadsHistory | Self::EstimatedDeclinesUnmeasured => {
+                entry.case.reread && entry.gated()
+            }
             Self::CommittedKeysOwned | Self::ShelvedKeysWhole => entry.case.slope.is_some(),
             Self::EstimatePerCommitPages | Self::DeclineKeepsCommitSize => {
                 entry.case.reopen.is_some() && entry.gated()
@@ -970,7 +975,9 @@ impl MemoryMutation {
             Self::FactsResident | Self::FirstTurnRehydrates | Self::RestoredOwnersHeld => {
                 &["REOPEN", "FLAT", "BUDGET"]
             }
-            Self::EstimatePerCommitPages | Self::DeclineKeepsCommitSize => &["TAIL"],
+            Self::EstimatePerCommitPages
+            | Self::DeclineKeepsCommitSize
+            | Self::EstimatedDeclinesUnmeasured => &["TAIL"],
             Self::BufferRequestBody
             | Self::ReadRowsHeld
             | Self::PlainsUnshared
@@ -1007,7 +1014,8 @@ impl MemoryMutation {
             | Self::ShelvedKeysWhole
             | Self::EstimatePerCommitPages
             | Self::DeclineKeepsCommitSize
-            | Self::HeldChainsUncounted => ClaudeMutation::None,
+            | Self::HeldChainsUncounted
+            | Self::EstimatedDeclinesUnmeasured => ClaudeMutation::None,
             Self::FirstTurnRehydrates | Self::RestoreReadsHistory => {
                 ClaudeMutation::FirstTurnRehydratesConversation
             }
@@ -1034,6 +1042,7 @@ impl MemoryMutation {
             Self::PlainsUnshared => TurnLogMutation::PlainsUnshared,
             Self::BatchReadsDropped => TurnLogMutation::BatchReadsDropped,
             Self::EstimatePerCommitPages => TurnLogMutation::EstimatePerCommitPages,
+            Self::EstimatedDeclinesUnmeasured => TurnLogMutation::EstimatedDeclinesUnmeasured,
             Self::DeclineKeepsCommitSize => TurnLogMutation::DeclineKeepsCommitSize,
             Self::None
             | Self::FirstTurnRehydrates

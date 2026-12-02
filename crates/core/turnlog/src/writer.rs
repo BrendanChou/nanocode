@@ -3883,6 +3883,7 @@ impl Follower {
             tail_rows,
             tails: BTreeMap::new(),
             tried: None,
+            remeasured: false,
             measured: None,
             attempts: Vec::new(),
             stamps: Stamps::new(0),
@@ -3997,6 +3998,7 @@ impl Measured {
 
 #[derive(Clone, Copy)]
 struct Trial {
+    estimated: bool,
     later: usize,
     rewrite: usize,
     size: usize,
@@ -4072,6 +4074,7 @@ impl Writer {
         );
         self.state = plain;
         Ok(Trial {
+            estimated: true,
             later,
             rewrite,
             size,
@@ -4080,13 +4083,27 @@ impl Writer {
 
     fn decide(&mut self, (ratio, cost): (usize, Option<usize>), tail: usize, trial: Trial) -> bool {
         let Trial {
+            estimated,
             later,
             rewrite,
             size,
         } = trial;
         let cost = cost.filter(|_| !crate::sim::mutated(crate::sim::Mutation::SnapshotCostIgnored));
         let paid = cost.map_or(0, |cost| cost * size);
-        if self.snapshot + self.tail > ratio * size && tail >= ratio * rewrite && tail >= paid {
+        let reopened = self.snapshot + self.tail > ratio * size && tail >= paid;
+        if reopened && tail >= ratio * rewrite {
+            return true;
+        }
+        if reopened
+            && estimated
+            && !self.remeasured
+            && !crate::sim::mutated(crate::sim::Mutation::EstimatedDeclinesUnmeasured)
+        {
+            self.remeasured = true;
+            assert!(
+                tail < ratio * rewrite,
+                "a trial measures only an estimated rewrite its tail has not paid"
+            );
             return true;
         }
         let size = if crate::sim::mutated(crate::sim::Mutation::DeclineKeepsCommitSize) {
@@ -4182,6 +4199,7 @@ impl Writer {
         self.tail_plain = 0;
         self.tail_rows = rows - 1;
         self.tried = None;
+        self.remeasured = false;
         self.stats.snapshots += 1;
         self.stats.snapshot_bytes += written_len as u64;
     }
@@ -4243,6 +4261,7 @@ struct Writer {
     tail_rows: usize,
     tails: BTreeMap<String, u64>,
     tried: Option<(usize, usize)>,
+    remeasured: bool,
     measured: Option<Measured>,
     attempts: Vec<Attempt>,
     stamps: Stamps,
@@ -7341,6 +7360,7 @@ impl Writing {
                     let committed = committed_bytes(&writer.buffer)?;
                     let later = measured.size(packed.plain - committed.min(packed.plain), rewrite);
                     let trial = Trial {
+                        estimated: false,
                         later,
                         rewrite,
                         size,

@@ -116,6 +116,7 @@ pub enum Mutation {
     ShelvedKeysWhole,
     UnindexedInteriorsUnloaded,
     EstimatePerCommitPages,
+    EstimatedDeclinesUnmeasured,
     DeclineKeepsCommitSize,
     EvictOmitsBaseHeld,
 }
