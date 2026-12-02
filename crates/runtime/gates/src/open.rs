@@ -173,7 +173,7 @@ impl GateSession {
             .collect()
     }
 
-    pub(crate) async fn bytes(&self, content: &Content) -> Result<Vec<u8>, GatesError> {
+    pub async fn bytes(&self, content: &Content) -> Result<Vec<u8>, GatesError> {
         let live = self.live()?;
         match live.resolve(content) {
             Content::Inline(bytes) => Ok(bytes.clone()),

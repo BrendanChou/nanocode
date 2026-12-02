@@ -1,0 +1,918 @@
+use std::{ops::Range, sync::Arc};
+
+use nanocode_agent_core::input::{Prompt, PromptInput};
+use nanocode_gatelog::{Block, Content, Entry, GateStore, InputClass, Outcome, Session, ValueKind};
+use nanocode_gates::{GateSession, Policy, prompt_id, unframed};
+use nanocode_http::types::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
+
+use super::Resumed;
+use crate::agent::clearing::{CLEARED, cleared_through, text_result_tokens};
+use crate::{
+    ANTHROPIC_VERSION, PreparedWire, SplicedWire, SubscriptionIdentity, ToolResultContent,
+    messages_headers,
+};
+
+const SHAPE: &str = "the spliced renderer does not render this session";
+const EPHEMERAL: &[u8] = br#"{"type":"ephemeral"}"#;
+const REQUEST_FIELDS: [&str; 11] = [
+    "model",
+    "max_tokens",
+    "cache_control",
+    "output_config",
+    "tool_choice",
+    "thinking",
+    "context_management",
+    "system",
+    "messages",
+    "tools",
+    "effort_updates",
+];
+const TOOL_FIELDS: [&str; 4] = ["name", "description", "input_schema", "strict"];
+const IGNORED_DECISIONS: [&str; 3] = ["course", "tasks", "code_calls"];
+const CACHE_BREAKPOINTS: usize = 4;
+
+type Fields<'a> = Vec<(&'a [u8], Range<usize>)>;
+
+fn end(bytes: &[u8], at: usize) -> Option<usize> {
+    match *bytes.get(at)? {
+        b'"' => {
+            let mut index = at + 1;
+            loop {
+                match *bytes.get(index)? {
+                    b'\\' => index += 2,
+                    b'"' => return Some(index + 1),
+                    _ => index += 1,
+                }
+            }
+        }
+        b'{' | b'[' => {
+            let mut depth = 0_usize;
+            let mut index = at;
+            loop {
+                match *bytes.get(index)? {
+                    b'"' => {
+                        index = end(bytes, index)?;
+                        continue;
+                    }
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(index + 1);
+                        }
+                    }
+                    _ => {}
+                }
+                index += 1;
+            }
+        }
+        _ => {
+            let mut index = at;
+            while bytes
+                .get(index)
+                .is_some_and(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(byte))
+            {
+                index += 1;
+            }
+            (index > at).then_some(index)
+        }
+    }
+}
+
+fn fields(bytes: &[u8], range: Range<usize>) -> Option<Fields<'_>> {
+    let mut out = Vec::new();
+    if bytes.get(range.start) != Some(&b'{') {
+        return None;
+    }
+    let mut at = range.start + 1;
+    if bytes.get(at) == Some(&b'}') {
+        return (at + 1 == range.end).then_some(out);
+    }
+    loop {
+        if bytes.get(at) != Some(&b'"') {
+            return None;
+        }
+        let key = end(bytes, at)?;
+        let name = &bytes[at + 1..key - 1];
+        if name.contains(&b'\\') || bytes.get(key) != Some(&b':') {
+            return None;
+        }
+        let value = end(bytes, key + 1)?;
+        out.push((name, key + 1..value));
+        match bytes.get(value)? {
+            b',' => at = value + 1,
+            b'}' => return (value + 1 == range.end).then_some(out),
+            _ => return None,
+        }
+    }
+}
+
+fn elements(bytes: &[u8], range: Range<usize>) -> Option<Vec<Range<usize>>> {
+    let mut out = Vec::new();
+    if bytes.get(range.start) != Some(&b'[') {
+        return None;
+    }
+    let mut at = range.start + 1;
+    if bytes.get(at) == Some(&b']') {
+        return (at + 1 == range.end).then_some(out);
+    }
+    loop {
+        let value = end(bytes, at)?;
+        out.push(at..value);
+        match bytes.get(value)? {
+            b',' => at = value + 1,
+            b']' => return (value + 1 == range.end).then_some(out),
+            _ => return None,
+        }
+    }
+}
+
+fn field(fields: &Fields<'_>, name: &str) -> Option<Range<usize>> {
+    fields
+        .iter()
+        .find(|(key, _)| *key == name.as_bytes())
+        .map(|(_, value)| value.clone())
+}
+
+fn present(bytes: &[u8], fields: &Fields<'_>, name: &str) -> bool {
+    field(fields, name).is_some_and(|value| &bytes[value] != b"null")
+}
+
+fn text(bytes: &[u8], range: Range<usize>) -> Option<String> {
+    (bytes.get(range.start) == Some(&b'"'))
+        .then(|| serde_json::from_slice::<String>(&bytes[range]).ok())
+        .flatten()
+}
+
+fn keys<'a>(fields: &'a Fields<'a>) -> impl Iterator<Item = &'a [u8]> {
+    fields.iter().map(|(key, _)| *key)
+}
+
+fn quoted(out: &mut Vec<u8>, text: &str) -> Option<()> {
+    serde_json::to_writer(&mut *out, text).ok()
+}
+
+struct Template<'a> {
+    agent: bool,
+    clearing: bool,
+    clearing_floors: bool,
+    context_management: bool,
+    effort_updates: bool,
+    head: &'a [u8],
+    model: Range<usize>,
+    thinking_kept: bool,
+    install: Option<String>,
+    account: Option<String>,
+    profile_session: String,
+    structured_outputs: bool,
+    system: Option<&'a [u8]>,
+    thinking: bool,
+    thinking_binding: bool,
+    thinking_updates: bool,
+    tool_names: Vec<String>,
+    tool_result_tokens: u64,
+    tools: Option<Vec<u8>>,
+}
+
+fn template(body: &[u8]) -> Option<Template<'_>> {
+    let top = fields(body, 0..body.len())?;
+    let [(b"rendering", rendering)] = top.as_slice() else {
+        return None;
+    };
+    let rendering = fields(body, rendering.clone())?;
+    let request_range = field(&rendering, "request")?;
+    let request = fields(body, request_range.clone())?;
+    if keys(&request).any(|key| !REQUEST_FIELDS.iter().any(|known| known.as_bytes() == key)) {
+        return None;
+    }
+    if &body[field(&request, "messages")?] != b"[]" {
+        return None;
+    }
+    let automatic = field(&request, "cache_control")
+        .map(|control| &body[control])
+        .filter(|control| *control != b"null");
+    if automatic.is_some_and(|control| control != EPHEMERAL) {
+        return None;
+    }
+    let after = if field(&request, "system").is_some() {
+        "system"
+    } else {
+        "messages"
+    };
+    let at = request
+        .iter()
+        .find(|(key, _)| *key == after.as_bytes())
+        .map(|(key, _)| key.as_ptr() as usize - body.as_ptr() as usize)?;
+    let head = &body[request_range.start..at.checked_sub(2)?];
+    let system = field(&request, "system").map(|system| &body[system]);
+    let mut markers = 0;
+    if let Some(system) = system {
+        let blocks = elements(system, 0..system.len())?;
+        for block in blocks {
+            let block = fields(system, block)?;
+            if let Some(control) = field(&block, "cache_control") {
+                if &system[control] != EPHEMERAL {
+                    return None;
+                }
+                markers += 1;
+            }
+        }
+        if automatic.is_some() && markers == 0 {
+            return None;
+        }
+    }
+    let mut tool_names = Vec::new();
+    let tools = match field(&request, "tools") {
+        None => None,
+        Some(range) => {
+            let raw = &body[range.clone()];
+            let tools = elements(body, range.clone())?;
+            let mut last = None;
+            for tool in &tools {
+                let tool = fields(body, tool.clone())?;
+                if keys(&tool).any(|key| !TOOL_FIELDS.iter().any(|known| known.as_bytes() == key))
+                {
+                    return None;
+                }
+                tool_names.push(text(body, field(&tool, "name")?)?);
+                last = Some(tool);
+            }
+            match (automatic, last) {
+                (Some(control), Some(_)) => {
+                    if markers + 2 > CACHE_BREAKPOINTS {
+                        return None;
+                    }
+                    let close = tools.last()?.end - range.start - 1;
+                    let mut out = Vec::with_capacity(raw.len() + control.len() + 17);
+                    out.extend_from_slice(&raw[..close]);
+                    out.extend_from_slice(b",\"cache_control\":");
+                    out.extend_from_slice(control);
+                    out.extend_from_slice(&raw[close..]);
+                    Some(out)
+                }
+                _ => Some(raw.to_vec()),
+            }
+        }
+    };
+    let thinking = field(&request, "thinking")
+        .filter(|thinking| &body[thinking.clone()] != b"null")
+        .map(|thinking| fields(body, thinking))
+        .map_or(Some(None), |thinking| thinking.map(Some))?;
+    let output = field(&request, "output_config")
+        .filter(|output| &body[output.clone()] != b"null")
+        .map(|output| fields(body, output))
+        .map_or(Some(None), |output| output.map(Some))?;
+    let effort_updates = match field(&request, "effort_updates").map(|value| &body[value]) {
+        None | Some(b"false") => false,
+        Some(b"true") => true,
+        Some(_) => return None,
+    };
+    let policy = fields(body, field(&rendering, "policy")?)?;
+    if &body[field(&policy, "clearing")?] != b"null" {
+        return None;
+    }
+    let flag = |name: &str| -> Option<bool> {
+        match &body[field(&policy, name)?] {
+            b"true" => Some(true),
+            b"false" => Some(false),
+            _ => None,
+        }
+    };
+    let clearing = flag("clears")?;
+    let thinking_kept = &body[field(&policy, "thinking")?] == b"\"session\""
+        && !flag("omit_custom_model_thinking")?;
+    let clearing_floors = flag("clearing_cache_floors")?;
+    let profile = fields(body, field(&rendering, "wire_profile")?)?;
+    if &body[field(&profile, "enabled")?] != b"false" {
+        return None;
+    }
+    let identity = fields(body, field(&profile, "identity")?)?;
+    let optional = |name: &str| -> Option<Option<String>> {
+        match field(&identity, name) {
+            None => Some(None),
+            Some(value) if &body[value.clone()] == b"null" => Some(None),
+            Some(value) => text(body, value).map(Some),
+        }
+    };
+    let tool_result_tokens = std::str::from_utf8(&body[field(&rendering, "tool_result_tokens")?])
+        .ok()?
+        .parse()
+        .ok()?;
+    Some(Template {
+        agent: !tool_names.is_empty() || thinking.is_some(),
+        clearing,
+        clearing_floors,
+        context_management: present(body, &request, "context_management"),
+        effort_updates,
+        head,
+        model: {
+            let model = field(&request, "model")?;
+            model.start - request_range.start..model.end - request_range.start
+        },
+        thinking_kept,
+        install: optional("installId")?,
+        account: optional("accountUuid")?,
+        profile_session: text(body, field(&profile, "session")?)?,
+        structured_outputs: output
+            .as_ref()
+            .is_some_and(|output| present(body, output, "format")),
+        system,
+        thinking: thinking.is_some(),
+        thinking_binding: thinking
+            .as_ref()
+            .is_some_and(|thinking| field(thinking, "block_binding").is_some()),
+        thinking_updates: thinking.as_ref().is_some_and(|thinking| {
+            field(thinking, "display").is_some_and(|display| &body[display] == b"\"updates\"")
+        }),
+        tool_names,
+        tool_result_tokens,
+        tools,
+    })
+}
+
+type Results = Vec<(Range<usize>, u64)>;
+
+fn message(
+    bytes: &[u8],
+    range: Range<usize>,
+    results: &mut Results,
+    thinking: &mut bool,
+) -> Option<()> {
+    let message = fields(bytes, range)?;
+    let [(b"role", role), (b"content", content)] = message.as_slice() else {
+        return None;
+    };
+    if !matches!(&bytes[role.clone()], b"\"user\"" | b"\"assistant\"") {
+        return None;
+    }
+    for block in elements(bytes, content.clone())? {
+        let block = fields(bytes, block)?;
+        match block.as_slice() {
+            [(b"type", kind), (b"text", value)] if &bytes[kind.clone()] == b"\"text\"" => {
+                text(bytes, value.clone())?;
+            }
+            [(b"type", kind), (b"id", _), (b"name", _), (b"input", _)]
+                if &bytes[kind.clone()] == b"\"tool_use\"" => {}
+            [(b"type", kind), (b"thinking", _), (b"signature", _)]
+                if &bytes[kind.clone()] == b"\"thinking\"" =>
+            {
+                *thinking = true;
+            }
+            [(b"type", kind), (b"data", _)] if &bytes[kind.clone()] == b"\"redacted_thinking\"" => {
+                *thinking = true;
+            }
+            [(b"type", kind), (b"tool_use_id", _), (b"content", value), rest @ ..]
+                if &bytes[kind.clone()] == b"\"tool_result\""
+                    && matches!(rest, [] | [(b"is_error", _)]) =>
+            {
+                if let Some(tokens) = text_result_tokens(&text(bytes, value.clone())?) {
+                    results.push((value.clone(), tokens));
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
+fn container_free(bytes: &[u8], fields: &Fields<'_>) -> bool {
+    !present(bytes, fields, "container")
+}
+
+struct Call {
+    block: u64,
+    id: String,
+    name: String,
+    result: Option<Vec<u8>>,
+}
+
+enum Phase {
+    Ready,
+    Tools { call: u64, calls: Vec<Call> },
+}
+
+struct Queued {
+    message: Option<Vec<u8>>,
+    turn: String,
+}
+
+struct Log<'a> {
+    messages: Vec<Vec<u8>>,
+    names: &'a [String],
+    open: Option<String>,
+    phase: Phase,
+    queued: Vec<Queued>,
+    results: Vec<(usize, Range<usize>, u64)>,
+    route: Option<String>,
+    settled: bool,
+    summary: Option<Vec<Vec<u8>>>,
+    thinking: bool,
+    tool_result_tokens: u64,
+}
+
+fn prompted(bytes: &[u8]) -> Option<Option<Vec<u8>>> {
+    let prompt = fields(bytes, 0..bytes.len())?;
+    if keys(&prompt).any(|key| !matches!(key, b"instruction" | b"instruction_revision")) {
+        return None;
+    }
+    let Some(instruction) = text(bytes, field(&prompt, "instruction")?) else {
+        return Some(None);
+    };
+    Some(Some(user(&instruction)?))
+}
+
+fn user(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() + 64);
+    out.extend_from_slice(br#"{"role":"user","content":[{"type":"text","text":"#);
+    quoted(&mut out, text)?;
+    out.extend_from_slice(b"}]}");
+    Some(out)
+}
+
+impl Log<'_> {
+    fn push(&mut self, message: Vec<u8>) -> Option<()> {
+        let mut results = Vec::new();
+        self::message(&message, 0..message.len(), &mut results, &mut self.thinking)?;
+        let at = self.messages.len();
+        self.results
+            .extend(results.into_iter().map(|(range, tokens)| (at, range, tokens)));
+        self.messages.push(message);
+        Some(())
+    }
+
+    fn prompt(&mut self, turn: String, value: &[u8]) -> Option<()> {
+        let message = prompted(value)?;
+        self.open = Some(turn.clone());
+        self.queued.push(Queued { message, turn });
+        Some(())
+    }
+
+    fn close(&mut self) {
+        if let Some(turn) = self.open.take() {
+            self.queued.retain(|queued| queued.turn != turn);
+        }
+    }
+
+    fn harness(&mut self, value: &[u8]) -> Option<()> {
+        let decision = fields(value, 0..value.len())?;
+        let [(tag, inner)] = decision.as_slice() else {
+            return None;
+        };
+        match *tag {
+            b"message" if matches!(self.phase, Phase::Ready) => {
+                self.push(value[inner.clone()].to_vec())?;
+            }
+            b"admitted" if matches!(self.phase, Phase::Ready) => {
+                let admitted = fields(value, inner.clone())?;
+                let [(b"input", input)] = admitted.as_slice() else {
+                    return None;
+                };
+                let input: usize = std::str::from_utf8(&value[input.clone()]).ok()?.parse().ok()?;
+                if input >= self.queued.len() {
+                    return None;
+                }
+                let message = self.queued.remove(input).message?;
+                self.push(message)?;
+            }
+            b"carried" => {
+                let carried = fields(value, inner.clone())?;
+                if !container_free(value, &carried) {
+                    return None;
+                }
+            }
+            tag if IGNORED_DECISIONS.iter().any(|known| known.as_bytes() == tag) => {}
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn summary(&mut self, bytes: &[u8]) -> Option<()> {
+        let pair = elements(bytes, 0..bytes.len())?;
+        let [decision, response] = pair.as_slice() else {
+            return None;
+        };
+        let response = fields(bytes, response.clone())?;
+        let decision = fields(bytes, decision.clone())?;
+        let [(b"compacted", compacted)] = decision.as_slice() else {
+            return None;
+        };
+        let compacted = fields(bytes, compacted.clone())?;
+        if !container_free(bytes, &compacted) || !container_free(bytes, &response) {
+            return None;
+        }
+        let mut messages = Vec::new();
+        for range in elements(bytes, field(&compacted, "messages")?)? {
+            messages.push(bytes[range].to_vec());
+        }
+        self.summary = Some(messages);
+        Some(())
+    }
+
+    fn summarize(&mut self) -> Option<()> {
+        let Some(messages) = self.summary.take() else {
+            return Some(());
+        };
+        if !matches!(self.phase, Phase::Ready) {
+            return None;
+        }
+        self.results.clear();
+        self.messages.clear();
+        for message in messages {
+            self.push(message)?;
+        }
+        Some(())
+    }
+
+    fn output(&mut self, call: u64, blocks: &[Block]) -> Option<()> {
+        if !matches!(self.phase, Phase::Ready) {
+            return None;
+        }
+        let (Block::Native(envelope), content) = blocks.split_first()? else {
+            return None;
+        };
+        let envelope = fields(envelope, 0..envelope.len()).and_then(|fields| {
+            (field(&fields, "role").map(|role| &envelope[role]) == Some(&b"\"assistant\""[..])
+                && container_free(envelope, &fields))
+            .then_some(())
+        })?;
+        let () = envelope;
+        if content.is_empty() {
+            return None;
+        }
+        let mut out = br#"{"role":"assistant","content":["#.to_vec();
+        let mut calls = Vec::new();
+        for (index, block) in content.iter().enumerate() {
+            if index > 0 {
+                out.push(b',');
+            }
+            match block {
+                Block::Text(text) => {
+                    out.extend_from_slice(br#"{"type":"text","text":"#);
+                    quoted(&mut out, text)?;
+                }
+                Block::ToolUse { id, tool, input } => {
+                    let name = self.names.get(usize::try_from(*tool).ok()?)?;
+                    out.extend_from_slice(br#"{"type":"tool_use","id":"#);
+                    quoted(&mut out, id)?;
+                    out.extend_from_slice(br#","name":"#);
+                    quoted(&mut out, name)?;
+                    out.extend_from_slice(br#","input":"#);
+                    out.extend_from_slice(input);
+                    calls.push(Call {
+                        block: index as u64 + 1,
+                        id: id.clone(),
+                        name: name.clone(),
+                        result: None,
+                    });
+                }
+                Block::Thinking { text, signature } => {
+                    out.extend_from_slice(br#"{"type":"thinking","thinking":"#);
+                    quoted(&mut out, text)?;
+                    out.extend_from_slice(br#","signature":"#);
+                    quoted(&mut out, &String::from_utf8_lossy(signature))?;
+                }
+                Block::Redacted(data) => {
+                    out.extend_from_slice(br#"{"type":"redacted_thinking","data":"#);
+                    quoted(&mut out, &String::from_utf8_lossy(data))?;
+                }
+                Block::Native(_) | Block::Retrieve(_) => return None,
+            }
+            out.push(b'}');
+        }
+        out.extend_from_slice(b"]}");
+        self.push(out)?;
+        if !calls.is_empty() {
+            self.phase = Phase::Tools { call, calls };
+        }
+        Some(())
+    }
+
+    fn result(&mut self, call: u64, block: u64, bytes: &[u8]) -> Option<()> {
+        let Phase::Tools { call: open, calls } = &mut self.phase else {
+            return None;
+        };
+        if *open != call {
+            return None;
+        }
+        let target = calls.iter_mut().find(|known| known.block == block)?;
+        if target.result.is_some() {
+            return None;
+        }
+        let wire = fields(bytes, 0..bytes.len())?;
+        if keys(&wire).any(|key| {
+            !matches!(
+                key,
+                b"output" | b"success" | b"structured_result" | b"metadata" | b"process_trace"
+            )
+        }) {
+            return None;
+        }
+        let output = text(bytes, field(&wire, "output")?)?;
+        let error = match &bytes[field(&wire, "success")?] {
+            b"true" => false,
+            b"false" => true,
+            _ => return None,
+        };
+        let limit = match target.name.as_str() {
+            "Read" => None,
+            "exec" | "wait" => Some(self.tool_result_tokens),
+            _ => Some(crate::agent::DIRECT_TOOL_RESULT_TOKEN_LIMIT),
+        };
+        let content = match limit {
+            None => output,
+            Some(limit) => match crate::agent::bound_tool_result(ToolResultContent::Text(output), limit).0 {
+                ToolResultContent::Text(text) => text,
+                ToolResultContent::Blocks(_) => return None,
+            },
+        };
+        let mut out = br#"{"type":"tool_result","tool_use_id":"#.to_vec();
+        quoted(&mut out, &target.id)?;
+        out.extend_from_slice(br#","content":"#);
+        quoted(&mut out, &content)?;
+        if error || target.name == "Bash" {
+            out.extend_from_slice(if error {
+                br#","is_error":true"#
+            } else {
+                br#","is_error":false"#
+            });
+        }
+        out.push(b'}');
+        target.result = Some(out);
+        if calls.iter().any(|call| call.result.is_none()) {
+            return Some(());
+        }
+        let Phase::Tools { calls, .. } = std::mem::replace(&mut self.phase, Phase::Ready) else {
+            return None;
+        };
+        let mut out = br#"{"role":"user","content":["#.to_vec();
+        for (index, call) in calls.into_iter().enumerate() {
+            if index > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(&call.result?);
+        }
+        out.extend_from_slice(b"]}");
+        self.push(out)
+    }
+
+    fn cleared(&mut self, cleared: usize) -> Option<()> {
+        let mut at = 0;
+        while at < cleared {
+            let message = self.results[at].0;
+            let end = at
+                + self.results[at..cleared]
+                    .iter()
+                    .take_while(|result| result.0 == message)
+                    .count();
+            let old = std::mem::take(&mut self.messages[message]);
+            let mut new = Vec::with_capacity(old.len());
+            let mut from = 0;
+            for (_, range, _) in &self.results[at..end] {
+                new.extend_from_slice(&old[from..range.start]);
+                quoted(&mut new, CLEARED)?;
+                from = range.end;
+            }
+            new.extend_from_slice(&old[from..]);
+            self.messages[message] = new;
+            at = end;
+        }
+        Some(())
+    }
+}
+
+#[expect(clippy::too_many_lines, reason = "one pass over the live entries")]
+async fn walk(
+    gates: &GateSession,
+    digest: nanocode_gatelog::Hash,
+    log: &mut Log<'_>,
+) -> Result<Option<()>, String> {
+    let live = gates.live().map_err(|error| format!("{error:?}"))?;
+    for live in live.entries() {
+        let entry = &live.entry;
+        if log.summary.is_some() {
+            match entry {
+                Entry::Seen(_) => {
+                    if log.summarize().is_none() {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                Entry::Value { .. } | Entry::Close(_) => {}
+                Entry::Input { class, .. } if !matches!(class, InputClass::Harness) => {}
+                _ => continue,
+            }
+        }
+        if matches!(
+            entry,
+            Entry::Input { .. } | Entry::Output { .. } | Entry::Result { .. }
+        ) {
+            log.settled = false;
+        }
+        let applied = match entry {
+            Entry::Template(found) => (*found == digest).then(|| log.route = None),
+            Entry::Input { class, content, .. } => {
+                if matches!(content, Content::Workspace { .. }) {
+                    return Ok(None);
+                }
+                let bytes = gates
+                    .bytes(content)
+                    .await
+                    .map_err(|error| format!("{error:?}"))?;
+                let (input, _) = unframed(*class, &bytes)?;
+                match class {
+                    InputClass::Prompt => log.prompt(input.turn, input.value.get().as_bytes()),
+                    InputClass::Harness => log.harness(input.value.get().as_bytes()),
+                    _ => None,
+                }
+            }
+            Entry::Output { call, blocks } => log.output(*call, blocks),
+            Entry::Result {
+                call,
+                block,
+                content,
+                ..
+            } => {
+                if matches!(content, Content::Workspace { .. }) {
+                    return Ok(None);
+                }
+                let bytes = gates
+                    .bytes(content)
+                    .await
+                    .map_err(|error| format!("{error:?}"))?;
+                log.result(*call, *block, &bytes)
+            }
+            Entry::Value { what, bytes } => match what {
+                ValueKind::Route => String::from_utf8(bytes.clone()).ok().map(|model| {
+                    log.route = Some(model);
+                }),
+                ValueKind::Time | ValueKind::Id => Some(()),
+            },
+            Entry::Summary(content) => {
+                let bytes = gates
+                    .bytes(content)
+                    .await
+                    .map_err(|error| format!("{error:?}"))?;
+                log.summary(&bytes)
+            }
+            Entry::Seen(_) => Some(()),
+            Entry::Close(outcome) => (!matches!(outcome, Outcome::Interrupted)).then(|| {
+                log.close();
+                log.settled = true;
+            }),
+        };
+        if applied.is_none() {
+            return Ok(None);
+        }
+    }
+    Ok(log.summarize())
+}
+
+pub async fn spliced(
+    store: Arc<dyn GateStore>,
+    session: Session,
+    policy: Policy,
+    mut names: Vec<String>,
+    turn: &str,
+    prompt: &Prompt,
+) -> Result<Resumed, String> {
+    let session_id = session.id().to_owned();
+    let gates = GateSession::read(Arc::clone(&store), session, policy)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    let live = gates.live().map_err(|error| format!("{error:?}"))?;
+    if live.seen(&prompt_id(turn)) {
+        return Ok(Resumed::Declined("the log already holds this prompt"));
+    }
+    let Some(digest) = live.template() else {
+        return Ok(Resumed::Declined("the live context holds no template"));
+    };
+    if !gates
+        .unresolved()
+        .map_err(|error| format!("{error:?}"))?
+        .is_empty()
+    {
+        return Ok(Resumed::Declined("the live context holds open effects"));
+    }
+    let PromptInput::Text(instruction) = &prompt.instruction else {
+        return Ok(Resumed::Declined(SHAPE));
+    };
+    if !prompt.transcript().is_empty() {
+        return Ok(Resumed::Declined(SHAPE));
+    }
+    let body = store
+        .template(&digest)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or("the live template is missing")?;
+    let Some(template) = template(&body) else {
+        return Ok(Resumed::Declined(SHAPE));
+    };
+    for name in &template.tool_names {
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    let mut log = Log {
+        messages: Vec::new(),
+        names: &names,
+        open: None,
+        phase: Phase::Ready,
+        queued: Vec::new(),
+        results: Vec::new(),
+        route: None,
+        settled: true,
+        summary: None,
+        thinking: false,
+        tool_result_tokens: template.tool_result_tokens,
+    };
+    if walk(&gates, digest, &mut log).await?.is_none()
+        || log.open.is_some()
+        || !log.settled
+        || !log.queued.is_empty()
+        || !matches!(log.phase, Phase::Ready)
+        || log.messages.is_empty()
+    {
+        return Ok(Resumed::Declined(SHAPE));
+    }
+    if log.thinking && !template.thinking_kept {
+        return Ok(Resumed::Declined(SHAPE));
+    }
+    if template.clearing {
+        let tokens = log.results.iter().map(|result| result.2).collect::<Vec<_>>();
+        let (_, cleared) = cleared_through(&tokens, None);
+        if cleared > 0 && template.clearing_floors {
+            return Ok(Resumed::Declined(SHAPE));
+        }
+        log.cleared(cleared).ok_or("a cleared tool result does not encode")?;
+    }
+    let identity = SubscriptionIdentity {
+        install_id: template.install.clone(),
+        account_uuid: template.account.clone(),
+        ..SubscriptionIdentity::default()
+    };
+    let user_id = identity
+        .api_user_id(&template.profile_session)
+        .map_err(|error| error.to_string())?;
+    let size = template.head.len()
+        + template.system.map_or(0, <[u8]>::len)
+        + template.tools.as_ref().map_or(0, Vec::len)
+        + log.messages.iter().map(|message| message.len() + 1).sum::<usize>()
+        + instruction.len()
+        + user_id.len()
+        + 256;
+    let mut out = Vec::with_capacity(size);
+    match &log.route {
+        None => out.extend_from_slice(template.head),
+        Some(model) => {
+            out.extend_from_slice(&template.head[..template.model.start]);
+            quoted(&mut out, model).ok_or("the routed model does not encode")?;
+            out.extend_from_slice(&template.head[template.model.end..]);
+        }
+    }
+    if let Some(system) = template.system {
+        out.extend_from_slice(b",\"system\":");
+        out.extend_from_slice(system);
+    }
+    out.extend_from_slice(b",\"messages\":[");
+    for message in &log.messages {
+        out.extend_from_slice(message);
+        out.push(b',');
+    }
+    if !crate::sim::mutated(crate::sim::Mutation::SplicedPromptDropped) {
+        out.extend_from_slice(&user(instruction).ok_or("the prompt does not encode")?);
+    } else {
+        out.pop();
+    }
+    out.extend_from_slice(b"],");
+    if let Some(tools) = &template.tools {
+        out.extend_from_slice(b"\"tools\":");
+        out.extend_from_slice(tools);
+        out.push(b',');
+    }
+    out.extend_from_slice(b"\"metadata\":{\"user_id\":");
+    quoted(&mut out, &user_id).ok_or("the metadata does not encode")?;
+    out.extend_from_slice(b"},\"stream\":true}");
+    let body = String::from_utf8(out).map_err(|error| error.to_string())?;
+    let wire = PreparedWire::spliced(
+        body,
+        SplicedWire {
+            agent: template.agent,
+            context_management: template.context_management,
+            effort_updates: template.effort_updates,
+            structured_outputs: template.structured_outputs,
+            thinking: template.thinking,
+            thinking_binding: template.thinking_binding,
+            thinking_updates: template.thinking_updates,
+        },
+    );
+    let mut headers = messages_headers(HeaderMap::new(), &wire, None, &session_id, false)
+        .map_err(|error| error.to_string())?;
+    headers
+        .entry("anthropic-version")
+        .or_insert(HeaderValue::from_static(ANTHROPIC_VERSION));
+    headers.append(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    Ok(Resumed::Rendered {
+        body: wire.body().to_owned(),
+        headers,
+    })
+}

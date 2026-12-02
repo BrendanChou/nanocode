@@ -13,7 +13,7 @@ pub use compact::Window;
 pub use effects::{GateEffects, Tools, Workspace};
 pub use extract::{Decided, Extract, Extracted, Intended, Messages, Summarized};
 pub use facts::{GateConfig, GateFactLog, GateFacts, GateStateStore, SharedGates};
-pub use input::prompt_id;
+pub use input::{prompt_id, unframed};
 pub use open::{Recovery, UNKNOWN_OUTCOME, Unresolved};
 pub use roots::GateRoots;
 pub use task::GateTask;

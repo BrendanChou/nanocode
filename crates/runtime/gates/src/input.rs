@@ -194,7 +194,7 @@ fn json(bytes: &[u8]) -> Result<Box<RawValue>, String> {
     RawValue::from_string(text.to_owned()).map_err(|error| error.to_string())
 }
 
-pub(crate) fn unframed(
+pub fn unframed(
     class: InputClass,
     bytes: &[u8],
 ) -> Result<(Input<Box<RawValue>>, bool), String> {

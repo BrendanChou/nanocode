@@ -2,7 +2,7 @@ use crate::{ContentBlock, ToolResultContent};
 
 use super::history::HistoryMessage;
 
-pub(super) const CLEARED: &str = "[Old tool result content cleared]";
+pub(crate) const CLEARED: &str = "[Old tool result content cleared]";
 const CLEAR_AT_LEAST_TOKENS: u64 = 20_000;
 const KEEP_TOOL_RESULTS: usize = 12;
 const MIN_CLEARABLE_CHARS: usize = 64;
@@ -12,7 +12,7 @@ pub(super) fn result_tokens(block: &ContentBlock) -> Option<u64> {
         return None;
     };
     let (chars, tokens) = match content {
-        ToolResultContent::Text(text) => (text.chars().count(), super::estimate_text_tokens(text)),
+        ToolResultContent::Text(text) => return text_result_tokens(text),
         ToolResultContent::Blocks(blocks) => {
             if blocks.iter().any(|block| block["type"] != "text") {
                 return None;
@@ -29,11 +29,30 @@ pub(super) fn result_tokens(block: &ContentBlock) -> Option<u64> {
     (chars >= MIN_CLEARABLE_CHARS).then_some(tokens)
 }
 
+pub(crate) fn cleared_through(tokens: &[u64], policy: Option<(usize, u64)>) -> (Option<usize>, usize) {
+    let (keep, at_least_tokens) = policy.unwrap_or((KEEP_TOOL_RESULTS, CLEAR_AT_LEAST_TOKENS));
+    let mut cleared = 0;
+    let mut previous = None;
+    let mut pending = 0;
+    for seen in keep + 1..=tokens.len() {
+        pending += tokens[seen - keep - 1];
+        if pending >= at_least_tokens {
+            previous = Some(cleared);
+            cleared = seen - keep;
+            pending = 0;
+        }
+    }
+    (previous, cleared)
+}
+
+pub(crate) fn text_result_tokens(text: &str) -> Option<u64> {
+    (text.chars().count() >= MIN_CLEARABLE_CHARS).then(|| super::estimate_text_tokens(text))
+}
+
 pub(super) fn clear_tool_results(
     messages: &mut [HistoryMessage],
     policy: Option<(usize, u64)>,
 ) -> [Option<usize>; 2] {
-    let (keep, at_least_tokens) = policy.unwrap_or((KEEP_TOOL_RESULTS, CLEAR_AT_LEAST_TOKENS));
     let results: Vec<(usize, usize, u64)> = messages
         .iter()
         .enumerate()
@@ -45,17 +64,8 @@ pub(super) fn clear_tool_results(
                 .collect::<Vec<_>>()
         })
         .collect();
-    let mut cleared = 0;
-    let mut previous = None;
-    let mut pending = 0;
-    for seen in keep + 1..=results.len() {
-        pending += results[seen - keep - 1].2;
-        if pending >= at_least_tokens {
-            previous = Some(cleared);
-            cleared = seen - keep;
-            pending = 0;
-        }
-    }
+    let tokens = results.iter().map(|result| result.2).collect::<Vec<_>>();
+    let (previous, cleared) = cleared_through(&tokens, policy);
     let mut at = 0;
     while at < cleared {
         let message = results[at].0;

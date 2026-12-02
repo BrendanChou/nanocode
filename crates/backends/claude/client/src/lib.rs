@@ -3368,6 +3368,18 @@ pub fn messages_headers(
     Ok(headers)
 }
 
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SplicedWire {
+    pub agent: bool,
+    pub context_management: bool,
+    pub effort_updates: bool,
+    pub structured_outputs: bool,
+    pub thinking: bool,
+    pub thinking_binding: bool,
+    pub thinking_updates: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct PreparedWire {
     body: WireBytes,
@@ -3442,6 +3454,31 @@ impl PreparedWire {
             body: WireBytes::Whole(Arc::new(body)),
             ..self.clone()
         })
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn spliced(body: String, flags: SplicedWire) -> Self {
+        Self {
+            body: WireBytes::Whole(Arc::new(body)),
+            messages: 0..0,
+            system: None,
+            tools: None,
+            digests: None,
+            thread: None,
+            subscription: false,
+            streaming: true,
+            agent: flags.agent,
+            thinking: flags.thinking,
+            thinking_updates: flags.thinking_updates,
+            thinking_binding: flags.thinking_binding,
+            context_management: flags.context_management,
+            compaction: false,
+            tool_changes: false,
+            speed: false,
+            effort_updates: flags.effort_updates,
+            structured_outputs: flags.structured_outputs,
+        }
     }
 
     pub fn body(&self) -> &str {

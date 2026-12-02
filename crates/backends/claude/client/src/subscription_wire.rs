@@ -109,6 +109,9 @@ impl SubscriptionIdentity {
         Ok(json!({"user_id":serde_json::to_string(&user)?}))
     }
     pub(crate) fn api_metadata(&self, session: &str) -> Result<Value, ClaudeError> {
+        Ok(json!({"user_id":self.api_user_id(session)?}))
+    }
+    pub fn api_user_id(&self, session: &str) -> Result<String, ClaudeError> {
         #[derive(Serialize)]
         struct User<'a> {
             device_id: String,
@@ -120,7 +123,7 @@ impl SubscriptionIdentity {
             account_uuid: self.account_uuid.as_deref().unwrap_or_default(),
             session_id: session,
         };
-        Ok(json!({"user_id":serde_json::to_string(&user)?}))
+        Ok(serde_json::to_string(&user)?)
     }
     pub fn session_digest(&self) -> Option<SessionDigest> {
         self.install_id.is_none().then(|| self.device_digest())

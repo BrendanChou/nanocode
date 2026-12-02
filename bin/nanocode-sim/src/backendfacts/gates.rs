@@ -12,7 +12,7 @@ use nanocode::{
     claude::{
         ClaudeToolReply, ClaudeTools, Escalation, EscalationTrigger, ToolDefinition,
         ToolResultContent,
-        durability::{ClaudeExtract, ClaudeFold, Resumed, resumed},
+        durability::{ClaudeExtract, ClaudeFold, Resumed, resumed, spliced},
         tools::tasks::ClaudeTasks,
         transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     },
@@ -600,24 +600,46 @@ fn epoch(
     (ended, result.into_inner())
 }
 
-async fn rendered(gates: &MemoryGates, shared: Arc<Shared>) -> Result<Option<Vec<u8>>, String> {
+type Rendered = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+fn body(resumed: Resumed) -> Option<String> {
+    match resumed {
+        Resumed::Declined(_) => None,
+        Resumed::Rendered { body, .. } => Some(body),
+    }
+}
+
+async fn rendered(gates: &MemoryGates, shared: Arc<Shared>) -> Result<Rendered, String> {
     let config = config(Arc::new(gates.copied()), Arc::clone(&shared));
+    let prompt = nanocode::backend::Prompt::from(NEXT_PROMPT.to_owned());
+    let names = vec![TOOL.to_owned(), LOOK.to_owned()];
     let resumed = resumed(
         config.store,
         Session::new(SESSION),
         config.policy,
         config.workspace,
         &*config.tools,
-        vec![TOOL.to_owned(), LOOK.to_owned()],
+        names.clone(),
         NEXT_OPERATION,
-        &nanocode::backend::Prompt::from(NEXT_PROMPT.to_owned()),
+        &prompt,
     )
     .await
     .map_err(|error| format!("render the resumed request: {error}"))?;
-    Ok(match resumed {
-        Resumed::Declined(_) => None,
-        Resumed::Rendered { body, .. } => Some(body.into_bytes()),
-    })
+    let config = self::config(Arc::new(gates.copied()), shared);
+    let spliced = spliced(
+        config.store,
+        Session::new(SESSION),
+        config.policy,
+        names,
+        NEXT_OPERATION,
+        &prompt,
+    )
+    .await
+    .map_err(|error| format!("splice the resumed request: {error}"))?;
+    Ok((
+        body(resumed).map(String::into_bytes),
+        body(spliced).map(String::into_bytes),
+    ))
 }
 
 fn render(
@@ -625,7 +647,7 @@ fn render(
     clock: &Arc<Clock>,
     gates: &MemoryGates,
     shared: &Arc<Shared>,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<Rendered, String> {
     let mut executor = Executor::new(Arc::clone(clock), Rng::derive(seed, SCOPE));
     let out = RefCell::new(None);
     let shared = Arc::clone(shared);
@@ -917,7 +939,7 @@ fn crash_and_resume(
     }
     let sent = shared.bodies.read(Vec::len);
     let expected = refold(seed, clock, &gates, &shared)?.request;
-    let speculated = render(seed, clock, &gates, &shared)?;
+    let (speculated, spliced) = render(seed, clock, &gates, &shared)?;
     let resumed = Wire {
         shared: Arc::clone(&shared),
         epoch: 1,
@@ -980,6 +1002,18 @@ fn crash_and_resume(
                     expected.len()
                 ));
             }
+        }
+        if let Some(spliced) = spliced.as_deref()
+            && spliced != resent.as_bytes()
+        {
+            let at = first_difference(spliced, resent.as_bytes());
+            return Err(format!(
+                "claude_gates_resume_spliced: the spliced renderer's request ({shape}) differs from the resumed turn's first request at byte {at}: spliced {:?} sent {:?}",
+                String::from_utf8_lossy(
+                    &spliced[at.saturating_sub(120)..(at + 120).min(spliced.len())]
+                ),
+                &resent[at.saturating_sub(120)..(at + 120).min(resent.len())]
+            ));
         }
     }
     if !bodies[sent..]

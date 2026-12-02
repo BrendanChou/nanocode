@@ -22,7 +22,7 @@ use nanocode_sync::{FutureExt as _, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 mod assemble;
-mod clearing;
+pub(crate) mod clearing;
 mod context;
 mod driver;
 mod durable;

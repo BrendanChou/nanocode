@@ -65,6 +65,7 @@ pub enum Mutation {
     CompactionTasksStale,
     FactsModelUnrestored,
     ResumeUnadmitted,
+    SplicedPromptDropped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

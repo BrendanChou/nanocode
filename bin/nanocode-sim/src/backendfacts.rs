@@ -83,10 +83,11 @@ pub enum BackendFactsMutation {
     CompactionTasksStale,
     ResumeUnadmitted,
     CompactionCloseDropped,
+    SplicedPromptDropped,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -115,6 +116,7 @@ impl BackendFactsMutation {
         Self::CompactionTasksStale,
         Self::ResumeUnadmitted,
         Self::CompactionCloseDropped,
+        Self::SplicedPromptDropped,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -148,6 +150,7 @@ impl BackendFactsMutation {
             Self::CompactionTasksStale => "compaction_tasks_stale",
             Self::ResumeUnadmitted => "resume_unadmitted",
             Self::CompactionCloseDropped => "compaction_close_dropped",
+            Self::SplicedPromptDropped => "spliced_prompt_dropped",
         }
     }
 
@@ -981,6 +984,10 @@ fn owned_mutation(mutation: BackendFactsMutation) {
         ),
         BackendFactsMutation::ResumeUnadmitted => (
             nanocode::claude::sim::Mutation::ResumeUnadmitted,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::SplicedPromptDropped => (
+            nanocode::claude::sim::Mutation::SplicedPromptDropped,
             nanocode_backend_codex::sim::Mutation::None,
         ),
         _ => (
