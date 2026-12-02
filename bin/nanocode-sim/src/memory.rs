@@ -54,8 +54,9 @@ pub const TRANSIENT_CONSTANT_BYTES: usize = 4 << 20;
 pub const REOPEN_GROWTH_MAX: usize = 2;
 const PLATEAU_GROWTH_NUMERATOR: usize = 5;
 const PLATEAU_GROWTH_DENOMINATOR: usize = 4;
-const HOST_LIMITS: [&str; 10] = [
+const HOST_LIMITS: [&str; 11] = [
     "PREFIX", "REPLAY", "BUDGET", "WRITE", "REOPEN", "FLAT", "BUILD", "READS", "SLOPE", "TAIL",
+    "REPARSE",
 ];
 const REBUILT_FIELD: &str = "rebuilt=on";
 
@@ -931,12 +932,12 @@ impl MemoryMutation {
             | Self::PlainsUnshared
             | Self::RecordReadUnreserved
             | Self::ResponseTypedKept
-            | Self::ResponseIndexParsed
             | Self::ChunksCopied
             | Self::EventPayloadCopied
             | Self::ToolInputKept
             | Self::MergedResident
             | Self::AdmittedBaseKept => &["PEAK"],
+            Self::ResponseIndexParsed => &["REPARSE"],
             Self::BuildFromExecutable => &["BUILD"],
             Self::CommittedKeysOwned | Self::ShelvedKeysWhole => &["SLOPE"],
             Self::ResumableReadsHistory => &["TRANSIENT", "PEAK"],
@@ -1226,6 +1227,7 @@ struct Report {
     reads_max: u64,
     reads_limit: Option<u64>,
     tail_past: u64,
+    reparsed: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1373,6 +1375,9 @@ impl Report {
         }
         if self.tail_past > 0 {
             breaches.push("TAIL");
+        }
+        if self.reparsed > 0 {
+            breaches.push("REPARSE");
         }
         breaches
     }
@@ -1651,6 +1656,7 @@ async fn run(
         reads_limit: options.reads_per_turn,
         ..Report::default()
     };
+    let reparsed = nanocode::claude::sim::records_reparsed();
     let marks = marks(mode, options.turns);
     let total = options.turns + u64::from(matches!(mode.reopen, Reopen::Marks | Reopen::Every));
     let mut agent = Some((backend.spawn)(&runtime, mode.durable).await?);
@@ -1693,6 +1699,7 @@ async fn run(
     {
         report.references = Some(referred(log).await);
     }
+    report.reparsed = nanocode::claude::sim::records_reparsed() - reparsed;
     report.requests = model.requests.load(Ordering::Acquire);
     report.unstable = model.unstable.load(Ordering::Acquire);
     report.replayed_calls = model.replayed.load(Ordering::Acquire);

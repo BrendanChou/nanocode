@@ -120,6 +120,19 @@ pub(crate) fn request_bodies_verified() -> bool {
     REQUEST_BODIES_VERIFIED.get()
 }
 
+std::thread_local! {
+    static RECORDS_REPARSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[must_use]
+pub fn records_reparsed() -> u64 {
+    RECORDS_REPARSED.with(std::cell::Cell::get)
+}
+
+pub(crate) fn reparsed() {
+    RECORDS_REPARSED.with(|reparsed| reparsed.set(reparsed.get() + 1));
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Loaded {
     pub keys: u64,

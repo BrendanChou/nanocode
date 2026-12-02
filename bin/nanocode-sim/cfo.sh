@@ -622,6 +622,7 @@ default_table='
 1 canary_memory_estimate_per_commit_pages canary:8:8 --scenario memory --mutation estimate_per_commit_pages
 1 canary_memory_decline_keeps_commit_size canary:8:8 --scenario memory --mutation decline_keeps_commit_size
 1 canary_memory_response_typed_kept canary:2:2 --scenario memory --mutation response_typed_kept
+1 canary_memory_response_index_parsed canary:2:2 --scenario memory --mutation response_index_parsed
 1 canary_memory_chunks_copied canary:2:2 --scenario memory --mutation chunks_copied
 1 canary_memory_event_payload_copied canary:2:2 --scenario memory --mutation event_payload_copied
 1 canary_memory_tool_input_kept canary:2:2 --scenario memory --mutation tool_input_kept

@@ -19,7 +19,7 @@
 # rebuilt=on reruns the line from a copy of the simulator with another modified time: a run whose durable
 # bytes differ breaches BUILD.
 # reads_per_turn=N gates the turn log's host reads in any one turn at N, so they stay flat as the history grows.
-# A combo=limits line gates only PREFIX, REPLAY and the host limits (BUDGET, WRITE, REOPEN, FLAT, READS, TAIL).
+# A combo=limits line gates only PREFIX, REPLAY and the host limits (BUDGET, WRITE, REOPEN, FLAT, READS, TAIL, REPARSE).
 # A combo=peak line gates everything but RETAINED and TRANSIENT, for a combo whose retained and
 # transient bounds are still open: Gemini keeps its contents as parsed values rather than one owner JSON.
 # nc-build runs the lines in this order, so peak_bytes holds for a line only in its place here.

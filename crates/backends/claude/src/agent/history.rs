@@ -32,6 +32,7 @@ const COMPANIONS_KNOWN: u8 = 4;
 const COMPANIONS: u8 = 8;
 const STORED: u8 = 16;
 const WIRE_CLEARED: u8 = 32;
+const INDEXED_AT_RECORD: u8 = 64;
 const IMAGES_UNKNOWN: u32 = u32::MAX;
 
 enum Content {
@@ -756,7 +757,14 @@ impl HistoryMessage {
             return;
         }
         let precomputed = index.as_deref().cloned();
-        let Some(stored) = precomputed.or_else(|| self.0.indexed(record, &self.0.typed())) else {
+        let Some(stored) = precomputed.or_else(|| {
+            if self.0.flags.load(Ordering::Acquire) & INDEXED_AT_RECORD != 0
+                && self.0.typed.load().is_none()
+            {
+                crate::sim::reparsed();
+            }
+            self.0.indexed(record, &self.0.typed())
+        }) else {
             return;
         };
         assert_eq!(
@@ -871,6 +879,9 @@ impl HistoryMessage {
             "a recorded message keeps its owner bytes"
         );
         let entry = Entry::new(&message, None, Some(record));
+        if indexed {
+            entry.flags.fetch_or(INDEXED_AT_RECORD, Ordering::AcqRel);
+        }
         if indexed
             && !crate::sim::mutated(crate::sim::Mutation::ResponseIndexParsed)
             && let Some(content) = entry.content()
