@@ -5,11 +5,11 @@ pub use nanocode_agent::hedge;
 pub use nanocode_agent::input::PromptMessage;
 pub use nanocode_agent::{
     AgentEvents, AgentSessionContext, Capabilities, ClaudeModel, CostStatus, EstimatedUsdCost,
-    ExecutionPolicyDisposition, ForkPoint, ForkRequest, HarnessFamily, Lineage, ModelCapabilities,
-    ModelTransport, Mutability, NanocodeError, Origin, Persistence, PromptRequest, PromptRoute,
-    ReportedTurnUsage, ServiceTier, SessionCheckpoint, SessionInfo, SessionTitle, SideAnswer,
-    SteerReceiptStatus, Turn, TurnControl, TurnResult, TurnUsage, UsageRecord, UsdAmount,
-    WeakAgent,
+    ExecutionPolicyDisposition, ForkPoint, ForkRequest, GeminiTokens, HarnessFamily, Lineage,
+    ModelCapabilities, ModelTransport, Mutability, NanocodeError, Origin, Persistence,
+    PromptRequest, PromptRoute, ReportedTurnUsage, ServiceTier, SessionCheckpoint, SessionInfo,
+    SessionTitle, SideAnswer, SteerReceiptStatus, Turn, TurnControl, TurnResult, TurnUsage,
+    UsageRecord, UsdAmount, WeakAgent, estimate_gemini_cost,
 };
 pub use nanocode_agent::{
     BackendId, BackendKind, BackendRegistration as Backend, BackendRequest, ModelSelection,

@@ -28,6 +28,7 @@ pub enum Mutation {
     ContentsCopied,
     SteerBoundaryPerProcess,
     RunSteeredMissing,
+    CostDropped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

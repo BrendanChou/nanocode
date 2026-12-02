@@ -18,6 +18,7 @@ pub use harness::{
     ClaudeModel, HarnessFamily, ModelCapabilities, ModelInfo, ModelSelection, ModelTransport,
     model_catalog,
 };
+pub use nanocode_agent_types::{GeminiTokens, estimate_gemini_cost};
 pub use nanocode_types::{CustomModel, Model, ReasoningMode, Thinking, events::AgentEvents};
 pub use session::{
     Capabilities, ForkPoint, ForkRequest, Lineage, Mutability, Origin, Persistence,

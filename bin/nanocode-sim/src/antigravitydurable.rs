@@ -96,10 +96,11 @@ pub enum AntigravityMutation {
     SteerBoundaryPerProcess,
     RunSteeredMissing,
     EnvironmentDropped,
+    CostDropped,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 36] = [
+    const ALL: [Self; 37] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -136,6 +137,7 @@ impl AntigravityMutation {
         Self::SteerBoundaryPerProcess,
         Self::RunSteeredMissing,
         Self::EnvironmentDropped,
+        Self::CostDropped,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -182,6 +184,7 @@ impl AntigravityMutation {
             Self::SteerBoundaryPerProcess => "antigravity_steer_boundary_per_process",
             Self::RunSteeredMissing => "antigravity_run_steered_missing",
             Self::EnvironmentDropped => "antigravity_environment_dropped",
+            Self::CostDropped => "antigravity_cost_dropped",
         }
     }
 
@@ -211,6 +214,7 @@ impl AntigravityMutation {
             Self::CloseSkipped => Production::CloseSkipped,
             Self::SteerBoundaryPerProcess => Production::SteerBoundaryPerProcess,
             Self::RunSteeredMissing => Production::RunSteeredMissing,
+            Self::CostDropped => Production::CostDropped,
             Self::Gemini4OffersNone
             | Self::Gemini4DefaultsHigh
             | Self::IgnorePlacementResolver
@@ -263,7 +267,8 @@ impl AntigravityMutation {
             | Self::StepsRepeat
             | Self::SteerBoundaryPerProcess
             | Self::RunSteeredMissing
-            | Self::EnvironmentDropped => Types::None,
+            | Self::EnvironmentDropped
+            | Self::CostDropped => Types::None,
         }
     }
 
@@ -934,6 +939,7 @@ async fn epoch_work(
         if done.final_message != DONE {
             return Err(format!("the turn ended with {:?}", done.final_message));
         }
+        check_turn_cost(done.usage(), "turn")?;
         stage.set(Stage::Replay);
     }
     let before = wire.calls.load(Ordering::Acquire);
@@ -947,11 +953,64 @@ async fn epoch_work(
     if replayed.final_message != DONE {
         return Err(format!("the replay answered {:?}", replayed.final_message));
     }
+    check_turn_cost(replayed.usage(), "replay")?;
     if wire.calls.load(Ordering::Acquire) != before {
         return Err("replaying a finished turn called the model again".to_owned());
     }
     stage.set(Stage::Done);
     Ok(())
+}
+
+fn check_turn_cost(usage: Option<&nanocode::TurnUsage>, label: &str) -> Result<(), String> {
+    let usage = usage.ok_or_else(|| format!("{label} reported no usage"))?;
+    if usage.cost_status() != nanocode::CostStatus::EstimatedFromUsage {
+        return Err(format!(
+            "{label} reported cost status {:?}, not EstimatedFromUsage",
+            usage.cost_status()
+        ));
+    }
+    let expected = nanocode::estimate_gemini_cost(
+        MODEL,
+        nanocode::GeminiTokens {
+            input_tokens: usage.input_tokens(),
+            cached_input_tokens: usage.cached_input_tokens(),
+            output_tokens: usage.output_tokens(),
+        },
+    );
+    let cost = usage
+        .estimated_cost()
+        .ok_or_else(|| format!("{label} reported no estimated_cost"))?;
+    if Some(cost) != expected.as_ref() || cost.amount().nano_usd() == 0 {
+        return Err(format!(
+            "{label} reported cost {cost:?}, expected {expected:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn check_pricing() -> Option<String> {
+    let tokens = nanocode::GeminiTokens {
+        input_tokens: 1_000_000,
+        cached_input_tokens: 400_000,
+        output_tokens: 100_000,
+    };
+    let Some(cost) = nanocode::estimate_gemini_cost(MODEL, tokens) else {
+        return Some("gemini-4-neon returned no estimated cost".to_owned());
+    };
+    if cost.input().nano_usd() != 1_800_000_000
+        || cost.cached_input().nano_usd() != 60_000_000
+        || cost.output().nano_usd() != 1_500_000_000
+        || cost.amount().nano_usd() != 3_360_000_000
+    {
+        return Some(format!("gemini-4-neon pricing mismatch: {cost:?}"));
+    }
+    if nanocode::estimate_gemini_cost("models/gemini-4-neon-001", tokens) != Some(cost) {
+        return Some("models/gemini-4-neon-001 did not match gemini-4-neon rates".to_owned());
+    }
+    if nanocode::estimate_gemini_cost("gemini-4-carbon", tokens).is_some() {
+        return Some("unpriced gemini-4-carbon unexpectedly returned a cost".to_owned());
+    }
+    None
 }
 
 async fn refolds(log: &Arc<nanocode::turnlog::OneLog>, bodies: &[String]) -> Result<u64, String> {
@@ -1233,6 +1292,7 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     stats.cases += 1;
     stats.epochs += 1;
     wrong.extend(environment::simulate(seed));
+    wrong.extend(check_pricing());
     nanocode_backend_antigravity::sim::mutate(Production::None);
     nanocode_agent_types::sim::mutate(Types::None);
     nanocode_backend_antigravity_tools::sim::mutate(ToolsMutation::None);

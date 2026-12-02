@@ -3,8 +3,8 @@ use crate::profile::{Profile, SKIP_SIGNATURE, Thinking as ProfileThinking};
 use crate::prompts;
 use crate::request::Request;
 use nanocode_agent_core::{
-    BackendError, BackendFailure, CostStatus, NanocodeError, ReportedTurnUsage, Result, SideAnswer,
-    TurnResult, TurnUsage,
+    BackendError, BackendFailure, CostStatus, GeminiTokens, NanocodeError, ReportedTurnUsage,
+    Result, SideAnswer, TurnResult, TurnUsage, estimate_gemini_cost,
     events::{AgentEventKind, AgentEventPublisher},
     input::{Prompt, PromptMessageRole},
 };
@@ -126,7 +126,25 @@ pub(crate) fn effort(profile: &Profile) -> String {
     }
 }
 
-pub(crate) fn reported(usage: crate::driver::Usage) -> TurnUsage {
+pub(crate) fn reported(model: &str, usage: crate::driver::Usage) -> TurnUsage {
+    let has_usage = usage.input > 0 || usage.output > 0 || usage.total > 0;
+    let estimated_cost = (has_usage && !crate::sim::mutated(crate::sim::Mutation::CostDropped))
+        .then(|| {
+            estimate_gemini_cost(
+                model,
+                GeminiTokens {
+                    input_tokens: usage.input,
+                    cached_input_tokens: usage.cached,
+                    output_tokens: usage.output,
+                },
+            )
+        })
+        .flatten();
+    let cost_status = match (has_usage, estimated_cost.is_some()) {
+        (false, _) => CostStatus::UsageNotReported,
+        (true, true) => CostStatus::EstimatedFromUsage,
+        (true, false) => CostStatus::Other,
+    };
     TurnUsage::from_reported(ReportedTurnUsage {
         input_tokens: usage.input,
         cached_input_tokens: usage.cached,
@@ -134,8 +152,8 @@ pub(crate) fn reported(usage: crate::driver::Usage) -> TurnUsage {
         output_tokens: usage.output,
         reasoning_output_tokens: usage.reasoning,
         total_tokens: usage.total,
-        estimated_cost: None,
-        cost_status: CostStatus::UsageNotReported,
+        estimated_cost,
+        cost_status,
     })
 }
 
@@ -642,11 +660,12 @@ impl Inner {
         self.finish_execution(&mut state);
         self.save(&state);
         self.write_transcript(&state);
+        let model = self.profile.get().model.clone();
         Ok(TurnResult {
             request_id: Some(id.to_owned()),
             turn_id: Some(id.to_owned()),
             final_message: state.progress.message.clone(),
-            usage: Some(reported(state.progress.usage)),
+            usage: Some(reported(&model, state.progress.usage)),
             boundary: None,
         })
     }
@@ -979,15 +998,19 @@ impl Inner {
                 .into(),
             ));
         }
+        let model = self.profile.get().model.clone();
         Ok(SideAnswer::new(
             text,
-            Some(reported(crate::driver::Usage {
-                input: reply.usage.prompt_token_count,
-                cached: reply.usage.cached_content_token_count,
-                output: reply.usage.candidates_token_count + reply.usage.thoughts_token_count,
-                reasoning: reply.usage.thoughts_token_count,
-                total: reply.usage.total_token_count,
-            })),
+            Some(reported(
+                &model,
+                crate::driver::Usage {
+                    input: reply.usage.prompt_token_count,
+                    cached: reply.usage.cached_content_token_count,
+                    output: reply.usage.candidates_token_count + reply.usage.thoughts_token_count,
+                    reasoning: reply.usage.thoughts_token_count,
+                    total: reply.usage.total_token_count,
+                },
+            )),
         ))
     }
 }

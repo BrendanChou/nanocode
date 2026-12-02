@@ -105,3 +105,49 @@ impl ClaudeModel {
         })
     }
 }
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GeminiTokens {
+    pub input_tokens: u64,
+
+    pub cached_input_tokens: u64,
+
+    pub output_tokens: u64,
+}
+
+#[derive(Clone, Copy)]
+struct GeminiRates {
+    input: u64,
+    cached_input: u64,
+    output: u64,
+}
+
+const GEMINI_4_NEON: GeminiRates = GeminiRates {
+    input: 3_000,
+    cached_input: 150,
+    output: 15_000,
+};
+
+fn gemini_rates(model: &str) -> Option<GeminiRates> {
+    let lower = model.trim().to_ascii_lowercase();
+    let name = lower.strip_prefix("models/").unwrap_or(&lower);
+    let matches = |prefix: &str| {
+        name.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+    };
+    matches("gemini-4-neon").then_some(GEMINI_4_NEON)
+}
+
+#[must_use]
+pub fn estimate_gemini_cost(model: &str, tokens: GeminiTokens) -> Option<EstimatedUsdCost> {
+    let rates = gemini_rates(model)?;
+    let cached = tokens.cached_input_tokens.min(tokens.input_tokens);
+    let uncached = tokens.input_tokens.saturating_sub(cached);
+    Some(EstimatedUsdCost::new(
+        UsdAmount::saturating_mul(uncached, rates.input),
+        UsdAmount::saturating_mul(cached, rates.cached_input),
+        UsdAmount::default(),
+        UsdAmount::saturating_mul(tokens.output_tokens, rates.output),
+        ServiceTier::Standard,
+    ))
+}
