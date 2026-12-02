@@ -20,10 +20,11 @@ pub enum Mutation {
     SqliteFenceUnchecked,
     SqliteUncertainRetried,
     CompactionValuesDropped,
+    CompactionCloseDropped,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -40,6 +41,7 @@ impl Mutation {
         Self::SqliteFenceUnchecked,
         Self::SqliteUncertainRetried,
         Self::CompactionValuesDropped,
+        Self::CompactionCloseDropped,
     ];
 
     #[must_use]
@@ -62,6 +64,7 @@ impl Mutation {
             Self::SqliteFenceUnchecked => "sqlite_fence_unchecked",
             Self::SqliteUncertainRetried => "sqlite_uncertain_retried",
             Self::CompactionValuesDropped => "compaction_values_dropped",
+            Self::CompactionCloseDropped => "compaction_close_dropped",
         }
     }
 

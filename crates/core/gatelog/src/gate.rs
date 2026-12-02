@@ -610,6 +610,22 @@ impl Writer {
             }
             entries.push(entry);
         }
+        if then == Turn::Open
+            && !sim::mutated(Mutation::CompactionCloseDropped)
+        {
+            if let Some(close) = self
+                .live
+                .entries()
+                .iter()
+                .rev()
+                .find_map(|live| match &live.entry {
+                    Entry::Close(outcome) => Some(Entry::Close(*outcome)),
+                    _ => None,
+                })
+            {
+                entries.push(close);
+            }
+        }
         entries.push(Entry::Seen(seen));
         self.pending = Pending {
             entries,
