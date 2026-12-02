@@ -112,6 +112,7 @@ pub(super) fn interactive(
                 runner_events: prepared.runner_events,
                 tab_notice: prepared.tab_notice,
                 last_session,
+                style: crate::slash::style(&prepared.home).await?,
             },
             terminal,
         )

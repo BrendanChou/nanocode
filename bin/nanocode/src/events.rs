@@ -295,6 +295,7 @@ pub struct Usage {
     pub output: u64,
     pub tool_calls: u64,
     pub turns: u64,
+    pub cost: Option<(f64, bool)>,
 }
 
 fn retry_reason(payload: &Value, error: &str) -> String {
@@ -782,6 +783,11 @@ impl EventMapper {
                 self.session.output += self.usage.output;
                 self.session.tool_calls += self.usage.tool_calls;
                 self.session.turns += 1;
+                if let Some(cost) = payload["cost_usd"].as_f64() {
+                    let reported = payload["cost_status"] == "reported_by_provider";
+                    let (total, all) = self.session.cost.unwrap_or((0.0, true));
+                    self.session.cost = Some((total + cost, all && reported));
+                }
                 self.reported = true;
                 self.reset();
                 true
@@ -1887,7 +1893,7 @@ pub(crate) fn dollars(cost: f64, reported: bool) -> String {
     }
 }
 
-fn tokens(count: u64) -> String {
+pub(crate) fn tokens(count: u64) -> String {
     if count >= 1_000_000 {
         format!("{:.1}M", count as f64 / 1_000_000.0)
     } else if count >= 1_000 {

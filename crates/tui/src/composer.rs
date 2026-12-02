@@ -31,6 +31,7 @@ pub struct Composer {
     anchor: Option<usize>,
     history: History,
     placeholder: String,
+    bare: bool,
     preferred_column: Option<usize>,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
@@ -65,6 +66,7 @@ impl Clone for Composer {
             anchor: self.anchor,
             history: self.history.clone(),
             placeholder: self.placeholder.clone(),
+            bare: self.bare,
             preferred_column: self.preferred_column,
             undo: self.undo.clone(),
             redo: self.redo.clone(),
@@ -84,6 +86,20 @@ impl Composer {
             placeholder: placeholder.into(),
             history,
             ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub const fn bare(mut self, bare: bool) -> Self {
+        self.bare = bare;
+        self
+    }
+
+    const fn prompt(&self) -> (&'static str, &'static str) {
+        if self.bare {
+            ("", "")
+        } else {
+            (PROMPT, CONTINUATION)
         }
     }
 
@@ -680,7 +696,7 @@ impl Composer {
         {
             return Arc::clone(&cached.1);
         }
-        let content = width.saturating_sub(unicode::width(PROMPT)).max(1);
+        let content = width.saturating_sub(unicode::width(self.prompt().0)).max(1);
         let mut rows = Vec::new();
         let mut line_start = 0;
         for line in self.text.split('\n') {
@@ -736,10 +752,10 @@ impl Composer {
                         || cursor == row.end
                             && rows.get(index + 1).is_none_or(|next| next.start != cursor))
             })
-            .map_or((0, unicode::width(PROMPT)), |(index, row)| {
+            .map_or((0, unicode::width(self.prompt().0)), |(index, row)| {
                 (
                     index,
-                    unicode::width(PROMPT) + unicode::width(&self.text[row.start..cursor]),
+                    unicode::width(self.prompt().0) + unicode::width(&self.text[row.start..cursor]),
                 )
             })
     }
@@ -784,11 +800,12 @@ impl Composer {
         if self.text.is_empty() {
             self.scroll.store(0, Ordering::Relaxed);
             Paragraph::new(Line::from(vec![
-                Span::styled(PROMPT, prompt_style),
+                Span::styled(self.prompt().0, prompt_style),
                 Span::styled(self.placeholder.clone(), Style::default().fg(theme.muted())),
             ]))
             .render(area, buffer);
-            return active.then(|| Position::new(area.x + unicode::width(PROMPT) as u16, area.y));
+            return active
+                .then(|| Position::new(area.x + unicode::width(self.prompt().0) as u16, area.y));
         }
         let rows = self.rows(usize::from(area.width));
         let (cursor_row, cursor_column) = self.cursor_cell(&rows);
@@ -804,9 +821,9 @@ impl Composer {
             .enumerate()
             .map(|(index, row)| {
                 let prefix = if index + offset == 0 {
-                    Span::styled(PROMPT, prompt_style)
+                    Span::styled(self.prompt().0, prompt_style)
                 } else {
-                    Span::raw(CONTINUATION)
+                    Span::raw(self.prompt().1)
                 };
                 let mut spans = vec![prefix];
                 let (start, end) = selection.map_or((row.end, row.end), |(start, end)| {

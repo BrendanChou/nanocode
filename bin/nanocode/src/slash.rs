@@ -1,11 +1,15 @@
+use std::path::Path;
+
 use nanocode_tui::{
     picker::{Picker, PickerItem},
     terminal::{Notifications, TerminalSession},
+    theme::Theme,
     transcript::NoticeLevel,
 };
 
 use crate::app::{App, Overlay, PickerPurpose, TurnState};
 use crate::commands::COMMANDS;
+use crate::host::Result;
 
 pub const INTERRUPTED_TURN: &str = "Interrupted turn · /resume to continue";
 
@@ -46,19 +50,33 @@ const PROVIDERS: [(&str, &str); 8] = [
     ("opencode", "OpenCode sign-in"),
 ];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Field {
+    Model,
     Context,
+    Tokens,
+    Cost,
     Session,
     Workspace,
 }
 
 impl Field {
-    const ALL: [Self; 3] = [Self::Context, Self::Session, Self::Workspace];
+    const ALL: [Self; 6] = [
+        Self::Model,
+        Self::Context,
+        Self::Tokens,
+        Self::Cost,
+        Self::Session,
+        Self::Workspace,
+    ];
 
     const fn name(self) -> &'static str {
         match self {
+            Self::Model => "model",
             Self::Context => "context",
+            Self::Tokens => "tokens",
+            Self::Cost => "cost",
             Self::Session => "session",
             Self::Workspace => "workspace",
         }
@@ -66,7 +84,10 @@ impl Field {
 
     const fn about(self) -> &'static str {
         match self {
+            Self::Model => "the harness, model, thinking level and speed tier",
             Self::Context => "input tokens of the latest model call",
+            Self::Tokens => "input, output and cached tokens this session",
+            Self::Cost => "what this session's turns cost",
             Self::Session => "the end of the session id",
             Self::Workspace => "the workspace path",
         }
@@ -77,30 +98,57 @@ impl Field {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, serde::Deserialize)]
 pub struct StatusLine {
-    pub context: bool,
-    pub session: bool,
-    pub workspace: bool,
+    #[serde(default)]
+    pub left: Vec<Field>,
+    #[serde(default)]
+    pub right: Vec<Field>,
 }
 
 impl StatusLine {
-    const fn shown(self, field: Field) -> bool {
-        match field {
-            Field::Context => self.context,
-            Field::Session => self.session,
-            Field::Workspace => self.workspace,
-        }
+    pub fn shown(&self, field: Field) -> bool {
+        self.left.contains(&field) || self.right.contains(&field)
     }
 
-    const fn toggle(&mut self, field: Field) -> bool {
-        let shown = match field {
-            Field::Context => &mut self.context,
-            Field::Session => &mut self.session,
-            Field::Workspace => &mut self.workspace,
-        };
-        *shown = !*shown;
-        *shown
+    fn toggle(&mut self, field: Field) -> bool {
+        let shown = self.shown(field);
+        if shown {
+            self.left.retain(|listed| *listed != field);
+            self.right.retain(|listed| *listed != field);
+        } else {
+            self.left.push(field);
+        }
+        !shown
+    }
+}
+
+impl Default for StatusLine {
+    fn default() -> Self {
+        Self {
+            left: vec![Field::Model, Field::Session, Field::Workspace],
+            right: Vec::new(),
+        }
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+pub struct Style {
+    #[serde(default)]
+    pub statusline: StatusLine,
+    #[serde(flatten)]
+    pub theme: Theme,
+}
+
+pub async fn style(home: &Path) -> Result<Style> {
+    let path = home.join("tui.json");
+    let (read, path) =
+        nanocode_platform::spawn_blocking(move || (std::fs::read(&path), path)).await?;
+    match read {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)
+            .map_err(|error| format!("{}: {error}", path.display()))?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Style::default()),
+        Err(error) => Err(format!("{}: {error}", path.display()).into()),
     }
 }
 
@@ -116,28 +164,13 @@ pub enum LastSession {
     Unreadable(String),
 }
 
+#[derive(Default)]
 pub struct Slash {
     pub statusline: StatusLine,
     pub terminal: Option<TerminalRequest>,
     pub unmuted: Option<Notifications>,
     pub resizes: u64,
     pub stream_events: u64,
-}
-
-impl Default for Slash {
-    fn default() -> Self {
-        Self {
-            statusline: StatusLine {
-                context: false,
-                session: true,
-                workspace: true,
-            },
-            terminal: None,
-            unmuted: None,
-            resizes: 0,
-            stream_events: 0,
-        }
-    }
 }
 
 pub enum HelpEntry {
@@ -179,7 +212,7 @@ pub async fn last_session(host: &crate::host::Host) -> LastSession {
 impl App {
     pub(crate) fn show_last_session(&mut self, last: LastSession) {
         match last {
-            LastSession::Interrupted => self.notice(NoticeLevel::Info, INTERRUPTED_TURN),
+            LastSession::Interrupted => self.trace(INTERRUPTED_TURN),
             LastSession::Unreadable(error) => self.notice(
                 NoticeLevel::Warning,
                 format!("could not read the last session's turns: {error}"),
@@ -349,14 +382,11 @@ impl App {
             "off" => self.switch_tier(nanocode::ServiceTier::Standard),
             "" | "status" => {
                 let on = self.tier == nanocode::ServiceTier::Ultrafast;
-                self.notice(
-                    NoticeLevel::Info,
-                    format!(
-                        "ultrafast is {} · tier {}",
-                        if on { "on" } else { "off" },
-                        self.tier.as_str()
-                    ),
-                );
+                self.trace(format!(
+                    "ultrafast is {} · tier {}",
+                    if on { "on" } else { "off" },
+                    self.tier.as_str()
+                ));
             }
             other => self.notice(
                 NoticeLevel::Error,
@@ -442,7 +472,7 @@ impl App {
             None => self.notice(
                 NoticeLevel::Error,
                 format!(
-                    "unknown status line field {argument:?}; use context, session or workspace"
+                    "unknown status line field {argument:?}; use model, context, tokens, cost, session or workspace"
                 ),
             ),
         }

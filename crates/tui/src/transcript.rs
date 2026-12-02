@@ -936,7 +936,8 @@ impl Transcript {
         let tight = context.quiet
             && is_step(&cell.kind)
             && before.is_some_and(|previous| is_step(&self.cells[previous].kind));
-        let hidden = self.hidden(index);
+        let hidden = self.hidden(index)
+            || (!theme.turn_stats() && matches!(cell.kind, CellKind::Summary(_)));
         let (rows, stable) = context
             .stream(&cell.kind, index, stable, &mut highlights)
             .unwrap_or_else(|| {
@@ -948,7 +949,19 @@ impl Transcript {
                         if before.is_some() && !tight {
                             out.push(Line::default(), None);
                         }
+                        let band = context.background(kind).map(|color| {
+                            out.push(Line::default(), None);
+                            (out.lines.len() - 1, color)
+                        });
                         context.render(kind, &mut out, &mut formatted);
+                        if let Some((from, color)) = band {
+                            out.push(Line::default(), None);
+                            for line in &mut out.lines[from..] {
+                                let fill = usize::from(width).saturating_sub(line.width());
+                                line.spans.push(Span::raw(" ".repeat(fill)));
+                                line.style = line.style.patch(Style::default().bg(color));
+                            }
+                        }
                     }
                 }
                 let rows = Rows {
@@ -1416,18 +1429,15 @@ impl RenderContext<'_> {
             .add_modifier(Modifier::ITALIC);
         let bar = Style::default().fg(theme.thinking_medium());
         let (text, plain, first, rest) = match kind {
-            CellKind::Assistant(text) => (
-                text,
-                None,
-                Span::styled("● ", Style::default().fg(theme.text())),
-                Span::raw("  "),
-            ),
-            CellKind::Reasoning(text) if self.reasoning => (
-                text,
-                Some(thinking),
-                Span::styled("∴ ", thinking),
-                Span::raw("  "),
-            ),
+            CellKind::Assistant(text) => {
+                let (first, rest) =
+                    marker(theme, Span::styled("● ", Style::default().fg(theme.text())));
+                (text, None, first, rest)
+            }
+            CellKind::Reasoning(text) if self.reasoning => {
+                let (first, rest) = marker(theme, Span::styled("∴ ", thinking));
+                (text, Some(thinking), first, rest)
+            }
             CellKind::Btw { answer, .. } => (
                 answer,
                 None,
@@ -1640,6 +1650,31 @@ impl RenderContext<'_> {
         Line::from(header)
     }
 
+    fn background(&self, kind: &CellKind) -> Option<Color> {
+        let theme = self.theme;
+        match kind {
+            CellKind::User(_) => Some(theme.user_background()),
+            CellKind::Tool(tool) => {
+                let run = if self.run.is_empty() {
+                    std::slice::from_ref(&tool)
+                } else {
+                    &self.run
+                };
+                Some(if run.iter().any(|tool| tool.running()) {
+                    theme.tool_background()
+                } else if run.iter().any(|tool| tool.unsuccessful()) {
+                    theme.tool_failure_background()
+                } else if run.iter().all(|tool| tool.status == ToolStatus::Completed) {
+                    theme.tool_success_background()
+                } else {
+                    theme.tool_background()
+                })
+            }
+            _ => None,
+        }
+        .filter(|color| *color != Color::Reset)
+    }
+
     fn render(&self, kind: &CellKind, out: &mut Output, formatted: &mut Formatted) {
         let theme = self.theme;
         match kind {
@@ -1653,16 +1688,16 @@ impl RenderContext<'_> {
                     true,
                     &Part::Text,
                 );
-                out.prefixed(
-                    body,
+                let (first, rest) = marker(
+                    theme,
                     Span::styled(
                         "› ",
                         Style::default()
                             .fg(theme.accent())
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::raw("  "),
                 );
+                out.prefixed(body, first, rest);
             }
             CellKind::Said(said) => self.said(said, out),
             CellKind::Assistant(_) | CellKind::Btw { .. } => {}
@@ -2572,4 +2607,12 @@ fn line_range(text: &str, line: usize) -> Option<Range<usize>> {
     let end =
         memchr::memchr2(b'\n', b'\r', &bytes[start..]).map_or(text.len(), |index| start + index);
     Some(start..end)
+}
+
+fn marker(theme: &Theme, glyph: Span<'static>) -> (Span<'static>, Span<'static>) {
+    if theme.markers() {
+        (glyph, Span::raw("  "))
+    } else {
+        (Span::raw(""), Span::raw(""))
+    }
 }

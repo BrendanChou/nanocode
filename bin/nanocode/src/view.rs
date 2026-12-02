@@ -128,6 +128,7 @@ pub fn draw(app: &mut App, frame: &mut Canvas<'_>) {
     let panel_height = u16::try_from(panel_lines.len()).unwrap_or(u16::MAX);
     let queue_height = u16::try_from(queue_lines.len()).unwrap_or(u16::MAX);
     let fixed = [
+        1,
         tree_height,
         panel_height,
         queue_height,
@@ -140,6 +141,7 @@ pub fn draw(app: &mut App, frame: &mut Canvas<'_>) {
     .filter(|fixed| *fixed < area.height);
     let [
         transcript_area,
+        _,
         tree_area,
         panel_area,
         queue_area,
@@ -151,6 +153,7 @@ pub fn draw(app: &mut App, frame: &mut Canvas<'_>) {
             area,
             [
                 area.height - fixed,
+                1,
                 tree_height,
                 panel_height,
                 queue_height,
@@ -161,6 +164,7 @@ pub fn draw(app: &mut App, frame: &mut Canvas<'_>) {
         ),
         None => Layout::vertical([
             Constraint::Min(1),
+            Constraint::Length(1),
             Constraint::Length(tree_height),
             Constraint::Length(panel_height),
             Constraint::Length(queue_height),
@@ -231,7 +235,7 @@ pub fn draw(app: &mut App, frame: &mut Canvas<'_>) {
     let cursor = app
         .composer
         .render(inner, buffer, &theme, app.overlay.is_none());
-    footer(app).render(footer_area, buffer);
+    footer(app, footer_area.width).render(footer_area, buffer);
     command_popup(app, composer_area, transcript_area, frame);
     finder_popup(app, composer_area, transcript_area, frame);
     if let Some(cursor) = cursor {
@@ -775,94 +779,149 @@ fn status_line(app: &App, now: Instant, animation: &mut Animation) -> Line<'stat
     }
 }
 
-fn footer(app: &App) -> Line<'static> {
+fn footer(app: &App, width: u16) -> Line<'static> {
     let _span = nanocode_trace::info_span!(target: TUI_TARGET, "nc.footer.render").entered();
     let theme = &app.theme;
-    let mut spans = vec![
-        Span::styled(
-            format!(" {} ", crate::app::family_label(&app.model.family())),
-            Style::default()
-                .fg(theme.code_background())
-                .bg(theme.accent())
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!(" {}", app.route.label(&app.model)),
-            Style::default()
-                .fg(theme.text())
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!(" · {}", app.thinking),
-            Style::default().fg(theme.muted()),
-        ),
-    ];
-    if app.tier != nanocode::ServiceTier::Standard {
-        spans.push(Span::styled(
-            format!(" · {}", app.tier.as_str()),
-            Style::default().fg(theme.thinking_high()),
-        ));
-    }
-    if let Some(gateway) = &app.host.config.gateway
-        && app.route == crate::host::Route::Native
-        && app.model.as_codex().is_some()
-    {
-        spans.push(Span::styled(
-            format!(" · via {}", gateway.name()),
-            Style::default().fg(theme.muted()),
-        ));
-    }
+    let statusline = &app.slash.statusline;
+    let mut left: Vec<Span<'static>> = statusline
+        .left
+        .iter()
+        .enumerate()
+        .flat_map(|(index, field)| status_field(app, *field, index == 0))
+        .collect();
     if let Some(status) = app.host.config.clients.describe() {
-        spans.push(Span::styled(
+        left.push(Span::styled(
             format!(" · {status}"),
             Style::default().fg(theme.accent()),
         ));
     }
-    if let Some((model, thinking, _, route)) = &app.pending_switch {
-        spans.push(Span::styled(
-            format!(" → {} {thinking} after turn", route.label(model)),
-            Style::default().fg(theme.thinking_medium()),
-        ));
-    }
-    if app.slash.statusline.context {
-        spans.push(Span::styled(
-            format!(" · {} context tokens", app.mapper.last_usage().input),
-            Style::default().fg(theme.muted()),
-        ));
-    }
-    if app.slash.statusline.session
-        && let Some(session) = app.session_id()
-    {
-        let short = session
-            .get(session.len().saturating_sub(8)..)
-            .unwrap_or(&session)
-            .to_owned();
-        spans.push(Span::styled(
-            format!(" · {short}"),
-            Style::default().fg(theme.muted()),
-        ));
-    }
     if app.host.config.store.is_none() {
-        spans.push(Span::styled(
+        left.push(Span::styled(
             " · ephemeral",
             Style::default().fg(theme.muted()),
         ));
     }
     let runner_status = app.runner_status();
     if runner_status != "local tools" {
-        spans.push(Span::styled(
+        left.push(Span::styled(
             format!(" · {runner_status}"),
             Style::default().fg(theme.muted()),
         ));
     }
-    if app.slash.statusline.workspace {
-        spans.push(Span::styled(
-            format!(
-                " · {}",
-                nanocode_tui::format::shorten_home(&app.host.config.workspace)
-            ),
-            Style::default().fg(theme.muted()),
-        ));
+    let mut right: Vec<Span<'static>> = statusline
+        .right
+        .iter()
+        .flat_map(|field| status_field(app, *field, false))
+        .collect();
+    for (side, lead) in [(&mut left, " "), (&mut right, "")] {
+        if let Some(first) = side.first_mut()
+            && let Some(rest) = first.content.strip_prefix(" · ")
+        {
+            first.content = format!("{lead}{rest}").into();
+        }
     }
-    Line::from(spans)
+    if !right.is_empty() {
+        right.push(Span::raw(" "));
+        let used: usize = left.iter().chain(&right).map(Span::width).sum();
+        left.push(Span::raw(
+            " ".repeat(usize::from(width).saturating_sub(used).max(1)),
+        ));
+        left.append(&mut right);
+    }
+    Line::from(left)
+}
+
+fn status_field(app: &App, field: crate::slash::Field, first: bool) -> Vec<Span<'static>> {
+    use crate::slash::Field;
+    let theme = &app.theme;
+    let muted = |text: String| vec![Span::styled(text, Style::default().fg(theme.muted()))];
+    match field {
+        Field::Model => {
+            let family = crate::app::family_label(&app.model.family());
+            let bold = Style::default()
+                .fg(theme.text())
+                .add_modifier(Modifier::BOLD);
+            let mut spans = if first {
+                vec![
+                    Span::styled(
+                        format!(" {family} "),
+                        Style::default()
+                            .fg(theme.code_background())
+                            .bg(theme.accent())
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(" "),
+                ]
+            } else {
+                vec![
+                    Span::styled(" · ", Style::default().fg(theme.muted())),
+                    Span::styled(format!("({}) ", family.to_lowercase()), bold),
+                ]
+            };
+            spans.extend([
+                Span::styled(app.route.label(&app.model), bold),
+                Span::styled(
+                    format!(" · {}", app.thinking),
+                    Style::default().fg(theme.muted()),
+                ),
+            ]);
+            if app.tier != nanocode::ServiceTier::Standard {
+                spans.push(Span::styled(
+                    format!(" · {}", app.tier.as_str()),
+                    Style::default().fg(theme.tier()),
+                ));
+            }
+            if let Some(gateway) = &app.host.config.gateway
+                && app.route == crate::host::Route::Native
+                && app.model.as_codex().is_some()
+            {
+                spans.push(Span::styled(
+                    format!(" · via {}", gateway.name()),
+                    Style::default().fg(theme.muted()),
+                ));
+            }
+            if let Some((model, thinking, _, route)) = &app.pending_switch {
+                spans.push(Span::styled(
+                    format!(" → {} {thinking} after turn", route.label(model)),
+                    Style::default().fg(theme.thinking_medium()),
+                ));
+            }
+            spans
+        }
+        Field::Context => muted(format!(
+            " · ctx: {}",
+            crate::events::tokens(app.mapper.last_usage().input)
+        )),
+        Field::Tokens => {
+            let usage = app.mapper.session_usage();
+            let mut text = format!(
+                " · ↑{} ↓{}",
+                crate::events::tokens(usage.input),
+                crate::events::tokens(usage.output)
+            );
+            if usage.cached > 0 {
+                text.push_str(&format!(" R{}", crate::events::tokens(usage.cached)));
+            }
+            muted(text)
+        }
+        Field::Cost => app
+            .mapper
+            .session_usage()
+            .cost
+            .map_or_else(Vec::new, |(cost, reported)| {
+                muted(format!(" · {}", crate::events::dollars(cost, reported)))
+            }),
+        Field::Session => app.session_id().map_or_else(Vec::new, |session| {
+            muted(format!(
+                " · {}",
+                session
+                    .get(session.len().saturating_sub(8)..)
+                    .unwrap_or(&session)
+            ))
+        }),
+        Field::Workspace => muted(format!(
+            " · {}",
+            nanocode_tui::format::shorten_home(&app.host.config.workspace)
+        )),
+    }
 }

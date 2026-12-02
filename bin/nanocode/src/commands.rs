@@ -137,7 +137,7 @@ pub const COMMANDS: [(&str, &str, &str); 55] = [
     ("/version", "", "show the installed version"),
     (
         "/statusline",
-        "[context|session|workspace]",
+        "[model|context|tokens|cost|session|workspace]",
         "choose which fields the footer shows, or toggle the one you name",
     ),
     (

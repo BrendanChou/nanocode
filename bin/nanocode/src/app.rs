@@ -328,6 +328,7 @@ pub struct Launch {
     pub runner_events: nanocode_sync::mpsc::UnboundedReceiver<RunnerEvent>,
     pub tab_notice: Option<String>,
     pub last_session: crate::slash::LastSession,
+    pub style: crate::slash::Style,
 }
 
 pub struct App {
@@ -978,6 +979,14 @@ impl App {
         self.transcript.push(CellKind::Notice(level, text.into()));
     }
 
+    pub(crate) fn trace(&mut self, text: impl Into<String>) {
+        if self.theme.traces() {
+            self.notice(NoticeLevel::Info, text);
+        } else {
+            self.flash(text);
+        }
+    }
+
     pub fn flash(&mut self, text: impl Into<String>) {
         self.status = Some((text.into(), Instant::now() + view::STATUS_VISIBLE));
     }
@@ -1415,7 +1424,7 @@ impl App {
                         self.model = model;
                         self.thinking = thinking;
                         self.tier = tier;
-                        self.notice(NoticeLevel::Info, notice);
+                        self.trace(notice);
                     }
                     Err(error) => {
                         self.notice(NoticeLevel::Error, format!("failed to switch: {error}"))
@@ -1520,7 +1529,7 @@ impl App {
         }
         self.refresh_agents();
         self.restore_listeners();
-        self.notice(NoticeLevel::Info, ready.notice);
+        self.trace(ready.notice);
         let unavailable = self.host.runtime.computer_use_unavailable();
         if unavailable.is_some() && unavailable != self.computer_use_notice {
             self.computer_use_notice.clone_from(&unavailable);

@@ -26,7 +26,15 @@ pub(super) fn run(
                 collapsed_diff_lines: DIFF_PREVIEW_LINES,
             }),
             mapper: EventMapper::default(),
-            composer: Composer::new("Ask anything · / for commands", History::new(history)),
+            composer: Composer::new(
+                if launch.style.theme.placeholder() {
+                    "Ask anything · / for commands"
+                } else {
+                    ""
+                },
+                History::new(history),
+            )
+            .bare(!launch.style.theme.markers()),
             queue: Queue::default(),
             turn: TurnState::Idle,
             overlay: None,
@@ -35,7 +43,7 @@ pub(super) fn run(
             quiet: false,
             show_panel: true,
             panel_refresh: false,
-            theme: Theme::default(),
+            theme: launch.style.theme,
             status: None,
             starting: true,
             pending_switch: None,
@@ -100,7 +108,10 @@ pub(super) fn run(
                 .map(|title| crate::naming::Naming::Chosen { title }),
             rewinds: Vec::new(),
             boundary: None,
-            slash: crate::slash::Slash::default(),
+            slash: crate::slash::Slash {
+                statusline: launch.style.statusline,
+                ..crate::slash::Slash::default()
+            },
         };
         if !terminal.options().alternate_screen {
             app.transcript.keep_scrollback();

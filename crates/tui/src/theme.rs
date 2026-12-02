@@ -22,6 +22,10 @@ pub struct Theme {
     mode: ThemeMode,
     light: ThemePalette,
     dark: ThemePalette,
+    markers: bool,
+    turn_stats: bool,
+    placeholder: bool,
+    traces: bool,
     #[serde(skip)]
     system_scheme: ColorScheme,
 }
@@ -39,6 +43,11 @@ struct ThemePalette {
     thinking_high: ThemeColor,
     thinking_xhigh: ThemeColor,
     thinking_max: ThemeColor,
+    tier: ThemeColor,
+    user_background: ThemeColor,
+    tool_background: ThemeColor,
+    tool_success_background: ThemeColor,
+    tool_failure_background: ThemeColor,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -50,6 +59,10 @@ struct ThemeFields {
     mode: ThemeMode,
     light: PaletteFields,
     dark: PaletteFields,
+    markers: Option<bool>,
+    turn_stats: Option<bool>,
+    placeholder: Option<bool>,
+    traces: Option<bool>,
     #[serde(flatten)]
     shared: PaletteFields,
 }
@@ -68,6 +81,11 @@ struct PaletteFields {
     thinking_high: Option<ThemeColor>,
     thinking_xhigh: Option<ThemeColor>,
     thinking_max: Option<ThemeColor>,
+    tier: Option<ThemeColor>,
+    user_background: Option<ThemeColor>,
+    tool_background: Option<ThemeColor>,
+    tool_success_background: Option<ThemeColor>,
+    tool_failure_background: Option<ThemeColor>,
 }
 
 #[derive(Deserialize)]
@@ -83,6 +101,10 @@ impl Default for Theme {
             mode: ThemeMode::Auto,
             light: ThemePalette::light(),
             dark: ThemePalette::dark(),
+            markers: true,
+            turn_stats: true,
+            placeholder: true,
+            traces: true,
             system_scheme: ColorScheme::Dark,
         }
     }
@@ -105,9 +127,20 @@ impl Theme {
         self.mode == ThemeMode::Auto
     }
 
-    pub const fn replace_from_config(&mut self, mut theme: Self) {
-        theme.system_scheme = self.system_scheme;
-        *self = theme;
+    pub const fn markers(&self) -> bool {
+        self.markers
+    }
+
+    pub const fn turn_stats(&self) -> bool {
+        self.turn_stats
+    }
+
+    pub const fn placeholder(&self) -> bool {
+        self.placeholder
+    }
+
+    pub const fn traces(&self) -> bool {
+        self.traces
     }
 
     pub const fn text(&self) -> Color {
@@ -154,6 +187,26 @@ impl Theme {
         self.palette().thinking_max.0
     }
 
+    pub const fn tier(&self) -> Color {
+        self.palette().tier.0
+    }
+
+    pub const fn user_background(&self) -> Color {
+        self.palette().user_background.0
+    }
+
+    pub const fn tool_background(&self) -> Color {
+        self.palette().tool_background.0
+    }
+
+    pub const fn tool_success_background(&self) -> Color {
+        self.palette().tool_success_background.0
+    }
+
+    pub const fn tool_failure_background(&self) -> Color {
+        self.palette().tool_failure_background.0
+    }
+
     const fn palette(&self) -> &ThemePalette {
         match self.mode {
             ThemeMode::Light => &self.light,
@@ -190,8 +243,13 @@ impl ThemePalette {
             thinking_low: ThemeColor(Color::Gray),
             thinking_medium: ThemeColor(Color::Cyan),
             thinking_high: ThemeColor(Color::Yellow),
+            tier: ThemeColor(Color::Yellow),
             thinking_xhigh: ThemeColor(Color::Red),
             thinking_max: ThemeColor(Color::Magenta),
+            user_background: ThemeColor(Color::Reset),
+            tool_background: ThemeColor(Color::Reset),
+            tool_success_background: ThemeColor(Color::Reset),
+            tool_failure_background: ThemeColor(Color::Reset),
         }
     }
 
@@ -206,8 +264,13 @@ impl ThemePalette {
             thinking_low: ThemeColor(Color::DarkGray),
             thinking_medium: ThemeColor(Color::Rgb(0x00, 0x78, 0x78)),
             thinking_high: ThemeColor(Color::Rgb(0x9A, 0x67, 0x00)),
+            tier: ThemeColor(Color::Rgb(0x9A, 0x67, 0x00)),
             thinking_xhigh: ThemeColor(Color::Red),
             thinking_max: ThemeColor(Color::Magenta),
+            user_background: ThemeColor(Color::Reset),
+            tool_background: ThemeColor(Color::Reset),
+            tool_success_background: ThemeColor(Color::Reset),
+            tool_failure_background: ThemeColor(Color::Reset),
         }
     }
 
@@ -223,6 +286,15 @@ impl ThemePalette {
         self.thinking_high = fields.thinking_high.unwrap_or(self.thinking_high);
         self.thinking_xhigh = fields.thinking_xhigh.unwrap_or(self.thinking_xhigh);
         self.thinking_max = fields.thinking_max.unwrap_or(self.thinking_max);
+        self.tier = fields.tier.unwrap_or(self.tier);
+        self.user_background = fields.user_background.unwrap_or(self.user_background);
+        self.tool_background = fields.tool_background.unwrap_or(self.tool_background);
+        self.tool_success_background = fields
+            .tool_success_background
+            .unwrap_or(self.tool_success_background);
+        self.tool_failure_background = fields
+            .tool_failure_background
+            .unwrap_or(self.tool_failure_background);
     }
 }
 
@@ -242,6 +314,10 @@ impl<'de> Deserialize<'de> for Theme {
             mode: fields.mode,
             light,
             dark,
+            markers: fields.markers.unwrap_or(true),
+            turn_stats: fields.turn_stats.unwrap_or(true),
+            placeholder: fields.placeholder.unwrap_or(true),
+            traces: fields.traces.unwrap_or(true),
             system_scheme: ColorScheme::Dark,
         })
     }
