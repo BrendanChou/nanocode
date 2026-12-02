@@ -67,6 +67,12 @@ pub struct Tip {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Opened {
+    pub claimed: Head,
+    pub stored: Result<Head, StoreError>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GateError {
     Fenced { head: Head },
     Uncertain,
@@ -124,6 +130,18 @@ pub trait GateStore: MaybeSend + MaybeSync {
     fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>>;
 
     fn tip<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Option<Tip>, StoreError>>;
+
+    fn open<'a>(
+        &'a self,
+        session: &'a Session,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Opened, StoreError>> {
+        Box::pin(async move {
+            let claimed = self.claim(session).await?;
+            let stored = self.live(session, sink).await;
+            Ok(Opened { claimed, stored })
+        })
+    }
 
     fn append<'a>(
         &'a self,

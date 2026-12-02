@@ -52,6 +52,7 @@ const SESSION: &str = "write_set";
 const FAULT_ODDS: u64 = 4;
 const PROBE_ODDS: u64 = 3;
 const BINARY_ODDS: u64 = 2;
+const LOG_ODDS: u64 = 2;
 const FAULTS: [Fault; 3] = [
     Fault::Uncertain(Side::Before),
     Fault::Uncertain(Side::After),
@@ -191,7 +192,7 @@ impl SimPg {
     }
 
     fn count(&self, operation: &str, statements: usize) {
-        if operation == "mws_gate" {
+        if operation == "mws_gate" || operation == "mws_log_gate" {
             self.calls.gates.fetch_add(1, Ordering::SeqCst);
             self.calls
                 .gate_statements
@@ -245,7 +246,7 @@ impl SimPg {
     ) -> Result<Vec<Vec<Cell>>, StoreError> {
         match operation {
             "mws_days" => Ok(vec![vec![Cell::Int(1)]]),
-            "mws_claim" => match store.claim() {
+            "mws_claim" | "mws_log_claim" => match store.claim() {
                 Ok(head) => Ok(vec![head_row(head)]),
                 Err(Crashed) => Err(self.crashed()),
             },
@@ -265,37 +266,81 @@ impl SimPg {
                 row.push(Cell::Int(last.unwrap_or_default()));
                 Ok(vec![row])
             }
-            "mws_gate" => {
-                let epoch = params.int(1);
-                let seq = params.int(2);
-                let root = params.int(4) == 1;
-                let body = params.bytes(5);
-                let chunks: Vec<Chunk> = params
-                    .bytes_array(6)
+            "mws_log_tip" => {
+                let head = store.head().map_err(|Crashed| self.crashed())?;
+                let Some(head) = head else {
+                    return Ok(Vec::new());
+                };
+                let mut last = None;
+                let mut fork = store.fork();
+                let _ = fork.live(&mut |seq, bytes| {
+                    if seq == head.last {
+                        last = bytes
+                            .len()
+                            .checked_sub(gatelog::CHECK_BYTES)
+                            .and_then(|at| bytes.get(at..))
+                            .map(<[u8]>::to_vec);
+                    }
+                });
+                let mut row = head_row(head);
+                row.push(last.map_or(Cell::Null, Cell::Bytes));
+                Ok(vec![row])
+            }
+            "mws_log_gate" => {
+                let gate = Gate {
+                    epoch: params.int(1),
+                    seq: params.int(2),
+                    root: params.int(3) == 1,
+                    body: params.bytes(4),
+                    hashes: params.bytes_array(5),
+                    bodies: params.bytes_array(6),
+                };
+                let root = u64::from(gate.root);
+                Ok(self
+                    .gate(store, gate)?
                     .into_iter()
-                    .zip(params.bytes_array(7))
-                    .map(|(hash, body)| Chunk {
-                        hash: hash.try_into().expect("a chunk hash"),
-                        body,
+                    .map(|[gates, chunks]| {
+                        let bases = if gates == 1 { root } else { 0 };
+                        vec![Cell::Int(gates), Cell::Int(bases), Cell::Int(chunks)]
                     })
-                    .collect();
-                let written = store.meter().written;
-                match store.append(epoch, seq, root, &body, &chunks) {
-                    Ok(Appended::Durable) => {
-                        Ok(vec![vec![Cell::Int(1), Cell::Int(chunks.len() as u64)]])
-                    }
-                    Ok(Appended::Fenced) => {
-                        self.calls.fenced.fetch_add(1, Ordering::SeqCst);
-                        if store.meter().written != written {
-                            self.calls.fenced_wrote.fetch_add(1, Ordering::SeqCst);
-                        }
-                        Ok(vec![vec![Cell::Int(0), Cell::Int(0)]])
-                    }
-                    Ok(Appended::Uncertain) => Err(StoreError::Backend(
-                        "the connection closed after the gate was sent".to_owned(),
-                    )),
-                    Err(Crashed) => Err(self.crashed()),
+                    .collect())
+            }
+            "mws_log_live" => {
+                let mut gates = Vec::new();
+                let head = store
+                    .live(&mut |seq, bytes| gates.push((seq, bytes.to_vec())))
+                    .map_err(|Crashed| self.crashed())?;
+                if head.epoch == 0 {
+                    return Ok(Vec::new());
                 }
+                let mut first = head_row(head);
+                first.extend([Cell::Null, Cell::Null]);
+                Ok(std::iter::once(first)
+                    .chain(gates.into_iter().map(|(seq, body)| {
+                        vec![
+                            Cell::Null,
+                            Cell::Null,
+                            Cell::Null,
+                            Cell::Int(seq),
+                            Cell::Bytes(body),
+                        ]
+                    }))
+                    .collect())
+            }
+            "mws_gate" => {
+                let gate = Gate {
+                    epoch: params.int(1),
+                    seq: params.int(2),
+                    root: params.int(4) == 1,
+                    body: params.bytes(5),
+                    hashes: params.bytes_array(6),
+                    bodies: params.bytes_array(7),
+                };
+                Ok(self
+                    .gate(store, gate)?
+                    .into_iter()
+                    .map(|[gates, chunks]| vec![Cell::Int(gates), Cell::Int(chunks)])
+                    .collect())
             }
             "mws_live" => {
                 let mut gates = Vec::new();
@@ -324,6 +369,44 @@ impl SimPg {
             other => Err(StoreError::Backend(format!(
                 "the sim Postgres has no {other} statement"
             ))),
+        }
+    }
+}
+
+struct Gate {
+    epoch: u64,
+    seq: u64,
+    root: bool,
+    body: Vec<u8>,
+    hashes: Vec<Vec<u8>>,
+    bodies: Vec<Vec<u8>>,
+}
+
+impl SimPg {
+    fn gate(&self, store: &mut PgStore, gate: Gate) -> Result<Vec<[u64; 2]>, StoreError> {
+        let chunks: Vec<Chunk> = gate
+            .hashes
+            .into_iter()
+            .zip(gate.bodies)
+            .map(|(hash, body)| Chunk {
+                hash: hash.try_into().expect("a chunk hash"),
+                body,
+            })
+            .collect();
+        let written = store.meter().written;
+        match store.append(gate.epoch, gate.seq, gate.root, &gate.body, &chunks) {
+            Ok(Appended::Durable) => Ok(vec![[1, chunks.len() as u64]]),
+            Ok(Appended::Fenced) => {
+                self.calls.fenced.fetch_add(1, Ordering::SeqCst);
+                if store.meter().written != written {
+                    self.calls.fenced_wrote.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(vec![[0, 0]])
+            }
+            Ok(Appended::Uncertain) => Err(StoreError::Backend(
+                "the connection closed after the gate was sent".to_owned(),
+            )),
+            Err(Crashed) => Err(self.crashed()),
         }
     }
 }
@@ -412,6 +495,7 @@ struct RealSql {
     host: Arc<SimPg>,
     gates: gatelog::SqlGates<dyn Sql>,
     binary: bool,
+    log: bool,
     session: gatelog::Session,
     rng: Rng,
     appends: u64,
@@ -432,14 +516,20 @@ impl RealSql {
         } else {
             Arc::clone(&host) as Arc<dyn Sql>
         };
-        let gates = block_on(gatelog::SqlGates::open(sql, 0))
-            .expect("the sim Postgres takes the gate log schema");
+        let log = Rng::derive(seed, "write_set_sql_layout").below(LOG_ODDS) == 0;
+        let gates = if log {
+            block_on(gatelog::SqlGates::log(sql))
+        } else {
+            block_on(gatelog::SqlGates::open(sql, 0))
+        }
+        .expect("the sim Postgres takes the gate log schema");
         let store = host.store.take();
         Self {
             store,
             host,
             gates,
             binary,
+            log,
             session: gatelog::Session::new(SESSION),
             rng: Rng::derive(seed, "write_set_sql"),
             appends: 0,
@@ -706,6 +796,7 @@ pub fn drive(run: &mut Run, workload: &Workload) {
     run.count("sql_probes", store.probes);
     run.count("sql_uncertain", store.resolved);
     run.count("sql_binary", u64::from(store.binary));
+    run.count("sql_log", u64::from(store.log));
     run.count(
         "sql_other_statements",
         store.host.calls.other.load(Ordering::SeqCst),

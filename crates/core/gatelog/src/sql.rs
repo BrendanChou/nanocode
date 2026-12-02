@@ -7,10 +7,10 @@ use nanocode_durability_core::{
 };
 use nanocode_sync::AtomMap;
 
-use crate::formats::FAMILY;
+use crate::formats::{FAMILY, LOG_FAMILY};
 use crate::store::{
-    ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Resolution, Session, Tip, check,
-    resolve,
+    ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Opened, Resolution, Session, Tip,
+    check, resolve,
 };
 use crate::wire::{Encoded, HASH_BYTES, Hash, Kind};
 
@@ -104,7 +104,7 @@ pub(crate) enum Rows {
 }
 
 impl Rows {
-    fn int(self, columns: &[Option<&[u8]>], at: usize) -> Result<i64, StoreError> {
+    pub(crate) fn int(self, columns: &[Option<&[u8]>], at: usize) -> Result<i64, StoreError> {
         let bytes = present(columns, at)?;
         match self {
             Self::Binary => <[u8; 8]>::try_from(bytes)
@@ -117,7 +117,7 @@ impl Rows {
         }
     }
 
-    fn bytes<'c>(
+    pub(crate) fn bytes<'c>(
         self,
         columns: &[Option<&'c [u8]>],
         at: usize,
@@ -133,7 +133,7 @@ impl Rows {
         }
     }
 
-    fn head(self, columns: &[Option<&[u8]>]) -> Result<Head, StoreError> {
+    pub(crate) fn head(self, columns: &[Option<&[u8]>]) -> Result<Head, StoreError> {
         Ok(Head {
             epoch: unsigned(self.int(columns, 0)?),
             last: unsigned(self.int(columns, 1)?),
@@ -151,6 +151,7 @@ pub struct Retire {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Layout {
     Postgres(Rows),
+    Log(Rows),
     Sole(Rows),
     Sqlite(Rows),
 }
@@ -198,21 +199,52 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         })
     }
 
+    pub async fn log(host: Arc<H>) -> Result<Self, StoreError> {
+        if host.dialect() != SqlDialect::Postgres {
+            return Err(invalid(
+                "the append-only gate log layout runs only on Postgres",
+            ));
+        }
+        migrate_format(host.as_ref(), LOG_FAMILY, &crate::log::MIGRATIONS).await?;
+        let rows = if host.binary_rows() {
+            Rows::Binary
+        } else {
+            Rows::Text
+        };
+        Ok(Self {
+            layout: Layout::Log(rows),
+            host,
+            slots: AtomMap::new(),
+        })
+    }
+
+    pub(crate) fn log_rows(&self) -> Result<Rows, StoreError> {
+        match self.layout {
+            Layout::Log(rows) => Ok(rows),
+            Layout::Postgres(_) | Layout::Sole(_) | Layout::Sqlite(_) => Err(invalid(
+                "reclaiming below a base runs only on the append-only gate log layout",
+            )),
+        }
+    }
+
     pub(crate) const fn sole_writer(&self) -> bool {
         matches!(self.layout, Layout::Sole(_))
     }
 
     pub(crate) const fn sqlite_rows(&self) -> Rows {
         match self.layout {
-            Layout::Postgres(rows) | Layout::Sole(rows) | Layout::Sqlite(rows) => rows,
+            Layout::Postgres(rows)
+            | Layout::Log(rows)
+            | Layout::Sole(rows)
+            | Layout::Sqlite(rows) => rows,
         }
     }
 
     fn rows(&self) -> Result<Rows, StoreError> {
         match self.layout {
             Layout::Postgres(rows) => Ok(rows),
-            Layout::Sole(_) | Layout::Sqlite(_) => Err(invalid(
-                "day partitions and their retirement run only on Postgres",
+            Layout::Log(_) | Layout::Sole(_) | Layout::Sqlite(_) => Err(invalid(
+                "day partitions and their retirement run only on the partitioned Postgres layout",
             )),
         }
     }
@@ -267,6 +299,9 @@ impl<H: Sql + ?Sized> SqlGates<H> {
     }
 
     pub async fn forget(&self, session: &Session) -> Result<bool, StoreError> {
+        if let Layout::Log(_) = self.layout {
+            return self.forget_log(session).await;
+        }
         self.ints::<1>(
             SqlAccess::Write,
             "mws_forget",
@@ -612,6 +647,7 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         Box::pin(async move {
             match self.layout {
                 Layout::Postgres(_) => self.claim_now(session).await,
+                Layout::Log(_) => self.claim_log(session).await,
                 Layout::Sole(_) | Layout::Sqlite(_) => self.claim_sqlite(session).await,
             }
         })
@@ -621,8 +657,24 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         Box::pin(async move {
             match self.layout {
                 Layout::Postgres(_) => self.tip_now(session).await,
+                Layout::Log(_) => self.tip_log(session).await,
                 Layout::Sole(_) | Layout::Sqlite(_) => self.tip_sqlite(session).await,
             }
+        })
+    }
+
+    fn open<'a>(
+        &'a self,
+        session: &'a Session,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Opened, StoreError>> {
+        Box::pin(async move {
+            if let Layout::Log(_) = self.layout {
+                return self.open_log(session, sink).await;
+            }
+            let claimed = self.claim(session).await?;
+            let stored = self.live(session, sink).await;
+            Ok(Opened { claimed, stored })
         })
     }
 
@@ -635,6 +687,7 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         Box::pin(async move {
             match self.layout {
                 Layout::Postgres(_) => self.append_now(session, head, gate).await,
+                Layout::Log(_) => self.append_log(session, head, gate).await,
                 Layout::Sole(_) | Layout::Sqlite(_) => {
                     self.append_sqlite(session, head, gate).await
                 }
@@ -650,6 +703,7 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         Box::pin(async move {
             match self.layout {
                 Layout::Postgres(_) => self.live_now(session, sink).await,
+                Layout::Log(_) => self.live_log(session, sink).await,
                 Layout::Sole(_) | Layout::Sqlite(_) => self.live_sqlite(session, sink).await,
             }
         })
@@ -664,6 +718,7 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         Box::pin(async move {
             match self.layout {
                 Layout::Postgres(_) => self.chunks_now(session, keys, sink).await,
+                Layout::Log(_) => self.chunks_log(session, keys, sink).await,
                 Layout::Sole(_) | Layout::Sqlite(_) => {
                     self.chunks_sqlite(session, keys, sink).await
                 }
@@ -678,6 +733,7 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         Box::pin(async move {
             match self.layout {
                 Layout::Postgres(_) => self.template_now(digest).await,
+                Layout::Log(_) => self.template_log(digest).await,
                 Layout::Sole(_) | Layout::Sqlite(_) => self.template_sqlite(digest).await,
             }
         })
@@ -691,6 +747,7 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         Box::pin(async move {
             match self.layout {
                 Layout::Postgres(_) => self.put_template_now(digest, body).await,
+                Layout::Log(_) => self.put_template_log(digest, body).await,
                 Layout::Sole(_) | Layout::Sqlite(_) => self.put_template_sqlite(digest, body).await,
             }
         })

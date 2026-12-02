@@ -5,6 +5,7 @@ mod content;
 mod dictionary;
 mod gate;
 mod live;
+mod log;
 mod memory;
 mod shard;
 mod sql;
@@ -24,12 +25,13 @@ pub use gate::{
     WriterError, key,
 };
 pub use live::{GateMeta, LiveContext, LiveEntry, LiveError, Resume};
+pub use log::Reclaimed;
 pub use memory::{Fault, MemoryGates, Meter, Reads};
 pub use shard::{Flushed, PackStore, ShardGates, ShardPolicy, Spilled};
 pub use sql::{Retire, SqlGates};
 pub use store::{
-    ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Resolution, Session, Tip, check,
-    resolve,
+    ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Opened, Resolution, Session, Tip,
+    check, resolve,
 };
 pub use wire::{
     Block, CHECK_BYTES, CHUNK_ENVELOPE, ChunkRef, ChunkRow, ClientId, Content, Decoded,

@@ -4,8 +4,8 @@ use std::sync::Arc;
 use nanocode_durability_core::StoreError;
 use nanocode_gatelog::{
     Accepted, Block, Call, ChunkKey, ChunkSink, ClientId, Codec, Committed, Content, Encoded,
-    GateError, GateStore, Hash, Head, InputClass, Key, Kind, LiveContext, LiveError, Outcome,
-    Resolution, Resume, Session, Status, ValueKind, Writer, WriterError, resolve,
+    GateError, GateStore, Hash, Head, InputClass, Key, Kind, LiveContext, LiveError, Opened,
+    Outcome, Resolution, Resume, Session, Status, ValueKind, Writer, WriterError, resolve,
 };
 use nanocode_workspace_fs::Digest;
 
@@ -100,9 +100,8 @@ impl GateSession {
         session: Session,
         policy: Policy,
     ) -> Result<Self, GatesError> {
-        let claimed = store.claim(&session).await?;
         let mut resume = Resume::new(session.key());
-        let stored = store.live(&session, &mut resume).await;
+        let Opened { claimed, stored } = store.open(&session, &mut resume).await?;
         let stored = match stored {
             Ok(head) => head,
             Err(error) => {
