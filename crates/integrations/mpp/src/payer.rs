@@ -31,6 +31,7 @@ struct AccountsSession {
 #[derive(Clone, Default)]
 struct SessionSettings {
     default_deposit: Option<u128>,
+    max_deposit: Option<u128>,
     top_up_amount: Option<u128>,
     fee_token: Option<Address>,
     prepaid_requests: Option<u32>,
@@ -100,6 +101,11 @@ impl Payer {
 
     pub const fn with_session_default_deposit(mut self, amount: u128) -> Self {
         self.settings.default_deposit = Some(amount);
+        self
+    }
+
+    pub const fn with_session_max_deposit(mut self, amount: u128) -> Self {
+        self.settings.max_deposit = Some(amount);
         self
     }
 
@@ -220,6 +226,9 @@ impl Payer {
         let mut provider = self.session_provider(session.store.clone())?;
         if let Some(amount) = settings.default_deposit {
             provider = provider.with_default_deposit(amount);
+        }
+        if let Some(amount) = settings.max_deposit {
+            provider = provider.with_max_deposit(amount);
         }
         if let Some(amount) = settings.top_up_amount {
             provider = provider.with_top_up_amount(amount);
@@ -381,6 +390,23 @@ impl Payer {
     }
 }
 
+impl Payer {
+    pub fn select_for_currency<'a>(
+        challenges: &[&'a Challenge],
+        preferred: Option<Address>,
+    ) -> Option<&'a Challenge> {
+        let first = challenges.first().copied()?;
+        let Some(currency) = preferred else {
+            return Some(first);
+        };
+        challenges
+            .iter()
+            .copied()
+            .find(|challenge| funded(challenge, currency))
+            .or(Some(first))
+    }
+}
+
 fn funded(challenge: &Challenge, currency: Address) -> bool {
     challenge.method == METHOD_NAME && charge::funded_by(challenge, currency)
 }
@@ -392,15 +418,7 @@ impl PaymentProvider for Payer {
     }
 
     fn select_challenge<'a>(&self, challenges: &[&'a Challenge]) -> Option<&'a Challenge> {
-        let first = challenges.first().copied()?;
-        let Some(currency) = self.preferred_currency else {
-            return Some(first);
-        };
-        challenges
-            .iter()
-            .copied()
-            .find(|challenge| funded(challenge, currency))
-            .or(Some(first))
+        Self::select_for_currency(challenges, self.preferred_currency)
     }
 
     async fn pay_with_context(
@@ -445,6 +463,7 @@ impl PaymentProvider for Payer {
     }
 
     fn abandon_payment(&self, challenge: &Challenge, credential: &Credential) {
+        self.forget_funding(challenge);
         if challenge.intent == INTENT_SESSION
             && let Ok(provider) = self.session_provider_holding(challenge, credential)
         {

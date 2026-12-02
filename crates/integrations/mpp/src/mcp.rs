@@ -264,6 +264,7 @@ impl<P: PaymentProvider> McpPayment<P> {
                         candidate.id != challenge.id
                             || candidate.method != challenge.method
                             || candidate.intent != challenge.intent
+                            || candidate.request != challenge.request
                     });
                 }
             }

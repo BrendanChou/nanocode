@@ -1,4 +1,5 @@
 use super::*;
+use crate::flow::{self, Selection};
 use crate::provider::Boxed;
 
 #[inline(never)]
@@ -121,13 +122,19 @@ pub(super) fn preconnect<'a>(
 ) -> Boxed<'a, Result<(), Fault>> {
     Box::pin(async move {
         let challenges = this.probe(client, url, body.clone(), None).await?;
-        let candidates: Vec<&Challenge> = challenges.iter().collect();
-        let Some(challenge) = this
-            .select_challenge(&candidates)
-            .filter(|challenge| challenge.intent == INTENT_SESSION)
-        else {
+        let ranking = this.accept_payment_header();
+        let Selection::Chosen(challenge) = flow::select(
+            &challenges,
+            ranking.as_deref(),
+            |challenge| this.supports(&challenge.method, &challenge.intent),
+            |candidates| this.select_challenge(candidates),
+        ) else {
             return Ok(());
         };
+        if challenge.intent != INTENT_SESSION {
+            return Ok(());
+        }
+        let challenge = &challenge;
         let session = this.session_provider_for(challenge, Some(url))?;
         session.bind_origin(url)?;
         if !session.restore(challenge).await? {

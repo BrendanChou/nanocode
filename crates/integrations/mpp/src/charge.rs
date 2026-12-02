@@ -338,6 +338,9 @@ pub(crate) fn proof_source(address: Address, chain_id: u64) -> String {
 
 fn machine_route(chain_id: u64, currency: Address, transfers: &[Transfer]) -> Option<[Call; 2]> {
     let token = tx::machine_token(chain_id)?;
+    if currency == token {
+        return None;
+    }
     let swapper = tx::machine_swapper(chain_id)?;
     let transfer = match transfers {
         [transfer] if transfer.memo.is_some() => transfer,
@@ -1030,7 +1033,7 @@ async fn resolve_fee_token(
     if let Some(token) = explicit {
         return token;
     }
-    if fee_payer || !machine_token {
+    if fee_payer || (!machine_token && can_pay_fees(currency)) {
         return currency;
     }
     let mut candidates: Vec<Address> = Vec::new();
@@ -1271,7 +1274,8 @@ pub(crate) fn funded_by(challenge: &Challenge, currency: Address) -> bool {
             .is_ok_and(|request| {
                 request.currency.parse::<Address>().ok() == Some(currency)
                     || (request.machine_token_enabled()
-                        && request.chain_id().and_then(tx::machine_token) == Some(currency))
+                        && tx::machine_token(request.chain_id().unwrap_or(CHAIN_ID))
+                            == Some(currency))
             }),
         INTENT_SESSION => {
             challenge

@@ -69,22 +69,57 @@ pub struct SessionSpend {
 }
 
 #[derive(Clone, Debug, Default)]
-struct SpendLedger {
+pub(crate) struct SpendLedger {
     channels: HashMap<String, u128>,
     spent: u128,
     last: Option<u128>,
 }
 
 impl SpendLedger {
-    fn record(&mut self, channel_id: &str, spent: u128, quoted: Option<u128>) -> u128 {
+    pub(crate) fn record(
+        &mut self,
+        channel_id: &str,
+        spent: u128,
+        quoted: Option<u128>,
+        fresh: bool,
+    ) -> u128 {
+        if super::sim::mutated(super::sim::Mutation::SpendBooksQuoted) {
+            let cost = match self.channels.get(channel_id) {
+                Some(previous) => spent.saturating_sub(*previous),
+                None => quoted.unwrap_or_default(),
+            };
+            self.channels.insert(channel_id.to_owned(), spent);
+            self.spent += cost;
+            self.last = Some(cost);
+            return cost;
+        }
         let cost = match self.channels.get(channel_id) {
-            Some(previous) => spent.saturating_sub(*previous),
-            None => quoted.unwrap_or_default(),
+            Some(previous) => {
+                let cost = spent.saturating_sub(*previous);
+                let watermark = (*previous).max(spent);
+                self.channels.insert(channel_id.to_owned(), watermark);
+                cost
+            }
+            None if fresh => {
+                self.channels.insert(channel_id.to_owned(), spent);
+                spent
+            }
+            None => {
+                self.channels.insert(channel_id.to_owned(), spent);
+                quoted.map_or(spent, |quoted| quoted.min(spent))
+            }
         };
-        self.channels.insert(channel_id.to_owned(), spent);
         self.spent += cost;
         self.last = Some(cost);
         cost
+    }
+
+    pub(crate) const fn total(&self) -> u128 {
+        self.spent
+    }
+
+    pub(crate) const fn last(&self) -> Option<u128> {
+        self.last
     }
 
     fn update(&mut self, channel_id: &str, spent: u128) -> Option<i128> {
@@ -191,9 +226,11 @@ enum TopUpRoute<'a> {
     },
 }
 
+#[derive(Default)]
 struct Shared {
     channels: Atom<HashMap<String, ChannelEntry>>,
     channel_keys: Atom<HashMap<String, String>>,
+    channel_challenges: Atom<HashMap<String, Challenge>>,
     pending_opens: Atom<HashMap<String, PendingOpen>>,
     last_challenge: Atom<Option<Challenge>>,
     funding: Atom<HashMap<String, Arc<Signal>>>,
@@ -205,24 +242,6 @@ struct Shared {
     origin: Atom<Option<String>>,
 }
 
-impl Default for Shared {
-    fn default() -> Self {
-        Self {
-            channels: Atom::default(),
-            channel_keys: Atom::default(),
-            pending_opens: Atom::default(),
-            last_challenge: Atom::default(),
-            funding: Atom::default(),
-            issued: Atom::default(),
-            prepaid: Atom::default(),
-            topping_up: Atom::default(),
-            spend: Atom::default(),
-            uncertain_top_ups: Atom::default(),
-            origin: Atom::default(),
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct SessionProvider {
     signer: PrimitiveSigner,
@@ -230,6 +249,7 @@ pub struct SessionProvider {
     authorized_signer: Option<Address>,
     signing_mode: TempoSigningMode,
     default_deposit: Option<u128>,
+    max_deposit: Option<u128>,
     top_up_amount: Option<u128>,
     autoswap: Option<AutoswapConfig>,
     fee_token: Option<Address>,
@@ -314,10 +334,108 @@ fn build_credential(
     ))
 }
 
-fn session_challenge(response: &nanocode_http::Response) -> Option<Challenge> {
-    protocol::response_challenges(response.headers())
-        .into_iter()
-        .find(|challenge| challenge.method == METHOD_NAME && challenge.intent == INTENT_SESSION)
+fn challenge_channel_key(challenge: &Challenge) -> Result<(String, u64), Fault> {
+    let chain_id = resolve_chain_id(challenge);
+    let escrow = resolve_escrow(challenge, chain_id)?;
+    let request = session_request(challenge)?;
+    let (payee, _, currency) = SessionProvider::payment_route(&request)?;
+    Ok((
+        SessionProvider::scope_key(payee, currency, escrow, chain_id),
+        chain_id,
+    ))
+}
+
+pub(crate) fn select_session_challenge(
+    challenges: &[Challenge],
+    expected_key: &str,
+    expected_chain_id: u64,
+) -> Option<Challenge> {
+    let session_offers: Vec<&Challenge> = challenges
+        .iter()
+        .filter(|challenge| challenge.method == METHOD_NAME && challenge.intent == INTENT_SESSION)
+        .collect();
+    if !super::sim::mutated(super::sim::Mutation::RefreshPicksFirstOffer)
+        && let Some(matched) = session_offers.iter().copied().find(|challenge| {
+            challenge_channel_key(challenge)
+                .is_ok_and(|(key, chain_id)| key == expected_key && chain_id == expected_chain_id)
+        })
+    {
+        return Some(matched.clone());
+    }
+    session_offers.first().copied().cloned()
+}
+
+pub(crate) fn cap_deposit_amount(
+    amount: u128,
+    max_deposit: Option<u128>,
+    key_limit: Option<u128>,
+) -> u128 {
+    if super::sim::mutated(super::sim::Mutation::DepositIgnoresCap) {
+        return amount;
+    }
+    let amount = match max_deposit {
+        Some(cap) => amount.min(cap),
+        None => amount,
+    };
+    match key_limit {
+        Some(limit) => amount.min(limit),
+        None => amount,
+    }
+}
+
+pub(crate) fn resolve_deposit_amount(
+    suggested: Option<&str>,
+    default_deposit: Option<u128>,
+    max_deposit: Option<u128>,
+    key_limit: Option<u128>,
+) -> Result<u128, Fault> {
+    let suggested = suggested.and_then(|text| text.parse::<u128>().ok());
+    let chosen = suggested.or(default_deposit).or(max_deposit).ok_or_else(|| {
+        Fault::config(
+            "No deposit amount available. Set \x60default_deposit\x60, \x60max_deposit\x60, or ensure the server challenge includes \x60suggestedDeposit\x60.",
+        )
+    })?;
+    Ok(cap_deposit_amount(chosen, max_deposit, key_limit))
+}
+
+pub(crate) fn compute_required_top_up(
+    required: u128,
+    deposit: u128,
+    suggested: Option<&str>,
+    top_up_amount: Option<u128>,
+    max_deposit: Option<u128>,
+    key_limit: Option<u128>,
+) -> Result<Option<(u128, u128)>, Fault> {
+    let Some(shortfall) = required
+        .checked_sub(deposit)
+        .filter(|shortfall| *shortfall > 0)
+    else {
+        return Ok(None);
+    };
+    let suggested = suggested
+        .map(str::parse::<u128>)
+        .transpose()
+        .map_err(|error| Fault::config(format!("invalid suggestedDeposit: {error}")))?
+        .unwrap_or_default();
+    if !super::sim::mutated(super::sim::Mutation::DepositIgnoresCap)
+        && let Some(max) = max_deposit
+        && shortfall > max
+    {
+        return Err(Fault::config(format!(
+            "required top-up {shortfall} exceeds max_deposit {max}"
+        )));
+    }
+    let raw_chunk = top_up_amount
+        .unwrap_or_default()
+        .max(suggested)
+        .max(required)
+        .max(shortfall);
+    let chunk = cap_deposit_amount(raw_chunk, max_deposit, key_limit).max(shortfall);
+    let floor = match super::sim::mutated(super::sim::Mutation::DepositIgnoresCap) {
+        true => shortfall.max(top_up_amount.unwrap_or(suggested)),
+        false => shortfall,
+    };
+    Ok(Some((chunk, floor)))
 }
 
 fn response_receipt(response: &nanocode_http::Response) -> Option<Receipt> {
@@ -397,6 +515,7 @@ impl SessionProvider {
             authorized_signer: None,
             signing_mode: TempoSigningMode::Direct,
             default_deposit: None,
+            max_deposit: None,
             top_up_amount: None,
             autoswap: None,
             fee_token: None,
@@ -430,6 +549,11 @@ impl SessionProvider {
 
     pub(crate) const fn with_default_deposit(mut self, amount: u128) -> Self {
         self.default_deposit = Some(amount);
+        self
+    }
+
+    pub(crate) const fn with_max_deposit(mut self, amount: u128) -> Self {
+        self.max_deposit = Some(amount);
         self
     }
 
@@ -643,27 +767,40 @@ impl SessionProvider {
         })
     }
 
+    fn key_token_limit(&self, currency: Address) -> Option<u128> {
+        let TempoSigningMode::Keychain {
+            key_authorization: Some(authorization),
+            ..
+        } = &self.signing_mode
+        else {
+            return None;
+        };
+        authorization
+            .authorization
+            .limits
+            .as_deref()?
+            .iter()
+            .filter(|limit| limit.token == currency)
+            .filter_map(|limit| limit.limit.to_u128())
+            .min()
+    }
+
     fn required_top_up(
         &self,
         required: u128,
         deposit: u128,
         suggested: Option<&str>,
+        currency: Address,
     ) -> Result<Option<TopUpSize>, Fault> {
-        let Some(shortfall) = required
-            .checked_sub(deposit)
-            .filter(|shortfall| *shortfall > 0)
-        else {
-            return Ok(None);
-        };
-        let suggested = suggested
-            .map(str::parse::<u128>)
-            .transpose()
-            .map_err(|error| Fault::config(format!("invalid suggestedDeposit: {error}")))?
-            .unwrap_or_default();
-        Ok(Some(TopUpSize {
-            chunk: self.top_up_chunk(suggested, required).max(shortfall),
-            floor: shortfall.max(self.top_up_amount.unwrap_or(suggested)),
-        }))
+        compute_required_top_up(
+            required,
+            deposit,
+            suggested,
+            self.top_up_amount,
+            self.max_deposit,
+            self.key_token_limit(currency),
+        )
+        .map(|sized| sized.map(|(chunk, floor)| TopUpSize { chunk, floor }))
     }
 
     fn top_up_chunk(&self, suggested: u128, spent: u128) -> u128 {
@@ -814,8 +951,24 @@ impl SessionProvider {
             .channel_keys
             .update(|keys| keys.remove(channel_id).map(drop));
         self.shared
+            .channel_challenges
+            .update(|challenges| challenges.remove(key).map(drop));
+        self.shared
             .channels
             .update(|channels| channels.remove(key).map(drop));
+        self.clear_prepaid_channel(channel_id);
+    }
+
+    fn clear_prepaid_channel(&self, channel_id: &str) {
+        self.shared.prepaid.update(|prepaid| {
+            prepaid.retain(|_, voucher| voucher.channel_id != channel_id);
+        });
+    }
+
+    fn channel_challenge(&self, key: &str) -> Option<Challenge> {
+        self.shared
+            .channel_challenges
+            .read(|challenges| challenges.get(key).cloned())
     }
 
     fn pending_open(&self, channel_id: &str) -> Option<PendingOpen> {
@@ -1070,11 +1223,7 @@ impl SessionProvider {
     }
 
     fn expected_channel_key(&self, challenge: &Challenge) -> Result<(String, u64), Fault> {
-        let chain_id = resolve_chain_id(challenge);
-        let escrow = resolve_escrow(challenge, chain_id)?;
-        let request = session_request(challenge)?;
-        let (payee, _, currency) = Self::payment_route(&request)?;
-        Ok((Self::scope_key(payee, currency, escrow, chain_id), chain_id))
+        challenge_channel_key(challenge)
     }
 
     fn scope(
@@ -1226,10 +1375,22 @@ impl SessionProvider {
             .ok()
             .and_then(|request| request.suggested_deposit?.parse::<u128>().ok())
             .unwrap_or_default();
-        let size = TopUpSize {
-            chunk: self.top_up_chunk(suggested, entry.cumulative_amount),
-            floor: amount,
-        };
+        let key_limit = entry
+            .descriptor
+            .token
+            .parse::<Address>()
+            .ok()
+            .and_then(|currency| self.key_token_limit(currency));
+        let chunk = cap_deposit_amount(
+            self.top_up_chunk(suggested, entry.cumulative_amount),
+            self.max_deposit,
+            key_limit,
+        );
+        if chunk == 0 {
+            return;
+        }
+        let floor = cap_deposit_amount(amount, self.max_deposit, key_limit).min(chunk);
+        let size = TopUpSize { chunk, floor };
         let reserve = price.saturating_mul(u128::from(self.prepaid_requests) + 1);
         if entry.deposit.saturating_sub(entry.cumulative_amount) >= reserve {
             return;
@@ -1908,6 +2069,11 @@ impl SessionProvider {
         let state = read_channel_state(&self.rpc, &entry.channel_id, None).await?;
         entry.deposit = entry.deposit.max(state.deposit);
         let mut headers = management_headers(headers);
+        if !headers.contains_key(protocol::ACCEPT_PAYMENT_HEADER)
+            && let Ok(value) = HeaderValue::from_str(SESSION_ACCEPT_PAYMENT)
+        {
+            headers.insert(protocol::ACCEPT_PAYMENT_HEADER, value);
+        }
         let new_deposit = entry
             .deposit
             .checked_add(additional)
@@ -1946,7 +2112,8 @@ impl SessionProvider {
             )
             .await?;
         if response.status() == nanocode_http::StatusCode::PAYMENT_REQUIRED
-            && let Some(fresh) = session_challenge(&response)
+            && let Some(fresh) =
+                self.session_challenge_for(&response, &prepared.key, prepared.chain_id)
         {
             let (fresh_key, fresh_chain_id) = self.expected_channel_key(&fresh)?;
             if fresh_key != prepared.key || fresh_chain_id != prepared.chain_id {
@@ -1983,6 +2150,15 @@ impl SessionProvider {
         let receipt = response_receipt(&response);
         if !status.is_success() {
             let body = self.management_body(response).await;
+            if status.is_server_error() {
+                let id = prepared.channel_id;
+                self.shared
+                    .uncertain_top_ups
+                    .update(|uncertain| uncertain.insert(id));
+                return Err(Fault::SessionOutcomeUnknown {
+                    context: format!("top-up POST returned {status}: {body}"),
+                });
+            }
             return Err(Fault::http(format!(
                 "top-up POST returned {status}: {body}"
             )));
@@ -2012,7 +2188,7 @@ impl SessionProvider {
         Ok(())
     }
 
-    fn close_credential_for_challenge(
+    async fn close_credential_for_challenge(
         &self,
         challenge: &Challenge,
         channel_id: &str,
@@ -2024,13 +2200,14 @@ impl SessionProvider {
         if key != expected_key {
             return Err(Fault::config("channel does not match active session"));
         }
-        let entry = self
+        let mut entry = self
             .channel(&key)
             .filter(|entry| entry.opened)
             .ok_or_else(|| Fault::config("channel not found"))?;
         if entry.chain_id != expected_chain_id || entry.id() != channel_id {
             return Err(Fault::config("channel does not match active session"));
         }
+        self.merge_stored_channel(&key, &mut entry).await?;
         if !is_precompile_escrow(entry.escrow_contract) {
             return Err(Self::legacy_unsupported());
         }
@@ -2081,10 +2258,13 @@ impl SessionProvider {
         context: &str,
     ) -> Result<nanocode_http::Response, Fault> {
         ensure_redirect_safe_credential_header(challenge)?;
-        let request = client.post(url).header(
-            credential_header_name(challenge),
-            credential.authorization()?,
-        );
+        let request = client
+            .post(url)
+            .header(protocol::ACCEPT_PAYMENT_HEADER, SESSION_ACCEPT_PAYMENT)
+            .header(
+                credential_header_name(challenge),
+                credential.authorization()?,
+            );
         with_management_timeout(self.management_timeout, context, async {
             request
                 .send()
@@ -2095,9 +2275,24 @@ impl SessionProvider {
         .await
     }
 
-    fn refreshed_challenge(response: &nanocode_http::Response) -> Option<Challenge> {
+    fn session_challenge_for(
+        &self,
+        response: &nanocode_http::Response,
+        expected_key: &str,
+        expected_chain_id: u64,
+    ) -> Option<Challenge> {
+        let challenges = protocol::response_challenges(response.headers());
+        select_session_challenge(&challenges, expected_key, expected_chain_id)
+    }
+
+    fn refreshed_challenge_for(
+        &self,
+        response: &nanocode_http::Response,
+        expected_key: &str,
+        expected_chain_id: u64,
+    ) -> Option<Challenge> {
         (response.status() == nanocode_http::StatusCode::PAYMENT_REQUIRED)
-            .then(|| session_challenge(response))
+            .then(|| self.session_challenge_for(response, expected_key, expected_chain_id))
             .flatten()
     }
 
@@ -2124,7 +2319,8 @@ impl SessionProvider {
         let mut response = self
             .post_credential(client, url, &challenge, &credential, "voucher POST failed")
             .await?;
-        let refreshed = Self::refreshed_challenge(&response);
+        let (expected_key, expected_chain_id) = self.expected_channel_key(&challenge)?;
+        let refreshed = self.refreshed_challenge_for(&response, &expected_key, expected_chain_id);
         if let Some(refreshed) = &refreshed {
             ensure_redirect_safe_credential_header(refreshed)?;
             let credential = self
@@ -2141,7 +2337,12 @@ impl SessionProvider {
             )));
         }
         if let Some(refreshed) = refreshed {
-            self.shared.last_challenge.set(Some(refreshed));
+            self.shared.last_challenge.set(Some(refreshed.clone()));
+            self.shared.channel_challenges.update(|challenges| {
+                challenges
+                    .insert(expected_key.clone(), refreshed.clone())
+                    .map(drop)
+            });
         }
         Ok(())
     }
@@ -2206,6 +2407,8 @@ impl SessionProvider {
     }
 
     async fn forget_closed_channel(&self, entry: &ChannelEntry, key: &str) -> Result<(), Fault> {
+        let id = entry.id();
+        self.clear_prepaid_channel(&id);
         if !is_precompile_escrow(entry.escrow_contract) {
             return Ok(());
         }
@@ -2216,19 +2419,24 @@ impl SessionProvider {
             return Ok(());
         }
         self.store_delete(&Self::stored_entry(entry).key()).await?;
+        self.forget(key, &id);
+        let channel_id = entry.channel_id;
         self.shared
-            .channels
-            .update(|channels| channels.remove(key).map(drop));
+            .uncertain_top_ups
+            .update(|uncertain| uncertain.remove(&channel_id));
+        self.shared
+            .spend
+            .update(|ledger| ledger.channels.remove(&id).map(drop));
         Ok(())
     }
 
-    fn resolve_deposit(&self, suggested: Option<&str>) -> Result<u128, Fault> {
-        let suggested = suggested.and_then(|text| text.parse::<u128>().ok());
-        suggested.or(self.default_deposit).ok_or_else(|| {
-            Fault::config(
-                "No deposit amount available. Set \x60default_deposit\x60, \x60max_deposit\x60, or ensure the server challenge includes \x60suggestedDeposit\x60.",
-            )
-        })
+    fn resolve_deposit(&self, suggested: Option<&str>, currency: Address) -> Result<u128, Fault> {
+        resolve_deposit_amount(
+            suggested,
+            self.default_deposit,
+            self.max_deposit,
+            self.key_token_limit(currency),
+        )
     }
 
     async fn fund(&self, key: &str, challenge: &Challenge) -> Result<Option<Funding>, Fault> {
@@ -2271,8 +2479,12 @@ impl SessionProvider {
         top_up: Option<TopUpRoute<'_>>,
     ) -> Result<Credential, Fault> {
         validate_for_session(challenge)?;
-        self.expected_channel_key(challenge)?;
+        let (key, _) = self.expected_channel_key(challenge)?;
         let credential = self.payment_credential_inner(challenge, top_up).await?;
+        self.shared.last_challenge.set(Some(challenge.clone()));
+        self.shared
+            .channel_challenges
+            .update(|challenges| challenges.insert(key.clone(), challenge.clone()).map(drop));
         let payment = Arc::new(IssuedPayment {
             channel_id: SessionCredentialPayload::channel_id(&credential.payload),
         });
@@ -2357,8 +2569,10 @@ impl SessionProvider {
 
     async fn pending_retry(
         &self,
-        entry: &ChannelEntry,
+        key: &str,
+        entry: &mut ChannelEntry,
         includes_request: bool,
+        amount: u128,
     ) -> Result<Option<SessionCredentialPayload>, Fault> {
         let id = entry.id();
         let mut pending = self.is_pending_open(&id);
@@ -2380,11 +2594,46 @@ impl SessionProvider {
         if !pending {
             return Ok(None);
         }
-        let payload = self
+        let Some(mut payload) = self
             .pending_open(&id)
             .and_then(|pending| pending.payload)
-            .map(|(payload, _)| payload);
-        Ok(payload)
+            .map(|(payload, _)| payload)
+        else {
+            return Ok(None);
+        };
+        if amount > entry.cumulative_amount {
+            if amount > entry.deposit {
+                return Err(Fault::SessionOutcomeUnknown {
+                    context: "pending channel open deposit is below request amount".into(),
+                });
+            }
+            if let SessionCredentialPayload::Open {
+                cumulative_amount,
+                signature,
+                ..
+            } = &mut payload
+            {
+                let voucher = voucher_signing_hash(
+                    &entry.channel_id,
+                    amount,
+                    TIP20_CHANNEL_RESERVE_ADDRESS,
+                    entry.chain_id,
+                )?;
+                *cumulative_amount = amount.to_string();
+                *signature = self.sign(&voucher, "precompile voucher")?;
+                entry.cumulative_amount = amount;
+                self.persist_channel(entry).await?;
+                self.insert_signed_entry(key, entry);
+                self.shared.pending_opens.update(|opens| {
+                    if let Some(open) = opens.get_mut(&id)
+                        && let Some((stored, _)) = open.payload.as_mut()
+                    {
+                        *stored = payload.clone();
+                    }
+                });
+            }
+        }
+        Ok(Some(payload))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2400,7 +2649,10 @@ impl SessionProvider {
         top_up: Option<TopUpRoute<'_>>,
     ) -> Result<Credential, Fault> {
         let payer = self.payer();
-        if let Some(payload) = self.pending_retry(&entry, includes_request).await? {
+        if let Some(payload) = self
+            .pending_retry(key, &mut entry, includes_request, amount)
+            .await?
+        {
             return build_credential(challenge, &payload, chain_id, payer);
         }
         let pending = self.is_pending_open(&entry.id());
@@ -2467,6 +2719,11 @@ impl SessionProvider {
                 entry.cumulative_amount,
                 entry.deposit,
                 request.suggested_deposit.as_deref(),
+                entry
+                    .descriptor
+                    .token
+                    .parse::<Address>()
+                    .map_err(|error| Fault::config(format!("invalid descriptor token: {error}")))?,
             )?
             .ok_or_else(|| Fault::config("session top-up amount underflowed"))?;
         let channel_id = entry.id();
@@ -2497,7 +2754,6 @@ impl SessionProvider {
         top_up: Option<TopUpRoute<'_>>,
     ) -> Result<Credential, Fault> {
         validate_for_session(challenge)?;
-        self.shared.last_challenge.set(Some(challenge.clone()));
         let chain_id = resolve_chain_id(challenge);
         let escrow = resolve_escrow(challenge, chain_id)?;
         let request = session_request(challenge)?;
@@ -2508,8 +2764,29 @@ impl SessionProvider {
         }
         let key = Self::scope_key(payee, currency, escrow, chain_id);
         let scope = self.scope(payee, operator, currency, escrow, chain_id);
+        let funding = loop {
+            let existing = self.existing_channel(&key, scope, &request, amount).await?;
+            if let Some((entry, includes_request)) = existing.filter(|(entry, _)| entry.opened) {
+                return self
+                    .pay_existing(
+                        challenge,
+                        &key,
+                        entry,
+                        includes_request,
+                        &request,
+                        amount,
+                        chain_id,
+                        top_up,
+                    )
+                    .await;
+            }
+            if let Some(funding) = self.fund(&key, challenge).await? {
+                break funding;
+            }
+        };
         let existing = self.existing_channel(&key, scope, &request, amount).await?;
         if let Some((entry, includes_request)) = existing.filter(|(entry, _)| entry.opened) {
+            drop(funding);
             return self
                 .pay_existing(
                     challenge,
@@ -2523,7 +2800,7 @@ impl SessionProvider {
                 )
                 .await;
         }
-        let deposit = self.resolve_deposit(request.suggested_deposit.as_deref())?;
+        let deposit = self.resolve_deposit(request.suggested_deposit.as_deref(), currency)?;
         if deposit < amount {
             return Err(Fault::config(format!(
                 "opening deposit {deposit} below request amount {amount}"
@@ -2561,6 +2838,7 @@ impl SessionProvider {
             return Err(error);
         }
         self.track(&key, &entry);
+        drop(funding);
         build_credential(challenge, &payload, chain_id, payer)
     }
 
@@ -2719,18 +2997,17 @@ impl SessionProvider {
             .decode::<SessionRequest>()
             .ok()
             .and_then(|request| request.parse_amount().ok());
+        let fresh = self.is_pending_open(&channel_id);
         let cost = self
             .shared
             .spend
-            .update(|ledger| ledger.record(&channel_id, spent, quoted));
+            .update(|ledger| ledger.record(&channel_id, spent, quoted, fresh));
         if let Ok(runtime) = nanocode_platform::Handle::try_current() {
             let provider = self.clone();
             let id = channel_id.clone();
             runtime.spawn(async move { provider.save_server_spent(&id).await });
         }
-        if self.is_pending_open(&channel_id)
-            && let Some(entry) = self.channel_by_id(&channel_id)
-        {
+        if fresh && let Some(entry) = self.channel_by_id(&channel_id) {
             self.report_deposit(context.url.as_str(), &entry, entry.deposit, true);
         }
         self.prepay(context, challenge, channel_id, spent, quoted);

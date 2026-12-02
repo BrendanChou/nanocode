@@ -864,7 +864,7 @@ impl PaymentProvider for Wallet {
     fn select_challenge<'a>(&self, challenges: &[&'a Challenge]) -> Option<&'a Challenge> {
         match self.ready() {
             Some(wallet) => wallet.select_challenge(challenges),
-            None => challenges.first().copied(),
+            None => Payer::select_for_currency(challenges, Some(self.terms.currency)),
         }
     }
 
@@ -1110,7 +1110,10 @@ impl McpPendingPayment for McpPending {
                     .clone()
                     .and_then(Receipt::from_value)
                     .and_then(|receipt| self.payment.record_receipt(challenge, &receipt));
-                let amount = charged.or_else(|| challenge.amount());
+                let amount = match challenge.intent.as_str() {
+                    INTENT_SESSION => charged,
+                    _ => charged.or_else(|| challenge.amount()),
+                };
                 if let (Some(receipt), Some(amount)) = (&self.receipt, amount) {
                     let wallet = self.payment.provider();
                     let funding = wallet.funding_currency(challenge);

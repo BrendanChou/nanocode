@@ -132,6 +132,14 @@ enum Prepaid {
     Unpaid(Response),
 }
 
+enum PayAttempt {
+    Paid {
+        challenge: Challenge,
+        credential: Credential,
+    },
+    Stop,
+}
+
 pub(crate) enum Selection {
     Chosen(Challenge),
     Expired(Challenge),
@@ -337,6 +345,83 @@ impl<P: PaymentProvider> Flow<'_, P> {
         });
     }
 
+    async fn select_and_pay<X: Exchange>(
+        &self,
+        exchange: &mut X,
+        challenges: &[Challenge],
+        ranking: Option<&str>,
+        context: &PaymentContext,
+        paid_ids: &mut HashSet<String>,
+    ) -> Result<PayAttempt, HttpFault> {
+        let mut remaining = challenges.to_vec();
+        let mut first_failure: Option<Fault> = None;
+        loop {
+            let challenge = match select(
+                &remaining,
+                ranking,
+                |challenge| {
+                    exchange.check_challenge(challenge).is_ok() && self.supported(challenge)
+                },
+                |candidates| self.provider.select_challenge(candidates),
+            ) {
+                Selection::Chosen(challenge) => challenge,
+                Selection::Expired(challenge) => {
+                    return Err(HttpFault::Payment(
+                        first_failure.unwrap_or(Fault::Expired(challenge.expires)),
+                    ));
+                }
+                Selection::None(message) => {
+                    if let Some(error) = first_failure {
+                        return Err(HttpFault::Payment(error));
+                    }
+                    if !paid_ids.is_empty() {
+                        return Ok(PayAttempt::Stop);
+                    }
+                    let message = with_available_methods(
+                        message,
+                        self.provider.accept_payment_header().as_deref(),
+                    );
+                    return Err(HttpFault::NoSupportedChallenge(message));
+                }
+            };
+            self.check(exchange, &challenge, ranking)?;
+            if cross_realm_proof(&challenge, &context.url, &context.headers) {
+                return Err(HttpFault::CrossRealmProof);
+            }
+            if paid_ids.contains(&challenge.id) {
+                return Ok(PayAttempt::Stop);
+            }
+            match self
+                .provider
+                .pay_with_context(&challenge, context.clone())
+                .await
+            {
+                Ok(credential) => {
+                    paid_ids.insert(challenge.id.clone());
+                    return Ok(PayAttempt::Paid {
+                        challenge,
+                        credential,
+                    });
+                }
+                Err(
+                    error @ (Fault::OutcomeUnknown { .. } | Fault::SessionOutcomeUnknown { .. }),
+                ) => return Err(HttpFault::Payment(error)),
+                Err(error) => {
+                    if super::sim::mutated(super::sim::Mutation::SkipOfferFallback) {
+                        return Err(HttpFault::Payment(error));
+                    }
+                    first_failure.get_or_insert(error);
+                    remaining.retain(|candidate| {
+                        candidate.id != challenge.id
+                            || candidate.method != challenge.method
+                            || candidate.intent != challenge.intent
+                            || candidate.request != challenge.request
+                    });
+                }
+            }
+        }
+    }
+
     async fn run<X: Exchange>(
         &self,
         exchange: &mut X,
@@ -460,42 +545,17 @@ impl<P: PaymentProvider> Flow<'_, P> {
                     exchange.check_challenge(challenge)?;
                 }
             }
-            let challenge = match select(
-                &challenges,
-                ranking,
-                |challenge| {
-                    exchange.check_challenge(challenge).is_ok() && self.supported(challenge)
-                },
-                |candidates| self.provider.select_challenge(candidates),
-            ) {
-                Selection::Chosen(challenge) => challenge,
-                Selection::Expired(challenge) => {
-                    return Err(HttpFault::Payment(Fault::Expired(challenge.expires)).into());
-                }
-                Selection::None(message) => {
-                    if !paid_ids.is_empty() {
-                        return Ok(response);
-                    }
-                    let message = with_available_methods(
-                        message,
-                        self.provider.accept_payment_header().as_deref(),
-                    );
-                    return Err(HttpFault::NoSupportedChallenge(message).into());
-                }
+            let (challenge, credential) = match self
+                .select_and_pay(exchange, &challenges, ranking, &context, &mut paid_ids)
+                .await?
+            {
+                PayAttempt::Paid {
+                    challenge,
+                    credential,
+                } => (challenge, credential),
+                PayAttempt::Stop => return Ok(response),
             };
-            self.check(exchange, &challenge, ranking)?;
-            if cross_realm_proof(&challenge, &context.url, &context.headers) {
-                return Err(HttpFault::CrossRealmProof.into());
-            }
             attempt += 1;
-            if !paid_ids.insert(challenge.id.clone()) {
-                return Ok(response);
-            }
-            let credential = self
-                .provider
-                .pay_with_context(&challenge, context.clone())
-                .await
-                .map_err(HttpFault::Payment)?;
             let pending =
                 PendingPayment::new(self.provider.clone(), challenge.clone(), credential.clone());
             let header = match authorization_value(&credential) {
@@ -543,14 +603,16 @@ impl<P: PaymentProvider> Flow<'_, P> {
                 continue;
             }
             let has_receipt = response.headers().contains_key(PAYMENT_RECEIPT_HEADER);
+            let settled_receipt = receipt.is_some()
+                || (!session && super::sim::mutated(super::sim::Mutation::InvalidReceiptCommits));
             if status.is_server_error() {
-                match has_receipt && receipt_valid {
+                match has_receipt && settled_receipt {
                     true => pending.commit().await.map_err(HttpFault::Payment)?,
                     false => drop(pending),
                 }
                 return Ok(response);
             }
-            match (has_receipt, receipt_valid) {
+            match (has_receipt, settled_receipt) {
                 (true, true) => pending.commit().await.map_err(HttpFault::Payment)?,
                 (true, false) => drop(pending),
                 (false, _) => pending.rollback().await.map_err(HttpFault::Payment)?,

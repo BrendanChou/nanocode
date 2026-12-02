@@ -15,13 +15,15 @@ use nanocode_mpp::{
     error::Fault,
     events::Events,
     flow::{Exchange, FlowError, Policy, send_with_exchange},
-    protocol::{Challenge, Credential, Receipt},
+    protocol::{Challenge, Credential, INTENT_CHARGE, INTENT_SESSION, METHOD_NAME, Receipt},
     provider::{ManagementTransport, PaymentContext, PaymentEventFuture, PaymentProvider},
     sim::{
-        Mutation as StoreMutation, cumulative, mutate, open_channel, reserve, save_server_spent,
-        server_spent,
+        Address, Mutation as StoreMutation, cap_deposit, cumulative, match_session_refresh, mutate,
+        open_channel, record_session_spend, required_top_up, reserve, resolve_deposit,
+        save_server_spent, select_for_currency, server_spent,
     },
     store::ChannelStore,
+    tx::{CHAIN_ID, OUSD, USDC, machine_token},
 };
 use nanocode_sync::Atom;
 use nanocode_sys::base64::URL_SAFE_NO_PAD;
@@ -57,7 +59,7 @@ const RECEIPT_HEADER: &str = "payment-receipt";
 const SCHEME: &str = "Payment ";
 const TOOK_STATUSES: [u16; 2] = [200, 201];
 const REFUSED_STATUSES: [u16; 3] = [400, 403, 409];
-const SERVER_STATUSES: [u16; 2] = [500, 503];
+const SERVER_STATUSES: [u16; 3] = [500, 502, 503];
 const PAYMENT_REQUIRED: u16 = 402;
 const SPENT_SAVERS_MAX: u64 = 6;
 const SPENT_STEP_MAX: u64 = 100;
@@ -80,10 +82,15 @@ pub enum MppMutation {
     SupportsAny,
     SpentSaveRegresses,
     ReserveSkipsCompare,
+    SkipOfferFallback,
+    DepositIgnoresCap,
+    SpendBooksQuoted,
+    RefreshPicksFirstOffer,
+    InvalidReceiptCommits,
 }
 
 impl MppMutation {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 18] = [
         Self::None,
         Self::DropAbandon,
         Self::ReceiptOnRefusal,
@@ -97,6 +104,11 @@ impl MppMutation {
         Self::SupportsAny,
         Self::SpentSaveRegresses,
         Self::ReserveSkipsCompare,
+        Self::SkipOfferFallback,
+        Self::DepositIgnoresCap,
+        Self::SpendBooksQuoted,
+        Self::RefreshPicksFirstOffer,
+        Self::InvalidReceiptCommits,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -120,6 +132,11 @@ impl MppMutation {
             Self::SupportsAny => "supports_any",
             Self::SpentSaveRegresses => "spent_save_regresses",
             Self::ReserveSkipsCompare => "reserve_skips_compare",
+            Self::SkipOfferFallback => "skip_offer_fallback",
+            Self::DepositIgnoresCap => "deposit_ignores_cap",
+            Self::SpendBooksQuoted => "spend_books_quoted",
+            Self::RefreshPicksFirstOffer => "refresh_picks_first_offer",
+            Self::InvalidReceiptCommits => "invalid_receipt_commits",
         }
     }
 
@@ -918,10 +935,465 @@ fn reservations(seed: u64, clock: &Arc<Clock>) -> Result<(), String> {
     Ok(())
 }
 
+fn sim_challenge(id: &str, intent: &str, request: Value) -> Result<Challenge, String> {
+    serde_json::from_value(json!({
+        "id": id,
+        "realm": REALM,
+        "method": METHOD_NAME,
+        "intent": intent,
+        "request": URL_SAFE_NO_PAD.encode(request.to_string()),
+    }))
+    .map_err(|error| format!("sim challenge {id}: {error}"))
+}
+
+struct BadReceiptExchange {
+    offers: Vec<Offer>,
+    status: u16,
+    paid_calls: usize,
+}
+
+impl Exchange for BadReceiptExchange {
+    type Error = String;
+
+    fn http_client(&self) -> Option<nanocode_http::Client> {
+        None
+    }
+
+    async fn send(&mut self, request: Request) -> Result<Response, String> {
+        let url = request.url().clone();
+        if request.headers().get(AUTHORIZATION).is_none() {
+            return Ok(response(&url, PAYMENT_REQUIRED, &self.offers, None));
+        }
+        self.paid_calls += 1;
+        let mut reply = response(&url, self.status, &[], None);
+        reply.headers_mut().insert(
+            RECEIPT_HEADER,
+            HeaderValue::from_static("not-valid-base64-receipt"),
+        );
+        Ok(reply)
+    }
+}
+
+#[derive(Clone)]
+struct OutcomeUnknownProvider {
+    ledger: Arc<Atom<Vec<Entry>>>,
+}
+
+impl PaymentProvider for OutcomeUnknownProvider {
+    fn supports(&self, method: &str, intent: &str) -> bool {
+        method == METHOD && intent == INTENT
+    }
+
+    fn select_challenge<'a>(&self, challenges: &[&'a Challenge]) -> Option<&'a Challenge> {
+        challenges.first().copied()
+    }
+
+    async fn pay_with_context(
+        &self,
+        challenge: &Challenge,
+        _context: PaymentContext,
+    ) -> Result<Credential, Fault> {
+        self.ledger
+            .update(|ledger| ledger.push(Entry::Paid(nonce(challenge))));
+        Err(Fault::OutcomeUnknown {
+            transaction_hash: "0xdead".to_owned(),
+        })
+    }
+
+    async fn pay_with_management(
+        &self,
+        _challenge: &Challenge,
+        _context: PaymentContext,
+        _management: &dyn ManagementTransport,
+    ) -> Result<Credential, Fault> {
+        Err(Fault::Unsupported("sim".to_owned()))
+    }
+
+    async fn commit_payment(&self, _: &Challenge, _: &Credential) -> Result<(), Fault> {
+        Ok(())
+    }
+
+    async fn rollback_payment(&self, _: &Challenge, _: &Credential) -> Result<(), Fault> {
+        Ok(())
+    }
+
+    async fn invalidate_payment(&self, _: &Challenge, _: &Credential) -> Result<(), Fault> {
+        Ok(())
+    }
+
+    fn abandon_payment(&self, _: &Challenge, _: &Credential) {}
+
+    async fn prepaid_credential(&self, _: PaymentContext) -> Option<(Challenge, Credential)> {
+        None
+    }
+
+    fn record_receipt(&self, _: &PaymentContext, _: &Challenge, _: &Receipt) -> Option<u128> {
+        None
+    }
+
+    fn funding_currency(&self, _: &Challenge) -> Option<String> {
+        None
+    }
+
+    fn stream_event(
+        &self,
+        _: &nanocode_http::Client,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Option<PaymentEventFuture> {
+        None
+    }
+
+    fn accept_payment_header(&self) -> Option<String> {
+        None
+    }
+}
+
+fn offer_fallback(seed: u64, clock: &Arc<Clock>) -> Result<(), String> {
+    let offers = vec![
+        Offer {
+            id: "o1".to_owned(),
+            method: METHOD,
+            realm: REALM,
+            amount: 100,
+            expired: false,
+        },
+        Offer {
+            id: "o2".to_owned(),
+            method: METHOD,
+            realm: REALM,
+            amount: 100,
+            expired: false,
+        },
+    ];
+    let script = Script {
+        post: false,
+        body: Vec::new(),
+        retries: 2,
+        first: Some(offers),
+        fates: vec![Fate::Took {
+            status: 200,
+            receipt: true,
+        }],
+        pay_fails: Some(0),
+    };
+    let ledger = Arc::new(Atom::new(Vec::new()));
+    let provider = SimProvider {
+        ledger: Arc::clone(&ledger),
+        pays: Arc::new(Atom::new(0)),
+        pay_fails: Some(0),
+        drop_abandon: false,
+        mutation: MppMutation::None,
+    };
+    let mut exchange = SimExchange {
+        script: &script,
+        sent: Vec::new(),
+        paid: 0,
+        receipt_on_refusal: false,
+        mutation: MppMutation::None,
+    };
+    let url = Url::parse(URL).expect("the simulated URL parses");
+    let events = Events::default();
+    let outcome = Cell::new(None);
+    let run = async {
+        let response = send_with_exchange(
+            &mut exchange,
+            Request::new(Method::GET, url.clone()),
+            &provider,
+            &Policy::Always,
+            &events,
+            2,
+        )
+        .await;
+        outcome.set(Some(response.map(|response| response.status().as_u16())));
+    };
+    if let Ended::Stuck = Executor::new(Arc::clone(clock), Rng::derive(seed, "fallback"))
+        .run(vec![Box::pin(run)], None)
+    {
+        return Err("stuck in offer_fallback".to_owned());
+    }
+    let status = outcome
+        .take()
+        .ok_or("offer_fallback never finished")?
+        .map_err(|error| format!("multi-offer fallback failed: {error:?}"))?;
+    if status != 200 {
+        return Err(format!(
+            "multi-offer fallback returned {status}, expected 200"
+        ));
+    }
+    let entries = ledger.get().as_ref().clone();
+    if entries
+        != vec![
+            Entry::Paid("o2".to_owned()),
+            Entry::Settled("o2".to_owned(), Settled::Commit),
+        ]
+    {
+        return Err(format!(
+            "multi-offer fallback recorded unexpected ledger {entries:?}"
+        ));
+    }
+    let unknown_ledger = Arc::new(Atom::new(Vec::new()));
+    let unknown = OutcomeUnknownProvider {
+        ledger: Arc::clone(&unknown_ledger),
+    };
+    let mut unknown_exchange = SimExchange {
+        script: &script,
+        sent: Vec::new(),
+        paid: 0,
+        receipt_on_refusal: false,
+        mutation: MppMutation::None,
+    };
+    let unknown_outcome = Cell::new(None);
+    let unknown_run = async {
+        let response = send_with_exchange(
+            &mut unknown_exchange,
+            Request::new(Method::GET, url),
+            &unknown,
+            &Policy::Always,
+            &events,
+            2,
+        )
+        .await;
+        unknown_outcome.set(Some(response.is_err()));
+    };
+    if let Ended::Stuck = Executor::new(Arc::clone(clock), Rng::derive(seed, "unknown-fallback"))
+        .run(vec![Box::pin(unknown_run)], None)
+    {
+        return Err("stuck in outcome_unknown fallback".to_owned());
+    }
+    if unknown_outcome.take() != Some(true) || unknown_ledger.get().len() != 1 {
+        return Err("OutcomeUnknown must stop without trying subsequent offers".to_owned());
+    }
+    Ok(())
+}
+
+fn invalid_receipt_on_error(seed: u64, clock: &Arc<Clock>) -> Result<(), String> {
+    let mut rng = Rng::derive(seed, "bad-receipt");
+    let status = [502_u16, 503, 400][rng.pick(3)];
+    let ledger = Arc::new(Atom::new(Vec::new()));
+    let provider = SimProvider {
+        ledger: Arc::clone(&ledger),
+        pays: Arc::new(Atom::new(0)),
+        pay_fails: None,
+        drop_abandon: false,
+        mutation: MppMutation::None,
+    };
+    let mut exchange = BadReceiptExchange {
+        offers: vec![Offer {
+            id: "bad-r".to_owned(),
+            method: METHOD,
+            realm: REALM,
+            amount: 500,
+            expired: false,
+        }],
+        status,
+        paid_calls: 0,
+    };
+    let events = Events::default();
+    let seen = Arc::new(Atom::new(0_usize));
+    let seen_events = Arc::clone(&seen);
+    events.on_payment_response(move |_| {
+        seen_events.update(|count| *count += 1);
+    });
+    let url = Url::parse(URL).expect("the simulated URL parses");
+    let outcome = Cell::new(None);
+    let run = async {
+        let reply = send_with_exchange(
+            &mut exchange,
+            Request::new(Method::GET, url),
+            &provider,
+            &Policy::Always,
+            &events,
+            2,
+        )
+        .await;
+        outcome.set(Some(reply.map(|response| response.status().as_u16())));
+    };
+    if let Ended::Stuck = Executor::new(Arc::clone(clock), Rng::derive(seed, "bad-receipt-run"))
+        .run(vec![Box::pin(run)], None)
+    {
+        return Err("stuck in invalid_receipt_on_error".to_owned());
+    }
+    let returned = outcome
+        .take()
+        .ok_or("invalid_receipt_on_error never finished")?
+        .map_err(|error| format!("invalid_receipt_on_error failed: {error:?}"))?;
+    if returned != status {
+        return Err(format!("expected status {status}, got {returned}"));
+    }
+    if *seen.get() != 0 {
+        return Err("phantom spend emitted on error response with malformed receipt".to_owned());
+    }
+    let entries = ledger.get().as_ref().clone();
+    if entries
+        != vec![
+            Entry::Paid("bad-r".to_owned()),
+            Entry::Settled("bad-r".to_owned(), Settled::Abandon),
+        ]
+    {
+        return Err(format!(
+            "malformed receipt on {status} settled as {entries:?}, expected Abandon"
+        ));
+    }
+    Ok(())
+}
+
+fn deposit_caps(seed: u64) -> Result<(), String> {
+    let mut rng = Rng::derive(seed, "deposit-caps");
+    let max_deposit = u128::from(rng.range(100_000, 1_000_000));
+    let suggested = max_deposit + u128::from(rng.range(1_000_000, 5_000_000));
+    let suggested_text = suggested.to_string();
+    let resolved = resolve_deposit(Some(&suggested_text), Some(50_000), Some(max_deposit), None)
+        .map_err(|error| format!("resolve_deposit failed: {error}"))?;
+    if resolved != max_deposit {
+        return Err(format!(
+            "resolve_deposit returned {resolved}, expected max_deposit cap {max_deposit}"
+        ));
+    }
+    let key_limit = max_deposit / 2;
+    let limited = resolve_deposit(
+        Some(&suggested_text),
+        None,
+        Some(max_deposit),
+        Some(key_limit),
+    )
+    .map_err(|error| format!("resolve_deposit key_limit failed: {error}"))?;
+    if limited != key_limit {
+        return Err(format!(
+            "resolve_deposit returned {limited}, expected key_limit {key_limit}"
+        ));
+    }
+    if cap_deposit(suggested, Some(max_deposit), Some(key_limit)) != key_limit {
+        return Err("cap_deposit did not apply key_limit".to_owned());
+    }
+    let shortfall = 50_000_u128;
+    let deposit = 200_000_u128;
+    let required = deposit + shortfall;
+    let (chunk, floor) = required_top_up(
+        required,
+        deposit,
+        Some(&suggested_text),
+        Some(max_deposit),
+        Some(max_deposit),
+        Some(key_limit),
+    )
+    .map_err(|error| format!("required_top_up failed: {error}"))?
+    .ok_or("required_top_up returned None for positive shortfall")?;
+    if chunk > key_limit.max(shortfall) || floor != shortfall {
+        return Err(format!(
+            "required_top_up returned chunk={chunk} floor={floor}, expected chunk<={} floor={shortfall}",
+            key_limit.max(shortfall)
+        ));
+    }
+    if required_top_up(
+        deposit + max_deposit + 1,
+        deposit,
+        Some(&suggested_text),
+        None,
+        Some(max_deposit),
+        None,
+    )
+    .is_ok()
+    {
+        return Err("required_top_up accepted shortfall exceeding max_deposit".to_owned());
+    }
+    Ok(())
+}
+
+fn currency_and_refresh(_seed: u64) -> Result<(), String> {
+    let payee = Address([0x11; 20]);
+    let escrow = Address([
+        0x4d, 0x50, 0x50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    let mach = machine_token(CHAIN_ID).ok_or("mainnet MACH missing")?;
+    let ousd_charge = sim_challenge(
+        "ousd-c",
+        INTENT_CHARGE,
+        json!({"amount": "1000", "currency": format!("{OUSD:#x}"), "recipient": format!("{payee:#x}")}),
+    )?;
+    let usdc_mach_charge = sim_challenge(
+        "usdc-mach-c",
+        INTENT_CHARGE,
+        json!({
+            "amount": "1000",
+            "currency": format!("{USDC:#x}"),
+            "recipient": format!("{payee:#x}"),
+            "methodDetails": {"machineTokenEnabled": true}
+        }),
+    )?;
+    let charge_offers = vec![ousd_charge, usdc_mach_charge];
+    if select_for_currency(&charge_offers, Some(USDC)).as_deref() != Some("usdc-mach-c") {
+        return Err("select_for_currency did not pick USDC.e offer".to_owned());
+    }
+    if select_for_currency(&charge_offers, Some(mach)).as_deref() != Some("usdc-mach-c") {
+        return Err("select_for_currency did not match MACH with omitted chainId".to_owned());
+    }
+    let ousd_session = sim_challenge(
+        "ousd-s",
+        INTENT_SESSION,
+        json!({
+            "amount": "1000",
+            "currency": format!("{OUSD:#x}"),
+            "recipient": format!("{payee:#x}"),
+            "methodDetails": {"chainId": CHAIN_ID, "sessionProtocol": "v2", "escrowContract": format!("{escrow:#x}")}
+        }),
+    )?;
+    let usdc_session = sim_challenge(
+        "usdc-s",
+        INTENT_SESSION,
+        json!({
+            "amount": "1000",
+            "currency": format!("{USDC:#x}"),
+            "recipient": format!("{payee:#x}"),
+            "methodDetails": {"chainId": CHAIN_ID, "sessionProtocol": "v2", "escrowContract": format!("{escrow:#x}")}
+        }),
+    )?;
+    let session_offers = vec![ousd_session, usdc_session];
+    if match_session_refresh(&session_offers, payee, USDC, escrow, CHAIN_ID).as_deref()
+        != Some("usdc-s")
+    {
+        return Err("match_session_refresh picked wrong session currency offer".to_owned());
+    }
+    Ok(())
+}
+
+fn spend_ledger_accuracy(seed: u64) -> Result<(), String> {
+    let mut rng = Rng::derive(seed, "spend-ledger");
+    let actual = u128::from(rng.range(1, 20_000));
+    let quoted = actual + u128::from(rng.range(50_000, 100_000));
+    let second = actual + u128::from(rng.range(1, 20_000));
+    let third = second + u128::from(rng.range(1, 20_000));
+    let (total, last) = record_session_spend(&[
+        ("ch1", actual, Some(quoted), true),
+        ("ch1", second, Some(quoted), false),
+        ("ch1", actual, Some(quoted), false),
+        ("ch1", third, Some(quoted), false),
+    ]);
+    if total != third || last != Some(third - second) {
+        return Err(format!(
+            "fresh/out-of-order spend recorded total={total} last={last:?}, expected total={third} last={}",
+            third - second
+        ));
+    }
+    let (zero_total, zero_last) = record_session_spend(&[("ch2", 0, Some(quoted), false)]);
+    if zero_total != 0 || zero_last != Some(0) {
+        return Err(format!(
+            "zero-spent restored receipt booked total={zero_total} last={zero_last:?}"
+        ));
+    }
+    Ok(())
+}
+
 fn simulate(seed: u64, mutation: MppMutation) -> MppOutcome {
     mutate(match mutation {
         MppMutation::SpentSaveRegresses => StoreMutation::SpentSaveRegresses,
         MppMutation::ReserveSkipsCompare => StoreMutation::ReserveSkipsCompare,
+        MppMutation::SkipOfferFallback => StoreMutation::SkipOfferFallback,
+        MppMutation::DepositIgnoresCap => StoreMutation::DepositIgnoresCap,
+        MppMutation::SpendBooksQuoted => StoreMutation::SpendBooksQuoted,
+        MppMutation::RefreshPicksFirstOffer => StoreMutation::RefreshPicksFirstOffer,
+        MppMutation::InvalidReceiptCommits => StoreMutation::InvalidReceiptCommits,
         _ => StoreMutation::None,
     });
     let script = Script::of(seed);
@@ -952,6 +1424,11 @@ fn simulate(seed: u64, mutation: MppMutation) -> MppOutcome {
         *request.body_mut() = Some(nanocode_http::Body::from(script.body.clone()));
     }
     let events = Events::default();
+    let response_events = Arc::new(Atom::new(0_usize));
+    let recorded_events = Arc::clone(&response_events);
+    events.on_payment_response(move |_| {
+        recorded_events.update(|count| *count += 1);
+    });
     let outcome = Cell::new(None);
     let flow = async {
         let result = send_with_exchange(
@@ -984,8 +1461,30 @@ fn simulate(seed: u64, mutation: MppMutation) -> MppOutcome {
     };
     let entries = ledger.get().as_ref().clone();
     let wrong = judge(&script, &exchange.sent, &entries, &result, mutation)
+        .and_then(|()| {
+            let successes = exchange
+                .sent
+                .iter()
+                .filter(|sent| {
+                    sent.credential.is_some()
+                        && sent.answered.is_some_and(|code| (200..300).contains(&code))
+                })
+                .count();
+            let seen = *response_events.get();
+            match seen == successes {
+                true => Ok(()),
+                false => Err(format!(
+                    "payment_response emitted {seen} times where {successes} paid requests succeeded"
+                )),
+            }
+        })
         .and_then(|()| spent_saves(seed, &clock))
         .and_then(|()| reservations(seed, &clock))
+        .and_then(|()| offer_fallback(seed, &clock))
+        .and_then(|()| invalid_receipt_on_error(seed, &clock))
+        .and_then(|()| deposit_caps(seed))
+        .and_then(|()| currency_and_refresh(seed))
+        .and_then(|()| spend_ledger_accuracy(seed))
         .err();
     let count = |wanted: Settled| {
         u64::try_from(
