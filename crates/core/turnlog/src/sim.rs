@@ -104,6 +104,7 @@ pub enum Mutation {
     AheadOrphaned,
     SplitReadsBoundWhole,
     LoadReadsDropped,
+    HeldChainsUncounted,
     BatchReadsDropped,
     RetiredPrintsIgnored,
     BlobsRescanned,
@@ -161,6 +162,7 @@ thread_local! {
     static TAIL_PAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ARCHIVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ACCUMULATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static HELD_CHAINS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static LINKED_DECODES: std::cell::RefCell<BTreeMap<u64, u64>> = const { std::cell::RefCell::new(BTreeMap::new()) };
 }
 
@@ -294,6 +296,14 @@ pub(crate) fn segment_rows_past_end(rows: u64) {
 }
 
 #[must_use]
+pub fn held_chains_peak() -> u64 {
+    HELD_CHAINS.replace(0)
+}
+
+pub(crate) fn chains_held(bytes: u64) {
+    HELD_CHAINS.set(HELD_CHAINS.get().max(bytes));
+}
+
 pub fn linked_decodes() -> (u64, u64) {
     LINKED_DECODES.with_borrow_mut(|decodes| {
         let counted = (decodes.values().sum(), decodes.len() as u64);

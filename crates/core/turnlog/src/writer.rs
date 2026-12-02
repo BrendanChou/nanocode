@@ -1311,6 +1311,7 @@ fn interiors(
 #[derive(Default)]
 struct Chains {
     held: BTreeMap<u64, (u64, History)>,
+    held_reserved: Option<Reservation>,
     parked: Arc<nanocode_sync::Slot<Reservation>>,
     _parking: Option<Arc<dyn nanocode_sync::Evict>>,
     plains: Plains,
@@ -1336,6 +1337,7 @@ impl Chains {
         self.held.retain(|keyframe, _| {
             self.touched_before.contains(keyframe) || before.contains(keyframe)
         });
+        self.reheld();
         assert!(
             self.held.len() <= self.touched_before.len() + before.len(),
             "a bounded job keeps only the chains its job or the one before used"
@@ -1351,6 +1353,7 @@ impl Chains {
         let per_job = crate::sim::mutated(crate::sim::Mutation::ReadsPerJob);
         if !reading || per_job {
             self.held.clear();
+            self.reheld();
             self.touched.clear();
             self.touched_before.clear();
             self.plains.clear();
@@ -1360,14 +1363,49 @@ impl Chains {
         }
     }
 
+    fn hold(&mut self, keyframe: u64, end: u64, history: History) {
+        self.held.insert(keyframe, (end, history));
+        self.touched.insert(keyframe);
+        crate::sim::chains_held(held_chains_bytes(self.held.len()));
+        let budget = self.plains.budget.clone();
+        if !budget.is_bounded() || crate::sim::mutated(crate::sim::Mutation::HeldChainsUncounted) {
+            return;
+        }
+        let reserved = self.held_reserved.get_or_insert_with(|| budget.empty());
+        while !reserved.try_grow(held_chains_bytes(self.held.len())) {
+            let Some(oldest) = self.held.keys().copied().find(|held| *held != keyframe) else {
+                self.held.remove(&keyframe);
+                break;
+            };
+            self.held.remove(&oldest);
+        }
+        self.reheld();
+    }
+
+    fn reheld(&mut self) {
+        let bytes = held_chains_bytes(self.held.len());
+        if let Some(reserved) = &mut self.held_reserved
+            && bytes < reserved.bytes()
+        {
+            reserved.shrink(bytes);
+        }
+    }
+
+    fn held_chain_bytes(&self) -> usize {
+        usize::try_from(held_chains_bytes(self.held.len())).expect("held chain bytes fit usize")
+    }
+
     fn release(&mut self) {
         self.held.clear();
+        self.reheld();
         self.touched.clear();
         self.drop_reads();
         self.plains.clear();
     }
 
     fn pressed(&mut self) {
+        self.held.clear();
+        self.reheld();
         self.drop_reads();
         self.plains.make_room(self.plains.budget.waiting_bytes());
     }
@@ -1431,6 +1469,7 @@ impl Chains {
             return;
         }
         self.held.clear();
+        self.reheld();
         self.touched.clear();
         self.plains.clear();
         if self.plains.budget.is_bounded()
@@ -1453,7 +1492,7 @@ impl Chains {
     }
 
     fn held_bytes(&self) -> usize {
-        self.plains.bytes + self.reads.held_bytes()
+        self.plains.bytes + self.reads.held_bytes() + self.held_chain_bytes()
     }
 
     fn walked_bytes(&self) -> usize {
@@ -1465,6 +1504,15 @@ impl Chains {
             .sum::<usize>();
         plains + self.reads.rows.values().map(String::len).sum::<usize>()
     }
+}
+
+fn held_chains_bytes(chains: usize) -> u64 {
+    let mut options =
+        nanocode_compression::xz::LzmaOptions::preset(nanocode_compression::xz::PRESET_DEFAULT)
+            .expect("the default preset is a valid preset");
+    options.dict_size = u32::try_from(codec::WINDOW).expect("the window fits in 32 bits");
+    let chain = codec::WINDOW as u64 + nanocode_compression::xz::lzma2_decoder_memusage(&options);
+    chains as u64 * chain
 }
 
 const SECTIONS_PER_CALL: usize = 64;
@@ -2093,8 +2141,7 @@ async fn section_records(
     if let Some(keyframe) = keyframe
         && history.keyframe() == Some(keyframe)
     {
-        chains.held.insert(keyframe, (end, history));
-        chains.touched.insert(keyframe);
+        chains.hold(keyframe, end, history);
     }
     Ok(records)
 }

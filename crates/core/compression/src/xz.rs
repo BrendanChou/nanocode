@@ -25,6 +25,7 @@ mod stream_encoder;
 mod stream_flags;
 mod vli;
 
+pub use lz_decoder::lzma2_decoder_memusage;
 pub use lz_encoder::LzmaState;
 pub use options::{
     BcjArchitecture, Check, FILTER_ID_ARM, FILTER_ID_ARM64, FILTER_ID_ARMTHUMB, FILTER_ID_DELTA,

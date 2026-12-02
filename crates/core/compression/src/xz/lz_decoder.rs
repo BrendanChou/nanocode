@@ -132,7 +132,7 @@ pub(crate) fn lzma1_decoder_memusage(options: &LzmaOptions) -> Option<u64> {
     Some(lzma1_decoder_memusage_unchecked(options))
 }
 
-pub(crate) fn lzma2_decoder_memusage(options: &LzmaOptions) -> u64 {
+pub fn lzma2_decoder_memusage(options: &LzmaOptions) -> u64 {
     LZMA2_DECODER_STATE_BYTES + lzma1_decoder_memusage_unchecked(options)
 }
 

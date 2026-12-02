@@ -528,6 +528,7 @@ async fn loaded_rows(host: &Host, shape: Shape, budget: Option<u64>) -> Result<(
     }
     let sessions = nanocode::session_store(log.store()).map_err(|error| error.to_string())?;
     let before = host.meter.cost();
+    let _ = nanocode_turnlog::sim::held_chains_peak();
     sessions
         .load(memory::SESSION)
         .await
@@ -535,7 +536,9 @@ async fn loaded_rows(host: &Host, shape: Shape, budget: Option<u64>) -> Result<(
     let read = host.meter.cost().since(before, 0);
     assert!(read.rows > 0, "a session load reads rows");
     assert!(read.bytes > 0, "a session load reads bytes");
-    let held = read.bytes + read.rows * size_of::<(u64, String)>() as u64;
+    let held = read.bytes
+        + read.rows * size_of::<(u64, String)>() as u64
+        + nanocode_turnlog::sim::held_chains_peak();
     Ok((read.rows, held))
 }
 
