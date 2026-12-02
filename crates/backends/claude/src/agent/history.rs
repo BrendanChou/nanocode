@@ -782,6 +782,46 @@ impl HistoryMessage {
             .compare_and_swap(&content, Some(Arc::new(Content::Stored(Box::new(stored)))));
     }
 
+    pub(super) fn hold_indexed(&self) {
+        if self.has_cleared_bit() {
+            return;
+        }
+        let Some(content) = self.0.content() else {
+            return;
+        };
+        let Content::Full(record, index) = &*content else {
+            return;
+        };
+        let Ok(owner) = record.shared_json() else {
+            return;
+        };
+        if RESIDENT.iter().any(|word| owner.contains(word)) {
+            return;
+        }
+        let Some(stored) = index
+            .as_deref()
+            .cloned()
+            .or_else(|| self.0.indexed(record, &self.0.typed()))
+        else {
+            return;
+        };
+        let held = Stored {
+            loaded: Some(owner),
+            ..stored
+        };
+        self.0.cleared.store(None);
+        let previous = self
+            .0
+            .content
+            .compare_and_swap(&content, Some(Arc::new(Content::Stored(Box::new(held)))));
+        if previous
+            .as_ref()
+            .is_some_and(|previous| Arc::ptr_eq(previous, &content))
+        {
+            self.0.typed.store(None);
+        }
+    }
+
     pub(super) fn stored_tool_uses(&self) -> Option<Arc<[String]>> {
         self.0.stored(|stored| Arc::clone(&stored.tool_uses))
     }

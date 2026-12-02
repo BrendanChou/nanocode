@@ -189,7 +189,11 @@ impl State {
             .collect::<Vec<_>>();
         Self::unload_stored(loaded);
         self.splice_facts(turn, facts, known, live).await?;
-        facts.put_synced(wires).await
+        facts.put_synced(wires).await?;
+        if facts.facts_only() {
+            messages.iter().for_each(HistoryMessage::hold_indexed);
+        }
+        Ok(())
     }
 
     async fn render_facts(
