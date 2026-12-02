@@ -120,6 +120,14 @@ pub trait LiveSink: MaybeSend {
     fn head(&mut self, head: Head) -> Result<(), StoreError>;
 
     fn gate(&mut self, seq: u64, record: &[u8]) -> Result<(), StoreError>;
+
+    fn template(&mut self, _digest: Hash, _body: &[u8]) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    fn chunk(&mut self, _key: ChunkKey, _body: &[u8]) -> Result<(), StoreError> {
+        Ok(())
+    }
 }
 
 pub trait ChunkSink: MaybeSend {
@@ -149,6 +157,27 @@ pub trait GateStore: MaybeSend + MaybeSync {
         head: Head,
         gate: &'a Encoded,
     ) -> StoreFuture<'a, Result<Head, GateError>>;
+
+    fn append_templated<'a>(
+        &'a self,
+        session: &'a Session,
+        head: Head,
+        gate: &'a Encoded,
+        _templates: &'a [Hash],
+        uploads: &'a [(Hash, &'a [u8])],
+    ) -> StoreFuture<'a, Result<Head, GateError>> {
+        Box::pin(async move {
+            for (digest, body) in uploads {
+                let stored = self.template(digest).await.map_err(GateError::Backend)?;
+                if stored.is_none() {
+                    self.put_template(digest, body)
+                        .await
+                        .map_err(GateError::Backend)?;
+                }
+            }
+            self.append(session, head, gate).await
+        })
+    }
 
     fn live<'a>(
         &'a self,

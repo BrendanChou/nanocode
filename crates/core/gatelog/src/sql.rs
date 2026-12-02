@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use nanocode_durability_core::{
     Migration, Settle, Sql, SqlAccess, SqlDialect, SqlParam, SqlQuery, SqlSink, StoreError,
@@ -7,7 +8,8 @@ use nanocode_durability_core::{
 };
 use nanocode_sync::AtomMap;
 
-use crate::formats::{FAMILY, LOG_FAMILY};
+use crate::formats::FAMILY;
+use crate::log::Retention;
 use crate::store::{
     ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Opened, Resolution, Session, Tip,
     check, resolve,
@@ -160,6 +162,8 @@ pub struct SqlGates<H: ?Sized> {
     layout: Layout,
     pub(crate) host: Arc<H>,
     pub(crate) slots: AtomMap<u64, i64>,
+    pub(crate) checked: AtomicBool,
+    pub(crate) retention: Retention,
 }
 
 impl<H: Sql + ?Sized> SqlGates<H> {
@@ -175,6 +179,8 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             layout,
             host,
             slots: AtomMap::new(),
+            checked: AtomicBool::new(true),
+            retention: Retention::History,
         };
         if let Layout::Postgres(_) = layout {
             gates.days(days_ahead).await?;
@@ -196,16 +202,21 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             layout: Layout::Sole(rows),
             host,
             slots: AtomMap::new(),
+            checked: AtomicBool::new(true),
+            retention: Retention::History,
         })
     }
 
     pub async fn log(host: Arc<H>) -> Result<Self, StoreError> {
+        Self::log_retaining(host, Retention::History).await
+    }
+
+    pub async fn log_retaining(host: Arc<H>, retention: Retention) -> Result<Self, StoreError> {
         if host.dialect() != SqlDialect::Postgres {
             return Err(invalid(
                 "the append-only gate log layout runs only on Postgres",
             ));
         }
-        migrate_format(host.as_ref(), LOG_FAMILY, &crate::log::MIGRATIONS).await?;
         let rows = if host.binary_rows() {
             Rows::Binary
         } else {
@@ -215,6 +226,8 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             layout: Layout::Log(rows),
             host,
             slots: AtomMap::new(),
+            checked: AtomicBool::new(false),
+            retention,
         })
     }
 
@@ -233,6 +246,8 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             layout: Layout::Sqlite(rows),
             host,
             slots: AtomMap::new(),
+            checked: AtomicBool::new(true),
+            retention: Retention::History,
         })
     }
 
@@ -705,11 +720,37 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         Box::pin(async move {
             match self.layout {
                 Layout::Postgres(_) => self.append_now(session, head, gate).await,
-                Layout::Log(_) => self.append_log(session, head, gate).await,
+                Layout::Log(_) => self.append_log(session, head, gate, &[], &[]).await,
                 Layout::Sole(_) | Layout::Sqlite(_) => {
                     self.append_sqlite(session, head, gate).await
                 }
             }
+        })
+    }
+
+    fn append_templated<'a>(
+        &'a self,
+        session: &'a Session,
+        head: Head,
+        gate: &'a Encoded,
+        templates: &'a [Hash],
+        uploads: &'a [(Hash, &'a [u8])],
+    ) -> StoreFuture<'a, Result<Head, GateError>> {
+        Box::pin(async move {
+            if let Layout::Log(_) = self.layout {
+                return self
+                    .append_log(session, head, gate, templates, uploads)
+                    .await;
+            }
+            for (digest, body) in uploads {
+                let stored = self.template(digest).await.map_err(GateError::Backend)?;
+                if stored.is_none() {
+                    self.put_template(digest, body)
+                        .await
+                        .map_err(GateError::Backend)?;
+                }
+            }
+            self.append(session, head, gate).await
         })
     }
 

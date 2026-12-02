@@ -332,6 +332,8 @@ pub struct Resume {
     live: Option<LiveContext>,
     failed: Option<LiveError>,
     read: u64,
+    templates: Vec<(Hash, Vec<u8>)>,
+    chunks: Vec<(ChunkKey, Vec<u8>)>,
 }
 
 impl Resume {
@@ -342,7 +344,17 @@ impl Resume {
             live: None,
             failed: None,
             read: 0,
+            templates: Vec::new(),
+            chunks: Vec::new(),
         }
+    }
+
+    pub fn take_templates(&mut self) -> Vec<(Hash, Vec<u8>)> {
+        std::mem::take(&mut self.templates)
+    }
+
+    pub fn take_chunks(&mut self) -> Vec<(ChunkKey, Vec<u8>)> {
+        std::mem::take(&mut self.chunks)
     }
 
     #[must_use]
@@ -385,6 +397,16 @@ impl LiveSink for Resume {
             self.failed = Some(error);
             return Err(StoreError::Backend(text));
         }
+        Ok(())
+    }
+
+    fn template(&mut self, digest: Hash, body: &[u8]) -> Result<(), StoreError> {
+        self.templates.push((digest, body.to_vec()));
+        Ok(())
+    }
+
+    fn chunk(&mut self, key: ChunkKey, body: &[u8]) -> Result<(), StoreError> {
+        self.chunks.push((key, body.to_vec()));
         Ok(())
     }
 }

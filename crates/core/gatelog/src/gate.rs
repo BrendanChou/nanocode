@@ -178,6 +178,7 @@ struct Pending {
 #[derive(Clone, Debug)]
 struct Sending {
     gate: Encoded,
+    templates: Vec<Hash>,
     then: Turn,
 }
 
@@ -287,6 +288,13 @@ impl Writer {
     #[must_use]
     pub fn sending(&self) -> Option<&Encoded> {
         self.sending.as_ref().map(|sending| &sending.gate)
+    }
+
+    #[must_use]
+    pub fn sending_templates(&self) -> &[Hash] {
+        self.sending
+            .as_ref()
+            .map_or(&[], |sending| sending.templates.as_slice())
     }
 
     #[must_use]
@@ -625,6 +633,14 @@ impl Writer {
         {
             pending.entries.insert(0, previous);
         }
+        let mut templates = Vec::new();
+        for entry in &pending.entries {
+            if let Entry::Template(digest) = entry
+                && !templates.contains(digest)
+            {
+                templates.push(*digest);
+            }
+        }
         let gate = encode(
             self.session.key(),
             header,
@@ -632,16 +648,32 @@ impl Writer {
             pending.rows,
             self.codec,
         )?;
-        Ok(&self.sending.insert(Sending { gate, then }).gate)
+        Ok(&self
+            .sending
+            .insert(Sending {
+                gate,
+                templates,
+                then,
+            })
+            .gate)
     }
 
     pub fn committed(&mut self, head: Head) -> Result<Committed, WriterError> {
-        let Some(Sending { gate, then }) = self.sending.take() else {
+        let Some(Sending {
+            gate,
+            templates,
+            then,
+        }) = self.sending.take()
+        else {
             return Err(WriterError::NotSending);
         };
         if head.last != gate.header.seq {
             let expected = gate.header.seq;
-            self.sending = Some(Sending { gate, then });
+            self.sending = Some(Sending {
+                gate,
+                templates,
+                then,
+            });
             return Err(WriterError::Seq {
                 expected,
                 got: head.last,

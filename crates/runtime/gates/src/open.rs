@@ -408,9 +408,7 @@ impl GateSession {
                     facts.push(Fact::EffectResult(EffectResult { call_id, output }));
                 }
                 Entry::Template(digest) => {
-                    let body = self.store().template(&digest).await?.ok_or_else(|| {
-                        GatesError::Facts("a template body is missing".to_owned())
-                    })?;
+                    let body = self.template_body(&digest).await?;
                     let decision = json(&body)?;
                     if extract.decided(&decision) == Decided::Template {
                         state.template = Some(digest);
@@ -462,6 +460,7 @@ impl GateSession {
         if let Some(summary) = summarized.take() {
             summarize(&mut facts, &state.turn, summary);
         }
+        self.prefetched_done();
         self.facts = state;
         Ok(facts)
     }

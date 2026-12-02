@@ -4,7 +4,7 @@ use std::sync::Arc;
 use nanocode_durability_core::StoreError;
 use nanocode_gatelog::{
     Accepted, Block, Call, ChunkKey, ChunkSink, ClientId, Codec, Committed, Content, Encoded,
-    GateError, GateStore, Hash, Head, InputClass, Key, Kind, LiveContext, LiveError, Opened,
+    Entry, GateError, GateStore, Hash, Head, InputClass, Key, Kind, LiveContext, LiveError, Opened,
     Outcome, Resolution, Resume, Session, Status, ValueKind, Writer, WriterError, resolve,
 };
 use nanocode_workspace_fs::Digest;
@@ -92,6 +92,9 @@ pub struct GateSession {
     pub(crate) log: crate::facts::FactSeq,
     pub(crate) workspace: Option<Arc<dyn Workspace>>,
     viewed: Option<Viewed>,
+    uploads: Vec<(Hash, Vec<u8>)>,
+    prefetched: Vec<(Hash, Vec<u8>)>,
+    prefetched_chunks: Vec<(ChunkKey, Vec<u8>)>,
 }
 
 impl GateSession {
@@ -102,6 +105,8 @@ impl GateSession {
     ) -> Result<Self, GatesError> {
         let mut resume = Resume::new(session.key());
         let Opened { claimed, stored } = store.open(&session, &mut resume).await?;
+        let prefetched = resume.take_templates();
+        let prefetched_chunks = resume.take_chunks();
         let stored = match stored {
             Ok(head) => head,
             Err(error) => {
@@ -121,7 +126,14 @@ impl GateSession {
         } else {
             resume.finish(stored)?
         };
-        Ok(Self::over(store, session, policy, live))
+        Ok(Self::over(
+            store,
+            session,
+            policy,
+            live,
+            prefetched,
+            prefetched_chunks,
+        ))
     }
 
     pub async fn read(
@@ -131,12 +143,21 @@ impl GateSession {
     ) -> Result<Self, GatesError> {
         let mut resume = Resume::new(session.key());
         let stored = store.live(&session, &mut resume).await?;
+        let prefetched = resume.take_templates();
+        let prefetched_chunks = resume.take_chunks();
         let live = if stored.last == 0 {
             LiveContext::new(stored)
         } else {
             resume.finish(stored)?
         };
-        Ok(Self::over(store, session, policy, live))
+        Ok(Self::over(
+            store,
+            session,
+            policy,
+            live,
+            prefetched,
+            prefetched_chunks,
+        ))
     }
 
     fn over(
@@ -144,6 +165,8 @@ impl GateSession {
         session: Session,
         policy: Policy,
         live: LiveContext,
+        prefetched: Vec<(Hash, Vec<u8>)>,
+        prefetched_chunks: Vec<(ChunkKey, Vec<u8>)>,
     ) -> Self {
         let writer = Writer::new(session.clone(), live, policy.codec, policy.at_risk)
             .with_thinking(policy.thinking);
@@ -156,6 +179,9 @@ impl GateSession {
             log: crate::facts::FactSeq::default(),
             workspace: None,
             viewed: None,
+            uploads: Vec::new(),
+            prefetched,
+            prefetched_chunks,
         }
     }
 
@@ -186,10 +212,6 @@ impl GateSession {
     #[must_use]
     pub const fn session(&self) -> &Session {
         &self.session
-    }
-
-    pub(crate) const fn store(&self) -> &Arc<dyn GateStore> {
-        &self.store
     }
 
     #[must_use]
@@ -234,17 +256,50 @@ impl GateSession {
 
     pub async fn template(&mut self, digest: Hash, body: &[u8]) -> Result<(), GatesError> {
         let known = self.writer()?.live().template() == Some(digest);
-        if !known && self.store.template(&digest).await?.is_none() {
-            self.store.put_template(&digest, body).await?;
+        if !known {
+            self.upload(digest, body);
         }
         Ok(self.writing()?.template(digest)?)
     }
 
     pub async fn decision(&mut self, digest: Hash, body: &[u8]) -> Result<(), GatesError> {
-        if self.store.template(&digest).await?.is_none() {
-            self.store.put_template(&digest, body).await?;
+        let writer = self.writer()?;
+        let known = writer
+            .live()
+            .entries()
+            .iter()
+            .map(|live| &live.entry)
+            .chain(writer.pending())
+            .any(|entry| *entry == Entry::Template(digest));
+        if !known {
+            self.upload(digest, body);
         }
         Ok(self.writing()?.decided(digest)?)
+    }
+
+    fn upload(&mut self, digest: Hash, body: &[u8]) {
+        if !self.uploads.iter().any(|(known, _)| *known == digest) {
+            self.uploads.push((digest, body.to_vec()));
+        }
+    }
+
+    pub(crate) async fn template_body(&mut self, digest: &Hash) -> Result<Vec<u8>, GatesError> {
+        if let Some(at) = self
+            .prefetched
+            .iter()
+            .position(|(known, _)| known == digest)
+        {
+            return Ok(self.prefetched.swap_remove(at).1);
+        }
+        self.store
+            .template(digest)
+            .await?
+            .ok_or_else(|| GatesError::Facts("a template body is missing".to_owned()))
+    }
+
+    pub(crate) fn prefetched_done(&mut self) {
+        self.prefetched = Vec::new();
+        self.prefetched_chunks = Vec::new();
     }
 
     pub fn value(&mut self, what: ValueKind, bytes: Vec<u8>) -> Result<(), GatesError> {
@@ -325,7 +380,26 @@ impl GateSession {
         sink: &mut dyn ChunkSink,
     ) -> Result<(), GatesError> {
         self.writer()?;
-        Ok(self.store.chunks(&self.session, keys, sink).await?)
+        let mut held = Vec::with_capacity(keys.len());
+        for key in keys {
+            let Some((stored, body)) = self
+                .prefetched_chunks
+                .iter()
+                .find(|(stored, _)| stored.seq == key.seq && stored.ord == key.ord)
+            else {
+                return Ok(self.store.chunks(&self.session, keys, sink).await?);
+            };
+            if stored.hash != key.hash {
+                return Err(GatesError::Store(StoreError::Backend(
+                    "a chunk row holds another hash".to_owned(),
+                )));
+            }
+            held.push((key, body));
+        }
+        for (key, body) in held {
+            sink.chunk(*key, body)?;
+        }
+        Ok(())
     }
 
     pub async fn flush(&mut self) -> Result<Committed, GatesError> {
@@ -335,7 +409,19 @@ impl GateSession {
             .cloned()
             .ok_or(GatesError::Writer(WriterError::NotSending))?;
         let before = writer.live().head();
-        let resolution = match self.store.append(&self.session, before, &gate).await {
+        let templates = writer.sending_templates().to_vec();
+        let uploads: Vec<(Hash, &[u8])> = self
+            .uploads
+            .iter()
+            .filter(|(digest, _)| templates.contains(digest))
+            .map(|(digest, body)| (*digest, body.as_slice()))
+            .collect();
+        let appended = self
+            .store
+            .append_templated(&self.session, before, &gate, &templates, &uploads)
+            .await;
+        drop(uploads);
+        let resolution = match appended {
             Ok(head) => Resolution::Committed(head),
             Err(GateError::Fenced { head }) => Resolution::Fenced(head),
             Err(GateError::Backend(StoreError::NotCommitted(_))) => Resolution::Retry,
@@ -351,6 +437,8 @@ impl GateSession {
         match resolution {
             Resolution::Committed(head) => {
                 let committed = self.writing()?.committed(head)?;
+                self.uploads
+                    .retain(|(digest, _)| !templates.contains(digest));
                 if gate.header.kind == Kind::Compaction
                     && let Some(viewed) = &self.viewed
                     && !crate::sim::mutated(crate::sim::Mutation::RootsKept)
