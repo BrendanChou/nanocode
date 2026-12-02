@@ -452,6 +452,40 @@ impl ClaudeFold {
         .map_err(|error| FoldError::Encode(error.to_string()))
     }
 
+    pub(crate) fn resumed_wire(&self) -> Result<Option<crate::PreparedWire>, FoldError> {
+        let Some(Template {
+            request,
+            rendering: Some(rendering),
+            ..
+        }) = &self.template
+        else {
+            return Ok(None);
+        };
+        if self.indexed || !matches!(self.phase, Phase::Ready) {
+            return Ok(None);
+        }
+        let mut request = request.clone();
+        request.container.clone_from(&self.container);
+        if request.diagnostics.is_some() {
+            request.diagnostics =
+                Some(serde_json::json!({"previous_message_id": self.previous_message_id}));
+        }
+        let messages = self
+            .messages
+            .iter()
+            .filter_map(Kept::message)
+            .cloned()
+            .collect();
+        crate::agent::rendered_wire(
+            &rendering.policy,
+            &rendering.wire_profile,
+            request,
+            messages,
+        )
+        .map(Some)
+        .map_err(|error| FoldError::Encode(error.to_string()))
+    }
+
     pub(crate) fn shared_ends(&self, at: usize, live: &[&Message]) -> (usize, usize, usize) {
         assert!(!self.indexed, "an indexed Claude fold holds no messages");
         let folded = self.messages.get(at..).unwrap_or_default();
@@ -736,10 +770,9 @@ impl ClaudeFold {
     }
 
     pub(crate) fn admits(&self, message: &Message) -> Option<(usize, std::ops::Range<usize>)> {
-        self.inputs
-            .iter()
-            .enumerate()
-            .find_map(|(input, queued)| within(&queued.message, message).map(|within| (input, within)))
+        self.inputs.iter().enumerate().find_map(|(input, queued)| {
+            within(&queued.message, message).map(|within| (input, within))
+        })
     }
 
     pub(crate) fn steer(&self, message_id: &str) -> Option<SteerReceipt<'_>> {

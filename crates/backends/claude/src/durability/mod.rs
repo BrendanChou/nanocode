@@ -33,6 +33,7 @@ mod fold;
 mod format;
 mod prefetch;
 mod referenced;
+mod resume;
 mod steers;
 pub use extract::ClaudeExtract;
 pub use facts::ClaudeFacts;
@@ -43,6 +44,7 @@ pub(crate) use format::{Prefix, keep_prefix, prefix};
 #[doc(hidden)]
 pub use prefetch::{Prefetch, Prefetches};
 pub(crate) use referenced::{Referenced, content_ref};
+pub use resume::{Resumed, resumed, resumed_wire};
 
 pub use format::{ClaudeCheckpointFormat, forget_templates};
 

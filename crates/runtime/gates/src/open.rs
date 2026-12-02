@@ -292,6 +292,19 @@ impl GateSession {
         Ok(())
     }
 
+    pub async fn read_facts(
+        &mut self,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+    ) -> Result<Option<Vec<OwnedFact<Box<RawValue>>>>, GatesError> {
+        if !self.unresolved()?.is_empty() {
+            return Ok(None);
+        }
+        self.rebuild(0, extract, tools, &AtomMap::new())
+            .await
+            .map(Some)
+    }
+
     pub(crate) async fn rebuild(
         &mut self,
         base: u64,

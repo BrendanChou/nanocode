@@ -121,9 +121,33 @@ impl GateSession {
         } else {
             resume.finish(stored)?
         };
+        Ok(Self::over(store, session, policy, live))
+    }
+
+    pub async fn read(
+        store: Arc<dyn GateStore>,
+        session: Session,
+        policy: Policy,
+    ) -> Result<Self, GatesError> {
+        let mut resume = Resume::new(session.key());
+        let stored = store.live(&session, &mut resume).await?;
+        let live = if stored.last == 0 {
+            LiveContext::new(stored)
+        } else {
+            resume.finish(stored)?
+        };
+        Ok(Self::over(store, session, policy, live))
+    }
+
+    fn over(
+        store: Arc<dyn GateStore>,
+        session: Session,
+        policy: Policy,
+        live: LiveContext,
+    ) -> Self {
         let writer = Writer::new(session.clone(), live, policy.codec, policy.at_risk)
             .with_thinking(policy.thinking);
-        Ok(Self {
+        Self {
             store,
             session,
             policy,
@@ -132,7 +156,7 @@ impl GateSession {
             log: crate::facts::FactSeq::default(),
             workspace: None,
             viewed: None,
-        })
+        }
     }
 
     #[must_use]

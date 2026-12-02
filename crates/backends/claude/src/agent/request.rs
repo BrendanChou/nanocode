@@ -921,9 +921,18 @@ impl RenderPolicy {
 pub(crate) fn rendered_body(
     policy: &RenderPolicy,
     profile: &crate::FrozenWireProfile,
-    mut request: MessagesRequest,
+    request: MessagesRequest,
     messages: Vec<Message>,
 ) -> Result<String> {
+    rendered_wire(policy, profile, request, messages).map(|wire| wire.body().to_owned())
+}
+
+pub(crate) fn rendered_wire(
+    policy: &RenderPolicy,
+    profile: &crate::FrozenWireProfile,
+    mut request: MessagesRequest,
+    messages: Vec<Message>,
+) -> Result<crate::PreparedWire> {
     let messages = messages
         .into_iter()
         .map(HistoryMessage::from)
@@ -934,7 +943,7 @@ pub(crate) fn rendered_body(
         policy
             .render(&cache, profile.view())
             .wire(&mut request, cleared, floors, true)?;
-    Ok(wire.body().to_owned())
+    Ok(wire)
 }
 
 pub(super) struct Render<'a> {

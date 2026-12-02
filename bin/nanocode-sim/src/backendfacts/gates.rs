@@ -12,7 +12,7 @@ use nanocode::{
     claude::{
         ClaudeToolReply, ClaudeTools, Escalation, EscalationTrigger, ToolDefinition,
         ToolResultContent,
-        durability::{ClaudeExtract, ClaudeFold},
+        durability::{ClaudeExtract, ClaudeFold, Resumed, resumed},
         tools::tasks::ClaudeTasks,
         transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     },
@@ -21,7 +21,9 @@ use nanocode::{
 use nanocode_durability_core::{
     DurableFold, Fact, Marker, Outcome, TurnStatus, commit_fact, fold_facts,
 };
-use nanocode_gatelog::{AtRisk, Codec, MemoryGates, Meter, Reads, Status, ThinkingRetention};
+use nanocode_gatelog::{
+    AtRisk, Codec, MemoryGates, Meter, Reads, Session, Status, ThinkingRetention,
+};
 use nanocode_gates::{
     Extract, GateConfig, GateFacts, GateStateStore, Policy, Tools, Window, Workspace,
 };
@@ -598,6 +600,42 @@ fn epoch(
     (ended, result.into_inner())
 }
 
+async fn rendered(gates: &MemoryGates, shared: Arc<Shared>) -> Result<Option<Vec<u8>>, String> {
+    let config = config(Arc::new(gates.copied()), Arc::clone(&shared));
+    let resumed = resumed(
+        config.store,
+        Session::new(SESSION),
+        config.policy,
+        config.workspace,
+        &*config.tools,
+        vec![TOOL.to_owned(), LOOK.to_owned()],
+        NEXT_OPERATION,
+        &nanocode::backend::Prompt::from(NEXT_PROMPT.to_owned()),
+    )
+    .await
+    .map_err(|error| format!("render the resumed request: {error}"))?;
+    Ok(match resumed {
+        Resumed::Declined(_) => None,
+        Resumed::Rendered { body, .. } => Some(body.into_bytes()),
+    })
+}
+
+fn render(
+    seed: u64,
+    clock: &Arc<Clock>,
+    gates: &MemoryGates,
+    shared: &Arc<Shared>,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut executor = Executor::new(Arc::clone(clock), Rng::derive(seed, SCOPE));
+    let out = RefCell::new(None);
+    let shared = Arc::clone(shared);
+    let task: Task<'_> = Box::pin(async {
+        out.replace(Some(rendered(gates, shared).await));
+    });
+    executor.run(vec![task], None);
+    out.into_inner().ok_or("the resume render never finished")?
+}
+
 fn refold(
     seed: u64,
     clock: &Arc<Clock>,
@@ -879,6 +917,7 @@ fn crash_and_resume(
     }
     let sent = shared.bodies.read(Vec::len);
     let expected = refold(seed, clock, &gates, &shared)?.request;
+    let speculated = render(seed, clock, &gates, &shared)?;
     let resumed = Wire {
         shared: Arc::clone(&shared),
         epoch: 1,
@@ -918,6 +957,30 @@ fn crash_and_resume(
             ),
             &resent[at.saturating_sub(120)..(at + 120).min(resent.len())]
         ));
+    }
+    if let Some(expected) = expected
+        .as_deref()
+        .filter(|expected| admits(expected, resent))
+    {
+        match speculated.as_deref() {
+            Some(speculated) if speculated == resent.as_bytes() => {}
+            Some(speculated) => {
+                let at = first_difference(speculated, resent.as_bytes());
+                return Err(format!(
+                    "claude_gates_resume_speculated: the resume renderer's request ({shape}) differs from the resumed turn's first request at byte {at}: rendered {:?} sent {:?}",
+                    String::from_utf8_lossy(
+                        &speculated[at.saturating_sub(120)..(at + 120).min(speculated.len())]
+                    ),
+                    &resent[at.saturating_sub(120)..(at + 120).min(resent.len())]
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "claude_gates_resume_speculated: the resume renderer declines a session closed between turns ({shape}) whose refolded request has {} bytes",
+                    expected.len()
+                ));
+            }
+        }
     }
     if !bodies[sent..]
         .iter()

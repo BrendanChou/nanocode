@@ -61,7 +61,7 @@ use nanocode_trace::Instrument as _;
 use owner::{Desk, Owner};
 pub use request::RenderPolicy;
 pub use request::ThinkingRetention;
-pub(crate) use request::rendered_body;
+pub(crate) use request::{rendered_body, rendered_wire};
 use std::{
     collections::{HashMap, HashSet},
     future::Future,

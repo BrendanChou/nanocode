@@ -218,6 +218,24 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         })
     }
 
+    pub fn reader(host: Arc<H>) -> Result<Self, StoreError> {
+        if host.dialect() != SqlDialect::Sqlite {
+            return Err(invalid(
+                "a gate log reader without migrations runs only on SQLite",
+            ));
+        }
+        let rows = if host.binary_rows() {
+            Rows::Binary
+        } else {
+            Rows::Text
+        };
+        Ok(Self {
+            layout: Layout::Sqlite(rows),
+            host,
+            slots: AtomMap::new(),
+        })
+    }
+
     pub(crate) fn log_rows(&self) -> Result<Rows, StoreError> {
         match self.layout {
             Layout::Log(rows) => Ok(rows),

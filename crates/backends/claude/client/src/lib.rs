@@ -2815,6 +2815,22 @@ impl ClaudeClient {
         self.stream_response(response, credentials)
     }
 
+    pub fn wire_headers(
+        &self,
+        headers: nanocode_http::types::header::HeaderMap,
+        wire: &PreparedWire,
+        hedge: bool,
+    ) -> Result<nanocode_http::types::header::HeaderMap, ClaudeError> {
+        messages_headers(
+            headers,
+            wire,
+            self.subscription_compatibility
+                .then_some(&self.subscription_identity),
+            &self.subscription_session,
+            hedge,
+        )
+    }
+
     async fn post_admitted(
         &self,
         wire: &PreparedWire,
@@ -2825,7 +2841,7 @@ impl ClaudeClient {
         let mut credentials = Vec::<String>::new();
         loop {
             let mut provider_headers = None;
-            let mut headers = match &self.auth {
+            let headers = match &self.auth {
                 ClientAuth::ApiKey(key) => {
                     let mut headers = nanocode_http::types::header::HeaderMap::new();
                     let mut value = nanocode_http::types::header::HeaderValue::from_str(key)
@@ -2846,150 +2862,7 @@ impl ClaudeClient {
                 }
             };
 
-            let mut betas = Vec::new();
-            for value in headers.get_all("anthropic-beta") {
-                for beta in value
-                    .to_str()
-                    .map_err(|_| {
-                        ClaudeAuthUnavailable::new(
-                            "the Claude authentication anthropic-beta header is not visible ASCII",
-                        )
-                    })?
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|beta| !beta.is_empty())
-                {
-                    if !betas.contains(&beta) {
-                        betas.push(beta);
-                    }
-                }
-            }
-            if self.subscription_compatibility {
-                let agent = wire.agent;
-                let defaults: &[&str] = if agent {
-                    &[
-                        "claude-code-20250219",
-                        "oauth-2025-04-20",
-                        "interleaved-thinking-2025-05-14",
-                        "thinking-token-count-2026-05-13",
-                        "context-management-2025-06-27",
-                        "prompt-caching-scope-2026-01-05",
-                        "mid-conversation-system-2026-04-07",
-                    ]
-                } else {
-                    &[
-                        "oauth-2025-04-20",
-                        "interleaved-thinking-2025-05-14",
-                        "thinking-token-count-2026-05-13",
-                        "context-management-2025-06-27",
-                        "prompt-caching-scope-2026-01-05",
-                        STRUCTURED_OUTPUTS_BETA,
-                    ]
-                };
-                let extras = std::mem::take(&mut betas);
-                betas.extend_from_slice(defaults);
-                if agent && wire.thinking && !betas.contains(&"effort-2025-11-24") {
-                    betas.push("effort-2025-11-24");
-                }
-                if agent && !betas.contains(&"fallback-credit-2026-06-01") {
-                    betas.push("fallback-credit-2026-06-01");
-                }
-                for beta in extras {
-                    if !betas.contains(&beta) {
-                        betas.push(beta);
-                    }
-                }
-            }
-            if wire.context_management && !betas.contains(&"context-management-2025-06-27") {
-                betas.push("context-management-2025-06-27");
-            }
-
-            const THINKING_UPDATES_BETA: &str = "thinking-display-updates-2026-08-18";
-            if wire.thinking_updates && !betas.contains(&THINKING_UPDATES_BETA) {
-                betas.push(THINKING_UPDATES_BETA);
-            }
-            if wire.thinking_binding && !betas.contains(&THINKING_BINDING_BETA) {
-                betas.push(THINKING_BINDING_BETA);
-            }
-            if wire.speed && !betas.contains(&FAST_MODE_BETA) {
-                betas.push(FAST_MODE_BETA);
-            }
-            if wire.effort_updates && !betas.contains(&EFFORT_UPDATES_BETA) {
-                betas.push(EFFORT_UPDATES_BETA);
-            }
-            if wire.compaction && !betas.contains(&COMPACTION_BETA) {
-                betas.push(COMPACTION_BETA);
-            }
-            if wire.tool_changes && !betas.contains(&INLINE_TOOLS_BETA) {
-                betas.push(INLINE_TOOLS_BETA);
-            }
-            if wire.structured_outputs && !betas.contains(&STRUCTURED_OUTPUTS_BETA) {
-                betas.push(STRUCTURED_OUTPUTS_BETA);
-            }
-            if wire.thread.is_some() && !betas.contains(&MESSAGE_THREADS_BETA) {
-                betas.push(MESSAGE_THREADS_BETA);
-            }
-            if !betas.is_empty() {
-                let value = nanocode_http::types::header::HeaderValue::from_str(&betas.join(","))
-                    .map_err(|_| {
-                    ClaudeAuthUnavailable::new("the combined anthropic-beta header is invalid")
-                })?;
-                headers.insert("anthropic-beta", value);
-            }
-            if self.subscription_compatibility {
-                let identity = &self.subscription_identity;
-                for (name, value) in [
-                    (
-                        "user-agent",
-                        format!("claude-cli/{} (external, cli)", identity.version()),
-                    ),
-                    ("x-app", "cli".into()),
-                    ("x-stainless-lang", "js".into()),
-                    ("x-stainless-runtime", "node".into()),
-                    ("x-stainless-runtime-version", "v26.3.0".into()),
-                    (
-                        "x-stainless-package-version",
-                        subscription_wire::CLAUDE_CODE_SDK_VERSION.into(),
-                    ),
-                    ("x-stainless-retry-count", "0".into()),
-                    (
-                        "x-stainless-timeout",
-                        MESSAGES_HEAD_TIMEOUT.as_secs().to_string(),
-                    ),
-                    ("x-stainless-os", identity.os()),
-                    ("x-stainless-arch", identity.arch()),
-                    (
-                        "x-claude-code-session-id",
-                        self.subscription_session.clone(),
-                    ),
-                    ("accept", "application/json".into()),
-                    ("accept-encoding", "gzip, deflate, br, zstd".into()),
-                    ("connection", "keep-alive".into()),
-                    ("anthropic-dangerous-direct-browser-access", "true".into()),
-                ] {
-                    headers.insert(
-                        name,
-                        nanocode_http::types::header::HeaderValue::from_str(&value).map_err(
-                            |_| ClaudeError::Protocol("invalid subscription wire header".into()),
-                        )?,
-                    );
-                }
-                headers.remove("x-claude-code-request-class");
-            } else {
-                headers.insert(
-                    "x-claude-code-session-id",
-                    nanocode_http::types::header::HeaderValue::from_str(&self.subscription_session)
-                        .map_err(|_| {
-                            ClaudeError::Protocol("invalid Claude Code session header".into())
-                        })?,
-                );
-            }
-            if hedge {
-                headers.insert(
-                    HEDGE_HEADER,
-                    nanocode_http::types::header::HeaderValue::from_static("1"),
-                );
-            }
+            let headers = self.wire_headers(headers, wire, hedge)?;
             for (name, value) in &headers {
                 if name == nanocode_http::types::header::AUTHORIZATION
                     || name == "x-api-key"
@@ -3348,6 +3221,153 @@ impl ArmedRoot {
 pub struct AdmissionPermit(admission::Permit);
 
 #[doc(hidden)]
+pub fn messages_headers(
+    mut headers: nanocode_http::types::header::HeaderMap,
+    wire: &PreparedWire,
+    subscription: Option<&SubscriptionIdentity>,
+    session: &str,
+    hedge: bool,
+) -> Result<nanocode_http::types::header::HeaderMap, ClaudeError> {
+    let mut betas = Vec::new();
+    for value in headers.get_all("anthropic-beta") {
+        for beta in value
+            .to_str()
+            .map_err(|_| {
+                ClaudeAuthUnavailable::new(
+                    "the Claude authentication anthropic-beta header is not visible ASCII",
+                )
+            })?
+            .split(',')
+            .map(str::trim)
+            .filter(|beta| !beta.is_empty())
+        {
+            if !betas.contains(&beta) {
+                betas.push(beta);
+            }
+        }
+    }
+    if subscription.is_some() {
+        let agent = wire.agent;
+        let defaults: &[&str] = if agent {
+            &[
+                "claude-code-20250219",
+                "oauth-2025-04-20",
+                "interleaved-thinking-2025-05-14",
+                "thinking-token-count-2026-05-13",
+                "context-management-2025-06-27",
+                "prompt-caching-scope-2026-01-05",
+                "mid-conversation-system-2026-04-07",
+            ]
+        } else {
+            &[
+                "oauth-2025-04-20",
+                "interleaved-thinking-2025-05-14",
+                "thinking-token-count-2026-05-13",
+                "context-management-2025-06-27",
+                "prompt-caching-scope-2026-01-05",
+                STRUCTURED_OUTPUTS_BETA,
+            ]
+        };
+        let extras = std::mem::take(&mut betas);
+        betas.extend_from_slice(defaults);
+        if agent && wire.thinking && !betas.contains(&"effort-2025-11-24") {
+            betas.push("effort-2025-11-24");
+        }
+        if agent && !betas.contains(&"fallback-credit-2026-06-01") {
+            betas.push("fallback-credit-2026-06-01");
+        }
+        for beta in extras {
+            if !betas.contains(&beta) {
+                betas.push(beta);
+            }
+        }
+    }
+    if wire.context_management && !betas.contains(&"context-management-2025-06-27") {
+        betas.push("context-management-2025-06-27");
+    }
+
+    const THINKING_UPDATES_BETA: &str = "thinking-display-updates-2026-08-18";
+    if wire.thinking_updates && !betas.contains(&THINKING_UPDATES_BETA) {
+        betas.push(THINKING_UPDATES_BETA);
+    }
+    if wire.thinking_binding && !betas.contains(&THINKING_BINDING_BETA) {
+        betas.push(THINKING_BINDING_BETA);
+    }
+    if wire.speed && !betas.contains(&FAST_MODE_BETA) {
+        betas.push(FAST_MODE_BETA);
+    }
+    if wire.effort_updates && !betas.contains(&EFFORT_UPDATES_BETA) {
+        betas.push(EFFORT_UPDATES_BETA);
+    }
+    if wire.compaction && !betas.contains(&COMPACTION_BETA) {
+        betas.push(COMPACTION_BETA);
+    }
+    if wire.tool_changes && !betas.contains(&INLINE_TOOLS_BETA) {
+        betas.push(INLINE_TOOLS_BETA);
+    }
+    if wire.structured_outputs && !betas.contains(&STRUCTURED_OUTPUTS_BETA) {
+        betas.push(STRUCTURED_OUTPUTS_BETA);
+    }
+    if wire.thread.is_some() && !betas.contains(&MESSAGE_THREADS_BETA) {
+        betas.push(MESSAGE_THREADS_BETA);
+    }
+    if !betas.is_empty() {
+        let value = nanocode_http::types::header::HeaderValue::from_str(&betas.join(",")).map_err(
+            |_| ClaudeAuthUnavailable::new("the combined anthropic-beta header is invalid"),
+        )?;
+        headers.insert("anthropic-beta", value);
+    }
+    if let Some(identity) = subscription {
+        for (name, value) in [
+            (
+                "user-agent",
+                format!("claude-cli/{} (external, cli)", identity.version()),
+            ),
+            ("x-app", "cli".into()),
+            ("x-stainless-lang", "js".into()),
+            ("x-stainless-runtime", "node".into()),
+            ("x-stainless-runtime-version", "v26.3.0".into()),
+            (
+                "x-stainless-package-version",
+                subscription_wire::CLAUDE_CODE_SDK_VERSION.into(),
+            ),
+            ("x-stainless-retry-count", "0".into()),
+            (
+                "x-stainless-timeout",
+                MESSAGES_HEAD_TIMEOUT.as_secs().to_string(),
+            ),
+            ("x-stainless-os", identity.os()),
+            ("x-stainless-arch", identity.arch()),
+            ("x-claude-code-session-id", session.to_owned()),
+            ("accept", "application/json".into()),
+            ("accept-encoding", "gzip, deflate, br, zstd".into()),
+            ("connection", "keep-alive".into()),
+            ("anthropic-dangerous-direct-browser-access", "true".into()),
+        ] {
+            headers.insert(
+                name,
+                nanocode_http::types::header::HeaderValue::from_str(&value).map_err(|_| {
+                    ClaudeError::Protocol("invalid subscription wire header".into())
+                })?,
+            );
+        }
+        headers.remove("x-claude-code-request-class");
+    } else {
+        headers.insert(
+            "x-claude-code-session-id",
+            nanocode_http::types::header::HeaderValue::from_str(session)
+                .map_err(|_| ClaudeError::Protocol("invalid Claude Code session header".into()))?,
+        );
+    }
+    if hedge {
+        headers.insert(
+            HEDGE_HEADER,
+            nanocode_http::types::header::HeaderValue::from_static("1"),
+        );
+    }
+    Ok(headers)
+}
+
 #[derive(Clone, Debug)]
 pub struct PreparedWire {
     body: WireBytes,
