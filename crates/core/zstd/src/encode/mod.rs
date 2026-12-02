@@ -115,6 +115,7 @@ pub fn compress_with_dictionary(content: &[u8], dictionary: &[u8], level: i32) -
         &joined
     };
     let distance_max = if single_segment { data.len() } else { window };
+    let block_max = content.len().min(BLOCK_SIZE_MAX);
     let mut encoder = Encoder {
         matcher: Matcher::new(
             chosen.strategy,
@@ -123,10 +124,10 @@ pub fn compress_with_dictionary(content: &[u8], dictionary: &[u8], level: i32) -
             chosen.match_min,
             distance_max,
         ),
-        emitter: Emitter::new(BLOCK_SIZE_MAX),
+        emitter: Emitter::new(block_max),
         sequences: SequenceCoder::default(),
         huffman: Huffman::default(),
-        block: Vec::with_capacity(BLOCK_SIZE_MAX),
+        block: Vec::with_capacity(block_max),
     };
     encoder.emitter.reset();
     encoder.sequences.reset();
