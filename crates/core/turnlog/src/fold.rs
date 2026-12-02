@@ -2585,7 +2585,60 @@ impl Fold {
             self.pages.insert(first, Page::Cold(section));
         }
         self.evict_runs();
+        self.evict_leaves();
         self.shelve();
+    }
+
+    fn evict_leaves(&mut self) {
+        if crate::sim::mutated(crate::sim::Mutation::LeavesResident) {
+            return;
+        }
+        let Some(&last) = self.leaves.keys().next_back() else {
+            return;
+        };
+        let loaded = self
+            .leaves
+            .iter()
+            .filter_map(|(first, page)| match page {
+                Page::Loaded(section) if *first != last => Some((*first, *section)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for (first, section) in loaded {
+            let end = self
+                .leaf_end(first)
+                .expect("a group leaf before the last ends at the next");
+            let within = first..end;
+            let crossed = self
+                .chains
+                .range(within.clone())
+                .any(|(_, keyframe)| !within.contains(keyframe))
+                || self
+                    .chains
+                    .range(end..)
+                    .any(|(_, keyframe)| within.contains(keyframe))
+                || self.placed.range(within.clone()).next().is_some();
+            if crossed {
+                continue;
+            }
+            let rows = self
+                .groups
+                .range(within.clone())
+                .map(|(row, _)| *row)
+                .collect::<Vec<_>>();
+            for row in rows {
+                self.groups.remove(&row);
+            }
+            let chained = self
+                .chains
+                .range(within)
+                .map(|(row, _)| *row)
+                .collect::<Vec<_>>();
+            for row in chained {
+                self.chains.remove(&row);
+            }
+            self.leaves.insert(first, Page::Cold(section));
+        }
     }
 
     fn evict_runs(&mut self) {
