@@ -500,16 +500,15 @@ impl<H: Sql + ?Sized> SqlLog<H> {
         let mut rows: Vec<ScopeRows> = vec![Vec::new(); ranges.len()];
         for cells in answered {
             let (seq, body) = row(cells)?;
-            let mut held = false;
-            for (range, found) in ranges.iter().zip(rows.iter_mut()) {
+            let Some(last) = ranges.iter().rposition(|range| range.contains(&seq)) else {
+                return Err(invalid(format!("row {seq} is in none of the ranges read")));
+            };
+            for (range, found) in ranges[..last].iter().zip(rows.iter_mut()) {
                 if range.contains(&seq) {
                     found.push((seq, body.clone()));
-                    held = true;
                 }
             }
-            if !held {
-                return Err(invalid(format!("row {seq} is in none of the ranges read")));
-            }
+            rows[last].push((seq, body));
         }
         Ok(rows)
     }
