@@ -436,7 +436,7 @@ fn definition(name: &str, description: &str) -> ToolDefinition {
     ToolDefinition {
         name: name.into(),
         description: description.into(),
-        input_schema: json!({"type": "object"}).into(),
+        input_schema: nanocode::tool_contract::json_schema!({"type": "object", "properties": {}}),
         strict: None,
         defer_loading: false,
         cache_control: None,
@@ -851,9 +851,7 @@ fn spliced_closed(
             resumed.len()
         ));
     };
-    let parsed =
-        |body: &[u8]| serde_json::from_slice::<Value>(body).map_err(|error| error.to_string());
-    if parsed(&spliced)? != parsed(&resumed)? {
+    if spliced != resumed {
         let at = first_difference(&spliced, &resumed);
         return Err(format!(
             "claude_gates_spliced_closed: the spliced renderer's request for a closed session differs from the resume renderer's at byte {at}: spliced {:?} resumed {:?}",

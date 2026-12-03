@@ -1530,8 +1530,18 @@ impl ClaudeFold {
                 if !request.messages.is_empty() {
                     return Err(rejected(seq, "a Claude template carries messages"));
                 }
+                let mut request = request.clone();
+                if crate::sim::mutated(crate::sim::Mutation::ResumeSchemaSorted) {
+                    for tool in &mut request.tools {
+                        if let crate::ClaudeToolSpec::Client(definition) = tool {
+                            let mut sorted = definition.input_schema.as_value().clone();
+                            sorted.sort_all_objects();
+                            definition.input_schema = sorted.into();
+                        }
+                    }
+                }
                 self.template = Some(Template {
-                    request: request.clone(),
+                    request,
                     tool_result_tokens: *tool_result_tokens,
                     rendering: Some(Rendering {
                         policy: policy.clone(),
