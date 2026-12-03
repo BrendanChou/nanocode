@@ -49,10 +49,11 @@ pub enum Mutation {
     CellsRedispatched,
     MigrateCellsDropped,
     SteerReadFromOperations,
+    TakeoverUnclaimed,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 42] = [
+    pub const ALL: [Self; 43] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -95,6 +96,7 @@ impl Mutation {
         Self::CellsRedispatched,
         Self::MigrateCellsDropped,
         Self::SteerReadFromOperations,
+        Self::TakeoverUnclaimed,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -141,6 +143,7 @@ impl Mutation {
             Self::CellsRedispatched => "gates_cells_redispatched",
             Self::MigrateCellsDropped => "migrate_cells_dropped",
             Self::SteerReadFromOperations => "gates_steer_read_from_operations",
+            Self::TakeoverUnclaimed => "gates_takeover_unclaimed",
         }
     }
 }

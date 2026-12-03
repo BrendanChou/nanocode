@@ -1073,6 +1073,13 @@ impl GateFactLog {
         self.task_resumed(live, templates, chunks).await
     }
 
+    pub async fn claim(&self) -> Result<(), GatesError> {
+        if crate::sim::mutated(crate::sim::Mutation::TakeoverUnclaimed) {
+            return Ok(());
+        }
+        self.task().await?.claim().await
+    }
+
     pub async fn ack(&self) -> Result<Option<Committed>, GatesError> {
         self.apply(None).await?;
         self.task().await?.ack().await
