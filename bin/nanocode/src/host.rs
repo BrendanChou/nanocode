@@ -1186,13 +1186,49 @@ pub enum GateFile {
     Sqlite,
 }
 
-pub async fn open_gate_store(
+impl GateFile {
+    pub const fn of(sessions: nanocode_agent_host::Sessions) -> Option<Self> {
+        match sessions {
+            nanocode_agent_host::Sessions::Journal => None,
+            nanocode_agent_host::Sessions::Gates => Some(Self::Local),
+            nanocode_agent_host::Sessions::GatesSqlite => Some(Self::Sqlite),
+        }
+    }
+}
+
+async fn gate_file(home: &Path, file: GateFile) -> Result<nanocode::gates::SharedGates> {
+    Ok(match file {
+        GateFile::Local => {
+            std::sync::Arc::new(nanocode_store_jsonl::LocalGates::open(&home.join(GATES))?)
+        }
+        GateFile::Sqlite => {
+            std::fs::create_dir_all(home)?;
+            std::sync::Arc::new(
+                nanocode_store_sqlite::open(
+                    &home.join(GATES_SQLITE),
+                    nanocode_store_sqlite::Synchronous::Full,
+                )
+                .await?,
+            )
+        }
+    })
+}
+
+pub async fn open_gate_listing(
     home: &Path,
-    model: &ModelSelection,
-    headless: bool,
     file: GateFile,
-) -> Result<(SessionStore, nanocode_agent_host::GateLogs)> {
-    let extract: std::sync::Arc<dyn nanocode::gates::Extract> = match model.family() {
+    model: Option<&ModelSelection>,
+) -> Result<SessionStore> {
+    let extract: std::sync::Arc<dyn nanocode::gates::Extract> = match model {
+        Some(model) => gate_extract(model)?,
+        None => std::sync::Arc::new(nanocode::gates::ClaudeExtract::new(Vec::new())),
+    };
+    let (store, _) = nanocode_agent_host::gate_sessions(gate_file(home, file).await?, extract);
+    Ok(nanocode::session_store(store)?)
+}
+
+fn gate_extract(model: &ModelSelection) -> Result<std::sync::Arc<dyn nanocode::gates::Extract>> {
+    Ok(match model.family() {
         family if family == nanocode::HarnessFamily::Codex => {
             std::sync::Arc::new(nanocode::gates::CodexExtract::new(false, Vec::new()))
         }
@@ -1207,23 +1243,17 @@ pub async fn open_gate_store(
             )
             .into());
         }
-    };
-    let gates: nanocode::gates::SharedGates = match file {
-        GateFile::Local => {
-            std::sync::Arc::new(nanocode_store_jsonl::LocalGates::open(&home.join(GATES))?)
-        }
-        GateFile::Sqlite => {
-            std::fs::create_dir_all(home)?;
-            std::sync::Arc::new(
-                nanocode_store_sqlite::open(
-                    &home.join(GATES_SQLITE),
-                    nanocode_store_sqlite::Synchronous::Full,
-                )
-                .await?,
-            )
-        }
-    };
-    let (store, gates) = nanocode_agent_host::gate_sessions(gates, extract);
+    })
+}
+
+pub async fn open_gate_store(
+    home: &Path,
+    model: &ModelSelection,
+    headless: bool,
+    file: GateFile,
+) -> Result<(SessionStore, nanocode_agent_host::GateLogs)> {
+    let extract = gate_extract(model)?;
+    let (store, gates) = nanocode_agent_host::gate_sessions(gate_file(home, file).await?, extract);
     let store = nanocode::session_store(store)?;
     let store = if headless {
         store.with_deferred_start()

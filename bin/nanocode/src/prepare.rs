@@ -139,19 +139,13 @@ pub(super) fn prepare<'a>(
             .capabilities(nanocode::ModelTransport::Native)
             .check_service_tier(tier)?;
         let sessions = nanocode_agent_host::Sessions::from_env()?;
-        let (store, archiver, gates) = match (args.ephemeral, sessions) {
+        let (store, archiver, gates) = match (args.ephemeral, host::GateFile::of(sessions)) {
             (true, _) => (None, None, None),
-            (false, nanocode_agent_host::Sessions::Gates) => {
-                let gates = host::GateFile::Local;
-                let (store, gates) = host::open_gate_store(&home, &model, headless, gates).await?;
+            (false, Some(file)) => {
+                let (store, gates) = host::open_gate_store(&home, &model, headless, file).await?;
                 (Some(store), None, Some(gates))
             }
-            (false, nanocode_agent_host::Sessions::GatesSqlite) => {
-                let gates = host::GateFile::Sqlite;
-                let (store, gates) = host::open_gate_store(&home, &model, headless, gates).await?;
-                (Some(store), None, Some(gates))
-            }
-            (false, nanocode_agent_host::Sessions::Journal) => {
+            (false, None) => {
                 let (store, archiver) = if headless {
                     host::open_headless_store(&home).await?
                 } else {

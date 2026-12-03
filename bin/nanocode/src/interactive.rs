@@ -62,14 +62,6 @@ pub(super) fn interactive(
             false,
         )
         .await?;
-        if prepared.host.config.gates.is_some() {
-            drop(terminal);
-            return Err(format!(
-                "the interactive app logs no turns to a gate log yet; run nanocode exec with {}=gates",
-                nanocode_agent_host::SESSIONS
-            )
-            .into());
-        }
         let (resume, pick_session) = match args.resume.as_deref() {
             Some("") => Ok((None, true)),
             Some(wanted) => resumed_session(&prepared.host, wanted)
@@ -133,11 +125,27 @@ pub(super) fn list_sessions(
     args: SessionsArgs,
 ) -> nanocode_sync::future::BoxFuture<'static, Result<()>> {
     Box::pin(async move {
-        if nanocode_agent_host::Sessions::from_env()?.gates() {
-            return Err(nanocode_agent_host::unserved("nanocode sessions").into());
-        }
         let home = host::home_dir(args.home.as_deref())?;
-        let (store, _) = host::open_store(&home).await?;
+        let store = match host::GateFile::of(nanocode_agent_host::Sessions::from_env()?) {
+            Some(file) => {
+                let listing = host::open_gate_listing(&home, file, None).await?;
+                let model = match &args.session {
+                    Some(id) => listing
+                        .summary(id)
+                        .await?
+                        .map(|summary| summary.record.model),
+                    None => None,
+                };
+                match model {
+                    Some(model) => {
+                        drop(listing);
+                        host::open_gate_listing(&home, file, Some(&model)).await?
+                    }
+                    None => listing,
+                }
+            }
+            None => host::open_store(&home).await?.0,
+        };
         if let Some(id) = &args.session {
             let transcript = store.load(id).await?.into_transcript()?;
             let printed = print_transcript(&transcript);

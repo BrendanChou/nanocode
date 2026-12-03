@@ -526,9 +526,6 @@ async fn latest_session(host: &Host) -> Result<String> {
         .store
         .as_ref()
         .ok_or("--continue requires durability")?;
-    if host.config.gates.is_some() {
-        return Err(nanocode_agent_host::unserved("--continue").into());
-    }
     store
         .brief_page(
             Some(host.config.workspace.as_path()),

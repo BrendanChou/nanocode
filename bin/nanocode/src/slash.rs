@@ -179,12 +179,7 @@ pub enum HelpEntry {
 }
 
 pub async fn last_session(host: &crate::host::Host) -> LastSession {
-    let Some(store) = host
-        .config
-        .store
-        .as_ref()
-        .filter(|_| host.config.gates.is_none())
-    else {
+    let Some(store) = host.config.store.as_ref() else {
         return LastSession::NotChecked;
     };
     let latest = match store
