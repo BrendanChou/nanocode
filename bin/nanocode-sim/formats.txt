@@ -37,6 +37,7 @@ gatelog_file 1 unreleased
 gatelog_shard 2 read build-8afb98b
 gatelog_sessions 1 unreleased
 gatelog_snapshot 1 unreleased
+gatelog_snapshot 2 unreleased
 session_checkpoint nanocode-session-checkpoint/1 read build-de300ce deployed 2026-11-28
 jsonl_archive 2 read build-d5b21f1 deployed 2026-11-28
 antigravity_state antigravity.v1 read build-3274348 deployed 2026-11-28

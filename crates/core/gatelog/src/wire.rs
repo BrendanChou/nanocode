@@ -849,6 +849,65 @@ pub fn decode(session_key: u64, bytes: &[u8]) -> Result<Decoded, WireError> {
     })
 }
 
+pub fn seal_snapshot(session_key: u64, codec: Codec, json: &[u8]) -> Result<Vec<u8>, WireError> {
+    let mut body = vec![crate::formats::SNAPSHOT_VERSION];
+    match codec {
+        Codec::Plain => {
+            body.push(0);
+            body.extend_from_slice(json);
+        }
+        Codec::Zstd { level, dictionary } => {
+            body.push(COMPRESSED);
+            put_var(&mut body, dictionary.id());
+            let frame =
+                nanocode_zstd::compress_with_dictionary(json, dictionary.bytes(), level.get())
+                    .map_err(|error| WireError::Codec(error.to_string()))?;
+            body.extend_from_slice(&frame);
+        }
+    }
+    let check = xxh64(&body, session_key);
+    body.extend_from_slice(&check.to_le_bytes());
+    assert!(
+        body.len() > CHECK_BYTES,
+        "a sealed snapshot holds its check"
+    );
+    Ok(body)
+}
+
+pub fn open_snapshot(session_key: u64, body: &[u8], verify: bool) -> Result<Vec<u8>, WireError> {
+    let split = body
+        .len()
+        .checked_sub(CHECK_BYTES)
+        .ok_or(WireError::Truncated)?;
+    let (sealed, check) = body.split_at(split);
+    let mut stored = [0; CHECK_BYTES];
+    stored.copy_from_slice(check);
+    let stored = u64::from_le_bytes(stored);
+    let computed = xxh64(sealed, session_key);
+    if verify && stored != computed {
+        return Err(WireError::Checksum { stored, computed });
+    }
+    let mut reader = Reader::new(sealed);
+    let version = reader.u8()?;
+    if version != crate::formats::SNAPSHOT_VERSION {
+        return Err(WireError::Version(version));
+    }
+    let flags = reader.u8()?;
+    let dictionary = match flags {
+        0 => None,
+        COMPRESSED => Some(reader.var()?),
+        _ => return Err(WireError::Flags(flags)),
+    };
+    let payload = reader.take(reader.rest() as u64)?;
+    match dictionary {
+        None => Ok(payload.to_vec()),
+        Some(id) => {
+            let dictionary = dictionary::shipped(id).ok_or(WireError::Dictionary(id))?;
+            dictionary::decompress(payload, dictionary, None)
+        }
+    }
+}
+
 #[must_use]
 pub fn pack_chunks(rows: &[ChunkRow]) -> Vec<u8> {
     let mut packed = Vec::with_capacity(

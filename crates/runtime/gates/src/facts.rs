@@ -520,7 +520,7 @@ impl GateSession {
         let Some(body) = self.store().snapshot(self.session()).await? else {
             return Ok(());
         };
-        let Some(kept) = Kept::decode(&body) else {
+        let Some(kept) = Kept::decode(self.session().key(), &body) else {
             return Ok(());
         };
         if kept.fold.family != family || kept.fold.format != format {
@@ -612,7 +612,7 @@ impl GateSession {
             route: self.facts.route.clone(),
             fold: snapshot,
         }
-        .encode()
+        .encode(self.session().key(), self.policy().codec)
         .map_err(GatesError::Facts)?;
         self.store().put_snapshot(self.session(), &body).await?;
         Ok(true)
