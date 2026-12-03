@@ -20,7 +20,7 @@ bench = false
 djs-base = { path = "../../crates/patches/djs/crates/djs-base" }
 nanocode-bytes.workspace = true
 nanocode-io.workspace = true
-nanocode = { path = "../../crates/nanocode", default-features = false, features = ["local-cells"] }
+nanocode = { path = "../../crates/nanocode", default-features = false, features = ["code-mode", "local-cells"] }
 nanocode-agent-core.workspace = true
 nanocode-agent-types.workspace = true
 nanocode-backend-antigravity.workspace = true
