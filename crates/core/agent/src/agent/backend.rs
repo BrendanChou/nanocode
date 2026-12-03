@@ -408,6 +408,25 @@ pub trait SessionDurability: Send + Sync {
     fn set_title(&self, title: SessionTitle) -> BackendFuture<Result<Option<String>>>;
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TurnAdmission {
+    Run,
+    Finished,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TurnEnding {
+    Completed,
+    Failed(String),
+    Cancelled,
+}
+
+pub trait DurableTurns: Send + Sync {
+    fn begin(&self, request_id: String, prompt: Prompt) -> BackendFuture<Result<TurnAdmission>>;
+
+    fn end(&self, request_id: String, ending: TurnEnding) -> BackendFuture<Result<()>>;
+}
+
 fn unsupported<T: 'static>(capability: &'static str) -> BackendFuture<Result<T>> {
     Box::pin(async move { Err(NanocodeError::UnsupportedCapability { capability }) })
 }
@@ -697,6 +716,7 @@ impl BackendRuntime {
             interrupted: Arc::default(),
             requests: Arc::default(),
             ownership: None,
+            turns: None,
         }
     }
 }

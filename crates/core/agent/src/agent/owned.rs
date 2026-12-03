@@ -82,6 +82,7 @@ pub async fn adopt(agent: Agent, owner: &Arc<dyn AgentOwner>) -> Result<Agent> {
         interrupted: Arc::clone(&agent.interrupted),
         requests: Arc::clone(&agent.requests),
         ownership: None,
+        turns: agent.turns.clone(),
     };
     if owner.adopt(key, owned.clone()) {
         return Ok(owned);

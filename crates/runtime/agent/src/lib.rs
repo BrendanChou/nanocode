@@ -16,7 +16,7 @@ mod stored_event;
 mod thread_scope;
 mod turn_inbox;
 mod turn_log;
-pub use gate_log::GateLog;
+pub use gate_log::{GateLog, GateTurns, sim as gate_log_sim};
 pub use handoff::{
     Base, Missing, ResumeError, Settled, Unresumable, base_checkpoint, settle_pending,
 };

@@ -29,6 +29,8 @@ pub struct Agent {
     pub(super) requests: Arc<Requests>,
 
     pub(super) ownership: Option<OwnershipProbe>,
+
+    pub(super) turns: Option<Arc<dyn super::backend::DurableTurns>>,
 }
 
 pub(super) type OwnershipProbe = Arc<dyn super::backend::SessionDurability>;
@@ -221,6 +223,52 @@ impl Drop for SeedClaim {
     }
 }
 
+async fn begun(
+    turns: &Arc<dyn super::backend::DurableTurns>,
+    id: &str,
+    prompt: &Prompt,
+) -> Result<(Arc<dyn super::backend::DurableTurns>, String)> {
+    match turns.begin(id.to_owned(), prompt.clone()).await? {
+        super::backend::TurnAdmission::Run => Ok((Arc::clone(turns), id.to_owned())),
+        super::backend::TurnAdmission::Finished => Err(NanocodeError::InvalidRequest(format!(
+            "request ID `{id}` already finished"
+        ))),
+    }
+}
+
+fn failure(error: &NanocodeError) -> Option<super::backend::TurnEnding> {
+    match error {
+        NanocodeError::TurnCancelled => Some(super::backend::TurnEnding::Cancelled),
+        NanocodeError::AgentStopped
+        | NanocodeError::Shutdown(_)
+        | NanocodeError::TurnStopped
+        | NanocodeError::ExecutionPolicyOwnerStopped => None,
+        error
+            if error.execution_policy_disposition()
+                == Some(crate::ExecutionPolicyDisposition::Retry) =>
+        {
+            None
+        }
+        error => Some(super::backend::TurnEnding::Failed(error.to_string())),
+    }
+}
+
+async fn ended(
+    turns: Arc<dyn super::backend::DurableTurns>,
+    id: String,
+    result: super::backend::BackendFuture<Result<TurnResult>>,
+) -> Result<TurnResult> {
+    let result = result.await;
+    let ending = match &result {
+        Ok(_) => Some(super::backend::TurnEnding::Completed),
+        Err(error) => failure(error),
+    };
+    if let Some(ending) = ending {
+        turns.end(id, ending).await?;
+    }
+    result
+}
+
 impl Clone for Agent {
     fn clone(&self) -> Self {
         Self {
@@ -234,6 +282,7 @@ impl Clone for Agent {
             interrupted: Arc::clone(&self.interrupted),
             requests: Arc::clone(&self.requests),
             ownership: self.ownership.clone(),
+            turns: self.turns.clone(),
         }
     }
 }
@@ -250,6 +299,7 @@ pub struct WeakAgent {
     interrupted: Arc<Interrupted>,
     requests: Arc<Requests>,
     ownership: Option<OwnershipProbe>,
+    turns: Option<Arc<dyn super::backend::DurableTurns>>,
 }
 
 impl WeakAgent {
@@ -280,6 +330,7 @@ impl WeakAgent {
             interrupted: Arc::clone(&self.interrupted),
             requests: Arc::clone(&self.requests),
             ownership: self.ownership.clone(),
+            turns: self.turns.clone(),
         })
     }
 
@@ -608,6 +659,7 @@ impl Agent {
             interrupted: Arc::clone(&self.interrupted),
             requests: Arc::clone(&self.requests),
             ownership: self.ownership.clone(),
+            turns: self.turns.clone(),
         }
     }
 
@@ -628,6 +680,12 @@ impl Agent {
         D: super::backend::SessionDurability + 'static,
     {
         self.ownership = Some(Arc::new(durability));
+        self
+    }
+
+    #[must_use]
+    pub fn with_durable_turns(mut self, turns: Arc<dyn super::backend::DurableTurns>) -> Self {
+        self.turns = Some(turns);
         self
     }
 
@@ -853,7 +911,15 @@ impl Agent {
             .validate()
             .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
         validate_carried_steers(&carried_steers)?;
+        let request_id = match &self.turns {
+            Some(_) => Some(request_id.unwrap_or_else(|| nanocode_platform::uuid_v7().to_string())),
+            None => request_id,
+        };
         let (request, key, _) = self.admit(request_id.as_deref()).await?;
+        let durable = match (&self.turns, &request_id) {
+            (Some(turns), Some(id)) => Some(begun(turns, id, &prompt).await?),
+            _ => None,
+        };
         let (events, event_stream) = self.events.mirrored_channel();
         let turn_id = nanocode_platform::uuid_v7().to_string();
         let events = events.with_turn_id(turn_id.clone());
@@ -869,7 +935,20 @@ impl Agent {
                 events,
             })
             .await;
-        let BackendTurn { request_id, result } = submitted?;
+        let BackendTurn { request_id, result } = match (submitted, &durable) {
+            (Ok(turn), _) => turn,
+            (Err(error), Some((turns, id))) => {
+                if let Some(ending) = failure(&error) {
+                    turns.end(id.clone(), ending).await?;
+                }
+                return Err(error);
+            }
+            (Err(error), None) => return Err(error),
+        };
+        let result = match durable {
+            Some((turns, id)) => Box::pin(ended(turns, id, result)),
+            None => result,
+        };
         let result = self.settle_seed(claimed, tracked(request, result));
         let turn_id = self.canonical_turn_id(turn_id, request_id.as_deref());
         Ok(Turn {

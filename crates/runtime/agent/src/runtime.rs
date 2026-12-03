@@ -109,6 +109,33 @@ struct Assembly {
     subagents_disabled: bool,
     subagent_continuation_disabled: bool,
     subagent_coordination: Option<Arc<dyn nanocode_subagents::Coordination>>,
+    gates: Option<Arc<nanocode_gates::GateFacts>>,
+}
+
+struct Gated {
+    facts: Arc<nanocode_gates::GateFacts>,
+    turns: nanocode_sync::AtomMap<String, crate::GateTurns>,
+}
+
+impl Gated {
+    async fn turns(&self, session_id: &str) -> Result<crate::GateTurns> {
+        if let Some(turns) = self.turns.get(session_id) {
+            return Ok(turns);
+        }
+        let opened = crate::GateTurns::open(self.facts.log(session_id), session_id)
+            .await
+            .map_err(|error| NanocodeError::Backend {
+                backend: "gate log",
+                source: Arc::new(error),
+            })?;
+        Ok(self.turns.update(|turns| {
+            if let Some(turns) = turns.get(session_id) {
+                return turns.clone();
+            }
+            turns.insert(session_id.to_owned(), opened.clone());
+            opened.clone()
+        }))
+    }
 }
 
 impl<B, D: RuntimeDefaults> RuntimeBuilder<B, D> {
@@ -151,6 +178,17 @@ impl<B, D: RuntimeDefaults> RuntimeBuilder<B, D> {
     #[must_use]
     pub fn durability(mut self, store: impl crate::durability::IntoSessionStore) -> Self {
         self.data.durability = Some(store.into_session_store().map_err(Arc::new));
+        self.data.gates = None;
+        self
+    }
+
+    #[must_use]
+    pub fn gates(mut self, facts: Arc<nanocode_gates::GateFacts>) -> Self {
+        let store = nanocode_gates::GateStateStore::new(Arc::clone(&facts));
+        self.data.durability = Some(
+            crate::durability::IntoSessionStore::into_session_store(store).map_err(Arc::new),
+        );
+        self.data.gates = Some(facts);
         self
     }
 
@@ -477,12 +515,23 @@ fn assemble(
         ));
     }
 
+    let gated = data.gates.map(|facts| {
+        Arc::new(Gated {
+            facts,
+            turns: nanocode_sync::AtomMap::new(),
+        })
+    });
     if let Some(store) = &durability {
         for (family, recipe) in &mut recipes {
             if ephemeral.iter().any(|id| id.as_str() == family.as_str()) {
                 continue;
             }
-            *recipe = persistent_recipe(recipe.clone(), store.clone(), workspace.clone());
+            *recipe = persistent_recipe(
+                recipe.clone(),
+                store.clone(),
+                workspace.clone(),
+                gated.clone(),
+            );
         }
     }
     if subagents.is_some() {
@@ -865,11 +914,13 @@ fn persistent_recipe(
     recipe: Recipe,
     store: crate::durability::SessionStore,
     workspace: Arc<Path>,
+    gated: Option<Arc<Gated>>,
 ) -> Recipe {
     Arc::new(move |mut spec| {
         let recipe = recipe.clone();
         let store = store.clone();
         let workspace = workspace.clone();
+        let gated = gated.clone();
         Box::pin(async move {
             let mut interrupted = Vec::new();
             if spec.durable_state.is_none()
@@ -950,10 +1001,24 @@ fn persistent_recipe(
                 .durable_state
                 .as_ref()
                 .map(crate::durability::DurableSession::downgrade);
+            let gated_session = spec
+                .durable_state
+                .as_ref()
+                .filter(|_| spec.parent.is_none())
+                .map(|state| state.state_id().to_owned());
             let (agent, events) = recipe(spec).await?;
             let agent = match durable {
                 Some(durable) => agent.with_durability(Durability(durable)),
                 None => agent,
+            };
+            let gated_session = gated_session.filter(|_| {
+                !crate::gate_log::sim::mutated(crate::gate_log::sim::Mutation::TurnsUnhooked)
+            });
+            let agent = match (&gated, gated_session) {
+                (Some(gated), Some(session_id)) => {
+                    agent.with_durable_turns(Arc::new(gated.turns(&session_id).await?))
+                }
+                _ => agent,
             };
             Ok((agent.with_interrupted_turns(interrupted), events))
         })
