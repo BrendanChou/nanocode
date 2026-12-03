@@ -6641,11 +6641,17 @@ impl State {
         let mut seen = self.words.take().unwrap_or_default();
         let mentioned = seen.mentioned(messages) & bits != 0;
         self.words.put(seen);
+        let verified = crate::sim::word_summaries_verified();
+        let missed = (cfg!(debug_assertions) || verified)
+            && !mentioned
+            && messages
+                .iter()
+                .any(|message| words.iter().any(|word| message.mentions(word)));
+        if missed && verified {
+            crate::sim::word_summary_missed();
+        }
         debug_assert!(
-            mentioned
-                || !messages
-                    .iter()
-                    .any(|message| words.iter().any(|word| message.mentions(word))),
+            !missed || verified,
             "the history's word summary misses a mention"
         );
         mentioned

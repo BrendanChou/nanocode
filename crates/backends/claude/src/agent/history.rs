@@ -165,8 +165,11 @@ impl Words {
         self.ids.truncate(known);
         self.seen.truncate(known);
         let mut seen = self.seen.last().copied().unwrap_or(0);
+        let unread = known > 0 && crate::sim::mutated(crate::sim::Mutation::WordSummaryTailUnread);
         for message in &messages[known..] {
-            seen |= message.word_mask();
+            if !unread {
+                seen |= message.word_mask();
+            }
             self.ids.push(message.1);
             self.seen.push(seen);
         }
