@@ -263,6 +263,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         session: &Session,
         head: Head,
         gate: &Encoded,
+        templates: &[(&Hash, Vec<u8>)],
     ) -> Result<Head, GateError> {
         let seq = gate.header.seq;
         if gate.header.epoch != head.epoch || seq != head.next() {
@@ -322,7 +323,13 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         let piece_numbers: Vec<i64> = (0..pieces.len())
             .map(|piece| i64::try_from(piece).unwrap_or(i64::MAX))
             .collect();
-        let mut statements = Vec::with_capacity(pieces.len() + 2);
+        let mut statements = Vec::with_capacity(templates.len() + pieces.len() + 2);
+        for (digest, body) in templates {
+            statements.push(SqlQuery {
+                sql: sql.put_template,
+                params: vec![SqlParam::Bytes(digest.as_slice()), SqlParam::Bytes(body)],
+            });
+        }
         if gate.header.kind == Kind::Compaction {
             statements.push(match sole {
                 Some(_) => SqlQuery {
@@ -633,22 +640,26 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             .transpose()
     }
 
-    pub(crate) async fn put_template_sqlite(
-        &self,
-        digest: &Hash,
-        body: &[u8],
-    ) -> Result<(), StoreError> {
+    pub(crate) fn sealed_template(body: &[u8]) -> Result<Vec<u8>, StoreError> {
         let sealed = match template_writable() {
             Some(_) => {
                 seal_template(body, Level::MAX).map_err(|error| invalid(error.to_string()))?
             }
             None => None,
         };
-        let stored = sealed.as_deref().unwrap_or(body);
+        Ok(sealed.unwrap_or_else(|| body.to_vec()))
+    }
+
+    pub(crate) async fn put_template_sqlite(
+        &self,
+        digest: &Hash,
+        body: &[u8],
+    ) -> Result<(), StoreError> {
+        let stored = Self::sealed_template(body)?;
         let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
         let statements = [SqlQuery {
             sql: statements(self.sqlite_rows()).put_template,
-            params: vec![SqlParam::Bytes(digest), SqlParam::Bytes(stored)],
+            params: vec![SqlParam::Bytes(digest), SqlParam::Bytes(&stored)],
         }];
         self.batch(SqlAccess::Write, "mws_put_template", &statements, &mut sink)
             .await

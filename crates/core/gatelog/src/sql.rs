@@ -389,7 +389,7 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
             match self.layout {
                 Layout::Log(_) => self.append_log(session, head, gate, &[], &[]).await,
                 Layout::Sole(_) | Layout::Sqlite(_) => {
-                    self.append_sqlite(session, head, gate).await
+                    self.append_sqlite(session, head, gate, &[]).await
                 }
             }
         })
@@ -409,15 +409,17 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
                     .append_log(session, head, gate, templates, uploads)
                     .await;
             }
+            let mut missing = Vec::with_capacity(uploads.len());
             for (digest, body) in uploads {
                 let stored = self.template(digest).await.map_err(GateError::Backend)?;
                 if stored.is_none() {
-                    self.put_template(digest, body)
-                        .await
-                        .map_err(GateError::Backend)?;
+                    missing.push((
+                        digest,
+                        Self::sealed_template(body).map_err(GateError::Backend)?,
+                    ));
                 }
             }
-            self.append(session, head, gate).await
+            self.append_sqlite(session, head, gate, &missing).await
         })
     }
 
