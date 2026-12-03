@@ -126,8 +126,7 @@ pub(super) fn list_sessions(
 ) -> nanocode_sync::future::BoxFuture<'static, Result<()>> {
     Box::pin(async move {
         let home = host::home_dir(args.home.as_deref())?;
-        let file = host::GateFile::of(nanocode_agent_host::Sessions::from_env()?);
-        let listing = host::open_gate_listing(&home, file, None).await?;
+        let listing = host::open_gate_listing(&home, None).await?;
         let model = match &args.session {
             Some(id) => listing
                 .summary(id)
@@ -138,7 +137,7 @@ pub(super) fn list_sessions(
         let store = match model {
             Some(model) => {
                 drop(listing);
-                host::open_gate_listing(&home, file, Some(&model)).await?
+                host::open_gate_listing(&home, Some(&model)).await?
             }
             None => listing,
         };

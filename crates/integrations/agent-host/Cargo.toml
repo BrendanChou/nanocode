@@ -29,6 +29,7 @@ nanocode-computer-repl = { workspace = true, optional = true }
 nanocode-home.workspace = true
 nanocode-platform.workspace = true
 nanocode-store-jsonl.workspace = true
+nanocode-store-sqlite.workspace = true
 nanocode-gatelog.workspace = true
 nanocode-turnlog.workspace = true
 nanocode-tool-runtime.workspace = true

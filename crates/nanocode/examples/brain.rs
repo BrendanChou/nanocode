@@ -8,7 +8,7 @@ mod native {
 
     use nanocode::{
         Claude, ClaudeClient, ClaudeHarness, ClaudeModel, Codex, CodexHarness, HarnessFamily,
-        LocalGates, Model, ModelSelection, Nanocode, PromptRequest, RuntimeDefaults, Thinking,
+        Model, ModelSelection, Nanocode, PromptRequest, RuntimeDefaults, Thinking,
         Tools,
         agent::ExecutionEnvironment,
         claude::ClaudeEnvironment,
@@ -24,7 +24,7 @@ Usage: cargo run --locked -p nanocode --example brain -- [OPTIONS] [PROMPT...]
 
 Options:
   --resume ID        Reopen a session and replay interrupted prompts before PROMPT
-  --store DIR        Gate file directory, one file per session (default: ~/.nanocode/gates, or under $NANOCODE_HOME)
+  --store DIR        Directory of the gates.sqlite session store (default: ~/.nanocode, or $NANOCODE_HOME)
   --harness NAME     codex or claude (otherwise inferred from --model)
   --model NAME       SDK model name or alias (default: luna; claude: haiku)
   --thinking LEVEL   low, medium, high, xhigh, or max (default: low)
@@ -175,16 +175,16 @@ Examples:
         }
     }
 
-    fn store(args: &Args) -> Result<(SessionStore, Arc<gates::GateFacts>)> {
+    async fn store(args: &Args) -> Result<(SessionStore, Arc<gates::GateFacts>)> {
         let facts = match &args.store {
             Some(path) => {
                 let (_, logs) = gates::gate_sessions(
-                    Arc::new(LocalGates::open(path)?),
+                    gates::home_gates(path).await?,
                     Arc::new(gates::ClaudeExtract::new(Vec::new())),
                 );
                 Arc::clone(logs.facts())
             }
-            None => nanocode::Defaults::default_gates().ok_or("no default gate file")??,
+            None => nanocode::Defaults::default_gates().ok_or("no default gate log")??,
         };
         let store = nanocode::session_store(gates::GateStateStore::new(Arc::clone(&facts)))?;
         Ok((store, facts))
@@ -262,7 +262,7 @@ Examples:
             .unwrap_or("low")
             .parse::<Thinking>()?;
         let remote = remote(&args).await?;
-        let (store, facts) = store(&args)?;
+        let (store, facts) = store(&args).await?;
         let tools = Tools::builder().without_defaults().build()?;
         if tools.workspace_enabled()
             || tools.web_search_enabled()

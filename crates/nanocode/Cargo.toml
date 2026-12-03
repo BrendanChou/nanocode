@@ -37,7 +37,6 @@ nanocode-code-mode = { path = "../runtime/code-mode", version = "0.7.0", optiona
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 nanocode-computer = { workspace = true, optional = true }
-nanocode-store-jsonl.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 nanocode-io.workspace = true

@@ -1,15 +1,15 @@
-use std::sync::Arc;
+use std::{path::Path, sync::Arc, time::Duration};
 
 use nanocode_durability::StoreError;
 use nanocode_gatelog::{AtRisk, Codec, Session, ThinkingRetention};
 use nanocode_gates::{Extract, GateConfig, GateFacts, GateStateStore, Policy, SharedGates, Window};
 use nanocode_turnlog::{EffectClass, Effects};
 
-pub const SESSIONS: &str = "NANOCODE_SESSIONS";
+pub const GATES: &str = "gates.sqlite";
 
-pub const GATES: &str = "gates";
+pub const MIGRATED: &str = "gates.sqlite.migrated";
 
-pub const MIGRATED: &str = "gates.migrated";
+const BUSY: Duration = Duration::from_secs(10);
 
 const RESENT_TURNS: u64 = 1;
 
@@ -20,29 +20,14 @@ pub(crate) const POLICY: Policy = Policy {
     thinking: ThinkingRetention::Session,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Sessions {
-    #[default]
-    Gates,
-    GatesSqlite,
-}
-
-impl Sessions {
-    pub fn from_env() -> Result<Self, String> {
-        let Some(value) = std::env::var_os(SESSIONS) else {
-            return Ok(Self::Gates);
-        };
-        match value.to_str().map(str::trim) {
-            Some("gates") => Ok(Self::Gates),
-            Some("gates-sqlite") => Ok(Self::GatesSqlite),
-            Some("jsonl") => Err(format!(
-                "{SESSIONS}=jsonl is gone: sessions live in the local gate file, and the first open moves a JSONL journal's sessions into it; unset {SESSIONS} or set gates or gates-sqlite"
-            )),
-            _ => Err(format!(
-                "{SESSIONS} must be gates or gates-sqlite, not {value:?}"
-            )),
-        }
-    }
+pub async fn home_gates(home: &Path) -> Result<SharedGates, StoreError> {
+    std::fs::create_dir_all(home).map_err(|error| StoreError::Backend(error.to_string()))?;
+    let host = nanocode_store_sqlite::Sqlite::waiting(
+        &home.join(GATES),
+        nanocode_store_sqlite::Synchronous::Full,
+        BUSY,
+    )?;
+    Ok(Arc::new(nanocode_gatelog::SqlGates::sole(Arc::new(host)).await?))
 }
 
 pub(crate) struct Builtin(pub(crate) Effects);

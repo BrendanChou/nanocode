@@ -9,12 +9,12 @@ mod support;
 
 #[cfg(not(target_family = "wasm"))]
 async fn run() -> support::Result<()> {
-    use nanocode::{LocalGates, PromptRequest, gates};
+    use nanocode::{PromptRequest, gates};
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "--help") {
         println!(
-            "cargo run --locked -p nanocode --example durable_session -- BACKEND STORE SESSION|- REQUEST_ID PROMPT...\nCreate with SESSION=-; reopen using the session ID printed on stderr.\nRepeat the same request ID and prompt to recover or return its recorded result.\nBACKEND is claude or codex. STORE is the gate file directory.\nSet NANOCODE_EXAMPLE_API_BASE plus both API keys for a compatible local endpoint."
+            "cargo run --locked -p nanocode --example durable_session -- BACKEND STORE SESSION|- REQUEST_ID PROMPT...\nCreate with SESSION=-; reopen using the session ID printed on stderr.\nRepeat the same request ID and prompt to recover or return its recorded result.\nBACKEND is claude or codex. STORE is the directory of the gates.sqlite session store.\nSet NANOCODE_EXAMPLE_API_BASE plus both API keys for a compatible local endpoint."
         );
         return Ok(());
     }
@@ -22,7 +22,7 @@ async fn run() -> support::Result<()> {
         return Err("expected BACKEND STORE SESSION|- REQUEST_ID PROMPT...; use --help".into());
     }
     let (store, logs) = gates::gate_sessions(
-        std::sync::Arc::new(LocalGates::open(std::path::Path::new(&args[1]))?),
+        gates::home_gates(std::path::Path::new(&args[1])).await?,
         std::sync::Arc::new(gates::ClaudeExtract::new(Vec::new())),
     );
     let store = nanocode::session_store(store)?;

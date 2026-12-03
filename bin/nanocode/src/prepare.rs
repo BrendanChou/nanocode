@@ -138,12 +138,10 @@ pub(super) fn prepare<'a>(
         model
             .capabilities(nanocode::ModelTransport::Native)
             .check_service_tier(tier)?;
-        let sessions = nanocode_agent_host::Sessions::from_env()?;
         let (store, gates) = if args.ephemeral {
             (None, None)
         } else {
-            let file = host::GateFile::of(sessions);
-            let (store, gates) = host::open_gate_store(&home, &model, headless, file).await?;
+            let (store, gates) = host::open_gate_store(&home, &model, headless).await?;
             (Some(store), Some(gates))
         };
         nanocode::codex_tools::apply_patch::set_lenient_matching(args.lenient_patches);
