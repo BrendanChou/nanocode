@@ -619,10 +619,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         self.ensure_log().await?;
         if !self.has_partitioned().await? {
             if self.has_legacy_session(session).await? {
-                return Err(invalid(format!(
-                    "session {} has turn log data (nanocode_log) but no gate records; it was created before the gate log and needs a turn-log-to-gatelog conversion before the old readers are removed",
-                    session.id()
-                )));
+                return self.migrate_legacy_session(session).await;
             }
             return Ok(None);
         }
@@ -835,6 +832,82 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             )
             .await?;
         Ok(found)
+    }
+
+    async fn migrate_legacy_session(
+        &self,
+        session: &Session,
+    ) -> Result<Option<MigratedSession>, StoreError> {
+        let migrator = self.legacy.as_ref().ok_or_else(|| {
+            invalid(format!(
+                "session {} has turn log data (nanocode_log) but no gate records;                  set a LegacyMigrator to convert turn-log sessions to gatelog_log",
+                session.id()
+            ))
+        })?;
+        let mut lock_held = false;
+        self.host
+            .stream(
+                SqlAccess::Write,
+                Settle::Durable,
+                "mws_legacy_lock",
+                &[SqlQuery {
+                    sql: "SELECT pg_advisory_lock($1::bigint)",
+                    params: vec![SqlParam::Int(signed(session.key()))],
+                }],
+                &mut |_: usize, _: &[Option<&[u8]>]| {
+                    lock_held = true;
+                    Ok(())
+                },
+            )
+            .await?;
+        if !lock_held {
+            return Err(invalid("the advisory lock for legacy migration was not acquired"));
+        }
+        if self.tip_log(session).await?.is_some() {
+            self.host
+                .stream(
+                    SqlAccess::Write,
+                    Settle::Durable,
+                    "mws_legacy_unlock",
+                    &[SqlQuery {
+                        sql: "SELECT pg_advisory_unlock($1::bigint)",
+                        params: vec![SqlParam::Int(signed(session.key()))],
+                    }],
+                    &mut |_: usize, _: &[Option<&[u8]>]| Ok(()),
+                )
+                .await?;
+            return Ok(Some(MigratedSession {
+                gates: 0,
+                chunks: 0,
+                verified: true,
+            }));
+        }
+        let result = migrator.migrate_turn_log(session.id()).await;
+        self.host
+            .stream(
+                SqlAccess::Write,
+                Settle::Durable,
+                "mws_legacy_unlock",
+                &[SqlQuery {
+                    sql: "SELECT pg_advisory_unlock($1::bigint)",
+                    params: vec![SqlParam::Int(signed(session.key()))],
+                }],
+                &mut |_: usize, _: &[Option<&[u8]>]| Ok(()),
+            )
+            .await?;
+        result?;
+        let tip = self.tip_log(session).await?;
+        if tip.is_none() {
+            return Err(invalid(format!(
+                "legacy migration of session {} produced no gate log data",
+                session.id()
+            )));
+        }
+        Ok(Some(MigratedSession {
+            gates: tip.unwrap().head.last,
+            chunks: 0,
+            verified: true,
+        }))
     }
 
     pub async fn has_legacy_tables(&self) -> Result<LegacyTables, StoreError> {

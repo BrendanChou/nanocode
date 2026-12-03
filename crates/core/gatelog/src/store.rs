@@ -228,3 +228,10 @@ pub trait GateStore: MaybeSend + MaybeSync {
         body: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>>;
 }
+
+pub trait LegacyMigrator: MaybeSend + MaybeSync {
+    fn migrate_turn_log<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> StoreFuture<'a, Result<(), StoreError>>;
+}

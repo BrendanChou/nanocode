@@ -11,8 +11,8 @@ use nanocode_sync::AtomMap;
 use crate::formats::{FAMILY, LOG_FAMILY};
 use crate::log::Retention;
 use crate::store::{
-    ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Opened, Resolution, Session, Tip,
-    check, resolve,
+    ChunkKey, ChunkSink, GateError, GateStore, Head, LegacyMigrator, LiveSink, Opened, Resolution,
+    Session, Tip, check, resolve,
 };
 use crate::wire::{Encoded, HASH_BYTES, Hash, Kind};
 
@@ -165,6 +165,7 @@ pub struct SqlGates<H: ?Sized> {
     pub(crate) slots: AtomMap<u64, i64>,
     pub(crate) checked: AtomicBool,
     pub(crate) retention: Retention,
+    pub(crate) legacy: Option<Arc<dyn LegacyMigrator + Send + Sync>>,
 }
 
 impl<H: ?Sized> SqlGates<H> {
@@ -194,6 +195,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             slots: AtomMap::new(),
             checked: AtomicBool::new(true),
             retention: Retention::History,
+            legacy: None,
         };
         if let Layout::Postgres(_) = layout {
             gates.days(days_ahead).await?;
@@ -217,6 +219,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             slots: AtomMap::new(),
             checked: AtomicBool::new(true),
             retention: Retention::History,
+            legacy: None,
         })
     }
 
@@ -241,6 +244,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             slots: AtomMap::new(),
             checked: AtomicBool::new(false),
             retention,
+            legacy: None,
         })
     }
 
@@ -261,7 +265,13 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             slots: AtomMap::new(),
             checked: AtomicBool::new(true),
             retention: Retention::History,
+            legacy: None,
         })
+    }
+
+    pub fn with_legacy(mut self, migrator: Arc<dyn LegacyMigrator + Send + Sync>) -> Self {
+        self.legacy = Some(migrator);
+        self
     }
 
     pub(crate) fn log_rows(&self) -> Result<Rows, StoreError> {
