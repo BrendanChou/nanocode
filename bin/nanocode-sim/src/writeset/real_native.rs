@@ -43,9 +43,10 @@ pub const COVERAGE: &[&str] = &[
     "native_kill_finished",
     "native_tear_applied",
     "native_reopened",
+    "native_unprompted_respawned",
+    "native_steer_kept",
     "native_resubmitted",
     "native_steered",
-    "native_steer_withdrawn",
     "native_terminal_resubmitted",
     "native_probed",
 ];

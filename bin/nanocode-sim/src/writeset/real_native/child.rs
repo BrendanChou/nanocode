@@ -13,7 +13,6 @@ use nanocode::{
     ClaudeClient, Nanocode, PromptRequest, Tools,
     backend::Prompt,
     claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
-    session_host::{Submission, Submitted, TurnLog, TurnState},
 };
 use nanocode_gatelog::{AtRisk, Codec, Dictionary, LEVEL_MIN, Level, SqlGates, ThinkingRetention};
 use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
@@ -47,7 +46,6 @@ pub struct Ledger {
     pub dispatched: BTreeMap<String, (usize, u64)>,
     pub effected: BTreeSet<String>,
     pub finished: BTreeSet<(usize, usize)>,
-    pub settled: BTreeSet<(usize, usize)>,
     pub probe: bool,
 }
 
@@ -93,9 +91,6 @@ impl Ledger {
                 }
                 (Some("finished"), Some(session), Some(turn)) => {
                     ledger.finished.insert((session, turn));
-                }
-                (Some("settled"), Some(session), Some(turn)) => {
-                    ledger.settled.insert((session, turn));
                 }
                 _ => {}
             }
@@ -420,13 +415,11 @@ fn runtime(
         .effect_gate(gate)
         .build()
         .map_err(|error| format!("tools: {error}"))?;
-    let store = nanocode::session_store(nanocode_gates::GateStateStore::new(Arc::clone(facts)))
-        .map_err(|error| format!("session store: {error}"))?;
     let builder = Nanocode::builder()
         .tools(tools)
         .runner_management(false)
         .workspace(dir.to_owned())
-        .durability(store);
+        .gates(Arc::clone(facts));
     match backend {
         Backend::Claude => {
             let client = ClaudeClient::messages_api(
@@ -529,28 +522,48 @@ impl Session<'_> {
             workspace: None,
         }));
         let runtime = runtime(self.backend, &wire, &facts, &id, self.dir)?;
-        if self.known.created.contains(&self.number) {
-            cover("native_reopened");
-        }
-        let opened = match spawn(&runtime, self.backend, &id).await {
-            Ok(opened) => Ok(opened),
-            Err(_) => runtime.open_session(&id).await,
+        let prompted = self
+            .known
+            .acked
+            .iter()
+            .any(|(session, _)| *session == self.number);
+        let opened = if self.known.created.contains(&self.number) {
+            match runtime.open_session(&id).await {
+                Ok(opened) => {
+                    cover("native_reopened");
+                    Ok(opened)
+                }
+                Err(_) if !prompted => {
+                    cover("native_unprompted_respawned");
+                    spawn(&runtime, self.backend, &id).await
+                }
+                Err(error) => {
+                    wrong(
+                        "D1",
+                        &format!(
+                            "session {id} holds acknowledged prompts and does not reopen: {error}"
+                        ),
+                    );
+                    Err(error)
+                }
+            }
+        } else {
+            spawn(&runtime, self.backend, &id).await
         };
         let (agent, events) = opened.map_err(|error| format!("open {id}: {error}"))?;
         drop(events);
         if !self.known.created.contains(&self.number) {
             self.ledger.line(&format!("created {}", self.number));
         }
-        let log = nanocode_agent::GateLog::open(facts.log(&id), &id)
-            .await
-            .map_err(|error| format!("open the gate log of {id}: {error}"))?;
         if self.probe {
-            return self.probe(&agent, &log, &wire).await;
+            return self.probe(&agent, &wire).await;
         }
         let turns = &self.plan.sessions[self.number].turns;
         for (turn, shape) in turns.iter().enumerate() {
-            self.turn(&agent, &log, &wire, turn, shape.rounds, shape.steer)
-                .await?;
+            if !self.known.finished.contains(&(self.number, turn)) {
+                self.turn(&agent, &wire, turn, shape.rounds, shape.steer)
+                    .await?;
+            }
         }
         agent
             .flush()
@@ -558,72 +571,9 @@ impl Session<'_> {
             .map_err(|error| format!("flush {id}: {error}"))
     }
 
-    async fn submit(
-        &self,
-        log: &nanocode_agent::GateLog,
-        request: &str,
-        prompt: &str,
-    ) -> Result<Option<nanocode::session_host::TurnRecord>, String> {
-        let submission = Submission {
-            request_id: request.to_owned(),
-            prompt: Prompt::new(prompt),
-            hand: None,
-            metadata: crate::threadscope::raw(&json!({})),
-        };
-        match log.submit(&submission).await {
-            Ok(Submitted::Accepted { record, .. }) => Ok(Some(record)),
-            Ok(Submitted::Existing(record)) if record.state.is_terminal() => Ok(None),
-            Ok(Submitted::Existing(record)) => {
-                cover("native_resubmitted");
-                Ok(Some(record))
-            }
-            answer => Err(format!("{request} submit: {answer:?}")),
-        }
-    }
-
-    async fn answered(
-        &self,
-        log: &nanocode_agent::GateLog,
-        request: &str,
-        text: &str,
-    ) -> Result<String, String> {
-        if !text.starts_with("NATIVEANSWER-") {
-            return Err(format!("{request} answered {text:?}"));
-        }
-        match log
-            .finish(request, TurnState::Completed, &serde_json::Map::new())
-            .await
-        {
-            Ok(Some(_)) => {}
-            answer => return Err(format!("{request} finish: {answer:?}")),
-        }
-        Ok(text.to_owned())
-    }
-
     async fn turn(
         &self,
         agent: &nanocode::Agent,
-        log: &nanocode_agent::GateLog,
-        wire: &Arc<Wire>,
-        turn: usize,
-        rounds: u64,
-        steer: bool,
-    ) -> Result<(), String> {
-        let session = self.number;
-        if !self.known.finished.contains(&(session, turn)) {
-            self.main_turn(agent, log, wire, turn, rounds, steer)
-                .await?;
-        }
-        if steer && !self.known.settled.contains(&(session, turn)) {
-            self.settle(agent, log, wire, turn).await?;
-        }
-        Ok(())
-    }
-
-    async fn main_turn(
-        &self,
-        agent: &nanocode::Agent,
-        log: &nanocode_agent::GateLog,
         wire: &Arc<Wire>,
         turn: usize,
         rounds: u64,
@@ -633,25 +583,27 @@ impl Session<'_> {
         let request = format!("s{session}-t{turn}");
         let prompt = prompt_text(session, turn);
         let acked = self.known.acked.contains(&(session, turn));
-        let Some(_) = self.submit(log, &request, &prompt).await? else {
-            cover("native_terminal_resubmitted");
-            if !acked {
-                self.ledger.line(&format!("acked {session} {turn}"));
+        if acked {
+            cover("native_resubmitted");
+        }
+        wire.plan(rounds, steer);
+        let started = match agent
+            .prompt(PromptRequest::new(prompt).request_id(&request))
+            .await
+        {
+            Ok(started) => started,
+            Err(nanocode::NanocodeError::InvalidRequest(message))
+                if acked && message.contains("already finished") =>
+            {
+                cover("native_terminal_resubmitted");
+                self.ledger.line(&format!("finished {session} {turn}"));
+                return Ok(());
             }
-            self.ledger.line(&format!("finished {session} {turn}"));
-            return Ok(());
+            Err(error) => return Err(format!("{request} prompt: {error}")),
         };
         if !acked {
             self.ledger.line(&format!("acked {session} {turn}"));
         }
-        log.start(&request)
-            .await
-            .map_err(|error| format!("{request} start: {error}"))?;
-        wire.plan(rounds, steer);
-        let started = agent
-            .prompt(PromptRequest::new(prompt).request_id(&request))
-            .await
-            .map_err(|error| format!("{request} prompt: {error}"))?;
         let control = started.control();
         let over = AtomicBool::new(false);
         let result = async {
@@ -673,7 +625,7 @@ impl Session<'_> {
                 }
                 nanocode_platform::sleep(POLL).await;
             }
-            let steered = self.steer(agent, log, &control, turn).await;
+            let steered = self.steer(agent, &control, turn).await;
             wire.released.store(true, Ordering::Release);
             steered
         };
@@ -683,7 +635,9 @@ impl Session<'_> {
             .map_err(|error| format!("{request} result: {error}"))?
             .final_message()
             .to_owned();
-        let text = self.answered(log, &request, &text).await?;
+        if !text.starts_with("NATIVEANSWER-") {
+            return Err(format!("{request} answered {text:?}"));
+        }
         self.ledger.line(&format!("reply {session} {turn} {text}"));
         self.ledger.line(&format!("finished {session} {turn}"));
         self.killer.point(Point::Finished);
@@ -693,119 +647,32 @@ impl Session<'_> {
     async fn steer(
         &self,
         agent: &nanocode::Agent,
-        log: &nanocode_agent::GateLog,
         control: &nanocode::TurnControl,
         turn: usize,
     ) -> Result<(), String> {
         let session = self.number;
         let id = format!("steer-s{session}-t{turn}");
         let text = steer_text(session, turn);
-        if self.submit(log, &id, &text).await?.is_none() {
-            return Ok(());
-        }
-        if !self.known.steered.contains(&(session, turn)) {
-            self.ledger.line(&format!("steer {session} {turn}"));
-        }
         let receipt = agent
             .steer_receipt(id.clone(), Prompt::new(text.clone()))
             .await
             .map_err(|error| format!("{id} receipt: {error}"))?;
-        if receipt == nanocode::SteerReceiptStatus::Absent {
-            control
-                .steer_with_id(id.clone(), Prompt::new(text))
-                .await
-                .map_err(|error| format!("{id} steer: {error}"))?;
-            cover("native_steered");
+        if receipt != nanocode::SteerReceiptStatus::Absent {
+            cover("native_steer_kept");
+            return Ok(());
         }
+        control
+            .steer_with_id(id.clone(), Prompt::new(text))
+            .await
+            .map_err(|error| format!("{id} steer: {error}"))?;
+        if !self.known.steered.contains(&(session, turn)) {
+            self.ledger.line(&format!("steer {session} {turn}"));
+        }
+        cover("native_steered");
         Ok(())
     }
 
-    async fn settle(
-        &self,
-        agent: &nanocode::Agent,
-        log: &nanocode_agent::GateLog,
-        wire: &Arc<Wire>,
-        turn: usize,
-    ) -> Result<(), String> {
-        let session = self.number;
-        let id = format!("steer-s{session}-t{turn}");
-        let text = steer_text(session, turn);
-        let record = log
-            .turn(&id)
-            .await
-            .map_err(|error| format!("{id} turn: {error}"))?;
-        match record {
-            Some(record) if record.state == TurnState::Queued => {
-                let receipt = agent
-                    .steer_receipt(id.clone(), Prompt::new(text.clone()))
-                    .await
-                    .map_err(|error| format!("{id} receipt: {error}"))?;
-                if receipt == nanocode::SteerReceiptStatus::Accepted {
-                    log.withdraw_steered(&id, &record.digest)
-                        .await
-                        .map_err(|error| format!("{id} withdraw: {error}"))?;
-                    cover("native_steer_withdrawn");
-                } else {
-                    self.own_turn(agent, log, wire, &id, &text, turn).await?;
-                }
-            }
-            Some(record) if !record.state.is_terminal() => {
-                self.own_turn(agent, log, wire, &id, &text, turn).await?;
-            }
-            _ => {}
-        }
-        self.ledger.line(&format!("settled {session} {turn}"));
-        Ok(())
-    }
-
-    async fn own_turn(
-        &self,
-        agent: &nanocode::Agent,
-        log: &nanocode_agent::GateLog,
-        wire: &Arc<Wire>,
-        id: &str,
-        text: &str,
-        turn: usize,
-    ) -> Result<(), String> {
-        cover("native_steer_own_turn");
-        log.start(id)
-            .await
-            .map_err(|error| format!("{id} start: {error}"))?;
-        wire.plan(0, false);
-        let answer = agent
-            .prompt(PromptRequest::new(text).request_id(id))
-            .await
-            .map_err(|error| format!("{id} prompt: {error}"))?
-            .result()
-            .await
-            .map_err(|error| format!("{id} result: {error}"))?
-            .final_message()
-            .to_owned();
-        let answer = self.answered(log, id, &answer).await?;
-        self.ledger
-            .line(&format!("reply {} {turn} {answer}", self.number));
-        Ok(())
-    }
-
-    async fn probe(
-        &self,
-        agent: &nanocode::Agent,
-        log: &nanocode_agent::GateLog,
-        wire: &Arc<Wire>,
-    ) -> Result<(), String> {
-        let submission = Submission {
-            request_id: PROBE.to_owned(),
-            prompt: Prompt::new(PROBE_TEXT),
-            hand: None,
-            metadata: crate::threadscope::raw(&json!({})),
-        };
-        match log.submit(&submission).await {
-            Ok(Submitted::Accepted { .. }) => {}
-            answer => return Err(format!("probe submit: {answer:?}")),
-        }
-        log.start(PROBE)
-            .await
-            .map_err(|error| format!("probe start: {error}"))?;
+    async fn probe(&self, agent: &nanocode::Agent, wire: &Arc<Wire>) -> Result<(), String> {
         wire.plan(0, false);
         agent
             .prompt(PromptRequest::new(PROBE_TEXT).request_id(PROBE))
