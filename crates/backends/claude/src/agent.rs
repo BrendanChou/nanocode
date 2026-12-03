@@ -75,7 +75,12 @@ use std::{
 };
 
 pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
-    (text.encode_utf16().count() as u64).div_ceil(4)
+    let units = if text.is_ascii() {
+        text.len()
+    } else {
+        text.encode_utf16().count()
+    };
+    (units as u64).div_ceil(4)
 }
 
 pub(crate) const TOOL_RESULT_TOKEN_LIMIT: u64 = 12_000;
