@@ -36,7 +36,7 @@ codex/paged peak_bytes=22536513 margin_bytes=6518
 codex/memo peak_bytes=22447768 margin_bytes=6518
 codex/reload peak_bytes=22447514 margin_bytes=6518
 codex/replay peak_bytes=22667000 margin_bytes=6518
-claude/paged budget=67108864 peak_bytes=16102267 margin_bytes=6518
+claude/paged budget=67108864 peak_bytes=16720520 margin_bytes=6518
 claude/memo turns=192 rounds=2 profile=tools compact=32 peak_bytes=2598454 margin_bytes=6518
 gemini/paged=peak peak_bytes=18423075 margin_bytes=1048576
 claude/log=limits turns=12 rounds=2 profile=agent budget=67108864 formats=released rebuilt=on
