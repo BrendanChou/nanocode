@@ -101,7 +101,7 @@ pub(crate) fn visible(parts: &[Part]) -> String {
         .join("\n")
 }
 
-fn append(part: &mut Part, text: &str) {
+pub(crate) fn append(part: &mut Part, text: &str) {
     if let Some(response) = part.function_response.as_mut()
         && let Some(map) = response.response.as_object_mut()
         && let Some((_, Value::String(body))) = map.iter_mut().next()

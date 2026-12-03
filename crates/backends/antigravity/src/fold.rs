@@ -33,6 +33,14 @@ pub enum AntigravityDecision {
         after: Vec<Content>,
     },
     Compacting(Compaction),
+    Appended {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reminder: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        after: Vec<Content>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -130,6 +138,33 @@ enum Phase {
 
 pub(crate) const FORMATTED: &str = r#"{"antigravity":"formatted"}"#;
 
+pub(crate) fn appended_to(content: &mut Content, text: &str, reminder: bool) -> bool {
+    if content.role != "user" {
+        return false;
+    }
+    let Some(last) = std::sync::Arc::make_mut(&mut content.parts).last_mut() else {
+        return false;
+    };
+    let Some(serde_json::Value::String(body)) = last
+        .function_response
+        .as_mut()
+        .and_then(|response| response.response.as_object_mut())
+        .and_then(|map| map.values_mut().next())
+    else {
+        return false;
+    };
+    body.push_str(text);
+    if reminder {
+        crate::turn::append(
+            last,
+            &nanocode_backend_antigravity_tools::system_message(
+                nanocode_backend_antigravity_tools::REMINDER,
+            ),
+        );
+    }
+    true
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 struct Call {
     id: String,
@@ -223,7 +258,7 @@ fn requested(contents: &[Content]) -> impl Iterator<Item = String> + '_ {
 
 impl DurableFold for AntigravityFold {
     const FAMILY: &'static str = crate::harness::FAMILY;
-    const FORMAT: u32 = 3;
+    const FORMAT: u32 = 4;
     type Decision = AntigravityDecision;
 
     fn apply(&mut self, seq: u64, fact: Seen<'_, AntigravityDecision>) -> Result<(), FoldError> {
@@ -745,6 +780,16 @@ impl AntigravityFold {
                 seq,
                 "an antigravity prompt decision arrived outside a harness input",
             )),
+            AntigravityDecision::Appended {
+                text,
+                reminder,
+                after,
+            } => {
+                self.appended(seq, text, *reminder)?;
+                self.contents.extend(after.iter().cloned());
+                self.place();
+                Ok(())
+            }
             AntigravityDecision::Compacting(compaction) => {
                 if self.compacting.is_some() {
                     return Err(rejected(seq, "an antigravity compaction began twice"));
@@ -753,6 +798,20 @@ impl AntigravityFold {
                 Ok(())
             }
         }
+    }
+
+    fn appended(&mut self, seq: u64, text: &str, reminder: bool) -> Result<(), FoldError> {
+        if !self.ready() {
+            return Err(rejected(seq, "antigravity notices arrived inside a tool round"));
+        }
+        let appended = self
+            .contents
+            .last_mut()
+            .is_some_and(|last| appended_to(last, text, reminder));
+        if !appended {
+            return Err(rejected(seq, "antigravity notices name no settled round"));
+        }
+        Ok(())
     }
 
     fn splice(

@@ -77,6 +77,50 @@ fn prompted(text: &str, added: &[Content]) -> Option<AntigravityDecision> {
     })
 }
 
+fn body(part: &Part) -> Option<&str> {
+    part.function_response
+        .as_ref()?
+        .response
+        .as_object()?
+        .values()
+        .next()?
+        .as_str()
+}
+
+fn appended(held: &Content, sent: &Content, after: &[Content]) -> Option<AntigravityDecision> {
+    if crate::sim::mutated(crate::sim::Mutation::FactsRoundSpliced)
+        || held.role != sent.role
+        || held.parts.len() != sent.parts.len()
+    {
+        return None;
+    }
+    let (last, earlier) = held.parts.split_last()?;
+    let (now, before) = sent.parts.split_last()?;
+    if earlier != before {
+        return None;
+    }
+    let suffix = body(now)?.strip_prefix(body(last)?)?;
+    let mut extended = last.clone();
+    crate::turn::append(
+        &mut extended,
+        &nanocode_backend_antigravity_tools::system_message(
+            nanocode_backend_antigravity_tools::REMINDER,
+        ),
+    );
+    let reminder = body(&extended)?.strip_prefix(body(last)?)?;
+    let (text, reminder) = match suffix.strip_suffix(reminder) {
+        Some(text) => (text, true),
+        None => (suffix, false),
+    };
+    let mut rebuilt = held.clone();
+    let same = crate::fold::appended_to(&mut rebuilt, text, reminder) && rebuilt == *sent;
+    same.then(|| AntigravityDecision::Appended {
+        text: text.to_owned(),
+        reminder,
+        after: after.to_vec(),
+    })
+}
+
 fn decision(
     (contents, prompt): (&[Content], Option<&str>),
     sent: &[Content],
@@ -87,6 +131,13 @@ fn decision(
         .zip(sent)
         .take_while(|(left, right)| left == right)
         .count();
+    if ready
+        && from + 1 == contents.len()
+        && let (Some(held), Some(now)) = (contents.get(from), sent.get(from))
+        && let Some(decision) = appended(held, now, &sent[from + 1..])
+    {
+        return Ok(Some(decision));
+    }
     if from == contents.len() && ready {
         let added = &sent[from..];
         if added.is_empty() {

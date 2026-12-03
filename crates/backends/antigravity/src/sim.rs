@@ -49,6 +49,7 @@ pub enum Mutation {
     FactsCompactionSpliced,
     FactsStaleFoldKept,
     AbandonedCommitPoisons,
+    FactsRoundSpliced,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

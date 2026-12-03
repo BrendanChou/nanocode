@@ -1288,6 +1288,14 @@ fn reference(
         },
         live.inner.meter().template_bytes,
     );
+    run.count(
+        match plan.backend {
+            Backend::Claude => "deferred_claude_gates",
+            Backend::Codex => "deferred_codex_gates",
+            Backend::Gemini => "deferred_gemini_gates",
+        },
+        live.inner.meter().appends,
+    );
     run.count(turns, plan.turns);
     for (turn, commits) in per_turn.into_inner().into_iter().enumerate() {
         run.checked(Invariant::D7);
