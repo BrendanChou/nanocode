@@ -844,6 +844,7 @@ default_table='
 1 canary_write_set_migrate_cells_unreplayed canary:64 --scenario write_set --subject migrate_native --mutation gates_cells_unreplayed
 1 canary_write_set_migrate_cells_redispatched canary:64 --scenario write_set --subject migrate_native --mutation gates_cells_redispatched
 1 canary_write_set_migrate_cells_dropped canary:64 --scenario write_set --subject migrate_native --mutation migrate_cells_dropped
+1 canary_write_set_migrate_marker_trusted canary:16 --scenario write_set --subject migrate_native --mutation migrate_marker_trusted
 1 write_set_shard pass --scenario write_set --subject shard
 1 canary_write_set_shard_acks_before_flush canary:16 --scenario write_set --subject shard --mutation shard_acks_before_flush
 1 canary_write_set_shard_row_per_frame canary:16 --scenario write_set --subject shard --mutation shard_row_per_frame
