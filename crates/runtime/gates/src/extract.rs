@@ -51,6 +51,10 @@ pub trait Extract: Send + Sync {
         None
     }
 
+    fn arguments(&self, input: &[u8]) -> Result<Vec<u8>, String> {
+        Ok(input.to_vec())
+    }
+
     fn unlisted(&self, _id: &str, _tool: &str, _input: &[u8]) -> Result<Block, String> {
         Err("this backend keeps no tool use outside its tool list".to_owned())
     }

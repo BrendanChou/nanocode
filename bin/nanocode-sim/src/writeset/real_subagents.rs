@@ -65,9 +65,10 @@ pub enum Mutation {
     SpawnsUnread,
     GeminiForkIdMinted,
     GeminiResultFormatted,
+    ListingResumes,
 }
 
-pub const ALL: [Mutation; 21] = [
+pub const ALL: [Mutation; 22] = [
     Mutation::MessageUnkeyed,
     Mutation::SpawnUnprobed,
     Mutation::TreeFromResults,
@@ -89,6 +90,7 @@ pub const ALL: [Mutation; 21] = [
     Mutation::SpawnsUnread,
     Mutation::GeminiForkIdMinted,
     Mutation::GeminiResultFormatted,
+    Mutation::ListingResumes,
 ];
 
 impl Mutation {
@@ -115,6 +117,7 @@ impl Mutation {
             Self::SpawnsUnread => "subagents_spawns_unread",
             Self::GeminiForkIdMinted => "subagents_gemini_fork_id_minted",
             Self::GeminiResultFormatted => "subagents_gemini_result_formatted",
+            Self::ListingResumes => "subagents_listing_resumes",
         }
     }
 
@@ -125,7 +128,7 @@ impl Mutation {
             Self::TreeFromResults => Invariant::D1,
             Self::TurnUnlogged => Invariant::D1,
             Self::ChildUnkeyed => Invariant::D1,
-            Self::ReopenRestarts => Invariant::D3,
+            Self::ReopenRestarts | Self::ListingResumes => Invariant::D3,
             Self::ReopenForgetsSends => Invariant::D2,
             Self::ProbeSkipped => Invariant::D6,
             Self::ChildInMemory | Self::CodexChildInMemory => Invariant::D1,
@@ -161,6 +164,7 @@ impl Mutation {
             Self::ForkSpawnUnlogged => Crate::FactsForkSpawnUnlogged,
             Self::BatchIdsRandom => Crate::FactsSpawnIdsRandom,
             Self::SpawnsUnread => Crate::FactsSpawnsUnread,
+            Self::ListingResumes => Crate::FactsListingResumes,
             Self::ChildInMemory
             | Self::CodexChildInMemory
             | Self::ModelUnrestored
@@ -199,6 +203,7 @@ impl Mutation {
 }
 
 pub const COVERAGE: &[&str] = &[
+    "subagents_live_listed",
     "subagents_crash_before_gate",
     "subagents_crash_after_gate",
     "subagents_spawn_started",
@@ -1672,6 +1677,7 @@ const LIVE_TASK_END: char = '.';
 const LIVE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 const LIVE_POLL: Duration = Duration::from_millis(1);
 const LIVE_POLLS: u64 = 60_000;
+const LIVE_SETTLE: u64 = 64;
 
 #[derive(Clone, Copy)]
 enum LiveCrash {
@@ -2934,6 +2940,74 @@ async fn live_run(
     Ok((crashing, ids))
 }
 
+struct Listed {
+    expected: BTreeSet<nanocode_subagents::AgentId>,
+    listed: BTreeSet<nanocode_subagents::AgentId>,
+    running: Vec<nanocode_subagents::AgentId>,
+    appended: u64,
+}
+
+async fn live_listed(
+    plan: &Plan,
+    memory: &Arc<MemoryGates>,
+    answers: &Arc<Answers>,
+    family: Family,
+    model: &str,
+) -> Result<Listed, String> {
+    let (facts, counted) = live_facts(memory, Crash::Never, family, plan);
+    let live = open_live(memory, facts, answers, family, model).await?;
+    let before = counted.appends.load(Ordering::Acquire);
+    let tree = nanocode_subagents::list_facts(&live.root, &live.registry, ROOT)
+        .await
+        .map_err(|error| format!("list the crashed task tree: {error}"))?;
+    let entries = live
+        .registry
+        .directory(ROOT, true, false)
+        .await
+        .map_err(|error| format!("list the crashed children: {error}"))?;
+    for _ in 0..LIVE_SETTLE {
+        nanocode_platform::sleep(LIVE_POLL).await;
+    }
+    Ok(Listed {
+        expected: tree
+            .children
+            .iter()
+            .filter(|child| child.acknowledged || child.started)
+            .map(|child| child.of.agent_id)
+            .collect(),
+        listed: entries.iter().map(|entry| entry.agent_id).collect(),
+        running: entries
+            .iter()
+            .filter(|entry| matches!(entry.status, nanocode_subagents::AgentStatus::Running))
+            .map(|entry| entry.agent_id)
+            .collect(),
+        appended: counted.appends.load(Ordering::Acquire) - before,
+    })
+}
+
+fn judge_listed(run: &mut Run, listed: &Listed) {
+    run.checked(Invariant::D1);
+    if listed.listed != listed.expected {
+        run.fail(
+            Invariant::D1,
+            format!(
+                "subagents live: a listing reopen after the crash lists agents {:?}, yet the gate logs hold {:?}",
+                listed.listed, listed.expected
+            ),
+        );
+    }
+    run.checked(Invariant::D3);
+    if listed.appended > 0 || !listed.running.is_empty() {
+        run.fail(
+            Invariant::D3,
+            format!(
+                "subagents live: a listing reopen ran agents {:?} and appended {} gate log facts",
+                listed.running, listed.appended
+            ),
+        );
+    }
+}
+
 struct Reopened {
     reopened: Tree,
     tree: Tree,
@@ -3590,6 +3664,21 @@ fn live_scenario(run: &mut Run, plan: &Plan, family: Family) -> Result<(), Strin
         run.cover("subagents_live_reopened_other_model");
     }
     let model = if moved { LIVE_MODEL_MOVED } else { LIVE_MODEL };
+    let listing = Answers::new(seed);
+    let listed = finished(
+        "the listing reopen of the crashed live tree",
+        crate::host::entered(seed, &clock, || {
+            epoch(
+                seed,
+                &clock,
+                live_listed(plan, &memory, &listing, family, model),
+            )
+        }),
+    )?;
+    if !listed.expected.is_empty() {
+        run.cover("subagents_live_listed");
+    }
+    judge_listed(run, &listed);
     let resumed = Answers::new(seed);
     let reopened = finished(
         &format!(

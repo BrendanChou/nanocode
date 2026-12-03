@@ -4,6 +4,8 @@ pub use nanocode_agent_core::*;
 pub use nanocode_durability as durability;
 #[cfg(feature = "full")]
 mod delegates;
+#[cfg(feature = "full")]
+mod gate_children;
 mod gate_log;
 mod handoff;
 mod log_common;
@@ -19,6 +21,8 @@ mod stored_event;
 mod thread_scope;
 mod turn_inbox;
 mod turn_log;
+#[cfg(feature = "full")]
+pub use gate_children::gate_children;
 pub use gate_log::{GateLog, GateTurns, sim as gate_log_sim};
 pub use handoff::{
     Base, Missing, ResumeError, Settled, Unresumable, base_checkpoint, settle_pending,

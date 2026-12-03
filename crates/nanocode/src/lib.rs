@@ -286,6 +286,8 @@ pub mod gates {
     pub use nanocode_agent::GateLog;
     #[cfg(not(target_family = "wasm"))]
     pub use nanocode_agent_host::{GateLogs, gate_sessions, home_gates};
+    #[cfg(feature = "subagents")]
+    pub use nanocode_agent::gate_children;
     #[cfg(not(nanocode_claude_only))]
     pub use nanocode_backend_antigravity::AntigravityExtract;
     pub use nanocode_backend_claude::durability::ClaudeExtract;

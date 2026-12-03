@@ -97,6 +97,8 @@ pub(crate) struct Spawn {
     #[serde(default, skip_serializing_if = "Option::is_none", with = "usd_number")]
     pub(crate) budget_usd: Option<UsdAmount>,
     pub(crate) options: crate::durable::Unstarted,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) nested: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -111,6 +113,7 @@ pub struct Child {
     pub finished: u64,
     pub open: Option<(String, Vec<u8>)>,
     pub output: serde_json::Value,
+    pub nested: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -616,16 +619,16 @@ pub async fn rebuild(
                 input,
             });
         }
-        let mut spawns: Vec<(String, Vec<u8>, Option<AgentId>, Origin)> = session
+        let mut spawns: Vec<(String, Vec<u8>, Option<AgentId>, Origin, Option<String>)> = session
             .spawns
             .into_iter()
             .map(|(call, input)| {
                 let reported = session.reports.get(&call).copied();
-                (call, input, reported, Origin::Call)
+                (call, input, reported, Origin::Call, None)
             })
             .collect();
         spawns.extend(spawned(logs, calls, probe, &parent, &mut tree).await?);
-        for (call, input, reported, origin) in spawns {
+        for (call, input, reported, origin, nested) in spawns {
             if mutated(Mutation::FactsTreeFromResults) && reported.is_none() {
                 continue;
             }
@@ -682,6 +685,7 @@ pub async fn rebuild(
                 finished: child.finished,
                 open,
                 output: child.output,
+                nested,
             });
         }
     }
@@ -694,7 +698,7 @@ async fn spawned(
     probe: Option<&dyn Probe>,
     parent: &str,
     tree: &mut Tree,
-) -> Result<Vec<(String, Vec<u8>, Option<AgentId>, Origin)>, StoreError> {
+) -> Result<Vec<(String, Vec<u8>, Option<AgentId>, Origin, Option<String>)>, StoreError> {
     let state = spawns_state(parent);
     let held = match probe.filter(|_| !mutated(Mutation::FactsProbeSkipped)) {
         Some(probe) => probe.holds(&state).await?,
@@ -726,6 +730,7 @@ async fn spawned(
                 input,
                 Some(spawn.agent_id),
                 Origin::Spawned { fork: spawn.fork },
+                spawn.nested,
             ));
         }
     }

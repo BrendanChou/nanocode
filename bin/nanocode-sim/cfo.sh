@@ -917,6 +917,7 @@ default_table='
 1 canary_write_set_subagents_fork_spawn_unlogged canary:16 --scenario write_set --subject subagents --mutation subagents_fork_spawn_unlogged
 1 canary_write_set_subagents_batch_ids_random canary:16 --scenario write_set --subject subagents --mutation subagents_batch_ids_random
 1 canary_write_set_subagents_spawns_unread canary:16 --scenario write_set --subject subagents --mutation subagents_spawns_unread
+1 canary_write_set_subagents_listing_resumes canary:16 --scenario write_set --subject subagents --mutation subagents_listing_resumes
 1 canary_write_set_subagents_gemini_fork_id_minted canary:16 --scenario write_set --subject subagents --mutation subagents_gemini_fork_id_minted
 1 canary_write_set_subagents_gemini_result_formatted canary:16 --scenario write_set --subject subagents --mutation subagents_gemini_result_formatted
 

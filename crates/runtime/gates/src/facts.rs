@@ -1361,6 +1361,15 @@ impl GateFacts {
     }
 
     #[must_use]
+    pub fn extract(&self) -> Arc<dyn Extract> {
+        Arc::clone(&self.config.extract)
+    }
+
+    pub async fn holds(&self, state: &str) -> Result<bool, StoreError> {
+        Ok(self.config.store.tip(&Session::new(state)).await?.is_some())
+    }
+
+    #[must_use]
     pub const fn pin_model_boundaries(mut self) -> Self {
         self.pins = true;
         self
