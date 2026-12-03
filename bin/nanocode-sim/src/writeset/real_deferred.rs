@@ -25,6 +25,7 @@ use nanocode_agent::configuration::{
     HostServices, NativeDefaults, RuntimeBackend, RuntimeDefaults,
 };
 use nanocode_agent_core::{Agent, AgentHandle, BackendId, backend::BackendFuture};
+use nanocode_backend_antigravity::{AntigravityExtract, AntigravityFold};
 use nanocode_backend_codex::durability::{CodexExtract, CodexFold};
 use nanocode_durability_core::{DurableFold, StoreError, StoreFuture, fold_facts};
 use nanocode_gatelog::{
@@ -68,27 +69,42 @@ pub const COVERAGE: &[&str] = &[
     "deferred_codex_receipt_recovered",
     "deferred_codex_not_dispatched",
     "deferred_codex_crash_after_run",
+    "deferred_gemini_crash_before_gate",
+    "deferred_gemini_crash_after_gate",
+    "deferred_gemini_crash_before_facts",
+    "deferred_gemini_reopened_from_fold",
+    "deferred_gemini_unknown_outcome",
+    "deferred_gemini_read_rerun",
+    "deferred_gemini_reply_kept",
+    "deferred_gemini_receipt_recovered",
+    "deferred_gemini_not_dispatched",
+    "deferred_gemini_crash_after_run",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Backend {
     Claude,
     Codex,
+    Gemini,
 }
 
-const BACKENDS: [Backend; 2] = [Backend::Claude, Backend::Codex];
+const BACKENDS: [Backend; 3] = [Backend::Claude, Backend::Codex, Backend::Gemini];
 
 impl Backend {
     const fn name(self) -> &'static str {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Gemini => "gemini",
         }
     }
 
     fn point(self, point: &'static str) -> &'static str {
         if self == Self::Claude {
             return point;
+        }
+        if self == Self::Gemini {
+            return Self::gemini_point(point);
         }
         match point {
             "deferred_crash_before_gate" => "deferred_codex_crash_before_gate",
@@ -106,6 +122,24 @@ impl Backend {
     }
 }
 
+impl Backend {
+    fn gemini_point(point: &'static str) -> &'static str {
+        match point {
+            "deferred_crash_before_gate" => "deferred_gemini_crash_before_gate",
+            "deferred_crash_after_gate" => "deferred_gemini_crash_after_gate",
+            "deferred_crash_before_facts" => "deferred_gemini_crash_before_facts",
+            "deferred_reopened_from_fold" => "deferred_gemini_reopened_from_fold",
+            "deferred_unknown_outcome" => "deferred_gemini_unknown_outcome",
+            "deferred_read_rerun" => "deferred_gemini_read_rerun",
+            "deferred_reply_kept" => "deferred_gemini_reply_kept",
+            "deferred_receipt_recovered" => "deferred_gemini_receipt_recovered",
+            "deferred_not_dispatched" => "deferred_gemini_not_dispatched",
+            "deferred_crash_after_run" => "deferred_gemini_crash_after_run",
+            other => other,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mutation {
     NoticeReopened,
@@ -115,9 +149,10 @@ pub enum Mutation {
     CodexJournalOnStore,
     CodexPromptTwice,
     CodexUndispatchedUnknown,
+    GeminiJournalOnStore,
 }
 
-pub const ALL: [Mutation; 7] = [
+pub const ALL: [Mutation; 8] = [
     Mutation::NoticeReopened,
     Mutation::JournalOnStore,
     Mutation::RoundNoticeDropped,
@@ -125,6 +160,7 @@ pub const ALL: [Mutation; 7] = [
     Mutation::CodexJournalOnStore,
     Mutation::CodexPromptTwice,
     Mutation::CodexUndispatchedUnknown,
+    Mutation::GeminiJournalOnStore,
 ];
 
 impl Mutation {
@@ -137,13 +173,16 @@ impl Mutation {
             Self::CodexJournalOnStore => "deferred_codex_journal_on_store",
             Self::CodexPromptTwice => "deferred_codex_prompt_twice",
             Self::CodexUndispatchedUnknown => "deferred_codex_undispatched_unknown",
+            Self::GeminiJournalOnStore => "deferred_gemini_journal_on_store",
         }
     }
 
     pub const fn target(self) -> Invariant {
         match self {
             Self::NoticeReopened | Self::CodexPromptTwice => Invariant::D2,
-            Self::JournalOnStore | Self::CodexJournalOnStore => Invariant::D6,
+            Self::JournalOnStore | Self::CodexJournalOnStore | Self::GeminiJournalOnStore => {
+                Invariant::D6
+            }
             Self::CodexUndispatchedUnknown => Invariant::D3,
             Self::RoundNoticeDropped | Self::AnchorUnrestored => Invariant::D5,
         }
@@ -155,9 +194,10 @@ impl Mutation {
             Self::JournalOnStore => nanocode::claude::sim::Mutation::DeferredJournalOnStore,
             Self::RoundNoticeDropped => nanocode::claude::sim::Mutation::SettledRoundUnreplayed,
             Self::AnchorUnrestored => nanocode::claude::sim::Mutation::TokensAnchorUnrestored,
-            Self::CodexJournalOnStore | Self::CodexPromptTwice | Self::CodexUndispatchedUnknown => {
-                nanocode::claude::sim::Mutation::None
-            }
+            Self::CodexJournalOnStore
+            | Self::CodexPromptTwice
+            | Self::CodexUndispatchedUnknown
+            | Self::GeminiJournalOnStore => nanocode::claude::sim::Mutation::None,
         }
     }
 
@@ -173,7 +213,17 @@ impl Mutation {
             Self::NoticeReopened
             | Self::JournalOnStore
             | Self::RoundNoticeDropped
-            | Self::AnchorUnrestored => nanocode_backend_codex::sim::Mutation::None,
+            | Self::AnchorUnrestored
+            | Self::GeminiJournalOnStore => nanocode_backend_codex::sim::Mutation::None,
+        }
+    }
+
+    const fn antigravity(self) -> nanocode_backend_antigravity::sim::Mutation {
+        match self {
+            Self::GeminiJournalOnStore => {
+                nanocode_backend_antigravity::sim::Mutation::FactsJournalOnStore
+            }
+            _ => nanocode_backend_antigravity::sim::Mutation::None,
         }
     }
 }
@@ -183,6 +233,9 @@ const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000005a7e54";
 const MODEL: &str = "claude-haiku-5-5";
 const BASE_URL: &str = "http://model.sim/v1";
 const CODEX_STORED: bool = false;
+const GEMINI_MODEL: &str = "gemini-4-neon";
+const GEMINI_TIME: &str = "The current local time is: ";
+const GEMINI_EXECUTION: &str = "\"last_execution_id\":\"";
 const MINTED: &str = "msg_";
 const UUID: usize = 36;
 const UUID_DASHES: [usize; 4] = [8, 13, 18, 23];
@@ -254,7 +307,15 @@ fn results(body: &Value) -> u64 {
         .flatten()
         .filter(|item| item["type"] == "function_call_output")
         .count();
-    (claude + codex) as u64
+    let gemini = body["contents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|content| content["parts"].as_array())
+        .flatten()
+        .filter(|part| part.get("functionResponse").is_some())
+        .count();
+    (claude + codex + gemini) as u64
 }
 
 impl Shared {
@@ -299,6 +360,40 @@ impl HttpTransport for Wire {
                 nanocode_http::types::StatusCode::OK,
                 crate::memory::event_stream(),
                 Box::pin(nanocode_sync::stream::once(async { Ok(sse.into_bytes()) })),
+            ))
+        })
+    }
+}
+
+struct GeminiWire(Arc<Shared>);
+
+impl nanocode::http::Sender for GeminiWire {
+    fn send(
+        &self,
+        request: nanocode::http::Request,
+    ) -> nanocode::http::BoxFuture<'_, Result<nanocode::http::Response, nanocode::http::Error>>
+    {
+        Box::pin(async move {
+            let body = request.body.collect().await?;
+            let shared = &self.0;
+            let (turn, answered) = shared.answered(String::from_utf8_lossy(&body).into_owned());
+            let part = if answered < shared.rounds_of(turn) {
+                json!({"functionCall": {"name": TOOL, "args": {"turn": turn, "round": answered}}})
+            } else {
+                json!({"text": DONE})
+            };
+            let chunk = json!({
+                "candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+                "modelVersion": GEMINI_MODEL,
+            });
+            let sse = format!("data: {chunk}\n\n");
+            Ok(nanocode::http::Response::new(
+                nanocode_http::types::StatusCode::OK,
+                crate::memory::event_stream(),
+                Box::pin(nanocode_sync::stream::once(
+                    async move { Ok(sse.into_bytes()) },
+                )),
             ))
         })
     }
@@ -747,6 +842,7 @@ fn config(
     let extract: Arc<dyn nanocode_gates::Extract> = match backend {
         Backend::Claude => Arc::new(ClaudeExtract::new(vec![TOOL.to_owned()])),
         Backend::Codex => Arc::new(CodexExtract::new(CODEX_STORED, vec![TOOL.to_owned()])),
+        Backend::Gemini => Arc::new(AntigravityExtract::new(vec![TOOL.to_owned()])),
     };
     GateConfig {
         store,
@@ -805,6 +901,19 @@ fn runtime(
                 .map_err(|error| format!("openai client: {error}"))?;
             builder.openai(nanocode::CodexHarness::new(openai).direct_tools_for(|_| true))
         }
+        Backend::Gemini => builder.harness(
+            nanocode::antigravity::AntigravityHarness::new()
+                .direct_tools_for(|_| true)
+                .endpoint(nanocode::antigravity::Endpoint {
+                    base_url: "http://model.sim".to_owned(),
+                    auth: nanocode::antigravity::Auth::ApiKey("sim".to_owned()),
+                    user_agent: "sim".to_owned(),
+                    route: nanocode::antigravity::Route::GeminiApi,
+                    notice: None,
+                })
+                .sender(Arc::new(GeminiWire(Arc::clone(shared))))
+                .app_data(std::env::temp_dir().join("nanocode-sim-write-set-deferred")),
+        ),
     };
     let runtime = builder
         .build()
@@ -851,6 +960,15 @@ async fn session(
                 .session_id(SESSION)
                 .backend::<nanocode::Codex>()
                 .model(nanocode::codex::Model::Luna)
+                .build()
+                .await
+        }
+        Backend::Gemini => {
+            runtime
+                .spawn()
+                .session_id(SESSION)
+                .backend::<crate::antigravitydurable::Gemini>()
+                .model(GEMINI_MODEL)
                 .build()
                 .await
         }
@@ -935,6 +1053,7 @@ async fn refolded(
     match backend {
         Backend::Claude => refold::<ClaudeFold>(&*log).await,
         Backend::Codex => refold::<CodexFold>(&*log).await,
+        Backend::Gemini => refold::<AntigravityFold>(&*log).await,
     }
 }
 
@@ -1158,6 +1277,7 @@ fn reference(
     let (bytes, turns) = match plan.backend {
         Backend::Claude => ("deferred_claude_gate_bytes", "deferred_claude_turns"),
         Backend::Codex => ("deferred_codex_gate_bytes", "deferred_codex_turns"),
+        Backend::Gemini => ("deferred_gemini_gate_bytes", "deferred_gemini_turns"),
     };
     run.count(bytes, live.inner.meter().gate_bytes);
     run.count(turns, plan.turns);
@@ -1247,12 +1367,7 @@ fn judge_replies(
     }
 }
 
-fn judge_effects(
-    run: &mut Run,
-    plan: &Plan,
-    runs: &BTreeMap<(u64, u64), u64>,
-    last: &str,
-) -> bool {
+fn judge_effects(run: &mut Run, plan: &Plan, runs: &BTreeMap<(u64, u64), u64>, last: &str) -> bool {
     let mut unknown = false;
     for (&(turn, round), &count) in runs {
         if !plan.external {
@@ -1312,7 +1427,18 @@ fn ends_in_round(request: &[u8]) -> bool {
             .as_array()
             .and_then(|items| items.last())
             .is_some_and(|last| last["type"] == "function_call_output");
+        let gemini = body["contents"]
+            .as_array()
+            .and_then(|contents| contents.last())
+            .and_then(|last| last["parts"].as_array())
+            .is_some_and(|parts| {
+                !parts.is_empty()
+                    && parts
+                        .iter()
+                        .all(|part| part.get("functionResponse").is_some())
+            });
         codex
+            || gemini
             || body["messages"]
                 .as_array()
                 .and_then(|messages| messages.last())
@@ -1357,6 +1483,40 @@ fn unminted(body: &str) -> String {
     out
 }
 
+fn gemini_contents(body: &str) -> String {
+    serde_json::from_str::<Value>(body)
+        .map(|body| json!({"contents": body["contents"]}).to_string())
+        .unwrap_or_default()
+}
+
+fn gemini_refolded(contents: &[u8]) -> String {
+    serde_json::from_slice::<Value>(contents)
+        .map(|contents| json!({"contents": contents}).to_string())
+        .unwrap_or_default()
+}
+
+fn untimed(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    loop {
+        let found = [GEMINI_TIME, GEMINI_EXECUTION]
+            .into_iter()
+            .filter_map(|mark| rest.find(mark).map(|at| (at, mark)))
+            .min();
+        let Some((at, mark)) = found else {
+            break;
+        };
+        let start = at + mark.len();
+        out.push_str(&rest[..start]);
+        let end = rest[start..]
+            .find(['.', '"'])
+            .map_or(rest.len(), |end| start + end);
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn judge_render(
     run: &mut Run,
     backend: Backend,
@@ -1366,12 +1526,20 @@ fn judge_render(
     unknown: bool,
     rerun: bool,
 ) {
+    let expected = expected.map(|expected| match backend {
+        Backend::Gemini => gemini_refolded(expected).into_bytes(),
+        Backend::Claude | Backend::Codex => expected.to_vec(),
+    });
     if !rerun
-        && let (Some(expected), Some((turn, _, first))) = (expected, resumed.first())
+        && let (Some(expected), Some((turn, _, first))) = (expected.as_deref(), resumed.first())
         && String::from_utf8_lossy(expected).contains(&prompt(*turn))
         && !ends_in_round(expected)
     {
         run.checked(Invariant::D5);
+        let first = match backend {
+            Backend::Gemini => gemini_contents(first),
+            Backend::Claude | Backend::Codex => first.clone(),
+        };
         if expected != first.as_bytes() {
             let at = first_difference(expected, first.as_bytes());
             run.fail(
@@ -1399,6 +1567,7 @@ fn judge_render(
         let (live, body) = match backend {
             Backend::Claude => (live.to_string(), body.clone()),
             Backend::Codex => (unminted(live), unminted(body)),
+            Backend::Gemini => (untimed(live), untimed(body)),
         };
         if live != body {
             let at = first_difference(live.as_bytes(), body.as_bytes());
@@ -1656,6 +1825,10 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     nanocode_backend_codex::sim::mutate(
         mutation.map_or(nanocode_backend_codex::sim::Mutation::None, Mutation::codex),
     );
+    nanocode_backend_antigravity::sim::mutate(mutation.map_or(
+        nanocode_backend_antigravity::sim::Mutation::None,
+        Mutation::antigravity,
+    ));
     for backend in BACKENDS {
         let before = run.wrong.len();
         if let Err(error) = scenario(run, backend) {
@@ -1667,4 +1840,5 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     }
     nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
     nanocode_backend_codex::sim::mutate(nanocode_backend_codex::sim::Mutation::None);
+    nanocode_backend_antigravity::sim::mutate(nanocode_backend_antigravity::sim::Mutation::None);
 }

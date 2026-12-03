@@ -43,6 +43,8 @@ pub struct AntigravityFold {
     requests: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     steers: BTreeMap<String, Steer>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    raw: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
@@ -79,6 +81,8 @@ enum Phase {
     },
 }
 
+pub(crate) const FORMATTED: &str = r#"{"antigravity":"formatted"}"#;
+
 #[derive(Clone, Deserialize, Serialize)]
 struct Call {
     id: String,
@@ -86,6 +90,8 @@ struct Call {
     block: u32,
     intended: bool,
     response: Option<Part>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    raw: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -127,7 +133,7 @@ pub(crate) struct OpenCall {
 
 pub(crate) struct Resumed {
     pub(crate) contents: Vec<Content>,
-    pub(crate) round: Option<Vec<Part>>,
+    pub(crate) round: Option<Vec<(Part, bool)>>,
     pub(crate) counters: Option<Counters>,
     pub(crate) answered: Option<(String, u32)>,
     pub(crate) requests: Vec<String>,
@@ -187,6 +193,9 @@ impl DurableFold for AntigravityFold {
             }) => {
                 if self.open.as_ref() == Some(&turn) {
                     self.open = None;
+                    if let Some(counters) = self.counters.as_mut() {
+                        counters.executions += 1;
+                    }
                 }
                 Ok(())
             }
@@ -223,18 +232,41 @@ impl AntigravityFold {
         })
     }
 
+    fn just_settled(&self) -> bool {
+        !self.settled.is_empty()
+            && self.contents.last().is_some_and(|last| {
+                last.role == "user"
+                    && last.parts.len() == self.settled.len()
+                    && last
+                        .parts
+                        .iter()
+                        .zip(&self.settled)
+                        .all(|(held, (_, settled))| held == settled)
+            })
+    }
+
     pub(crate) fn resumed(&self) -> Resumed {
+        let mut contents = self.contents.clone();
         let round = match &self.phase {
             Phase::Tools { calls, .. } => Some(
                 calls
                     .iter()
-                    .map_while(|call| call.response.clone())
+                    .map_while(|call| Some((call.response.clone()?, call.raw)))
                     .collect(),
             ),
+            Phase::Ready if self.just_settled() => {
+                contents.pop();
+                Some(
+                    self.settled
+                        .iter()
+                        .map(|(id, part)| (part.clone(), self.raw.contains(id)))
+                        .collect(),
+                )
+            }
             Phase::Ready => None,
         };
         Resumed {
-            contents: self.contents.clone(),
+            contents,
             round,
             counters: self.counters,
             answered: self.answered.clone(),
@@ -292,6 +324,13 @@ impl AntigravityFold {
             .iter()
             .find(|(settled, _)| settled == id)
             .map(|(_, part)| part)
+    }
+
+    pub(crate) fn raw(&self, id: &str) -> bool {
+        match &self.phase {
+            Phase::Tools { calls, .. } => calls.iter().any(|call| call.id == id && call.raw),
+            Phase::Ready => false,
+        }
     }
 
     fn base(&mut self, seq: u64, base: &Base<&RawValue>) -> Result<(), FoldError> {
@@ -405,6 +444,7 @@ impl AntigravityFold {
                 block,
                 intended: false,
                 response: None,
+                raw: false,
             });
         }
         self.contents.push(Content::model(reply.parts));
@@ -481,6 +521,10 @@ impl AntigravityFold {
             return Ok(());
         }
         let wire: ToolOutputWire = decode(seq, "tool output", result.output)?;
+        let raw = wire
+            .metadata
+            .as_deref()
+            .is_none_or(|metadata| metadata.get() != FORMATTED);
         let output =
             ToolOutput::from_wire(wire).map_err(|error| rejected(seq, error.to_string()))?;
         let (_, call) = self.call(seq, &result.call_id)?;
@@ -489,6 +533,7 @@ impl AntigravityFold {
         }
         let (key, body) = answer(output);
         call.response = Some(crate::driver::response(&call.call, key, body));
+        call.raw = raw;
         self.settle();
         Ok(())
     }
@@ -503,6 +548,11 @@ impl AntigravityFold {
         let Phase::Tools { calls, .. } = std::mem::take(&mut self.phase) else {
             return;
         };
+        self.raw = calls
+            .iter()
+            .filter(|call| call.raw)
+            .map(|call| call.id.clone())
+            .collect();
         self.settled = calls
             .into_iter()
             .map(|call| {

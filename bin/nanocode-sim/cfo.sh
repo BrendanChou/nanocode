@@ -754,6 +754,7 @@ default_table='
 1 canary_write_set_deferred_codex_journal_on_store canary:16 --scenario write_set --subject runtime_deferred --mutation deferred_codex_journal_on_store
 1 canary_write_set_deferred_codex_prompt_twice canary:16 --scenario write_set --subject runtime_deferred --mutation deferred_codex_prompt_twice
 1 canary_write_set_deferred_codex_undispatched_unknown canary:16 --scenario write_set --subject runtime_deferred --mutation deferred_codex_undispatched_unknown
+1 canary_write_set_deferred_gemini_journal_on_store canary:16 --scenario write_set --subject runtime_deferred --mutation deferred_gemini_journal_on_store
 1 write_set_runtime_workspace pass --scenario write_set --subject runtime_workspace
 1 canary_write_set_workspace_view_inline canary:16 --scenario write_set --subject runtime_workspace --mutation workspace_view_inline
 1 canary_write_set_workspace_view_current canary:16 --scenario write_set --subject runtime_workspace --mutation workspace_view_current

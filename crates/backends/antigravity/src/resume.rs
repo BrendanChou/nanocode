@@ -1,7 +1,7 @@
 use crate::driver::{Inner, Progress, State, Turn};
 use crate::fold::{AntigravityFold, Resumed};
 use nanocode_agent_core::{Result, input::Prompt};
-use nanocode_backend_antigravity_client::Content;
+use nanocode_backend_antigravity_client::{Content, Part};
 use std::sync::Arc;
 
 const SETTINGS_CHANGE: &str = "<USER_SETTINGS_CHANGE>";
@@ -34,6 +34,21 @@ fn sent(contents: &[Content]) -> bool {
 }
 
 impl Inner {
+    fn reformatted(&self, part: Part) -> Part {
+        let (Some(response), Some((key, body))) = (
+            part.function_response.as_ref(),
+            crate::record::answer(&part),
+        ) else {
+            return part;
+        };
+        let (key, body) = self.formatted(&response.name, key, body, Self::now());
+        let mut formatted = Part::response(response.name.clone(), key, body);
+        if let Some(held) = formatted.function_response.as_mut() {
+            held.id.clone_from(&response.id);
+        }
+        formatted
+    }
+
     pub(crate) fn folded(&self, resumed: Resumed, turn: Option<&Turn>) -> State {
         let unseeded = crate::sim::mutated(crate::sim::Mutation::FactsTurnUnseeded);
         let counters = resumed.counters.filter(|_| !unseeded).unwrap_or_default();
@@ -57,16 +72,28 @@ impl Inner {
             operation: None,
             progress: Progress::default(),
         };
+        let round = resumed.round.map(|round| {
+            round
+                .into_iter()
+                .map(|(part, recovered)| match recovered {
+                    true => self.reformatted(part),
+                    false => part,
+                })
+                .collect::<Vec<_>>()
+        });
+        if let Some(round) = &round {
+            state.step += u64::try_from(round.len()).unwrap_or(u64::MAX);
+        }
         let unreplayed = crate::sim::mutated(crate::sim::Mutation::FactsRoundUnreplayed);
         let Some(turn) = turn else {
-            if let Some(round) = resumed.round {
+            if let Some(round) = round {
                 state.progress.responses = round;
                 state.close_calls(crate::turn::INTERRUPTED);
             }
             state.settle();
             return state;
         };
-        let round = match resumed.round {
+        let round = match round {
             Some(round) if unreplayed => {
                 state.progress.responses = round;
                 state.close_calls(crate::turn::INTERRUPTED);

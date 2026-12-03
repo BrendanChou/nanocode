@@ -16,7 +16,6 @@ type Job = Box<dyn for<'a> FnOnce(&'a mut Owner) -> Work<'a, ()> + Send>;
 pub(crate) struct AntigravityFacts {
     jobs: mpsc::UnboundedSender<Job>,
     only: bool,
-    reconciles: bool,
 }
 
 struct Owner {
@@ -99,24 +98,15 @@ impl AntigravityFacts {
         let folded = fold_facts::<AntigravityFold>(&*log)
             .await
             .map_err(store_error)?;
-        let reconciles = log.reconciles();
         let jobs = spawn(Owner {
             log,
             folded: Some(folded),
         })?;
-        Ok(Self {
-            jobs,
-            only,
-            reconciles,
-        })
+        Ok(Self { jobs, only })
     }
 
     pub(crate) const fn keeps_only_facts(&self) -> bool {
         self.only
-    }
-
-    pub(crate) const fn reconciles(&self) -> bool {
-        self.reconciles
     }
 
     pub(crate) async fn holds(&self, input: InputKind) -> Result<bool> {

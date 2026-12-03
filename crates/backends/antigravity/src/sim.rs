@@ -36,6 +36,7 @@ pub enum Mutation {
     FactsSteerUnwritten,
     FactsSteerFoldIgnored,
     FoldedSettingsOverride,
+    FactsJournalOnStore,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

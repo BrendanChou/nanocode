@@ -664,7 +664,11 @@ async fn acquire_facts(state: nanocode_durability::DurableSession) -> Result<Acq
     )
     .await
     .map_err(agent_error)?;
-    let (owner, _) = scratch.acquire_agent().await.map_err(agent_error)?;
+    let journal = match crate::sim::mutated(crate::sim::Mutation::FactsJournalOnStore) {
+        true => &state,
+        false => &scratch,
+    };
+    let (owner, _) = journal.acquire_agent().await.map_err(agent_error)?;
     Ok(Acquired {
         log: state.facts(),
         only: true,

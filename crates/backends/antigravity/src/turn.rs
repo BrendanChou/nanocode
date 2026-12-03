@@ -549,6 +549,29 @@ impl Inner {
         }
     }
 
+    pub(crate) fn formatted(
+        &self,
+        name: &str,
+        key: &'static str,
+        body: String,
+        created: std::time::SystemTime,
+    ) -> (&'static str, String) {
+        let nano = &self.config.nano;
+        if nano.is_code_mode(name) || nano.is_builtin(name) {
+            return (key, body);
+        }
+        match key {
+            "error" => (
+                "error",
+                format!("Encountered error in tool execution: {body}"),
+            ),
+            _ => (
+                "output",
+                truncate(&with_header(created, Self::now(), &body), None),
+            ),
+        }
+    }
+
     async fn recover(&self, name: &str, context: ToolContext<'_>) -> (&'static str, String) {
         let nano = &self.config.nano;
         if nano.handles(name)
@@ -843,6 +866,7 @@ impl Inner {
         };
         state.calls += 1;
         state.progress.calls = index;
+        let output_tokens = reply.usage.candidates_token_count + reply.usage.thoughts_token_count;
         let usage = &mut state.progress.usage;
         usage.input += reply.usage.prompt_token_count;
         usage.cached += reply.usage.cached_content_token_count;
@@ -876,7 +900,7 @@ impl Inner {
                 settings_sent: state.settings_sent,
                 usage: state.progress.usage,
             };
-            self.fact_model(&turn.id, index, &parts, &ids, counters)
+            self.fact_model(&turn.id, index, &parts, &ids, (counters, output_tokens))
                 .await?;
         }
         let output = json!({"parts": parts, "usage": reply.usage});
@@ -911,7 +935,10 @@ impl Inner {
             let unstarted = recover && settled.is_none() && self.undispatched(&call_id).await?;
             let context = self.context(&call_id, turn, state.progress.instruction_revision);
             let (key, body) = match settled {
-                Some(settled) => settled,
+                Some((key, body, true)) if self.facts_only() => {
+                    self.formatted(&call.name, key, body, Self::now())
+                }
+                Some((key, body, _)) => (key, body),
                 None if recover && !unstarted => self.recover(&call.name, context).await,
                 None => {
                     emit(

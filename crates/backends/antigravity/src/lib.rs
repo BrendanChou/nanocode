@@ -1,6 +1,7 @@
 mod control;
 mod driver;
 mod durability;
+mod extract;
 mod factory;
 mod facts;
 mod fold;
@@ -20,6 +21,7 @@ mod tools;
 mod turn;
 
 pub use durability::AntigravityCheckpointFormat;
+pub use extract::AntigravityExtract;
 #[doc(hidden)]
 pub use fold::{AntigravityDecision, AntigravityFold};
 pub use harness::{AntigravityHarness, DEFAULT_MODEL, FAMILY};

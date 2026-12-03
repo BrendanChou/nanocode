@@ -99,7 +99,7 @@ pub(crate) async fn import_base(
     facts.commit(base).await.map(drop)
 }
 
-fn answer(part: &Part) -> Option<(&'static str, String)> {
+pub(crate) fn answer(part: &Part) -> Option<(&'static str, String)> {
     let response = part.function_response.as_ref()?;
     let (key, body) = response.response.as_object()?.iter().next()?;
     let body = body
@@ -211,13 +211,19 @@ impl Inner {
         call: u32,
         parts: &[Part],
         ids: &[String],
-        counters: Counters,
+        (counters, output_tokens): (Counters, u64),
     ) -> Result<()> {
         let Some(facts) = &self.config.facts else {
             return Ok(());
         };
         let reply = match facts.keeps_only_facts() {
-            true => json!({"call": call, "parts": parts, "ids": ids, "counters": counters}),
+            true => json!({
+                "call": call,
+                "parts": parts,
+                "ids": ids,
+                "counters": counters,
+                "output_tokens": output_tokens,
+            }),
             false => json!({"call": call, "parts": parts, "ids": ids}),
         };
         let fact = Fact::ModelOut(ModelOut {
@@ -233,12 +239,11 @@ impl Inner {
             return Ok(false);
         };
         let intended = self.intended(call_id).await?;
-        let proven = facts.keeps_only_facts() && facts.reconciles();
         let redispatches = facts.keeps_only_facts()
             && crate::sim::mutated(crate::sim::Mutation::FactsRedispatches);
         Ok(match intended {
             Some(false) => true,
-            Some(true) => proven || redispatches,
+            Some(true) => redispatches,
             None => false,
         })
     }
@@ -262,7 +267,6 @@ impl Inner {
             .read(move |fold| fold.open_call(&id).map(|call| (call.block, call.intended)))
             .await?;
         let block = match open {
-            Some((_, true)) if facts.keeps_only_facts() && facts.reconciles() => return Ok(()),
             Some((block, false)) => block,
             Some((_, true)) | None => {
                 return Err(policy(
@@ -298,7 +302,11 @@ impl Inner {
             "error" => ToolOutput::error(body),
             _ => ToolOutput::text(body),
         };
-        let wire = output.into_wire().map_err(policy)?;
+        let mut wire = output.into_wire().map_err(policy)?;
+        if only {
+            wire.metadata =
+                Some(RawValue::from_string(crate::fold::FORMATTED.to_owned()).map_err(policy)?);
+        }
         let fact = Fact::EffectResult(EffectResult {
             call_id: call_id.to_owned(),
             output: raw(&wire)?,
@@ -309,13 +317,18 @@ impl Inner {
     pub(crate) async fn settled_result(
         &self,
         call_id: &str,
-    ) -> Result<Option<(&'static str, String)>> {
+    ) -> Result<Option<(&'static str, String, bool)>> {
         let Some(facts) = &self.config.facts else {
             return Ok(None);
         };
         let id = call_id.to_owned();
         facts
-            .read(move |fold| fold.settled(&id).and_then(answer))
+            .read(move |fold| {
+                let raw = fold.raw(&id);
+                fold.settled(&id)
+                    .and_then(answer)
+                    .map(|(key, body)| (key, body, raw))
+            })
             .await
     }
 
