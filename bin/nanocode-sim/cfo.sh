@@ -1123,6 +1123,7 @@ default_table='
 1 canary_facts_facts_resident canary:20 --scenario facts --mutation facts_resident
 1 canary_facts_blobs_resident canary:20 --scenario facts --mutation blobs_resident
 1 canary_facts_archive_keeps_head canary:16 --scenario facts --mutation archive_keeps_head
+1 canary_facts_large_seal_unreported canary:16 --scenario facts --mutation large_seal_unreported
 1 canary_facts_released_blobs_empty canary:20 --scenario facts --mutation released_blobs_empty
 8 backend_facts pass --scenario backend_facts
 2 backend_facts_twice pass --scenario backend_facts --twice

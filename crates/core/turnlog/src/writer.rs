@@ -1804,6 +1804,7 @@ fn sealed_rewrite(index: &Index) -> usize {
     (index.bytes - index.run_bytes).saturating_add(fresh.saturating_mul(SEALED_REWRITES))
 }
 const SEALED_PAGE_BYTES: usize = WINDOW / 8;
+const LARGE_SEAL_BYTES: usize = 8 << 20;
 
 async fn read_sections(
     host: &dyn LogHost,
@@ -3713,7 +3714,7 @@ impl Writer {
         false
     }
 
-    fn snapshotted(&mut self, part: Partitioned, sealing: &Sealing) {
+    fn snapshotted(&mut self, scope: &str, part: Partitioned, sealing: &Sealing) {
         let Sealing {
             seq,
             rows,
@@ -3755,6 +3756,20 @@ impl Writer {
         });
         self.snapshot = bytes + part.rewrite;
         self.check = bytes + part.rewrite;
+        let written = bytes + rewritten;
+        let bound = crate::sim::large_seal_bytes().unwrap_or(LARGE_SEAL_BYTES);
+        crate::sim::sealed(written, bound);
+        if written > bound && !crate::sim::mutated(crate::sim::Mutation::LargeSealUnreported) {
+            nanocode_trace::info!(
+                scope = %scope,
+                seq,
+                written_bytes = written,
+                resident_bytes = bytes + part.rewrite,
+                plain_bytes = self.state,
+                "sealed a turn log snapshot past the large seal bound"
+            );
+            crate::sim::large_seal_reported(written, bound);
+        }
         nanocode_trace::event!(target: "nc_metrics", nanocode_trace::Level::INFO, {
             histogram.nc.turnlog.snapshot_bytes = u64::try_from(bytes + part.rewrite).unwrap_or(u64::MAX),
             histogram.nc.turnlog.snapshot_plain_bytes = u64::try_from(self.state).unwrap_or(u64::MAX)
@@ -6934,7 +6949,7 @@ impl Writing {
                 };
                 let due = writer.snapshot.max(self.ratio * (bytes + part.rewrite));
                 crate::sim::snapshot_ended(writer.tail, due + writer.tail_body_max);
-                writer.snapshotted(part, &sealing);
+                writer.snapshotted(&self.scope, part, &sealing);
             }
             None => {
                 let added = if extended.is_some() {

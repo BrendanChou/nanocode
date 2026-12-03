@@ -42,6 +42,8 @@ const FINISH_PPM: u64 = 400_000;
 const SNAPSHOT_ROWS_MIN: u64 = 2;
 const SNAPSHOT_ROWS_MAX: u64 = 8;
 const RETAIN_MAX: u64 = 3;
+const LARGE_SEAL_MIN: u64 = 256;
+const LARGE_SEAL_MAX: u64 = 16_384;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -57,10 +59,11 @@ pub enum FactsMutation {
     BlobsResident,
     ArchiveKeepsHead,
     ReleasedBlobsEmpty,
+    LargeSealUnreported,
 }
 
 impl FactsMutation {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::UndecidedCompaction,
         Self::DispatchBeforeIntent,
         Self::ReplaysIntent,
@@ -71,6 +74,7 @@ impl FactsMutation {
         Self::BlobsResident,
         Self::ArchiveKeepsHead,
         Self::ReleasedBlobsEmpty,
+        Self::LargeSealUnreported,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -86,6 +90,7 @@ impl FactsMutation {
             Self::BlobsResident => "blobs_resident",
             Self::ArchiveKeepsHead => "archive_keeps_head",
             Self::ReleasedBlobsEmpty => "released_blobs_empty",
+            Self::LargeSealUnreported => "large_seal_unreported",
         }
     }
 
@@ -248,6 +253,7 @@ struct FactsStats {
     stale: u64,
     imported: u64,
     archives: u64,
+    large_seals: u64,
 }
 
 struct World {
@@ -369,6 +375,10 @@ impl World {
     fn new(seed: u64) -> Result<Self, String> {
         let mut rng = Rng::derive(seed, SCOPE);
         let host = Arc::new(MemoryLog::new());
+        let large_seal = Rng::derive(seed, "large seal").range(LARGE_SEAL_MIN, LARGE_SEAL_MAX);
+        nanocode_turnlog::sim::bound_large_seals(Some(
+            usize::try_from(large_seal).expect("a byte count fits"),
+        ));
         let shape = Shape {
             snapshot_rows: usize::try_from(rng.range(SNAPSHOT_ROWS_MIN, SNAPSHOT_ROWS_MAX))
                 .expect("a row count fits"),
@@ -484,6 +494,14 @@ impl World {
         self.snapshots = snapshots;
         let (archives, past) = nanocode_turnlog::sim::archived_past();
         self.stats.archives += archives;
+        let (large, reported) = nanocode_turnlog::sim::large_seals();
+        self.stats.large_seals += large;
+        if reported != large {
+            return Err(format!(
+                "{} of {large} seals past the large seal bound went unreported",
+                large - reported
+            ));
+        }
         if past > 0 {
             return Err(format!(
                 "a snapshot keeps {past} bytes for its archive past its own events, facts, blob bodies, one record and the compression window"
@@ -898,10 +916,14 @@ fn run_seed(seed: u64, mutation: FactsMutation, verbose: bool) -> Result<u64, St
         FactsMutation::ReleasedBlobsEmpty => {
             nanocode_turnlog::sim::mutate(nanocode_turnlog::sim::Mutation::ReleasedBlobsEmpty);
         }
+        FactsMutation::LargeSealUnreported => {
+            nanocode_turnlog::sim::mutate(nanocode_turnlog::sim::Mutation::LargeSealUnreported);
+        }
         _ => {}
     }
     let outcome = std::panic::catch_unwind(|| run(seed, verbose));
     nanocode_turnlog::sim::mutate(nanocode_turnlog::sim::Mutation::None);
+    nanocode_turnlog::sim::bound_large_seals(None);
     MUTATION.store(FactsMutation::None as u8, Ordering::SeqCst);
     outcome.unwrap_or_else(|panic| {
         Err(format!(
