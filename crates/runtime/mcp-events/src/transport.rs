@@ -31,16 +31,37 @@ fn map_session_error(error: nanocode_mcp::Error) -> McpTransportError {
     }
 }
 
+pub trait HeaderProvider: Send + Sync {
+    fn headers(&self) -> McpFuture<'_, Result<HeaderMap, McpTransportError>>;
+}
+
+struct StaticHeaders(HeaderMap);
+
+impl HeaderProvider for StaticHeaders {
+    fn headers(&self) -> McpFuture<'_, Result<HeaderMap, McpTransportError>> {
+        Box::pin(std::future::ready(Ok(self.0.clone())))
+    }
+}
+
 pub struct StatelessTransport {
     client: Arc<Stateless>,
     endpoint: String,
-    headers: HeaderMap,
+    headers: Arc<dyn HeaderProvider>,
     param_headers: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl StatelessTransport {
     #[must_use]
     pub fn new(client: Arc<Stateless>, endpoint: impl Into<String>, headers: HeaderMap) -> Self {
+        Self::with_header_provider(client, endpoint, Arc::new(StaticHeaders(headers)))
+    }
+
+    #[must_use]
+    pub fn with_header_provider(
+        client: Arc<Stateless>,
+        endpoint: impl Into<String>,
+        headers: Arc<dyn HeaderProvider>,
+    ) -> Self {
         Self {
             client,
             endpoint: endpoint.into(),
@@ -59,12 +80,16 @@ impl StatelessTransport {
         self
     }
 
-    fn headers_for(
+    async fn base_headers(&self) -> Result<HeaderMap, McpTransportError> {
+        self.headers.headers().await
+    }
+
+    async fn headers_for(
         &self,
         event_name: &str,
         arguments: &JsonObject,
     ) -> Result<HeaderMap, McpTransportError> {
-        let mut headers = self.headers.clone();
+        let mut headers = self.base_headers().await?;
         if let Some(mapping) = self.param_headers.get(event_name) {
             add_param_headers(&mut headers, mapping, arguments).map_err(map_stateless_error)?;
         }
@@ -152,8 +177,9 @@ impl McpTransport for StatelessTransport {
         params: &'a CallToolParams,
     ) -> McpFuture<'a, Result<CallToolOutcome, McpTransportError>> {
         Box::pin(async move {
+            let headers = self.base_headers().await?;
             self.client
-                .call_tool_outcome(&self.endpoint, params, &self.headers)
+                .call_tool_outcome(&self.endpoint, params, &headers)
                 .await
                 .map_err(map_stateless_error)
         })
@@ -164,8 +190,9 @@ impl McpTransport for StatelessTransport {
         task_id: &'a str,
     ) -> McpFuture<'a, Result<DetailedTask, McpTransportError>> {
         Box::pin(async move {
+            let headers = self.base_headers().await?;
             self.client
-                .get_task(&self.endpoint, task_id, &self.headers)
+                .get_task(&self.endpoint, task_id, &headers)
                 .await
                 .map_err(map_stateless_error)
         })
@@ -176,8 +203,9 @@ impl McpTransport for StatelessTransport {
         params: &'a UpdateTaskParams,
     ) -> McpFuture<'a, Result<(), McpTransportError>> {
         Box::pin(async move {
+            let headers = self.base_headers().await?;
             self.client
-                .update_task(&self.endpoint, params, &self.headers)
+                .update_task(&self.endpoint, params, &headers)
                 .await
                 .map_err(map_stateless_error)
         })
@@ -185,8 +213,9 @@ impl McpTransport for StatelessTransport {
 
     fn cancel_task<'a>(&'a self, task_id: &'a str) -> McpFuture<'a, Result<(), McpTransportError>> {
         Box::pin(async move {
+            let headers = self.base_headers().await?;
             self.client
-                .cancel_task(&self.endpoint, task_id, &self.headers)
+                .cancel_task(&self.endpoint, task_id, &headers)
                 .await
                 .map_err(map_stateless_error)
         })
@@ -197,8 +226,9 @@ impl McpTransport for StatelessTransport {
         cursor: Option<String>,
     ) -> McpFuture<'a, Result<ListEventsResult, McpTransportError>> {
         Box::pin(async move {
+            let headers = self.base_headers().await?;
             self.client
-                .list_events(&self.endpoint, cursor, &self.headers)
+                .list_events(&self.endpoint, cursor, &headers)
                 .await
                 .map_err(map_stateless_error)
         })
@@ -209,7 +239,7 @@ impl McpTransport for StatelessTransport {
         params: &'a PollEventsParams,
     ) -> McpFuture<'a, Result<PollEventsResult, McpTransportError>> {
         Box::pin(async move {
-            let headers = self.headers_for(&params.name, &params.arguments)?;
+            let headers = self.headers_for(&params.name, &params.arguments).await?;
             self.client
                 .poll_events(&self.endpoint, params, &headers)
                 .await
@@ -222,7 +252,7 @@ impl McpTransport for StatelessTransport {
         params: &'a StreamEventsParams,
     ) -> McpFuture<'a, Result<Box<dyn McpEventStream>, McpTransportError>> {
         Box::pin(async move {
-            let headers = self.headers_for(&params.name, &params.arguments)?;
+            let headers = self.headers_for(&params.name, &params.arguments).await?;
             let stream = self
                 .client
                 .stream_events(&self.endpoint, params, &headers)
@@ -237,7 +267,7 @@ impl McpTransport for StatelessTransport {
         params: &'a SubscribeEventsParams,
     ) -> McpFuture<'a, Result<SubscribeEventsResult, McpTransportError>> {
         Box::pin(async move {
-            let headers = self.headers_for(&params.name, &params.arguments)?;
+            let headers = self.headers_for(&params.name, &params.arguments).await?;
             self.client
                 .subscribe_events(&self.endpoint, params, &headers)
                 .await
@@ -250,7 +280,7 @@ impl McpTransport for StatelessTransport {
         params: &'a UnsubscribeEventsParams,
     ) -> McpFuture<'a, Result<(), McpTransportError>> {
         Box::pin(async move {
-            let headers = self.headers_for(&params.name, &params.arguments)?;
+            let headers = self.headers_for(&params.name, &params.arguments).await?;
             self.client
                 .unsubscribe_events(&self.endpoint, params, &headers)
                 .await
@@ -263,6 +293,7 @@ impl McpTransport for StatelessTransport {
         task_ids: &'a [String],
     ) -> McpFuture<'a, Result<Box<dyn McpTaskStream>, McpTransportError>> {
         Box::pin(async move {
+            let headers = self.base_headers().await?;
             let params = SubscriptionsListenParams {
                 notifications: SubscriptionFilter {
                     task_ids: Some(task_ids.to_vec()),
@@ -272,7 +303,7 @@ impl McpTransport for StatelessTransport {
             };
             let stream = self
                 .client
-                .listen_subscriptions(&self.endpoint, &params, &self.headers)
+                .listen_subscriptions(&self.endpoint, &params, &headers)
                 .await
                 .map_err(map_stateless_error)?;
             Ok(Box::new(StatelessTaskStream { stream }) as Box<dyn McpTaskStream>)

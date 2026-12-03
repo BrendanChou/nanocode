@@ -171,6 +171,11 @@ impl<H: Sql + ?Sized> SqlMcpStore<H> {
     }
 
     #[must_use]
+    pub const fn assumed_migrated(host: Arc<H>) -> Self {
+        Self { host, notify: true }
+    }
+
+    #[must_use]
     pub const fn with_notify(mut self, notify: bool) -> Self {
         self.notify = notify;
         self

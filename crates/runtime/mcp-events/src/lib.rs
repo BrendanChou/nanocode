@@ -15,7 +15,7 @@ pub use sql::{NOTIFY_CHANNEL, SqlMcpStore};
 pub use traits::{
     McpEventSink, McpEventStream, McpStateStore, McpTaskStream, McpTransport, WebhookSecretResolver,
 };
-pub use transport::{SessionTransport, StatelessTransport};
+pub use transport::{HeaderProvider, SessionTransport, StatelessTransport};
 pub use types::{
     DriverError, EventInsertOutcome, EventKind, IncomingEvent, McpDelivery, McpFuture,
     McpSinkError, McpStoreError, McpTransportError, StoredMcpEvent, SubscriptionRecord,
