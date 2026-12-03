@@ -11,6 +11,7 @@ mod host;
 mod image;
 mod layouts;
 pub mod legacy;
+pub mod legacy_read;
 pub mod parted;
 mod patch;
 mod record;

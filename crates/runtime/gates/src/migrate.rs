@@ -9,7 +9,7 @@ use nanocode_gatelog::{
     AtRisk, Codec, GateStore, LegacyMigrator, Session, SqlGates, ThinkingRetention,
 };
 use nanocode_tool_host::effects::EffectClass;
-use nanocode_turnlog::SqlLog;
+use nanocode_turnlog::legacy_read::SqlLog;
 use serde_json::value::RawValue;
 
 use crate::extract::Messages;
@@ -423,10 +423,10 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> LegacyMigrator for PgLegacyMigrato
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             let migrated = SqlLog::check(&*self.host).await?;
-            let log_host: Arc<dyn nanocode_turnlog::LogHost> =
+            let log_host: Arc<dyn nanocode_turnlog::legacy_read::LogHost> =
                 Arc::new(SqlLog::new(Arc::clone(&self.host), &migrated));
             let (facts, blobs) =
-                nanocode_turnlog::legacy::migration_facts(log_host, session_id).await?;
+                nanocode_turnlog::legacy_read::migration_facts(log_host, session_id).await?;
             if facts.is_empty() {
                 return Ok(());
             }
