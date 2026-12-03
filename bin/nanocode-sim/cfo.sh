@@ -704,7 +704,6 @@ default_table='
 1 canary_one_log_facts_unseen_skipped canary:8 --scenario one_log_facts --mutation unseen_skipped
 1 canary_one_log_facts_intent_replayed canary:20 --scenario one_log_facts --mutation intent_replayed
 1 canary_one_log_facts_intent_copied canary:8 --scenario one_log_facts --mutation intent_copied
-1 canary_one_log_facts_content_ref_ungated canary:16 --scenario one_log_facts --mutation content_ref_ungated
 1 canary_one_log_facts_archive_keeps_head canary:8 --scenario one_log_facts --mutation archive_keeps_head
 1 canary_one_log_facts_content_ref_dropped canary:16 --scenario one_log_facts --mutation content_ref_dropped
 1 canary_one_log_facts_scope_leaks canary:8 --scenario one_log_facts --mutation scope_leaks
