@@ -78,7 +78,7 @@ pub async fn write_facts(
     blobs: BTreeMap<Digest, Box<RawValue>>,
 ) -> Result<Migrated, StoreError> {
     let session = Session::new(session_id);
-    let log = GateFactLog::new(config, session);
+    let log = GateFactLog::new(Arc::clone(&config), session.clone());
     let fact_count = facts.len() as u64;
     log.append(
         0,
@@ -98,7 +98,14 @@ pub async fn write_facts(
         crate::GatesError::Store(e) => e,
         e => StoreError::Backend(e.to_string()),
     })?;
-    let gates = committed.map_or(0, |c| c.head.last);
+    let gates = match committed {
+        Some(c) => c.head.last,
+        None => config
+            .store
+            .tip(&session)
+            .await?
+            .map_or(0, |tip| tip.head.last),
+    };
     Ok(Migrated {
         facts: fact_count,
         gates,
