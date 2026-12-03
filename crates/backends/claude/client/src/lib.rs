@@ -357,7 +357,7 @@ impl Serialize for RawInput {
 
 impl<'de> Deserialize<'de> for RawInput {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Box::<RawValue>::deserialize(deserializer).map(Self)
+        Value::deserialize(deserializer).map(|v| Self::from_value(&v))
     }
 }
 
