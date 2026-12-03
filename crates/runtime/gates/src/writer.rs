@@ -11,6 +11,7 @@ use nanocode_workspace_fs::Digest;
 
 use crate::compact::Window;
 use crate::effects::Workspace;
+use crate::extract::Extract;
 use crate::roots::{Viewed, viewed};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -335,6 +336,15 @@ impl GateSession {
             .template(digest)
             .await?
             .ok_or_else(|| GatesError::Facts("a template body is missing".to_owned()))
+    }
+
+    pub fn tool_uses(&mut self, extract: &dyn Extract) -> Result<(), GatesError> {
+        if crate::sim::mutated(crate::sim::Mutation::NativeUsesUnreconciled) {
+            return Ok(());
+        }
+        self.writing()?
+            .reconcile_uses(|blocks, at| crate::extract::used(extract, blocks, at).is_some());
+        Ok(())
     }
 
     pub(crate) fn prefetched_done(&mut self) {

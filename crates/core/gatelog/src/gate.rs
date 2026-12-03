@@ -227,23 +227,7 @@ impl Writer {
                 gate.turn
             }
         });
-        let open = live.open_calls();
-        let turn = match (last, open.first()) {
-            (_, Some((seq, _, _))) => Turn::Reconciling {
-                seq: *seq,
-                unresolved: open
-                    .iter()
-                    .map(|(_, call, block)| (*call, *block))
-                    .collect(),
-            },
-            (Some(gate), None) if gate.kind != Kind::Reply && gate.kind != Kind::Compaction => {
-                Turn::Pending
-            }
-            (Some(gate), None) if gate.kind == Kind::Compaction && retains_turn(&live) => {
-                Turn::Pending
-            }
-            _ => Turn::Open,
-        };
+        let turn = opened(&live, &live.open_calls());
         let previous = live.entries().last().map(|live| live.entry.clone());
         Self {
             session,
@@ -256,6 +240,18 @@ impl Writer {
             pending: Pending::default(),
             sending: None,
             previous,
+        }
+    }
+
+    pub fn reconcile_uses(&mut self, uses: impl Fn(&[Block], usize) -> bool) {
+        if self.pending.entries.is_empty()
+            && self.sending.is_none()
+            && matches!(
+                self.turn,
+                Turn::Open | Turn::Pending | Turn::Reconciling { .. }
+            )
+        {
+            self.turn = opened(&self.live, &self.live.open_calls_with(uses));
         }
     }
 
@@ -859,5 +855,22 @@ impl Writer {
         self.turn = Turn::Open;
         self.ordinal += 1;
         Ok(())
+    }
+}
+
+fn opened(live: &LiveContext, open: &[(u64, u64, u64)]) -> Turn {
+    match (live.gates().last(), open.first()) {
+        (_, Some((seq, _, _))) => Turn::Reconciling {
+            seq: *seq,
+            unresolved: open
+                .iter()
+                .map(|(_, call, block)| (*call, *block))
+                .collect(),
+        },
+        (Some(gate), None) if gate.kind != Kind::Reply && gate.kind != Kind::Compaction => {
+            Turn::Pending
+        }
+        (Some(gate), None) if gate.kind == Kind::Compaction && retains_turn(live) => Turn::Pending,
+        _ => Turn::Open,
     }
 }

@@ -1,6 +1,6 @@
 use nanocode_backend_antigravity_client::Part;
 use nanocode_gatelog::{Block, Status};
-use nanocode_gates::{Decided, Extract, Extracted, Intended, Summarized};
+use nanocode_gates::{Decided, Extract, Extracted, Intended, Summarized, Used};
 
 use crate::fold::AntigravityDecision;
 use nanocode_tool_host::{
@@ -151,6 +151,31 @@ impl Extract for AntigravityExtract {
         };
         Some(Intended {
             tool: self.tools.get(usize::try_from(*tool).ok()?)?.clone(),
+            block: u32::try_from(block.checked_sub(1)?).ok()?,
+        })
+    }
+
+    fn native(&self, blocks: &[Block], block: usize) -> Option<Used> {
+        let (Block::Native(envelope), Block::Native(bytes)) = (blocks.first()?, blocks.get(block)?)
+        else {
+            return None;
+        };
+        let part: Part = serde_json::from_slice(bytes).ok()?;
+        let call = part.function_call?;
+        let envelope: Envelope<'_> = serde_json::from_slice(envelope).ok()?;
+        let earlier = blocks
+            .get(1..block)?
+            .iter()
+            .filter(|earlier| {
+                let (Block::Native(bytes) | Block::ToolUse { input: bytes, .. }) = earlier else {
+                    return false;
+                };
+                serde_json::from_slice::<Part>(bytes).is_ok_and(|part| part.function_call.is_some())
+            })
+            .count();
+        Some(Used {
+            id: envelope.ids.get(earlier)?.clone(),
+            tool: call.name,
             block: u32::try_from(block.checked_sub(1)?).ok()?,
         })
     }

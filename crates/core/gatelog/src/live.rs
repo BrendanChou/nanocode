@@ -176,6 +176,11 @@ impl LiveContext {
 
     #[must_use]
     pub fn open_calls(&self) -> Vec<(u64, u64, u64)> {
+        self.open_calls_with(|blocks, at| matches!(blocks.get(at), Some(Block::ToolUse { .. })))
+    }
+
+    #[must_use]
+    pub fn open_calls_with(&self, uses: impl Fn(&[Block], usize) -> bool) -> Vec<(u64, u64, u64)> {
         let Some(open) = self.gates.last().filter(|gate| gate.kind != Kind::Reply) else {
             return Vec::new();
         };
@@ -194,8 +199,8 @@ impl LiveContext {
         for live in self.entries.iter().filter(|live| live.turn == turn) {
             match &live.entry {
                 Entry::Output { call, blocks } if live.at.seq <= effect => {
-                    for (block, kind) in blocks.iter().enumerate() {
-                        if matches!(kind, Block::ToolUse { .. }) {
+                    for block in 0..blocks.len() {
+                        if uses(blocks, block) {
                             calls.push((effect, *call, block as u64));
                         }
                     }

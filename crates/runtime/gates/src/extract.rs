@@ -16,6 +16,12 @@ pub struct Intended {
     pub block: u32,
 }
 
+pub struct Used {
+    pub id: String,
+    pub tool: String,
+    pub block: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decided {
     Template,
@@ -34,6 +40,10 @@ pub trait Extract: Send + Sync {
     fn response(&self, blocks: &[Block]) -> Result<Box<RawValue>, String>;
 
     fn intended(&self, blocks: &[Block], block: usize) -> Option<Intended>;
+
+    fn native(&self, _blocks: &[Block], _block: usize) -> Option<Used> {
+        None
+    }
 
     fn result(&self, output: &RawValue) -> Result<(Status, Vec<u8>), String> {
         Ok((Status::Ok, output.get().as_bytes().to_vec()))
@@ -95,6 +105,19 @@ const TURN_DECISIONS: [&str; 6] = [
 
 pub struct Messages {
     tools: Vec<String>,
+}
+
+#[must_use]
+pub fn used(extract: &dyn Extract, blocks: &[Block], at: usize) -> Option<Used> {
+    match blocks.get(at)? {
+        Block::ToolUse { id, .. } => extract.intended(blocks, at).map(|intended| Used {
+            id: id.clone(),
+            tool: intended.tool,
+            block: intended.block,
+        }),
+        Block::Native(_) => extract.native(blocks, at),
+        _ => None,
+    }
 }
 
 impl Messages {
@@ -343,6 +366,21 @@ impl Extract for Messages {
         let tool = self.tools.get(usize::try_from(*tool).ok()?)?.clone();
         let block = u32::try_from(block.checked_sub(1)?).ok()?;
         Some(Intended { tool, block })
+    }
+
+    fn native(&self, blocks: &[Block], block: usize) -> Option<Used> {
+        let Block::Native(bytes) = blocks.get(block)? else {
+            return None;
+        };
+        let value: Value = serde_json::from_slice(bytes).ok()?;
+        if value.get(KIND)?.as_str()? != "tool_use" {
+            return None;
+        }
+        Some(Used {
+            id: value.get("id")?.as_str()?.to_owned(),
+            tool: value.get("name")?.as_str()?.to_owned(),
+            block: u32::try_from(block.checked_sub(1)?).ok()?,
+        })
     }
 
     fn decided(&self, decision: &RawValue) -> Decided {

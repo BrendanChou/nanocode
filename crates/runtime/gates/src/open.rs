@@ -15,7 +15,7 @@ use serde_json::value::RawValue;
 
 use crate::compact::client;
 use crate::effects::Tools;
-use crate::extract::{Decided, Extract, Summarized};
+use crate::extract::{Decided, Extract, Summarized, used};
 use crate::facts::FactState;
 use crate::input::unframed;
 use crate::writer::{GateSession, GatesError};
@@ -230,11 +230,8 @@ impl GateSession {
                     call: known,
                     blocks,
                 } if *known == call => {
-                    let at = usize::try_from(block).ok()?;
-                    let Block::ToolUse { id, .. } = blocks.get(at)? else {
-                        return None;
-                    };
-                    Some((id.clone(), extract.intended(blocks, at)?.tool))
+                    let used = used(extract, blocks, usize::try_from(block).ok()?)?;
+                    Some((used.id, used.tool))
                 }
                 _ => None,
             })
@@ -360,22 +357,19 @@ impl GateSession {
                     } else {
                         base + facts.len() as u64
                     };
-                    state.output(call, blocks);
+                    state.output(call, blocks, extract);
                     let effect = at.is_some_and(|at| gated.contains(&at));
-                    for (index, block) in blocks.iter().enumerate() {
-                        let Block::ToolUse { id, .. } = block else {
-                            continue;
-                        };
-                        let Some(intended) = extract.intended(blocks, index) else {
+                    for index in 0..blocks.len() {
+                        let Some(used) = used(extract, blocks, index) else {
                             continue;
                         };
                         let intent = Intent {
                             turn: Some(state.turn.clone()),
-                            call_id: id.clone(),
-                            tool: intended.tool,
+                            call_id: used.id,
+                            tool: used.tool,
                             target: IntentTarget::ToolUse(BlockRef {
                                 model_out,
-                                block: intended.block,
+                                block: used.block,
                             }),
                         };
                         if effect && tools.effect(&intent.tool).needs_row() {
@@ -605,10 +599,17 @@ pub(crate) async fn history(
                                 "arguments": String::from_utf8_lossy(input),
                             }));
                         }
-                        Block::Thinking { .. }
-                        | Block::Redacted(_)
-                        | Block::Native(_)
-                        | Block::Retrieve(_) => {}
+                        Block::Native(bytes) => {
+                            if let Some(native) = extract.native(blocks, at) {
+                                transcript.push(serde_json::json!({
+                                    "kind": "tool",
+                                    "call_id": native.id,
+                                    "name": native.tool,
+                                    "arguments": String::from_utf8_lossy(bytes),
+                                }));
+                            }
+                        }
+                        Block::Thinking { .. } | Block::Redacted(_) | Block::Retrieve(_) => {}
                     }
                 }
                 outputs.insert(*call, blocks.clone());
@@ -621,10 +622,13 @@ pub(crate) async fn history(
             } => {
                 let call_id = outputs
                     .get(call)
-                    .and_then(|blocks| blocks.get(usize::try_from(*block).ok()?))
-                    .and_then(|block| match block {
-                        Block::ToolUse { id, .. } => Some(id.clone()),
-                        _ => None,
+                    .and_then(|blocks| {
+                        let at = usize::try_from(*block).ok()?;
+                        match blocks.get(at)? {
+                            Block::ToolUse { id, .. } => Some(id.clone()),
+                            Block::Native(_) => extract.native(blocks, at).map(|native| native.id),
+                            _ => None,
+                        }
                     })
                     .ok_or_else(|| {
                         GatesError::Facts(format!(

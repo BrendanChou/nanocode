@@ -119,10 +119,12 @@ pub enum CarryMutation {
     AntigravityFactsSteerFoldIgnored,
     AntigravityFoldedSettingsOverride,
     AntigravityFactsStaleFoldKept,
+    GatesNativeResultDropped,
+    GatesNativeUsesUnreconciled,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 51] = [
+    const ALL: [Self; 53] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -174,6 +176,8 @@ impl CarryMutation {
         Self::AntigravityFactsSteerFoldIgnored,
         Self::AntigravityFoldedSettingsOverride,
         Self::AntigravityFactsStaleFoldKept,
+        Self::GatesNativeResultDropped,
+        Self::GatesNativeUsesUnreconciled,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -235,6 +239,8 @@ impl CarryMutation {
             Self::AntigravityFactsSteerFoldIgnored => "antigravity_facts_steer_fold_ignored",
             Self::AntigravityFoldedSettingsOverride => "antigravity_folded_settings_override",
             Self::AntigravityFactsStaleFoldKept => "antigravity_facts_stale_fold_kept",
+            Self::GatesNativeResultDropped => "gates_native_result_dropped",
+            Self::GatesNativeUsesUnreconciled => "gates_native_uses_unreconciled",
         }
     }
 
@@ -307,6 +313,8 @@ impl CarryMutation {
             | Self::AntigravityFactsSteerFoldIgnored
             | Self::AntigravityFoldedSettingsOverride
             | Self::AntigravityFactsStaleFoldKept
+            | Self::GatesNativeResultDropped
+            | Self::GatesNativeUsesUnreconciled
             | Self::ClaudeMaxTokensKeepsThinking => nanocode_durability::sim::Mutation::None,
         }
     }
@@ -316,6 +324,10 @@ impl CarryMutation {
             Self::GatesSeenIgnored => nanocode_gates::sim::Mutation::SeenIgnored,
             Self::GatesRebuildUnbased => nanocode_gates::sim::Mutation::RebuildUnbased,
             Self::GatesCompactionBuffered => nanocode_gates::sim::Mutation::CompactionBuffered,
+            Self::GatesNativeResultDropped => nanocode_gates::sim::Mutation::NativeResultDropped,
+            Self::GatesNativeUsesUnreconciled => {
+                nanocode_gates::sim::Mutation::NativeUsesUnreconciled
+            }
             _ => nanocode_gates::sim::Mutation::None,
         }
     }
@@ -815,9 +827,15 @@ fn runtime(
     images: Option<nanocode::SharedBlobStore>,
     gated: Option<Arc<nanocode_gates::GateFacts>>,
 ) -> Result<Nanocode, String> {
-    let builder = Nanocode::builder()
-        .tools(tools(wire, gate, images.is_some()))
-        .runner_management(false);
+    let builder = Nanocode::builder().runner_management(false);
+    let builder = match &gated {
+        Some(_) => {
+            let wire = Arc::clone(wire);
+            let content = images.is_some();
+            builder.tools_factory(move |_| Ok(tools(&wire, None, content)))
+        }
+        None => builder.tools(tools(wire, gate, images.is_some())),
+    };
     let builder = match images {
         Some(store) => builder.images(nanocode::ImageHistory::default().with_blob_store(store)),
         None => builder,
@@ -1199,6 +1217,8 @@ async fn carry_turn(
         | CarryMutation::AntigravityFactsSteerFoldIgnored
         | CarryMutation::AntigravityFoldedSettingsOverride
         | CarryMutation::AntigravityFactsStaleFoldKept
+        | CarryMutation::GatesNativeResultDropped
+        | CarryMutation::GatesNativeUsesUnreconciled
         | CarryMutation::ClaudeMaxTokensKeepsThinking => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
         }
@@ -1481,7 +1501,7 @@ struct Media {
 
 impl Media {
     fn extract(&self) -> Arc<dyn nanocode_gates::Extract> {
-        let tools = vec!["exec".to_owned(), "wait".to_owned(), TOOL.to_owned()];
+        let tools = vec!["exec".to_owned(), "wait".to_owned()];
         match self.backend {
             Backend::Claude => Arc::new(nanocode::claude::durability::ClaudeExtract::new(tools)),
             Backend::Codex => Arc::new(nanocode_backend_codex::durability::CodexExtract::new(
@@ -2333,6 +2353,14 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
         Ok(calls) => {
             stats.model_calls += calls;
             digest = fnv(digest, format!("max_tokens_thinking {calls}").as_bytes());
+        }
+        Err(error) => wrong.push(error),
+    }
+    stats.cases += 1;
+    match crate::gatetools::check(seed) {
+        Ok(calls) => {
+            stats.model_calls += calls;
+            digest = fnv(digest, format!("gate_tools {calls}").as_bytes());
         }
         Err(error) => wrong.push(error),
     }

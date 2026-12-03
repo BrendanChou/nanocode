@@ -73,10 +73,20 @@ impl FactState {
         };
     }
 
-    pub(crate) fn output(&mut self, call: u64, blocks: &[Block]) {
+    pub(crate) fn output(&mut self, call: u64, blocks: &[Block], extract: &dyn Extract) {
         for (block, kind) in blocks.iter().enumerate() {
-            if let Block::ToolUse { id, .. } = kind {
-                self.uses.insert(id.clone(), (call, block as u64));
+            match kind {
+                Block::ToolUse { id, .. } => {
+                    self.uses.insert(id.clone(), (call, block as u64));
+                }
+                Block::Native(_)
+                    if !crate::sim::mutated(crate::sim::Mutation::NativeResultDropped) =>
+                {
+                    if let Some(used) = extract.native(blocks, block) {
+                        self.uses.insert(used.id, (call, block as u64));
+                    }
+                }
+                _ => {}
             }
         }
         self.outputs.insert(call, blocks.to_vec());
@@ -350,7 +360,7 @@ impl GateSession {
                 }
                 let extracted = extract.blocks(&out.response).map_err(GatesError::Facts)?;
                 let call = self.facts.calls;
-                self.facts.output(call, &extracted.blocks);
+                self.facts.output(call, &extracted.blocks, extract);
                 self.output(
                     call,
                     extracted.blocks,
@@ -784,13 +794,16 @@ impl GateFactLog {
 
     pub async fn task(&self) -> Result<&GateTask, GatesError> {
         self.task
-            .get_or_try_init(|| {
-                GateTask::open(
+            .get_or_try_init(|| async {
+                let task = GateTask::open(
                     Arc::clone(&self.config.store) as Arc<dyn GateStore>,
                     self.session.clone(),
                     self.config.policy,
                     self.config.workspace.clone(),
                 )
+                .await?;
+                task.tool_uses(self.extract()).await?;
+                Ok(task)
             })
             .await
     }
@@ -802,8 +815,8 @@ impl GateFactLog {
         prefetched_chunks: Vec<(nanocode_gatelog::ChunkKey, Vec<u8>)>,
     ) -> Result<&GateTask, GatesError> {
         self.task
-            .get_or_try_init(|| {
-                GateTask::open_resumed(
+            .get_or_try_init(|| async {
+                let task = GateTask::open_resumed(
                     Arc::clone(&self.config.store) as Arc<dyn GateStore>,
                     self.session.clone(),
                     self.config.policy,
@@ -812,6 +825,9 @@ impl GateFactLog {
                     prefetched,
                     prefetched_chunks,
                 )
+                .await?;
+                task.tool_uses(self.extract()).await?;
+                Ok(task)
             })
             .await
     }

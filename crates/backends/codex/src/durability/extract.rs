@@ -1,5 +1,5 @@
 use nanocode_gatelog::{Block, Status};
-use nanocode_gates::{Decided, Extract, Extracted, Intended, Summarized};
+use nanocode_gates::{Decided, Extract, Extracted, Intended, Summarized, Used};
 use nanocode_tool_host::{
     ToolOutput,
     contract::{ToolOutputBody, ToolOutputWire},
@@ -154,6 +154,19 @@ impl Extract for CodexExtract {
         Some(Intended {
             tool: self.tools.get(usize::try_from(*tool).ok()?)?.clone(),
             block: u32::try_from(provider).ok()?,
+        })
+    }
+
+    fn native(&self, blocks: &[Block], block: usize) -> Option<Used> {
+        let Block::Native(bytes) = blocks.get(block)? else {
+            return None;
+        };
+        let decoded = item(bytes).ok()?;
+        let (id, tool) = called(&decoded)?;
+        Some(Used {
+            id: id.to_owned(),
+            tool,
+            block: u32::try_from(block.checked_sub(1)?).ok()?,
         })
     }
 

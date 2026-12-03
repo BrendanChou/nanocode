@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use nanocode_gatelog::{Block, Status};
-use nanocode_gates::{Decided, Extract, Extracted, Intended, Messages, Summarized};
+use nanocode_gates::{Decided, Extract, Extracted, Intended, Messages, Summarized, Used};
 use nanocode_tool_host::{ToolOutput, contract::ToolOutputWire};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -82,6 +82,10 @@ impl Extract for ClaudeExtract {
 
     fn intended(&self, blocks: &[Block], block: usize) -> Option<Intended> {
         self.messages.intended(blocks, block)
+    }
+
+    fn native(&self, blocks: &[Block], block: usize) -> Option<Used> {
+        self.messages.native(blocks, block)
     }
 
     fn result(&self, output: &RawValue) -> Result<(Status, Vec<u8>), String> {
