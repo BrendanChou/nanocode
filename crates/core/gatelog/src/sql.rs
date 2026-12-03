@@ -760,9 +760,8 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
             if let Layout::Log(_) = self.layout {
                 return self.open_log(session, sink).await;
             }
-            let warm = self.sole_writer() && self.slots.get(&session.key()).is_some();
             let claimed = self.claim(session).await?;
-            let stored = if warm {
+            let stored = if self.sole_writer() {
                 self.live_tip_sqlite(session, sink).await
             } else {
                 self.live(session, sink).await
