@@ -129,6 +129,21 @@ pub(crate) fn upstream_tool(
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct SystemShape {
+    code_only: bool,
+    opus_5_5: bool,
+    upstream_context: bool,
+    headless: bool,
+    total_tokens: bool,
+    bypass: Option<String>,
+}
+
+type SystemCache = Vec<(SystemShape, std::sync::Arc<Vec<serde_json::Value>>)>;
+
+static SYSTEM_BLOCKS: std::sync::LazyLock<nanocode_sync::Atom<SystemCache>> =
+    std::sync::LazyLock::new(|| nanocode_sync::Atom::new(Vec::new()));
+
 pub(crate) fn default_system_blocks(
     code_only: bool,
     model: &str,
@@ -136,11 +151,33 @@ pub(crate) fn default_system_blocks(
     upstream_context: bool,
     headless: bool,
 ) -> std::sync::Arc<Vec<serde_json::Value>> {
+    let shape = SystemShape {
+        code_only,
+        opus_5_5: crate::environment::opus_5_5_prompt(model, codesign),
+        upstream_context,
+        headless,
+        total_tokens: crate::environment::total_tokens_reminder(model, codesign),
+        bypass: crate::environment::bypass_note(model, codesign),
+    };
+    if let Some((_, blocks)) = SYSTEM_BLOCKS.get().iter().find(|(kept, _)| *kept == shape) {
+        return std::sync::Arc::clone(blocks);
+    }
+    let blocks = std::sync::Arc::new(render_system_blocks(&shape));
+    assert!(!blocks.is_empty());
+    SYSTEM_BLOCKS.update(|kept| {
+        if !kept.iter().any(|(cached, _)| *cached == shape) {
+            kept.push((shape.clone(), std::sync::Arc::clone(&blocks)));
+        }
+    });
+    blocks
+}
+
+fn render_system_blocks(shape: &SystemShape) -> Vec<serde_json::Value> {
     let mut blocks = crate::upstream::system_blocks();
     if let Some(serde_json::Value::String(text)) =
         blocks.last_mut().and_then(|block| block.get_mut("text"))
     {
-        if !crate::environment::opus_5_5_prompt(model, codesign)
+        if !shape.opus_5_5
             && let Some(start) = text.find(OPUS_5_5_PARAGRAPH)
         {
             let end = text[start + 2..]
@@ -148,32 +185,34 @@ pub(crate) fn default_system_blocks(
                 .map_or(text.len(), |end| start + 2 + end);
             text.replace_range(start..end, "");
         }
-        if headless {
+        if shape.headless {
             headless_system(text);
-        } else if upstream_context && let Some(at) = text.find(SURFACES) {
+        } else if shape.upstream_context
+            && let Some(at) = text.find(SURFACES)
+        {
             text.insert_str(at + SURFACES.len(), FAST_MODE);
         }
-        if crate::environment::total_tokens_reminder(model, codesign) {
+        if shape.total_tokens {
             text.push_str(&format!(
                 "\n\n<total_tokens>{} tokens left</total_tokens>",
                 crate::environment::TOKEN_BUDGET
             ));
         }
     }
-    if code_only {
+    if shape.code_only {
         let marker = blocks
             .last_mut()
             .and_then(serde_json::Value::as_object_mut)
             .and_then(|block| block.remove("cache_control"));
         blocks.push(serde_json::json!({"type": "text", "text": CODE_MODE}));
-        if let Some(note) = crate::environment::bypass_note(model, codesign) {
+        if let Some(note) = &shape.bypass {
             blocks.push(serde_json::json!({"type": "text", "text": note}));
         }
         if let (Some(marker), Some(block)) = (marker, blocks.last_mut()) {
             block["cache_control"] = marker;
         }
     }
-    std::sync::Arc::new(blocks)
+    blocks
 }
 
 #[cfg(test)]
