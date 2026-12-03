@@ -3,12 +3,12 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use nanocode_durability_core::{
-    Migration, Settle, Sql, SqlAccess, SqlDialect, SqlParam, SqlQuery, SqlSink, StoreError,
-    StoreFuture, migrate_format,
+    Migration, Schema, Settle, Sql, SqlAccess, SqlDialect, SqlParam, SqlQuery, SqlSink,
+    StoreError, StoreFuture, migrate_format,
 };
 use nanocode_sync::AtomMap;
 
-use crate::formats::FAMILY;
+use crate::formats::{FAMILY, LOG_FAMILY};
 use crate::log::Retention;
 use crate::store::{
     ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Opened, Resolution, Session, Tip,
@@ -165,6 +165,18 @@ pub struct SqlGates<H: ?Sized> {
     pub(crate) slots: AtomMap<u64, i64>,
     pub(crate) checked: AtomicBool,
     pub(crate) retention: Retention,
+}
+
+impl<H: ?Sized> SqlGates<H> {
+    pub const SCHEMA: Schema = Schema {
+        component: FAMILY,
+        migrations: &MIGRATIONS,
+    };
+
+    pub const LOG_SCHEMA: Schema = Schema {
+        component: LOG_FAMILY,
+        migrations: &crate::log::MIGRATIONS,
+    };
 }
 
 impl<H: Sql + ?Sized> SqlGates<H> {

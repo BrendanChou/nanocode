@@ -631,6 +631,7 @@ default_table='
 1 canary_formats_empty_chain_resumed canary:8 --scenario formats --mutation empty_chain_resumed
 1 canary_formats_state_format_forgotten canary:8 --scenario formats --mutation state_format_forgotten
 1 canary_formats_migration_reordered canary:8 --scenario formats --mutation migration_reordered
+1 canary_formats_gate_version_forgotten canary:8 --scenario formats --mutation gate_version_forgotten
 1 canary_formats_code_calls_dropped canary:8 --scenario formats --mutation code_calls_dropped
 1 canary_memory_step_transient_alloc canary:8:8 --scenario memory --mutation step_transient_alloc
 1 canary_memory_model_out_inline canary:2:2 --scenario memory --mutation model_out_inline

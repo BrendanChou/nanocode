@@ -744,7 +744,7 @@ pub fn decode_entries(body: &[u8]) -> Result<Vec<Entry>, WireError> {
 pub fn decode(session_key: u64, bytes: &[u8]) -> Result<Decoded, WireError> {
     let mut reader = Reader::new(bytes);
     let version = reader.u8()?;
-    if version != VERSION {
+    if version != VERSION || sim::mutated(Mutation::GateVersionForgotten) {
         return Err(WireError::Version(version));
     }
     let flags = reader.u8()?;

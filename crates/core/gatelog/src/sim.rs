@@ -21,10 +21,11 @@ pub enum Mutation {
     SqliteUncertainRetried,
     CompactionValuesDropped,
     CompactionCloseDropped,
+    GateVersionForgotten,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -42,6 +43,7 @@ impl Mutation {
         Self::SqliteUncertainRetried,
         Self::CompactionValuesDropped,
         Self::CompactionCloseDropped,
+        Self::GateVersionForgotten,
     ];
 
     #[must_use]
@@ -65,6 +67,7 @@ impl Mutation {
             Self::SqliteUncertainRetried => "sqlite_uncertain_retried",
             Self::CompactionValuesDropped => "compaction_values_dropped",
             Self::CompactionCloseDropped => "compaction_close_dropped",
+            Self::GateVersionForgotten => "gate_version_forgotten",
         }
     }
 

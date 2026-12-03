@@ -2375,3 +2375,241 @@ pub fn drive(run: &mut Run, workload: &Workload) {
     run.count("shard_spills", store.spilled);
     run.count("shard_expires", store.expired);
 }
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct GoldenRow {
+    table: u8,
+    id: u64,
+    body: String,
+    dir: String,
+    tips: Option<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct GoldenSpill {
+    table: u8,
+    row: u64,
+    session: i64,
+    body: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct GoldenPack {
+    first: u64,
+    last: u64,
+    seg: u64,
+    name: String,
+    at: u64,
+    length: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct GoldenImage {
+    formats: BTreeMap<String, u64>,
+    sessions: Vec<(i64, String)>,
+    templates: Vec<(String, String)>,
+    segments: Vec<(u64, u64, u64, u64)>,
+    tables: Vec<u8>,
+    rows: Vec<GoldenRow>,
+    spills: Vec<GoldenSpill>,
+    packs: Vec<GoldenPack>,
+    objects: Vec<(String, String)>,
+}
+
+fn golden_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn golden_unhex(text: &str) -> Result<Vec<u8>, String> {
+    if !text.len().is_multiple_of(2) {
+        return Err(format!("{text} has an odd number of hex digits"));
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).map_err(|error| error.to_string()))
+        .collect()
+}
+
+pub(crate) struct GoldenShard {
+    lite: Arc<SimLite>,
+    objects: Arc<SimPacks>,
+}
+
+impl GoldenShard {
+    fn over(tables: Tables, packs: OrdMap<String, Arc<[u8]>>) -> Self {
+        let lite = Arc::new(SimLite::default());
+        lite.home.put(Home {
+            tables,
+            disk: Disk::new(0, super::WriteSetMutation::None),
+            fault: None,
+            spills: Vec::new(),
+            tips_loaded: 0,
+            index_reads: 0,
+            binary: false,
+            flushes: Vec::new(),
+            returned: 0,
+        });
+        let objects = Arc::new(SimPacks {
+            objects: Atom::new(Objects {
+                packs,
+                ..Objects::default()
+            }),
+        });
+        Self { lite, objects }
+    }
+
+    pub(crate) fn new() -> Self {
+        Self::over(Tables::default(), OrdMap::new())
+    }
+
+    pub(crate) fn host(&self) -> Arc<dyn Sql> {
+        Arc::new(TextLite {
+            lite: Arc::clone(&self.lite),
+            limit: DO_ROW_BYTES,
+        })
+    }
+
+    pub(crate) fn packs(&self) -> Arc<dyn gatelog::PackStore> {
+        Arc::clone(&self.objects) as Arc<dyn gatelog::PackStore>
+    }
+
+    pub(crate) fn image(&self) -> Result<String, String> {
+        let home = self
+            .lite
+            .home
+            .take()
+            .ok_or("the golden shard's disk is lent out")?;
+        let tables = home.tables.clone();
+        self.lite.home.put(home);
+        let mut image = GoldenImage {
+            formats: tables
+                .formats
+                .iter()
+                .map(|(component, version)| (component.clone(), *version))
+                .collect(),
+            sessions: tables
+                .sessions
+                .iter()
+                .map(|(key, id)| (*key, id.clone()))
+                .collect(),
+            templates: tables
+                .templates
+                .iter()
+                .map(|(digest, body)| (golden_hex(digest), golden_hex(body)))
+                .collect(),
+            segments: tables
+                .segments
+                .iter()
+                .map(|(seg, (first, opened, state))| (*seg, *first, *opened, *state))
+                .collect(),
+            tables: tables.shards.keys().copied().collect(),
+            rows: Vec::new(),
+            spills: Vec::new(),
+            packs: tables
+                .packs
+                .iter()
+                .map(|(first, pack)| GoldenPack {
+                    first: *first,
+                    last: pack.last,
+                    seg: pack.seg,
+                    name: pack.name.clone(),
+                    at: pack.at,
+                    length: pack.length,
+                })
+                .collect(),
+            objects: self.objects.objects.read(|objects| {
+                objects
+                    .packs
+                    .iter()
+                    .map(|(name, body)| (name.clone(), golden_hex(body)))
+                    .collect()
+            }),
+        };
+        for (table, shard) in &tables.shards {
+            for (id, row) in &shard.rows {
+                image.rows.push(GoldenRow {
+                    table: *table,
+                    id: *id,
+                    body: golden_hex(&row.body),
+                    dir: dir_text(&row.dir),
+                    tips: row.tips.as_deref().map(golden_hex),
+                });
+            }
+            for ((row, session), body) in &shard.spills {
+                image.spills.push(GoldenSpill {
+                    table: *table,
+                    row: *row,
+                    session: *session,
+                    body: golden_hex(body),
+                });
+            }
+        }
+        let mut text = serde_json::to_string_pretty(&image).map_err(|error| error.to_string())?;
+        text.push('\n');
+        Ok(text)
+    }
+
+    pub(crate) fn thawed(text: &[u8]) -> Result<Self, String> {
+        let image: GoldenImage = serde_json::from_slice(text).map_err(|error| error.to_string())?;
+        let mut tables = Tables::default();
+        for (component, version) in image.formats {
+            tables.formats.insert(component, version);
+        }
+        for (key, id) in image.sessions {
+            tables.sessions.insert(key, id);
+        }
+        for (digest, body) in image.templates {
+            tables
+                .templates
+                .insert(golden_unhex(&digest)?, Arc::from(golden_unhex(&body)?));
+        }
+        for (seg, first, opened, state) in image.segments {
+            tables.segments.insert(seg, (first, opened, state));
+        }
+        for table in image.tables {
+            tables.shards.insert(table, Shard::default());
+        }
+        for row in image.rows {
+            let tips = row.tips.as_deref().map(golden_unhex).transpose()?;
+            let shard = tables
+                .shards
+                .get_mut(&row.table)
+                .ok_or_else(|| format!("row {} names no table {}", row.id, row.table))?;
+            shard.rows.insert(
+                row.id,
+                ShardRow {
+                    body: Arc::from(golden_unhex(&row.body)?),
+                    dir: Arc::from(parse_dir(&row.dir)),
+                    tips: tips.map(Arc::from),
+                },
+            );
+        }
+        for spill in image.spills {
+            let shard = tables
+                .shards
+                .get_mut(&spill.table)
+                .ok_or_else(|| format!("a spill names no table {}", spill.table))?;
+            shard.spills.insert(
+                (spill.row, spill.session),
+                Arc::from(golden_unhex(&spill.body)?),
+            );
+        }
+        for pack in image.packs {
+            tables.packs.insert(
+                pack.first,
+                PackRow {
+                    last: pack.last,
+                    seg: pack.seg,
+                    name: pack.name,
+                    at: pack.at,
+                    length: pack.length,
+                },
+            );
+        }
+        let mut packs = OrdMap::new();
+        for (name, body) in image.objects {
+            packs.insert(name, Arc::from(golden_unhex(&body)?));
+        }
+        Ok(Self::over(tables, packs))
+    }
+}

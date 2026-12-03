@@ -37,6 +37,9 @@ fn schemas() -> Vec<Schema> {
         nanocode_workspace_fs::SqlStore::SCHEMA,
         nanocode_scope::SqlCheckpoints::<dyn Sql>::SCHEMA,
         SqlRequests::SCHEMA,
+        nanocode_gatelog::SqlGates::<dyn Sql>::SCHEMA,
+        nanocode_gatelog::SqlGates::<dyn Sql>::LOG_SCHEMA,
+        nanocode_gatelog::ShardGates::<dyn Sql>::SCHEMA,
     ];
     schemas.extend(SessionLog::<dyn Sql>::SCHEMAS);
     schemas

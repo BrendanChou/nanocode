@@ -4,8 +4,8 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use nanocode_durability_core::{
-    Migration, Settle, Sql, SqlAccess, SqlDialect, SqlParam, SqlQuery, SqlSink, StoreError,
-    StoreFuture, migrate_format,
+    Migration, Schema, Settle, Sql, SqlAccess, SqlDialect, SqlParam, SqlQuery, SqlSink,
+    StoreError, StoreFuture, migrate_format,
 };
 use nanocode_platform::{MaybeSend, MaybeSync};
 use nanocode_sync::{Atom, Notify, OrdMap, OrdSet, Vector};
@@ -515,6 +515,13 @@ pub struct ShardGates<H: ?Sized> {
     policy: ShardPolicy,
     rows: Rows,
     state: Atom<State>,
+}
+
+impl<H: ?Sized> ShardGates<H> {
+    pub const SCHEMA: Schema = Schema {
+        component: SHARD_FAMILY,
+        migrations: &MIGRATIONS,
+    };
 }
 
 fn segment_current(segments: &OrdMap<u64, Segment>) -> Result<(u64, Segment), StoreError> {

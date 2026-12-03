@@ -10,11 +10,11 @@ pub const LOG_FAMILY: &str = "gatelog_log";
 
 pub const LOG_VERSION: u8 = 1;
 
-const LOG_RELEASES: [(u8, Option<&str>); 1] = [(LOG_VERSION, None)];
+const LOG_RELEASES: [(u8, Option<&str>); 1] = [(LOG_VERSION, Some("build-8afb98b"))];
 
-const SHARD_RELEASES: [(u8, Option<&str>); 1] = [(SHARD_VERSION, None)];
+const SHARD_RELEASES: [(u8, Option<&str>); 1] = [(SHARD_VERSION, Some("build-8afb98b"))];
 
-const RELEASES: [(u8, Option<&str>); 1] = [(VERSION, None)];
+const RELEASES: [(u8, Option<&str>); 1] = [(VERSION, Some("build-8afb98b"))];
 
 #[must_use]
 pub fn releases() -> Vec<(u8, Option<&'static str>)> {

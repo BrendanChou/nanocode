@@ -15,7 +15,7 @@ mod real_codex_children;
 mod real_core;
 mod real_deferred;
 mod real_runtime;
-mod real_shard;
+pub(crate) mod real_shard;
 mod real_sql;
 mod real_sqlite;
 mod real_subagents;
