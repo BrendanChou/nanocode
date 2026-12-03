@@ -71,6 +71,7 @@ pub enum Mutation {
     MaxTokensKeepsThinking,
     FactsForkInMemory,
     FactsDeferredChildInMemory,
+    KeepTaskOutlivesState,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -168,4 +169,29 @@ pub(crate) fn loaded(keys: u64, bytes: u64) {
         assert!(after.bytes >= before.bytes, "loaded bytes only grow");
         loaded.set(after);
     });
+}
+
+static KEEP_TASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The prompt-cache keep tasks running in this process: one per live agent at most that keeps a
+/// request, and none for an agent that was dropped.
+#[must_use]
+pub fn keep_tasks() -> u64 {
+    KEEP_TASKS.load(Ordering::SeqCst)
+}
+
+/// Counts a keep task from its start until it ends.
+pub(crate) struct KeepTask;
+
+impl KeepTask {
+    pub(crate) fn started() -> Self {
+        KEEP_TASKS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for KeepTask {
+    fn drop(&mut self) {
+        KEEP_TASKS.fetch_sub(1, Ordering::SeqCst);
+    }
 }

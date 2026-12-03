@@ -187,6 +187,7 @@ impl State {
 }
 
 async fn keep_cache(state: Weak<State>, changed: Arc<Notify>) {
+    let _counted = crate::sim::KeepTask::started();
     loop {
         let notified = changed.notified();
         let mut notified = std::pin::pin!(notified);
@@ -215,5 +216,16 @@ async fn keep_cache(state: Weak<State>, changed: Arc<Notify>) {
             return;
         }
         state.refresh_kept().await;
+    }
+}
+
+impl Drop for State {
+    /// Wakes a keep task waiting for the cache to come due, so it finds the agent gone and ends.
+    /// Otherwise a dropped agent's task sleeps out the cache lifetime (up to an hour), holding
+    /// its future, its wait on kept_changed and the agent's allocation through its weak handle.
+    fn drop(&mut self) {
+        if !crate::sim::mutated(crate::sim::Mutation::KeepTaskOutlivesState) {
+            self.kept_changed.notify_waiters();
+        }
     }
 }

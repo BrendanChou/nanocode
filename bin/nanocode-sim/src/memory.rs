@@ -53,13 +53,15 @@ pub const TRANSIENT_PER_LARGEST_MESSAGE: usize = 4;
 pub const TRANSIENT_PER_REQUEST_BODY: usize = 1;
 pub const TRANSIENT_CONSTANT_BYTES: usize = 4 << 20;
 pub const REOPEN_GROWTH_MAX: usize = 2;
+/// Prompt-cache keep tasks one open session may run: a closed agent's task must end with it.
+const KEEP_TASKS_PER_SESSION: u64 = 1;
 /// Settled turns after which a durable session first merges sixteen sealed receipt leaves.
 const RECEIPT_MERGE_TURNS: u64 = 16;
 const PLATEAU_GROWTH_NUMERATOR: usize = 5;
 const PLATEAU_GROWTH_DENOMINATOR: usize = 4;
-const HOST_LIMITS: [&str; 12] = [
+const HOST_LIMITS: [&str; 13] = [
     "PREFIX", "REPLAY", "BUDGET", "WRITE", "REOPEN", "FLAT", "BUILD", "READS", "SLOPE", "TAIL",
-    "REPARSE", "REREAD",
+    "REPARSE", "REREAD", "LEAK",
 ];
 const READ_LIMITS: [&str; 6] = ["PREFIX", "REPLAY", "WRITE", "READS", "REREAD", "TAIL"];
 const REREAD_ROWS_PER_MESSAGE: u64 = 2;
@@ -791,10 +793,11 @@ pub enum MemoryMutation {
     DeclineKeepsCommitSize,
     RestoreReadsHistory,
     EstimatedDeclinesUnmeasured,
+    KeepTaskOutlivesState,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 37] = [
+    const ALL: [Self; 38] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -832,6 +835,7 @@ impl MemoryMutation {
         Self::DeclineKeepsCommitSize,
         Self::RestoreReadsHistory,
         Self::EstimatedDeclinesUnmeasured,
+        Self::KeepTaskOutlivesState,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -877,6 +881,7 @@ impl MemoryMutation {
             Self::LoadsDecodedWhole => "loads_decoded_whole",
             Self::EstimatePerCommitPages => "estimate_per_commit_pages",
             Self::EstimatedDeclinesUnmeasured => "estimated_declines_unmeasured",
+            Self::KeepTaskOutlivesState => "keep_task_outlives_state",
             Self::DeclineKeepsCommitSize => "decline_keeps_commit_size",
             Self::RestoreReadsHistory => "restore_reads_history",
         }
@@ -897,6 +902,7 @@ impl MemoryMutation {
                 entry.case.reopen.is_some() && entry.gated() && entry.combo != "claude/cold"
             }
             Self::RestoredOwnersHeld => entry.combo == "claude/cold" && entry.gated(),
+            Self::KeepTaskOutlivesState => entry.combo == "claude/cold" && entry.gated(),
             Self::RestoreReadsHistory | Self::EstimatedDeclinesUnmeasured => {
                 entry.case.reread && entry.gated()
             }
@@ -1000,6 +1006,7 @@ impl MemoryMutation {
             | Self::FirstTurnRehydrates
             | Self::RestoredOwnersHeld => &["REOPEN", "FLAT", "BUDGET"],
             Self::LoadsDecodedWhole => &["REOPEN"],
+            Self::KeepTaskOutlivesState => &["LEAK"],
             Self::EstimatePerCommitPages
             | Self::DeclineKeepsCommitSize
             | Self::EstimatedDeclinesUnmeasured => &["TAIL"],
@@ -1063,6 +1070,7 @@ impl MemoryMutation {
             Self::RecordsUnkept => ClaudeMutation::RecordsUnkept,
             Self::RestoredOwnersHeld => ClaudeMutation::RestoredOwnersHeld,
             Self::AdmittedBaseKept => ClaudeMutation::AdmittedBaseKept,
+            Self::KeepTaskOutlivesState => ClaudeMutation::KeepTaskOutlivesState,
             Self::ReadRowsHeld | Self::PlainsUnshared | Self::ChunksCopied => ClaudeMutation::None,
         }
     }
@@ -1101,6 +1109,7 @@ impl MemoryMutation {
             | Self::AdmittedBaseKept
             | Self::CommittedKeysOwned
             | Self::CommittedKeysUnbounded
+            | Self::KeepTaskOutlivesState
             | Self::RestoreReadsHistory => TurnLogMutation::None,
             Self::ShelvedKeysWhole => TurnLogMutation::ShelvedKeysWhole,
             Self::LoadsDecodedWhole => TurnLogMutation::LoadsDecodedWhole,
@@ -1311,6 +1320,8 @@ struct Report {
     write_limit: u64,
     reopens: Vec<(u64, usize)>,
     reopen_limit: Option<usize>,
+    keep_tasks_max: u64,
+    keep_limit: Option<u64>,
     plateau: bool,
     slope_limit: Option<u64>,
     kept_first: Option<(usize, usize)>,
@@ -1475,6 +1486,12 @@ impl Report {
         }
         if self.grew() {
             breaches.push("FLAT");
+        }
+        if self
+            .keep_limit
+            .is_some_and(|limit| self.keep_tasks_max > limit)
+        {
+            breaches.push("LEAK");
         }
         if self.rebuilt_differs {
             breaches.push("BUILD");
@@ -1761,12 +1778,15 @@ async fn run(
     let stores = Stores::open(mode, disk, options).await?;
     let runtime = (backend.runtime)(&model, stores.session.clone(), tools())?;
     let baseline = Heap::count().live;
+    let keep_tasks = nanocode::claude::sim::keep_tasks();
     let mut report = Report {
         peak_limit: peak.map(Peak::limit),
         budget: options
             .budget
             .map(|bytes| usize::try_from(bytes).expect("a budget fits")),
         reopen_limit: options.reopen,
+        keep_limit: (backend.name == "claude" && mode.reopen != Reopen::Never)
+            .then_some(KEEP_TASKS_PER_SESSION),
         plateau: options.plateau,
         slope_limit: options.slope,
         write_limit: options.row_bytes,
@@ -1791,6 +1811,9 @@ async fn run(
             turned(&runtime, session, mode, &model, &mut agent, turn).await?
         };
         report.write_max = stores.largest_write();
+        report.keep_tasks_max = report
+            .keep_tasks_max
+            .max(nanocode::claude::sim::keep_tasks().saturating_sub(keep_tasks));
         let reads = stores.reads().since(reads);
         report.reads_max = report.reads_max.max(reads.calls);
         if marks.contains(&turn) {
