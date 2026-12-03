@@ -349,6 +349,8 @@ default_table='
 1 canary_antigravity_facts_steer_fold_ignored canary:16 --scenario steer_carry --mutation antigravity_facts_steer_fold_ignored
 1 canary_antigravity_folded_settings_override canary:16 --scenario steer_carry --mutation antigravity_folded_settings_override
 1 canary_antigravity_facts_stale_fold_kept canary:16 --scenario steer_carry --mutation antigravity_facts_stale_fold_kept
+4 steer_carry_gatelog pass --scenario steer_carry --policy gatelog
+2 steer_carry_gatelog_twice pass --scenario steer_carry --policy gatelog --twice
 4 request_close pass --scenario request_close
 2 request_close_twice pass --scenario request_close --twice
 1 canary_request_close_owned_request_held canary:8 --scenario request_close --mutation owned_request_held
@@ -379,6 +381,12 @@ default_table='
 1 canary_host_interrupt_boundary_unpinned canary:8 --scenario host_interrupt --mutation boundary_unpinned
 1 canary_host_interrupt_resumable_reread canary:8 --scenario host_interrupt --mutation resumable_reread
 1 canary_host_interrupt_recovered_turns_dropped canary:8 --scenario host_interrupt --mutation recovered_turns_dropped
+4 host_interrupt_gatelog pass --scenario host_interrupt --policy gatelog
+2 host_interrupt_gatelog_twice pass --scenario host_interrupt --policy gatelog --twice
+1 canary_host_interrupt_gatelog_interrupt_ignored canary:8 --scenario host_interrupt --policy gatelog --mutation interrupt_ignored
+1 canary_host_interrupt_gatelog_boundary_unpinned canary:8 --scenario host_interrupt --policy gatelog --mutation boundary_unpinned
+1 canary_host_interrupt_gatelog_resumable_reread canary:8 --scenario host_interrupt --policy gatelog --mutation resumable_reread
+1 canary_host_interrupt_gatelog_recovered_turns_dropped canary:8 --scenario host_interrupt --policy gatelog --mutation recovered_turns_dropped
 4 antigravity_durable pass --scenario antigravity_durable
 2 antigravity_durable_twice pass --scenario antigravity_durable --twice
 1 canary_antigravity_moved_forgets_results canary:8 --scenario antigravity_durable --mutation antigravity_moved_forgets_results
@@ -417,12 +425,16 @@ default_table='
 1 canary_antigravity_run_steered_missing canary:8 --scenario antigravity_durable --mutation antigravity_run_steered_missing
 1 canary_antigravity_environment_dropped canary:8 --scenario antigravity_durable --mutation antigravity_environment_dropped
 1 canary_antigravity_cost_dropped canary:8 --scenario antigravity_durable --mutation antigravity_cost_dropped
+4 antigravity_durable_gatelog pass --scenario antigravity_durable --policy gatelog
+2 antigravity_durable_gatelog_twice pass --scenario antigravity_durable --policy gatelog --twice
 4 inbox_stress pass --scenario inbox_stress
 2 inbox_stress_twice pass --scenario inbox_stress --twice
 1 canary_inbox_stress_cancel_skips_steer_guard canary:8 --scenario inbox_stress --mutation cancel_skips_steer_guard
 1 canary_inbox_stress_edit_skips_steer_guard canary:8 --scenario inbox_stress --mutation edit_skips_steer_guard
 1 canary_inbox_stress_move_uses_unreserved_prompt canary:8 --scenario inbox_stress --mutation move_uses_unreserved_prompt
 1 canary_inbox_stress_edit_retry_skips_receipt canary:8 --scenario inbox_stress --mutation edit_retry_skips_receipt
+4 inbox_stress_gatelog pass --scenario inbox_stress --policy gatelog
+2 inbox_stress_gatelog_twice pass --scenario inbox_stress --policy gatelog --twice
 8 board_brief pass --scenario board_brief
 2 board_brief_twice pass --scenario board_brief --twice
 1 canary_board_brief_over_budget canary:40 --scenario board_brief --mutation brief_over_budget

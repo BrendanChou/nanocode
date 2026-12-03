@@ -2243,7 +2243,7 @@ struct Outcome {
     wrong: Option<String>,
 }
 
-fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
+fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
     nanocode_durability::sim::mutate(mutation.durability());
     nanocode::claude::sim::mutate(mutation.claude());
     nanocode_backend_codex::sim::mutate(mutation.codex());
@@ -2260,6 +2260,15 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
     let mut digest = FNV_OFFSET;
     let mut wrong = Vec::new();
     let mut cases = Vec::new();
+    if gatelog {
+        for backend in [Backend::Claude, Backend::Codex, Backend::Gemini] {
+            for first in FIRSTS {
+                for crash in FACTS_CRASHES {
+                    cases.push(Case { backend, first, crash, store: Store::FactsGated });
+                }
+            }
+        }
+    } else {
     for store in [Store::Kv, Store::Log] {
         for backend in BACKENDS {
             for first in FIRSTS {
@@ -2316,6 +2325,7 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
             });
         }
     }
+    } // end else !gatelog
     for case in &cases {
         let (run, calls) = simulate_case(seed, case, mutation);
         stats.cases += 1;
@@ -2404,8 +2414,9 @@ pub fn judge(
     twice: bool,
     verbose: bool,
     totals: &mut CarryStats,
+    gatelog: bool,
 ) -> Option<String> {
-    let first = simulate(seed, mutation);
+    let first = simulate(seed, mutation, gatelog);
     totals.add(&first.stats);
     if verbose {
         println!("seed {seed} digest {:016x} {:?}", first.digest, first.stats);
@@ -2413,7 +2424,7 @@ pub fn judge(
     if first.wrong.is_some() || !twice {
         return first.wrong;
     }
-    let second = simulate(seed, mutation);
+    let second = simulate(seed, mutation, gatelog);
     (second.digest != first.digest || second.wrong.is_some()).then(|| {
         format!(
             "nondeterminism: digest {:016x} then {:016x}",
