@@ -6,6 +6,8 @@ pub(crate) struct Reads {
     rows: AtomicU64,
     bytes: AtomicU64,
     written: AtomicU64,
+    loaded_rows: AtomicU64,
+    loaded_bytes: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -14,6 +16,8 @@ pub(crate) struct Read {
     pub(crate) rows: u64,
     pub(crate) bytes: u64,
     pub(crate) written: u64,
+    pub(crate) loaded_rows: u64,
+    pub(crate) loaded_bytes: u64,
 }
 
 impl Reads {
@@ -41,6 +45,16 @@ impl Reads {
         self.returned(rows.len() as u64, bytes);
     }
 
+    pub(crate) fn loaded(&self, rows: u64, bytes: u64) {
+        assert!(
+            self.rows.load(Ordering::Acquire) >= rows,
+            "a load's rows are counted as read"
+        );
+        assert!(rows > 0 || bytes == 0, "a load's bytes come back in rows");
+        self.loaded_rows.fetch_add(rows, Ordering::AcqRel);
+        self.loaded_bytes.fetch_add(bytes, Ordering::AcqRel);
+    }
+
     pub(crate) fn wrote(&self, bytes: u64) {
         self.written.fetch_add(bytes, Ordering::AcqRel);
     }
@@ -51,8 +65,11 @@ impl Reads {
             rows: self.rows.load(Ordering::Acquire),
             bytes: self.bytes.load(Ordering::Acquire),
             written: self.written.load(Ordering::Acquire),
+            loaded_rows: self.loaded_rows.load(Ordering::Acquire),
+            loaded_bytes: self.loaded_bytes.load(Ordering::Acquire),
         };
         assert!(read.rows > 0 || read.bytes == 0, "bytes come back in rows");
+        assert!(read.loaded_rows <= read.rows, "loaded rows are read rows");
         read
     }
 }
@@ -67,6 +84,8 @@ impl Read {
             rows: self.rows - earlier.rows,
             bytes: self.bytes - earlier.bytes,
             written: self.written - earlier.written,
+            loaded_rows: self.loaded_rows - earlier.loaded_rows,
+            loaded_bytes: self.loaded_bytes - earlier.loaded_bytes,
         }
     }
 }

@@ -694,6 +694,7 @@ default_table='
 1 canary_memory_blob_owners_sought canary:2:2 --scenario memory --mutation blob_owners_sought
 1 canary_memory_sealed_facts_held canary:1:1 --scenario memory --mutation sealed_facts_held
 1 canary_memory_sealed_facts_late canary:1:1 --scenario memory --mutation sealed_facts_late
+1 canary_memory_reopen_scans_history canary:1:1 --scenario memory --mutation reopen_scans_history
 1 canary_memory_estimated_declines_unmeasured canary:2:2 --scenario memory --mutation estimated_declines_unmeasured
 1 canary_memory_estimated_decline_measured_once canary:2:2 --scenario memory --mutation estimated_decline_measured_once
 1 canary_memory_facts_unsealed canary:1:1 --scenario memory --mutation facts_unsealed

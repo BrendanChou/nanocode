@@ -21,6 +21,7 @@ use super::reads::Reads;
 
 const ENV: &str = "NANOCODE_MEMORY_PG";
 const CONNECTIONS: usize = 2;
+const LOAD_OPERATION: &str = "turn_log_load";
 
 static RUNTIME: OnceLock<nanocode_executor::Runtime> = OnceLock::new();
 static DATABASES: AtomicU64 = AtomicU64::new(0);
@@ -89,10 +90,12 @@ impl Pg {
         operation: &'static str,
         statements: &[SqlStatement<'_>],
     ) -> Result<Vec<Vec<SqlRow>>, StoreError> {
-        if access == SqlAccess::Write {
-            self.wrote(statements);
-        } else {
+        let loads = operation == LOAD_OPERATION;
+        let reads = loads || access != SqlAccess::Write;
+        if reads {
             self.reads.called();
+        } else {
+            self.wrote(statements);
         }
         let results = std::thread::scope(|scope| {
             scope
@@ -107,7 +110,7 @@ impl Pg {
                 .join()
                 .unwrap_or_else(|_| Err(StoreError::Backend(format!("{operation} panicked"))))
         })?;
-        if access != SqlAccess::Write {
+        if reads {
             let rows = results.iter().flatten();
             let bytes = rows
                 .clone()
@@ -115,7 +118,11 @@ impl Pg {
                 .flatten()
                 .map(|cell| cell.len() as u64)
                 .sum();
-            self.reads.returned(rows.count() as u64, bytes);
+            let count = rows.count() as u64;
+            self.reads.returned(count, bytes);
+            if loads {
+                self.reads.loaded(count, bytes);
+            }
         }
         Ok(results)
     }
@@ -170,7 +177,7 @@ pub async fn log(
     url: &str,
     largest: &Arc<AtomicU64>,
     reads: &Arc<Reads>,
-) -> Result<Arc<dyn LogHost>, String> {
+) -> Result<(Arc<dyn LogHost>, String), String> {
     let (server, _) = url
         .rsplit_once('/')
         .ok_or_else(|| format!("{ENV}: no database in the URL"))?;
@@ -196,8 +203,18 @@ pub async fn log(
         )
         .map_err(|error| format!("{ENV}: create {name}: {error}"))?;
     drop(admin);
+    let database = format!("{server}/{name}");
+    let host = attach(&database, largest, reads).await?;
+    Ok((host, database))
+}
+
+pub async fn attach(
+    database: &str,
+    largest: &Arc<AtomicU64>,
+    reads: &Arc<Reads>,
+) -> Result<Arc<dyn LogHost>, String> {
     let pg = Arc::new(Pg::connect(
-        &format!("{server}/{name}"),
+        database,
         (Arc::clone(largest), Arc::clone(reads)),
     )?);
     let migrated = SqlLog::migrate(&*pg)

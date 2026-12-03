@@ -107,6 +107,7 @@ pub enum Mutation {
     EstimatePerCommitPages,
     EstimatedDeclinesUnmeasured,
     EstimatedDeclineMeasuredOnce,
+    ReopenScansHistory,
     FactsUnsealed,
     DeclineKeepsCommitSize,
     EvictOmitsBaseHeld,

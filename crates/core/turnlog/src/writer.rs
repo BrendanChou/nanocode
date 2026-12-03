@@ -3153,6 +3153,20 @@ const fn snapshot_level(due: bool, bound: bool) -> i32 {
     }
 }
 
+async fn scanned_from_snapshot(
+    host: &dyn LogHost,
+    scope: &str,
+) -> Result<Vec<(u64, String)>, StoreError> {
+    let mut rows = host.scan(scope, FIRST_ROW, i64::MAX.unsigned_abs()).await?;
+    let snapshot = rows.iter().rposition(|(_, body)| {
+        crate::stamps::tagged_row(body)
+            .ok()
+            .and_then(|row| row.chars().next())
+            == Some(codec::SNAPSHOT)
+    });
+    Ok(rows.split_off(snapshot.unwrap_or(0)))
+}
+
 pub struct Follower {
     decoded: History,
     first: Option<u64>,
@@ -3181,7 +3195,11 @@ impl Follower {
         scope: Arc<str>,
         within: Option<Duration>,
     ) -> Result<Self, StoreError> {
-        let stored = host.load(&scope).await?;
+        let stored = if crate::sim::mutated(crate::sim::Mutation::ReopenScansHistory) {
+            scanned_from_snapshot(&*host, &scope).await?
+        } else {
+            host.load(&scope).await?
+        };
         let mut follower = Self {
             decoded: History::default(),
             first: None,
