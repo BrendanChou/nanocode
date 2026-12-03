@@ -28,7 +28,7 @@ mod computer;
 mod gate_sessions;
 #[cfg(not(target_family = "wasm"))]
 pub use gate_sessions::{
-    GateLogs, SESSIONS, Sessions, begin_turn, finish_turn, gate_sessions, unserved,
+    GateLogs, SESSIONS, Sessions, gate_sessions, unserved,
 };
 #[cfg(not(target_family = "wasm"))]
 mod process_routes;

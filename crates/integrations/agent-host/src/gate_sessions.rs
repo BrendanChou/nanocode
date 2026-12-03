@@ -1,7 +1,5 @@
 use std::sync::Arc;
 
-use nanocode_agent::{GateLog, Submission, Submitted, TurnLog, TurnState};
-use nanocode_agent_core::input::Prompt;
 use nanocode_durability::StoreError;
 use nanocode_gatelog::{AtRisk, Codec, Session, ThinkingRetention};
 use nanocode_gates::{Extract, GateConfig, GateFacts, GateStateStore, Policy, SharedGates, Window};
@@ -63,42 +61,9 @@ impl GateLogs {
         Ok(self.gates.tip(&Session::new(session_id)).await?.is_some())
     }
 
-    pub async fn turns(&self, session_id: &str) -> Result<GateLog, StoreError> {
-        GateLog::open(self.facts.log(session_id), session_id).await
-    }
-}
-
-pub async fn begin_turn(turns: &GateLog, prompt: &str) -> Result<String, StoreError> {
-    let id = nanocode_platform::uuid_v7().to_string();
-    let submission = Submission {
-        request_id: id.clone(),
-        prompt: Prompt::new(prompt),
-        hand: None,
-        metadata: serde_json::value::to_raw_value(&serde_json::Map::new())
-            .map_err(|error| StoreError::NotCommitted(error.to_string()))?,
-    };
-    match turns.submit(&submission).await? {
-        Submitted::Accepted { .. } => {}
-        answer => {
-            return Err(StoreError::NotCommitted(format!(
-                "the gate log refused turn {id}: {answer:?}"
-            )));
-        }
-    }
-    match TurnLog::start(turns, &id).await? {
-        Some(_) => Ok(id),
-        None => Err(StoreError::NotCommitted(format!(
-            "the gate log did not start turn {id}"
-        ))),
-    }
-}
-
-pub async fn finish_turn(turns: &GateLog, id: &str, state: TurnState) -> Result<(), StoreError> {
-    match TurnLog::finish(turns, id, state, &serde_json::Map::new()).await? {
-        Some(_) => Ok(()),
-        None => Err(StoreError::NotCommitted(format!(
-            "the gate log did not finish turn {id}"
-        ))),
+    #[must_use]
+    pub const fn facts(&self) -> &Arc<GateFacts> {
+        &self.facts
     }
 }
 

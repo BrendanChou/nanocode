@@ -221,6 +221,10 @@ impl Lite {
             Some(store) => builder.durability(store.clone()),
             None => builder.durability(MemoryStore::new()?),
         };
+        let builder = match &kept {
+            Err(gates) => builder.gate_turns(std::sync::Arc::clone(gates.facts())),
+            Ok(_) => builder,
+        };
         let runtime = builder.build_async().await?;
         let (archiver, gates) = match kept {
             Ok(archiver) => (archiver, None),
@@ -314,18 +318,7 @@ async fn exec(config: Config, prompt: Option<String>) -> Result<()> {
     let lite = Lite::start(config).await?;
     let outcome: Result<()> = async {
         let (agent, mut events) = lite.session(continue_last).await?;
-        let turns = match &lite.gates {
-            Some(gates) => Some(gates.turns(agent.session_id()).await?),
-            None => None,
-        };
         let request = nanocode_agent::PromptRequest::new(prompt.as_str());
-        let (request, logged) = match &turns {
-            Some(turns) => {
-                let id = nanocode_agent_host::begin_turn(turns, &prompt).await?;
-                (request.request_id(&id), Some(id))
-            }
-            None => (request, None),
-        };
         let mut result = std::pin::pin!(agent.prompt(request).await?.result());
         let mut out = std::io::BufWriter::new(std::io::stdout().lock());
         let mut streamed = false;
@@ -339,13 +332,6 @@ async fn exec(config: Config, prompt: Option<String>) -> Result<()> {
                 result = &mut result => break result,
             }
         };
-        if let (Some(turns), Some(id)) = (&turns, &logged) {
-            let state = match &result {
-                Ok(_) => nanocode_agent::TurnState::Completed,
-                Err(_) => nanocode_agent::TurnState::Failed,
-            };
-            nanocode_agent_host::finish_turn(turns, id, state).await?;
-        }
         let result = result?;
         while let Some(event) = events.try_recv() {
             streamed |= write_event(&mut out, &event)?;

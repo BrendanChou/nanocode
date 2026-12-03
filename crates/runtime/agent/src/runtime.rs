@@ -178,7 +178,6 @@ impl<B, D: RuntimeDefaults> RuntimeBuilder<B, D> {
     #[must_use]
     pub fn durability(mut self, store: impl crate::durability::IntoSessionStore) -> Self {
         self.data.durability = Some(store.into_session_store().map_err(Arc::new));
-        self.data.gates = None;
         self
     }
 
@@ -188,6 +187,11 @@ impl<B, D: RuntimeDefaults> RuntimeBuilder<B, D> {
         self.data.durability = Some(
             crate::durability::IntoSessionStore::into_session_store(store).map_err(Arc::new),
         );
+        self.gate_turns(facts)
+    }
+
+    #[must_use]
+    pub fn gate_turns(mut self, facts: Arc<nanocode_gates::GateFacts>) -> Self {
         self.data.gates = Some(facts);
         self
     }

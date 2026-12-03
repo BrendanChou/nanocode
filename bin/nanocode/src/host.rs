@@ -977,6 +977,9 @@ impl Host {
             Some(store) => builder.durability(store.clone()),
             None => builder.durability(nanocode::durability::MemoryStore::new()?),
         };
+        if let Some(gates) = &config.gates {
+            builder = builder.gate_turns(std::sync::Arc::clone(gates.facts()));
+        }
         if config.subagents == Subagents::Off {
             builder = builder.without_subagents();
         }
