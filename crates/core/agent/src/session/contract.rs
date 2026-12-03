@@ -446,6 +446,7 @@ pub enum ForkPoint {
 pub struct ForkRequest {
     point: ForkPoint,
     origin: Origin,
+    session_id: Option<String>,
 }
 
 impl ForkRequest {
@@ -454,6 +455,7 @@ impl ForkRequest {
         Self {
             point: ForkPoint::Latest,
             origin: Origin::Fork,
+            session_id: None,
         }
     }
 
@@ -462,6 +464,7 @@ impl ForkRequest {
         Self {
             point: ForkPoint::Turn(result.clone()),
             origin: Origin::Fork,
+            session_id: None,
         }
     }
 
@@ -470,6 +473,7 @@ impl ForkRequest {
         Self {
             point: ForkPoint::Checkpoint(checkpoint),
             origin: Origin::Fork,
+            session_id: None,
         }
     }
 
@@ -477,6 +481,18 @@ impl ForkRequest {
     pub const fn side_conversation(mut self) -> Self {
         self.origin = Origin::SideConversation;
         self
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = Some(session_id.into());
+        self
+    }
+
+    #[must_use]
+    pub fn requested_session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
     }
 
     #[must_use]

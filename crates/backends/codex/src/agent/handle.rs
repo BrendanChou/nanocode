@@ -132,10 +132,10 @@ impl super::backend::AgentFactory for OpenAiAgentFactory {
         let conversation_id = Arc::clone(&self.conversation_id);
         Box::pin(async move {
             let commands = commands.ok_or(NanocodeError::AgentStopped)?;
+            let session_id = super::backend::fork_session_id(&request)?;
             let (point, origin) = request.into_parts();
             let point = super::backend::resolve_fork_point(point, &conversation_id)?;
-            created(request_fork(&commands, &shutdown, point, origin, SessionId::new(), None).await)
-                .await
+            created(request_fork(&commands, &shutdown, point, origin, session_id, None).await).await
         })
     }
 }

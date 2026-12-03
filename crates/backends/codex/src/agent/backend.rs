@@ -40,6 +40,17 @@ pub(super) fn resolve_fork_point(
     }
 }
 
+pub(super) fn fork_session_id(request: &ForkRequest) -> Result<SessionId> {
+    request.requested_session_id().map_or_else(
+        || Ok(SessionId::new()),
+        |id| {
+            id.parse::<SessionId>().map_err(|error| {
+                NanocodeError::InvalidRequest(format!("fork session id {id}: {error}"))
+            })
+        },
+    )
+}
+
 pub(super) struct LocalLifecycle {
     pub(super) child_handle: AgentHandle,
     pub(super) commands: mpsc::Sender<Command>,
@@ -542,9 +553,9 @@ impl LifecycleBackend for LocalLifecycle {
         let checkpoints = Arc::clone(&self.checkpoints);
         let execution = self.execution.clone();
         Box::pin(async move {
+            let session_id = fork_session_id(&request)?;
             let (point, origin) = request.into_parts();
             let point = resolve_fork_point(point, checkpoints.conversation_id())?;
-            let session_id = SessionId::new();
             let policy = execution.branch_policy(&checkpoints.child_info(&session_id, origin))?;
             request_fork(&commands, &shutdown, point, origin, session_id, policy).await
         })

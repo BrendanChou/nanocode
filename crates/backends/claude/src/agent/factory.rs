@@ -100,6 +100,7 @@ pub(super) fn fork(
     let mut recipe = this.recipe();
     Box::pin(async move {
         let state = state?;
+        let requested = request.requested_session_id().map(str::to_owned);
         let (point, origin) = request.into_parts();
         if !matches!(origin, Origin::Fork | Origin::SideConversation) {
             return Err(NanocodeError::InvalidRequest(
@@ -138,7 +139,7 @@ pub(super) fn fork(
         recipe.effort = state.effort();
         recipe.thinking_mode = state.thinking_mode.get();
         recipe.fast_mode = state.fast_mode.load(Ordering::SeqCst);
-        let child_id = nanocode_platform::uuid_v7().to_string();
+        let child_id = requested.unwrap_or_else(|| nanocode_platform::uuid_v7().to_string());
         let lineage = Lineage::child_of(&state.lineage, state.session_id.as_str(), origin);
         snapshot.lineage = Some(lineage.clone());
         snapshot.conversation_id = Some(state.conversation_id.clone());
