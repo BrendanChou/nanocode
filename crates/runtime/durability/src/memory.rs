@@ -9,7 +9,7 @@ use std::{
 use nanocode_sync::{mpsc, oneshot};
 
 #[cfg(not(target_family = "wasm"))]
-use crate::shared_store::spawn_driver;
+use crate::shared_store::{spawn_driver, spawn_owned};
 use crate::{
     Committed, EventCursor, EventHit, EventHits, EventOrder, EventPage, EventQuery, EventRange,
     IndexedState, OwnedState, OwnerId, OwnerToken, StateCommit, StateCursor, StatePage, StateQuery,
@@ -403,10 +403,19 @@ fn matches_text(patterns: &[String], text: Option<&str>) -> bool {
 #[derive(Clone)]
 pub struct MemoryStore {
     commands: mpsc::Sender<Command>,
+    owned: bool,
 }
 
 impl MemoryStore {
     pub fn new() -> crate::Result<Self> {
+        Self::spawned(false)
+    }
+
+    pub fn owned() -> crate::Result<Self> {
+        Self::spawned(true)
+    }
+
+    fn spawned(owned: bool) -> crate::Result<Self> {
         let (commands, mut receiver) = mpsc::channel(COMMAND_CAPACITY);
         let driver = async move {
             let mut tables = Tables::default();
@@ -491,8 +500,12 @@ impl MemoryStore {
                 }
             }
         };
-        spawn_driver(driver)?;
-        Ok(Self { commands })
+        if owned {
+            spawn_owned(driver)?;
+        } else {
+            spawn_driver(driver)?;
+        }
+        Ok(Self { commands, owned })
     }
 
     async fn request<T>(
@@ -509,6 +522,10 @@ impl MemoryStore {
 }
 
 impl StateStore for MemoryStore {
+    fn owned_by_caller(&self) -> bool {
+        self.owned
+    }
+
     fn read_record<'a>(
         &'a mut self,
         state_id: &'a str,
@@ -681,4 +698,9 @@ fn stopped() -> StoreError {
 fn spawn_driver(driver: impl Future<Output = ()> + 'static) -> crate::Result<()> {
     nanocode_platform::spawn_local(driver);
     Ok(())
+}
+
+#[cfg(target_family = "wasm")]
+fn spawn_owned(driver: impl Future<Output = ()> + 'static) -> crate::Result<()> {
+    spawn_driver(driver)
 }

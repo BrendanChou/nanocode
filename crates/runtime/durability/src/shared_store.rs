@@ -192,6 +192,7 @@ pub struct SharedStore {
     children: Option<std::sync::Arc<dyn crate::ChildScopes>>,
     facts: Option<std::sync::Arc<dyn crate::FactLogs>>,
     facts_only: bool,
+    owned_by_caller: bool,
     batches_companion_acquisition: bool,
     supports_events: bool,
     supports_summaries: bool,
@@ -249,6 +250,7 @@ impl SharedStore {
         let children = store.child_scopes();
         let facts = store.facts();
         let facts_only = store.facts_only();
+        let owned_by_caller = store.owned_by_caller();
         let readers = store.handles();
         let budgeted = store.memory_budgeted();
         let (commands, receiver) = mpsc::unbounded_channel();
@@ -264,6 +266,8 @@ impl SharedStore {
             ))?;
         } else if store.concurrent_handle().is_some() {
             spawn_driver(drive_concurrently(store, receiver))?;
+        } else if owned_by_caller {
+            spawn_owned(drive_grouped(store, receiver))?;
         } else {
             spawn_driver(drive_grouped(store, receiver))?;
         }
@@ -273,6 +277,7 @@ impl SharedStore {
             children,
             facts,
             facts_only,
+            owned_by_caller,
             batches_companion_acquisition,
             supports_events,
             supports_summaries,
@@ -1557,6 +1562,10 @@ impl StateStore for SharedStore {
         self.facts_only && !crate::sim::mutated(crate::sim::Mutation::FactsOnlyHidden)
     }
 
+    fn owned_by_caller(&self) -> bool {
+        self.owned_by_caller
+    }
+
     fn batches_companion_acquisition(&self) -> bool {
         self.batches_companion_acquisition
     }
@@ -2264,6 +2273,22 @@ pub(crate) fn spawn_driver(driver: impl Future<Output = ()> + Send + 'static) ->
         .ok_or(Error::RuntimeUnavailable)?;
     drop(nanocode_platform::spawn_on(runtime, driver));
     Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn spawn_owned(driver: impl Future<Output = ()> + Send + 'static) -> crate::Result<()> {
+    match nanocode_platform::Handle::try_current() {
+        Ok(runtime) => {
+            runtime.spawn(driver);
+            Ok(())
+        }
+        Err(_) => spawn_driver(driver),
+    }
+}
+
+#[cfg(target_family = "wasm")]
+pub(crate) fn spawn_owned(driver: impl Future<Output = ()> + 'static) -> crate::Result<()> {
+    spawn_driver(driver)
 }
 
 #[cfg(target_family = "wasm")]

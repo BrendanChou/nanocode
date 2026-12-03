@@ -247,7 +247,7 @@ impl Folded {
             ))
         })?;
         let scratch = DurableSession::open(
-            nanocode_durability::MemoryStore::new().map_err(agent_error)?,
+            nanocode_durability::MemoryStore::owned().map_err(agent_error)?,
             state.state_id().to_owned(),
         )
         .await

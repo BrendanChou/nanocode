@@ -410,6 +410,10 @@ impl<S: StateStore + ?Sized + 'static> StateStore for CachedStore<S> {
         self.base.facts_only()
     }
 
+    fn owned_by_caller(&self) -> bool {
+        self.base.owned_by_caller()
+    }
+
     fn batches_companion_acquisition(&self) -> bool {
         self.base.batches_companion_acquisition()
     }

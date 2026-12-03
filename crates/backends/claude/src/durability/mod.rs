@@ -428,7 +428,7 @@ async fn scratch(
     log: &Arc<dyn nanocode_durability::FactLog>,
     state_id: String,
 ) -> AgentResult<DurableSession> {
-    let store = nanocode_durability::MemoryStore::new().map_err(agent_error)?;
+    let store = nanocode_durability::MemoryStore::owned().map_err(agent_error)?;
     let window = log.resend_turns().map(|turns| {
         match crate::sim::mutated(crate::sim::Mutation::ReceiptsBelowWindow) {
             true => turns.saturating_sub(1),

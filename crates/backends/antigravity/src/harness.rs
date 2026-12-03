@@ -694,7 +694,7 @@ fn refuse_held_fork(lineage: Option<&Lineage>, held: bool) -> Result<()> {
 async fn acquire_facts(state: nanocode_durability::DurableSession) -> Result<Acquired> {
     use nanocode_durability::agent_error;
     let scratch = nanocode_durability::DurableSession::open(
-        nanocode_durability::MemoryStore::new().map_err(agent_error)?,
+        nanocode_durability::MemoryStore::owned().map_err(agent_error)?,
         state.state_id().to_owned(),
     )
     .await
