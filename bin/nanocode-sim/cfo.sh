@@ -631,23 +631,13 @@ default_table='
 1 spawn_burst_pinned_unbatched_restore_parent pass --scenario spawn_burst --invariant started_or_queued --seed 24
 1 canary_spawn_burst_split_reads_bound_whole canary:1 --scenario spawn_burst --invariant started_or_queued --mutation split_reads_bound_whole --seed 11
 4 spawn_burst_new_scope_no_replay pass --scenario spawn_burst --invariant new_scope_no_replay
-1 canary_spawn_burst_new_child_replays_history canary:16 --scenario spawn_burst --mutation new_child_replays_history --invariant new_scope_no_replay
-1 spawn_burst_pinned_long_own pass:8:8:240 --scenario spawn_burst --invariant new_scope_no_replay --seed 33
-1 spawn_burst_pinned_long_parent pass:8:8:240 --scenario spawn_burst --invariant new_scope_no_replay --seed 36
-4 spawn_burst_fold_exactly_once pass --scenario spawn_burst --invariant fold_exactly_once
-1 spawn_burst_pinned_fold_exactly_once pass --scenario spawn_burst --invariant fold_exactly_once --seed 4
-1 canary_spawn_burst_child_on_parent_log_fold canary:16 --scenario spawn_burst --mutation child_on_parent_log --invariant fold_exactly_once
-4 spawn_burst_parent_appends pass --scenario spawn_burst --invariant parent_appends
-1 canary_spawn_burst_spawn_batch_split canary:32 --scenario spawn_burst --mutation spawn_batch_split --invariant parent_appends
+1 canary_spawn_burst_new_child_replays_history canary:4 --scenario spawn_burst --mutation new_child_replays_history --invariant new_scope_no_replay
+1 spawn_burst_pinned_long_served pass:8:8:240 --scenario spawn_burst --invariant new_scope_no_replay --seed 5
+1 spawn_burst_pinned_long_plain pass:8:8:240 --scenario spawn_burst --invariant new_scope_no_replay --seed 60
 4 spawn_burst_parent_survives pass --scenario spawn_burst --invariant parent_survives
 4 spawn_burst_restored_child_no_turns pass --scenario spawn_burst --invariant restored_child_no_turns
 1 canary_spawn_burst_restored_child_takes_turns canary:32 --scenario spawn_burst --mutation restored_child_takes_turns --invariant restored_child_no_turns
-4 spawn_burst_child_bytes pass --scenario spawn_burst --invariant child_bytes
-1 canary_spawn_burst_child_snapshots_every_row canary:16 --scenario spawn_burst --mutation child_snapshots_every_row --invariant child_bytes
-1 canary_spawn_burst_child_loads_release_parent canary:16 --scenario spawn_burst --mutation child_loads_release_parent --invariant child_bytes
-4 spawn_burst_child_placement pass --scenario spawn_burst --invariant child_placement
 1 spawn_burst_plain pass --scenario spawn_burst --wiring plain
-1 canary_spawn_burst_facade_only_child_scope canary:16 --scenario spawn_burst --mutation facade_only_child_scope --invariant child_placement
 4 formats pass:8:1 --scenario formats
 1 formats_twice pass:8:1 --scenario formats --twice
 1 canary_formats_writes_unreleased_format canary:8 --scenario formats --mutation writes_unreleased_format
@@ -1074,12 +1064,7 @@ default_table='
 1 canary_flips_handed_over_writes canary:64 --scenario flips --mutation handed_over_writes
 1 canary_flips_served_handles_pinned canary:16 --scenario flips --mutation served_handles_pinned
 1 canary_flips_adoption_reads_history canary:16 --scenario flips --mutation adoption_reads_history
-1 canary_flips_child_scope_irreversible canary:16 --scenario flips --mutation child_scope_irreversible
-1 canary_flips_unrouted_spawns_own canary:16 --scenario flips --mutation unrouted_spawns_own
-1 canary_flips_mixed_child_routed canary:16 --scenario flips --mutation mixed_child_routed
 1 flips_routed pass --scenario flips --wiring routed
-1 canary_flips_facade_only_child_scope canary:16 --scenario flips --mutation facade_only_child_scope
-1 canary_flips_child_key_full_path canary:16 --scenario flips --wiring routed --mutation child_key_full_path
 1 canary_flips_over_reopens_legacy_writer canary:16 --scenario flips --mutation over_reopens_legacy_writer
 1 canary_flips_claim_ignores_seal canary:64 --scenario flips --mutation claim_ignores_seal
 1 canary_flips_backfill_stops_at_budget canary:1024:1:16:240 --scenario flips --mutation backfill_stops_at_budget

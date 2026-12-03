@@ -47,12 +47,6 @@ pub enum Mutation {
     AdoptionReadsHistory,
     OverReopensLegacyWriter,
     ClaimIgnoresSeal,
-    ChildOnParentLog,
-    SpawnBatchSplit,
-    UnroutedSpawnsOwn,
-    MixedChildRouted,
-    ChildSnapshotsEveryRow,
-    FacadeOnlyChildScope,
     CellReopenReadsHistory,
     SecondClaimCold,
     ResidentWriteWholeState,
@@ -61,13 +55,12 @@ pub enum Mutation {
     SharesMovedWriter,
     AdoptionLeavesOldWriters,
     DefaultUnbounded,
-    ChildLoadsReleaseParent,
     CatalogsDecodedPerLoad,
     FlushSkipped,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 43] = [
+    pub const ALL: [Self; 41] = [
         Self::PartDropped,
         Self::AdoptionSkipsRetired,
         Self::AdoptionSkipsBlobs,
@@ -100,7 +93,6 @@ impl Mutation {
         Self::AdoptionKeepsHistory,
         Self::ReplacedFoldKept,
         Self::AdoptionReadsHistory,
-        Self::ChildSnapshotsEveryRow,
         Self::CellReopenReadsHistory,
         Self::SecondClaimCold,
         Self::ResidentWriteWholeState,
@@ -109,7 +101,6 @@ impl Mutation {
         Self::SharesMovedWriter,
         Self::AdoptionLeavesOldWriters,
         Self::DefaultUnbounded,
-        Self::ChildLoadsReleaseParent,
         Self::CatalogsDecodedPerLoad,
     ];
 
@@ -158,12 +149,6 @@ impl Mutation {
             Self::AdoptionReadsHistory => "adoption_reads_history",
             Self::OverReopensLegacyWriter => "over_reopens_legacy_writer",
             Self::ClaimIgnoresSeal => "claim_ignores_seal",
-            Self::ChildOnParentLog => "child_on_parent_log",
-            Self::SpawnBatchSplit => "spawn_batch_split",
-            Self::ChildSnapshotsEveryRow => "child_snapshots_every_row",
-            Self::UnroutedSpawnsOwn => "unrouted_spawns_own",
-            Self::MixedChildRouted => "mixed_child_routed",
-            Self::FacadeOnlyChildScope => "facade_only_child_scope",
             Self::CellReopenReadsHistory => "cell_reopen_reads_history",
             Self::SecondClaimCold => "second_claim_cold",
             Self::ResidentWriteWholeState => "resident_write_whole_state",
@@ -172,7 +157,6 @@ impl Mutation {
             Self::SharesMovedWriter => "shares_moved_writer",
             Self::AdoptionLeavesOldWriters => "adoption_leaves_old_writers",
             Self::DefaultUnbounded => "default_unbounded",
-            Self::ChildLoadsReleaseParent => "child_loads_release_parent",
             Self::CatalogsDecodedPerLoad => "catalogs_decoded_per_load",
             Self::FlushSkipped => "flush_skipped",
         }
@@ -191,13 +175,6 @@ static SEALED_CLAIMS: AtomicU64 = AtomicU64::new(0);
 
 pub async fn claimed(log: &crate::one_log::OneLog) -> Result<(), crate::durability::StoreError> {
     crate::one_log::legacy::claimed(log).await
-}
-
-pub async fn record_child(
-    log: &crate::one_log::OneLog,
-    state: &str,
-) -> Result<(), crate::durability::StoreError> {
-    crate::one_log::legacy::recorded_child(log, state).await
 }
 
 pub async fn held(log: &crate::one_log::OneLog, held: std::time::Duration) {
@@ -224,30 +201,6 @@ pub async fn folded_bytes(log: &crate::one_log::OneLog) -> usize {
 
 pub async fn cached_rows_bytes(log: &crate::one_log::OneLog) -> usize {
     log.cached_rows_bytes().await
-}
-
-#[must_use]
-pub fn reads_released(log: &crate::one_log::OneLog) -> u64 {
-    log.reads_released()
-}
-
-#[must_use]
-pub fn child_reads_released(log: &crate::one_log::OneLog, state: &str) -> Option<u64> {
-    log.opened_child(state).map(|child| child.reads_released())
-}
-
-#[must_use]
-pub fn memory_budget(log: &crate::one_log::OneLog) -> Option<nanocode_sync::Budget> {
-    log.memory_budget()
-}
-
-#[must_use]
-pub fn child_memory_budget(
-    log: &crate::one_log::OneLog,
-    state: &str,
-) -> Option<nanocode_sync::Budget> {
-    log.opened_child(state)
-        .and_then(|child| child.memory_budget())
 }
 
 pub(crate) fn claim_landed(sealed: bool) {

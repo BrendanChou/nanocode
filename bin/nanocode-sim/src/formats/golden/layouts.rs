@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, ops::Range, sync::Arc};
 
-use nanocode::turnlog::{ChildScope, Policy, child_scope, thread_scope_sim};
+use nanocode::turnlog::{Policy, thread_scope_sim};
 use nanocode_digest::blake3;
 use nanocode_durability_core::{
     Fact, Input, InputKind, OwnerId, StateStore, StoreError, StoreRecord, VALUE_INLINE_BYTES,
@@ -26,9 +26,6 @@ const SEEDS: Range<u64> = 0..64;
 const ROWS: &str = "rows";
 const STAMP_SEPARATOR: char = ':';
 const SCOPE: &str = "@";
-const CHILD: &str = "golden-child";
-const CHILD_KEY: &str = "$nanocode_child
-";
 const SEALED_STATE: &str = "golden-sealed";
 const SEALED_TURNS: u64 = 16;
 const SEALED_BLOBS: u64 = 8;
@@ -52,7 +49,6 @@ fn failed(error: impl std::fmt::Display) -> String {
 
 fn release(layout: Layout, released: bool) {
     match layout {
-        Layout::ChildScopes => log_sim::release_layouts(released),
         Layout::PagedRoot => log_sim::release_paged_root(released),
         Layout::PagedBlobs => log_sim::release_paged_blobs(released),
         Layout::ResponseParts => log_sim::release_response_parts(released),
@@ -202,41 +198,6 @@ async fn sealed() -> Result<Scoped, String> {
     )])
 }
 
-async fn children() -> Result<Scoped, String> {
-    let host: Arc<dyn LogHost> = Arc::new(MemoryLog::new());
-    let log = thread_scope_sim::open(Arc::clone(&host), THREAD, Policy::default())
-        .await
-        .map_err(failed)?;
-    log.set_child_scope(ChildScope::Own).map_err(failed)?;
-    let spawns = log
-        .store()
-        .child_scopes()
-        .ok_or("the parent's store places no children")?;
-    spawns.spawn(CHILD).await.map_err(failed)?;
-    let mut store = log.store();
-    let owner = store
-        .acquire(CHILD, OwnerId::from(CHILD.to_owned()))
-        .await
-        .map_err(failed)?
-        .owner;
-    store
-        .replace(CHILD, &owner, 0, "{}", &[])
-        .await
-        .map_err(failed)?;
-    store.flush().await.map_err(failed)?;
-    let child = child_scope(THREAD, CHILD);
-    Ok(vec![
-        (
-            THREAD.to_owned(),
-            host.scan(THREAD, 0, SCAN_END).await.map_err(failed)?,
-        ),
-        (
-            child.clone(),
-            host.scan(&child, 0, SCAN_END).await.map_err(failed)?,
-        ),
-    ])
-}
-
 fn scoped_records(_scope: &str, rows: &[(u64, String)]) -> Result<Vec<Record>, String> {
     let mut records = Vec::new();
     for row in nanocode_turnlog::rows(rows).map_err(failed)? {
@@ -257,12 +218,6 @@ fn shows(layout: Layout, scoped: &Scoped) -> Result<bool, String> {
         records.extend(scoped_records(scope, rows)?);
     }
     Ok(match layout {
-        Layout::ChildScopes => {
-            keyed(&records, |key| key.starts_with(CHILD_KEY))
-                && scoped
-                    .iter()
-                    .any(|(scope, rows)| scope != THREAD && !rows.is_empty())
-        }
         Layout::PagedBlobs => keyed(&records, |key| key.starts_with(BLOB_PAGE_PREFIX)),
         Layout::PagedRoot => records
             .iter()
@@ -279,7 +234,6 @@ fn shows(layout: Layout, scoped: &Scoped) -> Result<bool, String> {
 
 fn laid(layout: Layout, seed: u64) -> Result<Scoped, String> {
     match layout {
-        Layout::ChildScopes => run("golden layout children", children()),
         Layout::PagedBlobs => run("golden layout blobs", blobs()),
         Layout::BlobRuns => run("golden layout sealed", sealed()),
         _ => run("golden layout write", rows(seed)).map(|rows| vec![(THREAD.to_owned(), rows)]),

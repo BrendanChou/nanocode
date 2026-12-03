@@ -12,13 +12,12 @@
 # date by hand once scripts/check --downstream shows every consumer on a reader build.
 1 read build-db12e71 deployed 2026-11-28 2a96738121acb59d20c0326cf2869ac5794e4bd712dc8dd73faeafca9135eb0b
 2 unreleased a9dcd69efc5dac25cf09cec56f823d9dc2419ba000ff7b7e32f110d50d2c96c0
-child_scopes read build-eebf5b4 91f4b9c5271cdea84be9c0bc0aa9bff7f900d8aa12567d51be62066e4dc11f9d
-paged_root read build-eebf5b4 91f4b9c5271cdea84be9c0bc0aa9bff7f900d8aa12567d51be62066e4dc11f9d
-paged_blobs read build-1510879 91f4b9c5271cdea84be9c0bc0aa9bff7f900d8aa12567d51be62066e4dc11f9d
-response_parts unreleased 91f4b9c5271cdea84be9c0bc0aa9bff7f900d8aa12567d51be62066e4dc11f9d
-model_out_refs read build-646164e 91f4b9c5271cdea84be9c0bc0aa9bff7f900d8aa12567d51be62066e4dc11f9d
-index_runs read build-2296406 deployed 2026-12-02 91f4b9c5271cdea84be9c0bc0aa9bff7f900d8aa12567d51be62066e4dc11f9d
-blob_runs read build-4841d5d 91f4b9c5271cdea84be9c0bc0aa9bff7f900d8aa12567d51be62066e4dc11f9d
+paged_root read build-eebf5b4 1f72a074a55a44b352cb5556eda0536db4a046bff471e47fe3b469b64c0d9d34
+paged_blobs read build-1510879 1f72a074a55a44b352cb5556eda0536db4a046bff471e47fe3b469b64c0d9d34
+response_parts unreleased 1f72a074a55a44b352cb5556eda0536db4a046bff471e47fe3b469b64c0d9d34
+model_out_refs read build-646164e 1f72a074a55a44b352cb5556eda0536db4a046bff471e47fe3b469b64c0d9d34
+index_runs read build-2296406 deployed 2026-12-02 1f72a074a55a44b352cb5556eda0536db4a046bff471e47fe3b469b64c0d9d34
+blob_runs read build-4841d5d 1f72a074a55a44b352cb5556eda0536db4a046bff471e47fe3b469b64c0d9d34
 durability_state 4 read build-de300ce
 durability_state 6 read build-de300ce
 durability_state 7 read build-de300ce
@@ -43,7 +42,6 @@ jsonl_archive 2 read build-d5b21f1 deployed 2026-11-28
 antigravity_state antigravity.v1 read build-3274348 deployed 2026-11-28
 antigravity_state antigravity.v2 read build-db12e71 deployed 2026-11-28
 default row_format 1
-default child_scopes unwritten
 default paged_root unwritten
 default paged_blobs unwritten
 default response_parts unwritten
