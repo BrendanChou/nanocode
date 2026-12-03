@@ -4031,8 +4031,10 @@ mod compacted_tests {
             ContinuationPages {
                 messages: Vec::new(),
                 code_calls: None,
+                code_call_pages: None,
                 compacted: None,
                 compacted_pages: Some(sequence.clone()),
+                admits: None,
             },
         )
         .unwrap();
