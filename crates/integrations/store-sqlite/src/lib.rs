@@ -1,6 +1,13 @@
 #![cfg(not(target_family = "wasm"))]
 
-use std::{ops::Range, path::Path, sync::Arc, time::Duration};
+use std::{
+    fs::File,
+    io::ErrorKind,
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use nanocode_durability_core::{
     Settle, Sql, SqlAccess, SqlParam, SqlQuery, SqlRow, SqlSink, SqlStatement, StoreError,
@@ -9,7 +16,7 @@ use nanocode_durability_core::{
 use nanocode_gatelog::SqlGates;
 use nanocode_sync::{StreamExt, block_on, oneshot, unbounded};
 use rusqlite::{
-    Connection, TransactionBehavior,
+    Connection,
     limits::Limit,
     params_from_iter,
     types::{Value, ValueRef},
@@ -21,6 +28,22 @@ const fn wal_checkpoint(synchronous: Synchronous) -> &'static str {
         Synchronous::Normal => "PRAGMA wal_autocheckpoint = 0",
     }
 }
+
+const PAGE_SIZE: &str = "PRAGMA page_size = 1024";
+
+const WAL: &str = "PRAGMA journal_mode = WAL";
+
+const UNSYNCED: &str = "PRAGMA synchronous = OFF";
+
+const BEGIN_READ: &str = "BEGIN DEFERRED";
+
+const BEGIN_WRITE: &str = "BEGIN IMMEDIATE";
+
+const COMMIT: &str = "COMMIT";
+
+const ROLLBACK: &str = "ROLLBACK";
+
+const STAGED: &str = "fresh";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Synchronous {
@@ -91,13 +114,14 @@ impl Sqlite {
         synchronous: Synchronous,
         busy: Duration,
     ) -> Result<Self, StoreError> {
+        create(path)?;
         let connection = Connection::open(path).map_err(backend)?;
         connection.busy_timeout(busy).map_err(backend)?;
         connection
-            .execute_batch("PRAGMA page_size = 1024")
+            .execute_batch(PAGE_SIZE)
             .map_err(backend)?;
         connection
-            .query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
+            .query_row(WAL, [], |_| Ok(()))
             .map_err(backend)?;
         connection
             .execute_batch(synchronous.pragma())
@@ -212,7 +236,7 @@ fn settled(
 }
 
 fn serve(
-    mut connection: Connection,
+    connection: Connection,
     synchronous: Synchronous,
     mut requests: unbounded::Receiver<Request>,
 ) {
@@ -225,7 +249,7 @@ fn serve(
                     _ => synchronous,
                 };
                 let answer = match settled(&connection, &mut current, wanted)
-                    .and_then(|()| run(&mut connection, &job))
+                    .and_then(|()| run(&connection, &job))
                 {
                     Ok(held) => Answer::Done(held),
                     Err(error) => Answer::Failed(error),
@@ -241,42 +265,107 @@ fn serve(
     }
 }
 
+fn staged(path: &Path) -> Option<PathBuf> {
+    let mut name = path.file_name()?.to_os_string();
+    name.push(format!(".{}.{STAGED}", std::process::id()));
+    Some(path.with_file_name(name))
+}
+
+fn create(path: &Path) -> Result<(), StoreError> {
+    if path.try_exists().map_err(io)? {
+        return Ok(());
+    }
+    let Some(staged) = staged(path) else {
+        return Ok(());
+    };
+    let connection = Connection::open(&staged).map_err(backend)?;
+    connection.execute_batch(UNSYNCED).map_err(backend)?;
+    connection.execute_batch(PAGE_SIZE).map_err(backend)?;
+    connection.query_row(WAL, [], |_| Ok(())).map_err(backend)?;
+    connection.close().map_err(|(_, error)| backend(error))?;
+    File::open(&staged)
+        .and_then(|file| file.sync_all())
+        .map_err(io)?;
+    let linked = std::fs::hard_link(&staged, path);
+    std::fs::remove_file(&staged).map_err(io)?;
+    match linked {
+        Ok(()) => synced_folder(path),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(io(error)),
+    }
+}
+
+#[cfg(unix)]
+fn synced_folder(path: &Path) -> Result<(), StoreError> {
+    let folder = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    File::open(folder)
+        .and_then(|file| file.sync_all())
+        .map_err(io)
+}
+
+#[cfg(not(unix))]
+fn synced_folder(_path: &Path) -> Result<(), StoreError> {
+    Ok(())
+}
+
+fn io(error: std::io::Error) -> StoreError {
+    StoreError::Backend(error.to_string())
+}
+
 fn deliver(reply: &unbounded::Sender<Answer>, row: Row) -> Result<(), StoreError> {
     reply
         .send(Answer::Row(row))
         .map_err(|_| StoreError::Backend("the SQLite caller stopped reading".to_owned()))
 }
 
-fn run(connection: &mut Connection, job: &Job) -> Result<Vec<Row>, StoreError> {
+fn run(connection: &Connection, job: &Job) -> Result<Vec<Row>, StoreError> {
     let mut held = Vec::new();
-    let behavior = match job.access {
-        SqlAccess::Read => TransactionBehavior::Deferred,
-        SqlAccess::Write | SqlAccess::Schema => TransactionBehavior::Immediate,
-        SqlAccess::Autocommit => {
-            for (at, (sql, params)) in job.statements.iter().enumerate() {
-                step(connection, at, sql, params, &mut |row| {
-                    held.push(row);
-                    Ok(())
-                })?;
-            }
-            return Ok(held);
+    let streamed = job.access == SqlAccess::Read;
+    let begin = match job.access {
+        SqlAccess::Read if job.statements.len() == 1 => None,
+        SqlAccess::Read => Some(BEGIN_READ),
+        SqlAccess::Write | SqlAccess::Schema => Some(BEGIN_WRITE),
+        SqlAccess::Autocommit => None,
+    };
+    let mut each = |row| match streamed {
+        true => deliver(&job.reply, row),
+        false => {
+            held.push(row);
+            Ok(())
         }
     };
-    let transaction = connection
-        .transaction_with_behavior(behavior)
-        .map_err(backend)?;
-    let streamed = job.access == SqlAccess::Read;
-    for (at, (sql, params)) in job.statements.iter().enumerate() {
-        step(&transaction, at, sql, params, &mut |row| match streamed {
-            true => deliver(&job.reply, row),
-            false => {
-                held.push(row);
-                Ok(())
-            }
-        })?;
+    let Some(begin) = begin else {
+        for (at, (sql, params)) in job.statements.iter().enumerate() {
+            step(connection, at, sql, params, &mut each)?;
+        }
+        return Ok(held);
+    };
+    execute(connection, begin)?;
+    let ran = job
+        .statements
+        .iter()
+        .enumerate()
+        .try_for_each(|(at, (sql, params))| step(connection, at, sql, params, &mut each))
+        .and_then(|()| execute(connection, COMMIT));
+    if let Err(error) = ran {
+        if !connection.is_autocommit() {
+            execute(connection, ROLLBACK)?;
+        }
+        return Err(error);
     }
-    transaction.commit().map_err(backend)?;
+    assert!(connection.is_autocommit(), "a job's transaction ends with it");
     Ok(held)
+}
+
+fn execute(connection: &Connection, sql: &str) -> Result<(), StoreError> {
+    connection
+        .prepare_cached(sql)
+        .and_then(|mut statement| statement.execute([]))
+        .map(drop)
+        .map_err(backend)
 }
 
 fn step(
