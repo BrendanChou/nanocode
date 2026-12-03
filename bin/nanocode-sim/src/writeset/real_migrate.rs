@@ -38,6 +38,8 @@ pub const COVERAGE: &[&str] = &[
     "migrate_forked",
     "migrate_jsonl",
     "migrate_rows",
+    "migrate_into_sqlite",
+    "migrate_into_file",
     "migrate_tool_rounds",
     "migrate_steered",
     "migrate_compacted",
@@ -222,6 +224,7 @@ const POLL: Duration = Duration::from_millis(1);
 const JOURNAL: &str = "journal";
 const ROWS: &str = "rows.sqlite";
 const GATES: &str = "gates.sqlite";
+const GATE_FILE: &str = "gates";
 const SESSIONS_MAX: u64 = 3;
 const TURNS_MAX: u64 = 3;
 const ROUNDS_MAX: u64 = 2;
@@ -230,6 +233,7 @@ const EPOCHS_MAX: u64 = 8;
 const PLAN_SCOPE: &str = "write_set_migrate_plan";
 const INTERRUPT_SCOPE: &str = "write_set_migrate_interrupt";
 const CODE_SCOPE: &str = "write_set_migrate_code";
+const INTO_SCOPE: &str = "write_set_migrate_into";
 const EXEC: &str = "exec";
 const EFFECT_CODE: &str = "text(JSON.stringify(await tools.effect({})));";
 const CHILD_FLAG: &str = "--write-set-migrate-child";
@@ -274,6 +278,29 @@ impl Backend {
 pub(crate) enum Old {
     Jsonl,
     Rows,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dest {
+    Sqlite,
+    File,
+}
+
+impl Dest {
+    fn draw(seed: u64) -> Self {
+        if Rng::derive(seed, INTO_SCOPE).below(2) == 0 {
+            Self::Sqlite
+        } else {
+            Self::File
+        }
+    }
+
+    const fn covered(self) -> &'static str {
+        match self {
+            Self::Sqlite => "migrate_into_sqlite",
+            Self::File => "migrate_into_file",
+        }
+    }
 }
 
 pub(crate) struct TurnShape {
@@ -1411,12 +1438,18 @@ fn sqlite(path: &Path) -> Result<nanocode_store_sqlite::Sqlite, String> {
         .map_err(|error| format!("open {}: {error}", path.display()))
 }
 
-async fn gates(dir: &Path) -> Result<SharedGates, String> {
-    Ok(Arc::new(
-        nanocode_gatelog::SqlGates::sole(Arc::new(sqlite(&dir.join(GATES))?))
-            .await
-            .map_err(|error| format!("open the gate log: {error}"))?,
-    ))
+async fn gates(dir: &Path, into: Dest) -> Result<SharedGates, String> {
+    Ok(match into {
+        Dest::Sqlite => Arc::new(
+            nanocode_gatelog::SqlGates::sole(Arc::new(sqlite(&dir.join(GATES))?))
+                .await
+                .map_err(|error| format!("open the gate log: {error}"))?,
+        ),
+        Dest::File => Arc::new(
+            nanocode_store_jsonl::LocalGates::open(&dir.join(GATE_FILE))
+                .map_err(|error| format!("open the gate file: {error}"))?,
+        ),
+    })
 }
 
 fn extract(family: &nanocode::HarnessFamily) -> Option<Arc<dyn nanocode_gates::Extract>> {
@@ -1455,9 +1488,9 @@ pub(crate) struct Migration {
     pub(crate) writes: u64,
 }
 
-async fn migrate(dir: &Path, old: Old, fault: Fault) -> Result<Migration, String> {
+async fn migrate(dir: &Path, old: Old, into: Dest, fault: Fault) -> Result<Migration, String> {
     let store = old_store(dir, old).await?;
-    migrated_into(&store, gates(dir).await?, fault, Crashes::Exit).await
+    migrated_into(&store, gates(dir, into).await?, fault, Crashes::Exit).await
 }
 
 pub(crate) async fn migrated_into(
@@ -1486,8 +1519,8 @@ pub(crate) async fn migrated_into(
     })
 }
 
-async fn migrated_seen(dir: &Path, sessions: &[Observed]) -> Result<Seen, String> {
-    let gates = gates(dir).await?;
+async fn migrated_seen(dir: &Path, into: Dest, sessions: &[Observed]) -> Result<Seen, String> {
+    let gates = gates(dir, into).await?;
     let stores = |backend: Backend| {
         let (store, logs) =
             nanocode_agent_host::gate_sessions(Arc::clone(&gates), backend.extract());
@@ -1618,6 +1651,7 @@ impl Observed {
 
 fn phase(root: &Path, seed: u64, phase: &str, fault: Fault) -> Result<(), String> {
     let plan = Plan::draw(seed);
+    let into = Dest::draw(seed);
     let sessions = Observed::of(&plan);
     let old = root.join("old");
     let baseline = root.join("baseline");
@@ -1634,13 +1668,13 @@ fn phase(root: &Path, seed: u64, phase: &str, fault: Fault) -> Result<(), String
             Ok(())
         }
         "observe-new" => {
-            let seen = process(migrated_seen(&old, &sessions))?;
+            let seen = process(migrated_seen(&old, into, &sessions))?;
             let seen = serde_json::to_string(&seen).map_err(|error| error.to_string())?;
             say(&format!("seen {seen}"));
             Ok(())
         }
         "migrate" => {
-            let migrated = process(migrate(&old, plan.old, fault))?;
+            let migrated = process(migrate(&old, plan.old, into, fault))?;
             let migrated = serde_json::to_string(&migrated).map_err(|error| error.to_string())?;
             say(&format!("migrated {migrated}"));
             Ok(())
@@ -1768,6 +1802,7 @@ fn scenario(run: &mut Run, root: &Path, mutation: Option<Mutation>) -> Result<()
         Old::Jsonl => "migrate_jsonl",
         Old::Rows => "migrate_rows",
     });
+    run.cover(Dest::draw(run.seed).covered());
     for shape in &plan.sessions {
         run.cover(shape.backend.covered());
         if shape.forked {
