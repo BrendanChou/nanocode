@@ -3162,12 +3162,16 @@ pub(crate) fn retains_no_operation(payload: &str) -> bool {
 
 #[derive(Clone)]
 pub struct WeakDurableSession {
-    commands: mpsc::WeakSender<CommandRequest>,
+    commands: Arc<nanocode_sync::OnceCell<mpsc::WeakSender<CommandRequest>>>,
 }
 
 impl WeakDurableSession {
+    fn upgrade(&self) -> Option<mpsc::Sender<CommandRequest>> {
+        self.commands.get().and_then(mpsc::WeakSender::upgrade)
+    }
+
     pub async fn is_current_owner(&self) -> Result<bool> {
-        let Some(commands) = self.commands.upgrade() else {
+        let Some(commands) = self.upgrade() else {
             return Ok(false);
         };
         let (result, receiver) = oneshot::channel();
@@ -3182,7 +3186,7 @@ impl WeakDurableSession {
     }
 
     pub async fn record(&self) -> Result<Option<crate::catalog::SessionRecord>> {
-        let commands = self.commands.upgrade().ok_or(Error::DriverStopped)?;
+        let commands = self.upgrade().ok_or(Error::DriverStopped)?;
         let (result, receiver) = oneshot::channel();
         commands
             .send(Command::Record { result }.into())
@@ -3192,7 +3196,7 @@ impl WeakDurableSession {
     }
 
     pub async fn append(&self, write: SessionWrite) -> Result<SessionReceipt> {
-        let commands = self.commands.upgrade().ok_or(Error::DriverStopped)?;
+        let commands = self.upgrade().ok_or(Error::DriverStopped)?;
         let (result, receiver) = oneshot::channel();
         commands
             .send(Command::Append { write, result }.into())
@@ -3221,6 +3225,7 @@ pub struct DurableSession {
     store: SharedStore,
     terminal_receipt_limit: Option<usize>,
     channels: Arc<nanocode_sync::OnceCell<DriverChannels>>,
+    weak_commands: Arc<nanocode_sync::OnceCell<mpsc::WeakSender<CommandRequest>>>,
     caller_id: OwnerId,
     active_claims: AtomicUsize,
     seeded: Seeded,
@@ -3254,6 +3259,7 @@ impl Clone for DurableSession {
             store: self.store.clone(),
             terminal_receipt_limit: self.terminal_receipt_limit,
             channels: Arc::clone(&self.channels),
+            weak_commands: Arc::clone(&self.weak_commands),
             caller_id: OwnerId::new(),
             active_claims: AtomicUsize::new(0),
             seeded: self.seeded,
@@ -3564,6 +3570,7 @@ impl DurableSession {
             store,
             terminal_receipt_limit,
             channels: Arc::new(nanocode_sync::OnceCell::new()),
+            weak_commands: Arc::new(nanocode_sync::OnceCell::new()),
             caller_id: OwnerId::new(),
             active_claims: AtomicUsize::new(0),
             seeded,
@@ -3669,15 +3676,9 @@ impl DurableSession {
 
     #[must_use]
     pub fn downgrade(&self) -> WeakDurableSession {
-        let commands = self
-            .channels
-            .get()
-            .map(|ch| ch.commands.downgrade())
-            .unwrap_or_else(|| {
-                let (tx, _) = mpsc::channel(1);
-                tx.downgrade()
-            });
-        WeakDurableSession { commands }
+        WeakDurableSession {
+            commands: Arc::clone(&self.weak_commands),
+        }
     }
 
     #[must_use]
@@ -3955,6 +3956,7 @@ impl DurableSession {
         {
             return None;
         }
+        let _ = self.weak_commands.set(commands_tx.downgrade());
         let owner = DurableOwner {
             generation,
             commands: commands_tx,
@@ -4421,6 +4423,7 @@ impl DurableSession {
                     commands: commands_rx,
                     releases: releases_rx,
                 })?;
+                let _ = self.weak_commands.set(commands_tx.downgrade());
                 Ok(DriverChannels {
                     commands: commands_tx,
                     releases: releases_tx,
