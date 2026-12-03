@@ -246,9 +246,10 @@ impl Folded {
                 "a facts-only durable session keeps a fact log".to_owned(),
             ))
         })?;
-        let scratch = DurableSession::open(
+        let scratch = DurableSession::open_scratch(
             nanocode_durability::MemoryStore::owned().map_err(agent_error)?,
             state.state_id().to_owned(),
+            None,
         )
         .await
         .map_err(agent_error)?;

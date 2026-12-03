@@ -435,22 +435,18 @@ async fn scratch(
             false => turns,
         }
     });
-    match window {
-        Some(turns) => {
-            DurableSession::open_with_terminal_receipt_limit(
-                store,
-                state_id,
-                usize::try_from(turns).map_err(|_| {
-                    agent_error(nanocode_durability::Error::InvalidState(format!(
-                        "a resend window of {turns} turns does not fit in memory"
-                    )))
-                })?,
-            )
-            .await
-        }
-        None => DurableSession::open(store, state_id).await,
-    }
-    .map_err(agent_error)
+    let limit = window
+        .map(|turns| {
+            usize::try_from(turns).map_err(|_| {
+                agent_error(nanocode_durability::Error::InvalidState(format!(
+                    "a resend window of {turns} turns does not fit in memory"
+                )))
+            })
+        })
+        .transpose()?;
+    DurableSession::open_scratch(store, state_id, limit)
+        .await
+        .map_err(agent_error)
 }
 
 struct ClaudeExecution {

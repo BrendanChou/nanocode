@@ -628,10 +628,17 @@ enum Resolution {
     Unknown,
 }
 
+#[derive(Clone, Copy)]
+enum Checkpoints {
+    Stored,
+    Unread,
+}
+
 struct Driver {
     store: Box<dyn StateStore>,
     state_id: Arc<str>,
     state: DurableState,
+    checkpoints: Checkpoints,
     terminal_receipt_limit: Option<usize>,
     logged_prompts: bool,
     deferred_start: bool,
@@ -2804,7 +2811,10 @@ impl Driver {
         if let Some(session) = next.session_mut() {
             session.touch();
         }
-        let payload = next.checkpoint_payload()?;
+        let payload = match self.checkpoints {
+            Checkpoints::Stored => next.checkpoint_payload()?,
+            Checkpoints::Unread => String::new(),
+        };
         let summary = if summaries {
             match summarize(&next, preview).map_err(|error| {
                 StoreError::NotCommitted(format!("could not prepare session summary: {error}"))
@@ -3285,15 +3295,39 @@ impl DurableSession {
         terminal_receipt_limit: Option<usize>,
         record: Option<crate::SessionRecord>,
     ) -> Result<Self> {
-        let mut session =
-            Self::prepare_shared_described(store, state_id, terminal_receipt_limit, record).await?;
+        Self::prepare_shared_described(store, state_id, terminal_receipt_limit, record)
+            .await?
+            .acquired()
+            .await
+    }
+
+    pub async fn open_scratch<S>(
+        store: S,
+        state_id: impl Into<String>,
+        terminal_receipt_limit: Option<usize>,
+    ) -> Result<Self>
+    where
+        S: StateStore + 'static,
+    {
+        Self::prepare(
+            SharedStore::new(store)?,
+            state_id.into(),
+            terminal_receipt_limit,
+            Seed::Existing,
+            Checkpoints::Unread,
+        )?
+        .acquired()
+        .await
+    }
+
+    async fn acquired(mut self) -> Result<Self> {
         let (result, receiver) = oneshot::channel();
-        session.send(Command::Acquire { result }).await?;
+        self.send(Command::Acquire { result }).await?;
         receive(receiver).await?;
-        if session.described.is_none() {
-            session.stored = session.record().await?;
+        if self.described.is_none() {
+            self.stored = self.record().await?;
         }
-        Ok(session)
+        Ok(self)
     }
 
     #[must_use]
@@ -3327,6 +3361,7 @@ impl DurableSession {
             state_id,
             terminal_receipt_limit,
             record.map_or(Seed::Existing, Seed::Described),
+            Checkpoints::Stored,
         )
     }
 
@@ -3338,7 +3373,13 @@ impl DurableSession {
             store.spawned(&record.session_id).await?;
         }
         described_facts(&store, &record).await?;
-        Self::prepare(store, record.session_id.clone(), None, Seed::New(record))
+        Self::prepare(
+            store,
+            record.session_id.clone(),
+            None,
+            Seed::New(record),
+            Checkpoints::Stored,
+        )
     }
 
     fn prepare(
@@ -3346,6 +3387,7 @@ impl DurableSession {
         state_id: String,
         terminal_receipt_limit: Option<usize>,
         seed: Seed,
+        checkpoints: Checkpoints,
     ) -> Result<Self> {
         if state_id.trim().is_empty() {
             return Err(Error::InvalidState(
@@ -3384,6 +3426,7 @@ impl DurableSession {
             store: Box::new(store.clone()),
             state_id: Arc::clone(&state_id),
             state: DurableState::default(),
+            checkpoints,
             terminal_receipt_limit,
             logged_prompts: store.logged_prompts,
             deferred_start: store.deferred_start,

@@ -166,9 +166,10 @@ async fn opened(state: &DurableSession, log: Arc<dyn FactLog>) -> AgentResult<Fa
         facts.replay_model(round.model);
         round.steps
     });
-    let scratch = DurableSession::open(
+    let scratch = DurableSession::open_scratch(
         nanocode_durability::MemoryStore::owned().map_err(agent_error)?,
         state_id.clone(),
+        None,
     )
     .await
     .map_err(agent_error)?;
