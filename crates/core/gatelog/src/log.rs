@@ -367,7 +367,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                         ))
                     })?;
                 match resolve(gate, head, tip) {
-                    Resolution::Committed(head) => Ok(head),
+                    Resolution::Committed(_) => Ok(head.after_log(gate.header.kind, seq)),
                     Resolution::Retry | Resolution::Fenced(_) => {
                         Err(GateError::Fenced { head: tip.head })
                     }
@@ -867,6 +867,7 @@ struct LiveRows<'s> {
     rows: Rows,
     sink: &'s mut dyn LiveSink,
     read: Option<(Head, u64)>,
+    last_compaction: u64,
 }
 
 impl<'s> LiveRows<'s> {
@@ -875,6 +876,7 @@ impl<'s> LiveRows<'s> {
             rows,
             sink,
             read: None,
+            last_compaction: 0,
         }
     }
 
@@ -922,7 +924,11 @@ impl<'s> LiveRows<'s> {
                 "the live gates skip from {expected} to {seq}"
             )));
         }
-        self.sink.gate(seq, &self.rows.bytes(columns, 4)?)?;
+        let body = self.rows.bytes(columns, 4)?;
+        if body.get(1).is_some_and(|&b| Kind::from_byte(b & 0b11) == Some(Kind::Compaction)) {
+            self.last_compaction = seq;
+        }
+        self.sink.gate(seq, &body)?;
         *expected += 1;
         Ok(())
     }
@@ -948,6 +954,13 @@ impl<'s> LiveRows<'s> {
                 head.last
             )));
         }
-        Ok(head)
+        let deferred_base = if self.last_compaction > head.root
+            && !crate::sim::mutated(crate::sim::Mutation::SqlLogDeferredBaseDropped)
+        {
+            self.last_compaction
+        } else {
+            0
+        };
+        Ok(Head { deferred_base, ..head })
     }
 }

@@ -24,9 +24,10 @@ use crate::rng::Rng;
 pub enum Mutation {
     FenceUnchecked,
     GateSplit,
+    DeferredBaseDropped,
 }
 
-pub const ALL: [Mutation; 2] = [Mutation::FenceUnchecked, Mutation::GateSplit];
+pub const ALL: [Mutation; 3] = [Mutation::FenceUnchecked, Mutation::GateSplit, Mutation::DeferredBaseDropped];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
@@ -37,6 +38,7 @@ impl Mutation {
         match self {
             Self::FenceUnchecked => Invariant::D4,
             Self::GateSplit => Invariant::D7,
+            Self::DeferredBaseDropped => Invariant::D8,
         }
     }
 
@@ -44,6 +46,7 @@ impl Mutation {
         match self {
             Self::FenceUnchecked => gatelog::sim::Mutation::SqlFenceUnchecked,
             Self::GateSplit => gatelog::sim::Mutation::SqlGateSplit,
+            Self::DeferredBaseDropped => gatelog::sim::Mutation::SqlLogDeferredBaseDropped,
         }
     }
 }
@@ -287,20 +290,28 @@ impl SimPg {
                 Ok(vec![row])
             }
             "mws_log_gate" => {
+                let deferred_base = params.int(3);
+                let body = params.bytes(4);
+                let compaction = body
+                    .get(1)
+                    .is_some_and(|b| b & 0b11 == gatelog::Kind::Compaction.byte());
                 let gate = Gate {
                     epoch: params.int(1),
                     seq: params.int(2),
-                    root: params.int(3) == 1,
-                    body: params.bytes(4),
+                    root: compaction,
+                    body,
                     hashes: params.bytes_array(5),
                     bodies: params.bytes_array(6),
                 };
-                let root = u64::from(gate.root);
                 Ok(self
                     .gate(store, gate)?
                     .into_iter()
                     .map(|[gates, chunks]| {
-                        let bases = if gates == 1 { root } else { 0 };
+                        let bases = if gates == 1 && deferred_base > 0 {
+                            1
+                        } else {
+                            0
+                        };
                         vec![Cell::Int(gates), Cell::Int(bases), Cell::Int(chunks)]
                     })
                     .collect())
@@ -501,6 +512,7 @@ struct RealSql {
     appends: u64,
     probes: u64,
     resolved: u64,
+    deferred_base: u64,
     checked: Vec<Invariant>,
     wrong: Vec<(Invariant, String)>,
 }
@@ -535,6 +547,7 @@ impl RealSql {
             appends: 0,
             probes: 0,
             resolved: 0,
+            deferred_base: 0,
             checked: Vec::new(),
             wrong: Vec::new(),
         }
@@ -605,6 +618,7 @@ impl Store for RealSql {
         let head = self
             .lend(async |gates, session| gates.claim(session).await)?
             .expect("the sim Postgres claims");
+        self.deferred_base = 0;
         Ok(Head {
             epoch: head.epoch,
             last: head.last,
@@ -655,7 +669,7 @@ impl Store for RealSql {
             epoch,
             last: seq - 1,
             root: 0,
-            deferred_base: 0,
+            deferred_base: self.deferred_base,
         };
         let calls = &self.host.calls;
         let before = [
@@ -688,10 +702,17 @@ impl Store for RealSql {
                 format!("gate {seq} took {sent} gate round trips with {statements} statements and {other} other round trips after {fenced} fenced answers"),
             ));
         }
-        Ok(match answer {
-            Ok(_) => Appended::Durable,
-            Err(gatelog::GateError::Fenced { .. }) => Appended::Fenced,
+        Ok(match &answer {
+            Ok(after) => {
+                self.deferred_base = after.deferred_base;
+                Appended::Durable
+            }
+            Err(gatelog::GateError::Fenced { .. }) => {
+                self.deferred_base = 0;
+                Appended::Fenced
+            }
             Err(gatelog::GateError::Uncertain) => {
+                self.deferred_base = 0;
                 self.resolved += 1;
                 Appended::Uncertain
             }
@@ -735,6 +756,7 @@ impl Store for RealSql {
 
     fn crash(&mut self) {
         self.store().crash();
+        self.deferred_base = 0;
     }
 
     fn arm(&mut self, at: Option<u64>) {
