@@ -808,6 +808,7 @@ pub enum MemoryMutation {
     SealedFactsHeld,
     SealedFactsLate,
     EstimatedDeclinesUnmeasured,
+    EstimatedDeclineMeasuredOnce,
     KeepTaskOutlivesState,
     ReceiptHitHydratesAll,
     FactsUnsealed,
@@ -815,7 +816,7 @@ pub enum MemoryMutation {
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 42] = [
+    const ALL: [Self; 43] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -854,6 +855,7 @@ impl MemoryMutation {
         Self::SealedFactsHeld,
         Self::SealedFactsLate,
         Self::EstimatedDeclinesUnmeasured,
+        Self::EstimatedDeclineMeasuredOnce,
         Self::KeepTaskOutlivesState,
         Self::ReceiptHitHydratesAll,
         Self::FactsUnsealed,
@@ -901,6 +903,7 @@ impl MemoryMutation {
             Self::LoadsDecodedWhole => "loads_decoded_whole",
             Self::EstimatePerCommitPages => "estimate_per_commit_pages",
             Self::EstimatedDeclinesUnmeasured => "estimated_declines_unmeasured",
+            Self::EstimatedDeclineMeasuredOnce => "estimated_decline_measured_once",
             Self::KeepTaskOutlivesState => "keep_task_outlives_state",
             Self::ReceiptHitHydratesAll => "receipt_hit_hydrates_all",
             Self::HeldChainsUnbounded => "held_chains_unbounded",
@@ -946,6 +949,12 @@ impl MemoryMutation {
                     && !entry.case.released
                     && entry.case.reopen.is_some()
                     && entry.gated()
+            }
+            Self::EstimatedDeclineMeasuredOnce => {
+                matches!(entry.combo.as_str(), "claude/log" | "claude/cold")
+                    && entry.verdict == Verdict::Reads
+                    && entry.case.released
+                    && entry.case.budget.is_none()
             }
             Self::CommittedKeysOwned | Self::ShelvedKeysWhole => entry.case.slope.is_some(),
             Self::LoadsDecodedWhole => {
@@ -1056,7 +1065,8 @@ impl MemoryMutation {
             Self::ReceiptHitHydratesAll => &["READS"],
             Self::EstimatePerCommitPages
             | Self::DeclineKeepsCommitSize
-            | Self::EstimatedDeclinesUnmeasured => &["TAIL"],
+            | Self::EstimatedDeclinesUnmeasured
+            | Self::EstimatedDeclineMeasuredOnce => &["TAIL"],
             Self::SealedFactsHeld | Self::SealedFactsLate => &["REOPEN"],
             Self::BufferRequestBody
             | Self::ReadRowsHeld
@@ -1101,6 +1111,7 @@ impl MemoryMutation {
             | Self::DeclineKeepsCommitSize
             | Self::HeldChainsUncounted
             | Self::EstimatedDeclinesUnmeasured
+            | Self::EstimatedDeclineMeasuredOnce
             | Self::LeavesResident
             | Self::BlobOwnersSought
             | Self::SealedFactsHeld
@@ -1134,6 +1145,9 @@ impl MemoryMutation {
             Self::BatchReadsDropped => TurnLogMutation::BatchReadsDropped,
             Self::EstimatePerCommitPages => TurnLogMutation::EstimatePerCommitPages,
             Self::EstimatedDeclinesUnmeasured => TurnLogMutation::EstimatedDeclinesUnmeasured,
+            Self::EstimatedDeclineMeasuredOnce => {
+                TurnLogMutation::EstimatedDeclineMeasuredOnce
+            }
             Self::DeclineKeepsCommitSize => TurnLogMutation::DeclineKeepsCommitSize,
             Self::BlobOwnersSought => TurnLogMutation::RecordOwnersSought,
             Self::SealedFactsHeld => TurnLogMutation::SealedFactsHeld,

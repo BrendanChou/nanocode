@@ -70,3 +70,5 @@ claude/cold=report turns=39 rounds=1 profile=response budget=8388608 formats=rel
 claude/cold=reads turns=450 rounds=2 profile=agent compact=32 reopen_bytes=33554432 reads_per_turn=1024
 claude/cold=limits turns=450 rounds=2 profile=agent compact=32 reopen_bytes=6145000 flat=plateau reads_per_turn=1024
 claude/cold=report turns=1240 rounds=2 profile=agent compact=32 reopen_bytes=33554432
+claude/log=reads turns=3200 rounds=2 profile=agent compact=32 formats=released
+claude/cold=reads turns=450 rounds=2 profile=agent compact=32 reopen_bytes=33554432 reads_per_turn=1024 formats=released

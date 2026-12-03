@@ -3543,7 +3543,10 @@ impl Measured {
 #[derive(Clone, Copy)]
 struct Trial {
     estimated: bool,
+    floor: usize,
     later: usize,
+    least: usize,
+    least_later: usize,
     rewrite: usize,
     size: usize,
 }
@@ -3616,10 +3619,21 @@ impl Writer {
             later >= rewrite,
             "a later snapshot's size holds its rewrite"
         );
+        let floor = basis.rewrite;
+        let least = basis.size(plain - inline.min(plain), floor);
+        let least_later = basis.size(plain - committed.min(plain), floor);
+        assert!(least <= size, "a measured rewrite sizes no more than its estimate");
+        assert!(
+            least_later <= later,
+            "a measured rewrite sizes a later snapshot no more than its estimate"
+        );
         self.state = plain;
         Ok(Trial {
             estimated: true,
+            floor,
             later,
+            least,
+            least_later,
             rewrite,
             size,
         })
@@ -3628,7 +3642,10 @@ impl Writer {
     fn decide(&mut self, (ratio, cost): (usize, Option<usize>), tail: usize, trial: Trial) -> bool {
         let Trial {
             estimated,
+            floor,
             later,
+            least,
+            least_later,
             rewrite,
             size,
         } = trial;
@@ -3638,18 +3655,28 @@ impl Writer {
         if reopened && tail >= ratio * rewrite {
             return true;
         }
-        if reopened
-            && estimated
-            && !self.remeasured
+        let scaled = estimated
+            && !self.fold.blob_runs()
+            && !crate::sim::mutated(crate::sim::Mutation::EstimatedDeclineMeasuredOnce);
+        let unscaled = self.snapshot + self.tail > ratio * least
+            && tail >= cost.map_or(0, |cost| cost * least)
+            && tail >= ratio * floor;
+        if estimated
+            && ((scaled && unscaled) || (reopened && !self.remeasured))
             && !crate::sim::mutated(crate::sim::Mutation::EstimatedDeclinesUnmeasured)
         {
             self.remeasured = true;
             assert!(
-                tail < ratio * rewrite,
+                !reopened || tail < ratio * rewrite,
                 "a trial measures only an estimated rewrite its tail has not paid"
             );
             return true;
         }
+        let (later, rewrite) = if scaled {
+            (least_later, floor)
+        } else {
+            (later, rewrite)
+        };
         let size = if crate::sim::mutated(crate::sim::Mutation::DeclineKeepsCommitSize) {
             size
         } else {
@@ -6574,7 +6601,10 @@ impl Writing {
                     let later = measured.size(packed.plain - committed.min(packed.plain), rewrite);
                     let trial = Trial {
                         estimated: false,
+                        floor: rewrite,
                         later,
+                        least: size,
+                        least_later: later,
                         rewrite,
                         size,
                     };
