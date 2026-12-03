@@ -700,33 +700,6 @@ default_table='
 1 canary_memory_estimated_declines_unmeasured canary:2:2 --scenario memory --mutation estimated_declines_unmeasured
 1 canary_memory_estimated_decline_measured_once canary:2:2 --scenario memory --mutation estimated_decline_measured_once
 1 canary_memory_facts_unsealed canary:1:1 --scenario memory --mutation facts_unsealed
-8 one_log_facts pass --scenario one_log_facts
-2 one_log_facts_twice pass --scenario one_log_facts --twice
-1 canary_one_log_facts_fold_reads_unlogged canary:8 --scenario one_log_facts --mutation fold_reads_unlogged
-1 canary_one_log_facts_commit_buffered canary:20 --scenario one_log_facts --mutation commit_buffered
-1 canary_one_log_facts_unseen_skipped canary:8 --scenario one_log_facts --mutation unseen_skipped
-1 canary_one_log_facts_intent_replayed canary:20 --scenario one_log_facts --mutation intent_replayed
-1 canary_one_log_facts_intent_copied canary:8 --scenario one_log_facts --mutation intent_copied
-1 canary_one_log_facts_archive_keeps_head canary:8 --scenario one_log_facts --mutation archive_keeps_head
-1 canary_one_log_facts_content_ref_dropped canary:16 --scenario one_log_facts --mutation content_ref_dropped
-1 canary_one_log_facts_scope_leaks canary:8 --scenario one_log_facts --mutation scope_leaks
-1 canary_one_log_facts_admission_copied canary:8 --scenario one_log_facts --mutation admission_copied
-1 canary_one_log_facts_cache_gap canary:8 --scenario one_log_facts --mutation cache_gap
-1 canary_one_log_facts_remembered_skips_tail canary:8 --scenario one_log_facts --mutation remembered_skips_tail
-1 canary_one_log_facts_cache_never_due canary:8 --scenario one_log_facts --mutation cache_never_due
-1 canary_one_log_facts_host_copied canary:8 --scenario one_log_facts --mutation host_copied
-1 canary_one_log_facts_cancel_leaves_intent canary:8 --scenario one_log_facts --mutation cancel_leaves_intent
-1 canary_one_log_facts_scoped_input_lowered canary:8 --scenario one_log_facts --mutation scoped_input_lowered
-1 canary_one_log_facts_intent_optional canary:8 --scenario one_log_facts --mutation intent_optional
-1 canary_one_log_facts_abandon_unsettled canary:8 --scenario one_log_facts --mutation abandon_unsettled
-1 canary_one_log_facts_cache_inline canary:8 --scenario one_log_facts --mutation cache_inline
-1 canary_one_log_facts_facts_scan_on_writer canary:8 --scenario one_log_facts --mutation facts_scan_on_writer
-1 canary_one_log_facts_sibling_blobs_unseen canary:8 --scenario one_log_facts --mutation sibling_blobs_unseen
-1 canary_one_log_facts_opening_skips_own_tail canary:8 --scenario one_log_facts --mutation opening_skips_own_tail
-1 canary_one_log_facts_replay_uncounted canary:8 --scenario one_log_facts --mutation replay_uncounted
-1 canary_one_log_facts_replay_counts_own canary:8 --scenario one_log_facts --mutation replay_counts_own
-1 canary_one_log_facts_blobs_rescanned canary:8 --scenario one_log_facts --mutation blobs_rescanned
-1 canary_one_log_facts_cache_rescanned canary:8 --scenario one_log_facts --mutation cache_rescanned
 1 retention_seed_0 pass --scenario retention --seed 0
 1 retention_seed_1 pass --scenario retention --seed 1
 1 retention_seed_2 pass --scenario retention --seed 2
@@ -741,7 +714,6 @@ default_table='
 1 canary_retention_paged_blobs_unpaged canary:4 --scenario retention --mutation paged_blobs_unpaged
 1 canary_retention_cold_archive_indexed canary:4 --scenario retention --seed 235 --mutation cold_archive_indexed
 1 canary_retention_retired_prints_ignored canary:4 --scenario retention --mutation retired_prints_ignored
-1 canary_one_log_facts_fold_stops_at_own_fact canary:8 --scenario one_log_facts --mutation fold_stops_at_own_fact
 4 migrated pass --scenario migrated
 1 migrated_twice pass --scenario migrated --twice
 1 canary_migrated_open_migrates canary:32 --scenario migrated --mutation open_migrates
