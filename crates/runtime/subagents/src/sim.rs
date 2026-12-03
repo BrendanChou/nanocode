@@ -42,10 +42,13 @@ pub enum Mutation {
     FactsForkSpawnUnlogged,
     FactsSpawnIdsRandom,
     FactsSpawnsUnread,
+    DirectoryIgnoresIds,
+    DirectoryIncludesOutput,
+    DirectoryObservesStatus,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 42] = [
         Self::None,
         Self::WaitRepeatsIds,
         Self::WaitRepeatsUnread,
@@ -85,6 +88,9 @@ impl Mutation {
         Self::FactsForkSpawnUnlogged,
         Self::FactsSpawnIdsRandom,
         Self::FactsSpawnsUnread,
+        Self::DirectoryIgnoresIds,
+        Self::DirectoryIncludesOutput,
+        Self::DirectoryObservesStatus,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -128,6 +134,9 @@ impl Mutation {
             Self::FactsForkSpawnUnlogged => "subagents_facts_fork_spawn_unlogged",
             Self::FactsSpawnIdsRandom => "subagents_facts_spawn_ids_random",
             Self::FactsSpawnsUnread => "subagents_facts_spawns_unread",
+            Self::DirectoryIgnoresIds => "subagents_directory_ignores_ids",
+            Self::DirectoryIncludesOutput => "subagents_directory_includes_output",
+            Self::DirectoryObservesStatus => "subagents_directory_observes_status",
         }
     }
 }

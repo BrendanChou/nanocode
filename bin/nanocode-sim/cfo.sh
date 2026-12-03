@@ -523,6 +523,9 @@ default_table='
 1 canary_agents_capacity_untyped canary:40 --scenario agents --mutation capacity_untyped
 1 canary_agents_kept_redelivered canary:40 --scenario agents --mutation kept_redelivered
 1 canary_agents_facts_journaled canary:40 --scenario agents --mutation facts_journaled
+1 canary_agents_directory_ignores_ids canary:8 --scenario agents --mutation directory_ignores_ids
+1 canary_agents_directory_includes_output canary:8 --scenario agents --mutation directory_includes_output
+1 canary_agents_directory_observes_status canary:8 --scenario agents --mutation directory_observes_status
 1 canary_agents_board_pool_forgets_intent canary:40 --scenario agents --subagents-board --mutation pool_forgets_intent
 4 agents_subagents_board_delayed pass --scenario agents --subagents-board-delayed
 4 agents_subagents_board_lagging pass --scenario agents --subagents-board-lagging

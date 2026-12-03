@@ -2668,6 +2668,7 @@ impl RegistryState {
         &self,
         session_id: &str,
         include_self: bool,
+        only: Option<Vec<AgentId>>,
         after: Option<AgentId>,
         limit: Option<std::num::NonZeroUsize>,
     ) -> Vec<AgentId> {
@@ -2675,10 +2676,14 @@ impl RegistryState {
             return Vec::new();
         };
         let caller = scope.topology.agent_for_session(session_id);
-        let ids = scope
-            .topology
-            .ids_after(after)
-            .filter(|id| include_self || caller != Some(*id));
+        let visible = |id| include_self || caller != Some(id);
+        if let Some(mut ids) = only {
+            ids.retain(|&id| {
+                after.is_none_or(|after| id > after) && visible(id) && scope.topology.contains(id)
+            });
+            return ids;
+        }
+        let ids = scope.topology.ids_after(after).filter(|&id| visible(id));
         match limit {
             Some(limit) => ids.take(limit.get().saturating_add(1)).collect(),
             None => ids.collect(),
@@ -7606,6 +7611,7 @@ impl Registry {
         session_id: &str,
         include_completed: bool,
         include_self: bool,
+        only: Option<Vec<AgentId>>,
         after: Option<AgentId>,
         limit: Option<std::num::NonZeroUsize>,
     ) -> std::io::Result<(Vec<AgentDirectoryEntry>, Option<AgentId>)> {
@@ -7614,12 +7620,12 @@ impl Registry {
             let session = session_id.to_owned();
             let ids = self
                 .state
-                .call(move |state| state.listed(&session, include_self, after, limit))
+                .call(move |state| state.listed(&session, include_self, only, after, limit))
                 .await;
             self.listed_cold(session_id, include_self, Some(ids))
                 .await?
         } else {
-            self.listed(session_id, include_completed, include_self, None)
+            self.listed(session_id, include_completed, include_self, only)
                 .await?
         };
         if let Some(after) = after {

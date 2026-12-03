@@ -6,6 +6,7 @@ use nanocode_board::{Board, NewTask, Op, Phase, TaskId};
 use nanocode_code_mode::{
     CodeModeToolset, ToolOutput,
     code_mode::{CodeModeObserver, CodeModeRuntime},
+    contract::DEFAULT_TOOL_OUTPUT_TOKENS,
     embedded::{HostFuture, OwnedToolContext},
 };
 use nanocode_dispatch::{Budgets, IntentState, Policy, Role};
@@ -14,9 +15,9 @@ use nanocode_durability_core::{
     OwnedState, OwnerId, OwnerToken, StateStore, StoreError, StoreFuture, StoreRecord, StoredState,
 };
 use nanocode_subagents::{
-    AgentId, AgentStatus, AgentTask, Coordination, DEFAULT_MAX_SUBAGENTS, DISPATCH_LABEL,
-    DISPATCH_POLL_MS, DISPATCH_ROLE, HostedView, MessagePriority, MessagePurpose, Registry,
-    ScopedAgentUpdate, SubagentControl, SubagentPool,
+    AgentDirectoryEntry, AgentId, AgentStartReport, AgentStatus, AgentTask, Coordination,
+    DEFAULT_MAX_SUBAGENTS, DISPATCH_LABEL, DISPATCH_POLL_MS, DISPATCH_ROLE, HostedView,
+    MessagePriority, MessagePurpose, Registry, ScopedAgentUpdate, SubagentControl, SubagentPool,
 };
 use nanocode_sync::mpsc::UnboundedReceiver;
 use nanocode_turnlog::{LogHost, MemoryLog};
@@ -83,10 +84,13 @@ pub enum AgentsMutation {
     CapacityUntyped,
     KeptRedelivered,
     FactsJournaled,
+    DirectoryIgnoresIds,
+    DirectoryIncludesOutput,
+    DirectoryObservesStatus,
 }
 
 impl AgentsMutation {
-    const ALL: [Self; 23] = [
+    const ALL: [Self; 26] = [
         Self::None,
         Self::CancelIgnored,
         Self::ShutdownHangs,
@@ -110,6 +114,9 @@ impl AgentsMutation {
         Self::CapacityUntyped,
         Self::KeptRedelivered,
         Self::FactsJournaled,
+        Self::DirectoryIgnoresIds,
+        Self::DirectoryIncludesOutput,
+        Self::DirectoryObservesStatus,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -143,6 +150,9 @@ impl AgentsMutation {
             Self::CapacityUntyped => "capacity_untyped",
             Self::KeptRedelivered => "kept_redelivered",
             Self::FactsJournaled => "facts_journaled",
+            Self::DirectoryIgnoresIds => "directory_ignores_ids",
+            Self::DirectoryIncludesOutput => "directory_includes_output",
+            Self::DirectoryObservesStatus => "directory_observes_status",
         }
     }
 
@@ -1422,6 +1432,276 @@ async fn kept_once(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), String> {
     Ok(())
 }
 
+const DIRECTORY_SESSION: &str = "directory";
+const DIRECTORY_CHILDREN: u64 = 3;
+
+async fn call_subagent_tool(
+    tools: &WaitTools,
+    name: &str,
+    args: Value,
+    context: ToolContext<'_>,
+) -> Result<ToolOutput, String> {
+    let tool = tools
+        .inner
+        .iter()
+        .find(|tool| tool.definition().name() == name)
+        .ok_or_else(|| format!("the subagent tools have no {name}"))?;
+    let args = serde_json::value::to_raw_value(&args).map_err(shown)?;
+    let output = tool
+        .execute(ToolInput::Function(args), context)
+        .await
+        .map_err(shown)?;
+    if !output.success {
+        return Err(format!("{name} failed: {:?}", output.output));
+    }
+    Ok(output)
+}
+
+async fn list_selection(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), String> {
+    let (registry, control, updates) = nanocode_subagents::channel(DEFAULT_MAX_SUBAGENTS);
+    let root = AgentHandle::new(
+        DIRECTORY_SESSION,
+        simulated_model(),
+        Arc::new(ScriptedFactory::new(Arc::clone(ledger))),
+    );
+    let tools = nanocode_subagents::install_tools(
+        WaitTools::default(),
+        root.clone(),
+        Arc::clone(&registry),
+    )
+    .map_err(shown)?;
+    let child_start = ledger.counts().spawned;
+    let started = nanocode_subagents::start_agents(
+        &root,
+        &registry,
+        DIRECTORY_SESSION,
+        tasks(DIRECTORY_CHILDREN),
+    )
+    .await
+    .map_err(shown)?;
+    let [_, second, third] = started.as_slice() else {
+        return Err(format!(
+            "start_agents started {} directory children",
+            started.len()
+        ));
+    };
+    let active = list_agents_tool(&tools, serde_json::json!({"agent_ids": [second.agent_id]}))
+        .await?
+        .structured_result();
+    let Some([agent]) = active["agents"].as_array().map(Vec::as_slice) else {
+        return Err(format!(
+            "the active filter returned the wrong rows: {active}"
+        ));
+    };
+    if agent["agent_id"] != serde_json::json!(second.agent_id)
+        || agent["status"]["state"] != "running"
+    {
+        return Err(format!(
+            "the active filter returned the wrong agent: {active}"
+        ));
+    }
+    submit_directory_results(&tools, ledger, child_start, &started).await?;
+    let turn = Duration::from_millis(shape.script.steps_max * shape.script.step_latency_ms_max);
+    nanocode_platform::sleep(turn + Duration::from_millis(shape.script.step_latency_ms_min)).await;
+    registry
+        .close(DIRECTORY_SESSION, third.agent_id)
+        .await
+        .map_err(shown)?;
+    let expected = registry
+        .directory(DIRECTORY_SESSION, true, false)
+        .await
+        .map_err(shown)?;
+    let [first, second, third] = expected.as_slice() else {
+        return Err(format!(
+            "the directory has {} rows after settling",
+            expected.len()
+        ));
+    };
+    check_list_pages(&tools, first, third).await?;
+    check_listing_delivery(&registry, &tools, first, second).await?;
+    check_default_listing(&tools, &expected).await?;
+    control.close_all(DIRECTORY_SESSION).await.map_err(shown)?;
+    drop((registry, updates));
+    Ok(())
+}
+
+async fn submit_directory_results(
+    tools: &WaitTools,
+    ledger: &Arc<Ledger>,
+    child_start: u64,
+    started: &[AgentStartReport],
+) -> Result<(), String> {
+    for (offset, report) in started.iter().enumerate() {
+        let child = format!(
+            "child-{}",
+            child_start + u64::try_from(offset).map_err(shown)?
+        );
+        let (_, input) = ledger
+            .pending_turn(&child)
+            .ok_or_else(|| format!("agent {} has no running turn", report.agent_id))?;
+        let context = ToolContext::new("sim", &child, "submit", &[], DEFAULT_TOOL_OUTPUT_TOKENS)
+            .with_instruction_revision(input["instruction_revision"].as_u64());
+        let output = call_subagent_tool(
+            tools,
+            "submit_result",
+            serde_json::json!({"output": report.agent_id}),
+            context,
+        )
+        .await?
+        .structured_result();
+        if output["accepted"] != true {
+            return Err(format!("the submitted result was rejected: {output}"));
+        }
+    }
+    Ok(())
+}
+
+fn directory_context(call_id: &str) -> ToolContext<'_> {
+    ToolContext::new(
+        "sim",
+        DIRECTORY_SESSION,
+        call_id,
+        &[],
+        DEFAULT_TOOL_OUTPUT_TOKENS,
+    )
+}
+
+async fn list_agents_tool(tools: &WaitTools, args: Value) -> Result<ToolOutput, String> {
+    call_subagent_tool(tools, "list_agents", args, directory_context("list")).await
+}
+
+async fn check_default_listing(
+    tools: &WaitTools,
+    expected: &[AgentDirectoryEntry],
+) -> Result<(), String> {
+    use serde_json::json;
+    let omitted = list_agents_tool(tools, json!({})).await?;
+    let expected_default = ToolOutput::json(&json!({"agents": []}));
+    if omitted.output.structured_result() != expected_default.output.structured_result() {
+        return Err(format!("default listing changed: {:?}", omitted.output));
+    }
+    let full = list_agents_tool(tools, json!({"include_completed": true})).await?;
+    let explicit = list_agents_tool(
+        tools,
+        json!({"include_completed": true, "include_output": true}),
+    )
+    .await?;
+    let expected_full = ToolOutput::json(&json!({"agents": expected}));
+    let text = full.output.structured_result();
+    if text != expected_full.output.structured_result()
+        || text != explicit.output.structured_result()
+    {
+        return Err("the full listing changed with output enabled".to_owned());
+    }
+    Ok(())
+}
+
+async fn check_list_pages(
+    tools: &WaitTools,
+    first: &AgentDirectoryEntry,
+    third: &AgentDirectoryEntry,
+) -> Result<(), String> {
+    use serde_json::json;
+    let list =
+        async |args| Ok::<_, String>(list_agents_tool(tools, args).await?.structured_result());
+    let ids = [
+        third.agent_id,
+        first.agent_id,
+        third.agent_id,
+        AgentId::new(u64::MAX),
+    ];
+    let page = list(json!({
+        "agent_ids": ids, "include_completed": true, "include_output": false, "limit": 1,
+    }))
+    .await?;
+    let mut first_status = serde_json::to_value(first).map_err(shown)?;
+    if first_status["status"].get("output") != Some(&json!(first.agent_id)) {
+        return Err(format!(
+            "the completed fixture has no result: {first_status}"
+        ));
+    }
+    first_status["status"]
+        .as_object_mut()
+        .ok_or("missing status object")?
+        .remove("output");
+    if page != json!({"agents": [first_status], "next_after_agent_id": first.agent_id}) {
+        return Err(format!("the first filtered status page differs: {page}"));
+    }
+    let next = list(json!({
+        "agent_ids": ids, "include_completed": true, "include_output": false,
+        "limit": 1, "after_agent_id": first.agent_id,
+    }))
+    .await?;
+    let mut third_status = serde_json::to_value(third).map_err(shown)?;
+    if third_status.get("last_output") != Some(&json!(third.agent_id)) {
+        return Err(format!(
+            "the closed fixture has no prior result: {third_status}"
+        ));
+    }
+    third_status
+        .as_object_mut()
+        .ok_or("missing directory row")?
+        .remove("last_output");
+    if next != json!({"agents": [third_status]}) {
+        return Err(format!("the last filtered status page differs: {next}"));
+    }
+    for args in [
+        json!({"agent_ids": [], "include_completed": true}),
+        json!({"agent_ids": [first.agent_id]}),
+    ] {
+        let empty = list(args).await?;
+        if empty != json!({"agents": []}) {
+            return Err(format!("the filter listed excluded agents: {empty}"));
+        }
+    }
+    Ok(())
+}
+
+async fn check_listing_delivery(
+    registry: &Arc<Registry>,
+    tools: &WaitTools,
+    first: &AgentDirectoryEntry,
+    second: &AgentDirectoryEntry,
+) -> Result<(), String> {
+    use serde_json::json;
+    let full = list_agents_tool(
+        tools,
+        json!({"agent_ids": [second.agent_id], "include_completed": true, "limit": 1}),
+    )
+    .await?
+    .structured_result();
+    if full != json!({"agents": [second]}) {
+        return Err(format!("the filtered output page differs: {full}"));
+    }
+    let pending = registry
+        .activity(DIRECTORY_SESSION)
+        .await
+        .pending_completions;
+    let revision = first
+        .completion_revision
+        .ok_or("the completed fixture has no revision")?;
+    if pending != [(first.agent_id, revision)] {
+        return Err(format!(
+            "the listings changed which completion was unread: {pending:?}"
+        ));
+    }
+    let wait = call_subagent_tool(
+        tools,
+        "wait_agent",
+        json!({"agent_ids": [first.agent_id], "timeout_ms": STEP_LATENCY_MS_MIN}),
+        directory_context("wait"),
+    )
+    .await?
+    .structured_result();
+    if wait["timed_out"] != false
+        || wait["agents"][0]["status"].get("output") != Some(&json!(first.agent_id))
+        || wait["agents"][0]["completion_revision"] != json!(revision)
+    {
+        return Err(format!("the wait did not return the unread result: {wait}"));
+    }
+    Ok(())
+}
+
 const ORDER_SESSION: &str = "scope-order";
 
 async fn scoped_in_order(ledger: &Arc<Ledger>) -> Result<(), String> {
@@ -1876,6 +2156,7 @@ async fn drive(shape: &Shape, ledger: &Arc<Ledger>, clock: &Arc<Clock>) -> Resul
     ledger.trace("routed once");
     kept_once(shape, ledger).await?;
     ledger.trace("kept once");
+    list_selection(shape, ledger).await?;
     scoped_in_order(ledger).await?;
     ledger.trace("scoped in order");
     restored_once(ledger).await?;
@@ -1947,6 +2228,15 @@ pub fn simulate(seed: u64, mutation: AgentsMutation) -> AgentOutcome {
     }
     if mutation == AgentsMutation::FactsJournaled {
         nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsJournaled);
+    }
+    if mutation == AgentsMutation::DirectoryIgnoresIds {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::DirectoryIgnoresIds);
+    }
+    if mutation == AgentsMutation::DirectoryIncludesOutput {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::DirectoryIncludesOutput);
+    }
+    if mutation == AgentsMutation::DirectoryObservesStatus {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::DirectoryObservesStatus);
     }
     let shape = Shape::of(seed, mutation);
     let clock = Clock::new();

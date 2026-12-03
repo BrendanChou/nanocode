@@ -68,7 +68,7 @@ pub(super) fn agents_page<'a>(
     Box::pin(async move {
         this.require_root(root_session_id).await?;
         this.registry
-            .directory_page(root_session_id, true, false, after, Some(limit))
+            .directory_page(root_session_id, true, false, None, after, Some(limit))
             .await
     })
 }

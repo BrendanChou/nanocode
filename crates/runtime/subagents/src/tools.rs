@@ -376,6 +376,8 @@ struct TargetAgent {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DirectoryTask {
+    agent_ids: Option<Vec<AgentId>>,
+    include_output: Option<bool>,
     #[serde(default)]
     include_completed: bool,
     #[serde(default)]
@@ -2235,6 +2237,16 @@ impl Tool for ListAgents {
                 nanocode_tool_contracts::json_schema!({
                     "type": "object",
                     "properties": {
+                        "agent_ids": {
+                            "type": "array",
+                            "items": { "type": "integer", "minimum": 1 },
+                            "description": "Lists only these agents."
+                        },
+                        "include_output": {
+                            "type": "boolean",
+                            "default": true,
+                            "description": "False omits status.output and last_output and leaves completions unread."
+                        },
                         "include_completed": {
                             "type": "boolean",
                             "default": false,
@@ -2274,42 +2286,83 @@ impl Tool for ListAgents {
         'life1: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async move {
-            let output: ToolResult = {
-                let DirectoryTask {
-                    include_completed,
-                    include_self,
-                    after_agent_id,
-                    limit,
-                } = input.decode_json()?;
-                let registry = self
-                    .registry
-                    .upgrade()
-                    .ok_or_else(|| std::io::Error::other("subagent runtime is closed"))?;
-                let (agents, next_after_agent_id) = registry
-                    .directory_page(
-                        context.session_id(),
-                        include_completed,
-                        include_self,
-                        after_agent_id,
-                        limit,
-                    )
-                    .await?;
-                let receipt = registry
-                    .observe_listed(context.session_id(), &agents, context.call_id())
-                    .await;
-                let output = json_output(&AgentDirectory {
-                    agents,
-                    next_after_agent_id,
-                })?;
-                Ok(match receipt {
-                    Some(receipt) => output.with_receipt(receipt),
-                    None => output,
-                })
-            };
-            output
+        Box::pin(self.list(input, context))
+    }
+}
+
+impl ListAgents {
+    async fn list(&self, input: ToolInput, context: ToolContext<'_>) -> ToolResult {
+        let DirectoryTask {
+            agent_ids,
+            include_output,
+            include_completed,
+            include_self,
+            after_agent_id,
+            limit,
+        } = input.decode_json()?;
+        let registry = self
+            .registry
+            .upgrade()
+            .ok_or_else(|| std::io::Error::other("subagent runtime is closed"))?;
+        let agent_ids = agent_ids
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::DirectoryIgnoresIds))
+            .map(|mut ids| {
+                ids.sort_unstable();
+                ids.dedup();
+                ids
+            });
+        let (agents, next_after_agent_id) = registry
+            .directory_page(
+                context.session_id(),
+                include_completed,
+                include_self,
+                agent_ids,
+                after_agent_id,
+                limit,
+            )
+            .await?;
+        let include_output = include_output.unwrap_or(true);
+        let receipt = if include_output
+            || crate::sim::mutated(crate::sim::Mutation::DirectoryObservesStatus)
+        {
+            registry
+                .observe_listed(context.session_id(), &agents, context.call_id())
+                .await
+        } else {
+            None
+        };
+        let directory = AgentDirectory {
+            agents,
+            next_after_agent_id,
+        };
+        let output = if include_output
+            || crate::sim::mutated(crate::sim::Mutation::DirectoryIncludesOutput)
+        {
+            json_output(&directory)
+        } else {
+            directory_status(directory)
+        }?;
+        Ok(match receipt {
+            Some(receipt) => output.with_receipt(receipt),
+            None => output,
         })
     }
+}
+
+fn directory_status(mut directory: AgentDirectory) -> ToolResult {
+    for agent in &mut directory.agents {
+        agent.last_output = None;
+        if let AgentStatus::Completed { output } = &mut agent.status {
+            *output = Value::Null;
+        }
+    }
+    let mut directory = serde_json::to_value(directory)?;
+    for row in directory["agents"].as_array_mut().into_iter().flatten() {
+        if let Some(status) = row["status"].as_object_mut() {
+            status.remove("output");
+        }
+    }
+    Ok(ToolOutput::from_json(directory, true))
 }
 
 struct WaitAgent {
