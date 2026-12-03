@@ -352,6 +352,13 @@ impl<S: StateStore + ?Sized + 'static> StateStore for CachedStore<S> {
         self.base.remember_summaries(summaries)
     }
 
+    fn read_summary<'a>(
+        &'a mut self,
+        state_id: &'a str,
+    ) -> StoreFuture<'a, Result<Option<crate::StateSummary>, StoreError>> {
+        self.base.read_summary(state_id)
+    }
+
     fn owner<'a>(
         &'a mut self,
         state_id: &'a str,

@@ -807,6 +807,7 @@ default_table='
 1 canary_write_set_gates_session_unindexed canary:16 --scenario write_set --subject sessions --mutation gates_session_unindexed
 1 canary_write_set_gates_preview_forgotten canary:16 --scenario write_set --subject sessions --mutation gates_preview_forgotten
 1 canary_write_set_gates_history_replies_dropped canary:16 --scenario write_set --subject sessions --mutation gates_history_replies_dropped
+1 canary_write_set_runtime_title_value_stale canary:16 --scenario write_set --subject sessions --mutation runtime_title_value_stale
 1 write_set_migrate_native pass --scenario write_set --subject migrate_native
 1 canary_write_set_migrate_record_first canary:16 --scenario write_set --subject migrate_native --mutation migrate_record_first
 1 canary_write_set_migrate_reseeded canary:16 --scenario write_set --subject migrate_native --mutation migrate_reseeded
