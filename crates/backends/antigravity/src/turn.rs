@@ -166,6 +166,32 @@ enum Phase {
     Request,
 }
 
+enum Replayed {
+    None,
+    Reply(Reply),
+    Preempted,
+}
+
+pub(crate) enum RequestOutcome {
+    Reply(Reply),
+    Preempted,
+}
+
+enum ReplyOutcome {
+    Answered,
+    Called,
+    Preempted,
+}
+
+async fn steered(preempt: Option<&mut nanocode_sync::watch::Receiver<u64>>) {
+    if let Some(receiver) = preempt
+        && receiver.changed().await.is_ok()
+    {
+        return;
+    }
+    std::future::pending::<()>().await;
+}
+
 impl State {
     fn phase(&self) -> Phase {
         match self.contents.last() {
@@ -231,7 +257,8 @@ impl Inner {
         call: u64,
         output: Output,
         events: &AgentEventPublisher,
-    ) -> Result<Reply> {
+        preempt: Option<&mut nanocode_sync::watch::Receiver<u64>>,
+    ) -> Result<RequestOutcome> {
         let config = &self.config;
         let profile = self.profile.get();
         let cached = match &config.cache {
@@ -304,10 +331,23 @@ impl Inner {
                 _ => {}
             }
         };
-        let reply = config
-            .client
-            .stream_contents(&profile.model, body, &facts, &mut on_part)
-            .await;
+        let reply = nanocode_sync::select! {
+            () = steered(preempt) => {
+                emit(
+                    events,
+                    AgentEventKind::ModelCallFailed,
+                    json!({
+                        "call_index": call,
+                        "model_call_index": call,
+                        "model": profile.model,
+                        "duration_ns": nanos(started),
+                        "error": "a steer preempted this model call",
+                    }),
+                );
+                return Ok(RequestOutcome::Preempted);
+            }
+            reply = config.client.stream_contents(&profile.model, body, &facts, &mut on_part) => reply,
+        };
         let reply = match reply {
             Ok(reply) => reply,
             Err(error) => {
@@ -358,7 +398,7 @@ impl Inner {
             }),
         );
         self.log_usage(call, &profile.model, usage);
-        Ok(reply)
+        Ok(RequestOutcome::Reply(reply))
     }
 
     fn log_usage(&self, call: u64, model: &str, usage: nanocode_backend_antigravity_client::Usage) {
@@ -462,10 +502,12 @@ impl Inner {
                 state.calls,
                 output,
                 events,
+                None,
             )
             .await;
         let reply = match reply {
-            Ok(reply) => reply,
+            Ok(RequestOutcome::Reply(reply)) => reply,
+            Ok(RequestOutcome::Preempted) => return Err(NanocodeError::TurnCancelled),
             Err(error) => {
                 emit(
                     events,
@@ -674,7 +716,7 @@ impl Inner {
             state.progress.instruction_revision = None;
         }
         if !crate::sim::mutated(crate::sim::Mutation::SteerBoundaryPerProcess) {
-            turn.calls.store(state.progress.calls, Ordering::SeqCst);
+            turn.calls.fetch_max(state.progress.calls, Ordering::SeqCst);
         }
         self.retain_steers(&mut state, turn).await?;
         loop {
@@ -725,12 +767,14 @@ impl Inner {
                     self.persist(state).await?;
                 }
                 let binds = self.inject_steers(state, turn);
-                let called = self.reply(state, turn, &binds, advance).await?;
+                let outcome = self.reply(state, turn, &binds, advance).await?;
                 if crate::sim::mutated(crate::sim::Mutation::SteerBoundaryPerProcess) {
                     turn.calls.store(state.progress.calls, Ordering::SeqCst);
                 }
                 assert_eq!(turn.calls.load(Ordering::SeqCst), state.progress.calls);
-                if called || !turn.steers.get().is_empty() {
+                if matches!(outcome, ReplyOutcome::Called | ReplyOutcome::Preempted)
+                    || !turn.steers.get().is_empty()
+                {
                     continue;
                 }
             }
@@ -766,10 +810,10 @@ impl Inner {
         step: &str,
         index: u32,
         advance: bool,
-    ) -> Result<Option<Reply>> {
+    ) -> Result<Replayed> {
         self.save(state);
         let (Some(owner), Some(operation)) = (&self.config.durable, &state.operation) else {
-            return Ok(None);
+            return Ok(Replayed::None);
         };
         let input = EncodedPayload::encode(&json!({"call": index})).map_err(agent_error)?;
         let admit = |writes| {
@@ -793,7 +837,7 @@ impl Inner {
         }
         .map_err(agent_error)?;
         let BeginStep::Replay(output) = begun else {
-            return Ok(None);
+            return Ok(Replayed::None);
         };
         let output: Value = owner
             .load_payload(output)
@@ -801,11 +845,14 @@ impl Inner {
             .map_err(agent_error)?
             .decode()
             .map_err(agent_error)?;
+        if output.get("refused").is_some() {
+            return Ok(Replayed::Preempted);
+        }
         let parts = serde_json::from_value(output["parts"].clone())
             .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?;
         let usage = serde_json::from_value(output["usage"].clone())
             .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?;
-        Ok(Some(Reply {
+        Ok(Replayed::Reply(Reply {
             parts,
             usage,
             ..Reply::default()
@@ -841,35 +888,62 @@ impl Inner {
         turn: &Turn,
         binds: &[crate::driver::Steer],
         advance: bool,
-    ) -> Result<bool> {
+    ) -> Result<ReplyOutcome> {
         let events = &turn.events;
         let index = state.progress.calls + 1;
-        assert!(turn.calls.load(Ordering::SeqCst) < index);
+        assert!(turn.calls.load(Ordering::SeqCst) <= index);
         if !crate::sim::mutated(crate::sim::Mutation::SteerBoundaryPerProcess) {
-            turn.calls.store(index, Ordering::SeqCst);
+            turn.calls.fetch_max(index, Ordering::SeqCst);
         }
         let step = format!("model-{index}");
         let replayed = self.begin_model(state, &step, index, advance).await?;
         self.bind_steers(turn, binds, index).await?;
         let call_index = state.calls;
-        let recorded = replayed.is_some() && self.recorded(&turn.id, index).await?;
+        let recorded =
+            !matches!(replayed, Replayed::None) && self.recorded(&turn.id, index).await?;
         if !recorded {
             self.sync_inherited(&turn.id, state).await?;
             self.sync_facts(&turn.id, &state.contents).await?;
         }
         let reply = match replayed {
-            Some(reply) => reply,
-            None => {
+            Replayed::Preempted => {
+                state.calls += 1;
+                state.progress.calls = index;
+                return Ok(ReplyOutcome::Preempted);
+            }
+            Replayed::Reply(reply) => reply,
+            Replayed::None => {
                 let max_output_tokens = self.profile.get().max_output_tokens;
-                self.request(
-                    state,
-                    None,
-                    max_output_tokens,
-                    call_index,
-                    Output::Published,
-                    events,
-                )
-                .await?
+                let mut preempt = (self.config.steer_preempts_model
+                    && !crate::sim::mutated(crate::sim::Mutation::ModelSteerWaits))
+                .then(|| {
+                    let mut receiver = turn.preempt.subscribe();
+                    if !turn.steers.get().is_empty() {
+                        receiver.mark_changed();
+                    }
+                    receiver
+                });
+                match self
+                    .request(
+                        state,
+                        None,
+                        max_output_tokens,
+                        call_index,
+                        Output::Published,
+                        events,
+                        preempt.as_mut(),
+                    )
+                    .await?
+                {
+                    RequestOutcome::Reply(reply) => reply,
+                    RequestOutcome::Preempted => {
+                        state.calls += 1;
+                        state.progress.calls = index;
+                        let output = json!({"refused": "a steer preempted this model call"});
+                        self.finish_model(state, &step, &output).await?;
+                        return Ok(ReplyOutcome::Preempted);
+                    }
+                }
             }
         };
         state.calls += 1;
@@ -914,7 +988,10 @@ impl Inner {
         let output = json!({"parts": parts, "usage": reply.usage});
         state.push(Content::model(parts));
         self.finish_model(state, &step, &output).await?;
-        Ok(called)
+        Ok(match called {
+            true => ReplyOutcome::Called,
+            false => ReplyOutcome::Answered,
+        })
     }
 
     async fn calls(&self, state: &mut State, turn: &Turn, recovering: bool) -> Result<()> {
@@ -932,6 +1009,8 @@ impl Inner {
             .last()
             .map(|content| crate::record::call_ids(id, call_index, &content.parts))
             .unwrap_or_default();
+        let mut preempt = turn.preempt.subscribe();
+        preempt.mark_unchanged();
         for (index, call) in calls.iter().enumerate().skip(start) {
             state.step += 1;
             let call_id = ids[index].clone();
@@ -962,8 +1041,24 @@ impl Inner {
                         json!({"call_id": call_id, "tool": call.name, "arguments": call.args, "model_call_index": call_index}),
                     );
                     self.fact_intent(id, &call_id, &call.name).await?;
-                    self.execute(&call.name, &call.args, context, events, call_index)
-                        .await
+                    let execution =
+                        self.execute(&call.name, &call.args, context, events, call_index);
+                    let mut execution = std::pin::pin!(execution);
+                    loop {
+                        nanocode_sync::select! {
+                            ran = &mut execution => break ran,
+                            changed = preempt.changed() => {
+                                if changed.is_err() {
+                                    break execution.await;
+                                }
+                                if !turn.steers.get().is_empty()
+                                    && !crate::sim::mutated(crate::sim::Mutation::ToolSteerWaits)
+                                {
+                                    self.config.nano.preempt_turn().await;
+                                }
+                            }
+                        }
+                    }
                 }
             };
             self.fact_result(&call_id, (key, &body), wrapped.as_ref())
@@ -1037,8 +1132,12 @@ impl Inner {
                 state.calls,
                 Output::Withheld,
                 &runtime.events(),
+                None,
             ))
             .await?;
+        let RequestOutcome::Reply(reply) = reply else {
+            return Err(NanocodeError::TurnCancelled);
+        };
         let text = visible(&reply.parts);
         if text.trim().is_empty() {
             return Err(NanocodeError::InvalidRequest(

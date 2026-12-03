@@ -908,6 +908,75 @@ pub fn open_snapshot(session_key: u64, body: &[u8], verify: bool) -> Result<Vec<
     }
 }
 
+pub fn put_kept(out: &mut Vec<u8>, indexed: Option<&[String]>, gates: &[(Header, Option<u64>, Vec<&Entry>)]) {
+    match indexed {
+        None => out.push(0),
+        Some(names) => {
+            out.push(1);
+            put_var(out, names.len() as u64);
+            for name in names {
+                put_bytes(out, name.as_bytes());
+            }
+        }
+    }
+    let mut body = Vec::new();
+    let mut scratch = Vec::new();
+    for (header, compressed, entries) in gates {
+        out.push(header.kind.byte());
+        put_var(out, header.epoch);
+        put_var(out, header.seq);
+        put_var(out, header.turn);
+        match compressed {
+            None => out.push(0),
+            Some(id) => {
+                out.push(1);
+                put_var(out, *id);
+            }
+        }
+        body.clear();
+        for entry in entries {
+            put_entry(&mut body, &mut scratch, entry);
+        }
+        put_bytes(out, &body);
+    }
+}
+
+pub fn kept_gates(bytes: &[u8]) -> Result<(Option<Vec<String>>, Vec<Decoded>), WireError> {
+    let mut reader = Reader::new(bytes);
+    let indexed = match reader.u8()? {
+        0 => None,
+        1 => {
+            let count = reader.var()?;
+            let mut names = Vec::new();
+            for _ in 0..count {
+                names.push(reader.text()?);
+            }
+            Some(names)
+        }
+        byte => return Err(WireError::Tag { what: "kept table", byte }),
+    };
+    let mut gates = Vec::new();
+    while reader.rest() > 0 {
+        let kind = reader.tag("kept gate", Kind::from_byte)?;
+        let epoch = reader.var()?;
+        let seq = reader.var()?;
+        let turn = reader.var()?;
+        let compressed = match reader.u8()? {
+            0 => None,
+            1 => Some(reader.var()?),
+            byte => return Err(WireError::Tag { what: "kept codec", byte }),
+        };
+        let entries = decode_entries(reader.bytes()?)?;
+        gates.push(Decoded {
+            header: Header { kind, epoch, seq, turn },
+            entries,
+            compressed,
+            chunked: false,
+        });
+    }
+    Ok((indexed, gates))
+}
+
 #[must_use]
 pub fn pack_chunks(rows: &[ChunkRow]) -> Vec<u8> {
     let mut packed = Vec::with_capacity(

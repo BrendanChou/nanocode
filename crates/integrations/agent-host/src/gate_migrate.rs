@@ -35,6 +35,7 @@ pub enum Migrated {
     Seeded,
     Recorded,
     Done,
+    Diverged,
     Unsupported(HarnessFamily),
 }
 

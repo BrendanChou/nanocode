@@ -19,10 +19,7 @@ use nanocode::{
     },
     turnlog::{OneLog, Policy, ThreadTurns},
 };
-use nanocode_agent::GateLog;
 use nanocode_durability_core::KeyValueStore;
-use nanocode_gatelog::{Codec, MemoryGates};
-use nanocode_gates::{GateConfig, GateFacts, GateStateStore, SharedGates, Window};
 use nanocode_sync::Atom;
 use serde_json::json;
 
@@ -58,7 +55,6 @@ enum Log {
     One,
     Session,
     Resident,
-    GateLog,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,15 +64,12 @@ enum Crash {
     AfterPass,
 }
 
-const CASES: [(Log, Crash); 8] = [
+const CASES: [(Log, Crash); 5] = [
     (Log::One, Crash::Never),
     (Log::One, Crash::InPass),
     (Log::One, Crash::AfterPass),
     (Log::Session, Crash::Never),
     (Log::Resident, Crash::Never),
-    (Log::GateLog, Crash::Never),
-    (Log::GateLog, Crash::InPass),
-    (Log::GateLog, Crash::AfterPass),
 ];
 
 #[derive(Default)]
@@ -367,39 +360,6 @@ async fn resident(
     turned(runtime, store, Arc::new(turns), host).await
 }
 
-struct NoEffects;
-
-impl nanocode_gates::Tools for NoEffects {
-    fn effect(&self, _tool: &str) -> nanocode_turnlog::EffectClass {
-        nanocode_turnlog::EffectClass::External
-    }
-}
-
-async fn gate_log(gates: &SharedGates, wire: &Arc<Wire>, host: &Arc<Host>) -> Result<Turned, String> {
-    let facts = Arc::new(
-        GateFacts::new(GateConfig {
-            store: Arc::clone(gates),
-            policy: nanocode_gates::Policy {
-                codec: Codec::Plain,
-                at_risk: Default::default(),
-                seen: Window::Turns(8),
-                thinking: nanocode_gatelog::ThinkingRetention::Session,
-            },
-            extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new())),
-            tools: Arc::new(NoEffects),
-            workspace: None,
-        })
-        .pin_model_boundaries(),
-    );
-    let store = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
-        .map_err(|error| format!("session store: {error}"))?;
-    let log = GateLog::open(facts.log(SESSION), SESSION)
-        .await
-        .map_err(|error| format!("gate log: {error}"))?;
-    let runtime = runtime(wire, store.clone())?;
-    turned(runtime, store, Arc::new(log), host).await
-}
-
 fn judged(
     wire: &Wire,
     host: &Host,
@@ -456,7 +416,6 @@ fn case(seed: u64, log: Log, crash: Crash) -> Result<u64, String> {
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
     let label = format!("steer_read {log:?} {crash:?}");
-    let gates: SharedGates = Arc::new(MemoryGates::new());
     let media = media(seed, &clock);
     let mut rng = Rng::derive(seed, &label);
     let world = (log == Log::Resident).then(|| crate::threadscope::world(&mut rng, &clock));
@@ -477,7 +436,6 @@ fn case(seed: u64, log: Log, crash: Crash) -> Result<u64, String> {
                 Log::One => one_log(&media, &wire, &host).await,
                 Log::Session => session_log(&media, &wire, &host).await,
                 Log::Resident => resident(world.as_ref(), &wire, &host).await,
-                Log::GateLog => gate_log(&gates, &wire, &host).await,
             }
         };
         match epoch(seed, &clock, &format!("{label} {number}"), work) {

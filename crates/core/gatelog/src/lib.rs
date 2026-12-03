@@ -32,7 +32,7 @@ pub use live::{GateMeta, LiveContext, LiveEntry, LiveError, Resume};
 pub use log::{LegacyTables, MigratedSession, Reclaimed, Retention};
 pub use memory::{Fault, MemoryGates, Meter, Reads};
 pub use shard::{Flushed, PackStore, ShardGates, ShardPolicy, Spilled};
-pub use sql::{Retire, SqlGates};
+pub use sql::SqlGates;
 pub use store::{
     CELLS_PREFIX, ChunkKey, ChunkSink, GateError, GateStore, Head, LegacyMigrator, LiveSink,
     Opened, RECORD_PREFIX, Resolution, Session, Tip, cells_key, check, record_key, resolve,
@@ -41,6 +41,6 @@ pub use wire::{
     Block, CHECK_BYTES, CHUNK_ENVELOPE, ChunkRef, ChunkRow, ClientId, Content, Decoded,
     ENTRY_HEADER_MAX, Encoded, Entry, GATE_ENVELOPE_MAX, HASH_BYTES, Hash, Header, ID_BYTES,
     InputClass, Kind, Outcome, Status, VARINT_MAX, ValueKind, WireError, chunk_body, decode,
-    decode_entries, encode, entries_body, open_snapshot, pack_chunks, put_entry, put_var,
+    decode_entries, encode, entries_body, kept_gates, open_snapshot, pack_chunks, put_entry, put_kept, put_var,
     seal_snapshot, session_key, unpack_chunks, var_len,
 };

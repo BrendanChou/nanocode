@@ -1375,6 +1375,7 @@ dependencies = [
  "nanocode-sandbox",
  "nanocode-scope",
  "nanocode-shell",
+ "nanocode-store-jsonl",
  "nanocode-store-sql",
  "nanocode-store-sqlite",
  "nanocode-subagents",

@@ -6,7 +6,8 @@ use nanocode_durability_core::StoreError;
 use crate::content::{At, ContentIndex};
 use crate::store::{ChunkKey, Head, LiveSink};
 use crate::wire::{
-    Block, ClientId, Content, Decoded, Entry, Hash, Header, Kind, WireError, decode,
+    Block, ClientId, Content, Decoded, Entry, Hash, Header, Kind, WireError, decode, kept_gates,
+    put_kept,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,6 +110,59 @@ impl LiveContext {
     #[must_use]
     pub const fn head(&self) -> Head {
         self.head
+    }
+
+    #[must_use]
+    pub fn kept(&self) -> Option<Vec<u8>> {
+        if let Some(names) = self.indexed.as_deref()
+            && self
+                .entries
+                .iter()
+                .any(|live| matches!(&live.entry, Entry::Tools(logged) if logged.as_slice() != names))
+        {
+            return None;
+        }
+        let mut gates = Vec::with_capacity(self.gates.len());
+        let mut rest = self.entries.as_slice();
+        for gate in &self.gates {
+            let count = rest.iter().take_while(|live| live.at.seq == gate.seq).count();
+            let (entries, after) = rest.split_at(count);
+            rest = after;
+            let header = Header {
+                kind: gate.kind,
+                epoch: gate.epoch,
+                seq: gate.seq,
+                turn: gate.turn,
+            };
+            gates.push((header, gate.compressed, entries.iter().map(|live| &live.entry).collect()));
+        }
+        if !rest.is_empty() {
+            return None;
+        }
+        assert_eq!(gates.len(), self.gates.len(), "every live gate is kept");
+        let mut out = Vec::new();
+        put_kept(&mut out, self.indexed.as_deref(), &gates);
+        Some(out)
+    }
+
+    pub fn from_kept(head: Head, bytes: &[u8]) -> Result<Self, LiveError> {
+        let (indexed, gates) = kept_gates(bytes)?;
+        let mut live = Self::new(head);
+        for decoded in gates {
+            live.apply(decoded)?;
+        }
+        let last = live.gates.last().map_or(0, |gate| gate.seq);
+        if last != head.last {
+            return Err(LiveError::Head { head, last });
+        }
+        live.head = head.deferring(live.compacted());
+        if let Some(names) = indexed {
+            live.retable(&names, |_, name, _| {
+                Err(format!("a kept live context's table lists no tool {name}"))
+            })?;
+        }
+        assert_eq!(live.head.last, head.last, "a kept live context ends at its head");
+        Ok(live)
     }
 
     pub fn claimed(&mut self, head: Head) {

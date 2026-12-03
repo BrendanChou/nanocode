@@ -287,6 +287,14 @@ impl NanoTools {
         self.runtime.control().begin_turn();
     }
 
+    pub async fn preempt_turn(&self) {
+        self.runtime.control().preempt_turn().await;
+    }
+
+    pub fn settle_preempt(&self) {
+        self.runtime.control().settle_preempt();
+    }
+
     pub async fn cancel_turn(&self) {
         self.runtime.control().cancel_turn().await;
     }

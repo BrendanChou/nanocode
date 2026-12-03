@@ -92,10 +92,13 @@ pub enum BackendFactsMutation {
     SnapshotUnchecked,
     ScratchOpenedEagerly,
     ResumeSchemaSorted,
+    WordSummaryTailUnread,
+    SnapshotRecordStale,
+    HistoryMirrorStale,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 38] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -131,6 +134,9 @@ impl BackendFactsMutation {
         Self::SnapshotUnchecked,
         Self::ScratchOpenedEagerly,
         Self::ResumeSchemaSorted,
+        Self::WordSummaryTailUnread,
+        Self::SnapshotRecordStale,
+        Self::HistoryMirrorStale,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -171,6 +177,9 @@ impl BackendFactsMutation {
             Self::SnapshotUnchecked => "snapshot_unchecked",
             Self::ScratchOpenedEagerly => "scratch_opened_eagerly",
             Self::ResumeSchemaSorted => "resume_schema_sorted",
+            Self::WordSummaryTailUnread => "word_summary_tail_unread",
+            Self::SnapshotRecordStale => "snapshot_record_stale",
+            Self::HistoryMirrorStale => "history_mirror_stale",
         }
     }
 
@@ -1108,6 +1117,18 @@ fn owned_mutation(mutation: BackendFactsMutation) {
         ),
         BackendFactsMutation::ResumeSchemaSorted => (
             nanocode::claude::sim::Mutation::ResumeSchemaSorted,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::WordSummaryTailUnread => (
+            nanocode::claude::sim::Mutation::WordSummaryTailUnread,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::SnapshotRecordStale => (
+            nanocode::claude::sim::Mutation::SnapshotRecordStale,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::HistoryMirrorStale => (
+            nanocode::claude::sim::Mutation::HistoryMirrorStale,
             nanocode_backend_codex::sim::Mutation::None,
         ),
         _ => (

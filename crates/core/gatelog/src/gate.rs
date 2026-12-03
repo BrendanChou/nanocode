@@ -10,7 +10,7 @@ use crate::sim::{self, Mutation};
 use crate::store::{Head, Session};
 use crate::wire::{
     Block, ChunkRow, ClientId, Content, Encoded, Entry, Hash, Header, ID_BYTES, InputClass, Kind,
-    Outcome, Status, ValueKind, WireError, decode, encode,
+    Outcome, Status, ValueKind, WireError, chunk_body, decode, encode,
 };
 
 machine! {
@@ -722,11 +722,26 @@ impl Writer {
             };
             if header != sending.gate.header {
                 let decoded = decode(self.session.key(), &sending.gate.bytes)?;
+                let compressed = match self.codec {
+                    Codec::Plain => None,
+                    Codec::Zstd { dictionary, .. } => Some(dictionary.id()),
+                };
+                let chunks = sending
+                    .gate
+                    .chunks
+                    .iter()
+                    .map(|row| {
+                        chunk_body(row, compressed).map(|body| ChunkRow {
+                            hash: row.hash,
+                            body,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
                 sending.gate = encode(
                     self.session.key(),
                     header,
                     &decoded.entries,
-                    sending.gate.chunks.clone(),
+                    chunks,
                     self.codec,
                 )?;
             }

@@ -340,8 +340,157 @@ impl Page {
     }
 }
 
+/// Each indexed section's row count and how many owners hold it, by its first row, in row order:
+/// 16 bytes a group, where a map spends about 40 on each of the thousands a long history holds.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Counts(Vec<(u64, u32, u32)>);
+
+impl Counts {
+    fn at(&self, row: u64) -> Result<usize, usize> {
+        self.0.binary_search_by_key(&row, |(first, _, _)| *first)
+    }
+
+    fn packed(row: u64, (rows, count): (u64, u64)) -> (u64, u32, u32) {
+        let narrow = |value: u64, what: &str| {
+            u32::try_from(value)
+                .unwrap_or_else(|_| panic!("group at row {row} holds {value} {what}, past u32"))
+        };
+        (row, narrow(rows, "rows"), narrow(count, "owners"))
+    }
+
+    const fn unpacked((row, rows, count): (u64, u32, u32)) -> (u64, (u64, u64)) {
+        (row, (rows as u64, count as u64))
+    }
+
+    pub(crate) fn get(&self, row: &u64) -> Option<(u64, u64)> {
+        self.at(*row).ok().map(|at| Self::unpacked(self.0[at]).1)
+    }
+
+    pub(crate) fn contains_key(&self, row: &u64) -> bool {
+        self.at(*row).is_ok()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn insert(&mut self, row: u64, group: (u64, u64)) {
+        let packed = Self::packed(row, group);
+        match self.at(row) {
+            Ok(at) => self.0[at] = packed,
+            Err(at) => self.0.insert(at, packed),
+        }
+    }
+
+    pub(crate) fn remove(&mut self, row: &u64) {
+        if let Ok(at) = self.at(*row) {
+            self.0.remove(at);
+        }
+    }
+
+    fn counted(&mut self, row: u64, rows: u64, owners: u64) {
+        let (rows, count) = self.get(&row).unwrap_or((rows, 0));
+        self.insert(row, (rows, count + owners));
+    }
+
+    pub(crate) fn range(
+        &self,
+        range: impl std::ops::RangeBounds<u64>,
+    ) -> impl DoubleEndedIterator<Item = (u64, (u64, u64))> + '_ {
+        let start = match range.start_bound() {
+            Bound::Included(row) => self.0.partition_point(|(first, _, _)| first < row),
+            Bound::Excluded(row) => self.0.partition_point(|(first, _, _)| first <= row),
+            Bound::Unbounded => 0,
+        };
+        let end = match range.end_bound() {
+            Bound::Included(row) => self.0.partition_point(|(first, _, _)| first <= row),
+            Bound::Excluded(row) => self.0.partition_point(|(first, _, _)| first < row),
+            Bound::Unbounded => self.0.len(),
+        };
+        self.0[start..end.max(start)]
+            .iter()
+            .map(|group| Self::unpacked(*group))
+    }
+}
+
+impl FromIterator<(u64, (u64, u64))> for Counts {
+    fn from_iter<I: IntoIterator<Item = (u64, (u64, u64))>>(groups: I) -> Self {
+        let mut packed = groups
+            .into_iter()
+            .map(|(row, group)| Self::packed(row, group))
+            .collect::<Vec<_>>();
+        packed.sort_by_key(|(row, _, _)| *row);
+        packed.dedup_by(|later, earlier| {
+            let same = later.0 == earlier.0;
+            if same {
+                *earlier = *later;
+            }
+            same
+        });
+        Self(packed)
+    }
+}
+
+/// The group counts a snapshot writes, as changes to the fold's own counts: a long history holds
+/// thousands of groups, and a snapshot changes a few of them, so planning never copies them all.
+/// A row maps to its new (rows, count), or to None when the snapshot drops it.
+#[derive(Debug)]
+pub(crate) struct GroupChanges(BTreeMap<u64, Option<(u64, u64)>>);
+
+impl GroupChanges {
+    /// The groups after these changes, within range, in row order.
+    pub(crate) fn within<'a>(
+        &'a self,
+        base: &'a Counts,
+        range: impl std::ops::RangeBounds<u64> + Clone,
+    ) -> impl Iterator<Item = (u64, (u64, u64))> + 'a {
+        let mut base = base.range(range.clone()).peekable();
+        let mut changes = self.0.range(range).peekable();
+        std::iter::from_fn(move || {
+            loop {
+                let next = match (base.peek(), changes.peek()) {
+                    (None, None) => return None,
+                    (Some(_), None) => base.next().map(|(row, group)| (row, Some(group))),
+                    (None, Some(_)) => changes.next().map(|(row, group)| (*row, *group)),
+                    (Some((ours, _)), Some((theirs, _))) => {
+                        if ours < *theirs {
+                            base.next().map(|(row, group)| (row, Some(group)))
+                        } else {
+                            if ours == *theirs {
+                                base.next();
+                            }
+                            changes.next().map(|(row, group)| (*row, *group))
+                        }
+                    }
+                };
+                if let Some((row, Some(group))) = next {
+                    return Some((row, group));
+                }
+            }
+        })
+    }
+
+    /// Whether these changes leave the groups as they are.
+    pub(crate) fn unchanged(&self, base: &Counts) -> bool {
+        self.0.iter().all(|(row, group)| base.get(row) == *group)
+    }
+
+    fn apply(self, base: &mut Counts) {
+        for (row, group) in self.0 {
+            match group {
+                Some(group) => {
+                    base.insert(row, group);
+                }
+                None => {
+                    base.remove(&row);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) struct Plan {
-    pub(crate) groups: BTreeMap<u64, (u64, u64)>,
+    pub(crate) groups: GroupChanges,
     pub(crate) kept: BTreeMap<String, Page>,
     pub(crate) pages: Vec<(String, Vec<Record>)>,
     pub(crate) superseded: Vec<std::ops::Range<u64>>,
@@ -861,7 +1010,7 @@ pub struct Fold {
     values: Values,
     filters: BTreeMap<u64, Box<[u64]>>,
     forgets: BTreeSet<String>,
-    groups: BTreeMap<u64, (u64, u64)>,
+    groups: Counts,
     holds: BTreeMap<String, Hold>,
     hot_bytes: usize,
     hot_fact_bytes: usize,
@@ -1278,7 +1427,6 @@ impl Fold {
                 Bound::Included(first),
                 end.map_or(Bound::Unbounded, Bound::Excluded),
             ))
-            .map(|(row, group)| (*row, *group))
             .collect()
     }
 
@@ -2183,7 +2331,7 @@ impl Fold {
         &self,
         interiors: &BTreeMap<String, Page>,
         pages: &BTreeMap<String, Page>,
-        (leaves, groups): (&BTreeMap<u64, Page>, &BTreeMap<u64, (u64, u64)>),
+        (leaves, groups): (&BTreeMap<u64, Page>, &GroupChanges),
     ) -> Option<Section> {
         let Some(Page::Loaded(section)) = self.root else {
             return None;
@@ -2197,7 +2345,7 @@ impl Fold {
                         first == other && page.section() == kept.section()
                     })
         };
-        (self.groups == *groups
+        (groups.unchanged(&self.groups)
             && self.leaves.len() == leaves.len()
             && self
                 .leaves
@@ -2738,7 +2886,7 @@ impl Fold {
             let rows = self
                 .groups
                 .range(within.clone())
-                .map(|(row, _)| *row)
+                .map(|(row, _)| row)
                 .collect::<Vec<_>>();
             for row in rows {
                 self.groups.remove(&row);
@@ -3087,8 +3235,8 @@ impl Fold {
                 "a snapshot recounts sections of group leaf {first} before it is loaded"
             )));
         }
-        let mut refs = self.groups.clone();
-        refs.extend(&self.placed);
+        let mut refs = BTreeMap::new();
+        refs.extend(self.placed.iter().map(|(row, group)| (*row, Some(*group))));
         for (owner, entry) in written {
             let Some(old) = self.entry(owner) else {
                 continue;
@@ -3100,7 +3248,10 @@ impl Fold {
                 continue;
             }
             for section in &old.sections {
-                let Some((_, count)) = refs.get_mut(&section.row) else {
+                let counted = refs
+                    .entry(section.row)
+                    .or_insert_with(|| self.groups.get(&section.row));
+                let Some((_, count)) = counted else {
                     return Err(invalid(format!(
                         "owner {owner} holds section {} that no group counts",
                         section.row
@@ -3112,12 +3263,13 @@ impl Fold {
             }
         }
         for (section, count) in groups {
-            refs.insert(section.row, (section.rows, *count));
+            refs.insert(section.row, Some((section.rows, *count)));
         }
+        let mut refs = GroupChanges(refs);
         let living: BTreeSet<u64> = refs
-            .iter()
+            .within(&self.groups, ..)
             .filter(|(_, (_, count))| *count > 0)
-            .filter_map(|(row, _)| self.chains.get(row).copied())
+            .filter_map(|(row, _)| self.chains.get(&row).copied())
             .collect();
         let alive = |row: &u64| {
             !crate::sim::mutated(crate::sim::Mutation::ChainMemberDropped)
@@ -3128,14 +3280,15 @@ impl Fold {
         };
         let mut superseded = Vec::new();
         let mut dropped = BTreeSet::new();
-        refs.retain(|row, (rows, count)| {
-            let kept = *count > 0 || alive(row);
-            if !kept {
-                superseded.push(*row..*row + *rows);
-                dropped.insert(*row);
+        for (row, (rows, count)) in refs.within(&self.groups, ..) {
+            if count == 0 && !alive(&row) {
+                superseded.push(row..row + rows);
+                dropped.insert(row);
             }
-            kept
-        });
+        }
+        for row in &dropped {
+            refs.0.insert(*row, None);
+        }
         for row in &dropped {
             if let Some(keyframe) = self.chains.get(row) {
                 assert!(
@@ -3144,9 +3297,9 @@ impl Fold {
                 );
             }
         }
-        for (row, (_, count)) in &refs {
-            if let Some(keyframe) = self.chains.get(row)
-                && *count == 0
+        for (row, (_, count)) in refs.within(&self.groups, ..) {
+            if let Some(keyframe) = self.chains.get(&row)
+                && count == 0
             {
                 assert!(
                     living.contains(keyframe),
@@ -3279,7 +3432,7 @@ impl Fold {
         &mut self,
         written: BTreeMap<String, Option<Entry>>,
         (interiors, pages): (BTreeMap<String, Page>, BTreeMap<String, Page>),
-        (leaves, groups): (BTreeMap<u64, Page>, BTreeMap<u64, (u64, u64)>),
+        (leaves, groups): (BTreeMap<u64, Page>, GroupChanges),
         root: Option<Section>,
     ) {
         self.interiors = interiors;
@@ -3310,7 +3463,7 @@ impl Fold {
             })
             .collect::<BTreeSet<_>>();
         self.filters.retain(|row, _| cold.contains(row));
-        self.groups = groups;
+        groups.apply(&mut self.groups);
         self.root = root.map(Page::Loaded);
         assert!(
             self.shelved.is_empty(),
@@ -3408,7 +3561,10 @@ impl Fold {
             if first != keyframe {
                 continue;
             }
-            let (rows, _) = self.groups.get(&row).or_else(|| self.placed.get(&row))?;
+            let (rows, _) = self
+                .groups
+                .get(&row)
+                .or_else(|| self.placed.get(&row).copied())?;
             links.push(row..row + rows);
         }
         links.push(section.row..section.row + section.rows);
@@ -3420,12 +3576,24 @@ impl Fold {
         (links.first().map(|link| link.start) == Some(keyframe)).then_some(links)
     }
 
-    pub(crate) fn chains_of(&self, groups: &BTreeMap<u64, (u64, u64)>) -> Vec<(u64, u64)> {
+    pub(crate) fn chains_of(&self, groups: &GroupChanges) -> Vec<(u64, u64)> {
         self.chains
             .iter()
-            .filter(|(row, _)| groups.contains_key(row))
+            .filter(|(row, _)| match groups.0.get(row) {
+                Some(group) => group.is_some(),
+                None => self.groups.contains_key(row),
+            })
             .map(|(&row, &keyframe)| (row, keyframe))
             .collect()
+    }
+
+    /// The groups a snapshot's planned changes leave, within range, in row order.
+    pub(crate) fn planned_groups<'a>(
+        &'a self,
+        groups: &'a GroupChanges,
+        range: impl std::ops::RangeBounds<u64> + Clone + 'a,
+    ) -> impl Iterator<Item = (u64, (u64, u64))> + 'a {
+        groups.within(&self.groups, range)
     }
 
     fn placed_in_tail(
@@ -4202,7 +4370,7 @@ impl Fold {
             .map(|key| key.len() + size_of::<Page>())
             .sum::<usize>();
         let chains = self.chains.len() * size_of::<(u64, u64)>();
-        let groups = self.groups.len() * size_of::<(u64, (u64, u64))>();
+        let groups = self.groups.len() * size_of::<(u64, u32, u32)>();
         let retired = self.retired.len() * size_of::<(u128, Retired)>();
         let facts = self.facts.capacity() * size_of::<StoredFact>();
         let shelved = self
@@ -6065,7 +6233,7 @@ impl Fold {
                     row: *row,
                     rows: *rows,
                 };
-                self.groups.entry(*row).or_insert((*rows, 0)).1 += owners.len() as u64;
+                self.groups.counted(*row, *rows, owners.len() as u64);
                 for (owner, checkpoint) in owners {
                     if let Owner::Cold { entry, .. } = self
                         .owners

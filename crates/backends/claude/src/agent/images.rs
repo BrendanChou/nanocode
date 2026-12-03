@@ -215,7 +215,7 @@ pub(super) fn evict_images_cached(
     window: ImageWindow,
     mut messages: Vec<HistoryMessage>,
     cache: Option<&crate::WireCache>,
-) -> (Vec<HistoryMessage>, [Option<usize>; 2]) {
+) -> (Vec<HistoryMessage>, [Option<usize>; 2], usize) {
     let mut counted = cache
         .and_then(crate::WireCache::images_cache)
         .unwrap_or_default();
@@ -270,7 +270,7 @@ pub(super) fn evict_images_cached(
     if let Some(cache) = cache {
         cache.keep_images(counted);
     }
-    (messages, kept)
+    (messages, kept, total)
 }
 
 pub(super) async fn inline_images(

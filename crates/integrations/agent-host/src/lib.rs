@@ -29,6 +29,13 @@ mod gate_migrate;
 #[cfg(not(target_family = "wasm"))]
 pub use gate_migrate::{Migrated, migrate_sessions};
 #[cfg(not(target_family = "wasm"))]
+mod journal_migrate;
+#[cfg(not(target_family = "wasm"))]
+#[doc(hidden)]
+pub mod sim;
+#[cfg(not(target_family = "wasm"))]
+pub use journal_migrate::migrate_journal;
+#[cfg(not(target_family = "wasm"))]
 mod gate_sessions;
 #[cfg(not(target_family = "wasm"))]
 pub use gate_sessions::{

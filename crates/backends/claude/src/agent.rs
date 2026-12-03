@@ -3136,7 +3136,7 @@ struct Conversation {
     code_calls_omitted_rounds: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     code_call_pages: Option<CodeCallPages>,
-    messages: Vec<HistoryMessage>,
+    messages: history::History,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     compacted: Vec<HistoryMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3200,15 +3200,21 @@ impl Conversation {
         self.rounds_since_compaction = self.rounds_since_compaction.saturating_add(1);
     }
 
-    fn packed_messages(&self) -> Vec<HistoryMessage> {
-        let mut messages = Vec::new();
-        if !self.summary.is_empty() {
+    fn packed_messages(&self) -> history::History {
+        self.packed_into(history::History::default())
+    }
+
+    fn packed_into(&self, mut messages: history::History) -> history::History {
+        if self.summary.is_empty() {
+            messages.refill(&self.messages);
+        } else {
+            messages.clear();
             messages.push(HistoryMessage::from(Message::text(
                 Role::User,
                 format!("{COMPACT_CONTINUED}\n\n{}", self.summary),
             )));
+            messages.extend(self.messages.iter().cloned());
         }
-        messages.extend(self.messages.iter().cloned());
         if !self.summary.is_empty() {
             history::strip_thinking(&mut messages);
         }
@@ -3323,12 +3329,91 @@ fn wire_messages(
     suffix: &[HistoryMessage],
     effort_updates: bool,
 ) -> Vec<HistoryMessage> {
-    let mut sent = messages
-        .iter()
-        .chain(suffix)
-        .filter(|message| effort_updates || !message.is_effort_update())
-        .map(separated_result_companions)
-        .collect::<Vec<_>>();
+    let mut sent = Vec::new();
+    wire_messages_into(
+        &mut sent,
+        messages,
+        suffix,
+        effort_updates,
+        &mut WireTraits::default(),
+    );
+    sent
+}
+
+#[derive(Default)]
+struct WireTraits {
+    ids: Vec<u64>,
+    traits: Vec<u8>,
+}
+
+impl WireTraits {
+    const EFFORT_UPDATE: u8 = 1;
+    const COMPANIONS: u8 = 2;
+    const CHANGES: u8 = 4;
+
+    fn of(message: &HistoryMessage) -> u8 {
+        let effort = message.is_effort_update();
+        let mut traits = 0;
+        if effort {
+            traits |= Self::EFFORT_UPDATE;
+        }
+        if message.has_companions(has_result_companions) {
+            traits |= Self::COMPANIONS;
+        }
+        if message.role() == Role::System && !effort {
+            traits |= Self::CHANGES;
+        }
+        traits
+    }
+
+    fn read<'a>(&mut self, messages: impl Iterator<Item = &'a HistoryMessage> + Clone) -> &[u8] {
+        let known = self
+            .ids
+            .iter()
+            .zip(messages.clone())
+            .take_while(|(id, message)| **id == message.wire())
+            .count();
+        self.ids.truncate(known);
+        self.traits.truncate(known);
+        for message in messages.skip(known) {
+            self.ids.push(message.wire());
+            self.traits.push(Self::of(message));
+        }
+        assert_eq!(self.ids.len(), self.traits.len(), "each read message has its traits");
+        &self.traits
+    }
+}
+
+fn wire_messages_into(
+    sent: &mut Vec<HistoryMessage>,
+    messages: &[HistoryMessage],
+    suffix: &[HistoryMessage],
+    effort_updates: bool,
+    traits: &mut WireTraits,
+) {
+    let traits = traits.read(messages.iter().chain(suffix));
+    assert_eq!(traits.len(), messages.len() + suffix.len(), "every message has its traits");
+    let mut placed = 0;
+    let mut changes_any = false;
+    for (message, &traits) in messages.iter().chain(suffix).zip(traits) {
+        if !effort_updates && traits & WireTraits::EFFORT_UPDATE != 0 {
+            continue;
+        }
+        changes_any |= traits & WireTraits::CHANGES != 0;
+        let separated = (traits & WireTraits::COMPANIONS != 0)
+            .then(|| separated_result_companions(message));
+        let message = separated.as_ref().unwrap_or(message);
+        match sent.get_mut(placed) {
+            Some(slot) => slot.clone_from(message),
+            None => sent.push(message.clone()),
+        }
+        placed += 1;
+    }
+    sent.truncate(placed);
+    assert_eq!(sent.len(), placed, "the wire list holds each placed message");
+    if !changes_any {
+        return;
+    }
     let changes =
         |message: &HistoryMessage| message.role() == Role::System && !message.is_effort_update();
     for index in (0..sent.len().saturating_sub(1)).rev() {
@@ -3338,7 +3423,6 @@ fn wire_messages(
             at += 1;
         }
     }
-    sent
 }
 
 fn has_result_companions(message: &Message) -> bool {
@@ -3829,13 +3913,20 @@ struct State {
     persistence_ready: Notify,
     paging: Slot<durable::Paging>,
     words: Slot<history::Words>,
+    facts_held: std::sync::atomic::AtomicUsize,
+    wire_sent: Slot<Vec<Arc<Vec<HistoryMessage>>>>,
+    wire_traits: Slot<WireTraits>,
     held: Slot<durable::Cursor>,
+    held_lists: Slot<(history::History, history::History)>,
+    round_lists: Slot<history::History>,
     held_response: Slot<durable::HeldResponse>,
     memory_budget: Option<nanocode_sync::Budget>,
 
     round_boundary: Atom<Arc<Snapshot>>,
+    boundary_spare: Slot<Arc<Snapshot>>,
 
-    side_view: Atom<Option<Arc<[HistoryMessage]>>>,
+    side_view: Atom<Option<Arc<history::History>>>,
+    side_spare: Slot<Arc<history::History>>,
     side_request: Atom<Option<Arc<side::SideRequest>>>,
 
     kept: Atom<Option<Arc<keep::KeptRequest>>>,
@@ -4080,6 +4171,8 @@ impl Drop for AttemptGuard {
     }
 }
 impl State {
+    const WIRE_LISTS_KEPT: usize = 2;
+
     fn session(&self) -> &crate::session::Session {
         self.session.get_or_init(|| {
             crate::session::Session::spawn().expect("a session lane starts on a Tokio runtime")
@@ -4655,7 +4748,9 @@ impl State {
 
     fn publish_boundary(&self, snapshot: Snapshot) -> Arc<Snapshot> {
         let snapshot = Arc::new(snapshot);
-        self.round_boundary.set(Arc::clone(&snapshot));
+        if let Ok(previous) = Arc::try_unwrap(self.round_boundary.set(Arc::clone(&snapshot))) {
+            drop(self.boundary_spare.put(previous));
+        }
         self.boundary_stale.store(false, Ordering::SeqCst);
         snapshot
     }
@@ -4912,7 +5007,7 @@ fn push_user_continuation(pending: &mut Vec<HistoryMessage>, text: &str) {
     }
 }
 
-fn drop_cut_thinking(pending: &mut Vec<HistoryMessage>) {
+fn drop_cut_thinking(pending: &mut history::History) {
     let mut end = pending.len();
     while end >= 2
         && pending[end - 2].role() == Role::Assistant
@@ -5473,8 +5568,35 @@ impl State {
         }))
     }
 
-    async fn publish_round_boundary(&self, conversation: &Conversation) -> Option<Arc<Snapshot>> {
-        match self.snapshot(conversation).await {
+    async fn boundary_snapshot(
+        &self,
+        conversation: &mut Conversation,
+        messages: Option<&history::History>,
+    ) -> Result<Snapshot> {
+        let mut recycled = self
+            .boundary_spare
+            .take()
+            .and_then(|spare| Arc::try_unwrap(spare).ok())
+            .map(|spare| spare.conversation.messages)
+            .unwrap_or_default();
+        let committed = std::mem::take(&mut conversation.messages);
+        let snapshot = self.snapshot(conversation).await;
+        conversation.messages = committed;
+        let mut snapshot = snapshot?;
+        assert!(
+            snapshot.conversation.messages.is_empty(),
+            "a boundary snapshot copies its messages once"
+        );
+        recycled.refill(messages.unwrap_or(&conversation.messages));
+        snapshot.conversation.messages = recycled;
+        Ok(snapshot)
+    }
+
+    async fn publish_round_boundary(
+        &self,
+        conversation: &mut Conversation,
+    ) -> Option<Arc<Snapshot>> {
+        match self.boundary_snapshot(conversation, None).await {
             Ok(boundary) => Some(self.publish_boundary(boundary)),
             Err(_) => {
                 self.boundary_stale.store(true, Ordering::SeqCst);
@@ -5836,7 +5958,11 @@ impl State {
         suffix: &[HistoryMessage],
         effort_updates: bool,
     ) -> Result<(Vec<HistoryMessage>, [Option<usize>; 2])> {
-        let (mut sent, floors) = self.cleared(wire_messages(messages, suffix, effort_updates));
+        let mut sent = self.wire_scratch();
+        let mut traits = self.wire_traits.take().unwrap_or_default();
+        wire_messages_into(&mut sent, messages, suffix, effort_updates, &mut traits);
+        self.wire_traits.put(traits);
+        let (mut sent, floors) = self.cleared(sent);
         let uncleared = sent
             .iter()
             .enumerate()
@@ -5860,6 +5986,28 @@ impl State {
         }
         Ok((sent, floors))
     }
+    fn wire_scratch(&self) -> Vec<HistoryMessage> {
+        let mut kept = self.wire_sent.take().unwrap_or_default();
+        let scratch = kept
+            .iter()
+            .position(|sent| Arc::strong_count(sent) == 1)
+            .map(|at| kept.swap_remove(at))
+            .and_then(|sent| Arc::try_unwrap(sent).ok())
+            .unwrap_or_default();
+        self.wire_sent.put(kept);
+        scratch
+    }
+
+    fn recycle_wire(&self, sent: &Arc<Vec<HistoryMessage>>) {
+        let mut kept = self.wire_sent.take().unwrap_or_default();
+        kept.push(Arc::clone(sent));
+        if kept.len() > Self::WIRE_LISTS_KEPT {
+            drop(kept.remove(0));
+        }
+        assert!(kept.len() <= Self::WIRE_LISTS_KEPT, "the wire keeps its latest lists");
+        self.wire_sent.put(kept);
+    }
+
     fn cleared(&self, messages: Vec<HistoryMessage>) -> (Vec<HistoryMessage>, [Option<usize>; 2]) {
         self.render_policy()
             .cleared(messages, Some(&self.wire_cache))
@@ -6475,11 +6623,17 @@ impl State {
         let mut seen = self.words.take().unwrap_or_default();
         let mentioned = seen.mentioned(messages) & bits != 0;
         self.words.put(seen);
+        let verified = crate::sim::word_summaries_verified();
+        let missed = (cfg!(debug_assertions) || verified)
+            && !mentioned
+            && messages
+                .iter()
+                .any(|message| words.iter().any(|word| message.mentions(word)));
+        if missed && verified {
+            crate::sim::word_summary_missed();
+        }
         debug_assert!(
-            mentioned
-                || !messages
-                    .iter()
-                    .any(|message| words.iter().any(|word| message.mentions(word))),
+            !missed || verified,
             "the history's word summary misses a mention"
         );
         mentioned
@@ -6611,7 +6765,7 @@ impl State {
         &self,
         request: &BackendPrompt,
         cursor: &mut Cursor,
-        pending: &mut Vec<HistoryMessage>,
+        pending: &mut history::History,
         replaying_boundary: bool,
     ) -> Result<bool> {
         let boundary = cursor.index.saturating_add(cursor.model_step_offset);
@@ -6658,7 +6812,7 @@ impl State {
         Ok(())
     }
 
-    fn read_steers(cursor: &mut Cursor, pending: &mut Vec<HistoryMessage>, steered: Steered) {
+    fn read_steers(cursor: &mut Cursor, pending: &mut history::History, steered: Steered) {
         cursor.instruction_revision = steered.revision;
         cursor.steers = cursor.steers.max(steered.through);
         pending.extend(steered.messages);

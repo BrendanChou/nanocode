@@ -106,6 +106,7 @@ pub enum Mutation {
     UnindexedInteriorsUnloaded,
     EstimatePerCommitPages,
     EstimatedDeclinesUnmeasured,
+    EstimatedDeclineMeasuredOnce,
     FactsUnsealed,
     DeclineKeepsCommitSize,
     EvictOmitsBaseHeld,
@@ -114,7 +115,9 @@ pub enum Mutation {
     BlobRunsSkipped,
     RecordOwnersSought,
     SealedFactsHeld,
+    SealedFactsLate,
     SealedTierKept,
+    HeldChainsUnbounded,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

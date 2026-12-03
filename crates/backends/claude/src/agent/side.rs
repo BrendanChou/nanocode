@@ -142,8 +142,34 @@ impl State {
         Ok(claude_transcript(&snapshot.conversation.packed_messages()))
     }
 
-    pub(super) fn publish_side_view(&self, messages: Option<Arc<[HistoryMessage]>>) {
-        self.side_view.set(messages);
+    pub(super) fn clear_side_view(&self) {
+        self.keep_side_spare(self.side_view.set(None));
+    }
+
+    pub(super) fn publish_side_view(
+        &self,
+        pending: &super::history::History,
+        assistant: Option<&HistoryMessage>,
+    ) {
+        let mut view = self
+            .side_spare
+            .take()
+            .and_then(|spare| Arc::try_unwrap(spare).ok())
+            .unwrap_or_default();
+        view.refill(pending);
+        view.extend(assistant.cloned());
+        assert_eq!(
+            view.len(),
+            pending.len() + usize::from(assistant.is_some()),
+            "a side view holds the pending history and the answer"
+        );
+        self.keep_side_spare(self.side_view.set(Some(Arc::new(view))));
+    }
+
+    fn keep_side_spare(&self, previous: Arc<Option<Arc<super::history::History>>>) {
+        if let Some(view) = Arc::try_unwrap(previous).ok().flatten() {
+            drop(self.side_spare.put(view));
+        }
     }
 
     pub(super) fn publish_side_request(
@@ -182,7 +208,7 @@ impl State {
         if let Some(Some(messages)) = live {
             return Ok(messages.to_vec());
         }
-        Ok(self.latest_boundary().await?.conversation.packed_messages())
+        Ok(self.latest_boundary().await?.conversation.packed_messages().into_vec())
     }
 }
 
