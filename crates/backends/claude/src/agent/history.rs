@@ -33,6 +33,7 @@ const COMPANIONS: u8 = 8;
 const STORED: u8 = 16;
 const WIRE_CLEARED: u8 = 32;
 const INDEXED_AT_RECORD: u8 = 64;
+const HOLD_REFUSED: u8 = 128;
 const IMAGES_UNKNOWN: u32 = u32::MAX;
 
 enum Content {
@@ -783,7 +784,7 @@ impl HistoryMessage {
     }
 
     pub(super) fn hold_indexed(&self) {
-        if self.has_cleared_bit() {
+        if self.has_cleared_bit() || self.0.flags.load(Ordering::Acquire) & HOLD_REFUSED != 0 {
             return;
         }
         let Some(content) = self.0.content() else {
@@ -795,7 +796,11 @@ impl HistoryMessage {
         let Ok(owner) = record.shared_json() else {
             return;
         };
+        let refused = || {
+            self.0.flags.fetch_or(HOLD_REFUSED, Ordering::AcqRel);
+        };
         if RESIDENT.iter().any(|word| owner.contains(word)) {
+            refused();
             return;
         }
         let Some(stored) = index
@@ -803,6 +808,7 @@ impl HistoryMessage {
             .cloned()
             .or_else(|| self.0.indexed(record, &self.0.typed()))
         else {
+            refused();
             return;
         };
         let held = Stored {
@@ -1211,6 +1217,16 @@ impl WireMessage for HistoryMessage {
         if self.is_cleared() {
             if let (false, Some(form)) = (subscription, self.cleared_form()) {
                 return Ok(Encoded::Owned(crate::spliced(&form.owner, &form.splices)));
+            }
+            if !subscription
+                && let Some(content) = self.0.content()
+                && let Some(stored) = content.stored()
+                && stored.loaded.is_some()
+            {
+                return Ok(match &stored.paged {
+                    Some(paged) => Encoded::Shared(Arc::clone(paged)),
+                    None => Encoded::Owned(crate::spliced(&stored.owner(), &stored.splices)),
+                });
             }
             let typed = self.typed();
             return match subscription {
