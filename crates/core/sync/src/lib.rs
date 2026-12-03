@@ -476,9 +476,11 @@ impl<S: 'static> Actor<S> {
         Ok(Self { jobs })
     }
 
-    async fn serve(mut state: S, mut jobs: mpsc::UnboundedReceiver<Job<S>>) {
-        while let Some(job) = jobs.recv().await {
-            job(&mut state).await;
+    fn serve(mut state: S, mut jobs: mpsc::UnboundedReceiver<Job<S>>) -> impl Future<Output = ()> {
+        async move {
+            while let Some(job) = jobs.recv().await {
+                job(&mut state).await;
+            }
         }
     }
 

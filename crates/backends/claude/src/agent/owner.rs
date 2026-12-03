@@ -16,9 +16,11 @@ pub(super) struct Owner<S> {
     jobs: mpsc::UnboundedSender<Job<S>>,
 }
 
-async fn serve<S>(mut state: S, mut jobs: mpsc::UnboundedReceiver<Job<S>>) {
-    while let Some(job) = jobs.recv().await {
-        job(&mut state).await;
+fn serve<S>(mut state: S, mut jobs: mpsc::UnboundedReceiver<Job<S>>) -> impl Future<Output = ()> {
+    async move {
+        while let Some(job) = jobs.recv().await {
+            job(&mut state).await;
+        }
     }
 }
 
