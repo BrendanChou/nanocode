@@ -427,9 +427,14 @@ async fn migrated(bytes: &[u8]) -> Result<(), String> {
         gates = written?;
         let (_, tabled) = read?;
         let named = named?;
-        if released && named != intents {
+        if named != intents {
             return Err(format!(
-                "the migrated claude session reads its tool uses as {named:?} under a reordered tool list, not {intents:?}"
+                "the migrated claude session reads its tool uses as {named:?} under a reordered tool list, not {intents:?}, at gate record version {}",
+                if released {
+                    nanocode_gatelog::formats::VERSION
+                } else {
+                    nanocode_gatelog::formats::DEFAULT_VERSION
+                }
             ));
         }
         if released != (tabled > 0) {

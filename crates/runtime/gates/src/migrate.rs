@@ -13,7 +13,7 @@ use nanocode_turnlog::legacy_read::SqlLog;
 use serde_json::value::RawValue;
 
 use crate::extract::Messages;
-use crate::{Extract, Extracted, GateConfig, GateFactLog, Intended, Policy, Tools, Window};
+use crate::{Extract, Extracted, GateConfig, GateFactLog, Intended, Policy, Tools, Used, Window};
 
 struct MigrationExtract(Messages);
 
@@ -28,6 +28,10 @@ impl Extract for MigrationExtract {
 
     fn intended(&self, blocks: &[nanocode_gatelog::Block], block: usize) -> Option<Intended> {
         self.0.intended(blocks, block)
+    }
+
+    fn native(&self, blocks: &[nanocode_gatelog::Block], block: usize) -> Option<Used> {
+        self.0.native(blocks, block)
     }
 
     fn tools(&self) -> Option<&[String]> {
@@ -66,7 +70,13 @@ pub async fn migrate_facts(
     session_id: &str,
     tools: Arc<dyn Tools>,
 ) -> Result<Migrated, StoreError> {
-    let tools_list = tool_names(&facts);
+    let tabled = nanocode_gatelog::formats::writable() >= nanocode_gatelog::formats::VERSION
+        || crate::sim::mutated(crate::sim::Mutation::MigrateToolsIndexed);
+    let tools_list = if tabled {
+        tool_names(&facts)
+    } else {
+        Vec::new()
+    };
     let extract: Arc<dyn Extract> = Arc::new(MigrationExtract(Messages::new(tools_list)));
 
     let config = GateConfig {

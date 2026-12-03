@@ -636,6 +636,7 @@ default_table='
 1 canary_formats_writes_unreleased_format canary:8 --scenario formats --mutation writes_unreleased_format
 1 canary_formats_claude_format_unreleased_default canary:8 --scenario formats --mutation claude_format_unreleased_default
 1 canary_formats_migrate_gates_from_ack canary:8 --scenario formats --mutation migrate_gates_from_ack
+1 canary_formats_migrate_tools_indexed canary:8 --scenario formats --mutation migrate_tools_indexed
 1 canary_formats_migrate_tool_table_dropped canary:8 --scenario formats --mutation migrate_tool_table_dropped
 1 canary_formats_migrate_tool_table_ungated canary:8 --scenario formats --mutation migrate_tool_table_ungated
 1 canary_formats_migrate_record_first canary:8 --scenario formats --mutation migrate_record_first
