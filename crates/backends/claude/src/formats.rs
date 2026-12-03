@@ -16,7 +16,7 @@ const RELEASES: [(u8, Option<&str>); 4] = [
     (1, Some("build-db12e71")),
     (CODE_CALL_PAGES, Some("build-eebf5b4")),
     (INDEXED_FOLD, Some("build-432b8bf")),
-    (SHARED_TOOL_INPUT, None),
+    (SHARED_TOOL_INPUT, Some("build-17df3d7")),
 ];
 
 #[must_use]

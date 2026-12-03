@@ -42,14 +42,16 @@ fn failed(error: impl std::fmt::Display) -> String {
 }
 
 /// How the writer runs to write a version: 1 is the default writer; 2 releases the newer
-/// formats (code call pages); 3 adds a memory budget, under which the writer indexes its fold.
-/// The mock model calls a direct tool, never Code Mode, so 2 writes no code call pages and its
-/// fixture holds the same bytes as 1.
+/// formats (code call pages); 3 adds a memory budget, under which the writer indexes its fold;
+/// 4 is 3 with tool steps begun from their recorded input bytes. Releasing writes the newest
+/// format, so 2 and 3 were written before 4 existed and are only ever read now: their fixtures
+/// are frozen. The mock model calls a direct tool, never Code Mode, so 2 writes no code call
+/// pages and its fixture holds the same bytes as 1.
 pub(super) fn writer(version: &str) -> Result<(bool, bool), String> {
     match version {
         "1" => Ok((false, false)),
         "2" => Ok((true, false)),
-        "3" => Ok((true, true)),
+        "3" | "4" => Ok((true, true)),
         other => Err(format!("no writer writes claude_state {other}")),
     }
 }

@@ -1,0 +1,31 @@
+facts 25
+decisions message
+code round toolu_golden0r0 calls 3 2ef697f2ac24f47a926036d0ba635b21a59d24de7a1267e2b1fc4ab44ff57b8c
+code round toolu_golden1r0 calls 3 8ef626a71f3bd09e651dc33156757a1b8d1ea557e774e6f205c81fd631b217e5
+code round toolu_golden2r0 calls 3 f6f06abf42646be9ebad6ba960900f79a315f2882fe4294df65834ccf37b5566
+code round toolu_golden3r0 calls 3 b9d244b20d327c5aad01f357099deab48fc54091ec2e45a3ba74f5dedd268e58
+code round toolu_golden4r0 calls 3 c37adbf64f78181d7cd659c456911ee02cbdf339dc1f94e3c5d63aa4620eabd2
+code rounds 5 a5f124675b238a52f4db918428e2049d74b6340b059e3836c06adbb1b35dfb87
+requests 2
+message 0 user text
+message 1 assistant tool_use
+message 2 user tool_result
+message 3 assistant text
+message 4 user text
+message 5 assistant tool_use
+message 6 user tool_result
+message 7 assistant text
+message 8 user text
+message 9 assistant tool_use
+message 10 user tool_result
+message 11 assistant text
+message 12 user text
+message 13 assistant tool_use
+message 14 user tool_result
+message 15 assistant text
+message 16 user text
+message 17 assistant tool_use
+message 18 user tool_result
+message 19 assistant text
+message 20 user text
+messages 21 9bb0b01152e8c2ec2f1f36398eb22834e28ce5b1641c3f2821b6e1efca1993c8
