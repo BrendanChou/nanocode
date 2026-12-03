@@ -553,6 +553,7 @@ async fn turn(gates: Arc<MemoryGates>, wire: Wire) -> Result<String, String> {
         true => builder.upstream_context(),
         false => builder,
     };
+    let scratches = nanocode::claude::sim::scratch_opened();
     let (agent, _): (Agent, _) = builder
         .tools_factory(move |_| Ok(catalog(Arc::clone(&tooled), boarded.clone())))
         .durability(state)
@@ -560,6 +561,12 @@ async fn turn(gates: Arc<MemoryGates>, wire: Wire) -> Result<String, String> {
         .map_err(|error| error.to_string())?
         .build()
         .map_err(|error| error.to_string())?;
+    if nanocode::claude::sim::scratch_opened() != scratches {
+        return Err(
+            "claude_gates_scratch_eager: a facts-only session opened its scratch journal before its first turn"
+                .to_owned(),
+        );
+    }
     let turns: &[(&str, &str)] = match shared.between {
         true => &[(OPERATION, PROMPT), (NEXT_OPERATION, NEXT_PROMPT)],
         false => &[(OPERATION, PROMPT)],
