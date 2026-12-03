@@ -1264,6 +1264,11 @@ impl State {
 
     pub(super) fn retain_pending(&self, cursor: &mut Cursor, pending: &history::History) {
         if self.persists(cursor) {
+            if cursor.pending.is_empty()
+                && let Some(spare) = self.cursor_lists.take()
+            {
+                cursor.pending = spare;
+            }
             cursor.pending.refill(pending);
         }
     }

@@ -3919,6 +3919,7 @@ struct State {
     held: Slot<durable::Cursor>,
     held_lists: Slot<(history::History, history::History)>,
     round_lists: Slot<history::History>,
+    cursor_lists: Slot<history::History>,
     held_response: Slot<durable::HeldResponse>,
     memory_budget: Option<nanocode_sync::Budget>,
 
