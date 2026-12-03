@@ -2106,7 +2106,7 @@ impl ClaudeAuthUnavailable {
 
 #[derive(Clone)]
 enum ClientAuth {
-    ApiKey(String),
+    ApiKey(Arc<str>),
     Headers(nanocode_http::types::header::HeaderMap),
     Provider(Arc<dyn ClaudeAuthProvider>),
 }
@@ -2251,11 +2251,11 @@ enum HttpConnection {
 pub struct ClaudeClient {
     admission: Arc<admission::Admission>,
     http: HttpConnection,
-    endpoint: String,
+    endpoint: Arc<str>,
     auth: ClientAuth,
     subscription_compatibility: bool,
-    subscription_identity: SubscriptionIdentity,
-    subscription_session: String,
+    subscription_identity: Arc<SubscriptionIdentity>,
+    subscription_session: Arc<str>,
 
     subscription_cache_tail: bool,
     gzip_rejected: Arc<std::sync::atomic::AtomicBool>,
@@ -2308,11 +2308,11 @@ impl ClaudeClient {
         Self {
             admission: Arc::default(),
             http: HttpConnection::Client(http),
-            endpoint: endpoint.into(),
-            auth: ClientAuth::ApiKey(api_key.into()),
+            endpoint: Arc::from(endpoint.into()),
+            auth: ClientAuth::ApiKey(Arc::from(api_key.into())),
             subscription_compatibility: false,
-            subscription_identity: SubscriptionIdentity::default(),
-            subscription_session: nanocode_platform::uuid_v4().to_string(),
+            subscription_identity: Arc::default(),
+            subscription_session: Arc::from(nanocode_platform::uuid_v4().to_string()),
             subscription_cache_tail: true,
             gzip_rejected: Arc::default(),
             http_layer: None,
@@ -2362,11 +2362,11 @@ impl ClaudeClient {
         Self {
             admission: Arc::default(),
             http: HttpConnection::Client(http),
-            endpoint: endpoint.into(),
+            endpoint: Arc::from(endpoint.into()),
             auth: ClientAuth::Headers(headers),
             subscription_compatibility: false,
-            subscription_identity: SubscriptionIdentity::default(),
-            subscription_session: nanocode_platform::uuid_v4().to_string(),
+            subscription_identity: Arc::default(),
+            subscription_session: Arc::from(nanocode_platform::uuid_v4().to_string()),
             subscription_cache_tail: true,
             gzip_rejected: Arc::default(),
             http_layer: None,
@@ -2382,11 +2382,11 @@ impl ClaudeClient {
         Self {
             admission: Arc::default(),
             http: HttpConnection::Client(http),
-            endpoint: endpoint.into(),
+            endpoint: Arc::from(endpoint.into()),
             auth: ClientAuth::Provider(provider),
             subscription_compatibility: false,
-            subscription_identity: SubscriptionIdentity::default(),
-            subscription_session: nanocode_platform::uuid_v4().to_string(),
+            subscription_identity: Arc::default(),
+            subscription_session: Arc::from(nanocode_platform::uuid_v4().to_string()),
             subscription_cache_tail: true,
             gzip_rejected: Arc::default(),
             http_layer: None,
@@ -2541,18 +2541,18 @@ impl ClaudeClient {
         if let Ok(version) = std::env::var("PI_AI_CLAUDE_CODE_VERSION")
             && !version.is_empty()
         {
-            self.subscription_identity.version = Some(version);
+            Arc::make_mut(&mut self.subscription_identity).version = Some(version);
         }
         self
     }
 
     pub fn with_subscription_identity(mut self, identity: SubscriptionIdentity) -> Self {
-        self.subscription_identity = identity;
+        self.subscription_identity = Arc::new(identity);
         self
     }
     #[must_use]
     pub fn with_install_id(mut self, install: impl Into<String>) -> Self {
-        self.subscription_identity.install_id = Some(install.into());
+        Arc::make_mut(&mut self.subscription_identity).install_id = Some(install.into());
         self
     }
     pub fn session_digest(&self) -> Option<SessionDigest> {
@@ -2560,17 +2560,17 @@ impl ClaudeClient {
     }
     #[doc(hidden)]
     pub fn bind_subscription_session(mut self, session: &str) -> Self {
-        self.subscription_session = session.to_owned();
+        self.subscription_session = Arc::from(session);
         self
     }
 
     #[doc(hidden)]
     pub fn freeze_wire_profile(&self, automatic_cache: bool) -> FrozenWireProfile {
-        let mut identity = self.subscription_identity.clone();
+        let mut identity = SubscriptionIdentity::clone(&self.subscription_identity);
         identity.version = Some(identity.version().to_owned());
         identity
             .install_id
-            .get_or_insert_with(|| self.subscription_session.clone());
+            .get_or_insert_with(|| self.subscription_session.to_string());
         if identity.platform.is_none() {
             identity.platform = Some(
                 if cfg!(target_os = "macos") {
@@ -2598,7 +2598,7 @@ impl ClaudeClient {
         FrozenWireProfile {
             enabled: self.subscription_compatibility,
             identity,
-            session: self.subscription_session.clone(),
+            session: self.subscription_session.to_string(),
 
             cache_tail: self.subscription_compatibility
                 && self.subscription_cache_tail
@@ -2612,8 +2612,8 @@ impl ClaudeClient {
         client.subscription_compatibility = profile.is_some_and(|p| p.enabled);
         client.subscription_cache_tail = profile.is_some_and(|p| p.cache_tail);
         if let Some(profile) = profile {
-            client.subscription_identity = profile.identity.clone();
-            client.subscription_session = profile.session.clone();
+            client.subscription_identity = Arc::new(profile.identity.clone());
+            client.subscription_session = Arc::from(profile.session.as_str());
         }
         client
     }
@@ -2825,7 +2825,7 @@ impl ClaudeClient {
             headers,
             wire,
             self.subscription_compatibility
-                .then_some(&self.subscription_identity),
+                .then_some(&*self.subscription_identity),
             &self.subscription_session,
             hedge,
         )

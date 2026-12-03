@@ -438,7 +438,10 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
     }
     let restore_span =
         nanocode_trace::info_span!(target: "nanocode", "claude.build.restore").entered();
-    let mut restored = builder.restored.unwrap_or_default();
+    let mut restored = builder
+        .restored
+        .map(|restored| *restored)
+        .unwrap_or_default();
     let summary_refused = restored.conversation.summary_refused;
     restored
         .developer_notices

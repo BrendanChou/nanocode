@@ -171,7 +171,7 @@ pub(super) fn fork(
             }
         }
         recipe.session_id = Some(child_id);
-        recipe.restored = Some(snapshot);
+        recipe.restored = Some(Box::new(snapshot));
         recipe.lineage = Some(lineage);
         recipe.conversation_id = Some(state.conversation_id.clone());
         state.initialize_child_workspace(&mut recipe)?;

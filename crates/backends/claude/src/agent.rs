@@ -966,7 +966,7 @@ pub struct ClaudeBuilder {
     upstream_context: bool,
     code_only: bool,
     policy: Option<Arc<dyn ClaudeExecutionPolicy>>,
-    restored: Option<Snapshot>,
+    restored: Option<Box<Snapshot>>,
     folded_route: Option<(String, Option<crate::Effort>)>,
     lineage: Option<Lineage>,
     conversation_id: Option<String>,
@@ -1192,7 +1192,7 @@ impl ClaudeBuilder {
             self.fast_mode = snapshot.fast_mode;
         }
         if let Some(restored) = restored {
-            self.restored = Some(restored);
+            self.restored = Some(Box::new(restored));
         }
         self.policy = Some(policy);
         Ok(self)
@@ -1296,7 +1296,7 @@ impl ClaudeBuilder {
         self.auto_compact_window_tokens = stored
             .auto_compact_window_tokens
             .or(self.auto_compact_window_tokens);
-        self.restored = Some(stored.snapshot.validated()?);
+        self.restored = Some(Box::new(stored.snapshot.validated()?));
         Ok(self)
     }
 
@@ -1887,7 +1887,7 @@ impl ClaudeBuilder {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn upstream_web(mut self) -> Self {
-        let side = web::Side {
+        let side = Arc::new(web::Side {
             client: self.claude.client.clone(),
             model: self.claude.model.clone(),
             max_tokens: self.max_tokens,
@@ -1895,7 +1895,7 @@ impl ClaudeBuilder {
                 effort: Some(effort),
                 format: None,
             }),
-        };
+        });
         for name in ["WebSearch", "WebFetch"] {
             let upstream = crate::upstream::tool_definition(name).expect("upstream web definition");
             let definition = ToolDefinition {
@@ -1906,9 +1906,9 @@ impl ClaudeBuilder {
                 defer_loading: false,
                 cache_control: None,
             };
-            let side = side.clone();
+            let side = Arc::clone(&side);
             self = self.tool_with_context(definition, move |input, invocation| {
-                let side = side.clone();
+                let side = Arc::clone(&side);
                 async move {
                     match name {
                         "WebSearch" => side.search(input, &invocation.session_id).await,
