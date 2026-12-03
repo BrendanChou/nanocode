@@ -56,6 +56,9 @@ default_table='
 2 turns_turnlog_twice pass --scenario turns --policy turnlog --twice
 2 turns_reference_calm pass --scenario turns --calm
 2 turns_turnlog_row_limit pass --scenario turns --policy turnlog --row-limit 1024
+8 turns_gatelog pass --scenario turns --policy gatelog
+2 turns_gatelog_twice pass --scenario turns --policy gatelog --twice
+2 turns_gatelog_calm pass --scenario turns --policy gatelog --calm
 8 runtime_memory pass --scenario runtime --store memory
 8 runtime_kv pass --scenario runtime --store kv
 2 runtime_memory_twice pass --scenario runtime --store memory --twice
@@ -104,6 +107,13 @@ default_table='
 1 canary_recovery_skips_clientless canary --scenario turns --mutation recovery_skips_clientless
 1 canary_tick_not_atomic canary --scenario turns --mutation tick_not_atomic
 1 canary_seal_skipped canary:250 --scenario turns --live-seqs floor --mutation seal_skipped
+1 canary_gatelog_durable_seq_before_commit canary --scenario turns --policy gatelog --mutation durable_seq_before_commit
+1 canary_gatelog_finish_before_row canary --scenario turns --policy gatelog --mutation finish_before_row
+1 canary_gatelog_gate_releases_early canary --scenario turns --policy gatelog --mutation gate_releases_early
+1 canary_gatelog_idempotent_reported_unknown canary --scenario turns --policy gatelog --mutation idempotent_reported_unknown
+1 canary_gatelog_recovery_skips_clientless canary --scenario turns --policy gatelog --mutation recovery_skips_clientless
+1 canary_gatelog_tick_not_atomic canary --scenario turns --policy gatelog --mutation tick_not_atomic
+1 canary_gatelog_seal_skipped canary:250 --scenario turns --policy gatelog --live-seqs floor --mutation seal_skipped
 1 canary_http_reuse_dirty canary:100 --scenario runtime --store kv --wire http --mutation http-reuse-dirty
 1 canary_http_no_read_timeout canary:200 --scenario runtime --store kv --wire http --mutation http-no-read-timeout
 1 canary_tool_result_twice canary:40 --scenario runtime --store kv --wire http --mutation tool-result-twice
@@ -323,6 +333,7 @@ default_table='
 1 canary_steer_carry_gates_native_result_dropped canary:16 --scenario steer_carry --mutation gates_native_result_dropped
 1 canary_steer_carry_gates_native_uses_unreconciled canary:16 --scenario steer_carry --mutation gates_native_uses_unreconciled
 1 canary_steer_carry_gates_tool_table_dropped canary:8 --scenario steer_carry --mutation gates_tool_table_dropped
+1 canary_steer_carry_gates_table_before_release canary:8 --scenario steer_carry --mutation gates_table_before_release
 1 canary_claude_facts_stale_fold_kept canary:16 --scenario steer_carry --mutation claude_facts_stale_fold_kept
 1 canary_claude_max_tokens_keeps_thinking canary:8 --scenario steer_carry --mutation claude_max_tokens_keeps_thinking
 1 canary_claude_context_edit_splits_pair canary:8 --scenario steer_carry --mutation claude_context_edit_splits_pair
@@ -733,6 +744,7 @@ default_table='
 1 canary_migrated_check_misses_formats canary:32 --scenario migrated --mutation check_misses_formats
 1 canary_migrated_prepare_migrates canary:32 --scenario migrated --mutation prepare_migrates
 1 canary_migrated_concurrent_skips_lock_timeout canary:32 --scenario migrated --mutation concurrent_skips_lock_timeout
+1 canary_migrated_read_serves_ahead canary:32 --scenario migrated --mutation read_serves_ahead
 4 kv_lease pass --scenario kv_lease
 1 kv_lease_twice pass --scenario kv_lease --twice
 1 canary_kv_lease_claim_steals_live canary:16 --scenario kv_lease --mutation claim_steals_live

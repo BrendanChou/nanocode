@@ -291,6 +291,7 @@ impl Params<'_> {
 enum Statement {
     Create,
     ReadFormat,
+    FormatAbsent,
     WriteFormat,
     Enrol,
     MoveRootSole,
@@ -313,6 +314,8 @@ impl Statement {
             Self::Create
         } else if sql.starts_with("SELECT CAST(version AS TEXT) FROM nanocode_formats") {
             Self::ReadFormat
+        } else if sql.starts_with("SELECT json(CASE WHEN EXISTS (SELECT 1 FROM nanocode_formats") {
+            Self::FormatAbsent
         } else if sql.starts_with("INSERT INTO nanocode_formats") {
             Self::WriteFormat
         } else if sql.starts_with("INSERT INTO mws_root") {
@@ -445,6 +448,10 @@ impl Tables {
                 .get(&params.text(0))
                 .map(|version| vec![vec![Cell::Text(version.clone())]])
                 .unwrap_or_default()),
+            Statement::FormatAbsent if self.formats.contains_key(&params.text(0)) => {
+                Err(StoreError::Backend("malformed JSON".to_owned()))
+            }
+            Statement::FormatAbsent => Ok(vec![vec![Cell::Text("null".to_owned())]]),
             Statement::WriteFormat => {
                 self.formats.insert(params.text(0), params.text(1));
                 Ok(Vec::new())

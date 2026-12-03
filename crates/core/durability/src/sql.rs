@@ -253,6 +253,7 @@ const CREATE_FORMATS: Dialects = [
     "CREATE TABLE IF NOT EXISTS nanocode_formats (component TEXT PRIMARY KEY, version INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS nanocode_formats (component TEXT PRIMARY KEY, version BIGINT NOT NULL)",
 ];
+const FORMAT_ABSENT_SQLITE: &str = "SELECT json(CASE WHEN EXISTS (SELECT 1 FROM nanocode_formats WHERE component = ?1) THEN 'the component has a format' ELSE 'null' END)";
 const READ_FORMAT: Dialects = [
     "SELECT CAST(version AS TEXT) FROM nanocode_formats WHERE component = ?1",
     "SELECT CAST(version AS TEXT) FROM nanocode_formats WHERE component = $1::text",
@@ -514,6 +515,22 @@ async fn migrate_once<H: Sql + ?Sized>(
             migrations
         };
     let dialect = host.dialect();
+    let known = u32::try_from(migrations.len()).unwrap_or(u32::MAX);
+    if dialect == SqlDialect::Sqlite {
+        if let Some(read) = read_current(host, component, known, probe).await? {
+            *probed = read;
+            return if then.is_empty() {
+                Ok(Vec::new())
+            } else {
+                schema_batch(host, then).await
+            };
+        }
+        if probe.is_empty()
+            && let Some(created) = create_fresh(host, component, migrations, then).await
+        {
+            return Ok(created);
+        }
+    }
     let check: Vec<_> = [
         statement(dialect, &CREATE_FORMATS, Vec::new()),
         statement(dialect, &READ_FORMAT, vec![component]),
@@ -521,7 +538,6 @@ async fn migrate_once<H: Sql + ?Sized>(
     .into_iter()
     .chain(probe.iter().cloned())
     .collect();
-    let known = u32::try_from(migrations.len()).unwrap_or(u32::MAX);
     let current = |results: &[Vec<SqlRow>]| -> Result<u64, StoreError> {
         Ok(match single(&results[1])? {
             Some(row) => counter(row, 0)?,
@@ -588,6 +604,90 @@ async fn migrate_once<H: Sql + ?Sized>(
         }
     }
     Ok(Vec::new())
+}
+
+async fn read_current<H: Sql + ?Sized>(
+    host: &H,
+    component: &'static str,
+    known: u32,
+    probe: &[SqlStatement<'_>],
+) -> Result<Option<Vec<Vec<SqlRow>>>, StoreError> {
+    let read: Vec<_> = std::iter::once(statement(host.dialect(), &READ_FORMAT, vec![component]))
+        .chain(probe.iter().cloned())
+        .collect();
+    let Ok(mut results) = run_checked(host, SqlAccess::Read, "format", &read).await else {
+        return Ok(None);
+    };
+    let probed = results.split_off(1);
+    let stored = match results
+        .first()
+        .map(|rows| single(rows))
+        .transpose()?
+        .flatten()
+    {
+        Some(row) => counter(row, 0)?,
+        None => 0,
+    };
+    if stored > u64::from(known) && !crate::sim::mutated(crate::sim::Mutation::ReadServesAhead) {
+        return Err(StoreError::UnsupportedFormat {
+            component,
+            stored,
+            known,
+        });
+    }
+    if stored < u64::from(known) {
+        return Ok(None);
+    }
+    assert_eq!(probed.len(), probe.len(), "each probe answers in the read");
+    Ok(Some(probed))
+}
+
+async fn create_fresh<H: Sql + ?Sized>(
+    host: &H,
+    component: &'static str,
+    migrations: &[Migration],
+    then: &[SqlStatement<'_>],
+) -> Option<Vec<Vec<SqlRow>>> {
+    if migrations.iter().any(|migration| migration.adopt.is_some()) {
+        return None;
+    }
+    let dialect = host.dialect();
+    assert_eq!(
+        dialect,
+        SqlDialect::Sqlite,
+        "only SQLite creates a fresh schema in one batch"
+    );
+    let versions: Vec<String> = (1..=migrations.len()).map(|at| at.to_string()).collect();
+    let schema = migrations
+        .iter()
+        .zip(&versions)
+        .flat_map(|(migration, version)| {
+            migration.statements[dialect as usize]
+                .iter()
+                .map(|sql| SqlStatement {
+                    sql,
+                    params: Vec::new(),
+                })
+                .chain([statement(dialect, &WRITE_FORMAT, vec![component, version])])
+        });
+    let statements: Vec<_> = [
+        statement(dialect, &CREATE_FORMATS, Vec::new()),
+        SqlStatement {
+            sql: FORMAT_ABSENT_SQLITE,
+            params: vec![component],
+        },
+    ]
+    .into_iter()
+    .chain(schema)
+    .chain(then.iter().cloned())
+    .collect();
+    let mut results = schema_batch(host, &statements).await.ok()?;
+    assert_eq!(
+        results.len(),
+        statements.len(),
+        "each statement answers in the batch"
+    );
+    Some(results.split_off(statements.len() - then.len()))
 }
 
 pub(crate) async fn check_format<H: Sql + ?Sized>(

@@ -401,7 +401,7 @@ fn finished_turns(turns: u64) -> Vec<(u64, nanocode_durability_core::StoredFact)
 /// reports as a failed migration.
 async fn migrated(bytes: &[u8]) -> Result<(), String> {
     let host: Arc<dyn LogHost> = Arc::new(imaged(bytes)?);
-    let (facts, blobs) = nanocode_turnlog::legacy::migration_facts(host, THREAD)
+    let (facts, blobs) = nanocode_turnlog::legacy_read::migration_facts(host, THREAD)
         .await
         .map_err(failed)?;
     let count = facts.len();
@@ -417,7 +417,11 @@ async fn migrated(bytes: &[u8]) -> Result<(), String> {
     listed.insert(0, "UnlistedByTheMigration".to_owned());
     let store: Arc<dyn nanocode_gatelog::GateStore + Send + Sync> =
         Arc::new(nanocode_gatelog::MemoryGates::new());
-    let gates = gate_records_in(Arc::clone(&store), facts, blobs).await?;
+    // The migration's tool table is gate record version 2: write it as a build that may.
+    nanocode_gatelog::sim::release_formats(true);
+    let gates = gate_records_in(Arc::clone(&store), facts, blobs).await;
+    nanocode_gatelog::sim::release_formats(false);
+    let gates = gates?;
     let named = migrated_tools(store, listed).await?;
     if named != intents {
         return Err(format!(

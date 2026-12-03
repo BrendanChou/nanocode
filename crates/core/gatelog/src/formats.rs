@@ -4,6 +4,12 @@ pub const VERSION: u8 = 2;
 
 pub const BASE_VERSION: u8 = 1;
 
+/// The gate record version writers write by default: the newest one that every consumer's
+/// released reader opens. A gate that carries a tool table is version 2, which no deployed reader
+/// opens yet, so writers keep to version 1 (no table) until a release that reads version 2 is
+/// deployed everywhere and the default moves here.
+pub const DEFAULT_VERSION: u8 = BASE_VERSION;
+
 pub const SHARD_FAMILY: &str = "gatelog_shard";
 
 pub const SHARD_VERSION: u8 = 2;
@@ -41,6 +47,23 @@ pub fn releases() -> Vec<(u8, Option<&'static str>)> {
         "the newest gate log format is registered last"
     );
     formats
+}
+
+/// The newest gate record version this build may write.
+#[must_use]
+pub fn writable() -> u8 {
+    if crate::sim::mutated(crate::sim::Mutation::TableBeforeRelease)
+        || crate::sim::formats_released()
+    {
+        return VERSION;
+    }
+    assert!(
+        RELEASES
+            .iter()
+            .any(|(format, release)| *format == DEFAULT_VERSION && release.is_some()),
+        "a release reads the default gate record version"
+    );
+    DEFAULT_VERSION
 }
 
 #[must_use]

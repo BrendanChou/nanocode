@@ -21,6 +21,7 @@ pub enum Mutation {
     ChunksCopied,
     StateFormatForgotten,
     MigrationReordered,
+    ReadServesAhead,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

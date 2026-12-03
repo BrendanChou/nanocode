@@ -30,6 +30,7 @@ pub(crate) struct Statements {
     gate: &'static str,
     head: &'static str,
     live: &'static str,
+    live_tip: &'static str,
     put_template: &'static str,
     put_record: &'static str,
     records: &'static str,
@@ -46,6 +47,7 @@ pub(crate) const HEX: Statements = Statements {
     gate: "INSERT INTO mws_gate (id, body, chunks) SELECT m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER), unhex(?4), nullif(unhex(?5), x'') FROM mws_root m WHERE m.session = CAST(?1 AS INTEGER) AND coalesce((SELECT g.id FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1), m.slot * CAST(?2 AS INTEGER)) = m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER) - 1 RETURNING CAST(id AS TEXT)",
     head: "SELECT CAST(m.root AS TEXT), CAST(coalesce((SELECT g.id FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1) - m.slot * CAST(?2 AS INTEGER), 0) AS TEXT), (SELECT hex(substr(g.body, CAST(?3 AS INTEGER))) FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1), m.id, CAST(m.slot AS TEXT) FROM mws_root m WHERE m.session = CAST(?1 AS INTEGER)",
     live: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), hex(g.body) FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(m.root, 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id",
+    live_tip: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), hex(g.body) FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(m.root, 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1",
     put_template: "INSERT INTO mws_template (digest, body) VALUES (unhex(?1), unhex(?2)) ON CONFLICT (digest) DO NOTHING",
     put_record: "INSERT INTO mws_template (digest, body) VALUES (unhex(?1), unhex(?2)) ON CONFLICT (digest) DO UPDATE SET body = excluded.body",
     records: "SELECT hex(digest), hex(body) FROM mws_template WHERE digest >= unhex(?1) AND digest < unhex(?2) ORDER BY digest",
@@ -62,6 +64,7 @@ pub(crate) const RAW: Statements = Statements {
     gate: "INSERT INTO mws_gate (id, body, chunks) SELECT m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER), ?4, nullif(?5, x'') FROM mws_root m WHERE m.session = CAST(?1 AS INTEGER) AND coalesce((SELECT g.id FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1), m.slot * CAST(?2 AS INTEGER)) = m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER) - 1 RETURNING CAST(id AS TEXT)",
     head: "SELECT CAST(m.root AS TEXT), CAST(coalesce((SELECT g.id FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1) - m.slot * CAST(?2 AS INTEGER), 0) AS TEXT), (SELECT substr(g.body, CAST(?3 AS INTEGER)) FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1), m.id, CAST(m.slot AS TEXT) FROM mws_root m WHERE m.session = CAST(?1 AS INTEGER)",
     live: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.body FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(m.root, 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id",
+    live_tip: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.body FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(m.root, 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1",
     put_template: "INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO NOTHING",
     put_record: "INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO UPDATE SET body = excluded.body",
     records: "SELECT digest, body FROM mws_template WHERE digest >= ?1 AND digest < ?2 ORDER BY digest",
@@ -485,6 +488,49 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 head.last
             )));
         }
+        Ok(head)
+    }
+
+    pub(crate) async fn live_tip_sqlite(
+        &self,
+        session: &Session,
+        sink: &mut dyn LiveSink,
+    ) -> Result<Head, StoreError> {
+        let key = signed(session.key());
+        let rows = self.sqlite_rows();
+        let statements = [
+            self.head_query(session),
+            SqlQuery {
+                sql: self::statements(rows).live_tip,
+                params: vec![SqlParam::Int(key), SqlParam::Int(SPAN)],
+            },
+        ];
+        let mut read: Option<Head> = None;
+        let mut rows = |statement: usize, columns: &[Option<&[u8]>]| {
+            if statement == 0 {
+                let row = Self::owned(session, Row::read(rows, columns)?)?;
+                let head = row.head();
+                sink.head(Head {
+                    root: if head.last > 0 { head.last } else { head.root },
+                    ..head
+                })?;
+                read = Some(head);
+                return Ok(());
+            }
+            if read.is_none() {
+                return Err(invalid("the tip gate arrived before the head"));
+            }
+            let seq = unsigned(int(columns, 0)?);
+            sink.gate(seq, &blob(rows, columns, 1)?)?;
+            Ok(())
+        };
+        self.batch(SqlAccess::Read, "mws_live_tip", &statements, &mut rows)
+            .await?;
+        let Some(head) = read else {
+            return Err(StoreError::NotCommitted(
+                "the session was never claimed".to_owned(),
+            ));
+        };
         Ok(head)
     }
 

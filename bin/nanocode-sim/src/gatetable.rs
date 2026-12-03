@@ -548,19 +548,8 @@ fn recorded(lane: &Lane, store: &Store) -> Result<(), String> {
     Ok(())
 }
 
-pub fn check(seed: u64) -> Result<u64, String> {
-    let clock = &Clock::new();
-    crate::host::enter(seed, clock);
-    let mut rng = Rng::derive(seed, "gate_table");
-    let effect = match rng.pick(2) {
-        0 => EffectClass::External,
-        _ => EffectClass::mcp(true, false),
-    };
-    let media = match rng.pick(2) {
-        0 => Media::Memory(Arc::new(MemoryGates::new())),
-        _ => Media::files(),
-    };
-    let lanes = Lanes {
+fn lanes(effect: EffectClass) -> Lanes {
+    Lanes {
         lanes: LANES
             .iter()
             .map(|(backend, session)| {
@@ -574,7 +563,80 @@ pub fn check(seed: u64) -> Result<u64, String> {
             })
             .collect(),
         effect,
+    }
+}
+
+/// The tool table rides in gate record version 2, which no deployed reader opens. Until version 2
+/// is the default, gate_table runs once with the formats released (the table must be recorded and
+/// resolve renamed tools) and once as a production build runs: every backend's tool turns must
+/// then write version-1 gates only, so a rollback to any released build still opens the session.
+pub fn check(seed: u64) -> Result<u64, String> {
+    nanocode_gatelog::sim::release_formats(true);
+    let released = released(seed);
+    nanocode_gatelog::sim::release_formats(false);
+    let released = released?;
+    Ok(released + held(seed)?)
+}
+
+fn held(seed: u64) -> Result<u64, String> {
+    let clock = &Clock::new();
+    crate::host::enter(seed, clock);
+    let default = nanocode_gatelog::formats::DEFAULT_VERSION;
+    let label = format!("gate_table held at gatelog {default}");
+    let lanes = lanes(EffectClass::External);
+    let store: Store = Arc::new(MemoryGates::new());
+    match epoch(
+        seed,
+        clock,
+        &label,
+        first_run(&lanes, Arc::clone(&store)),
+    ) {
+        (Ended::Finished, Some(Ok(()))) => {}
+        (Ended::Finished, Some(Err(error))) => return Err(format!("{label}: {error}")),
+        (ended, _) => return Err(format!("{label}: the runtime ended {ended:?}")),
+    }
+    let mut wrong = Vec::new();
+    for lane in &lanes.lanes {
+        let called = *lane.calls.get();
+        if called != FIRST_RUN_CALLS {
+            wrong.push(format!(
+                "{:?} made {called} tool calls, not {FIRST_RUN_CALLS}",
+                lane.backend
+            ));
+            continue;
+        }
+        let recorded = block_on(tables(store.as_ref(), lane.session))?;
+        if default < nanocode_gatelog::formats::VERSION && !recorded.is_empty() {
+            wrong.push(format!(
+                "{:?} wrote gate record version {} (tool tables {recorded:?}) while the default is {default}, which every released reader refuses",
+                lane.backend,
+                nanocode_gatelog::formats::VERSION
+            ));
+        }
+    }
+    if !wrong.is_empty() {
+        return Err(format!("{label}: {}", wrong.join("; ")));
+    }
+    Ok(lanes
+        .lanes
+        .iter()
+        .map(|lane| lane.bodies.read(Vec::len) as u64)
+        .sum())
+}
+
+fn released(seed: u64) -> Result<u64, String> {
+    let clock = &Clock::new();
+    crate::host::enter(seed, clock);
+    let mut rng = Rng::derive(seed, "gate_table");
+    let effect = match rng.pick(2) {
+        0 => EffectClass::External,
+        _ => EffectClass::mcp(true, false),
     };
+    let media = match rng.pick(2) {
+        0 => Media::Memory(Arc::new(MemoryGates::new())),
+        _ => Media::files(),
+    };
+    let lanes = lanes(effect);
     let label = format!("gate_table {effect:?} {}", media.name());
     let store = block_on(media.store(1)).map_err(|error| format!("{label}: {error}"))?;
     match epoch(
