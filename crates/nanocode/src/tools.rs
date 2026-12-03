@@ -1,5 +1,6 @@
 #[cfg(not(nanocode_claude_only))]
 pub use nanocode_backend_codex::tools::*;
+#[cfg(not(nanocode_gates_only))]
 pub use nanocode_code_mode::code_mode::{cell_memory, set_cell_memory, set_interrupt_checks};
 
 #[cfg(target_family = "wasm")]

@@ -64,13 +64,16 @@ pub use runners::{
 
 #[cfg(not(nanocode_claude_only))]
 pub use nanocode_backend_codex::{Codex, client::OpenAi};
+#[cfg(not(nanocode_gates_only))]
 pub use nanocode_code_mode::Tool;
 pub use nanocode_tool_host::image::{ImageHistory, SharedBlobStore};
 
+#[cfg(not(nanocode_gates_only))]
 pub use nanocode_code_mode::embedded::{
     CodeModeExecution, CodeModeHost, CodeModeHostError, CodeModeObserver, CodeModeUpdate,
     HostFuture,
 };
+#[cfg(not(nanocode_gates_only))]
 pub use nanocode_code_mode::remote::{
     CodeModeExecutors, ExecutorSelection, HandAuthorizer, HandCallDecision, HandCapability,
     HandDescription, HandEnvironment, HandHostInfo, HandList, HandListener, HandPermission,
@@ -78,6 +81,7 @@ pub use nanocode_code_mode::remote::{
     HostInfoLimits, HostInfoSource, RemoteCatalog, RemoteClient, RemoteCodeModeHost, RemoteContext,
     RemoteDelivery, RemoteFrame, RemoteLink, RemoteOperation, RemoteTransport, ResumedReply,
 };
+#[cfg(not(nanocode_gates_only))]
 pub use nanocode_code_mode::tool;
 pub use nanocode_tool_runtime::{
     Failure, FunctionHandler, FunctionTool, ToolRecovery, Tools, ToolsBuilder, TypedHandler,
@@ -157,6 +161,7 @@ pub fn session_store<S: durability::StateStore + 'static>(
     nanocode_agent::session_store::<Defaults, S>(store)
 }
 
+#[cfg(not(nanocode_gates_only))]
 pub mod turnlog {
     pub use nanocode_agent::{
         ChildScope, Done, Exported, FinishedFilter, Fire, Found, Heard, Imported, Job, KeptFact,
@@ -177,6 +182,7 @@ pub mod turnlog {
     }
 }
 
+#[cfg(not(nanocode_gates_only))]
 pub use nanocode_subagents::{
     AgentContext, AgentDescriptor, AgentId, AgentMessageUpdate, AgentStatus, AgentUpdate,
     RunningSubagents, ScopedAgentUpdate, SubagentCompletion, SubagentControl, SubagentRuntimeId,
@@ -269,6 +275,7 @@ pub use nanocode_agent::{
     SubagentUpdates, Unselected, admit_prompt,
 };
 
+#[cfg(not(nanocode_gates_only))]
 pub use nanocode_log_query_runtime as log_query;
 pub use nanocode_scope as scope;
 
@@ -319,6 +326,7 @@ pub use nanocode_backend_claude as claude;
 #[doc(inline)]
 pub use nanocode_durability as durability;
 
+#[cfg(not(nanocode_gates_only))]
 #[doc(inline)]
 pub use nanocode_subagents as subagents;
 
@@ -357,13 +365,17 @@ pub mod prelude {
 
     pub use crate::DurableAgentExt;
     pub use crate::Nanocode;
+    #[cfg(not(nanocode_gates_only))]
     pub use crate::SubagentUpdates;
+    #[cfg(not(nanocode_gates_only))]
     pub use crate::Tool;
+    #[cfg(not(nanocode_gates_only))]
     pub use crate::{AgentStatus, AgentUpdate, ScopedAgentUpdate, SubagentControl};
     #[cfg(not(target_family = "wasm"))]
     pub use crate::{Runner, RunnerPool, RunnerServerConfig};
 
     pub use crate::Tools;
+    #[cfg(not(nanocode_gates_only))]
     pub use crate::tool;
     pub use crate::{Agent, ClaudeModel, HarnessFamily, Model, ModelSelection, Thinking};
     pub use crate::{Claude, ClaudeClient};
@@ -390,6 +402,8 @@ pub mod codex_tools {
     pub use nanocode_backend_codex::builtin_tools::*;
 }
 
+#[cfg(not(nanocode_gates_only))]
+#[cfg(not(nanocode_gates_only))]
 pub use tools as code_mode;
 
 pub use nanocode_tools as tool_contract;

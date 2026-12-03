@@ -30,12 +30,9 @@ nanocode-backend-claude = { workspace = true }
 nanocode-durability = { workspace = true   }
 nanocode-gatelog.workspace = true
 nanocode-gates.workspace = true
-nanocode-subagents.workspace = true
-nanocode-turnlog.workspace = true
-nanocode-log-query-runtime.workspace = true
 nanocode-agent-config.workspace = true
 nanocode-agent-core.workspace = true
-nanocode-code-mode = { path = "../runtime/code-mode", version = "0.7.0"   }
+nanocode-code-mode = { path = "../runtime/code-mode", version = "0.7.0", optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 nanocode-computer = { workspace = true, optional = true }
@@ -51,15 +48,21 @@ nanocode-executor.workspace = true
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 nanocode-sys.workspace = true
 
+[target.'cfg(not(nanocode_gates_only))'.dependencies]
+nanocode-subagents.workspace = true
+nanocode-turnlog.workspace = true
+nanocode-log-query-runtime.workspace = true
+
 [target.'cfg(not(nanocode_claude_only))'.dependencies]
 nanocode-backend-codex.workspace = true
 nanocode-backend-antigravity.workspace = true
 
 [features]
-default = ["local-cells", "cua"]
+default = ["code-mode", "local-cells", "cua"]
+code-mode = ["dep:nanocode-code-mode"]
 # Computer use: re-exports nanocode-computer and lets agents use it.
 cua = ["dep:nanocode-computer", "nanocode-agent-host/cua"]
-local-cells = ["nanocode-code-mode/local-cells"]
+local-cells = ["nanocode-code-mode?/local-cells"]
 
 [lints]
 workspace = true
