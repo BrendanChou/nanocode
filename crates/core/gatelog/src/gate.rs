@@ -265,6 +265,10 @@ impl Writer {
         self
     }
 
+    pub fn into_parts(self) -> (Session, LiveContext) {
+        (self.session, self.live)
+    }
+
     #[must_use]
     pub const fn turn(&self) -> &Turn {
         &self.turn

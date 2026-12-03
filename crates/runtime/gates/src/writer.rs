@@ -160,6 +160,29 @@ impl GateSession {
         ))
     }
 
+    pub async fn open_resumed(
+        store: Arc<dyn GateStore>,
+        session: Session,
+        policy: Policy,
+        mut live: LiveContext,
+        prefetched: Vec<(Hash, Vec<u8>)>,
+        prefetched_chunks: Vec<(ChunkKey, Vec<u8>)>,
+    ) -> Result<Self, GatesError> {
+        let claimed = store.claim(&session).await?;
+        if claimed.epoch != live.head().epoch {
+            return Err(GatesError::Fenced(claimed));
+        }
+        live.claimed(claimed);
+        Ok(Self::over(
+            store,
+            session,
+            policy,
+            live,
+            prefetched,
+            prefetched_chunks,
+        ))
+    }
+
     fn over(
         store: Arc<dyn GateStore>,
         session: Session,
@@ -210,8 +233,25 @@ impl GateSession {
     }
 
     #[must_use]
+    pub const fn store(&self) -> &Arc<dyn GateStore> {
+        &self.store
+    }
+
+    #[must_use]
     pub const fn session(&self) -> &Session {
         &self.session
+    }
+
+    pub fn into_resumed(self) -> (LiveContext, Vec<(Hash, Vec<u8>)>, Vec<(ChunkKey, Vec<u8>)>) {
+        let live = match self.lane {
+            Lane::Writing(writer) => {
+                let (session, live) = writer.into_parts();
+                drop(session);
+                live
+            }
+            Lane::Fenced(_) => LiveContext::default(),
+        };
+        (live, self.prefetched, self.prefetched_chunks)
     }
 
     #[must_use]

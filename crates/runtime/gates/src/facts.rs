@@ -717,6 +717,27 @@ impl GateFactLog {
             .await
     }
 
+    pub async fn task_resumed(
+        &self,
+        live: nanocode_gatelog::LiveContext,
+        prefetched: Vec<(nanocode_gatelog::Hash, Vec<u8>)>,
+        prefetched_chunks: Vec<(nanocode_gatelog::ChunkKey, Vec<u8>)>,
+    ) -> Result<&GateTask, GatesError> {
+        self.task
+            .get_or_try_init(|| {
+                GateTask::open_resumed(
+                    Arc::clone(&self.config.store) as Arc<dyn GateStore>,
+                    self.session.clone(),
+                    self.config.policy,
+                    self.config.workspace.clone(),
+                    live,
+                    prefetched,
+                    prefetched_chunks,
+                )
+            })
+            .await
+    }
+
     pub async fn ack(&self) -> Result<Option<Committed>, GatesError> {
         self.apply(None).await?;
         self.task().await?.ack().await

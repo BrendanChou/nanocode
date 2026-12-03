@@ -767,18 +767,37 @@ async fn walk(
     Ok(log.summarize())
 }
 
+pub async fn spliced_session(
+    gates: GateSession,
+    names: Vec<String>,
+    turn: &str,
+    prompt: &Prompt,
+) -> Result<Resumed, String> {
+    spliced_inner(gates, names, turn, prompt).await
+}
+
 pub async fn spliced(
     store: Arc<dyn GateStore>,
     session: Session,
     policy: Policy,
+    names: Vec<String>,
+    turn: &str,
+    prompt: &Prompt,
+) -> Result<Resumed, String> {
+    let gates = GateSession::read(Arc::clone(&store), session, policy)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    spliced_inner(gates, names, turn, prompt).await
+}
+
+async fn spliced_inner(
+    gates: GateSession,
     mut names: Vec<String>,
     turn: &str,
     prompt: &Prompt,
 ) -> Result<Resumed, String> {
-    let session_id = session.id().to_owned();
-    let gates = GateSession::read(Arc::clone(&store), session, policy)
-        .await
-        .map_err(|error| format!("{error:?}"))?;
+    let session_id = gates.session().id().to_owned();
+    let store = Arc::clone(gates.store());
     let live = gates.live().map_err(|error| format!("{error:?}"))?;
     if live.seen(&prompt_id(turn)) {
         return Ok(Resumed::Declined("the log already holds this prompt"));

@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use nanocode_durability_core::{Append, Replay};
 use nanocode_gatelog::{
-    Accepted, Block, Call, ClientId, Committed, Entry, GateStore, Hash, Head, InputClass, Key,
-    Outcome, Session, Status, ValueKind,
+    Accepted, Block, Call, ChunkKey, ClientId, Committed, Entry, GateStore, Hash, Head, InputClass,
+    Key, LiveContext, Outcome, Session, Status, ValueKind,
 };
 use nanocode_sync::{Actor, AtomMap};
 
@@ -36,6 +36,22 @@ impl GateTask {
         workspace: Option<Arc<dyn Workspace>>,
     ) -> Result<Self, GatesError> {
         let opened = GateSession::open(store, session, policy)
+            .await?
+            .with_workspace(workspace);
+        let actor = Actor::spawn(opened).map_err(|_| GatesError::Stopped)?;
+        Ok(Self { actor })
+    }
+
+    pub async fn open_resumed(
+        store: Arc<dyn GateStore>,
+        session: Session,
+        policy: Policy,
+        workspace: Option<Arc<dyn Workspace>>,
+        live: LiveContext,
+        prefetched: Vec<(Hash, Vec<u8>)>,
+        prefetched_chunks: Vec<(ChunkKey, Vec<u8>)>,
+    ) -> Result<Self, GatesError> {
+        let opened = GateSession::open_resumed(store, session, policy, live, prefetched, prefetched_chunks)
             .await?
             .with_workspace(workspace);
         let actor = Actor::spawn(opened).map_err(|_| GatesError::Stopped)?;

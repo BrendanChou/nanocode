@@ -46,7 +46,7 @@ pub(crate) use format::{Prefix, keep_prefix, prefix};
 pub use prefetch::{Prefetch, Prefetches};
 pub(crate) use referenced::{Referenced, content_ref};
 pub use resume::{Resumed, resumed, resumed_wire};
-pub use spliced::spliced;
+pub use spliced::{spliced, spliced_session};
 
 pub use format::{ClaudeCheckpointFormat, forget_templates};
 
