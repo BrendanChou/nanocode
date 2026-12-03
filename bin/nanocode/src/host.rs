@@ -519,6 +519,7 @@ pub struct HostConfig {
     pub workspace: PathBuf,
     pub store: Option<SessionStore>,
     pub archiver: Option<nanocode_store_jsonl::JsonlArchiver>,
+    pub gates: Option<nanocode_agent_host::GateLogs>,
     pub subagents: Subagents,
     pub runners: Vec<Runner>,
     pub runner_servers: Vec<RunnerServerConfig>,
@@ -1017,6 +1018,27 @@ impl Host {
             .await?)
     }
 
+    pub async fn reopen_gates(
+        &self,
+        session_id: &str,
+        model: &ModelSelection,
+        thinking: Thinking,
+        route: Route,
+    ) -> Result<(Agent, AgentEvents)> {
+        self.window_listed(model).await?;
+        self.replacement_hand().await;
+        let spawn = match route.provider() {
+            Some(provider) => self.runtime.spawn().provider(provider),
+            None => self.runtime.spawn(),
+        };
+        Ok(spawn
+            .session_id(session_id)
+            .harness_model(model.clone())
+            .thinking(thinking)
+            .build()
+            .await?)
+    }
+
     pub async fn open(
         &self,
         store: &SessionStore,
@@ -1151,6 +1173,37 @@ pub async fn open_headless_store(
         nanocode::session_store(store)?.with_deferred_start(),
         archiver,
     ))
+}
+
+pub fn open_gate_store(
+    home: &Path,
+    model: &ModelSelection,
+    headless: bool,
+) -> Result<(SessionStore, nanocode_agent_host::GateLogs)> {
+    let extract: std::sync::Arc<dyn nanocode::gates::Extract> = match model.family() {
+        family if family == nanocode::HarnessFamily::Codex => {
+            std::sync::Arc::new(nanocode::gates::CodexExtract::new(false, Vec::new()))
+        }
+        family if family == nanocode::HarnessFamily::Claude => {
+            std::sync::Arc::new(nanocode::gates::ClaudeExtract::new(Vec::new()))
+        }
+        family => {
+            return Err(format!(
+                "{}=gates keeps Codex and Claude sessions, and {} runs on {family}",
+                nanocode_agent_host::SESSIONS,
+                model.as_str()
+            )
+            .into());
+        }
+    };
+    let (store, gates) = nanocode_agent_host::gate_sessions(home, extract)?;
+    let store = nanocode::session_store(store)?;
+    let store = if headless {
+        store.with_deferred_start()
+    } else {
+        store
+    };
+    Ok((store, gates))
 }
 
 pub async fn archive(config: &HostConfig) -> Result<()> {

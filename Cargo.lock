@@ -263,6 +263,8 @@ dependencies = [
  "nanocode-computer-repl",
  "nanocode-durability",
  "nanocode-executor",
+ "nanocode-gatelog",
+ "nanocode-gates",
  "nanocode-home",
  "nanocode-platform",
  "nanocode-process",
@@ -273,6 +275,7 @@ dependencies = [
  "nanocode-tool-host",
  "nanocode-tool-runtime",
  "nanocode-trace",
+ "nanocode-turnlog",
  "serde",
  "serde_json",
 ]

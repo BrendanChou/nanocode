@@ -25,6 +25,12 @@ pub use nanocode_tool_runtime::attachment::{
 mod cell_journals;
 mod computer;
 #[cfg(not(target_family = "wasm"))]
+mod gate_sessions;
+#[cfg(not(target_family = "wasm"))]
+pub use gate_sessions::{
+    GateLogs, SESSIONS, Sessions, begin_turn, finish_turn, gate_sessions, unserved,
+};
+#[cfg(not(target_family = "wasm"))]
 mod process_routes;
 #[cfg(not(target_family = "wasm"))]
 mod runners;

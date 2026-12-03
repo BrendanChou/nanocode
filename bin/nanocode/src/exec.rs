@@ -60,6 +60,14 @@ pub(super) fn exec(
             _ => None,
         };
         let (mut agent, events, pending) = match resume.clone() {
+            Some(id) if host.config.gates.is_some() => {
+                let (agent, events) = host
+                    .reopen_gates(&id, &prepared.model, prepared.thinking, prepared.route)
+                    .boxed()
+                    .await?;
+                app::apply_tier(&agent, &prepared.model, prepared.tier).await?;
+                (agent, events, Vec::new())
+            }
             Some(id) => {
                 let ready = app::open_session(
                     &host,
@@ -113,6 +121,10 @@ pub(super) fn exec(
                 answer("");
             });
         }
+        let turns = match &host.config.gates {
+            Some(gates) => Some(gates.turns(agent.session_id()).await?),
+            None => None,
+        };
         let outcome: Result<()> = async {
             if let Some(title) = name {
                 agent
@@ -138,12 +150,18 @@ pub(super) fn exec(
                 }
             }
             let terminal = std::io::stdout().is_terminal();
-            let stalled = stream_turn(
-                agent.prompt(prompt.as_str()).await?,
-                std::io::stdout(),
-                terminal,
-                escalation.as_ref().map(|(_, after)| *after),
-                args.json,
+            let (request, logged) = gate_turn(turns.as_ref(), &prompt).await?;
+            let stalled = settle_turn(
+                turns.as_ref(),
+                logged,
+                stream_turn(
+                    agent.prompt(request).await?,
+                    std::io::stdout(),
+                    terminal,
+                    escalation.as_ref().map(|(_, after)| *after),
+                    args.json,
+                )
+                .await,
             )
             .await?;
             if let (true, Some((model, after))) = (stalled, &escalation) {
@@ -159,12 +177,22 @@ pub(super) fn exec(
                     "nanocode: {after} tool calls in a row wrote no file; continuing on {}",
                     prepared.route.label(model)
                 );
-                stream_turn(
-                    agent.prompt(ESCALATION_PROMPT).await?,
-                    std::io::stdout(),
-                    terminal,
-                    None,
-                    args.json,
+                let turns = match &host.config.gates {
+                    Some(gates) => Some(gates.turns(agent.session_id()).await?),
+                    None => None,
+                };
+                let (request, logged) = gate_turn(turns.as_ref(), ESCALATION_PROMPT).await?;
+                settle_turn(
+                    turns.as_ref(),
+                    logged,
+                    stream_turn(
+                        agent.prompt(request).await?,
+                        std::io::stdout(),
+                        terminal,
+                        None,
+                        args.json,
+                    )
+                    .await,
                 )
                 .await?;
             }
@@ -202,4 +230,34 @@ pub(super) fn exec(
         archived?;
         Ok(())
     })
+}
+
+async fn gate_turn(
+    turns: Option<&nanocode::gates::GateLog>,
+    prompt: &str,
+) -> Result<(nanocode::PromptRequest, Option<String>)> {
+    let request = nanocode::PromptRequest::new(prompt);
+    match turns {
+        Some(turns) => {
+            let id = nanocode_agent_host::begin_turn(turns, prompt).await?;
+            Ok((request.request_id(&id), Some(id)))
+        }
+        None => Ok((request, None)),
+    }
+}
+
+async fn settle_turn<T>(
+    turns: Option<&nanocode::gates::GateLog>,
+    logged: Option<String>,
+    streamed: Result<T>,
+) -> Result<T> {
+    let (Some(turns), Some(id)) = (turns, logged) else {
+        return streamed;
+    };
+    let state = match &streamed {
+        Ok(_) => nanocode::session_host::TurnState::Completed,
+        Err(_) => nanocode::session_host::TurnState::Failed,
+    };
+    nanocode_agent_host::finish_turn(turns, &id, state).await?;
+    streamed
 }

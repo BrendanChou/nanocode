@@ -526,6 +526,9 @@ async fn latest_session(host: &Host) -> Result<String> {
         .store
         .as_ref()
         .ok_or("--continue requires durability")?;
+    if host.config.gates.is_some() {
+        return Err(nanocode_agent_host::unserved("--continue").into());
+    }
     store
         .brief_page(
             Some(host.config.workspace.as_path()),
@@ -545,6 +548,12 @@ async fn resumed_session(host: &Host, wanted: &str) -> Result<String> {
         .store
         .as_ref()
         .ok_or("--resume requires durability; remove --ephemeral")?;
+    if let Some(gates) = &host.config.gates {
+        return match gates.holds(wanted).await? {
+            true => Ok(wanted.to_owned()),
+            false => Err(format!("no gate log holds session {wanted:?}").into()),
+        };
+    }
     if store.resumable(wanted).await?.is_some() {
         return Ok(wanted.to_owned());
     }

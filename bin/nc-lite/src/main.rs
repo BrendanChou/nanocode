@@ -46,6 +46,7 @@ struct Config {
     ephemeral: bool,
     continue_last: bool,
     workspace: Option<workspace::Backing>,
+    sessions: nanocode_agent_host::Sessions,
 }
 
 fn args() -> Result<(Command, Config, Option<String>)> {
@@ -73,11 +74,13 @@ fn args() -> Result<(Command, Config, Option<String>)> {
         ephemeral: false,
         continue_last: false,
         workspace: None,
+        sessions: nanocode_agent_host::Sessions::Journal,
     };
     let mut prompt = None;
     if matches!(command, Command::Version | Command::Help) {
         return Ok((command, config, prompt));
     }
+    config.sessions = nanocode_agent_host::Sessions::from_env()?;
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--home" => config.home = it.next().ok_or("--home needs a value")?.into(),
@@ -128,6 +131,13 @@ fn main() -> std::process::ExitCode {
             println!("{HELP}");
             Ok(())
         }
+        Command::Interactive if config.sessions == nanocode_agent_host::Sessions::Gates => {
+            Err(format!(
+                "the nc-lite terminal logs no turns to a gate log yet; run nc-lite exec with {}=gates",
+                nanocode_agent_host::SESSIONS
+            )
+            .into())
+        }
         Command::Interactive => tui::run(config),
         Command::Exec => nanocode_runtime()?.block_on(exec(config, prompt)),
         Command::Sessions => nanocode_runtime()?.block_on(sessions(&config)),
@@ -151,6 +161,7 @@ struct Lite {
     runtime: Nanocode,
     store: Option<SessionStore>,
     archiver: Option<JsonlArchiver>,
+    gates: Option<nanocode_agent_host::GateLogs>,
     model: Model,
 }
 
@@ -175,11 +186,22 @@ impl Lite {
                 .image_generation(false)
                 .build()?,
         };
-        let (store, archiver) = if config.ephemeral {
-            (None, None)
-        } else {
-            let (store, archiver) = open_store(&config.home).await?;
-            (Some(store), Some(archiver))
+        let (store, kept) = match (config.ephemeral, config.sessions) {
+            (true, _) => (None, Ok(None)),
+            (false, nanocode_agent_host::Sessions::Gates) => {
+                let extract = std::sync::Arc::new(
+                    nanocode_backend_codex::durability::CodexExtract::new(false, Vec::new()),
+                );
+                let (store, gates) = nanocode_agent_host::gate_sessions(&config.home, extract)?;
+                (
+                    Some(nanocode_agent::session_store::<Defaults, _>(store)?),
+                    Err(gates),
+                )
+            }
+            (false, nanocode_agent_host::Sessions::Journal) => {
+                let (store, archiver) = open_store(&config.home).await?;
+                (Some(store), Ok(Some(archiver)))
+            }
         };
         let builder = Nanocode::builder()
             .openai(openai)
@@ -192,16 +214,24 @@ impl Lite {
             None => builder.durability(MemoryStore::new()?),
         };
         let runtime = builder.build_async().await?;
+        let (archiver, gates) = match kept {
+            Ok(archiver) => (archiver, None),
+            Err(gates) => (None, Some(gates)),
+        };
         Ok(Self {
             runtime,
             store,
             archiver,
+            gates,
             model,
         })
     }
 
     async fn session(&self, continue_last: bool) -> Result<(Agent, AgentEvents)> {
         match (&self.store, continue_last) {
+            (Some(_), true) if self.gates.is_some() => {
+                Err(nanocode_agent_host::unserved("--continue").into())
+            }
             (Some(store), true) => {
                 let latest = store
                     .brief_page(Some(&std::env::current_dir()?), 1, |_| true)
@@ -249,6 +279,9 @@ async fn workspace_sessions(store: &SessionStore) -> Result<Vec<SessionBrief>> {
 }
 
 async fn sessions(config: &Config) -> Result<()> {
+    if config.sessions == nanocode_agent_host::Sessions::Gates {
+        return Err(nanocode_agent_host::unserved("nc-lite sessions").into());
+    }
     let (store, archiver) = open_store(&config.home).await?;
     let listed = workspace_sessions(&store).await?;
     let mut out = std::io::stdout().lock();
@@ -273,7 +306,19 @@ async fn exec(config: Config, prompt: Option<String>) -> Result<()> {
     let lite = Lite::start(config).await?;
     let outcome: Result<()> = async {
         let (agent, mut events) = lite.session(continue_last).await?;
-        let mut result = std::pin::pin!(agent.prompt(prompt.as_str()).await?.result());
+        let turns = match &lite.gates {
+            Some(gates) => Some(gates.turns(agent.session_id()).await?),
+            None => None,
+        };
+        let request = nanocode_agent::PromptRequest::new(prompt.as_str());
+        let (request, logged) = match &turns {
+            Some(turns) => {
+                let id = nanocode_agent_host::begin_turn(turns, &prompt).await?;
+                (request.request_id(&id), Some(id))
+            }
+            None => (request, None),
+        };
+        let mut result = std::pin::pin!(agent.prompt(request).await?.result());
         let mut out = std::io::BufWriter::new(std::io::stdout().lock());
         let mut streamed = false;
         let result = loop {
@@ -283,9 +328,17 @@ async fn exec(config: Config, prompt: Option<String>) -> Result<()> {
             out.flush()?;
             nanocode_sync::select! {
                 Some(event) = events.recv() => streamed |= write_event(&mut out, &event)?,
-                result = &mut result => break result?,
+                result = &mut result => break result,
             }
         };
+        if let (Some(turns), Some(id)) = (&turns, &logged) {
+            let state = match &result {
+                Ok(_) => nanocode_agent::TurnState::Completed,
+                Err(_) => nanocode_agent::TurnState::Failed,
+            };
+            nanocode_agent_host::finish_turn(turns, id, state).await?;
+        }
+        let result = result?;
         while let Some(event) = events.try_recv() {
             streamed |= write_event(&mut out, &event)?;
         }

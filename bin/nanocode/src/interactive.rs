@@ -62,6 +62,14 @@ pub(super) fn interactive(
             false,
         )
         .await?;
+        if prepared.host.config.gates.is_some() {
+            drop(terminal);
+            return Err(format!(
+                "the interactive app logs no turns to a gate log yet; run nanocode exec with {}=gates",
+                nanocode_agent_host::SESSIONS
+            )
+            .into());
+        }
         let (resume, pick_session) = match args.resume.as_deref() {
             Some("") => Ok((None, true)),
             Some(wanted) => resumed_session(&prepared.host, wanted)
@@ -125,6 +133,9 @@ pub(super) fn list_sessions(
     args: SessionsArgs,
 ) -> nanocode_sync::future::BoxFuture<'static, Result<()>> {
     Box::pin(async move {
+        if nanocode_agent_host::Sessions::from_env()? == nanocode_agent_host::Sessions::Gates {
+            return Err(nanocode_agent_host::unserved("nanocode sessions").into());
+        }
         let home = host::home_dir(args.home.as_deref())?;
         let (store, _) = host::open_store(&home).await?;
         if let Some(id) = &args.session {

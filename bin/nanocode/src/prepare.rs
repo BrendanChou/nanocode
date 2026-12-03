@@ -138,15 +138,21 @@ pub(super) fn prepare<'a>(
         model
             .capabilities(nanocode::ModelTransport::Native)
             .check_service_tier(tier)?;
-        let (store, archiver) = if args.ephemeral {
-            (None, None)
-        } else {
-            let (store, archiver) = if headless {
-                host::open_headless_store(&home).await?
-            } else {
-                host::open_store(&home).await?
-            };
-            (Some(store), Some(archiver))
+        let sessions = nanocode_agent_host::Sessions::from_env()?;
+        let (store, archiver, gates) = match (args.ephemeral, sessions) {
+            (true, _) => (None, None, None),
+            (false, nanocode_agent_host::Sessions::Gates) => {
+                let (store, gates) = host::open_gate_store(&home, &model, headless)?;
+                (Some(store), None, Some(gates))
+            }
+            (false, nanocode_agent_host::Sessions::Journal) => {
+                let (store, archiver) = if headless {
+                    host::open_headless_store(&home).await?
+                } else {
+                    host::open_store(&home).await?
+                };
+                (Some(store), Some(archiver), None)
+            }
         };
         nanocode::codex_tools::apply_patch::set_lenient_matching(args.lenient_patches);
         if let Some(min_wait_ms) = args.min_wait_ms {
@@ -164,6 +170,7 @@ pub(super) fn prepare<'a>(
             workspace,
             store,
             archiver,
+            gates,
             subagents: match (args.no_subagents, args.subagents) {
                 (true, _) => host::Subagents::Off,
                 (false, false) => host::Subagents::NativeModels,
