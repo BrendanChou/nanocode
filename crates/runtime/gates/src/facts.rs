@@ -1370,6 +1370,11 @@ impl GateFacts {
     }
 
     #[must_use]
+    pub fn bound(&self, state: &str) -> Option<Arc<dyn Extract>> {
+        self.logs.get(state)?.bound.get().cloned()
+    }
+
+    #[must_use]
     pub const fn pin_model_boundaries(mut self) -> Self {
         self.pins = true;
         self

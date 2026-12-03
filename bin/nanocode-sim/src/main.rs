@@ -61,6 +61,7 @@ mod lease;
 mod live;
 mod log;
 mod log_query;
+mod loggates;
 mod longthread;
 mod machines;
 mod maxtokens;

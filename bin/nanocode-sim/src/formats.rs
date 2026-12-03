@@ -2,6 +2,8 @@ mod durable;
 mod golden;
 mod previous;
 
+pub(crate) use golden::{log_gates, shard_gates};
+
 use std::{collections::BTreeSet, ops::Range, path::Path, process::ExitCode, sync::Arc};
 
 use nanocode::claude::sim as claude_sim;

@@ -1352,3 +1352,18 @@ fn shard_read(version: &str, bytes: &[u8]) -> Result<String, String> {
     let store: Arc<dyn GateStore> = Arc::new(Flushing { shard });
     reading(gatelog::formats::SHARD_FAMILY, version, &store)
 }
+
+pub(crate) async fn log_gates() -> Result<Arc<dyn GateStore + Send + Sync>, String> {
+    let host = Arc::new(LogHost {
+        tables: Atom::new(Tables::default()),
+    });
+    let gates = gatelog::SqlGates::log(host as Arc<dyn Sql>)
+        .await
+        .map_err(failed)?;
+    Ok(Arc::new(gates))
+}
+
+pub(crate) async fn shard_gates() -> Result<Arc<dyn GateStore + Send + Sync>, String> {
+    let shard = shard_open(&GoldenShard::new()).await?;
+    Ok(Arc::new(Flushing { shard }))
+}

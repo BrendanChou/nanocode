@@ -8,8 +8,9 @@ mod store;
 
 pub use error::LogQueryError;
 pub use fold::{
-    DefaultClassifier, EventRow, PrefixClassifier, ProjectedBatch, ScopeClassifier, ScopeMeta,
-    ScopeRow, SessionDelta, TurnDelta, fold_records, fold_stored_rows,
+    DefaultClassifier, EventRow, MAX_PAYLOAD_BYTES, MAX_TEXT_BYTES, PrefixClassifier,
+    ProjectedBatch, ScopeClassifier, ScopeMeta, ScopeRow, SessionDelta, TurnDelta, append_bounded,
+    bounded, field_of, fold_records, fold_stored_rows, text_of,
 };
 pub use memory::MemoryLogIndex;
 pub use schema::{SCHEMA, TABLES_SUMMARY, rls_migration_sql, trigram_migration_sql};

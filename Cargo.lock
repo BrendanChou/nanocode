@@ -993,6 +993,8 @@ name = "nanocode-log-query-runtime"
 version = "0.7.0"
 dependencies = [
  "nanocode-durability-core",
+ "nanocode-gatelog",
+ "nanocode-gates",
  "nanocode-log-query",
  "nanocode-partitions",
  "nanocode-platform",

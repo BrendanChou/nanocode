@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 
-const MAX_TEXT_BYTES: usize = 65_536;
-const MAX_PAYLOAD_BYTES: usize = 65_536;
+pub const MAX_TEXT_BYTES: usize = 65_536;
+pub const MAX_PAYLOAD_BYTES: usize = 65_536;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScopeMeta {
@@ -213,7 +213,7 @@ impl ProjectedBatch {
             .unwrap_or_default()
     }
 
-    fn touch_session(&mut self, scope: &str, at_ms: i64) -> &mut SessionDelta {
+    pub fn touch_session(&mut self, scope: &str, at_ms: i64) -> &mut SessionDelta {
         let meta = self
             .scopes
             .get(scope)
@@ -248,7 +248,13 @@ impl ProjectedBatch {
         session
     }
 
-    fn touch_turn(&mut self, scope: &str, turn_id: &str, seq: i64, at_ms: i64) -> &mut TurnDelta {
+    pub fn touch_turn(
+        &mut self,
+        scope: &str,
+        turn_id: &str,
+        seq: i64,
+        at_ms: i64,
+    ) -> &mut TurnDelta {
         let key = (scope.to_owned(), turn_id.to_owned());
         let (tenant, scope_kind, excluded) = self.scope_fields(scope);
         let is_new = !self.turns.contains_key(&key);
@@ -282,7 +288,7 @@ impl ProjectedBatch {
         turn
     }
 
-    fn push_event(&mut self, mut event: EventRow) {
+    pub fn push_event(&mut self, mut event: EventRow) {
         if sim::mutated(sim::Mutation::DropEvent) && self.events.len() % 5 == 4 {
             return;
         }
@@ -700,8 +706,13 @@ fn value_parts(value: &Value) -> (String, String) {
 }
 
 fn extract_text(raw: &RawValue) -> String {
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw.get()) else {
-        return bounded(raw.get(), MAX_TEXT_BYTES);
+    text_of(raw.get())
+}
+
+#[must_use]
+pub fn text_of(json: &str) -> String {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json) else {
+        return bounded(json, MAX_TEXT_BYTES);
     };
     let mut out = String::new();
     collect_strings(&parsed, &mut out);
@@ -729,7 +740,15 @@ fn collect_strings(root: &serde_json::Value, out: &mut String) {
                 }
             }
             serde_json::Value::Object(map) => {
-                for key in ["text", "content", "prompt", "message", "output", "result"] {
+                for key in [
+                    "text",
+                    "content",
+                    "prompt",
+                    "instruction",
+                    "message",
+                    "output",
+                    "result",
+                ] {
                     if let Some(value) = map.get(key) {
                         stack.push(value);
                     }
@@ -741,8 +760,12 @@ fn collect_strings(root: &serde_json::Value, out: &mut String) {
 }
 
 fn extract_field(raw: &RawValue, field: &str) -> String {
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw.get())
-    else {
+    field_of(raw.get(), field)
+}
+
+#[must_use]
+pub fn field_of(json: &str, field: &str) -> String {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(json) else {
         return String::new();
     };
     map.get(field)
@@ -751,7 +774,7 @@ fn extract_field(raw: &RawValue, field: &str) -> String {
         .unwrap_or_default()
 }
 
-fn append_bounded(target: &mut String, extra: &str, max_bytes: usize) {
+pub fn append_bounded(target: &mut String, extra: &str, max_bytes: usize) {
     if target.len() >= max_bytes {
         return;
     }
@@ -762,7 +785,8 @@ fn append_bounded(target: &mut String, extra: &str, max_bytes: usize) {
     }
 }
 
-fn bounded(input: &str, max_bytes: usize) -> String {
+#[must_use]
+pub fn bounded(input: &str, max_bytes: usize) -> String {
     let end = floor_boundary(input, max_bytes);
     input.get(..end).unwrap_or_default().to_owned()
 }

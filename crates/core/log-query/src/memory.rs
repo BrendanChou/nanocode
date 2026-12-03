@@ -32,38 +32,23 @@ impl MemoryLogIndex {
         if batch.is_empty() {
             return;
         }
+        self.state.update(|snapshot| merge(snapshot, batch));
+    }
+
+    pub fn replace(&self, scopes: &BTreeSet<String>, batch: &ProjectedBatch) {
+        if scopes.is_empty() && batch.is_empty() {
+            return;
+        }
         self.state.update(|snapshot| {
-            for (scope, row) in &batch.scopes {
-                snapshot
-                    .scopes
-                    .entry(scope.clone())
-                    .and_modify(|existing| {
-                        if row.updated_at_ms > existing.updated_at_ms {
-                            existing.updated_at_ms = row.updated_at_ms;
-                        }
-                    })
-                    .or_insert_with(|| row.clone());
-            }
-            for (scope, delta) in &batch.sessions {
-                snapshot
-                    .sessions
-                    .entry(scope.clone())
-                    .and_modify(|existing| merge_session(existing, delta))
-                    .or_insert_with(|| delta.clone());
-            }
-            for (key, delta) in &batch.turns {
-                snapshot
-                    .turns
-                    .entry(key.clone())
-                    .and_modify(|existing| merge_turn(existing, delta))
-                    .or_insert_with(|| delta.clone());
-            }
-            for event in &batch.events {
-                snapshot
-                    .events
-                    .entry((event.scope.clone(), event.seq, event.ordinal))
-                    .or_insert_with(|| event.clone());
-            }
+            snapshot.scopes.retain(|scope, _| !scopes.contains(scope));
+            snapshot.sessions.retain(|scope, _| !scopes.contains(scope));
+            snapshot
+                .turns
+                .retain(|(scope, _), _| !scopes.contains(scope));
+            snapshot
+                .events
+                .retain(|(scope, _, _), _| !scopes.contains(scope));
+            merge(snapshot, batch);
         });
     }
 
@@ -181,6 +166,40 @@ impl ReadOnlySql for MemoryLogIndex {
             let snapshot = self.state.get();
             execute_memory_sql(&snapshot, setup, bounds, sql, params)
         })
+    }
+}
+
+fn merge(snapshot: &mut Snapshot, batch: &ProjectedBatch) {
+    for (scope, row) in &batch.scopes {
+        snapshot
+            .scopes
+            .entry(scope.clone())
+            .and_modify(|existing| {
+                if row.updated_at_ms > existing.updated_at_ms {
+                    existing.updated_at_ms = row.updated_at_ms;
+                }
+            })
+            .or_insert_with(|| row.clone());
+    }
+    for (scope, delta) in &batch.sessions {
+        snapshot
+            .sessions
+            .entry(scope.clone())
+            .and_modify(|existing| merge_session(existing, delta))
+            .or_insert_with(|| delta.clone());
+    }
+    for (key, delta) in &batch.turns {
+        snapshot
+            .turns
+            .entry(key.clone())
+            .and_modify(|existing| merge_turn(existing, delta))
+            .or_insert_with(|| delta.clone());
+    }
+    for event in &batch.events {
+        snapshot
+            .events
+            .entry((event.scope.clone(), event.seq, event.ordinal))
+            .or_insert_with(|| event.clone());
     }
 }
 

@@ -2,6 +2,8 @@ mod antigravity;
 mod claude;
 mod code_calls;
 mod gatelog;
+
+pub(crate) use gatelog::{log_gates, shard_gates};
 mod layouts;
 mod row_sessions;
 mod rows;
