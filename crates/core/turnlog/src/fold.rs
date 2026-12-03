@@ -952,6 +952,7 @@ pub struct Fold {
     groups: BTreeMap<u64, (u64, u64)>,
     holds: BTreeMap<String, Hold>,
     hot_bytes: usize,
+    hot_fact_bytes: usize,
     hosts: BTreeMap<String, Box<RawValue>>,
     index: BTreeMap<String, usize>,
     interiors: BTreeMap<String, Page>,
@@ -4217,6 +4218,36 @@ impl Fold {
     }
 
     #[must_use]
+    pub const fn hot_fact_bytes(&self) -> usize {
+        self.hot_fact_bytes
+    }
+
+    fn recount_facts(&mut self) {
+        let bytes = self
+            .facts
+            .iter()
+            .map(|fact| self.fact_bytes(fact))
+            .sum::<u64>();
+        self.hot_fact_bytes = usize::try_from(bytes).expect("resident fact bytes fit in usize");
+        assert!(
+            !self.facts.is_empty() || self.hot_fact_bytes == 0,
+            "no resident fact holds no fact bytes"
+        );
+    }
+
+    pub(crate) fn seal_boundary(&mut self, row: u64, keep: u64, keep_fact: u64) {
+        self.seal(row, keep);
+        if crate::sim::mutated(crate::sim::Mutation::FactsUnsealed) {
+            return;
+        }
+        self.seal_facts(row, keep_fact);
+        assert!(
+            self.facts.is_empty() || self.fact_base + 1 >= keep_fact.min(self.next_fact()),
+            "a boundary keeps only the facts of its own row"
+        );
+    }
+
+    #[must_use]
     pub fn held_bytes(&self) -> usize {
         let owners = self
             .owners
@@ -4541,6 +4572,7 @@ impl Fold {
             self.fact_states.drain(..sealed);
             self.fact_base = segment.last;
             self.fact_segments.push(segment);
+            self.recount_facts();
         }
         if !crate::sim::mutated(crate::sim::Mutation::BlobsResident) {
             let cut = self.fact_cut(keep);
@@ -5625,6 +5657,7 @@ impl Fold {
         );
         self.facts.truncate(kept);
         self.fact_states.truncate(kept);
+        self.recount_facts();
     }
 
     pub fn resident_facts(
@@ -5967,10 +6000,11 @@ impl Fold {
                         next - 1
                     )));
                 }
+                let bytes = self.fact_bytes(fact);
                 if let Some(state) = state.as_deref() {
-                    let bytes = self.fact_bytes(fact);
                     *self.uncached.entry(state.to_owned()).or_default() += bytes;
                 }
+                self.hot_fact_bytes += usize::try_from(bytes).expect("a fact's bytes fit in usize");
                 let state = state.as_deref().map(|state| self.state_id(state));
                 if let Some(id) = state {
                     self.state_last[id as usize] = *seq;

@@ -801,10 +801,11 @@ pub enum MemoryMutation {
     EstimatedDeclinesUnmeasured,
     KeepTaskOutlivesState,
     ReceiptHitHydratesAll,
+    FactsUnsealed,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 38] = [
+    const ALL: [Self; 39] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -843,6 +844,7 @@ impl MemoryMutation {
         Self::EstimatedDeclinesUnmeasured,
         Self::KeepTaskOutlivesState,
         Self::ReceiptHitHydratesAll,
+        Self::FactsUnsealed,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -891,6 +893,7 @@ impl MemoryMutation {
             Self::ReceiptHitHydratesAll => "receipt_hit_hydrates_all",
             Self::DeclineKeepsCommitSize => "decline_keeps_commit_size",
             Self::RestoreReadsHistory => "restore_reads_history",
+            Self::FactsUnsealed => "facts_unsealed",
         }
     }
 
@@ -975,7 +978,10 @@ impl MemoryMutation {
                     && entry.peak.is_some()
                     && entry.case.budget.is_some()
             }
-            Self::AdmittedBaseKept | Self::LeavesResident | Self::CommittedKeysUnbounded => {
+            Self::AdmittedBaseKept
+            | Self::LeavesResident
+            | Self::CommittedKeysUnbounded
+            | Self::FactsUnsealed => {
                 entry.verdict == Verdict::Measure
                     && entry.combo == "claude/log"
                     && entry.peak.is_some()
@@ -993,6 +999,7 @@ impl MemoryMutation {
                 | Self::AdmittedBaseKept
                 | Self::CommittedKeysUnbounded
                 | Self::LeavesResident
+                | Self::FactsUnsealed
                 | Self::EstimatePerCommitPages
                 | Self::DeclineKeepsCommitSize
         )
@@ -1029,7 +1036,8 @@ impl MemoryMutation {
             | Self::AdmittedBaseKept
             | Self::CommittedKeysUnbounded
             | Self::HeldChainsUncounted
-            | Self::LeavesResident => &["PEAK"],
+            | Self::LeavesResident
+            | Self::FactsUnsealed => &["PEAK"],
             Self::ResponseIndexParsed => &["REPARSE"],
             Self::BuildFromExecutable => &["BUILD"],
             Self::CommittedKeysOwned | Self::ShelvedKeysWhole => &["SLOPE"],
@@ -1059,7 +1067,8 @@ impl MemoryMutation {
             | Self::DeclineKeepsCommitSize
             | Self::HeldChainsUncounted
             | Self::EstimatedDeclinesUnmeasured
-            | Self::LeavesResident => ClaudeMutation::None,
+            | Self::LeavesResident
+            | Self::FactsUnsealed => ClaudeMutation::None,
             Self::FirstTurnRehydrates | Self::RestoreReadsHistory => {
                 ClaudeMutation::FirstTurnRehydratesConversation
             }
@@ -1121,6 +1130,7 @@ impl MemoryMutation {
             Self::LoadsDecodedWhole => TurnLogMutation::LoadsDecodedWhole,
             Self::HeldChainsUncounted => TurnLogMutation::HeldChainsUncounted,
             Self::LeavesResident => TurnLogMutation::LeavesResident,
+            Self::FactsUnsealed => TurnLogMutation::FactsUnsealed,
         }
     }
 

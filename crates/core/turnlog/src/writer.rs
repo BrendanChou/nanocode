@@ -3053,6 +3053,22 @@ fn packed(
     })
 }
 
+fn sealing_due(writer: &Writer, rows: Option<usize>) -> bool {
+    let bounded = writer.chains.plains.budget.is_bounded() || rows.is_some();
+    let held = writer.snapshot.max(writer.state);
+    assert!(
+        held >= writer.state,
+        "resident facts seal past the larger of the snapshot and its head"
+    );
+    !bounded
+        && !crate::sim::mutated(crate::sim::Mutation::FactsUnsealed)
+        && writer.fold.hot_fact_bytes() > held
+}
+
+fn boundary_due(writer: &Writer, rows: Option<usize>) -> bool {
+    writer.fold.hot_bytes() > writer.state || sealing_due(writer, rows)
+}
+
 fn measured(fold: &Fold, keep: u64, keep_fact: u64) -> Result<usize, StoreError> {
     let mut bytes = 0;
     let mut line = Vec::new();
@@ -3597,15 +3613,22 @@ impl Follower {
                 self.tail_plain = 0;
             } else {
                 if row.boundary {
-                    let keep = row
-                        .records()?
+                    let records = row.records()?;
+                    let keep = records
                         .iter()
                         .find_map(|record| match record {
                             Record::Event { seq, .. } => Some(*seq),
                             _ => None,
                         })
                         .unwrap_or(u64::MAX);
-                    self.fold.seal(row.seq, keep);
+                    let keep_fact = records
+                        .iter()
+                        .find_map(|record| match record {
+                            Record::Fact { seq, .. } => Some(*seq),
+                            _ => None,
+                        })
+                        .unwrap_or(u64::MAX);
+                    self.fold.seal_boundary(row.seq, keep, keep_fact);
                     self.history.clear();
                 }
                 self.tail += row.bytes;
@@ -7187,9 +7210,9 @@ impl Writing {
             placing = None;
         }
         let mut boundary = None;
-        if snapshot.is_none() && writer.fold.hot_bytes() > writer.state {
+        if snapshot.is_none() && boundary_due(writer, self.rows) {
             writer.state = measured(&writer.fold, keep, keep_fact)?;
-            if writer.fold.hot_bytes() > writer.state {
+            if boundary_due(writer, self.rows) {
                 boundary = Some(codec::pack(&mut spare, BOUNDARY, &plain, &[])?);
             }
         }
@@ -7514,7 +7537,7 @@ impl Writing {
                     bytes
                 };
                 if boundary {
-                    writer.fold.seal(seq, keep);
+                    writer.fold.seal_boundary(seq, keep, keep_fact);
                     writer.history.clear();
                     writer.stats.boundaries += 1;
                     writer.history.extend(&plain);

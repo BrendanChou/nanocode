@@ -114,6 +114,7 @@ pub enum Mutation {
     UnindexedInteriorsUnloaded,
     EstimatePerCommitPages,
     EstimatedDeclinesUnmeasured,
+    FactsUnsealed,
     DeclineKeepsCommitSize,
     EvictOmitsBaseHeld,
     LoadsDecodedWhole,
