@@ -31,7 +31,12 @@ const PARTS: NonZeroU32 = NonZeroU32::MIN;
 const READ_FORMAT: &str = "FROM nanocode_formats WHERE component";
 const WRITE_FORMAT: &str = "INSERT INTO nanocode_formats";
 const CREATE_FORMATS: &str = "CREATE TABLE IF NOT EXISTS nanocode_formats";
-const FORMATS_PRESENT: &str = "to_regclass('nanocode_formats')";
+const FORMAT_ABSENT: &str = "SELECT json(CASE WHEN EXISTS";
+const FORMATS_PRESENT: [&str; 2] = [
+    "to_regclass('nanocode_formats')",
+    "name = 'nanocode_formats'",
+];
+const SQLITE_PPM: u64 = 500_000;
 const LOCK_TIMEOUT: &str = "set_config('lock_timeout'";
 const SUPERSEDED_INDEX: &str = "DROP INDEX CONCURRENTLY IF EXISTS nanocode_sim_superseded";
 
@@ -42,15 +47,17 @@ pub enum MigratedMutation {
     CheckMissesFormats,
     PrepareMigrates,
     ConcurrentSkipsLockTimeout,
+    ReadServesAhead,
 }
 
 impl MigratedMutation {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::None,
         Self::OpenMigrates,
         Self::CheckMissesFormats,
         Self::PrepareMigrates,
         Self::ConcurrentSkipsLockTimeout,
+        Self::ReadServesAhead,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -66,6 +73,7 @@ impl MigratedMutation {
             Self::CheckMissesFormats => "check_misses_formats",
             Self::PrepareMigrates => "prepare_migrates",
             Self::ConcurrentSkipsLockTimeout => "concurrent_skips_lock_timeout",
+            Self::ReadServesAhead => "read_serves_ahead",
         }
     }
 
@@ -80,7 +88,10 @@ impl MigratedMutation {
 
     const fn rule(self) -> Rule {
         match self {
-            Self::None | Self::CheckMissesFormats | Self::ConcurrentSkipsLockTimeout => Rule::None,
+            Self::None
+            | Self::CheckMissesFormats
+            | Self::ConcurrentSkipsLockTimeout
+            | Self::ReadServesAhead => Rule::None,
             Self::OpenMigrates => Rule::OpenMigrates,
             Self::PrepareMigrates => Rule::PrepareMigrates,
         }
@@ -90,6 +101,7 @@ impl MigratedMutation {
         match self {
             Self::CheckMissesFormats => DurabilityRule::CheckMissesFormats,
             Self::ConcurrentSkipsLockTimeout => DurabilityRule::ConcurrentSkipsLockTimeout,
+            Self::ReadServesAhead => DurabilityRule::ReadServesAhead,
             Self::None | Self::OpenMigrates | Self::PrepareMigrates => DurabilityRule::None,
         }
     }
@@ -134,6 +146,7 @@ struct Database {
 }
 
 struct Recorder {
+    dialect: SqlDialect,
     phase: Atom<Phase>,
     database: Atom<Database>,
 }
@@ -153,14 +166,31 @@ impl Recorder {
             for statement in statements {
                 next.issued.push((phase, statement.sql.to_owned()));
                 bounded |= statement.sql.contains(LOCK_TIMEOUT);
-                if phase == Phase::Migrate && is_ddl(statement.sql) && !bounded {
+                if phase == Phase::Migrate
+                    && is_ddl(statement.sql)
+                    && !bounded
+                    && self.dialect == SqlDialect::Postgres
+                {
                     next.unbounded.push(statement.sql.to_owned());
                 }
                 let param = |at: usize| statement.params.get(at).map(|param| (*param).to_owned());
                 if statement.sql.starts_with(CREATE_FORMATS) {
                     next.formats_table = true;
                     results.push(Vec::new());
-                } else if statement.sql.contains(FORMATS_PRESENT) {
+                } else if statement.sql.starts_with(FORMAT_ABSENT) {
+                    if !next.formats_table {
+                        return Err(StoreError::Backend(
+                            "relation nanocode_formats does not exist".to_owned(),
+                        ));
+                    }
+                    if param(0).is_some_and(|component| next.formats.contains_key(&component)) {
+                        return Err(StoreError::Backend("malformed JSON".to_owned()));
+                    }
+                    results.push(vec![vec![Some("null".to_owned())]]);
+                } else if FORMATS_PRESENT
+                    .iter()
+                    .any(|present| statement.sql.contains(present))
+                {
                     let present = u8::from(next.formats_table);
                     results.push(vec![vec![Some(present.to_string())]]);
                 } else if statement.sql.contains(READ_FORMAT) {
@@ -210,7 +240,7 @@ impl Sql for Recorder {
     }
 
     fn dialect(&self) -> SqlDialect {
-        SqlDialect::Postgres
+        self.dialect
     }
 }
 
@@ -322,6 +352,11 @@ fn run_seed(seed: u64, mutation: MigratedMutation) -> Outcome {
         seeds: 1,
         ..MigratedStats::default()
     };
+    let dialect = if rng.chance(SQLITE_PPM) {
+        SqlDialect::Sqlite
+    } else {
+        SqlDialect::Postgres
+    };
     let mut database = Database {
         formats_table: !rng.chance(ABSENT_PPM),
         ..Database::default()
@@ -335,10 +370,11 @@ fn run_seed(seed: u64, mutation: MigratedMutation) -> Outcome {
         }
     }
     let shape = format!(
-        "formats_table={} stored={:?}",
+        "dialect={dialect:?} formats_table={} stored={:?}",
         database.formats_table, database.formats
     );
     let host = Arc::new(Recorder {
+        dialect,
         phase: Atom::new(Phase::Check),
         database: Atom::new(database),
     });
@@ -365,7 +401,9 @@ fn run_seed(seed: u64, mutation: MigratedMutation) -> Outcome {
             host.phase.set(Phase::Migrate);
             stats.migrations += 1;
             let migrated = migrations(&host).await;
-            if let Err(error) = drop_index_concurrently(&*host, SUPERSEDED_INDEX).await {
+            if dialect == SqlDialect::Postgres
+                && let Err(error) = drop_index_concurrently(&*host, SUPERSEDED_INDEX).await
+            {
                 return Some(format!("dropping a superseded index answered {error:?}"));
             }
             if let Some(sql) = host.database.get().unbounded.first() {
