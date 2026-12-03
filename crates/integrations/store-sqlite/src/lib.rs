@@ -15,6 +15,8 @@ use rusqlite::{
     types::{Value, ValueRef},
 };
 
+const WAL_CHECKPOINT: &str = "PRAGMA wal_autocheckpoint = 128";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Synchronous {
     Full,
@@ -90,6 +92,9 @@ impl Sqlite {
             .map_err(backend)?;
         connection
             .execute_batch(synchronous.pragma())
+            .map_err(backend)?;
+        connection
+            .execute_batch(WAL_CHECKPOINT)
             .map_err(backend)?;
         let length = connection
             .limit(Limit::SQLITE_LIMIT_LENGTH)
