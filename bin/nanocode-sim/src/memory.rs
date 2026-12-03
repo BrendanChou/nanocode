@@ -799,10 +799,11 @@ pub enum MemoryMutation {
     RestoreReadsHistory,
     EstimatedDeclinesUnmeasured,
     KeepTaskOutlivesState,
+    ReceiptHitHydratesAll,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 38] = [
+    const ALL: [Self; 39] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -841,6 +842,7 @@ impl MemoryMutation {
         Self::RestoreReadsHistory,
         Self::EstimatedDeclinesUnmeasured,
         Self::KeepTaskOutlivesState,
+        Self::ReceiptHitHydratesAll,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -887,6 +889,7 @@ impl MemoryMutation {
             Self::EstimatePerCommitPages => "estimate_per_commit_pages",
             Self::EstimatedDeclinesUnmeasured => "estimated_declines_unmeasured",
             Self::KeepTaskOutlivesState => "keep_task_outlives_state",
+            Self::ReceiptHitHydratesAll => "receipt_hit_hydrates_all",
             Self::DeclineKeepsCommitSize => "decline_keeps_commit_size",
             Self::RestoreReadsHistory => "restore_reads_history",
         }
@@ -908,6 +911,11 @@ impl MemoryMutation {
             }
             Self::RestoredOwnersHeld => entry.combo == "claude/cold" && entry.gated(),
             Self::KeepTaskOutlivesState => entry.combo == "claude/cold" && entry.gated(),
+            Self::ReceiptHitHydratesAll => {
+                entry.combo == "claude/cold"
+                    && entry.verdict == Verdict::Reads
+                    && entry.case.budget.is_none()
+            }
             Self::RestoreReadsHistory | Self::EstimatedDeclinesUnmeasured => {
                 entry.case.reread && entry.gated()
             }
@@ -1012,6 +1020,7 @@ impl MemoryMutation {
             | Self::RestoredOwnersHeld => &["REOPEN", "FLAT", "BUDGET"],
             Self::LoadsDecodedWhole => &["REOPEN"],
             Self::KeepTaskOutlivesState => &["LEAK"],
+            Self::ReceiptHitHydratesAll => &["READS"],
             Self::EstimatePerCommitPages
             | Self::DeclineKeepsCommitSize
             | Self::EstimatedDeclinesUnmeasured => &["TAIL"],
@@ -1041,6 +1050,7 @@ impl MemoryMutation {
     const fn claude(self) -> ClaudeMutation {
         match self {
             Self::None
+            | Self::ReceiptHitHydratesAll
             | Self::StepTransientAlloc
             | Self::BudgetOverrun
             | Self::RowsUnsplit
@@ -1115,6 +1125,7 @@ impl MemoryMutation {
             | Self::CommittedKeysOwned
             | Self::CommittedKeysUnbounded
             | Self::KeepTaskOutlivesState
+            | Self::ReceiptHitHydratesAll
             | Self::RestoreReadsHistory => TurnLogMutation::None,
             Self::ShelvedKeysWhole => TurnLogMutation::ShelvedKeysWhole,
             Self::LoadsDecodedWhole => TurnLogMutation::LoadsDecodedWhole,
@@ -1136,6 +1147,7 @@ impl MemoryMutation {
             Self::ResumableReadsHistory => DurabilityMutation::ResumableReadsHistory,
             Self::CommittedKeysOwned => DurabilityMutation::CommittedKeysOwned,
             Self::CommittedKeysUnbounded => DurabilityMutation::CommittedKeysUnbounded,
+            Self::ReceiptHitHydratesAll => DurabilityMutation::ReceiptHitHydratesAll,
             _ => DurabilityMutation::None,
         }
     }

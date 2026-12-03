@@ -665,6 +665,7 @@ default_table='
 1 canary_memory_restored_owners_held canary:1:1 --scenario memory --mutation restored_owners_held
 1 canary_memory_loads_decoded_whole canary:1:1 --scenario memory --mutation loads_decoded_whole
 1 canary_memory_keep_task_outlives_state canary:1:1 --scenario memory --mutation keep_task_outlives_state
+1 canary_memory_receipt_hit_hydrates_all canary:1:1 --scenario memory --mutation receipt_hit_hydrates_all
 1 canary_memory_admitted_base_kept canary:1:1 --scenario memory --mutation admitted_base_kept
 1 canary_memory_committed_keys_owned canary:1:1 --scenario memory --mutation committed_keys_owned
 1 canary_memory_committed_keys_unbounded canary:1:1 --scenario memory --mutation committed_keys_unbounded

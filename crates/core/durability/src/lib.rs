@@ -34,7 +34,7 @@ pub use sql::{
 };
 pub use staged::{StagedStore, StagedWrites};
 pub use state::{
-    DurableCheckpoint, FirstReceipt, IdentifiedSteerReceipt, JournalState, OperationState,
+    CoveredPage, DurableCheckpoint, FirstReceipt, IdentifiedSteerReceipt, JournalState, OperationState,
     OperationStatus, Operations, RetainedCheckpoint, SteerScan, SteerState, StepState, StepStatus,
     Transition,
 };

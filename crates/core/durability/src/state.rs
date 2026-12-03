@@ -529,6 +529,15 @@ impl SealedReceipts {
     }
 }
 
+/// A sealed receipt page a claimed lookup reads, with the first sealed position it covers and
+/// its level (0 for a leaf).
+#[derive(Clone, Debug)]
+pub struct CoveredPage {
+    pub page: EncodedPayload,
+    pub first: u64,
+    pub level: usize,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct SealedIndex {
     filters: Vec<Vec<u8>>,
@@ -572,13 +581,64 @@ impl SealedIndex {
     }
 
     fn may_hold(&self, operation_id: &str) -> bool {
-        self.filters.iter().any(|bits| {
-            let mask = bits.len() as u64 * 8 - 1;
-            Self::probes(operation_id).all(|probe| {
-                let bit = probe & mask;
-                bits[(bit / 8) as usize] & (1 << (bit % 8)) != 0
-            })
+        self.filters
+            .iter()
+            .any(|bits| Self::filter_holds(bits, operation_id))
+    }
+
+    fn filter_holds(bits: &[u8], operation_id: &str) -> bool {
+        let mask = bits.len() as u64 * 8 - 1;
+        Self::probes(operation_id).all(|probe| {
+            let bit = probe & mask;
+            bits[(bit / 8) as usize] & (1 << (bit % 8)) != 0
         })
+    }
+
+    /// The first sealed position filter covers: every filter before it holds its capacity.
+    const fn filter_start(filter: usize) -> u64 {
+        (RECEIPT_PAGE as u64) * ((1 << filter) - 1)
+    }
+
+    /// The sealed positions, below count, whose filters may hold this id.
+    fn claimed(&self, operation_id: &str, count: u64) -> Vec<std::ops::Range<u64>> {
+        self.filters
+            .iter()
+            .enumerate()
+            .filter(|(_, bits)| Self::filter_holds(bits, operation_id))
+            .map(|(filter, _)| {
+                let start = Self::filter_start(filter);
+                start.min(count)..(start + Self::capacity(filter)).min(count)
+            })
+            .filter(|range| !range.is_empty())
+            .collect()
+    }
+
+    /// Whether a filter not yet loaded by a claimed lookup may hold this id: None when the
+    /// index has more filters than a claimed mask tracks.
+    fn claimed_by_unloaded(&self, operation_id: &str, loaded: u64) -> Option<bool> {
+        if self.filters.len() > u64::BITS as usize {
+            return None;
+        }
+        Some(self.filters.iter().enumerate().any(|(filter, bits)| {
+            loaded & (1 << filter) == 0 && Self::filter_holds(bits, operation_id)
+        }))
+    }
+
+    /// The filters that may hold this id, as a mask.
+    fn claiming(&self, operation_id: &str) -> u64 {
+        self.filters
+            .iter()
+            .enumerate()
+            .take(u64::BITS as usize)
+            .filter(|(_, bits)| Self::filter_holds(bits, operation_id))
+            .fold(0, |mask, (filter, _)| mask | 1 << filter)
+    }
+
+    /// Whether the filter of this sealed position may hold this id.
+    fn holds_at(&self, operation_id: &str, position: u64) -> bool {
+        self.filters
+            .get(Self::filter_of(position))
+            .is_some_and(|bits| Self::filter_holds(bits, operation_id))
     }
 
     fn insert_operation(&mut self, operation_id: &str, operation: &OperationState, position: u64) {
@@ -1590,6 +1650,9 @@ pub struct JournalState {
     sealed: SealedReceipts,
     unloaded: u64,
     resident: u64,
+    /// The sealed index filters whose positions a claimed lookup loaded: an id they alone
+    /// claim is not among the unloaded receipts.
+    claimed_filters: u64,
     staged: Vec<StoreRecord>,
     sealing: Vec<OperationState>,
     inline_steers: bool,
@@ -1791,6 +1854,7 @@ impl Default for JournalState {
             sealed: SealedReceipts::default(),
             unloaded: 0,
             resident: 0,
+            claimed_filters: 0,
             staged: Vec::new(),
             sealing: Vec::new(),
             inline_steers: false,
@@ -1927,7 +1991,13 @@ impl JournalState {
         self.unloaded == 0
             || match self.layout {
                 Layout::Paged(_) => self.receipt_reads(operation_id).is_empty(),
-                Layout::Levels { .. } => self.sealed.excludes(operation_id),
+                Layout::Levels { .. } => {
+                    self.sealed.excludes(operation_id)
+                        || self.sealed.index.as_ref().is_some_and(|index| {
+                            index.claimed_by_unloaded(operation_id, self.claimed_filters)
+                                == Some(false)
+                        })
+                }
             }
     }
 
@@ -2557,6 +2627,144 @@ impl JournalState {
     #[must_use]
     pub fn has_operations(&self) -> bool {
         !self.operations.is_empty() || !self.sealed.is_empty()
+    }
+
+    /// The sealed position ranges whose index filters claim this id, in a Levels layout whose
+    /// sealed receipts are not loaded. None when no index answers (a paged layout, or no index):
+    /// then only a whole hydrate can.
+    #[must_use]
+    pub fn claimed_receipts(&self, operation_id: &str) -> Option<Vec<std::ops::Range<u64>>> {
+        if self.unloaded == 0 || !matches!(self.layout, Layout::Levels { .. }) {
+            return None;
+        }
+        let index = self.sealed.index.as_ref()?;
+        Some(index.claimed(operation_id, self.sealed.count))
+    }
+
+    /// The top sealed receipt pages that cover any of these positions. Levels keep the oldest
+    /// pages in the top level, and a page in level k covers RECEIPT_PAGE^k positions in order.
+    pub fn receipt_pages_covering(
+        &self,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<CoveredPage>> {
+        let mut covered = Vec::new();
+        let mut first = 0;
+        for (level, pages) in self.sealed.levels.iter().enumerate().rev() {
+            let width = level_width(level)? as u64 * RECEIPT_LEAF as u64;
+            for page in pages {
+                let span = first..first + width;
+                if ranges
+                    .iter()
+                    .any(|range| range.start < span.end && span.start < range.end)
+                {
+                    covered.push(CoveredPage {
+                        page: page.clone(),
+                        first,
+                        level,
+                    });
+                }
+                first += width;
+            }
+        }
+        if first != self.sealed.count {
+            return Err(Error::InvalidState(format!(
+                "sealed receipt levels cover {first} operations, not the {} their head records",
+                self.sealed.count
+            )));
+        }
+        Ok(covered)
+    }
+
+    /// The children of a loaded node page that cover any of these positions.
+    pub fn receipt_children_covering(
+        covered: &CoveredPage,
+        page: &EncodedPayload,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<CoveredPage>> {
+        assert!(covered.level > 0, "only a node page has children");
+        let (operations, pages) = Self::receipt_page(page)?;
+        let level = covered.level - 1;
+        let width = level_width(level)? as u64 * RECEIPT_LEAF as u64;
+        if !operations.is_empty() || pages.len() != RECEIPT_PAGE {
+            return Err(Error::InvalidState(format!(
+                "sealed receipt node {} holds {} pages and {} receipts",
+                page.key(),
+                pages.len(),
+                operations.len()
+            )));
+        }
+        Ok((covered.first..)
+            .step_by(usize::try_from(width).expect("a level width fits usize"))
+            .zip(pages)
+            .filter(|(first, _)| {
+                ranges
+                    .iter()
+                    .any(|range| range.start < first + width && *first < range.end)
+            })
+            .map(|(first, page)| CoveredPage { page, first, level })
+            .collect())
+    }
+
+    /// Takes the receipts of loaded leaf pages a claimed lookup read. Each receipt must be held
+    /// by its position's filter; when one is not, the index does not follow the pages (an index
+    /// rebuilt over the archive in id order) and nothing is taken: Ok(false), and the caller
+    /// hydrates every page.
+    pub fn absorb_claimed(
+        &mut self,
+        operation_id: &str,
+        leaves: Vec<(CoveredPage, EncodedPayload)>,
+    ) -> Result<bool> {
+        let Some(index) = self.sealed.index.as_ref() else {
+            return Ok(false);
+        };
+        let claiming = index.claiming(operation_id);
+        let mut taken = Vec::new();
+        for (covered, page) in leaves {
+            assert_eq!(covered.level, 0, "a claimed lookup absorbs leaf pages");
+            let (operations, pages) = Self::receipt_page(&page)?;
+            if !pages.is_empty() {
+                return Err(Error::InvalidState(format!(
+                    "sealed receipt leaf {} holds pages",
+                    page.key()
+                )));
+            }
+            let mut ordered = operations.into_iter().collect::<Vec<_>>();
+            ordered.sort_by_key(|(_, operation)| operation.accepted_order);
+            for (position, (operation_id, operation)) in (covered.first..).zip(ordered) {
+                if !index.holds_at(&operation_id, position) {
+                    return Ok(false);
+                }
+                taken.push((operation_id, operation));
+            }
+        }
+        for (operation_id, operation) in taken {
+            validate_operation(&operation_id, &operation, self.sealed.through)?;
+            if !operation.status.is_terminal() {
+                return Err(Error::InvalidState(format!(
+                    "a sealed receipt page holds unfinished operation `{operation_id}`"
+                )));
+            }
+            if self.archive.operations.contains_key(&operation_id) {
+                continue;
+            }
+            if self.operations.contains_key(&operation_id) {
+                return Err(Error::InvalidState(format!(
+                    "sealed operation `{operation_id}` appears more than once"
+                )));
+            }
+            self.unloaded = self.unloaded.checked_sub(1).ok_or_else(|| {
+                Error::InvalidState(
+                    "sealed receipt pages hold more operations than their head records".to_owned(),
+                )
+            })?;
+            self.resident += 1;
+            Arc::make_mut(&mut self.archive).insert(operation_id, operation);
+        }
+        if self.unloaded == 0 {
+            self.resident = 0;
+        }
+        self.claimed_filters |= claiming;
+        Ok(true)
     }
 
     #[must_use]
@@ -3190,6 +3398,7 @@ impl JournalState {
             latest_checkpoint,
             unloaded: sealed.count,
             resident: 0,
+            claimed_filters: 0,
             steers_indexed: sealed.is_empty()
                 || checkpoint.format == STEER_INDEX_STATE_FORMAT
                 || paged,

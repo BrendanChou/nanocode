@@ -22,6 +22,8 @@ pub enum Mutation {
     CommittedKeysOwned,
     /// The session never forgets a committed record key, so its set grows with the session.
     CommittedKeysUnbounded,
+    /// A receipt lookup the sealed index cannot rule out hydrates every sealed page.
+    ReceiptHitHydratesAll,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

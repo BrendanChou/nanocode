@@ -882,7 +882,38 @@ impl Driver {
             command.reject(error);
             return;
         }
-        if self.needs_receipts(&command)
+        let claimed = match Self::receipt_id(&command) {
+            Some(operation_id)
+                if self.needs_receipts(&command)
+                    && !matches!(
+                        command,
+                        Command::IdentifiedSteerAccepted { .. } | Command::SteerReceipt { .. }
+                    )
+                    && !crate::sim::mutated(crate::sim::Mutation::ReceiptHitHydratesAll) =>
+            {
+                let operation_id = operation_id.to_owned();
+                match self
+                    .state
+                    .hydrate_claimed(
+                        &mut *self.store,
+                        &self.state_id,
+                        &mut self.committed_records,
+                        &operation_id,
+                    )
+                    .await
+                {
+                    Ok(claimed) => claimed,
+                    Err(error) => {
+                        self.poisoned = true;
+                        command.reject(error);
+                        return;
+                    }
+                }
+            }
+            _ => false,
+        };
+        if !claimed
+            && self.needs_receipts(&command)
             && let Err(error) = self
                 .state
                 .hydrate(

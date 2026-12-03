@@ -241,6 +241,44 @@ impl DurableState {
         Ok(())
     }
 
+    /// Loads only the sealed receipt pages whose index filters claim this id, for a lookup that
+    /// the index cannot rule out: an id it holds is among them, and a filter's false positive
+    /// costs that filter's pages rather than every sealed page. Ok(false) when only a whole
+    /// hydrate can answer.
+    pub(crate) async fn hydrate_claimed(
+        &mut self,
+        store: &mut dyn StateStore,
+        state_id: &str,
+        read: &mut HashSet<String>,
+        operation_id: &str,
+    ) -> Result<bool> {
+        let Some(ranges) = self.journal.claimed_receipts(operation_id) else {
+            return Ok(false);
+        };
+        let mut pending = self.journal.receipt_pages_covering(&ranges)?;
+        let mut leaves = Vec::new();
+        while !pending.is_empty() {
+            crate::sim::hydrated(pending.len());
+            let pages = pending
+                .iter()
+                .map(|covered| covered.page.clone())
+                .collect::<Vec<_>>();
+            let loaded = EncodedPayload::load_many_noting(&pages, store, state_id, read).await?;
+            let mut next = Vec::new();
+            for (covered, page) in pending.into_iter().zip(loaded) {
+                if covered.level == 0 {
+                    leaves.push((covered, page));
+                } else {
+                    next.extend(JournalState::receipt_children_covering(
+                        &covered, &page, &ranges,
+                    )?);
+                }
+            }
+            pending = next;
+        }
+        self.journal.absorb_claimed(operation_id, leaves)
+    }
+
     pub(crate) async fn hydrate(
         &mut self,
         store: &mut dyn StateStore,
