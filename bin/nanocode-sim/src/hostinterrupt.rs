@@ -27,6 +27,7 @@ use nanocode::{
     turnlog::OneLog,
 };
 use nanocode_backend_codex::{client, sim::Mutation as CodexMutation};
+use nanocode_durability_core::{Fact, FactLogs, Marker, StateStore, TurnStatus};
 use nanocode_http::sim::Mutation as HttpMutation;
 use nanocode_subagents::sim::Mutation as SubagentsMutation;
 use nanocode_sync::Atom;
@@ -79,10 +80,12 @@ pub enum HostInterruptMutation {
     TurnRateLimitUnclassified,
     ClaudeToolInputEarlierIgnored,
     SessionReadsLastSection,
+    AntigravityFactsJournalOnStore,
+    AntigravityFactsResumeExecutes,
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 11] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
@@ -92,6 +95,8 @@ impl HostInterruptMutation {
         Self::TurnRateLimitUnclassified,
         Self::ClaudeToolInputEarlierIgnored,
         Self::SessionReadsLastSection,
+        Self::AntigravityFactsJournalOnStore,
+        Self::AntigravityFactsResumeExecutes,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -106,6 +111,8 @@ impl HostInterruptMutation {
             Self::TurnRateLimitUnclassified => "turn_rate_limit_unclassified",
             Self::ClaudeToolInputEarlierIgnored => "claude_tool_input_earlier_ignored",
             Self::SessionReadsLastSection => "session_reads_last_section",
+            Self::AntigravityFactsJournalOnStore => "antigravity_facts_journal_on_store",
+            Self::AntigravityFactsResumeExecutes => "antigravity_facts_resume_executes",
         }
     }
 
@@ -153,6 +160,16 @@ impl HostInterruptMutation {
             }
             _ => nanocode_turnlog::sim::Mutation::None,
         });
+        nanocode_backend_antigravity::sim::mutate(self.antigravity());
+    }
+
+    const fn antigravity(self) -> nanocode_backend_antigravity::sim::Mutation {
+        use nanocode_backend_antigravity::sim::Mutation;
+        match self {
+            Self::AntigravityFactsJournalOnStore => Mutation::FactsJournalOnStore,
+            Self::AntigravityFactsResumeExecutes => Mutation::FactsResumeExecutes,
+            _ => Mutation::None,
+        }
     }
 }
 
@@ -166,6 +183,8 @@ pub struct HostInterruptStats {
     pub identified: u64,
     pub moved: u64,
     pub model_calls: u64,
+    pub facts_only: u64,
+    pub facts_only_epochs: u64,
 }
 
 impl HostInterruptStats {
@@ -178,6 +197,8 @@ impl HostInterruptStats {
         self.identified += other.identified;
         self.moved += other.moved;
         self.model_calls += other.model_calls;
+        self.facts_only += other.facts_only;
+        self.facts_only_epochs += other.facts_only_epochs;
     }
 }
 
@@ -240,14 +261,21 @@ struct Case {
     failures: u64,
     again: bool,
     reopen: bool,
+    facts_only: bool,
     /// Whether a Claude case's first process writes the released Claude formats; every
     /// later process writes the other set, as a rollout or rollback between builds does.
     released_first: Option<bool>,
 }
 
 impl Case {
-    fn of(seed: u64, backend: Backend) -> Self {
-        let mut rng = Rng::derive(seed, &format!("host_interrupt {backend:?}"));
+    fn of(seed: u64, backend: Backend, facts_only: bool) -> Self {
+        assert!(!facts_only || backend == Backend::Gemini);
+        let label = if facts_only {
+            format!("host_interrupt {backend:?} facts-only")
+        } else {
+            format!("host_interrupt {backend:?}")
+        };
+        let mut rng = Rng::derive(seed, &label);
         let delegated = backend == Backend::Claude && rng.chance(500_000);
         Self {
             backend,
@@ -257,6 +285,7 @@ impl Case {
             failures: rng.range(0, FAILURES_MAX),
             again: !delegated && rng.chance(250_000),
             reopen: delegated || rng.chance(500_000),
+            facts_only,
             released_first: (backend == Backend::Claude).then(|| rng.chance(500_000)),
         }
     }
@@ -293,6 +322,8 @@ struct Wire {
     cut: AtomicBool,
     sent: Atom<Vec<(Step, String)>>,
     lookups: AtomicU64,
+    facts_only: bool,
+    writes: Arc<AtomicU64>,
 }
 
 enum Reply {
@@ -561,6 +592,7 @@ struct Process {
     inbox: TurnInbox<OneLog>,
     pump: nanocode::HostFuture<'static, ()>,
     store: SessionStore,
+    facts: Option<Arc<dyn FactLogs>>,
 }
 
 fn runtime(wire: &Arc<Wire>, parts: &nanocode::turnlog::Parts) -> Result<Nanocode, String> {
@@ -651,9 +683,12 @@ fn log_policy() -> nanocode::turnlog::Policy {
 
 async fn open(disk: &Arc<Disk>, wire: &Arc<Wire>) -> Result<Process, String> {
     let host: Arc<dyn nanocode::turnlog::LogHost> = Arc::new(SimHost::new(Arc::clone(disk)));
-    let parts = crate::onelog::parts(host, "sim", log_policy())
-        .await
-        .map_err(|error| format!("turn log: {error}"))?;
+    let parts = if wire.facts_only {
+        crate::steercarry::facts_only_parts(host, log_policy(), Arc::clone(&wire.writes)).await
+    } else {
+        crate::onelog::parts(host, "sim", log_policy()).await
+    }
+    .map_err(|error| format!("turn log: {error}"))?;
     parts.log.settle_durably();
     let runtime = runtime(wire, &parts)?;
     let record = SessionRecord::root(SESSION, wire.backend.selection(), None);
@@ -667,10 +702,17 @@ async fn open(disk: &Arc<Disk>, wire: &Arc<Wire>) -> Result<Process, String> {
     )
     .await
     .map_err(|error| format!("open inbox: {error}"))?;
+    let facts = if wire.facts_only {
+        let logs = StateStore::facts(&parts.log.store());
+        Some(logs.ok_or("the facts-only store serves no fact logs")?)
+    } else {
+        None
+    };
     Ok(Process {
         inbox,
         pump,
         store: parts.store.clone(),
+        facts,
     })
 }
 
@@ -726,8 +768,14 @@ async fn interrupted(process: &Process, wire: &Wire) -> Result<(), String> {
             "the host-interrupted request is {state:?} instead of running"
         ));
     }
-    let pending = process
-        .store
+    match &process.facts {
+        Some(logs) => open_in_facts(logs.as_ref()).await,
+        None => pending_in_store(&process.store).await,
+    }
+}
+
+async fn pending_in_store(store: &SessionStore) -> Result<(), String> {
+    let pending = store
         .pending_turns(SESSION)
         .await
         .map_err(|error| format!("pending turns: {error}"))?;
@@ -736,6 +784,33 @@ async fn interrupted(process: &Process, wire: &Wire) -> Result<(), String> {
         return Err(format!(
             "the host-interrupted request is not pending in the session store, which holds {pending:?}"
         ));
+    }
+    Ok(())
+}
+
+async fn open_in_facts(logs: &dyn FactLogs) -> Result<(), String> {
+    let replay = logs
+        .scoped(SESSION, true)
+        .replay()
+        .await
+        .map_err(|error| format!("session facts unreadable: {error}"))?;
+    let inputs = replay
+        .facts
+        .iter()
+        .filter(|(_, fact)| matches!(fact, Fact::Input(input) if input.turn == REQUEST))
+        .count();
+    if inputs == 0 {
+        return Err("the host-interrupted request wrote no input to the fact log".to_owned());
+    }
+    let finished = replay.facts.iter().any(|(_, fact)| {
+        matches!(
+            fact,
+            Fact::Marker(Marker::Status { turn, status: TurnStatus::Finished { .. } })
+                if turn == REQUEST
+        )
+    });
+    if finished {
+        return Err("the fact log finished the host-interrupted request".to_owned());
     }
     Ok(())
 }
@@ -788,6 +863,8 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
         cut: AtomicBool::new(false),
         sent: Atom::new(Vec::new()),
         lookups: AtomicU64::new(0),
+        facts_only: case.facts_only,
+        writes: Arc::default(),
     });
     let mut run = Run::default();
     let mut record = None;
@@ -921,7 +998,27 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
             shown(cut.get(at))
         ));
     }
+    if case.facts_only {
+        judge_facts_only(&mut run, &wire, body(rerun));
+    }
     (run, calls)
+}
+
+fn judge_facts_only(run: &mut Run, wire: &Wire, resumed: &str) {
+    assert!(wire.facts_only);
+    assert!(!resumed.is_empty());
+    let writes = wire.writes.load(Ordering::Acquire);
+    if writes != 0 {
+        run.wrong.push(format!(
+            "the facts-only session wrote {writes} times to its store outside the fact log"
+        ));
+    }
+    let prompts = resumed.matches(PROMPT).count();
+    if prompts != 1 {
+        run.wrong.push(format!(
+            "the facts-only call after the pause holds the prompt {prompts} times instead of once"
+        ));
+    }
 }
 
 struct Outcome {
@@ -940,10 +1037,17 @@ fn simulate(seed: u64) -> Outcome {
     if let Err(error) = retry::verify(seed) {
         wrong.push(error);
     }
-    for backend in BACKENDS {
-        let case = Case::of(seed, backend);
+    let cases = BACKENDS
+        .map(|backend| Case::of(seed, backend, false))
+        .into_iter()
+        .chain([Case::of(seed, Backend::Gemini, true)]);
+    for case in cases {
         let (run, calls) = simulate_case(seed, case);
         stats.cases += 1;
+        if case.facts_only {
+            stats.facts_only += 1;
+            stats.facts_only_epochs += run.epochs;
+        }
         stats.epochs += run.epochs;
         stats.interrupts += case.interrupts();
         stats.failures += case.failures;

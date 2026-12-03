@@ -1143,7 +1143,7 @@ type Opened = (
     Option<Arc<nanocode_gates::GateFacts>>,
 );
 
-struct FactsOnly<S>(S);
+struct FactsOnly<S>(S, Arc<AtomicU64>);
 
 impl<S: nanocode_durability_core::StateStore> nanocode_durability_core::StateStore
     for FactsOnly<S>
@@ -1162,6 +1162,11 @@ impl<S: nanocode_durability_core::StateStore> nanocode_durability_core::StateSto
 
     fn facts_only(&self) -> bool {
         true
+    }
+
+    fn payload_kept(&mut self, state_id: &str) {
+        self.1.fetch_add(1, Ordering::AcqRel);
+        self.0.payload_kept(state_id);
     }
 
     fn read_record<'a>(
@@ -1246,6 +1251,7 @@ impl<S: nanocode_durability_core::StateStore> nanocode_durability_core::StateSto
         records: &'a [nanocode_durability_core::StoreRecord],
     ) -> nanocode_durability_core::StoreFuture<'a, Result<u64, nanocode_durability_core::StoreError>>
     {
+        self.1.fetch_add(1, Ordering::AcqRel);
         self.0
             .replace(state_id, owner, expected_revision, payload, records)
     }
@@ -1260,6 +1266,7 @@ impl<S: nanocode_durability_core::StateStore> nanocode_durability_core::StateSto
         'a,
         Result<nanocode_durability_core::Committed, nanocode_durability_core::StoreError>,
     > {
+        self.1.fetch_add(1, Ordering::AcqRel);
         self.0.commit(state_id, owner, expected_revision, commit)
     }
 
@@ -1284,6 +1291,7 @@ impl<S: nanocode_durability_core::StateStore> nanocode_durability_core::StateSto
         records: &'a [nanocode_durability_core::StoreRecord],
     ) -> nanocode_durability_core::StoreFuture<'a, Result<bool, nanocode_durability_core::StoreError>>
     {
+        self.1.fetch_add(1, Ordering::AcqRel);
         self.0.put_records(state_id, records)
     }
 }
@@ -1374,7 +1382,7 @@ impl Media {
                     wakes_max: None,
                 };
                 let parts = if store.facts_only() {
-                    facts_only_parts(host, policy).await
+                    facts_only_parts(host, policy, Arc::default()).await
                 } else {
                     crate::onelog::parts(host, "sim", policy).await
                 }
@@ -1967,12 +1975,13 @@ fn logical_turn(body: &str) -> Option<u64> {
     id.rsplit(':').next()?.parse().ok()
 }
 
-async fn facts_only_parts(
+pub(crate) async fn facts_only_parts(
     host: Arc<dyn nanocode::turnlog::LogHost>,
     policy: nanocode::turnlog::Policy,
+    writes: Arc<AtomicU64>,
 ) -> nanocode::durability::Result<nanocode::turnlog::Parts> {
     let log = nanocode::turnlog::thread_scope_sim::open(host, "sim", policy).await?;
-    let store = nanocode::session_store(FactsOnly(log.store()))?.with_logged_prompts();
+    let store = nanocode::session_store(FactsOnly(log.store(), writes))?.with_logged_prompts();
     let journals = log.journals().await?;
     Ok(nanocode::turnlog::Parts {
         gate: log.gate(),
