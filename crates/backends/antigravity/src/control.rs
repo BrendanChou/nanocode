@@ -291,6 +291,7 @@ impl Inner {
             calls: AtomicU32::new(0),
             steered: AtomicU32::new(0),
             steers: Atom::default(),
+            preempt: nanocode_sync::watch::Sender::new(0),
             carried,
             settled: Signal::new(),
             events: events.clone(),
@@ -393,7 +394,6 @@ impl Inner {
             }
             return Err(error);
         }
-        turn.started.store(true, Ordering::SeqCst);
         if let Err(error) = crate::steers::accept(owner, &turn.id, &turn.carried).await {
             self.stop();
             return Err(recovery_error(error));
@@ -413,6 +413,21 @@ impl Inner {
                 return Err(recovery_error(error));
             }
         };
+        if !crate::sim::mutated(crate::sim::Mutation::SteerBoundaryPerProcess) {
+            let started = match owner.model_calls_started(turn.id.clone()).await {
+                Ok(started) => started,
+                Err(error) => {
+                    self.stop();
+                    return Err(recovery_error(agent_error(error)));
+                }
+            };
+            let calls = match state.operation.as_deref() == Some(turn.id.as_str()) {
+                true => state.progress.calls.max(started),
+                false => started,
+            };
+            turn.calls.store(calls, Ordering::SeqCst);
+        }
+        turn.started.store(true, Ordering::SeqCst);
         self.config.nano.begin_turn();
         self.emit_started(turn, prompt);
         let ended = self.run(turn, prompt, state).await;
@@ -696,7 +711,7 @@ impl Inner {
 
     pub(crate) async fn steer(&self, key: u64, id: Option<String>, prompt: Prompt) -> Result<()> {
         let turn = self.running(key)?;
-        let index = match &self.config.durable {
+        let (index, after) = match &self.config.durable {
             Some(owner) => {
                 let after = turn.calls.load(Ordering::SeqCst);
                 let accepted = match &id {
@@ -718,14 +733,15 @@ impl Inner {
                     }
                 };
                 match accepted.map_err(agent_error)? {
-                    Some(index) => Some(index),
+                    Some(index) => (Some(index), Some(after)),
                     None => return Ok(()),
                 }
             }
-            None => None,
+            None => (None, None),
         };
         let steer = Steer {
             index,
+            after,
             id: id.clone(),
             prompt: prompt.clone(),
         };
@@ -740,6 +756,8 @@ impl Inner {
             }
             return Err(NanocodeError::TurnNotSteerable);
         }
+        turn.preempt
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
         let item = id
             .clone()
             .unwrap_or_else(|| nanocode_platform::uuid_v7().to_string());
@@ -795,6 +813,7 @@ impl Inner {
             turn.steers.update(|steers| {
                 steers.push(Steer {
                     index: None,
+                    after: None,
                     id: Some(id.clone()),
                     prompt: prompt.clone(),
                 });
@@ -832,6 +851,7 @@ impl Inner {
             turn.steers.update(|steers| {
                 steers.push(Steer {
                     index: Some(steer.index),
+                    after: Some(steer.state.accepted_after_model_call_index),
                     id: steer.state.message_id.clone(),
                     prompt: prompt.clone(),
                 });
@@ -841,12 +861,27 @@ impl Inner {
     }
 
     pub(crate) fn inject_steers(&self, state: &mut State, turn: &Turn) -> Vec<Steer> {
-        let steers = turn.steers.update(std::mem::take);
+        let call = state.progress.calls + 1;
+        let steers = turn.steers.update(|pending| {
+            let mut ready = Vec::new();
+            let mut deferred = Vec::new();
+            for steer in std::mem::take(pending) {
+                if steer.after.is_none_or(|after| after < call) {
+                    ready.push(steer);
+                } else {
+                    deferred.push(steer);
+                }
+            }
+            *pending = deferred;
+            ready
+        });
         let notices = self.notices.update(std::mem::take);
         if steers.is_empty() && notices.is_empty() {
             return Vec::new();
         }
-        let call = state.progress.calls + 1;
+        if !steers.is_empty() {
+            self.config.nano.settle_preempt();
+        }
         let mut parts = notices.into_iter().map(Part::text).collect::<Vec<_>>();
         for steer in &steers {
             if let Some(revision) = steer.prompt.instruction_revision()

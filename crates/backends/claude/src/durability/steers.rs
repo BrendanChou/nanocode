@@ -9,7 +9,6 @@ use serde_json::{Value, value::RawValue};
 
 use super::{ClaudeFacts, fold::SteerReceipt};
 
-const FIRST_BOUNDARY: u32 = 0;
 const MODEL_STEP: &str = "model";
 const MODEL_CALL: &str = "model_call";
 
@@ -125,17 +124,21 @@ pub(super) async fn carry(
             carried.push(known.pop().flatten());
             continue;
         }
+        let boundary = owner
+            .model_calls_started(operation_id.clone())
+            .await
+            .map_err(agent_error)?;
         let index = owner
             .accept_identified_steer(
                 operation_id.clone(),
                 message_id,
-                FIRST_BOUNDARY,
+                boundary,
                 &identity,
                 &input,
             )
             .await
             .map_err(agent_error)?;
-        carried.push(index.map(|index| (index, FIRST_BOUNDARY)));
+        carried.push(index.map(|index| (index, boundary)));
     }
     Ok(carried)
 }

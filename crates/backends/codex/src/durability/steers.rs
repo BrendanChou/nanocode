@@ -7,8 +7,6 @@ use serde_json::Value;
 
 use super::{CodexFacts, fold::SteerReceipt, raw};
 
-const FIRST_BOUNDARY: u32 = 0;
-
 fn same(held: &str, input_json: &str) -> bool {
     held == input_json
         || serde_json::from_str::<Value>(held)
@@ -119,11 +117,15 @@ pub(super) async fn carry(
             carried.push(known.pop().flatten());
             continue;
         }
-        let index = owner
-            .accept_steer(operation_id.clone(), FIRST_BOUNDARY, &input, Some(message_id))
+        let boundary = owner
+            .model_calls_started(operation_id.clone())
             .await
             .map_err(agent_error)?;
-        carried.push(index.map(|index| (index, FIRST_BOUNDARY)));
+        let index = owner
+            .accept_steer(operation_id.clone(), boundary, &input, Some(message_id))
+            .await
+            .map_err(agent_error)?;
+        carried.push(index.map(|index| (index, boundary)));
     }
     Ok(carried)
 }

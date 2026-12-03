@@ -407,6 +407,11 @@ enum Command {
         operation_id: String,
         result: oneshot::Sender<Result<Vec<StoredSteer>>>,
     },
+    ModelCallsStarted {
+        caller: Caller,
+        operation_id: String,
+        result: oneshot::Sender<Result<u32>>,
+    },
     WithdrawSteer {
         caller: Caller,
         operation_id: String,
@@ -541,6 +546,7 @@ impl Command {
             Self::UnfinishedOperation { result, .. } => drop(result.send(Err(error))),
             Self::SteerReceipt { result, .. } => drop(result.send(Err(error))),
             Self::RetainedSteers { result, .. } => drop(result.send(Err(error))),
+            Self::ModelCallsStarted { result, .. } => drop(result.send(Err(error))),
             Self::BeginStep { result, .. } => drop(result.send(Err(error))),
             Self::CommitWrites { result, .. } => drop(result.send(Err(error))),
             Self::Describe { result, .. } => drop(result.send(Err(error))),
@@ -1305,6 +1311,16 @@ impl Driver {
                 };
                 drop(result.send(outcome));
             }
+            Command::ModelCallsStarted {
+                caller,
+                operation_id,
+                result,
+            } => {
+                let outcome = self
+                    .authorize(&caller)
+                    .and_then(|()| self.model_calls_started(&caller, &operation_id));
+                drop(result.send(outcome));
+            }
             Command::WithdrawSteer {
                 caller,
                 operation_id,
@@ -1614,6 +1630,7 @@ impl Driver {
             | Command::RecoverFailure { operation_id, .. }
             | Command::Release { operation_id, .. }
             | Command::RetainedSteers { operation_id, .. }
+            | Command::ModelCallsStarted { operation_id, .. }
             | Command::UnfinishedOperation { operation_id, .. }
             | Command::WithdrawSteer { operation_id, .. } => operation_id,
         };
@@ -2243,6 +2260,15 @@ impl Driver {
                 Ok(StoredSteer { index, state })
             })
             .collect()
+    }
+
+    fn model_calls_started(&self, caller: &Caller, operation_id: &str) -> Result<u32> {
+        self.require_claimed(caller, operation_id)?;
+        self.require_running(operation_id)?;
+        let operation = self.state.operation(operation_id).ok_or_else(|| {
+            Error::InvalidState(format!("operation `{operation_id}` was not accepted"))
+        })?;
+        Ok(operation.model_calls_started())
     }
 
     async fn withdraw_steer(
@@ -4816,6 +4842,17 @@ impl DurableOwner {
     pub async fn retained_steers(&self, operation_id: String) -> Result<Vec<StoredSteer>> {
         let (result, receiver) = oneshot::channel();
         self.send(Command::RetainedSteers {
+            caller: self.caller()?,
+            operation_id,
+            result,
+        })
+        .await?;
+        receive(receiver).await
+    }
+
+    pub async fn model_calls_started(&self, operation_id: String) -> Result<u32> {
+        let (result, receiver) = oneshot::channel();
+        self.send(Command::ModelCallsStarted {
             caller: self.caller()?,
             operation_id,
             result,

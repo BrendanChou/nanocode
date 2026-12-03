@@ -97,10 +97,12 @@ pub enum AntigravityMutation {
     RunSteeredMissing,
     EnvironmentDropped,
     CostDropped,
+    ToolSteerWaits,
+    ModelSteerWaits,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 37] = [
+    const ALL: [Self; 39] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -138,6 +140,8 @@ impl AntigravityMutation {
         Self::RunSteeredMissing,
         Self::EnvironmentDropped,
         Self::CostDropped,
+        Self::ToolSteerWaits,
+        Self::ModelSteerWaits,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -185,6 +189,8 @@ impl AntigravityMutation {
             Self::RunSteeredMissing => "antigravity_run_steered_missing",
             Self::EnvironmentDropped => "antigravity_environment_dropped",
             Self::CostDropped => "antigravity_cost_dropped",
+            Self::ToolSteerWaits => "antigravity_tool_steer_waits",
+            Self::ModelSteerWaits => "antigravity_model_steer_waits",
         }
     }
 
@@ -215,6 +221,8 @@ impl AntigravityMutation {
             Self::SteerBoundaryPerProcess => Production::SteerBoundaryPerProcess,
             Self::RunSteeredMissing => Production::RunSteeredMissing,
             Self::CostDropped => Production::CostDropped,
+            Self::ToolSteerWaits => Production::ToolSteerWaits,
+            Self::ModelSteerWaits => Production::ModelSteerWaits,
             Self::Gemini4OffersNone
             | Self::Gemini4DefaultsHigh
             | Self::IgnorePlacementResolver
@@ -268,7 +276,9 @@ impl AntigravityMutation {
             | Self::SteerBoundaryPerProcess
             | Self::RunSteeredMissing
             | Self::EnvironmentDropped
-            | Self::CostDropped => Types::None,
+            | Self::CostDropped
+            | Self::ToolSteerWaits
+            | Self::ModelSteerWaits => Types::None,
         }
     }
 

@@ -14,7 +14,7 @@ use nanocode_agent_core::{
 };
 use nanocode_backend_antigravity_client::{Client, Content, ExplicitCache, FunctionCall, Part};
 use nanocode_durability::{DurableOwner, EncodedPayload, agent_error};
-use nanocode_sync::{Atom, Signal};
+use nanocode_sync::{Atom, Signal, watch};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use std::collections::BTreeMap;
@@ -46,6 +46,7 @@ pub struct Config {
     pub committed: bool,
     pub facts: Option<crate::facts::AntigravityFacts>,
     pub host_reinvokes_root: bool,
+    pub steer_preempts_model: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -98,6 +99,7 @@ pub(crate) type Job = Box<dyn FnOnce() -> BackendFuture<()> + Send>;
 #[derive(Clone)]
 pub(crate) struct Steer {
     pub(crate) index: Option<u32>,
+    pub(crate) after: Option<u32>,
     pub(crate) id: Option<String>,
     pub(crate) prompt: Prompt,
 }
@@ -116,6 +118,7 @@ pub(crate) struct Turn {
     pub(crate) calls: AtomicU32,
     pub(crate) steered: AtomicU32,
     pub(crate) steers: Atom<Vec<Steer>>,
+    pub(crate) preempt: watch::Sender<u64>,
     pub(crate) carried: Vec<(String, Prompt)>,
     pub(crate) settled: Signal,
     pub(crate) events: AgentEventPublisher,

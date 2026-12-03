@@ -4,8 +4,6 @@ use nanocode_agent_core::{Result, SteerReceiptStatus, input::Prompt};
 use nanocode_durability::{DurableOwner, Error, agent_error, facts::InputKind};
 use serde_json::Value;
 
-const FIRST_BOUNDARY: u32 = 0;
-
 pub(crate) enum Held {
     Placed(String),
     Unplaced(String),
@@ -111,10 +109,14 @@ pub(crate) async fn accept(
                 .map_err(agent_error)?;
             continue;
         }
+        let boundary = owner
+            .model_calls_started(operation_id.to_owned())
+            .await
+            .map_err(agent_error)?;
         owner
             .accept_steer(
                 operation_id.to_owned(),
-                FIRST_BOUNDARY,
+                boundary,
                 prompt,
                 Some(message_id.clone()),
             )
