@@ -135,6 +135,17 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> LegacyMigrator for PgLegacyMigrato
                     },
                 )
                 .await?;
+            if facts.is_empty() {
+                return Ok(());
+            }
+            let source_turns = facts
+                .iter()
+                .filter(|(_, f)| matches!(f, Fact::Marker(nanocode_durability_core::Marker::Status { .. })))
+                .count() as u64;
+            let source_inputs = facts
+                .iter()
+                .filter(|(_, f)| matches!(f, Fact::Input(_)))
+                .count() as u64;
             let blobs = if digests.is_empty() {
                 BTreeMap::new()
             } else {
@@ -147,7 +158,13 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> LegacyMigrator for PgLegacyMigrato
             let store: Arc<dyn GateStore + Send + Sync> =
                 Arc::new(SqlGates::log(Arc::clone(&self.host)).await?);
             let tools: Arc<dyn Tools> = Arc::new(MigrationTools);
-            migrate_facts(facts, blobs, store, session_id, tools).await?;
+            let result = migrate_facts(facts, blobs, store, session_id, tools).await?;
+            if result.gates == 0 {
+                return Err(StoreError::Backend(format!(
+                    "legacy migration of session {session_id} wrote 0 gate records from {} facts ({source_turns} turns, {source_inputs} inputs)",
+                    result.facts
+                )));
+            }
             Ok(())
         })
     }
