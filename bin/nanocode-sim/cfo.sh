@@ -677,6 +677,7 @@ default_table='
 1 canary_memory_chunks_copied canary:2:2 --scenario memory --mutation chunks_copied
 1 canary_memory_event_payload_copied canary:2:2 --scenario memory --mutation event_payload_copied
 1 canary_memory_tool_input_kept canary:2:2 --scenario memory --mutation tool_input_kept
+1 canary_memory_gates_input_copied canary:2:2 --scenario memory --mutation gates_input_copied
 1 canary_memory_records_unkept canary:1:1 --scenario memory --mutation records_unkept
 1 canary_memory_batch_reads_dropped canary:1:1 --scenario memory --mutation batch_reads_dropped
 1 canary_memory_resumable_reads_history canary:1:1 --scenario memory --mutation resumable_reads_history

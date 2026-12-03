@@ -165,6 +165,7 @@ pub struct Backend {
     pub edits: &'static [&'static [u8]],
     pub runtime: Build,
     pub spawn: for<'a> fn(&'a Nanocode, bool) -> Opened<'a>,
+    pub extract: fn() -> Arc<dyn nanocode_gates::Extract>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -178,11 +179,18 @@ pub enum Reopen {
     Restart,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Store {
+    Pages,
+    Memo,
+    Log,
+    Gates,
+}
+
 pub struct Mode {
     pub name: &'static str,
     pub durable: bool,
-    pub memo: bool,
-    pub log: bool,
+    pub store: Store,
     pub reopen: Reopen,
 }
 
@@ -206,6 +214,7 @@ pub const BACKENDS: &[Backend] = &[
         edits: &[b"[Old tool result content cleared]"],
         runtime: claude_runtime,
         spawn: claude_spawn,
+        extract: || Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new())),
     },
     Backend {
         name: "codex",
@@ -214,6 +223,12 @@ pub const BACKENDS: &[Backend] = &[
         edits: &[],
         runtime: codex_runtime,
         spawn: codex_spawn,
+        extract: || {
+            Arc::new(nanocode_backend_codex::durability::CodexExtract::new(
+                false,
+                Vec::new(),
+            ))
+        },
     },
     Backend {
         name: "gemini",
@@ -223,6 +238,11 @@ pub const BACKENDS: &[Backend] = &[
         edits: &[],
         runtime: gemini_runtime,
         spawn: gemini_spawn,
+        extract: || {
+            Arc::new(nanocode_backend_antigravity::AntigravityExtract::new(
+                Vec::new(),
+            ))
+        },
     },
 ];
 
@@ -230,58 +250,56 @@ pub const MODES: &[Mode] = &[
     Mode {
         name: "paged",
         durable: true,
-        memo: false,
-        log: false,
+        store: Store::Pages,
         reopen: Reopen::Never,
     },
     Mode {
         name: "memo",
         durable: true,
-        memo: true,
-        log: false,
+        store: Store::Memo,
         reopen: Reopen::Loaded,
     },
     Mode {
         name: "reload",
         durable: true,
-        memo: false,
-        log: false,
+        store: Store::Pages,
         reopen: Reopen::Open,
     },
     Mode {
         name: "replay",
         durable: true,
-        memo: false,
-        log: false,
+        store: Store::Pages,
         reopen: Reopen::Replay,
     },
     Mode {
         name: "log",
         durable: true,
-        memo: false,
-        log: true,
+        store: Store::Log,
         reopen: Reopen::Never,
     },
     Mode {
         name: "warm",
         durable: true,
-        memo: false,
-        log: true,
+        store: Store::Log,
         reopen: Reopen::Marks,
     },
     Mode {
         name: "cold",
         durable: true,
-        memo: false,
-        log: true,
+        store: Store::Log,
         reopen: Reopen::Every,
     },
     Mode {
         name: "restart",
         durable: true,
-        memo: false,
-        log: true,
+        store: Store::Log,
         reopen: Reopen::Restart,
+    },
+    Mode {
+        name: "gates",
+        durable: true,
+        store: Store::Gates,
+        reopen: Reopen::Never,
     },
 ];
 
@@ -841,6 +859,7 @@ pub enum MemoryMutation {
     ReceiptHitHydratesAll,
     FactsUnsealed,
     HeldChainsUnbounded,
+    GatesInputCopied,
 }
 
 impl MemoryMutation {
@@ -890,6 +909,7 @@ impl MemoryMutation {
         Self::ReceiptHitHydratesAll,
         Self::FactsUnsealed,
         Self::HeldChainsUnbounded,
+        Self::GatesInputCopied,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -945,6 +965,7 @@ impl MemoryMutation {
             Self::AdmittedRunsUnjoined => "admitted_runs_unjoined",
             Self::SealedFactsHeld => "sealed_facts_held",
             Self::SealedFactsLate => "sealed_facts_late",
+            Self::GatesInputCopied => "gates_input_copied",
         }
     }
 
@@ -953,7 +974,9 @@ impl MemoryMutation {
             && entry.gated()
             && entry.peak.is_some()
             && entry.case.reopen.is_none();
-        let referring = entry.verdict == Verdict::Report && entry.case.budget.is_some();
+        let referring = entry.verdict == Verdict::Report
+            && entry.case.budget.is_some()
+            && gated_combo(entry).is_some_and(|(_, mode)| mode.store == Store::Log);
         match self {
             Self::None => peaked || referring,
             Self::StepTransientAlloc => peaked,
@@ -1033,7 +1056,12 @@ impl MemoryMutation {
                 entry.profiled(RECORD_PROFILE) && entry.peak.is_some()
             }
             Self::EventPayloadCopied | Self::ToolInputKept => {
-                entry.profiled(INPUT_PROFILE) && entry.peak.is_some()
+                entry.profiled(INPUT_PROFILE) && entry.peak.is_some() && entry.combo == "claude/log"
+            }
+            Self::GatesInputCopied => {
+                entry.profiled(INPUT_PROFILE)
+                    && entry.peak.is_some()
+                    && entry.combo == "claude/gates"
             }
             Self::RecordsUnkept => {
                 entry.case.reads_per_turn.is_some() && entry.gated() && !entry.thinking()
@@ -1117,7 +1145,8 @@ impl MemoryMutation {
             | Self::CommittedKeysUnbounded
             | Self::HeldChainsUncounted
             | Self::LeavesResident
-            | Self::FactsUnsealed => &["PEAK"],
+            | Self::FactsUnsealed
+            | Self::GatesInputCopied => &["PEAK"],
             Self::ResponseIndexParsed => &["REPARSE"],
             Self::BuildFromExecutable => &["BUILD"],
             Self::CommittedKeysOwned | Self::ShelvedKeysWhole => &["SLOPE"],
@@ -1154,7 +1183,8 @@ impl MemoryMutation {
             | Self::BlobOwnersSought
             | Self::SealedFactsHeld
             | Self::SealedFactsLate
-            | Self::FactsUnsealed => ClaudeMutation::None,
+            | Self::FactsUnsealed
+            | Self::GatesInputCopied => ClaudeMutation::None,
             Self::FirstTurnRehydrates | Self::RestoreReadsHistory => {
                 ClaudeMutation::FirstTurnRehydratesConversation
             }
@@ -1218,7 +1248,8 @@ impl MemoryMutation {
             | Self::CommittedKeysUnbounded
             | Self::KeepTaskOutlivesState
             | Self::ReceiptHitHydratesAll
-            | Self::RestoreReadsHistory => TurnLogMutation::None,
+            | Self::RestoreReadsHistory
+            | Self::GatesInputCopied => TurnLogMutation::None,
             Self::ShelvedKeysWhole => TurnLogMutation::ShelvedKeysWhole,
             Self::LoadsDecodedWhole => TurnLogMutation::LoadsDecodedWhole,
             Self::HeldChainsUncounted => TurnLogMutation::HeldChainsUncounted,
@@ -1232,6 +1263,13 @@ impl MemoryMutation {
         match self {
             Self::ChunksCopied => nanocode_durability_core::sim::Mutation::ChunksCopied,
             _ => nanocode_durability_core::sim::Mutation::None,
+        }
+    }
+
+    const fn gates(self) -> nanocode_gates::sim::Mutation {
+        match self {
+            Self::GatesInputCopied => nanocode_gates::sim::Mutation::BlobsCopied,
+            _ => nanocode_gates::sim::Mutation::None,
         }
     }
 
@@ -1756,6 +1794,7 @@ async fn session(
     nanocode_turnlog::sim::mutate(options.turnlog);
     nanocode_durability::sim::mutate(options.mutation.durability());
     nanocode_durability_core::sim::mutate(options.mutation.durability_core());
+    nanocode_gates::sim::mutate(options.mutation.gates());
     release_formats(
         options.released,
         options.budget.is_some() && !options.defaults,
@@ -1776,6 +1815,7 @@ async fn session(
     nanocode_turnlog::sim::mutate(TurnLogMutation::None);
     nanocode_durability::sim::mutate(DurabilityMutation::None);
     nanocode_durability_core::sim::mutate(nanocode_durability_core::sim::Mutation::None);
+    nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
     nanocode_backend_antigravity::sim::mutate(GeminiMutation::None);
     let mut report = outcome?;
     report.written = written?;
@@ -1881,7 +1921,12 @@ fn restarted(combo: &str, restarts: &[Restart]) {
 }
 
 impl Stores {
-    async fn open(mode: &Mode, disk: &Disk, options: &Options) -> Result<Self, String> {
+    async fn open(
+        backend: &Backend,
+        mode: &Mode,
+        disk: &Disk,
+        options: &Options,
+    ) -> Result<Self, String> {
         let budget = options.budget;
         let largest = Arc::new(AtomicU64::new(0));
         let reads = Arc::new(reads::Reads::default());
@@ -1894,19 +1939,33 @@ impl Stores {
                 reads,
             });
         }
-        let (store, log, server) = if mode.log {
-            let (server, host) = served(disk, (&largest, &reads), options).await?;
-            let log = logged(host, options).await?;
-            let store = nanocode::session_store(log.store())
-                .map_err(|error| format!("session store: {error}"))?;
-            (store, Some(log), Some(server))
-        } else {
-            let kv = FileKv::new(disk.0.clone(), Arc::clone(&largest));
-            let store = nanocode::session_store(KeyValueStore::new(kv))
-                .map_err(|error| format!("session store: {error}"))?;
-            (store, None, None)
+        let (store, log, server) = match mode.store {
+            Store::Log => {
+                let (server, host) = served(disk, (&largest, &reads), options).await?;
+                let log = logged(host, options).await?;
+                let store = nanocode::session_store(log.store())
+                    .map_err(|error| format!("session store: {error}"))?;
+                (store, Some(log), Some(server))
+            }
+            Store::Gates => {
+                let gates: nanocode_gates::SharedGates = Arc::new(
+                    nanocode_gatelog::SqlGates::sole(crate::writeset::Lite::open()?)
+                        .await
+                        .map_err(|error| format!("gate log: {error}"))?,
+                );
+                let (store, _) = nanocode_agent_host::gate_sessions(gates, (backend.extract)());
+                let store = nanocode::session_store(store)
+                    .map_err(|error| format!("session store: {error}"))?;
+                (store, None, None)
+            }
+            Store::Pages | Store::Memo => {
+                let kv = FileKv::new(disk.0.clone(), Arc::clone(&largest));
+                let store = nanocode::session_store(KeyValueStore::new(kv))
+                    .map_err(|error| format!("session store: {error}"))?;
+                (store, None, None)
+            }
         };
-        let store = if mode.memo {
+        let store = if mode.store == Store::Memo {
             store.with_payload_memo()
         } else {
             store
@@ -2045,7 +2104,7 @@ async fn run(
     peak: Option<Peak>,
 ) -> Result<Report, String> {
     let model = Arc::new(Model::new(backend, options));
-    let mut stores = Stores::open(mode, disk, options).await?;
+    let mut stores = Stores::open(backend, mode, disk, options).await?;
     let mut runtime = (backend.runtime)(&model, stores.session.clone(), tools())?;
     let baseline = Heap::count().live;
     let keep_tasks = nanocode::claude::sim::keep_tasks();

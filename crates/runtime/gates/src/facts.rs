@@ -897,6 +897,8 @@ impl GateSession {
             })
             .collect();
         calls.sort_by_key(|call| call.block);
+        let copied = crate::sim::mutated(crate::sim::Mutation::BlobsCopied)
+            .then(|| self.log.blobs.clone());
         if let Batch::Gated { keys: gated, .. } = self.batch(calls).await? {
             for (call, key) in gated {
                 if let Some(known) = self.facts.id_of(call.call, call.block) {
@@ -904,6 +906,7 @@ impl GateSession {
                 }
             }
         }
+        drop(std::hint::black_box(copied));
         Ok(())
     }
 }
