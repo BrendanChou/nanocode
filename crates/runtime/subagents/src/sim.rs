@@ -38,10 +38,14 @@ pub enum Mutation {
     FactsReopenPending,
     FactsMessageIdsReused,
     FactsRedeliveryRenumbered,
+    FactsBatchSpawnUnlogged,
+    FactsForkSpawnUnlogged,
+    FactsSpawnIdsRandom,
+    FactsSpawnsUnread,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 39] = [
         Self::None,
         Self::WaitRepeatsIds,
         Self::WaitRepeatsUnread,
@@ -77,6 +81,10 @@ impl Mutation {
         Self::FactsReopenPending,
         Self::FactsMessageIdsReused,
         Self::FactsRedeliveryRenumbered,
+        Self::FactsBatchSpawnUnlogged,
+        Self::FactsForkSpawnUnlogged,
+        Self::FactsSpawnIdsRandom,
+        Self::FactsSpawnsUnread,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -116,6 +124,10 @@ impl Mutation {
             Self::FactsReopenPending => "subagents_facts_reopen_pending",
             Self::FactsMessageIdsReused => "subagents_facts_message_ids_reused",
             Self::FactsRedeliveryRenumbered => "subagents_facts_redelivery_renumbered",
+            Self::FactsBatchSpawnUnlogged => "subagents_facts_batch_spawn_unlogged",
+            Self::FactsForkSpawnUnlogged => "subagents_facts_fork_spawn_unlogged",
+            Self::FactsSpawnIdsRandom => "subagents_facts_spawn_ids_random",
+            Self::FactsSpawnsUnread => "subagents_facts_spawns_unread",
         }
     }
 }

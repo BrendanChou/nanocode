@@ -57,9 +57,13 @@ pub enum Mutation {
     MessageIdsReused,
     ModelUnrestored,
     RedeliveryRenumbered,
+    BatchSpawnUnlogged,
+    ForkSpawnUnlogged,
+    BatchIdsRandom,
+    SpawnsUnread,
 }
 
-pub const ALL: [Mutation; 15] = [
+pub const ALL: [Mutation; 19] = [
     Mutation::MessageUnkeyed,
     Mutation::SpawnUnprobed,
     Mutation::TreeFromResults,
@@ -75,6 +79,10 @@ pub const ALL: [Mutation; 15] = [
     Mutation::MessageIdsReused,
     Mutation::ModelUnrestored,
     Mutation::RedeliveryRenumbered,
+    Mutation::BatchSpawnUnlogged,
+    Mutation::ForkSpawnUnlogged,
+    Mutation::BatchIdsRandom,
+    Mutation::SpawnsUnread,
 ];
 
 impl Mutation {
@@ -95,6 +103,10 @@ impl Mutation {
             Self::MessageIdsReused => "subagents_message_ids_reused",
             Self::ModelUnrestored => "subagents_model_unrestored",
             Self::RedeliveryRenumbered => "subagents_redelivery_renumbered",
+            Self::BatchSpawnUnlogged => "subagents_batch_spawn_unlogged",
+            Self::ForkSpawnUnlogged => "subagents_fork_spawn_unlogged",
+            Self::BatchIdsRandom => "subagents_batch_ids_random",
+            Self::SpawnsUnread => "subagents_spawns_unread",
         }
     }
 
@@ -110,6 +122,10 @@ impl Mutation {
             Self::ProbeSkipped => Invariant::D6,
             Self::ChildInMemory | Self::CodexChildInMemory => Invariant::D1,
             Self::SettledUnsubmitted => Invariant::D1,
+            Self::BatchSpawnUnlogged
+            | Self::ForkSpawnUnlogged
+            | Self::BatchIdsRandom
+            | Self::SpawnsUnread => Invariant::D1,
             Self::ReopenPending
             | Self::MessageIdsReused
             | Self::ModelUnrestored
@@ -131,6 +147,10 @@ impl Mutation {
             Self::ReopenPending => Crate::FactsReopenPending,
             Self::MessageIdsReused => Crate::FactsMessageIdsReused,
             Self::RedeliveryRenumbered => Crate::FactsRedeliveryRenumbered,
+            Self::BatchSpawnUnlogged => Crate::FactsBatchSpawnUnlogged,
+            Self::ForkSpawnUnlogged => Crate::FactsForkSpawnUnlogged,
+            Self::BatchIdsRandom => Crate::FactsSpawnIdsRandom,
+            Self::SpawnsUnread => Crate::FactsSpawnsUnread,
             Self::ChildInMemory | Self::CodexChildInMemory | Self::ModelUnrestored => Crate::None,
         }
     }
@@ -189,6 +209,14 @@ pub const COVERAGE: &[&str] = &[
     "subagents_live_later_sends",
     "subagents_live_crash_after_child_closed",
     "subagents_live_crash_after_children_closed",
+    "subagents_live_batch",
+    "subagents_live_batch_observed",
+    "subagents_live_single",
+    "subagents_live_fork",
+    "subagents_live_fork_restored",
+    "subagents_live_fork_unrecorded",
+    "subagents_live_crash_before_spawn_record",
+    "subagents_live_crash_after_spawn_record",
 ];
 
 const SCOPE: &str = "write-set-subagents";
@@ -242,12 +270,22 @@ struct Tell {
     sync: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arm {
+    Call,
+    Batch,
+    Observed,
+    Single,
+}
+
 #[derive(Clone)]
 struct Plan {
     agents: Vec<Agent>,
     roots: Vec<usize>,
     sends: Vec<Send>,
     tells: Vec<Tell>,
+    arm: Arm,
+    fork: Option<Agent>,
 }
 
 fn plan(rng: &mut Rng) -> Plan {
@@ -316,6 +354,8 @@ fn plan(rng: &mut Rng) -> Plan {
         roots,
         sends,
         tells,
+        arm: Arm::Call,
+        fork: None,
     }
 }
 
@@ -391,6 +431,9 @@ struct CrashGates {
     claims: nanocode_sync::Atom<Vec<(u64, u64)>>,
     root_last: AtomicU64,
     dead: std::sync::atomic::AtomicBool,
+    ledgers: Vec<u64>,
+    spawns: nanocode_sync::Atom<Vec<u64>>,
+    spawn_bytes: AtomicU64,
 }
 
 impl GateStore for CrashGates {
@@ -420,7 +463,11 @@ impl GateStore for CrashGates {
                 return std::future::pending().await;
             }
             self.ops.update(|ops| ops.push((session.key(), op)));
-            if session.key() == Session::new(ROOT).key() {
+            if self.ledgers.contains(&session.key()) {
+                self.spawns.update(|spawns| spawns.push(op));
+                self.spawn_bytes
+                    .fetch_add(gate.bytes.len() as u64, Ordering::AcqRel);
+            } else if session.key() == Session::new(ROOT).key() {
                 self.root_last.fetch_max(op, Ordering::AcqRel);
             } else {
                 self.children.update(|children| children.push(op));
@@ -1200,6 +1247,10 @@ async fn absent(
 }
 
 fn store(memory: &Arc<MemoryGates>, crash: Crash) -> Arc<CrashGates> {
+    ledger_store(memory, crash, Vec::new())
+}
+
+fn ledger_store(memory: &Arc<MemoryGates>, crash: Crash, ledgers: Vec<u64>) -> Arc<CrashGates> {
     Arc::new(CrashGates {
         inner: Arc::clone(memory),
         crash,
@@ -1212,6 +1263,9 @@ fn store(memory: &Arc<MemoryGates>, crash: Crash) -> Arc<CrashGates> {
         claims: nanocode_sync::Atom::default(),
         root_last: AtomicU64::new(0),
         dead: std::sync::atomic::AtomicBool::new(false),
+        ledgers,
+        spawns: nanocode_sync::Atom::default(),
+        spawn_bytes: AtomicU64::new(0),
     })
 }
 
@@ -1577,10 +1631,12 @@ enum LiveCrash {
     AfterChild,
     ChildClosed,
     ChildrenClosed,
+    Spawned,
+    Spawning,
 }
 
 impl LiveCrash {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 21] = [
         Self::Reply,
         Self::Reply,
         Self::Reply,
@@ -1598,6 +1654,10 @@ impl LiveCrash {
         Self::AfterChild,
         Self::ChildClosed,
         Self::ChildrenClosed,
+        Self::Spawned,
+        Self::Spawned,
+        Self::Spawned,
+        Self::Spawning,
     ];
 }
 const LIVE_MODEL_MS: (u64, u64) = (1, 5);
@@ -2071,12 +2131,20 @@ impl nanocode_agent_core::backend::AgentFactory for Via {
     }
 }
 
+fn ledgers(plan: &Plan) -> Vec<u64> {
+    std::iter::once(ROOT)
+        .chain(plan.fork.as_ref().map(|fork| fork.parent.as_str()))
+        .map(|parent| Session::new(facts::spawns_state(parent)).key())
+        .collect()
+}
+
 fn live_facts(
     memory: &Arc<MemoryGates>,
     crash: Crash,
     family: Family,
+    plan: &Plan,
 ) -> (Arc<GateFacts>, Arc<CrashGates>) {
-    let crashing = store(memory, crash);
+    let crashing = ledger_store(memory, crash, ledgers(plan));
     let facts = GateFacts::new(GateConfig {
         store: crashing.clone(),
         policy: Policy {
@@ -2328,60 +2396,16 @@ async fn drive_live(
         };
         put_live(facts, ROOT, stored(prompt)).await?;
     }
-    if plan.roots.iter().any(|&at| !done.uses.contains(&plan.agents[at].call)) {
-        let spawns: Vec<Called<'_>> = plan
-            .roots
-            .iter()
-            .map(|&at| {
-                let agent = &plan.agents[at];
-                (agent.call.clone(), SPAWN, spawn_input(agent))
-            })
-            .collect();
-        put_uses(facts, family, &spawns).await?;
+    match plan.arm {
+        Arm::Call => spawn_called(live, plan, tree, family, &done, &mut ids).await?,
+        Arm::Batch | Arm::Observed => spawn_batch(live, plan, &mut ids).await?,
+        Arm::Single => spawn_single(live, plan, &mut ids).await?,
     }
-    for &at in &plan.roots {
-        let agent = &plan.agents[at];
-        if done.results.contains(&agent.call) {
-            continue;
-        }
-        let recovered = tree.and_then(|tree| facts::recovered(tree, ROOT, SPAWN, &agent.call));
-        let id = match recovered {
-            Some(Recovered::Started(id)) => id,
-            Some(Recovered::Delivered) => {
-                return Err(format!("a spawn of {} recovered as a delivery", agent.call));
-            }
-            Some(Recovered::NotDispatched) | None => {
-                nanocode_subagents::start_agent_called(
-                    &live.root,
-                    &live.registry,
-                    ROOT,
-                    nanocode_subagents::AgentTask {
-                        role: format!("role {}", agent.id),
-                        task: format!("{LIVE_TASK}{}{LIVE_TASK_END}", agent.id),
-                        output_schema: json!({}),
-                    },
-                    &agent.call,
-                )
-                .await
-                .map_err(|error| format!("spawn {}: {error}", agent.call))?
-                .agent_id
-            }
-        };
-        ids.insert(agent.call.clone(), id);
-        put_live(
-            facts,
-            ROOT,
-            Fact::EffectResult(EffectResult {
-                call_id: agent.call.clone(),
-                output: Value::Inline(wired_output(
-                    &json!({"agent_id": id, "role": format!("role {}", agent.id), "status": {"state": "running"}}),
-                )?),
-            }),
-        )
-        .await?;
-    }
-    if tree.is_none() && !plan.sends.is_empty() {
+    if tree.is_none() && (!plan.sends.is_empty() || plan.fork.is_some()) {
         reported(memory, plan).await?;
+    }
+    if let Some(fork) = &plan.fork {
+        fork_live(live, memory, plan, fork, tree).await?;
     }
     let to = |send: &Send| {
         ids.get(&plan.agents[send.to].call)
@@ -2389,7 +2413,11 @@ async fn drive_live(
             .ok_or_else(|| format!("{} targets a child with no agent id", send.call))
     };
     for after in [false, true] {
-        let wave: Vec<&Send> = plan.sends.iter().filter(|send| send.after == after).collect();
+        let wave: Vec<&Send> = plan
+            .sends
+            .iter()
+            .filter(|send| send.after == after)
+            .collect();
         if wave.is_empty() {
             continue;
         }
@@ -2477,6 +2505,175 @@ async fn drive_live(
     Ok(ids)
 }
 
+async fn spawn_called(
+    live: &Live,
+    plan: &Plan,
+    tree: Option<&Tree>,
+    family: Family,
+    done: &Done,
+    ids: &mut AgentIds,
+) -> Result<(), String> {
+    let facts = &*live.facts;
+    if plan
+        .roots
+        .iter()
+        .any(|&at| !done.uses.contains(&plan.agents[at].call))
+    {
+        let spawns: Vec<Called<'_>> = plan
+            .roots
+            .iter()
+            .map(|&at| {
+                let agent = &plan.agents[at];
+                (agent.call.clone(), SPAWN, spawn_input(agent))
+            })
+            .collect();
+        put_uses(facts, family, &spawns).await?;
+    }
+    for &at in &plan.roots {
+        let agent = &plan.agents[at];
+        if done.results.contains(&agent.call) {
+            continue;
+        }
+        let recovered = tree.and_then(|tree| facts::recovered(tree, ROOT, SPAWN, &agent.call));
+        let id = match recovered {
+            Some(Recovered::Started(id)) => id,
+            Some(Recovered::Delivered) => {
+                return Err(format!("a spawn of {} recovered as a delivery", agent.call));
+            }
+            Some(Recovered::NotDispatched) | None => {
+                nanocode_subagents::start_agent_called(
+                    &live.root,
+                    &live.registry,
+                    ROOT,
+                    live_task(agent),
+                    &agent.call,
+                )
+                .await
+                .map_err(|error| format!("spawn {}: {error}", agent.call))?
+                .agent_id
+            }
+        };
+        ids.insert(agent.call.clone(), id);
+        put_live(
+            facts,
+            ROOT,
+            Fact::EffectResult(EffectResult {
+                call_id: agent.call.clone(),
+                output: Value::Inline(wired_output(
+                    &json!({"agent_id": id, "role": format!("role {}", agent.id), "status": {"state": "running"}}),
+                )?),
+            }),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+fn live_task(agent: &Agent) -> nanocode_subagents::AgentTask {
+    nanocode_subagents::AgentTask {
+        role: format!("role {}", agent.id),
+        task: format!("{LIVE_TASK}{}{LIVE_TASK_END}", agent.id),
+        output_schema: json!({}),
+    }
+}
+
+async fn spawn_batch(live: &Live, plan: &Plan, ids: &mut AgentIds) -> Result<(), String> {
+    let missing = plan
+        .roots
+        .iter()
+        .filter(|&&at| !ids.contains_key(&plan.agents[at].call))
+        .count();
+    if missing == 0 {
+        return Ok(());
+    }
+    if missing != plan.roots.len() {
+        return Err(format!(
+            "a batch reopened {} of its {} children",
+            plan.roots.len() - missing,
+            plan.roots.len()
+        ));
+    }
+    let tasks = plan
+        .roots
+        .iter()
+        .map(|&at| live_task(&plan.agents[at]))
+        .collect();
+    let reports = if plan.arm == Arm::Observed {
+        let seen = Arc::new(nanocode_sync::Atom::<Vec<String>>::default());
+        let kept = Arc::clone(&seen);
+        let reports = nanocode_subagents::start_agents_observed(
+            &live.root,
+            &live.registry,
+            ROOT,
+            tasks,
+            move |session| kept.update(|seen| seen.push(session.to_owned())),
+        )
+        .await
+        .map_err(|error| format!("start_agents_observed: {error}"))?;
+        let derived: Vec<String> = plan
+            .roots
+            .iter()
+            .map(|&at| plan.agents[at].state.clone())
+            .collect();
+        if *seen.get() != derived {
+            return Err(format!(
+                "start_agents_observed opened {:?}, not the derived sessions {derived:?}",
+                seen.get()
+            ));
+        }
+        reports
+    } else {
+        nanocode_subagents::start_agents(&live.root, &live.registry, ROOT, tasks)
+            .await
+            .map_err(|error| format!("start_agents: {error}"))?
+    };
+    for (&at, report) in plan.roots.iter().zip(reports) {
+        ids.insert(plan.agents[at].call.clone(), report.agent_id);
+    }
+    Ok(())
+}
+
+async fn spawn_single(live: &Live, plan: &Plan, ids: &mut AgentIds) -> Result<(), String> {
+    for &at in &plan.roots {
+        let agent = &plan.agents[at];
+        if ids.contains_key(&agent.call) {
+            continue;
+        }
+        let report =
+            nanocode_subagents::start_agent(&live.root, &live.registry, ROOT, live_task(agent))
+                .await
+                .map_err(|error| format!("start_agent {}: {error}", agent.call))?;
+        ids.insert(agent.call.clone(), report.agent_id);
+    }
+    Ok(())
+}
+
+async fn fork_live(
+    live: &Live,
+    memory: &MemoryGates,
+    plan: &Plan,
+    fork: &Agent,
+    tree: Option<&Tree>,
+) -> Result<(), String> {
+    if tree.is_some_and(|tree| tree.children.iter().any(|child| child.state == fork.state)) {
+        return Ok(());
+    }
+    reported(memory, plan).await?;
+    let mut handle = None;
+    for _ in 0..LIVE_POLLS {
+        handle = live.registry.agent_handle(&fork.parent);
+        if handle.is_some() {
+            break;
+        }
+        nanocode_platform::sleep(LIVE_POLL).await;
+    }
+    let handle = handle.ok_or("the forked child never registered its handle")?;
+    nanocode_subagents::start_fork_agent(&handle, &live.registry, &fork.parent, live_task(fork))
+        .await
+        .map_err(|error| format!("fork {}: {error}", fork.parent))?;
+    Ok(())
+}
+
 async fn put_uses(facts: &GateFacts, family: Family, calls: &[Called<'_>]) -> Result<(), String> {
     let seq = put_live(
         facts,
@@ -2556,14 +2753,27 @@ async fn settled_live(live: &Live, memory: &MemoryGates, plan: &Plan) -> Result<
                     .any(|message| String::from_utf8_lossy(message).contains(&text))
             });
         }
-        let idle = live
+        let listed = live
             .registry
             .directory(ROOT, true, false)
             .await
-            .map_err(|error| format!("list the live children: {error}"))?
-            .iter()
-            .all(|entry| !entry.status.is_active());
-        if open == 0 && delivered && idle {
+            .map_err(|error| format!("list the live children: {error}"))?;
+        let idle = listed.iter().all(|entry| !entry.status.is_active());
+        let forked = match &plan.fork {
+            None => true,
+            Some(fork) => {
+                let durable = durable(memory, &fork.state).await?;
+                (durable.prompts > 0 && durable.open == 0)
+                    || listed.iter().any(|entry| {
+                        entry.agent_id == nanocode_subagents::AgentId::new(fork.id)
+                            && matches!(
+                                entry.status,
+                                nanocode_subagents::AgentStatus::Failed { .. }
+                            )
+                    })
+            }
+        };
+        if open == 0 && delivered && idle && forked {
             return Ok(true);
         }
         nanocode_platform::sleep(LIVE_POLL).await;
@@ -2637,7 +2847,7 @@ async fn live_run(
     answers: &Arc<Answers>,
     family: Family,
 ) -> Result<(Arc<CrashGates>, AgentIds), String> {
-    let (facts, crashing) = live_facts(memory, crash, family);
+    let (facts, crashing) = live_facts(memory, crash, family, plan);
     let live = open_live(memory, facts, answers, family, LIVE_MODEL).await?;
     let ids = drive_live(&live, memory, plan, None, family).await?;
     settle_live(&live, memory, plan).await?;
@@ -2651,6 +2861,7 @@ async fn live_run(
 struct Reopened {
     reopened: Tree,
     tree: Tree,
+    fork_failed: bool,
     ids: AgentIds,
     rerun: Vec<String>,
     settled: Vec<(String, serde_json::Value)>,
@@ -2664,7 +2875,7 @@ async fn live_reopened(
     family: Family,
     model: &str,
 ) -> Result<Reopened, String> {
-    let (facts, _) = live_facts(memory, Crash::Never, family);
+    let (facts, _) = live_facts(memory, Crash::Never, family, plan);
     let mut live = open_live(memory, facts, answers, family, model).await?;
     let reopened = nanocode_subagents::reopen_facts(&live.root, &live.registry, ROOT)
         .await
@@ -2692,6 +2903,23 @@ async fn live_reopened(
         .collect();
     let ids = drive_live(&live, memory, plan, Some(&reopened), family).await?;
     let converged = settled_live(&live, memory, plan).await?;
+    let fork_failed = plan.fork.as_ref().is_some_and(|fork| {
+        reopened
+            .children
+            .iter()
+            .any(|child| child.state == fork.state && !child.started)
+    }) && live
+        .registry
+        .directory(ROOT, true, false)
+        .await
+        .map_err(|error| format!("list the reopened children: {error}"))?
+        .iter()
+        .any(|entry| {
+            plan.fork
+                .as_ref()
+                .is_some_and(|fork| entry.agent_id == nanocode_subagents::AgentId::new(fork.id))
+                && matches!(entry.status, nanocode_subagents::AgentStatus::Failed { .. })
+        });
     let tree = facts::rebuild(&*live.facts, &family.wired(), None, ROOT)
         .await
         .map_err(|error| format!("rebuild the live task tree: {error}"))?;
@@ -2726,6 +2954,7 @@ async fn live_reopened(
     Ok(Reopened {
         reopened,
         tree,
+        fork_failed,
         ids,
         rerun,
         settled,
@@ -2800,6 +3029,80 @@ fn judge_live(run: &mut Run, plan: &Plan, tree: &Tree, ids: &AgentIds, logs: &[D
                 tree.undelivered()
                     .map(|sent| &sent.call)
                     .collect::<Vec<_>>()
+            ),
+        );
+    }
+}
+
+fn judge_fork(run: &mut Run, plan: &Plan, reopened: &Reopened, log: &Durable) {
+    let Some(fork) = &plan.fork else {
+        return;
+    };
+    run.cover("subagents_live_fork");
+    let held: Vec<&nanocode_subagents::facts::Child> = reopened
+        .tree
+        .children
+        .iter()
+        .filter(|child| child.state == fork.state)
+        .collect();
+    run.checked(Invariant::D1);
+    if held.len() != 1
+        || held.iter().any(|child| {
+            !child.acknowledged
+                || child.of.parent != fork.parent
+                || child.origin != (facts::Origin::Spawned { fork: true })
+        })
+    {
+        run.fail(
+            Invariant::D1,
+            format!(
+                "subagents live: the fork of {} rebuilds as {held:?}",
+                fork.parent
+            ),
+        );
+        return;
+    }
+    let unrecorded = reopened
+        .reopened
+        .children
+        .iter()
+        .any(|child| child.state == fork.state && !child.started);
+    if unrecorded {
+        run.cover("subagents_live_fork_unrecorded");
+        run.checked(Invariant::D3);
+        if log.prompts > 0 || !reopened.fork_failed {
+            run.fail(
+                Invariant::D3,
+                format!(
+                    "subagents live: the fork of {} reopened before its first turn was recorded, yet it ran {} prompts and failed: {}",
+                    fork.parent, log.prompts, reopened.fork_failed
+                ),
+            );
+        }
+        return;
+    }
+    if reopened
+        .reopened
+        .children
+        .iter()
+        .any(|child| child.state == fork.state && child.started)
+    {
+        run.cover("subagents_live_fork_restored");
+    }
+    run.checked(Invariant::D1);
+    if !held.iter().all(|child| child.started) {
+        run.fail(
+            Invariant::D1,
+            format!("subagents live: the fork of {} never started", fork.parent),
+        );
+    }
+    run.checked(Invariant::D3);
+    if log.prompts != 1 || log.open > 0 || log.empty > 0 {
+        run.fail(
+            Invariant::D3,
+            format!(
+                "subagents live: the fork of {} logged {} prompts, {} unclosed inputs and {} empty turns",
+                fork.parent, log.prompts, log.open, log.empty
             ),
         );
     }
@@ -3019,7 +3322,6 @@ async fn live_logs(
 
     family: Family,
 ) -> Result<(Vec<Durable>, Vec<Spoken>), String> {
-
     let mut logs = Vec::new();
     let mut said = Vec::new();
     for &at in &plan.roots {
@@ -3029,7 +3331,45 @@ async fn live_logs(
     Ok((logs, said))
 }
 
+fn ledgered(run: &mut Run, plan: &Plan) -> Plan {
+    const ARMS: [Arm; 5] = [Arm::Call, Arm::Call, Arm::Batch, Arm::Observed, Arm::Single];
+    let mut plan = plan.clone();
+    plan.arm = ARMS[run.rng.pick(ARMS.len())];
+    match plan.arm {
+        Arm::Call => {}
+        Arm::Batch => run.cover("subagents_live_batch"),
+        Arm::Observed => run.cover("subagents_live_batch_observed"),
+        Arm::Single => run.cover("subagents_live_single"),
+    }
+    for (index, &at) in plan.roots.iter().enumerate() {
+        let call = match plan.arm {
+            Arm::Call => continue,
+            Arm::Batch | Arm::Observed => facts::spawn_call(0, index as u64),
+            Arm::Single => facts::spawn_call(index as u64, 0),
+        };
+        plan.agents[at].state = facts::child_state(ROOT, &call);
+        plan.agents[at].call = call;
+    }
+    if run.rng.below(2) == 0 {
+        let first = plan.roots[0];
+        let parent = plan.agents[first].state.clone();
+        let call = facts::spawn_call(0, 0);
+        plan.sends.retain(|send| send.to != first);
+        plan.fork = Some(Agent {
+            state: facts::child_state(&parent, &call),
+            parent,
+            call,
+            id: plan.roots.len() as u64 + 1,
+            sync: false,
+            late: false,
+            spawns: Vec::new(),
+        });
+    }
+    plan
+}
+
 fn live_scenario(run: &mut Run, plan: &Plan) -> Result<(), String> {
+    let plan = &ledgered(run, plan);
     let clock = Clock::new();
     let seed = run.seed;
     let family = Family::of(seed);
@@ -3055,7 +3395,21 @@ fn live_scenario(run: &mut Run, plan: &Plan) -> Result<(), String> {
     let children = counted.children.get();
     let lasts: Vec<u64> = counted.lasts.get().values().copied().collect();
     let deliveries = counted.deliveries.get();
+    let spawns = counted.spawns.get();
+    run.count("subagents_spawn_record_gates", spawns.len() as u64);
+    run.count(
+        "subagents_spawn_record_bytes",
+        counted.spawn_bytes.load(Ordering::Acquire),
+    );
     let (at, after) = match LiveCrash::ALL[run.rng.pick(LiveCrash::ALL.len())] {
+        LiveCrash::Spawned if !spawns.is_empty() => {
+            run.cover("subagents_live_crash_after_spawn_record");
+            (spawns[run.rng.pick(spawns.len())], true)
+        }
+        LiveCrash::Spawning if !spawns.is_empty() => {
+            run.cover("subagents_live_crash_before_spawn_record");
+            (spawns[run.rng.pick(spawns.len())], false)
+        }
         LiveCrash::Reply if !plan.sends.is_empty() => {
             run.cover("subagents_live_crash_after_reply");
             (counted.root_last.load(Ordering::Acquire), true)
@@ -3082,13 +3436,23 @@ fn live_scenario(run: &mut Run, plan: &Plan) -> Result<(), String> {
         _ => (run.rng.below(total), run.rng.below(2) == 0),
     };
     let memory = Arc::new(MemoryGates::new());
-    let crash = if after { Crash::After(at) } else { Crash::Before(at) };
+    let crash = if after {
+        Crash::After(at)
+    } else {
+        Crash::Before(at)
+    };
     let before = Answers::new(seed);
     let crashed = crate::host::entered(seed, &clock, || {
-        epoch(seed, &clock, live_run(plan, &memory, crash, &before, family))
+        epoch(
+            seed,
+            &clock,
+            live_run(plan, &memory, crash, &before, family),
+        )
     });
     if matches!(crashed, (Ended::Finished, Some(Ok(_)))) {
-        return Err(format!("the live run never crashed at gate append {at} of {total}"));
+        return Err(format!(
+            "the live run never crashed at gate append {at} of {total}"
+        ));
     }
     run.cover("subagents_live_crashed");
     let (_, crashed_logs) = finished(
@@ -3139,6 +3503,15 @@ fn live_scenario(run: &mut Run, plan: &Plan) -> Result<(), String> {
     run.cover("subagents_live");
     judge_live(run, plan, &reopened.tree, &reopened.ids, &logs);
     judge_spoken(run, plan, &said, &crashed_logs, &reopened.settled);
+    if let Some(fork) = &plan.fork {
+        let log = finished(
+            "reading the fork's log",
+            crate::host::entered(seed, &clock, || {
+                epoch(seed, &clock, durable(&memory, &fork.state))
+            }),
+        )?;
+        judge_fork(run, plan, &reopened, &log);
+    }
     judge_bodies(
         run,
         plan,

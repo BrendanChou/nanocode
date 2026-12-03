@@ -816,6 +816,7 @@ struct JournalClaims {
     sends: nanocode_sync::Map<(String, MessageId), (String, String)>,
     open: nanocode_sync::Map<String, (String, serde_json::Value)>,
     delivered: nanocode_sync::Map<String, Arc<std::collections::BTreeSet<(String, String, String)>>>,
+    spawn_ops: nanocode_sync::Map<String, u64>,
 }
 
 pub type ParentResolver = Arc<dyn Fn(&str) -> Option<Agent> + Send + Sync>;
@@ -3740,6 +3741,29 @@ impl Registry {
         .then(|| crate::facts::child_state(caller, call))
     }
 
+    pub(crate) async fn facts_spawns(
+        &self,
+        caller: &str,
+    ) -> std::io::Result<Option<crate::facts::Ledger>> {
+        let root = self.root_of(caller);
+        if !self.keeps_only_facts(&root) {
+            return Ok(None);
+        }
+        let Some(host) = self.claims.read(|claims| claims.hosts.get(&root).cloned()) else {
+            return Ok(None);
+        };
+        let (ledger, held) = crate::facts::Ledger::open(&*host.logs, caller)
+            .await
+            .map_err(std::io::Error::other)?;
+        let op = self.claims.update(|claims| {
+            let op = claims.spawn_ops.get(caller).copied().unwrap_or(0).max(held);
+            claims.spawn_ops.insert(caller.to_owned(), op + 1);
+            op
+        });
+        assert!(op >= held, "a spawn record never reuses a recorded op");
+        Ok(Some(ledger.at(op)))
+    }
+
     pub(crate) fn facts_sent(&self, root_session_id: &str, id: MessageId, from: &str, call: &str) {
         if !self
             .claims
@@ -6241,6 +6265,12 @@ impl Registry {
         self.rehydrate(root_session_id, id, MessagePurpose::Coordinate)
             .await
             .map(drop)
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn agent_handle(&self, session_id: &str) -> Option<AgentHandle> {
+        self.session_handle(session_id)
     }
 
     pub(super) fn session_handle(&self, session_id: &str) -> Option<AgentHandle> {

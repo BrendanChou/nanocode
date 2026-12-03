@@ -870,6 +870,10 @@ default_table='
 1 canary_write_set_subagents_message_ids_reused canary:64 --scenario write_set --subject subagents --mutation subagents_message_ids_reused
 1 canary_write_set_subagents_model_unrestored canary:16 --scenario write_set --subject subagents --mutation subagents_model_unrestored
 1 canary_write_set_subagents_redelivery_renumbered canary:16 --scenario write_set --subject subagents --mutation subagents_redelivery_renumbered
+1 canary_write_set_subagents_batch_spawn_unlogged canary:16 --scenario write_set --subject subagents --mutation subagents_batch_spawn_unlogged
+1 canary_write_set_subagents_fork_spawn_unlogged canary:16 --scenario write_set --subject subagents --mutation subagents_fork_spawn_unlogged
+1 canary_write_set_subagents_batch_ids_random canary:16 --scenario write_set --subject subagents --mutation subagents_batch_ids_random
+1 canary_write_set_subagents_spawns_unread canary:16 --scenario write_set --subject subagents --mutation subagents_spawns_unread
 
 4 scope pass --scenario scope
 1 scope_twice pass --scenario scope --twice

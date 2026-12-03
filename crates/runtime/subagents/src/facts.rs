@@ -3,9 +3,10 @@ use std::{
     sync::Arc,
 };
 
+use nanocode_agent_core::usage::{UsdAmount, usd_number};
 use nanocode_durability_core::{
-    AgentMessageInput, Digest, Fact, FactLog, FactLogs, Input, InputKind, Marker, Outcome, Replay,
-    StoreError, StoreFuture, StoredFact, TurnStatus, Value,
+    AgentMessageInput, Append, Digest, Fact, FactLog, FactLogs, Input, InputKind, Marker, Outcome,
+    Replay, StoreError, StoreFuture, StoredFact, TurnStatus, Value,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -18,6 +19,8 @@ pub const SPAWN: &str = crate::tools::SPAWN_AGENT_TOOL;
 pub const SEND: &str = crate::tools::SEND_AGENT_MESSAGE_TOOL;
 
 pub const SUBMIT: &str = crate::tools::SUBMIT_RESULT_TOOL;
+
+pub const SPAWNS: &str = "nanocode-spawns";
 
 pub struct Use {
     pub id: String,
@@ -76,10 +79,31 @@ struct Submitted {
     output: serde_json::Value,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Origin {
+    Call,
+    Spawned { fork: bool },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct Spawn {
+    pub(crate) call: String,
+    pub(crate) agent_id: AgentId,
+    pub(crate) role: String,
+    pub(crate) task: String,
+    pub(crate) output_schema: serde_json::Value,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) fork: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "usd_number")]
+    pub(crate) budget_usd: Option<UsdAmount>,
+    pub(crate) options: crate::durable::Unstarted,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Child {
     pub state: String,
     pub of: ChildOf,
+    pub origin: Origin,
     pub input: Vec<u8>,
     pub acknowledged: bool,
     pub started: bool,
@@ -143,6 +167,129 @@ pub fn child_state(parent: &str, call: &str) -> String {
     bytes[UUID_VERSION_BYTE] = (bytes[UUID_VERSION_BYTE] & UUID_VERSION_MASK) | UUID_VERSION_7;
     bytes[UUID_VARIANT_BYTE] = (bytes[UUID_VARIANT_BYTE] & UUID_VARIANT_MASK) | UUID_VARIANT_RFC;
     nanocode_platform::Uuid::from_bytes(bytes).to_string()
+}
+
+#[must_use]
+pub fn spawns_state(parent: &str) -> String {
+    child_state(parent, SPAWNS)
+}
+
+#[must_use]
+pub fn spawn_call(op: u64, index: u64) -> String {
+    format!("{SPAWNS}:{op}:{index}")
+}
+
+fn spawn_turn(op: u64) -> String {
+    format!("{SPAWNS}:{op}")
+}
+
+fn spawn_op(turn: &str) -> Option<u64> {
+    turn.strip_prefix(SPAWNS)?.strip_prefix(':')?.parse().ok()
+}
+
+pub(crate) struct Ledger {
+    log: Arc<dyn FactLog>,
+    op: u64,
+}
+
+impl Ledger {
+    pub(crate) async fn open(logs: &dyn FactLogs, parent: &str) -> Result<(Self, u64), StoreError> {
+        let log = logs.scoped(&spawns_state(parent), false);
+        let (replay, _) = log.replay_head("", 0).await?;
+        let next = replay
+            .facts
+            .iter()
+            .filter_map(|(_, fact)| match fact {
+                Fact::Input(input) => spawn_op(&input.turn),
+                _ => None,
+            })
+            .max()
+            .map_or(0, |op| op + 1);
+        Ok((Self { log, op: next }, next))
+    }
+
+    pub(crate) fn at(self, op: u64) -> Self {
+        Self { log: self.log, op }
+    }
+
+    #[must_use]
+    pub(crate) fn call(&self, index: u64) -> String {
+        spawn_call(self.op, index)
+    }
+
+    #[must_use]
+    pub(crate) fn state(&self, parent: &str, index: u64) -> String {
+        child_state(parent, &self.call(index))
+    }
+
+    pub(crate) async fn record(&self, spawns: &[Spawn]) -> Result<(), StoreError> {
+        assert!(
+            !spawns.is_empty(),
+            "a spawn record names at least one child"
+        );
+        assert!(
+            spawns
+                .iter()
+                .enumerate()
+                .all(|(index, spawn)| spawn.call == self.call(index as u64)),
+            "a spawn record names its children by their place in it"
+        );
+        let turn = spawn_turn(self.op);
+        let value = raw(&spawns)?;
+        let closed = raw(&())?;
+        let (replay, head) = self.log.replay_head("", 0).await?;
+        if recorded(&replay, &turn) {
+            return Ok(());
+        }
+        match self
+            .log
+            .append(head, recording(&turn, value.clone(), closed.clone())?)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(StoreError::NotCommitted(_)) => {
+                let (replay, head) = self.log.replay_head("", 0).await?;
+                if recorded(&replay, &turn) {
+                    return Ok(());
+                }
+                self.log
+                    .append(head, recording(&turn, value, closed)?)
+                    .await
+                    .map(drop)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn recorded(replay: &Replay, turn: &str) -> bool {
+    replay
+        .facts
+        .iter()
+        .any(|(_, fact)| matches!(fact, Fact::Input(input) if input.turn == turn))
+}
+
+fn recording(
+    turn: &str,
+    value: Box<RawValue>,
+    closed: Box<RawValue>,
+) -> Result<Append, StoreError> {
+    let input = stored(prompted(turn, value)?);
+    let turn = turn.to_owned();
+    Ok(Box::new(move |unseen, sink| {
+        if recorded(&unseen, &turn) {
+            return Ok(sink.next().saturating_sub(1));
+        }
+        let last = sink.append(input)?;
+        sink.append(Fact::Marker(Marker::Status {
+            turn,
+            status: TurnStatus::Finished {
+                last,
+                outcome: Outcome::Completed,
+                result: closed,
+            },
+        }))
+    }))
 }
 
 fn invalid(what: &str, error: impl std::fmt::Display) -> StoreError {
@@ -469,8 +616,16 @@ pub async fn rebuild(
                 input,
             });
         }
-        for (call, input) in session.spawns {
-            let reported = session.reports.get(&call).copied();
+        let mut spawns: Vec<(String, Vec<u8>, Option<AgentId>, Origin)> = session
+            .spawns
+            .into_iter()
+            .map(|(call, input)| {
+                let reported = session.reports.get(&call).copied();
+                (call, input, reported, Origin::Call)
+            })
+            .collect();
+        spawns.extend(spawned(logs, calls, probe, &parent, &mut tree).await?);
+        for (call, input, reported, origin) in spawns {
             if mutated(Mutation::FactsTreeFromResults) && reported.is_none() {
                 continue;
             }
@@ -519,6 +674,7 @@ pub async fn rebuild(
             tree.children.push(Child {
                 state,
                 of,
+                origin,
                 input,
                 acknowledged: reported.is_some(),
                 started,
@@ -530,6 +686,50 @@ pub async fn rebuild(
         }
     }
     Ok(tree)
+}
+
+async fn spawned(
+    logs: &dyn FactLogs,
+    calls: &dyn Calls,
+    probe: Option<&dyn Probe>,
+    parent: &str,
+    tree: &mut Tree,
+) -> Result<Vec<(String, Vec<u8>, Option<AgentId>, Origin)>, StoreError> {
+    let state = spawns_state(parent);
+    let held = match probe.filter(|_| !mutated(Mutation::FactsProbeSkipped)) {
+        Some(probe) => probe.holds(&state).await?,
+        None => true,
+    };
+    if !held || mutated(Mutation::FactsSpawnsUnread) {
+        return Ok(Vec::new());
+    }
+    let replay = logs.scoped(&state, false).replay().await?;
+    let session = read(
+        &replay,
+        calls,
+        &state,
+        &mut tree.delivered,
+        &mut tree.messages,
+    )?;
+    let mut spawned = Vec::new();
+    for (turn, value) in &session.inputs {
+        if !session.closed.contains(turn) {
+            continue;
+        }
+        let recorded: Vec<Spawn> = serde_json::from_slice(value)
+            .map_err(|error| invalid("holds a spawn record it cannot read", error))?;
+        for spawn in recorded {
+            let input = serde_json::to_vec(&spawn)
+                .map_err(|error| invalid("does not encode a spawn record", error))?;
+            spawned.push((
+                spawn.call,
+                input,
+                Some(spawn.agent_id),
+                Origin::Spawned { fork: spawn.fork },
+            ));
+        }
+    }
+    Ok(spawned)
 }
 
 #[must_use]

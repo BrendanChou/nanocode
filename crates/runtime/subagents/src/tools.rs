@@ -480,6 +480,16 @@ pub async fn start_agents_observed(
     let mut startup = registry.batch_startup();
     let reservations = registry.reserve_many(session_id, prepared.len()).await?;
     let host_context = registry.host_context_for_session(session_id).await;
+    let ledger = registry.facts_spawns(session_id).await?;
+    let sessions: Vec<Option<String>> = (0..prepared.len() as u64)
+        .map(|index| {
+            ledger
+                .as_ref()
+                .filter(|_| !crate::sim::mutated(crate::sim::Mutation::FactsSpawnIdsRandom))
+                .map(|ledger| ledger.state(session_id, index))
+        })
+        .collect();
+    let mut used = Vec::with_capacity(prepared.len());
     let children = if let Some(router) = registry.spawn_router() {
         let mut routes = Vec::with_capacity(prepared.len());
         for (task, _) in &prepared {
@@ -502,9 +512,9 @@ pub async fn start_agents_observed(
         }
         let mut children: Vec<(nanocode_agent_core::Agent, nanocode_agent_core::AgentEvents)> =
             Vec::with_capacity(routes.len());
-        for (route, options) in routes {
+        for (index, (route, options)) in routes.into_iter().enumerate() {
             let options = match admit_options(&registry.spawn_policy(), &policy_parent, options) {
-                Ok(options) => options,
+                Ok(options) => sessioned(options, &sessions, index),
                 Err(error) => {
                     for (child, _) in &children {
                         child.abandon_created().await;
@@ -512,6 +522,7 @@ pub async fn start_agents_observed(
                     return Err(error);
                 }
             };
+            used.push(options.clone());
             let outcome = parent
                 .spawn_with_host_context(options, host_context.as_ref().map(Arc::clone))
                 .await;
@@ -543,12 +554,14 @@ pub async fn start_agents_observed(
     } else {
         let policy = registry.spawn_policy();
         let options = admit_options(&policy, &policy_parent, SpawnOptions::new())?;
-        if policy.default_model.is_some() {
+        if policy.default_model.is_some() || ledger.is_some() {
             let mut children: Vec<(nanocode_agent_core::Agent, nanocode_agent_core::AgentEvents)> =
                 Vec::with_capacity(prepared.len());
-            for _ in 0..prepared.len() {
+            for index in 0..prepared.len() {
+                let options = sessioned(options.clone(), &sessions, index);
+                used.push(options.clone());
                 let outcome = parent
-                    .spawn_with_host_context(options.clone(), host_context.as_ref().map(Arc::clone))
+                    .spawn_with_host_context(options, host_context.as_ref().map(Arc::clone))
                     .await;
                 let child = match outcome {
                     Ok(child) => child,
@@ -587,6 +600,23 @@ pub async fn start_agents_observed(
         }
     }
 
+    if let Some(ledger) = &ledger {
+        let ids: Vec<AgentId> = reservations
+            .iter()
+            .map(|reservation| reservation.id)
+            .collect();
+        let recorded = record_batch(ledger, &ids, &prepared, &used, &children, &sessions).await;
+        if let Err(error) = recorded {
+            for (child, _) in &children {
+                child.abandon_created().await;
+            }
+            return Err(error);
+        }
+    }
+    let mut calls = (0..prepared.len() as u64)
+        .map(|index| ledger.as_ref().map(|ledger| ledger.call(index)))
+        .collect::<Vec<_>>()
+        .into_iter();
     let mut reports = Vec::with_capacity(prepared.len());
     let mut launches = Vec::with_capacity(prepared.len());
     let mut additions = Vec::with_capacity(prepared.len());
@@ -630,7 +660,10 @@ pub async fn start_agents_observed(
                 child,
                 event_task,
                 contract,
-                None,
+                calls.next().flatten().map(|call| super::durable::Spawned {
+                    session: session_id.to_owned(),
+                    call,
+                }),
             )
             .await
         {
@@ -682,6 +715,71 @@ pub async fn start_agents_observed(
     }
     startup.commit().await?;
     Ok(reports)
+}
+
+fn sessioned(options: SpawnOptions, sessions: &[Option<String>], index: usize) -> SpawnOptions {
+    match sessions.get(index).cloned().flatten() {
+        Some(session) => options.session_id(session),
+        None => options,
+    }
+}
+
+fn opened_as(child: &nanocode_agent_core::Agent, session: Option<&String>) -> AgentToolResult<()> {
+    match session {
+        Some(session) if child.session_id() != session => Err(format!(
+            "a facts-only child asked to open session {session} opened {}",
+            child.session_id()
+        )
+        .into()),
+        _ => Ok(()),
+    }
+}
+
+async fn record_batch(
+    ledger: &crate::facts::Ledger,
+    ids: &[AgentId],
+    prepared: &[(AgentTask, OutputContract)],
+    used: &[SpawnOptions],
+    children: &[(nanocode_agent_core::Agent, nanocode_agent_core::AgentEvents)],
+    sessions: &[Option<String>],
+) -> AgentToolResult<()> {
+    assert_eq!(
+        ids.len(),
+        prepared.len(),
+        "a batch reserves one id per task"
+    );
+    assert_eq!(
+        used.len(),
+        prepared.len(),
+        "a facts-only batch spawns each child alone"
+    );
+    for ((child, _), session) in children.iter().zip(sessions) {
+        opened_as(child, session.as_ref())?;
+    }
+    let spawns: Vec<crate::facts::Spawn> = ids
+        .iter()
+        .zip(prepared)
+        .zip(used)
+        .enumerate()
+        .map(|(index, ((id, (task, _)), options))| crate::facts::Spawn {
+            call: ledger.call(index as u64),
+            agent_id: *id,
+            role: task.role.clone(),
+            task: task.task.clone(),
+            output_schema: task.output_schema.clone(),
+            fork: false,
+            budget_usd: None,
+            options: super::durable::Unstarted::of(options),
+        })
+        .collect();
+    if crate::sim::mutated(crate::sim::Mutation::FactsBatchSpawnUnlogged) {
+        return Ok(());
+    }
+    ledger
+        .record(&spawns)
+        .await
+        .map_err(std::io::Error::other)?;
+    Ok(())
 }
 
 fn prepare_batch(tasks: Vec<AgentTask>) -> AgentToolResult<Vec<(AgentTask, OutputContract)>> {
@@ -757,8 +855,22 @@ pub async fn reopen_facts(
         if !child.acknowledged && !child.started {
             continue;
         }
-        let (task, options, budget) = serde_json::from_slice::<SpawnAgentTask>(&child.input)?
-            .into_parts_with_parent(Some(parent.harness_family()), providers.as_deref())?;
+        let (task, options, budget) = match child.origin {
+            crate::facts::Origin::Call => {
+                serde_json::from_slice::<SpawnAgentTask>(&child.input)?
+                    .into_parts_with_parent(Some(parent.harness_family()), providers.as_deref())?
+            }
+            crate::facts::Origin::Spawned { .. } => {
+                let spawn = serde_json::from_slice::<crate::facts::Spawn>(&child.input)?;
+                let options = spawn.options.options(&child.state);
+                let task = AgentTask {
+                    role: spawn.role,
+                    task: spawn.task,
+                    output_schema: spawn.output_schema,
+                };
+                (task, options, spawn.budget_usd)
+            }
+        };
         let parent_id = if child.of.parent == root_session_id {
             None
         } else {
@@ -800,6 +912,19 @@ pub async fn reopen_facts(
             )
             .await?;
         registry.send(root_session_id, AgentUpdate::Added(descriptor));
+        if child.origin == (crate::facts::Origin::Spawned { fork: true }) && !child.started {
+            registry
+                .fail_unstarted(
+                    root_session_id,
+                    child.of.agent_id,
+                    format!(
+                        "subagent {} was forked, but its first turn was never recorded, so the history it inherited is lost; fork it again",
+                        child.of.agent_id
+                    ),
+                )
+                .await;
+            continue;
+        }
         let capacity = registry.reserve_turn().await?;
         start_unstarted(registry, root_session_id, child.of.agent_id, capacity).await;
         if settled {
@@ -956,17 +1081,37 @@ fn start_child<'a>(
                     .map_or_else(|| options.clone(), |route| route.options(options.clone())),
             )?
         };
-        let options = match registry.facts_child(session_id, call_id) {
-            Some(child) if !fork => options.session_id(&child),
+        let ledger = match call_id {
+            None => registry.facts_spawns(session_id).await?,
+            Some(_) => None,
+        };
+        let session = match (&ledger, call_id) {
+            (Some(_), _) if crate::sim::mutated(crate::sim::Mutation::FactsSpawnIdsRandom) => None,
+            (Some(ledger), _) => Some(ledger.state(session_id, 0)),
+            (None, call) if !fork => registry.facts_child(session_id, call),
+            (None, _) => None,
+        };
+        let options = match &session {
+            Some(session) if !fork => options.session_id(session),
             _ => options,
         };
         let (child, events) = if fork {
-            parent.fork(ForkRequest::latest()).await?
+            let request = match &session {
+                Some(session) => ForkRequest::latest().session_id(session.clone()),
+                None => ForkRequest::latest(),
+            };
+            parent.fork(request).await?
         } else {
             parent
-                .spawn_with_host_context(options, host_context.as_ref().map(Arc::clone))
+                .spawn_with_host_context(options.clone(), host_context.as_ref().map(Arc::clone))
                 .await?
         };
+        if ledger.is_some()
+            && let Err(error) = opened_as(&child, session.as_ref())
+        {
+            child.abandon_created().await;
+            return Err(error);
+        }
         let (model, thinking, reasoning_mode) = match child_settings(
             &child,
             (!fork).then_some((registry.as_ref(), &policy_parent)),
@@ -991,6 +1136,33 @@ fn start_child<'a>(
             return Err(error.into());
         }
         let caller = session_id;
+        let spawned = match (&ledger, call_id) {
+            (Some(ledger), _) => {
+                let spawn = crate::facts::Spawn {
+                    call: ledger.call(0),
+                    agent_id: id,
+                    role: role.clone(),
+                    task: task.clone(),
+                    output_schema,
+                    fork,
+                    budget_usd: budget,
+                    options: super::durable::Unstarted::of(&options),
+                };
+                if let Err(error) = record_one(ledger, spawn).await {
+                    child.abandon_created().await;
+                    return Err(error);
+                }
+                Some(super::durable::Spawned {
+                    session: caller.to_owned(),
+                    call: ledger.call(0),
+                })
+            }
+            (None, Some(call)) => Some(super::durable::Spawned {
+                session: caller.to_owned(),
+                call: call.to_owned(),
+            }),
+            (None, None) => None,
+        };
         let session_id = child.session_id().to_string();
         let descriptor = AgentDescriptor {
             id,
@@ -1021,10 +1193,7 @@ fn start_child<'a>(
                 child,
                 event_task,
                 contract,
-                call_id.map(|call| super::durable::Spawned {
-                    session: caller.to_owned(),
-                    call: call.to_owned(),
-                }),
+                spawned,
             )
             .await?;
         startup.track(&reservation.root_session_id, id);
@@ -1057,6 +1226,25 @@ fn start_child<'a>(
             budget_usd: budget,
         })
     })
+}
+
+async fn record_one(
+    ledger: &crate::facts::Ledger,
+    spawn: crate::facts::Spawn,
+) -> AgentToolResult<()> {
+    let unlogged = if spawn.fork {
+        crate::sim::Mutation::FactsForkSpawnUnlogged
+    } else {
+        crate::sim::Mutation::FactsBatchSpawnUnlogged
+    };
+    if crate::sim::mutated(unlogged) {
+        return Ok(());
+    }
+    ledger
+        .record(&[spawn])
+        .await
+        .map_err(std::io::Error::other)?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
