@@ -120,6 +120,7 @@ pub enum Mutation {
     ModelOutUncounted,
     BlobRunsSkipped,
     RecordOwnersSought,
+    SealedMergesPriced,
 }
 
 #[derive(Clone, Copy)]

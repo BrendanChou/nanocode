@@ -674,6 +674,7 @@ default_table='
 1 canary_memory_shelved_keys_whole canary:1:1 --scenario memory --mutation shelved_keys_whole
 1 canary_memory_restore_reads_history canary:2:2 --scenario memory --mutation restore_reads_history
 1 canary_memory_blob_owners_sought canary:2:2 --scenario memory --mutation blob_owners_sought
+1 canary_memory_sealed_merges_priced canary:1:1 --scenario memory --mutation sealed_merges_priced
 1 canary_memory_estimated_declines_unmeasured canary:2:2 --scenario memory --mutation estimated_declines_unmeasured
 1 canary_memory_facts_unsealed canary:1:1 --scenario memory --mutation facts_unsealed
 8 one_log_facts pass --scenario one_log_facts

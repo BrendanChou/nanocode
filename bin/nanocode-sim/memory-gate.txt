@@ -46,7 +46,8 @@ claude/warm=limits turns=512 rounds=2 profile=agent compact=32 budget=67108864 f
 claude/log=report profile=thinking turns=6 rounds=6 rule=index budget=16777216 peak_bytes=12512810 margin_bytes=6518
 claude/warm=report turns=512 rounds=2 profile=agent compact=32 reopen_bytes=33554432
 claude/warm=reads turns=1600 rounds=2 profile=agent compact=32 reread=on
-claude/warm=reads turns=1600 rounds=2 profile=agent compact=32 budget=8388608 formats=released layout=blob_runs reread_bytes=1792
+claude/warm=reads turns=1600 rounds=2 profile=agent compact=32 budget=8388608 formats=released layout=blob_runs reread_bytes=1400
+claude/warm=reads turns=3200 rounds=2 profile=agent compact=32 budget=8388608 formats=released layout=blob_runs
 claude/log=report turns=20 row_bytes=65536
 claude/log=measure profile=thinking turns=45 rounds=10 rule=index budget=67108864 formats=released peak_bytes=25165824 margin_bytes=0
 claude/warm=measure turns=3200 rounds=2 profile=agent compact=32 budget=67108864 formats=released reopen_bytes=33554432

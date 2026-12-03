@@ -1853,6 +1853,22 @@ fn chained(fold: &Fold, chains: &Chains, section: Section) -> Range<u64> {
 }
 
 const SOUGHT_PAGES: usize = 16;
+const SEALED_REWRITES: usize = 6;
+
+fn sealed_rewrite(index: &Index) -> usize {
+    if crate::sim::mutated(crate::sim::Mutation::SealedMergesPriced) {
+        return index.bytes + index.run_bytes;
+    }
+    let written = index
+        .run_written
+        .as_ref()
+        .map_or(0, |(_, held)| held.len() as u64);
+    let fresh = (index.run_bytes as u128 * u128::from(index.run_fresh))
+        .checked_div(u128::from(written))
+        .unwrap_or(0);
+    let fresh = usize::try_from(fresh).unwrap_or(usize::MAX);
+    (index.bytes - index.run_bytes).saturating_add(fresh.saturating_mul(SEALED_REWRITES))
+}
 const SEALED_PAGE_BYTES: usize = WINDOW / 8;
 
 async fn read_sections(
@@ -7165,7 +7181,7 @@ impl Writing {
             };
             writer.state = packed.plain;
             let indexed = if writer.fold.blob_runs() {
-                index.bytes + index.run_bytes
+                sealed_rewrite(&index)
             } else {
                 index.bytes - index.run_bytes
             };

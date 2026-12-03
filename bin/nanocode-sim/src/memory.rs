@@ -802,6 +802,7 @@ pub enum MemoryMutation {
     DeclineKeepsCommitSize,
     RestoreReadsHistory,
     BlobOwnersSought,
+    SealedMergesPriced,
     EstimatedDeclinesUnmeasured,
     KeepTaskOutlivesState,
     ReceiptHitHydratesAll,
@@ -809,7 +810,7 @@ pub enum MemoryMutation {
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 39] = [
+    const ALL: [Self; 40] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -845,6 +846,7 @@ impl MemoryMutation {
         Self::DeclineKeepsCommitSize,
         Self::RestoreReadsHistory,
         Self::BlobOwnersSought,
+        Self::SealedMergesPriced,
         Self::EstimatedDeclinesUnmeasured,
         Self::KeepTaskOutlivesState,
         Self::ReceiptHitHydratesAll,
@@ -899,6 +901,7 @@ impl MemoryMutation {
             Self::RestoreReadsHistory => "restore_reads_history",
             Self::FactsUnsealed => "facts_unsealed",
             Self::BlobOwnersSought => "blob_owners_sought",
+            Self::SealedMergesPriced => "sealed_merges_priced",
         }
     }
 
@@ -927,6 +930,9 @@ impl MemoryMutation {
                 entry.case.reread && entry.gated()
             }
             Self::BlobOwnersSought => entry.case.reread_bytes.is_some() && entry.gated(),
+            Self::SealedMergesPriced => {
+                entry.case.blob_runs && entry.case.reread_bytes.is_none() && entry.gated()
+            }
             Self::CommittedKeysOwned | Self::ShelvedKeysWhole => entry.case.slope.is_some(),
             Self::EstimatePerCommitPages | Self::DeclineKeepsCommitSize => {
                 entry.case.reopen.is_some() && entry.gated()
@@ -1020,7 +1026,8 @@ impl MemoryMutation {
             Self::ReceiptHitHydratesAll => &["READS"],
             Self::EstimatePerCommitPages
             | Self::DeclineKeepsCommitSize
-            | Self::EstimatedDeclinesUnmeasured => &["TAIL"],
+            | Self::EstimatedDeclinesUnmeasured
+            | Self::SealedMergesPriced => &["TAIL"],
             Self::BufferRequestBody
             | Self::ReadRowsHeld
             | Self::PlainsUnshared
@@ -1065,6 +1072,7 @@ impl MemoryMutation {
             | Self::EstimatedDeclinesUnmeasured
             | Self::LeavesResident
             | Self::BlobOwnersSought
+            | Self::SealedMergesPriced
             | Self::FactsUnsealed => ClaudeMutation::None,
             Self::FirstTurnRehydrates | Self::RestoreReadsHistory => {
                 ClaudeMutation::FirstTurnRehydratesConversation
@@ -1097,6 +1105,7 @@ impl MemoryMutation {
             Self::EstimatedDeclinesUnmeasured => TurnLogMutation::EstimatedDeclinesUnmeasured,
             Self::DeclineKeepsCommitSize => TurnLogMutation::DeclineKeepsCommitSize,
             Self::BlobOwnersSought => TurnLogMutation::RecordOwnersSought,
+            Self::SealedMergesPriced => TurnLogMutation::SealedMergesPriced,
             Self::None
             | Self::FirstTurnRehydrates
             | Self::StepTransientAlloc
