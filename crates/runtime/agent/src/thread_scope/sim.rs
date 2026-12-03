@@ -66,6 +66,7 @@ pub enum Mutation {
     DefaultUnbounded,
     ChildLoadsReleaseParent,
     CatalogsDecodedPerLoad,
+    FlushSkipped,
 }
 
 impl Mutation {
@@ -182,6 +183,7 @@ impl Mutation {
             Self::DefaultUnbounded => "default_unbounded",
             Self::ChildLoadsReleaseParent => "child_loads_release_parent",
             Self::CatalogsDecodedPerLoad => "catalogs_decoded_per_load",
+            Self::FlushSkipped => "flush_skipped",
         }
     }
 

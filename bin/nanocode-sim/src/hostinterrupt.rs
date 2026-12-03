@@ -33,6 +33,7 @@ use nanocode_subagents::sim::Mutation as SubagentsMutation;
 use nanocode_sync::Atom;
 use serde_json::{Value, json};
 
+mod delivered;
 mod identified;
 mod lost;
 mod moved;
@@ -84,10 +85,11 @@ pub enum HostInterruptMutation {
     AntigravityFactsJournalOnStore,
     AntigravityFactsResumeExecutes,
     BlindRestart,
+    HandoffFlushSkipped,
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
@@ -100,6 +102,7 @@ impl HostInterruptMutation {
         Self::AntigravityFactsJournalOnStore,
         Self::AntigravityFactsResumeExecutes,
         Self::BlindRestart,
+        Self::HandoffFlushSkipped,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -117,6 +120,7 @@ impl HostInterruptMutation {
             Self::AntigravityFactsJournalOnStore => "antigravity_facts_journal_on_store",
             Self::AntigravityFactsResumeExecutes => "antigravity_facts_resume_executes",
             Self::BlindRestart => "blind_restart",
+            Self::HandoffFlushSkipped => "handoff_flush_skipped",
         }
     }
 
@@ -152,6 +156,10 @@ impl HostInterruptMutation {
             Self::ClaudeIdentifiedRefused => ClaudeMutation::IdentifiedRefused,
             Self::ClaudeToolInputEarlierIgnored => ClaudeMutation::ToolInputEarlierIgnored,
             _ => ClaudeMutation::None,
+        });
+        nanocode::turnlog::thread_scope_sim::mutate(match self {
+            Self::HandoffFlushSkipped => nanocode::turnlog::thread_scope_sim::Mutation::FlushSkipped,
+            _ => nanocode::turnlog::thread_scope_sim::Mutation::None,
         });
         nanocode_subagents::sim::mutate(match self {
             Self::ReadyStopsRoot => SubagentsMutation::ReadyStopsRoot,
@@ -190,6 +198,7 @@ pub struct HostInterruptStats {
     pub failures: u64,
     pub identified: u64,
     pub moved: u64,
+    pub delivered: u64,
     pub model_calls: u64,
     pub facts_only: u64,
     pub facts_only_epochs: u64,
@@ -204,6 +213,7 @@ impl HostInterruptStats {
         self.failures += other.failures;
         self.identified += other.identified;
         self.moved += other.moved;
+        self.delivered += other.delivered;
         self.model_calls += other.model_calls;
         self.facts_only += other.facts_only;
         self.facts_only_epochs += other.facts_only_epochs;
@@ -604,13 +614,32 @@ struct Process {
 }
 
 fn runtime(wire: &Arc<Wire>, parts: &nanocode::turnlog::Parts) -> Result<Nanocode, String> {
+    assembled(
+        wire.backend,
+        wire.delegated,
+        Model(Arc::clone(wire)),
+        Arc::new(Lookup(Arc::clone(wire))),
+        parts,
+    )
+}
+
+fn assembled<M>(
+    backend: Backend,
+    delegated: bool,
+    model: M,
+    lookup: Arc<dyn nanocode::FunctionHandler>,
+    parts: &nanocode::turnlog::Parts,
+) -> Result<Nanocode, String>
+where
+    M: Sender + HostTransport + Clone + 'static,
+{
     let tools = Tools::builder()
         .without_defaults()
         .tool(nanocode::FunctionTool::new(
             TOOL,
             "Look the value up",
             json!({"type": "object", "properties": {}}),
-            Arc::new(Lookup(Arc::clone(wire))),
+            lookup,
         ))
         .effect_gate(Arc::clone(&parts.gate))
         .cell_journals(parts.journals.clone())
@@ -622,8 +651,7 @@ fn runtime(wire: &Arc<Wire>, parts: &nanocode::turnlog::Parts) -> Result<Nanocod
         .thinking(Thinking::Low)
         .workspace(std::env::temp_dir())
         .durability(parts.store.clone());
-    let model = Model(Arc::clone(wire));
-    match wire.backend {
+    match backend {
         Backend::Claude => {
             let client = ClaudeClient::messages_api(
                 BASE_URL,
@@ -633,7 +661,6 @@ fn runtime(wire: &Arc<Wire>, parts: &nanocode::turnlog::Parts) -> Result<Nanocod
             )
             .map_err(|error| format!("claude client: {error}"))?
             .with_transport(SenderTransport(model));
-            let delegated = wire.delegated;
             builder
                 .claude(nanocode::ClaudeHarness::new(client).direct_tools_for(move |_| !delegated))
                 .build()
@@ -1102,6 +1129,19 @@ fn simulate(seed: u64) -> Outcome {
         digest = fnv(digest, format!("lost {lost:?} {calls}").as_bytes());
         if !failed.is_empty() {
             wrong.push(format!("lost state {lost:?}: {}", failed.join("; ")));
+        }
+    }
+    for backend in delivered::BACKENDS {
+        let plan = delivered::Plan::of(seed, backend);
+        let (failed, calls, delivered) = delivered::simulate_case(seed, &plan);
+        stats.delivered += 1;
+        stats.model_calls += calls;
+        digest = fnv(
+            digest,
+            format!("delivered {plan:?} {calls} {delivered:016x}").as_bytes(),
+        );
+        if !failed.is_empty() {
+            wrong.push(format!("delivered {plan:?}: {}", failed.join("; ")));
         }
     }
     for follow_up in persist::FOLLOW_UPS {

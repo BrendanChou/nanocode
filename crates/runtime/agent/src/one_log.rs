@@ -2862,7 +2862,10 @@ impl StateStore for ParentStore {
     fn flush(&mut self) -> StoreFuture<'_, Result<(), StoreError>> {
         Box::pin(self.0.appends(|writing| {
             Box::pin(async move {
-                if writing.buffered() > 0 {
+                let skipped = crate::thread_scope::sim::mutated(
+                    crate::thread_scope::sim::Mutation::FlushSkipped,
+                );
+                if writing.buffered() > 0 && !skipped {
                     writing.commit_grouped(Point::Progress).await?;
                 }
                 Ok(())
