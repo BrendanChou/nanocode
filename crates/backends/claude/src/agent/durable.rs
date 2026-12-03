@@ -1471,7 +1471,7 @@ impl State {
     }
 
     async fn clear_operation(&self, key: BackendTurnKey) -> Result<()> {
-        self.steering
+        self.steering()
             .call(move |turns| {
                 if let Some(turn) = turns.get_mut(&key) {
                     turn.operation = None;

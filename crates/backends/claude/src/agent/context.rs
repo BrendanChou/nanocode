@@ -83,7 +83,7 @@ async fn persist_notice(
         .ok_or_else(|| unsupported("Claude developer notice is missing"))?;
     if let Some(policy) = &state.policy {
         let operation = state
-            .steering
+            .steering()
             .call(|turns| {
                 turns
                     .iter()

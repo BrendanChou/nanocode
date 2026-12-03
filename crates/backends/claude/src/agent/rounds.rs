@@ -21,7 +21,7 @@ pub(super) fn run_rounds<'a>(
         let mut prompt = prompt_messages(&request.prompt)?;
         let key = request.key;
         let developer_notice_ids = state
-            .steering
+            .steering()
             .call(move |turns| {
                 turns
                     .get(&key)
@@ -45,7 +45,7 @@ pub(super) fn run_rounds<'a>(
             let carried = request.carried_steers.clone();
             let (steers, index) = (cursor.steers, cursor.index);
             state
-                .steering
+                .steering()
                 .run(move |turns| {
                     Box::pin(async move {
                         let turn = turns.get_mut(&key).ok_or(NanocodeError::TurnStopped)?;
@@ -387,7 +387,7 @@ pub(super) fn run_rounds<'a>(
             let model_call_index = index.saturating_add(cursor.model_step_offset).max(1);
             let watches = state.steer_preempts_model && !replaying_boundary;
             let mut preempt = state
-                .steering
+                .steering()
                 .call(move |turns| {
                     let turn = turns.get_mut(&key)?;
                     turn.model_call_index = model_call_index;
@@ -1768,7 +1768,7 @@ pub(super) fn run_rounds<'a>(
 
             state.hold_turn(&request.key, cancel).await?;
             let more_instructions = state
-                .steering
+                .steering()
                 .call(move |turns| {
                     turns.get_mut(&key).is_some_and(|turn| {
                         if turn.pending.is_empty() {

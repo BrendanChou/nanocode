@@ -715,7 +715,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         cancellations: Atom::default(),
         life: AgentLife::new(),
         accepted_turns: AtomicU64::new(accepted_turns),
-        steering: Owner::spawn(HashMap::new())?,
+        steering: std::sync::OnceLock::new(),
         live_nested_starts: Atom::default(),
         code_call_summaries: Atom::default(),
     });
@@ -730,7 +730,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
             };
             let owner = Arc::clone(&state);
             let accepted = state
-                .steering
+                .steering()
                 .run(move |turns| {
                     Box::pin(async move {
                         let (_, turn) = turns

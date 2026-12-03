@@ -3872,7 +3872,7 @@ struct State {
     life: AgentLife,
 
     accepted_turns: AtomicU64,
-    steering: Owner<HashMap<BackendTurnKey, TurnSteering>>,
+    steering: std::sync::OnceLock<Owner<HashMap<BackendTurnKey, TurnSteering>>>,
 
     live_nested_starts: Atom<LiveNestedStarts>,
 
@@ -4085,6 +4085,12 @@ impl State {
         })
     }
 
+    fn steering(&self) -> &Owner<HashMap<BackendTurnKey, TurnSteering>> {
+        self.steering.get_or_init(|| {
+            Owner::spawn(HashMap::new()).expect("a steering lane starts on a Tokio runtime")
+        })
+    }
+
     fn local_blocker(&self, order: u64) -> bool {
         !self.life.stopped()
             && (self.attempts.load(Ordering::SeqCst) > 0
@@ -4186,7 +4192,7 @@ async fn start_turn(
         events: request.events.clone(),
     };
     if let Err(error) = state
-        .steering
+        .steering()
         .call(move |turns| {
             turns.insert(key, steering);
         })
@@ -4220,7 +4226,7 @@ async fn start_turn(
                 cancel.cancel();
             }
             let model_call_index = running
-                .steering
+                .steering()
                 .call(move |turns| turns.get(&key).map_or(0, |turn| turn.model_call_index))
                 .await
                 .unwrap_or(0);
@@ -4236,7 +4242,7 @@ async fn start_turn(
         }
         drop(
             running
-                .steering
+                .steering()
                 .call(move |turns| {
                     turns.remove(&key);
                 })
@@ -6089,7 +6095,7 @@ impl State {
 
         let key = request.key;
         let model_call_index = match self
-            .steering
+            .steering()
             .call(move |turns| {
                 turns.get_mut(&key).map_or(0, |turn| {
                     turn.accepting = false;
@@ -6558,7 +6564,7 @@ impl State {
     async fn hold_turn(&self, key: &BackendTurnKey, cancel: &Cancellation) -> Result<bool> {
         let key = *key;
         let waiting = || {
-            self.steering
+            self.steering()
                 .call(move |turns| turns.get(&key).is_some_and(|turn| turn.pending.is_empty()))
         };
         if self.turn_hold.is_empty()
@@ -6567,7 +6573,7 @@ impl State {
             return Ok(!waiting().await?);
         }
         let steered = self
-            .steering
+            .steering()
             .call(move |turns| {
                 turns
                     .get(&key)
@@ -6627,7 +6633,7 @@ impl State {
         let state = self.shared();
         let key = request.key;
         let events = request.events.clone();
-        self.steering
+        self.steering()
             .run(move |turns| {
                 Box::pin(async move {
                     state
@@ -6940,7 +6946,7 @@ impl Driver {
             };
             let owner = Arc::clone(&state);
             let steered = state
-                .steering
+                .steering()
                 .run(move |turns| {
                     Box::pin(async move {
                         let turn = turns.get_mut(&key).ok_or(NanocodeError::TurnNotSteerable)?;
@@ -7149,7 +7155,7 @@ impl LifecycleBackend for Driver {
         let owner = Arc::clone(&state);
         Box::pin(async move {
             owner
-                .steering
+                .steering()
                 .run(move |turns| {
                     Box::pin(async move {
                         let Some(turn) = turns.get_mut(&key) else {

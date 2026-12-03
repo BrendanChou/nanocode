@@ -287,7 +287,7 @@ pub(super) fn route(
         }
         let owner = Arc::clone(&state);
         let accepted = state
-            .steering
+            .steering()
             .run(move |turns| {
                 Box::pin(async move {
                     if let (Some(policy), Some(id)) = (&owner.policy, &request_id)
@@ -337,7 +337,7 @@ pub(super) fn cancel(this: &Driver, key: BackendTurnKey) -> BackendFuture<Result
                 .cancel();
         }
         state
-            .steering
+            .steering()
             .call(move |turns| {
                 if let Some(turn) = turns.get_mut(&key) {
                     turn.accepting = false;
