@@ -340,8 +340,68 @@ impl Page {
     }
 }
 
+/// The group counts a snapshot writes, as changes to the fold's own counts: a long history holds
+/// thousands of groups, and a snapshot changes a few of them, so planning never copies them all.
+/// A row maps to its new (rows, count), or to None when the snapshot drops it.
+#[derive(Debug)]
+pub(crate) struct GroupChanges(BTreeMap<u64, Option<(u64, u64)>>);
+
+impl GroupChanges {
+    /// The groups after these changes, within range, in row order.
+    pub(crate) fn within<'a>(
+        &'a self,
+        base: &'a BTreeMap<u64, (u64, u64)>,
+        range: impl std::ops::RangeBounds<u64> + Clone,
+    ) -> impl Iterator<Item = (u64, (u64, u64))> + 'a {
+        let mut base = base.range(range.clone()).peekable();
+        let mut changes = self.0.range(range).peekable();
+        std::iter::from_fn(move || {
+            loop {
+                let next = match (base.peek(), changes.peek()) {
+                    (None, None) => return None,
+                    (Some(_), None) => base.next().map(|(row, group)| (*row, Some(*group))),
+                    (None, Some(_)) => changes.next().map(|(row, group)| (*row, *group)),
+                    (Some((ours, _)), Some((theirs, _))) => {
+                        if ours < theirs {
+                            base.next().map(|(row, group)| (*row, Some(*group)))
+                        } else {
+                            if ours == theirs {
+                                base.next();
+                            }
+                            changes.next().map(|(row, group)| (*row, *group))
+                        }
+                    }
+                };
+                if let Some((row, Some(group))) = next {
+                    return Some((row, group));
+                }
+            }
+        })
+    }
+
+    /// Whether these changes leave the groups as they are.
+    pub(crate) fn unchanged(&self, base: &BTreeMap<u64, (u64, u64)>) -> bool {
+        self.0
+            .iter()
+            .all(|(row, group)| base.get(row) == group.as_ref())
+    }
+
+    fn apply(self, base: &mut BTreeMap<u64, (u64, u64)>) {
+        for (row, group) in self.0 {
+            match group {
+                Some(group) => {
+                    base.insert(row, group);
+                }
+                None => {
+                    base.remove(&row);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) struct Plan {
-    pub(crate) groups: BTreeMap<u64, (u64, u64)>,
+    pub(crate) groups: GroupChanges,
     pub(crate) kept: BTreeMap<String, Page>,
     pub(crate) pages: Vec<(String, Vec<Record>)>,
     pub(crate) superseded: Vec<std::ops::Range<u64>>,
@@ -2183,7 +2243,7 @@ impl Fold {
         &self,
         interiors: &BTreeMap<String, Page>,
         pages: &BTreeMap<String, Page>,
-        (leaves, groups): (&BTreeMap<u64, Page>, &BTreeMap<u64, (u64, u64)>),
+        (leaves, groups): (&BTreeMap<u64, Page>, &GroupChanges),
     ) -> Option<Section> {
         let Some(Page::Loaded(section)) = self.root else {
             return None;
@@ -2197,7 +2257,7 @@ impl Fold {
                         first == other && page.section() == kept.section()
                     })
         };
-        (self.groups == *groups
+        (groups.unchanged(&self.groups)
             && self.leaves.len() == leaves.len()
             && self
                 .leaves
@@ -3087,8 +3147,8 @@ impl Fold {
                 "a snapshot recounts sections of group leaf {first} before it is loaded"
             )));
         }
-        let mut refs = self.groups.clone();
-        refs.extend(&self.placed);
+        let mut refs = BTreeMap::new();
+        refs.extend(self.placed.iter().map(|(row, group)| (*row, Some(*group))));
         for (owner, entry) in written {
             let Some(old) = self.entry(owner) else {
                 continue;
@@ -3100,7 +3160,10 @@ impl Fold {
                 continue;
             }
             for section in &old.sections {
-                let Some((_, count)) = refs.get_mut(&section.row) else {
+                let counted = refs
+                    .entry(section.row)
+                    .or_insert_with(|| self.groups.get(&section.row).copied());
+                let Some((_, count)) = counted else {
                     return Err(invalid(format!(
                         "owner {owner} holds section {} that no group counts",
                         section.row
@@ -3112,12 +3175,13 @@ impl Fold {
             }
         }
         for (section, count) in groups {
-            refs.insert(section.row, (section.rows, *count));
+            refs.insert(section.row, Some((section.rows, *count)));
         }
+        let mut refs = GroupChanges(refs);
         let living: BTreeSet<u64> = refs
-            .iter()
+            .within(&self.groups, ..)
             .filter(|(_, (_, count))| *count > 0)
-            .filter_map(|(row, _)| self.chains.get(row).copied())
+            .filter_map(|(row, _)| self.chains.get(&row).copied())
             .collect();
         let alive = |row: &u64| {
             !crate::sim::mutated(crate::sim::Mutation::ChainMemberDropped)
@@ -3128,14 +3192,15 @@ impl Fold {
         };
         let mut superseded = Vec::new();
         let mut dropped = BTreeSet::new();
-        refs.retain(|row, (rows, count)| {
-            let kept = *count > 0 || alive(row);
-            if !kept {
-                superseded.push(*row..*row + *rows);
-                dropped.insert(*row);
+        for (row, (rows, count)) in refs.within(&self.groups, ..) {
+            if count == 0 && !alive(&row) {
+                superseded.push(row..row + rows);
+                dropped.insert(row);
             }
-            kept
-        });
+        }
+        for row in &dropped {
+            refs.0.insert(*row, None);
+        }
         for row in &dropped {
             if let Some(keyframe) = self.chains.get(row) {
                 assert!(
@@ -3144,9 +3209,9 @@ impl Fold {
                 );
             }
         }
-        for (row, (_, count)) in &refs {
-            if let Some(keyframe) = self.chains.get(row)
-                && *count == 0
+        for (row, (_, count)) in refs.within(&self.groups, ..) {
+            if let Some(keyframe) = self.chains.get(&row)
+                && count == 0
             {
                 assert!(
                     living.contains(keyframe),
@@ -3279,7 +3344,7 @@ impl Fold {
         &mut self,
         written: BTreeMap<String, Option<Entry>>,
         (interiors, pages): (BTreeMap<String, Page>, BTreeMap<String, Page>),
-        (leaves, groups): (BTreeMap<u64, Page>, BTreeMap<u64, (u64, u64)>),
+        (leaves, groups): (BTreeMap<u64, Page>, GroupChanges),
         root: Option<Section>,
     ) {
         self.interiors = interiors;
@@ -3310,7 +3375,7 @@ impl Fold {
             })
             .collect::<BTreeSet<_>>();
         self.filters.retain(|row, _| cold.contains(row));
-        self.groups = groups;
+        groups.apply(&mut self.groups);
         self.root = root.map(Page::Loaded);
         assert!(
             self.shelved.is_empty(),
@@ -3420,12 +3485,24 @@ impl Fold {
         (links.first().map(|link| link.start) == Some(keyframe)).then_some(links)
     }
 
-    pub(crate) fn chains_of(&self, groups: &BTreeMap<u64, (u64, u64)>) -> Vec<(u64, u64)> {
+    pub(crate) fn chains_of(&self, groups: &GroupChanges) -> Vec<(u64, u64)> {
         self.chains
             .iter()
-            .filter(|(row, _)| groups.contains_key(row))
+            .filter(|(row, _)| match groups.0.get(row) {
+                Some(group) => group.is_some(),
+                None => self.groups.contains_key(row),
+            })
             .map(|(&row, &keyframe)| (row, keyframe))
             .collect()
+    }
+
+    /// The groups a snapshot's planned changes leave, within range, in row order.
+    pub(crate) fn planned_groups<'a>(
+        &'a self,
+        groups: &'a GroupChanges,
+        range: impl std::ops::RangeBounds<u64> + Clone + 'a,
+    ) -> impl Iterator<Item = (u64, (u64, u64))> + 'a {
+        groups.within(&self.groups, range)
     }
 
     fn placed_in_tail(

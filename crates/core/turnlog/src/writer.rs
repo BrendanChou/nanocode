@@ -31,8 +31,8 @@ use crate::{
         WINDOW,
     },
     fold::{
-        CachedAt, CachedFold, Entry, FOLD_SNAPSHOT_KEY, IndexRun, Indexed, Page, Paged, Run,
-        Section, legacy_name, run_prints,
+        CachedAt, CachedFold, Entry, FOLD_SNAPSHOT_KEY, GroupChanges, IndexRun, Indexed, Page,
+        Paged, Run, Section, legacy_name, run_prints,
     },
     formats::{self, Formats},
     stamps::{self, Landed, Stamps},
@@ -152,7 +152,7 @@ struct Sections {
 
 struct Index {
     bytes: usize,
-    groups: BTreeMap<u64, (u64, u64)>,
+    groups: GroupChanges,
     interiors: BTreeMap<String, Page>,
     leaves: BTreeMap<u64, Page>,
     merged: Vec<u64>,
@@ -880,7 +880,7 @@ fn index(
             if index.pages.is_empty()
                 && index.interiors.is_empty()
                 && index.leaves.is_empty()
-                && index.groups.is_empty()
+                && fold.planned_groups(&index.groups, ..).next().is_none()
                 && index.runs.is_empty()
             {
                 None
@@ -964,15 +964,14 @@ fn index(
                     }
                     packer.write(&lines)?;
                 }
-                if !leafing && !index.groups.is_empty() {
+                if !leafing && fold.planned_groups(&index.groups, ..).next().is_some() {
                     lines.clear();
                     line(
                         &mut lines,
                         &Record::Groups {
-                            groups: index
-                                .groups
-                                .iter()
-                                .map(|(&row, &(rows, count))| (row, rows, count))
+                            groups: fold
+                                .planned_groups(&index.groups, ..)
+                                .map(|(row, (rows, count))| (row, rows, count))
                                 .collect(),
                             chains: fold.chains_of(&index.groups),
                         },
@@ -1013,7 +1012,7 @@ fn group_leaves(
             .collect::<Vec<_>>()
     };
     if let Some((last, Some(Page::Cold(_)))) = ranges.last().copied()
-        && let Some((&fresh, _)) = index.groups.range(last..).next()
+        && let Some((fresh, _)) = fold.planned_groups(&index.groups, last..).next()
     {
         ranges.push((fresh, None));
     }
@@ -1023,10 +1022,8 @@ fn group_leaves(
             Bound::Included(*first),
             end.map_or(Bound::Unbounded, Bound::Excluded),
         );
-        let listed = index
-            .groups
-            .range(bounds)
-            .map(|(row, group)| (*row, *group))
+        let listed = fold
+            .planned_groups(&index.groups, bounds)
             .collect::<Vec<_>>();
         match page {
             Some(Page::Cold(section)) => {
@@ -2546,7 +2543,8 @@ async fn load_many(
                     fetched = end;
                 }
             }
-            let (records, size) = section_records_sized(host, scope, owner, *section, chains).await?;
+            let (records, size) =
+                section_records_sized(host, scope, owner, *section, chains).await?;
             bytes += size;
             decoded.insert(section.row, records);
         }
@@ -2554,7 +2552,9 @@ async fn load_many(
     for (index, sections) in newest.iter().enumerate() {
         if !taken[index]
             && let Some(sections) = sections
-            && sections.iter().all(|section| decoded.contains_key(&section.row))
+            && sections
+                .iter()
+                .all(|section| decoded.contains_key(&section.row))
         {
             taken[index] = true;
         }
@@ -2815,8 +2815,8 @@ fn packed(
 }
 
 fn sealing_due(writer: &Writer, rows: Option<usize>) -> bool {
-    let sealed = writer.fold.blob_runs()
-        && !crate::sim::mutated(crate::sim::Mutation::SealedFactsHeld);
+    let sealed =
+        writer.fold.blob_runs() && !crate::sim::mutated(crate::sim::Mutation::SealedFactsHeld);
     let bounded = (writer.chains.plains.budget.is_bounded() && !sealed) || rows.is_some();
     let held = if sealed {
         sealed_facts_held(writer.snapshot).max(writer.state)
@@ -5072,7 +5072,10 @@ impl Writing {
         let mut values = vec![None; owners.len()];
         let mut left = (0..owners.len()).collect::<Vec<_>>();
         while !left.is_empty() {
-            let wanted = left.iter().map(|at| owners[*at].clone()).collect::<Vec<_>>();
+            let wanted = left
+                .iter()
+                .map(|at| owners[*at].clone())
+                .collect::<Vec<_>>();
             let warmed = self.warm_some(&wanted).await?;
             let read = warmed.iter().map(|at| left[*at]).collect::<Vec<_>>();
             for (at, value) in read.iter().zip(self.stored_warmed(owners, &read)) {
