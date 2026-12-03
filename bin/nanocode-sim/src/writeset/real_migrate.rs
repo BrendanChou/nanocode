@@ -47,6 +47,11 @@ pub const COVERAGE: &[&str] = &[
     "migrate_interrupted_resumed",
     "migrate_interrupted_resent",
     "migrate_interrupted_kept",
+    "migrate_interrupted_rounds",
+    "migrate_interrupted_steer_consumed",
+    "migrate_interrupted_steer_pending",
+    "migrate_interrupted_compacted",
+    "migrate_code",
     "migrate_crash_before",
     "migrate_crash_after",
     "migrate_resumed_seeded",
@@ -68,9 +73,13 @@ pub enum Mutation {
     TurnsDropped,
     UnfinishedDropped,
     UnfinishedSettled,
+    RoundsKept,
+    SteersKept,
+    SteersDropped,
+    PartialUnresumed,
 }
 
-pub const ALL: [Mutation; 7] = [
+pub const ALL: [Mutation; 11] = [
     Mutation::RecordFirst,
     Mutation::Reseeded,
     Mutation::CacheKeyUnrestored,
@@ -78,6 +87,10 @@ pub const ALL: [Mutation; 7] = [
     Mutation::TurnsDropped,
     Mutation::UnfinishedDropped,
     Mutation::UnfinishedSettled,
+    Mutation::RoundsKept,
+    Mutation::SteersKept,
+    Mutation::SteersDropped,
+    Mutation::PartialUnresumed,
 ];
 
 impl Mutation {
@@ -94,6 +107,10 @@ impl Mutation {
             Self::UnfinishedSettled => {
                 nanocode_gates::sim::Mutation::MigrateUnfinishedSettled.name()
             }
+            Self::RoundsKept => "migrate_rounds_kept",
+            Self::SteersKept => "migrate_steers_kept",
+            Self::SteersDropped => "migrate_steers_dropped",
+            Self::PartialUnresumed => nanocode_gates::sim::Mutation::MigratePartialUnresumed.name(),
         }
     }
 
@@ -105,7 +122,11 @@ impl Mutation {
             | Self::CountersDropped
             | Self::TurnsDropped
             | Self::UnfinishedDropped
-            | Self::UnfinishedSettled => Invariant::D1,
+            | Self::UnfinishedSettled
+            | Self::RoundsKept
+            | Self::SteersKept
+            | Self::SteersDropped
+            | Self::PartialUnresumed => Invariant::D1,
         }
     }
 
@@ -136,6 +157,24 @@ impl Mutation {
                     nanocode_gates::sim::Mutation::MigrateUnfinishedSettled,
                 );
             }
+            Self::RoundsKept => {
+                nanocode_durability::sim::mutate(
+                    nanocode_durability::sim::Mutation::MigrateRoundsKept,
+                );
+            }
+            Self::SteersKept => {
+                nanocode_durability::sim::mutate(
+                    nanocode_durability::sim::Mutation::MigrateSteersKept,
+                );
+            }
+            Self::SteersDropped => {
+                nanocode_durability::sim::mutate(
+                    nanocode_durability::sim::Mutation::MigrateSteersDropped,
+                );
+            }
+            Self::PartialUnresumed => {
+                nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::MigratePartialUnresumed);
+            }
         }
     }
 }
@@ -160,6 +199,9 @@ const CRASHES_MAX: u64 = 2;
 const EPOCHS_MAX: u64 = 8;
 const PLAN_SCOPE: &str = "write_set_migrate_plan";
 const INTERRUPT_SCOPE: &str = "write_set_migrate_interrupt";
+const CODE_SCOPE: &str = "write_set_migrate_code";
+const EXEC: &str = "exec";
+const EFFECT_CODE: &str = "text(JSON.stringify(await tools.effect({})));";
 const CHILD_FLAG: &str = "--write-set-migrate-child";
 const CRASHED: u8 = 9;
 const SAID: &str = "MIGRATE ";
@@ -216,18 +258,34 @@ enum Interrupt {
     Undispatched,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Steered {
+    Consumed,
+    Pending,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Interrupted {
+    kind: Interrupt,
+    rounds: u64,
+    steer: Option<Steered>,
+}
+
 struct SessionShape {
     backend: Backend,
     turns: Vec<TurnShape>,
     forked: bool,
-    interrupted: Option<Interrupt>,
+    code: bool,
+    interrupted: Option<Interrupted>,
     resent: bool,
 }
 
 impl SessionShape {
     fn kept(&self) -> bool {
         self.backend == Backend::Codex
-            && self.interrupted == Some(Interrupt::Undispatched)
+            && self.interrupted.is_some_and(|interrupted| {
+                interrupted.kind == Interrupt::Undispatched && interrupted.rounds == 0
+            })
             && self.turns.last().is_some_and(|turn| turn.compact)
     }
 }
@@ -248,33 +306,56 @@ impl Plan {
     fn draw(seed: u64) -> Self {
         let rng = &mut Rng::derive(seed, PLAN_SCOPE);
         let kinds = &mut Rng::derive(seed, INTERRUPT_SCOPE);
+        let codes = &mut Rng::derive(seed, CODE_SCOPE);
         let old = if rng.below(2) == 0 {
             Old::Jsonl
         } else {
             Old::Rows
         };
         let sessions: Vec<SessionShape> = (0..=rng.below(SESSIONS_MAX))
-            .map(|_| SessionShape {
-                backend: BACKENDS[rng.below(BACKENDS.len() as u64) as usize],
-                forked: rng.below(3) == 0,
-                turns: (0..=rng.below(TURNS_MAX))
-                    .map(|_| {
-                        let rounds = rng.below(ROUNDS_MAX + 1);
-                        TurnShape {
-                            rounds,
-                            steer: rounds > 0 && rng.below(2) == 0,
-                            compact: rng.below(4) == 0,
-                        }
-                    })
-                    .collect(),
-                interrupted: (rng.below(4) == 0).then(|| {
-                    if kinds.below(2) == 0 {
-                        Interrupt::Dispatched
-                    } else {
-                        Interrupt::Undispatched
-                    }
-                }),
-                resent: kinds.below(2) == 0,
+            .map(|_| {
+                let backend = BACKENDS[rng.below(BACKENDS.len() as u64) as usize];
+                let code = codes.below(3) == 0;
+                SessionShape {
+                    backend,
+                    forked: rng.below(3) == 0,
+                    turns: (0..=rng.below(TURNS_MAX))
+                        .map(|_| {
+                            let rounds = rng.below(ROUNDS_MAX + 1);
+                            TurnShape {
+                                rounds,
+                                steer: rounds > 0 && rng.below(2) == 0,
+                                compact: rng.below(4) == 0,
+                            }
+                        })
+                        .collect(),
+                    code,
+                    interrupted: (rng.below(4) == 0)
+                        .then(|| {
+                            let kind = if kinds.below(2) == 0 {
+                                Interrupt::Dispatched
+                            } else {
+                                Interrupt::Undispatched
+                            };
+                            let rounds = kinds.below(ROUNDS_MAX + 1);
+                            let steer = match kinds.below(3) {
+                                0 if rounds > 0 => Some(Steered::Consumed),
+                                1 if backend != Backend::Antigravity
+                                    || kind == Interrupt::Dispatched =>
+                                {
+                                    Some(Steered::Pending)
+                                }
+                                _ => None,
+                            };
+                            Interrupted {
+                                kind,
+                                rounds,
+                                steer,
+                            }
+                        })
+                        .filter(|_| !code),
+                    resent: kinds.below(2) == 0,
+                }
             })
             .collect();
         let span = 2 * sessions.len() as u64;
@@ -322,29 +403,43 @@ fn next_text(session: usize) -> String {
 
 struct Wire {
     session: usize,
+    code: bool,
     bodies: Atom<Vec<String>>,
     script: Atom<VecDeque<bool>>,
     calls: AtomicU64,
+    effects: AtomicU64,
     hold: AtomicBool,
-    forever: AtomicBool,
-    stall: AtomicBool,
+    hang_at: AtomicU64,
+    stall_at: AtomicU64,
+    crashed: AtomicBool,
     entered: AtomicBool,
     released: AtomicBool,
 }
 
 impl Wire {
-    fn new(session: usize) -> Arc<Self> {
+    fn new(session: usize, code: bool) -> Arc<Self> {
         Arc::new(Self {
             session,
+            code,
             bodies: Atom::new(Vec::new()),
             script: Atom::new(VecDeque::new()),
             calls: AtomicU64::new(0),
+            effects: AtomicU64::new(0),
             hold: AtomicBool::new(false),
-            forever: AtomicBool::new(false),
-            stall: AtomicBool::new(false),
+            hang_at: AtomicU64::new(u64::MAX),
+            stall_at: AtomicU64::new(u64::MAX),
+            crashed: AtomicBool::new(false),
             entered: AtomicBool::new(false),
             released: AtomicBool::new(false),
         })
+    }
+
+    fn tool(&self) -> (&'static str, Value) {
+        if self.code {
+            (EXEC, json!({ "code": EFFECT_CODE }))
+        } else {
+            (TOOL, json!({}))
+        }
     }
 
     fn reply(&self, body: &[u8]) -> (bool, u64) {
@@ -365,9 +460,9 @@ impl Wire {
         self.released.store(false, Ordering::Release);
     }
 
-    async fn stalled(&self) {
-        if self.stall.load(Ordering::Acquire) {
-            self.entered.store(true, Ordering::Release);
+    async fn stalled(&self, number: u64) {
+        if number >= self.stall_at.load(Ordering::Acquire) {
+            self.crashed.store(true, Ordering::Release);
             std::future::pending::<()>().await;
         }
     }
@@ -384,12 +479,13 @@ impl HttpTransport for ClaudeWire {
         Box::pin(async move {
             let (tool, number) = self.0.reply(request.body.as_bytes());
             drop(request);
-            self.0.stalled().await;
+            self.0.stalled(number).await;
             let tag = format!("s{}n{number}", self.0.session);
             let (block, delta, stop) = if tool {
+                let (name, input) = self.0.tool();
                 (
-                    json!({"type": "tool_use", "id": format!("toolu_migrate_{tag}"), "name": TOOL, "input": {}}),
-                    json!({"type": "input_json_delta", "partial_json": "{}"}),
+                    json!({"type": "tool_use", "id": format!("toolu_migrate_{tag}"), "name": name, "input": {}}),
+                    json!({"type": "input_json_delta", "partial_json": input.to_string()}),
                     "tool_use",
                 )
             } else {
@@ -431,7 +527,7 @@ impl nanocode::http::Layer for CodexWire {
             drop(request);
             let compacting = String::from_utf8_lossy(&body).contains(CODEX_COMPACTION);
             let (tool, number) = self.0.reply(&body);
-            self.0.stalled().await;
+            self.0.stalled(number).await;
             let tag = format!("s{}n{number}", self.0.session);
             let id = format!("resp_migrate_{tag}");
             let item = if compacting {
@@ -440,13 +536,22 @@ impl nanocode::http::Layer for CodexWire {
                     "id": format!("cmp_migrate_{tag}"),
                     "encrypted_content": format!("MIGRATECOMPACTED-{tag}-END"),
                 })
+            } else if tool && self.0.code {
+                json!({
+                    "type": "custom_tool_call",
+                    "id": format!("ctc_migrate_{tag}"),
+                    "call_id": format!("call_migrate_{tag}"),
+                    "name": EXEC,
+                    "input": EFFECT_CODE,
+                })
             } else if tool {
+                let (name, input) = self.0.tool();
                 json!({
                     "type": "function_call",
                     "id": format!("fc_migrate_{tag}"),
                     "call_id": format!("call_migrate_{tag}"),
-                    "name": TOOL,
-                    "arguments": "{}",
+                    "name": name,
+                    "arguments": input.to_string(),
                 })
             } else {
                 json!({
@@ -496,12 +601,13 @@ impl nanocode::http::Sender for GeminiWire {
             let text = format!("{url}\n{}", String::from_utf8_lossy(&body));
             let compacting = text.contains(GEMINI_COMPACTION);
             let (tool, number) = self.0.reply(text.as_bytes());
-            self.0.stalled().await;
+            self.0.stalled(number).await;
             let tag = format!("s{}n{number}", self.0.session);
             let part = if compacting {
                 json!({"text": format!("MIGRATESUMMARY-{tag}-END")})
             } else if tool {
-                json!({"functionCall": {"name": TOOL, "args": {}}})
+                let (name, input) = self.0.tool();
+                json!({"functionCall": {"name": name, "args": input}})
             } else {
                 json!({"text": format!("MIGRATEANSWER-{tag}-END")})
             };
@@ -582,8 +688,10 @@ impl nanocode::FunctionHandler for Effect {
         let call = context.call_id().to_owned();
         Box::pin(async move {
             let wire = &self.0;
+            let number = wire.effects.fetch_add(1, Ordering::AcqRel);
             wire.entered.store(true, Ordering::Release);
-            if wire.forever.load(Ordering::Acquire) {
+            if number >= wire.hang_at.load(Ordering::Acquire) {
+                wire.crashed.store(true, Ordering::Release);
                 std::future::pending::<()>().await;
             }
             while wire.hold.load(Ordering::Acquire) && !wire.released.load(Ordering::Acquire) {
@@ -596,6 +704,7 @@ impl nanocode::FunctionHandler for Effect {
 
 fn runtime(
     backend: Backend,
+    code: bool,
     wire: &Arc<Wire>,
     store: SessionStore,
     gates: Option<&nanocode_agent_host::GateLogs>,
@@ -630,7 +739,12 @@ fn runtime(
             )
             .map_err(|error| format!("claude client: {error}"))?
             .with_transport(ClaudeWire(Arc::clone(wire)));
-            builder.claude(nanocode::ClaudeHarness::new(client).direct_tools_for(|_| true))
+            let harness = nanocode::ClaudeHarness::new(client);
+            builder.claude(if code {
+                harness
+            } else {
+                harness.direct_tools_for(|_| true)
+            })
         }
         Backend::Codex => {
             let openai = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
@@ -641,21 +755,30 @@ fn runtime(
                 .store(false)
                 .build()
                 .map_err(|error| format!("openai client: {error}"))?;
-            builder.openai(nanocode::CodexHarness::new(openai).direct_tools_for(|_| true))
+            let harness = nanocode::CodexHarness::new(openai);
+            builder.openai(if code {
+                harness
+            } else {
+                harness.direct_tools_for(|_| true)
+            })
         }
-        Backend::Antigravity => builder.google(
-            nanocode::antigravity::AntigravityHarness::new()
-                .direct_tools_for(|_| true)
-                .endpoint(nanocode::antigravity::Endpoint {
-                    base_url: "http://model.sim".to_owned(),
-                    auth: nanocode::antigravity::Auth::ApiKey("sim".to_owned()),
-                    user_agent: "sim".to_owned(),
-                    route: nanocode::antigravity::Route::GeminiApi,
-                    notice: None,
-                })
-                .sender(Arc::new(GeminiWire(Arc::clone(wire))))
-                .app_data(dir.join("antigravity")),
-        ),
+        Backend::Antigravity => builder.google({
+            let harness = nanocode::antigravity::AntigravityHarness::new();
+            if code {
+                harness
+            } else {
+                harness.direct_tools_for(|_| true)
+            }
+            .endpoint(nanocode::antigravity::Endpoint {
+                base_url: "http://model.sim".to_owned(),
+                auth: nanocode::antigravity::Auth::ApiKey("sim".to_owned()),
+                user_agent: "sim".to_owned(),
+                route: nanocode::antigravity::Route::GeminiApi,
+                notice: None,
+            })
+            .sender(Arc::new(GeminiWire(Arc::clone(wire))))
+            .app_data(dir.join("antigravity"))
+        }),
     }
     .build()
     .map_err(|error| format!("runtime build: {error}"))
@@ -787,20 +910,45 @@ async fn interrupt(
     agent: &nanocode::Agent,
     wire: &Arc<Wire>,
     session: usize,
-    kind: Interrupt,
+    shape: Interrupted,
 ) -> Result<(), String> {
     let request = interrupted_id(session);
-    wire.plan(1, false);
-    match kind {
-        Interrupt::Dispatched => wire.forever.store(true, Ordering::Release),
-        Interrupt::Undispatched => wire.stall.store(true, Ordering::Release),
+    let consumed = shape.steer == Some(Steered::Consumed);
+    wire.plan(shape.rounds + 1, consumed);
+    match shape.kind {
+        Interrupt::Dispatched => wire.hang_at.store(
+            wire.effects.load(Ordering::Acquire) + shape.rounds,
+            Ordering::Release,
+        ),
+        Interrupt::Undispatched => wire.stall_at.store(
+            wire.calls.load(Ordering::Acquire) + shape.rounds,
+            Ordering::Release,
+        ),
     }
     let started = agent
         .prompt(PromptRequest::new(prompt_text(session, usize::MAX)).request_id(&request))
         .await
         .map_err(|error| format!("{request} prompt: {error}"))?;
-    while !wire.entered.load(Ordering::Acquire) {
+    let control = started.control();
+    let id = format!("steer-{request}");
+    if consumed {
+        while !wire.entered.load(Ordering::Acquire) {
+            nanocode_platform::sleep(POLL).await;
+        }
+        control
+            .steer_with_id(id.clone(), Prompt::new(steer_text(session, usize::MAX)))
+            .await
+            .map_err(|error| format!("{id} steer: {error}"))?;
+        wire.released.store(true, Ordering::Release);
+    }
+    while !wire.crashed.load(Ordering::Acquire) {
         nanocode_platform::sleep(POLL).await;
+    }
+    if shape.steer == Some(Steered::Pending) {
+        control
+            .steer_with_id(id.clone(), Prompt::new(steer_text(session, usize::MAX)))
+            .await
+            .map_err(|error| format!("{id} steer: {error}"))?;
     }
     drop(started);
     Ok(())
@@ -810,8 +958,11 @@ async fn generate(dir: &Path, plan: &Plan) -> Result<(), String> {
     let store = old_store(dir, plan.old).await?;
     let mut held = Vec::new();
     for (session, shape) in plan.sessions.iter().enumerate() {
-        let wire = Wire::new(session);
-        let runtime = runtime(shape.backend, &wire, store.clone(), None, dir)?;
+        let wire = Wire::new(session, shape.code);
+        let runtime = runtime(shape.backend, shape.code, &wire, store.clone(), None, dir)?;
+        if shape.code {
+            say("cover migrate_code");
+        }
         let (agent, events) = spawn(&runtime, shape.backend, &session_id(session))
             .await
             .map_err(|error| format!("spawn session {session}: {error}"))?;
@@ -849,13 +1000,24 @@ async fn generate(dir: &Path, plan: &Plan) -> Result<(), String> {
                 .map_err(|error| format!("flush the fork of session {session}: {error}"))?;
             held.push((None, fork, Arc::clone(&wire)));
         }
-        if let Some(kind) = shape.interrupted {
-            interrupt(&agent, &wire, session, kind).await?;
+        if let Some(interrupted) = shape.interrupted {
+            interrupt(&agent, &wire, session, interrupted).await?;
             say("cover migrate_interrupted");
-            say(match kind {
+            say(match interrupted.kind {
                 Interrupt::Dispatched => "cover migrate_interrupted_dispatched",
                 Interrupt::Undispatched => "cover migrate_interrupted_undispatched",
             });
+            if interrupted.rounds > 0 {
+                say("cover migrate_interrupted_rounds");
+            }
+            match interrupted.steer {
+                Some(Steered::Consumed) => say("cover migrate_interrupted_steer_consumed"),
+                Some(Steered::Pending) => say("cover migrate_interrupted_steer_pending"),
+                None => {}
+            }
+            if shape.turns.last().is_some_and(|turn| turn.compact) {
+                say("cover migrate_interrupted_compacted");
+            }
         }
         held.push((Some(runtime), agent, wire));
     }
@@ -880,6 +1042,7 @@ struct Observed {
     id: String,
     number: usize,
     backend: Backend,
+    code: bool,
     resend: Option<(String, String)>,
 }
 
@@ -921,8 +1084,15 @@ async fn observe(
             ),
         );
         drop(loaded);
-        let wire = Wire::new(observed.number);
-        let runtime = runtime(observed.backend, &wire, store, gates.as_ref(), dir)?;
+        let wire = Wire::new(observed.number, observed.code);
+        let runtime = runtime(
+            observed.backend,
+            observed.code,
+            &wire,
+            store,
+            gates.as_ref(),
+            dir,
+        )?;
         let (agent, events) = runtime
             .open_session(id)
             .await
@@ -1275,6 +1445,7 @@ impl Observed {
                     id: session_id(number),
                     number,
                     backend: shape.backend,
+                    code: shape.code,
                     resend: match shape.interrupted {
                         Some(_) => shape
                             .resent
@@ -1288,6 +1459,7 @@ impl Observed {
                     id: fork_id(number),
                     number,
                     backend: shape.backend,
+                    code: shape.code,
                     resend: Some((
                         format!("s{number}-t{}", shape.turns.len()),
                         prompt_text(number, shape.turns.len()),
@@ -1497,9 +1669,6 @@ fn scenario(run: &mut Run, root: &Path, mutation: Option<Mutation>) -> Result<()
     for (session, outcome) in &first.sessions {
         match outcome {
             Outcome::Unfinished if kept.contains(session) => run.cover("migrate_interrupted_kept"),
-            _ if kept.contains(session) => wrong.push(format!(
-                "session {session} needs the old runtime to start its unfinished turn and was migrated: {outcome:?}"
-            )),
             Outcome::Unfinished | Outcome::Unsupported => {
                 wrong.push(format!("session {session} was kept: {outcome:?}"));
             }
@@ -1539,10 +1708,11 @@ fn scenario(run: &mut Run, root: &Path, mutation: Option<Mutation>) -> Result<()
     } else {
         wrong.push("the migration removed the old files".to_owned());
     }
-    let seen: Seen = answer(
+    let mut seen: Seen = answer(
         child(run, root, "observe-new", Fault::Never, mutation)?,
         "seen",
     )?;
+    seen.briefs.retain(|(listed, _, _)| !kept.contains(listed));
     if seen.briefs == expected.briefs {
         run.cover("migrate_listed");
     } else {

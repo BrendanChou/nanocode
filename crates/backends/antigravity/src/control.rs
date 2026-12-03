@@ -790,6 +790,16 @@ impl Inner {
     }
 
     pub(crate) async fn retain_steers(&self, state: &mut State, turn: &Turn) -> Result<()> {
+        for (id, input) in self.unplaced.take().unwrap_or_default() {
+            let prompt: Prompt = serde_json::from_str(&input).map_err(recovery_error)?;
+            turn.steers.update(|steers| {
+                steers.push(Steer {
+                    index: None,
+                    id: Some(id.clone()),
+                    prompt: prompt.clone(),
+                });
+            });
+        }
         let Some(owner) = &self.config.durable else {
             return Ok(());
         };

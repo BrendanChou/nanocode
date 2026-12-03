@@ -135,6 +135,7 @@ pub(crate) struct Inner {
     pub(crate) initialized: AtomicBool,
     pub(crate) pages: nanocode_sync::Slot<crate::pages::Pages>,
     pub(crate) auto_compact: Atom<Option<u64>>,
+    pub(crate) unplaced: nanocode_sync::Slot<Vec<(String, String)>>,
 }
 
 pub struct Driver {
@@ -447,6 +448,7 @@ impl Driver {
                 initialized: AtomicBool::new(false),
                 pages: nanocode_sync::Slot::new(Some(crate::pages::Pages::default())),
                 auto_compact: Atom::default(),
+                unplaced: nanocode_sync::Slot::default(),
             }),
         }
     }
@@ -475,7 +477,8 @@ impl Driver {
         Ok(self)
     }
 
-    pub(crate) fn restore_facts(self, resumed: crate::fold::Resumed) -> Self {
+    pub(crate) fn restore_facts(self, mut resumed: crate::fold::Resumed) -> Self {
+        self.inner.unplaced.put(std::mem::take(&mut resumed.steers));
         let state = self.inner.folded(resumed, None);
         self.inner.state.set(state.clone());
         self.inner.settled.set(state);
