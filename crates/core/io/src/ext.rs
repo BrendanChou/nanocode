@@ -8,6 +8,11 @@ use std::{
 
 const PROBE_BYTES: usize = 32;
 const READ_BUF_RESERVE_BYTES: usize = 64;
+/// The most spare capacity one read_buf poll zeroes and offers the reader. Safe code must
+/// initialize the bytes it lends a reader, and the vector forgets them when it is truncated
+/// after the read, so offering all spare capacity zeroed it again on every poll: reading into a
+/// vector with megabytes reserved cost a full memset per read.
+const READ_BUF_WINDOW_BYTES: usize = 64 << 10;
 
 fn early_eof() -> io::Error {
     io::Error::new(io::ErrorKind::UnexpectedEof, "early eof")
@@ -179,7 +184,7 @@ impl<R: AsyncRead + Unpin + ?Sized> Future for ReadBufVec<'_, R> {
             this.buf.reserve(READ_BUF_RESERVE_BYTES);
         }
         let start = this.buf.len();
-        let end = this.buf.capacity();
+        let end = this.buf.capacity().min(start + READ_BUF_WINDOW_BYTES);
         this.buf.resize(end, 0);
         let mut chunk = ReadBuf::new(&mut this.buf[start..]);
         let polled = Pin::new(&mut *this.reader).poll_read(context, &mut chunk);
