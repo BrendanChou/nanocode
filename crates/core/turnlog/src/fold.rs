@@ -3261,7 +3261,6 @@ impl Fold {
                 }
                 None => {}
             }
-            let mut records = Vec::new();
             let range = (
                 Bound::Included(first.as_str()),
                 end.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
@@ -3284,6 +3283,9 @@ impl Fold {
                 listed.push((owner, state, None));
             }
             listed.extend(held.map(|(owner, entry)| (owner, None, Some(entry))));
+            // At most one record per listed owner: sized up front, a large page's records never
+            // pass through a doubled buffer.
+            let mut records = Vec::with_capacity(listed.len());
             for (owner, state, held) in listed {
                 if state.is_some() && self.routed(owner) && !self.base_held.contains_key(owner) {
                     continue;
