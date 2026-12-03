@@ -37,6 +37,7 @@ members = [
     "crates/runtime/live",
     "crates/runtime/log-query",
     "crates/runtime/hands",
+    "crates/runtime/mcp-events",
     "crates/backends/antigravity",
     "crates/backends/antigravity/client",
     "crates/backends/antigravity/tools",
@@ -177,6 +178,7 @@ nanocode-bytes = { version = "0.7.0", path = "crates/core/bytes" }
 nanocode-machine = { version = "0.7.0", path = "crates/core/machine" }
 nanocode-mcp = { version = "0.7.0", path = "crates/core/mcp" }
 nanocode-mcp-http = { version = "0.7.0", path = "crates/core/mcp-http" }
+nanocode-mcp-events = { version = "0.7.0", path = "crates/runtime/mcp-events" }
 nanocode-platform = { version = "0.7.0", path = "crates/core/platform" }
 nanocode-python = { version = "0.7.0", path = "crates/core/python" }
 nanocode-python-capi = { version = "0.7.0", path = "crates/core/python-capi" }
@@ -397,6 +399,9 @@ opt-level = "s"
 [profile.release.package.nanocode-mcp-http]
 opt-level = "s"
 
+[profile.release.package.nanocode-mcp-events]
+opt-level = "s"
+
 [profile.release.package.nanocode-mcp-tools]
 opt-level = "s"
 
@@ -575,6 +580,9 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.dist.package.nanocode-mcp-http]
+opt-level = "z"
+
+[profile.dist.package.nanocode-mcp-events]
 opt-level = "z"
 
 [profile.dist.package.nanocode-mcp-tools]

@@ -22,6 +22,7 @@ nanocode-platform.workspace = true
 nanocode-process-contracts.workspace = true
 nanocode-agent = { workspace = true, default-features = false }
 nanocode-scope.workspace = true
+nanocode-mcp-events.workspace = true
 nanocode-agent-host.workspace = true
 nanocode-backend-codex-client.workspace = true
 nanocode-tools.workspace = true

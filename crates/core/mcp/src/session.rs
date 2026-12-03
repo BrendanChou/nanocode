@@ -10,20 +10,30 @@ use std::{
 
 use nanocode_sync::{Slot, Swap, SwapOption};
 
-use nanocode_sync::oneshot;
-use nanocode_sync::unbounded;
+use nanocode_sync::{mpsc, oneshot, unbounded};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::{
+    events::{
+        EventOccurrence, EventStreamMessage, EventsActiveParams, EventsErrorParams,
+        EventsHeartbeatParams, EventsTerminatedParams, ListEventsResult, PollEventsParams,
+        PollEventsResult, StreamEventsParams, SubscribeEventsParams, SubscribeEventsResult,
+        UnsubscribeEventsParams,
+    },
     jsonrpc::{METHOD_NOT_FOUND, Message, RequestId, RpcError},
     protocol::{
-        CANCELLED, CallToolParams, CallToolResult, ELICITATION_CREATE, INITIALIZE, INITIALIZED,
-        Implementation, InitializeParams, InitializeResult, ListResourceTemplatesResult,
-        ListResourcesResult, ListToolsResult, PING, PaginatedParams, RESOURCE_TEMPLATES_LIST,
-        RESOURCES_LIST, RESOURCES_READ, ROOTS_LIST, ReadResourceParams, ReadResourceResult,
-        TOOLS_CALL, TOOLS_LIST,
+        CANCELLED, CallToolParams, CallToolResult, ELICITATION_CREATE, EVENTS_ACTIVE, EVENTS_ERROR,
+        EVENTS_EVENT, EVENTS_HEARTBEAT, EVENTS_LIST, EVENTS_POLL, EVENTS_STREAM, EVENTS_SUBSCRIBE,
+        EVENTS_TERMINATED, EVENTS_UNSUBSCRIBE, INITIALIZE, INITIALIZED, Implementation,
+        InitializeParams, InitializeResult, ListResourceTemplatesResult, ListResourcesResult,
+        ListToolsResult, PING, PaginatedParams, RESOURCE_TEMPLATES_LIST, RESOURCES_LIST,
+        RESOURCES_READ, ROOTS_LIST, ReadResourceParams, ReadResourceResult,
+        SUBSCRIPTION_ID_META_KEY, SUBSCRIPTIONS_ACKNOWLEDGED, SUBSCRIPTIONS_LISTEN,
+        SubscriptionsAcknowledgedParams, SubscriptionsListenParams, TASKS_CANCEL, TASKS_GET,
+        TASKS_NOTIFICATION, TASKS_UPDATE, TOOLS_CALL, TOOLS_LIST,
     },
+    tasks::{CallToolOutcome, CancelTaskParams, DetailedTask, GetTaskParams, UpdateTaskParams},
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -142,17 +152,64 @@ fn unsent_closed() -> Error {
 }
 
 const CLIENT_CANCELLED_REASON: &str = "request cancelled by client";
+const DEFAULT_STREAM_CHANNEL_CAPACITY: usize = 128;
 
 type Reply = oneshot::Sender<Result<Value, Error>>;
 
 pub type Outgoing = unbounded::Receiver<Message>;
 
 type Pending = HashMap<RequestId, Arc<Slot<Reply>>>;
+type Streams = HashMap<RequestId, mpsc::Sender<StreamFrame>>;
+type Listeners = Vec<mpsc::Sender<ServerNotification>>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerNotification {
+    pub method: String,
+    pub params: Option<Value>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StreamFrame {
+    Notification(ServerNotification),
+    Completed(Value),
+    Error(Error),
+}
+
+pub struct StreamHandle {
+    shared: Arc<Shared>,
+    id: RequestId,
+    receiver: mpsc::Receiver<StreamFrame>,
+}
+
+impl StreamHandle {
+    #[must_use]
+    pub const fn id(&self) -> &RequestId {
+        &self.id
+    }
+
+    pub async fn next(&mut self) -> Option<StreamFrame> {
+        self.receiver.recv().await
+    }
+}
+
+impl Drop for StreamHandle {
+    fn drop(&mut self) {
+        let active = self.shared.take_stream(&self.id).is_some() && !self.shared.is_closed();
+        if active {
+            let _ = self.shared.outbound.send(Message::notification(
+                CANCELLED,
+                Some(json!({"requestId": self.id, "reason": CLIENT_CANCELLED_REASON})),
+            ));
+        }
+    }
+}
 
 struct Shared {
     outbound: unbounded::Sender<Message>,
     next_id: AtomicU32,
     pending: Swap<Pending>,
+    streams: Swap<Streams>,
+    listeners: Swap<Listeners>,
     closed: AtomicBool,
     server: SwapOption<InitializeResult>,
 }
@@ -171,6 +228,27 @@ impl Shared {
         taken.and_then(|slot| slot.take())
     }
 
+    fn take_stream(&self, id: &RequestId) -> Option<mpsc::Sender<StreamFrame>> {
+        let numeric = id.numeric_equivalent();
+        let mut taken = None;
+        self.streams.rcu(|streams| {
+            let mut streams = Streams::clone(streams);
+            taken = streams
+                .remove(id)
+                .or_else(|| numeric.as_ref().and_then(|id| streams.remove(id)));
+            streams
+        });
+        taken
+    }
+
+    fn find_stream(&self, id: &RequestId) -> Option<mpsc::Sender<StreamFrame>> {
+        let streams = self.streams.load();
+        streams
+            .get(id)
+            .or_else(|| id.numeric_equivalent().and_then(|id| streams.get(&id)))
+            .cloned()
+    }
+
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
@@ -183,6 +261,11 @@ impl Shared {
                 let _ = reply.send(Err(Error::Closed));
             }
         }
+        let streams = self.streams.swap(Arc::default());
+        for sender in streams.values() {
+            let _ = sender.try_send(StreamFrame::Error(Error::Closed));
+        }
+        drop(self.listeners.swap(Arc::default()));
         self.outbound.close();
     }
 }
@@ -226,6 +309,8 @@ impl Session {
             outbound,
             next_id: AtomicU32::new(0),
             pending: Swap::default(),
+            streams: Swap::default(),
+            listeners: Swap::default(),
             closed: AtomicBool::new(false),
             server: SwapOption::empty(),
         });
@@ -272,6 +357,76 @@ impl Session {
             .load()
             .as_ref()
             .is_some_and(|server| server.capabilities.supports_resources())
+    }
+
+    #[must_use]
+    pub fn supports_tasks(&self) -> bool {
+        self.shared
+            .server
+            .load()
+            .as_ref()
+            .is_some_and(|server| server.capabilities.supports_tasks())
+    }
+
+    #[must_use]
+    pub fn supports_events(&self) -> bool {
+        self.shared
+            .server
+            .load()
+            .as_ref()
+            .is_some_and(|server| server.capabilities.supports_events())
+    }
+
+    #[must_use]
+    pub fn subscribe_notifications(&self, capacity: usize) -> mpsc::Receiver<ServerNotification> {
+        assert!(capacity > 0);
+        let (sender, receiver) = mpsc::channel(capacity);
+        self.shared.listeners.rcu(|listeners| {
+            let mut next = Listeners::clone(listeners);
+            next.retain(|listener| !listener.is_closed());
+            next.push(sender.clone());
+            next
+        });
+        receiver
+    }
+
+    pub fn open_stream(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        capacity: usize,
+    ) -> Result<StreamHandle, Error> {
+        assert!(capacity > 0);
+        if self.shared.is_closed() {
+            return Err(unsent_closed());
+        }
+        let id = RequestId::Number(i64::from(
+            self.shared.next_id.fetch_add(1, Ordering::Relaxed),
+        ));
+        let (sender, receiver) = mpsc::channel(capacity);
+        self.shared.streams.rcu(|streams| {
+            let mut streams = Streams::clone(streams);
+            streams.insert(id.clone(), sender.clone());
+            streams
+        });
+        if self.shared.is_closed() {
+            drop(self.shared.take_stream(&id));
+            return Err(unsent_closed());
+        }
+        if self
+            .shared
+            .outbound
+            .send(Message::request(id.clone(), method, params))
+            .is_err()
+        {
+            drop(self.shared.take_stream(&id));
+            return Err(unsent_closed());
+        }
+        Ok(StreamHandle {
+            shared: Arc::clone(&self.shared),
+            id,
+            receiver,
+        })
     }
 
     pub async fn request_value(&self, method: &str, params: Option<Value>) -> Result<Value, Error> {
@@ -374,6 +529,98 @@ impl Session {
         self.request(TOOLS_CALL, params).await
     }
 
+    pub async fn call_tool_outcome(
+        &self,
+        params: &CallToolParams,
+    ) -> Result<CallToolOutcome, Error> {
+        let encoded = serde_json::to_value(params).map_err(|error| {
+            Error::Transport(TransportError::unsent(format!(
+                "Serialize error for {TOOLS_CALL}: {error}"
+            )))
+        })?;
+        let value = self.request_value(TOOLS_CALL, Some(encoded)).await?;
+        CallToolOutcome::from_value(value).map_err(|error| Error::InvalidResult {
+            method: TOOLS_CALL.to_owned(),
+            error: error.to_string(),
+        })
+    }
+
+    pub async fn get_task(&self, task_id: &str) -> Result<DetailedTask, Error> {
+        self.request(
+            TASKS_GET,
+            &GetTaskParams {
+                task_id: task_id.to_owned(),
+            },
+        )
+        .await
+    }
+
+    pub async fn update_task(&self, params: &UpdateTaskParams) -> Result<(), Error> {
+        let _: Value = self.request(TASKS_UPDATE, params).await?;
+        Ok(())
+    }
+
+    pub async fn cancel_task(&self, task_id: &str) -> Result<(), Error> {
+        let _: Value = self
+            .request(
+                TASKS_CANCEL,
+                &CancelTaskParams {
+                    task_id: task_id.to_owned(),
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_events(&self, cursor: Option<String>) -> Result<ListEventsResult, Error> {
+        self.paginated(EVENTS_LIST, cursor).await
+    }
+
+    pub async fn poll_events(&self, params: &PollEventsParams) -> Result<PollEventsResult, Error> {
+        self.request(EVENTS_POLL, params).await
+    }
+
+    pub fn stream_events(&self, params: &StreamEventsParams) -> Result<StreamHandle, Error> {
+        let encoded = serde_json::to_value(params).map_err(|error| {
+            Error::Transport(TransportError::unsent(format!(
+                "Serialize error for {EVENTS_STREAM}: {error}"
+            )))
+        })?;
+        self.open_stream(
+            EVENTS_STREAM,
+            Some(encoded),
+            DEFAULT_STREAM_CHANNEL_CAPACITY,
+        )
+    }
+
+    pub fn listen_subscriptions(
+        &self,
+        params: &SubscriptionsListenParams,
+    ) -> Result<StreamHandle, Error> {
+        let encoded = serde_json::to_value(params).map_err(|error| {
+            Error::Transport(TransportError::unsent(format!(
+                "Serialize error for {SUBSCRIPTIONS_LISTEN}: {error}"
+            )))
+        })?;
+        self.open_stream(
+            SUBSCRIPTIONS_LISTEN,
+            Some(encoded),
+            DEFAULT_STREAM_CHANNEL_CAPACITY,
+        )
+    }
+
+    pub async fn subscribe_events(
+        &self,
+        params: &SubscribeEventsParams,
+    ) -> Result<SubscribeEventsResult, Error> {
+        self.request(EVENTS_SUBSCRIBE, params).await
+    }
+
+    pub async fn unsubscribe_events(&self, params: &UnsubscribeEventsParams) -> Result<(), Error> {
+        let _: Value = self.request(EVENTS_UNSUBSCRIBE, params).await?;
+        Ok(())
+    }
+
     async fn paginated<R: DeserializeOwned>(
         &self,
         method: &str,
@@ -433,8 +680,9 @@ impl Inbound {
                     complete(&shared, &id, Err(Error::Cancelled(reason)));
                 }
             }
-            Message::Notification { method, .. } => {
+            Message::Notification { method, params } => {
                 nanocode_trace::trace!(%method, "MCP server notification");
+                dispatch_notification(&shared, method, params);
             }
         }
         true
@@ -450,10 +698,12 @@ impl Inbound {
     pub fn is_pending(&self, id: &RequestId) -> bool {
         self.shared.upgrade().is_some_and(|shared| {
             let pending = shared.pending.load();
+            let streams = shared.streams.load();
             pending.contains_key(id)
+                || streams.contains_key(id)
                 || id
                     .numeric_equivalent()
-                    .is_some_and(|id| pending.contains_key(&id))
+                    .is_some_and(|id| pending.contains_key(&id) || streams.contains_key(&id))
         })
     }
 
@@ -480,8 +730,80 @@ fn complete(shared: &Shared, id: &RequestId, result: Result<Value, Error>) {
         Some(reply) => {
             let _ = reply.send(result);
         }
-        None => nanocode_trace::debug!(%id, "MCP response did not match a pending request"),
+        None => match shared.take_stream(id) {
+            Some(stream) => {
+                let frame = match result {
+                    Ok(value) => StreamFrame::Completed(value),
+                    Err(error) => StreamFrame::Error(error),
+                };
+                let _ = stream.try_send(frame);
+            }
+            None => nanocode_trace::debug!(%id, "MCP response did not match a pending request"),
+        },
     }
+}
+
+fn dispatch_notification(shared: &Shared, method: String, params: Option<Value>) {
+    let subscription_id = params
+        .as_ref()
+        .and_then(|value| value.get("_meta"))
+        .and_then(|meta| meta.get(SUBSCRIPTION_ID_META_KEY))
+        .cloned()
+        .and_then(|value| serde_json::from_value::<RequestId>(value).ok());
+    let notification = ServerNotification { method, params };
+    if let Some(id) = subscription_id
+        && let Some(stream) = shared.find_stream(&id)
+    {
+        let _ = stream.try_send(StreamFrame::Notification(notification.clone()));
+    }
+    let listeners = shared.listeners.load();
+    for listener in listeners.iter() {
+        let _ = listener.try_send(notification.clone());
+    }
+}
+
+pub fn decode_event_stream_message(
+    notification: &ServerNotification,
+) -> Result<Option<EventStreamMessage>, serde_json::Error> {
+    let params = notification.params.clone().unwrap_or(Value::Null);
+    match notification.method.as_str() {
+        EVENTS_ACTIVE => serde_json::from_value::<EventsActiveParams>(params)
+            .map(EventStreamMessage::Active)
+            .map(Some),
+        EVENTS_EVENT => serde_json::from_value::<EventOccurrence>(params)
+            .map(EventStreamMessage::Event)
+            .map(Some),
+        EVENTS_HEARTBEAT => serde_json::from_value::<EventsHeartbeatParams>(params)
+            .map(EventStreamMessage::Heartbeat)
+            .map(Some),
+        EVENTS_ERROR => serde_json::from_value::<EventsErrorParams>(params)
+            .map(EventStreamMessage::Error)
+            .map(Some),
+        EVENTS_TERMINATED => serde_json::from_value::<EventsTerminatedParams>(params)
+            .map(EventStreamMessage::Terminated)
+            .map(Some),
+        _ => Ok(None),
+    }
+}
+
+pub fn decode_task_notification(
+    notification: &ServerNotification,
+) -> Result<Option<DetailedTask>, serde_json::Error> {
+    if notification.method != TASKS_NOTIFICATION {
+        return Ok(None);
+    }
+    let params = notification.params.clone().unwrap_or(Value::Null);
+    serde_json::from_value::<DetailedTask>(params).map(Some)
+}
+
+pub fn decode_subscription_acknowledged(
+    notification: &ServerNotification,
+) -> Result<Option<SubscriptionsAcknowledgedParams>, serde_json::Error> {
+    if notification.method != SUBSCRIPTIONS_ACKNOWLEDGED {
+        return Ok(None);
+    }
+    let params = notification.params.clone().unwrap_or(Value::Null);
+    serde_json::from_value::<SubscriptionsAcknowledgedParams>(params).map(Some)
 }
 
 #[must_use]

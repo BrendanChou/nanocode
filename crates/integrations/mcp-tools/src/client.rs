@@ -9,9 +9,10 @@ use nanocode_http::types::{HeaderMap, HeaderName, HeaderValue, header::USER_AGEN
 #[cfg(not(target_family = "wasm"))]
 use nanocode_io::AsyncReadExt;
 use nanocode_mcp::{
-    CallToolParams, CallToolResult, Error as SessionError, Implementation, Inbound, Outgoing,
-    Session, Tool,
+    CallToolOutcome, CallToolParams, CallToolResult, Error as SessionError, Implementation,
+    Inbound, Outgoing, Session, Tool,
 };
+use nanocode_mcp_events::{McpEventSink, McpStateStore};
 use nanocode_trace::{Instrument, Span, info_span};
 use serde_json::Value;
 
@@ -53,6 +54,9 @@ pub(crate) struct ClientInner {
     session: Session,
     oauth: Option<Arc<OAuthRuntime>>,
     payment: Option<Arc<dyn McpPaymentProvider>>,
+    task_inline_wait: Option<std::time::Duration>,
+    event_sink: Option<Arc<dyn McpEventSink>>,
+    state_store: Option<Arc<dyn McpStateStore>>,
 }
 
 const MCP_CREDENTIAL_META_KEY: &str = "org.paymentauth/credential";
@@ -61,8 +65,41 @@ const MCP_PAYMENT_REQUIRED_META_KEY: &str = "org.paymentauth/payment-required";
 const MCP_RECEIPT_META_KEY: &str = "org.paymentauth/receipt";
 
 impl ClientInner {
+    pub(crate) const fn session(&self) -> &Session {
+        &self.session
+    }
+
+    pub(crate) const fn task_inline_wait(&self) -> Option<std::time::Duration> {
+        self.task_inline_wait
+    }
+
+    pub(crate) fn event_sink(&self) -> Option<Arc<dyn McpEventSink>> {
+        self.event_sink.clone()
+    }
+
+    pub(crate) fn state_store(&self) -> Option<Arc<dyn McpStateStore>> {
+        self.state_store.clone()
+    }
+
     pub(crate) fn instructions(&self) -> Option<String> {
         self.session.server().and_then(|result| result.instructions)
+    }
+
+    pub(crate) async fn call_tool_outcome(
+        &self,
+        params: CallToolParams,
+    ) -> Result<CallToolOutcome, McpCallError> {
+        let first = self.session.call_tool_outcome(&params).await;
+        if matches!(first, Ok(CallToolOutcome::Task(_))) {
+            return first.map_err(McpCallError::Session);
+        }
+        let first = first.map(|outcome| match outcome {
+            CallToolOutcome::Complete(result) => result,
+            CallToolOutcome::Task(_) => unreachable!(),
+        });
+        self.finish_payment_flow(params, first)
+            .await
+            .map(CallToolOutcome::Complete)
     }
 
     pub(crate) async fn call_tool(
@@ -70,6 +107,14 @@ impl ClientInner {
         params: CallToolParams,
     ) -> Result<CallToolResult, McpCallError> {
         let first = self.session.call_tool(&params).await;
+        self.finish_payment_flow(params, first).await
+    }
+
+    async fn finish_payment_flow(
+        &self,
+        params: CallToolParams,
+        first: Result<CallToolResult, SessionError>,
+    ) -> Result<CallToolResult, McpCallError> {
         let (payment_required, payment) = match (&first, &self.payment) {
             (Err(SessionError::Rpc(error)), Some(payment))
                 if error.code == MCP_PAYMENT_REQUIRED_CODE =>
@@ -709,6 +754,9 @@ async fn finish_startup(
         session,
         oauth,
         payment: server.payment.clone(),
+        task_inline_wait: server.task_inline_wait,
+        event_sink: server.event_sink.clone(),
+        state_store: server.state_store.clone(),
     });
     let span = info_span!(
         target: "nanocode_code_mode",
