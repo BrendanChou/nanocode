@@ -3873,6 +3873,52 @@ impl DurableSession {
         bs.active_agent_generation = Some(generation);
         let (commands_tx, commands_rx) = mpsc::channel(COMMAND_CAPACITY);
         let (releases_tx, releases_rx) = mpsc::unbounded_channel();
+        let is_subagent = self.described.as_ref().is_some_and(|r| {
+            r.lineage.origin == nanocode_agent_core::Origin::Subagent
+        });
+        if is_subagent {
+            self.store.sessions.insert(
+                Arc::clone(&self.state_id),
+                Live {
+                    state_id: Arc::clone(&self.state_id),
+                    commands: commands_tx.downgrade(),
+                },
+            );
+        }
+        if spawn_driver(Driver {
+            store: Box::new(self.store.clone()),
+            state_id: Arc::clone(&self.state_id),
+            state: bs.state,
+            checkpoints: bs.checkpoints,
+            terminal_receipt_limit: self.terminal_receipt_limit,
+            logged_prompts: self.store.logged_prompts,
+            deferred_start: self.store.deferred_start,
+            ownership: bs.ownership,
+            next_agent_generation: generation,
+            active_agent_generation: Some(generation),
+            claimed: HashMap::new(),
+            running: HashSet::new(),
+            abandonable: HashSet::new(),
+            poisoned: false,
+            staged: Vec::new(),
+            preview: None,
+            batch: None,
+            rerun_steps: HashSet::new(),
+            unsaved_results: HashSet::new(),
+            deferred_writes: false,
+            committed_records: bs.committed_records,
+            committed: CommittedKeys::default(),
+            next_event: None,
+            sessions: Arc::clone(&self.store.sessions),
+            commands: commands_rx,
+            releases: releases_rx,
+        })
+        .is_err()
+        {
+            return Some(Err(Error::InvalidState(
+                "failed to spawn driver".to_owned(),
+            )));
+        }
         if self
             .channels
             .set(DriverChannels {
@@ -3881,14 +3927,8 @@ impl DurableSession {
             })
             .is_err()
         {
-            self.birth.store(Some(Arc::new(bs)));
             return None;
         }
-        self.deferred_rx.store(Some(Arc::new(DeferredReceivers {
-            commands: commands_rx,
-            releases: releases_rx,
-        })));
-        self.birth.store(Some(Arc::new(bs)));
         let owner = DurableOwner {
             generation,
             commands: commands_tx,
@@ -3905,7 +3945,7 @@ impl DurableSession {
         checkpoint: Option<EncodedPayload>,
         journal: Option<crate::child_journal::Seed>,
     ) -> Result<(DurableOwner, Option<EncodedPayload>, bool)> {
-        if initial.is_none() && checkpoint.is_none() && journal.is_none() {
+        if checkpoint.is_none() && journal.is_none() {
             if let Some(result) = self.try_acquire_inline() {
                 return result;
             }
