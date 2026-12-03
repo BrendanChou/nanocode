@@ -125,7 +125,7 @@ impl ContentIndex {
                 rows: Vec::new(),
             };
         }
-        let mut refs = Vec::new();
+        let mut refs = Vec::with_capacity(bytes.len() / CHUNK_AVG + 1);
         let mut rows = Vec::new();
         for chunk in chunks(bytes) {
             let digest = hash(chunk);

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use nanocode_durability_core::{
     Migration, Schema, Settle, Sql, SqlAccess, SqlDialect, SqlParam, SqlQuery, SqlSink,
@@ -10,14 +11,19 @@ use nanocode_durability_core::{
 use nanocode_platform::{MaybeSend, MaybeSync};
 use nanocode_sync::{Atom, Notify, OrdMap, OrdSet, Vector};
 
+use crate::dictionary::{self, Dictionary, LEVEL_MAX, Level};
 use crate::formats::SHARD_FAMILY;
 use crate::sim::{self, Mutation};
 use crate::sql::{Rows, invalid, present, signed, unsigned};
 use crate::sqlite::{blob, int};
 use crate::store::{
-    ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Session, Tip, check,
+    ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Session, Tip, check, snapshot_key,
 };
-use crate::wire::{Encoded, Hash, Kind, pack_chunks, put_var, take_var, unpack_chunks};
+use crate::wire::{
+    Encoded, HASH_BYTES, Hash, Kind, UnwrappedGate, pack_chunks, put_var, rewrap_chunks,
+    rewrap_compressed_gate, take_var, unpack_chunks, unwrap_chunks, unwrap_compressed_gate,
+    var_len,
+};
 
 macro_rules! shard_table {
     ($create:literal, $n:literal) => {
@@ -256,6 +262,7 @@ struct Table {
 struct Statements {
     even: Table,
     odd: Table,
+    put_snapshot: &'static str,
     put_template: &'static str,
     template: &'static str,
     per_byte: u64,
@@ -264,6 +271,7 @@ struct Statements {
 const HEX: Statements = Statements {
     even: table!("0", "hex(", ")", "unhex(", ")"),
     odd: table!("1", "hex(", ")", "unhex(", ")"),
+    put_snapshot: "INSERT INTO mws_template (digest, body) VALUES (unhex(?1), unhex(?2)) ON CONFLICT (digest) DO UPDATE SET body = excluded.body",
     put_template: "INSERT INTO mws_template (digest, body) VALUES (unhex(?1), unhex(?2)) ON CONFLICT (digest) DO NOTHING",
     template: "SELECT hex(body) FROM mws_template WHERE digest = unhex(?1)",
     per_byte: HEX_DIGITS,
@@ -272,6 +280,7 @@ const HEX: Statements = Statements {
 const RAW: Statements = Statements {
     even: table!("0", "", "", "", ""),
     odd: table!("1", "", "", "", ""),
+    put_snapshot: "INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO UPDATE SET body = excluded.body",
     put_template: "INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO NOTHING",
     template: "SELECT body FROM mws_template WHERE digest = ?1",
     per_byte: 1,
@@ -291,6 +300,27 @@ const DIR_ENTRY_MAX: usize =
     I64_TEXT_MAX + "\"\":[]".len() + DIR_FIELDS * I64_TEXT_MAX + (DIR_FIELDS - 1) + ",".len();
 
 const ROW_FIXED_MAX: usize = I64_TEXT_MAX + "{}".len();
+
+const PACK_SLICE_MAGIC: [u8; 5] = [0x00, b'N', b'C', b'P', 1];
+const PACK_GROUP_MAGIC: [u8; 5] = [0x00, b'N', b'C', b'B', 1];
+const PACK_GATE_RAW: u8 = 0;
+const PACK_GATE_UNWRAPPED: u8 = 1;
+const PACK_CHUNKS_EMPTY: u8 = 0;
+const PACK_CHUNKS_RAW: u8 = 1;
+const PACK_CHUNKS_UNWRAPPED: u8 = 2;
+const PACK_GROUP_SLICE_MAX: usize = 8 * 1024;
+const PACK_GROUP_BLOCK_MAX: usize = 128 * 1024;
+const PACK_MUTATION_NONE: u8 = 0;
+const PACK_MUTATION_SKIP_COMPRESS: u8 = 1;
+const PACK_MUTATION_CORRUPT_GATE: u8 = 2;
+const PACK_MUTATION_LIVE_AFTER_IGNORES_FLOOR: u8 = 3;
+const PACK_MUTATION_SNAPSHOT_DROPPED: u8 = 4;
+
+static PACK_MUTATION: AtomicU8 = AtomicU8::new(PACK_MUTATION_NONE);
+
+fn pack_mutated(code: u8) -> bool {
+    PACK_MUTATION.load(Ordering::Relaxed) == code
+}
 
 pub trait PackStore: MaybeSend + MaybeSync {
     fn put<'a>(&'a self, name: &'a str, bytes: &'a [u8])
@@ -501,6 +531,12 @@ struct PackFrame<'b> {
     seq: u64,
 }
 
+struct OwnedPackFrame {
+    chunks: Vec<u8>,
+    gate: Vec<u8>,
+    seq: u64,
+}
+
 struct SpillFrame {
     chunks: Vec<u8>,
     gate: Vec<u8>,
@@ -522,6 +558,123 @@ impl<H: ?Sized> ShardGates<H> {
         component: SHARD_FAMILY,
         migrations: &MIGRATIONS,
     };
+}
+
+impl ShardGates<()> {
+    pub fn set_pack_mutation(code: u8) {
+        PACK_MUTATION.store(code, Ordering::SeqCst);
+    }
+
+    pub fn pack_cold_slice(
+        session_key: u64,
+        first: u64,
+        frames: &[(u64, &[u8], &[u8])],
+    ) -> Result<Vec<u8>, StoreError> {
+        let spill: Vec<SpillFrame> = frames
+            .iter()
+            .map(|(seq, gate, chunks)| SpillFrame {
+                chunks: chunks.to_vec(),
+                gate: gate.to_vec(),
+                prev: 0,
+                seq: *seq,
+            })
+            .collect();
+        if spill.is_empty() {
+            return Err(invalid("a cold pack slice must hold at least one frame"));
+        }
+        if spill[0].seq != first {
+            return Err(invalid(format!(
+                "cold pack slice starts at {} instead of {first}",
+                spill[0].seq
+            )));
+        }
+        let raw_len = raw_slice_len(&spill);
+        if !pack_mutated(PACK_MUTATION_SKIP_COMPRESS) {
+            let inner = encode_session_inner(session_key, &spill)?;
+            let compressed = compress_pack_payload(PACK_SLICE_MAGIC, &inner)?;
+            if compressed.len() < raw_len {
+                return Ok(compressed);
+            }
+        }
+        let mut out = Vec::with_capacity(raw_len);
+        write_raw_slice(&mut out, &spill);
+        Ok(out)
+    }
+
+    pub fn unpack_cold_slice(
+        session_key: u64,
+        first: u64,
+        last: u64,
+        bytes: &[u8],
+    ) -> Result<Vec<(u64, Vec<u8>, Vec<u8>)>, StoreError> {
+        let entry = Entry {
+            first,
+            key: session_key,
+            last,
+            length: bytes.len() as u64,
+            offset: 0,
+            prev: 0,
+        };
+        Ok(decode_pack_slice(bytes, &entry)?
+            .into_iter()
+            .map(|frame| (frame.seq, frame.gate, frame.chunks))
+            .collect())
+    }
+
+    pub fn pack_cold_segment(
+        sessions: &[(u64, u64, Vec<(u64, Vec<u8>, Vec<u8>)>)],
+    ) -> Result<(Vec<u8>, u64, u64), StoreError> {
+        let mut map: BTreeMap<i64, Vec<SpillFrame>> = BTreeMap::new();
+        for (session_key, prev, frames) in sessions {
+            let mut list = Vec::with_capacity(frames.len());
+            for (at, (seq, gate, chunks)) in frames.iter().enumerate() {
+                list.push(SpillFrame {
+                    chunks: chunks.clone(),
+                    gate: gate.clone(),
+                    prev: if at == 0 { *prev } else { 0 },
+                    seq: *seq,
+                });
+            }
+            if !list.is_empty() {
+                map.insert(signed(*session_key), list);
+            }
+        }
+        let pack = build_pack(String::new(), 1, 1, &map)?;
+        Ok((pack.bytes, pack.at, pack.length))
+    }
+
+    pub fn unpack_cold_segment_slice(
+        pack: &[u8],
+        index_at: u64,
+        index_len: u64,
+        session_key: u64,
+    ) -> Result<Vec<(u64, Vec<u8>, Vec<u8>)>, StoreError> {
+        let at = usize::try_from(index_at).map_err(|_| invalid("pack index offset overflow"))?;
+        let len = usize::try_from(index_len).map_err(|_| invalid("pack index length overflow"))?;
+        let end = at
+            .checked_add(len)
+            .ok_or_else(|| invalid("pack index range overflow"))?;
+        let index_bytes = pack
+            .get(at..end)
+            .ok_or_else(|| invalid("pack index range lies outside pack"))?;
+        let entries = decode_index(index_bytes)?;
+        let entry = entries
+            .into_iter()
+            .find(|entry| entry.key == session_key)
+            .ok_or_else(|| invalid(format!("pack holds no slice for session {session_key}")))?;
+        let off = usize::try_from(entry.offset).map_err(|_| invalid("slice offset overflow"))?;
+        let slen = usize::try_from(entry.length).map_err(|_| invalid("slice length overflow"))?;
+        let send = off
+            .checked_add(slen)
+            .ok_or_else(|| invalid("slice range overflow"))?;
+        let slice = pack
+            .get(off..send)
+            .ok_or_else(|| invalid("slice range lies outside pack"))?;
+        Ok(decode_pack_slice(slice, &entry)?
+            .into_iter()
+            .map(|frame| (frame.seq, frame.gate, frame.chunks))
+            .collect())
+    }
 }
 
 fn segment_current(segments: &OrdMap<u64, Segment>) -> Result<(u64, Segment), StoreError> {
@@ -645,6 +798,27 @@ fn take_bytes<'b>(bytes: &'b [u8], at: &mut usize) -> Option<&'b [u8]> {
     Some(taken)
 }
 
+fn take_u8(bytes: &[u8], at: &mut usize) -> Option<u8> {
+    let byte = *bytes.get(*at)?;
+    *at += 1;
+    Some(byte)
+}
+
+fn take_slice<'b>(bytes: &'b [u8], at: &mut usize, len: u64) -> Option<&'b [u8]> {
+    let len = usize::try_from(len).ok()?;
+    let end = at.checked_add(len)?;
+    let taken = bytes.get(*at..end)?;
+    *at = end;
+    Some(taken)
+}
+
+fn take_hash(bytes: &[u8], at: &mut usize) -> Option<Hash> {
+    let taken = take_slice(bytes, at, HASH_BYTES as u64)?;
+    let mut digest = [0_u8; HASH_BYTES];
+    digest.copy_from_slice(taken);
+    Some(digest)
+}
+
 fn pack_frames<'b>(bytes: &'b [u8], entry: &Entry) -> Result<Vec<PackFrame<'b>>, StoreError> {
     let truncated = || invalid("a shard pack slice is truncated");
     let mut at = 0;
@@ -672,39 +846,493 @@ fn pack_frames<'b>(bytes: &'b [u8], entry: &Entry) -> Result<Vec<PackFrame<'b>>,
     Ok(frames)
 }
 
+fn raw_slice_len(frames: &[SpillFrame]) -> usize {
+    frames
+        .iter()
+        .map(|frame| {
+            var_len(frame.seq)
+                + var_len(frame.gate.len() as u64)
+                + frame.gate.len()
+                + var_len(frame.chunks.len() as u64)
+                + frame.chunks.len()
+        })
+        .sum()
+}
+
+fn write_raw_slice(out: &mut Vec<u8>, frames: &[SpillFrame]) {
+    for frame in frames {
+        put_var(out, frame.seq);
+        put_var(out, frame.gate.len() as u64);
+        out.extend_from_slice(&frame.gate);
+        put_var(out, frame.chunks.len() as u64);
+        out.extend_from_slice(&frame.chunks);
+    }
+}
+
+fn encode_session_inner(session_key: u64, frames: &[SpillFrame]) -> Result<Vec<u8>, StoreError> {
+    let Some(head) = frames.first() else {
+        return Err(invalid("a cold pack slice holds no frames"));
+    };
+    let first_seq = head.seq;
+    let mut expected = first_seq;
+    let mut meta = Vec::with_capacity(frames.len() * 12);
+    let mut gate_bodies = Vec::new();
+    let mut chunk_bodies = Vec::new();
+    let mut prev_epoch = 0_u64;
+    let mut prev_turn = 0_u64;
+    let mut prev_dict = 0_u64;
+    for frame in frames {
+        if frame.seq != expected {
+            return Err(invalid(format!(
+                "a cold pack slice skips from {expected} to {}",
+                frame.seq
+            )));
+        }
+        expected += 1;
+        if let Some(unwrapped) = unwrap_compressed_gate(session_key, &frame.gate)
+            && unwrapped.seq == frame.seq
+        {
+            meta.push(PACK_GATE_UNWRAPPED);
+            meta.push(unwrapped.version);
+            meta.push(unwrapped.flags);
+            meta.push(unwrapped.level);
+            put_var(&mut meta, unwrapped.epoch ^ prev_epoch);
+            prev_epoch = unwrapped.epoch;
+            put_var(&mut meta, unwrapped.turn.wrapping_sub(prev_turn));
+            prev_turn = unwrapped.turn;
+            put_var(&mut meta, unwrapped.dictionary ^ prev_dict);
+            prev_dict = unwrapped.dictionary;
+            put_var(&mut meta, unwrapped.plain.len() as u64);
+            gate_bodies.extend_from_slice(&unwrapped.plain);
+            if frame.chunks.is_empty() {
+                meta.push(PACK_CHUNKS_EMPTY);
+            } else if let (Some(dictionary), Some(level)) = (
+                dictionary::shipped(unwrapped.dictionary),
+                Level::new(i32::from(unwrapped.level)),
+            ) && let Some(plain_chunks) = unwrap_chunks(&frame.chunks, dictionary, level)
+            {
+                meta.push(PACK_CHUNKS_UNWRAPPED);
+                put_var(&mut meta, plain_chunks.len() as u64);
+                for (digest, plain_chunk) in plain_chunks {
+                    meta.extend_from_slice(&digest);
+                    put_var(&mut meta, plain_chunk.len() as u64);
+                    chunk_bodies.extend_from_slice(&plain_chunk);
+                }
+            } else {
+                meta.push(PACK_CHUNKS_RAW);
+                put_var(&mut meta, frame.chunks.len() as u64);
+                chunk_bodies.extend_from_slice(&frame.chunks);
+            }
+        } else {
+            meta.push(PACK_GATE_RAW);
+            put_var(&mut meta, frame.gate.len() as u64);
+            gate_bodies.extend_from_slice(&frame.gate);
+            if frame.chunks.is_empty() {
+                meta.push(PACK_CHUNKS_EMPTY);
+            } else {
+                meta.push(PACK_CHUNKS_RAW);
+                put_var(&mut meta, frame.chunks.len() as u64);
+                chunk_bodies.extend_from_slice(&frame.chunks);
+            }
+        }
+    }
+    if pack_mutated(PACK_MUTATION_CORRUPT_GATE) && !gate_bodies.is_empty() {
+        gate_bodies[0] ^= 0x01;
+    }
+    let mut inner = Vec::with_capacity(
+        var_len(first_seq)
+            + var_len(frames.len() as u64)
+            + var_len(meta.len() as u64)
+            + var_len(gate_bodies.len() as u64)
+            + var_len(chunk_bodies.len() as u64)
+            + meta.len()
+            + gate_bodies.len()
+            + chunk_bodies.len(),
+    );
+    put_var(&mut inner, first_seq);
+    put_var(&mut inner, frames.len() as u64);
+    put_var(&mut inner, meta.len() as u64);
+    put_var(&mut inner, gate_bodies.len() as u64);
+    put_var(&mut inner, chunk_bodies.len() as u64);
+    inner.extend_from_slice(&meta);
+    inner.extend_from_slice(&gate_bodies);
+    inner.extend_from_slice(&chunk_bodies);
+    Ok(inner)
+}
+
+fn compress_pack_payload(magic: [u8; 5], inner: &[u8]) -> Result<Vec<u8>, StoreError> {
+    let level = Level::new(LEVEL_MAX).ok_or_else(|| invalid("invalid zstd level"))?;
+    let dictionary = Dictionary::GATELOG_V1;
+    let frame = dictionary::compress(inner, dictionary, level)
+        .map_err(|error| invalid(error.to_string()))?;
+    let mut out = Vec::with_capacity(
+        magic.len() + var_len(dictionary.id()) + var_len(inner.len() as u64) + frame.len(),
+    );
+    out.extend_from_slice(&magic);
+    put_var(&mut out, dictionary.id());
+    put_var(&mut out, inner.len() as u64);
+    out.extend_from_slice(&frame);
+    Ok(out)
+}
+
+fn decompress_pack_payload(bytes: &[u8]) -> Result<Vec<u8>, StoreError> {
+    let truncated = || invalid("a compressed shard pack slice is truncated");
+    let mut at = PACK_SLICE_MAGIC.len();
+    let dict_id = take_var(bytes, &mut at).ok_or_else(truncated)?;
+    let plain_len = take_var(bytes, &mut at).ok_or_else(truncated)?;
+    let dictionary = dictionary::shipped(dict_id)
+        .ok_or_else(|| invalid(format!("a shard pack names unknown dictionary {dict_id}")))?;
+    let frame = bytes.get(at..).ok_or_else(truncated)?;
+    let plain = dictionary::decompress(frame, dictionary, Some(plain_len))
+        .map_err(|error| invalid(error.to_string()))?;
+    if plain.len() as u64 != plain_len {
+        return Err(invalid("a compressed shard pack slice length mismatches"));
+    }
+    Ok(plain)
+}
+
+fn decode_session_inner(
+    session_key: u64,
+    inner: &[u8],
+    entry: &Entry,
+) -> Result<Vec<OwnedPackFrame>, StoreError> {
+    let truncated = || invalid("a compressed shard pack session payload is truncated");
+    let mut at = 0;
+    let first_seq = take_var(inner, &mut at).ok_or_else(truncated)?;
+    let count = take_var(inner, &mut at).ok_or_else(truncated)?;
+    let meta_len = take_var(inner, &mut at).ok_or_else(truncated)?;
+    let gates_len = take_var(inner, &mut at).ok_or_else(truncated)?;
+    let chunks_len = take_var(inner, &mut at).ok_or_else(truncated)?;
+    if first_seq != entry.first {
+        return Err(invalid(format!(
+            "a shard pack slice starts at {first_seq} instead of {}",
+            entry.first
+        )));
+    }
+    if first_seq.checked_add(count) != Some(entry.last + 1) {
+        return Err(invalid(format!(
+            "a shard pack slice covers {count} frames from {first_seq}, not ending at {}",
+            entry.last
+        )));
+    }
+    let meta = take_slice(inner, &mut at, meta_len).ok_or_else(truncated)?;
+    let gate_bodies = take_slice(inner, &mut at, gates_len).ok_or_else(truncated)?;
+    let chunk_bodies = take_slice(inner, &mut at, chunks_len).ok_or_else(truncated)?;
+    if at != inner.len() {
+        return Err(invalid("trailing bytes follow a compressed shard pack slice"));
+    }
+    let mut meta_at = 0;
+    let mut gate_at = 0;
+    let mut chunk_at = 0;
+    let mut prev_epoch = 0_u64;
+    let mut prev_turn = 0_u64;
+    let mut prev_dict = 0_u64;
+    let count_usize = usize::try_from(count).map_err(|_| truncated())?;
+    let mut frames = Vec::with_capacity(count_usize);
+    for offset in 0..count {
+        let seq = first_seq + offset;
+        let gate_mode = take_u8(meta, &mut meta_at).ok_or_else(truncated)?;
+        let (gate, unwrapped_codec) = match gate_mode {
+            PACK_GATE_RAW => {
+                let len = take_var(meta, &mut meta_at).ok_or_else(truncated)?;
+                let raw = take_slice(gate_bodies, &mut gate_at, len).ok_or_else(truncated)?;
+                (raw.to_vec(), None)
+            }
+            PACK_GATE_UNWRAPPED => {
+                let version = take_u8(meta, &mut meta_at).ok_or_else(truncated)?;
+                let flags = take_u8(meta, &mut meta_at).ok_or_else(truncated)?;
+                let level = take_u8(meta, &mut meta_at).ok_or_else(truncated)?;
+                let epoch = prev_epoch ^ take_var(meta, &mut meta_at).ok_or_else(truncated)?;
+                prev_epoch = epoch;
+                let turn = prev_turn.wrapping_add(take_var(meta, &mut meta_at).ok_or_else(truncated)?);
+                prev_turn = turn;
+                let dictionary = prev_dict ^ take_var(meta, &mut meta_at).ok_or_else(truncated)?;
+                prev_dict = dictionary;
+                let plain_len = take_var(meta, &mut meta_at).ok_or_else(truncated)?;
+                let plain = take_slice(gate_bodies, &mut gate_at, plain_len).ok_or_else(truncated)?;
+                let unwrapped = UnwrappedGate {
+                    version,
+                    flags,
+                    level,
+                    epoch,
+                    seq,
+                    turn,
+                    dictionary,
+                    plain: plain.to_vec(),
+                };
+                let gate = rewrap_compressed_gate(session_key, &unwrapped)
+                    .map_err(|error| invalid(error.to_string()))?;
+                (gate, Some((dictionary, level)))
+            }
+            other => {
+                return Err(invalid(format!(
+                    "a compressed shard pack slice has gate mode {other}"
+                )));
+            }
+        };
+        let chunks_mode = take_u8(meta, &mut meta_at).ok_or_else(truncated)?;
+        let chunks = match chunks_mode {
+            PACK_CHUNKS_EMPTY => Vec::new(),
+            PACK_CHUNKS_RAW => {
+                let len = take_var(meta, &mut meta_at).ok_or_else(truncated)?;
+                take_slice(chunk_bodies, &mut chunk_at, len)
+                    .ok_or_else(truncated)?
+                    .to_vec()
+            }
+            PACK_CHUNKS_UNWRAPPED => {
+                let (dict_id, level_byte) = unwrapped_codec.ok_or_else(|| {
+                    invalid("unwrapped pack chunks require an unwrapped gate codec")
+                })?;
+                let dictionary = dictionary::shipped(dict_id)
+                    .ok_or_else(|| invalid(format!("unknown chunk dictionary {dict_id}")))?;
+                let level = Level::new(i32::from(level_byte))
+                    .ok_or_else(|| invalid(format!("unknown chunk zstd level {level_byte}")))?;
+                let chunk_count = usize::try_from(take_var(meta, &mut meta_at).ok_or_else(truncated)?)
+                    .map_err(|_| truncated())?;
+                let mut plain_rows = Vec::with_capacity(chunk_count);
+                for _ in 0..chunk_count {
+                    let digest = take_hash(meta, &mut meta_at).ok_or_else(truncated)?;
+                    let len = take_var(meta, &mut meta_at).ok_or_else(truncated)?;
+                    let body = take_slice(chunk_bodies, &mut chunk_at, len).ok_or_else(truncated)?;
+                    plain_rows.push((digest, body));
+                }
+                rewrap_chunks(&plain_rows, dictionary, level)
+                    .map_err(|error| invalid(error.to_string()))?
+            }
+            other => {
+                return Err(invalid(format!(
+                    "a compressed shard pack slice has chunks mode {other}"
+                )));
+            }
+        };
+        frames.push(OwnedPackFrame { chunks, gate, seq });
+    }
+    if meta_at != meta.len() || gate_at != gate_bodies.len() || chunk_at != chunk_bodies.len() {
+        return Err(invalid(
+            "trailing bytes follow frames in a compressed shard pack slice",
+        ));
+    }
+    Ok(frames)
+}
+
+fn decode_pack_slice(bytes: &[u8], entry: &Entry) -> Result<Vec<OwnedPackFrame>, StoreError> {
+    if bytes.first() != Some(&0) {
+        return Ok(pack_frames(bytes, entry)?
+            .into_iter()
+            .map(|frame| OwnedPackFrame {
+                chunks: frame.chunks.to_vec(),
+                gate: frame.gate.to_vec(),
+                seq: frame.seq,
+            })
+            .collect());
+    }
+    if bytes.starts_with(&PACK_SLICE_MAGIC) {
+        let inner = decompress_pack_payload(bytes)?;
+        return decode_session_inner(entry.key, &inner, entry);
+    }
+    if bytes.starts_with(&PACK_GROUP_MAGIC) {
+        let truncated = || invalid("a compressed shard pack group is truncated");
+        let group = decompress_pack_payload(bytes)?;
+        let mut at = 0;
+        let count = take_var(&group, &mut at).ok_or_else(truncated)?;
+        let mut found = None;
+        for _ in 0..count {
+            let key = word(&group, &mut at).ok_or_else(truncated)?;
+            let offset = take_var(&group, &mut at).ok_or_else(truncated)?;
+            let length = take_var(&group, &mut at).ok_or_else(truncated)?;
+            if key == entry.key {
+                found = Some((offset, length));
+            }
+        }
+        let body = group.get(at..).ok_or_else(truncated)?;
+        let (offset, length) = found.ok_or_else(|| {
+            invalid(format!(
+                "a compressed shard pack group holds no session {}",
+                entry.key
+            ))
+        })?;
+        let start = usize::try_from(offset).map_err(|_| truncated())?;
+        let end = start
+            .checked_add(usize::try_from(length).map_err(|_| truncated())?)
+            .ok_or_else(truncated)?;
+        let inner = body.get(start..end).ok_or_else(truncated)?;
+        return decode_session_inner(entry.key, inner, entry);
+    }
+    Err(invalid("a shard pack slice has an unknown header"))
+}
+
+fn flush_small_group(
+    bytes: &mut Vec<u8>,
+    group: &[(u64, u64, u64, u64, usize, Vec<u8>, &[SpillFrame])],
+    entries: &mut BTreeMap<i64, Entry>,
+) -> Result<(), StoreError> {
+    if group.is_empty() {
+        return Ok(());
+    }
+    let raw_sum: usize = group.iter().map(|item| item.4).sum();
+    if group.len() == 1 {
+        let (key, first, last, prev, raw_len, inner, slice_frames) = &group[0];
+        let offset = bytes.len() as u64;
+        let compressed = compress_pack_payload(PACK_SLICE_MAGIC, inner)?;
+        if compressed.len() < *raw_len {
+            bytes.extend_from_slice(&compressed);
+        } else {
+            write_raw_slice(bytes, slice_frames);
+        }
+        entries.insert(
+            signed(*key),
+            Entry {
+                first: *first,
+                key: *key,
+                last: *last,
+                length: bytes.len() as u64 - offset,
+                offset,
+                prev: *prev,
+            },
+        );
+        return Ok(());
+    }
+    let body_total: usize = group.iter().map(|item| item.5.len()).sum();
+    let mut group_inner = Vec::with_capacity(group.len() * 16 + body_total + 8);
+    put_var(&mut group_inner, group.len() as u64);
+    let mut rel = 0_u64;
+    for (key, _, _, _, _, inner, _) in group {
+        group_inner.extend_from_slice(&key.to_le_bytes());
+        put_var(&mut group_inner, rel);
+        put_var(&mut group_inner, inner.len() as u64);
+        rel += inner.len() as u64;
+    }
+    for (_, _, _, _, _, inner, _) in group {
+        group_inner.extend_from_slice(inner);
+    }
+    let compressed = compress_pack_payload(PACK_GROUP_MAGIC, &group_inner)?;
+    if compressed.len() < raw_sum {
+        let offset = bytes.len() as u64;
+        let length = compressed.len() as u64;
+        bytes.extend_from_slice(&compressed);
+        for (key, first, last, prev, _, _, _) in group {
+            entries.insert(
+                signed(*key),
+                Entry {
+                    first: *first,
+                    key: *key,
+                    last: *last,
+                    length,
+                    offset,
+                    prev: *prev,
+                },
+            );
+        }
+    } else {
+        for (key, first, last, prev, _, _, slice_frames) in group {
+            let offset = bytes.len() as u64;
+            write_raw_slice(bytes, slice_frames);
+            entries.insert(
+                signed(*key),
+                Entry {
+                    first: *first,
+                    key: *key,
+                    last: *last,
+                    length: bytes.len() as u64 - offset,
+                    offset,
+                    prev: *prev,
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
 fn build_pack(
     name: String,
     first: u64,
     last: u64,
     frames: &BTreeMap<i64, Vec<SpillFrame>>,
-) -> Pack {
+) -> Result<Pack, StoreError> {
     let mut bytes = Vec::new();
-    let mut entries = Vec::with_capacity(frames.len());
-    for (key, frames) in frames {
-        let (Some(head), Some(tail)) = (frames.first(), frames.last()) else {
-            continue;
-        };
-        let offset = bytes.len() as u64;
-        for frame in frames {
-            put_var(&mut bytes, frame.seq);
-            put_var(&mut bytes, frame.gate.len() as u64);
-            bytes.extend_from_slice(&frame.gate);
-            put_var(&mut bytes, frame.chunks.len() as u64);
-            bytes.extend_from_slice(&frame.chunks);
+    if pack_mutated(PACK_MUTATION_SKIP_COMPRESS) {
+        let mut entries = Vec::with_capacity(frames.len());
+        for (key, slice_frames) in frames {
+            let (Some(head), Some(tail)) = (slice_frames.first(), slice_frames.last()) else {
+                continue;
+            };
+            let offset = bytes.len() as u64;
+            write_raw_slice(&mut bytes, slice_frames);
+            entries.push(Entry {
+                first: head.seq,
+                key: unsigned(*key),
+                last: tail.seq,
+                length: bytes.len() as u64 - offset,
+                offset,
+                prev: head.prev,
+            });
         }
-        entries.push(Entry {
-            first: head.seq,
-            key: unsigned(*key),
-            last: tail.seq,
-            length: bytes.len() as u64 - offset,
-            offset,
-            prev: head.prev,
+        let at = bytes.len() as u64;
+        let index = encode_index(&entries);
+        bytes.extend_from_slice(&index);
+        return Ok(Pack {
+            at,
+            bytes,
+            first,
+            last,
+            length: index.len() as u64,
+            name,
+            slices: entries.len() as u64,
         });
     }
+    let mut ordered_entries: BTreeMap<i64, Entry> = BTreeMap::new();
+    let mut small_group: Vec<(u64, u64, u64, u64, usize, Vec<u8>, &[SpillFrame])> = Vec::new();
+    let mut small_inner_bytes = 0_usize;
+    for (raw_key, slice_frames) in frames {
+        let (Some(head), Some(tail)) = (slice_frames.first(), slice_frames.last()) else {
+            continue;
+        };
+        let key = unsigned(*raw_key);
+        let raw_len = raw_slice_len(slice_frames);
+        let inner = encode_session_inner(key, slice_frames)?;
+        if frames.len() > 1 && raw_len < PACK_GROUP_SLICE_MAX {
+            if !small_group.is_empty() && small_inner_bytes + inner.len() > PACK_GROUP_BLOCK_MAX {
+                flush_small_group(&mut bytes, &small_group, &mut ordered_entries)?;
+                small_group.clear();
+                small_inner_bytes = 0;
+            }
+            small_inner_bytes += inner.len();
+            small_group.push((
+                key,
+                head.seq,
+                tail.seq,
+                head.prev,
+                raw_len,
+                inner,
+                slice_frames.as_slice(),
+            ));
+        } else {
+            let offset = bytes.len() as u64;
+            let compressed = compress_pack_payload(PACK_SLICE_MAGIC, &inner)?;
+            if compressed.len() < raw_len {
+                bytes.extend_from_slice(&compressed);
+            } else {
+                write_raw_slice(&mut bytes, slice_frames);
+            }
+            ordered_entries.insert(
+                *raw_key,
+                Entry {
+                    first: head.seq,
+                    key,
+                    last: tail.seq,
+                    length: bytes.len() as u64 - offset,
+                    offset,
+                    prev: head.prev,
+                },
+            );
+        }
+    }
+    flush_small_group(&mut bytes, &small_group, &mut ordered_entries)?;
+    let entries: Vec<Entry> = ordered_entries.into_values().collect();
     let at = bytes.len() as u64;
     let index = encode_index(&entries);
     bytes.extend_from_slice(&index);
-    Pack {
+    Ok(Pack {
         at,
         bytes,
         first,
@@ -712,7 +1340,7 @@ fn build_pack(
         length: index.len() as u64,
         name,
         slices: entries.len() as u64,
-    }
+    })
 }
 
 impl Row {
@@ -1716,7 +2344,8 @@ impl<H: Sql + ?Sized> ShardGates<H> {
         while let Some(last) = self.bound(seg, after, pack_bytes).await? {
             let frames = self.spill_rows(seg, after, last).await?;
             if !frames.is_empty() {
-                let mut pack = build_pack(format!("{seg}-{}", packs.len()), after + 1, last, &frames);
+                let mut pack =
+                    build_pack(format!("{seg}-{}", packs.len()), after + 1, last, &frames)?;
                 spilled.bytes += pack.bytes.len() as u64;
                 spilled.frames += frames.values().map(|slice| slice.len() as u64).sum::<u64>();
                 spilled.packs += 1;
@@ -1940,12 +2569,13 @@ impl<H: Sql + ?Sized> ShardGates<H> {
         &self,
         head: Head,
         spots: &Vector<Spot>,
+        skip: usize,
         segments: &OrdMap<u64, Segment>,
         sink: &mut dyn LiveSink,
         emitted: &mut u64,
     ) -> Result<(), StoreError> {
         let mut groups: Vec<(u64, String)> = Vec::new();
-        for spot in spots {
+        for spot in spots.iter().skip(skip) {
             match groups.last_mut() {
                 Some((seg, list)) if *seg == spot.seg => {
                     let _ = write!(list, ",[{},{},{}]", spot.row, spot.off, spot.len);
@@ -1972,7 +2602,7 @@ impl<H: Sql + ?Sized> ShardGates<H> {
             });
         }
         let rows = self.rows;
-        let mut seq = head.last + 1 - spots.len() as u64;
+        let mut seq = head.last + 1 - (spots.len() - skip) as u64;
         let mut gates = |_: usize, columns: &[Option<&[u8]>]| {
             sink.gate(seq, &blob(rows, columns, 0)?)?;
             seq += 1;
@@ -1997,11 +2627,11 @@ impl<H: Sql + ?Sized> ShardGates<H> {
         key: u64,
         tip: AgentTip,
         head: Head,
+        first: u64,
         segments: &OrdMap<u64, Segment>,
         sink: &mut dyn LiveSink,
         emitted: &mut u64,
     ) -> Result<Option<Vector<Spot>>, StoreError> {
-        let first = head.first();
         let mut indexes = BTreeMap::new();
         let mut hops = Vec::new();
         let mut row = tip.row;
@@ -2065,7 +2695,7 @@ impl<H: Sql + ?Sized> ShardGates<H> {
                         .packs
                         .get(&slice.name, slice.entry.offset, slice.entry.length)
                         .await?;
-                    for frame in pack_frames(&bytes, &slice.entry)? {
+                    for frame in decode_pack_slice(&bytes, &slice.entry)? {
                         if frame.seq < first {
                             continue;
                         }
@@ -2075,7 +2705,7 @@ impl<H: Sql + ?Sized> ShardGates<H> {
                                 frame.seq
                             )));
                         }
-                        sink.gate(frame.seq, frame.gate)?;
+                        sink.gate(frame.seq, &frame.gate)?;
                         expected += 1;
                         *emitted += 1;
                     }
@@ -2098,11 +2728,17 @@ impl<H: Sql + ?Sized> ShardGates<H> {
         Ok(indexable.then_some(spots))
     }
 
-    async fn live_now(
+    pub async fn live_after(
         &self,
         session: &Session,
+        after: u64,
         sink: &mut dyn LiveSink,
     ) -> Result<Head, StoreError> {
+        let after = if pack_mutated(PACK_MUTATION_LIVE_AFTER_IGNORES_FLOOR) {
+            0
+        } else {
+            after
+        };
         let Some(tip) = self.durable(session.key()).await? else {
             return match self.owner(session).await? {
                 Some(owner) if owner == session.id() => {
@@ -2118,20 +2754,33 @@ impl<H: Sql + ?Sized> ShardGates<H> {
         };
         let head = tip.head();
         sink.head(head)?;
+        if after >= head.last {
+            return Ok(head);
+        }
+        let first = head.first().max(after.saturating_add(1));
+        let full = first == head.first();
         let key = session.key();
         let live = head.last + 1 - head.first();
+        let tail = head.last + 1 - first;
         loop {
             let (segments, layout, indexed) = self.view(key).await?;
             let mut emitted = 0;
-            let read = match indexed.filter(|spots| {
-                spots.len() as u64 == live || sim::mutated(Mutation::ShardIndexStale)
-            }) {
-                Some(spots) => self
-                    .live_indexed(head, &spots, &segments, sink, &mut emitted)
+            let indexed_skip = indexed.as_ref().and_then(|spots| {
+                if spots.len() as u64 == live {
+                    usize::try_from(live - tail).ok()
+                } else if full && sim::mutated(Mutation::ShardIndexStale) {
+                    Some(0)
+                } else {
+                    None
+                }
+            });
+            let read = match (indexed.as_ref(), indexed_skip) {
+                (Some(spots), Some(skip)) => self
+                    .live_indexed(head, spots, skip, &segments, sink, &mut emitted)
                     .await
                     .map(|()| None),
-                None => {
-                    self.live_walk(key, tip, head, &segments, sink, &mut emitted)
+                _ => {
+                    self.live_walk(key, tip, head, first, &segments, sink, &mut emitted)
                         .await
                 }
             };
@@ -2139,7 +2788,9 @@ impl<H: Sql + ?Sized> ShardGates<H> {
                 Err(_) if emitted == 0 && self.layout() != layout => {}
                 Err(error) => return Err(error),
                 Ok(spots) => {
-                    if let Some(spots) = spots {
+                    if full
+                        && let Some(spots) = spots
+                    {
                         self.state.update(|state| {
                             if let Loaded::Warm(warm) = &mut state.loaded
                                 && warm.tips.get(&key).is_some_and(|now| now.last == head.last)
@@ -2152,6 +2803,14 @@ impl<H: Sql + ?Sized> ShardGates<H> {
                 }
             }
         }
+    }
+
+    async fn live_now(
+        &self,
+        session: &Session,
+        sink: &mut dyn LiveSink,
+    ) -> Result<Head, StoreError> {
+        self.live_after(session, 0, sink).await
     }
 
     async fn chunks_in(
@@ -2238,12 +2897,12 @@ impl<H: Sql + ?Sized> ShardGates<H> {
                         .packs
                         .get(&slice.name, slice.entry.offset, slice.entry.length)
                         .await?;
-                    for frame in pack_frames(&bytes, &slice.entry)? {
+                    for frame in decode_pack_slice(&bytes, &slice.entry)? {
                         if frame.seq >= first
                             && !frame.chunks.is_empty()
                             && seqs.binary_search(&frame.seq).is_ok()
                         {
-                            packed.insert(frame.seq, frame.chunks.to_vec());
+                            packed.insert(frame.seq, frame.chunks);
                         }
                     }
                     if slice.entry.first <= first {
@@ -2349,9 +3008,67 @@ impl<H: Sql + ?Sized> ShardGates<H> {
         self.stream(SqlAccess::Write, "mws_put_template", &statements, &mut sink)
             .await
     }
+
+    async fn put_snapshot_now(&self, session: &Session, body: &[u8]) -> Result<(), StoreError> {
+        if pack_mutated(PACK_MUTATION_SNAPSHOT_DROPPED) {
+            return Ok(());
+        }
+        let key = snapshot_key(session);
+        let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
+        let statements = [SqlQuery {
+            sql: self.statements().put_snapshot,
+            params: vec![SqlParam::Bytes(&key), SqlParam::Bytes(body)],
+        }];
+        self.stream(
+            SqlAccess::Write,
+            "mws_shard_put_snapshot",
+            &statements,
+            &mut sink,
+        )
+        .await
+    }
+
+    async fn snapshot_now(&self, session: &Session) -> Result<Option<Vec<u8>>, StoreError> {
+        let rows = self.rows;
+        let key = snapshot_key(session);
+        let mut body = None;
+        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
+            if body.is_some() {
+                return Err(invalid("mws_template answered more than one snapshot row"));
+            }
+            body = Some(blob(rows, columns, 0)?.into_owned());
+            Ok(())
+        };
+        let statements = [SqlQuery {
+            sql: self.statements().template,
+            params: vec![SqlParam::Bytes(&key)],
+        }];
+        self.stream(SqlAccess::Read, "mws_shard_snapshot", &statements, &mut sink)
+            .await?;
+        Ok(body)
+    }
 }
 
 impl<H: Sql + ?Sized> GateStore for ShardGates<H> {
+    fn keeps_snapshots(&self) -> bool {
+        true
+    }
+
+    fn put_snapshot<'a>(
+        &'a self,
+        session: &'a Session,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(self.put_snapshot_now(session, body))
+    }
+
+    fn snapshot<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        Box::pin(self.snapshot_now(session))
+    }
+
     fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
         Box::pin(self.claim_now(session))
     }

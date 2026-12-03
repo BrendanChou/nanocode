@@ -2,7 +2,7 @@ use std::fmt;
 
 use nanocode_digest::{BLAKE3_OUTPUT_BYTES, blake3, xxh64};
 
-use crate::dictionary::{self, Codec, Dictionary, Level};
+use crate::dictionary::{self, Codec, Dictionary, LEVEL_MAX, Level};
 use crate::formats::{BASE_VERSION, VERSION};
 use crate::sim::{self, Mutation};
 
@@ -215,14 +215,7 @@ impl Entry {
             Self::Result { content, .. } | Self::Summary(content) => content.payload_len(),
             Self::Template(_) => HASH_BYTES,
             Self::Value { bytes, .. } => bytes.len(),
-            Self::Seen(ids) => ids
-                .iter()
-                .map(|(turn, _)| {
-                    let mut turn_bytes = Vec::new();
-                    put_var(&mut turn_bytes, *turn);
-                    turn_bytes.len() + ID_BYTES
-                })
-                .sum(),
+            Self::Seen(ids) => ids.iter().map(|(turn, _)| var_len(*turn) + ID_BYTES).sum(),
             Self::Close(_) => 0,
             Self::Tools(names) => names.iter().map(String::len).sum(),
         }
@@ -516,18 +509,21 @@ pub fn encode(
     codec: Codec,
 ) -> Result<Encoded, WireError> {
     let plain = entries_body(entries);
+    let plain_len = plain.len();
     let mut flags = header.kind.byte();
     if !chunks.is_empty() {
         flags |= CHUNKED;
     }
     let (body, dictionary) = match codec {
-        Codec::Plain => (plain.clone(), None),
+        Codec::Plain => (plain, None),
         Codec::Zstd { level, dictionary } => {
-            flags |= COMPRESSED;
-            let frame =
-                nanocode_zstd::compress_with_dictionary(&plain, dictionary.bytes(), level.get())
-                    .map_err(|error| WireError::Codec(error.to_string()))?;
-            (frame, Some(dictionary.id()))
+            let frame = dictionary::compress(&plain, dictionary, level)?;
+            if chunks.is_empty() && frame.len() + var_len(dictionary.id()) >= plain_len {
+                (plain, None)
+            } else {
+                flags |= COMPRESSED;
+                (frame, Some(dictionary.id()))
+            }
         }
     };
     let chunks = match codec {
@@ -535,12 +531,10 @@ pub fn encode(
         Codec::Zstd { level, dictionary } => chunks
             .into_iter()
             .map(|row| {
-                nanocode_zstd::compress_with_dictionary(&row.body, dictionary.bytes(), level.get())
-                    .map(|body| ChunkRow {
-                        hash: row.hash,
-                        body,
-                    })
-                    .map_err(|error| WireError::Codec(error.to_string()))
+                dictionary::compress(&row.body, dictionary, level).map(|body| ChunkRow {
+                    hash: row.hash,
+                    body,
+                })
             })
             .collect::<Result<_, _>>()?,
     };
@@ -559,7 +553,7 @@ pub fn encode(
     if let Some(id) = dictionary {
         put_var(&mut bytes, id);
     }
-    put_var(&mut bytes, plain.len() as u64);
+    put_var(&mut bytes, plain_len as u64);
     put_var(&mut bytes, body.len() as u64);
     bytes.extend_from_slice(&body);
     let check = xxh64(&bytes, session_key);
@@ -568,7 +562,7 @@ pub fn encode(
         header,
         bytes,
         chunks,
-        plain: plain.len(),
+        plain: plain_len,
     })
 }
 
@@ -858,12 +852,16 @@ pub fn seal_snapshot(session_key: u64, codec: Codec, json: &[u8]) -> Result<Vec<
             body.extend_from_slice(json);
         }
         Codec::Zstd { level, dictionary } => {
-            body.push(COMPRESSED);
-            put_var(&mut body, dictionary.id());
-            let frame =
-                nanocode_zstd::compress_with_dictionary(json, dictionary.bytes(), level.get())
-                    .map_err(|error| WireError::Codec(error.to_string()))?;
-            body.extend_from_slice(&frame);
+            let tight = Level::new(LEVEL_MAX).unwrap_or(level);
+            let frame = dictionary::compress(json, dictionary, tight)?;
+            if frame.len() + var_len(dictionary.id()) >= json.len() {
+                body.push(0);
+                body.extend_from_slice(json);
+            } else {
+                body.push(COMPRESSED);
+                put_var(&mut body, dictionary.id());
+                body.extend_from_slice(&frame);
+            }
         }
     }
     let check = xxh64(&body, session_key);
@@ -1054,4 +1052,125 @@ pub fn chunk_body(row: &ChunkRow, compressed: Option<u64>) -> Result<Vec<u8>, Wi
         return Err(WireError::ChunkHash);
     }
     Ok(body)
+}
+
+pub(crate) struct UnwrappedGate {
+    pub version: u8,
+    pub flags: u8,
+    pub level: u8,
+    pub epoch: u64,
+    pub seq: u64,
+    pub turn: u64,
+    pub dictionary: u64,
+    pub plain: Vec<u8>,
+}
+
+const PROBE_LEVELS: [i32; 3] = [3, 1, 2];
+
+pub(crate) fn unwrap_compressed_gate(session_key: u64, bytes: &[u8]) -> Option<UnwrappedGate> {
+    let mut reader = Reader::new(bytes);
+    let version = reader.u8().ok()?;
+    if version != BASE_VERSION && version != VERSION {
+        return None;
+    }
+    let flags = reader.u8().ok()?;
+    if flags & !FLAGS_KNOWN != 0 || flags & COMPRESSED == 0 {
+        return None;
+    }
+    let _kind = Kind::from_byte(flags & KIND_BITS)?;
+    let epoch = reader.var().ok()?;
+    let seq = reader.var().ok()?;
+    let turn = reader.var().ok()?;
+    let dictionary_id = reader.var().ok()?;
+    let plain_len = reader.var().ok()?;
+    let body_len = reader.var().ok()?;
+    let body = reader.take(body_len).ok()?;
+    let computed = xxh64(&bytes[..reader.at], session_key);
+    let stored = u64::from_le_bytes(reader.array().ok()?);
+    if stored != computed || reader.done().is_err() {
+        return None;
+    }
+    let dictionary = dictionary::shipped(dictionary_id)?;
+    let plain = dictionary::decompress(body, dictionary, Some(plain_len)).ok()?;
+    if plain.len() as u64 != plain_len {
+        return None;
+    }
+    let level = PROBE_LEVELS.into_iter().find(|&level| {
+        Level::new(level)
+            .and_then(|level| dictionary::compress(&plain, dictionary, level).ok())
+            .is_some_and(|rebuilt| rebuilt == body)
+    })?;
+    Some(UnwrappedGate {
+        version,
+        flags,
+        level: level as u8,
+        epoch,
+        seq,
+        turn,
+        dictionary: dictionary_id,
+        plain,
+    })
+}
+
+pub(crate) fn rewrap_compressed_gate(
+    session_key: u64,
+    unwrapped: &UnwrappedGate,
+) -> Result<Vec<u8>, WireError> {
+    let dictionary = dictionary::shipped(unwrapped.dictionary)
+        .ok_or(WireError::Dictionary(unwrapped.dictionary))?;
+    let level = Level::new(i32::from(unwrapped.level)).ok_or(WireError::Tag {
+        what: "zstd level",
+        byte: unwrapped.level,
+    })?;
+    let frame = dictionary::compress(&unwrapped.plain, dictionary, level)?;
+    let mut bytes = Vec::with_capacity(GATE_ENVELOPE_MAX + frame.len());
+    bytes.push(unwrapped.version);
+    bytes.push(unwrapped.flags);
+    put_var(&mut bytes, unwrapped.epoch);
+    put_var(&mut bytes, unwrapped.seq);
+    put_var(&mut bytes, unwrapped.turn);
+    put_var(&mut bytes, unwrapped.dictionary);
+    put_var(&mut bytes, unwrapped.plain.len() as u64);
+    put_var(&mut bytes, frame.len() as u64);
+    bytes.extend_from_slice(&frame);
+    let check = xxh64(&bytes, session_key);
+    bytes.extend_from_slice(&check.to_le_bytes());
+    Ok(bytes)
+}
+
+pub(crate) fn unwrap_chunks(
+    packed: &[u8],
+    dictionary: Dictionary,
+    level: Level,
+) -> Option<Vec<(Hash, Vec<u8>)>> {
+    let rows = unpack_chunks(packed).ok()?;
+    let mut plain_rows = Vec::with_capacity(rows.len());
+    for (digest, body) in rows {
+        let plain = dictionary::decompress(body, dictionary, None).ok()?;
+        if *blake3(&plain).as_bytes() != digest {
+            return None;
+        }
+        let rebuilt = dictionary::compress(&plain, dictionary, level).ok()?;
+        if rebuilt != body {
+            return None;
+        }
+        plain_rows.push((digest, plain));
+    }
+    Some(plain_rows)
+}
+
+pub(crate) fn rewrap_chunks(
+    plain_rows: &[(Hash, &[u8])],
+    dictionary: Dictionary,
+    level: Level,
+) -> Result<Vec<u8>, WireError> {
+    let mut rows = Vec::with_capacity(plain_rows.len());
+    for (digest, plain) in plain_rows {
+        let body = dictionary::compress(plain, dictionary, level)?;
+        rows.push(ChunkRow {
+            hash: *digest,
+            body,
+        });
+    }
+    Ok(pack_chunks(&rows))
 }
