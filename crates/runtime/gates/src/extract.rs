@@ -1,7 +1,9 @@
 use nanocode_gatelog::{Block, Status};
 use nanocode_tool_contracts::ToolOutput;
+use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
+use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::value::RawValue;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 pub struct Extracted {
     pub blocks: Vec<Block>,
@@ -144,31 +146,142 @@ impl Messages {
             _ => Self::native(block),
         }
     }
+}
 
-    fn rendered(&self, block: &Block) -> Result<Value, String> {
-        Ok(match block {
-            Block::Text(text) => json!({"type": "text", "text": text}),
+struct Fields<'a>(Vec<(String, &'a RawValue)>);
+
+impl<'de> Deserialize<'de> for Fields<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> Visitor<'de> for Visit {
+            type Value = Fields<'de>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a response envelope object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut fields = Vec::new();
+                while let Some(field) = map.next_entry::<String, &'de RawValue>()? {
+                    fields.push(field);
+                }
+                Ok(Fields(fields))
+            }
+        }
+        deserializer.deserialize_map(Visit)
+    }
+}
+
+struct Response<'a> {
+    tools: &'a [String],
+    envelope: Fields<'a>,
+    content: &'a [Block],
+}
+
+impl Serialize for Response<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry(
+            CONTENT,
+            &Rendered {
+                tools: self.tools,
+                content: self.content,
+            },
+        )?;
+        let mut usage = false;
+        for (field, value) in &self.envelope.0 {
+            if field == CONTENT {
+                continue;
+            }
+            usage |= field == USAGE;
+            map.serialize_entry(field, value)?;
+        }
+        if !usage {
+            map.serialize_entry(USAGE, &Untokened)?;
+        }
+        map.end()
+    }
+}
+
+struct Untokened;
+
+impl Serialize for Untokened {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry(INPUT_TOKENS, &0_u64)?;
+        map.serialize_entry(OUTPUT_TOKENS, &0_u64)?;
+        map.end()
+    }
+}
+
+struct Rendered<'a> {
+    tools: &'a [String],
+    content: &'a [Block],
+}
+
+impl Serialize for Rendered<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.content.len()))?;
+        for block in self.content {
+            seq.serialize_element(&RenderedBlock {
+                tools: self.tools,
+                block,
+            })?;
+        }
+        seq.end()
+    }
+}
+
+struct RenderedBlock<'a> {
+    tools: &'a [String],
+    block: &'a Block,
+}
+
+fn raw<E: serde::ser::Error>(bytes: &[u8]) -> Result<&RawValue, E> {
+    serde_json::from_slice(bytes).map_err(E::custom)
+}
+
+impl Serialize for RenderedBlock<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.block {
+            Block::Text(text) => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry(KIND, "text")?;
+                map.serialize_entry("text", text)?;
+                map.end()
+            }
             Block::ToolUse { id, tool, input } => {
                 let name = usize::try_from(*tool)
                     .ok()
                     .and_then(|tool| self.tools.get(tool))
-                    .ok_or("a tool_use block names a tool outside the table")?;
-                let input: Value =
-                    serde_json::from_slice(input).map_err(|error| error.to_string())?;
-                json!({"type": "tool_use", "id": id, "name": name, "input": input})
+                    .ok_or_else(|| {
+                        serde::ser::Error::custom("a tool_use block names a tool outside the table")
+                    })?;
+                let input = raw::<S::Error>(input)?;
+                let mut map = serializer.serialize_map(Some(4))?;
+                map.serialize_entry(KIND, "tool_use")?;
+                map.serialize_entry("id", id)?;
+                map.serialize_entry("name", name)?;
+                map.serialize_entry("input", input)?;
+                map.end()
             }
-            Block::Thinking { text, signature } => json!({
-                "type": "thinking",
-                "thinking": text,
-                "signature": String::from_utf8_lossy(signature),
-            }),
+            Block::Thinking { text, signature } => {
+                let mut map = serializer.serialize_map(Some(3))?;
+                map.serialize_entry(KIND, "thinking")?;
+                map.serialize_entry("thinking", text)?;
+                map.serialize_entry("signature", &String::from_utf8_lossy(signature))?;
+                map.end()
+            }
             Block::Redacted(data) => {
-                json!({"type": "redacted_thinking", "data": String::from_utf8_lossy(data)})
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry(KIND, "redacted_thinking")?;
+                map.serialize_entry("data", &String::from_utf8_lossy(data))?;
+                map.end()
             }
             Block::Native(native) | Block::Retrieve(native) => {
-                serde_json::from_slice(native).map_err(|error| error.to_string())?
+                raw::<S::Error>(native)?.serialize(serializer)
             }
-        })
+        }
     }
 }
 
@@ -213,17 +326,14 @@ impl Extract for Messages {
         let Some((Block::Native(envelope), content)) = blocks.split_first() else {
             return Err("a model output starts with no response envelope".to_owned());
         };
-        let mut envelope: Map<String, Value> =
+        let envelope: Fields<'_> =
             serde_json::from_slice(envelope).map_err(|error| error.to_string())?;
-        let content = content
-            .iter()
-            .map(|block| self.rendered(block))
-            .collect::<Result<Vec<_>, _>>()?;
-        envelope.insert(CONTENT.to_owned(), Value::Array(content));
-        envelope
-            .entry(USAGE.to_owned())
-            .or_insert_with(|| json!({INPUT_TOKENS: 0, OUTPUT_TOKENS: 0}));
-        serde_json::value::to_raw_value(&envelope).map_err(|error| error.to_string())
+        serde_json::value::to_raw_value(&Response {
+            tools: &self.tools,
+            envelope,
+            content,
+        })
+        .map_err(|error| error.to_string())
     }
 
     fn intended(&self, blocks: &[Block], block: usize) -> Option<Intended> {

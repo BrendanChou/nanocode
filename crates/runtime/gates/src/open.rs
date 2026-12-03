@@ -315,29 +315,29 @@ impl GateSession {
         self.reconcile(extract, tools, keys).await?;
         let writer = self.writer()?;
         let gated = gated(writer.live());
-        let entries: Vec<(Option<(u64, u64)>, Entry)> = writer
-            .live()
-            .entries()
-            .iter()
-            .map(|live| (Some((live.at.seq, live.at.entry)), live.entry.clone()))
-            .chain(writer.pending().iter().map(|entry| (None, entry.clone())))
-            .collect();
+        let held = writer.live().entries().len();
+        let count = held + writer.pending().len();
         let mut state = FactState::default();
         let mut started: Option<String> = None;
         let mut ungated: HashMap<(u64, u64), Intent<Box<RawValue>>> = HashMap::new();
         let mut summarized: Option<Summarized> = None;
-        let mut facts: Vec<OwnedFact<Box<RawValue>>> = Vec::with_capacity(entries.len());
-        for (at, entry) in entries {
+        let mut facts: Vec<OwnedFact<Box<RawValue>>> = Vec::with_capacity(count);
+        for index in 0..count {
+            let writer = self.writer()?;
+            let (at, entry) = match writer.live().entries().get(index) {
+                Some(live) => (Some((live.at.seq, live.at.entry)), &live.entry),
+                None => (None, &writer.pending()[index - held]),
+            };
             if summarized.is_some()
                 && !matches!(entry, Entry::Seen(_) | Entry::Value { .. } | Entry::Close(_))
-                && !client(&entry)
+                && !client(entry)
             {
                 continue;
             }
             match entry {
                 Entry::Input { class, content, .. } => {
-                    let bytes = self.bytes(&content).await?;
-                    let (input, keyed) = unframed(class, &bytes).map_err(GatesError::Facts)?;
+                    let bytes = self.bytes(content).await?;
+                    let (input, keyed) = unframed(*class, &bytes).map_err(GatesError::Facts)?;
                     state.turn.clone_from(&input.turn);
                     if !keyed {
                         state.unkeyed += 1;
@@ -348,7 +348,8 @@ impl GateSession {
                     facts.push(Fact::Input(input));
                 }
                 Entry::Output { call, blocks } => {
-                    let response = extract.response(&blocks).map_err(GatesError::Facts)?;
+                    let call = *call;
+                    let response = extract.response(blocks).map_err(GatesError::Facts)?;
                     facts.push(Fact::ModelOut(ModelOut {
                         turn: state.turn.clone(),
                         response,
@@ -359,13 +360,13 @@ impl GateSession {
                     } else {
                         base + facts.len() as u64
                     };
-                    state.output(call, &blocks);
+                    state.output(call, blocks);
                     let effect = at.is_some_and(|at| gated.contains(&at));
                     for (index, block) in blocks.iter().enumerate() {
                         let Block::ToolUse { id, .. } = block else {
                             continue;
                         };
-                        let Some(intended) = extract.intended(&blocks, index) else {
+                        let Some(intended) = extract.intended(blocks, index) else {
                             continue;
                         };
                         let intent = Intent {
@@ -390,12 +391,13 @@ impl GateSession {
                     status,
                     content,
                 } => {
+                    let (call, block, status) = (*call, *block, *status);
                     let Some(call_id) = state.id_of(call, block).map(str::to_owned) else {
                         return Err(GatesError::Facts(format!(
                             "a result names call {call} block {block} without a tool use"
                         )));
                     };
-                    let bytes = self.bytes(&content).await?;
+                    let bytes = self.bytes(content).await?;
                     let output = match content {
                         Content::Workspace { .. } => extract.contained(status, &bytes),
                         _ => extract.output(status, &bytes),
@@ -408,6 +410,7 @@ impl GateSession {
                     facts.push(Fact::EffectResult(EffectResult { call_id, output }));
                 }
                 Entry::Template(digest) => {
+                    let digest = *digest;
                     let body = self.template_body(&digest).await?;
                     let decision = json(&body)?;
                     if extract.decided(&decision) == Decided::Template {
@@ -417,6 +420,7 @@ impl GateSession {
                     facts.push(Fact::Decision(Decision::Backend(decision)));
                 }
                 Entry::Value { what, bytes } => {
+                    let (what, bytes) = (*what, bytes.clone());
                     let decision = match what {
                         ValueKind::Time => {
                             let millis: [u8; MILLIS_BYTES] =
@@ -442,12 +446,12 @@ impl GateSession {
                     facts.push(Fact::Decision(decision));
                 }
                 Entry::Summary(content) => {
-                    let bytes = self.bytes(&content).await?;
+                    let bytes = self.bytes(content).await?;
                     summarized = Some(extract.summary(&bytes).map_err(GatesError::Facts)?);
                 }
                 Entry::Close(outcome) => {
                     let turn = started.take().unwrap_or_else(|| state.turn.clone());
-                    facts.push(closed(turn, outcome, base + facts.len() as u64)?);
+                    facts.push(closed(turn, *outcome, base + facts.len() as u64)?);
                     state.closed();
                 }
                 Entry::Seen(_) => {

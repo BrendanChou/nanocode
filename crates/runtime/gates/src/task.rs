@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use nanocode_durability_core::{Append, Replay};
+use nanocode_durability_core::{Append, Replay, StoredFact};
 use nanocode_gatelog::{
     Accepted, Block, Call, ChunkKey, ClientId, Committed, Entry, GateStore, Hash, Head, InputClass,
     Key, LiveContext, Outcome, Session, Status, ValueKind,
@@ -183,6 +183,19 @@ impl GateTask {
     ) -> Result<(Replay, u64), GatesError> {
         owned!(self, |session| session
             .replayed(&reader, &*extract, &*tools, &keys)
+            .await)
+    }
+
+    pub(crate) async fn visit<R: Send + 'static>(
+        &self,
+        reader: Frontier,
+        extract: Arc<dyn Extract>,
+        tools: Arc<dyn Tools>,
+        keys: Arc<AtomMap<String, Key>>,
+        visit: impl FnOnce(&mut dyn Iterator<Item = &StoredFact>) -> R + Send + 'static,
+    ) -> Result<(R, u64), GatesError> {
+        owned!(self, |session| session
+            .visited(&reader, &*extract, &*tools, &keys, visit)
             .await)
     }
 

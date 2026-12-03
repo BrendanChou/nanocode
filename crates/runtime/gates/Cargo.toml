@@ -17,6 +17,7 @@ nanocode-sync.workspace = true
 nanocode-tool-contracts.workspace = true
 nanocode-tool-host.workspace = true
 nanocode-workspace-fs.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]

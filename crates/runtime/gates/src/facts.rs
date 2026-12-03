@@ -3,10 +3,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use nanocode_durability_core::{
-    Append, Decision, Digest, Fact, FactLog, FactLogs, FactSink, FoldError, InputKind, IntentTarget,
-    Marker,
-    Outcome as FactOutcome, OwnedFact, OwnedState, OwnerId, OwnerToken, Replay, StateStore,
-    StoreError, StoreFuture, StoreRecord, StoredFact, StoredState, TurnStatus, Value,
+    Append, Base, Decision, Digest, EffectResult, Fact, FactLog, FactLogs, FactSink, FoldError,
+    Input, InputKind, Intent, IntentTarget, Marker, ModelOut, Outcome as FactOutcome, OwnedFact,
+    OwnedState, OwnerId, OwnerToken, Replay, StateStore, StoreError, StoreFuture, StoreRecord,
+    StoredFact, StoredState, TurnStatus, Value,
 };
 use nanocode_gatelog::{
     Block, Call, Committed, Content, Effect, GateStore, Hash, Key, Outcome, Session, Status,
@@ -187,14 +187,44 @@ impl FactSeq {
     }
 }
 
-fn inlined(fact: &OwnedFact<Box<RawValue>>) -> StoredFact {
-    let stored: Result<StoredFact, std::convert::Infallible> = fact.try_map(
-        |json| Ok(Value::Inline(json.clone())),
-        |decision| Ok(decision.clone()),
-    );
-    match stored {
-        Ok(stored) => stored,
-        Err(never) => match never {},
+fn inlined(fact: OwnedFact<Box<RawValue>>) -> StoredFact {
+    match fact {
+        Fact::Base(base) => Fact::Base(Base {
+            state: base.state,
+            revision: base.revision,
+            checkpoint: Value::Inline(base.checkpoint),
+        }),
+        Fact::Input(input) => Fact::Input(Input {
+            turn: input.turn,
+            kind: input.kind,
+            value: Value::Inline(input.value),
+            metadata: Value::Inline(input.metadata),
+            hand: input.hand,
+            first: input.first,
+        }),
+        Fact::ModelOut(out) => Fact::ModelOut(ModelOut {
+            turn: out.turn,
+            response: Value::Inline(out.response),
+            content: out.content,
+        }),
+        Fact::Intent(intent) => Fact::Intent(Intent {
+            turn: intent.turn,
+            call_id: intent.call_id,
+            tool: intent.tool,
+            target: match intent.target {
+                IntentTarget::ToolUse(block) => IntentTarget::ToolUse(block),
+                IntentTarget::Nested { parent, input } => IntentTarget::Nested {
+                    parent,
+                    input: Value::Inline(input),
+                },
+            },
+        }),
+        Fact::EffectResult(result) => Fact::EffectResult(EffectResult {
+            call_id: result.call_id,
+            output: Value::Inline(result.output),
+        }),
+        Fact::Decision(decision) => Fact::Decision(decision),
+        Fact::Marker(marker) => Fact::Marker(marker),
     }
 }
 
@@ -411,8 +441,8 @@ impl GateSession {
         self.drain(extract, tools, keys).await?;
         let base = self.log.last;
         let rebuilt = self.rebuild(base, extract, tools, keys).await?;
-        self.log.prefix = (base + 1..).zip(rebuilt.iter().map(inlined)).collect();
         self.log.last = base + rebuilt.len() as u64;
+        self.log.prefix = (base + 1..).zip(rebuilt.into_iter().map(inlined)).collect();
         self.log.floor = self.log.last;
         self.log.tail.clear();
         self.log.digests.clear();
@@ -447,6 +477,30 @@ impl GateSession {
         self.log.read_by(reader);
         reader.store(self.log.last, Ordering::Release);
         Ok((replay, self.log.last))
+    }
+
+    pub(crate) async fn visited<R>(
+        &mut self,
+        reader: &Frontier,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+        keys: &AtomMap<String, Key>,
+        visit: impl FnOnce(&mut dyn Iterator<Item = &StoredFact>) -> R,
+    ) -> Result<(R, u64), GatesError> {
+        if !matches!(self.log.retained, Retained::Held) || self.log.trimmed.is_some() {
+            self.reopened(extract, tools, keys).await?;
+        }
+        let visited = visit(
+            &mut self
+                .log
+                .prefix
+                .iter()
+                .chain(&self.log.tail)
+                .map(|(_, fact)| fact),
+        );
+        self.log.read_by(reader);
+        reader.store(self.log.last, Ordering::Release);
+        Ok((visited, self.log.last))
     }
 
     pub(crate) async fn appended(
@@ -767,6 +821,25 @@ impl GateFactLog {
             .map_err(stored)?;
         self.last.store(last, Ordering::Release);
         Ok((replay, last))
+    }
+
+    pub async fn visit<R: Send + 'static>(
+        &self,
+        visit: impl FnOnce(&mut dyn Iterator<Item = &StoredFact>) -> R + Send + 'static,
+    ) -> Result<R, StoreError> {
+        let task = self.task().await.map_err(stored)?;
+        let (visited, last) = task
+            .visit(
+                Arc::clone(&self.frontier),
+                Arc::clone(&self.config.extract),
+                Arc::clone(&self.config.tools),
+                Arc::clone(&self.keys),
+                visit,
+            )
+            .await
+            .map_err(stored)?;
+        self.last.store(last, Ordering::Release);
+        Ok(visited)
     }
 
     async fn appended(

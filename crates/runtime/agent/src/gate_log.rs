@@ -139,80 +139,122 @@ async fn put(facts: &GateFactLog, fact: StoredFact) -> Result<u64, StoreError> {
         .await
 }
 
-impl State {
-    fn rebuilt(&mut self, facts: Vec<(u64, StoredFact)>) -> Result<(), StoreError> {
-        for (_, fact) in facts {
-            match fact {
-                Fact::Input(Input {
-                    turn,
-                    kind: InputKind::Prompt,
-                    value: Value::Inline(value),
-                    metadata: Value::Inline(metadata),
-                    hand,
-                    first,
-                }) => {
-                    if self.position(&turn).is_some() {
-                        continue;
-                    }
-                    let prompt: Prompt = serde_json::from_str(value.get())
-                        .map_err(|error| invalid("decode a turn prompt", &error))?;
-                    let seq = first.unwrap_or(self.seq + 1);
-                    self.seq = self.seq.max(seq);
-                    let mut record = queued(turn, prompt, hand, metadata, seq)?;
-                    record.state = TurnState::Running;
-                    self.turns.push(record);
-                }
-                Fact::Marker(Marker::Status { turn, status }) => {
-                    let Some(index) = self.position(&turn) else {
-                        continue;
-                    };
-                    match status {
-                        TurnStatus::Finished { outcome, .. } => {
-                            let state = state_of(&outcome);
-                            let body = result_body(&self.turns[index], state, &Map::new())?;
-                            let seq = self.next();
-                            close(&mut self.turns[index], state, body, seq);
-                            self.retire();
-                        }
-                        TurnStatus::Interrupted { note } => {
-                            self.turns[index].note = Some(note);
-                        }
-                        TurnStatus::Running
-                        | TurnStatus::Cancelling
-                        | TurnStatus::Retrying { .. } => {}
-                    }
-                }
-                Fact::Input(_)
-                | Fact::ModelOut(_)
-                | Fact::Intent(_)
-                | Fact::EffectResult(_)
-                | Fact::Decision(_)
-                | Fact::Base(_)
-                | Fact::Marker(_) => {}
-            }
-        }
-        Ok(())
-    }
+fn retire<T>(turns: &mut Vec<T>, window: Option<u64>, terminal: impl Fn(&T) -> bool) {
+    let Some(window) = window else {
+        return;
+    };
+    let closed = turns.iter().filter(|turn| terminal(turn)).count() as u64;
+    let mut retired = closed.saturating_sub(window);
+    turns.retain(|turn| {
+        let retire = retired > 0 && terminal(turn);
+        retired -= u64::from(retire);
+        !retire
+    });
+}
 
+struct Seen<'a> {
+    request_id: &'a str,
+    prompt: &'a RawValue,
+    metadata: &'a RawValue,
+    hand: Option<&'a String>,
+    first_seq: u64,
+    state: TurnState,
+    note: Option<&'a String>,
+    last_seq: Option<u64>,
+}
+
+fn rebuilt(
+    facts: &mut dyn Iterator<Item = &StoredFact>,
+    window: Option<u64>,
+) -> Result<(Vec<TurnRecord>, u64), StoreError> {
+    let mut seen: Vec<Seen<'_>> = Vec::new();
+    let mut seq = 0;
+    for fact in facts {
+        match fact {
+            Fact::Input(Input {
+                turn,
+                kind: InputKind::Prompt,
+                value: Value::Inline(value),
+                metadata: Value::Inline(metadata),
+                hand,
+                first,
+            }) => {
+                if seen.iter().any(|held| held.request_id == turn) {
+                    continue;
+                }
+                let first_seq = first.unwrap_or(seq + 1);
+                seq = seq.max(first_seq);
+                seen.push(Seen {
+                    request_id: turn,
+                    prompt: value,
+                    metadata,
+                    hand: hand.as_ref(),
+                    first_seq,
+                    state: TurnState::Running,
+                    note: None,
+                    last_seq: None,
+                });
+            }
+            Fact::Marker(Marker::Status { turn, status }) => {
+                let Some(held) = seen.iter_mut().find(|held| held.request_id == turn) else {
+                    continue;
+                };
+                match status {
+                    TurnStatus::Finished { outcome, .. } => {
+                        seq += 1;
+                        held.state = state_of(outcome);
+                        held.note = None;
+                        held.last_seq = Some(seq);
+                        retire(&mut seen, window, |held| held.state.is_terminal());
+                    }
+                    TurnStatus::Interrupted { note } => held.note = Some(note),
+                    TurnStatus::Running | TurnStatus::Cancelling | TurnStatus::Retrying { .. } => {}
+                }
+            }
+            Fact::Input(_)
+            | Fact::ModelOut(_)
+            | Fact::Intent(_)
+            | Fact::EffectResult(_)
+            | Fact::Decision(_)
+            | Fact::Base(_)
+            | Fact::Marker(_) => {}
+        }
+    }
+    let turns = seen
+        .into_iter()
+        .map(|held| {
+            let prompt: Prompt = serde_json::from_str(held.prompt.get())
+                .map_err(|error| invalid("decode a turn prompt", &error))?;
+            let mut record = queued(
+                held.request_id.to_owned(),
+                prompt,
+                held.hand.cloned(),
+                held.metadata.to_owned(),
+                held.first_seq,
+            )?;
+            record.state = held.state;
+            record.note = held.note.cloned();
+            if let Some(last) = held.last_seq {
+                let body = result_body(&record, held.state, &Map::new())?;
+                record.prompt = None;
+                record.last_seq = Some(last);
+                record.result = Some(body);
+            }
+            Ok(record)
+        })
+        .collect::<Result<_, StoreError>>()?;
+    Ok((turns, seq))
+}
+
+impl State {
     const fn next(&mut self) -> u64 {
         self.seq += 1;
         self.seq
     }
 
     fn retire(&mut self) {
-        let Some(window) = self.facts.resend_turns() else {
-            return;
-        };
-        let closed = self
-            .turns
-            .iter()
-            .filter(|record| record.state.is_terminal())
-            .count() as u64;
-        let mut retired = closed.saturating_sub(window);
-        self.turns.retain(|record| {
-            let retire = retired > 0 && record.state.is_terminal();
-            retired -= u64::from(retire);
-            !retire
+        retire(&mut self.turns, self.facts.resend_turns(), |record| {
+            record.state.is_terminal()
         });
     }
 
@@ -415,13 +457,13 @@ impl State {
 
 impl GateLog {
     pub async fn open(facts: Arc<GateFactLog>, session_id: &str) -> Result<Self, StoreError> {
-        let replay = facts.replay().await?;
-        let mut state = State {
+        let window = facts.resend_turns();
+        let (turns, seq) = facts.visit(move |facts| rebuilt(facts, window)).await??;
+        let state = State {
             facts: Arc::clone(&facts),
-            turns: Vec::new(),
-            seq: 0,
+            turns,
+            seq,
         };
-        state.rebuilt(replay.facts)?;
         let state =
             Actor::spawn(state).map_err(|error| StoreError::NotCommitted(error.to_string()))?;
         Ok(Self {

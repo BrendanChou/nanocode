@@ -714,16 +714,15 @@ impl<F: DurableFold> Folded<F> {
             return Ok(());
         }
         let values = &self.values;
-        let owned: OwnedFact<F::Decision> = fact.try_map(
+        let decoded: Fact<&RawValue, F::Decision> = fact.try_map(
             |value| match value {
-                Value::Inline(json) => Ok(json.clone()),
+                Value::Inline(json) => Ok(&**json),
                 Value::Blob(reference) => {
                     let digest = values.digest(*reference).ok_or(FoldError::UnknownBlob {
                         seq,
                         blob: *reference,
                     })?;
-                    let json = blob(digest)?;
-                    Ok(json.to_owned())
+                    blob(digest)
                 }
             },
             |decision| {
@@ -733,17 +732,22 @@ impl<F: DurableFold> Folded<F> {
                 })
             },
         )?;
-        self.fold(seq, &owned)
+        let seen: Result<Seen<'_, F::Decision>, std::convert::Infallible> =
+            decoded.try_map(|value| Ok(*value), Ok);
+        match seen {
+            Ok(seen) => self.fold(seq, seen),
+            Err(never) => match never {},
+        }
     }
 
-    fn fold(&mut self, seq: u64, fact: &OwnedFact<F::Decision>) -> Result<(), FoldError> {
+    fn fold(&mut self, seq: u64, fact: Seen<'_, F::Decision>) -> Result<(), FoldError> {
         if matches!(fact, Fact::Base(_)) && self.applied > 0 {
             return Err(FoldError::Decode {
                 seq,
                 reason: format!("a base follows {} folded facts", self.applied),
             });
         }
-        self.state.apply(seq, fact.seen())?;
+        self.state.apply(seq, fact)?;
         self.applied += 1;
         Ok(())
     }
@@ -790,7 +794,7 @@ impl<F: DurableFold> Folded<F> {
             !matches!(fact, Fact::Base(_)) || self.applied == 0,
             "a base is committed before any other fact"
         );
-        self.fold(seq, &fact)?;
+        self.fold(seq, fact.seen())?;
         for (digest, json) in &fresh {
             sink.put_blob(digest, json)?;
             let marker = Fact::Marker(Marker::Blob {
