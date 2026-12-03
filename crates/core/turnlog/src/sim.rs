@@ -125,6 +125,7 @@ pub enum Mutation {
     EvictOmitsBaseHeld,
     LoadsDecodedWhole,
     ModelOutUncounted,
+    BlobRunsSkipped,
 }
 
 #[derive(Clone, Copy)]
@@ -149,6 +150,7 @@ thread_local! {
     static RESPONDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static REFERRING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static AHEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BLOB_RUNS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FACT_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static INTERIOR_PAGES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static FACT_ROWS_WRITTEN: std::cell::RefCell<WrittenRows> = const { std::cell::RefCell::new(BTreeMap::new()) };
@@ -474,6 +476,15 @@ pub fn fact_rows_strayed() -> (u64, u64) {
     (FACT_ROWS_STRAYED.replace(0), FACT_ROWS_TAKEN.replace(0))
 }
 
+pub fn release_blob_runs(released: bool) {
+    BLOB_RUNS.set(released);
+    assert_eq!(
+        BLOB_RUNS.get(),
+        released,
+        "a seed's thread holds the blob runs it released"
+    );
+}
+
 pub fn release_written_ahead(released: bool) {
     AHEAD.set(released);
     assert_eq!(
@@ -626,6 +637,7 @@ pub(crate) fn released(layout: crate::Layout) -> bool {
         crate::Layout::IndexRuns => RUNNING.get(),
         crate::Layout::WrittenAhead => AHEAD.get(),
         crate::Layout::FactRows => FACT_ROWS.get(),
+        crate::Layout::BlobRuns => BLOB_RUNS.get(),
     }
 }
 

@@ -256,6 +256,14 @@ pub enum Record {
     Run {
         slot: u64,
         entries: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        blobs: bool,
+    },
+    RunPage {
+        first: String,
+        row: u64,
+        rows: u64,
+        prints: String,
     },
     RunChunk {
         first: String,

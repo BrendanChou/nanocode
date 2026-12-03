@@ -34,7 +34,7 @@ use crate::{
     },
     fold::{
         Body, CachedAt, CachedFold, Entry, FOLD_SNAPSHOT_KEY, FactRow, IndexRun, Indexed, Page,
-        Paged, Run, Section, body_value, legacy_name,
+        Paged, Run, Section, body_value, legacy_name, run_prints,
     },
     formats::{self, Formats, Stamp},
     stamps::{self, Landed, Stamps},
@@ -795,26 +795,10 @@ fn index_runs(
     index: &mut Index,
     limit: Option<usize>,
 ) -> Result<(), StoreError> {
-    if !fold.runs_writing() {
+    if !fold.runs_writing() && !fold.blob_runs() {
         return Ok(());
     }
-    let base = fold.base_indexed();
-    let mut fresh = BTreeMap::new();
-    for (owner, entry) in &sections.entries {
-        match entry {
-            Some(entry) if Some(entry) == fold.entry(owner) => {}
-            Some(entry) if entry.sections.is_empty() => {}
-            Some(entry) => {
-                fresh.insert(owner.clone(), Indexed::Entry(entry.clone()));
-            }
-            None => {
-                fresh.insert(owner.clone(), Indexed::Gone { base });
-            }
-        }
-    }
-    for (owner, entry) in fold.unindexed_entries() {
-        fresh.entry(owner).or_insert(Indexed::Entry(entry));
-    }
+    let fresh = fold.run_fresh(&sections.entries);
     let merged = fold.run_merge(fresh.len() as u64);
     index.run_fresh = fresh.len() as u64;
     if fresh.is_empty() && merged.is_empty() {
@@ -898,19 +882,35 @@ fn index_runs(
     let before = index.bytes;
     let level = codec::FAST_LEVEL;
     let pages = packed_pages(spare, index, records.collect::<Vec<_>>(), level, limit)?;
+    let blobs = fold.blob_runs();
+    let firsts = pages.keys().cloned().collect::<Vec<_>>();
     let listing = pages
         .iter()
-        .map(|(first, page)| {
+        .enumerate()
+        .map(|(at, (first, page))| {
             let section = page.section();
-            (
-                first.clone(),
+            let record = if blobs {
+                let range = (
+                    Bound::Included(first.as_str()),
+                    firsts
+                        .get(at + 1)
+                        .map_or(Bound::Unbounded, |end| Bound::Excluded(end.as_str())),
+                );
+                Record::RunPage {
+                    first: first.clone(),
+                    row: section.row,
+                    rows: section.rows,
+                    prints: run_prints(content.range::<str, _>(range).map(|(owner, _)| owner)),
+                }
+            } else {
                 Record::Index {
                     first: first.clone(),
                     row: section.row,
                     rows: section.rows,
                     shared: 0,
-                },
-            )
+                }
+            };
+            (first.clone(), record)
         })
         .collect::<Vec<_>>();
     let chunks = packed_pages(spare, index, listing, level, limit)?;
@@ -919,6 +919,7 @@ fn index_runs(
         slot,
         IndexRun {
             entries: content.len() as u64,
+            blobs,
             chunks,
             pages,
         },
@@ -1069,6 +1070,7 @@ fn index(
                         &Record::Run {
                             slot: *slot,
                             entries: run.entries,
+                            blobs: run.blobs,
                         },
                     )?;
                     for (first, chunk) in &run.chunks {
@@ -1905,6 +1907,8 @@ fn chained(fold: &Fold, chains: &Chains, section: Section) -> Range<u64> {
     from..section.row + section.rows
 }
 
+const SOUGHT_PAGES: usize = 16;
+
 async fn read_sections(
     host: &dyn LogHost,
     scope: &str,
@@ -2066,12 +2070,45 @@ async fn owner_runs(
     owners: &[&str],
 ) -> Result<(), StoreError> {
     run_chunks(host, scope, fold, stats, chains).await?;
+    if fold.blob_runs() {
+        return sought_runs(host, scope, fold, stats, chains, owners).await;
+    }
     loop {
         let pages = fold.cold_run_pages(owners.iter().copied());
         if pages.is_empty() {
             return Ok(());
         }
         run_pages(host, scope, fold, stats, chains, pages).await?;
+    }
+}
+
+async fn sought_runs(
+    host: &dyn LogHost,
+    scope: &str,
+    fold: &mut Fold,
+    stats: &mut Stats,
+    chains: &mut Chains,
+    owners: &[&str],
+) -> Result<(), StoreError> {
+    loop {
+        let sought = fold.cold_run_sought(owners.iter().copied());
+        if sought.is_empty() {
+            return Ok(());
+        }
+        let sought = sought.into_iter().collect::<Vec<_>>();
+        for batch in sought.chunks(SOUGHT_PAGES) {
+            let labelled = batch
+                .iter()
+                .map(|((slot, first, section), _)| {
+                    (format!("index run {slot} page {first}"), *section)
+                })
+                .collect::<Vec<_>>();
+            let read = read_sections(host, scope, fold, chains, &labelled).await?;
+            for (((slot, first, _), wanted), records) in batch.iter().zip(read) {
+                fold.run_sought(*slot, first, records, wanted)?;
+                stats.index_loads += 1;
+            }
+        }
     }
 }
 
@@ -2552,8 +2589,13 @@ async fn load(
             let pages = fold.group_pages(&records);
             index_pages(host, scope, fold, stats, chains, pages).await?;
             run_chunks(host, scope, fold, stats, chains).await?;
-            let pages = fold.cold_record_run_pages(&records);
-            run_pages(host, scope, fold, stats, chains, pages).await?;
+            if fold.blob_runs() {
+                let owners = fold.record_run_owners(&records);
+                sought_runs(host, scope, fold, stats, chains, &owners).await?;
+            } else {
+                let pages = fold.cold_record_run_pages(&records);
+                run_pages(host, scope, fold, stats, chains, pages).await?;
+            }
         }
         groups.push((section, records));
     }
@@ -2699,11 +2741,20 @@ async fn warm_decoded(
     )
     .await?;
     run_chunks(host, scope, fold, stats, chains).await?;
-    let mut cold = BTreeSet::new();
-    for records in decoded.values() {
-        cold.extend(fold.cold_record_run_pages(records));
+    if fold.blob_runs() {
+        let mut sought = BTreeSet::new();
+        for records in decoded.values() {
+            sought.extend(fold.record_run_owners(records));
+        }
+        let sought = sought.into_iter().collect::<Vec<_>>();
+        sought_runs(host, scope, fold, stats, chains, &sought).await?;
+    } else {
+        let mut cold = BTreeSet::new();
+        for records in decoded.values() {
+            cold.extend(fold.cold_record_run_pages(records));
+        }
+        run_pages(host, scope, fold, stats, chains, cold.into_iter().collect()).await?;
     }
-    run_pages(host, scope, fold, stats, chains, cold.into_iter().collect()).await?;
     for owner in owners {
         let Some(sections) = fold.newest(owner) else {
             continue;
@@ -7446,8 +7497,22 @@ impl Writing {
                 leaves,
             )
             .await?;
-            if writer.fold.runs_writing() {
-                let fresh = sections.entries.len() + writer.fold.unindexed_entries().len();
+            if writer.fold.blob_runs() {
+                run_chunks(
+                    &*self.host,
+                    &self.scope,
+                    &mut writer.fold,
+                    &mut writer.stats,
+                    &mut writer.chains,
+                )
+                .await?;
+            }
+            if writer.fold.runs_writing() || writer.fold.blob_runs() {
+                let fresh = if writer.fold.blob_runs() {
+                    writer.fold.run_fresh(&sections.entries).len()
+                } else {
+                    sections.entries.len() + writer.fold.unindexed_entries().len()
+                };
                 let merging = writer.fold.run_merge(fresh as u64);
                 let (chunks, _) = writer.fold.merging_cold(&merging);
                 if chunks {

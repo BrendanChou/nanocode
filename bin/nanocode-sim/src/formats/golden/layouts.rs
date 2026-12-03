@@ -64,6 +64,7 @@ fn release(layout: Layout, released: bool) {
         Layout::ModelOutRefs => log_sim::release_model_out_refs(released),
         Layout::IndexRuns => log_sim::release_index_runs(released),
         Layout::WrittenAhead => log_sim::release_written_ahead(released),
+        Layout::BlobRuns => log_sim::release_blob_runs(released),
         Layout::FactRows => log_sim::release_fact_rows(released),
     }
 }
@@ -276,6 +277,9 @@ fn shows(layout: Layout, scoped: &Scoped) -> Result<bool, String> {
         Layout::IndexRuns => records
             .iter()
             .any(|record| matches!(record, Record::Run { .. } | Record::RunChunk { .. })),
+        Layout::BlobRuns => records
+            .iter()
+            .any(|record| matches!(record, Record::Run { blobs: true, .. })),
         Layout::FactRows => {
             keyed(&records, |key| key == FACT_ROWS_KEY)
                 && records

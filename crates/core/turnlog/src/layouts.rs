@@ -16,6 +16,7 @@ const MODEL_OUT_REFS_RELEASE: Release = Release::Unreleased;
 const INDEX_RUNS_RELEASE: Release = Release::First("build-2296406");
 const WRITTEN_AHEAD_RELEASE: Release = Release::Unreleased;
 const FACT_ROWS_RELEASE: Release = Release::First("build-35273e2");
+const BLOB_RUNS_RELEASE: Release = Release::Unreleased;
 const CHILD_SCOPES_DEFAULT: Written = Written::Unwritten;
 const COMPACTED_HISTORY_DEFAULT: Written = Written::Unwritten;
 const SEGMENT_ENDS_DEFAULT: Written = Written::Unwritten;
@@ -27,6 +28,7 @@ const MODEL_OUT_REFS_DEFAULT: Written = Written::Unwritten;
 const INDEX_RUNS_DEFAULT: Written = Written::Unwritten;
 const WRITTEN_AHEAD_DEFAULT: Written = Written::Unwritten;
 const FACT_ROWS_DEFAULT: Written = Written::Unwritten;
+const BLOB_RUNS_DEFAULT: Written = Written::Unwritten;
 const NONE_OPTED: u16 = 0;
 static OPTED: AtomicU16 = AtomicU16::new(NONE_OPTED);
 const CHILD_SCOPE_DOMAIN: &[u8] = b"nanocode child scope\0";
@@ -55,10 +57,11 @@ pub enum Layout {
     IndexRuns,
     WrittenAhead,
     FactRows,
+    BlobRuns,
 }
 
 impl Layout {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::ChildScopes,
         Self::Compacted,
         Self::SegmentEnds,
@@ -70,6 +73,7 @@ impl Layout {
         Self::IndexRuns,
         Self::WrittenAhead,
         Self::FactRows,
+        Self::BlobRuns,
     ];
 
     #[must_use]
@@ -86,6 +90,7 @@ impl Layout {
             Self::IndexRuns => "index_runs",
             Self::WrittenAhead => "written_ahead",
             Self::FactRows => "fact_rows",
+            Self::BlobRuns => "blob_runs",
         }
     }
 
@@ -102,6 +107,7 @@ impl Layout {
             Self::IndexRuns => INDEX_RUNS_RELEASE,
             Self::WrittenAhead => WRITTEN_AHEAD_RELEASE,
             Self::FactRows => FACT_ROWS_RELEASE,
+            Self::BlobRuns => BLOB_RUNS_RELEASE,
         }
     }
 
@@ -119,6 +125,7 @@ impl Layout {
             Self::IndexRuns => INDEX_RUNS_DEFAULT,
             Self::WrittenAhead => WRITTEN_AHEAD_DEFAULT,
             Self::FactRows => FACT_ROWS_DEFAULT,
+            Self::BlobRuns => BLOB_RUNS_DEFAULT,
         }
     }
 

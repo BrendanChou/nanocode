@@ -99,7 +99,7 @@ const SCOPE_MUTATIONS: [ScopeMutation; 3] = [
     ScopeMutation::AdoptInRequest,
 ];
 
-const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 27] = [
+const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 28] = [
     ("run_keeps_turns", TurnLogMutation::RunKeepsTurns),
     (
         "snapshot_resets_recovery",
@@ -154,6 +154,7 @@ const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 27] = [
         TurnLogMutation::UnindexedInteriorsUnloaded,
     ),
     ("evict_omits_base_held", TurnLogMutation::EvictOmitsBaseHeld),
+    ("blob_runs_skipped", TurnLogMutation::BlobRunsSkipped),
 ];
 
 const CLAUDE_MUTATIONS: [(&str, ClaudeMutation); 4] = [
@@ -2276,6 +2277,21 @@ fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>, twice: bo
             crate::threadtail::defaults_released(&mut paged, &defaults);
             if let Some(wrong) = defaults.wrong.read(Clone::clone) {
                 flag(&world.wrong, format!("with paged layouts: {wrong}"));
+            }
+        }
+    }
+    if world.wrong.read(Option::is_none) {
+        let mut sealed = Rng::derive(seed, "thread_scope-blob-runs");
+        let tail = self::world(&mut sealed, time);
+        crate::threadtail::run_blob_runs(&mut sealed, &tail);
+        if let Some(wrong) = tail.wrong.read(Clone::clone) {
+            flag(&world.wrong, format!("with blob runs: {wrong}"));
+        }
+        if world.wrong.read(Option::is_none) {
+            let defaults = self::world(&mut sealed, time);
+            crate::threadtail::defaults_blob_runs(&mut sealed, &defaults);
+            if let Some(wrong) = defaults.wrong.read(Clone::clone) {
+                flag(&world.wrong, format!("with blob runs: {wrong}"));
             }
         }
     }

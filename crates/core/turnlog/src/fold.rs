@@ -2,7 +2,6 @@ use std::{
     borrow::Cow,
     cell::Cell,
     collections::{BTreeMap, BTreeSet, HashMap},
-    hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
     ops::{Bound, Range},
 };
 
@@ -326,6 +325,7 @@ pub(crate) enum Indexed {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct IndexRun {
     pub(crate) entries: u64,
+    pub(crate) blobs: bool,
     pub(crate) chunks: BTreeMap<String, Page>,
     pub(crate) pages: BTreeMap<String, Page>,
 }
@@ -1111,8 +1111,87 @@ pub(crate) fn legacy_name(key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+const SEALED_RUN_ENTRIES: u64 = 8192;
+
+fn run_owner(
+    slot: u64,
+    first: &str,
+    end: Option<&str>,
+    record: Record,
+) -> Result<(String, Indexed), StoreError> {
+    let (owner, indexed) = match record {
+        Record::Owner {
+            checkpoint,
+            full,
+            legacy,
+            owner,
+            sections,
+            written,
+        } => (
+            owner,
+            Indexed::Entry(Entry {
+                checkpoint,
+                full,
+                legacy,
+                sections: sections
+                    .into_iter()
+                    .map(|(row, rows)| Section { row, rows })
+                    .collect(),
+                written,
+                run: slot,
+            }),
+        ),
+        Record::Gone { owner, base } => (owner, Indexed::Gone { base }),
+        _ => {
+            return Err(invalid(format!(
+                "run {slot} page {first} holds a record that is not an owner"
+            )));
+        }
+    };
+    if owner.as_str() < first || end.is_some_and(|end| owner.as_str() >= end) {
+        return Err(invalid(format!(
+            "run {slot} page {first} holds owner {owner} outside its range"
+        )));
+    }
+    Ok((owner, indexed))
+}
+
 fn key_hash(owner: &str) -> u64 {
-    BuildHasherDefault::<DefaultHasher>::default().hash_one(owner)
+    nanocode_digest::xxh64(owner.as_bytes(), 0)
+}
+
+pub(crate) fn blob_key(owner: &str) -> bool {
+    owner
+        .split_once('\n')
+        .is_some_and(|(_, content)| content.starts_with("b3:"))
+}
+
+pub(crate) fn run_prints<'a>(owners: impl IntoIterator<Item = &'a String>) -> String {
+    let mut prints = owners
+        .into_iter()
+        .map(|owner| key_hash(owner))
+        .collect::<Vec<_>>();
+    prints.sort_unstable();
+    prints.dedup();
+    let bytes = prints
+        .iter()
+        .flat_map(|print| print.to_le_bytes())
+        .collect::<Vec<_>>();
+    nanocode_sys::base64::URL_SAFE_NO_PAD.encode(&bytes)
+}
+
+fn printed(prints: &str) -> Option<Box<[u64]>> {
+    let bytes = nanocode_sys::base64::URL_SAFE_NO_PAD.decode(prints).ok()?;
+    let (chunks, rest) = bytes.as_chunks::<8>();
+    if !rest.is_empty() {
+        return None;
+    }
+    let mut prints = chunks
+        .iter()
+        .map(|chunk| u64::from_le_bytes(*chunk))
+        .collect::<Vec<_>>();
+    prints.sort_unstable();
+    Some(prints.into_boxed_slice())
 }
 
 fn unheld(state: &str, base: u64) -> StoreError {
@@ -1290,7 +1369,8 @@ impl Fold {
         self.cold_interiors(
             written
                 .into_iter()
-                .chain(self.unindexed().map(String::as_str)),
+                .chain(self.unindexed().map(String::as_str))
+                .filter(|owner| !self.routed(owner)),
         )
     }
 
@@ -1569,6 +1649,11 @@ impl Fold {
     }
 
     fn resolve_runs(&self, owner: &str) -> Resolution {
+        if (!blob_key(owner) || crate::sim::mutated(crate::sim::Mutation::BlobRunsSkipped))
+            && self.blob_runs()
+        {
+            return Resolution::Base;
+        }
         let slots: Vec<u64> = if crate::sim::mutated(crate::sim::Mutation::IndexRunsOldestWins) {
             self.runs.keys().copied().collect()
         } else {
@@ -1619,6 +1704,15 @@ impl Fold {
         {
             return Ok(());
         }
+        let base = matches!(resolution, Resolution::Base);
+        let entry = match resolution {
+            Resolution::Indexed(entry) => Some(entry),
+            Resolution::Base | Resolution::Absent | Resolution::Cold => None,
+        };
+        self.settled(owner, entry, base)
+    }
+
+    fn settled(&mut self, owner: &str, entry: Option<Entry>, base: bool) -> Result<(), StoreError> {
         if let Some(Owner::Waiting { .. }) = self.owners.get(owner)
             && let Some(Owner::Waiting { pending }) = self.owners.remove(owner)
         {
@@ -1629,10 +1723,10 @@ impl Fold {
         if self.owners.contains_key(owner) {
             return Ok(());
         }
-        let entry = match resolution {
-            Resolution::Indexed(entry) => Some(entry),
-            Resolution::Base => self.base_held.remove(owner),
-            Resolution::Absent | Resolution::Cold => None,
+        let entry = if base {
+            self.base_held.remove(owner)
+        } else {
+            entry
         };
         if let Some(entry) = entry {
             self.owners.insert(
@@ -1682,9 +1776,61 @@ impl Fold {
     }
 
     pub(crate) fn runs_writing(&self) -> bool {
-        !self.runs.is_empty()
-            || (crate::Formats::writes(crate::Layout::IndexRuns)
-                && !crate::Formats::writes(crate::Layout::Compacted))
+        if self.runs.is_empty() {
+            crate::Formats::writes(crate::Layout::IndexRuns)
+                && !crate::Formats::writes(crate::Layout::Compacted)
+        } else {
+            !self.blob_runs()
+        }
+    }
+
+    pub(crate) fn blob_runs(&self) -> bool {
+        if self.runs.is_empty() {
+            crate::Formats::writes(crate::Layout::BlobRuns) && !self.runs_writing()
+        } else {
+            self.runs.values().all(|run| run.blobs)
+        }
+    }
+
+    pub(crate) fn routed(&self, owner: &str) -> bool {
+        self.blob_runs()
+            && blob_key(owner)
+            && self.entry(owner).is_none_or(|entry| {
+                entry.run != 0
+                    || entry.sections.is_empty()
+                    || matches!(entry.sections.as_slice(), [section] if self.placed.contains_key(&section.row))
+            })
+    }
+
+    pub(crate) fn run_fresh(
+        &self,
+        written: &BTreeMap<String, Option<Entry>>,
+    ) -> BTreeMap<String, Indexed> {
+        let blobs = self.blob_runs();
+        let base = !blobs && self.base_indexed();
+        let mut fresh = BTreeMap::new();
+        for (owner, entry) in written {
+            if blobs && !self.routed(owner) {
+                continue;
+            }
+            match entry {
+                Some(entry) if Some(entry) == self.entry(owner) => {}
+                Some(entry) if entry.sections.is_empty() => {}
+                Some(entry) => {
+                    fresh.insert(owner.clone(), Indexed::Entry(entry.clone()));
+                }
+                None => {
+                    fresh.insert(owner.clone(), Indexed::Gone { base });
+                }
+            }
+        }
+        for (owner, entry) in self.unindexed_entries() {
+            if blobs && !self.routed(&owner) {
+                continue;
+            }
+            fresh.entry(owner).or_insert(Indexed::Entry(entry));
+        }
+        fresh
     }
 
     pub(crate) const fn index_run_list(&self) -> &BTreeMap<u64, IndexRun> {
@@ -1715,8 +1861,12 @@ impl Fold {
         let whole = crate::sim::mutated(crate::sim::Mutation::IndexRunsWhole);
         let mut newer = fresh;
         let mut merged = Vec::new();
+        let sealed = self.blob_runs();
         for (slot, run) in self.runs.iter().rev() {
             if !whole && run.entries > 2 * newer {
+                break;
+            }
+            if sealed && newer + run.entries > SEALED_RUN_ENTRIES {
                 break;
             }
             newer += run.entries;
@@ -1770,7 +1920,35 @@ impl Fold {
                     entry.run = slot;
                 }
             }
-            self.run_entries.insert(slot, held);
+            if self.blob_runs() && held.len() as u64 >= SEALED_RUN_ENTRIES / 8 {
+                self.run_sealed(slot, &held);
+            } else {
+                self.run_entries.insert(slot, held);
+            }
+        }
+    }
+
+    fn run_sealed(&mut self, slot: u64, held: &BTreeMap<String, Indexed>) {
+        let Some(run) = self.runs.get_mut(&slot) else {
+            return;
+        };
+        let firsts = run.pages.keys().cloned().collect::<Vec<_>>();
+        for (at, first) in firsts.iter().enumerate() {
+            let section = run.pages[first].section();
+            let range = (
+                Bound::Included(first.as_str()),
+                firsts
+                    .get(at + 1)
+                    .map_or(Bound::Unbounded, |end| Bound::Excluded(end.as_str())),
+            );
+            let mut prints = held
+                .range::<str, _>(range)
+                .map(|(owner, _)| key_hash(owner))
+                .collect::<Vec<_>>();
+            prints.sort_unstable();
+            prints.dedup();
+            self.filters.insert(section.row, prints.into_boxed_slice());
+            run.pages.insert(first.clone(), Page::Cold(section));
         }
     }
 
@@ -1790,50 +1968,118 @@ impl Fold {
         &self,
         owners: impl IntoIterator<Item = &'a str>,
     ) -> Vec<(u64, String, Section)> {
-        let mut cold = BTreeSet::new();
+        self.cold_run_sought(owners).into_keys().collect()
+    }
+
+    pub(crate) fn cold_run_sought<'a>(
+        &self,
+        owners: impl IntoIterator<Item = &'a str>,
+    ) -> BTreeMap<(u64, String, Section), Vec<String>> {
+        let mut cold = BTreeMap::<_, Vec<String>>::new();
+        let blobs = self.blob_runs();
+        let skipped = crate::sim::mutated(crate::sim::Mutation::BlobRunsSkipped);
         for owner in owners {
+            if blobs && (skipped || !blob_key(owner)) {
+                continue;
+            }
             if matches!(
                 self.owners.get(owner),
                 Some(Owner::Cold { .. } | Owner::Warm { .. })
             ) {
                 continue;
             }
-            for (slot, run) in self.runs.iter().rev() {
-                let Some((first, page)) = run
-                    .pages
-                    .range::<str, _>((Bound::Unbounded, Bound::Included(owner)))
-                    .next_back()
-                else {
-                    continue;
-                };
-                match page {
-                    Page::Cold(section) => {
-                        if self
-                            .filters
-                            .get(&section.row)
-                            .is_none_or(|filter| filter.binary_search(&key_hash(owner)).is_ok())
-                        {
-                            cold.insert((*slot, first.clone(), *section));
-                            break;
-                        }
+            if let Some((slot, first, section)) = self.run_seek(owner) {
+                let sought = cold.entry((slot, first.to_owned(), section)).or_default();
+                if !sought.iter().any(|known| known == owner) {
+                    sought.push(owner.to_owned());
+                }
+            }
+        }
+        cold
+    }
+
+    fn run_seek(&self, owner: &str) -> Option<(u64, &str, Section)> {
+        for (slot, run) in self.runs.iter().rev() {
+            let Some((first, page)) = run
+                .pages
+                .range::<str, _>((Bound::Unbounded, Bound::Included(owner)))
+                .next_back()
+            else {
+                continue;
+            };
+            match page {
+                Page::Cold(section) => {
+                    if self
+                        .filters
+                        .get(&section.row)
+                        .is_none_or(|filter| filter.binary_search(&key_hash(owner)).is_ok())
+                    {
+                        return Some((*slot, first, *section));
                     }
-                    Page::Loaded(_) => {
-                        let held = self
-                            .run_entries
-                            .get(slot)
-                            .is_some_and(|held| held.contains_key(owner));
-                        if held {
-                            break;
-                        }
+                }
+                Page::Loaded(_) => {
+                    let held = self
+                        .run_entries
+                        .get(slot)
+                        .is_some_and(|held| held.contains_key(owner));
+                    if held {
+                        return None;
                     }
                 }
             }
         }
-        cold.into_iter().collect()
+        None
+    }
+
+    pub(crate) fn run_sought(
+        &mut self,
+        slot: u64,
+        first: &str,
+        records: Vec<Record>,
+        sought: &[String],
+    ) -> Result<(), StoreError> {
+        if !self.blob_runs() {
+            return self.run_paged(slot, first, records);
+        }
+        let Some(run) = self.runs.get(&slot) else {
+            return Ok(());
+        };
+        if !matches!(run.pages.get(first), Some(Page::Cold(_))) {
+            return Ok(());
+        }
+        let end = run
+            .pages
+            .range::<str, _>((Bound::Excluded(first), Bound::Unbounded))
+            .next()
+            .map(|(next, _)| next.clone());
+        let mut found = Vec::with_capacity(sought.len());
+        for record in &records {
+            let (Record::Owner { owner, .. } | Record::Gone { owner, .. }) = record else {
+                continue;
+            };
+            if !sought.contains(owner) {
+                continue;
+            }
+            match run_owner(slot, first, end.as_deref(), record.clone())? {
+                (owner, Indexed::Entry(entry)) => found.push((owner, entry)),
+                (_, Indexed::Gone { .. }) => return self.run_paged(slot, first, records),
+            }
+        }
+        if found.len() < sought.len() {
+            return self.run_paged(slot, first, records);
+        }
+        drop(records);
+        for (owner, entry) in found {
+            self.settled(&owner, Some(entry), false)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn cold_run_range(&self, low: &str, high: &str) -> Vec<(u64, String, Section)> {
         let mut cold = BTreeSet::new();
+        if self.blob_runs() {
+            return Vec::new();
+        }
         for (slot, run) in &self.runs {
             let below = run
                 .pages
@@ -1860,6 +2106,17 @@ impl Fold {
                 matches!(self.owners.get(*owner), None | Some(Owner::Waiting { .. }))
             }),
         )
+    }
+
+    pub(crate) fn record_run_owners<'a>(&self, records: &'a [Record]) -> Vec<&'a str> {
+        if self.runs.is_empty() {
+            return Vec::new();
+        }
+        records
+            .iter()
+            .filter_map(owner_of)
+            .filter(|owner| matches!(self.owners.get(*owner), None | Some(Owner::Waiting { .. })))
+            .collect()
     }
 
     pub(crate) fn all_cold_run_pages(&self) -> Vec<(u64, String, Section)> {
@@ -1891,17 +2148,34 @@ impl Fold {
             .range::<str, _>((Bound::Excluded(first), Bound::Unbounded))
             .next()
             .map(|(next, _)| next.clone());
+        let mut filters = Vec::new();
         for record in records {
-            let Record::Index {
-                first: page,
-                row,
-                rows,
-                shared: 0,
-            } = record
-            else {
-                return Err(invalid(format!(
-                    "run {slot} chunk {first} holds a record that is not an index page"
-                )));
+            let (page, row, rows) = match record {
+                Record::Index {
+                    first: page,
+                    row,
+                    rows,
+                    shared: 0,
+                } => (page, row, rows),
+                Record::RunPage {
+                    first: page,
+                    row,
+                    rows,
+                    prints,
+                } => {
+                    let Some(prints) = printed(&prints) else {
+                        return Err(invalid(format!(
+                            "run {slot} chunk {first} lists page {page} with unreadable prints"
+                        )));
+                    };
+                    filters.push((row, prints));
+                    (page, row, rows)
+                }
+                _ => {
+                    return Err(invalid(format!(
+                        "run {slot} chunk {first} holds a record that is not an index page"
+                    )));
+                }
             };
             if page.as_str() < first || end.as_ref().is_some_and(|end| page >= *end) {
                 return Err(invalid(format!(
@@ -1912,6 +2186,7 @@ impl Fold {
         }
         run.chunks.insert(first.to_owned(), Page::Loaded(section));
         drop(end);
+        self.filters.extend(filters);
         self.settle_range("", None)
     }
 
@@ -1947,40 +2222,7 @@ impl Fold {
         self.filters.remove(&section.row);
         let held = self.run_entries.entry(slot).or_default();
         for record in records {
-            let (owner, indexed) = match record {
-                Record::Owner {
-                    checkpoint,
-                    full,
-                    legacy,
-                    owner,
-                    sections,
-                    written,
-                } => (
-                    owner,
-                    Indexed::Entry(Entry {
-                        checkpoint,
-                        full,
-                        legacy,
-                        sections: sections
-                            .into_iter()
-                            .map(|(row, rows)| Section { row, rows })
-                            .collect(),
-                        written,
-                        run: slot,
-                    }),
-                ),
-                Record::Gone { owner, base } => (owner, Indexed::Gone { base }),
-                _ => {
-                    return Err(invalid(format!(
-                        "run {slot} page {first} holds a record that is not an owner"
-                    )));
-                }
-            };
-            if owner.as_str() < first || end.as_ref().is_some_and(|end| owner >= *end) {
-                return Err(invalid(format!(
-                    "run {slot} page {first} holds owner {owner} outside its range"
-                )));
-            }
+            let (owner, indexed) = run_owner(slot, first, end.as_deref(), record)?;
             held.insert(owner, indexed);
         }
         self.settle_range(first, end.as_deref())
@@ -2026,6 +2268,7 @@ impl Fold {
                 Record::Run {
                     slot: listed,
                     entries,
+                    blobs,
                 } => {
                     if slot.is_some_and(|last| last >= listed) {
                         return Err(invalid(format!(
@@ -2038,6 +2281,7 @@ impl Fold {
                         listed,
                         IndexRun {
                             entries,
+                            blobs,
                             ..IndexRun::default()
                         },
                     );
@@ -2136,13 +2380,16 @@ impl Fold {
         let mut pages = BTreeMap::new();
         for (owner, state) in &self.owners {
             if matches!(state, Owner::Warm { delta, .. } if !delta.is_empty())
+                && !self.routed(owner)
                 && let Some((first, Page::Cold(section))) = self.page_of(owner)
             {
                 pages.insert(first.clone(), *section);
             }
         }
         for owner in self.unindexed() {
-            if let Some((first, Page::Cold(section))) = self.page_of(owner) {
+            if !self.routed(owner)
+                && let Some((first, Page::Cold(section))) = self.page_of(owner)
+            {
                 pages.insert(first.clone(), *section);
             }
         }
@@ -2657,6 +2904,17 @@ impl Fold {
     }
 
     fn evict_runs(&mut self) {
+        if self.blob_runs() {
+            let sealed = self
+                .owners
+                .iter()
+                .filter(|(owner, state)| self.sealed_owner(owner, state))
+                .map(|(owner, _)| owner.clone())
+                .collect::<Vec<_>>();
+            for owner in sealed {
+                self.owners.remove(&owner);
+            }
+        }
         let mut idle = Vec::new();
         for (slot, run) in &self.runs {
             let Some(held) = self.run_entries.get(slot) else {
@@ -2706,6 +2964,29 @@ impl Fold {
                 run.pages.insert(first, Page::Cold(section));
             }
         }
+    }
+
+    fn sealed_owner(&self, owner: &str, state: &Owner) -> bool {
+        matches!(state, Owner::Cold { entry, pending } if pending.is_empty() && !entry.legacy && !entry.sections.is_empty() && self.run_printed(entry.run, owner))
+    }
+
+    fn run_printed(&self, slot: u64, owner: &str) -> bool {
+        if slot == 0 || !blob_key(owner) {
+            return false;
+        }
+        let Some(run) = self.runs.get(&slot) else {
+            return false;
+        };
+        let Some((_, Page::Cold(section))) = run
+            .pages
+            .range::<str, _>((Bound::Unbounded, Bound::Included(owner)))
+            .next_back()
+        else {
+            return false;
+        };
+        self.filters
+            .get(&section.row)
+            .is_some_and(|filter| filter.binary_search(&key_hash(owner)).is_ok())
     }
 
     fn placed_owner(&self, state: &Owner) -> bool {
@@ -2834,6 +3115,7 @@ impl Fold {
             .writes()
             .into_iter()
             .chain(unindexed)
+            .filter(|owner| !self.routed(owner))
             .filter_map(|owner| self.page_of(owner).map(|(first, _)| first))
             .chain(shelved)
             .collect::<BTreeSet<_>>();
@@ -2989,11 +3271,13 @@ impl Fold {
             }
         }
         let runs = self.runs_writing();
+        let blobs = self.blob_runs();
         let unreached = written
             .keys()
             .filter(|_| !runs)
             .map(String::as_str)
             .chain(self.unindexed().map(String::as_str))
+            .filter(|owner| !self.routed(owner))
             .find_map(|owner| self.cold_interior(owner));
         if let Some((first, _)) = unreached {
             return Err(invalid(format!(
@@ -3014,6 +3298,7 @@ impl Fold {
                 .filter(|(owner, entry)| entry.as_ref() != self.entry(owner))
                 .map(|(owner, _)| owner)
                 .chain(self.unindexed())
+                .filter(|owner| !self.routed(owner))
                 .filter_map(|owner| self.page_of(owner).map(|(first, _)| first.clone()))
                 .collect()
         };
@@ -3033,14 +3318,45 @@ impl Fold {
                 None => {}
             }
             let mut records = Vec::new();
-            for (owner, state) in self.owners.range::<str, _>((
+            let range = (
                 Bound::Included(first.as_str()),
                 end.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-            )) {
-                let entry = match (written.get(owner), state) {
-                    (Some(entry), _) => entry.as_ref(),
-                    (None, Owner::Cold { entry, .. } | Owner::Warm { entry, .. }) => Some(entry),
-                    (None, Owner::Waiting { .. }) => {
+            );
+            let mut held = self
+                .base_held
+                .range::<str, _>(range)
+                .filter(|_| blobs)
+                .filter(|(owner, _)| !self.owners.contains_key(*owner))
+                .peekable();
+            let owned = self
+                .owners
+                .range::<str, _>(range)
+                .map(|(owner, state)| (owner, Some(state)));
+            let mut listed = Vec::new();
+            for (owner, state) in owned {
+                while let Some((before, entry)) = held.next_if(|(before, _)| *before < owner) {
+                    listed.push((before, None, Some(entry)));
+                }
+                listed.push((owner, state, None));
+            }
+            listed.extend(held.map(|(owner, entry)| (owner, None, Some(entry))));
+            for (owner, state, held) in listed {
+                if state.is_some() && self.routed(owner) && !self.base_held.contains_key(owner) {
+                    continue;
+                }
+                let entry = match (written.get(owner), state, held) {
+                    (Some(entry), _, _) => entry.as_ref(),
+                    (None, _, Some(entry)) => Some(entry),
+                    (None, Some(Owner::Cold { entry, .. } | Owner::Warm { entry, .. }), None) => {
+                        Some(entry)
+                    }
+                    (None, Some(Owner::Waiting { .. }), None) if blobs => {
+                        match self.base_held.get(owner) {
+                            Some(entry) => Some(entry),
+                            None => continue,
+                        }
+                    }
+                    (None, _, None) => {
                         return Err(invalid(format!(
                             "owner {owner} waits for index page {first}, which a snapshot rewrites"
                         )));
@@ -4569,6 +4885,11 @@ impl Fold {
                     .chain(self.interiors.values())
                     .chain(self.leaves.values())
                     .chain(self.root.iter())
+                    .chain(
+                        self.runs
+                            .values()
+                            .flat_map(|run| run.chunks.values().chain(run.pages.values())),
+                    )
                     .map(|page| page.section())
                     .map(|section| section.row..section.row + section.rows),
             )
@@ -6472,7 +6793,7 @@ impl Fold {
                     "run {slot} is listed outside an index root"
                 )));
             }
-            Record::RunChunk { first, .. } => {
+            Record::RunChunk { first, .. } | Record::RunPage { first, .. } => {
                 return Err(invalid(format!(
                     "run chunk {first} is listed outside an index root"
                 )));

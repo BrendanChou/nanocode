@@ -666,6 +666,25 @@ pub(crate) fn defaults_released(rng: &mut Rng, world: &World) {
     unreleased();
 }
 
+pub(crate) fn run_blob_runs(rng: &mut Rng, world: &World) {
+    blob_runs(true);
+    run(rng, world);
+    blob_runs(false);
+}
+
+pub(crate) fn defaults_blob_runs(rng: &mut Rng, world: &World) {
+    blob_runs(true);
+    defaults(rng, world);
+    blob_runs(false);
+}
+
+fn blob_runs(released: bool) {
+    nanocode_turnlog::sim::release_paged_root(released);
+    nanocode_turnlog::sim::release_paged_blobs(released);
+    nanocode_turnlog::sim::release_compaction(released);
+    nanocode_turnlog::sim::release_blob_runs(released);
+}
+
 fn released() {
     nanocode_turnlog::sim::release_paged_root(true);
     nanocode_turnlog::sim::release_paged_blobs(true);
