@@ -6,7 +6,6 @@ mod delegates;
 mod gate_log;
 mod handoff;
 mod log_common;
-mod one_log;
 mod remote;
 mod router;
 pub use router::sim as router_sim;
@@ -22,10 +21,6 @@ pub use handoff::{
     Base, Missing, ResumeError, Settled, Unresumable, base_checkpoint, settle_pending,
 };
 pub use log_common::{Exported, Fire, Heard, Imported, WakeError};
-pub use one_log::{
-    ChildScope, OneLog, OneLogJournals, OneLogOver, OneLogStore,
-    Policy, ServedStore, child_scope, facts_sim, import_sim,
-};
 pub use remote::{ChildHost, ChildSpec, ChildToolCall, ChildTurn, RemoteChildren};
 pub use router::{
     CheckpointFormats, Harness, HarnessBuilder, HarnessRequest, NoFormats, session_store,

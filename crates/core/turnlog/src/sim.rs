@@ -196,15 +196,6 @@ pub(crate) fn accumulated() -> bool {
     ACCUMULATED.get()
 }
 
-#[must_use]
-pub fn stored_key_sections_max(fold: &crate::Fold) -> usize {
-    fold.stored_key_sections_max()
-}
-
-#[must_use]
-pub fn owner_sections_max(fold: &crate::Fold) -> usize {
-    fold.owner_sections_max()
-}
 
 pub fn release_layouts(released: bool) {
     RELEASED.set(released);
@@ -231,51 +222,6 @@ pub fn release_paged_root(released: bool) {
         released,
         "a seed's thread holds the paged root it released"
     );
-}
-
-#[must_use]
-pub fn root_bytes(stored: &[(u64, String)]) -> u64 {
-    let Some(start) = stored
-        .iter()
-        .rposition(|(_, body)| body.starts_with(crate::codec::SNAPSHOT))
-    else {
-        return 0;
-    };
-    let end = stored[start + 1..]
-        .iter()
-        .take_while(|(_, body)| body.starts_with(crate::codec::PART))
-        .count()
-        + start
-        + 1;
-    let records = |rows: &[(u64, String)]| {
-        crate::rows(rows)
-            .unwrap_or_else(|error| panic!("a turn log row does not decode: {error}"))
-            .iter()
-            .flat_map(|row| {
-                row.records()
-                    .unwrap_or_else(|error| panic!("a turn log row does not decode: {error}"))
-            })
-            .collect::<Vec<_>>()
-    };
-    let Some((row, rows)) =
-        records(&stored[start..end])
-            .into_iter()
-            .find_map(|record| match record {
-                crate::Record::Root { row, rows } => Some((row, rows)),
-                _ => None,
-            })
-    else {
-        return 0;
-    };
-    let root = stored
-        .iter()
-        .filter(|(seq, _)| (row..row + rows).contains(seq))
-        .cloned()
-        .collect::<Vec<_>>();
-    records(&root)
-        .iter()
-        .map(|record| serde_json::to_string(record).map_or(0, |line| line.len() as u64 + 1))
-        .sum()
 }
 
 pub fn release_segment_ends(released: bool) {
@@ -502,46 +448,6 @@ pub(crate) fn interior_pages() -> Option<usize> {
     INTERIOR_PAGES.get()
 }
 
-pub(crate) fn released(layout: crate::Layout) -> bool {
-    assert!(
-        crate::Layout::ALL.contains(&layout),
-        "a released layout is registered"
-    );
-    match layout {
-        crate::Layout::ChildScopes => RELEASED.get(),
-        crate::Layout::Compacted => COMPACTING.get(),
-        crate::Layout::SegmentEnds => ENDING.get(),
-        crate::Layout::PagedRoot => PAGING.get(),
-        crate::Layout::FinishedIndex => INDEXING.get(),
-        crate::Layout::PagedBlobs => BLOBBING.get(),
-        crate::Layout::ResponseParts => RESPONDING.get(),
-        crate::Layout::ModelOutRefs => REFERRING.get(),
-        crate::Layout::IndexRuns => RUNNING.get(),
-        crate::Layout::FactRows => FACT_ROWS.get(),
-        crate::Layout::BlobRuns => BLOB_RUNS.get(),
-    }
-}
-
-pub async fn open(
-    host: std::sync::Arc<dyn crate::LogHost>,
-    scope: impl Into<std::sync::Arc<str>>,
-) -> Result<crate::TurnLog, nanocode_durability_core::StoreError> {
-    crate::TurnLog::open(host, scope).await
-}
-
-pub async fn follow(
-    host: std::sync::Arc<dyn crate::LogHost>,
-    scope: impl Into<std::sync::Arc<str>>,
-) -> Result<crate::Follower, nanocode_durability_core::StoreError> {
-    crate::TurnLog::follow(host, scope).await
-}
-
-pub async fn claim(
-    follower: crate::Follower,
-) -> Result<crate::TurnLog, nanocode_durability_core::StoreError> {
-    follower.claim().await
-}
-
 pub struct Placement {
     pub restart: bool,
     pub lines: Vec<Vec<u8>>,
@@ -614,4 +520,24 @@ pub fn linked_matches(placements: &[Placement]) -> Result<u64, String> {
 #[must_use]
 pub fn stamped(stamp: crate::Stamp, body: &str) -> String {
     crate::formats::stamp_row(stamp, body)
+}
+
+pub(crate) fn released(layout: crate::Layout) -> bool {
+    assert!(
+        crate::Layout::ALL.contains(&layout),
+        "a released layout is registered"
+    );
+    match layout {
+        crate::Layout::ChildScopes => RELEASED.get(),
+        crate::Layout::Compacted => COMPACTING.get(),
+        crate::Layout::SegmentEnds => ENDING.get(),
+        crate::Layout::PagedRoot => PAGING.get(),
+        crate::Layout::FinishedIndex => INDEXING.get(),
+        crate::Layout::PagedBlobs => BLOBBING.get(),
+        crate::Layout::ResponseParts => RESPONDING.get(),
+        crate::Layout::ModelOutRefs => REFERRING.get(),
+        crate::Layout::IndexRuns => RUNNING.get(),
+        crate::Layout::FactRows => FACT_ROWS.get(),
+        crate::Layout::BlobRuns => BLOB_RUNS.get(),
+    }
 }

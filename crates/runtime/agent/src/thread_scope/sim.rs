@@ -1,7 +1,6 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
-pub use crate::one_log::legacy::{claim, open};
 
 thread_local! {
     static INDEXED: Cell<bool> = const { Cell::new(false) };
@@ -216,66 +215,6 @@ impl Mutation {
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
 static SEALED_CLAIMS: AtomicU64 = AtomicU64::new(0);
 
-pub async fn claimed(log: &crate::one_log::OneLog) -> Result<(), crate::durability::StoreError> {
-    crate::one_log::legacy::claimed(log).await
-}
-
-pub async fn record_child(
-    log: &crate::one_log::OneLog,
-    state: &str,
-) -> Result<(), crate::durability::StoreError> {
-    crate::one_log::legacy::recorded_child(log, state).await
-}
-
-pub async fn held(log: &crate::one_log::OneLog, held: std::time::Duration) {
-    crate::one_log::legacy::held(log, held).await;
-}
-
-#[must_use]
-pub fn serves(log: &crate::one_log::OneLog) -> bool {
-    log.serves()
-}
-
-#[must_use]
-pub fn kept_plain_bytes(log: &crate::one_log::OneLog) -> u64 {
-    log.kept_plain_bytes()
-}
-
-pub async fn kept_rows(log: &crate::one_log::OneLog) -> (usize, usize) {
-    log.kept_rows().await
-}
-
-pub async fn folded_bytes(log: &crate::one_log::OneLog) -> usize {
-    log.folded_bytes().await
-}
-
-pub async fn cached_rows_bytes(log: &crate::one_log::OneLog) -> usize {
-    log.cached_rows_bytes().await
-}
-
-#[must_use]
-pub fn reads_released(log: &crate::one_log::OneLog) -> u64 {
-    log.reads_released()
-}
-
-#[must_use]
-pub fn child_reads_released(log: &crate::one_log::OneLog, state: &str) -> Option<u64> {
-    log.opened_child(state).map(|child| child.reads_released())
-}
-
-#[must_use]
-pub fn memory_budget(log: &crate::one_log::OneLog) -> Option<nanocode_sync::Budget> {
-    log.memory_budget()
-}
-
-#[must_use]
-pub fn child_memory_budget(
-    log: &crate::one_log::OneLog,
-    state: &str,
-) -> Option<nanocode_sync::Budget> {
-    log.opened_child(state)
-        .and_then(|child| child.memory_budget())
-}
 
 pub(crate) fn claim_landed(sealed: bool) {
     if sealed {

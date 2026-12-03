@@ -21,7 +21,6 @@ use crate::{
         },
     },
     log_common::{Finished, Lifecycle, fact_outcome, logged, outcome, raw, record_of},
-    one_log::Handles,
     session_log::{
         LogEntry, LogPage, LoggedEvent, Started, Submission, Submitted, TurnRecord, TurnState, now,
         submission_digest,
@@ -842,7 +841,6 @@ pub struct ThreadLogs {
     policy: ThreadPolicy,
     fold: Arc<ThreadFold>,
     paths: Option<Arc<dyn ThreadPaths>>,
-    handles: Arc<Handles>,
 }
 
 impl ThreadLogs {
@@ -860,22 +858,6 @@ impl ThreadLogs {
             "a probe reads at least a claim's tail per call"
         );
         let scopes = Scopes::new(wiring);
-        let handles: Arc<Handles> = Arc::default();
-        let (fencing, unfencing) = (Arc::clone(&handles), Arc::clone(&handles));
-        scopes.fence_adoptions(Some(AdoptionFence {
-            fence: Arc::new(
-                move |scope: Arc<str>| -> StoreFuture<'static, Result<(), StoreError>> {
-                    let handles = Arc::clone(&fencing);
-                    Box::pin(async move {
-                        if sim::mutated(sim::Mutation::AdoptionLeavesOldWriters) {
-                            return Ok(());
-                        }
-                        handles.fence(&scope).await
-                    })
-                },
-            ),
-            unfence: Arc::new(move |scope: &str| unfencing.unfence(scope)),
-        }));
         Self {
             history: scopes.history(),
             probe_rows,
@@ -883,7 +865,6 @@ impl ThreadLogs {
             fold,
             paths: None,
             scopes,
-            handles,
         }
     }
 
@@ -916,10 +897,6 @@ impl ThreadLogs {
     #[must_use]
     pub const fn scopes(&self) -> &Scopes<ThreadFold> {
         &self.scopes
-    }
-
-    pub(crate) const fn handles(&self) -> &Arc<Handles> {
-        &self.handles
     }
 
     pub async fn get(&self, thread: &str) -> Result<ThreadLog, ScopeError> {

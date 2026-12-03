@@ -29,7 +29,6 @@ nanocode-platform.workspace = true
 nanocode-python.workspace = true
 nanocode-shell.workspace = true
 nanocode-store-jsonl.workspace = true
-nanocode-store-sqlite.workspace = true
 nanocode-sync.workspace = true
 nanocode-tool-runtime.workspace = true
 nanocode-workspace.workspace = true

@@ -1,34 +1,24 @@
-pub mod adopt;
 mod bound;
 mod codec;
 mod effect;
 #[cfg(not(target_family = "wasm"))]
 mod file;
-mod fold;
 mod formats;
+mod fold;
 mod hold;
 mod host;
 mod image;
 mod layouts;
-pub mod legacy;
-pub mod parted;
 mod patch;
 mod record;
 pub mod sim;
+pub mod parted;
 mod stamps;
 mod wake;
 mod wake_index;
-mod writer;
 
 pub use codec::{extensible, standalone, standalone_plain, standalone_row};
 pub use effect::{EffectClass, Effects};
-pub use fold::{
-    BLOB_PAGE_PREFIX, BLOB_PAGE_ROWS, CachedAt, CachedFold, Checkpoint, Event, FLOOR_KEY,
-    FOLD_SNAPSHOT_KEY, Floor, Fold, OpenCall, Phase, Pinned, RESIDENT_RUN_ENTRIES, RETIRED_KEY,
-    RETIRED_PAGE_PREFIX, RETIRED_PAGES_KEY, RETIRED_RUN_KEY, Recovered, Response, Retired, Retry,
-    SEGMENT_PAGE_PREFIX, SEGMENT_PAGES_KEY, Segment, Turn, cache_key, input_digest, internal_host,
-    tag,
-};
 pub use formats::{Encoder, Format, FormatError, Formats, Release, Stamp};
 pub use hold::{Answer, Answered, HeldCall, Hold, HoldError, Resumption};
 pub use host::{
@@ -46,7 +36,11 @@ pub use stamps::{Landed, Stamps, tagged_row};
 pub use wake::{ArmedWake, Trigger, Unfit, Wake, Wakes, sim as wake_sim};
 pub use wake_index::{Statements, WakeIndex, WakeRider, WakeSummary};
 pub const CHAIN_WINDOW_BYTES: usize = codec::WINDOW;
-pub use writer::{
-    CacheRead, EVENT_GAP, FIRST_ROW, FactBlobs, FactsRead, Follower, LEGACY_OPEN_RETRIES, Point,
-    Row, SNAPSHOT_RATIO, Stats, TurnLog, Writing, rows,
+pub const SNAPSHOT_RATIO: usize = 2;
+pub use fold::{
+    BLOB_PAGE_PREFIX, BLOB_PAGE_ROWS, CachedAt, CachedFold, Checkpoint, Event, FLOOR_KEY,
+    FOLD_SNAPSHOT_KEY, Floor, Fold, OpenCall, Phase, Pinned, RESIDENT_RUN_ENTRIES, RETIRED_KEY,
+    RETIRED_PAGE_PREFIX, RETIRED_PAGES_KEY, RETIRED_RUN_KEY, Recovered, Response, Retired, Retry,
+    SEGMENT_PAGE_PREFIX, SEGMENT_PAGES_KEY, Segment, Turn, cache_key, input_digest, internal_host,
+    tag,
 };

@@ -422,33 +422,9 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> LegacyMigrator for PgLegacyMigrato
         session_id: &'a str,
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
-            let migrated = SqlLog::check(&*self.host).await?;
-            let log_host: Arc<dyn nanocode_turnlog::LogHost> =
-                Arc::new(SqlLog::new(Arc::clone(&self.host), &migrated));
-            let (facts, blobs) =
-                nanocode_turnlog::legacy::migration_facts(log_host, session_id).await?;
-            if facts.is_empty() {
-                return Ok(());
-            }
-            let source_turns = facts
-                .iter()
-                .filter(|(_, f)| matches!(f, Fact::Marker(Marker::Status { .. })))
-                .count() as u64;
-            let source_inputs = facts
-                .iter()
-                .filter(|(_, f)| matches!(f, Fact::Input(_)))
-                .count() as u64;
-            let store: Arc<dyn GateStore + Send + Sync> =
-                Arc::new(SqlGates::log(Arc::clone(&self.host)).await?);
-            let tools: Arc<dyn Tools> = Arc::new(MigrationTools);
-            let result = migrate_facts(facts, blobs, store, session_id, tools).await?;
-            if result.gates == 0 {
-                return Err(StoreError::Backend(format!(
-                    "legacy migration of session {session_id} wrote 0 gate records from {} facts ({source_turns} turns, {source_inputs} inputs)",
-                    result.facts
-                )));
-            }
-            Ok(())
+            Err(StoreError::Backend(format!(
+                "turn-log migration removed: session {session_id} requires a build with the legacy writer"
+            )))
         })
     }
 }

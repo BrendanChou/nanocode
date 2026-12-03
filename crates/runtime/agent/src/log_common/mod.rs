@@ -249,9 +249,6 @@ pub(crate) struct FactScope {
 }
 
 pub(crate) fn in_scope(scope: &FactScope, held: Option<&str>, fact: &StoredFact) -> bool {
-    if crate::one_log::facts_sim::mutated(crate::one_log::facts_sim::Mutation::ScopeLeaks) {
-        return true;
-    }
     match held {
         Some(state) => state == scope.state,
         None => match fact {
