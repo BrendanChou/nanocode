@@ -126,9 +126,10 @@ pub enum Mutation {
     GeminiUndispatchedUnknown,
     GeminiCompactionSpliced,
     GeminiRoundSpliced,
+    ClaudePromptTwice,
 }
 
-pub const ALL: [Mutation; 19] = [
+pub const ALL: [Mutation; 20] = [
     Mutation::ReplyBeforeGate,
     Mutation::RedispatchOnResume,
     Mutation::RecoverSkipped,
@@ -148,6 +149,7 @@ pub const ALL: [Mutation; 19] = [
     Mutation::GeminiUndispatchedUnknown,
     Mutation::GeminiCompactionSpliced,
     Mutation::GeminiRoundSpliced,
+    Mutation::ClaudePromptTwice,
 ];
 
 impl Mutation {
@@ -165,6 +167,7 @@ impl Mutation {
             Self::GeminiUndispatchedUnknown => "runtime_gemini_undispatched_unknown",
             Self::GeminiCompactionSpliced => "runtime_gemini_compaction_spliced",
             Self::GeminiRoundSpliced => "runtime_gemini_round_spliced",
+            Self::ClaudePromptTwice => "runtime_claude_prompt_twice",
             Self::ReplyBeforeGate
             | Self::RedispatchOnResume
             | Self::RecoverSkipped
@@ -188,7 +191,9 @@ impl Mutation {
             }
             Self::CompactionIgnored | Self::CompactionFlushed | Self::AckSkipped => Invariant::D7,
             Self::SeenUnaged => Invariant::D8,
-            Self::GeminiPromptOpens | Self::GeminiPromptTwice => Invariant::D2,
+            Self::GeminiPromptOpens | Self::GeminiPromptTwice | Self::ClaudePromptTwice => {
+                Invariant::D2
+            }
             Self::GeminiUndispatchedUnknown => Invariant::D3,
             Self::GeminiCompactionSpliced => Invariant::D7,
             Self::GeminiRoundSpliced => Invariant::D6,
@@ -216,7 +221,8 @@ impl Mutation {
             | Self::GeminiPromptTwice
             | Self::GeminiUndispatchedUnknown
             | Self::GeminiCompactionSpliced
-            | Self::GeminiRoundSpliced => nanocode_gates::sim::Mutation::None,
+            | Self::GeminiRoundSpliced
+            | Self::ClaudePromptTwice => nanocode_gates::sim::Mutation::None,
         }
     }
 
@@ -227,6 +233,7 @@ impl Mutation {
             Self::ResumeForgetsUsage => nanocode::claude::sim::Mutation::ResumeForgetsUsage,
             Self::ReconcileIgnored => nanocode::claude::sim::Mutation::FactsReconcileIgnored,
             Self::FinalAnswerAsked => nanocode::claude::sim::Mutation::FinalAnswerAsked,
+            Self::ClaudePromptTwice => nanocode::claude::sim::Mutation::FactsAdmittedStale,
             Self::ReplyBeforeGate
             | Self::RedispatchOnResume
             | Self::RecoverSkipped
@@ -264,7 +271,8 @@ impl Mutation {
             | Self::GeminiPromptTwice
             | Self::GeminiUndispatchedUnknown
             | Self::GeminiCompactionSpliced
-            | Self::GeminiRoundSpliced => nanocode_durability::sim::Mutation::None,
+            | Self::GeminiRoundSpliced
+            | Self::ClaudePromptTwice => nanocode_durability::sim::Mutation::None,
         }
     }
 
@@ -946,7 +954,10 @@ fn judge_prompts(run: &mut Run, what: &str, gates: &[Vec<u8>], plan: &Plan) {
         if count > 1 {
             run.fail(
                 Invariant::D2,
-                format!("runtime: {what}'s gate log holds turn {turn}'s prompt {count} times"),
+                format!(
+                    "runtime: {what}'s {:?} gate log holds turn {turn}'s prompt {count} times",
+                    plan.backend
+                ),
             );
         }
     }
@@ -1103,9 +1114,7 @@ fn reference(
         },
         gates.iter().map(|gate| gate.len() as u64).sum(),
     );
-    if plan.backend == Backend::Gemini {
-        judge_prompts(run, "the crash-free run", &gates, plan);
-    }
+    judge_prompts(run, "the crash-free run", &gates, plan);
     if plan.backend == Backend::Gemini {
         judge_results(run, &gates, &plan.rounds);
     }
@@ -1658,9 +1667,7 @@ fn trial(
             epoch(seed, clock, collected(&memory.copied()))
         }),
     )?;
-    if plan.backend == Backend::Gemini {
-        judge_prompts(run, "the reopened run", &reopened, plan);
-    }
+    judge_prompts(run, "the reopened run", &reopened, plan);
     run.checked(Invariant::D4);
     if let Err(error) = stale_fenced(&memory) {
         run.fail(Invariant::D4, format!("runtime: {error}"));

@@ -2,7 +2,8 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 use nanocode_agent_core::{NanocodeError, Result};
 use nanocode_durability::facts::{
-    Decision, Fact, FactLog, Folded, Input, InputKind, OwnedFact, commit_fact, fold_facts,
+    Decision, Fact, FactLog, FoldError, Folded, Input, InputKind, OwnedFact, commit_fact_with,
+    fold_facts,
 };
 use nanocode_sync::{future, mpsc, oneshot};
 
@@ -39,6 +40,37 @@ fn raw(value: &impl serde::Serialize) -> Result<Box<serde_json::value::RawValue>
 
 fn stopped() -> NanocodeError {
     NanocodeError::InvalidRequest("the Claude fact log's owning task stopped".into())
+}
+
+fn decided(
+    facts_only: bool,
+    turn: &str,
+    decision: super::ClaudeDecision,
+) -> Result<OwnedFact<super::ClaudeDecision>> {
+    let session = match &decision {
+        super::ClaudeDecision::Rendering { .. } => true,
+        super::ClaudeDecision::Compacted { .. } => {
+            !crate::sim::mutated(crate::sim::Mutation::CompactionStaysHarness)
+        }
+        _ => false,
+    };
+    let fact = match (facts_only, &decision) {
+        (true, super::ClaudeDecision::Template { .. }) => {
+            return Err(NanocodeError::InvalidRequest(
+                "a facts-only Claude session renders from a rendering template".into(),
+            ));
+        }
+        (true, _) if !session => Fact::Input(Input {
+            turn: turn.to_owned(),
+            kind: InputKind::Harness,
+            value: raw(&decision)?,
+            metadata: raw(&())?,
+            hand: None,
+            first: None,
+        }),
+        _ => Fact::Decision(Decision::Backend(decision)),
+    };
+    Ok(fact)
 }
 
 async fn serve(mut owner: Owner, mut jobs: mpsc::UnboundedReceiver<Job>) {
@@ -92,10 +124,25 @@ impl Owner {
     }
 
     async fn commit(&mut self, fact: OwnedFact<super::ClaudeDecision>) -> Result<u64> {
+        let seq = self.commit_with(move |_| Ok(Some(fact))).await?;
+        seq.ok_or_else(|| {
+            NanocodeError::InvalidRequest("a Claude fact decided before its append".into())
+        })
+    }
+
+    async fn commit_with<D>(&mut self, decide: D) -> Result<Option<u64>>
+    where
+        D: FnOnce(
+                &ClaudeFold,
+            )
+                -> std::result::Result<Option<OwnedFact<super::ClaudeDecision>>, FoldError>
+            + Clone
+            + Send
+            + 'static,
+    {
         let folded = self.taken().await?;
         let at = folded.seq();
-        let again = fact.clone();
-        let refused = match commit_fact(&*self.log, folded, fact).await {
+        let refused = match commit_fact_with(&*self.log, folded, decide.clone()).await {
             Ok((folded, seq)) => {
                 self.folded = Some(folded);
                 return Ok(seq);
@@ -115,7 +162,7 @@ impl Owner {
             self.folded = Some(folded);
             return Err(store_error(refused));
         }
-        let (folded, seq) = commit_fact(&*self.log, folded, again)
+        let (folded, seq) = commit_fact_with(&*self.log, folded, decide)
             .await
             .map_err(store_error)?;
         self.folded = Some(folded);
@@ -161,30 +208,25 @@ impl ClaudeFacts {
     }
 
     pub(crate) async fn decide(&self, turn: &str, decision: super::ClaudeDecision) -> Result<u64> {
-        let session = match &decision {
-            super::ClaudeDecision::Rendering { .. } => true,
-            super::ClaudeDecision::Compacted { .. } => {
-                !crate::sim::mutated(crate::sim::Mutation::CompactionStaysHarness)
-            }
-            _ => false,
+        self.commit(decided(self.facts_only, turn, decision)?).await
+    }
+
+    pub(crate) async fn decide_with<D>(&self, turn: &str, decide: D) -> Result<Option<u64>>
+    where
+        D: FnOnce(&ClaudeFold) -> Result<Option<super::ClaudeDecision>> + Clone + Send + 'static,
+    {
+        let (facts_only, turn) = (self.facts_only, turn.to_owned());
+        let decide = move |fold: &ClaudeFold| {
+            decide(fold)
+                .and_then(|decision| {
+                    decision
+                        .map(|decision| decided(facts_only, &turn, decision))
+                        .transpose()
+                })
+                .map_err(|error| FoldError::Encode(error.to_string()))
         };
-        let fact = match (self.facts_only, &decision) {
-            (true, super::ClaudeDecision::Template { .. }) => {
-                return Err(NanocodeError::InvalidRequest(
-                    "a facts-only Claude session renders from a rendering template".into(),
-                ));
-            }
-            (true, _) if !session => Fact::Input(Input {
-                turn: turn.to_owned(),
-                kind: InputKind::Harness,
-                value: raw(&decision)?,
-                metadata: raw(&())?,
-                hand: None,
-                first: None,
-            }),
-            _ => Fact::Decision(Decision::Backend(decision)),
-        };
-        self.commit(fact).await
+        self.run(move |owner| Box::pin(owner.commit_with(decide)))
+            .await?
     }
 
     async fn run<R: Send + 'static>(

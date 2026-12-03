@@ -74,6 +74,26 @@ fn changed_runs(
     runs
 }
 
+fn admission(
+    queued: Option<(usize, std::ops::Range<usize>)>,
+    mut message: Message,
+) -> Result<ClaudeDecision> {
+    let Some((input, within)) = queued else {
+        return Ok(ClaudeDecision::Message(message));
+    };
+    let input = u32::try_from(input).map_err(|_| provider_error("queued inputs outgrow u32"))?;
+    let after = message.content.split_off(within.end);
+    message.content.truncate(within.start);
+    Ok(match (message.content.is_empty(), after.is_empty()) {
+        (true, true) => ClaudeDecision::Admitted { input },
+        _ => ClaudeDecision::Admit {
+            input,
+            before: message.content,
+            after,
+        },
+    })
+}
+
 fn result_of(id: &str) -> impl FnOnce(&ClaudeFold) -> Option<ContentBlock> + Send + 'static {
     let id = id.to_owned();
     move |fold| fold.result(&id).cloned()
@@ -244,6 +264,15 @@ impl State {
         if prefix == folded && !open {
             let admits = facts.facts_only();
             for message in live.into_iter().skip(prefix) {
+                if admits && !crate::sim::mutated(crate::sim::Mutation::FactsAdmittedStale) {
+                    let message = owned(message);
+                    facts
+                        .decide_with(turn, move |fold| {
+                            admission(fold.admits(&message), message).map(Some)
+                        })
+                        .await?;
+                    continue;
+                }
                 let (queued, message) = facts
                     .read(move |fold| {
                         let queued = match admits {
@@ -256,25 +285,9 @@ impl State {
                         (queued, message)
                     })
                     .await?;
-                let decision = match queued {
-                    Some((input, within)) => {
-                        let input = u32::try_from(input)
-                            .map_err(|_| provider_error("queued inputs outgrow u32"))?;
-                        let mut message = owned(message);
-                        let after = message.content.split_off(within.end);
-                        message.content.truncate(within.start);
-                        match (message.content.is_empty(), after.is_empty()) {
-                            (true, true) => ClaudeDecision::Admitted { input },
-                            _ => ClaudeDecision::Admit {
-                                input,
-                                before: message.content,
-                                after,
-                            },
-                        }
-                    }
-                    None => ClaudeDecision::Message(owned(message)),
-                };
-                facts.decide(turn, decision).await?;
+                facts
+                    .decide(turn, admission(queued, owned(message))?)
+                    .await?;
             }
             return Ok(());
         }
