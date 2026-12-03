@@ -61,6 +61,7 @@ mod log;
 mod log_query;
 mod longthread;
 mod machines;
+mod maxtokens;
 mod memory;
 mod migrated;
 mod model;

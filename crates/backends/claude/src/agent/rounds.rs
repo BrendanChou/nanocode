@@ -831,6 +831,7 @@ pub(super) fn run_rounds<'a>(
                 );
                 cursor.template.model = main;
             }
+            let prior_message_id = previous_message_id.clone();
             previous_message_id = Some(response.id.clone());
             add_usage(usage, &response.usage);
             if let Some(refreshed) = state.spent_aside() {
@@ -1365,6 +1366,23 @@ pub(super) fn run_rounds<'a>(
             }
             let exhausted = response.stop_reason == Some(StopReason::ModelContextWindowExceeded);
             let output_exhausted = response.stop_reason == Some(StopReason::MaxTokens);
+            let thinking_only_cut = output_exhausted
+                && !assistant_view.content.is_empty()
+                && assistant_view.content.iter().all(is_thinking);
+            if output_exhausted
+                && !crate::sim::mutated(crate::sim::Mutation::MaxTokensKeepsThinking)
+                && let Some(cut) = pending.last_mut()
+                && cut.role() == Role::Assistant
+                && (cut.view().content.is_empty() || cut.view().content.iter().any(is_thinking))
+            {
+                cut.make_mut()
+                    .content
+                    .retain(|block| !is_thinking(block));
+                if cut.view().content.is_empty() {
+                    pending.pop();
+                    previous_message_id = prior_message_id;
+                }
+            }
             if has_server_effects || exhausted || output_exhausted {
                 conversation.messages = pending.clone();
                 conversation.previous_message_id = previous_message_id.clone();
@@ -1390,12 +1408,17 @@ pub(super) fn run_rounds<'a>(
                     return Err(NanocodeError::TurnCancelled);
                 }
 
+                let continuation = if thinking_only_cut {
+                    THINKING_ONLY_OUTPUT_LIMIT_CONTINUATION
+                } else {
+                    OUTPUT_LIMIT_CONTINUATION
+                };
                 let empty_cut = response.usage.output_tokens <= 1;
                 if empty_cut
                     && state.omit_media_on_empty_cut
                     && (images::omit_images(&mut pending) | images::omit_documents(&mut pending))
                 {
-                    pending.push(Message::text(Role::User, OUTPUT_LIMIT_CONTINUATION).into());
+                    push_user_continuation(&mut pending, continuation);
                     conversation.messages = pending.clone();
                     cursor.index = index + 1;
                     state.retain_pending(&mut cursor, &pending);
@@ -1416,7 +1439,7 @@ pub(super) fn run_rounds<'a>(
                 if empty_cut {
                     images::omit_images(&mut pending);
                 }
-                pending.push(Message::text(Role::User, OUTPUT_LIMIT_CONTINUATION).into());
+                push_user_continuation(&mut pending, continuation);
 
                 conversation.messages = pending.clone();
                 cursor.index = index + 1;

@@ -4839,6 +4839,7 @@ const ATTRIBUTION: &str = "<system-reminder>\nAttribution for git commits and pu
 const REFUSAL_RECOVERY: &str = "Your response above was stopped by a safety classifier \u{2014} this is not a tool or API error. The rest of it was withheld, and tool calls in it that had not finished did not run. Do not produce that content again, even reworded.";
 const REFUSAL_CONTINUATION: &str = "Your previous response was also stopped by a safety classifier. Continue the task: do the parts of it that you can do, take a different approach where one exists, and state plainly any part that you will not do.";
 const OUTPUT_LIMIT_CONTINUATION: &str = "Output token limit hit. Resume directly \u{2014} no apology, no recap of what you were doing. Pick up mid-thought if that is where the cut happened. Break remaining work into smaller pieces.";
+const THINKING_ONLY_OUTPUT_LIMIT_CONTINUATION: &str = "Output token limit hit while you were still reasoning, before this response produced any text or tool call. That reasoning was not kept and is not part of this conversation, so there is nothing to resume. Continue from the conversation above: reason much more briefly and produce your answer or next tool call well within the output limit.";
 const TOKEN_BUDGET: u64 = crate::environment::TOKEN_BUDGET;
 const NO_VISIBLE_OUTPUT: &str = "[Your previous response had no visible output. Please continue and produce a user-visible response.]";
 const DEVELOPER_NOTICE_CLOSE: &str = "\n</system-reminder>";
@@ -4859,8 +4860,27 @@ fn is_output_limit_continuation(message: &Message) -> bool {
     message.role == Role::User
         && !message.content.is_empty()
         && message.content.iter().all(|block| {
-            matches!(block, ContentBlock::Text { text, .. } if text == OUTPUT_LIMIT_CONTINUATION)
+            matches!(
+                block,
+                ContentBlock::Text { text, .. }
+                    if text == OUTPUT_LIMIT_CONTINUATION
+                        || text == THINKING_ONLY_OUTPUT_LIMIT_CONTINUATION
+            )
         })
+}
+
+fn push_user_continuation(pending: &mut Vec<HistoryMessage>, text: &str) {
+    match pending
+        .iter_mut()
+        .rev()
+        .find(|message| message.role() != Role::System)
+    {
+        Some(message) if message.role() == Role::User => message
+            .make_mut()
+            .content
+            .push(ContentBlock::text(text)),
+        _ => pending.push(Message::text(Role::User, text).into()),
+    }
 }
 
 fn drop_cut_thinking(pending: &mut Vec<HistoryMessage>) {

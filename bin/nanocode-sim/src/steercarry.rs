@@ -96,10 +96,11 @@ pub enum CarryMutation {
     GatesCompactionBuffered,
     ClaudeFactsStaleFoldKept,
     CodexFactsStaleFoldKept,
+    ClaudeMaxTokensKeepsThinking,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 36] = [
+    const ALL: [Self; 37] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -136,6 +137,7 @@ impl CarryMutation {
         Self::GatesCompactionBuffered,
         Self::ClaudeFactsStaleFoldKept,
         Self::CodexFactsStaleFoldKept,
+        Self::ClaudeMaxTokensKeepsThinking,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -182,6 +184,7 @@ impl CarryMutation {
             Self::GatesCompactionBuffered => "gates_compaction_buffered",
             Self::ClaudeFactsStaleFoldKept => "claude_facts_stale_fold_kept",
             Self::CodexFactsStaleFoldKept => "codex_facts_stale_fold_kept",
+            Self::ClaudeMaxTokensKeepsThinking => "claude_max_tokens_keeps_thinking",
         }
     }
 
@@ -224,7 +227,8 @@ impl CarryMutation {
             | Self::GatesRebuildUnbased
             | Self::GatesCompactionBuffered
             | Self::ClaudeFactsStaleFoldKept
-            | Self::CodexFactsStaleFoldKept => nanocode_durability::sim::Mutation::None,
+            | Self::CodexFactsStaleFoldKept
+            | Self::ClaudeMaxTokensKeepsThinking => nanocode_durability::sim::Mutation::None,
         }
     }
 
@@ -252,6 +256,9 @@ impl CarryMutation {
             }
             Self::ClaudeFactsRedispatches => nanocode::claude::sim::Mutation::FactsRedispatches,
             Self::ClaudeFactsStaleFoldKept => nanocode::claude::sim::Mutation::FactsStaleFoldKept,
+            Self::ClaudeMaxTokensKeepsThinking => {
+                nanocode::claude::sim::Mutation::MaxTokensKeepsThinking
+            }
             _ => nanocode::claude::sim::Mutation::None,
         }
     }
@@ -860,7 +867,8 @@ async fn carry_turn(
         | CarryMutation::GatesRebuildUnbased
         | CarryMutation::GatesCompactionBuffered
         | CarryMutation::ClaudeFactsStaleFoldKept
-        | CarryMutation::CodexFactsStaleFoldKept => {
+        | CarryMutation::CodexFactsStaleFoldKept
+        | CarryMutation::ClaudeMaxTokensKeepsThinking => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
         }
         CarryMutation::IgnoresEarlierRead | CarryMutation::IgnoresPrunedReceipts => {
@@ -1883,6 +1891,17 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
         Ok((calls, read)) => {
             stats.model_calls += calls;
             digest = fnv(digest, format!("steer_read {calls} {read:016x}").as_bytes());
+        }
+        Err(error) => wrong.push(error),
+    }
+    stats.cases += 1;
+    nanocode::claude::sim::mutate(mutation.claude());
+    let maxtokens = crate::maxtokens::check(seed, &clock);
+    nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
+    match maxtokens {
+        Ok(calls) => {
+            stats.model_calls += calls;
+            digest = fnv(digest, format!("max_tokens_thinking {calls}").as_bytes());
         }
         Err(error) => wrong.push(error),
     }
