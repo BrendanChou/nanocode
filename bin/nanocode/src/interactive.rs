@@ -126,25 +126,21 @@ pub(super) fn list_sessions(
 ) -> nanocode_sync::future::BoxFuture<'static, Result<()>> {
     Box::pin(async move {
         let home = host::home_dir(args.home.as_deref())?;
-        let store = match host::GateFile::of(nanocode_agent_host::Sessions::from_env()?) {
-            Some(file) => {
-                let listing = host::open_gate_listing(&home, file, None).await?;
-                let model = match &args.session {
-                    Some(id) => listing
-                        .summary(id)
-                        .await?
-                        .map(|summary| summary.record.model),
-                    None => None,
-                };
-                match model {
-                    Some(model) => {
-                        drop(listing);
-                        host::open_gate_listing(&home, file, Some(&model)).await?
-                    }
-                    None => listing,
-                }
+        let file = host::GateFile::of(nanocode_agent_host::Sessions::from_env()?);
+        let listing = host::open_gate_listing(&home, file, None).await?;
+        let model = match &args.session {
+            Some(id) => listing
+                .summary(id)
+                .await?
+                .map(|summary| summary.record.model),
+            None => None,
+        };
+        let store = match model {
+            Some(model) => {
+                drop(listing);
+                host::open_gate_listing(&home, file, Some(&model)).await?
             }
-            None => host::open_store(&home).await?.0,
+            None => listing,
         };
         if let Some(id) = &args.session {
             let transcript = store.load(id).await?.into_transcript()?;

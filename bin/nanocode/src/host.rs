@@ -520,7 +520,6 @@ pub enum Subagents {
 pub struct HostConfig {
     pub workspace: PathBuf,
     pub store: Option<SessionStore>,
-    pub archiver: Option<nanocode_store_jsonl::JsonlArchiver>,
     pub gates: Option<nanocode_agent_host::GateLogs>,
     pub subagents: Subagents,
     pub runners: Vec<Runner>,
@@ -1159,27 +1158,6 @@ pub fn home_dir(explicit: Option<&Path>) -> Result<PathBuf> {
     Ok(home.nanocode_home().to_path_buf())
 }
 
-pub async fn open_store(
-    home: &Path,
-) -> Result<(SessionStore, nanocode_store_jsonl::JsonlArchiver)> {
-    let store =
-        nanocode::JsonlStore::open_home_in_background_with(home, nanocode::JsonlSync::Flush)?;
-    let archiver = store.archiver();
-    Ok((nanocode::session_store(store)?, archiver))
-}
-
-pub async fn open_headless_store(
-    home: &Path,
-) -> Result<(SessionStore, nanocode_store_jsonl::JsonlArchiver)> {
-    let store =
-        nanocode::JsonlStore::open_home_in_background_with(home, nanocode::JsonlSync::Flush)?;
-    let archiver = store.archiver();
-    Ok((
-        nanocode::session_store(store)?.with_deferred_start(),
-        archiver,
-    ))
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GateFile {
     Local,
@@ -1187,11 +1165,10 @@ pub enum GateFile {
 }
 
 impl GateFile {
-    pub const fn of(sessions: nanocode_agent_host::Sessions) -> Option<Self> {
+    pub const fn of(sessions: nanocode_agent_host::Sessions) -> Self {
         match sessions {
-            nanocode_agent_host::Sessions::Journal => None,
-            nanocode_agent_host::Sessions::Gates => Some(Self::Local),
-            nanocode_agent_host::Sessions::GatesSqlite => Some(Self::Sqlite),
+            nanocode_agent_host::Sessions::Gates => Self::Local,
+            nanocode_agent_host::Sessions::GatesSqlite => Self::Sqlite,
         }
     }
 }
@@ -1310,14 +1287,6 @@ async fn migrate_journal(
             | nanocode_agent_host::Migrated::Recorded
             | nanocode_agent_host::Migrated::Done => {}
         }
-    }
-    Ok(())
-}
-
-pub async fn archive(config: &HostConfig) -> Result<()> {
-    if let (Some(store), Some(archiver)) = (&config.store, &config.archiver) {
-        store.summarize(&archiver.written().await?).await?;
-        archiver.archive().await?;
     }
     Ok(())
 }

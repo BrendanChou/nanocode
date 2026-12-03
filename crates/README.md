@@ -82,7 +82,7 @@
 | `nanocode-computer` | The `computer` tool over macOS accessibility, Linux AT-SPI, cua-driver and MCP providers; the `cua_repl` tools and browser extension host |
 | `nanocode-chatgpt-extension` | Browser tabs through the official ChatGPT extension's native-messaging host |
 | `nanocode-sandbox` | Commands confined to read-only paths, one writable directory and an allowlisting egress proxy, optionally each in its own cgroup v2 group with CPU, memory, pids and io limits |
-| `nanocode-store-jsonl` | The append-only JSONL store, one file per session: the CLI's default |
+| `nanocode-store-jsonl` | The local gate file (`LocalGates`), one file per session: the CLI's and native hosts' default; and the JSONL journal's reader, kept to migrate old homes into it |
 | `nanocode-store-sqlite` | The native SQLite `Sql` host (one connection on an owning worker thread, WAL, `Synchronous::Full` or `Normal`, blob rows streamed to `SqlSink`) and `open(path, synchronous)`, the sole-writer gate log (`SqlGates::sole`) over it |
 | `nanocode-store-sql` | The Postgres `Sql` host (`PgSql` over `PgPool`, on its own wire client) and the `Zstd` page codec for `RowStore::packed` |
 | `nanocode-s3` | An S3 client for immutable content-addressed blobs: SigV4 signing, put-if-absent, ranged get, head, delete and presigned URLs |
@@ -92,7 +92,7 @@
 
 ## Durability
 
-Each backend implements `DurableAgentExt`, `DurableBackendRegistration` and a `CheckpointFormat` in its own `durability` module, and the composed runtime registers them on the store it is given. Native hosts default to `nanocode-store-jsonl` in the Nanocode home. `SqlStore`, `RowStore` and `SessionLog` run over any `Sql` host: `nanocode-store-sql` natively, a host's own SQL (Durable Objects, D1, libSQL, sqlite-wasm) on WASM. Memory is the WASM default and is not durable.
+Each backend implements `DurableAgentExt`, `DurableBackendRegistration` and a `CheckpointFormat` in its own `durability` module, and the composed runtime registers them on the store it is given. Native hosts default to the local gate file (`nanocode-store-jsonl`'s `LocalGates`) in the Nanocode home, which moves an old JSONL journal's sessions into it on first open. `SqlStore`, `RowStore` and `SessionLog` run over any `Sql` host: `nanocode-store-sql` natively, a host's own SQL (Durable Objects, D1, libSQL, sqlite-wasm) on WASM. Memory is the WASM default and is not durable.
 
 ## Composition
 

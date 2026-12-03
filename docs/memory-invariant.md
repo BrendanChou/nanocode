@@ -100,7 +100,7 @@ Backends (`BACKENDS`): `claude`, `codex`. Modes (`MODES`):
 | `restart` | The `log` session, restarted before turns `T/8`, `T/4`, `T/2` and `T` of `T + 1`: the runtime, session store and `OneLog` drop, and only the log host stays |
 | `log` | One live session over the turn log (`OneLog`, the host's legacy path) on a disk-backed log host with Cloudflare's row limit and the host's chain bound of one codec window (`CHAIN_WINDOW_BYTES`) |
 
-There is no unpaged mode: every runtime has a durable store (the default is a home JSONL store), and Claude durable policies always page messages.
+There is no unpaged mode: every runtime has a durable store (the default is the home's local gate file), and Claude durable policies always page messages.
 
 ## Adding a backend or a mode
 

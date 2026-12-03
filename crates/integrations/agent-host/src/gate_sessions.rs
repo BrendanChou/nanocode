@@ -7,6 +7,10 @@ use nanocode_turnlog::{EffectClass, Effects};
 
 pub const SESSIONS: &str = "NANOCODE_SESSIONS";
 
+pub const GATES: &str = "gates";
+
+pub const MIGRATED: &str = "gates.migrated";
+
 const RESENT_TURNS: u64 = 1;
 
 pub(crate) const POLICY: Policy = Policy {
@@ -19,36 +23,26 @@ pub(crate) const POLICY: Policy = Policy {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Sessions {
     #[default]
-    Journal,
     Gates,
     GatesSqlite,
 }
 
 impl Sessions {
-    #[must_use]
-    pub const fn gates(self) -> bool {
-        matches!(self, Self::Gates | Self::GatesSqlite)
-    }
-
     pub fn from_env() -> Result<Self, String> {
         let Some(value) = std::env::var_os(SESSIONS) else {
-            return Ok(Self::Journal);
+            return Ok(Self::Gates);
         };
         match value.to_str().map(str::trim) {
-            Some("jsonl") => Ok(Self::Journal),
             Some("gates") => Ok(Self::Gates),
             Some("gates-sqlite") => Ok(Self::GatesSqlite),
+            Some("jsonl") => Err(format!(
+                "{SESSIONS}=jsonl is gone: sessions live in the local gate file, and the first open moves a JSONL journal's sessions into it; unset {SESSIONS} or set gates or gates-sqlite"
+            )),
             _ => Err(format!(
-                "{SESSIONS} must be jsonl, gates or gates-sqlite, not {value:?}"
+                "{SESSIONS} must be gates or gates-sqlite, not {value:?}"
             )),
         }
     }
-}
-
-pub fn unserved(what: &str) -> String {
-    format!(
-        "{what} needs the JSONL journal, and {SESSIONS}=gates sessions keep only their gate log"
-    )
 }
 
 pub(crate) struct Builtin(pub(crate) Effects);

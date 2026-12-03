@@ -284,6 +284,8 @@ pub use nanocode_scope as scope;
 
 pub mod gates {
     pub use nanocode_agent::GateLog;
+    #[cfg(not(target_family = "wasm"))]
+    pub use nanocode_agent_host::{GateLogs, gate_sessions};
     #[cfg(not(nanocode_claude_only))]
     pub use nanocode_backend_antigravity::AntigravityExtract;
     pub use nanocode_backend_claude::durability::ClaudeExtract;
@@ -427,4 +429,4 @@ pub mod backend {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub use nanocode_store_jsonl::{CompactionStats, JsonlArchiver, JsonlStore, JsonlSync};
+pub use nanocode_store_jsonl::LocalGates;

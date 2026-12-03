@@ -7,7 +7,6 @@ use nanocode_agent::{Agent, AgentEvents, Model};
 use nanocode_backend_codex::client::{OpenAi, auth::OpenAiAuth, transport::ResponsesGateway};
 use nanocode_backend_codex::{Codex, CodexHarness};
 use nanocode_durability::{MemoryStore, SessionBrief, SessionStore};
-use nanocode_store_jsonl::{JsonlArchiver, JsonlStore};
 use nanocode_tool_runtime::{ToolExposure, Tools};
 use serde::Deserialize;
 
@@ -18,8 +17,8 @@ mod workspace;
 
 const PROMPT: &str = include_str!("../prompt.md");
 const DEFAULT_MODEL: &str = "luna";
-const GATES: &str = "gates.sqlite";
-const MIGRATED: &str = "gates.sqlite.migrated";
+const GATES_SQLITE: &str = "gates.sqlite";
+const MIGRATED_SQLITE: &str = "gates.sqlite.migrated";
 
 type Defaults = nanocode_agent_host::Defaults<CodexHarness, CodexHarness>;
 type Nanocode = nanocode_agent::Runtime<Defaults>;
@@ -83,7 +82,7 @@ fn args() -> Result<(Command, Config, Option<String>)> {
         ephemeral: false,
         opening: Opening::Fresh,
         workspace: None,
-        sessions: nanocode_agent_host::Sessions::Journal,
+        sessions: nanocode_agent_host::Sessions::Gates,
     };
     let mut prompt = None;
     if matches!(command, Command::Version | Command::Help) {
@@ -165,7 +164,6 @@ fn nanocode_runtime() -> Result<nanocode_executor::Runtime> {
 struct Lite {
     runtime: Nanocode,
     store: Option<SessionStore>,
-    archiver: Option<JsonlArchiver>,
     model: Model,
 }
 
@@ -190,19 +188,11 @@ impl Lite {
                 .image_generation(false)
                 .build()?,
         };
-        let (store, kept) = match (config.ephemeral, config.sessions) {
-            (true, _) => (None, Ok(None)),
-            (
-                false,
-                nanocode_agent_host::Sessions::Gates | nanocode_agent_host::Sessions::GatesSqlite,
-            ) => {
-                let (store, gates) = open_gates(&config.home).await?;
-                (Some(store), Err(gates))
-            }
-            (false, nanocode_agent_host::Sessions::Journal) => {
-                let (store, archiver) = open_store(&config.home).await?;
-                (Some(store), Ok(Some(archiver)))
-            }
+        let (store, gates) = if config.ephemeral {
+            (None, None)
+        } else {
+            let (store, gates) = open_gates(&config.home, config.sessions).await?;
+            (Some(store), Some(gates))
         };
         let builder = Nanocode::builder()
             .openai(openai)
@@ -214,15 +204,14 @@ impl Lite {
             Some(store) => builder.durability(store.clone()),
             None => builder.durability(MemoryStore::new()?),
         };
-        let builder = match &kept {
-            Err(gates) => builder.gate_turns(std::sync::Arc::clone(gates.facts())),
-            Ok(_) => builder,
+        let builder = match &gates {
+            Some(gates) => builder.gate_turns(std::sync::Arc::clone(gates.facts())),
+            None => builder,
         };
         let runtime = builder.build_async().await?;
         Ok(Self {
             runtime,
             store,
-            archiver: kept.unwrap_or_default(),
             model,
         })
     }
@@ -254,80 +243,58 @@ impl Lite {
 
     async fn shutdown(self) -> Result<()> {
         self.runtime.shutdown().await?;
-        if let (Some(store), Some(archiver)) = (&self.store, self.archiver) {
-            store.summarize(&archiver.written().await?).await?;
-            archiver.archive().await?;
-        }
         Ok(())
     }
 }
 
-async fn open_store(home: &std::path::Path) -> Result<(SessionStore, JsonlArchiver)> {
-    let store = JsonlStore::open_home_async(home).await?;
-    let archiver = store.archiver();
-    Ok((
-        nanocode_agent::session_store::<Defaults, _>(store)?,
-        archiver,
-    ))
-}
-
 async fn open_gates(
     home: &std::path::Path,
+    sessions: nanocode_agent_host::Sessions,
 ) -> Result<(SessionStore, nanocode_agent_host::GateLogs)> {
-    let extract = std::sync::Arc::new(nanocode_backend_codex::durability::CodexExtract::new(
-        false,
-        Vec::new(),
-    ));
-    std::fs::create_dir_all(home)?;
-    let gates: nanocode_gates::SharedGates = std::sync::Arc::new(
-        nanocode_store_sqlite::open(&home.join(GATES), nanocode_store_sqlite::Synchronous::Full)
-            .await?,
+    let extract: std::sync::Arc<dyn nanocode_gates::Extract> = std::sync::Arc::new(
+        nanocode_backend_codex::durability::CodexExtract::new(false, Vec::new()),
     );
-    migrate_journal(home, &gates).await?;
-    let (store, gates) = nanocode_agent_host::gate_sessions(gates, extract);
-    Ok((nanocode_agent::session_store::<Defaults, _>(store)?, gates))
-}
-
-fn codex_extract(
-    family: &nanocode_agent::HarnessFamily,
-) -> Option<std::sync::Arc<dyn nanocode_gates::Extract>> {
-    (*family == nanocode_agent::HarnessFamily::Codex).then(|| {
-        std::sync::Arc::new(nanocode_backend_codex::durability::CodexExtract::new(
-            false,
-            Vec::new(),
-        )) as std::sync::Arc<dyn nanocode_gates::Extract>
-    })
-}
-
-async fn migrate_journal(
-    home: &std::path::Path,
-    gates: &nanocode_gates::SharedGates,
-) -> Result<()> {
-    let migrated = nanocode_agent_host::migrate_journal(
-        home,
-        gates,
-        &home.join(MIGRATED),
-        &codex_extract,
-        &<Defaults as nanocode_agent::CheckpointFormats>::register_formats,
-    )
-    .await?;
-    let mut out = std::io::stderr().lock();
-    for (session, outcome) in &migrated {
-        match outcome {
-            nanocode_agent_host::Migrated::Unsupported(family) => writeln!(
-                out,
-                "nc-lite: kept session {session} on the JSONL journal: nc-lite keeps no gate log for {family}"
-            )?,
-            nanocode_agent_host::Migrated::Diverged => writeln!(
-                out,
-                "nc-lite: session {session} changed in the JSONL journal after it migrated; its gate log lacks the turns an older release added"
-            )?,
+    let (gates, marker): (nanocode_gates::SharedGates, _) = match sessions {
+        nanocode_agent_host::Sessions::Gates => (
+            std::sync::Arc::new(nanocode_store_jsonl::LocalGates::open(
+                &home.join(nanocode_agent_host::GATES),
+            )?),
+            home.join(nanocode_agent_host::MIGRATED),
+        ),
+        nanocode_agent_host::Sessions::GatesSqlite => {
+            std::fs::create_dir_all(home)?;
+            (
+                std::sync::Arc::new(
+                    nanocode_store_sqlite::open(
+                        &home.join(GATES_SQLITE),
+                        nanocode_store_sqlite::Synchronous::Full,
+                    )
+                    .await?,
+                ),
+                home.join(MIGRATED_SQLITE),
+            )
+        }
+    };
+    let codex = |family: &nanocode_agent::HarnessFamily| {
+        (*family == nanocode_agent::HarnessFamily::Codex).then(|| std::sync::Arc::clone(&extract))
+    };
+    let formats = |store: &SessionStore| {
+        <Defaults as nanocode_agent::CheckpointFormats>::register_formats(store)
+    };
+    for (session, outcome) in
+        nanocode_agent_host::migrate_journal(home, &gates, &marker, &codex, &formats).await?
+    {
+        if !matches!(
+            outcome,
             nanocode_agent_host::Migrated::Seeded
-            | nanocode_agent_host::Migrated::Recorded
-            | nanocode_agent_host::Migrated::Done => {}
+                | nanocode_agent_host::Migrated::Recorded
+                | nanocode_agent_host::Migrated::Done
+        ) {
+            eprintln!("nc-lite: kept session {session} on the JSONL journal: {outcome:?}");
         }
     }
-    Ok(())
+    let (store, gates) = nanocode_agent_host::gate_sessions(gates, extract);
+    Ok((nanocode_agent::session_store::<Defaults, _>(store)?, gates))
 }
 
 async fn workspace_sessions(store: &SessionStore) -> Result<Vec<SessionBrief>> {
@@ -338,13 +305,7 @@ async fn workspace_sessions(store: &SessionStore) -> Result<Vec<SessionBrief>> {
 }
 
 async fn sessions(config: &Config) -> Result<()> {
-    let (store, archiver) = match config.sessions.gates() {
-        true => (open_gates(&config.home).await?.0, None),
-        false => {
-            let (store, archiver) = open_store(&config.home).await?;
-            (store, Some(archiver))
-        }
-    };
+    let (store, _) = open_gates(&config.home, config.sessions).await?;
     let listed = workspace_sessions(&store).await?;
     let mut out = std::io::stdout().lock();
     for session in listed {
@@ -356,9 +317,6 @@ async fn sessions(config: &Config) -> Result<()> {
         )?;
     }
     drop(out);
-    if let Some(archiver) = archiver {
-        archiver.archive().await?;
-    }
     Ok(())
 }
 
