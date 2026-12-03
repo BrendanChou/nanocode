@@ -1363,6 +1363,291 @@ fn judge_facts_only(run: &mut Run, wire: &Wire, resumed: &str) {
     }
 }
 
+async fn gate_submit(process: &GateProcess) -> Result<(), String> {
+    process
+        .inbox
+        .log()
+        .submit(&Submission {
+            request_id: REQUEST.to_owned(),
+            prompt: Prompt::new(PROMPT),
+            hand: None,
+            metadata: serde_json::value::to_raw_value(&json!({})).expect("an empty object encodes"),
+        })
+        .await
+        .map(drop)
+        .map_err(|error| format!("submit: {error}"))
+}
+
+async fn gate_interrupted(process: &GateProcess, wire: &Wire) -> Result<(), String> {
+    let driven = process
+        .inbox
+        .drive(None)
+        .await
+        .map_err(|error| format!("drive: {error}"))?;
+    let Driven::Interrupted(id) = driven else {
+        let driven = match driven {
+            Driven::Finished(record) => format!("a {:?} request", record.state),
+            other => format!("{other:?}"),
+        };
+        return Err(format!("gatelog drive returned {driven} instead of Interrupted"));
+    };
+    if id != REQUEST {
+        return Err(format!("the drive interrupted {id} instead of {REQUEST}"));
+    }
+    let state = process
+        .inbox
+        .log()
+        .turn(REQUEST)
+        .await
+        .map(|record| record.map(|record| record.state))
+        .map_err(|error| format!("turn: {error}"))?;
+    if state != Some(TurnState::Running) {
+        return Err(format!("the host-interrupted request is {state:?} instead of running"));
+    }
+    pending_in_store(&process.store).await
+}
+
+async fn gate_finished(process: &GateProcess) -> Result<TurnRecord, String> {
+    for _ in 0..DRIVES_MAX {
+        match process
+            .inbox
+            .drive(None)
+            .await
+            .map_err(|error| format!("drive: {error}"))?
+        {
+            Driven::Finished(record) => return Ok(record),
+            Driven::Interrupted(_) => {
+                return Err("a drive after the pause was interrupted again".to_owned());
+            }
+            Driven::Idle | Driven::Busy | Driven::Resumed(_) | Driven::Waiting(_) => {
+                nanocode_platform::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+    Err(format!("the request did not finish in {DRIVES_MAX} drives"))
+}
+
+fn simulate_case_gatelog(seed: u64, case: Case) -> (Run, u64) {
+    if case.facts_only {
+        return (Run::default(), 0);
+    }
+    let clock = Clock::new();
+    crate::host::enter(seed, &clock);
+    let gates = Arc::new(MemoryGates::new());
+    let wire = Arc::new(Wire {
+        backend: case.backend,
+        delegated: case.delegated,
+        streamed: case.streamed,
+        script: Atom::new(case.script()),
+        failing: AtomicU64::new(case.failures),
+        paused: AtomicBool::new(false),
+        cut: AtomicBool::new(false),
+        sent: Atom::new(Vec::new()),
+        lookups: AtomicU64::new(0),
+        facts_only: false,
+        writes: Arc::default(),
+    });
+    let mut run = Run::default();
+    let mut record = None;
+    let mut interrupts = 0;
+    for number in 0..EPOCHS_MAX {
+        run.epochs += 1;
+        wire.paused.store(false, Ordering::Release);
+        if let Some(released_first) = case.released_first {
+            nanocode::claude::sim::release_formats(released_first == (number == 0));
+        }
+        let (ended, result) = epoch(
+            seed,
+            &clock,
+            &format!("host_interrupt_gatelog {case:?} {number}"),
+            async {
+                let mut process = open_gatelog(&gates, &wire).await?;
+                let mut pump = std::mem::replace(&mut process.pump, Box::pin(async {}));
+                pumped(&mut pump, async {
+                    if number == 0 {
+                        gate_submit(&process).await?;
+                    }
+                    let mut seen = 0;
+                    while interrupts + seen < case.interrupts() {
+                        gate_interrupted(&process, &wire).await?;
+                        seen += 1;
+                        if case.reopen {
+                            process
+                                .inbox
+                                .log()
+                                .flush()
+                                .await
+                                .map_err(|error| format!("flush: {error}"))?;
+                            return Ok((seen, None));
+                        }
+                    }
+                    gate_finished(&process).await.map(|record| (seen, Some(record)))
+                })
+                .await
+            },
+        );
+        match (ended, result) {
+            (Ended::Finished, Some(Ok((seen, finished)))) => {
+                interrupts += seen;
+                if let Some(finished) = finished {
+                    record = Some(finished);
+                    break;
+                }
+            }
+            (Ended::Finished, Some(Err(error))) => {
+                run.wrong.push(format!("epoch {number}: {error}"));
+                break;
+            }
+            (ended, _) => {
+                let steps = wire
+                    .sent
+                    .read(|sent| sent.iter().map(|(step, _)| *step).collect::<Vec<_>>());
+                run.wrong.push(format!(
+                    "epoch {number} ended {ended:?} without a result after {steps:?}"
+                ));
+                break;
+            }
+        }
+    }
+    nanocode::claude::sim::release_formats(false);
+    let sent = wire.sent.get();
+    let calls = sent.len() as u64;
+    if !run.wrong.is_empty() {
+        return (run, calls);
+    }
+    let Some(record) = record else {
+        run.wrong
+            .push(format!("the request was still open after {EPOCHS_MAX} epochs"));
+        return (run, calls);
+    };
+    if record.state != TurnState::Completed {
+        run.wrong.push(format!(
+            "the request resumed after the pause ended {:?}",
+            record.state
+        ));
+    }
+    let message = final_message(&record).unwrap_or_default();
+    if message != ANSWER {
+        run.wrong.push(format!(
+            "the request resumed after the pause answered {message:?}"
+        ));
+    }
+    let body = |step: Step| {
+        sent.iter()
+            .find(|(sent, _)| *sent == step)
+            .map(|(_, body)| body.as_str())
+            .unwrap_or_default()
+    };
+    let submits = sent.iter().filter(|(step, _)| *step == Step::Submit).count();
+    if case.delegated && submits != 1 {
+        run.wrong.push(format!(
+            "the interrupted child submitted its result {submits} times instead of once"
+        ));
+    }
+    if case.delegated && !body(Step::Answer).contains(FOUND) {
+        run.wrong
+            .push("the root answered without the interrupted child's result".to_owned());
+    }
+    let lookups = wire.lookups.load(Ordering::Acquire);
+    let expected = u64::from(case.tool_first);
+    if lookups != expected {
+        run.wrong.push(format!(
+            "the completed tool round ran {lookups} times instead of {expected}"
+        ));
+    }
+    let rerun = if case.delegated { Step::Submit } else { Step::Answer };
+    let (cut, resent) = (
+        case.backend.conversation(body(Step::Interrupt)),
+        case.backend.conversation(body(rerun)),
+    );
+    let recovered = |item: &Value| case.reopen && item.to_string().contains(UNKNOWN_OUTCOME);
+    if let Some(at) = (0..cut.len().max(resent.len()))
+        .find(|at| cut.get(*at) != resent.get(*at) && !resent.get(*at).is_some_and(recovered))
+    {
+        let shown = |item: Option<&Value>| item.map(Value::to_string).unwrap_or_default();
+        run.wrong.push(format!(
+            "the model call after the pause differs at item {at}: {:.200} instead of {:.200}",
+            shown(resent.get(at)),
+            shown(cut.get(at))
+        ));
+    }
+    (run, calls)
+}
+
+fn simulate_gatelog(seed: u64) -> Outcome {
+    let mut stats = HostInterruptStats {
+        seeds: 1,
+        ..HostInterruptStats::default()
+    };
+    let mut digest = FNV_OFFSET;
+    let mut wrong = Vec::new();
+    if let Err(error) = retry::verify(seed) {
+        wrong.push(error);
+    }
+    let cases = BACKENDS
+        .map(|backend| Case::of(seed, backend, false))
+        .into_iter()
+        .chain([Case::of(seed, Backend::Gemini, true)]);
+    for case in cases {
+        if case.facts_only {
+            continue;
+        }
+        let (run, calls) = simulate_case_gatelog(seed, case);
+        stats.cases += 1;
+        stats.epochs += run.epochs;
+        stats.interrupts += case.interrupts();
+        stats.failures += case.failures;
+        stats.model_calls += calls;
+        digest = fnv(digest, format!("{case:?} {} {calls}", run.epochs).as_bytes());
+        if !run.wrong.is_empty() {
+            wrong.push(format!("{case:?}: {}", run.wrong.join("; ")));
+        }
+    }
+    let plan = delivered::Plan::of(seed, Backend::Claude);
+    for (pinning, host) in pinned::PINNINGS
+        .into_iter()
+        .flat_map(|pinning| pinned::HOSTS.map(|host| (pinning, host)))
+    {
+        let case = pinned::Case::of(seed, pinning, host);
+        let (failed, calls, pinned, meters) = pinned::simulate_case(seed, &plan, case);
+        stats.pinned += 1;
+        match (pinning, host) {
+            (pinned::Pinning::Pinned, pinned::Host::Runtime) => {
+                stats.pinned_gates += meters.gates;
+                stats.pinned_turns += meters.turns;
+                stats.pinned_rounds += meters.rounds;
+            }
+            (pinned::Pinning::PinnedAtRisk, pinned::Host::Runtime) => {
+                stats.pinned_at_risk_gates += meters.gates;
+            }
+            (_, pinned::Host::Direct) => stats.pinned_direct_gates += meters.gates,
+        }
+        stats.pinned_render_reads += meters.render_reads;
+        stats.pinned_renders += meters.renders;
+        stats.pinned_history += meters.history;
+        stats.pinned_open_reads += meters.open_reads;
+        stats.pinned_opens += meters.opens;
+        stats.pinned_life_reads += meters.life_reads;
+        if host == pinned::Host::Direct {
+            stats.pinned_direct_opens += meters.opens;
+        }
+        stats.model_calls += calls;
+        digest = fnv(
+            digest,
+            format!("pinned {case:?} {plan:?} {calls} {pinned:016x}").as_bytes(),
+        );
+        if !failed.is_empty() {
+            wrong.push(format!("pinned {case:?} {plan:?}: {}", failed.join("; ")));
+        }
+    }
+    Outcome {
+        digest,
+        stats,
+        wrong: (!wrong.is_empty()).then(|| wrong.join(" | ")),
+    }
+}
+
+
 struct Outcome {
     digest: u64,
     stats: HostInterruptStats,
@@ -1512,9 +1797,10 @@ pub fn judge(
     twice: bool,
     verbose: bool,
     totals: &mut HostInterruptStats,
+    gatelog: bool,
 ) -> Option<String> {
     mutation.apply();
-    let first = simulate(seed);
+    let first = if gatelog { simulate_gatelog(seed) } else { simulate(seed) };
     totals.add(&first.stats);
     if verbose {
         println!("seed {seed} digest {:016x} {:?}", first.digest, first.stats);
@@ -1522,7 +1808,7 @@ pub fn judge(
     if first.wrong.is_some() || !twice {
         return first.wrong;
     }
-    let second = simulate(seed);
+    let second = if gatelog { simulate_gatelog(seed) } else { simulate(seed) };
     (second.digest != first.digest || second.wrong.is_some()).then(|| {
         format!(
             "nondeterminism: digest {:016x} then {:016x}",
