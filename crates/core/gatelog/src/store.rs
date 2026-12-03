@@ -184,6 +184,13 @@ pub const RECORD_PREFIX: &[u8] = b"\0nanocode-session\0";
 
 pub(crate) const RECORD_END: &[u8] = b"\0nanocode-session\x01";
 
+pub const SNAPSHOT_PREFIX: &[u8] = b"\0nanocode-snapshot\0";
+
+#[must_use]
+pub fn snapshot_key(session: &Session) -> Vec<u8> {
+    [SNAPSHOT_PREFIX, session.id().as_bytes()].concat()
+}
+
 #[must_use]
 pub fn record_key(session: &Session) -> Vec<u8> {
     [RECORD_PREFIX, session.id().as_bytes()].concat()
@@ -215,6 +222,25 @@ pub trait GateStore: MaybeSend + MaybeSync {
 
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
         Box::pin(async { Err(unkept()) })
+    }
+
+    fn keeps_snapshots(&self) -> bool {
+        false
+    }
+
+    fn put_snapshot<'a>(
+        &'a self,
+        _session: &'a Session,
+        _body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn snapshot<'a>(
+        &'a self,
+        _session: &'a Session,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        Box::pin(async { Ok(None) })
     }
 
     fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>>;

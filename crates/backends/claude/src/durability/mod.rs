@@ -2010,7 +2010,12 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     }
 
     fn shutdown(&self) -> PolicyFuture<'_, ()> {
-        Box::pin(async move { self.owner.shutdown().await.map_err(agent_error) })
+        Box::pin(async move {
+            if let Some(facts) = &self.facts {
+                facts.close().await?;
+            }
+            self.owner.shutdown().await.map_err(agent_error)
+        })
     }
 
     fn developer_notices(&self, id: String) -> PolicyFuture<'_, Vec<(String, String)>> {

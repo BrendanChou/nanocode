@@ -201,7 +201,7 @@ async fn gated(
         .request()
         .map_err(|error| format!("codex_gates_unrendered: {error}"))?;
     let gates = store.meter().appends;
-    let reopened = GateFactLog::new(config, Session::new(state));
+    let reopened = GateFactLog::new(Arc::clone(&config), Session::new(state));
     let resumed = fold_facts::<CodexFold>(&reopened)
         .await
         .map_err(|error| format!("codex_gates_refold_failed: {error}"))?;
@@ -262,6 +262,39 @@ async fn gated(
         return Err(format!(
             "codex_gates_resume_reads_history: reopening read {read} gates where the live context holds gates {} through {}",
             tip.head.root, tip.head.last
+        ));
+    }
+    let snapshot = folded
+        .snapshot()
+        .map_err(|error| format!("codex_gates_snapshot_unencoded: {error}"))?;
+    nanocode_durability_core::FactLog::persist(&written, snapshot)
+        .await
+        .map_err(|error| format!("codex_gates_snapshot_unwritten: {error}"))?;
+    let kept = store
+        .snapshot(&Session::new(state))
+        .await
+        .map_err(|error| format!("codex_gates_snapshot_unreadable: {error}"))?;
+    if kept.is_none() && compactions == 0 {
+        return Err(format!(
+            "codex_gates_snapshot_written: a session closed between turns over {gates} gates kept no fold snapshot"
+        ));
+    }
+    let restored =
+        fold_facts::<CodexFold>(&GateFactLog::new(Arc::clone(&config), Session::new(state)))
+            .await
+            .map_err(|error| format!("codex_gates_snapshot_refold_failed: {error}"))?
+            .request()
+            .map_err(|error| format!("codex_gates_snapshot_unrendered: {error}"))?;
+    if restored != rendered {
+        let at = restored
+            .iter()
+            .zip(&rendered)
+            .take_while(|(left, right)| left == right)
+            .count();
+        return Err(format!(
+            "codex_gates_snapshot_differs at byte {at} of {} and {}: the session resumed from its fold snapshot renders a request the full fold does not",
+            restored.len(),
+            rendered.len()
         ));
     }
     Ok(Gated {

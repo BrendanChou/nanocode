@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use nanocode_durability_core::{Append, Replay, StoredFact};
+use nanocode_durability_core::{Append, Replay, Snapshot, StoredFact};
 use nanocode_gatelog::{
     Accepted, Block, Call, ChunkKey, ClientId, Committed, Entry, GateStore, Hash, Head, InputClass,
     Key, LiveContext, Outcome, Session, Status, ValueKind,
@@ -184,31 +184,52 @@ impl GateTask {
         tools: Arc<dyn Tools>,
         keys: Arc<AtomMap<String, Key>>,
     ) -> Result<Option<Committed>, GatesError> {
-        owned!(self, |session| session.pinned(&*extract, &*tools, &keys).await)
+        owned!(self, |session| session
+            .pinned(&*extract, &*tools, &keys)
+            .await)
     }
 
     pub(crate) async fn replay(
         &self,
         reader: Frontier,
+        wanted: Option<(String, u32)>,
         extract: Arc<dyn Extract>,
         tools: Arc<dyn Tools>,
         keys: Arc<AtomMap<String, Key>>,
     ) -> Result<(Replay, u64), GatesError> {
+        owned!(self, |session| {
+            let wanted = wanted
+                .as_ref()
+                .map(|(family, format)| (family.as_str(), *format));
+            session
+                .replayed(&reader, wanted, &*extract, &*tools, &keys)
+                .await
+        })
+    }
+
+    pub(crate) async fn keep(
+        &self,
+        snapshot: Snapshot,
+        extract: Arc<dyn Extract>,
+        tools: Arc<dyn Tools>,
+        keys: Arc<AtomMap<String, Key>>,
+    ) -> Result<bool, GatesError> {
         owned!(self, |session| session
-            .replayed(&reader, &*extract, &*tools, &keys)
+            .kept(snapshot, &*extract, &*tools, &keys)
             .await)
     }
 
     pub(crate) async fn visit<R: Send + 'static>(
         &self,
         reader: Frontier,
+        turns: bool,
         extract: Arc<dyn Extract>,
         tools: Arc<dyn Tools>,
         keys: Arc<AtomMap<String, Key>>,
         visit: impl FnOnce(&mut dyn Iterator<Item = &StoredFact>) -> R + Send + 'static,
     ) -> Result<(R, u64), GatesError> {
         owned!(self, |session| session
-            .visited(&reader, &*extract, &*tools, &keys, visit)
+            .visited(&reader, turns, &*extract, &*tools, &keys, visit)
             .await)
     }
 

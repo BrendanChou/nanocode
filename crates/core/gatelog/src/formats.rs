@@ -32,6 +32,12 @@ pub const SESSIONS_VERSION: u8 = 1;
 
 const SESSIONS_RELEASES: [(u8, Option<&str>); 1] = [(SESSIONS_VERSION, None)];
 
+pub const SNAPSHOT_FAMILY: &str = "gatelog_snapshot";
+
+pub const SNAPSHOT_VERSION: u8 = 1;
+
+const SNAPSHOT_RELEASES: [(u8, Option<&str>); 1] = [(SNAPSHOT_VERSION, None)];
+
 const LOG_RELEASES: [(u8, Option<&str>); 1] = [(LOG_VERSION, Some("build-8afb98b"))];
 
 const SHARD_RELEASES: [(u8, Option<&str>); 1] = [(SHARD_VERSION, Some("build-8afb98b"))];
@@ -84,6 +90,17 @@ pub fn sessions_releases() -> Vec<(u8, Option<&'static str>)> {
         formats.last().map(|(format, _)| *format),
         Some(SESSIONS_VERSION),
         "the newest session record format is registered last"
+    );
+    formats
+}
+
+#[must_use]
+pub fn snapshot_releases() -> Vec<(u8, Option<&'static str>)> {
+    let formats = SNAPSHOT_RELEASES.to_vec();
+    assert_eq!(
+        formats.last().map(|(format, _)| *format),
+        Some(SNAPSHOT_VERSION),
+        "the newest gate log fold snapshot format is registered last"
     );
     formats
 }

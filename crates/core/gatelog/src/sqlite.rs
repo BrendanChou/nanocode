@@ -6,7 +6,7 @@ use nanocode_durability_core::{Settle, Sql, SqlAccess, SqlParam, SqlQuery, SqlSi
 use crate::sql::{Rows, SqlGates, invalid, present, signed, unhex, unsigned};
 use crate::store::{
     ChunkKey, ChunkSink, GateError, Head, LiveSink, RECORD_END, RECORD_PREFIX, Resolution,
-    Session, Tip, check, record_id, record_key, resolve,
+    Session, Tip, check, record_id, record_key, resolve, snapshot_key,
 };
 use crate::wire::{CHECK_BYTES, Encoded, Hash, Kind, pack_chunks, unpack_chunks};
 
@@ -655,6 +655,41 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         }];
         self.batch(SqlAccess::Write, "mws_put_record", &statements, &mut sink)
             .await
+    }
+
+    pub(crate) async fn put_snapshot_sqlite(
+        &self,
+        session: &Session,
+        body: &[u8],
+    ) -> Result<(), StoreError> {
+        let key = snapshot_key(session);
+        let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
+        let statements = [SqlQuery {
+            sql: statements(self.sqlite_rows()).put_record,
+            params: vec![SqlParam::Bytes(&key), SqlParam::Bytes(body)],
+        }];
+        self.batch(SqlAccess::Write, "mws_put_snapshot", &statements, &mut sink)
+            .await
+    }
+
+    pub(crate) async fn snapshot_sqlite(
+        &self,
+        session: &Session,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let rows = self.sqlite_rows();
+        let key = snapshot_key(session);
+        let mut body = None;
+        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
+            body = Some(blob(rows, columns, 0)?.into_owned());
+            Ok(())
+        };
+        let statements = [SqlQuery {
+            sql: statements(rows).template,
+            params: vec![SqlParam::Bytes(&key)],
+        }];
+        self.batch(SqlAccess::Read, "mws_snapshot", &statements, &mut sink)
+            .await?;
+        Ok(body)
     }
 
     pub(crate) async fn records_sqlite(&self) -> Result<Vec<(String, Vec<u8>)>, StoreError> {

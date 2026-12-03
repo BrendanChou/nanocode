@@ -152,6 +152,29 @@ impl Owner {
         Ok(seq)
     }
 
+    async fn close(&mut self) -> Result<()> {
+        if !self.log.persists() {
+            return Ok(());
+        }
+        let Some(folded) = self.folded.take() else {
+            return Ok(());
+        };
+        let folded = match commit_fact_with(&*self.log, folded, |_| Ok(None)).await {
+            Ok((folded, _)) => folded,
+            Err(nanocode_durability::StoreError::NotCommitted(_)) => {
+                fold_facts::<AntigravityFold>(&*self.log)
+                    .await
+                    .map_err(store_error)?
+            }
+            Err(error) => return Err(store_error(error)),
+        };
+        let snapshot = folded
+            .snapshot()
+            .map_err(|error| NanocodeError::InvalidExecutionPolicy(error.to_string()))?;
+        self.folded = Some(folded);
+        self.log.persist(snapshot).await.map_err(store_error)
+    }
+
     async fn refresh(&mut self) -> Result<()> {
         let folded = fold_facts::<AntigravityFold>(&*self.log)
             .await
@@ -250,6 +273,10 @@ impl AntigravityFacts {
 
     pub(crate) async fn refresh(&self) -> Result<()> {
         self.run(|owner| Box::pin(owner.refresh())).await?
+    }
+
+    pub(crate) async fn close(&self) -> Result<()> {
+        self.run(|owner| Box::pin(owner.close())).await?
     }
 
     pub(crate) async fn commit_with(&self, decide: Decide) -> Result<Option<u64>> {

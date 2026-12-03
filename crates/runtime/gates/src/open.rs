@@ -302,6 +302,61 @@ impl GateSession {
             .map(Some)
     }
 
+    pub(crate) async fn turn_facts(
+        &self,
+        entries: usize,
+        extract: &dyn Extract,
+    ) -> Result<Vec<OwnedFact<Box<RawValue>>>, GatesError> {
+        let mut turn = String::new();
+        let mut started: Option<String> = None;
+        let mut summarized = false;
+        let mut facts = Vec::new();
+        for index in 0..entries {
+            let writer = self.writer()?;
+            let Some(live) = writer.live().entries().get(index) else {
+                return Err(GatesError::Facts(format!(
+                    "a fold snapshot covers {entries} live entries but the live context holds {}",
+                    writer.live().entries().len()
+                )));
+            };
+            let entry = &live.entry;
+            if summarized
+                && !matches!(entry, Entry::Seen(_) | Entry::Value { .. } | Entry::Close(_))
+                && !client(entry)
+            {
+                continue;
+            }
+            match entry {
+                Entry::Input { class, content, .. } => {
+                    let bytes = self.bytes(content).await?;
+                    let (input, _) = unframed(*class, &bytes).map_err(GatesError::Facts)?;
+                    turn.clone_from(&input.turn);
+                    if input.kind == InputKind::Prompt {
+                        started = Some(input.turn.clone());
+                    }
+                    facts.push(Fact::Input(input));
+                }
+                Entry::Summary(content) => {
+                    let bytes = self.bytes(content).await?;
+                    extract.summary(&bytes).map_err(GatesError::Facts)?;
+                    summarized = true;
+                }
+                Entry::Close(outcome) => {
+                    let closing = started.take().unwrap_or_else(|| std::mem::take(&mut turn));
+                    facts.push(closed(closing, *outcome, 0)?);
+                    turn.clear();
+                }
+                Entry::Seen(_) => summarized = false,
+                Entry::Output { .. }
+                | Entry::Result { .. }
+                | Entry::Template(_)
+                | Entry::Value { .. }
+                | Entry::Tools(_) => {}
+            }
+        }
+        Ok(facts)
+    }
+
     pub(crate) async fn rebuild(
         &mut self,
         base: u64,

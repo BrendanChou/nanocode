@@ -41,6 +41,8 @@ use crate::{
     rng::{FNV_OFFSET, Rng, fnv},
 };
 
+mod kept;
+
 const SCOPE: &str = "backend-facts-gates";
 const TASKS_SCOPE: &str = "backend-facts-gates-tasks";
 const UPSTREAM_SCOPE: &str = "backend-facts-gates-upstream";
@@ -88,6 +90,7 @@ struct Shared {
     at_risk: bool,
     between: bool,
     close_compact: bool,
+    shutdown: bool,
     tasks: bool,
     upstream: bool,
     turns: AtomicU64,
@@ -120,6 +123,7 @@ impl Shared {
             at_risk,
             between,
             close_compact: false,
+            shutdown: false,
             tasks,
             upstream,
             turns: AtomicU64::new(0),
@@ -610,6 +614,9 @@ async fn turn(gates: Arc<MemoryGates>, wire: Wire) -> Result<String, String> {
                 .map_err(|error| error.to_string())?;
         }
     }
+    if shared.shutdown {
+        agent.shutdown().await.map_err(|error| error.to_string())?;
+    }
     if let Some(board) = &board {
         let snapshot = board.snapshot()?;
         shared.board.update(|kept| *kept = Some(snapshot.clone()));
@@ -1003,6 +1010,7 @@ pub(super) fn run(seed: u64) -> Result<u64, String> {
         if compact {
             close_carried(seed, &clock, draws)?;
         }
+        kept::check(seed, &clock, draws)?;
         Ok(swept)
     })
 }

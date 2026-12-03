@@ -110,6 +110,14 @@ pub trait FactLog: Send + Sync {
     }
 
     fn remember(&self, _snapshot: Snapshot) {}
+
+    fn persists(&self) -> bool {
+        false
+    }
+
+    fn persist(&self, _snapshot: Snapshot) -> StoreFuture<'_, Result<(), StoreError>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 struct Forward<'a>(&'a mut dyn FactSink);

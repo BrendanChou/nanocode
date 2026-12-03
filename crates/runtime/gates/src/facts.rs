@@ -11,8 +11,8 @@ use nanocode_durability_core::{
     prompt_preview,
 };
 use nanocode_gatelog::{
-    Block, Call, Committed, Content, Effect, GateStore, Hash, Key, Outcome, Session, Status,
-    ValueKind, hash,
+    Block, Call, Committed, Content, Effect, Entry, GateStore, Hash, Key, Outcome, Session,
+    Status, ValueKind, hash,
 };
 use nanocode_sync::{Atom, AtomMap, OnceCell, OrdMap, Slot};
 use nanocode_workspace_fs::{Digest as WorkspaceDigest, Manifest};
@@ -22,6 +22,7 @@ use crate::compact::Window;
 use crate::effects::{Tools, Workspace};
 use crate::extract::{Decided, Extract};
 use crate::input::{framed, keyed_id};
+use crate::kept::Kept;
 use crate::task::GateTask;
 use crate::writer::{Batch, GateSession, GatesError, Policy};
 use nanocode_tool_host::effects::EffectClass;
@@ -61,6 +62,17 @@ pub(crate) struct FactState {
 }
 
 impl FactState {
+    fn between_turns(&self) -> bool {
+        self.turn.is_empty()
+            && self.calls == 0
+            && self.unkeyed == 0
+            && self.uses.is_empty()
+            && self.outputs.is_empty()
+            && self.resulted.is_empty()
+            && self.compacting.is_none()
+            && self.compacted.is_none()
+    }
+
     pub(crate) fn closed(&mut self) {
         let blobs = std::mem::take(&mut self.blobs);
         let template = self.template.take();
@@ -112,6 +124,9 @@ enum Retained {
     #[default]
     Unread,
     Held,
+    Kept {
+        entries: usize,
+    },
     Compacted,
 }
 
@@ -127,6 +142,7 @@ pub(crate) struct FactSeq {
     buffered: Vec<Appended>,
     readers: Vec<Weak<AtomicU64>>,
     trimmed: Option<u64>,
+    kept: Option<Snapshot>,
 }
 
 impl FactSeq {
@@ -238,6 +254,10 @@ fn inlined(fact: OwnedFact<Box<RawValue>>) -> StoredFact {
         Fact::Decision(decision) => Fact::Decision(decision),
         Fact::Marker(marker) => Fact::Marker(marker),
     }
+}
+
+const fn names_turn(fact: &StoredFact) -> bool {
+    matches!(fact, Fact::Input(_) | Fact::Marker(Marker::Status { .. }))
 }
 
 const fn kept(fact: &StoredFact) -> bool {
@@ -493,13 +513,137 @@ impl GateSession {
         Ok(())
     }
 
+    async fn restored(&mut self, family: &str, format: u32) -> Result<(), GatesError> {
+        if !self.store().keeps_snapshots() {
+            return Ok(());
+        }
+        let Some(body) = self.store().snapshot(self.session()).await? else {
+            return Ok(());
+        };
+        let Some(kept) = Kept::decode(&body) else {
+            return Ok(());
+        };
+        if kept.fold.family != family || kept.fold.format != format {
+            return Ok(());
+        }
+        let writer = self.writer()?;
+        let head = writer.live().head();
+        let entries = writer.live().entries().len();
+        if !writer.pending().is_empty() || !self.unresolved()?.is_empty() {
+            return Ok(());
+        }
+        if !crate::sim::mutated(crate::sim::Mutation::SnapshotUnvalidated) {
+            let tip = self.store().tip(self.session()).await?;
+            let current = tip.is_some_and(|tip| {
+                tip.head.last == kept.last
+                    && tip.head.root == kept.root
+                    && tip.check == kept.check
+                    && head.last == kept.last
+                    && head.root == kept.root
+            });
+            if !current {
+                return Ok(());
+            }
+        }
+        let Kept {
+            template,
+            route,
+            fold,
+            ..
+        } = kept;
+        let digests = fold.values.digests().to_vec();
+        self.facts = FactState {
+            blobs: digests.clone(),
+            template,
+            route,
+            ..FactState::default()
+        };
+        self.log = FactSeq {
+            last: fold.seq,
+            floor: fold.seq,
+            retained: Retained::Kept { entries },
+            digests,
+            kept: Some(fold),
+            ..FactSeq::default()
+        };
+        self.prefetched_done();
+        Ok(())
+    }
+
+    pub(crate) async fn kept(
+        &mut self,
+        snapshot: Snapshot,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+        keys: &AtomMap<String, Key>,
+    ) -> Result<bool, GatesError> {
+        if !self.store().keeps_snapshots() || matches!(self.log.retained, Retained::Unread) {
+            return Ok(false);
+        }
+        self.drain(extract, tools, keys).await?;
+        let writer = self.writer()?;
+        let head = writer.live().head();
+        let settled = writer.pending().is_empty()
+            && !writer
+                .live()
+                .entries()
+                .iter()
+                .any(|live| matches!(live.entry, Entry::Summary(_)))
+            && self.unresolved()?.is_empty()
+            && self.facts.between_turns()
+            && self.log.last == snapshot.seq
+            && self.facts.blobs.as_slice() == snapshot.values.digests();
+        if !settled {
+            return Ok(false);
+        }
+        let Some(tip) = self
+            .store()
+            .tip(self.session())
+            .await?
+            .filter(|tip| tip.head.last == head.last && tip.head.root == head.root)
+        else {
+            return Ok(false);
+        };
+        let body = Kept {
+            last: tip.head.last,
+            root: tip.head.root,
+            check: tip.check,
+            template: self.facts.template,
+            route: self.facts.route.clone(),
+            fold: snapshot,
+        }
+        .encode()
+        .map_err(GatesError::Facts)?;
+        self.store().put_snapshot(self.session(), &body).await?;
+        Ok(true)
+    }
+
     pub(crate) async fn replayed(
         &mut self,
         reader: &Frontier,
+        wanted: Option<(&str, u32)>,
         extract: &dyn Extract,
         tools: &dyn Tools,
         keys: &AtomMap<String, Key>,
     ) -> Result<(Replay, u64), GatesError> {
+        if let Some((family, format)) = wanted {
+            if matches!(self.log.retained, Retained::Unread) {
+                self.restored(family, format).await?;
+            }
+            if matches!(self.log.retained, Retained::Kept { .. })
+                && self.log.trimmed.is_none()
+                && let Some(snapshot) = self.log.kept.take()
+            {
+                let replay = Replay {
+                    snapshot: Some(snapshot),
+                    facts: self.log.tail.clone(),
+                    blobs: self.log.blobs.clone(),
+                };
+                self.log.read_by(reader);
+                reader.store(self.log.last, Ordering::Release);
+                return Ok((replay, self.log.last));
+            }
+        }
         if !matches!(self.log.retained, Retained::Held) || self.log.trimmed.is_some() {
             self.reopened(extract, tools, keys).await?;
         }
@@ -523,11 +667,32 @@ impl GateSession {
     pub(crate) async fn visited<R>(
         &mut self,
         reader: &Frontier,
+        turns: bool,
         extract: &dyn Extract,
         tools: &dyn Tools,
         keys: &AtomMap<String, Key>,
         visit: impl FnOnce(&mut dyn Iterator<Item = &StoredFact>) -> R,
     ) -> Result<(R, u64), GatesError> {
+        if turns
+            && let Retained::Kept { entries } = self.log.retained
+            && self.log.trimmed.is_none()
+        {
+            let kept: Vec<StoredFact> = self
+                .turn_facts(entries, extract)
+                .await?
+                .into_iter()
+                .map(inlined)
+                .collect();
+            let visited = visit(
+                &mut kept
+                    .iter()
+                    .chain(self.log.tail.iter().map(|(_, fact)| fact))
+                    .filter(|fact| names_turn(fact)),
+            );
+            self.log.read_by(reader);
+            reader.store(self.log.last, Ordering::Release);
+            return Ok((visited, self.log.last));
+        }
         if !matches!(self.log.retained, Retained::Held) || self.log.trimmed.is_some() {
             self.reopened(extract, tools, keys).await?;
         }
@@ -537,7 +702,8 @@ impl GateSession {
                 .prefix
                 .iter()
                 .chain(&self.log.tail)
-                .map(|(_, fact)| fact),
+                .map(|(_, fact)| fact)
+                .filter(|fact| !turns || names_turn(fact)),
         );
         self.log.read_by(reader);
         reader.store(self.log.last, Ordering::Release);
@@ -913,11 +1079,16 @@ impl GateFactLog {
         self.apply(None).await
     }
 
-    async fn replayed(&self, reader: &Frontier) -> Result<(Replay, u64), StoreError> {
+    async fn replayed(
+        &self,
+        reader: &Frontier,
+        wanted: Option<(&str, u32)>,
+    ) -> Result<(Replay, u64), StoreError> {
         let task = self.task().await.map_err(stored)?;
         let (replay, last) = task
             .replay(
                 Arc::clone(reader),
+                wanted.map(|(family, format)| (family.to_owned(), format)),
                 self.extract(),
                 Arc::clone(&self.config.tools),
                 Arc::clone(&self.keys),
@@ -932,10 +1103,39 @@ impl GateFactLog {
         &self,
         visit: impl FnOnce(&mut dyn Iterator<Item = &StoredFact>) -> R + Send + 'static,
     ) -> Result<R, StoreError> {
+        self.visited(false, visit).await
+    }
+
+    pub async fn visit_turns<R: Send + 'static>(
+        &self,
+        visit: impl FnOnce(&mut dyn Iterator<Item = &StoredFact>) -> R + Send + 'static,
+    ) -> Result<R, StoreError> {
+        self.visited(true, visit).await
+    }
+
+    async fn persisted(&self, snapshot: Snapshot) -> Result<(), StoreError> {
+        let task = self.task().await.map_err(stored)?;
+        task.keep(
+            snapshot,
+            self.extract(),
+            Arc::clone(&self.config.tools),
+            Arc::clone(&self.keys),
+        )
+        .await
+        .map(drop)
+        .map_err(stored)
+    }
+
+    async fn visited<R: Send + 'static>(
+        &self,
+        turns: bool,
+        visit: impl FnOnce(&mut dyn Iterator<Item = &StoredFact>) -> R + Send + 'static,
+    ) -> Result<R, StoreError> {
         let task = self.task().await.map_err(stored)?;
         let (visited, last) = task
             .visit(
                 Arc::clone(&self.frontier),
+                turns,
                 self.extract(),
                 Arc::clone(&self.config.tools),
                 Arc::clone(&self.keys),
@@ -990,7 +1190,7 @@ impl FactLog for GateFactLog {
 
     fn replay(&self) -> StoreFuture<'_, Result<Replay, StoreError>> {
         Box::pin(async move {
-            self.replayed(&self.frontier)
+            self.replayed(&self.frontier, None)
                 .await
                 .map(|(replay, _)| replay)
         })
@@ -998,10 +1198,18 @@ impl FactLog for GateFactLog {
 
     fn replay_head<'a>(
         &'a self,
-        _family: &'a str,
-        _format: u32,
+        family: &'a str,
+        format: u32,
     ) -> StoreFuture<'a, Result<(Replay, u64), StoreError>> {
-        Box::pin(self.replayed(&self.frontier))
+        Box::pin(self.replayed(&self.frontier, Some((family, format))))
+    }
+
+    fn persists(&self) -> bool {
+        self.config.store.keeps_snapshots()
+    }
+
+    fn persist(&self, snapshot: Snapshot) -> StoreFuture<'_, Result<(), StoreError>> {
+        Box::pin(self.persisted(snapshot))
     }
 
     fn append(&self, after: u64, write: Append) -> StoreFuture<'_, Result<u64, StoreError>> {
@@ -1040,7 +1248,7 @@ impl FactLog for GateReader {
     fn replay(&self) -> StoreFuture<'_, Result<Replay, StoreError>> {
         Box::pin(async move {
             self.log
-                .replayed(&self.frontier)
+                .replayed(&self.frontier, None)
                 .await
                 .map(|(replay, _)| replay)
         })
@@ -1048,10 +1256,18 @@ impl FactLog for GateReader {
 
     fn replay_head<'a>(
         &'a self,
-        _family: &'a str,
-        _format: u32,
+        family: &'a str,
+        format: u32,
     ) -> StoreFuture<'a, Result<(Replay, u64), StoreError>> {
-        Box::pin(self.log.replayed(&self.frontier))
+        Box::pin(self.log.replayed(&self.frontier, Some((family, format))))
+    }
+
+    fn persists(&self) -> bool {
+        self.log.persists()
+    }
+
+    fn persist(&self, snapshot: Snapshot) -> StoreFuture<'_, Result<(), StoreError>> {
+        self.log.persist(snapshot)
     }
 
     fn append(&self, after: u64, write: Append) -> StoreFuture<'_, Result<u64, StoreError>> {
