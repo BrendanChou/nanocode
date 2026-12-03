@@ -792,6 +792,9 @@ default_table='
 1 canary_write_set_native_reply_before_gate canary:16 --scenario write_set --subject native --mutation native_reply_before_gate
 1 canary_write_set_native_redispatch_on_resume canary:16 --scenario write_set --subject native --mutation native_redispatch_on_resume
 1 canary_write_set_native_entry_rewritten canary:16 --scenario write_set --subject native --mutation native_entry_rewritten
+1 write_set_sessions pass --scenario write_set --subject sessions
+1 canary_write_set_gates_session_unindexed canary:16 --scenario write_set --subject sessions --mutation gates_session_unindexed
+1 canary_write_set_gates_preview_forgotten canary:16 --scenario write_set --subject sessions --mutation gates_preview_forgotten
 1 write_set_shard pass --scenario write_set --subject shard
 1 canary_write_set_shard_acks_before_flush canary:16 --scenario write_set --subject shard --mutation shard_acks_before_flush
 1 canary_write_set_shard_row_per_frame canary:16 --scenario write_set --subject shard --mutation shard_row_per_frame

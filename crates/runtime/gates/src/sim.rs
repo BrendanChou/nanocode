@@ -25,10 +25,12 @@ pub enum Mutation {
     CompactionBuffered,
     LiveErrorMasked,
     CompactionRouteDropped,
+    SessionUnindexed,
+    PreviewForgotten,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 20] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -47,6 +49,8 @@ impl Mutation {
         Self::CompactionBuffered,
         Self::LiveErrorMasked,
         Self::CompactionRouteDropped,
+        Self::SessionUnindexed,
+        Self::PreviewForgotten,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -69,6 +73,8 @@ impl Mutation {
             Self::CompactionBuffered => "gates_compaction_buffered",
             Self::LiveErrorMasked => "gates_live_error_masked",
             Self::CompactionRouteDropped => "gates_compaction_route_dropped",
+            Self::SessionUnindexed => "gates_session_unindexed",
+            Self::PreviewForgotten => "gates_preview_forgotten",
         }
     }
 }

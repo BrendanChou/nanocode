@@ -19,6 +19,7 @@ mod real_deferred;
 mod real_file;
 mod real_native;
 mod real_runtime;
+mod real_sessions;
 pub(crate) mod real_shard;
 mod real_sql;
 mod real_sqlite;
@@ -112,6 +113,7 @@ pub enum WriteSetMutation {
     Shard(real_shard::Mutation),
     Subagents(real_subagents::Mutation),
     Runtime(real_runtime::Mutation),
+    Sessions(real_sessions::Mutation),
     Deferred(real_deferred::Mutation),
     Workspace(real_workspace::Mutation),
     CodexChildren(real_codex_children::Mutation),
@@ -142,6 +144,7 @@ impl WriteSetMutation {
         all.extend(real_shard::ALL.map(Self::Shard));
         all.extend(real_subagents::ALL.map(Self::Subagents));
         all.extend(real_runtime::ALL.map(Self::Runtime));
+        all.extend(real_sessions::ALL.map(Self::Sessions));
         all.extend(real_deferred::ALL.map(Self::Deferred));
         all.extend(real_workspace::ALL.map(Self::Workspace));
         all.extend(real_codex_children::ALL.map(Self::CodexChildren));
@@ -179,6 +182,7 @@ impl WriteSetMutation {
             Self::Shard(mutation) => mutation.name(),
             Self::Subagents(mutation) => mutation.name(),
             Self::Runtime(mutation) => mutation.name(),
+            Self::Sessions(mutation) => mutation.name(),
             Self::Deferred(mutation) => mutation.name(),
             Self::Workspace(mutation) => mutation.name(),
             Self::CodexChildren(mutation) => mutation.name(),
@@ -210,6 +214,7 @@ impl WriteSetMutation {
             Self::Shard(mutation) => mutation.target(),
             Self::Subagents(mutation) => mutation.target(),
             Self::Runtime(mutation) => mutation.target(),
+            Self::Sessions(mutation) => mutation.target(),
             Self::Deferred(mutation) => mutation.target(),
             Self::Workspace(mutation) => mutation.target(),
             Self::CodexChildren(mutation) => mutation.target(),
@@ -244,6 +249,7 @@ pub enum Subject {
     File,
     Shard,
     Runtime,
+    Sessions,
     Subagents,
     RuntimeDeferred,
     RuntimeWorkspace,
@@ -285,6 +291,7 @@ impl Subject {
                 scale::COVERAGE,
             ],
             Self::Runtime => &[real_runtime::COVERAGE],
+            Self::Sessions => &[real_sessions::COVERAGE],
             Self::Sqlite => &[real_sqlite::COVERAGE],
             Self::File => &[real_file::COVERAGE],
             Self::Subagents => &[real_subagents::COVERAGE],
@@ -363,6 +370,7 @@ impl WriteSetArgs {
                     "file" => Subject::File,
                     "shard" => Subject::Shard,
                     "runtime" => Subject::Runtime,
+                    "sessions" => Subject::Sessions,
                     "subagents" => Subject::Subagents,
                     "runtime_deferred" => Subject::RuntimeDeferred,
                     "runtime_workspace" => Subject::RuntimeWorkspace,
@@ -456,6 +464,7 @@ impl Run {
         let shape = match args.subject {
             Subject::Sql
             | Subject::Runtime
+            | Subject::Sessions
             | Subject::Subagents
             | Subject::RuntimeDeferred
             | Subject::RuntimeWorkspace
@@ -536,6 +545,7 @@ fn run_seed(seed: u64, args: WriteSetArgs) -> Run {
             Subject::File => real_file::drive(&mut run, &turns),
             Subject::Shard => real_shard::drive(&mut run, &turns),
             Subject::Runtime => real_runtime::drive(&mut run, &turns),
+            Subject::Sessions => real_sessions::drive(&mut run, &turns),
             Subject::Subagents => real_subagents::drive(&mut run, &turns),
             Subject::RuntimeDeferred => real_deferred::drive(&mut run, &turns),
             Subject::RuntimeWorkspace => real_workspace::drive(&mut run, &turns),
@@ -609,6 +619,9 @@ pub fn replay(seed: u64, args: WriteSetArgs) -> String {
     }
     if args.subject == Subject::Runtime {
         command.push_str(" --subject runtime");
+    }
+    if args.subject == Subject::Sessions {
+        command.push_str(" --subject sessions");
     }
     if args.subject == Subject::Subagents {
         command.push_str(" --subject subagents");

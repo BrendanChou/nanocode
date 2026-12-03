@@ -29,6 +29,14 @@ pub type Append = Box<dyn FnOnce(Replay, &mut dyn FactSink) -> Result<u64, FoldE
 
 pub trait FactLogs: Send + Sync {
     fn scoped(&self, state: &str, turns: bool) -> std::sync::Arc<dyn FactLog>;
+
+    fn described(
+        &self,
+        _state: String,
+        _summary: crate::StateSummary,
+    ) -> StoreFuture<'_, Result<(), StoreError>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 pub trait FactLog: Send + Sync {

@@ -17,7 +17,7 @@ use crate::{
     Committed, DurableState, EncodedPayload, Error, OperationState, OperationStatus, OwnerId,
     OwnerToken, Result, SessionRecord, Settle, StateCommit, StateStore, SteerState, StepStatus,
     StoreError, StoreEvent, StoreReplacement, StoredState, SummaryUpdate, Transition,
-    catalog::{is_listed, prompt_text, summarize},
+    catalog::{described, is_listed, prompt_text, summarize},
     shared_store::SharedStore,
     state::RetainedCheckpoint,
 };
@@ -3337,6 +3337,13 @@ impl DurableSession {
     ) -> Result<Self> {
         if spawned(&record) {
             store.spawned(&record.session_id).await?;
+        }
+        if store.facts_only()
+            && let Some(facts) = store.facts()
+        {
+            facts
+                .described(record.session_id.clone(), described(&record, None)?)
+                .await?;
         }
         Self::prepare(store, record.session_id.clone(), None, Seed::New(record))
     }

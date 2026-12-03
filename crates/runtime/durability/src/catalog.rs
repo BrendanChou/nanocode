@@ -233,7 +233,7 @@ impl SessionRecord {
 }
 
 pub(crate) fn preview_text(text: &str) -> Option<String> {
-    (!text.trim().is_empty()).then(|| text.chars().take(500).collect())
+    nanocode_durability_core::preview_text(text)
 }
 
 pub use store::*;
@@ -2050,12 +2050,19 @@ mod store {
         let Some(record) = state.session().filter(|_| is_listed(state)) else {
             return Ok(None);
         };
+        described(record, preview).map(Some)
+    }
+
+    pub(crate) fn described(
+        record: &SessionRecord,
+        preview: Option<String>,
+    ) -> Result<StateSummary> {
         let attributes = BTreeMap::from([
             ("model".to_owned(), record.model.to_string()),
             ("family".to_owned(), record.family().to_string()),
             ("origin".to_owned(), origin_name(record.lineage.origin)?),
         ]);
-        Ok(Some(StateSummary {
+        Ok(StateSummary {
             scope: record
                 .workspace
                 .as_ref()
@@ -2067,7 +2074,7 @@ mod store {
             attributes,
             updated_at_ms: record.updated_at_ms,
             value: serde_json::to_string(record)?,
-        }))
+        })
     }
 
     fn listed_summary(summary: &SessionSummary) -> Result<StateSummary> {
@@ -2113,26 +2120,7 @@ mod store {
     }
 
     pub(crate) fn prompt_text(input: &Value) -> Option<String> {
-        fn find(value: &Value, depth: usize) -> Option<&str> {
-            if depth > 8 {
-                return None;
-            }
-            match value {
-                Value::Object(object) => {
-                    for key in ["instruction", "text", "prompt", "message"] {
-                        if let Some(text) = object.get(key).and_then(Value::as_str)
-                            && !text.trim().is_empty()
-                        {
-                            return Some(text);
-                        }
-                    }
-                    object.values().find_map(|value| find(value, depth + 1))
-                }
-                Value::Array(items) => items.iter().find_map(|value| find(value, depth + 1)),
-                _ => None,
-            }
-        }
-        find(input, 0).and_then(super::preview_text)
+        nanocode_durability_core::prompt_preview(input)
     }
 
     fn instruction_text(instruction: &PromptInput) -> Option<String> {

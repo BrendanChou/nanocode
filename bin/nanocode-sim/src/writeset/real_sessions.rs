@@ -1,0 +1,609 @@
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    future::Future,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use nanocode::{
+    Nanocode, Origin, PromptRequest, Thinking,
+    claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
+    durability::SessionStore,
+    session_host::{Submission, Submitted, TurnLog, TurnState},
+};
+use nanocode_durability_core::{StoreError, StoreFuture};
+use nanocode_gatelog::{
+    AtRisk, ChunkKey, ChunkSink, Codec, Encoded, GateError, GateStore, Hash, Head, LiveSink,
+    MemoryGates, Session, ThinkingRetention, Tip,
+};
+use nanocode_gates::{GateConfig, GateFacts, GateStateStore, Policy, Tools, Window};
+use nanocode_tool_host::effects::EffectClass;
+use serde_json::json;
+
+use super::{Invariant, Run, workload::Workload};
+use crate::{
+    executor::{Clock, Ended, Executor, Task},
+    rng::Rng,
+};
+
+pub const COVERAGE: &[&str] = &[
+    "sessions_restarted",
+    "sessions_listed",
+    "sessions_continued",
+    "sessions_opened",
+    "sessions_crash_before_reply",
+    "sessions_crash_after_reply",
+    "sessions_preview_kept",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mutation {
+    SessionUnindexed,
+    PreviewForgotten,
+}
+
+pub const ALL: [Mutation; 2] = [Mutation::SessionUnindexed, Mutation::PreviewForgotten];
+
+impl Mutation {
+    pub const fn name(self) -> &'static str {
+        self.gates().name()
+    }
+
+    pub const fn target(self) -> Invariant {
+        match self {
+            Self::SessionUnindexed | Self::PreviewForgotten => Invariant::D1,
+        }
+    }
+
+    const fn gates(self) -> nanocode_gates::sim::Mutation {
+        match self {
+            Self::SessionUnindexed => nanocode_gates::sim::Mutation::SessionUnindexed,
+            Self::PreviewForgotten => nanocode_gates::sim::Mutation::PreviewForgotten,
+        }
+    }
+}
+
+const SCOPE: &str = "write-set-sessions";
+const MODEL: &str = "claude-haiku-5-5";
+const DONE: &str = "done";
+const SESSIONS: (u64, u64) = (2, 4);
+const TURNS: (u64, u64) = (3, 8);
+const SEEN_TURNS: u64 = 8;
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+const EPOCH_LIMIT: Duration = Duration::from_secs(600);
+
+fn session_id(index: u64) -> String {
+    format!("0190f5a2-7c1e-7000-8000-{:012x}", 0x5e55_0000 + index)
+}
+
+fn prompt(session: u64, turn: u64) -> String {
+    format!("session {session} turn {turn}: act on the world")
+}
+
+fn workspace() -> PathBuf {
+    std::env::temp_dir()
+}
+
+struct Wire {
+    requests: AtomicU64,
+}
+
+impl HttpTransport for Wire {
+    fn post(&self, _request: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
+        Box::pin(async move {
+            let at = self.requests.fetch_add(1, Ordering::AcqRel);
+            let sse = crate::server::events(
+                MODEL,
+                &format!("msg_sessions_{at}"),
+                &json!({"type": "text", "text": ""}),
+                Some(json!({"type": "text_delta", "text": DONE})),
+                "end_turn",
+            );
+            Ok(HttpResponse::new(
+                nanocode_http::types::StatusCode::OK,
+                crate::memory::event_stream(),
+                Box::pin(nanocode_sync::stream::once(async { Ok(sse.into_bytes()) })),
+            ))
+        })
+    }
+}
+
+fn tools() -> nanocode::Tools {
+    nanocode::Tools::builder()
+        .without_defaults()
+        .build()
+        .expect("the session tools build")
+}
+
+struct Untooled;
+
+impl Tools for Untooled {
+    fn effect(&self, _tool: &str) -> EffectClass {
+        EffectClass::None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Crash {
+    Never,
+    Before(u64),
+    After(u64),
+}
+
+struct CrashGates {
+    inner: Arc<MemoryGates>,
+    crash: Crash,
+    appends: Arc<AtomicU64>,
+}
+
+impl GateStore for CrashGates {
+    fn keeps_records(&self) -> bool {
+        self.inner.keeps_records()
+    }
+
+    fn put_record<'a>(
+        &'a self,
+        session: &'a Session,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.inner.put_record(session, body)
+    }
+
+    fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
+        self.inner.records()
+    }
+
+    fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
+        self.inner.claim(session)
+    }
+
+    fn tip<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Option<Tip>, StoreError>> {
+        self.inner.tip(session)
+    }
+
+    fn append<'a>(
+        &'a self,
+        session: &'a Session,
+        head: Head,
+        gate: &'a Encoded,
+    ) -> StoreFuture<'a, Result<Head, GateError>> {
+        Box::pin(async move {
+            let op = self.appends.fetch_add(1, Ordering::AcqRel);
+            match self.crash {
+                Crash::Before(at) if at == op => std::future::pending().await,
+                Crash::After(at) if at == op => {
+                    drop(self.inner.append(session, head, gate).await);
+                    std::future::pending().await
+                }
+                Crash::Never | Crash::Before(_) | Crash::After(_) => {
+                    self.inner.append(session, head, gate).await
+                }
+            }
+        })
+    }
+
+    fn live<'a>(
+        &'a self,
+        session: &'a Session,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Head, StoreError>> {
+        self.inner.live(session, sink)
+    }
+
+    fn chunks<'a>(
+        &'a self,
+        session: &'a Session,
+        keys: &'a [ChunkKey],
+        sink: &'a mut dyn ChunkSink,
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.inner.chunks(session, keys, sink)
+    }
+
+    fn template<'a>(
+        &'a self,
+        digest: &'a Hash,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        self.inner.template(digest)
+    }
+
+    fn put_template<'a>(
+        &'a self,
+        digest: &'a Hash,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.inner.put_template(digest, body)
+    }
+}
+
+struct Process {
+    runtime: Nanocode,
+    store: SessionStore,
+    facts: Arc<GateFacts>,
+}
+
+fn process(gates: Arc<CrashGates>) -> Result<Process, String> {
+    let facts = Arc::new(GateFacts::new(GateConfig {
+        store: gates,
+        policy: Policy {
+            codec: Codec::Plain,
+            at_risk: AtRisk { max: None },
+            seen: Window::Turns(SEEN_TURNS),
+            thinking: ThinkingRetention::Session,
+        },
+        extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new())),
+        tools: Arc::new(Untooled),
+        workspace: None,
+    }));
+    let store = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
+        .map_err(|error| format!("session store: {error}"))?;
+    let client = nanocode::ClaudeClient::messages_api(
+        "http://model.sim/v1",
+        "sk-sim",
+        RESPONSE_TIMEOUT,
+        RESPONSE_TIMEOUT,
+    )
+    .map_err(|error| format!("claude client: {error}"))?
+    .with_transport(Wire {
+        requests: AtomicU64::new(0),
+    });
+    let runtime = Nanocode::builder()
+        .tools(tools())
+        .runner_management(false)
+        .thinking(Thinking::Low)
+        .workspace(workspace())
+        .durability(store.clone())
+        .claude(nanocode::ClaudeHarness::new(client).direct_tools_for(|_| true))
+        .build()
+        .map_err(|error| format!("runtime build: {error}"))?;
+    Ok(Process {
+        runtime,
+        store,
+        facts,
+    })
+}
+
+async fn turn(
+    process: &Process,
+    agent: &nanocode::Agent,
+    session: u64,
+    at: u64,
+) -> Result<(), String> {
+    let id = session_id(session);
+    let request = format!("sessions-{session}-{at}");
+    let log = nanocode_agent::GateLog::open(process.facts.log(&id), &id)
+        .await
+        .map_err(|error| format!("open session {session}'s gate log: {error}"))?;
+    let submission = Submission {
+        request_id: request.clone(),
+        prompt: nanocode::backend::Prompt::new(prompt(session, at)),
+        hand: None,
+        metadata: crate::threadscope::raw(&json!({})),
+    };
+    match log.submit(&submission).await {
+        Ok(Submitted::Accepted { .. }) => {}
+        answer => return Err(format!("submit session {session} turn {at}: {answer:?}")),
+    }
+    log.start(&request)
+        .await
+        .map_err(|error| format!("start session {session} turn {at}: {error}"))?;
+    let running = agent
+        .prompt(
+            PromptRequest::new(prompt(session, at)).request_id(&request),
+        )
+        .await
+        .map_err(|error| format!("prompt session {session} turn {at}: {error}"))?;
+    let text = running
+        .result()
+        .await
+        .map(|result| result.final_message().to_owned())
+        .map_err(|error| format!("session {session} turn {at} result: {error}"))?;
+    if text != DONE {
+        return Err(format!("session {session} turn {at} answered {text:?}"));
+    }
+    match log
+        .finish(&request, TurnState::Completed, &serde_json::Map::new())
+        .await
+    {
+        Ok(Some(_)) => Ok(()),
+        answer => Err(format!("finish session {session} turn {at}: {answer:?}")),
+    }
+}
+
+struct Plan {
+    sessions: u64,
+    steps: Vec<u64>,
+    crash: u64,
+    after: bool,
+}
+
+async fn first_run(
+    process: Process,
+    plan: &Plan,
+    turns: &RefCell<BTreeMap<u64, u64>>,
+) -> Result<(), String> {
+    let mut agents = BTreeMap::new();
+    for &session in &plan.steps {
+        let spawned = agents.get(&session).cloned();
+        let agent = match spawned {
+            Some(agent) => agent,
+            None => {
+                let (agent, events) = process
+                    .runtime
+                    .spawn()
+                    .backend::<nanocode::Claude>()
+                    .model(nanocode::ClaudeModel::Haiku55)
+                    .session_id(session_id(session))
+                    .build()
+                    .await
+                    .map_err(|error| format!("spawn session {session}: {error}"))?;
+                drop(events);
+                agents.insert(session, agent.clone());
+                agent
+            }
+        };
+        let at = turns.borrow().get(&session).copied().unwrap_or(0);
+        turn(&process, &agent, session, at).await?;
+        turns.borrow_mut().insert(session, at + 1);
+    }
+    let agent = agents
+        .get(&plan.crash)
+        .cloned()
+        .ok_or("the crashing session was never spawned")?;
+    let at = turns.borrow().get(&plan.crash).copied().unwrap_or(0);
+    turn(&process, &agent, plan.crash, at).await?;
+    drop(process);
+    Err("the crashing turn finished".to_owned())
+}
+
+type Briefs = Vec<(String, Option<String>)>;
+
+struct Restarted {
+    briefs: Briefs,
+    newest: Option<String>,
+    transcripts: BTreeMap<u64, Vec<String>>,
+}
+
+async fn listed(store: &SessionStore) -> Result<Briefs, String> {
+    Ok(store
+        .brief_page(None, usize::MAX, |_| true)
+        .await
+        .map_err(|error| format!("list sessions: {error}"))?
+        .into_iter()
+        .map(|brief| (brief.session_id, brief.preview))
+        .collect())
+}
+
+async fn restarted(
+    process: Process,
+    plan: &Plan,
+    turns: &BTreeMap<u64, u64>,
+) -> Result<Restarted, String> {
+    let briefs = listed(&process.store).await?;
+    let newest = process
+        .store
+        .brief_page(Some(&workspace()), 1, |origin| origin == Origin::Root)
+        .await
+        .map_err(|error| format!("continue: {error}"))?
+        .into_iter()
+        .next()
+        .map(|brief| brief.session_id);
+    let mut transcripts = BTreeMap::new();
+    for session in 0..plan.sessions {
+        let (agent, events) = process
+            .runtime
+            .open_session(&session_id(session))
+            .await
+            .map_err(|error| format!("open session {session}: {error}"))?;
+        drop(events);
+        let users = agent
+            .transcript()
+            .await
+            .map_err(|error| format!("session {session} transcript: {error}"))?
+            .into_iter()
+            .filter(|message| message.role() == nanocode::oai::PromptMessageRole::User)
+            .map(|message| {
+                let content = message.content();
+                content
+                    .rfind("session ")
+                    .map_or(content, |at| &content[at..])
+                    .to_owned()
+            })
+            .collect();
+        transcripts.insert(session, users);
+        let at = turns.get(&session).copied().unwrap_or(0) + 1;
+        turn(&process, &agent, session, at).await?;
+        drop(agent.flush().await);
+    }
+    drop(process.runtime.shutdown().await);
+    Ok(Restarted {
+        briefs,
+        newest,
+        transcripts,
+    })
+}
+
+async fn relisted(process: Process) -> Result<Briefs, String> {
+    let briefs = listed(&process.store).await?;
+    drop(process.runtime.shutdown().await);
+    Ok(briefs)
+}
+
+fn epoch<T>(
+    seed: u64,
+    clock: &Arc<Clock>,
+    work: impl Future<Output = Result<T, String>>,
+) -> (Ended, Option<Result<T, String>>) {
+    let result = RefCell::new(None);
+    let mut executor = Executor::new(Arc::clone(clock), Rng::derive(seed, SCOPE));
+    let task: Task<'_> = Box::pin(async {
+        result.replace(Some(work.await));
+    });
+    let limit = u64::try_from(EPOCH_LIMIT.as_nanos()).expect("the deadline fits in u64");
+    let ended = executor.run(vec![task], Some(clock.now_ns() + limit));
+    while !crate::host::spawned().is_empty() {}
+    (ended, result.into_inner())
+}
+
+fn finished<T>(what: &str, outcome: (Ended, Option<Result<T, String>>)) -> Result<T, String> {
+    match outcome {
+        (Ended::Finished, Some(Ok(value))) => Ok(value),
+        (ended, Some(Err(error))) => Err(format!("{what} ended {ended:?}: {error}")),
+        (ended, Some(Ok(_))) => Err(format!("{what} answered but ended {ended:?}")),
+        (ended, None) => Err(format!("{what} ended {ended:?} with no answer")),
+    }
+}
+
+fn plan(run: &mut Run) -> Plan {
+    let sessions = run.rng.range(SESSIONS.0, SESSIONS.1);
+    let mut steps: Vec<u64> = (0..sessions).collect();
+    let extra = run.rng.range(TURNS.0, TURNS.1);
+    steps.extend((0..extra).map(|_| run.rng.below(sessions)));
+    let crash = run.rng.below(sessions);
+    let after = run.rng.below(2) == 0;
+    Plan {
+        sessions,
+        steps,
+        crash,
+        after,
+    }
+}
+
+fn previews_wrong(plan: &Plan, briefs: &Briefs, when: &str, wrong: &mut Vec<String>) -> bool {
+    let before = wrong.len();
+    for session in 0..plan.sessions {
+        let id = session_id(session);
+        match briefs.iter().find(|(listed, _)| *listed == id) {
+            Some((_, preview)) if preview.as_deref() == Some(prompt(session, 0).as_str()) => {}
+            Some((_, preview)) => wrong.push(format!(
+                "session {session} lists preview {preview:?} {when}"
+            )),
+            None => wrong.push(format!("session {session} is not listed {when}")),
+        }
+    }
+    wrong.len() > before
+}
+
+fn transcripts_wrong(
+    plan: &Plan,
+    turns: &BTreeMap<u64, u64>,
+    second: &Restarted,
+    wrong: &mut Vec<String>,
+) -> bool {
+    let before = wrong.len();
+    for session in 0..plan.sessions {
+        let done = turns.get(&session).copied().unwrap_or(0);
+        let expected: Vec<String> = (0..done).map(|at| prompt(session, at)).collect();
+        let crashed = prompt(session, done);
+        let read = second.transcripts.get(&session).cloned().unwrap_or_default();
+        let kept = read.len() >= expected.len() && read[..expected.len()] == expected[..];
+        let extra = &read[expected.len().min(read.len())..];
+        let allowed = session == plan.crash && plan.after && extra == [crashed.clone()];
+        if !kept || !(extra.is_empty() || allowed) {
+            let crash = if plan.after { "after" } else { "before" };
+            wrong.push(format!(
+                "session {session} reopens with prompts {read:?}, expected {expected:?} (crash {crash} the reply of {crashed:?} in session {})",
+                plan.crash
+            ));
+        }
+    }
+    wrong.len() > before
+}
+
+fn scenario(run: &mut Run) -> Result<(), String> {
+    let plan = plan(run);
+    let seed = run.seed;
+    let clock = Clock::new();
+    let memory = Arc::new(MemoryGates::new());
+    let appends = Arc::new(AtomicU64::new(0));
+    let ledger = RefCell::new(BTreeMap::new());
+    let steps = plan.steps.len() as u64;
+    let crash = if plan.after {
+        run.cover("sessions_crash_after_reply");
+        Crash::After(steps)
+    } else {
+        run.cover("sessions_crash_before_reply");
+        Crash::Before(steps)
+    };
+    let gates = |crash| {
+        Arc::new(CrashGates {
+            inner: Arc::clone(&memory),
+            crash,
+            appends: Arc::clone(&appends),
+        })
+    };
+    let first = crate::host::entered(seed, &clock, || {
+        epoch(seed, &clock, async {
+            first_run(process(gates(crash))?, &plan, &ledger).await
+        })
+    });
+    if !matches!(first, (Ended::Crashed | Ended::Stuck, None)) {
+        return Err(format!(
+            "the first run never crashed at gate append {steps}: it ended {:?} with {:?}",
+            first.0,
+            first.1.map(Result::err)
+        ));
+    }
+    let turns = ledger.take();
+    run.cover("sessions_restarted");
+    let second = finished(
+        "the restarted run",
+        crate::host::entered(seed, &clock, || {
+            epoch(seed, &clock, async {
+                restarted(process(gates(Crash::Never))?, &plan, &turns).await
+            })
+        }),
+    )?;
+    run.checked(Invariant::D1);
+    let mut wrong = Vec::new();
+    if !previews_wrong(&plan, &second.briefs, "after a restart", &mut wrong) {
+        run.cover("sessions_listed");
+    }
+    let newest = session_id(plan.crash);
+    if second.newest.as_deref() == Some(newest.as_str()) {
+        run.cover("sessions_continued");
+    } else {
+        wrong.push(format!(
+            "continue picks {:?}, not the last active session {newest}",
+            second.newest
+        ));
+    }
+    if !transcripts_wrong(&plan, &turns, &second, &mut wrong) {
+        run.cover("sessions_opened");
+    }
+    let third = finished(
+        "the second restart",
+        crate::host::entered(seed, &clock, || {
+            epoch(seed, &clock, async {
+                relisted(process(gates(Crash::Never))?).await
+            })
+        }),
+    )?;
+    if !previews_wrong(&plan, &third, "after a second restart", &mut wrong) {
+        run.cover("sessions_preview_kept");
+    }
+    run.mix(format!("{:?}", second.briefs).as_bytes());
+    run.mix(format!("{:?}", second.transcripts).as_bytes());
+    if let Some(first) = wrong.first() {
+        run.fail(Invariant::D1, format!("sessions: {first}"));
+    }
+    Ok(())
+}
+
+pub fn drive(run: &mut Run, _workload: &Workload) {
+    let mutation = ALL
+        .into_iter()
+        .find(|mutation| run.is(super::WriteSetMutation::Sessions(*mutation)));
+    nanocode_gates::sim::mutate(
+        mutation.map_or(nanocode_gates::sim::Mutation::None, Mutation::gates),
+    );
+    let scenario = scenario(run);
+    nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
+    if let Err(error) = scenario {
+        run.fail(Invariant::D1, format!("sessions: {error}"));
+    }
+}

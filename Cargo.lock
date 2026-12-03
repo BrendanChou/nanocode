@@ -806,6 +806,7 @@ dependencies = [
  "nanocode-durability-core",
  "nanocode-executor",
  "nanocode-gatelog",
+ "nanocode-platform",
  "nanocode-sync",
  "nanocode-tool-contracts",
  "nanocode-tool-host",

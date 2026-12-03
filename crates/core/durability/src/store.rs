@@ -260,6 +260,39 @@ pub struct BriefState {
     pub updated_at_ms: u64,
 }
 
+const PREVIEW_CHARS: usize = 500;
+
+const PREVIEW_DEPTH: usize = 8;
+
+#[must_use]
+pub fn preview_text(text: &str) -> Option<String> {
+    (!text.trim().is_empty()).then(|| text.chars().take(PREVIEW_CHARS).collect())
+}
+
+#[must_use]
+pub fn prompt_preview(input: &serde_json::Value) -> Option<String> {
+    fn find(value: &serde_json::Value, depth: usize) -> Option<&str> {
+        if depth > PREVIEW_DEPTH {
+            return None;
+        }
+        match value {
+            serde_json::Value::Object(object) => {
+                for key in ["instruction", "text", "prompt", "message"] {
+                    if let Some(text) = object.get(key).and_then(serde_json::Value::as_str)
+                        && !text.trim().is_empty()
+                    {
+                        return Some(text);
+                    }
+                }
+                object.values().find_map(|value| find(value, depth + 1))
+            }
+            serde_json::Value::Array(items) => items.iter().find_map(|value| find(value, depth + 1)),
+            _ => None,
+        }
+    }
+    find(input, 0).and_then(preview_text)
+}
+
 pub type BriefFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -721,6 +754,13 @@ pub trait StateStore: MaybeSend {
         _summaries: Vec<KnownSummary>,
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         Box::pin(async { Ok(()) })
+    }
+
+    fn read_summary<'a>(
+        &'a mut self,
+        _state_id: &'a str,
+    ) -> StoreFuture<'a, Result<Option<StateSummary>, StoreError>> {
+        Box::pin(async { Ok(None) })
     }
 
     fn owner<'a>(

@@ -258,6 +258,7 @@ impl SharedStore {
                 FactsOnly {
                     facts: store,
                     payloads,
+                    checked: std::collections::HashSet::new(),
                 },
                 receiver,
             ))?;
@@ -2284,6 +2285,66 @@ pub(crate) fn spawn_operation(operation: impl Future<Output = ()> + 'static) {
 struct FactsOnly<S> {
     facts: S,
     payloads: crate::MemoryStore,
+    checked: std::collections::HashSet<String>,
+}
+
+fn restore_error(error: crate::Error) -> StoreError {
+    match error {
+        crate::Error::Store(error) => error,
+        other => StoreError::Backend(format!("restore a session head: {other}")),
+    }
+}
+
+impl<S: StateStore> FactsOnly<S> {
+    async fn restored(&mut self, state_id: &str) -> Result<(), StoreError> {
+        if self.checked.contains(state_id) {
+            return Ok(());
+        }
+        if self.payloads.peek(state_id).await?.payload.is_none()
+            && let Some(summary) = self.facts.read_summary(state_id).await?
+        {
+            let record: crate::SessionRecord = serde_json::from_str(&summary.value)
+                .map_err(|error| StoreError::Backend(format!("a session record is invalid: {error}")))?;
+            let mut state = crate::DurableState::default();
+            state.advance_revision(1).map_err(restore_error)?;
+            state.set_session(Some(record));
+            let payload = state.checkpoint_payload().map_err(restore_error)?;
+            let records = state.stage_records();
+            let owned = self.payloads.acquire(state_id, OwnerId::new()).await?;
+            self.payloads
+                .commit(
+                    state_id,
+                    &owned.owner,
+                    0,
+                    StateCommit {
+                        payload: &payload,
+                        records: &records,
+                        events: &[],
+                        summary: &SummaryUpdate::Set(summary),
+                        settle: Settle::Durable,
+                    },
+                )
+                .await?;
+            self.payloads.release(state_id, &owned.owner).await?;
+        }
+        self.checked.insert(state_id.to_owned());
+        Ok(())
+    }
+
+    async fn remembered(&mut self, state_id: &str, summary: &SummaryUpdate) -> Result<(), StoreError> {
+        let summary = match summary {
+            SummaryUpdate::Unchanged => return Ok(()),
+            SummaryUpdate::Set(summary) => Some(summary.clone()),
+            SummaryUpdate::Remove => None,
+        };
+        self.facts
+            .remember_summaries(vec![KnownSummary {
+                state_id: state_id.to_owned(),
+                revision: 0,
+                summary,
+            }])
+            .await
+    }
 }
 
 impl<S: StateStore> StateStore for FactsOnly<S> {
@@ -2295,26 +2356,78 @@ impl<S: StateStore> StateStore for FactsOnly<S> {
         true
     }
 
+    fn supports_summaries(&self) -> bool {
+        self.facts.supports_summaries()
+    }
+
+    fn list_summaries<'a>(
+        &'a mut self,
+        limit: usize,
+    ) -> StoreFuture<'a, Result<Option<Vec<ListedState>>, StoreError>> {
+        self.facts.list_summaries(limit)
+    }
+
+    fn newest_summaries<'a>(
+        &'a mut self,
+        scope: String,
+        limit: usize,
+        keep: SummaryFilter,
+    ) -> StoreFuture<'a, Result<Option<Vec<ListedState>>, StoreError>> {
+        self.facts.newest_summaries(scope, limit, keep)
+    }
+
+    fn list_briefs<'a>(
+        &'a mut self,
+        scope: Option<String>,
+        limit: usize,
+        keep: BriefFilter,
+    ) -> StoreFuture<'a, Result<Option<Vec<BriefState>>, StoreError>> {
+        self.facts.list_briefs(scope, limit, keep)
+    }
+
+    fn remember_summaries<'a>(
+        &'a mut self,
+        summaries: Vec<KnownSummary>,
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.facts.remember_summaries(summaries)
+    }
+
+    fn read_summary<'a>(
+        &'a mut self,
+        state_id: &'a str,
+    ) -> StoreFuture<'a, Result<Option<crate::StateSummary>, StoreError>> {
+        self.facts.read_summary(state_id)
+    }
+
     fn read_record<'a>(
         &'a mut self,
         state_id: &'a str,
         key: &'a str,
     ) -> StoreFuture<'a, Result<Option<String>, StoreError>> {
-        self.payloads.read_record(state_id, key)
+        Box::pin(async move {
+            self.restored(state_id).await?;
+            self.payloads.read_record(state_id, key).await
+        })
     }
 
     fn peek<'a>(
         &'a mut self,
         state_id: &'a str,
     ) -> StoreFuture<'a, Result<StoredState, StoreError>> {
-        self.payloads.peek(state_id)
+        Box::pin(async move {
+            self.restored(state_id).await?;
+            self.payloads.peek(state_id).await
+        })
     }
 
     fn owner<'a>(
         &'a mut self,
         state_id: &'a str,
     ) -> StoreFuture<'a, Result<Option<OwnerToken>, StoreError>> {
-        self.payloads.owner(state_id)
+        Box::pin(async move {
+            self.restored(state_id).await?;
+            self.payloads.owner(state_id).await
+        })
     }
 
     fn acquire<'a>(
@@ -2322,7 +2435,10 @@ impl<S: StateStore> StateStore for FactsOnly<S> {
         state_id: &'a str,
         owner_id: OwnerId,
     ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
-        self.payloads.acquire(state_id, owner_id)
+        Box::pin(async move {
+            self.restored(state_id).await?;
+            self.payloads.acquire(state_id, owner_id).await
+        })
     }
 
     fn release<'a>(
@@ -2339,7 +2455,10 @@ impl<S: StateStore> StateStore for FactsOnly<S> {
         owner_id: OwnerId,
         update: crate::StoreUpdate,
     ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
-        self.payloads.acquire_with(state_id, owner_id, update)
+        Box::pin(async move {
+            self.restored(state_id).await?;
+            self.payloads.acquire_with(state_id, owner_id, update).await
+        })
     }
 
     fn acquire_with_settle<'a>(
@@ -2349,8 +2468,12 @@ impl<S: StateStore> StateStore for FactsOnly<S> {
         update: crate::StoreUpdate,
         settle: Settle,
     ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
-        self.payloads
-            .acquire_with_settle(state_id, owner_id, update, settle)
+        Box::pin(async move {
+            self.restored(state_id).await?;
+            self.payloads
+                .acquire_with_settle(state_id, owner_id, update, settle)
+                .await
+        })
     }
 
     fn acquire_with_companion<'a>(
@@ -2361,13 +2484,13 @@ impl<S: StateStore> StateStore for FactsOnly<S> {
         companion_id: &'a str,
         companion_owner: OwnerId,
     ) -> StoreFuture<'a, Result<(OwnedState, OwnedState), StoreError>> {
-        self.payloads.acquire_with_companion(
-            state_id,
-            owner_id,
-            update,
-            companion_id,
-            companion_owner,
-        )
+        Box::pin(async move {
+            self.restored(state_id).await?;
+            self.restored(companion_id).await?;
+            self.payloads
+                .acquire_with_companion(state_id, owner_id, update, companion_id, companion_owner)
+                .await
+        })
     }
 
     fn replace<'a>(
@@ -2400,8 +2523,12 @@ impl<S: StateStore> StateStore for FactsOnly<S> {
         commit: StateCommit<'a>,
     ) -> StoreFuture<'a, Result<Committed, StoreError>> {
         self.facts.payload_kept(state_id);
-        self.payloads
-            .commit(state_id, owner, expected_revision, commit)
+        Box::pin(async move {
+            self.remembered(state_id, commit.summary).await?;
+            self.payloads
+                .commit(state_id, owner, expected_revision, commit)
+                .await
+        })
     }
 
     fn commit_many(
@@ -2411,6 +2538,30 @@ impl<S: StateStore> StateStore for FactsOnly<S> {
         for commit in &commits {
             self.facts.payload_kept(&commit.state_id);
         }
-        self.payloads.commit_many(commits)
+        Box::pin(async move {
+            let mut failed = Vec::with_capacity(commits.len());
+            let mut kept = Vec::with_capacity(commits.len());
+            for commit in commits {
+                match self.remembered(&commit.state_id, &commit.summary).await {
+                    Ok(()) => {
+                        failed.push(None);
+                        kept.push(commit);
+                    }
+                    Err(error) => failed.push(Some(error)),
+                }
+            }
+            let mut committed = self.payloads.commit_many(kept).await.into_iter();
+            failed
+                .into_iter()
+                .map(|failed| match failed {
+                    Some(error) => Err(error),
+                    None => committed.next().unwrap_or_else(|| {
+                        Err(StoreError::Backend(
+                            "the payload store answered fewer commits than it was sent".to_owned(),
+                        ))
+                    }),
+                })
+                .collect()
+        })
     }
 }
