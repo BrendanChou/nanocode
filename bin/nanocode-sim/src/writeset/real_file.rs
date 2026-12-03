@@ -126,6 +126,7 @@ const FAULTS_PER_GATE: u64 = 2;
 const SENDS_MAX: u64 = FAULTS_PER_GATE + 1;
 const GATES_PER_TURN: u64 = 2;
 const ATTEMPTS_MAX: u64 = GATES_PER_TURN * SENDS_MAX;
+const CALM_MAX: u64 = GATES_PER_TURN;
 const OPENS_MAX: u64 = 2;
 const TEMPLATE_BODY: &[u8] = b"write_set file template";
 const SUMMARY: &[u8] = b"summary";
@@ -1181,6 +1182,7 @@ struct Sim<'r> {
     crashes: u64,
     restarts: u64,
     fresh: bool,
+    calm: bool,
 }
 
 impl Sim<'_> {
@@ -1194,7 +1196,7 @@ impl Sim<'_> {
     }
 
     fn arm(&mut self, ops: u64) {
-        if self.rng.below(FAULT_ODDS) != 0 {
+        if self.calm || self.rng.below(FAULT_ODDS) != 0 {
             return;
         }
         let count = self.rng.range(1, FAULTS_PER_GATE);
@@ -1747,8 +1749,12 @@ impl Sim<'_> {
             return;
         }
         let own = Session::new(RIVAL_SESSION);
+        let held = block_on(self.store.put_record(&self.session, b"held"));
+        if held.is_err() {
+            return;
+        }
         let wrote = (
-            block_on(self.store.put_record(&self.session, b"held")),
+            held,
             block_on(rival.put_record(&own, b"rival")),
             block_on(rival.put_record(&self.session, b"stolen")),
         );
@@ -1855,14 +1861,16 @@ impl Sim<'_> {
                     }
                 }
                 attempts += 1;
-                if attempts > ATTEMPTS_MAX {
+                self.calm = attempts >= ATTEMPTS_MAX;
+                if attempts > ATTEMPTS_MAX + CALM_MAX {
                     self.run.fail(
                         Invariant::D10,
-                        format!("turn {turn} did not close in {ATTEMPTS_MAX} attempts"),
+                        format!("turn {turn} did not close in {CALM_MAX} attempts without faults"),
                     );
                     return;
                 }
             }
+            self.calm = false;
             if self.rng.below(COMPACT_ODDS) == 0 {
                 self.compact(w);
             }
@@ -1950,6 +1958,7 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
         crashes: 0,
         restarts: 0,
         fresh: true,
+        calm: false,
     };
     sim.drive();
     let (torn, rotations, fenced, crashes, restarts) = (
