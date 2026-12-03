@@ -952,6 +952,27 @@ pub(crate) fn run(rng: &mut Rng, world: &World) {
     nanocode::claude::sim::release_formats(false);
 }
 
+pub(crate) fn run_blob_runs(rng: &mut Rng, world: &World) {
+    let shape = Shape {
+        turns: rng.range(TURNS.start, TURNS.end),
+        snapshot_rows: rng.range(SNAPSHOT_ROWS.start, SNAPSHOT_ROWS.end),
+        page: rng.range(PAGE_MESSAGES.start, PAGE_MESSAGES.end),
+        compact: rng.range(COMPACT_TURNS.start, COMPACT_TURNS.end),
+    };
+    nanocode::claude::sim::release_formats(true);
+    nanocode_turnlog::sim::release_segment_ends(true);
+    nanocode_turnlog::sim::release_paged_root(true);
+    nanocode_turnlog::sim::release_blob_runs(true);
+    agent_bounded(rng, world, shape);
+    if world.wrong.read(Option::is_none) {
+        cells_bounded(rng, world, shape);
+    }
+    nanocode_turnlog::sim::release_blob_runs(false);
+    nanocode_turnlog::sim::release_segment_ends(false);
+    nanocode_turnlog::sim::release_paged_root(false);
+    nanocode::claude::sim::release_formats(false);
+}
+
 fn live_flat(rng: &mut Rng, world: &World, shape: Shape) {
     let shape = compacted_turns(rng, shape);
     let longer = Shape {

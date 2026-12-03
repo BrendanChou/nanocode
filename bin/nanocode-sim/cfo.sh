@@ -1014,6 +1014,7 @@ default_table='
 1 canary_thread_scope_unindexed_interiors_unloaded canary:16:1:2 --scenario thread_scope --mutation unindexed_interiors_unloaded
 1 canary_thread_scope_evict_omits_base_held canary:16:1:2 --scenario thread_scope --mutation evict_omits_base_held
 1 canary_thread_scope_blob_runs_skipped canary:16:1:2 --scenario thread_scope --mutation blob_runs_skipped
+1 canary_thread_scope_sealed_tier_kept canary:16:1:2 --scenario thread_scope --mutation sealed_tier_kept
 1 canary_thread_scope_snapshot_cost_ignored canary:64:1:2 --scenario thread_scope --mutation snapshot_cost_ignored
 1 canary_thread_scope_warm_loads_history canary:16:1:2 --scenario thread_scope --mutation warm_loads_history
 1 canary_thread_scope_read_keeps_warm canary:16:1:2 --scenario thread_scope --mutation read_keeps_warm
