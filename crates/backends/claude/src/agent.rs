@@ -5835,7 +5835,7 @@ impl State {
         Ok((sent, floors))
     }
     fn cleared(&self, messages: Vec<HistoryMessage>) -> (Vec<HistoryMessage>, [Option<usize>; 2]) {
-        self.render_policy().cleared(messages)
+        self.render_policy().cleared(messages, Some(&self.wire_cache))
     }
     fn render_policy(&self) -> request::RenderPolicy {
         request::RenderPolicy {

@@ -883,13 +883,14 @@ impl RenderPolicy {
     pub(super) fn cleared(
         &self,
         mut messages: Vec<HistoryMessage>,
+        cache: Option<&crate::WireCache>,
     ) -> (Vec<HistoryMessage>, [Option<usize>; 2]) {
         if self.thinking == ThinkingRetention::Turn {
             history::strip_closed_thinking(&mut messages);
         }
         let mut floors = [None; 2];
         if self.clears {
-            let boundaries = clearing::clear_tool_results(&mut messages, self.clearing);
+            let boundaries = clearing::clear_tool_results_cached(&mut messages, self.clearing, cache);
             if self.clearing_cache_floors {
                 floors = boundaries;
             }
@@ -937,8 +938,8 @@ pub(crate) fn rendered_wire(
         .into_iter()
         .map(HistoryMessage::from)
         .collect::<Vec<_>>();
-    let (cleared, floors) = policy.cleared(wire_messages(&messages, &[], request.effort_updates));
     let cache = crate::WireCache::default();
+    let (cleared, floors) = policy.cleared(wire_messages(&messages, &[], request.effort_updates), Some(&cache));
     let (_, wire) =
         policy
             .render(&cache, profile.view())
@@ -971,7 +972,7 @@ impl Render<'_> {
         prefix: bool,
     ) -> Result<(Vec<HistoryMessage>, crate::PreparedWire)> {
         let subscription = self.profile.uses_subscription();
-        let (mut sent, kept) = images::evict_images(self.images, cleared);
+        let (mut sent, kept) = images::evict_images_cached(self.images, cleared, Some(self.cache));
         let kept = if kept.iter().any(Option::is_some) {
             kept
         } else {
