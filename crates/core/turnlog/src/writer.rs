@@ -1837,11 +1837,9 @@ fn chained(fold: &Fold, chains: &Chains, section: Section) -> Range<u64> {
 
 const SOUGHT_PAGES: usize = 16;
 const SEALED_REWRITES: usize = 6;
+const SEALED_FACT_SHARE: usize = 4;
 
 fn sealed_rewrite(index: &Index) -> usize {
-    if crate::sim::mutated(crate::sim::Mutation::SealedMergesPriced) {
-        return index.bytes + index.run_bytes;
-    }
     let written = index
         .run_written
         .as_ref()
@@ -3060,8 +3058,14 @@ fn packed(
 }
 
 fn sealing_due(writer: &Writer, rows: Option<usize>) -> bool {
-    let bounded = writer.chains.plains.budget.is_bounded() || rows.is_some();
-    let held = writer.snapshot.max(writer.state);
+    let sealed = writer.fold.blob_runs()
+        && !crate::sim::mutated(crate::sim::Mutation::SealedFactsHeld);
+    let bounded = (writer.chains.plains.budget.is_bounded() && !sealed) || rows.is_some();
+    let held = if sealed {
+        (writer.snapshot / SEALED_FACT_SHARE).max(writer.state)
+    } else {
+        writer.snapshot.max(writer.state)
+    };
     assert!(
         held >= writer.state,
         "resident facts seal past the larger of the snapshot and its head"
