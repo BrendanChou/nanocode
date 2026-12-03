@@ -12,7 +12,7 @@ autobenches = false
 
 [dependencies]
 nanocode-trace.workspace = true
-nanocode-agent.workspace = true
+nanocode-agent = { workspace = true, features = ["full"] }
 nanocode-agent-core.workspace = true
 nanocode-durability.workspace = true
 nanocode-tool-host.workspace = true
