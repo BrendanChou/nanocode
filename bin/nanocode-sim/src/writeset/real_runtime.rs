@@ -123,9 +123,10 @@ pub enum Mutation {
     FinalAnswerAsked,
     GeminiPromptOpens,
     GeminiPromptTwice,
+    GeminiUndispatchedUnknown,
 }
 
-pub const ALL: [Mutation; 16] = [
+pub const ALL: [Mutation; 17] = [
     Mutation::ReplyBeforeGate,
     Mutation::RedispatchOnResume,
     Mutation::RecoverSkipped,
@@ -142,6 +143,7 @@ pub const ALL: [Mutation; 16] = [
     Mutation::FinalAnswerAsked,
     Mutation::GeminiPromptOpens,
     Mutation::GeminiPromptTwice,
+    Mutation::GeminiUndispatchedUnknown,
 ];
 
 impl Mutation {
@@ -156,6 +158,7 @@ impl Mutation {
             Self::FinalAnswerAsked => "runtime_final_answer_asked",
             Self::GeminiPromptOpens => "runtime_gemini_prompt_opens",
             Self::GeminiPromptTwice => "runtime_gemini_prompt_twice",
+            Self::GeminiUndispatchedUnknown => "runtime_gemini_undispatched_unknown",
             Self::ReplyBeforeGate
             | Self::RedispatchOnResume
             | Self::RecoverSkipped
@@ -180,6 +183,7 @@ impl Mutation {
             Self::CompactionIgnored | Self::CompactionFlushed | Self::AckSkipped => Invariant::D7,
             Self::SeenUnaged => Invariant::D8,
             Self::GeminiPromptOpens | Self::GeminiPromptTwice => Invariant::D2,
+            Self::GeminiUndispatchedUnknown => Invariant::D3,
             Self::JournalOnStore => Invariant::D6,
         }
     }
@@ -201,7 +205,8 @@ impl Mutation {
             | Self::ReconcileIgnored
             | Self::FinalAnswerAsked
             | Self::GeminiPromptOpens
-            | Self::GeminiPromptTwice => nanocode_gates::sim::Mutation::None,
+            | Self::GeminiPromptTwice
+            | Self::GeminiUndispatchedUnknown => nanocode_gates::sim::Mutation::None,
         }
     }
 
@@ -222,7 +227,8 @@ impl Mutation {
             | Self::AckSkipped
             | Self::JournalOnStore
             | Self::GeminiPromptOpens
-            | Self::GeminiPromptTwice => nanocode::claude::sim::Mutation::None,
+            | Self::GeminiPromptTwice
+            | Self::GeminiUndispatchedUnknown => nanocode::claude::sim::Mutation::None,
         }
     }
 
@@ -243,7 +249,8 @@ impl Mutation {
             | Self::ReconcileIgnored
             | Self::FinalAnswerAsked
             | Self::GeminiPromptOpens
-            | Self::GeminiPromptTwice => nanocode_durability::sim::Mutation::None,
+            | Self::GeminiPromptTwice
+            | Self::GeminiUndispatchedUnknown => nanocode_durability::sim::Mutation::None,
         }
     }
 
@@ -254,6 +261,9 @@ impl Mutation {
             }
             Self::GeminiPromptTwice => {
                 nanocode_backend_antigravity::sim::Mutation::FactsPromptTwice
+            }
+            Self::GeminiUndispatchedUnknown => {
+                nanocode_backend_antigravity::sim::Mutation::FactsUndispatchedUnknown
             }
             _ => nanocode_backend_antigravity::sim::Mutation::None,
         }
@@ -1135,6 +1145,18 @@ fn judge_effects(
     }
     for turn in 0..plan.turns {
         let rounds = plan.rounds[usize::try_from(turn).unwrap_or(usize::MAX)];
+        for round in (0..rounds).filter(|_| plan.receipts) {
+            run.checked(Invariant::D3);
+            let count = runs.get(&(turn, round)).copied().unwrap_or(0);
+            if count != 1 {
+                run.fail(
+                    Invariant::D3,
+                    format!(
+                        "runtime: external call {turn}.{round} keeps a receipt, yet ran {count} times"
+                    ),
+                );
+            }
+        }
         for round in 0..rounds {
             let ran = runs.contains_key(&(turn, round));
             let own = last.contains(&format!("ran {turn}.{round}"));

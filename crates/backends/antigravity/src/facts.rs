@@ -25,6 +25,7 @@ pub(crate) type Decide = Box<
 pub(crate) struct AntigravityFacts {
     jobs: mpsc::UnboundedSender<Job>,
     only: bool,
+    reconciles: bool,
 }
 
 struct Owner {
@@ -113,6 +114,7 @@ impl Owner {
 
 impl AntigravityFacts {
     pub(crate) async fn open(log: Arc<dyn FactLog>, only: bool) -> Result<Self> {
+        let reconciles = log.reconciles();
         let folded = fold_facts::<AntigravityFold>(&*log)
             .await
             .map_err(store_error)?;
@@ -120,11 +122,21 @@ impl AntigravityFacts {
             log,
             folded: Some(folded),
         })?;
-        Ok(Self { jobs, only })
+        Ok(Self {
+            jobs,
+            only,
+            reconciles,
+        })
     }
 
     pub(crate) const fn keeps_only_facts(&self) -> bool {
         self.only
+    }
+
+    pub(crate) fn proves_undispatched(&self) -> bool {
+        self.only
+            && self.reconciles
+            && !crate::sim::mutated(crate::sim::Mutation::FactsUndispatchedUnknown)
     }
 
     pub(crate) async fn holds(&self, input: InputKind) -> Result<bool> {

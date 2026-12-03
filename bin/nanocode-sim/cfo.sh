@@ -751,6 +751,7 @@ default_table='
 1 canary_write_set_runtime_final_answer_asked canary:16 --scenario write_set --subject runtime --mutation runtime_final_answer_asked
 1 canary_write_set_runtime_gemini_prompt_opens canary:16 --scenario write_set --subject runtime --mutation runtime_gemini_prompt_opens
 1 canary_write_set_runtime_gemini_prompt_twice canary:16 --scenario write_set --subject runtime --mutation runtime_gemini_prompt_twice
+1 canary_write_set_runtime_gemini_undispatched_unknown canary:16 --scenario write_set --subject runtime --mutation runtime_gemini_undispatched_unknown
 1 write_set_runtime_deferred pass --scenario write_set --subject runtime_deferred
 1 canary_write_set_deferred_notice_reopened canary:16 --scenario write_set --subject runtime_deferred --mutation deferred_notice_reopened
 1 canary_write_set_deferred_journal_on_store canary:16 --scenario write_set --subject runtime_deferred --mutation deferred_journal_on_store

@@ -4,8 +4,8 @@ use crate::fold::{AntigravityDecision, Counters};
 use nanocode_agent_core::{NanocodeError, Result};
 use nanocode_backend_antigravity_client::{Content, Part};
 use nanocode_durability::facts::{
-    Base, Decision, EffectResult, Fact, FoldError, Input, InputKind, Intent, IntentTarget, ModelOut,
-    OwnedFact,
+    Base, Decision, EffectResult, Fact, FoldError, Input, InputKind, Intent, IntentTarget,
+    ModelOut, OwnedFact,
 };
 use nanocode_tool_host::ToolOutput;
 use serde::Serialize;
@@ -180,10 +180,7 @@ impl Inner {
             .commit_with(Box::new(move |fold| {
                 let prompt = fold.prompted(&turn).filter(|_| only);
                 decision((fold.contents(), prompt), &sent, fold.ready())
-                    .and_then(|now| {
-                        now.map(|now| decided_by(only, &turn, now))
-                            .transpose()
-                    })
+                    .and_then(|now| now.map(|now| decided_by(only, &turn, now)).transpose())
                     .map_err(|error| FoldError::Encode(error.to_string()))
             }))
             .await
@@ -293,7 +290,7 @@ impl Inner {
             && crate::sim::mutated(crate::sim::Mutation::FactsRedispatches);
         Ok(match intended {
             Some(false) => true,
-            Some(true) => redispatches,
+            Some(true) => facts.proves_undispatched() || redispatches,
             None => false,
         })
     }
@@ -318,6 +315,7 @@ impl Inner {
             .await?;
         let block = match open {
             Some((block, false)) => block,
+            Some((_, true)) if facts.proves_undispatched() => return Ok(()),
             Some((_, true)) | None => {
                 return Err(policy(
                     "the antigravity fact log holds no open call for a tool about to run",
