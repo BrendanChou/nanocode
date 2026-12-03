@@ -269,8 +269,12 @@ fn settled(connection: &Connection, current: &mut Level, wanted: Level) -> Resul
     Ok(())
 }
 
-fn passive_checkpoint(connection: &Connection, current: &mut Level) -> Result<(), StoreError> {
-    settled(connection, current, Level::Normal)?;
+fn passive_checkpoint(
+    connection: &Connection,
+    current: &mut Level,
+    synchronous: Synchronous,
+) -> Result<(), StoreError> {
+    settled(connection, current, synchronous.committed())?;
     connection
         .execute_batch("PRAGMA wal_checkpoint(PASSIVE)")
         .map_err(backend)
@@ -297,15 +301,15 @@ fn serve(
                 };
                 let _ = job.reply.send(answer);
                 if WAL_FRAMES.get() >= WAL_INDEX_FIRST_BLOCK_FRAMES
-                    && passive_checkpoint(&connection, &mut current).is_ok()
+                    && passive_checkpoint(&connection, &mut current, synchronous).is_ok()
                 {
                     WAL_FRAMES.set(0);
                 }
             }
             Request::Close(reply) => {
-                let closing = match current {
-                    Level::Off => Level::Normal,
-                    level => level,
+                let closing = match (synchronous, current) {
+                    (Synchronous::Full, Level::Off) => Level::Normal,
+                    (_, level) => level,
                 };
                 let closed = settled(&connection, &mut current, closing)
                     .and_then(|()| connection.close().map_err(|(_, error)| backend(error)));
@@ -324,6 +328,9 @@ fn staged(path: &Path) -> Option<PathBuf> {
 
 fn create(path: &Path, synchronous: Synchronous) -> Result<(), StoreError> {
     if path.try_exists().map_err(io)? {
+        return Ok(());
+    }
+    if synchronous == Synchronous::Normal {
         return Ok(());
     }
     let Some(staged) = staged(path) else {
