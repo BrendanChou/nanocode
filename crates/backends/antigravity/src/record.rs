@@ -232,7 +232,7 @@ impl Inner {
         let only = facts.keeps_only_facts();
         let turn = turn.to_owned();
         facts
-            .commit_with(Box::new(move |fold| {
+            .commit_with(Arc::new(move |fold| {
                 let prompt = fold.prompted(&turn).filter(|_| only);
                 decision((fold.contents(), prompt), &sent, fold.ready())
                     .and_then(|now| now.map(|now| decided_by(only, &turn, now)).transpose())

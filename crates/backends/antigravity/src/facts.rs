@@ -15,11 +15,12 @@ type Work<'a, R> = Pin<Box<dyn Future<Output = R> + 'a>>;
 
 type Job = Box<dyn for<'a> FnOnce(&'a mut Owner) -> Work<'a, ()> + Send>;
 
-pub(crate) type Decide = Box<
-    dyn FnOnce(
+pub(crate) type Decide = Arc<
+    dyn Fn(
             &AntigravityFold,
         ) -> std::result::Result<Option<OwnedFact<AntigravityDecision>>, FoldError>
-        + Send,
+        + Send
+        + Sync,
 >;
 
 pub struct AntigravityFacts {
@@ -122,7 +123,28 @@ impl Owner {
 
     async fn commit_with(&mut self, decide: Decide) -> Result<Option<u64>> {
         let folded = self.taken().await?;
-        let (folded, seq) = commit_fact_with(&*self.log, folded, decide)
+        let at = folded.seq();
+        let again = Arc::clone(&decide);
+        let refused = match commit_fact_with(&*self.log, folded, move |fold| decide(fold)).await {
+            Ok((folded, seq)) => {
+                self.folded = Some(folded);
+                return Ok(seq);
+            }
+            Err(error) => error,
+        };
+        if !matches!(refused, nanocode_durability::StoreError::NotCommitted(_))
+            || crate::sim::mutated(crate::sim::Mutation::FactsStaleFoldKept)
+        {
+            return Err(store_error(refused));
+        }
+        let folded = fold_facts::<AntigravityFold>(&*self.log)
+            .await
+            .map_err(store_error)?;
+        if folded.seq() == at {
+            self.folded = Some(folded);
+            return Err(store_error(refused));
+        }
+        let (folded, seq) = commit_fact_with(&*self.log, folded, move |fold| again(fold))
             .await
             .map_err(store_error)?;
         self.folded = Some(folded);
