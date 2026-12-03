@@ -24,8 +24,8 @@ speed:
 footprint:
   cli-size:
     "*": { target: 113.6MB }
-    nanocode: { baseline: 111414832B, target: 113.6MB }
-    nanocode-exec: { baseline: 111413728B, target: 113.6MB }
+    nanocode: { baseline: 88502016B, target: 113.6MB }
+    nanocode-exec: { baseline: 88495488B, target: 113.6MB }
   tui-rss: { target: 20360kB }
   resume-rss: { target: 26.7MB }
   exec-peak-rss:
@@ -106,36 +106,36 @@ requests:
 size:
   section-size:
     "*": { target: 41140kB }
-    ".bss": { baseline: 10188B, target: 10350B }
-    ".data": { baseline: 69712B, target: 70980B }
-    ".data.rel.ro": { baseline: 2388024B, target: 6742kB }
-    ".eh_frame": { baseline: 6939512B, target: 6674kB }
-    ".eh_frame_hdr": { baseline: 1083572B, target: 1048kB }
-    ".gcc_except_table": { baseline: 5567968B, target: 4915kB }
-    ".rodata": { baseline: 19686924B, target: 18010kB }
-    ".text": { baseline: 43230152B }
+    ".bss": { baseline: 11404B, target: 10350B }
+    ".data": { baseline: 94912B, target: 70980B }
+    ".data.rel.ro": { baseline: 2599560B, target: 6742kB }
+    ".eh_frame": { baseline: 7938804B, target: 6674kB }
+    ".eh_frame_hdr": { baseline: 1232284B, target: 1048kB }
+    ".gcc_except_table": { baseline: 6528092B, target: 4915kB }
+    ".rodata": { baseline: 19071828B, target: 18010kB }
+    ".text": { baseline: 50444825B }
   download-size:
     "*": { target: 33080kB }
-    gzip: { baseline: 32177881B }
-    xz: { baseline: 21770168B, target: 22260kB }
+    gzip: { baseline: 36573709B }
+    xz: { baseline: 25048596B, target: 22260kB }
   crate-size:
     "*": { target: 7712kB }
-    alloc: { baseline: 4336041B, target: 4283kB }
-    core: { baseline: 8234003B }
-    djs_core: { baseline: 3211523B, target: 3194kB }
-    nanocode_backend_claude: { baseline: 1486182B, target: 1436kB }
-    nanocode_backend_codex: { baseline: 1083737B, target: 1070kB }
-    nanocode_cli: { baseline: 1007765B, target: 902.1kB }
-    nanocode_mpp: { baseline: 731919B, target: 754.8kB }
-    nanocode_subagents: { baseline: 811135B, target: 784.5kB }
-    nanocode_sync: { baseline: 1476715B, target: 1370kB }
-    nanocode_sys: { baseline: 1359422B, target: 1276kB }
-    psh_engine: { baseline: 1472679B, target: 1502kB }
-    psh_utils: { baseline: 3016876B, target: 3077kB }
-    serde: { baseline: 875909B, target: 886.9kB }
-    serde_json: { baseline: 2934534B, target: 2743kB }
-    std: { baseline: 760588B, target: 754.9kB }
-  dependencies: { baseline: 100, target: 101 }
+    "[other]": { baseline: 1702160B }
+    alloc: { baseline: 5002609B, target: 4283kB }
+    core: { baseline: 9467488B }
+    djs_core: { baseline: 3211536B, target: 3194kB }
+    nanocode_backend_antigravity: { baseline: 948193B }
+    nanocode_backend_claude: { baseline: 2000193B, target: 1436kB }
+    nanocode_backend_codex: { baseline: 1352.9kB, target: 1070kB }
+    nanocode_cli: { baseline: 1237446B, target: 902.1kB }
+    nanocode_durability: { baseline: 876685B }
+    nanocode_sync: { baseline: 1767094B, target: 1370kB }
+    nanocode_sys: { baseline: 1486139B, target: 1276kB }
+    psh_engine: { baseline: 1472485B, target: 1502kB }
+    psh_utils: { baseline: 3015954B, target: 3077kB }
+    serde: { baseline: 927592B, target: 886.9kB }
+    serde_json: { baseline: 3272883B, target: 2743kB }
+  dependencies: { baseline: 122, target: 101 }
   duplicate-dependencies: { baseline: 0, target: 1 }
 
 memory:
