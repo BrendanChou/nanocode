@@ -9,9 +9,12 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "full")]
 use nanocode_subagents::{
     AgentId, AgentUpdate, COMPLETION_REQUEST_PREFIX, Restoration, ScopedAgentUpdate,
 };
+#[cfg(not(feature = "full"))]
+const COMPLETION_REQUEST_PREFIX: &str = "subagent-completion:";
 use nanocode_sync::future::{Either, select};
 use nanocode_sync::{Atom, Mailbox, Signal, oneshot};
 use nanocode_tool_host::embedded::HostFuture;
@@ -20,7 +23,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     Agent, AgentEvents, AgentRuntime, DurableOutcome, EventSink, NanocodeError, PromptRequest,
-    SessionEvent, SessionEvents, SteerReceiptStatus, SubagentUpdates, TurnControl, TurnResult,
+    SessionEvent, SessionEvents, SteerReceiptStatus, TurnControl, TurnResult,
     durability::{SessionRecord, SessionStore, StoreError},
     events::{
         AGENT_EVENT_PROTOCOL_VERSION, AcceptedInput, AgentEvent, AgentEventKind, AgentEventTiming,
@@ -457,13 +460,17 @@ enum Streamed {
     Reasoning,
 }
 
+#[cfg(feature = "full")]
 type Scope = Option<(String, AgentId)>;
+#[cfg(not(feature = "full"))]
+type Scope = Option<(String, u64)>;
 
 enum Origin {
     Agent {
         timing: AgentEventTiming,
         received_ns: u64,
     },
+    #[cfg(feature = "full")]
     Subagent {
         detach: bool,
         root_session_id: String,
@@ -486,6 +493,7 @@ impl Origin {
                 },
                 event,
             )),
+            #[cfg(feature = "full")]
             SessionEvent::Subagent(ScopedAgentUpdate {
                 detach,
                 root_session_id,
@@ -499,6 +507,7 @@ impl Origin {
                 },
                 event,
             )),
+            #[cfg(feature = "full")]
             event @ SessionEvent::Subagent(_) => Err(event),
         }
     }
@@ -513,6 +522,7 @@ impl Origin {
                 timing: *timing,
                 received_ns: *received_ns,
             },
+            #[cfg(feature = "full")]
             Self::Subagent {
                 detach,
                 root_session_id,
@@ -569,11 +579,13 @@ struct StreamFields {
 fn role(event: &SessionEvent) -> Role {
     let (scope, event) = match event {
         SessionEvent::Agent { event, .. } => (None, event),
+        #[cfg(feature = "full")]
         SessionEvent::Subagent(ScopedAgentUpdate {
             root_session_id,
             update: AgentUpdate::Event { id, event, .. },
             ..
         }) => (Some((root_session_id.clone(), *id)), event),
+        #[cfg(feature = "full")]
         SessionEvent::Subagent(_) => return Role::Other,
     };
     let streamed = match event.kind {
@@ -873,10 +885,12 @@ impl<L: ?Sized> Shared<L> {
     fn attribute(&self, event: &SessionEvent) -> Option<String> {
         let (event, agent) = match event {
             SessionEvent::Agent { event, .. } => (event, true),
+            #[cfg(feature = "full")]
             SessionEvent::Subagent(ScopedAgentUpdate {
                 update: AgentUpdate::Event { event, .. },
                 ..
             }) => (event, false),
+            #[cfg(feature = "full")]
             SessionEvent::Subagent(_) => return None,
         };
         let ids: Identifiers = serde_json::from_str(event.payload.get()).unwrap_or_default();
@@ -1075,7 +1089,8 @@ pub struct Attach {
     pub runtime: AgentRuntime,
     pub agent: Agent,
     pub events: AgentEvents,
-    pub subagents: Option<SubagentUpdates>,
+    #[cfg(feature = "full")]
+    pub subagents: Option<crate::SubagentUpdates>,
     pub model: String,
 }
 
@@ -1100,6 +1115,7 @@ impl<L: EventLog + ?Sized> TurnInbox<L> {
             runtime,
             agent,
             events,
+            #[cfg(feature = "full")]
             subagents,
             model,
         } = attach;
@@ -1112,8 +1128,12 @@ impl<L: EventLog + ?Sized> TurnInbox<L> {
             delivery: Atom::default(),
             recording: AtomicBool::new(true),
         });
+        #[cfg(feature = "full")]
         let (events, pump) =
             SessionEvents::start(events, subagents, window, LogSink(Arc::clone(&shared)));
+        #[cfg(not(feature = "full"))]
+        let (events, pump) =
+            SessionEvents::start(events, window, LogSink(Arc::clone(&shared)));
         (
             Self {
                 shared,
@@ -1149,6 +1169,7 @@ impl<L: EventLog + ?Sized> TurnInbox<L> {
     }
 
     pub async fn deliver_completions(&self) {
+        #[cfg(feature = "full")]
         if let Some(delegates) = self.runtime.delegates() {
             delegates
                 .deliver_completions(&self.agent, self.agent.session_id())
@@ -1364,6 +1385,7 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
             }
         };
         let model = model.as_str().to_owned();
+        #[cfg(feature = "full")]
         let subagents = runtime.take_subagent_updates();
         let (agent, events) = if crate::thread_scope::sim::mutated(
             crate::thread_scope::sim::Mutation::CellReopenReadsHistory,
@@ -1379,6 +1401,7 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
                 runtime,
                 agent,
                 events,
+                #[cfg(feature = "full")]
                 subagents,
                 model,
             },
@@ -1407,6 +1430,7 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
         let _hold = open
             .as_ref()
             .map(|open| Hold::new(&self.shared, &open.request_id));
+        #[cfg(feature = "full")]
         if let Some(delegates) = self.runtime.delegates() {
             delegates.await_restored(&self.agent, root).await;
         }
@@ -1766,65 +1790,73 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
     }
 
     async fn children(&self, id: &str, message: String, live: bool) -> DurableOutcome {
-        let Some(delegates) = self.runtime.delegates() else {
-            return DurableOutcome::Completed(message);
-        };
-        let root = self.session_id();
-        let answered = live && {
-            let activity = delegates.activity(root).await;
-            activity.active.is_empty()
-                && activity.resuming.is_empty()
-                && activity.pending_messages.is_empty()
-                && !matches!(activity.restoration, Restoration::Restoring)
-        };
-        loop {
-            if self.shared.state.read(|state| state.cancelled(id)) {
-                return DurableOutcome::Cancelled;
-            }
-            if !self.completion_turns().is_empty() {
-                self.agent.requests_settled().await;
-                continue;
-            }
-            let activity = delegates.activity(root).await;
-            if activity.is_quiescent() && self.completion_turns().is_empty() {
-                break;
-            }
-            delegates.activity_after(root, activity.revision).await;
-        }
-        let Ok(completed) = self.runtime.completed_after(root, id).await else {
-            return DurableOutcome::Interrupted;
-        };
-        let Some(last) = completed
-            .into_iter()
-            .rfind(|pass| pass.starts_with(COMPLETION_REQUEST_PREFIX))
-        else {
-            return DurableOutcome::Completed(message);
-        };
-        if answered && !sim::mutated(sim::Mutation::LatePassReplacesAnswer) {
-            return DurableOutcome::Completed(message);
-        }
-        match self
-            .runtime
-            .durable_outcome(root, &last, Err(NanocodeError::TurnStopped))
-            .await
+        #[cfg(feature = "full")]
         {
-            DurableOutcome::Completed(text) => DurableOutcome::Completed(text),
-            DurableOutcome::Waiting | DurableOutcome::Interrupted => DurableOutcome::Interrupted,
-            _ => DurableOutcome::Completed(message),
+            let Some(delegates) = self.runtime.delegates() else {
+                return DurableOutcome::Completed(message);
+            };
+            let root = self.session_id();
+            let answered = live && {
+                let activity = delegates.activity(root).await;
+                activity.active.is_empty()
+                    && activity.resuming.is_empty()
+                    && activity.pending_messages.is_empty()
+                    && !matches!(activity.restoration, Restoration::Restoring)
+            };
+            loop {
+                if self.shared.state.read(|state| state.cancelled(id)) {
+                    return DurableOutcome::Cancelled;
+                }
+                if !self.completion_turns().is_empty() {
+                    self.agent.requests_settled().await;
+                    continue;
+                }
+                let activity = delegates.activity(root).await;
+                if activity.is_quiescent() && self.completion_turns().is_empty() {
+                    break;
+                }
+                delegates.activity_after(root, activity.revision).await;
+            }
+            let Ok(completed) = self.runtime.completed_after(root, id).await else {
+                return DurableOutcome::Interrupted;
+            };
+            let Some(last) = completed
+                .into_iter()
+                .rfind(|pass| pass.starts_with(COMPLETION_REQUEST_PREFIX))
+            else {
+                return DurableOutcome::Completed(message);
+            };
+            if answered && !sim::mutated(sim::Mutation::LatePassReplacesAnswer) {
+                return DurableOutcome::Completed(message);
+            }
+            match self
+                .runtime
+                .durable_outcome(root, &last, Err(NanocodeError::TurnStopped))
+                .await
+            {
+                DurableOutcome::Completed(text) => DurableOutcome::Completed(text),
+                DurableOutcome::Waiting | DurableOutcome::Interrupted => DurableOutcome::Interrupted,
+                _ => DurableOutcome::Completed(message),
+            }
+        }
+        #[cfg(not(feature = "full"))]
+        {
+            let _ = (id, live);
+            DurableOutcome::Completed(message)
         }
     }
 
     async fn abandon_children(&self) -> Result<(), InboxError> {
-        let Some(delegates) = self.runtime.delegates() else {
-            return Ok(());
-        };
-        delegates
-            .control()
-            .close_all(self.session_id())
-            .await
-            .map_err(|error| {
-                InboxError::Events(format!("closing the request's subagents failed: {error}"))
-            })?;
+        #[cfg(feature = "full")]
+        if let Some(delegates) = self.runtime.delegates() {
+            delegates
+                .control()
+                .close_all(self.session_id())
+                .await
+                .map_err(|error| {
+                    InboxError::Events(format!("closing the request's subagents failed: {error}"))
+                })?;
+        }
         Ok(())
     }
 

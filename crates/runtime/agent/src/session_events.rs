@@ -7,6 +7,7 @@ use std::{
 };
 
 use nanocode_platform::Instant;
+#[cfg(feature = "full")]
 use nanocode_subagents::{AgentUpdate, ScopedAgentUpdate};
 use nanocode_sync::future::{Either, select};
 use nanocode_sync::{mpsc, oneshot};
@@ -15,9 +16,11 @@ use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Map, Value};
 
 use crate::{
-    AgentEvents, SubagentUpdates,
+    AgentEvents,
     events::{AgentEvent, AgentEventKind, AgentEventTiming, monotonic_now_ns},
 };
+#[cfg(feature = "full")]
+use crate::SubagentUpdates;
 
 const MERGED_FIELDS: [&str; 6] = [
     "item_id",
@@ -34,6 +37,7 @@ pub enum SessionEvent {
         timing: AgentEventTiming,
         received_ns: u64,
     },
+    #[cfg(feature = "full")]
     Subagent(ScopedAgentUpdate),
 }
 
@@ -73,6 +77,7 @@ pub struct SessionEvents {
 
 struct Sources {
     agent: Option<AgentEvents>,
+    #[cfg(feature = "full")]
     subagents: Option<SubagentUpdates>,
 }
 
@@ -89,6 +94,7 @@ impl SessionEvent {
     const fn delta(&self) -> Option<&AgentEvent> {
         match self {
             Self::Agent { event, .. } if is_delta(event.kind) => Some(event),
+            #[cfg(feature = "full")]
             Self::Subagent(ScopedAgentUpdate {
                 update: AgentUpdate::Event { event, .. },
                 ..
@@ -100,10 +106,12 @@ impl SessionEvent {
     const fn delta_mut(&mut self) -> Option<&mut AgentEvent> {
         match self {
             Self::Agent { event, .. } => Some(event),
+            #[cfg(feature = "full")]
             Self::Subagent(ScopedAgentUpdate {
                 update: AgentUpdate::Event { event, .. },
                 ..
             }) => Some(event),
+            #[cfg(feature = "full")]
             Self::Subagent(_) => None,
         }
     }
@@ -111,6 +119,7 @@ impl SessionEvent {
     fn same_source(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Agent { .. }, Self::Agent { .. }) => true,
+            #[cfg(feature = "full")]
             (
                 Self::Subagent(ScopedAgentUpdate {
                     root_session_id: left_root,
@@ -148,8 +157,10 @@ impl Serialize for SdkTiming {
     }
 }
 
+#[cfg(feature = "full")]
 struct Update<'a>(&'a AgentUpdate);
 
+#[cfg(feature = "full")]
 impl Serialize for Update<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
@@ -208,6 +219,7 @@ impl Serialize for SessionEvent {
                     },
                 )?;
             }
+            #[cfg(feature = "full")]
             Self::Subagent(update) => {
                 map.serialize_entry("source", "subagent")?;
                 map.serialize_entry("root_session_id", &update.root_session_id)?;
@@ -305,6 +317,13 @@ fn coalesce(batch: Vec<SessionEvent>) -> Vec<SessionEvent> {
 }
 
 impl Sources {
+    fn subagents_done(&self) -> bool {
+        #[cfg(feature = "full")]
+        { self.subagents.is_none() }
+        #[cfg(not(feature = "full"))]
+        { true }
+    }
+
     fn poll_batch(&mut self, context: &mut Context<'_>) -> Poll<Option<Vec<SessionEvent>>> {
         let mut batch = Vec::new();
         loop {
@@ -323,6 +342,7 @@ impl Sources {
                     Poll::Pending => {}
                 }
             }
+            #[cfg(feature = "full")]
             if let Some(subagents) = &mut self.subagents {
                 match subagents.poll_recv(context) {
                     Poll::Ready(Some(update)) => {
@@ -339,7 +359,7 @@ impl Sources {
         }
         if !batch.is_empty() {
             Poll::Ready(Some(batch))
-        } else if self.agent.is_none() && self.subagents.is_none() {
+        } else if self.agent.is_none() && self.subagents_done() {
             Poll::Ready(None)
         } else {
             Poll::Pending
@@ -348,6 +368,7 @@ impl Sources {
 }
 
 impl SessionEvents {
+    #[cfg(feature = "full")]
     pub fn start(
         agent: AgentEvents,
         subagents: Option<SubagentUpdates>,
@@ -359,6 +380,21 @@ impl SessionEvents {
         let sources = Sources {
             agent: Some(agent),
             subagents,
+        };
+        let pump = Box::pin(run(sources, drains, Arc::clone(&outcome), window, sink));
+        (Self { requests, outcome }, pump)
+    }
+
+    #[cfg(not(feature = "full"))]
+    pub fn start(
+        agent: AgentEvents,
+        window: Duration,
+        sink: impl EventSink,
+    ) -> (Self, HostFuture<'static, ()>) {
+        let (requests, drains) = mpsc::unbounded_channel();
+        let outcome = Arc::new(OnceLock::new());
+        let sources = Sources {
+            agent: Some(agent),
         };
         let pump = Box::pin(run(sources, drains, Arc::clone(&outcome), window, sink));
         (Self { requests, outcome }, pump)

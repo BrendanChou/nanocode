@@ -1,3 +1,4 @@
+#[cfg(feature = "full")]
 use nanocode_subagents::{AgentUpdate, ScopedAgentUpdate};
 use nanocode_tool_host::ToolInput;
 use nanocode_turnlog::{Outcome, Phase, Turn, Unfit};
@@ -75,10 +76,12 @@ pub(crate) const fn outcome(state: TurnState) -> Option<Outcome> {
 fn telemetry(event: &SessionEvent) -> bool {
     let kind = match event {
         SessionEvent::Agent { event, .. } => event.kind,
+        #[cfg(feature = "full")]
         SessionEvent::Subagent(ScopedAgentUpdate {
             update: AgentUpdate::Event { event, .. },
             ..
         }) => event.kind,
+        #[cfg(feature = "full")]
         SessionEvent::Subagent(_) => return false,
     };
     matches!(
