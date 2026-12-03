@@ -61,6 +61,7 @@ type Statements = Vec<(&'static str, Vec<Value>)>;
 
 struct Job {
     access: SqlAccess,
+    settle: Settle,
     statements: Statements,
     reply: unbounded::Sender<Answer>,
 }
@@ -106,7 +107,7 @@ impl Sqlite {
         let (jobs, receiver) = unbounded::channel();
         std::thread::Builder::new()
             .name("nanocode-sqlite".to_owned())
-            .spawn(move || serve(connection, receiver))
+            .spawn(move || serve(connection, synchronous, receiver))
             .map_err(|error| StoreError::Backend(error.to_string()))?;
         Ok(Self {
             jobs,
@@ -117,17 +118,53 @@ impl Sqlite {
     fn submit(
         &self,
         access: SqlAccess,
+        settle: Settle,
         statements: Statements,
     ) -> Result<unbounded::Receiver<Answer>, StoreError> {
         let (reply, answers) = unbounded::channel();
         self.jobs
             .send(Request::Run(Job {
                 access,
+                settle,
                 statements,
                 reply,
             }))
             .map_err(|_| stopped())?;
         Ok(answers)
+    }
+
+    fn text<'a>(
+        &'a self,
+        access: SqlAccess,
+        settle: Settle,
+        statements: &'a [SqlStatement<'a>],
+    ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
+        let owned = statements
+            .iter()
+            .map(|statement| {
+                let params = statement
+                    .params
+                    .iter()
+                    .map(|&param| Value::Text(param.to_owned()));
+                (statement.sql, params.collect())
+            })
+            .collect();
+        let answers = self.submit(access, settle, owned);
+        let count = statements.len();
+        Box::pin(async move {
+            let mut results: Vec<Vec<SqlRow>> = vec![Vec::new(); count];
+            drain(answers?, |row| {
+                let values = row
+                    .columns()
+                    .into_iter()
+                    .map(|column| column.map(text).transpose())
+                    .collect::<Result<SqlRow, _>>()?;
+                results[row.statement].push(values);
+                Ok(())
+            })
+            .await?;
+            Ok(results)
+        })
     }
 
     pub async fn close(&self) -> Result<(), StoreError> {
@@ -154,11 +191,34 @@ async fn drain(
     }
 }
 
-fn serve(mut connection: Connection, mut requests: unbounded::Receiver<Request>) {
+fn settled(
+    connection: &Connection,
+    current: &mut Synchronous,
+    wanted: Synchronous,
+) -> Result<(), StoreError> {
+    if *current != wanted {
+        connection.execute_batch(wanted.pragma()).map_err(backend)?;
+        *current = wanted;
+    }
+    Ok(())
+}
+
+fn serve(
+    mut connection: Connection,
+    synchronous: Synchronous,
+    mut requests: unbounded::Receiver<Request>,
+) {
+    let mut current = synchronous;
     while let Some(request) = block_on(requests.next()) {
         match request {
             Request::Run(job) => {
-                let answer = match run(&mut connection, &job) {
+                let wanted = match (synchronous, job.access, job.settle) {
+                    (Synchronous::Full, SqlAccess::Write, Settle::Ordered) => Synchronous::Normal,
+                    _ => synchronous,
+                };
+                let answer = match settled(&connection, &mut current, wanted)
+                    .and_then(|()| run(&mut connection, &job))
+                {
                     Ok(held) => Answer::Done(held),
                     Err(error) => Answer::Failed(error),
                 };
@@ -313,32 +373,16 @@ impl Sql for Sqlite {
         _operation: &'static str,
         statements: &'a [SqlStatement<'a>],
     ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
-        let owned = statements
-            .iter()
-            .map(|statement| {
-                let params = statement
-                    .params
-                    .iter()
-                    .map(|&param| Value::Text(param.to_owned()));
-                (statement.sql, params.collect())
-            })
-            .collect();
-        let answers = self.submit(access, owned);
-        let count = statements.len();
-        Box::pin(async move {
-            let mut results: Vec<Vec<SqlRow>> = vec![Vec::new(); count];
-            drain(answers?, |row| {
-                let values = row
-                    .columns()
-                    .into_iter()
-                    .map(|column| column.map(text).transpose())
-                    .collect::<Result<SqlRow, _>>()?;
-                results[row.statement].push(values);
-                Ok(())
-            })
-            .await?;
-            Ok(results)
-        })
+        self.text(access, Settle::Durable, statements)
+    }
+
+    fn write<'a>(
+        &'a self,
+        settle: Settle,
+        _operation: &'static str,
+        statements: &'a [SqlStatement<'a>],
+    ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
+        self.text(SqlAccess::Write, settle, statements)
     }
 
     fn dialect(&self) -> nanocode_durability_core::SqlDialect {
@@ -352,7 +396,7 @@ impl Sql for Sqlite {
     fn stream<'a>(
         &'a self,
         access: SqlAccess,
-        _settle: Settle,
+        settle: Settle,
         _operation: &'static str,
         statements: &'a [SqlQuery<'a>],
         sink: &'a mut dyn SqlSink,
@@ -361,7 +405,7 @@ impl Sql for Sqlite {
             .iter()
             .map(|statement| (statement.sql, statement.params.iter().map(bound).collect()))
             .collect();
-        let answers = self.submit(access, owned);
+        let answers = self.submit(access, settle, owned);
         Box::pin(
             async move { drain(answers?, |row| sink.row(row.statement, &row.columns())).await },
         )
