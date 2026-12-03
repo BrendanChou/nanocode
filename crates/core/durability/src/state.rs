@@ -440,6 +440,28 @@ impl OperationState {
             || !self.steers.is_empty()
     }
 
+    fn stages(&self) -> bool {
+        self.input.stages_step()
+            || self
+                .continuation
+                .as_ref()
+                .is_some_and(EncodedPayload::stages_head)
+            || match &self.status {
+                OperationStatus::Completed { checkpoint, output } => {
+                    checkpoint.stages() || output.stages_step()
+                }
+                OperationStatus::Failed { checkpoint, .. }
+                | OperationStatus::Cancelled {
+                    checkpoint: Some(checkpoint),
+                } => checkpoint.stages(),
+                _ => false,
+            }
+            || self.steps.values().any(|step| {
+                step.input.stages_step()
+                    || matches!(&step.status, StepStatus::Completed(output) if output.stages_step())
+            })
+    }
+
     fn stage_unless(&mut self, records: &mut Vec<StoreRecord>, known: &dyn Fn(&str) -> bool) {
         self.input.stage_step_unless(records, known);
         if let Some(value) = &mut self.continuation {
@@ -702,7 +724,7 @@ struct NodePage<'a> {
 
 struct PageOperations<'a> {
     ids: &'a [String],
-    operations: &'a BTreeMap<String, Box<OperationState>>,
+    operations: &'a BTreeMap<String, Arc<OperationState>>,
 }
 
 impl serde::Serialize for PageOperations<'_> {
@@ -744,7 +766,7 @@ impl Archive {
 
 #[derive(Clone, Copy)]
 pub struct Operations<'a> {
-    head: &'a BTreeMap<String, Box<OperationState>>,
+    head: &'a BTreeMap<String, Arc<OperationState>>,
     archive: &'a Archive,
 }
 
@@ -848,7 +870,7 @@ impl SteerScan {
 #[derive(Clone, Debug)]
 pub struct JournalState {
     revision: u64,
-    operations: BTreeMap<String, Box<OperationState>>,
+    operations: BTreeMap<String, Arc<OperationState>>,
     archive: Arc<Archive>,
     latest_checkpoint: Option<(u64, EncodedPayload)>,
     sealed: SealedReceipts,
@@ -885,7 +907,7 @@ pub struct RetainedCheckpoint<R> {
     pub nanocode_session: Option<R>,
 }
 
-struct WireOperations<'a>(&'a BTreeMap<String, Box<OperationState>>);
+struct WireOperations<'a>(&'a BTreeMap<String, Arc<OperationState>>);
 
 impl serde::Serialize for WireOperations<'_> {
     fn serialize<S: serde::Serializer>(
@@ -1032,7 +1054,9 @@ impl JournalState {
             operation.stage_unless(&mut records, known);
         }
         for operation in self.operations.values_mut() {
-            operation.stage_unless(&mut records, known);
+            if operation.stages() {
+                Arc::make_mut(operation).stage_unless(&mut records, known);
+            }
         }
         if let Some((_, value)) = &mut self.latest_checkpoint {
             value.stage_unless(&mut records, known);
@@ -1430,8 +1454,8 @@ impl JournalState {
         for chunk in sealed.chunks(RECEIPT_LEAF) {
             for operation_id in chunk {
                 if let Some(operation) = self.operations.get_mut(operation_id) {
-                    self.sealing.push((**operation).clone());
-                    operation.stage_unless(&mut Vec::new(), &|_| true);
+                    self.sealing.push(OperationState::clone(operation));
+                    Arc::make_mut(operation).stage_unless(&mut Vec::new(), &|_| true);
                 }
             }
             let page = EncodedPayload::encode(&LeafPage {
@@ -1463,7 +1487,7 @@ impl JournalState {
             let archive = Arc::make_mut(&mut self.archive);
             for operation_id in sealed {
                 if let Some(operation) = self.operations.remove(&operation_id) {
-                    archive.insert(operation_id, *operation);
+                    archive.insert(operation_id, Arc::unwrap_or_clone(operation));
                 }
             }
         }
@@ -1509,9 +1533,13 @@ impl JournalState {
 
     pub fn absorb_steers(&mut self, operation_id: &str, slots: &[EncodedPayload]) -> Result<()> {
         let revision = self.revision;
-        let operation = self.operations.get_mut(operation_id).ok_or_else(|| {
-            Error::InvalidState(format!("operation `{operation_id}` was not accepted"))
-        })?;
+        let operation = self
+            .operations
+            .get_mut(operation_id)
+            .map(Arc::make_mut)
+            .ok_or_else(|| {
+                Error::InvalidState(format!("operation `{operation_id}` was not accepted"))
+            })?;
         operation.absorb_steers(operation_id, slots)?;
         validate_operation(operation_id, operation, revision)
     }
@@ -1632,28 +1660,30 @@ impl JournalState {
                 archive
                     .operations
                     .into_iter()
-                    .map(|(operation_id, operation)| (operation_id, Box::new(operation))),
+                    .map(|(operation_id, operation)| (operation_id, Arc::new(operation))),
             );
             changed = true;
         }
         let before = self.operations.len();
         Self::retain_terminal_operations(&mut self.operations, limit);
         changed |= self.operations.len() != before;
-        for operation in self
-            .operations
-            .values_mut()
-            .filter(|operation| operation.status.is_terminal())
-        {
-            changed |= !operation.steps.is_empty() || !operation.steers.is_empty();
+        for operation in self.operations.values_mut().filter(|operation| {
+            operation.status.is_terminal()
+                && (!operation.steps.is_empty()
+                    || operation.continuation.is_some()
+                    || !operation.steers.is_empty())
+        }) {
+            let operation = Arc::make_mut(operation);
             operation.steps.clear();
-            changed |= operation.continuation.take().is_some();
+            operation.continuation = None;
             operation.steers.clear();
+            changed = true;
         }
         changed
     }
 
     fn retain_terminal_operations(
-        operations: &mut BTreeMap<String, Box<OperationState>>,
+        operations: &mut BTreeMap<String, Arc<OperationState>>,
         limit: usize,
     ) {
         let mut terminal_orders = operations
@@ -1661,11 +1691,14 @@ impl JournalState {
             .filter(|operation| operation.status.is_terminal())
             .map(|operation| operation.accepted_order)
             .collect::<Vec<_>>();
-        terminal_orders.sort_unstable_by(|left, right| right.cmp(left));
-        terminal_orders.truncate(limit);
-        let retained = terminal_orders.into_iter().collect::<BTreeSet<_>>();
+        if terminal_orders.len() <= limit {
+            return;
+        }
+        let dropped = terminal_orders.len() - limit;
+        let oldest_kept = (limit > 0).then(|| *terminal_orders.select_nth_unstable(dropped).1);
         operations.retain(|_, operation| {
-            !operation.status.is_terminal() || retained.contains(&operation.accepted_order)
+            !operation.status.is_terminal()
+                || oldest_kept.is_some_and(|oldest| operation.accepted_order >= oldest)
         });
     }
 
@@ -1735,7 +1768,11 @@ impl JournalState {
         });
         let state = Self {
             revision,
-            operations: checkpoint.operations,
+            operations: checkpoint
+                .operations
+                .into_iter()
+                .map(|(operation_id, operation)| (operation_id, Arc::from(operation)))
+                .collect(),
             archive: Archive::empty(),
             latest_checkpoint,
             unloaded: sealed.count,
@@ -2087,7 +2124,7 @@ impl JournalState {
             } => {
                 self.operations.insert(
                     operation_id,
-                    Box::new(OperationState {
+                    Arc::new(OperationState {
                         steer_receipts: nanocode_sync::OrdMap::new(),
                         continuation: None,
                         retired_model_calls: 0,
@@ -2263,9 +2300,13 @@ impl JournalState {
                 "terminal operation `{operation_id}` was changed"
             )));
         }
-        let operation = self.operations.get_mut(operation_id).ok_or_else(|| {
-            Error::InvalidState(format!("operation `{operation_id}` was not accepted"))
-        })?;
+        let operation = self
+            .operations
+            .get_mut(operation_id)
+            .map(Arc::make_mut)
+            .ok_or_else(|| {
+                Error::InvalidState(format!("operation `{operation_id}` was not accepted"))
+            })?;
         if operation.status.is_terminal() {
             return Err(Error::InvalidState(format!(
                 "terminal operation `{operation_id}` was changed"

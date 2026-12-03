@@ -5505,6 +5505,24 @@ struct KeyGeneration {
     others: HashSet<String>,
 }
 
+const HEX_DIGITS: [u8; 256] = {
+    let mut digits = [u8::MAX; 256];
+    let mut at = 0;
+    while at < 16 {
+        digits[b"0123456789abcdef"[at] as usize] = at as u8;
+        at += 1;
+    }
+    digits
+};
+
+fn hex_word(digits: &[u8], invalid: &mut u8) -> u64 {
+    digits.iter().fold(0, |word, &byte| {
+        let digit = HEX_DIGITS[usize::from(byte)];
+        *invalid |= digit;
+        word << 4 | u64::from(digit)
+    })
+}
+
 impl KeyGeneration {
     fn hash(key: &str) -> Option<(&str, u128)> {
         let split = key.len().checked_sub(65)?;
@@ -5512,18 +5530,13 @@ impl KeyGeneration {
         if bytes[split] != b':' {
             return None;
         }
-        let mut hash = 0_u128;
-        for (at, &byte) in bytes[split + 1..].iter().enumerate() {
-            let digit = match byte {
-                b'0'..=b'9' => byte - b'0',
-                b'a'..=b'f' => byte - b'a' + 10,
-                _ => return None,
-            };
-            if at < 32 {
-                hash = hash << 4 | u128::from(digit);
-            }
-        }
-        Some((&key[..split], hash))
+        let (kept, rest) = bytes[split + 1..].split_at(32);
+        let (high, low) = kept.split_at(16);
+        let mut invalid = 0;
+        let hash = u128::from(hex_word(high, &mut invalid)) << 64
+            | u128::from(hex_word(low, &mut invalid));
+        hex_word(rest, &mut invalid);
+        (invalid < 16).then(|| (&key[..split], hash))
     }
 
     fn insert(&mut self, key: &str) {

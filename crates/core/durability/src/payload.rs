@@ -559,7 +559,7 @@ impl EncodedPayload {
     }
 
     fn stage_tree(&self, records: &mut Vec<crate::StoreRecord>, known: &dyn Fn(&str) -> bool) {
-        if known(self.key()) {
+        if !self.stages() || known(self.key()) {
             return;
         }
         self.stage_closure(records, known);
@@ -631,6 +631,23 @@ impl EncodedPayload {
 
     pub(crate) fn is_head_inline(&self) -> bool {
         self.inline_within(INLINE_BYTES).is_some()
+    }
+
+    pub(crate) const fn stages(&self) -> bool {
+        self.closure.is_some() || matches!(self.body, Body::Content { .. })
+    }
+
+    pub(crate) fn stages_step(&self) -> bool {
+        self.stages_within(STEP_INLINE_BYTES)
+    }
+
+    pub(crate) fn stages_head(&self) -> bool {
+        self.stages_within(INLINE_BYTES)
+    }
+
+    fn stages_within(&self, limit: usize) -> bool {
+        self.closure.is_some()
+            || matches!(self.body, Body::Content { .. }) && self.inline_within(limit).is_none()
     }
 
     pub(crate) fn stage_step_unless(
