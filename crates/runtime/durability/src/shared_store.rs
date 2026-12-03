@@ -534,6 +534,12 @@ async fn drive_grouped<S: StateStore>(
         {
             break;
         }
+        if queued.is_empty() {
+            queued.shrink_to_fit();
+        }
+        if forming.is_empty() {
+            forming.shrink_to_fit();
+        }
         nanocode_sync::select! {
             Some(completed) = completions.recv(), if operations + groups > 0 => {
                 if completed.is_empty() {
