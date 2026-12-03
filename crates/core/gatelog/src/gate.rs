@@ -794,7 +794,7 @@ impl Writer {
             })
             .collect();
         self.previous = decoded.entries.last().cloned();
-        self.live.apply(decoded)?;
+        self.live.apply_stored(decoded, gate.bytes.len() as u64)?;
         self.live.claimed(head);
         self.turn = then;
         Ok(Committed {

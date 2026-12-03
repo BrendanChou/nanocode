@@ -43,6 +43,7 @@ pub enum Mutation {
     MigratePartialUnresumed,
     SnapshotUnvalidated,
     SnapshotUnchecked,
+    SnapshotUnpriced,
     MigrateToolsIndexed,
     CellsUnreplayed,
     CellsRedispatched,
@@ -51,7 +52,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 42] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -88,6 +89,7 @@ impl Mutation {
         Self::MigratePartialUnresumed,
         Self::SnapshotUnvalidated,
         Self::SnapshotUnchecked,
+        Self::SnapshotUnpriced,
         Self::MigrateToolsIndexed,
         Self::CellsUnreplayed,
         Self::CellsRedispatched,
@@ -133,6 +135,7 @@ impl Mutation {
             Self::MigratePartialUnresumed => "migrate_partial_unresumed",
             Self::SnapshotUnvalidated => "gates_snapshot_unvalidated",
             Self::SnapshotUnchecked => "gates_snapshot_unchecked",
+            Self::SnapshotUnpriced => "gates_snapshot_unpriced",
             Self::MigrateToolsIndexed => "migrate_tools_indexed",
             Self::CellsUnreplayed => "gates_cells_unreplayed",
             Self::CellsRedispatched => "gates_cells_redispatched",

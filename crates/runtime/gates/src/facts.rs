@@ -611,6 +611,7 @@ impl GateSession {
             return Ok(false);
         };
         let live = writer.live().kept();
+        let stored = writer.live().stored();
         let body = Kept {
             last: tip.head.last,
             root: tip.head.root,
@@ -622,6 +623,11 @@ impl GateSession {
         }
         .encode(self.session().key(), self.policy().codec)
         .map_err(GatesError::Facts)?;
+        if body.len() as u64 >= stored
+            && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnpriced)
+        {
+            return Ok(false);
+        }
         self.store().put_snapshot(self.session(), &body).await?;
         Ok(true)
     }

@@ -1,13 +1,15 @@
 use std::{cell::RefCell, sync::Arc};
 
 use nanocode_agent::{GateLog, TurnLog};
-use nanocode_gatelog::{GateStore, MemoryGates, Session};
+use nanocode_gatelog::{
+    CHECK_BYTES, GateStore, MemoryGates, Session, open_snapshot, seal_snapshot,
+};
 use nanocode_gates::GateFacts;
 use serde_json::Value;
 
 use super::{
-    Draws, NEXT_OPERATION, OPERATION, RESPONSE_TIMEOUT, SCOPE, SESSION, Shared, Wire, config,
-    epoch, first_difference, refolded,
+    COMPACTED_MAX_ROUNDS, Draws, NEXT_OPERATION, OPERATION, RESPONSE_TIMEOUT, SCOPE, SESSION,
+    Shared, Wire, codec, config, epoch, first_difference, refolded,
 };
 use crate::executor::{Clock, Ended, Executor, Task};
 use crate::rng::Rng;
@@ -151,17 +153,92 @@ fn finished(
     }
 }
 
-pub(super) fn check(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
-    let shape = format!(
-        "rounds {}, reads {}, compact {}, escalate {}, at risk {}, tasks {}, upstream {}",
+fn torn(body: &[u8], draws: Draws, shape: &str) -> Result<Vec<u8>, String> {
+    let key = Session::new(SESSION).key();
+    let mut payload = open_snapshot(key, body, true).map_err(|error| {
+        format!("claude_gates_snapshot_written: the fold snapshot of a closed session ({shape}) does not open: {error}")
+    })?;
+    let Some(at) = payload
+        .windows(TEXT.len())
+        .position(|window| window == TEXT.as_bytes())
+        .and_then(|text| {
+            (text + TEXT.len()..payload.len()).find(|at| payload[*at].is_ascii_lowercase())
+        })
+    else {
+        return Err(format!(
+            "claude_gates_snapshot_written: the fold snapshot of a closed session ({shape}) holds no text"
+        ));
+    };
+    payload[at] = if payload[at] == b'x' { b'y' } else { b'x' };
+    let resealed = seal_snapshot(key, codec(draws.bulk), &payload)
+        .map_err(|error| format!("claude_gates_snapshot: reseal a torn snapshot: {error}"))?;
+    let (Some(sealed), Some(check)) = (
+        resealed.get(..resealed.len() - CHECK_BYTES),
+        body.get(body.len() - CHECK_BYTES..),
+    ) else {
+        return Err(
+            "claude_gates_snapshot: a sealed snapshot is shorter than its check".to_owned(),
+        );
+    };
+    Ok([sealed, check].concat())
+}
+
+fn shape(draws: Draws) -> String {
+    format!(
+        "rounds {}, reads {}, compact {}, escalate {}, at risk {}, tasks {}, upstream {}, bulk {}",
         draws.rounds,
         draws.reads,
         draws.compact,
         draws.escalate,
         draws.at_risk,
         draws.tasks,
-        draws.upstream
-    );
+        draws.upstream,
+        draws.bulk
+    )
+}
+
+pub(super) fn check(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
+    unpaid(
+        seed,
+        clock,
+        Draws {
+            bulk: false,
+            ..draws
+        },
+    )?;
+    paid(
+        seed,
+        clock,
+        Draws {
+            bulk: true,
+            rounds: COMPACTED_MAX_ROUNDS,
+            ..draws
+        },
+    )
+}
+
+fn unpaid(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
+    let shape = shape(draws);
+    let gates = Arc::new(MemoryGates::new());
+    let first = closed(draws, 0);
+    finished(
+        seed,
+        clock,
+        &gates,
+        &first,
+        "the first small turn closed with a shutdown",
+    )?;
+    match stored(seed, clock, &gates)? {
+        None => Ok(()),
+        Some(body) => Err(format!(
+            "claude_gates_snapshot_unpaid: a small session shut down between turns ({shape}) kept a {}-byte fold snapshot that outweighs the gates it stands for",
+            body.len()
+        )),
+    }
+}
+
+fn paid(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
+    let shape = shape(draws);
     let gates = Arc::new(MemoryGates::new());
     let first = closed(draws, 0);
     finished(
@@ -191,17 +268,7 @@ pub(super) fn check(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), S
         (&gates, &plain),
         &format!("{shape}, closed"),
     )?;
-    let Some(at) = body
-        .windows(TEXT.len())
-        .position(|window| window == TEXT.as_bytes())
-        .and_then(|text| (text + TEXT.len()..body.len()).find(|at| body[*at].is_ascii_lowercase()))
-    else {
-        return Err(format!(
-            "claude_gates_snapshot_written: the fold snapshot of a closed session ({shape}) holds no text"
-        ));
-    };
-    let mut torn = body.clone();
-    torn[at] = if torn[at] == b'x' { b'y' } else { b'x' };
+    let torn = torn(&body, draws, &shape)?;
     let torn = replaced(seed, clock, &gates, torn)?;
     same(
         seed,

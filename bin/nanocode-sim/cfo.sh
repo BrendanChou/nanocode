@@ -1158,6 +1158,7 @@ default_table='
 1 canary_backend_facts_spliced_harness_declined canary:20 --scenario backend_facts --mutation spliced_harness_declined
 1 canary_backend_facts_snapshot_unvalidated canary:20 --scenario backend_facts --mutation snapshot_unvalidated
 1 canary_backend_facts_snapshot_unchecked canary:20 --scenario backend_facts --mutation snapshot_unchecked
+1 canary_backend_facts_snapshot_unpriced canary:20 --scenario backend_facts --mutation snapshot_unpriced
 1 canary_backend_facts_scratch_opened_eagerly canary:20 --scenario backend_facts --mutation scratch_opened_eagerly
 1 canary_backend_facts_resume_schema_sorted canary:20 --scenario backend_facts --mutation resume_schema_sorted
 1 canary_backend_facts_word_summary_tail_unread canary:8 --scenario backend_facts --mutation word_summary_tail_unread
