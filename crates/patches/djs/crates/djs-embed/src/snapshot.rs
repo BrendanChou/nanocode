@@ -228,7 +228,7 @@ impl Builder {
         let mut vm = guard_vm(|| djs_prelude::new_vm(opts))?.map_err(|_| Error::OutOfMemory)?;
         let image = guard_vm(|| self.setup(&mut vm))??;
         Ok(Snapshot(Arc::new(Inner {
-            image: Cow::Owned(image),
+            image: Image::Held(Cow::Owned(image)),
             setup: self.setup_hash(),
             fingerprint: Default::default(),
             frozen_builtins: self.frozen_builtins,
@@ -498,6 +498,41 @@ impl SetupHash {
 
 /// The first bytes of [`Snapshot::to_bytes`].
 const MAGIC: &[u8; 8] = b"djssnap1";
+/// Where the image starts in [`Snapshot::to_bytes`]: after the magic, the setup's hash
+/// and the fingerprint.
+const IMAGE_AT: usize = MAGIC.len() + 16;
+
+/// Reads a snapshot's bytes ([`Snapshot::to_bytes`]) from the host store that keeps them.
+pub type StoreLoad = Arc<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
+
+/// Where a snapshot's image is.
+enum Image {
+    Held(Cow<'static, [u8]>),
+    /// In a host store, as [`Snapshot::to_bytes`]: read for each use.
+    Stored {
+        len: usize,
+        fingerprint: u64,
+        load: StoreLoad,
+    },
+}
+
+/// A snapshot's image for one use.
+pub(crate) enum Loaded<'a> {
+    Held(&'a [u8]),
+    /// The bytes of [`Snapshot::to_bytes`] read from the store.
+    Framed(Vec<u8>),
+}
+
+impl std::ops::Deref for Loaded<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Loaded::Held(image) => image,
+            Loaded::Framed(bytes) => &bytes[IMAGE_AT..],
+        }
+    }
+}
 
 fn not_this_setup(why: &str) -> Error {
     Error::Usage(format!("not a snapshot of this setup: {why}"))
@@ -533,7 +568,7 @@ fn framed<'a>(builder: &Builder, bytes: &'a [u8]) -> Result<(u64, u64, &'a [u8])
 pub struct Snapshot(Arc<Inner>);
 
 struct Inner {
-    image: Cow<'static, [u8]>,
+    image: Image,
     /// [`Builder::setup_hash`] of the builder it comes from.
     setup: u64,
     fingerprint: crate::park::Fingerprint,
@@ -546,7 +581,7 @@ struct Inner {
 impl std::fmt::Debug for Snapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Snapshot")
-            .field("image_len", &self.0.image.len())
+            .field("image_len", &self.image_len())
             .field("host_fns", &self.0.host_fns)
             .finish()
     }
@@ -568,11 +603,17 @@ impl Snapshot {
     /// its fingerprint ([`Snapshot::fingerprint`]) and the setup's hash
     /// ([`Builder::setup_hash`]).
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(MAGIC.len() + 16 + self.0.image.len());
+        let image = match self.image() {
+            Ok(Loaded::Framed(bytes)) => return bytes,
+            Ok(image) => image,
+            // A stored image that is gone or changed: no bytes another instance could load.
+            Err(_) => return Vec::new(),
+        };
+        let mut out = Vec::with_capacity(IMAGE_AT + image.len());
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&self.0.setup.to_le_bytes());
         out.extend_from_slice(&self.fingerprint().to_le_bytes());
-        out.extend_from_slice(&self.0.image);
+        out.extend_from_slice(&image);
         out
     }
 
@@ -595,7 +636,7 @@ impl Snapshot {
             e => Error::Usage(format!("cannot load the snapshot: {e:?}")),
         })?;
         Ok(Snapshot(Arc::new(Inner {
-            image: Cow::Owned(image.to_vec()),
+            image: Image::Held(Cow::Owned(image.to_vec())),
             setup,
             fingerprint: fingerprint.into(),
             frozen_builtins: builder.frozen_builtins,
@@ -603,6 +644,55 @@ impl Snapshot {
             modules: builder.modules,
             loader: builder.loader,
         })))
+    }
+
+    /// [`Snapshot::from_bytes`] for `bytes` a host store keeps ([`Snapshot::to_bytes`]),
+    /// which `load` reads again: the snapshot holds only the image's length and
+    /// fingerprint, and each instance, reset or park loads the image, checks it against
+    /// the fingerprint and drops it. For a host that keeps the bytes outside this heap (a
+    /// WebAssembly host's JavaScript), so that the heap does not hold a second copy of the
+    /// image beside every instance's own.
+    pub fn from_store(builder: Builder, mut bytes: Vec<u8>, load: StoreLoad) -> Result<Snapshot, Error> {
+        let (setup, stored, image) = framed(&builder, &bytes)?;
+        let fingerprint = crate::park::image_fingerprint(image);
+        if stored != fingerprint {
+            return Err(not_this_setup("the image is damaged"));
+        }
+        let len = image.len();
+        let opts = vm_options(builder.memory, builder.frozen_builtins);
+        bytes.copy_within(IMAGE_AT.., 0);
+        bytes.truncate(len);
+        guard_vm(|| Vm::from_bytes(bytes, opts))?.map_err(|e| match e {
+            djs_core::heap::LoadError::TooLarge => Error::OutOfMemory,
+            e => Error::Usage(format!("cannot load the snapshot: {e:?}")),
+        })?;
+        Ok(Snapshot(Arc::new(Inner {
+            image: Image::Stored { len, fingerprint, load },
+            setup,
+            fingerprint: fingerprint.into(),
+            frozen_builtins: builder.frozen_builtins,
+            host_fns: builder.host_fns,
+            modules: builder.modules,
+            loader: builder.loader,
+        })))
+    }
+
+    /// This snapshot with its image left to a host store that `load` reads, as
+    /// [`Snapshot::from_store`] makes one: for a host that just stored [`Snapshot::to_bytes`].
+    /// The image is not loaded or checked here; each use checks it against this image's
+    /// fingerprint.
+    pub fn stored(&self, load: StoreLoad) -> Snapshot {
+        let len = self.image_len();
+        let fingerprint = self.fingerprint();
+        Snapshot(Arc::new(Inner {
+            image: Image::Stored { len, fingerprint, load },
+            setup: self.0.setup,
+            fingerprint: fingerprint.into(),
+            frozen_builtins: self.0.frozen_builtins,
+            host_fns: self.0.host_fns.clone(),
+            modules: self.0.modules.clone(),
+            loader: self.0.loader.clone(),
+        }))
     }
 
     /// [`Snapshot::from_bytes`] for bytes this build of djs made at build time and embeds
@@ -621,7 +711,7 @@ impl Snapshot {
             )));
         }
         Ok(Snapshot(Arc::new(Inner {
-            image: Cow::Borrowed(image),
+            image: Image::Held(Cow::Borrowed(image)),
             setup,
             fingerprint: fingerprint.into(),
             frozen_builtins: builder.frozen_builtins,
@@ -656,7 +746,7 @@ impl Snapshot {
         let mut setup = SetupHash(self.0.setup);
         setup.bytes(key);
         Ok(Snapshot(Arc::new(Inner {
-            image: Cow::Owned(image),
+            image: Image::Held(Cow::Owned(image)),
             setup: setup.0,
             fingerprint: Default::default(),
             frozen_builtins: self.0.frozen_builtins,
@@ -673,7 +763,10 @@ impl Snapshot {
 
     /// The image's size in `bytes`: what each instance copies.
     pub fn image_len(&self) -> usize {
-        self.0.image.len()
+        match &self.0.image {
+            Image::Held(image) => image.len(),
+            Image::Stored { len, .. } => *len,
+        }
     }
 
     /// The host functions, as declared.
@@ -695,8 +788,25 @@ impl Snapshot {
         }
     }
 
-    pub(crate) fn image(&self) -> &[u8] {
-        &self.0.image
+    /// The image: borrowed when the snapshot holds it, else loaded from its store and
+    /// checked against its fingerprint.
+    pub(crate) fn image(&self) -> Result<Loaded<'_>, Error> {
+        match &self.0.image {
+            Image::Held(image) => Ok(Loaded::Held(image)),
+            Image::Stored { len, fingerprint, load } => {
+                let bytes = load().ok_or_else(|| Error::Usage("the stored snapshot is gone".into()))?;
+                let image = bytes
+                    .get(..MAGIC.len())
+                    .filter(|magic| *magic == MAGIC)
+                    .and(bytes.get(IMAGE_AT..))
+                    .filter(|image| image.len() == *len)
+                    .ok_or_else(|| Error::Usage("the stored snapshot changed".into()))?;
+                if crate::park::image_fingerprint(image) != *fingerprint {
+                    return Err(Error::Usage("the stored snapshot changed".into()));
+                }
+                Ok(Loaded::Framed(bytes))
+            }
+        }
     }
 
     pub(crate) fn frozen_builtins(&self) -> bool {
@@ -715,15 +825,15 @@ impl Snapshot {
     /// A buffer of the image with room for the heap to start growing in. A native
     /// allocator moves a block that grows (a copy of the whole arena), so there the
     /// buffer has [`IMAGE_ROOM`] more than the image.
-    pub(crate) fn image_buffer(&self, memory: usize) -> Vec<u8> {
-        let image = self.image();
+    pub(crate) fn image_buffer(&self, memory: usize) -> Result<Vec<u8>, Error> {
+        let image = self.image()?;
         let room = if cfg!(target_arch = "wasm32") {
             0
         } else {
             IMAGE_ROOM
         };
         let mut v = Vec::with_capacity(Heap::image_capacity(image.len() + room, memory));
-        v.extend_from_slice(image);
-        v
+        v.extend_from_slice(&image);
+        Ok(v)
     }
 }

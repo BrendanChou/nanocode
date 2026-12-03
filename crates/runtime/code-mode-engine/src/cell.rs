@@ -188,8 +188,12 @@ fn stored(builder: Builder) -> Result<Snapshot, Unprepared> {
         return compile(builder);
     };
     let setup = builder.setup_hash();
+    let load: djs_embed::StoreLoad = {
+        let store = Arc::clone(&store);
+        Arc::new(move || store.load(setup))
+    };
     if let Some(bytes) = store.load(setup) {
-        match Snapshot::from_bytes(builder.clone(), &bytes) {
+        match Snapshot::from_store(builder.clone(), bytes, Arc::clone(&load)) {
             Ok(snapshot) => return Ok(snapshot),
             Err(error) => {
                 nanocode_trace::warn!(%error, setup, "a stored Code Mode snapshot did not load; building it");
@@ -198,7 +202,7 @@ fn stored(builder: Builder) -> Result<Snapshot, Unprepared> {
     }
     let snapshot = compile(builder)?;
     store.save(setup, snapshot.to_bytes());
-    Ok(snapshot)
+    Ok(snapshot.stored(load))
 }
 
 fn compile(builder: Builder) -> Result<Snapshot, Unprepared> {
