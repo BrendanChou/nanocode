@@ -634,6 +634,25 @@ mod store {
             };
             session_checkpoint(&self.formats, &self.summary.record, &*checkpoint.value()?).map(Some)
         }
+
+        pub fn seed_facts(&self, turn: &str) -> Result<Option<Vec<crate::SeedFact>>> {
+            let Some(checkpoint) = &self.checkpoint else {
+                return Ok(Some(Vec::new()));
+            };
+            let value = checkpoint.value()?;
+            let payload = if is_portable(&value) {
+                &value["payload"]
+            } else {
+                &*value
+            };
+            self.formats
+                .family(self.summary.record.family())?
+                .seed_facts(turn, payload)
+        }
+
+        pub fn listed_summary(&self) -> Result<StateSummary> {
+            described(&self.summary.record, self.summary.preview.clone())
+        }
     }
 
     fn value_transcript(

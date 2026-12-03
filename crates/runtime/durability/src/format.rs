@@ -14,6 +14,8 @@ pub type FormatFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 type Render = fn(&(dyn Any + Send + Sync)) -> Result<Value>;
 
+pub type SeedFact = crate::facts::OwnedFact<Box<serde_json::value::RawValue>>;
+
 /// A format's own typed form of a hydrated checkpoint, which can render
 /// the checkpoint's JSON form on demand.
 pub trait RenderCheckpoint: Any + Send + Sync {
@@ -295,6 +297,10 @@ pub trait CheckpointFormat: Send + Sync {
     }
 
     fn transcript(&self, checkpoint: &Value, turns: &[AdmittedTurn<'_>]) -> Vec<TranscriptItem>;
+
+    fn seed_facts(&self, _turn: &str, _checkpoint: &Value) -> Result<Option<Vec<SeedFact>>> {
+        Ok(None)
+    }
 
     /// `thinking` read from a typed checkpoint without rendering its JSON
     /// form; `None` when the format reads only the JSON form.

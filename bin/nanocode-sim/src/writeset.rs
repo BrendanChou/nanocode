@@ -6,6 +6,7 @@ use std::{
 
 use crate::rng::{FNV_OFFSET, Rng, fnv};
 
+pub use real_migrate::child_main as migrate_child;
 pub use real_native::child_main as native_child;
 
 mod current;
@@ -17,6 +18,7 @@ mod real_codex_children;
 mod real_core;
 mod real_deferred;
 mod real_file;
+mod real_migrate;
 mod real_native;
 mod real_runtime;
 mod real_sessions;
@@ -120,6 +122,7 @@ pub enum WriteSetMutation {
     ClaudeChildren(real_claude_children::Mutation),
     AntigravityChildren(real_antigravity_children::Mutation),
     Native(real_native::Mutation),
+    Migrate(real_migrate::Mutation),
 }
 
 impl WriteSetMutation {
@@ -151,6 +154,7 @@ impl WriteSetMutation {
         all.extend(real_claude_children::ALL.map(Self::ClaudeChildren));
         all.extend(real_antigravity_children::ALL.map(Self::AntigravityChildren));
         all.extend(real_native::ALL.map(Self::Native));
+        all.extend(real_migrate::ALL.map(Self::Migrate));
         all
     }
 
@@ -189,6 +193,7 @@ impl WriteSetMutation {
             Self::ClaudeChildren(mutation) => mutation.name(),
             Self::AntigravityChildren(mutation) => mutation.name(),
             Self::Native(mutation) => mutation.name(),
+            Self::Migrate(mutation) => mutation.name(),
         }
     }
 
@@ -221,6 +226,7 @@ impl WriteSetMutation {
             Self::ClaudeChildren(mutation) => mutation.target(),
             Self::AntigravityChildren(mutation) => mutation.target(),
             Self::Native(mutation) => mutation.target(),
+            Self::Migrate(mutation) => mutation.target(),
         })
     }
 
@@ -257,6 +263,7 @@ pub enum Subject {
     ClaudeChildren,
     AntigravityChildren,
     Native,
+    MigrateNative,
 }
 
 impl Subject {
@@ -311,6 +318,7 @@ impl Subject {
             Self::ClaudeChildren => &[real_claude_children::COVERAGE],
             Self::AntigravityChildren => &[real_antigravity_children::COVERAGE],
             Self::Native => &[real_native::COVERAGE],
+            Self::MigrateNative => &[real_migrate::COVERAGE],
             Self::Sql => &[
                 meter::COVERAGE,
                 store::COVERAGE,
@@ -378,6 +386,7 @@ impl WriteSetArgs {
                     "claude_children" => Subject::ClaudeChildren,
                     "antigravity_children" => Subject::AntigravityChildren,
                     "native" => Subject::Native,
+                    "migrate_native" => Subject::MigrateNative,
                     _ => return None,
                 }
             }
@@ -472,7 +481,9 @@ impl Run {
             | Subject::ClaudeChildren
             | Subject::AntigravityChildren => store::Shape::Pg,
             Subject::Shard => store::Shape::DoShard,
-            Subject::Sqlite | Subject::File | Subject::Native => store::Shape::Do,
+            Subject::Sqlite | Subject::File | Subject::Native | Subject::MigrateNative => {
+                store::Shape::Do
+            }
             Subject::Model | Subject::Core => {
                 args.store.unwrap_or_else(|| store::Shape::pick(&mut rng))
             }
@@ -555,6 +566,7 @@ fn run_seed(seed: u64, args: WriteSetArgs) -> Run {
                 real_antigravity_children::drive(&mut run, &turns);
             }
             Subject::Native => real_native::drive(&mut run, &turns),
+            Subject::MigrateNative => real_migrate::drive(&mut run, &turns),
         },
         Layout::Current => current::drive(&mut run, &turns),
     }
@@ -634,6 +646,9 @@ pub fn replay(seed: u64, args: WriteSetArgs) -> String {
     }
     if args.subject == Subject::Native {
         command.push_str(" --subject native");
+    }
+    if args.subject == Subject::MigrateNative {
+        command.push_str(" --subject migrate_native");
     }
     if let Some(turns) = args.scale {
         command.push_str(&format!(" --scale {turns}"));

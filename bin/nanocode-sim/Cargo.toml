@@ -34,6 +34,7 @@ nanocode-durability-core.workspace = true
 nanocode-partitions.workspace = true
 nanocode-scope.workspace = true
 nanocode-durability.workspace = true
+nanocode-agent-host.workspace = true
 nanocode-store-sql = { path = "../../crates/integrations/store-sql" }
 nanocode-store-sqlite.workspace = true
 nanocode-executor.workspace = true

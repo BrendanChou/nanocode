@@ -42,7 +42,7 @@ fn stopped() -> NanocodeError {
     NanocodeError::InvalidRequest("the Claude fact log's owning task stopped".into())
 }
 
-fn decided(
+pub(crate) fn decided(
     facts_only: bool,
     turn: &str,
     decision: super::ClaudeDecision,

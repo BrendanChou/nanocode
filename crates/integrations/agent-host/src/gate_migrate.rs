@@ -1,0 +1,90 @@
+use std::{collections::BTreeSet, sync::Arc};
+
+use nanocode_agent_core::HarnessFamily;
+use nanocode_durability::{Error, Result, SessionStore, TurnStatus};
+use nanocode_gates::{
+    Extract, GateConfig, SharedGates,
+    migrate::{SEED_TURN, Seed, Seeded, seed_session},
+};
+use nanocode_turnlog::Effects;
+
+use crate::gate_sessions::{Builtin, POLICY};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Migrated {
+    Seeded,
+    Recorded,
+    Done,
+    Unfinished(String),
+    Unsupported(HarnessFamily),
+}
+
+pub async fn migrate_sessions(
+    old: &SessionStore,
+    gates: &SharedGates,
+    extract: &(dyn Fn(&HarnessFamily) -> Option<Arc<dyn Extract>> + Sync),
+) -> Result<Vec<(String, Migrated)>> {
+    if !gates.keeps_records() {
+        return Err(Error::InvalidState(
+            "this gate store keeps no session records, so migrated sessions would not list"
+                .to_owned(),
+        ));
+    }
+    let recorded: BTreeSet<String> = gates
+        .records()
+        .await?
+        .into_iter()
+        .map(|(session, _)| session)
+        .collect();
+    let mut sessions = old.list_page(None, usize::MAX, |_| true).await?;
+    sessions.sort_by(|left, right| left.record.session_id.cmp(&right.record.session_id));
+    let mut migrated = Vec::with_capacity(sessions.len());
+    for listed in sessions {
+        let id = listed.record.session_id.clone();
+        if recorded.contains(&id) {
+            migrated.push((id, Migrated::Done));
+            continue;
+        }
+        let family = listed.record.family();
+        let Some(extract) = extract(&family) else {
+            migrated.push((id, Migrated::Unsupported(family)));
+            continue;
+        };
+        let stored = old.load(&id).await?;
+        if let Some(turn) = stored
+            .turns
+            .iter()
+            .find(|turn| turn.status == TurnStatus::Pending)
+        {
+            migrated.push((id, Migrated::Unfinished(turn.id.clone())));
+            continue;
+        }
+        let Some(facts) = stored.seed_facts(SEED_TURN)? else {
+            migrated.push((id, Migrated::Unsupported(family)));
+            continue;
+        };
+        let config = Arc::new(GateConfig {
+            store: Arc::clone(gates),
+            policy: POLICY,
+            extract,
+            tools: Arc::new(Builtin(Effects::builtin())),
+            workspace: None,
+        });
+        let seed = Seed {
+            session_id: id.clone(),
+            summary: stored.listed_summary()?,
+            facts,
+        };
+        let seeded = match seed_session(config, seed).await? {
+            Seeded::Written => Migrated::Seeded,
+            Seeded::Recorded => Migrated::Recorded,
+        };
+        migrated.push((id, seeded));
+    }
+    assert_eq!(
+        migrated.len(),
+        migrated.capacity(),
+        "every listed session is answered"
+    );
+    Ok(migrated)
+}

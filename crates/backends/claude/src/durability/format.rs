@@ -6,7 +6,7 @@ use nanocode_agent_core::{
 };
 use nanocode_durability::{
     AdmittedTurn, Advanced, Checkpoint, CheckpointFormat, EncodedPayload, Error, FormatFuture,
-    Hydrated, PayloadReader, Previous, RenderCheckpoint, Result, Sequence, SessionRecord,
+    Hydrated, PayloadReader, Previous, RenderCheckpoint, Result, SeedFact, Sequence, SessionRecord,
     load_sequence, load_sequence_from, load_sequence_payloads, sequence_references_from,
 };
 use serde::Deserialize;
@@ -894,6 +894,15 @@ pub(super) async fn hydrate_output(reader: PayloadReader<'_>, mut output: Value)
     Ok(output)
 }
 
+fn seed(turn: &str, decision: super::ClaudeDecision) -> Result<SeedFact> {
+    let fact = super::facts::decided(true, turn, decision)
+        .map_err(|error| Error::InvalidState(format!("a Claude seed fact: {error}")))?;
+    fact.try_map(
+        |value| Ok(value.clone()),
+        |decision| serde_json::value::to_raw_value(decision).map_err(Error::InvalidPayload),
+    )
+}
+
 impl CheckpointFormat for ClaudeCheckpointFormat {
     fn family(&self) -> HarnessFamily {
         HarnessFamily::Claude
@@ -1075,6 +1084,19 @@ impl CheckpointFormat for ClaudeCheckpointFormat {
 
     fn transcript(&self, checkpoint: &Value, turns: &[AdmittedTurn<'_>]) -> Vec<TranscriptItem> {
         claude_transcript(checkpoint, &admitted_prompts(turns))
+    }
+
+    fn seed_facts(&self, turn: &str, checkpoint: &Value) -> Result<Option<Vec<SeedFact>>> {
+        let checkpoint =
+            serde_json::value::to_raw_value(checkpoint).map_err(Error::InvalidPayload)?;
+        let decisions = super::ClaudeFold::seeded(&checkpoint).map_err(|error| {
+            Error::InvalidState(format!("a Claude checkpoint seeds no facts: {error}"))
+        })?;
+        decisions
+            .into_iter()
+            .map(|decision| seed(turn, decision))
+            .collect::<Result<Vec<_>>>()
+            .map(Some)
     }
 
     fn thinking_typed(

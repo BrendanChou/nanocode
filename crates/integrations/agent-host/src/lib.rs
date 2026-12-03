@@ -25,6 +25,10 @@ pub use nanocode_tool_runtime::attachment::{
 mod cell_journals;
 mod computer;
 #[cfg(not(target_family = "wasm"))]
+mod gate_migrate;
+#[cfg(not(target_family = "wasm"))]
+pub use gate_migrate::{Migrated, migrate_sessions};
+#[cfg(not(target_family = "wasm"))]
 mod gate_sessions;
 #[cfg(not(target_family = "wasm"))]
 pub use gate_sessions::{

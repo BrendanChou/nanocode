@@ -28,10 +28,12 @@ pub enum Mutation {
     SessionUnindexed,
     PreviewForgotten,
     HistoryRepliesDropped,
+    MigrateRecordFirst,
+    MigrateReseeded,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 23] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -53,6 +55,8 @@ impl Mutation {
         Self::SessionUnindexed,
         Self::PreviewForgotten,
         Self::HistoryRepliesDropped,
+        Self::MigrateRecordFirst,
+        Self::MigrateReseeded,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -78,6 +82,8 @@ impl Mutation {
             Self::SessionUnindexed => "gates_session_unindexed",
             Self::PreviewForgotten => "gates_preview_forgotten",
             Self::HistoryRepliesDropped => "gates_history_replies_dropped",
+            Self::MigrateRecordFirst => "migrate_record_first",
+            Self::MigrateReseeded => "migrate_reseeded",
         }
     }
 }

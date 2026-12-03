@@ -1,0 +1,1112 @@
+use std::{
+    collections::{BTreeMap, VecDeque},
+    future::Future,
+    io::{BufRead as _, BufReader, Write as _},
+    path::{Path, PathBuf},
+    process::{Command, ExitCode, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use nanocode::{
+    ClaudeClient, Nanocode, PromptRequest, Tools,
+    backend::Prompt,
+    claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
+    durability::SessionStore,
+};
+use nanocode_agent_host::Migrated;
+use nanocode_durability_core::{RowStore, StoreError, StoreFuture};
+use nanocode_gatelog::{
+    ChunkKey, ChunkSink, Encoded, GateError, GateStore, Hash, Head, LiveSink, Opened, Session, Tip,
+};
+use nanocode_gates::SharedGates;
+use nanocode_sync::{Atom, future};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{Invariant, Run, workload::Workload};
+use crate::rng::Rng;
+
+pub const COVERAGE: &[&str] = &[
+    "migrate_jsonl",
+    "migrate_rows",
+    "migrate_tool_rounds",
+    "migrate_steered",
+    "migrate_compacted",
+    "migrate_interrupted",
+    "migrate_interrupted_kept",
+    "migrate_crash_before",
+    "migrate_crash_after",
+    "migrate_resumed_seeded",
+    "migrate_resumed_recorded",
+    "migrate_idempotent",
+    "migrate_listed",
+    "migrate_transcripts",
+    "migrate_requests",
+    "migrate_old_kept",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mutation {
+    RecordFirst,
+    Reseeded,
+}
+
+pub const ALL: [Mutation; 2] = [Mutation::RecordFirst, Mutation::Reseeded];
+
+impl Mutation {
+    pub const fn name(self) -> &'static str {
+        self.gates().name()
+    }
+
+    pub const fn target(self) -> Invariant {
+        match self {
+            Self::RecordFirst | Self::Reseeded => Invariant::D1,
+        }
+    }
+
+    const fn gates(self) -> nanocode_gates::sim::Mutation {
+        match self {
+            Self::RecordFirst => nanocode_gates::sim::Mutation::MigrateRecordFirst,
+            Self::Reseeded => nanocode_gates::sim::Mutation::MigrateReseeded,
+        }
+    }
+}
+
+const TOOL: &str = "effect";
+const CLAUDE_MODEL: &str = "claude-haiku-5-5";
+const BASE_URL: &str = "http://model.sim/v1";
+const POLL: Duration = Duration::from_millis(1);
+const JOURNAL: &str = "journal";
+const ROWS: &str = "rows.sqlite";
+const GATES: &str = "gates.sqlite";
+const SESSIONS_MAX: u64 = 3;
+const TURNS_MAX: u64 = 3;
+const ROUNDS_MAX: u64 = 2;
+const CRASHES_MAX: u64 = 2;
+const EPOCHS_MAX: u64 = 8;
+const PLAN_SCOPE: &str = "write_set_migrate_plan";
+const CHILD_FLAG: &str = "--write-set-migrate-child";
+const CRASHED: u8 = 9;
+const SAID: &str = "MIGRATE ";
+const BUSY: Duration = Duration::from_secs(10);
+const LISTED: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Old {
+    Jsonl,
+    Rows,
+}
+
+struct TurnShape {
+    rounds: u64,
+    steer: bool,
+    compact: bool,
+}
+
+struct SessionShape {
+    turns: Vec<TurnShape>,
+    interrupted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Crash {
+    op: u64,
+    after: bool,
+}
+
+struct Plan {
+    old: Old,
+    sessions: Vec<SessionShape>,
+    crashes: Vec<Crash>,
+}
+
+impl Plan {
+    fn draw(seed: u64) -> Self {
+        let rng = &mut Rng::derive(seed, PLAN_SCOPE);
+        let old = if rng.below(2) == 0 {
+            Old::Jsonl
+        } else {
+            Old::Rows
+        };
+        let sessions: Vec<SessionShape> = (0..=rng.below(SESSIONS_MAX))
+            .map(|_| SessionShape {
+                turns: (0..=rng.below(TURNS_MAX))
+                    .map(|_| {
+                        let rounds = rng.below(ROUNDS_MAX + 1);
+                        TurnShape {
+                            rounds,
+                            steer: rounds > 0 && rng.below(2) == 0,
+                            compact: rng.below(4) == 0,
+                        }
+                    })
+                    .collect(),
+                interrupted: rng.below(4) == 0,
+            })
+            .collect();
+        let span = 2 * sessions.len() as u64;
+        let crashes = (0..=rng.below(CRASHES_MAX))
+            .map(|_| Crash {
+                op: if rng.below(2) == 0 {
+                    rng.below(2)
+                } else {
+                    rng.below(span)
+                },
+                after: rng.below(2) == 0,
+            })
+            .collect();
+        Self {
+            old,
+            sessions,
+            crashes,
+        }
+    }
+}
+
+fn session_id(session: usize) -> String {
+    format!("0190f5a2-7c1e-7000-8000-00{session:010x}")
+}
+
+fn prompt_text(session: usize, turn: usize) -> String {
+    format!("MIGRATEPROMPT-s{session}-t{turn}-END")
+}
+
+fn steer_text(session: usize, turn: usize) -> String {
+    format!("MIGRATESTEER-s{session}-t{turn}-END")
+}
+
+fn next_text(session: usize) -> String {
+    format!("MIGRATENEXT-s{session}-END")
+}
+
+struct Wire {
+    session: usize,
+    bodies: Atom<Vec<String>>,
+    script: Atom<VecDeque<bool>>,
+    calls: AtomicU64,
+    hold: AtomicBool,
+    forever: AtomicBool,
+    entered: AtomicBool,
+    released: AtomicBool,
+}
+
+impl Wire {
+    fn new(session: usize) -> Arc<Self> {
+        Arc::new(Self {
+            session,
+            bodies: Atom::new(Vec::new()),
+            script: Atom::new(VecDeque::new()),
+            calls: AtomicU64::new(0),
+            hold: AtomicBool::new(false),
+            forever: AtomicBool::new(false),
+            entered: AtomicBool::new(false),
+            released: AtomicBool::new(false),
+        })
+    }
+
+    fn reply(&self, body: &[u8]) -> (bool, u64) {
+        let body = String::from_utf8_lossy(body).into_owned();
+        self.bodies.update(|bodies| bodies.push(body.clone()));
+        let number = self.calls.fetch_add(1, Ordering::AcqRel);
+        (
+            self.script.update(VecDeque::pop_front).unwrap_or(false),
+            number,
+        )
+    }
+
+    fn plan(&self, rounds: u64, hold: bool) {
+        self.script
+            .set((0..rounds).map(|_| true).chain([false]).collect());
+        self.hold.store(hold, Ordering::Release);
+        self.entered.store(false, Ordering::Release);
+        self.released.store(false, Ordering::Release);
+    }
+
+    fn last(&self) -> Option<String> {
+        self.bodies.read(|bodies| bodies.last().cloned())
+    }
+}
+
+struct ClaudeWire(Arc<Wire>);
+
+impl HttpTransport for ClaudeWire {
+    fn post(&self, request: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
+        Box::pin(async move {
+            let (tool, number) = self.0.reply(request.body.as_bytes());
+            drop(request);
+            let tag = format!("s{}n{number}", self.0.session);
+            let (block, delta, stop) = if tool {
+                (
+                    json!({"type": "tool_use", "id": format!("toolu_migrate_{tag}"), "name": TOOL, "input": {}}),
+                    json!({"type": "input_json_delta", "partial_json": "{}"}),
+                    "tool_use",
+                )
+            } else {
+                (
+                    json!({"type": "text", "text": ""}),
+                    json!({"type": "text_delta", "text": format!("MIGRATEANSWER-{tag}-END")}),
+                    "end_turn",
+                )
+            };
+            let sse = crate::server::events(
+                CLAUDE_MODEL,
+                &format!("migrate{tag}"),
+                &block,
+                Some(delta),
+                stop,
+            );
+            Ok(HttpResponse::new(
+                nanocode_http::types::StatusCode::OK,
+                crate::steercarry::event_stream(),
+                Box::pin(nanocode_sync::stream::once(
+                    async move { Ok(sse.into_bytes()) },
+                )),
+            ))
+        })
+    }
+}
+
+struct Effect(Arc<Wire>);
+
+impl nanocode::FunctionHandler for Effect {
+    fn call<'a>(
+        &'a self,
+        _name: &'a str,
+        _input: Value,
+        context: nanocode::tools::ToolContext<'a>,
+    ) -> nanocode::HostFuture<'a, Result<Value, String>> {
+        let call = context.call_id().to_owned();
+        Box::pin(async move {
+            let wire = &self.0;
+            wire.entered.store(true, Ordering::Release);
+            if wire.forever.load(Ordering::Acquire) {
+                std::future::pending::<()>().await;
+            }
+            while wire.hold.load(Ordering::Acquire) && !wire.released.load(Ordering::Acquire) {
+                nanocode_platform::sleep(POLL).await;
+            }
+            Ok(Value::String(format!("MIGRATEEFFECT-{call}-END")))
+        })
+    }
+}
+
+fn runtime(
+    wire: &Arc<Wire>,
+    store: SessionStore,
+    gates: Option<&nanocode_agent_host::GateLogs>,
+    dir: &Path,
+) -> Result<Nanocode, String> {
+    let tools = Tools::builder()
+        .without_defaults()
+        .tool(nanocode::FunctionTool::new(
+            TOOL,
+            "Run an external effect",
+            json!({"type": "object", "properties": {}}),
+            Arc::new(Effect(Arc::clone(wire))),
+        ))
+        .build()
+        .map_err(|error| format!("tools: {error}"))?;
+    let builder = Nanocode::builder()
+        .tools(tools)
+        .runner_management(false)
+        .workspace(dir.to_owned())
+        .durability(store);
+    let builder = match gates {
+        Some(gates) => builder.gate_turns(Arc::clone(gates.facts())),
+        None => builder,
+    };
+    let client = ClaudeClient::messages_api(
+        BASE_URL,
+        "sk-sim",
+        Duration::from_secs(10),
+        Duration::from_secs(600),
+    )
+    .map_err(|error| format!("claude client: {error}"))?
+    .with_transport(ClaudeWire(Arc::clone(wire)));
+    builder
+        .claude(nanocode::ClaudeHarness::new(client).direct_tools_for(|_| true))
+        .build()
+        .map_err(|error| format!("runtime build: {error}"))
+}
+
+fn process<T>(work: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+    let runtime = nanocode_executor::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("a process runtime: {error}"))?;
+    let result = runtime.block_on(work);
+    drop(runtime);
+    result
+}
+
+async fn old_store(dir: &Path, old: Old) -> Result<SessionStore, String> {
+    match old {
+        Old::Jsonl => {
+            let store = nanocode::JsonlStore::open_home_in_background_with(
+                &dir.join(JOURNAL),
+                nanocode::JsonlSync::Flush,
+            )
+            .map_err(|error| format!("open the journal: {error}"))?;
+            nanocode::session_store(store).map_err(|error| format!("journal store: {error}"))
+        }
+        Old::Rows => {
+            let mut rows = RowStore::shared(Arc::new(sqlite(&dir.join(ROWS))?));
+            rows.migrate()
+                .await
+                .map_err(|error| format!("migrate the row store: {error}"))?;
+            nanocode::session_store(rows).map_err(|error| format!("row store: {error}"))
+        }
+    }
+}
+
+async fn turn(
+    agent: &nanocode::Agent,
+    wire: &Arc<Wire>,
+    session: usize,
+    at: usize,
+    shape: &TurnShape,
+) -> Result<(), String> {
+    let request = format!("s{session}-t{at}");
+    wire.plan(shape.rounds, shape.steer);
+    let started = agent
+        .prompt(PromptRequest::new(prompt_text(session, at)).request_id(&request))
+        .await
+        .map_err(|error| format!("{request} prompt: {error}"))?;
+    let control = started.control();
+    let over = AtomicBool::new(false);
+    let result = async {
+        let result = started.result().await;
+        over.store(true, Ordering::Release);
+        result
+    };
+    let steerer = async {
+        if !shape.steer {
+            return Ok(());
+        }
+        loop {
+            if over.load(Ordering::Acquire) {
+                wire.released.store(true, Ordering::Release);
+                return Ok(());
+            }
+            if wire.entered.load(Ordering::Acquire) {
+                break;
+            }
+            nanocode_platform::sleep(POLL).await;
+        }
+        let id = format!("steer-s{session}-t{at}");
+        let steered = control
+            .steer_with_id(id.clone(), Prompt::new(steer_text(session, at)))
+            .await
+            .map_err(|error| format!("{id} steer: {error}"));
+        wire.released.store(true, Ordering::Release);
+        steered
+    };
+    let (result, steered) = future::join(result, steerer).await;
+    steered?;
+    let text = result
+        .map_err(|error| format!("{request} result: {error}"))?
+        .final_message()
+        .to_owned();
+    if !text.starts_with("MIGRATEANSWER-") {
+        return Err(format!("{request} answered {text:?}"));
+    }
+    if shape.compact {
+        wire.plan(0, false);
+        agent
+            .compact()
+            .await
+            .map_err(|error| format!("{request} compact: {error}"))?;
+    }
+    Ok(())
+}
+
+async fn interrupt(
+    agent: &nanocode::Agent,
+    wire: &Arc<Wire>,
+    session: usize,
+) -> Result<(), String> {
+    let request = format!("s{session}-interrupted");
+    wire.plan(1, false);
+    wire.forever.store(true, Ordering::Release);
+    let started = agent
+        .prompt(PromptRequest::new(prompt_text(session, usize::MAX)).request_id(&request))
+        .await
+        .map_err(|error| format!("{request} prompt: {error}"))?;
+    while !wire.entered.load(Ordering::Acquire) {
+        nanocode_platform::sleep(POLL).await;
+    }
+    drop(started);
+    Ok(())
+}
+
+async fn generate(dir: &Path, plan: &Plan) -> Result<(), String> {
+    let store = old_store(dir, plan.old).await?;
+    let mut held = Vec::new();
+    for (session, shape) in plan.sessions.iter().enumerate() {
+        let wire = Wire::new(session);
+        let runtime = runtime(&wire, store.clone(), None, dir)?;
+        let (agent, events) = runtime
+            .spawn()
+            .session_id(session_id(session))
+            .backend::<nanocode::Claude>()
+            .model(nanocode::ClaudeModel::Haiku55)
+            .build()
+            .await
+            .map_err(|error| format!("spawn session {session}: {error}"))?;
+        drop(events);
+        for (at, turned) in shape.turns.iter().enumerate() {
+            turn(&agent, &wire, session, at, turned).await?;
+            if turned.rounds > 0 {
+                say("cover migrate_tool_rounds");
+            }
+            if turned.steer {
+                say("cover migrate_steered");
+            }
+            if turned.compact {
+                say("cover migrate_compacted");
+            }
+        }
+        agent
+            .flush()
+            .await
+            .map_err(|error| format!("flush session {session}: {error}"))?;
+        if shape.interrupted {
+            interrupt(&agent, &wire, session).await?;
+            say("cover migrate_interrupted");
+        }
+        held.push((runtime, agent, wire));
+    }
+    store
+        .flush()
+        .await
+        .map_err(|error| format!("flush the old store: {error}"))?;
+    drop(held);
+    Ok(())
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Seen {
+    briefs: Vec<(String, Option<String>, u64)>,
+    transcripts: BTreeMap<usize, Vec<String>>,
+    requests: BTreeMap<usize, Option<String>>,
+}
+
+async fn observe(
+    store: SessionStore,
+    gates: Option<nanocode_agent_host::GateLogs>,
+    dir: &Path,
+    sessions: &[usize],
+) -> Result<Seen, String> {
+    let briefs = store
+        .brief_page(Some(dir), LISTED, |origin| origin == nanocode::Origin::Root)
+        .await
+        .map_err(|error| format!("list sessions: {error}"))?
+        .into_iter()
+        .map(|brief| (brief.session_id, brief.preview, brief.updated_at_ms))
+        .collect();
+    let mut transcripts = BTreeMap::new();
+    let mut requests = BTreeMap::new();
+    let mut held = Vec::new();
+    for &session in sessions {
+        let wire = Wire::new(session);
+        let runtime = runtime(&wire, store.clone(), gates.as_ref(), dir)?;
+        let (agent, events) = runtime
+            .open_session(&session_id(session))
+            .await
+            .map_err(|error| format!("open session {session}: {error}"))?;
+        drop(events);
+        let transcript = agent
+            .transcript()
+            .await
+            .map_err(|error| format!("session {session} transcript: {error}"))?
+            .into_iter()
+            .map(|message| format!("{:?} {}", message.role(), message.content()))
+            .collect();
+        transcripts.insert(session, transcript);
+        wire.plan(0, false);
+        agent
+            .prompt(PromptRequest::new(next_text(session)).request_id(format!("s{session}-next")))
+            .await
+            .map_err(|error| format!("session {session} next prompt: {error}"))?
+            .result()
+            .await
+            .map_err(|error| format!("session {session} next result: {error}"))?;
+        requests.insert(session, wire.last());
+        held.push((runtime, agent));
+    }
+    drop(held);
+    Ok(Seen {
+        briefs,
+        transcripts,
+        requests,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    Never,
+    At(Crash),
+}
+
+struct CrashGates {
+    inner: SharedGates,
+    fault: Fault,
+    writes: Arc<AtomicU64>,
+}
+
+fn crash() -> ! {
+    say("crashed");
+    std::process::exit(i32::from(CRASHED))
+}
+
+impl CrashGates {
+    async fn write<T>(&self, write: impl Future<Output = T>) -> T {
+        let op = self.writes.fetch_add(1, Ordering::AcqRel);
+        match self.fault {
+            Fault::At(crash) if crash.op == op && !crash.after => self::crash(),
+            Fault::At(crash) if crash.op == op => {
+                drop(write.await);
+                self::crash()
+            }
+            Fault::Never | Fault::At(_) => write.await,
+        }
+    }
+}
+
+impl GateStore for CrashGates {
+    fn keeps_records(&self) -> bool {
+        self.inner.keeps_records()
+    }
+
+    fn put_record<'a>(
+        &'a self,
+        session: &'a Session,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(self.write(self.inner.put_record(session, body)))
+    }
+
+    fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
+        self.inner.records()
+    }
+
+    fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
+        self.inner.claim(session)
+    }
+
+    fn tip<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Option<Tip>, StoreError>> {
+        self.inner.tip(session)
+    }
+
+    fn append<'a>(
+        &'a self,
+        session: &'a Session,
+        head: Head,
+        gate: &'a Encoded,
+    ) -> StoreFuture<'a, Result<Head, GateError>> {
+        Box::pin(self.write(self.inner.append(session, head, gate)))
+    }
+
+    fn append_templated<'a>(
+        &'a self,
+        session: &'a Session,
+        head: Head,
+        gate: &'a Encoded,
+        templates: &'a [Hash],
+        uploads: &'a [(Hash, &'a [u8])],
+    ) -> StoreFuture<'a, Result<Head, GateError>> {
+        Box::pin(
+            self.write(
+                self.inner
+                    .append_templated(session, head, gate, templates, uploads),
+            ),
+        )
+    }
+
+    fn open<'a>(
+        &'a self,
+        session: &'a Session,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Opened, StoreError>> {
+        self.inner.open(session, sink)
+    }
+
+    fn live<'a>(
+        &'a self,
+        session: &'a Session,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Head, StoreError>> {
+        self.inner.live(session, sink)
+    }
+
+    fn chunks<'a>(
+        &'a self,
+        session: &'a Session,
+        keys: &'a [ChunkKey],
+        sink: &'a mut dyn ChunkSink,
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.inner.chunks(session, keys, sink)
+    }
+
+    fn template<'a>(
+        &'a self,
+        digest: &'a Hash,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        self.inner.template(digest)
+    }
+
+    fn put_template<'a>(
+        &'a self,
+        digest: &'a Hash,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(self.write(self.inner.put_template(digest, body)))
+    }
+}
+
+fn sqlite(path: &Path) -> Result<nanocode_store_sqlite::Sqlite, String> {
+    nanocode_store_sqlite::Sqlite::waiting(path, nanocode_store_sqlite::Synchronous::Full, BUSY)
+        .map_err(|error| format!("open {}: {error}", path.display()))
+}
+
+async fn gates(dir: &Path) -> Result<SharedGates, String> {
+    Ok(Arc::new(
+        nanocode_gatelog::SqlGates::sole(Arc::new(sqlite(&dir.join(GATES))?))
+            .await
+            .map_err(|error| format!("open the gate log: {error}"))?,
+    ))
+}
+
+fn extract(family: &nanocode::HarnessFamily) -> Option<Arc<dyn nanocode_gates::Extract>> {
+    (*family == nanocode::HarnessFamily::Claude).then(|| {
+        Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new()))
+            as Arc<dyn nanocode_gates::Extract>
+    })
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum Outcome {
+    Seeded,
+    Recorded,
+    Done,
+    Unfinished,
+    Unsupported,
+}
+
+impl From<&Migrated> for Outcome {
+    fn from(migrated: &Migrated) -> Self {
+        match migrated {
+            Migrated::Seeded => Self::Seeded,
+            Migrated::Recorded => Self::Recorded,
+            Migrated::Done => Self::Done,
+            Migrated::Unfinished(_) => Self::Unfinished,
+            Migrated::Unsupported(_) => Self::Unsupported,
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Migration {
+    sessions: Vec<(String, Outcome)>,
+    writes: u64,
+}
+
+async fn migrate(dir: &Path, old: Old, fault: Fault) -> Result<Migration, String> {
+    let store = old_store(dir, old).await?;
+    let writes = Arc::new(AtomicU64::new(0));
+    let gates: SharedGates = Arc::new(CrashGates {
+        inner: gates(dir).await?,
+        fault,
+        writes: Arc::clone(&writes),
+    });
+    let migrated = nanocode_agent_host::migrate_sessions(&store, &gates, &extract)
+        .await
+        .map_err(|error| format!("migrate: {error}"))?;
+    Ok(Migration {
+        sessions: migrated
+            .iter()
+            .map(|(session, migrated)| (session.clone(), Outcome::from(migrated)))
+            .collect(),
+        writes: writes.load(Ordering::Acquire),
+    })
+}
+
+async fn migrated_seen(dir: &Path, sessions: &[usize]) -> Result<Seen, String> {
+    let gates = gates(dir).await?;
+    let (store, logs) = nanocode_agent_host::gate_sessions(
+        gates,
+        Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new())),
+    );
+    let store = nanocode::session_store(store).map_err(|error| format!("gate store: {error}"))?;
+    observe(store, Some(logs), dir, sessions).await
+}
+
+fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
+    let mut pending = vec![(from.to_owned(), to.to_owned())];
+    while let Some((from, to)) = pending.pop() {
+        std::fs::create_dir_all(&to)
+            .map_err(|error| format!("create {}: {error}", to.display()))?;
+        let entries = std::fs::read_dir(&from)
+            .map_err(|error| format!("read {}: {error}", from.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("read an entry: {error}"))?;
+            let path = entry.path();
+            let target = to.join(entry.file_name());
+            if path.is_dir() {
+                pending.push((path, target));
+            } else {
+                std::fs::copy(&path, &target)
+                    .map_err(|error| format!("copy {}: {error}", path.display()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn diverged(left: Option<&Option<String>>, right: Option<&Option<String>>) -> String {
+    let (Some(Some(left)), Some(Some(right))) = (left, right) else {
+        return format!("migrated {left:?}, old {right:?}");
+    };
+    let at = left
+        .char_indices()
+        .zip(right.chars())
+        .find(|((_, mine), theirs)| mine != theirs)
+        .map_or(left.len().min(right.len()), |((at, _), _)| at);
+    let from = left[..at]
+        .char_indices()
+        .rev()
+        .nth(200)
+        .map_or(0, |(at, _)| at);
+    let tail = |text: &str| text[from..].chars().take(600).collect::<String>();
+    format!(
+        "they part at byte {at}:\nmigrated ...{}\nold      ...{}",
+        tail(left),
+        tail(right)
+    )
+}
+
+fn scratch(seed: u64) -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir().join(format!(
+        "nanocode-sim-migrate-{}-{seed}",
+        std::process::id()
+    ));
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir)
+            .map_err(|error| format!("clear {}: {error}", dir.display()))?;
+    }
+    std::fs::create_dir_all(&dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
+    Ok(dir)
+}
+
+fn say(line: &str) {
+    let mut out = std::io::stdout().lock();
+    drop(writeln!(out, "{SAID}{line}"));
+    drop(out.flush());
+}
+
+struct Sessions {
+    kept: Vec<usize>,
+    moved: Vec<usize>,
+}
+
+impl Sessions {
+    fn of(plan: &Plan) -> Self {
+        let (kept, moved) = (0..plan.sessions.len()).partition(|&at| plan.sessions[at].interrupted);
+        Self { kept, moved }
+    }
+}
+
+fn phase(root: &Path, seed: u64, phase: &str, fault: Fault) -> Result<(), String> {
+    let plan = Plan::draw(seed);
+    let sessions = Sessions::of(&plan);
+    let old = root.join("old");
+    let baseline = root.join("baseline");
+    match phase {
+        "generate" => process(generate(&old, &plan)),
+        "observe-old" => {
+            let seen = process(async {
+                let store = old_store(&baseline, plan.old).await?;
+                observe(store, None, &old, &sessions.moved).await
+            })?;
+            let seen = serde_json::to_string(&seen).map_err(|error| error.to_string())?;
+            say(&format!("seen {seen}"));
+            Ok(())
+        }
+        "observe-new" => {
+            let seen = process(migrated_seen(&old, &sessions.moved))?;
+            let seen = serde_json::to_string(&seen).map_err(|error| error.to_string())?;
+            say(&format!("seen {seen}"));
+            Ok(())
+        }
+        "migrate" => {
+            let migrated = process(migrate(&old, plan.old, fault))?;
+            let migrated = serde_json::to_string(&migrated).map_err(|error| error.to_string())?;
+            say(&format!("migrated {migrated}"));
+            Ok(())
+        }
+        other => Err(format!("no migrate phase {other}")),
+    }
+}
+
+pub fn child_main(args: &[String]) -> ExitCode {
+    let parsed = (|| {
+        let root = PathBuf::from(args.first()?);
+        let seed = args.get(1)?.parse::<u64>().ok()?;
+        let phase = args.get(2)?.clone();
+        let fault = match (args.get(3)?.as_str(), args.get(4)?.as_str()) {
+            ("-", _) => Fault::Never,
+            (op, after) => Fault::At(Crash {
+                op: op.parse().ok()?,
+                after: after == "after",
+            }),
+        };
+        let mutation = match args.get(5)?.as_str() {
+            "none" => None,
+            name => Some(ALL.into_iter().find(|mutation| mutation.name() == name)?),
+        };
+        Some((root, seed, phase, fault, mutation))
+    })();
+    let Some((root, seed, name, fault, mutation)) = parsed else {
+        say("error the child's arguments do not parse");
+        return ExitCode::FAILURE;
+    };
+    if let Some(mutation) = mutation {
+        nanocode_gates::sim::mutate(mutation.gates());
+    }
+    match phase(&root, seed, &name, fault) {
+        Ok(()) => {
+            say("done");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            say(&format!("error {}", error.replace('\n', " ")));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+enum Ended {
+    Done(Vec<(String, String)>),
+    Crashed,
+}
+
+fn child(
+    run: &mut Run,
+    root: &Path,
+    name: &str,
+    fault: Fault,
+    mutation: Option<Mutation>,
+) -> Result<Ended, String> {
+    let executable =
+        std::env::current_exe().map_err(|error| format!("the simulator's executable: {error}"))?;
+    let (op, after) = match fault {
+        Fault::Never => ("-".to_owned(), "-"),
+        Fault::At(crash) => (
+            crash.op.to_string(),
+            if crash.after { "after" } else { "before" },
+        ),
+    };
+    let mut spawned = Command::new(executable)
+        .arg(CHILD_FLAG)
+        .arg(root)
+        .arg(run.seed.to_string())
+        .arg(name)
+        .arg(op)
+        .arg(after)
+        .arg(mutation.map_or("none", Mutation::name))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("spawn the {name} child: {error}"))?;
+    let stdout = spawned
+        .stdout
+        .take()
+        .ok_or_else(|| format!("the {name} child has no stdout"))?;
+    let mut said = Vec::new();
+    for line in BufReader::new(stdout).lines() {
+        let line = line.map_err(|error| format!("read the {name} child: {error}"))?;
+        let Some(rest) = line.strip_prefix(SAID) else {
+            continue;
+        };
+        let (word, rest) = rest.split_once(' ').unwrap_or((rest, ""));
+        match word {
+            "cover" => {
+                if let Some(point) = COVERAGE.iter().find(|point| **point == rest) {
+                    run.cover(point);
+                }
+            }
+            "error" => return Err(format!("the {name} child: {rest}")),
+            _ => said.push((word.to_owned(), rest.to_owned())),
+        }
+    }
+    let status = spawned
+        .wait()
+        .map_err(|error| format!("wait for the {name} child: {error}"))?;
+    match status.code() {
+        Some(0) => Ok(Ended::Done(said)),
+        Some(code) if code == i32::from(CRASHED) && fault != Fault::Never => Ok(Ended::Crashed),
+        code => Err(format!("the {name} child exited {code:?}")),
+    }
+}
+
+fn answer<T: serde::de::DeserializeOwned>(ended: Ended, word: &str) -> Result<T, String> {
+    let Ended::Done(said) = ended else {
+        return Err(format!("a child crashed before it said {word}"));
+    };
+    let (_, json) = said
+        .into_iter()
+        .find(|(said, _)| said == word)
+        .ok_or_else(|| format!("a child never said {word}"))?;
+    serde_json::from_str(&json).map_err(|error| format!("a child's {word}: {error}"))
+}
+
+fn scenario(run: &mut Run, root: &Path, mutation: Option<Mutation>) -> Result<(), String> {
+    let plan = Plan::draw(run.seed);
+    run.cover(match plan.old {
+        Old::Jsonl => "migrate_jsonl",
+        Old::Rows => "migrate_rows",
+    });
+    let old = root.join("old");
+    let baseline = root.join("baseline");
+    std::fs::create_dir_all(&old).map_err(|error| format!("create the old home: {error}"))?;
+    child(run, root, "generate", Fault::Never, mutation)?;
+    copy_dir(&old, &baseline)?;
+    let sessions = Sessions::of(&plan);
+    let unmoved: Vec<String> = sessions.kept.iter().map(|&at| session_id(at)).collect();
+    let mut expected: Seen = answer(
+        child(run, root, "observe-old", Fault::Never, mutation)?,
+        "seen",
+    )?;
+    expected
+        .briefs
+        .retain(|(listed, _, _)| !unmoved.contains(listed));
+    let mut faults: VecDeque<Crash> = plan.crashes.iter().copied().collect();
+    let mut epochs = 0;
+    let first: Migration = loop {
+        epochs += 1;
+        if epochs > EPOCHS_MAX {
+            return Err(format!(
+                "the migration did not finish in {EPOCHS_MAX} processes"
+            ));
+        }
+        let fault = faults.pop_front().map_or(Fault::Never, Fault::At);
+        match child(run, root, "migrate", fault, mutation)? {
+            Ended::Crashed => run.cover(match fault {
+                Fault::At(crash) if crash.after => "migrate_crash_after",
+                Fault::At(_) | Fault::Never => "migrate_crash_before",
+            }),
+            done @ Ended::Done(_) => break answer(done, "migrated")?,
+        }
+    };
+    run.checked(Invariant::D1);
+    let mut wrong = Vec::new();
+    for (session, outcome) in &first.sessions {
+        let unfinished = unmoved.contains(session);
+        match outcome {
+            Outcome::Unfinished if unfinished => {}
+            _ if unfinished => wrong.push(format!(
+                "session {session} holds an unfinished turn and was migrated: {outcome:?}"
+            )),
+            Outcome::Unfinished | Outcome::Unsupported => {
+                wrong.push(format!("session {session} was kept: {outcome:?}"));
+            }
+            Outcome::Seeded => {}
+            Outcome::Recorded => run.cover("migrate_resumed_seeded"),
+            Outcome::Done => run.cover("migrate_resumed_recorded"),
+        }
+    }
+    if first.sessions.len() != plan.sessions.len() {
+        wrong.push(format!(
+            "the migration answered {} sessions, not {}",
+            first.sessions.len(),
+            plan.sessions.len()
+        ));
+    }
+    let again: Migration = answer(
+        child(run, root, "migrate", Fault::Never, mutation)?,
+        "migrated",
+    )?;
+    let settled = again.sessions.iter().all(|(session, outcome)| {
+        *outcome == Outcome::Done || (unmoved.contains(session) && *outcome == Outcome::Unfinished)
+    });
+    if again.writes == 0 && settled {
+        run.cover("migrate_idempotent");
+        if !sessions.kept.is_empty() {
+            run.cover("migrate_interrupted_kept");
+        }
+    } else {
+        wrong.push(format!(
+            "a second migration wrote {} times and answered {:?}",
+            again.writes, again.sessions
+        ));
+    }
+    let present = match plan.old {
+        Old::Jsonl => old.join(JOURNAL).is_dir(),
+        Old::Rows => old.join(ROWS).is_file(),
+    };
+    if present {
+        run.cover("migrate_old_kept");
+    } else {
+        wrong.push("the migration removed the old files".to_owned());
+    }
+    let seen: Seen = answer(
+        child(run, root, "observe-new", Fault::Never, mutation)?,
+        "seen",
+    )?;
+    if seen.briefs == expected.briefs {
+        run.cover("migrate_listed");
+    } else {
+        wrong.push(format!(
+            "migrated sessions list {:?}, the old store lists {:?}",
+            seen.briefs, expected.briefs
+        ));
+    }
+    if seen.transcripts == expected.transcripts {
+        run.cover("migrate_transcripts");
+    } else {
+        wrong.push(format!(
+            "migrated transcripts {:?}, the old store's {:?}",
+            seen.transcripts, expected.transcripts
+        ));
+    }
+    let mut equal = true;
+    for session in &sessions.moved {
+        let (left, right) = (seen.requests.get(session), expected.requests.get(session));
+        if left != right {
+            equal = false;
+            wrong.push(format!(
+                "session {session}'s next request differs after migration: {}",
+                diverged(left, right)
+            ));
+        }
+    }
+    if equal {
+        run.cover("migrate_requests");
+    }
+    for (session, preview, _) in &expected.briefs {
+        run.mix(format!("{session} {preview:?}").as_bytes());
+    }
+    run.mix(format!("{:?}", first.sessions).as_bytes());
+    if let Some(first) = wrong.first() {
+        run.fail(Invariant::D1, format!("migrate: {first}"));
+    }
+    Ok(())
+}
+
+pub fn drive(run: &mut Run, _workload: &Workload) {
+    let mutation = ALL
+        .into_iter()
+        .find(|mutation| run.is(super::WriteSetMutation::Migrate(*mutation)));
+    let outcome = scratch(run.seed).and_then(|dir| {
+        let outcome = scenario(run, &dir, mutation);
+        drop(std::fs::remove_dir_all(&dir));
+        outcome
+    });
+    if let Err(error) = outcome {
+        run.fail(Invariant::D1, format!("migrate: {error}"));
+    }
+}

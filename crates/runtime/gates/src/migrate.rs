@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use nanocode_durability_core::{
-    Digest, Fact, FactLog, Intent, Marker, Sql, StoreError, StoreFuture, StoredFact,
+    Digest, Fact, FactLog, Input, InputKind, Intent, Marker, Outcome, OwnedFact, Sql, StateSummary,
+    StoreError, StoreFuture, StoredFact, TurnStatus, Value,
 };
 use nanocode_gatelog::{
     AtRisk, Codec, GateStore, LegacyMigrator, Session, SqlGates, ThinkingRetention,
@@ -67,8 +68,17 @@ pub async fn migrate_facts(
         tools,
         workspace: None,
     };
+    write_facts(Arc::new(config), session_id, facts, blobs).await
+}
+
+pub async fn write_facts(
+    config: Arc<GateConfig>,
+    session_id: &str,
+    facts: Vec<(u64, StoredFact)>,
+    blobs: BTreeMap<Digest, Box<RawValue>>,
+) -> Result<Migrated, StoreError> {
     let session = Session::new(session_id);
-    let log = GateFactLog::new(Arc::new(config), session);
+    let log = GateFactLog::new(config, session);
     let fact_count = facts.len() as u64;
     log.append(
         0,
@@ -92,6 +102,135 @@ pub async fn migrate_facts(
     Ok(Migrated {
         facts: fact_count,
         gates,
+    })
+}
+
+pub const SEED_TURN: &str = "nanocode-migrated";
+
+pub struct Seed {
+    pub session_id: String,
+    pub summary: StateSummary,
+    pub facts: Vec<OwnedFact<Box<RawValue>>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seeded {
+    Written,
+    Recorded,
+}
+
+fn invalid(what: &str, error: impl std::fmt::Display) -> StoreError {
+    StoreError::Backend(format!("{what}: {error}"))
+}
+
+fn stored(fact: &OwnedFact<Box<RawValue>>) -> StoredFact {
+    let mapped: Result<StoredFact, std::convert::Infallible> = fact.try_map(
+        |value| Ok(Value::Inline(value.clone())),
+        |decision| Ok(decision.clone()),
+    );
+    match mapped {
+        Ok(fact) => fact,
+        Err(never) => match never {},
+    }
+}
+
+fn seed_turn(facts: &[OwnedFact<Box<RawValue>>]) -> Result<Vec<(u64, StoredFact)>, StoreError> {
+    let result = serde_json::value::to_raw_value(&serde_json::json!({
+        "type": "result",
+        "request_id": SEED_TURN,
+        "status": "completed",
+    }))
+    .map_err(|error| invalid("a seeded turn's result", error))?;
+    let mut turn = vec![Fact::Marker(Marker::Status {
+        turn: SEED_TURN.to_owned(),
+        status: TurnStatus::Running,
+    })];
+    turn.extend(facts.iter().map(stored));
+    let last = turn.len() as u64;
+    turn.push(Fact::Marker(Marker::Status {
+        turn: SEED_TURN.to_owned(),
+        status: TurnStatus::Finished {
+            last,
+            outcome: Outcome::Completed,
+            result,
+        },
+    }));
+    assert!(turn.len() >= 2, "a seeded turn opens and closes");
+    Ok((1..).zip(turn).collect())
+}
+
+fn seeded(fact: &StoredFact) -> Option<&str> {
+    match fact {
+        Fact::Input(Input {
+            kind: InputKind::Harness,
+            value: Value::Inline(value),
+            ..
+        }) => Some(value.get()),
+        Fact::Decision(nanocode_durability_core::Decision::Backend(decision)) => {
+            Some(decision.get())
+        }
+        _ => None,
+    }
+}
+
+async fn verified(
+    config: &Arc<GateConfig>,
+    session_id: &str,
+    facts: &[OwnedFact<Box<RawValue>>],
+) -> Result<(), StoreError> {
+    let log = GateFactLog::new(Arc::clone(config), Session::new(session_id));
+    let replay = log.replay().await?;
+    let read: Vec<&str> = replay
+        .facts
+        .iter()
+        .filter_map(|(_, fact)| seeded(fact))
+        .collect();
+    let expected: Vec<StoredFact> = facts.iter().map(stored).collect();
+    let wanted: Vec<&str> = expected.iter().filter_map(seeded).collect();
+    assert_eq!(
+        wanted.len(),
+        expected.len(),
+        "a seed holds harness inputs and backend decisions"
+    );
+    if read != wanted {
+        return Err(StoreError::Backend(format!(
+            "session {session_id}'s gate log reads {} seeded inputs back, not the {} it was seeded with",
+            read.len(),
+            wanted.len()
+        )));
+    }
+    Ok(())
+}
+
+pub async fn seed_session(config: Arc<GateConfig>, seed: Seed) -> Result<Seeded, StoreError> {
+    let session = Session::new(&seed.session_id);
+    let body = serde_json::to_vec(&Some(&seed.summary))
+        .map_err(|error| invalid("a migrated session record", error))?;
+    if crate::sim::mutated(crate::sim::Mutation::MigrateRecordFirst) {
+        config.store.put_record(&session, &body).await?;
+    }
+    let unwritten = config
+        .store
+        .tip(&session)
+        .await?
+        .is_none_or(|tip| tip.head.last == 0);
+    let written = !seed.facts.is_empty()
+        && (unwritten || crate::sim::mutated(crate::sim::Mutation::MigrateReseeded));
+    if written {
+        write_facts(
+            Arc::clone(&config),
+            &seed.session_id,
+            seed_turn(&seed.facts)?,
+            BTreeMap::new(),
+        )
+        .await?;
+    }
+    verified(&config, &seed.session_id, &seed.facts).await?;
+    config.store.put_record(&session, &body).await?;
+    Ok(if written {
+        Seeded::Written
+    } else {
+        Seeded::Recorded
     })
 }
 

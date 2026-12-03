@@ -42,7 +42,7 @@ pub use catalog::{BranchBoundary, InitialSettings, SessionRecord};
 pub use child_journal::{JournalClaim, JournalSeed};
 pub use format::{
     AdmittedTurn, Advanced, Checkpoint, CheckpointFormat, FormatFuture, Hydrated, Previous,
-    RenderCheckpoint,
+    RenderCheckpoint, SeedFact,
 };
 pub use kept_checkpoints::{ChildPreload, ChildReuse};
 pub use memory::MemoryStore;

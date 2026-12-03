@@ -9,7 +9,7 @@ pub const SESSIONS: &str = "NANOCODE_SESSIONS";
 
 const RESENT_TURNS: u64 = 1;
 
-const POLICY: Policy = Policy {
+pub(crate) const POLICY: Policy = Policy {
     codec: Codec::Plain,
     at_risk: AtRisk { max: None },
     seen: Window::Turns(RESENT_TURNS),
@@ -51,7 +51,7 @@ pub fn unserved(what: &str) -> String {
     )
 }
 
-struct Builtin(Effects);
+pub(crate) struct Builtin(pub(crate) Effects);
 
 impl nanocode_gates::Tools for Builtin {
     fn effect(&self, tool: &str) -> EffectClass {

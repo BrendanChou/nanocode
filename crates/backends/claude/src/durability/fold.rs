@@ -587,6 +587,45 @@ impl ClaudeFold {
             .find_map(|message| message.content.iter().find(answered))
     }
 
+    pub(crate) fn seeded(checkpoint: &RawValue) -> Result<Vec<ClaudeDecision>, FoldError> {
+        let mut fold = Self::default();
+        fold.base(
+            0,
+            &Base {
+                state: String::new(),
+                revision: 0,
+                checkpoint,
+            },
+        )?;
+        let messages: Vec<Message> = fold
+            .messages
+            .iter()
+            .filter_map(Kept::message)
+            .cloned()
+            .collect();
+        assert_eq!(
+            messages.len(),
+            fold.messages.len(),
+            "a based fold keeps whole messages"
+        );
+        let mut seeded = Vec::new();
+        if !messages.is_empty() {
+            seeded.push(ClaudeDecision::Splice {
+                from: 0,
+                to: 0,
+                messages,
+            });
+        }
+        if fold.container.is_some() || fold.previous_message_id.is_some() {
+            seeded.push(ClaudeDecision::Carried {
+                container: fold.container,
+                previous_message_id: fold.previous_message_id,
+            });
+        }
+        assert!(fold.inputs.is_empty(), "a based fold queues no input");
+        Ok(seeded)
+    }
+
     pub(crate) fn restored(&self) -> Restored {
         assert!(!self.indexed, "a facts-only Claude fold keeps its messages");
         let round = match &self.phase {

@@ -1312,6 +1312,7 @@ dependencies = [
  "nanocode",
  "nanocode-agent",
  "nanocode-agent-core",
+ "nanocode-agent-host",
  "nanocode-agent-types",
  "nanocode-backend-antigravity",
  "nanocode-backend-antigravity-tools",
