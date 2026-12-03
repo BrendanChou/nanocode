@@ -106,8 +106,6 @@ const GATED: [&str; 6] = [
 ];
 
 const DDL: [&str; 4] = ["CREATE ", "ALTER ", "DROP ", "DO "];
-/// A migration on a current SQLite store issues no DDL, only its format read: serving touches
-/// this table only by migrating.
 const FORMATS_TABLE: &str = "nanocode_formats";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

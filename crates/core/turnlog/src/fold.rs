@@ -340,8 +340,6 @@ impl Page {
     }
 }
 
-/// Each indexed section's row count and how many owners hold it, by its first row, in row order:
-/// 16 bytes a group, where a map spends about 40 on each of the thousands a long history holds.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Counts(Vec<(u64, u32, u32)>);
 
@@ -431,14 +429,10 @@ impl FromIterator<(u64, (u64, u64))> for Counts {
     }
 }
 
-/// The group counts a snapshot writes, as changes to the fold's own counts: a long history holds
-/// thousands of groups, and a snapshot changes a few of them, so planning never copies them all.
-/// A row maps to its new (rows, count), or to None when the snapshot drops it.
 #[derive(Debug)]
 pub(crate) struct GroupChanges(BTreeMap<u64, Option<(u64, u64)>>);
 
 impl GroupChanges {
-    /// The groups after these changes, within range, in row order.
     pub(crate) fn within<'a>(
         &'a self,
         base: &'a Counts,
@@ -470,7 +464,6 @@ impl GroupChanges {
         })
     }
 
-    /// Whether these changes leave the groups as they are.
     pub(crate) fn unchanged(&self, base: &Counts) -> bool {
         self.0.iter().all(|(row, group)| base.get(row) == *group)
     }
@@ -3587,7 +3580,6 @@ impl Fold {
             .collect()
     }
 
-    /// The groups a snapshot's planned changes leave, within range, in row order.
     pub(crate) fn planned_groups<'a>(
         &'a self,
         groups: &'a GroupChanges,
