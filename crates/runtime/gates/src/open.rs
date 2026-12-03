@@ -5,8 +5,8 @@ use nanocode_durability_core::{
     Outcome as FactOutcome, OwnedFact, StoreError, TurnStatus,
 };
 use nanocode_gatelog::{
-    Block, ChunkKey, ChunkRow, ChunkSink, Content, Entry, GateStore, Hash, Key, Kind, LiveContext,
-    Outcome, Session, Status, Turn, ValueKind, chunk_body,
+    Block, ChunkKey, ChunkRow, ChunkSink, ClientId, Content, Entry, GateStore, Hash, InputClass,
+    Key, Kind, LiveContext, Outcome, Session, Status, Turn, ValueKind, chunk_body,
 };
 use nanocode_sync::AtomMap;
 use nanocode_tool_host::effects::Recovered;
@@ -551,6 +551,36 @@ const fn outcome_name(status: Status) -> &'static str {
 fn text_of(value: &serde_json::Value, bytes: &[u8]) -> String {
     nanocode_durability_core::prompt_text(value)
         .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned())
+}
+
+pub(crate) async fn steer_read(
+    store: &dyn GateStore,
+    session: &Session,
+    steer: ClientId,
+) -> Result<Option<bool>, GatesError> {
+    let mut resume = nanocode_gatelog::Resume::new(session.key());
+    let head = match store.live(session, &mut resume).await {
+        Ok(head) => head,
+        Err(StoreError::NotCommitted(_)) => return Ok(None),
+        Err(error) => return Err(GatesError::Store(error)),
+    };
+    let live = resume
+        .finish(head)
+        .map_err(|error| GatesError::Facts(error.to_string()))?;
+    let mut held = false;
+    for entry in live.entries() {
+        match &entry.entry {
+            Entry::Input {
+                class: InputClass::Steer,
+                id,
+                ..
+            } if *id == steer => held = true,
+            Entry::Output { .. } if held => return Ok(Some(true)),
+            Entry::Close(outcome) if held => return Ok(Some(*outcome == Outcome::Completed)),
+            _ => {}
+        }
+    }
+    Ok((!held).then(|| live.seen(&steer)))
 }
 
 pub(crate) async fn history(

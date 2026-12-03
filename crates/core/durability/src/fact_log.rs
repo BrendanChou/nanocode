@@ -41,6 +41,14 @@ pub trait FactLogs: Send + Sync {
     fn history(&self, _state: String) -> StoreFuture<'_, Result<Option<serde_json::Value>, StoreError>> {
         Box::pin(async { Ok(None) })
     }
+
+    fn steer_read(
+        &self,
+        _state: String,
+        _message_id: String,
+    ) -> StoreFuture<'_, Result<Option<Option<bool>>, StoreError>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 pub trait FactLog: Send + Sync {

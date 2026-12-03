@@ -1396,6 +1396,26 @@ impl FactLogs for GateFacts {
             .map_err(stored)
         })
     }
+
+    fn steer_read(
+        &self,
+        state: String,
+        message_id: String,
+    ) -> StoreFuture<'_, Result<Option<Option<bool>>, StoreError>> {
+        Box::pin(async move {
+            if crate::sim::mutated(crate::sim::Mutation::SteerReadFromOperations) {
+                return Ok(None);
+            }
+            crate::open::steer_read(
+                &*self.config.store,
+                &Session::new(state),
+                crate::input::steer_id(&message_id),
+            )
+            .await
+            .map(Some)
+            .map_err(stored)
+        })
+    }
 }
 
 #[derive(Clone)]
