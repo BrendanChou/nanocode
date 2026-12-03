@@ -8,7 +8,7 @@ use nanocode_sync::{Atom, AtomMap, OnceCell, future, mpsc, oneshot};
 
 use crate::SharedStore;
 
-const POOL: &str = ":pool";
+pub(crate) const POOL: &str = ":pool";
 const POOL_WRITER_STOPPED: &str = "the record pool's writer stopped";
 
 #[derive(Default)]
