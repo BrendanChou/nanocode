@@ -1229,7 +1229,13 @@ impl Chains {
         self.touched.insert(keyframe);
         crate::sim::chains_held(held_chains_bytes(self.held.len()));
         let budget = self.plains.budget.clone();
-        if !budget.is_bounded() || crate::sim::mutated(crate::sim::Mutation::HeldChainsUncounted) {
+        if !budget.is_bounded() {
+            if !crate::sim::mutated(crate::sim::Mutation::HeldChainsUnbounded) {
+                self.hold_unbudgeted(keyframe);
+            }
+            return;
+        }
+        if crate::sim::mutated(crate::sim::Mutation::HeldChainsUncounted) {
             return;
         }
         let reserved = self.held_reserved.get_or_insert_with(|| budget.empty());
@@ -1241,6 +1247,18 @@ impl Chains {
             self.held.remove(&oldest);
         }
         self.reheld();
+    }
+
+    /// Keeps an unbudgeted writer's held chains within HELD_CHAINS_UNBUDGETED_BYTES, older
+    /// chains evicted first: a read that warms owners across hundreds of chains (a receipt
+    /// lookup over every turn's section) otherwise holds a window and a decoder for each.
+    fn hold_unbudgeted(&mut self, keyframe: u64) {
+        while held_chains_bytes(self.held.len()) > HELD_CHAINS_UNBUDGETED_BYTES {
+            let Some(oldest) = self.held.keys().copied().find(|held| *held != keyframe) else {
+                break;
+            };
+            self.held.remove(&oldest);
+        }
     }
 
     fn reheld(&mut self) {
@@ -1377,6 +1395,8 @@ fn held_chains_bytes(chains: usize) -> u64 {
 }
 
 const SECTIONS_PER_CALL: usize = 64;
+/// The held chains (each a window and an LZMA2 decoder, about 100 KB) an unbudgeted writer keeps.
+const HELD_CHAINS_UNBUDGETED_BYTES: u64 = 8 << 20;
 const PLAIN_BYTES_MAX: usize = codec::WINDOW * SECTIONS_PER_CALL * SECTIONS_PER_CALL;
 const PLAINS_IN_BUDGET: u64 = 4;
 const READS_IN_BUDGET: u64 = 2;
