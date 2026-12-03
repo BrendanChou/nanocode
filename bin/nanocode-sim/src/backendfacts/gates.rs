@@ -19,7 +19,7 @@ use nanocode::{
     durability::DurableSession,
 };
 use nanocode_durability_core::{
-    DurableFold, Fact, Marker, Outcome, TurnStatus, commit_fact, fold_facts,
+    DurableFold, Fact, FactLog, Marker, Outcome, TurnStatus, commit_fact, fold_facts,
 };
 use nanocode_gatelog::{
     AtRisk, Codec, MemoryGates, Meter, Reads, Session, Status, ThinkingRetention,
@@ -86,6 +86,7 @@ struct Shared {
     escalate: bool,
     at_risk: bool,
     between: bool,
+    close_compact: bool,
     tasks: bool,
     turns: AtomicU64,
     board: Atom<Option<Value>>,
@@ -115,6 +116,7 @@ impl Shared {
             escalate,
             at_risk,
             between,
+            close_compact: false,
             tasks,
             turns: AtomicU64::new(0),
             board: Atom::default(),
@@ -541,7 +543,7 @@ async fn turn(gates: Arc<MemoryGates>, wire: Wire) -> Result<String, String> {
         if (index as u64) < shared.turns.load(Ordering::Acquire) {
             continue;
         }
-        if compact && (!shared.between || index > 0) {
+        if compact && (!shared.between || index > 0) && !shared.close_compact {
             agent
                 .set_auto_compact_token_limit(Some(COMPACT_LIMIT))
                 .await
@@ -571,6 +573,20 @@ async fn turn(gates: Arc<MemoryGates>, wire: Wire) -> Result<String, String> {
             .await
             .map_err(|error| format!("claude_gates_close_failed: {error}"))?;
         shared.turns.fetch_add(1, Ordering::AcqRel);
+        if shared.close_compact && index == 0 {
+            agent
+                .set_auto_compact_token_limit(Some(COMPACT_LIMIT))
+                .await
+                .map_err(|error| error.to_string())?;
+            agent
+                .compact()
+                .await
+                .map_err(|error| error.to_string())?;
+            agent
+                .set_auto_compact_token_limit(None)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
     }
     if let Some(board) = &board {
         let snapshot = board.snapshot()?;
@@ -824,6 +840,68 @@ struct Draws {
     tasks: bool,
 }
 
+async fn close_checked(gates: &MemoryGates, shared: Arc<Shared>) -> Result<(), String> {
+    let copy = Arc::new(gates.copied());
+    let facts = GateFacts::new(config(Arc::clone(&copy), shared));
+    let log = facts.log(SESSION);
+    let replay = log.replay().await.map_err(|error| format!("close replay: {error}"))?;
+    let close_count = replay
+        .facts
+        .iter()
+        .filter(|(_, fact)| {
+            matches!(fact, Fact::Marker(Marker::Status { status: TurnStatus::Finished { .. }, .. }))
+        })
+        .count();
+    if close_count < 2 {
+        return Err(
+            "claude_gates_close_carried: a between-turns compaction at Turn::Open dropped the              Close entry: TurnStatus::Finished is missing for the first turn in the rebuilt facts"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn close_carried(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
+    let shared = {
+        let mut s = Shared::new(Draws {
+            escalate: true,
+            between: true,
+            ..draws
+        });
+        Arc::get_mut(&mut s)
+            .expect("one reference to the shared state")
+            .close_compact = true;
+        s
+    };
+    let gates = Arc::new(MemoryGates::new());
+    let wire = Wire {
+        shared: Arc::clone(&shared),
+        epoch: 0,
+        hold: None,
+    };
+    match epoch(seed, clock, &gates, wire, RESPONSE_TIMEOUT) {
+        (Ended::Finished, Some(Ok(text))) if text == DONE => {}
+        outcome => {
+            return Err(format!(
+                "claude_gates_close_carried: the between-turns compact reference: {outcome:?}"
+            ))
+        }
+    }
+    let check_shared = Shared::new(Draws {
+        escalate: true,
+        between: true,
+        ..draws
+    });
+    let mut executor = Executor::new(Arc::clone(clock), Rng::derive(seed, SCOPE));
+    let out = RefCell::new(None);
+    let task: Task<'_> = Box::pin(async {
+        out.replace(Some(close_checked(&gates, check_shared).await));
+    });
+    executor.run(vec![task], None);
+    out.into_inner()
+        .ok_or("the close_carried check never finished")?
+}
+
 pub(super) fn run(seed: u64) -> Result<u64, String> {
     viewed_round_trip()?;
     let clock = Clock::new();
@@ -854,12 +932,16 @@ pub(super) fn run(seed: u64) -> Result<u64, String> {
         ..draws
     });
     crate::host::entered(seed, &clock, || {
-        std::iter::once(draws)
+        let swept = std::iter::once(draws)
             .chain(escalated)
             .chain(between)
             .try_fold(FNV_OFFSET, |digest, draws| {
                 sweep(seed, &clock, &mut rng, draws).map(|swept| fnv(digest, &swept.to_le_bytes()))
-            })
+            })?;
+        if compact {
+            close_carried(seed, &clock, draws)?;
+        }
+        Ok(swept)
     })
 }
 
