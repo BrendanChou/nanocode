@@ -11,9 +11,11 @@ mod profile;
 mod prompts;
 mod record;
 mod request;
+mod resume;
 mod search;
 #[doc(hidden)]
 pub mod sim;
+mod steers;
 mod tools;
 mod turn;
 

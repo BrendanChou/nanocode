@@ -116,6 +116,7 @@ pub(crate) struct Turn {
     pub(crate) calls: AtomicU32,
     pub(crate) steered: AtomicU32,
     pub(crate) steers: Atom<Vec<Steer>>,
+    pub(crate) carried: Vec<(String, Prompt)>,
     pub(crate) settled: Signal,
     pub(crate) events: AgentEventPublisher,
 }
@@ -342,6 +343,13 @@ impl Inner {
         }
     }
 
+    pub(crate) fn facts_only(&self) -> bool {
+        self.config
+            .facts
+            .as_ref()
+            .is_some_and(crate::facts::AntigravityFacts::keeps_only_facts)
+    }
+
     pub(crate) async fn write<T, F, Fut>(
         &self,
         state: &State,
@@ -351,6 +359,10 @@ impl Inner {
         F: FnOnce(EncodedPayload) -> Fut,
         Fut: std::future::Future<Output = nanocode_durability::Result<T>>,
     {
+        if self.facts_only() {
+            let unset = EncodedPayload::encode(&Value::Null).map_err(agent_error)?;
+            return Ok(write(unset).await);
+        }
         let (mut pages, held) = match self.pages.take() {
             Some(pages) => (pages, true),
             None => (crate::pages::Pages::default(), false),
@@ -463,6 +475,13 @@ impl Driver {
         Ok(self)
     }
 
+    pub(crate) fn restore_facts(self, resumed: crate::fold::Resumed) -> Self {
+        let state = self.inner.folded(resumed, None);
+        self.inner.state.set(state.clone());
+        self.inner.settled.set(state);
+        self
+    }
+
     pub fn seed_notice(&self, text: &str) {
         let mut state = self.inner.settled_state();
         state.step += 1;
@@ -570,9 +589,12 @@ impl LifecycleBackend for Driver {
     ) -> BackendFuture<Result<SteerReceiptStatus>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
-            match &inner.config.durable {
-                Some(owner) => owner.steer_receipt(id, &prompt).await.map_err(agent_error),
-                None => Ok(SteerReceiptStatus::Unknown),
+            match (&inner.config.durable, &inner.config.facts) {
+                (Some(owner), Some(facts)) if facts.keeps_only_facts() => {
+                    crate::steers::receipt(owner, facts, id, &prompt).await
+                }
+                (Some(owner), _) => owner.steer_receipt(id, &prompt).await.map_err(agent_error),
+                (None, _) => Ok(SteerReceiptStatus::Unknown),
             }
         })
     }

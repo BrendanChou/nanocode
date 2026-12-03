@@ -691,6 +691,7 @@ impl Inner {
             if !answered {
                 if state.prompt_tokens >= self.compaction_limit() {
                     self.compact(state, events).await?;
+                    self.fact_compacted(&turn.id, state).await?;
                     self.persist(state).await?;
                 }
                 let binds = self.inject_steers(state, turn);
@@ -808,7 +809,7 @@ impl Inner {
         &self,
         state: &mut State,
         turn: &Turn,
-        binds: &[u32],
+        binds: &[crate::driver::Steer],
         advance: bool,
     ) -> Result<bool> {
         let events = &turn.events;
@@ -823,7 +824,7 @@ impl Inner {
         let call_index = state.calls;
         let recorded = replayed.is_some() && self.recorded(&turn.id, index).await?;
         if !recorded {
-            self.sync_facts(&state.contents).await?;
+            self.sync_facts(&turn.id, &state.contents).await?;
         }
         let reply = match replayed {
             Some(reply) => reply,
@@ -866,7 +867,17 @@ impl Inner {
         }
         if !recorded {
             let ids = crate::record::call_ids(&turn.id, call_index, &parts);
-            self.fact_model(&turn.id, index, &parts, &ids).await?;
+            let counters = crate::fold::Counters {
+                step: state.step,
+                calls: state.calls,
+                executions: state.executions,
+                streak: state.streak,
+                prompt_tokens: state.prompt_tokens,
+                settings_sent: state.settings_sent,
+                usage: state.progress.usage,
+            };
+            self.fact_model(&turn.id, index, &parts, &ids, counters)
+                .await?;
         }
         let output = json!({"parts": parts, "usage": reply.usage});
         state.push(Content::model(parts));
@@ -897,8 +908,7 @@ impl Inner {
                 true => self.settled_result(&call_id).await?,
                 false => None,
             };
-            let unstarted =
-                recover && settled.is_none() && self.intended(&call_id).await? == Some(false);
+            let unstarted = recover && settled.is_none() && self.undispatched(&call_id).await?;
             let context = self.context(&call_id, turn, state.progress.instruction_revision);
             let (key, body) = match settled {
                 Some(settled) => settled,

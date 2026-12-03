@@ -1,10 +1,10 @@
 use crate::driver::Inner;
 use crate::facts::AntigravityFacts;
-use crate::fold::AntigravityDecision;
+use crate::fold::{AntigravityDecision, Counters};
 use nanocode_agent_core::{NanocodeError, Result};
 use nanocode_backend_antigravity_client::{Content, Part};
 use nanocode_durability::facts::{
-    Base, Decision, EffectResult, Fact, Intent, IntentTarget, ModelOut, OwnedFact,
+    Base, Decision, EffectResult, Fact, Input, InputKind, Intent, IntentTarget, ModelOut, OwnedFact,
 };
 use nanocode_tool_host::ToolOutput;
 use serde::Serialize;
@@ -20,8 +20,22 @@ fn raw(value: &impl Serialize) -> Result<Box<RawValue>> {
         .map_err(|error| policy(format!("an antigravity fact does not encode: {error}")))
 }
 
-const fn decided(decision: AntigravityDecision) -> OwnedFact<AntigravityDecision> {
-    Fact::Decision(Decision::Backend(decision))
+fn decided(
+    facts: &AntigravityFacts,
+    turn: &str,
+    decision: AntigravityDecision,
+) -> Result<OwnedFact<AntigravityDecision>> {
+    if !facts.keeps_only_facts() {
+        return Ok(Fact::Decision(Decision::Backend(decision)));
+    }
+    Ok(Fact::Input(Input {
+        turn: turn.to_owned(),
+        kind: InputKind::Harness,
+        value: raw(&decision)?,
+        metadata: raw(&())?,
+        hand: None,
+        first: None,
+    }))
 }
 
 fn index(at: usize) -> Result<u32> {
@@ -103,21 +117,92 @@ impl Inner {
         facts.read(move |fold| fold.answered(&turn, call)).await
     }
 
-    pub(crate) async fn sync_facts(&self, contents: &Arc<Vec<Content>>) -> Result<()> {
+    pub(crate) async fn sync_facts(&self, turn: &str, contents: &Arc<Vec<Content>>) -> Result<()> {
         let Some(facts) = &self.config.facts else {
             return Ok(());
         };
         if crate::sim::mutated(crate::sim::Mutation::FactSyncSkipped) {
             return Ok(());
         }
+        if facts.keeps_only_facts() {
+            self.sync_settings(facts, turn).await?;
+        }
         let sent = Arc::clone(contents);
         let decided_now = facts
             .read(move |fold| decision(fold.contents(), &sent, fold.ready()))
             .await??;
         match decided_now {
-            Some(decision) => facts.commit(decided(decision)).await.map(drop),
+            Some(decision) => facts
+                .commit(decided(facts, turn, decision)?)
+                .await
+                .map(drop),
             None => Ok(()),
         }
+    }
+
+    async fn sync_settings(&self, facts: &AntigravityFacts, turn: &str) -> Result<()> {
+        let model = self.config.model.clone();
+        let thinking = self.thinking();
+        let held = model.clone();
+        let changed = facts
+            .read(move |fold| fold.settings() != Some(&(held, thinking)))
+            .await?;
+        if !changed {
+            return Ok(());
+        }
+        let decision = AntigravityDecision::Settings { model, thinking };
+        facts
+            .commit(decided(facts, turn, decision)?)
+            .await
+            .map(drop)
+    }
+
+    pub(crate) async fn fact_requests(&self, turn: &str, requests: &[String]) -> Result<()> {
+        let Some(facts) = self
+            .config
+            .facts
+            .as_ref()
+            .filter(|facts| facts.keeps_only_facts())
+        else {
+            return Ok(());
+        };
+        let decision = AntigravityDecision::Requests(requests.to_vec());
+        facts
+            .commit(decided(facts, turn, decision)?)
+            .await
+            .map(drop)
+    }
+
+    pub(crate) async fn fact_steer(
+        &self,
+        turn: &str,
+        message_id: &str,
+        prompt: &nanocode_agent_core::input::Prompt,
+    ) -> Result<()> {
+        let Some(facts) = self
+            .config
+            .facts
+            .as_ref()
+            .filter(|facts| facts.keeps_only_facts())
+        else {
+            return Ok(());
+        };
+        if crate::sim::mutated(crate::sim::Mutation::FactsSteerUnwritten)
+            || crate::steers::held(facts, message_id).await?.is_some()
+        {
+            return Ok(());
+        }
+        let fact = Fact::Input(Input {
+            turn: turn.to_owned(),
+            kind: InputKind::Steer {
+                message_id: Some(message_id.to_owned()),
+            },
+            value: raw(prompt)?,
+            metadata: raw(&Value::Null)?,
+            hand: None,
+            first: None,
+        });
+        facts.commit(fact).await.map(drop)
     }
 
     pub(crate) async fn fact_model(
@@ -126,16 +211,36 @@ impl Inner {
         call: u32,
         parts: &[Part],
         ids: &[String],
+        counters: Counters,
     ) -> Result<()> {
         let Some(facts) = &self.config.facts else {
             return Ok(());
         };
+        let reply = match facts.keeps_only_facts() {
+            true => json!({"call": call, "parts": parts, "ids": ids, "counters": counters}),
+            false => json!({"call": call, "parts": parts, "ids": ids}),
+        };
         let fact = Fact::ModelOut(ModelOut {
             turn: turn.to_owned(),
-            response: raw(&json!({"call": call, "parts": parts, "ids": ids}))?,
+            response: raw(&reply)?,
             content: None,
         });
         facts.commit(fact).await.map(drop)
+    }
+
+    pub(crate) async fn undispatched(&self, call_id: &str) -> Result<bool> {
+        let Some(facts) = &self.config.facts else {
+            return Ok(false);
+        };
+        let intended = self.intended(call_id).await?;
+        let proven = facts.keeps_only_facts() && facts.reconciles();
+        let redispatches = facts.keeps_only_facts()
+            && crate::sim::mutated(crate::sim::Mutation::FactsRedispatches);
+        Ok(match intended {
+            Some(false) => true,
+            Some(true) => proven || redispatches,
+            None => false,
+        })
     }
 
     pub(crate) async fn intended(&self, call_id: &str) -> Result<Option<bool>> {
@@ -154,16 +259,16 @@ impl Inner {
         };
         let id = call_id.to_owned();
         let open = facts
-            .read(move |fold| {
-                fold.open_call(&id)
-                    .filter(|call| !call.intended)
-                    .map(|call| call.block)
-            })
+            .read(move |fold| fold.open_call(&id).map(|call| (call.block, call.intended)))
             .await?;
-        let Some(block) = open else {
-            return Err(policy(
-                "the antigravity fact log holds no open call for a tool about to run",
-            ));
+        let block = match open {
+            Some((_, true)) if facts.keeps_only_facts() && facts.reconciles() => return Ok(()),
+            Some((block, false)) => block,
+            Some((_, true)) | None => {
+                return Err(policy(
+                    "the antigravity fact log holds no open call for a tool about to run",
+                ));
+            }
         };
         let fact = Fact::Intent(Intent {
             turn: Some(turn.to_owned()),
@@ -179,10 +284,11 @@ impl Inner {
             return Ok(());
         };
         let id = call_id.to_owned();
+        let only = facts.keeps_only_facts();
         let open = facts
             .read(move |fold| {
                 fold.open_call(&id)
-                    .is_some_and(|call| call.intended && !call.answered)
+                    .is_some_and(|call| (only || call.intended) && !call.answered)
             })
             .await?;
         if !open {

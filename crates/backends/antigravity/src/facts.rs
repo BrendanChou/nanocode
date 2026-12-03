@@ -1,7 +1,7 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use nanocode_agent_core::{NanocodeError, Result};
-use nanocode_durability::facts::{FactLog, Folded, OwnedFact, commit_fact, fold_facts};
+use nanocode_durability::facts::{FactLog, Folded, InputKind, OwnedFact, commit_fact, fold_facts};
 use nanocode_sync::{future, mpsc, oneshot};
 
 use crate::fold::{AntigravityDecision, AntigravityFold};
@@ -15,6 +15,8 @@ type Job = Box<dyn for<'a> FnOnce(&'a mut Owner) -> Work<'a, ()> + Send>;
 
 pub(crate) struct AntigravityFacts {
     jobs: mpsc::UnboundedSender<Job>,
+    only: bool,
+    reconciles: bool,
 }
 
 struct Owner {
@@ -93,15 +95,35 @@ impl Owner {
 }
 
 impl AntigravityFacts {
-    pub(crate) async fn open(log: Arc<dyn FactLog>) -> Result<Self> {
+    pub(crate) async fn open(log: Arc<dyn FactLog>, only: bool) -> Result<Self> {
         let folded = fold_facts::<AntigravityFold>(&*log)
             .await
             .map_err(store_error)?;
+        let reconciles = log.reconciles();
         let jobs = spawn(Owner {
             log,
             folded: Some(folded),
         })?;
-        Ok(Self { jobs })
+        Ok(Self {
+            jobs,
+            only,
+            reconciles,
+        })
+    }
+
+    pub(crate) const fn keeps_only_facts(&self) -> bool {
+        self.only
+    }
+
+    pub(crate) const fn reconciles(&self) -> bool {
+        self.reconciles
+    }
+
+    pub(crate) async fn holds(&self, input: InputKind) -> Result<bool> {
+        self.run(move |owner| {
+            Box::pin(async move { owner.log.holds(&input).await.map_err(store_error) })
+        })
+        .await?
     }
 
     async fn run<R: Send + 'static>(

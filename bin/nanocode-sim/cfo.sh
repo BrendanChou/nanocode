@@ -321,6 +321,13 @@ default_table='
 1 canary_codex_result_untruncated canary:16 --scenario steer_carry --mutation codex_result_untruncated
 1 canary_codex_facts_redispatches canary:16 --scenario steer_carry --mutation codex_facts_redispatches
 1 canary_codex_facts_round_unreplayed canary:16 --scenario steer_carry --mutation codex_facts_round_unreplayed
+1 canary_antigravity_facts_resume_executes canary:16 --scenario steer_carry --mutation antigravity_facts_resume_executes
+1 canary_antigravity_facts_turn_unseeded canary:16 --scenario steer_carry --mutation antigravity_facts_turn_unseeded
+1 canary_antigravity_facts_redispatches canary:16 --scenario steer_carry --mutation antigravity_facts_redispatches
+1 canary_antigravity_facts_round_unreplayed canary:16 --scenario steer_carry --mutation antigravity_facts_round_unreplayed
+1 canary_antigravity_facts_steer_unwritten canary:16 --scenario steer_carry --mutation antigravity_facts_steer_unwritten
+1 canary_antigravity_facts_steer_fold_ignored canary:16 --scenario steer_carry --mutation antigravity_facts_steer_fold_ignored
+1 canary_antigravity_folded_settings_override canary:16 --scenario steer_carry --mutation antigravity_folded_settings_override
 4 request_close pass --scenario request_close
 2 request_close_twice pass --scenario request_close --twice
 1 canary_request_close_owned_request_held canary:8 --scenario request_close --mutation owned_request_held

@@ -205,6 +205,9 @@ impl Inner {
                 };
                 let events = request.events.clone().with_turn_id(id.clone());
                 let terminal = match admission {
+                    Admission::Accepted if self.resumes(&id).await? => {
+                        return self.enqueue(request, id, true, automatic, events).await;
+                    }
                     Admission::Accepted => None,
                     Admission::Pending => {
                         return self.enqueue(request, id, true, automatic, events).await;
@@ -215,6 +218,7 @@ impl Inner {
                         None
                     }
                     Admission::Completed { output, checkpoint } => {
+                        let checkpoint = checkpoint.filter(|_| !self.facts_only());
                         Some(self.replay(owner, &id, output, checkpoint).await)
                     }
                     Admission::Failed { error, .. } => {
@@ -244,7 +248,19 @@ impl Inner {
         automatic: bool,
         events: AgentEventPublisher,
     ) -> Result<BackendTurn> {
-        if let Some(owner) = &self.config.durable
+        let mut carried = Vec::new();
+        if let (Some(owner), Some(facts)) = (&self.config.durable, &self.config.facts)
+            && facts.keeps_only_facts()
+            && !request.carried_steers.is_empty()
+        {
+            match crate::steers::carried(facts, &request.carried_steers).await {
+                Ok(steers) => carried = steers,
+                Err(error) => {
+                    self.retire(owner, &id).await;
+                    return Err(error);
+                }
+            }
+        } else if let Some(owner) = &self.config.durable
             && !request.carried_steers.is_empty()
         {
             let steers = request
@@ -275,6 +291,7 @@ impl Inner {
             calls: AtomicU32::new(0),
             steered: AtomicU32::new(0),
             steers: Atom::default(),
+            carried,
             settled: Signal::new(),
             events: events.clone(),
         });
@@ -377,7 +394,19 @@ impl Inner {
             return Err(error);
         }
         turn.started.store(true, Ordering::SeqCst);
-        let state = match self.resumed(owner, turn).await {
+        if let Err(error) = crate::steers::accept(owner, &turn.id, &turn.carried).await {
+            self.stop();
+            return Err(recovery_error(error));
+        }
+        let closed = match turn.pending {
+            true => Ok(()),
+            false => self.close_folded_round().await,
+        };
+        if let Err(error) = closed {
+            self.stop();
+            return Err(recovery_error(error));
+        }
+        let state = match self.resumed(owner, turn, prompt).await {
             Ok(state) => state,
             Err(error) => {
                 self.stop();
@@ -394,9 +423,12 @@ impl Inner {
         State::clone(&self.settled.get())
     }
 
-    async fn resumed(&self, owner: &DurableOwner, turn: &Turn) -> Result<State> {
+    async fn resumed(&self, owner: &DurableOwner, turn: &Turn, prompt: &Prompt) -> Result<State> {
         if !turn.pending {
             return Ok(self.settled_state());
+        }
+        if self.facts_only() {
+            return self.facts_resumed(turn, prompt).await;
         }
         match owner
             .continuation(turn.id.clone())
@@ -798,7 +830,7 @@ impl Inner {
         Ok(())
     }
 
-    pub(crate) fn inject_steers(&self, state: &mut State, turn: &Turn) -> Vec<u32> {
+    pub(crate) fn inject_steers(&self, state: &mut State, turn: &Turn) -> Vec<Steer> {
         let steers = turn.steers.update(std::mem::take);
         let notices = self.notices.update(std::mem::take);
         if steers.is_empty() && notices.is_empty() {
@@ -806,7 +838,6 @@ impl Inner {
         }
         let call = state.progress.calls + 1;
         let mut parts = notices.into_iter().map(Part::text).collect::<Vec<_>>();
-        let mut binds = Vec::with_capacity(steers.len());
         for steer in &steers {
             if let Some(revision) = steer.prompt.instruction_revision()
                 && !crate::sim::mutated(crate::sim::Mutation::SteerRevisionIgnored)
@@ -822,7 +853,6 @@ impl Inner {
             )));
             if let Some(index) = steer.index {
                 state.progress.steers.push((index, call));
-                binds.push(index);
             }
             let steered = turn.steered.fetch_add(1, Ordering::SeqCst) + 1;
             let mut data = json!({
@@ -853,18 +883,23 @@ impl Inner {
             }
             _ => state.push(Content::user(parts)),
         }
-        binds
+        steers
     }
 
-    pub(crate) async fn bind_steers(&self, turn: &Turn, binds: &[u32], call: u32) -> Result<()> {
+    pub(crate) async fn bind_steers(&self, turn: &Turn, steers: &[Steer], call: u32) -> Result<()> {
         let Some(owner) = &self.config.durable else {
             return Ok(());
         };
-        for index in binds {
-            owner
-                .bind_steer(turn.id.clone(), *index, call)
-                .await
-                .map_err(agent_error)?;
+        for steer in steers {
+            if let Some(index) = steer.index {
+                owner
+                    .bind_steer(turn.id.clone(), index, call)
+                    .await
+                    .map_err(agent_error)?;
+            }
+            if let Some(id) = &steer.id {
+                self.fact_steer(&turn.id, id, &steer.prompt).await?;
+            }
         }
         Ok(())
     }
@@ -1006,6 +1041,12 @@ impl Inner {
             .compaction_origin(Some(Arc::from(id.as_str())))
             .scope(self.compact(&mut state, &events))
             .await;
+        if result.is_ok()
+            && let Err(error) = self.fact_compacted(&id, &state).await
+        {
+            self.stop();
+            return Err(recovery_error(error));
+        }
         let written = match &result {
             Err(error) if error.execution_policy_disposition().is_some() => {
                 self.stop();
@@ -1076,6 +1117,10 @@ impl Inner {
         }
         state.step += 1;
         state.push(Content::user(vec![Part::text(notice)]));
+        if self.facts_only() {
+            self.sync_facts(&candidate_id("notice"), &state.contents)
+                .await?;
+        }
         if let Some(owner) = &self.config.durable {
             self.write(&state, |payload| owner.commit_checkpoint(payload))
                 .await?

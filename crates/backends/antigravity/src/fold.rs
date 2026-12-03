@@ -1,12 +1,13 @@
+use nanocode_agent_core::{ModelSelection, Thinking};
 use nanocode_backend_antigravity_client::{Content, FunctionCall, Part};
 use nanocode_durability::facts::{
-    Base, BlockRef, Decision, DurableFold, EffectResult, Fact, FoldError, Intent, IntentTarget,
-    ModelOut, Seen,
+    Base, BlockRef, Decision, DurableFold, EffectResult, Fact, FoldError, Input, InputKind, Intent,
+    IntentTarget, Marker, ModelOut, Seen, TurnStatus,
 };
 use nanocode_tool_host::{ToolOutput, contract::ToolOutputWire};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -17,6 +18,11 @@ pub enum AntigravityDecision {
         to: u32,
         contents: Vec<Content>,
     },
+    Settings {
+        model: ModelSelection,
+        thinking: Thinking,
+    },
+    Requests(Vec<String>),
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -27,6 +33,39 @@ pub struct AntigravityFold {
     abandoned: BTreeSet<String>,
     settled: Vec<(String, Part)>,
     phase: Phase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    counters: Option<Counters>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings: Option<(ModelSelection, Thinking)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    requests: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    steers: BTreeMap<String, Steer>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+pub(crate) struct Counters {
+    pub(crate) step: u64,
+    pub(crate) calls: u64,
+    pub(crate) executions: u64,
+    pub(crate) streak: u32,
+    pub(crate) prompt_tokens: u64,
+    pub(crate) settings_sent: bool,
+    pub(crate) usage: crate::driver::Usage,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Steer {
+    input: String,
+    text: String,
+    placed: bool,
+}
+
+pub(crate) enum SteerReceipt<'a> {
+    Placed(&'a str),
+    Unplaced(&'a str),
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -54,18 +93,44 @@ pub(crate) struct Reply {
     pub(crate) call: u32,
     pub(crate) parts: Vec<Part>,
     pub(crate) ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) counters: Option<Counters>,
 }
 
 #[derive(Deserialize)]
 struct Checkpoint {
     #[serde(default)]
     contents: Vec<Content>,
+    #[serde(default)]
+    thinking: Option<Thinking>,
+    #[serde(default)]
+    requests: Vec<String>,
+    #[serde(default)]
+    step: u64,
+    #[serde(default)]
+    calls: u64,
+    #[serde(default)]
+    executions: u64,
+    #[serde(default)]
+    streak: u32,
+    #[serde(default)]
+    prompt_tokens: u64,
+    #[serde(default)]
+    settings_sent: Option<bool>,
 }
 
 pub(crate) struct OpenCall {
     pub(crate) block: BlockRef,
     pub(crate) intended: bool,
     pub(crate) answered: bool,
+}
+
+pub(crate) struct Resumed {
+    pub(crate) contents: Vec<Content>,
+    pub(crate) round: Option<Vec<Part>>,
+    pub(crate) counters: Option<Counters>,
+    pub(crate) answered: Option<(String, u32)>,
+    pub(crate) requests: Vec<String>,
 }
 
 fn rejected(seq: u64, reason: impl Into<String>) -> FoldError {
@@ -94,6 +159,15 @@ pub(crate) fn answer(output: ToolOutput) -> (&'static str, String) {
     }
 }
 
+fn requested(contents: &[Content]) -> impl Iterator<Item = String> + '_ {
+    contents
+        .iter()
+        .filter(|content| content.role == "user")
+        .flat_map(|content| content.parts.iter())
+        .filter_map(|part| part.text.as_deref())
+        .filter_map(crate::durability::requested_text)
+}
+
 impl DurableFold for AntigravityFold {
     const FAMILY: &'static str = crate::harness::FAMILY;
     const FORMAT: u32 = 1;
@@ -106,7 +180,17 @@ impl DurableFold for AntigravityFold {
             Fact::Intent(intent) => self.intent(seq, &intent),
             Fact::EffectResult(result) => self.effect_result(seq, &result),
             Fact::Decision(Decision::Backend(decision)) => self.backend(seq, decision),
-            Fact::Decision(_) | Fact::Input(_) | Fact::Marker(_) => Ok(()),
+            Fact::Input(input) => self.input(seq, &input),
+            Fact::Marker(Marker::Status {
+                turn,
+                status: TurnStatus::Finished { .. },
+            }) => {
+                if self.open.as_ref() == Some(&turn) {
+                    self.open = None;
+                }
+                Ok(())
+            }
+            Fact::Decision(_) | Fact::Marker(_) => Ok(()),
         }
     }
 
@@ -122,6 +206,56 @@ impl AntigravityFold {
 
     pub(crate) const fn ready(&self) -> bool {
         matches!(self.phase, Phase::Ready)
+    }
+
+    pub(crate) fn open_turn(&self) -> Option<&str> {
+        self.open.as_deref()
+    }
+
+    pub(crate) const fn settings(&self) -> Option<&(ModelSelection, Thinking)> {
+        self.settings.as_ref()
+    }
+
+    pub(crate) fn steer(&self, message_id: &str) -> Option<SteerReceipt<'_>> {
+        self.steers.get(message_id).map(|steer| match steer.placed {
+            true => SteerReceipt::Placed(&steer.input),
+            false => SteerReceipt::Unplaced(&steer.input),
+        })
+    }
+
+    pub(crate) fn resumed(&self) -> Resumed {
+        let round = match &self.phase {
+            Phase::Tools { calls, .. } => Some(
+                calls
+                    .iter()
+                    .map_while(|call| call.response.clone())
+                    .collect(),
+            ),
+            Phase::Ready => None,
+        };
+        Resumed {
+            contents: self.contents.clone(),
+            round,
+            counters: self.counters,
+            answered: self.answered.clone(),
+            requests: self
+                .requests
+                .iter()
+                .cloned()
+                .chain(requested(&self.contents))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn unanswered(&self) -> Vec<String> {
+        match &self.phase {
+            Phase::Tools { calls, .. } => calls
+                .iter()
+                .filter(|call| call.response.is_none())
+                .map(|call| call.id.clone())
+                .collect(),
+            Phase::Ready => Vec::new(),
+        }
     }
 
     pub(crate) fn answered(&self, turn: &str, call: u32) -> bool {
@@ -168,8 +302,70 @@ impl AntigravityFold {
             ));
         }
         let checkpoint: Checkpoint = decode(seq, "checkpoint", base.checkpoint)?;
+        let payload: serde_json::Value = decode(seq, "checkpoint", base.checkpoint)?;
+        if let (Some(model), Some(thinking)) =
+            (crate::driver::payload_model(&payload), checkpoint.thinking)
+        {
+            self.settings = Some((model, thinking));
+        }
+        self.counters = Some(Counters {
+            step: checkpoint.step,
+            calls: checkpoint.calls,
+            executions: checkpoint.executions,
+            streak: checkpoint.streak,
+            prompt_tokens: checkpoint.prompt_tokens,
+            settings_sent: checkpoint
+                .settings_sent
+                .unwrap_or(!checkpoint.contents.is_empty()),
+            usage: crate::driver::Usage::default(),
+        });
         self.contents = checkpoint.contents;
+        self.requests = checkpoint.requests;
         Ok(())
+    }
+
+    fn input(&mut self, seq: u64, input: &Input<&RawValue>) -> Result<(), FoldError> {
+        match &input.kind {
+            InputKind::Steer {
+                message_id: Some(message_id),
+            } => {
+                let prompt: nanocode_agent_core::input::Prompt = decode(seq, "steer", input.value)?;
+                if !self.steers.contains_key(message_id) {
+                    let text = crate::driver::prompt_text(&prompt.instruction);
+                    self.steers.insert(
+                        message_id.clone(),
+                        Steer {
+                            input: input.value.get().to_owned(),
+                            placed: requested(&self.contents).any(|held| held == text),
+                            text,
+                        },
+                    );
+                }
+                Ok(())
+            }
+            InputKind::Steer { message_id: None } => Ok(()),
+            InputKind::Harness => {
+                let decision: AntigravityDecision = decode(seq, "harness decision", input.value)?;
+                self.open = Some(input.turn.clone());
+                self.backend(seq, &decision)
+            }
+            InputKind::Prompt | InputKind::Edit { .. } | InputKind::AgentMessage(_) => {
+                self.open = Some(input.turn.clone());
+                Ok(())
+            }
+        }
+    }
+
+    fn place(&mut self) {
+        if self.steers.values().all(|steer| steer.placed) {
+            return;
+        }
+        let held = requested(&self.contents).collect::<BTreeSet<_>>();
+        for steer in self.steers.values_mut() {
+            if !steer.placed && held.contains(&steer.text) {
+                steer.placed = true;
+            }
+        }
     }
 
     fn model_out(&mut self, seq: u64, out: &ModelOut<&RawValue>) -> Result<(), FoldError> {
@@ -213,6 +409,10 @@ impl AntigravityFold {
         }
         self.contents.push(Content::model(reply.parts));
         self.answered = Some((out.turn.clone(), reply.call));
+        self.open = Some(out.turn.clone());
+        if reply.counters.is_some() {
+            self.counters = reply.counters;
+        }
         self.settled.clear();
         if !calls.is_empty() {
             self.phase = Phase::Tools {
@@ -284,12 +484,6 @@ impl AntigravityFold {
         let output =
             ToolOutput::from_wire(wire).map_err(|error| rejected(seq, error.to_string()))?;
         let (_, call) = self.call(seq, &result.call_id)?;
-        if !call.intended {
-            return Err(rejected(
-                seq,
-                "an antigravity tool result has no intent before it",
-            ));
-        }
         if call.response.is_some() {
             return Err(rejected(seq, "an antigravity tool result arrived twice"));
         }
@@ -333,10 +527,21 @@ impl AntigravityFold {
                     ));
                 }
                 self.contents.extend(contents.iter().cloned());
+                self.place();
                 Ok(())
             }
             AntigravityDecision::Splice { from, to, contents } => {
-                self.splice(seq, *from, *to, contents)
+                self.splice(seq, *from, *to, contents)?;
+                self.place();
+                Ok(())
+            }
+            AntigravityDecision::Settings { model, thinking } => {
+                self.settings = Some((model.clone(), *thinking));
+                Ok(())
+            }
+            AntigravityDecision::Requests(requests) => {
+                self.requests.clone_from(requests);
+                Ok(())
             }
         }
     }

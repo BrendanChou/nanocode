@@ -12,6 +12,7 @@ use std::{
 
 use nanocode::{
     ClaudeClient, Nanocode, PromptRequest, Thinking, Tools,
+    antigravity::GoogleBuilder,
     backend::Prompt,
     claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     durability::SessionStore,
@@ -57,6 +58,11 @@ const CRASH_AFTER: Duration = Duration::from_secs(600);
 const POLL: Duration = Duration::from_millis(5);
 const EPOCHS_MAX: u64 = 4;
 const GATED_TURNS: [&str; 3] = [FIRST_REQUEST, NEXT_REQUEST, AGAIN_REQUEST];
+const GEMINI_MODEL: &str = "gemini-4-neon";
+const GEMINI_COMPACTION: &str = "Write a continuation summary";
+const GEMINI_SET_EFFORT: &str = "\"thinkingLevel\":\"HIGH\"";
+const GEMINI_OPEN_EFFORT: &str = "\"thinkingLevel\":\"LOW\"";
+const GEMINI_CALL_KEY: &str = "\"request_id\":\"";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CarryMutation {
@@ -97,10 +103,17 @@ pub enum CarryMutation {
     ClaudeFactsStaleFoldKept,
     CodexFactsStaleFoldKept,
     ClaudeMaxTokensKeepsThinking,
+    AntigravityFactsResumeExecutes,
+    AntigravityFactsTurnUnseeded,
+    AntigravityFactsRedispatches,
+    AntigravityFactsRoundUnreplayed,
+    AntigravityFactsSteerUnwritten,
+    AntigravityFactsSteerFoldIgnored,
+    AntigravityFoldedSettingsOverride,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 37] = [
+    const ALL: [Self; 44] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -138,6 +151,13 @@ impl CarryMutation {
         Self::ClaudeFactsStaleFoldKept,
         Self::CodexFactsStaleFoldKept,
         Self::ClaudeMaxTokensKeepsThinking,
+        Self::AntigravityFactsResumeExecutes,
+        Self::AntigravityFactsTurnUnseeded,
+        Self::AntigravityFactsRedispatches,
+        Self::AntigravityFactsRoundUnreplayed,
+        Self::AntigravityFactsSteerUnwritten,
+        Self::AntigravityFactsSteerFoldIgnored,
+        Self::AntigravityFoldedSettingsOverride,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -185,6 +205,27 @@ impl CarryMutation {
             Self::ClaudeFactsStaleFoldKept => "claude_facts_stale_fold_kept",
             Self::CodexFactsStaleFoldKept => "codex_facts_stale_fold_kept",
             Self::ClaudeMaxTokensKeepsThinking => "claude_max_tokens_keeps_thinking",
+            Self::AntigravityFactsResumeExecutes => "antigravity_facts_resume_executes",
+            Self::AntigravityFactsTurnUnseeded => "antigravity_facts_turn_unseeded",
+            Self::AntigravityFactsRedispatches => "antigravity_facts_redispatches",
+            Self::AntigravityFactsRoundUnreplayed => "antigravity_facts_round_unreplayed",
+            Self::AntigravityFactsSteerUnwritten => "antigravity_facts_steer_unwritten",
+            Self::AntigravityFactsSteerFoldIgnored => "antigravity_facts_steer_fold_ignored",
+            Self::AntigravityFoldedSettingsOverride => "antigravity_folded_settings_override",
+        }
+    }
+
+    const fn antigravity(self) -> nanocode_backend_antigravity::sim::Mutation {
+        use nanocode_backend_antigravity::sim::Mutation;
+        match self {
+            Self::AntigravityFactsResumeExecutes => Mutation::FactsResumeExecutes,
+            Self::AntigravityFactsTurnUnseeded => Mutation::FactsTurnUnseeded,
+            Self::AntigravityFactsRedispatches => Mutation::FactsRedispatches,
+            Self::AntigravityFactsRoundUnreplayed => Mutation::FactsRoundUnreplayed,
+            Self::AntigravityFactsSteerUnwritten => Mutation::FactsSteerUnwritten,
+            Self::AntigravityFactsSteerFoldIgnored => Mutation::FactsSteerFoldIgnored,
+            Self::AntigravityFoldedSettingsOverride => Mutation::FoldedSettingsOverride,
+            _ => Mutation::None,
         }
     }
 
@@ -228,6 +269,13 @@ impl CarryMutation {
             | Self::GatesCompactionBuffered
             | Self::ClaudeFactsStaleFoldKept
             | Self::CodexFactsStaleFoldKept
+            | Self::AntigravityFactsResumeExecutes
+            | Self::AntigravityFactsTurnUnseeded
+            | Self::AntigravityFactsRedispatches
+            | Self::AntigravityFactsRoundUnreplayed
+            | Self::AntigravityFactsSteerUnwritten
+            | Self::AntigravityFactsSteerFoldIgnored
+            | Self::AntigravityFoldedSettingsOverride
             | Self::ClaudeMaxTokensKeepsThinking => nanocode_durability::sim::Mutation::None,
         }
     }
@@ -312,7 +360,9 @@ impl CarryMutation {
             Self::CodexFactsPlacedSteerCarried => {
                 nanocode_backend_codex::sim::Mutation::FactsPlacedSteerCarried
             }
-            Self::CodexFactsStaleFoldKept => nanocode_backend_codex::sim::Mutation::FactsStaleFoldKept,
+            Self::CodexFactsStaleFoldKept => {
+                nanocode_backend_codex::sim::Mutation::FactsStaleFoldKept
+            }
             _ => nanocode_backend_codex::sim::Mutation::None,
         }
     }
@@ -367,6 +417,44 @@ impl CarryStats {
 enum Backend {
     Claude,
     Codex,
+    Gemini,
+}
+
+impl Backend {
+    const fn compaction(self) -> &'static str {
+        match self {
+            Self::Gemini => GEMINI_COMPACTION,
+            Self::Claude | Self::Codex => COMPACTION_TRIGGER,
+        }
+    }
+
+    const fn set_effort(self) -> &'static str {
+        match self {
+            Self::Gemini => GEMINI_SET_EFFORT,
+            Self::Claude | Self::Codex => SET_EFFORT,
+        }
+    }
+
+    const fn open_effort(self) -> &'static str {
+        match self {
+            Self::Gemini => GEMINI_OPEN_EFFORT,
+            Self::Claude | Self::Codex => OPEN_EFFORT,
+        }
+    }
+
+    const fn ends_prompt(self) -> &'static str {
+        match self {
+            Self::Gemini => "\\n",
+            Self::Claude | Self::Codex => "\"",
+        }
+    }
+
+    fn logical_turn(self, body: &str) -> Option<u64> {
+        match self {
+            Self::Gemini => gemini_call(body),
+            Self::Claude | Self::Codex => logical_turn(body),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -525,6 +613,47 @@ impl HttpTransport for ClaudeWire {
     }
 }
 
+struct GeminiWire(Arc<Wire>);
+
+impl nanocode::http::Sender for GeminiWire {
+    fn send(
+        &self,
+        request: nanocode::http::Request,
+    ) -> nanocode::http::BoxFuture<'_, Result<nanocode::http::Response, nanocode::http::Error>>
+    {
+        Box::pin(async move {
+            let body = request.body.collect().await?;
+            let Some(tool) = self.0.reply(&body).await else {
+                return Ok(nanocode::http::Response::new(
+                    nanocode_http::types::StatusCode::BAD_REQUEST,
+                    json_headers(),
+                    Box::pin(nanocode_sync::stream::once(async move {
+                        Ok(json!({"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "simulated rejection"}}).to_string().into_bytes())
+                    })),
+                ));
+            };
+            let part = if tool {
+                json!({"functionCall": {"name": TOOL, "args": {}}})
+            } else {
+                json!({"text": "done"})
+            };
+            let chunk = json!({
+                "candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+                "modelVersion": GEMINI_MODEL,
+            });
+            let sse = format!("data: {chunk}\n\n");
+            Ok(nanocode::http::Response::new(
+                nanocode_http::types::StatusCode::OK,
+                event_stream(),
+                Box::pin(nanocode_sync::stream::once(
+                    async move { Ok(sse.into_bytes()) },
+                )),
+            ))
+        })
+    }
+}
+
 struct CodexWire(Arc<Wire>);
 
 impl nanocode::http::Layer for CodexWire {
@@ -667,6 +796,19 @@ fn runtime(
                 .map_err(|error| format!("openai client: {error}"))?;
             builder.openai(nanocode::CodexHarness::new(openai).direct_tools_for(|_| true))
         }
+        Backend::Gemini => builder.google(
+            nanocode::antigravity::AntigravityHarness::new()
+                .direct_tools_for(|_| true)
+                .endpoint(nanocode::antigravity::Endpoint {
+                    base_url: "http://model.sim".to_owned(),
+                    auth: nanocode::antigravity::Auth::ApiKey("sim".to_owned()),
+                    user_agent: "sim".to_owned(),
+                    route: nanocode::antigravity::Route::GeminiApi,
+                    notice: None,
+                })
+                .sender(Arc::new(GeminiWire(Arc::clone(wire))))
+                .app_data(std::env::temp_dir().join("nanocode-sim-steer-carry")),
+        ),
     }
     .build()
     .map_err(|error| format!("runtime build: {error}"))
@@ -701,6 +843,17 @@ async fn open(
                 let spawn = spawn
                     .backend::<nanocode::Codex>()
                     .model(codex_model(stored));
+                match thinking {
+                    Some(thinking) => spawn.thinking(thinking),
+                    None => spawn,
+                }
+                .build()
+                .await
+            }
+            Backend::Gemini => {
+                let spawn = spawn
+                    .backend::<crate::antigravitydurable::Gemini>()
+                    .model(GEMINI_MODEL);
                 match thinking {
                     Some(thinking) => spawn.thinking(thinking),
                     None => spawn,
@@ -868,6 +1021,13 @@ async fn carry_turn(
         | CarryMutation::GatesCompactionBuffered
         | CarryMutation::ClaudeFactsStaleFoldKept
         | CarryMutation::CodexFactsStaleFoldKept
+        | CarryMutation::AntigravityFactsResumeExecutes
+        | CarryMutation::AntigravityFactsTurnUnseeded
+        | CarryMutation::AntigravityFactsRedispatches
+        | CarryMutation::AntigravityFactsRoundUnreplayed
+        | CarryMutation::AntigravityFactsSteerUnwritten
+        | CarryMutation::AntigravityFactsSteerFoldIgnored
+        | CarryMutation::AntigravityFoldedSettingsOverride
         | CarryMutation::ClaudeMaxTokensKeepsThinking => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
         }
@@ -1156,20 +1316,30 @@ impl Media {
                         thinking: nanocode_gatelog::ThinkingRetention::Session,
                     },
                     extract: match self.backend {
-                        Backend::Claude => Arc::new(
-                            nanocode::claude::durability::ClaudeExtract::new(vec![TOOL.to_owned()]),
-                        ),
-                        Backend::Codex => Arc::new(nanocode_backend_codex::durability::CodexExtract::new(
-                            false,
-                            vec![TOOL.to_owned()],
-                        )),
+                        Backend::Claude => {
+                            Arc::new(nanocode::claude::durability::ClaudeExtract::new(vec![
+                                TOOL.to_owned(),
+                            ]))
+                        }
+                        Backend::Codex => {
+                            Arc::new(nanocode_backend_codex::durability::CodexExtract::new(
+                                false,
+                                vec![TOOL.to_owned()],
+                            ))
+                        }
+                        Backend::Gemini => {
+                            return Err(
+                                "a gated steer_carry case runs no Gemini session".to_owned()
+                            );
+                        }
                     },
                     tools: Arc::new(HoldEffects),
                     workspace: None,
                 }));
-                let opened =
-                    nanocode::session_store(nanocode_gates::GateStateStore::new(Arc::clone(&facts)))
-                        .map_err(|error| format!("session store: {error}"))?;
+                let opened = nanocode::session_store(nanocode_gates::GateStateStore::new(
+                    Arc::clone(&facts),
+                ))
+                .map_err(|error| format!("session store: {error}"))?;
                 Ok((opened, None, Some(facts)))
             }
             Store::Kv | Store::PrunedKv => {
@@ -1298,7 +1468,9 @@ async fn epoch_work(
             .map_err(|error| format!("steer_receipt: {error}"))?;
         let held = match (&parts, &gated) {
             (Some(parts), _) => steer_inputs(&parts.log.store()).await?,
-            (None, Some(facts)) => steer_inputs(&nanocode_gates::GateStateStore::new(Arc::clone(facts))).await?,
+            (None, Some(facts)) => {
+                steer_inputs(&nanocode_gates::GateStateStore::new(Arc::clone(facts))).await?
+            }
             (None, None) => 0,
         };
         if gated.is_some() && held > 0 {
@@ -1359,8 +1531,15 @@ async fn epoch_work(
     }
     if case.store == Store::PrunedKv {
         plain_turn(&agent, wire).await?;
-        if let Err(error) =
-            carry_turn(&agent, wire, mutation, NEXT_REQUEST, (false, false, false), None).await
+        if let Err(error) = carry_turn(
+            &agent,
+            wire,
+            mutation,
+            NEXT_REQUEST,
+            (false, false, false),
+            None,
+        )
+        .await
         {
             seen.refused.set(Some(error));
         }
@@ -1372,7 +1551,15 @@ async fn epoch_work(
         let hang = case.crash == Crash::WhileCarrying && before;
         let hold = case.crash == Crash::WhileHolding && before;
         seen.stage.set(Stage::Carrying);
-        carry_turn(&agent, wire, mutation, NEXT_REQUEST, (hang, hold, facts), log).await?;
+        carry_turn(
+            &agent,
+            wire,
+            mutation,
+            NEXT_REQUEST,
+            (hang, hold, facts),
+            log,
+        )
+        .await?;
         seen.stage.set(Stage::Again);
     }
     carry_turn(
@@ -1442,7 +1629,9 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
         refused: Atom::new(None),
         explicit_from: Atom::new(None),
     };
-    let explicit = case.store == Store::FactsLog && case.backend == Backend::Codex && seed % 2 == 1;
+    let explicit = case.store == Store::FactsLog
+        && matches!(case.backend, Backend::Codex | Backend::Gemini)
+        && seed % 2 == 1;
     let mut run = Run::default();
     let label = format!(
         "steer_carry {:?} {:?} {:?} {:?}",
@@ -1527,8 +1716,28 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
             }
         }
     }
+    if case.store.facts_only() && case.backend == Backend::Gemini {
+        let checked = epoch(seed, &clock, &format!("{label} gemini facts"), async {
+            let (_, parts, _) = media.open(case.store).await?;
+            let parts = parts.ok_or("a log store opened without its turn log")?;
+            settled(&parts.log, "a facts-only Antigravity session").await
+        });
+        match checked {
+            (Ended::Finished, Some(Ok(()))) => {}
+            (Ended::Finished, Some(Err(error))) => {
+                run.wrong.push(error);
+                return (run, calls);
+            }
+            (ended, _) => {
+                run.wrong
+                    .push(format!("the fact check ended {ended:?} without a result"));
+                return (run, calls);
+            }
+        }
+    }
     if case.store.facts_only()
-        && (case.backend == Backend::Claude || case.store == Store::FactsGated)
+        && (matches!(case.backend, Backend::Claude | Backend::Gemini)
+            || case.store == Store::FactsGated)
     {
         let held = epoch(seed, &clock, &format!("{label} steers"), async {
             let (_, parts, gated) = media.open(case.store).await?;
@@ -1573,11 +1782,12 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
         return (run, calls);
     }
     if case.store.facts_only() {
+        let ends = case.backend.ends_prompt();
         let marks = [
             STEER_MARK.to_owned(),
             "FIRSTTURN".to_owned(),
-            format!("{FACTS_TURN} {NEXT_REQUEST}\""),
-            format!("{FACTS_TURN} {AGAIN_REQUEST}\""),
+            format!("{FACTS_TURN} {NEXT_REQUEST}{ends}"),
+            format!("{FACTS_TURN} {AGAIN_REQUEST}{ends}"),
         ];
         for mark in marks {
             let most = wire.bodies.read(|bodies| {
@@ -1615,7 +1825,9 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
                 .iter()
                 .filter(|(body, _)| !body.contains(SIDE_QUESTION))
                 .filter_map(|(body, _)| {
-                    logical_turn(body).map(|turn| (turn, body.contains(COMPACTION_TRIGGER)))
+                    case.backend
+                        .logical_turn(body)
+                        .map(|turn| (turn, body.contains(case.backend.compaction())))
                 })
                 .collect::<Vec<_>>()
         });
@@ -1654,8 +1866,8 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
             bodies
                 .iter()
                 .take(opened)
-                .skip_while(|(body, _)| !body.contains(COMPACTION_TRIGGER))
-                .filter(|(body, _)| !body.contains(SET_EFFORT))
+                .skip_while(|(body, _)| !body.contains(case.backend.compaction()))
+                .filter(|(body, _)| !body.contains(case.backend.set_effort()))
                 .count()
         });
         if unset > 0 {
@@ -1667,7 +1879,7 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
             bodies
                 .iter()
                 .skip(opened)
-                .filter(|(body, _)| !body.contains(OPEN_EFFORT))
+                .filter(|(body, _)| !body.contains(case.backend.open_effort()))
                 .count()
         });
         if unopened > 0 {
@@ -1677,6 +1889,7 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
         }
         if let Some(pair) = turns
             .windows(2)
+            .filter(|_| case.backend != Backend::Gemini)
             .find(|pair| pair[0].1 && !pair[1].1 && pair[1].0 <= pair[0].0)
         {
             run.wrong.push(format!(
@@ -1739,6 +1952,12 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
     (run, calls)
 }
 
+fn gemini_call(body: &str) -> Option<u64> {
+    let start = body.find(GEMINI_CALL_KEY)? + GEMINI_CALL_KEY.len();
+    let id = body[start..].split('"').next()?;
+    id.rsplit('-').next()?.parse().ok()
+}
+
 fn logical_turn(body: &str) -> Option<u64> {
     let start = body.find(TURN_ID_KEY)? + TURN_ID_KEY.len();
     let id = body[start..]
@@ -1783,6 +2002,7 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
     nanocode_durability::sim::mutate(mutation.durability());
     nanocode::claude::sim::mutate(mutation.claude());
     nanocode_backend_codex::sim::mutate(mutation.codex());
+    nanocode_backend_antigravity::sim::mutate(mutation.antigravity());
     nanocode::session_host::inbox_sim::mutate(mutation.inbox());
     nanocode_gates::sim::mutate(mutation.gates());
     let mut stats = CarryStats {
@@ -1826,14 +2046,16 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
             }
         }
     }
-    for first in FIRSTS {
-        for crash in FACTS_CRASHES {
-            cases.push(Case {
-                backend: Backend::Claude,
-                first,
-                crash,
-                store: Store::FactsLog,
-            });
+    for backend in [Backend::Claude, Backend::Gemini] {
+        for first in FIRSTS {
+            for crash in FACTS_CRASHES {
+                cases.push(Case {
+                    backend,
+                    first,
+                    crash,
+                    store: Store::FactsLog,
+                });
+            }
         }
     }
     for backend in BACKENDS {

@@ -29,6 +29,13 @@ pub enum Mutation {
     SteerBoundaryPerProcess,
     RunSteeredMissing,
     CostDropped,
+    FactsResumeExecutes,
+    FactsTurnUnseeded,
+    FactsRedispatches,
+    FactsRoundUnreplayed,
+    FactsSteerUnwritten,
+    FactsSteerFoldIgnored,
+    FoldedSettingsOverride,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

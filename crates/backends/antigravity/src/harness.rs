@@ -294,6 +294,9 @@ impl AntigravityHarness {
         }
         let initial_notice = self.initial_notice(&spec, &settings, services.as_ref());
         let mut durable = match spec.durable_state.take() {
+            Some(state) if state.facts_only() && state.facts().is_some() => {
+                Some(acquire_facts(state).await?)
+            }
             Some(state) => Some(acquire(state, spec.thinking).await?),
             None => None,
         };
@@ -308,20 +311,10 @@ impl AntigravityHarness {
             ),
             _ => None,
         };
-        let model = stored
-            .as_ref()
-            .or(imported.as_ref())
-            .and_then(crate::driver::payload_model)
-            .filter(|stored| stored.family() == model.family())
-            .unwrap_or(model);
-        let thinking = durable
-            .as_ref()
-            .and_then(|durable| durable.initial)
-            .unwrap_or(spec.thinking);
-        let initial_notice = initial_notice.filter(|_| stored.is_none() && imported.is_none());
-        let facts = match durable.as_ref().and_then(|durable| durable.session.facts()) {
+        let only = durable.as_ref().is_some_and(|durable| durable.only);
+        let facts = match durable.as_ref().and_then(|durable| durable.log.clone()) {
             Some(log) => {
-                let facts = crate::facts::AntigravityFacts::open(log).await?;
+                let facts = crate::facts::AntigravityFacts::open(log, only).await?;
                 if let Some(payload) = stored.as_ref().or(imported.as_ref()) {
                     crate::record::import_base(&facts, &session, payload).await?;
                 }
@@ -329,7 +322,33 @@ impl AntigravityHarness {
             }
             None => None,
         };
-        let committed = stored.is_some() || imported.is_some();
+        let folded = match facts.as_ref().filter(|_| only) {
+            Some(facts) => Some(facts.read(Folded::of).await?),
+            None => None,
+        };
+        let model = stored
+            .as_ref()
+            .or(imported.as_ref())
+            .and_then(crate::driver::payload_model)
+            .or_else(|| folded.as_ref().and_then(|folded| folded.model.clone()))
+            .filter(|stored| stored.family() == model.family())
+            .unwrap_or(model);
+        let thinking = durable
+            .as_ref()
+            .and_then(|durable| durable.initial)
+            .or_else(|| {
+                let thinking = folded.as_ref()?.thinking?;
+                let explicit = spec.thinking != model.default_thinking()
+                    && !crate::sim::mutated(crate::sim::Mutation::FoldedSettingsOverride);
+                (!explicit).then_some(thinking)
+            })
+            .unwrap_or(spec.thinking);
+        let fresh = folded
+            .as_ref()
+            .is_none_or(|folded| folded.resumed.contents.is_empty());
+        let initial_notice =
+            initial_notice.filter(|_| stored.is_none() && imported.is_none() && fresh);
+        let committed = stored.is_some() || imported.is_some() || !fresh;
         let lineage = explicit
             .or_else(|| {
                 durable
@@ -492,6 +511,10 @@ impl AntigravityHarness {
             host_reinvokes_root: self.host_reinvokes_root,
         });
         factory.bind(&driver.inner);
+        let driver = match folded {
+            Some(folded) => driver.restore_facts(folded.resumed),
+            None => driver,
+        };
         let driver = match (stored, imported) {
             (Some(stored), _) => {
                 let driver = driver.restore_payload(&stored)?;
@@ -544,7 +567,26 @@ impl AntigravityHarness {
 
 const MAINTENANCE_KINDS: &[&str] = &["compact"];
 
+struct Folded {
+    model: Option<ModelSelection>,
+    thinking: Option<Thinking>,
+    resumed: crate::fold::Resumed,
+}
+
+impl Folded {
+    fn of(fold: &crate::fold::AntigravityFold) -> Self {
+        let settings = fold.settings().cloned();
+        Self {
+            model: settings.as_ref().map(|(model, _)| model.clone()),
+            thinking: settings.map(|(_, thinking)| thinking),
+            resumed: fold.resumed(),
+        }
+    }
+}
+
 struct Acquired {
+    log: Option<Arc<dyn nanocode_durability::FactLog>>,
+    only: bool,
     owner: nanocode_durability::DurableOwner,
     session: nanocode_durability::DurableSession,
     journal: nanocode_agent_core::backend::ChildJournal,
@@ -601,6 +643,8 @@ async fn acquire(
             .map(|initial| initial.thinking),
     };
     Ok(Acquired {
+        log: state.facts(),
+        only: false,
         owner,
         session: state,
         journal,
@@ -609,6 +653,29 @@ async fn acquire(
         pages,
         initial,
         record,
+    })
+}
+
+async fn acquire_facts(state: nanocode_durability::DurableSession) -> Result<Acquired> {
+    use nanocode_durability::agent_error;
+    let scratch = nanocode_durability::DurableSession::open(
+        nanocode_durability::MemoryStore::new().map_err(agent_error)?,
+        state.state_id().to_owned(),
+    )
+    .await
+    .map_err(agent_error)?;
+    let (owner, _) = scratch.acquire_agent().await.map_err(agent_error)?;
+    Ok(Acquired {
+        log: state.facts(),
+        only: true,
+        owner,
+        journal: state.child_journal(),
+        store: state.shared_store(),
+        session: scratch,
+        stored: None,
+        pages: None,
+        initial: None,
+        record: None,
     })
 }
 

@@ -40,6 +40,16 @@ pub(crate) fn user_text(text: &str) -> Option<String> {
     )
 }
 
+pub(crate) fn requested_text(text: &str) -> Option<String> {
+    let request = text.strip_prefix(REQUEST_OPEN)?;
+    Some(
+        request
+            .split_once(REQUEST_CLOSE)
+            .map_or(request, |(request, _)| request)
+            .to_owned(),
+    )
+}
+
 fn result(response: &Value) -> (String, ToolOutcome) {
     let (key, body) = response
         .as_object()
