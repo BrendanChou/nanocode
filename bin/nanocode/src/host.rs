@@ -1197,6 +1197,12 @@ impl GateFile {
 }
 
 async fn gate_file(home: &Path, file: GateFile) -> Result<nanocode::gates::SharedGates> {
+    let gates = opened_gate_file(home, file).await?;
+    migrate_journal(home, &gates, file).await?;
+    Ok(gates)
+}
+
+async fn opened_gate_file(home: &Path, file: GateFile) -> Result<nanocode::gates::SharedGates> {
     Ok(match file {
         GateFile::Local => {
             std::sync::Arc::new(nanocode_store_jsonl::LocalGates::open(&home.join(GATES))?)
@@ -1263,6 +1269,58 @@ pub async fn open_gate_store(
     Ok((store, gates))
 }
 
+fn family_extract(
+    family: &nanocode::HarnessFamily,
+) -> Option<std::sync::Arc<dyn nanocode::gates::Extract>> {
+    match family {
+        family if *family == nanocode::HarnessFamily::Codex => Some(std::sync::Arc::new(
+            nanocode::gates::CodexExtract::new(false, Vec::new()),
+        )),
+        family if *family == nanocode::HarnessFamily::Claude => Some(std::sync::Arc::new(
+            nanocode::gates::ClaudeExtract::new(Vec::new()),
+        )),
+        _ => None,
+    }
+}
+
+async fn migrate_journal(
+    home: &Path,
+    gates: &nanocode::gates::SharedGates,
+    file: GateFile,
+) -> Result<()> {
+    let marker = home.join(match file {
+        GateFile::Local => MIGRATED_LOCAL,
+        GateFile::Sqlite => MIGRATED_SQLITE,
+    });
+    if marker.exists() || !home.join(JOURNAL).is_dir() {
+        return Ok(());
+    }
+    let journal =
+        nanocode::JsonlStore::open_home_in_background_with(home, nanocode::JsonlSync::Flush)?;
+    let old = nanocode::session_store(journal)?;
+    let migrated = nanocode_agent_host::migrate_sessions(&old, gates, &family_extract).await?;
+    let mut unfinished = 0_usize;
+    for (session, outcome) in &migrated {
+        match outcome {
+            nanocode_agent_host::Migrated::Unfinished(turn) => {
+                unfinished += 1;
+                nanocode_trace::warn!(target: "nanocode", %session, %turn, "kept a session with an unfinished turn on the JSONL journal; open it once without {}=gates-sqlite to settle it", nanocode_agent_host::SESSIONS);
+            }
+            nanocode_agent_host::Migrated::Unsupported(family) => {
+                nanocode_trace::warn!(target: "nanocode", %session, %family, "kept a session whose backend keeps no gate log on the JSONL journal");
+            }
+            nanocode_agent_host::Migrated::Seeded
+            | nanocode_agent_host::Migrated::Recorded
+            | nanocode_agent_host::Migrated::Done => {}
+        }
+    }
+    old.flush().await?;
+    if unfinished == 0 {
+        std::fs::write(&marker, b"")?;
+    }
+    Ok(())
+}
+
 pub async fn archive(config: &HostConfig) -> Result<()> {
     if let (Some(store), Some(archiver)) = (&config.store, &config.archiver) {
         store.summarize(&archiver.written().await?).await?;
@@ -1273,6 +1331,9 @@ pub async fn archive(config: &HostConfig) -> Result<()> {
 
 const GATES: &str = "gates";
 const GATES_SQLITE: &str = "gates.sqlite";
+const JOURNAL: &str = "sessions";
+const MIGRATED_LOCAL: &str = "gates.migrated";
+const MIGRATED_SQLITE: &str = "gates.sqlite.migrated";
 const HAND_RELAY: &str = "wss://nanocode.xyz/api/hands";
 const HAND_PAGE: &str = "https://nanocode.xyz/hand";
 
