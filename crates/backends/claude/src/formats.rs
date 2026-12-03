@@ -1,17 +1,22 @@
 pub const FAMILY: &str = "claude_state";
 
-pub const NEWEST_FORMAT: u8 = INDEXED_FOLD;
+pub const NEWEST_FORMAT: u8 = SHARED_TOOL_INPUT;
 
 pub(crate) const CODE_CALL_PAGES: u8 = 2;
 
 pub(crate) const INDEXED_FOLD: u8 = 3;
 
+/// A tool step begins with its call's input bytes alone, shared with the response record
+/// they lie in, rather than an {id, input, name} copy.
+pub(crate) const SHARED_TOOL_INPUT: u8 = 4;
+
 const DEFAULT_FORMAT: u8 = INDEXED_FOLD;
 
-const RELEASES: [(u8, Option<&str>); 3] = [
+const RELEASES: [(u8, Option<&str>); 4] = [
     (1, Some("build-db12e71")),
     (CODE_CALL_PAGES, Some("build-eebf5b4")),
     (INDEXED_FOLD, Some("build-432b8bf")),
+    (SHARED_TOOL_INPUT, None),
 ];
 
 #[must_use]

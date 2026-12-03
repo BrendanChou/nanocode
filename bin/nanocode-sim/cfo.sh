@@ -338,6 +338,7 @@ default_table='
 1 canary_codex_nudge_reply_replaces canary:8 --scenario host_interrupt --mutation codex_nudge_reply_replaces
 1 canary_host_interrupt_submit_keeps_turn canary:8 --scenario host_interrupt --mutation submit_keeps_turn
 1 canary_codex_turn_rate_limit_unclassified canary --scenario host_interrupt --mutation turn_rate_limit_unclassified
+1 canary_claude_tool_input_earlier_ignored canary:8 --scenario host_interrupt --mutation claude_tool_input_earlier_ignored
 4 antigravity_durable pass --scenario antigravity_durable
 2 antigravity_durable_twice pass --scenario antigravity_durable --twice
 1 canary_antigravity_moved_forgets_results canary:8 --scenario antigravity_durable --mutation antigravity_moved_forgets_results
@@ -597,6 +598,7 @@ default_table='
 1 canary_formats_writes_unreleased_format canary:8 --scenario formats --mutation writes_unreleased_format
 1 canary_formats_state_format_unreleased_default canary:8 --scenario formats --mutation state_format_unreleased_default
 1 canary_formats_row_tail_unreleased_default canary:8 --scenario formats --mutation row_tail_unreleased_default
+1 canary_formats_claude_format_unreleased_default canary:8 --scenario formats --mutation claude_format_unreleased_default
 1 canary_formats_default_read_only_format canary:8 --scenario formats --mutation default_read_only_format
 1 canary_formats_opt_in_ignored canary:8 --scenario formats --mutation opt_in_ignored
 1 canary_formats_unwritten_layout_accepted canary:8 --scenario formats --mutation unwritten_layout_accepted
@@ -636,6 +638,7 @@ default_table='
 1 canary_memory_chunks_copied canary:2:2 --scenario memory --mutation chunks_copied
 1 canary_memory_event_payload_copied canary:2:2 --scenario memory --mutation event_payload_copied
 1 canary_memory_tool_input_kept canary:2:2 --scenario memory --mutation tool_input_kept
+1 canary_memory_tool_input_copied canary:2:2 --scenario memory --mutation tool_input_copied
 1 canary_memory_records_unkept canary:1:1 --scenario memory --mutation records_unkept
 1 canary_memory_batch_reads_dropped canary:1:1 --scenario memory --mutation batch_reads_dropped
 1 canary_memory_resumable_reads_history canary:1:1 --scenario memory --mutation resumable_reads_history

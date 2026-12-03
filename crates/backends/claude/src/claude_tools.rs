@@ -833,8 +833,11 @@ impl Call {
                     )),
                     _ => context,
                 };
-                let raw =
-                    serde_json::value::to_raw_value(&input).map_err(|error| error.to_string())?;
+                let raw = nanocode_agent_core::events::exact_raw_value(&input)
+                    .map_err(|error| error.to_string())?;
+                // The tool decodes its input from these bytes alone: drop the value first, so a
+                // large input is held once beside its record while the tool decodes and runs.
+                drop(input);
                 let output = runtime
                     .execute_tool(&name, ToolInput::Function(raw), context)
                     .await

@@ -29,6 +29,8 @@ pub enum Mutation {
     ResponseIndexParsed,
     EventPayloadCopied,
     ToolInputKept,
+    ToolInputCopied,
+    ToolInputEarlierIgnored,
     HoldSubscribesFirst,
     RecordsUnkept,
     FoldResumeReadmits,

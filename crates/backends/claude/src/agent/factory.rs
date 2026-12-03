@@ -81,7 +81,8 @@ pub(super) fn spawn(
         recipe.fast_mode = state.fast_mode.load(Ordering::SeqCst) && selected.supports_fast_mode();
         state.initialize_child_workspace(&mut recipe)?;
         state.share_system_context(&mut recipe);
-        let mut recipe = recipe.thinking(options.selected_thinking().expect("resolved thinking"))?;
+        let mut recipe =
+            recipe.thinking(options.selected_thinking().expect("resolved thinking"))?;
         if let Some(effort) = folded_effort {
             recipe.effort = effort;
         }

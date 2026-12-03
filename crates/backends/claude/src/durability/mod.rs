@@ -23,7 +23,7 @@ use crate::{
     Claude, ClaudeBuilder, PreparedWire,
     execution::{
         Admission as ClaudeAdmission, BeginRequest, ClaudeContinuation, ClaudeExecutionPolicy,
-        ClaudeSteer, EncodedState, JournalWrite, PolicyFuture, Settlement, Step,
+        ClaudeSteer, EncodedState, JournalWrite, PolicyFuture, Settlement, Step, StepInput,
     },
 };
 
@@ -38,9 +38,9 @@ mod spliced;
 mod steers;
 pub use extract::ClaudeExtract;
 pub use facts::ClaudeFacts;
-pub(crate) use fold::{Rendering, Restored, Standing};
 pub(crate) use fold::tool_output;
 pub use fold::{ClaudeCourse, ClaudeDecision, ClaudeFold};
+pub(crate) use fold::{Rendering, Restored, Standing};
 pub(crate) use format::{Prefix, keep_prefix, prefix};
 #[doc(hidden)]
 pub use prefetch::{Prefetch, Prefetches};
@@ -735,8 +735,9 @@ impl LazyClaudeExecution {
 }
 
 fn facts_store(branches: &Branches) -> Option<SharedStore> {
-    Some(branches.store.clone())
-        .filter(|store| branches.record.is_none() && nanocode_durability::StateStore::facts_only(store))
+    Some(branches.store.clone()).filter(|store| {
+        branches.record.is_none() && nanocode_durability::StateStore::facts_only(store)
+    })
 }
 
 fn branch_child(
@@ -1370,7 +1371,13 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     }
     fn bind_steer(&self, id: String, index: u32, boundary: u32) -> PolicyFuture<'_, ()> {
         if let Some(facts) = self.kept_facts() {
-            return Box::pin(steers::bind(&self.owner, facts, id, index..=index, boundary));
+            return Box::pin(steers::bind(
+                &self.owner,
+                facts,
+                id,
+                index..=index,
+                boundary,
+            ));
         }
         Box::pin(async move {
             self.owner
@@ -1612,8 +1619,31 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                 wire,
                 recovery,
             } = begin;
-            let payload = EncodedPayload::from_json(Arc::from(input.get()));
-            drop(input);
+            let (payload, tool) = match input {
+                StepInput::Encoded(input) => {
+                    (EncodedPayload::from_json(Arc::from(input.get())), None)
+                }
+                tool @ StepInput::Tool { .. } => {
+                    let payload = if StepInput::tool_input_shared() {
+                        let input = tool
+                            .tool_input()
+                            .unwrap_or_else(|| unreachable!("a tool step has an input"))
+                            .map_err(crate::agent::provider_error)?;
+                        if crate::sim::mutated(crate::sim::Mutation::ToolInputCopied) {
+                            EncodedPayload::from_json(Arc::from(input.as_str()))
+                        } else {
+                            EncodedPayload::from_slice(input)
+                        }
+                    } else {
+                        let legacy = tool
+                            .legacy_tool()
+                            .unwrap_or_else(|| unreachable!("a tool step has a legacy encoding"))
+                            .map_err(crate::agent::provider_error)?;
+                        EncodedPayload::from_json(Arc::from(legacy.get()))
+                    };
+                    (payload, Some(tool))
+                }
+            };
             let committed = self
                 .owner
                 .admit_step(
@@ -1627,7 +1657,7 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                 .await;
             let begun = match committed {
                 Err(error @ nanocode_durability::Error::StepChanged { .. })
-                    if let Some(wire) = wire =>
+                    if wire.is_some() || tool.is_some() =>
                 {
                     if !writes.is_empty() {
                         self.owner
@@ -1643,7 +1673,12 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                     else {
                         return Err(agent_error(error));
                     };
-                    let Some(earlier) = self.earlier_input(wire, &step_id, step).await? else {
+                    let earlier = match (wire, &tool) {
+                        (Some(wire), _) => self.earlier_input(wire, &step_id, step).await?,
+                        (None, Some(tool)) => earlier_tool_input(tool, step)?,
+                        (None, None) => None,
+                    };
+                    let Some(earlier) = earlier else {
                         return Err(agent_error(error));
                     };
                     self.owner
@@ -2232,6 +2267,27 @@ impl ClaudeExecution {
             BeginStep::Replay(value) => Ok(Step::Replay(value.decode().map_err(agent_error)?)),
         }
     }
+}
+
+/// The encoding a tool step began with when another build began it: the input alone or the
+/// {id, input, name} wrapper, whichever this build did not write.
+fn earlier_tool_input(
+    tool: &StepInput<'_>,
+    step: &StepState,
+) -> AgentResult<Option<Box<RawValue>>> {
+    if crate::sim::mutated(crate::sim::Mutation::ToolInputEarlierIgnored) {
+        return Ok(None);
+    }
+    for encoding in tool.tool_encodings() {
+        let encoding = encoding.map_err(crate::agent::provider_error)?;
+        if EncodedPayload::encode(&*encoding)
+            .map_err(agent_error)?
+            .matches_key(step.input.key())
+        {
+            return Ok(Some(encoding));
+        }
+    }
+    Ok(None)
 }
 
 fn payload(value: &Value) -> AgentResult<EncodedPayload> {

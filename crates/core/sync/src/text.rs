@@ -1,25 +1,56 @@
-use std::{fmt, hash, ops::Deref, sync::Arc};
+use std::{
+    fmt, hash,
+    ops::{Deref, Range},
+    sync::Arc,
+};
 
 #[derive(Clone)]
 pub struct SharedStr {
     text: Arc<str>,
     start: usize,
+    end: usize,
 }
 
 impl SharedStr {
     #[must_use]
-    pub const fn new(text: Arc<str>) -> Self {
-        Self { text, start: 0 }
+    pub fn new(text: Arc<str>) -> Self {
+        let end = text.len();
+        Self {
+            text,
+            start: 0,
+            end,
+        }
     }
 
     #[must_use]
     pub fn suffix(text: Arc<str>, start: usize) -> Option<Self> {
-        text.is_char_boundary(start).then_some(Self { text, start })
+        let end = text.len();
+        Self::slice(text, start..end)
+    }
+
+    /// The bytes of range within text, sharing text rather than copying it.
+    #[must_use]
+    pub fn slice(text: Arc<str>, range: Range<usize>) -> Option<Self> {
+        (range.start <= range.end
+            && range.end <= text.len()
+            && text.is_char_boundary(range.start)
+            && text.is_char_boundary(range.end))
+        .then_some(Self {
+            text,
+            start: range.start,
+            end: range.end,
+        })
     }
 
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.text[self.start..]
+        &self.text[self.start..self.end]
+    }
+
+    /// Where these bytes lie within their owner.
+    #[must_use]
+    pub const fn range(&self) -> Range<usize> {
+        self.start..self.end
     }
 
     #[must_use]
@@ -29,7 +60,7 @@ impl SharedStr {
 
     #[must_use]
     pub fn into_whole(self) -> Result<Arc<str>, Self> {
-        if self.start == 0 {
+        if self.start == 0 && self.end == self.text.len() {
             Ok(self.text)
         } else {
             Err(self)

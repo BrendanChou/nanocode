@@ -77,10 +77,11 @@ pub enum HostInterruptMutation {
     CodexNudgeReplyReplaces,
     SubmitKeepsTurn,
     TurnRateLimitUnclassified,
+    ClaudeToolInputEarlierIgnored,
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
@@ -88,6 +89,7 @@ impl HostInterruptMutation {
         Self::CodexNudgeReplyReplaces,
         Self::SubmitKeepsTurn,
         Self::TurnRateLimitUnclassified,
+        Self::ClaudeToolInputEarlierIgnored,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -100,6 +102,7 @@ impl HostInterruptMutation {
             Self::CodexNudgeReplyReplaces => "codex_nudge_reply_replaces",
             Self::SubmitKeepsTurn => "submit_keeps_turn",
             Self::TurnRateLimitUnclassified => "turn_rate_limit_unclassified",
+            Self::ClaudeToolInputEarlierIgnored => "claude_tool_input_earlier_ignored",
         }
     }
 
@@ -133,6 +136,7 @@ impl HostInterruptMutation {
         });
         nanocode::claude::sim::mutate(match self {
             Self::ClaudeIdentifiedRefused => ClaudeMutation::IdentifiedRefused,
+            Self::ClaudeToolInputEarlierIgnored => ClaudeMutation::ToolInputEarlierIgnored,
             _ => ClaudeMutation::None,
         });
         nanocode_subagents::sim::mutate(match self {
@@ -227,6 +231,9 @@ struct Case {
     failures: u64,
     again: bool,
     reopen: bool,
+    /// Whether a Claude case's first process writes the released Claude formats; every
+    /// later process writes the other set, as a rollout or rollback between builds does.
+    released_first: Option<bool>,
 }
 
 impl Case {
@@ -241,6 +248,7 @@ impl Case {
             failures: rng.range(0, FAILURES_MAX),
             again: !delegated && rng.chance(250_000),
             reopen: delegated || rng.chance(500_000),
+            released_first: (backend == Backend::Claude).then(|| rng.chance(500_000)),
         }
     }
 
@@ -778,6 +786,9 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
     for number in 0..EPOCHS_MAX {
         run.epochs += 1;
         wire.paused.store(false, Ordering::Release);
+        if let Some(released_first) = case.released_first {
+            nanocode::claude::sim::release_formats(released_first == (number == 0));
+        }
         let (ended, result) = epoch(
             seed,
             &clock,
@@ -831,6 +842,7 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
             }
         }
     }
+    nanocode::claude::sim::release_formats(false);
     let sent = wire.sent.get();
     let calls = sent.len() as u64;
     if !run.wrong.is_empty() {

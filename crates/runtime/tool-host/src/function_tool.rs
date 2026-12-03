@@ -317,13 +317,19 @@ impl Tool for FunctionTool {
         Box::pin(async move {
             let result = match &self.handler {
                 Handler::Typed(handler) => handler.call(&input, context).await,
-                Handler::Json(handler) => match input.decode_json() {
-                    Ok(input) => handler.call(&self.name, input, context).await,
-                    Err(error) => match handler.invalid_input(&self.name, &error.to_string()) {
-                        Some(result) => result,
-                        None => return Err(error.into()),
-                    },
-                },
+                Handler::Json(handler) => {
+                    let decoded = input.decode_json();
+                    // The handler works from the decoded value alone: drop the encoded bytes
+                    // first, so a large input isn't held twice for as long as the tool runs.
+                    drop(input);
+                    match decoded {
+                        Ok(input) => handler.call(&self.name, input, context).await,
+                        Err(error) => match handler.invalid_input(&self.name, &error.to_string()) {
+                            Some(result) => result,
+                            None => return Err(error.into()),
+                        },
+                    }
+                }
             };
             Ok(match result {
                 Ok(output) => self.output(output),

@@ -1555,8 +1555,9 @@ pub(super) fn run_rounds<'a>(
                 state.load_all(&[&pending]).await?;
                 conversation.messages = pending.clone();
                 if !state.archives_compacted() {
-                    conversation.admitted_tool_ids =
-                        conversation.admitted_tool_ids.listed(&conversation.messages);
+                    conversation.admitted_tool_ids = conversation
+                        .admitted_tool_ids
+                        .listed(&conversation.messages);
                 }
                 conversation.summary.clear();
                 conversation.previous_message_id = None;

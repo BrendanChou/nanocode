@@ -46,7 +46,7 @@ To freeze a new version: record its first release where the family declares its 
 | `row_tail` 1 to 3 | where the SQL row store (`RowStore`) keeps a session's newest records before it folds them into pages: a `tail` column (1), tail page rows (2), one shared page row (3) | `crates/core/durability/src/row.rs` |
 | payload records | record key prefix (`b3:`, `c:`) and value prefix (`=`, `%`, `^`, `&`) | `crates/core/durability/src/payload.rs` |
 | SQL schemas | `nanocode_formats` row per component: its migration count | each component's `Schema` (`SCHEMA` or `SCHEMAS` on its store type), run by `migrate_format` in `crates/core/durability/src/sql.rs` |
-| `claude_state` 1 to 3 | what the Claude writer adds: code call pages (2), an indexed fold (3) | `crates/backends/claude/src/formats.rs` |
+| `claude_state` 1 to 4 | what the Claude writer adds: code call pages (2), an indexed fold (3), tool steps begun with their input alone, shared with its response record (4) | `crates/backends/claude/src/formats.rs` |
 | `session_checkpoint` | `format` string `nanocode-session-checkpoint/1` | `crates/core/agent/src/session/contract.rs` |
 | `antigravity_state` | `format` string `antigravity.v1` or `antigravity.v2` (paged contents) | `crates/backends/antigravity/src/durability.rs`, `pages.rs` |
 

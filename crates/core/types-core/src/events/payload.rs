@@ -31,23 +31,32 @@ impl EventPayload {
     }
 
     pub fn encode<T: Serialize + ?Sized>(value: &T) -> Result<Self, serde_json::Error> {
-        let mut counted = Counted(0);
-        serde_json::to_writer(&mut counted, value)?;
-        let mut json = Vec::with_capacity(counted.0);
-        serde_json::to_writer(&mut json, value)?;
-        assert_eq!(
-            json.len(),
-            counted.0,
-            "an event payload fills its measured length"
-        );
-        let json = String::from_utf8(json).expect("serde_json writes UTF-8");
-        assert_eq!(
-            json.capacity(),
-            json.len(),
-            "an event payload holds no slack"
-        );
-        RawValue::from_string(json).map(Self::from)
+        exact_raw_value(value).map(Self::from)
     }
+}
+
+/// A value's JSON in a buffer of exactly its length: measured first, then written once, so a
+/// large value never holds a doubling buffer's slack or a second copy while it is encoded.
+pub fn exact_json<T: Serialize + ?Sized>(value: &T) -> Result<String, serde_json::Error> {
+    let mut counted = Counted(0);
+    serde_json::to_writer(&mut counted, value)?;
+    let mut json = Vec::with_capacity(counted.0);
+    serde_json::to_writer(&mut json, value)?;
+    assert_eq!(
+        json.len(),
+        counted.0,
+        "an encoding fills its measured length"
+    );
+    let json = String::from_utf8(json).expect("serde_json writes UTF-8");
+    assert_eq!(json.capacity(), json.len(), "an encoding holds no slack");
+    Ok(json)
+}
+
+/// [`exact_json`] as a raw value, which keeps the buffer.
+pub fn exact_raw_value<T: Serialize + ?Sized>(
+    value: &T,
+) -> Result<Box<RawValue>, serde_json::Error> {
+    RawValue::from_string(exact_json(value)?)
 }
 
 impl From<Box<RawValue>> for EventPayload {

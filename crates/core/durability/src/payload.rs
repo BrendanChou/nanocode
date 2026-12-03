@@ -101,6 +101,7 @@ enum Body {
 enum Text {
     Json(Arc<str>),
     Record(Arc<str>),
+    Slice(nanocode_sync::SharedStr),
 }
 
 impl Text {
@@ -108,6 +109,7 @@ impl Text {
         match self {
             Self::Json(json) => json,
             Self::Record(record) => &record[1..],
+            Self::Slice(slice) => slice.as_str(),
         }
     }
 
@@ -118,6 +120,10 @@ impl Text {
         match self {
             Self::Json(json) => crate::Text::slice(json, range),
             Self::Record(record) => crate::Text::slice(record, range.start + 1..range.end + 1),
+            Self::Slice(slice) => {
+                let start = slice.range().start;
+                crate::Text::slice(slice.owner(), range.start + start..range.end + start)
+            }
         }
     }
 }
@@ -401,6 +407,19 @@ impl EncodedPayload {
         }
     }
 
+    /// A payload over json's bytes that shares their owner rather than copying them, so a
+    /// slice of a larger record (a tool call's input within its response) costs no second
+    /// buffer. It keeps the whole owner alive for as long as it lives.
+    pub fn from_slice(json: nanocode_sync::SharedStr) -> Self {
+        match json.into_whole() {
+            Ok(json) => Self::from_json(json),
+            Err(json) => Self::of(Body::Content {
+                json: Text::Slice(json),
+                keyed: Arc::default(),
+            }),
+        }
+    }
+
     pub fn from_record(record: Arc<str>) -> Result<Self> {
         if !record.starts_with('=') {
             return Err(Error::InvalidState(
@@ -447,6 +466,10 @@ impl EncodedPayload {
                 ..
             } => nanocode_sync::SharedStr::suffix(Arc::clone(record), 1)
                 .ok_or_else(|| Error::InvalidState("invalid inline payload record".into())),
+            Body::Content {
+                json: Text::Slice(slice),
+                ..
+            } => Ok(slice.clone()),
             _ => self.json().map(nanocode_sync::SharedStr::from),
         }
     }
@@ -460,6 +483,10 @@ impl EncodedPayload {
                 json: Text::Json(text) | Text::Record(text),
                 ..
             } => Arc::strong_count(text) > holders,
+            Body::Content {
+                json: Text::Slice(slice),
+                ..
+            } => Arc::strong_count(slice.owner()) > holders,
             Body::Reference(_) => false,
         }
     }
@@ -542,7 +569,8 @@ impl EncodedPayload {
         if content.json().len() < INLINE_BYTES || !self.key().starts_with(KEY_PREFIX) {
             let value = match content {
                 Text::Record(record) => Arc::clone(record),
-                Text::Json(json) => {
+                Text::Json(_) | Text::Slice(_) => {
+                    let json = content.json();
                     let mut value = String::with_capacity(1 + json.len());
                     value.push('=');
                     value.push_str(json);

@@ -417,10 +417,10 @@ impl Effect<'_> {
                 "model"
             }
             .to_owned(),
-            input: match self.held {
+            input: crate::execution::StepInput::Encoded(match self.held {
                 Some(_) => serde_json::value::to_raw_value(&Value::Null).map_err(provider_error)?,
                 None => wire.durable_input().map_err(provider_error)?,
-            },
+            }),
             wire: self.held.is_none().then_some(wire),
             recovery: nanocode_durability::StepRecovery::Rerun,
         };
@@ -446,7 +446,7 @@ impl Effect<'_> {
     }
     pub(super) async fn begin_tool(
         &self,
-        input: Box<RawValue>,
+        input: crate::execution::StepInput<'_>,
         writes: Vec<JournalWrite>,
     ) -> Result<Step> {
         let request = BeginRequest {
@@ -499,8 +499,10 @@ impl Effect<'_> {
             content: std::mem::take(&mut response.content),
             output_config: None,
         };
-        let record =
-            serde_json::to_string(&message).map(|json| EncodedPayload::from_json(Arc::from(json)));
+        // Encoded at its exact length, so the record holds its response once beside the
+        // parsed message rather than through a doubling buffer as well.
+        let record = nanocode_agent_core::events::exact_json(&message)
+            .map(|json| EncodedPayload::from_json(Arc::from(json)));
         let output = record.as_ref().map_err(provider_error).and_then(|record| {
             serde_json::value::to_raw_value(&Receipt {
                 content_record: record.reference(),
@@ -1472,17 +1474,11 @@ impl State {
     pub(super) async fn durable_tool(
         &self,
         control: (&Cursor, &Cancellation),
-        call: (&str, &str, Value),
+        call: (&str, &str, super::history::ToolInput),
         handler: Option<&Handler>,
         events: &AgentEventPublisher,
         journal: (Vec<JournalWrite>, nanocode_durability::ResultTiming),
     ) -> Result<(ContentBlock, Option<JournalWrite>)> {
-        #[derive(Serialize)]
-        struct Call<'a> {
-            id: &'a str,
-            input: &'a Value,
-            name: &'a str,
-        }
         #[derive(Serialize)]
         struct Completed<'a> {
             result: &'a ContentBlock,
@@ -1490,7 +1486,14 @@ impl State {
             discovered: &'a HashSet<String>,
         }
         let (cursor, cancel) = control;
-        let (id, name, input) = call;
+        let (
+            id,
+            name,
+            super::history::ToolInput {
+                value: input,
+                recorded,
+            },
+        ) = call;
         let (writes, timing) = journal;
         let index = cursor.index;
         let step = format!("tool-{index}-{id}");
@@ -1498,12 +1501,12 @@ impl State {
         let admitted = if let Some(effect) = &effect {
             effect
                 .begin_tool(
-                    serde_json::value::to_raw_value(&Call {
+                    crate::execution::StepInput::Tool {
                         id,
-                        input: &input,
                         name,
-                    })
-                    .map_err(provider_error)?,
+                        value: &input,
+                        recorded,
+                    },
                     writes,
                 )
                 .await?

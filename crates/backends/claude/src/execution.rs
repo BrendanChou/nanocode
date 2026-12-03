@@ -63,11 +63,104 @@ pub struct BeginRequest<'a> {
 
     pub kind: String,
 
-    pub input: Box<RawValue>,
+    pub input: StepInput<'a>,
 
     pub wire: Option<&'a crate::PreparedWire>,
 
     pub recovery: nanocode_durability::StepRecovery,
+}
+
+/// What a step begins with.
+#[doc(hidden)]
+pub enum StepInput<'a> {
+    Encoded(Box<RawValue>),
+    /// A tool call. Under claude_state 4 its step begins with the input's bytes alone (the step
+    /// id names the call), shared with the response record they lie in when recorded holds
+    /// them; otherwise with the {id, input, name} encoding every release writes.
+    Tool {
+        id: &'a str,
+        name: &'a str,
+        value: &'a Value,
+        recorded: Option<nanocode_sync::SharedStr>,
+    },
+}
+
+impl StepInput<'_> {
+    /// Whether this build begins tool steps with their input bytes alone.
+    pub fn tool_input_shared() -> bool {
+        crate::formats::writes(crate::formats::SHARED_TOOL_INPUT)
+    }
+
+    /// A tool input's bytes alone: those in its response record, or else its value encoded.
+    pub fn tool_input(&self) -> Option<serde_json::Result<nanocode_sync::SharedStr>> {
+        let Self::Tool {
+            value, recorded, ..
+        } = self
+        else {
+            return None;
+        };
+        Some(match recorded {
+            Some(recorded) => Ok(recorded.clone()),
+            None => serde_json::to_string(value).map(nanocode_sync::SharedStr::from),
+        })
+    }
+
+    /// The step input as the one encoded value this build writes, copying a tool input out
+    /// of its record.
+    pub fn into_encoded(self) -> serde_json::Result<Box<RawValue>> {
+        match self {
+            Self::Encoded(input) => Ok(input),
+            tool if Self::tool_input_shared() => {
+                let input = tool
+                    .tool_input()
+                    .unwrap_or_else(|| unreachable!("a tool step has an input"))?;
+                RawValue::from_string(input.as_str().to_owned())
+            }
+            tool => tool
+                .legacy_tool()
+                .unwrap_or_else(|| unreachable!("a tool step has a legacy encoding")),
+        }
+    }
+
+    /// Every encoding a tool step may have begun with, by this build or another: its input's
+    /// recorded bytes, its value encoded, and the {id, input, name} wrapper.
+    pub fn tool_encodings(&self) -> Vec<serde_json::Result<Box<RawValue>>> {
+        let Self::Tool {
+            value, recorded, ..
+        } = self
+        else {
+            return Vec::new();
+        };
+        let mut encodings = Vec::with_capacity(3);
+        if let Some(recorded) = recorded {
+            encodings.push(RawValue::from_string(recorded.as_str().to_owned()));
+        }
+        encodings.push(serde_json::value::to_raw_value(value));
+        encodings.extend(self.legacy_tool());
+        encodings
+    }
+
+    /// The {id, input, name} encoding builds without claude_state 4 begin tool steps with,
+    /// from the input's value as those builds encode it.
+    pub fn legacy_tool(&self) -> Option<serde_json::Result<Box<RawValue>>> {
+        #[derive(serde::Serialize)]
+        struct Call<'a> {
+            id: &'a str,
+            input: &'a Value,
+            name: &'a str,
+        }
+        let Self::Tool {
+            id, name, value, ..
+        } = self
+        else {
+            return None;
+        };
+        Some(serde_json::value::to_raw_value(&Call {
+            id,
+            input: value,
+            name,
+        }))
+    }
 }
 
 pub struct ClaudeSteer {
@@ -289,7 +382,10 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
                 Some(wire) => wire
                     .legacy_durable_input()
                     .map_err(crate::agent::provider_error)?,
-                None => begin.input,
+                None => begin
+                    .input
+                    .into_encoded()
+                    .map_err(crate::agent::provider_error)?,
             };
             self.begin_step_encoded(id, begin.step_id, begin.kind, input)
                 .await

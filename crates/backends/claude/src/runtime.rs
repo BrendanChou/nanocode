@@ -347,11 +347,10 @@ impl RuntimeBackend for ClaudeHarness {
                         spec.parent.as_ref().map(AgentHandle::session_id),
                     )
                 {
-                    let (deferred, existing, _seed) =
-                        builder
-                            .clone()
-                            .deferred_durability(&state, record, text.clone())
-                            .await?;
+                    let (deferred, existing, _seed) = builder
+                        .clone()
+                        .deferred_durability(&state, record, text.clone())
+                        .await?;
                     match nanocode_agent_core::Agent::persist_created(deferred.build()).await {
                         Ok((agent, events)) => {
                             host.initial_notice_committed(&agent, text);

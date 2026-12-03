@@ -907,13 +907,14 @@ impl HistoryMessage {
         mut message: Message,
         record: EncodedPayload,
         indexed: bool,
-    ) -> (Self, MessageView<'static>, Vec<Value>) {
+    ) -> (Self, MessageView<'static>, Vec<ToolInput>) {
         if crate::sim::mutated(crate::sim::Mutation::ResponseTypedKept) {
             let recorded = Self::recorded(message, record);
             let view = recorded.view();
             let inputs = tool_inputs(&view);
             return (recorded, view, inputs);
         }
+        let mut recorded = recorded_inputs(&record, &message).into_iter();
         assert!(
             record.json().is_ok(),
             "a recorded message keeps its owner bytes"
@@ -943,13 +944,14 @@ impl HistoryMessage {
                     drop(std::mem::take(signature));
                 }
                 ContentBlock::RedactedThinking { data, .. } => drop(std::mem::take(data)),
-                ContentBlock::ToolUse { input, .. } => inputs.push(
-                    if crate::sim::mutated(crate::sim::Mutation::ToolInputKept) {
+                ContentBlock::ToolUse { input, .. } => inputs.push(ToolInput {
+                    value: if crate::sim::mutated(crate::sim::Mutation::ToolInputKept) {
                         input.clone()
                     } else {
                         std::mem::take(input)
                     },
-                ),
+                    recorded: recorded.next().flatten(),
+                }),
                 _ => {}
             }
         }
@@ -965,12 +967,92 @@ impl HistoryMessage {
     }
 }
 
-pub(super) fn tool_inputs(view: &MessageView<'_>) -> Vec<Value> {
+/// A tool call's input: its value for the handler, and its bytes within the response record
+/// when the response has one, which the tool step begins with instead of a second encoding.
+pub(super) struct ToolInput {
+    pub(super) value: Value,
+    pub(super) recorded: Option<nanocode_sync::SharedStr>,
+}
+
+pub(super) fn tool_inputs(view: &MessageView<'_>) -> Vec<ToolInput> {
     view.content
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::ToolUse { input, .. } => Some(input.clone()),
+            ContentBlock::ToolUse { input, .. } => Some(ToolInput {
+                value: input.clone(),
+                recorded: None,
+            }),
             _ => None,
+        })
+        .collect()
+}
+
+/// Below this many record bytes a tool step encodes its input again rather than scanning the
+/// record for it: the copy is smaller than the scan is worth.
+const SHARED_INPUT_RECORD: usize = 64 * 1024;
+
+/// Where each tool use's input lies in its message's record, one entry per tool use in order.
+/// The record is the message's own encoding, so those bytes are the input's encoding, and a
+/// tool step that begins with them holds no second copy of a large input.
+fn recorded_inputs(
+    record: &EncodedPayload,
+    message: &Message,
+) -> Vec<Option<nanocode_sync::SharedStr>> {
+    #[derive(Deserialize)]
+    struct Recorded<'a> {
+        #[serde(borrow)]
+        content: Vec<Block<'a>>,
+    }
+    #[derive(Deserialize)]
+    struct Block<'a> {
+        #[serde(rename = "type", borrow)]
+        kind: std::borrow::Cow<'a, str>,
+        #[serde(default, borrow)]
+        id: Option<std::borrow::Cow<'a, str>>,
+        #[serde(default, borrow)]
+        input: Option<&'a serde_json::value::RawValue>,
+    }
+    let uses = message
+        .content
+        .iter()
+        .filter(|block| matches!(block, ContentBlock::ToolUse { .. }))
+        .count();
+    let none = || vec![None; uses];
+    if uses == 0 || crate::sim::mutated(crate::sim::Mutation::ToolInputCopied) {
+        return none();
+    }
+    let Ok(shared) = record.shared() else {
+        return none();
+    };
+    if shared.len() < SHARED_INPUT_RECORD {
+        return none();
+    }
+    let json = shared.as_str();
+    let Ok(parsed) = serde_json::from_str::<Recorded<'_>>(json) else {
+        return none();
+    };
+    if parsed.content.len() != message.content.len() {
+        return none();
+    }
+    let base = json.as_ptr() as usize;
+    let offset = shared.range().start;
+    message
+        .content
+        .iter()
+        .zip(&parsed.content)
+        .filter_map(|(block, parsed)| {
+            let ContentBlock::ToolUse { id, .. } = block else {
+                return None;
+            };
+            let same = parsed.kind == "tool_use" && parsed.id.as_deref() == Some(id.as_str());
+            Some(parsed.input.filter(|_| same).and_then(|input| {
+                let input = input.get();
+                let start = offset + (input.as_ptr() as usize - base);
+                nanocode_sync::SharedStr::slice(
+                    Arc::clone(shared.owner()),
+                    start..start + input.len(),
+                )
+            }))
         })
         .collect()
 }
@@ -1302,7 +1384,10 @@ impl AdmittedIds {
     }
 
     pub(super) fn before(&self, end: usize) -> impl Iterator<Item = &Arc<str>> {
-        assert!(end <= self.order.len(), "a mark never passes the admitted ids");
+        assert!(
+            end <= self.order.len(),
+            "a mark never passes the admitted ids"
+        );
         (0..end).map(|at| &self.order[at])
     }
 
