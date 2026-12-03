@@ -3087,27 +3087,14 @@ fn measured(fold: &Fold, keep: u64, keep_fact: u64) -> Result<usize, StoreError>
     Ok(bytes)
 }
 
-pub fn rows(stored: &[(u64, String)]) -> Result<Vec<Row>, StoreError> {
-    let mut decoded = Vec::new();
-    each_row(stored.to_vec(), &mut History::default(), |row| {
-        decoded.push(row);
-        Ok(true)
-    })?;
-    Ok(decoded)
-}
-
-struct Logical {
-    bytes: usize,
-    seq: u64,
-    text: String,
-}
+pub use crate::reader::rows;
 
 fn each_row(
     stored: Vec<(u64, String)>,
     history: &mut History,
     take: impl FnMut(Row) -> Result<bool, StoreError>,
 ) -> Result<bool, StoreError> {
-    each_row_with(stored, history, None, take)
+    crate::reader::each_row(stored, history, take)
 }
 
 fn each_row_with(
@@ -3116,6 +3103,7 @@ fn each_row_with(
     mut plains: Option<&mut Plains>,
     mut take: impl FnMut(Row) -> Result<bool, StoreError>,
 ) -> Result<bool, StoreError> {
+    use crate::reader::Logical;
     let mut pending: Option<Logical> = None;
     for (seq, body) in stored {
         let mut chars = body.chars();
@@ -3162,42 +3150,14 @@ fn job_site(site: &std::panic::Location<'_>) -> String {
     format!("{name}:{}", site.line())
 }
 
-fn timed() -> bool {
-    nanocode_trace::enabled!(target: "nc_metrics", nanocode_trace::Level::INFO)
-}
-
-fn decoded(tag: char, started: nanocode_platform::Instant, bytes: usize) {
-    let micros = u64::try_from(
-        nanocode_platform::now()
-            .saturating_duration_since(started)
-            .as_micros(),
-    )
-    .unwrap_or(u64::MAX);
-    let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
-    if tag == LINKED {
-        nanocode_trace::event!(target: "nc_metrics", nanocode_trace::Level::INFO, {
-            histogram.nc.turnlog.decode_linked_micros = micros,
-            monotonic_counter.nc.turnlog.decoded_linked_bytes = bytes
-        });
-    } else if tag == SECTION {
-        nanocode_trace::event!(target: "nc_metrics", nanocode_trace::Level::INFO, {
-            histogram.nc.turnlog.decode_section_micros = micros,
-            monotonic_counter.nc.turnlog.decoded_section_bytes = bytes
-        });
-    } else {
-        nanocode_trace::event!(target: "nc_metrics", nanocode_trace::Level::INFO, {
-            histogram.nc.turnlog.decode_records_micros = micros,
-            monotonic_counter.nc.turnlog.decoded_records_bytes = bytes
-        });
-    }
-}
+use crate::reader::{decoded, timed};
 
 fn decode_row(
-    logical: Logical,
+    logical: crate::reader::Logical,
     history: &mut History,
     plains: Option<&mut Plains>,
 ) -> Result<Row, StoreError> {
-    let Logical { bytes, seq, text } = logical;
+    let crate::reader::Logical { bytes, seq, text } = logical;
     let formats::Opened { stamp, tag, body } = formats::open(seq, &text)?;
     let snapshot = tag == SNAPSHOT;
     let section = tag == SECTION || tag == LINKED;
