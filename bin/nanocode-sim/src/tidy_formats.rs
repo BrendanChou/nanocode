@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, path::Path};
 
 use nanocode_digest::blake3;
-use nanocode_durability_core::{EncodedPayload, JournalState, Tail, Transition};
+use nanocode_durability_core::{EncodedPayload, JournalState, Transition};
 use nanocode_turnlog::{Format, Formats, Layout, Release};
 
 pub const FORMATS: &str = "bin/nanocode-sim/formats.txt";
@@ -15,6 +15,8 @@ const DEFAULT: &str = "default";
 const ROW_FORMAT: &str = "row_format";
 const DURABILITY_STATE: &str = "durability_state";
 const ROW_TAIL: &str = "row_tail";
+pub const ROW_TAIL_COLUMN: u8 = 1;
+const ROW_TAIL_RELEASE: &str = "build-b9cf33f";
 const WRITTEN: &str = "written";
 const UNWRITTEN: &str = "unwritten";
 const PROBE: &str = "probe";
@@ -181,9 +183,10 @@ fn readers(root: &Path, text: &mut String) -> std::io::Result<()> {
     for (format, release) in JournalState::state_formats() {
         text.push_str(&format!("{DURABILITY_STATE} {format} {}\n", state(release)));
     }
-    for (format, release) in Tail::releases() {
-        text.push_str(&format!("{ROW_TAIL} {format} {}\n", state(release)));
-    }
+    text.push_str(&format!(
+        "{ROW_TAIL} {ROW_TAIL_COLUMN} {}\n",
+        state(Some(ROW_TAIL_RELEASE))
+    ));
     for (format, release) in nanocode::claude::formats::releases() {
         text.push_str(&format!(
             "{} {format} {}\n",
@@ -253,10 +256,7 @@ fn defaults(root: &Path, text: &mut String) -> std::io::Result<()> {
     }
     let state = durability_default().map_err(invalid)?;
     text.push_str(&format!("{DEFAULT} {DURABILITY_STATE} {state}\n"));
-    text.push_str(&format!(
-        "{DEFAULT} {ROW_TAIL} {}\n",
-        Tail::writable().format()
-    ));
+    text.push_str(&format!("{DEFAULT} {ROW_TAIL} {ROW_TAIL_COLUMN}\n"));
     text.push_str(&format!(
         "{DEFAULT} {} {}\n",
         nanocode::claude::formats::FAMILY,

@@ -11,7 +11,6 @@ use crate::rng::{FNV_OFFSET, Rng, fnv};
 mod chains;
 mod purge;
 mod rows_copy;
-mod rows_share;
 pub(crate) mod rows_tail;
 
 const STATES: usize = 3;
@@ -57,19 +56,11 @@ pub enum DurableMutation {
     CopyDropsLegacy,
     DropSkipsCopyCheck,
     CopyStateUnnamed,
-    TailRewritten,
-    LoadSkipsTail,
-    FoldDropsTail,
-    FoldSkipsBound,
-    FoldEverySweep,
-    ShareDuplicates,
-    SweepDropsShared,
     EvictsWritten,
-    FoldReloads,
 }
 
 impl DurableMutation {
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 16] = [
         Self::None,
         Self::WriteSkipsFence,
         Self::ClaimStealsLive,
@@ -85,15 +76,7 @@ impl DurableMutation {
         Self::CopyDropsLegacy,
         Self::DropSkipsCopyCheck,
         Self::CopyStateUnnamed,
-        Self::TailRewritten,
-        Self::LoadSkipsTail,
-        Self::FoldDropsTail,
-        Self::FoldSkipsBound,
-        Self::FoldEverySweep,
-        Self::ShareDuplicates,
-        Self::SweepDropsShared,
         Self::EvictsWritten,
-        Self::FoldReloads,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -119,15 +102,7 @@ impl DurableMutation {
             Self::CopyDropsLegacy => "copy_drops_legacy",
             Self::DropSkipsCopyCheck => "drop_skips_copy_check",
             Self::CopyStateUnnamed => "copy_state_unnamed",
-            Self::TailRewritten => "tail_rewritten",
-            Self::LoadSkipsTail => "load_skips_tail",
-            Self::FoldDropsTail => "fold_drops_tail",
-            Self::FoldSkipsBound => "fold_skips_bound",
-            Self::FoldEverySweep => "fold_every_sweep",
-            Self::ShareDuplicates => "share_duplicates",
-            Self::SweepDropsShared => "sweep_drops_shared",
             Self::EvictsWritten => "evicts_written",
-            Self::FoldReloads => "fold_reloads",
         }
     }
 
@@ -1164,11 +1139,6 @@ fn run_seed(seed: u64, mutation: DurableMutation) -> Outcome {
     }
     if world.wrong.is_none()
         && let Err(wrong) = rows_tail::run(seed, mutation)
-    {
-        world.wrong = Some(wrong);
-    }
-    if world.wrong.is_none()
-        && let Err(wrong) = rows_share::run(seed, mutation)
     {
         world.wrong = Some(wrong);
     }

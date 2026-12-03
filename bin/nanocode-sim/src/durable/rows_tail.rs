@@ -8,8 +8,8 @@ use std::{
 };
 
 use nanocode_durability_core::{
-    COLD_TAIL_ROWS, OwnerId, OwnerToken, RowStore, Sql, SqlDialect, SqlRow, SqlStatement,
-    StateStore, StoreError, StoreFuture, StoreRecord, Tail,
+    OwnerId, OwnerToken, RowStore, Sql, SqlDialect, SqlRow, SqlStatement, StateStore, StoreError,
+    StoreFuture, StoreRecord,
     sim::{self as durability_sim, Mutation as DurabilityRule},
 };
 use nanocode_sync::{Atom, block_on};
@@ -27,7 +27,6 @@ const COMMIT_PPM: u64 = 700_000;
 const SWITCH_PPM: u64 = 40_000;
 const COMPACT_PPM: u64 = 300_000;
 const BOUNDED_PPM: u64 = 500_000;
-const ROWS_PPM: u64 = 800_000;
 const FAIL_PPM: u64 = 100_000;
 const RETRIES_MAX: u64 = 64;
 const COLD_CALLS_MAX: u64 = 2;
@@ -36,12 +35,6 @@ const LISTINGS: [&str; 2] = [
     "SELECT CAST(page AS TEXT), CASE WHEN page IN",
     "SELECT id, CAST(page AS TEXT), keys FROM state_pages",
 ];
-const TAIL_PAGES: u64 = (i64::MAX as u64 >> 1) + 1;
-pub(super) const SHARED_PAGE: u64 = i64::MAX as u64;
-const LONG_PPM: u64 = 750_000;
-const LONG_EXTRA_MAX: u64 = 96;
-const LONG_COMPACT_PPM: u64 = 20_000;
-const LONG_COLD_PPM: u64 = 4_000;
 
 #[derive(Clone, Default)]
 pub(crate) struct Head {
@@ -60,19 +53,9 @@ pub(crate) struct Tables {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Effect {
-    inserted: u64,
-    deleted: u64,
-    tail_changed: bool,
-    pages_changed: bool,
-}
-
-#[derive(Clone, Copy, Default)]
 struct Ledger {
     appended: u64,
     folded: u64,
-    folds: u64,
-    fold_rows: u64,
 }
 
 pub(crate) struct TailHost {
@@ -80,7 +63,6 @@ pub(crate) struct TailHost {
     rng: Atom<Rng>,
     calls: AtomicU64,
     listed: AtomicU64,
-    effect: Atom<Effect>,
     ledger: Atom<Ledger>,
 }
 
@@ -102,14 +84,6 @@ fn owned(head: &Head, statement: &SqlStatement<'_>, owner: usize, fence: usize) 
     head.owner == param(statement, owner) && head.fence == number(statement, fence)
 }
 
-fn compacting(head: Option<&Head>, statement: &SqlStatement<'_>) -> bool {
-    head.is_some_and(|head| {
-        owned(head, statement, 3, 4)
-            && head.revision == number(statement, 1)
-            && head.pages == number(statement, 2)
-    })
-}
-
 impl TailHost {
     pub(crate) fn new(seed: u64, name: &str) -> Arc<Self> {
         Arc::new(Self {
@@ -117,7 +91,6 @@ impl TailHost {
             rng: Atom::new(Rng::derive(seed, name)),
             calls: AtomicU64::new(0),
             listed: AtomicU64::new(0),
-            effect: Atom::new(Effect::default()),
             ledger: Atom::new(Ledger::default()),
         })
     }
@@ -131,12 +104,10 @@ impl TailHost {
             return Err(StoreError::Busy);
         }
         let mut tables = self.tables.get().as_ref().clone();
-        let before = tables.heads.get(STATE).cloned().unwrap_or_default();
-        let mut effect = Effect::default();
         let mut ledger = *self.ledger.get();
         let mut results = Vec::with_capacity(statements.len());
         for statement in statements {
-            let rows = Self::statement(&mut tables, statement, &mut effect, &mut ledger)?;
+            let rows = Self::statement(&mut tables, statement, &mut ledger)?;
             if LISTINGS
                 .iter()
                 .any(|listing| statement.sql.starts_with(listing))
@@ -146,10 +117,6 @@ impl TailHost {
             results.push(rows);
         }
         if writes {
-            let after = tables.heads.get(STATE).cloned().unwrap_or_default();
-            effect.tail_changed = before.tail != after.tail;
-            effect.pages_changed = before.pages != after.pages;
-            self.effect.set(effect);
             self.ledger.set(ledger);
         }
         self.tables.set(tables);
@@ -159,7 +126,6 @@ impl TailHost {
     fn statement(
         tables: &mut Tables,
         statement: &SqlStatement<'_>,
-        effect: &mut Effect,
         ledger: &mut Ledger,
     ) -> Result<Vec<SqlRow>, StoreError> {
         let sql = statement.sql;
@@ -206,56 +172,6 @@ impl TailHost {
                 Some(head.pages.to_string()),
             ])]);
         }
-        if sql.starts_with("INSERT INTO state_pages (id, page, keys, body) SELECT shared.key") {
-            let Some(head) = tables.heads.get(&id) else {
-                return Ok(Vec::new());
-            };
-            if !owned(head, statement, 1, 2) || head.revision != number(statement, 3) {
-                return Ok(Vec::new());
-            }
-            let page = number(statement, 4);
-            let shared: Vec<serde_json::Value> =
-                serde_json::from_str(param(statement, 5)).expect("shared records are JSON");
-            for record in shared {
-                let key = record["key"].as_str().expect("a shared record has a key").to_owned();
-                let body = record["body"].as_str().expect("a shared record has a body");
-                match tables.pages.get_mut(&(key.clone(), page)) {
-                    Some((refs, _)) => {
-                        let counted: u64 = refs.parse().expect("a shared record counts its states");
-                        *refs = (counted + 1).to_string();
-                    }
-                    None => {
-                        tables
-                            .pages
-                            .insert((key, page), ("1".to_owned(), body.to_owned()));
-                        effect.inserted += 1;
-                    }
-                }
-            }
-            return Ok(Vec::new());
-        }
-        if sql.starts_with("UPDATE state_pages SET keys")
-            || sql.starts_with("DELETE FROM state_pages WHERE page =")
-        {
-            if !compacting(tables.heads.get(&id), statement) {
-                return Ok(Vec::new());
-            }
-            let page = number(statement, 5);
-            let dropped: Vec<String> =
-                serde_json::from_str(param(statement, 6)).expect("unshared keys are JSON");
-            for key in dropped {
-                let at = (key, page);
-                if sql.starts_with("UPDATE") {
-                    if let Some((refs, _)) = tables.pages.get_mut(&at) {
-                        let counted: i64 = refs.parse().expect("a shared record counts its states");
-                        *refs = (counted - 1).to_string();
-                    }
-                } else if tables.pages.get(&at).is_some_and(|(refs, _)| refs == "0") {
-                    tables.pages.remove(&at);
-                }
-            }
-            return Ok(Vec::new());
-        }
         if let Some(rest) = sql.strip_prefix(PAGE_SELECT) {
             let Some(head) = tables.heads.get(&id).cloned() else {
                 return Ok(Vec::new());
@@ -269,12 +185,6 @@ impl TailHost {
                     return Ok(Vec::new());
                 }
                 (head.pages, param(statement, 4), param(statement, 5))
-            } else if rest.starts_with("CAST($5") {
-                if !owned(&head, statement, 1, 2) || head.revision != number(statement, 3) {
-                    return Ok(Vec::new());
-                }
-                ledger.appended += param(statement, 6).len() as u64;
-                (number(statement, 4), param(statement, 5), param(statement, 6))
             } else if rest.starts_with("CAST($4") {
                 if !owned(&head, statement, 6, 7)
                     || head.revision != number(statement, 1)
@@ -295,7 +205,6 @@ impl TailHost {
             tables
                 .pages
                 .insert((id, page), (keys.to_owned(), body.to_owned()));
-            effect.inserted += 1;
             return Ok(Vec::new());
         }
         if sql.starts_with("DELETE FROM state_pages WHERE id = $1::text AND ") {
@@ -308,28 +217,7 @@ impl TailHost {
             {
                 return Ok(Vec::new());
             }
-            let listed: Option<Vec<String>> = sql
-                .contains("page IN")
-                .then(|| serde_json::from_str(param(statement, 5)).expect("a page list is JSON"));
-            let doomed: Vec<(String, u64)> = tables
-                .pages
-                .keys()
-                .filter(|(state, page)| {
-                    *state == id
-                        && listed
-                            .as_ref()
-                            .is_none_or(|listed| listed.contains(&page.to_string()))
-                })
-                .cloned()
-                .collect();
-            if listed.is_some() && !doomed.is_empty() {
-                ledger.folds += 1;
-                ledger.fold_rows += doomed.len() as u64;
-            }
-            for key in doomed {
-                tables.pages.remove(&key);
-                effect.deleted += 1;
-            }
+            tables.pages.retain(|(state, _), _| *state != id);
             return Ok(Vec::new());
         }
         if sql.starts_with("UPDATE state_rows SET swept = revision")
@@ -405,7 +293,6 @@ impl TailHost {
             return Ok(tables
                 .pages
                 .iter()
-                .filter(|((_, page), _)| *page < SHARED_PAGE)
                 .map(|((id, page), (keys, _))| {
                     row(vec![Some(id.clone()), Some(page.to_string()), Some(keys.clone())])
                 })
@@ -426,13 +313,7 @@ impl TailHost {
                 .collect());
         }
         if sql.starts_with("SELECT CAST(page AS TEXT), keys, CASE WHEN substr(body") {
-            let first = if sql.contains("AND page >= CAST($2") {
-                number(statement, 1)
-            } else {
-                u64::MIN
-            };
             return Ok(pages
-                .filter(|((_, page), _)| *page >= first)
                 .map(|((_, page), (keys, body))| {
                     row(vec![Some(page.to_string()), Some(keys.clone()), Some(body.clone())])
                 })
@@ -472,50 +353,34 @@ impl Sql for TailHost {
 
 const fn rule(mutation: DurableMutation) -> DurabilityRule {
     match mutation {
-        DurableMutation::TailRewritten => DurabilityRule::RowsTailRewritten,
-        DurableMutation::LoadSkipsTail => DurabilityRule::RowsLoadSkipsTail,
-        DurableMutation::FoldDropsTail => DurabilityRule::RowsFoldDropsTail,
-        DurableMutation::FoldSkipsBound => DurabilityRule::RowsFoldSkipsBound,
-        DurableMutation::FoldEverySweep => DurabilityRule::RowsFoldEverySweep,
         DurableMutation::EvictsWritten => DurabilityRule::RowsEvictsWritten,
-        DurableMutation::FoldReloads => DurabilityRule::RowsFoldReloads,
         _ => DurabilityRule::None,
     }
 }
 
 struct Writer {
     store: RowStore<TailHost>,
-    tail: Tail,
     owner: OwnerToken,
     revision: u64,
     warm: bool,
 }
 
-fn store(host: &Arc<TailHost>, rng: &mut Rng, tail: Tail) -> Result<RowStore<TailHost>, String> {
+fn store(host: &Arc<TailHost>, rng: &mut Rng) -> RowStore<TailHost> {
     let store = RowStore::shared(Arc::clone(host)).migrated();
-    let store = if rng.chance(BOUNDED_PPM) {
+    if rng.chance(BOUNDED_PPM) {
         store.bounded(rng.range(1, RECORDS_MAX * STEPS_MAX) as usize)
     } else {
         store
-    };
-    store
-        .tail(tail)
-        .map_err(|error| format!("a released row tail format is refused: {error}"))
+    }
 }
 
-fn writer(
-    host: &Arc<TailHost>,
-    rng: &mut Rng,
-    tail: Tail,
-    name: usize,
-) -> Result<Writer, String> {
-    let mut store = store(host, rng, tail)?;
+fn writer(host: &Arc<TailHost>, rng: &mut Rng, name: usize) -> Result<Writer, String> {
+    let mut store = store(host, rng);
     for _ in 0..RETRIES_MAX {
         match block_on(store.acquire(STATE, OwnerId::from(format!("writer-{name}")))) {
             Ok(owned) => {
                 return Ok(Writer {
                     store,
-                    tail,
                     owner: owned.owner,
                     revision: owned.state.revision,
                     warm: false,
@@ -526,31 +391,6 @@ fn writer(
         }
     }
     Err("acquiring the tail state stayed busy".to_owned())
-}
-
-fn tail_rows(host: &TailHost) -> usize {
-    host.tables
-        .get()
-        .pages
-        .range((STATE.to_owned(), TAIL_PAGES)..=(STATE.to_owned(), u64::MAX))
-        .count()
-}
-
-fn bounded(host: &TailHost, when: &str) -> Result<(), String> {
-    let rows = tail_rows(host);
-    if rows > COLD_TAIL_ROWS {
-        return Err(format!(
-            "a cold load {when} replays {rows} tail rows, more than {COLD_TAIL_ROWS}"
-        ));
-    }
-    let ledger = *host.ledger.get();
-    if ledger.folds * COLD_TAIL_ROWS as u64 > ledger.fold_rows {
-        return Err(format!(
-            "{} folds {when} took only {} tail rows, where each fold waits for {COLD_TAIL_ROWS}",
-            ledger.folds, ledger.fold_rows
-        ));
-    }
-    Ok(())
 }
 
 fn reads(
@@ -570,9 +410,6 @@ fn reads(
             Err(StoreError::Busy) => continue,
             Err(error) => return Err(format!("reading every record {when} failed: {error}")),
         };
-        if cold {
-            bounded(host, when)?;
-        }
         if cold && used > COLD_CALLS_MAX {
             return Err(format!(
                 "a cold load of {} records {when} took {used} round trips, not at most {COLD_CALLS_MAX}",
@@ -599,7 +436,6 @@ fn committed(
     for _ in 0..RETRIES_MAX {
         let calls = host.calls.load(Ordering::Relaxed);
         let listed = host.listed.load(Ordering::Relaxed);
-        let folds = host.ledger.get().folds;
         match block_on(writer.store.replace(
             STATE,
             &writer.owner,
@@ -611,30 +447,16 @@ fn committed(
                 writer.revision = revision;
                 let calls = host.calls.load(Ordering::Relaxed) - calls;
                 let listed = host.listed.load(Ordering::Relaxed) - listed;
-                let folded = host.ledger.get().folds != folds;
-                if writer.warm && (listed > 0 || (!folded && calls != 1)) {
+                if writer.warm && (listed > 0 || calls != 1) {
                     return Err(format!(
-                        "an append to a warm writer took {calls} round trips and read {listed} listed pages (folded {folded}), where it reads none and takes one round trip unless it folds"
+                        "an append to a warm writer took {calls} round trips and read {listed} listed pages, where it reads none and takes one round trip"
                     ));
                 }
                 writer.warm = true;
-                let effect = *host.effect.get();
-                let fresh = records.iter().any(|record| !model.contains_key(&record.key));
                 for record in records {
                     model
                         .entry(record.key.clone())
                         .or_insert_with(|| record.value.to_string());
-                }
-                if writer.tail == Tail::Rows
-                    && (effect.tail_changed
-                        || effect.pages_changed
-                        || effect.inserted != u64::from(fresh)
-                        || effect.deleted > 0)
-                {
-                    return Err(format!(
-                        "a row tail append wrote {} rows, deleted {}, changed the tail {} and the page count {}, where it writes one row and a head update that keeps both",
-                        effect.inserted, effect.deleted, effect.tail_changed, effect.pages_changed
-                    ));
                 }
                 return Ok(());
             }
@@ -655,7 +477,6 @@ fn compacted(writer: &mut Writer, host: &TailHost) -> Result<(), String> {
         Ok(_) | Err(StoreError::Busy) => {}
         Err(error) => return Err(format!("compacting the tail state failed: {error}")),
     }
-    bounded(host, "after a compaction")?;
     let ledger = *host.ledger.get();
     if ledger.folded > ledger.appended {
         return Err(format!(
@@ -669,25 +490,15 @@ fn compacted(writer: &mut Writer, host: &TailHost) -> Result<(), String> {
 pub(super) fn run(seed: u64, mutation: DurableMutation) -> Result<(), String> {
     let mut rng = Rng::derive(seed, "durable-rows-tail");
     let host = TailHost::new(seed, "durable-rows-tail-host");
-    durability_sim::release_tail_rows(true);
     durability_sim::mutate(rule(mutation));
     let checked = steps(&mut rng, &host);
     durability_sim::mutate(DurabilityRule::None);
-    durability_sim::release_tail_rows(false);
     checked
 }
 
 fn steps(rng: &mut Rng, host: &Arc<TailHost>) -> Result<(), String> {
-    let pick = |rng: &mut Rng| {
-        if rng.chance(ROWS_PPM) {
-            Tail::Rows
-        } else {
-            Tail::Column
-        }
-    };
     let mut writers = 0;
-    let tail = pick(rng);
-    let mut current = writer(host, rng, tail, writers)?;
+    let mut current = writer(host, rng, writers)?;
     let mut model: BTreeMap<String, String> = BTreeMap::new();
     let mut next = 0_u64;
     for _ in 0..rng.range(1, STEPS_MAX + 1) {
@@ -710,40 +521,17 @@ fn steps(rng: &mut Rng, host: &Arc<TailHost>) -> Result<(), String> {
             committed(&mut current, host, &mut model, &records)?;
         } else if rng.chance(SWITCH_PPM) {
             writers += 1;
-            let tail = pick(rng);
-            current = writer(host, rng, tail, writers)?;
+            current = writer(host, rng, writers)?;
         } else if rng.chance(COMPACT_PPM) {
             compacted(&mut current, host)?;
             reads(&mut current.store, host, &model, false, "after a compaction")?;
         } else {
-            let mut cold = store(host, rng, Tail::Column)?;
+            let mut cold = store(host, rng);
             reads(&mut cold, host, &model, true, "on a cold load")?;
         }
     }
-    if rng.chance(LONG_PPM) {
-        writers += 1;
-        current = writer(host, rng, Tail::Rows, writers)?;
-        let appends = COLD_TAIL_ROWS as u64 + rng.range(1, LONG_EXTRA_MAX + 1);
-        for _ in 0..appends {
-            next += 1;
-            let record = StoreRecord {
-                key: format!("key-{next}"),
-                value: next.to_string().into(),
-            };
-            committed(&mut current, host, &mut model, &[record])?;
-            if rng.chance(LONG_COMPACT_PPM) {
-                compacted(&mut current, host)?;
-            }
-            if rng.chance(LONG_COLD_PPM) {
-                let mut cold = store(host, rng, Tail::Column)?;
-                reads(&mut cold, host, &model, true, "on a cold load after many appends")?;
-            }
-        }
-        let mut cold = store(host, rng, Tail::Column)?;
-        reads(&mut cold, host, &model, true, "on a cold load after many appends")?;
-    }
     compacted(&mut current, host)?;
-    let mut cold = store(host, rng, Tail::Column)?;
+    let mut cold = store(host, rng);
     reads(&mut cold, host, &model, true, "on a cold load after the last compaction")?;
     reads(&mut current.store, host, &model, false, "from the writer")
 }

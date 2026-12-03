@@ -2,13 +2,16 @@ use std::sync::Arc;
 
 use nanocode_digest::blake3;
 use nanocode_durability_core::{
-    OwnerId, OwnerToken, RowStore, StateStore, StoreError, StoreRecord, Tail,
+    OwnerId, OwnerToken, RowStore, StateStore, StoreError, StoreRecord,
 };
 use nanocode_sync::block_on;
 use serde::{Deserialize, Serialize};
 
 use super::{Family, filler};
-use crate::durable::rows_tail::{Head, Tables, TailHost};
+use crate::{
+    durable::rows_tail::{Head, Tables, TailHost},
+    tidy_formats::ROW_TAIL_COLUMN,
+};
 
 pub(super) const FAMILY: Family = Family {
     name: "row_tail",
@@ -52,18 +55,7 @@ struct Fixture {
 }
 
 fn versions() -> Vec<String> {
-    Tail::releases()
-        .into_iter()
-        .filter(|(_, release)| release.is_some())
-        .map(|(format, _)| format.to_string())
-        .collect()
-}
-
-fn tail(version: &str) -> Result<Tail, String> {
-    [Tail::Column, Tail::Rows, Tail::Shared]
-        .into_iter()
-        .find(|tail| tail.format().to_string() == version)
-        .ok_or_else(|| format!("no row tail format {version}"))
+    vec![ROW_TAIL_COLUMN.to_string()]
 }
 
 fn failed(error: impl std::fmt::Display) -> String {
@@ -100,13 +92,11 @@ fn records(number: u64) -> Vec<StoreRecord> {
         .collect()
 }
 
-fn written(tail: Tail) -> Result<Fixture, String> {
+fn written() -> Result<Fixture, String> {
     let host = TailHost::new(0, "golden row_tail");
     let mut store = RowStore::shared(Arc::clone(&host))
         .migrated()
-        .bounded(BOUND)
-        .tail(tail)
-        .map_err(failed)?;
+        .bounded(BOUND);
     let owned = retried("acquire", || {
         block_on(store.acquire(STATE, OwnerId::from("golden-writer".to_owned())))
     })?;
@@ -153,7 +143,10 @@ fn written(tail: Tail) -> Result<Fixture, String> {
 }
 
 fn write(version: &str) -> Result<Vec<u8>, String> {
-    let fixture = written(tail(version)?)?;
+    if version != ROW_TAIL_COLUMN.to_string() {
+        return Err(format!("no row tail format {version}"));
+    }
+    let fixture = written()?;
     let mut bytes = serde_json::to_vec_pretty(&fixture).map_err(failed)?;
     bytes.push(b'\n');
     Ok(bytes)

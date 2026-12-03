@@ -8,7 +8,7 @@ use std::{collections::BTreeSet, ops::Range, path::Path, process::ExitCode, sync
 use nanocode::claude::sim as claude_sim;
 use nanocode_digest::blake3;
 use nanocode_durability_core::{
-    EncodedPayload, JournalState, StoreError, Tail, Transition, sim as durability_sim,
+    EncodedPayload, JournalState, StoreError, Transition, sim as durability_sim,
 };
 use nanocode_sync::block_on;
 use nanocode_turnlog::{
@@ -63,7 +63,6 @@ pub enum FormatsMutation {
     RespondedUnsnapshotted,
     SealUnverified,
     PartsSnapshotted,
-    RowTailUnreleasedDefault,
     ClaudeFormatUnreleasedDefault,
     SealedInline,
     ProbeSkipsNode,
@@ -83,7 +82,7 @@ pub enum FormatsMutation {
 }
 
 impl FormatsMutation {
-    const ALL: [Self; 26] = [
+    const ALL: [Self; 25] = [
         Self::None,
         Self::WritesUnreleasedFormat,
         Self::StateFormatUnreleasedDefault,
@@ -93,7 +92,6 @@ impl FormatsMutation {
         Self::RespondedUnsnapshotted,
         Self::SealUnverified,
         Self::PartsSnapshotted,
-        Self::RowTailUnreleasedDefault,
         Self::ClaudeFormatUnreleasedDefault,
         Self::SealedInline,
         Self::ProbeSkipsNode,
@@ -129,7 +127,6 @@ impl FormatsMutation {
             Self::RespondedUnsnapshotted => "responded_unsnapshotted",
             Self::SealUnverified => "seal_unverified",
             Self::PartsSnapshotted => "parts_snapshotted",
-            Self::RowTailUnreleasedDefault => "row_tail_unreleased_default",
             Self::ClaudeFormatUnreleasedDefault => "claude_format_unreleased_default",
             Self::SealedInline => "sealed_inline",
             Self::ProbeSkipsNode => "probe_skips_node",
@@ -162,7 +159,6 @@ impl FormatsMutation {
             Self::None
             | Self::StateFormatUnreleasedDefault
             | Self::DefaultReadOnlyFormat
-            | Self::RowTailUnreleasedDefault
             | Self::ClaudeFormatUnreleasedDefault
             | Self::SealedInline
             | Self::ProbeSkipsNode
@@ -199,7 +195,6 @@ impl FormatsMutation {
             | Self::RespondedUnsnapshotted
             | Self::SealUnverified
             | Self::PartsSnapshotted
-            | Self::RowTailUnreleasedDefault
             | Self::ClaudeFormatUnreleasedDefault
             | Self::SealedInline
             | Self::ProbeSkipsNode
@@ -237,7 +232,6 @@ impl FormatsMutation {
             Self::StateFormatUnreleasedDefault => {
                 durability_sim::Mutation::StateFormatUnreleasedDefault
             }
-            Self::RowTailUnreleasedDefault => durability_sim::Mutation::RowsTailUnreleasedDefault,
             Self::SealedInline => durability_sim::Mutation::SealedInline,
             Self::ProbeSkipsNode => durability_sim::Mutation::ProbeSkipsNode,
             Self::SpineOneByOne => durability_sim::Mutation::SpineOneByOne,
@@ -667,19 +661,6 @@ fn defaults_gate(root: &Path, gate: Gate) -> Result<(), String> {
     Ok(())
 }
 
-fn row_tail() -> Result<(), String> {
-    let written = Tail::writable().format();
-    match Tail::releases()
-        .into_iter()
-        .find(|(format, _)| *format == written)
-    {
-        Some((_, Some(_))) => Ok(()),
-        _ => Err(format!(
-            "formats: the row store writes row tail format {written} by default, which no release reads"
-        )),
-    }
-}
-
 fn opt_ins() -> Result<(), String> {
     let every = Layout::ALL
         .iter()
@@ -975,7 +956,6 @@ fn outcome(seed: u64, mutation: FormatsMutation) -> Outcome {
     let root = tidy::workspace_root();
     let checked = refusals()
         .and_then(|()| opt_ins())
-        .and_then(|()| row_tail())
         .and_then(|()| claude_state(&root))
         .and_then(|()| defaults_gate(&root, mutation.gate()))
         .and_then(|()| corpus(&root, &mut stats))
