@@ -7164,12 +7164,12 @@ impl Writing {
                 }
             };
             writer.state = packed.plain;
-            let runs = if writer.fold.blob_runs() {
-                0
+            let indexed = if writer.fold.blob_runs() {
+                index.bytes + index.run_bytes
             } else {
-                index.run_bytes
+                index.bytes - index.run_bytes
             };
-            let rewrite = index.bytes - runs
+            let rewrite = indexed
                 + usize::try_from(
                     (sections.bytes as u128 * u128::from(sections.rewritten))
                         .checked_div(u128::from(sections.plain))
