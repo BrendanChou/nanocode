@@ -45,6 +45,7 @@ pub enum Mutation {
     RestoredOwnersHeld,
     ResumeEstimatesContext,
     AdmittedBaseKept,
+    AdmittedRunsUnjoined,
     SettledRoundUnreplayed,
     TokensAnchorUnrestored,
     ResumeForgetsUsage,

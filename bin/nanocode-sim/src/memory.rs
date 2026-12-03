@@ -831,6 +831,7 @@ pub enum MemoryMutation {
     DeclineKeepsCommitSize,
     RestoreReadsHistory,
     BlobOwnersSought,
+    AdmittedRunsUnjoined,
     SealedFactsHeld,
     SealedFactsLate,
     EstimatedDeclinesUnmeasured,
@@ -843,7 +844,7 @@ pub enum MemoryMutation {
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 44] = [
+    const ALL: [Self; 45] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -879,6 +880,7 @@ impl MemoryMutation {
         Self::DeclineKeepsCommitSize,
         Self::RestoreReadsHistory,
         Self::BlobOwnersSought,
+        Self::AdmittedRunsUnjoined,
         Self::SealedFactsHeld,
         Self::SealedFactsLate,
         Self::EstimatedDeclinesUnmeasured,
@@ -940,6 +942,7 @@ impl MemoryMutation {
             Self::RestoreReadsHistory => "restore_reads_history",
             Self::FactsUnsealed => "facts_unsealed",
             Self::BlobOwnersSought => "blob_owners_sought",
+            Self::AdmittedRunsUnjoined => "admitted_runs_unjoined",
             Self::SealedFactsHeld => "sealed_facts_held",
             Self::SealedFactsLate => "sealed_facts_late",
         }
@@ -1051,6 +1054,7 @@ impl MemoryMutation {
                     && entry.case.budget.is_some()
             }
             Self::AdmittedBaseKept
+            | Self::AdmittedRunsUnjoined
             | Self::LeavesResident
             | Self::CommittedKeysUnbounded
             | Self::FactsUnsealed => {
@@ -1069,6 +1073,7 @@ impl MemoryMutation {
             Self::FactsResident
                 | Self::FirstTurnRehydrates
                 | Self::AdmittedBaseKept
+                | Self::AdmittedRunsUnjoined
                 | Self::CommittedKeysUnbounded
                 | Self::LeavesResident
                 | Self::FactsUnsealed
@@ -1108,6 +1113,7 @@ impl MemoryMutation {
             | Self::EventPayloadCopied
             | Self::ToolInputKept
             | Self::AdmittedBaseKept
+            | Self::AdmittedRunsUnjoined
             | Self::CommittedKeysUnbounded
             | Self::HeldChainsUncounted
             | Self::LeavesResident
@@ -1164,6 +1170,7 @@ impl MemoryMutation {
             Self::RecordsUnkept => ClaudeMutation::RecordsUnkept,
             Self::RestoredOwnersHeld => ClaudeMutation::RestoredOwnersHeld,
             Self::AdmittedBaseKept => ClaudeMutation::AdmittedBaseKept,
+            Self::AdmittedRunsUnjoined => ClaudeMutation::AdmittedRunsUnjoined,
             Self::KeepTaskOutlivesState => ClaudeMutation::KeepTaskOutlivesState,
             Self::ReadRowsHeld | Self::PlainsUnshared | Self::ChunksCopied => ClaudeMutation::None,
         }
@@ -1206,6 +1213,7 @@ impl MemoryMutation {
             | Self::RecordsUnkept
             | Self::RestoredOwnersHeld
             | Self::AdmittedBaseKept
+            | Self::AdmittedRunsUnjoined
             | Self::CommittedKeysOwned
             | Self::CommittedKeysUnbounded
             | Self::KeepTaskOutlivesState

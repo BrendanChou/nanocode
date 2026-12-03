@@ -1814,18 +1814,104 @@ impl<'de> Deserialize<'de> for CodeRound {
 }
 
 static ADMITTED_EPOCH: AtomicU64 = AtomicU64::new(1);
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+fn admitted_hash(id: &str) -> u64 {
+    id.bytes().fold(FNV_OFFSET, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
+    })
+}
+
+fn narrow(value: usize, what: &str) -> u32 {
+    u32::try_from(value)
+        .unwrap_or_else(|_| panic!("admitted tool ids hold {value} {what}, past u32"))
+}
+
+struct AdmittedRun {
+    text: Box<str>,
+    ends: Box<[u32]>,
+    hashes: Box<[u64]>,
+    slots: Box<[u32]>,
+}
+
+impl AdmittedRun {
+    fn one(id: &str) -> Self {
+        Self {
+            text: id.into(),
+            ends: Box::new([narrow(id.len(), "bytes")]),
+            hashes: Box::new([admitted_hash(id)]),
+            slots: Box::new([0]),
+        }
+    }
+
+    const fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    fn id(&self, at: usize) -> &str {
+        let start = at
+            .checked_sub(1)
+            .map_or(0, |before| self.ends[before] as usize);
+        &self.text[start..self.ends[at] as usize]
+    }
+
+    fn find(&self, id: &str, hash: u64) -> Option<usize> {
+        let from = self.hashes.partition_point(|stored| *stored < hash);
+        self.hashes[from..]
+            .iter()
+            .zip(&self.slots[from..])
+            .take_while(|(stored, _)| **stored == hash)
+            .map(|(_, slot)| *slot as usize)
+            .find(|slot| self.id(*slot) == id)
+    }
+
+    fn joined(older: &Self, newer: &Self) -> Self {
+        let offset = narrow(older.text.len(), "bytes");
+        let shift = narrow(older.len(), "ids");
+        let ends = older
+            .ends
+            .iter()
+            .copied()
+            .chain(newer.ends.iter().map(|end| {
+                end.checked_add(offset)
+                    .expect("admitted tool id bytes fit u32")
+            }))
+            .collect();
+        let mut pairs = older
+            .hashes
+            .iter()
+            .copied()
+            .zip(older.slots.iter().copied())
+            .chain(
+                newer
+                    .hashes
+                    .iter()
+                    .copied()
+                    .zip(newer.slots.iter().map(|slot| slot + shift)),
+            )
+            .collect::<Vec<_>>();
+        pairs.sort_unstable();
+        Self {
+            text: [&*older.text, &*newer.text].concat().into(),
+            ends,
+            hashes: pairs.iter().map(|(hash, _)| *hash).collect(),
+            slots: pairs.iter().map(|(_, slot)| *slot).collect(),
+        }
+    }
+}
 
 pub(super) struct AdmittedIds {
-    order: nanocode_sync::Vector<Arc<str>>,
-    positions: Option<nanocode_sync::Map<Arc<str>, usize>>,
+    runs: Vec<Arc<AdmittedRun>>,
+    len: usize,
     epoch: u64,
 }
 
 impl Default for AdmittedIds {
     fn default() -> Self {
         Self {
-            order: nanocode_sync::Vector::new(),
-            positions: None,
+            runs: Vec::new(),
+            len: 0,
             epoch: ADMITTED_EPOCH.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -1834,8 +1920,8 @@ impl Default for AdmittedIds {
 impl Clone for AdmittedIds {
     fn clone(&self) -> Self {
         Self {
-            order: self.order.clone(),
-            positions: self.positions.clone(),
+            runs: self.runs.clone(),
+            len: self.len,
             epoch: ADMITTED_EPOCH.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -1843,7 +1929,7 @@ impl Clone for AdmittedIds {
 
 impl PartialEq for AdmittedIds {
     fn eq(&self, other: &Self) -> bool {
-        self.order.len() == other.order.len() && self.order.iter().all(|id| other.contains(id))
+        self.len == other.len && self.ids_from(0).all(|id| other.contains(id))
     }
 }
 
@@ -1853,15 +1939,23 @@ impl AdmittedIds {
     }
 
     pub(super) fn position(&self, id: &str) -> Option<usize> {
-        self.positions.as_ref()?.get(id).copied()
+        let hash = admitted_hash(id);
+        let mut first = 0;
+        for run in &self.runs {
+            if let Some(at) = run.find(id, hash) {
+                return Some(first + at);
+            }
+            first += run.len();
+        }
+        None
     }
 
     pub(super) const fn is_empty(&self) -> bool {
-        self.order.is_empty()
+        self.len == 0
     }
 
     pub(super) const fn len(&self) -> usize {
-        self.order.len()
+        self.len
     }
 
     pub(super) const fn epoch(&self) -> u64 {
@@ -1874,33 +1968,43 @@ impl AdmittedIds {
             .flat_map(tool_use_ids)
             .collect::<HashSet<_>>();
         let mut kept = Self::default();
-        kept.extend(
-            self.order
-                .iter()
-                .filter(|id| listed.contains(&***id))
-                .cloned(),
-        );
+        for id in self.ids_from(0).filter(|id| listed.contains(*id)) {
+            kept.insert(id);
+        }
         kept
     }
 
-    pub(super) fn before(&self, end: usize) -> impl Iterator<Item = &Arc<str>> {
-        assert!(
-            end <= self.order.len(),
-            "a mark never passes the admitted ids"
-        );
-        (0..end).map(|at| &self.order[at])
+    fn ids_from(&self, from: usize) -> impl Iterator<Item = &str> {
+        let mut first = 0;
+        self.runs.iter().flat_map(move |run| {
+            let start = first;
+            first += run.len();
+            (from.saturating_sub(start).min(run.len())..run.len()).map(|at| run.id(at))
+        })
     }
 
-    pub(super) fn since(&self, seen: usize) -> impl Iterator<Item = &Arc<str>> {
-        (seen..self.order.len()).map(|at| &self.order[at])
+    pub(super) fn before(&self, end: usize) -> impl Iterator<Item = &str> {
+        assert!(end <= self.len, "a mark never passes the admitted ids");
+        self.ids_from(0).take(end)
     }
 
-    pub(super) fn insert(&mut self, id: Arc<str>) {
-        if !self.contains(&id) {
-            self.positions
-                .get_or_insert_default()
-                .insert(Arc::clone(&id), self.order.len());
-            self.order.push_back(id);
+    pub(super) fn since(&self, seen: usize) -> impl Iterator<Item = &str> {
+        self.ids_from(seen)
+    }
+
+    pub(super) fn insert(&mut self, id: &str) {
+        if self.contains(id) {
+            return;
+        }
+        self.runs.push(Arc::new(AdmittedRun::one(id)));
+        self.len += 1;
+        while let [.., older, newer] = self.runs.as_slice()
+            && older.len() == newer.len()
+            && !crate::sim::mutated(crate::sim::Mutation::AdmittedRunsUnjoined)
+        {
+            let joined = AdmittedRun::joined(older, newer);
+            self.runs.truncate(self.runs.len() - 2);
+            self.runs.push(Arc::new(joined));
         }
     }
 }
@@ -1908,7 +2012,7 @@ impl AdmittedIds {
 impl Extend<String> for AdmittedIds {
     fn extend<I: IntoIterator<Item = String>>(&mut self, ids: I) {
         for id in ids {
-            self.insert(id.into());
+            self.insert(&id);
         }
     }
 }
@@ -1916,23 +2020,26 @@ impl Extend<String> for AdmittedIds {
 impl Extend<Arc<str>> for AdmittedIds {
     fn extend<I: IntoIterator<Item = Arc<str>>>(&mut self, ids: I) {
         for id in ids {
-            self.insert(id);
+            self.insert(&id);
         }
     }
 }
 
 impl IntoIterator for AdmittedIds {
     type Item = Arc<str>;
-    type IntoIter = <nanocode_sync::Vector<Arc<str>> as IntoIterator>::IntoIter;
+    type IntoIter = std::vec::IntoIter<Arc<str>>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.order.into_iter()
+        self.ids_from(0)
+            .map(Arc::from)
+            .collect::<Vec<_>>()
+            .into_iter()
     }
 }
 
 impl Serialize for AdmittedIds {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(&self.order)
+        serializer.collect_seq(self.ids_from(0))
     }
 }
 

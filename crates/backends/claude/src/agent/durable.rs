@@ -2526,7 +2526,6 @@ impl ToolIds {
             let ids = admitted
                 .before(self.mark)
                 .filter(|id| !self.listed.contains_key(*id))
-                .map(|id| &**id)
                 .collect::<BTreeSet<_>>();
             self.base = if ids.is_empty() {
                 BaseRecord::Empty
