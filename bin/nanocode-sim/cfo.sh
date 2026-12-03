@@ -322,6 +322,7 @@ default_table='
 1 canary_steer_carry_gates_compaction_buffered canary:16 --scenario steer_carry --mutation gates_compaction_buffered
 1 canary_steer_carry_gates_native_result_dropped canary:16 --scenario steer_carry --mutation gates_native_result_dropped
 1 canary_steer_carry_gates_native_uses_unreconciled canary:16 --scenario steer_carry --mutation gates_native_uses_unreconciled
+1 canary_steer_carry_gates_tool_table_dropped canary:8 --scenario steer_carry --mutation gates_tool_table_dropped
 1 canary_claude_facts_stale_fold_kept canary:16 --scenario steer_carry --mutation claude_facts_stale_fold_kept
 1 canary_claude_max_tokens_keeps_thinking canary:8 --scenario steer_carry --mutation claude_max_tokens_keeps_thinking
 1 canary_codex_facts_stale_fold_kept canary:16 --scenario steer_carry --mutation codex_facts_stale_fold_kept
@@ -624,6 +625,7 @@ default_table='
 1 canary_formats_writes_unreleased_format canary:8 --scenario formats --mutation writes_unreleased_format
 1 canary_formats_claude_format_unreleased_default canary:8 --scenario formats --mutation claude_format_unreleased_default
 1 canary_formats_migrate_gates_from_ack canary:8 --scenario formats --mutation migrate_gates_from_ack
+1 canary_formats_migrate_tool_table_dropped canary:8 --scenario formats --mutation migrate_tool_table_dropped
 1 canary_formats_default_read_only_format canary:8 --scenario formats --mutation default_read_only_format
 1 canary_formats_opt_in_ignored canary:8 --scenario formats --mutation opt_in_ignored
 1 canary_formats_unwritten_layout_accepted canary:8 --scenario formats --mutation unwritten_layout_accepted

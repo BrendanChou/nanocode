@@ -214,6 +214,9 @@ async fn rendered(
         }
     }
     let extract = ClaudeExtract::new(names);
+    gates
+        .tool_table(&extract)
+        .map_err(|error| format!("{error:?}"))?;
     let Some(facts) = gates
         .read_facts(&extract, tools)
         .await

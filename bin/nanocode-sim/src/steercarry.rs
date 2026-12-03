@@ -121,10 +121,11 @@ pub enum CarryMutation {
     AntigravityFactsStaleFoldKept,
     GatesNativeResultDropped,
     GatesNativeUsesUnreconciled,
+    GatesToolTableDropped,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 53] = [
+    const ALL: [Self; 54] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -178,6 +179,7 @@ impl CarryMutation {
         Self::AntigravityFactsStaleFoldKept,
         Self::GatesNativeResultDropped,
         Self::GatesNativeUsesUnreconciled,
+        Self::GatesToolTableDropped,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -241,6 +243,7 @@ impl CarryMutation {
             Self::AntigravityFactsStaleFoldKept => "antigravity_facts_stale_fold_kept",
             Self::GatesNativeResultDropped => "gates_native_result_dropped",
             Self::GatesNativeUsesUnreconciled => "gates_native_uses_unreconciled",
+            Self::GatesToolTableDropped => "gates_tool_table_dropped",
         }
     }
 
@@ -315,6 +318,7 @@ impl CarryMutation {
             | Self::AntigravityFactsStaleFoldKept
             | Self::GatesNativeResultDropped
             | Self::GatesNativeUsesUnreconciled
+            | Self::GatesToolTableDropped
             | Self::ClaudeMaxTokensKeepsThinking => nanocode_durability::sim::Mutation::None,
         }
     }
@@ -328,6 +332,7 @@ impl CarryMutation {
             Self::GatesNativeUsesUnreconciled => {
                 nanocode_gates::sim::Mutation::NativeUsesUnreconciled
             }
+            Self::GatesToolTableDropped => nanocode_gates::sim::Mutation::ToolTableDropped,
             _ => nanocode_gates::sim::Mutation::None,
         }
     }
@@ -1219,6 +1224,7 @@ async fn carry_turn(
         | CarryMutation::AntigravityFactsStaleFoldKept
         | CarryMutation::GatesNativeResultDropped
         | CarryMutation::GatesNativeUsesUnreconciled
+        | CarryMutation::GatesToolTableDropped
         | CarryMutation::ClaudeMaxTokensKeepsThinking => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
         }
@@ -2361,6 +2367,14 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
         Ok(calls) => {
             stats.model_calls += calls;
             digest = fnv(digest, format!("gate_tools {calls}").as_bytes());
+        }
+        Err(error) => wrong.push(error),
+    }
+    stats.cases += 1;
+    match crate::gatetable::check(seed) {
+        Ok(calls) => {
+            stats.model_calls += calls;
+            digest = fnv(digest, format!("gate_table {calls}").as_bytes());
         }
         Err(error) => wrong.push(error),
     }

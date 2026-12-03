@@ -37,6 +37,7 @@ mod factsreads;
 mod faults;
 mod flips;
 mod formats;
+mod gatetable;
 mod gatetools;
 mod gcunwind;
 mod gitremote;

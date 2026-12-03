@@ -88,6 +88,14 @@ impl Extract for ClaudeExtract {
         self.messages.native(blocks, block)
     }
 
+    fn tools(&self) -> Option<&[String]> {
+        self.messages.tools()
+    }
+
+    fn unlisted(&self, id: &str, tool: &str, input: &[u8]) -> Result<Block, String> {
+        self.messages.unlisted(id, tool, input)
+    }
+
     fn result(&self, output: &RawValue) -> Result<(Status, Vec<u8>), String> {
         let wire: ToolOutputWire =
             serde_json::from_str(output.get()).map_err(|error| error.to_string())?;

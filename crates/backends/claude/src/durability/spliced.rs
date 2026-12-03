@@ -833,7 +833,7 @@ async fn walk(
                     .map_err(|error| format!("{error:?}"))?;
                 log.summary(&bytes)
             }
-            Entry::Seen(_) => Some(()),
+            Entry::Seen(_) | Entry::Tools(_) => Some(()),
             Entry::Close(outcome) => (!matches!(outcome, Outcome::Interrupted)).then(|| {
                 log.close();
                 log.settled = true;
@@ -870,7 +870,7 @@ pub async fn spliced(
 }
 
 async fn spliced_inner(
-    gates: GateSession,
+    mut gates: GateSession,
     mut names: Vec<String>,
     turn: &str,
     prompt: &Prompt,
@@ -910,6 +910,9 @@ async fn spliced_inner(
             names.push(name.clone());
         }
     }
+    gates
+        .tool_table(&crate::durability::ClaudeExtract::new(names.clone()))
+        .map_err(|error| format!("{error:?}"))?;
     let mut log = Log {
         messages: Vec::new(),
         speakers: Vec::new(),

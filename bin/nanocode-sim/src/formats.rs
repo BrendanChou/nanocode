@@ -69,10 +69,11 @@ pub enum FormatsMutation {
     CodeCallsDropped,
     GateVersionForgotten,
     MigrateGatesFromAck,
+    MigrateToolTableDropped,
 }
 
 impl FormatsMutation {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::None,
         Self::WritesUnreleasedFormat,
         Self::DefaultReadOnlyFormat,
@@ -89,6 +90,7 @@ impl FormatsMutation {
         Self::CodeCallsDropped,
         Self::GateVersionForgotten,
         Self::MigrateGatesFromAck,
+        Self::MigrateToolTableDropped,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -115,6 +117,7 @@ impl FormatsMutation {
             Self::CodeCallsDropped => "code_calls_dropped",
             Self::GateVersionForgotten => "gate_version_forgotten",
             Self::MigrateGatesFromAck => "migrate_gates_from_ack",
+            Self::MigrateToolTableDropped => "migrate_tool_table_dropped",
         }
     }
 
@@ -135,7 +138,8 @@ impl FormatsMutation {
             | Self::MigrationReordered
             | Self::CodeCallsDropped
             | Self::GateVersionForgotten
-            | Self::MigrateGatesFromAck => Rule::None,
+            | Self::MigrateGatesFromAck
+            | Self::MigrateToolTableDropped => Rule::None,
             Self::WritesUnreleasedFormat => Rule::WritesUnreleasedFormat,
             Self::OptInIgnored => Rule::OptInIgnored,
             Self::UnwrittenLayoutAccepted => Rule::UnwrittenLayoutAccepted,
@@ -164,7 +168,8 @@ impl FormatsMutation {
             | Self::MigrationReordered
             | Self::CodeCallsDropped
             | Self::GateVersionForgotten
-            | Self::MigrateGatesFromAck => Gate::Deployed,
+            | Self::MigrateGatesFromAck
+            | Self::MigrateToolTableDropped => Gate::Deployed,
         }
     }
 
@@ -183,7 +188,8 @@ impl FormatsMutation {
             | Self::EmptyChainResumed
             | Self::CodeCallsDropped
             | Self::GateVersionForgotten
-            | Self::MigrateGatesFromAck => durability_sim::Mutation::None,
+            | Self::MigrateGatesFromAck
+            | Self::MigrateToolTableDropped => durability_sim::Mutation::None,
             Self::StateFormatForgotten => durability_sim::Mutation::StateFormatForgotten,
             Self::MigrationReordered => durability_sim::Mutation::MigrationReordered,
         }
@@ -205,6 +211,7 @@ impl FormatsMutation {
     const fn gates(self) -> nanocode_gates::sim::Mutation {
         match self {
             Self::MigrateGatesFromAck => nanocode_gates::sim::Mutation::MigrateGatesFromAck,
+            Self::MigrateToolTableDropped => nanocode_gates::sim::Mutation::ToolTableDropped,
             _ => nanocode_gates::sim::Mutation::None,
         }
     }

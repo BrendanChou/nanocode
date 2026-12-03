@@ -151,7 +151,7 @@ enum Crash {
 }
 
 #[derive(Clone, Default)]
-struct Disk {
+pub(crate) struct Disk {
     names: BTreeMap<String, u64>,
     inodes: BTreeMap<u64, Vec<u8>>,
     next: u64,
@@ -292,13 +292,27 @@ impl Folder for MemFolder {
 }
 
 #[derive(Clone)]
-enum Media {
+pub(crate) enum Media {
     Memory(Arc<MemoryGates>),
     Files(SharedDisk),
 }
 
 impl Media {
-    async fn store(&self, process: u64) -> Result<Arc<dyn GateStore + Send + Sync>, String> {
+    pub(crate) fn files() -> Self {
+        Self::Files(SharedDisk::default())
+    }
+
+    pub(crate) const fn name(&self) -> &'static str {
+        match self {
+            Self::Memory(_) => "memory",
+            Self::Files(_) => "files",
+        }
+    }
+
+    pub(crate) async fn store(
+        &self,
+        process: u64,
+    ) -> Result<Arc<dyn GateStore + Send + Sync>, String> {
         Ok(match self {
             Self::Memory(memory) => Arc::clone(memory) as Arc<dyn GateStore + Send + Sync>,
             Self::Files(disk) => {

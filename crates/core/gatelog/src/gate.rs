@@ -255,6 +255,24 @@ impl Writer {
         }
     }
 
+    pub fn retable(
+        &mut self,
+        names: &[String],
+        unlisted: impl Fn(&str, &str, &[u8]) -> Result<Block, String>,
+    ) -> Result<(), WriterError> {
+        self.idle()?;
+        assert!(
+            !self
+                .pending
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, Entry::Output { .. })),
+            "a session retables its live context before it writes an output"
+        );
+        self.live.retable(names, unlisted)?;
+        Ok(())
+    }
+
     #[must_use]
     pub const fn with_thinking(mut self, thinking: ThinkingRetention) -> Self {
         self.thinking = thinking;
@@ -407,6 +425,24 @@ impl Writer {
     ) -> Result<bool, WriterError> {
         self.writable()?;
         self.open()?;
+        if let Some(names) = self.live.indexed()
+            && blocks
+                .iter()
+                .any(|block| matches!(block, Block::ToolUse { .. }))
+        {
+            let queued = self
+                .pending
+                .entries
+                .iter()
+                .rev()
+                .find_map(|entry| match entry {
+                    Entry::Tools(names) => Some(names.as_slice()),
+                    _ => None,
+                });
+            if queued.or_else(|| self.live.tools()) != Some(names) {
+                self.pending.entries.push(Entry::Tools(names.to_vec()));
+            }
+        }
         self.pending.entries.push(Entry::Output { call, blocks });
         self.pending.cost = self.pending.cost.saturating_add(cost);
         Ok(self

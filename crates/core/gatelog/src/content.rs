@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use nanocode_digest::blake3;
 
-use crate::formats::VERSION;
+use crate::formats::BASE_VERSION;
 use crate::wire::{ChunkRef, ChunkRow, Content, Hash};
 
 const KIB: usize = 1 << 10;
@@ -25,7 +25,7 @@ const SPLITMIX_SHIFT3: u32 = 31;
 
 const fn gear() -> [u64; GEAR_ENTRIES] {
     let mut table = [0; GEAR_ENTRIES];
-    let mut state = VERSION as u64;
+    let mut state = BASE_VERSION as u64;
     let mut index = 0;
     while index < GEAR_ENTRIES {
         state = state.wrapping_add(SPLITMIX_GAMMA);

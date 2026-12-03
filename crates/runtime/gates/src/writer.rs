@@ -343,7 +343,20 @@ impl GateSession {
             .ok_or_else(|| GatesError::Facts("a template body is missing".to_owned()))
     }
 
+    pub fn tool_table(&mut self, extract: &dyn Extract) -> Result<(), GatesError> {
+        let Some(names) = extract
+            .tools()
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ToolTableDropped))
+        else {
+            return Ok(());
+        };
+        self.writing()?
+            .retable(names, |id, tool, input| extract.unlisted(id, tool, input))?;
+        Ok(())
+    }
+
     pub fn tool_uses(&mut self, extract: &dyn Extract) -> Result<(), GatesError> {
+        self.tool_table(extract)?;
         if crate::sim::mutated(crate::sim::Mutation::NativeUsesUnreconciled) {
             return Ok(());
         }

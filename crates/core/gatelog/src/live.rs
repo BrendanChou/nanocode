@@ -32,6 +32,8 @@ pub enum LiveError {
     Dangling { seq: u64, entry: u64 },
     Unplaced(Hash),
     Head { head: Head, last: u64 },
+    Untabled { seq: u64, tool: u64 },
+    Unlisted(String),
 }
 
 impl fmt::Display for LiveError {
@@ -57,6 +59,13 @@ impl fmt::Display for LiveError {
                     head.last
                 )
             }
+            Self::Untabled { seq, tool } => {
+                write!(
+                    f,
+                    "a tool use in gate {seq} names tool {tool}, outside the tool table in force"
+                )
+            }
+            Self::Unlisted(reason) => f.write_str(reason),
         }
     }
 }
@@ -79,6 +88,13 @@ pub struct LiveContext {
     seen: HashSet<ClientId>,
     template: Option<Hash>,
     resident: usize,
+    tools: Option<Vec<String>>,
+    indexed: Option<Vec<String>>,
+}
+
+enum Retabled {
+    Index(u64),
+    Block(Block),
 }
 
 impl LiveContext {
@@ -132,6 +148,83 @@ impl LiveContext {
     #[must_use]
     pub const fn template(&self) -> Option<Hash> {
         self.template
+    }
+
+    #[must_use]
+    pub fn tools(&self) -> Option<&[String]> {
+        self.tools.as_deref()
+    }
+
+    #[must_use]
+    pub fn indexed(&self) -> Option<&[String]> {
+        self.indexed.as_deref()
+    }
+
+    pub fn retable(
+        &mut self,
+        names: &[String],
+        unlisted: impl Fn(&str, &str, &[u8]) -> Result<Block, String>,
+    ) -> Result<(), LiveError> {
+        if self.indexed.as_deref() == Some(names) {
+            return Ok(());
+        }
+        let mut retabled = Vec::new();
+        let mut table = self.indexed.as_deref();
+        let fixed = table.is_some();
+        for (at, live) in self.entries.iter().enumerate() {
+            match &live.entry {
+                Entry::Tools(logged) if !fixed => table = Some(logged),
+                Entry::Output { blocks, .. } => {
+                    let Some(table) = table else {
+                        continue;
+                    };
+                    for (index, block) in blocks.iter().enumerate() {
+                        let Block::ToolUse { id, tool, input } = block else {
+                            continue;
+                        };
+                        let name = usize::try_from(*tool)
+                            .ok()
+                            .and_then(|tool| table.get(tool))
+                            .ok_or(LiveError::Untabled {
+                                seq: live.at.seq,
+                                tool: *tool,
+                            })?;
+                        let moved = match names.iter().position(|known| known == name) {
+                            Some(known) => Retabled::Index(known as u64),
+                            None => Retabled::Block(
+                                unlisted(id, name, input).map_err(LiveError::Unlisted)?,
+                            ),
+                        };
+                        retabled.push((at, index, moved));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (at, index, moved) in retabled {
+            let Some(LiveEntry {
+                entry: Entry::Output { blocks, .. },
+                ..
+            }) = self.entries.get_mut(at)
+            else {
+                continue;
+            };
+            let Some(block) = blocks.get_mut(index) else {
+                continue;
+            };
+            match (moved, block) {
+                (Retabled::Index(known), Block::ToolUse { tool, .. }) => *tool = known,
+                (Retabled::Block(native), block) => *block = native,
+                (Retabled::Index(_), _) => {}
+            }
+        }
+        self.indexed = Some(names.to_vec());
+        assert_eq!(
+            self.indexed.as_deref(),
+            Some(names),
+            "the live context indexes the new table"
+        );
+        Ok(())
     }
 
     #[must_use]
@@ -223,6 +316,7 @@ impl LiveContext {
         self.seen.clear();
         self.template = None;
         self.resident = 0;
+        self.tools = None;
     }
 
     pub fn apply(&mut self, decoded: Decoded) -> Result<(), LiveError> {
@@ -268,6 +362,7 @@ impl LiveContext {
                 }
                 Entry::Seen(ids) => self.seen.extend(ids.iter().map(|(_, id)| *id)),
                 Entry::Template(digest) => self.template = Some(*digest),
+                Entry::Tools(names) => self.tools = Some(names.clone()),
                 _ => {}
             }
             self.entries.push(LiveEntry { at, turn, entry });

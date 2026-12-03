@@ -29,6 +29,19 @@ impl Extract for MigrationExtract {
     fn intended(&self, blocks: &[nanocode_gatelog::Block], block: usize) -> Option<Intended> {
         self.0.intended(blocks, block)
     }
+
+    fn tools(&self) -> Option<&[String]> {
+        self.0.tools()
+    }
+
+    fn unlisted(
+        &self,
+        id: &str,
+        tool: &str,
+        input: &[u8],
+    ) -> Result<nanocode_gatelog::Block, String> {
+        self.0.unlisted(id, tool, input)
+    }
 }
 
 pub struct Migrated {
