@@ -124,7 +124,6 @@ thread_local! {
     static FORCED: std::cell::Cell<Option<crate::Format>> = const { std::cell::Cell::new(None) };
     static RELEASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PAGING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static INDEXING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BLOBBING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RUNNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RESPONDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -330,15 +329,6 @@ pub(crate) fn facts_plain(bytes: u64) {
     FACTS_PLAIN.set(FACTS_PLAIN.get() + bytes);
 }
 
-pub fn release_finished_index(released: bool) {
-    INDEXING.set(released);
-    assert_eq!(
-        INDEXING.get(),
-        released,
-        "a seed's thread holds the finished turn index it released"
-    );
-}
-
 pub fn release_paged_blobs(released: bool) {
     BLOBBING.set(released);
     assert_eq!(
@@ -404,7 +394,6 @@ pub(crate) fn released(layout: crate::Layout) -> bool {
     match layout {
         crate::Layout::ChildScopes => RELEASED.get(),
         crate::Layout::PagedRoot => PAGING.get(),
-        crate::Layout::FinishedIndex => INDEXING.get(),
         crate::Layout::PagedBlobs => BLOBBING.get(),
         crate::Layout::ResponseParts => RESPONDING.get(),
         crate::Layout::ModelOutRefs => REFERRING.get(),

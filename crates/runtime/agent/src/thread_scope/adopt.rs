@@ -12,7 +12,7 @@ use nanocode_turnlog::{
 use serde_json::value::RawValue;
 
 use super::{
-    history::{self, HeldFact, Paging},
+    history::{HeldFact, Paging},
     sim::{self, Mutation},
     state::{FinishedFilter, Legacy, ThreadState, Window, invalid},
 };
@@ -534,23 +534,21 @@ fn unknown(known: &BTreeSet<String>, turn: &Turn) -> bool {
     matches!(turn.phase, Phase::Finished { .. }) && !known.contains(&turn.id)
 }
 
-async fn moved_turns(
-    log: &Arc<dyn LogHost>,
-    scope: &str,
+fn moved_turns(
     view: &View,
     checkpointed: &ThreadState,
     known: &BTreeSet<String>,
-) -> Result<BTreeSet<String>, StoreError> {
+) -> BTreeSet<String> {
     let mut moved = BTreeSet::new();
     let Some(held) = &checkpointed.moved else {
-        return Ok(moved);
+        return moved;
     };
     for turn in view.turns.iter().filter(|turn| unknown(known, turn)) {
-        if history::holds(log, scope, held, checkpointed.legacy, &turn.id).await? {
+        if held.probing(&turn.id, checkpointed.legacy).is_some() {
             moved.insert(turn.id.clone());
         }
     }
-    Ok(moved)
+    moved
 }
 
 fn known_turns(view: &mut View, moved: &BTreeSet<String>, known: &BTreeSet<String>) {
@@ -613,7 +611,7 @@ pub(super) async fn resume(
         .read_retired(move |fold| (View::of(fold, &ids), fold.last_event()))
         .await?;
     seen.checked(last_event)?;
-    let moved = moved_turns(log, scope, &view, &checkpointed, &known).await?;
+    let moved = moved_turns(&view, &checkpointed, &known);
     known_turns(&mut view, &moved, &known);
     let mut state = ThreadState {
         moved: checkpointed.moved.clone(),

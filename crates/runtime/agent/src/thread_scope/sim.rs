@@ -1,24 +1,6 @@
-use std::cell::Cell;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 pub use crate::one_log::legacy::{claim, open};
-
-thread_local! {
-    static INDEXED: Cell<bool> = const { Cell::new(false) };
-}
-
-pub fn release_indexed(released: bool) {
-    INDEXED.set(released);
-    assert_eq!(
-        INDEXED.get(),
-        released,
-        "a seed's thread holds the finished turn index it released"
-    );
-}
-
-pub(crate) fn indexed() -> bool {
-    INDEXED.get()
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -77,9 +59,6 @@ pub enum Mutation {
     StoredNeverPruned,
     PrunedBeforeCached,
     SharesMovedWriter,
-    ProbeScansHistory,
-    FilterFixedSize,
-    PagesResident,
     AdoptionLeavesOldWriters,
     DefaultUnbounded,
     ChildLoadsReleaseParent,
@@ -88,7 +67,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 43] = [
         Self::PartDropped,
         Self::AdoptionSkipsRetired,
         Self::AdoptionSkipsBlobs,
@@ -128,9 +107,6 @@ impl Mutation {
         Self::StoredNeverPruned,
         Self::PrunedBeforeCached,
         Self::SharesMovedWriter,
-        Self::ProbeScansHistory,
-        Self::FilterFixedSize,
-        Self::PagesResident,
         Self::AdoptionLeavesOldWriters,
         Self::DefaultUnbounded,
         Self::ChildLoadsReleaseParent,
@@ -194,9 +170,6 @@ impl Mutation {
             Self::StoredNeverPruned => "stored_never_pruned",
             Self::PrunedBeforeCached => "pruned_before_cached",
             Self::SharesMovedWriter => "shares_moved_writer",
-            Self::ProbeScansHistory => "probe_scans_history",
-            Self::FilterFixedSize => "filter_fixed_size",
-            Self::PagesResident => "pages_resident",
             Self::AdoptionLeavesOldWriters => "adoption_leaves_old_writers",
             Self::DefaultUnbounded => "default_unbounded",
             Self::ChildLoadsReleaseParent => "child_loads_release_parent",

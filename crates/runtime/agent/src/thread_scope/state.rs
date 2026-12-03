@@ -14,7 +14,7 @@ use nanocode_turnlog::{
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use super::finished::{Key, Moved, PAGE_KEY, Page};
+use super::finished::{Key, Moved};
 use crate::durability::{
     StoreError,
     facts::{
@@ -89,23 +89,6 @@ pub struct Probing {
     pub from: u64,
     pub to: u64,
     pub legacy: Option<Legacy>,
-    pub paged: Option<Paged>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Paged {
-    pub rows: Vec<u64>,
-    pub fixed: Option<u64>,
-}
-
-impl Probing {
-    #[must_use]
-    pub fn through(&self) -> u64 {
-        self.paged
-            .as_ref()
-            .and_then(|paged| paged.rows.last())
-            .map_or(self.to, |row| self.to.max(row + 1))
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -225,7 +208,7 @@ impl ThreadState {
             .cloned()
             .or_else(|| self.memo.answers.get(id));
         match known {
-            Some(probe) if probe.through >= probing.through() => {
+            Some(probe) if probe.through >= probing.to => {
                 probe.turn.map_or(Found::Absent, Found::Turn)
             }
             _ => Found::Probe(probing),
@@ -245,20 +228,6 @@ impl ThreadState {
             before >= replaced,
             "a thread's remembered probes weigh what they hold"
         );
-    }
-
-    pub(crate) fn paged(&self, rows: usize) -> Vec<Record> {
-        self.moved
-            .as_ref()
-            .map(|moved| moved.spill(rows))
-            .unwrap_or_default()
-            .iter()
-            .map(|page| Record::Host {
-                key: PAGE_KEY.to_owned(),
-                value: serde_json::value::to_raw_value(page)
-                    .expect("a finished page encodes as JSON"),
-            })
-            .collect()
     }
 
     #[must_use]
@@ -757,9 +726,6 @@ impl ThreadState {
         self.row = seq;
         self.forget_before(seq, window.recent_rows);
         self.move_before(seq, window);
-        if let Some(moved) = self.moved.as_mut() {
-            moved.release(seq, window.recent_rows);
-        }
         Ok(())
     }
 
@@ -1440,9 +1406,6 @@ impl ThreadState {
         if key == RESERVED_KEY {
             return self.reserve(value);
         }
-        if key == PAGE_KEY {
-            return self.sealed(value, row);
-        }
         let replaced = self.hosts.insert(Arc::from(key), value.to_owned());
         if let Some(state) = key
             .strip_prefix(FOLD_SNAPSHOT_KEY)
@@ -1455,17 +1418,6 @@ impl ThreadState {
             self.prune();
         }
         Ok(())
-    }
-
-    fn sealed(&mut self, value: &RawValue, row: u64) -> Result<(), StoreError> {
-        let page: Page = serde_json::from_str(value.get())
-            .map_err(|error| invalid(format!("finished page at row {row}: {error}")))?;
-        let Some(moved) = self.moved.as_mut() else {
-            return Err(invalid(format!(
-                "row {row} seals a finished page of a thread that moved no turns"
-            )));
-        };
-        moved.seal(row, &page)
     }
 
     fn reserve(&mut self, value: &RawValue) -> Result<(), StoreError> {

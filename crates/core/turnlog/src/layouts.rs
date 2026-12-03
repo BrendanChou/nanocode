@@ -7,7 +7,6 @@ use crate::formats::{Formats, Release};
 
 const CHILD_SCOPES_RELEASE: Release = Release::First("build-eebf5b4");
 const PAGED_ROOT_RELEASE: Release = Release::First("build-eebf5b4");
-const FINISHED_INDEX_RELEASE: Release = Release::First("build-eebf5b4");
 const PAGED_BLOBS_RELEASE: Release = Release::First("build-1510879");
 const RESPONSE_PARTS_RELEASE: Release = Release::Unreleased;
 const MODEL_OUT_REFS_RELEASE: Release = Release::First("build-646164e");
@@ -15,7 +14,6 @@ const INDEX_RUNS_RELEASE: Release = Release::First("build-2296406");
 const BLOB_RUNS_RELEASE: Release = Release::First("build-4841d5d");
 const CHILD_SCOPES_DEFAULT: Written = Written::Unwritten;
 const PAGED_ROOT_DEFAULT: Written = Written::Unwritten;
-const FINISHED_INDEX_DEFAULT: Written = Written::Unwritten;
 const PAGED_BLOBS_DEFAULT: Written = Written::Unwritten;
 const RESPONSE_PARTS_DEFAULT: Written = Written::Unwritten;
 const MODEL_OUT_REFS_DEFAULT: Written = Written::Unwritten;
@@ -40,7 +38,6 @@ pub enum Written {
 pub enum Layout {
     ChildScopes,
     PagedRoot,
-    FinishedIndex,
     PagedBlobs,
     ResponseParts,
     ModelOutRefs,
@@ -49,10 +46,9 @@ pub enum Layout {
 }
 
 impl Layout {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 7] = [
         Self::ChildScopes,
         Self::PagedRoot,
-        Self::FinishedIndex,
         Self::PagedBlobs,
         Self::ResponseParts,
         Self::ModelOutRefs,
@@ -65,7 +61,6 @@ impl Layout {
         match self {
             Self::ChildScopes => "child_scopes",
             Self::PagedRoot => "paged_root",
-            Self::FinishedIndex => "finished_index",
             Self::PagedBlobs => "paged_blobs",
             Self::ResponseParts => "response_parts",
             Self::ModelOutRefs => "model_out_refs",
@@ -78,7 +73,6 @@ impl Layout {
         match self {
             Self::ChildScopes => CHILD_SCOPES_RELEASE,
             Self::PagedRoot => PAGED_ROOT_RELEASE,
-            Self::FinishedIndex => FINISHED_INDEX_RELEASE,
             Self::PagedBlobs => PAGED_BLOBS_RELEASE,
             Self::ResponseParts => RESPONSE_PARTS_RELEASE,
             Self::ModelOutRefs => MODEL_OUT_REFS_RELEASE,
@@ -92,7 +86,6 @@ impl Layout {
         match self {
             Self::ChildScopes => CHILD_SCOPES_DEFAULT,
             Self::PagedRoot => PAGED_ROOT_DEFAULT,
-            Self::FinishedIndex => FINISHED_INDEX_DEFAULT,
             Self::PagedBlobs => PAGED_BLOBS_DEFAULT,
             Self::ResponseParts => RESPONSE_PARTS_DEFAULT,
             Self::ModelOutRefs => MODEL_OUT_REFS_DEFAULT,
