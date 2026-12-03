@@ -103,6 +103,7 @@ pub struct GateSession {
     uploads: Vec<(Hash, Vec<u8>)>,
     prefetched: Vec<(Hash, Vec<u8>)>,
     prefetched_chunks: Vec<(ChunkKey, Vec<u8>)>,
+    pub(crate) held: Option<crate::kept::Kept>,
 }
 
 impl GateSession {
@@ -134,6 +135,13 @@ impl GateSession {
         session: Session,
         policy: Policy,
     ) -> Result<Self, GatesError> {
+        if store.keeps_snapshots()
+            && let Some((kept, live)) = Self::kept_live(&store, &session).await
+        {
+            let mut opened = Self::over(store, session, policy, live, Vec::new(), Vec::new());
+            opened.held = Some(kept);
+            return Ok(opened);
+        }
         let mut resume = Resume::new(session.key());
         let stored = match store.live(&session, &mut resume).await {
             Ok(head) => head,
@@ -224,7 +232,25 @@ impl GateSession {
             uploads: Vec::new(),
             prefetched,
             prefetched_chunks,
+            held: None,
         }
+    }
+
+    async fn kept_live(
+        store: &Arc<dyn GateStore>,
+        session: &Session,
+    ) -> Option<(crate::kept::Kept, LiveContext)> {
+        let body = store.snapshot(session).await.ok()??;
+        let kept = crate::kept::Kept::decode(session.key(), &body)?;
+        let bytes = kept.live.as_deref()?;
+        let tip = store.tip(session).await.ok()??;
+        let current = tip.head.last == kept.last && tip.head.root == kept.root && tip.check == kept.check;
+        if !current && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnvalidated) {
+            return None;
+        }
+        let live = LiveContext::from_kept(tip.head, bytes).ok()?;
+        assert_eq!(live.head().last, tip.head.last, "a kept live context ends at the tip");
+        Some((kept, live))
     }
 
     #[must_use]

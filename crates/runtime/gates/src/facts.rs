@@ -517,11 +517,17 @@ impl GateSession {
         if !self.store().keeps_snapshots() {
             return Ok(());
         }
-        let Some(body) = self.store().snapshot(self.session()).await? else {
-            return Ok(());
-        };
-        let Some(kept) = Kept::decode(self.session().key(), &body) else {
-            return Ok(());
+        let kept = match self.held.take() {
+            Some(kept) => kept,
+            None => {
+                let Some(body) = self.store().snapshot(self.session()).await? else {
+                    return Ok(());
+                };
+                let Some(kept) = Kept::decode(self.session().key(), &body) else {
+                    return Ok(());
+                };
+                kept
+            }
         };
         if kept.fold.family != family || kept.fold.format != format {
             return Ok(());
@@ -604,6 +610,7 @@ impl GateSession {
         else {
             return Ok(false);
         };
+        let live = writer.live().kept();
         let body = Kept {
             last: tip.head.last,
             root: tip.head.root,
@@ -611,6 +618,7 @@ impl GateSession {
             template: self.facts.template,
             route: self.facts.route.clone(),
             fold: snapshot,
+            live,
         }
         .encode(self.session().key(), self.policy().codec)
         .map_err(GatesError::Facts)?;
