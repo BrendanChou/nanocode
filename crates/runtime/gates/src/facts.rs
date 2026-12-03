@@ -611,6 +611,7 @@ impl GateSession {
             return Ok(false);
         };
         let live = writer.live().kept();
+        let stored = writer.live().stored();
         let body = Kept {
             last: tip.head.last,
             root: tip.head.root,
@@ -622,6 +623,11 @@ impl GateSession {
         }
         .encode(self.session().key(), self.policy().codec)
         .map_err(GatesError::Facts)?;
+        if body.len() as u64 >= stored
+            && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnpriced)
+        {
+            return Ok(false);
+        }
         self.store().put_snapshot(self.session(), &body).await?;
         Ok(true)
     }
@@ -1393,6 +1399,26 @@ impl FactLogs for GateFacts {
                 &*self.config.extract,
             )
             .await
+            .map_err(stored)
+        })
+    }
+
+    fn steer_read(
+        &self,
+        state: String,
+        message_id: String,
+    ) -> StoreFuture<'_, Result<Option<Option<bool>>, StoreError>> {
+        Box::pin(async move {
+            if crate::sim::mutated(crate::sim::Mutation::SteerReadFromOperations) {
+                return Ok(None);
+            }
+            crate::open::steer_read(
+                &*self.config.store,
+                &Session::new(state),
+                crate::input::steer_id(&message_id),
+            )
+            .await
+            .map(Some)
             .map_err(stored)
         })
     }

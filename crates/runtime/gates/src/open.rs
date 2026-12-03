@@ -5,8 +5,8 @@ use nanocode_durability_core::{
     Outcome as FactOutcome, OwnedFact, StoreError, TurnStatus,
 };
 use nanocode_gatelog::{
-    Block, ChunkKey, ChunkRow, ChunkSink, Content, Entry, GateStore, Hash, Key, Kind, LiveContext,
-    Outcome, Session, Status, Turn, ValueKind, chunk_body,
+    Block, ChunkKey, ChunkRow, ChunkSink, ClientId, Content, Entry, GateStore, Hash, InputClass,
+    Key, Kind, LiveContext, Outcome, Session, Status, Turn, ValueKind, chunk_body,
 };
 use nanocode_sync::AtomMap;
 use nanocode_tool_host::effects::Recovered;
@@ -553,6 +553,36 @@ fn text_of(value: &serde_json::Value, bytes: &[u8]) -> String {
         .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned())
 }
 
+pub(crate) async fn steer_read(
+    store: &dyn GateStore,
+    session: &Session,
+    steer: ClientId,
+) -> Result<Option<bool>, GatesError> {
+    let mut resume = nanocode_gatelog::Resume::new(session.key());
+    let head = match store.live(session, &mut resume).await {
+        Ok(head) => head,
+        Err(StoreError::NotCommitted(_)) => return Ok(None),
+        Err(error) => return Err(GatesError::Store(error)),
+    };
+    let live = resume
+        .finish(head)
+        .map_err(|error| GatesError::Facts(error.to_string()))?;
+    let mut held = false;
+    for entry in live.entries() {
+        match &entry.entry {
+            Entry::Input {
+                class: InputClass::Steer,
+                id,
+                ..
+            } if *id == steer => held = true,
+            Entry::Output { .. } if held => return Ok(Some(true)),
+            Entry::Close(outcome) if held => return Ok(Some(*outcome == Outcome::Completed)),
+            _ => {}
+        }
+    }
+    Ok((!held).then(|| live.seen(&steer)))
+}
+
 pub(crate) async fn history(
     store: &dyn GateStore,
     session: &Session,
@@ -620,6 +650,7 @@ pub(crate) async fn history(
         }
     };
     let mut transcript = Vec::new();
+    let mut prompted: Option<usize> = None;
     let mut turns: Vec<serde_json::Value> = Vec::new();
     let mut outputs: HashMap<u64, Vec<Block>> = HashMap::new();
     for entry in live.entries() {
@@ -638,6 +669,7 @@ pub(crate) async fn history(
                             "status": PENDING,
                             "input": value,
                         }));
+                        prompted = Some(transcript.len());
                         transcript.push(serde_json::json!({"kind": "user", "text": text}));
                     }
                     InputKind::Steer { .. } | InputKind::Edit { .. } | InputKind::AgentMessage(_) => {
@@ -650,7 +682,19 @@ pub(crate) async fn history(
                         )
                         .ok();
                         if let Some(decision) = &raw {
-                            transcript.extend(extract.spliced(decision));
+                            let spliced = extract.spliced(decision);
+                            let held = prompted
+                                .filter(|at| at + 1 == transcript.len())
+                                .is_some_and(|at| {
+                                    spliced.iter().any(|item| {
+                                        item["kind"] == "user"
+                                            && item["text"] == transcript[at]["text"]
+                                    })
+                                });
+                            if held {
+                                transcript.pop();
+                            }
+                            transcript.extend(spliced);
                         }
                     }
                 }

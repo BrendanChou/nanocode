@@ -38,6 +38,14 @@ pub const SNAPSHOT_VERSION: u8 = 3;
 
 const SNAPSHOT_RELEASES: [(u8, Option<&str>); 3] = [(1, None), (2, None), (SNAPSHOT_VERSION, None)];
 
+pub const TEMPLATE_FAMILY: &str = "gatelog_template";
+
+pub const TEMPLATE_VERSION: u8 = 1;
+
+pub const DEFAULT_TEMPLATE: Option<u8> = None;
+
+const TEMPLATE_RELEASES: [(u8, Option<&str>); 1] = [(TEMPLATE_VERSION, None)];
+
 pub const CELLS_FAMILY: &str = "gatelog_cells";
 
 pub const CELLS_VERSION: u8 = 1;
@@ -142,4 +150,29 @@ pub fn file_releases() -> Vec<(u8, Option<&'static str>)> {
         "the newest local gate file format is registered last"
     );
     formats
+}
+
+#[must_use]
+pub fn template_releases() -> Vec<(u8, Option<&'static str>)> {
+    let formats = TEMPLATE_RELEASES.to_vec();
+    assert_eq!(
+        formats.last().map(|(format, _)| *format),
+        Some(TEMPLATE_VERSION),
+        "the newest gate log template encoding is registered last"
+    );
+    formats
+}
+
+#[must_use]
+pub fn template_writable() -> Option<u8> {
+    if crate::sim::formats_released() {
+        return Some(TEMPLATE_VERSION);
+    }
+    assert!(
+        DEFAULT_TEMPLATE.is_none_or(|default| TEMPLATE_RELEASES
+            .iter()
+            .any(|(format, release)| *format == default && release.is_some())),
+        "a release reads the default template encoding"
+    );
+    DEFAULT_TEMPLATE
 }

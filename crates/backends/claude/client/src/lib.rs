@@ -4608,52 +4608,91 @@ impl BlockAccumulator {
         self
     }
 
-    fn parsed(self) -> Self {
-        let input = match &self {
-            Self::ToolUse { fragments, .. }
-            | Self::ServerToolUse { fragments, .. }
-            | Self::McpToolUse { fragments, .. }
-                if !fragments.is_empty() =>
-            {
-                match RawValue::from_string(fragments.clone()) {
-                    Ok(raw) if raw.get().as_bytes().first() == Some(&b'{') => RawInput(raw),
-                    _ => return self,
-                }
+    fn canonical_object(
+        fragments: String,
+    ) -> Result<RawInput, (String, Option<serde_json::Error>)> {
+        match serde_json::from_str::<Value>(&fragments) {
+            Ok(value) if value.is_object() => {
+                drop(fragments);
+                let input = RawInput::from_value(&value);
+                assert!(input.is_object(), "a canonical tool input is a JSON object");
+                Ok(input)
             }
-            _ => return self,
-        };
-        Self::Other(match self {
+            Ok(_) => Err((fragments, None)),
+            Err(error) => Err((fragments, Some(error))),
+        }
+    }
+
+    fn parsed(self) -> Self {
+        match self {
             Self::ToolUse {
-                id, name, extra, ..
-            } => ContentBlock::ToolUse {
                 id,
                 name,
-                input,
+                initial,
+                fragments,
                 extra,
+            } if !fragments.is_empty() => match Self::canonical_object(fragments) {
+                Ok(input) => Self::Other(ContentBlock::ToolUse {
+                    id,
+                    name,
+                    input,
+                    extra,
+                }),
+                Err((fragments, _)) => Self::ToolUse {
+                    id,
+                    name,
+                    initial,
+                    fragments,
+                    extra,
+                },
             },
             Self::ServerToolUse {
-                id, name, extra, ..
-            } => ContentBlock::ServerToolUse {
                 id,
                 name,
-                input,
+                initial,
+                fragments,
                 extra,
+            } if !fragments.is_empty() => match Self::canonical_object(fragments) {
+                Ok(input) => Self::Other(ContentBlock::ServerToolUse {
+                    id,
+                    name,
+                    input,
+                    extra,
+                }),
+                Err((fragments, _)) => Self::ServerToolUse {
+                    id,
+                    name,
+                    initial,
+                    fragments,
+                    extra,
+                },
             },
             Self::McpToolUse {
                 id,
                 name,
                 server_name,
+                initial,
+                fragments,
                 extra,
-                ..
-            } => ContentBlock::McpToolUse {
-                id,
-                name,
-                server_name,
-                input,
-                extra,
+            } if !fragments.is_empty() => match Self::canonical_object(fragments) {
+                Ok(input) => Self::Other(ContentBlock::McpToolUse {
+                    id,
+                    name,
+                    server_name,
+                    input,
+                    extra,
+                }),
+                Err((fragments, _)) => Self::McpToolUse {
+                    id,
+                    name,
+                    server_name,
+                    initial,
+                    fragments,
+                    extra,
+                },
             },
-            other => return other,
-        })
+            other => other,
+        }
     }
 
     fn finish(self) -> Result<ContentBlock, ClaudeError> {
@@ -4669,14 +4708,14 @@ impl BlockAccumulator {
                 let input = if fragments.is_empty() {
                     initial
                 } else {
-                    match RawValue::from_string(fragments.clone()) {
-                        Ok(raw) if raw.get().as_bytes().first() == Some(&b'{') => RawInput(raw),
-                        Ok(_) => {
+                    match Self::canonical_object(fragments) {
+                        Ok(input) => input,
+                        Err((_, None)) => {
                             return Err(ClaudeError::Protocol(
                                 "tool input must be a JSON object".into(),
                             ));
                         }
-                        Err(_) => {
+                        Err((fragments, Some(_))) => {
                             let mut units = 0;
                             let raw: String = fragments
                                 .chars()
@@ -4707,13 +4746,15 @@ impl BlockAccumulator {
                 let input = if fragments.is_empty() {
                     initial
                 } else {
-                    let raw = RawValue::from_string(fragments)?;
-                    if raw.get().as_bytes().first() != Some(&b'{') {
-                        return Err(ClaudeError::Protocol(
-                            "server tool input must be a JSON object".into(),
-                        ));
+                    match Self::canonical_object(fragments) {
+                        Ok(input) => input,
+                        Err((_, Some(error))) => return Err(error.into()),
+                        Err((_, None)) => {
+                            return Err(ClaudeError::Protocol(
+                                "server tool input must be a JSON object".into(),
+                            ));
+                        }
                     }
-                    RawInput(raw)
                 };
                 ContentBlock::ServerToolUse {
                     id,
@@ -4742,13 +4783,15 @@ impl BlockAccumulator {
                 let input = if fragments.is_empty() {
                     initial
                 } else {
-                    let raw = RawValue::from_string(fragments)?;
-                    if raw.get().as_bytes().first() != Some(&b'{') {
-                        return Err(ClaudeError::Protocol(
-                            "MCP tool input must be a JSON object".into(),
-                        ));
+                    match Self::canonical_object(fragments) {
+                        Ok(input) => input,
+                        Err((_, Some(error))) => return Err(error.into()),
+                        Err((_, None)) => {
+                            return Err(ClaudeError::Protocol(
+                                "MCP tool input must be a JSON object".into(),
+                            ));
+                        }
                     }
-                    RawInput(raw)
                 };
                 ContentBlock::McpToolUse {
                     id,

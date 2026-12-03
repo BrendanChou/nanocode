@@ -22,7 +22,8 @@ use nanocode_durability_core::{
     DurableFold, Fact, FactLog, Marker, Outcome, TurnStatus, commit_fact, fold_facts,
 };
 use nanocode_gatelog::{
-    AtRisk, Codec, GateStore, MemoryGates, Meter, Reads, Session, Status, ThinkingRetention,
+    AtRisk, Codec, Dictionary, GateStore, LEVEL_MIN, Level, MemoryGates, Meter, Reads, Session,
+    Status, ThinkingRetention,
 };
 use nanocode_gates::{
     Extract, GateConfig, GateFacts, GateStateStore, Policy, Tools, Window, Workspace,
@@ -46,6 +47,9 @@ mod kept;
 const SCOPE: &str = "backend-facts-gates";
 const TASKS_SCOPE: &str = "backend-facts-gates-tasks";
 const UPSTREAM_SCOPE: &str = "backend-facts-gates-upstream";
+const BULK_SCOPE: &str = "backend-facts-gates-bulk";
+const BULK_BYTES: usize = 2 * 1024;
+const LETTERS: u64 = 26;
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000005a7e03";
 const OPERATION: &str = "gated-turn";
 const NEXT_OPERATION: &str = "gated-turn-next";
@@ -93,6 +97,7 @@ struct Shared {
     shutdown: bool,
     tasks: bool,
     upstream: bool,
+    bulk: bool,
     turns: AtomicU64,
     board: Atom<Option<Value>>,
     bodies: Atom<Vec<String>>,
@@ -113,6 +118,7 @@ impl Shared {
             between,
             tasks,
             upstream,
+            bulk,
         } = draws;
         Arc::new(Self {
             rounds,
@@ -126,6 +132,7 @@ impl Shared {
             shutdown: false,
             tasks,
             upstream,
+            bulk,
             turns: AtomicU64::new(0),
             board: Atom::default(),
             bodies: Atom::default(),
@@ -419,7 +426,7 @@ fn config(gates: Arc<MemoryGates>, shared: Arc<Shared>) -> GateConfig {
     GateConfig {
         store: gates,
         policy: Policy {
-            codec: Codec::Plain,
+            codec: codec(shared.bulk),
             at_risk: AtRisk {
                 max: shared.at_risk.then_some(0),
             },
@@ -451,7 +458,11 @@ fn catalog(shared: Arc<Shared>, board: Option<Arc<ClaudeTasks>>) -> ClaudeTools 
             let board = board.clone();
             async move {
                 let run = shared.runs.fetch_add(1, Ordering::AcqRel);
-                let text = format!("ran {run}");
+                let text = if shared.bulk {
+                    format!("ran {run}\n{}", bulk())
+                } else {
+                    format!("ran {run}")
+                };
                 if let Some(board) = board {
                     board
                         .execute(TASK_CREATE, json!({"subject": text, "description": TASK}))
@@ -907,6 +918,24 @@ fn resumed_matches(
     Ok(())
 }
 
+const fn codec(bulk: bool) -> Codec {
+    if bulk {
+        Codec::Zstd {
+            level: Level::new(LEVEL_MIN).expect("the lowest gate codec level is a level"),
+            dictionary: Dictionary::NONE,
+        }
+    } else {
+        Codec::Plain
+    }
+}
+
+fn bulk() -> String {
+    let mut rng = Rng::derive(0, BULK_SCOPE);
+    (0..BULK_BYTES)
+        .map(|_| char::from(b'a' + rng.below(LETTERS) as u8))
+        .collect()
+}
+
 #[derive(Clone, Copy)]
 struct Draws {
     rounds: u64,
@@ -918,6 +947,7 @@ struct Draws {
     between: bool,
     tasks: bool,
     upstream: bool,
+    bulk: bool,
 }
 
 async fn close_checked(gates: &MemoryGates, shared: Arc<Shared>) -> Result<(), String> {
@@ -1002,6 +1032,7 @@ pub(super) fn run(seed: u64) -> Result<u64, String> {
         between: false,
         tasks: Rng::derive(seed, TASKS_SCOPE).below(2) == 1,
         upstream: !compact && Rng::derive(seed, UPSTREAM_SCOPE).below(2) == 1,
+        bulk: false,
     };
     let escalated = (compact && !draws.escalate).then_some(Draws {
         escalate: true,
@@ -1084,6 +1115,7 @@ fn crash_and_resume(
         between,
         tasks,
         upstream,
+        bulk: _,
     } = draws;
     let shape = format!(
         "rounds {rounds}, crash at request {crash} of {}, reads {reads}, compact {compact}, receipts {receipts}, escalate {escalate}, at risk {at_risk}, between turns {between}, tasks {tasks}, upstream {upstream}",
