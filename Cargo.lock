@@ -1398,6 +1398,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocode-store-sqlite"
+version = "0.7.0"
+dependencies = [
+ "nanocode-durability-core",
+ "nanocode-gatelog",
+ "nanocode-sync",
+ "rusqlite",
+]
+
+[[package]]
 name = "nanocode-subagents"
 version = "0.7.0"
 dependencies = [
@@ -1715,13 +1725,13 @@ dependencies = [
  "nanocode-python",
  "nanocode-shell",
  "nanocode-store-jsonl",
+ "nanocode-store-sqlite",
  "nanocode-sync",
  "nanocode-tool-runtime",
  "nanocode-tui",
  "nanocode-workspace",
  "nanocode-workspace-fs",
  "psh",
- "rusqlite",
  "serde",
  "serde_json",
 ]

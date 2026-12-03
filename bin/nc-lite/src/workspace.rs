@@ -7,7 +7,9 @@ use nanocode_tool_runtime::{ToolExposure, Tools};
 use nanocode_workspace::{Config, Platform, Workspace};
 use nanocode_workspace_fs::{Caps, MemStore, SqlStore, Store, WorkspaceFs};
 
-use crate::{Result, fetch::Http, sqlite::Sqlite};
+use nanocode_store_sqlite::{Sqlite, Synchronous};
+
+use crate::{Result, fetch::Http};
 
 const MEMORY: &str = "mem:";
 const SQLITE_BUSY: Duration = Duration::from_secs(5);
@@ -69,7 +71,7 @@ pub async fn tools(backing: &Backing, root: PathBuf) -> Result<Tools> {
     let store: Arc<dyn Store> = match backing {
         Backing::Memory => Arc::new(MemStore::new()),
         Backing::Sqlite(path) => {
-            let host = Sqlite::open(path, SQLITE_BUSY)?;
+            let host = Sqlite::waiting(path, Synchronous::Normal, SQLITE_BUSY)?;
             let migrated = SqlStore::migrate(&host).await?;
             Arc::new(SqlStore::open(Arc::new(host), &migrated))
         }

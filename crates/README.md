@@ -83,6 +83,7 @@
 | `nanocode-chatgpt-extension` | Browser tabs through the official ChatGPT extension's native-messaging host |
 | `nanocode-sandbox` | Commands confined to read-only paths, one writable directory and an allowlisting egress proxy, optionally each in its own cgroup v2 group with CPU, memory, pids and io limits |
 | `nanocode-store-jsonl` | The append-only JSONL store, one file per session: the CLI's default |
+| `nanocode-store-sqlite` | The native SQLite `Sql` host (one connection on an owning worker thread, WAL, `Synchronous::Full` or `Normal`, blob rows streamed to `SqlSink`) and `open(path, synchronous)`, the sole-writer gate log (`SqlGates::sole`) over it |
 | `nanocode-store-sql` | The Postgres `Sql` host (`PgSql` over `PgPool`, on its own wire client) and the `Zstd` page codec for `RowStore::packed` |
 | `nanocode-s3` | An S3 client for immutable content-addressed blobs: SigV4 signing, put-if-absent, ranged get, head, delete and presigned URLs |
 | `nanocode-kube` | A Kubernetes API client over `nanocode-http`: server-side apply, get, list and watch from a resourceVersion with bookmarks, 410 Gone surfaced for relists, bounded event buffers, a `Transport` trait a fake API server can stand in for, in-cluster ServiceAccount and kubeconfig (token or client certificate) credentials, and typed Deployment, DaemonSet, Service, ConfigMap, Lease and Node |

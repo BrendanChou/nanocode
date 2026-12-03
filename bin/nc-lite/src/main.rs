@@ -13,7 +13,6 @@ use serde::Deserialize;
 
 mod fetch;
 mod markdown;
-mod sqlite;
 mod tui;
 mod workspace;
 
