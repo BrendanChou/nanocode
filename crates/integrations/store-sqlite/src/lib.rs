@@ -24,7 +24,7 @@ use rusqlite::{
 
 const fn wal_checkpoint(synchronous: Synchronous) -> &'static str {
     match synchronous {
-        Synchronous::Full => "PRAGMA wal_autocheckpoint = 10000",
+        Synchronous::Full => "PRAGMA wal_autocheckpoint = 128",
         Synchronous::Normal => "PRAGMA wal_autocheckpoint = 0",
     }
 }
