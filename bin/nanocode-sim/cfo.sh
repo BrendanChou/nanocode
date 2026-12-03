@@ -984,6 +984,7 @@ default_table='
 1 canary_thread_scope_default_unbounded canary:16:1:2 --scenario thread_scope --mutation default_unbounded
 1 canary_thread_scope_index_runs_unmerged canary:16:1:2 --scenario thread_scope --mutation index_runs_unmerged
 1 canary_thread_scope_index_runs_whole canary:16:1:2 --scenario thread_scope --mutation index_runs_whole
+1 canary_thread_scope_runs_cooled_eager canary:16:1:2 --scenario thread_scope --mutation runs_cooled_eager
 1 canary_thread_scope_index_runs_oldest_wins canary:16:1:2 --scenario thread_scope --mutation index_runs_oldest_wins
 1 canary_thread_scope_unindexed_interiors_unloaded canary:16:1:2 --scenario thread_scope --mutation unindexed_interiors_unloaded
 1 canary_thread_scope_evict_omits_base_held canary:16:1:2 --scenario thread_scope --mutation evict_omits_base_held

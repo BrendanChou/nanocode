@@ -585,6 +585,8 @@ pub const RETIRED_PAGE_PREFIX: &str = "$turnlog_retired_page\n";
 pub const RETIRED_RUN_KEY: &str = "$turnlog_retired_run";
 pub const SEGMENT_PAGES_KEY: &str = "$turnlog_segment_pages";
 pub const SEGMENT_PAGE_PREFIX: &str = "$turnlog_segment_page\n";
+/// The entries the newest index runs keep resident across evictions (see Fold::resident_runs).
+pub const RESIDENT_RUN_ENTRIES: u64 = 1024;
 pub const BLOB_PAGE_PREFIX: &str = "$turnlog_blob_page\n";
 const BLOB_ROW: usize = 2 * (DIGEST_BYTES + size_of::<u64>());
 pub const BLOB_PAGE_ROWS: usize = crate::codec::WINDOW / BLOB_ROW;
@@ -2832,8 +2834,12 @@ impl Fold {
                 self.owners.remove(&owner);
             }
         }
+        let resident = self.resident_runs();
         let mut idle = Vec::new();
         for (slot, run) in &self.runs {
+            if resident.contains(slot) {
+                continue;
+            }
             let Some(held) = self.run_entries.get(slot) else {
                 continue;
             };
@@ -2904,6 +2910,26 @@ impl Fold {
         self.filters
             .get(&section.row)
             .is_some_and(|filter| filter.binary_search(&key_hash(owner)).is_ok())
+    }
+
+    /// The newest index runs, while together they hold at most RESIDENT_RUN_ENTRIES entries. The
+    /// next landing's merge reads the newest runs first, so evicting their pages only to read them
+    /// back on that merge would cost a read on almost every turn; the cap keeps them a bounded
+    /// share of memory whatever the history's length.
+    fn resident_runs(&self) -> BTreeSet<u64> {
+        if crate::sim::mutated(crate::sim::Mutation::RunsCooledEager) {
+            return BTreeSet::new();
+        }
+        let mut held = 0;
+        self.runs
+            .iter()
+            .rev()
+            .take_while(|(_, run)| {
+                held += run.entries;
+                held <= RESIDENT_RUN_ENTRIES
+            })
+            .map(|(slot, _)| *slot)
+            .collect()
     }
 
     fn placed_owner(&self, state: &Owner) -> bool {

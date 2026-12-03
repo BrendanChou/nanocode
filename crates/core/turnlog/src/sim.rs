@@ -89,6 +89,7 @@ pub enum Mutation {
     ContentRefUngated,
     IndexRunsUnmerged,
     IndexRunsWhole,
+    RunsCooledEager,
     IndexRunsOldestWins,
     SnapshotCostIgnored,
     ReadRowsHeld,

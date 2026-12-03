@@ -8,7 +8,7 @@ use nanocode::{
 use nanocode_durability_core::{
     EncodedPayload, OwnerId, OwnerToken, StateStore, StoreError, StoreRecord, StoredState,
 };
-use nanocode_turnlog::{LogHost, MemoryLog, Record, Row, SCAN_END, rows};
+use nanocode_turnlog::{LogHost, MemoryLog, RESIDENT_RUN_ENTRIES, Record, Row, SCAN_END, rows};
 use serde_json::{Map, Value, json};
 
 use crate::rng::Rng;
@@ -794,14 +794,22 @@ pub(crate) fn runs(rng: &mut Rng, world: &World) {
     let (mut fresh, mut written) = (0_u64, 0_u64);
     let (mut paid, mut appended, mut paid_max) = (0_u64, 0_u64, 0_u64);
     let counted = |world: &World, log: &Opened| {
-        on(world, "stats", log.log.stats()).map_or((0, 0, 0, 0), |stats| {
+        on(world, "stats", log.log.stats()).map_or((0, 0, 0, 0, 0), |stats| {
             (
                 stats.run_fresh,
                 stats.run_entries,
                 stats.snapshot_bytes - stats.run_bytes,
                 stats.row_bytes,
+                stats.index_loads,
             )
         })
+    };
+    let held = |world: &World, log: &Opened| {
+        on(
+            world,
+            "the run entries",
+            log.log.read(|fold| fold.index_run_entries()),
+        )
     };
     for at in 0..turns {
         let step = u64::try_from(at).expect("a turn fits");
@@ -816,6 +824,7 @@ pub(crate) fn runs(rng: &mut Rng, world: &World) {
             log = reopened;
         }
         let before = counted(world, &log);
+        let entries_before = held(world, &log);
         match on(
             world,
             "an index-run turn",
@@ -829,6 +838,22 @@ pub(crate) fn runs(rng: &mut Rng, world: &World) {
             None => return,
         }
         let after = counted(world, &log);
+        let warm = step % reopen != 0 && step % reopen != 1;
+        if warm
+            && entries_before
+                .zip(held(world, &log))
+                .is_some_and(|(before, after)| before.max(after) <= RESIDENT_RUN_ENTRIES)
+            && after.4 > before.4
+        {
+            flag(
+                &world.wrong,
+                format!(
+                    "runs: warm turn {at} loads {} index pages while its runs hold at most {RESIDENT_RUN_ENTRIES} entries, which stay resident",
+                    after.4 - before.4
+                ),
+            );
+            return;
+        }
         fresh += after.0 - before.0;
         written += after.1 - before.1;
         paid += after.2 - before.2;
