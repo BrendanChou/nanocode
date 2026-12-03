@@ -49,7 +49,7 @@ nanocode-executor.workspace = true
 nanocode-sys.workspace = true
 
 [target.'cfg(not(nanocode_gates_only))'.dependencies]
-nanocode-subagents.workspace = true
+nanocode-subagents = { workspace = true, optional = true }
 nanocode-turnlog.workspace = true
 nanocode-log-query-runtime.workspace = true
 
@@ -58,7 +58,8 @@ nanocode-backend-codex.workspace = true
 nanocode-backend-antigravity.workspace = true
 
 [features]
-default = ["code-mode", "local-cells", "cua", "nanocode-agent/full"]
+default = ["code-mode", "local-cells", "cua", "subagents"]
+subagents = ["nanocode-agent/full", "dep:nanocode-subagents"]
 code-mode = ["dep:nanocode-code-mode"]
 # Computer use: re-exports nanocode-computer and lets agents use it.
 cua = ["dep:nanocode-computer", "nanocode-agent-host/cua"]

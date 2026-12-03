@@ -183,7 +183,7 @@ pub mod turnlog {
     }
 }
 
-#[cfg(not(nanocode_gates_only))]
+#[cfg(feature = "subagents")]
 pub use nanocode_subagents::{
     AgentContext, AgentDescriptor, AgentId, AgentMessageUpdate, AgentStatus, AgentUpdate,
     RunningSubagents, ScopedAgentUpdate, SubagentCompletion, SubagentControl, SubagentRuntimeId,
@@ -268,12 +268,15 @@ impl<F: nanocode_agent_config::configuration::DefaultRuntimeBackend>
 }
 pub type NanocodeBuilder<B = nanocode_agent::Unselected> =
     nanocode_agent::RuntimeBuilder<B, Defaults>;
+#[cfg(feature = "subagents")]
 pub use nanocode_agent::{
-    ChildHost, ChildSpec, ChildToolCall, ChildTurn, RemoteChildren, router_sim,
+    ChildHost, ChildSpec, ChildToolCall, ChildTurn, RemoteChildren,
 };
+#[cfg(feature = "subagents")]
+pub use nanocode_agent::SubagentUpdates;
 pub use nanocode_agent::{
     DurableOutcome, EventSink, PromptRejection, SessionEvent, SessionEvents, SpawnBuilder,
-    SubagentUpdates, Unselected, admit_prompt,
+    Unselected, admit_prompt, router_sim,
 };
 
 #[cfg(not(nanocode_gates_only))]
@@ -329,7 +332,7 @@ pub use nanocode_backend_claude as claude;
 #[doc(inline)]
 pub use nanocode_durability as durability;
 
-#[cfg(not(nanocode_gates_only))]
+#[cfg(feature = "subagents")]
 #[doc(inline)]
 pub use nanocode_subagents as subagents;
 
@@ -368,11 +371,11 @@ pub mod prelude {
 
     pub use crate::DurableAgentExt;
     pub use crate::Nanocode;
-    #[cfg(not(nanocode_gates_only))]
+    #[cfg(feature = "subagents")]
     pub use crate::SubagentUpdates;
     #[cfg(all(feature = "code-mode", not(nanocode_gates_only)))]
     pub use crate::Tool;
-    #[cfg(not(nanocode_gates_only))]
+    #[cfg(feature = "subagents")]
     pub use crate::{AgentStatus, AgentUpdate, ScopedAgentUpdate, SubagentControl};
     #[cfg(not(target_family = "wasm"))]
     pub use crate::{Runner, RunnerPool, RunnerServerConfig};
