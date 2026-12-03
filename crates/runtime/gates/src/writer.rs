@@ -5,7 +5,8 @@ use nanocode_durability_core::StoreError;
 use nanocode_gatelog::{
     Accepted, Block, Call, ChunkKey, ChunkSink, ClientId, Codec, Committed, Content, Encoded,
     Entry, GateError, GateStore, Hash, Head, InputClass, Key, Kind, LiveContext, LiveError,
-    Outcome, Resolution, Resume, Session, Status, ValueKind, Writer, WriterError, resolve,
+    LiveSink, Outcome, Resolution, Resume, Session, Status, ValueKind, Writer, WriterError, check,
+    decode, resolve,
 };
 use nanocode_workspace_fs::Digest;
 
@@ -104,6 +105,10 @@ pub struct GateSession {
     prefetched: Vec<(Hash, Vec<u8>)>,
     prefetched_chunks: Vec<(ChunkKey, Vec<u8>)>,
     pub(crate) held: Option<crate::kept::Kept>,
+    checkpoint_every_gates: u64,
+    checkpoint_every_bytes: u64,
+    checkpoint_seq: u64,
+    checkpoint_bytes: u64,
 }
 
 impl GateSession {
@@ -136,10 +141,13 @@ impl GateSession {
         policy: Policy,
     ) -> Result<Self, GatesError> {
         if store.keeps_snapshots()
-            && let Some((kept, live)) = Self::kept_live(&store, &session).await
+            && let Some((kept, snap_seq, live, prefetched, prefetched_chunks)) =
+                Self::kept_live(&*store, &session).await
         {
-            let mut opened = Self::over(store, session, policy, live, Vec::new(), Vec::new());
-            opened.held = Some(kept);
+            let mut opened =
+                Self::over(store, session, policy, live, prefetched, prefetched_chunks);
+            opened.held = kept;
+            opened.checkpoint_seq = snap_seq;
             return Ok(opened);
         }
         let mut resume = Resume::new(session.key());
@@ -233,24 +241,74 @@ impl GateSession {
             prefetched,
             prefetched_chunks,
             held: None,
+            checkpoint_every_gates: 0,
+            checkpoint_every_bytes: 0,
+            checkpoint_seq: 0,
+            checkpoint_bytes: 0,
         }
     }
 
-    async fn kept_live(
-        store: &Arc<dyn GateStore>,
+    pub(crate) async fn kept_live(
+        store: &dyn GateStore,
         session: &Session,
-    ) -> Option<(crate::kept::Kept, LiveContext)> {
+    ) -> Option<(
+        Option<crate::kept::Kept>,
+        u64,
+        LiveContext,
+        Vec<(Hash, Vec<u8>)>,
+        Vec<(ChunkKey, Vec<u8>)>,
+    )> {
         let body = store.snapshot(session).await.ok()??;
         let kept = crate::kept::Kept::decode(session.key(), &body)?;
         let bytes = kept.live.as_deref()?;
         let tip = store.tip(session).await.ok()??;
-        let current = tip.head.last == kept.last && tip.head.root == kept.root && tip.check == kept.check;
-        if !current && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnvalidated) {
+        let exact =
+            tip.head.last == kept.last && tip.head.root == kept.root && tip.check == kept.check;
+        if exact {
+            let live = LiveContext::from_kept(tip.head, bytes).ok()?;
+            assert_eq!(
+                live.head().last,
+                tip.head.last,
+                "a kept live context ends at the tip"
+            );
+            let snap_seq = kept.last;
+            return Some((Some(kept), snap_seq, live, Vec::new(), Vec::new()));
+        }
+        if crate::sim::mutated(crate::sim::Mutation::SnapshotUnvalidated) {
+            let live = LiveContext::from_kept(tip.head, bytes).ok()?;
+            let snap_seq = kept.last;
+            return Some((Some(kept), snap_seq, live, Vec::new(), Vec::new()));
+        }
+        if kept.last == 0
+            || kept.check.is_none()
+            || tip.head.last < kept.last
+            || tip.head.root != kept.root
+        {
             return None;
         }
-        let live = LiveContext::from_kept(tip.head, bytes).ok()?;
-        assert_eq!(live.head().last, tip.head.last, "a kept live context ends at the tip");
-        Some((kept, live))
+        let snap_head = Head {
+            epoch: tip.head.epoch,
+            last: kept.last,
+            root: kept.root,
+            deferred_base: 0,
+        };
+        let live = LiveContext::from_kept(snap_head, bytes).ok()?;
+        let mut tail = TailResume::new(session.key(), live, kept.last, kept.root);
+        let stored = store.live_after(session, kept.last, &mut tail).await.ok()?;
+        if stored.root != kept.root || stored.last < kept.last {
+            return None;
+        }
+        let last = tail.live.gates().last().map_or(0, |gate| gate.seq);
+        if last != stored.last {
+            return None;
+        }
+        tail.live.claimed(stored);
+        assert_eq!(
+            tail.live.head().last,
+            stored.last,
+            "a partially replayed live context ends at the tip"
+        );
+        Some((None, kept.last, tail.live, tail.templates, tail.chunks))
     }
 
     #[must_use]
@@ -261,6 +319,57 @@ impl GateSession {
             .map(|roots| roots.open(&self.session, self.referenced().into_iter()));
         self.workspace = workspace;
         self
+    }
+
+    #[must_use]
+    pub const fn with_checkpoint(mut self, every_gates: u64, every_bytes: u64) -> Self {
+        self.checkpoint_every_gates = every_gates;
+        self.checkpoint_every_bytes = every_bytes;
+        self
+    }
+
+    #[must_use]
+    pub const fn checkpoint_seq(&self) -> u64 {
+        self.checkpoint_seq
+    }
+
+    pub async fn checkpoint(&mut self) -> Result<bool, GatesError> {
+        if !self.store.keeps_snapshots() {
+            return Ok(false);
+        }
+        let writer = self.writer()?;
+        let head = writer.live().head();
+        if head.last == 0 || head.deferred_base > 0 {
+            return Ok(false);
+        }
+        let Some(tip) = self
+            .store
+            .tip(&self.session)
+            .await?
+            .filter(|tip| tip.head.last == head.last && tip.head.root == head.root)
+        else {
+            return Ok(false);
+        };
+        let Some(body) = crate::kept::Kept::encode_live_only(
+            tip.head.last,
+            tip.head.root,
+            tip.check,
+            self.session.key(),
+            self.policy.codec,
+            self.writer()?.live(),
+        )
+        .map_err(GatesError::Facts)?
+        else {
+            return Ok(false);
+        };
+        self.store.put_snapshot(&self.session, &body).await?;
+        self.checkpoint_seq = head.last;
+        self.checkpoint_bytes = 0;
+        assert_eq!(
+            self.checkpoint_seq, head.last,
+            "checkpoint sequence advances to the committed head"
+        );
+        Ok(true)
     }
 
     fn referenced(&self) -> Vec<Digest> {
@@ -424,7 +533,9 @@ impl GateSession {
             {
                 templates.insert(*digest);
             }
-            let Some(Content::Chunks { chunks, .. }) = entry.content().map(|content| live.resolve(content)) else {
+            let Some(Content::Chunks { chunks, .. }) =
+                entry.content().map(|content| live.resolve(content))
+            else {
                 continue;
             };
             for chunk in chunks {
@@ -678,6 +789,31 @@ impl GateSession {
                 {
                     viewed.set(self.referenced().into_iter().collect());
                 }
+                self.checkpoint_bytes = self
+                    .checkpoint_bytes
+                    .saturating_add(gate.bytes.len() as u64);
+                let due_gates = self.checkpoint_every_gates > 0
+                    && head.last.saturating_sub(self.checkpoint_seq) >= self.checkpoint_every_gates;
+                let due_bytes = self.checkpoint_every_bytes > 0
+                    && self.checkpoint_bytes >= self.checkpoint_every_bytes;
+                if self.store.keeps_snapshots()
+                    && head.last > 0
+                    && head.deferred_base == 0
+                    && (due_gates || due_bytes)
+                    && let Ok(writer) = self.writer()
+                    && let Ok(Some(body)) = crate::kept::Kept::encode_live_only(
+                        head.last,
+                        head.root,
+                        check(&gate.bytes),
+                        self.session.key(),
+                        self.policy.codec,
+                        writer.live(),
+                    )
+                    && self.store.put_snapshot(&self.session, &body).await.is_ok()
+                {
+                    self.checkpoint_seq = head.last;
+                    self.checkpoint_bytes = 0;
+                }
                 Ok(committed)
             }
             Resolution::Retry => Err(GatesError::Uncommitted),
@@ -686,6 +822,70 @@ impl GateSession {
                 Err(GatesError::Fenced(head))
             }
         }
+    }
+}
+
+struct TailResume {
+    session_key: u64,
+    live: LiveContext,
+    after: u64,
+    expected_root: u64,
+    templates: Vec<(Hash, Vec<u8>)>,
+    chunks: Vec<(ChunkKey, Vec<u8>)>,
+}
+
+impl TailResume {
+    const fn new(session_key: u64, live: LiveContext, after: u64, expected_root: u64) -> Self {
+        Self {
+            session_key,
+            live,
+            after,
+            expected_root,
+            templates: Vec::new(),
+            chunks: Vec::new(),
+        }
+    }
+}
+
+impl LiveSink for TailResume {
+    fn head(&mut self, head: Head) -> Result<(), StoreError> {
+        if head.root != self.expected_root || head.last < self.after {
+            return Err(StoreError::Backend(
+                "the log moved past the snapshot root".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn gate(&mut self, seq: u64, record: &[u8]) -> Result<(), StoreError> {
+        if seq <= self.after {
+            return Ok(());
+        }
+        let decoded = decode(self.session_key, record)
+            .map_err(|error| StoreError::Backend(error.to_string()))?;
+        if let Some(indexed) = self.live.indexed()
+            && (decoded.header.kind == Kind::Compaction
+                || decoded.entries.iter().any(
+                    |entry| matches!(entry, Entry::Tools(logged) if logged.as_slice() != indexed),
+                ))
+        {
+            return Err(StoreError::Backend(
+                "tail gates change the indexed tool table".to_owned(),
+            ));
+        }
+        self.live
+            .apply(decoded)
+            .map_err(|error| StoreError::Backend(error.to_string()))
+    }
+
+    fn template(&mut self, digest: Hash, body: &[u8]) -> Result<(), StoreError> {
+        self.templates.push((digest, body.to_vec()));
+        Ok(())
+    }
+
+    fn chunk(&mut self, key: ChunkKey, body: &[u8]) -> Result<(), StoreError> {
+        self.chunks.push((key, body.to_vec()));
+        Ok(())
     }
 }
 

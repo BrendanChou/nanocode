@@ -290,7 +290,7 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
     }
 
     fn keeps_snapshots(&self) -> bool {
-        matches!(self.layout, Layout::Sole(_))
+        matches!(self.layout, Layout::Sole(_) | Layout::Log(_))
             && (self.snapshots || crate::sim::mutated(crate::sim::Mutation::SnapshotBeforeRelease))
     }
 
@@ -302,7 +302,8 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         Box::pin(async move {
             match self.layout {
                 Layout::Sole(_) => self.put_snapshot_sqlite(session, body).await,
-                Layout::Log(_) | Layout::Sqlite(_) => Ok(()),
+                Layout::Log(_) => self.put_snapshot_log(session, body).await,
+                Layout::Sqlite(_) => Ok(()),
             }
         })
     }
@@ -314,7 +315,8 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         Box::pin(async move {
             match self.layout {
                 Layout::Sole(_) => self.snapshot_sqlite(session).await,
-                Layout::Log(_) | Layout::Sqlite(_) => Ok(None),
+                Layout::Log(_) => self.snapshot_log(session).await,
+                Layout::Sqlite(_) => Ok(None),
             }
         })
     }
@@ -446,6 +448,42 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
                     self.live_tip_sqlite(session, sink).await
                 }
                 Layout::Sole(_) | Layout::Sqlite(_) => self.live_sqlite(session, sink).await,
+            }
+        })
+    }
+
+    fn live_after<'a>(
+        &'a self,
+        session: &'a Session,
+        after: u64,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Head, StoreError>> {
+        Box::pin(async move {
+            match self.layout {
+                Layout::Log(_) => self.live_after_log(session, after, sink).await,
+                Layout::Sole(_) | Layout::Sqlite(_) => {
+                    if after == 0 {
+                        return self.live_sqlite(session, sink).await;
+                    }
+                    struct After<'s> {
+                        after: u64,
+                        sink: &'s mut dyn LiveSink,
+                    }
+                    impl LiveSink for After<'_> {
+                        fn head(&mut self, head: Head) -> Result<(), StoreError> {
+                            self.sink.head(head)
+                        }
+
+                        fn gate(&mut self, seq: u64, record: &[u8]) -> Result<(), StoreError> {
+                            if seq > self.after {
+                                self.sink.gate(seq, record)?;
+                            }
+                            Ok(())
+                        }
+                    }
+                    let mut filtered = After { after, sink };
+                    self.live_sqlite(session, &mut filtered).await
+                }
             }
         })
     }

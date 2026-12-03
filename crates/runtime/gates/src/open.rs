@@ -332,7 +332,10 @@ impl GateSession {
             };
             let entry = &live.entry;
             if summarized
-                && !matches!(entry, Entry::Seen(_) | Entry::Value { .. } | Entry::Close(_))
+                && !matches!(
+                    entry,
+                    Entry::Seen(_) | Entry::Value { .. } | Entry::Close(_)
+                )
                 && !client(entry)
             {
                 continue;
@@ -392,7 +395,10 @@ impl GateSession {
                 None => (None, &writer.pending()[index - held]),
             };
             if summarized.is_some()
-                && !matches!(entry, Entry::Seen(_) | Entry::Value { .. } | Entry::Close(_))
+                && !matches!(
+                    entry,
+                    Entry::Seen(_) | Entry::Value { .. } | Entry::Close(_)
+                )
                 && !client(entry)
             {
                 continue;
@@ -588,16 +594,24 @@ pub(crate) async fn history(
     session: &Session,
     extract: &dyn Extract,
 ) -> Result<Option<serde_json::Value>, GatesError> {
-    let mut resume = nanocode_gatelog::Resume::new(session.key());
-    let head = match store.live(session, &mut resume).await {
-        Ok(head) => head,
-        Err(StoreError::NotCommitted(_)) => return Ok(None),
-        Err(error) => return Err(GatesError::Store(error)),
+    let (mut live, prefetched) = if store.keeps_snapshots()
+        && let Some((_, _, live, _, prefetched_chunks)) =
+            GateSession::kept_live(store, session).await
+    {
+        (live, prefetched_chunks)
+    } else {
+        let mut resume = nanocode_gatelog::Resume::new(session.key());
+        let head = match store.live(session, &mut resume).await {
+            Ok(head) => head,
+            Err(StoreError::NotCommitted(_)) => return Ok(None),
+            Err(error) => return Err(GatesError::Store(error)),
+        };
+        let prefetched = resume.take_chunks();
+        let live = resume
+            .finish(head)
+            .map_err(|error| GatesError::Facts(error.to_string()))?;
+        (live, prefetched)
     };
-    let prefetched = resume.take_chunks();
-    let mut live = resume
-        .finish(head)
-        .map_err(|error| GatesError::Facts(error.to_string()))?;
     if let Some(names) = extract
         .tools()
         .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ToolTableDropped))
@@ -606,7 +620,9 @@ pub(crate) async fn history(
     }
     let mut keys = Vec::new();
     for entry in live.entries() {
-        if let Some(Content::Chunks { chunks, .. }) = entry.entry.content().map(|content| live.resolve(content)) {
+        if let Some(Content::Chunks { chunks, .. }) =
+            entry.entry.content().map(|content| live.resolve(content))
+        {
             for chunk in chunks {
                 let key = live.chunk(&chunk.hash).ok_or_else(|| {
                     GatesError::Facts("a chunk is outside the live context".to_owned())
@@ -631,24 +647,25 @@ pub(crate) async fn history(
             .map_err(|error| GatesError::Facts(error.to_string()))?;
         plain.insert(key.hash, body);
     }
-    let bytes = |content: &Content| -> Result<Vec<u8>, GatesError> {
-        match live.resolve(content) {
-            Content::Inline(bytes) => Ok(bytes.clone()),
-            Content::Chunks { chunks, .. } => {
-                let mut bytes = Vec::new();
-                for chunk in chunks {
-                    bytes.extend_from_slice(plain.get(&chunk.hash).ok_or_else(|| {
-                        GatesError::Facts("a chunk row is missing".to_owned())
-                    })?);
+    let bytes =
+        |content: &Content| -> Result<Vec<u8>, GatesError> {
+            match live.resolve(content) {
+                Content::Inline(bytes) => Ok(bytes.clone()),
+                Content::Chunks { chunks, .. } => {
+                    let mut bytes = Vec::new();
+                    for chunk in chunks {
+                        bytes.extend_from_slice(plain.get(&chunk.hash).ok_or_else(|| {
+                            GatesError::Facts("a chunk row is missing".to_owned())
+                        })?);
+                    }
+                    Ok(bytes)
                 }
-                Ok(bytes)
+                Content::Workspace { path, .. } => Ok(path.clone().into_bytes()),
+                Content::Same { .. } => Err(GatesError::Facts(
+                    "a repeated content names no inline content".to_owned(),
+                )),
             }
-            Content::Workspace { path, .. } => Ok(path.clone().into_bytes()),
-            Content::Same { .. } => Err(GatesError::Facts(
-                "a repeated content names no inline content".to_owned(),
-            )),
-        }
-    };
+        };
     let mut transcript = Vec::new();
     let mut prompted: Option<usize> = None;
     let mut turns: Vec<serde_json::Value> = Vec::new();
@@ -672,15 +689,16 @@ pub(crate) async fn history(
                         prompted = Some(transcript.len());
                         transcript.push(serde_json::json!({"kind": "user", "text": text}));
                     }
-                    InputKind::Steer { .. } | InputKind::Edit { .. } | InputKind::AgentMessage(_) => {
+                    InputKind::Steer { .. }
+                    | InputKind::Edit { .. }
+                    | InputKind::AgentMessage(_) => {
                         let text = text_of(&value, input.value.get().as_bytes());
                         transcript.push(serde_json::json!({"kind": "user", "text": text}));
                     }
                     InputKind::Harness => {
-                        let raw = serde_json::value::RawValue::from_string(
-                            input.value.get().to_owned(),
-                        )
-                        .ok();
+                        let raw =
+                            serde_json::value::RawValue::from_string(input.value.get().to_owned())
+                                .ok();
                         if let Some(decision) = &raw {
                             let spliced = extract.spliced(decision);
                             let held = prompted
@@ -783,6 +801,7 @@ pub(crate) async fn history(
             | Entry::Tools(_) => {}
         }
     }
-    Ok(Some(serde_json::json!({"turns": turns, "transcript": transcript})))
+    Ok(Some(
+        serde_json::json!({"turns": turns, "transcript": transcript}),
+    ))
 }
-
