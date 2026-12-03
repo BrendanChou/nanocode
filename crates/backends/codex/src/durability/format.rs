@@ -6,7 +6,7 @@ use nanocode_agent_core::{
 };
 use nanocode_durability::{
     AdmittedTurn, Advanced, Checkpoint, CheckpointFormat, EncodedPayload, Error, FormatFuture,
-    Hydrated, PayloadReader, Previous, RenderCheckpoint, Result, SessionRecord,
+    Hydrated, PayloadReader, Previous, RenderCheckpoint, Result, SeedFact, SessionRecord,
 };
 use serde::Deserialize as _;
 use serde_json::Value;
@@ -14,6 +14,15 @@ use serde_json::Value;
 use crate::{CodexCheckpointExt as _, durability::context, session::SessionSnapshot};
 
 pub struct CodexCheckpointFormat;
+
+fn seed(turn: &str, decision: crate::durability::CodexDecision) -> Result<SeedFact> {
+    let fact = crate::model::run::facts::decided_by(true, turn, decision)
+        .map_err(|error| Error::InvalidState(format!("a Codex seed fact: {error}")))?;
+    fact.try_map(
+        |value| Ok(value.clone()),
+        |decision| serde_json::value::to_raw_value(decision).map_err(Error::InvalidPayload),
+    )
+}
 
 impl CheckpointFormat for CodexCheckpointFormat {
     fn family(&self) -> HarnessFamily {
@@ -108,6 +117,17 @@ impl CheckpointFormat for CodexCheckpointFormat {
             Some(thinking) => Thinking::deserialize(thinking).map_err(Error::InvalidPayload),
             None => Ok(record.model.default_thinking()),
         }
+    }
+
+    fn seed_facts(&self, turn: &str, checkpoint: &Value) -> Result<Option<Vec<SeedFact>>> {
+        let snapshot: SessionSnapshot =
+            serde_json::from_value(checkpoint.clone()).map_err(Error::InvalidPayload)?;
+        snapshot
+            .seeded()
+            .into_iter()
+            .map(|decision| seed(turn, decision))
+            .collect::<Result<Vec<_>>>()
+            .map(Some)
     }
 
     fn transcript(&self, checkpoint: &Value, _turns: &[AdmittedTurn<'_>]) -> Vec<TranscriptItem> {

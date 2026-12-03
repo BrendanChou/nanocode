@@ -408,6 +408,79 @@ impl SessionSnapshot {
         &self.history
     }
 
+    pub(crate) fn seeded(&self) -> Vec<crate::durability::CodexDecision> {
+        use crate::durability::CodexDecision;
+        let mut seeded = vec![
+            CodexDecision::Template {
+                request: serde_json::value::to_raw_value(&serde_json::json!({
+                    "model": self.model,
+                    "prompt_cache_key": self.prompt_cache_key,
+                    "client_metadata": {"session_id": self.lineage_id},
+                }))
+                .expect("a model name and cache key encode as JSON"),
+                tool_output_tokens: crate::client::session::TOOL_OUTPUT_TOKEN_LIMIT,
+            },
+            CodexDecision::Context {
+                workspace: self.workspace.clone(),
+                item: self.canonical_context.clone(),
+            },
+        ];
+        if let Some(prefix) = self
+            .request_prefix
+            .as_ref()
+            .filter(|prefix| !prefix.is_empty())
+        {
+            seeded.push(CodexDecision::Prefix(prefix.to_vec()));
+        }
+        if let Some(thinking) = self.thinking {
+            seeded.push(CodexDecision::Settings(crate::durability::Settings::new(
+                thinking,
+                self.service_tier.unwrap_or_default(),
+                self.reasoning_mode.unwrap_or_default(),
+            )));
+        }
+        if self.reasoning != crate::reasoning::ReasoningState::default() {
+            seeded.push(CodexDecision::Reasoning(self.reasoning.clone()));
+        }
+        let mut run: Vec<ResponseItem> = Vec::new();
+        let mut client = false;
+        let mut at: u32 = 0;
+        let mut flush =
+            |run: &mut Vec<ResponseItem>, client: bool, seeded: &mut Vec<CodexDecision>| {
+                if run.is_empty() {
+                    return;
+                }
+                let items = std::mem::take(run);
+                let width = u32::try_from(items.len()).expect("a Codex history fits u32 items");
+                seeded.push(if client {
+                    CodexDecision::ClientItems(items)
+                } else {
+                    CodexDecision::Splice {
+                        from: at,
+                        to: at,
+                        items,
+                    }
+                });
+                at += width;
+            };
+        for item in self.history.iter() {
+            let authored = item
+                .id()
+                .is_some_and(|id| self.client_authored.contains(id.as_str()));
+            if authored != client {
+                flush(&mut run, client, &mut seeded);
+                client = authored;
+            }
+            run.push(item.clone());
+        }
+        flush(&mut run, client, &mut seeded);
+        assert!(
+            seeded.len() >= 2,
+            "a Codex seed holds its template and context"
+        );
+        seeded
+    }
+
     pub(crate) fn history_from(&self, start: usize) -> impl Iterator<Item = &ResponseItem> {
         self.history.iter_from(start)
     }

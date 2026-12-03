@@ -20,7 +20,11 @@ fn decided(
     decided_by(facts.keeps_only_facts(), turn, decision)
 }
 
-fn decided_by(only: bool, turn: &str, decision: CodexDecision) -> Result<OwnedFact<CodexDecision>> {
+pub(crate) fn decided_by(
+    only: bool,
+    turn: &str,
+    decision: CodexDecision,
+) -> Result<OwnedFact<CodexDecision>> {
     Ok(match decision {
         CodexDecision::Template { .. } | CodexDecision::Render(_) => {
             Fact::Decision(Decision::Backend(decision))

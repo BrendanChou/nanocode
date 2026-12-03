@@ -1,4 +1,5 @@
 use crate::driver::payload_model;
+use crate::fold::AntigravityDecision;
 use crate::harness::FAMILY;
 use nanocode_agent_core::{
     HarnessFamily, SessionCheckpoint, Thinking,
@@ -7,9 +8,10 @@ use nanocode_agent_core::{
     session::{ToolOutcome, TranscriptItem},
 };
 use nanocode_backend_antigravity_client::Content;
+use nanocode_durability::facts::{Fact, ModelOut};
 use nanocode_durability::{
     AdmittedTurn, CheckpointFormat, EncodedPayload, Error, FormatFuture, PayloadReader, Result,
-    SessionRecord,
+    SeedFact, SessionRecord,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -238,6 +240,65 @@ impl CheckpointFormat for AntigravityCheckpointFormat {
 
     fn transcript(&self, checkpoint: &Value, _turns: &[AdmittedTurn<'_>]) -> Vec<TranscriptItem> {
         transcript_items(&contents(checkpoint))
+    }
+
+    fn seed_facts(&self, turn: &str, checkpoint: &Value) -> Result<Option<Vec<SeedFact>>> {
+        let checkpoint =
+            serde_json::value::to_raw_value(checkpoint).map_err(Error::InvalidPayload)?;
+        let seed = crate::fold::AntigravityFold::seeded(&checkpoint).map_err(|error| {
+            Error::InvalidState(format!("an antigravity checkpoint seeds no facts: {error}"))
+        })?;
+        let decided = |decision: AntigravityDecision| -> Result<SeedFact> {
+            let fact = crate::record::decided_by(true, turn, decision).map_err(|error| {
+                Error::InvalidState(format!("an antigravity seed fact: {error}"))
+            })?;
+            fact.try_map(
+                |value| Ok(value.clone()),
+                |decision| serde_json::value::to_raw_value(decision).map_err(Error::InvalidPayload),
+            )
+        };
+        let mut facts = Vec::new();
+        if let Some((model, thinking)) = seed.settings {
+            facts.push(decided(AntigravityDecision::Settings { model, thinking })?);
+        }
+        let counted = seed
+            .counters
+            .filter(|counters| {
+                counters.executions > 0
+                    && !crate::sim::mutated(crate::sim::Mutation::MigrateCountersDropped)
+            })
+            .map(|mut counters| {
+                counters.executions -= 1;
+                counters
+            });
+        if let Some(counters) = counted {
+            let reply = crate::fold::Reply {
+                call: 0,
+                parts: Vec::new(),
+                ids: Vec::new(),
+                counters: Some(counters),
+            };
+            facts.push(Fact::ModelOut(ModelOut {
+                turn: turn.to_owned(),
+                response: serde_json::value::to_raw_value(&reply).map_err(Error::InvalidPayload)?,
+                content: None,
+            }));
+        }
+        if !seed.requests.is_empty() {
+            facts.push(decided(AntigravityDecision::Requests(seed.requests))?);
+        }
+        if !seed.contents.is_empty() || counted.is_some() {
+            facts.push(decided(AntigravityDecision::Splice {
+                from: 0,
+                to: u32::from(counted.is_some()),
+                contents: seed.contents,
+            })?);
+        }
+        assert!(
+            facts.len() <= 4,
+            "an antigravity seed holds settings, counters, requests and contents"
+        );
+        Ok(Some(facts))
     }
 }
 

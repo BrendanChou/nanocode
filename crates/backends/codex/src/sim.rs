@@ -35,6 +35,7 @@ pub enum Mutation {
     FactsDeferredChildInMemory,
     FactsForkOverHistory,
     FactsChildUnrecorded,
+    FactsCacheKeyUnrestored,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

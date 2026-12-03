@@ -86,16 +86,27 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
         }
         None => (history, fold.continuation(), None),
     };
-    let model = fold
-        .template()
-        .and_then(|(template, _)| template.get("model"))
+    let template = fold.template().map(|(template, _)| template);
+    let model = template
+        .and_then(|template| template.get("model"))
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| invalid("holds history without its request template"))?;
+    let restored =
+        template.filter(|_| !crate::sim::mutated(crate::sim::Mutation::FactsCacheKeyUnrestored));
+    let lineage_id = restored
+        .and_then(|template| template.get("client_metadata"))
+        .and_then(|metadata| metadata.get("session_id"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(state_id);
     let (workspace, context) = fold
         .context()
         .ok_or_else(|| invalid("holds history without its canonical context"))?;
     let rendered = fold.rendered_template();
-    let prompt_cache_key = rendered.map_or(state_id, |(template, _)| template.prompt_cache_key());
+    let templated = restored
+        .and_then(|template| template.get("prompt_cache_key"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(state_id);
+    let prompt_cache_key = rendered.map_or(templated, |(template, _)| template.prompt_cache_key());
     let logical_turn = fold
         .logical_turn()
         .map_or((0, None), |(turn, owner)| (turn, owner.map(str::to_owned)));
@@ -103,7 +114,7 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
     Ok(Some(Resumed {
         snapshot: SessionSnapshot::from_facts(
             model.to_owned(),
-            state_id.to_owned(),
+            lineage_id.to_owned(),
             prompt_cache_key.to_owned(),
             workspace.to_owned(),
             prefix,

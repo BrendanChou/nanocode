@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+use nanocode::antigravity::GoogleBuilder as _;
 use nanocode::{
     ClaudeClient, Nanocode, PromptRequest, Tools,
     backend::Prompt,
@@ -31,6 +32,10 @@ use super::{Invariant, Run, workload::Workload};
 use crate::rng::Rng;
 
 pub const COVERAGE: &[&str] = &[
+    "migrate_claude",
+    "migrate_codex",
+    "migrate_antigravity",
+    "migrate_forked",
     "migrate_jsonl",
     "migrate_rows",
     "migrate_tool_rounds",
@@ -53,31 +58,62 @@ pub const COVERAGE: &[&str] = &[
 pub enum Mutation {
     RecordFirst,
     Reseeded,
+    CacheKeyUnrestored,
+    CountersDropped,
 }
 
-pub const ALL: [Mutation; 2] = [Mutation::RecordFirst, Mutation::Reseeded];
+pub const ALL: [Mutation; 4] = [
+    Mutation::RecordFirst,
+    Mutation::Reseeded,
+    Mutation::CacheKeyUnrestored,
+    Mutation::CountersDropped,
+];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
-        self.gates().name()
+        match self {
+            Self::RecordFirst => nanocode_gates::sim::Mutation::MigrateRecordFirst.name(),
+            Self::Reseeded => nanocode_gates::sim::Mutation::MigrateReseeded.name(),
+            Self::CacheKeyUnrestored => "migrate_cache_key_unrestored",
+            Self::CountersDropped => "migrate_counters_dropped",
+        }
     }
 
     pub const fn target(self) -> Invariant {
         match self {
-            Self::RecordFirst | Self::Reseeded => Invariant::D1,
+            Self::RecordFirst
+            | Self::Reseeded
+            | Self::CacheKeyUnrestored
+            | Self::CountersDropped => Invariant::D1,
         }
     }
 
-    const fn gates(self) -> nanocode_gates::sim::Mutation {
+    fn install(self) {
         match self {
-            Self::RecordFirst => nanocode_gates::sim::Mutation::MigrateRecordFirst,
-            Self::Reseeded => nanocode_gates::sim::Mutation::MigrateReseeded,
+            Self::RecordFirst => {
+                nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::MigrateRecordFirst);
+            }
+            Self::Reseeded => {
+                nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::MigrateReseeded);
+            }
+            Self::CacheKeyUnrestored => nanocode_backend_codex::sim::mutate(
+                nanocode_backend_codex::sim::Mutation::FactsCacheKeyUnrestored,
+            ),
+            Self::CountersDropped => nanocode_backend_antigravity::sim::mutate(
+                nanocode_backend_antigravity::sim::Mutation::MigrateCountersDropped,
+            ),
         }
     }
 }
 
 const TOOL: &str = "effect";
 const CLAUDE_MODEL: &str = "claude-haiku-5-5";
+const GEMINI_MODEL: &str = "gemini-4-neon";
+const CODEX_COMPACTION: &str = "\"type\":\"compaction_trigger\"";
+const GEMINI_COMPACTION: &str = "Write a continuation summary";
+const TIME: &str = "The current local time is: ";
+const EXECUTION: &str = "\"last_execution_id\":\"";
+const GENERATED: &str = "This summary was generated at ";
 const BASE_URL: &str = "http://model.sim/v1";
 const POLL: Duration = Duration::from_millis(1);
 const JOURNAL: &str = "journal";
@@ -96,6 +132,38 @@ const BUSY: Duration = Duration::from_secs(10);
 const LISTED: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    Claude,
+    Codex,
+    Antigravity,
+}
+
+const BACKENDS: [Backend; 3] = [Backend::Claude, Backend::Codex, Backend::Antigravity];
+
+impl Backend {
+    const fn covered(self) -> &'static str {
+        match self {
+            Self::Claude => "migrate_claude",
+            Self::Codex => "migrate_codex",
+            Self::Antigravity => "migrate_antigravity",
+        }
+    }
+
+    fn extract(self) -> Arc<dyn nanocode_gates::Extract> {
+        match self {
+            Self::Claude => Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new())),
+            Self::Codex => Arc::new(nanocode_backend_codex::durability::CodexExtract::new(
+                false,
+                Vec::new(),
+            )),
+            Self::Antigravity => Arc::new(nanocode_backend_antigravity::AntigravityExtract::new(
+                Vec::new(),
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Old {
     Jsonl,
     Rows,
@@ -108,7 +176,9 @@ struct TurnShape {
 }
 
 struct SessionShape {
+    backend: Backend,
     turns: Vec<TurnShape>,
+    forked: bool,
     interrupted: bool,
 }
 
@@ -134,6 +204,8 @@ impl Plan {
         };
         let sessions: Vec<SessionShape> = (0..=rng.below(SESSIONS_MAX))
             .map(|_| SessionShape {
+                backend: BACKENDS[rng.below(BACKENDS.len() as u64) as usize],
+                forked: rng.below(3) == 0,
                 turns: (0..=rng.below(TURNS_MAX))
                     .map(|_| {
                         let rounds = rng.below(ROUNDS_MAX + 1);
@@ -168,6 +240,10 @@ impl Plan {
 
 fn session_id(session: usize) -> String {
     format!("0190f5a2-7c1e-7000-8000-00{session:010x}")
+}
+
+fn fork_id(session: usize) -> String {
+    format!("0190f5a2-7c1e-7000-9000-00{session:010x}")
 }
 
 fn prompt_text(session: usize, turn: usize) -> String {
@@ -269,6 +345,146 @@ impl HttpTransport for ClaudeWire {
     }
 }
 
+struct CodexWire(Arc<Wire>);
+
+impl nanocode::http::Layer for CodexWire {
+    fn send<'a>(
+        &'a self,
+        request: nanocode::http::Request,
+        _next: nanocode::http::Next<'a>,
+    ) -> nanocode::http::BoxFuture<'a, Result<nanocode::http::Response, nanocode::http::Error>>
+    {
+        Box::pin(async move {
+            let body = request.body.collect().await?;
+            drop(request);
+            let compacting = String::from_utf8_lossy(&body).contains(CODEX_COMPACTION);
+            let (tool, number) = self.0.reply(&body);
+            let tag = format!("s{}n{number}", self.0.session);
+            let id = format!("resp_migrate_{tag}");
+            let item = if compacting {
+                json!({
+                    "type": "compaction",
+                    "id": format!("cmp_migrate_{tag}"),
+                    "encrypted_content": format!("MIGRATECOMPACTED-{tag}-END"),
+                })
+            } else if tool {
+                json!({
+                    "type": "function_call",
+                    "id": format!("fc_migrate_{tag}"),
+                    "call_id": format!("call_migrate_{tag}"),
+                    "name": TOOL,
+                    "arguments": "{}",
+                })
+            } else {
+                json!({
+                    "type": "message",
+                    "id": format!("msg_migrate_{tag}"),
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": format!("MIGRATEANSWER-{tag}-END")}],
+                })
+            };
+            let events = [
+                json!({"type": "response.created", "response": {"id": id}}),
+                json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+                json!({"type": "response.completed", "response": {"id": id, "status": "completed", "output": [], "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}}),
+            ];
+            let sse: String = events
+                .iter()
+                .map(|event| {
+                    format!(
+                        "event: {}\ndata: {event}\n\n",
+                        event["type"].as_str().unwrap_or_default()
+                    )
+                })
+                .collect();
+            Ok(nanocode::http::Response::new(
+                nanocode_http::types::StatusCode::OK,
+                crate::steercarry::event_stream(),
+                Box::pin(nanocode_sync::stream::once(
+                    async move { Ok(sse.into_bytes()) },
+                )),
+            ))
+        })
+    }
+}
+
+struct GeminiWire(Arc<Wire>);
+
+impl nanocode::http::Sender for GeminiWire {
+    fn send(
+        &self,
+        request: nanocode::http::Request,
+    ) -> nanocode::http::BoxFuture<'_, Result<nanocode::http::Response, nanocode::http::Error>>
+    {
+        Box::pin(async move {
+            let url = request.url.clone();
+            let body = request.body.collect().await?;
+            drop(request);
+            let text = format!("{url}\n{}", String::from_utf8_lossy(&body));
+            let compacting = text.contains(GEMINI_COMPACTION);
+            let (tool, number) = self.0.reply(text.as_bytes());
+            let tag = format!("s{}n{number}", self.0.session);
+            let part = if compacting {
+                json!({"text": format!("MIGRATESUMMARY-{tag}-END")})
+            } else if tool {
+                json!({"functionCall": {"name": TOOL, "args": {}}})
+            } else {
+                json!({"text": format!("MIGRATEANSWER-{tag}-END")})
+            };
+            let chunk = json!({
+                "candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+                "modelVersion": GEMINI_MODEL,
+            });
+            let sse = format!("data: {chunk}\n\n");
+            Ok(nanocode::http::Response::new(
+                nanocode_http::types::StatusCode::OK,
+                crate::memory::event_stream(),
+                Box::pin(nanocode_sync::stream::once(
+                    async move { Ok(sse.into_bytes()) },
+                )),
+            ))
+        })
+    }
+}
+
+fn untimed(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    loop {
+        let found = [TIME, EXECUTION, GENERATED]
+            .into_iter()
+            .filter_map(|mark| rest.find(mark).map(|at| (at, mark)))
+            .min();
+        let Some((at, mark)) = found else {
+            break;
+        };
+        let start = at + mark.len();
+        out.push_str(&rest[..start]);
+        let end = rest[start..]
+            .find(['.', '"'])
+            .map_or(rest.len(), |end| start + end);
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    let mut stamped = out.as_str();
+    let mut masked = String::with_capacity(out.len());
+    while let Some(at) = stamped.find("\"msg_") {
+        let start = at + "\"msg_".len();
+        masked.push_str(&stamped[..start]);
+        let id = stamped.get(start..start + 36).unwrap_or_default();
+        let v7 = id.len() == 36 && id.as_bytes()[8] == b'-' && id.as_bytes()[14] == b'7';
+        if v7 {
+            masked.push_str("v7");
+            stamped = &stamped[start + 36..];
+        } else {
+            stamped = &stamped[start..];
+        }
+    }
+    masked.push_str(stamped);
+    masked
+}
+
 struct Effect(Arc<Wire>);
 
 impl nanocode::FunctionHandler for Effect {
@@ -294,6 +510,7 @@ impl nanocode::FunctionHandler for Effect {
 }
 
 fn runtime(
+    backend: Backend,
     wire: &Arc<Wire>,
     store: SessionStore,
     gates: Option<&nanocode_agent_host::GateLogs>,
@@ -318,18 +535,76 @@ fn runtime(
         Some(gates) => builder.gate_turns(Arc::clone(gates.facts())),
         None => builder,
     };
-    let client = ClaudeClient::messages_api(
-        BASE_URL,
-        "sk-sim",
-        Duration::from_secs(10),
-        Duration::from_secs(600),
-    )
-    .map_err(|error| format!("claude client: {error}"))?
-    .with_transport(ClaudeWire(Arc::clone(wire)));
-    builder
-        .claude(nanocode::ClaudeHarness::new(client).direct_tools_for(|_| true))
-        .build()
-        .map_err(|error| format!("runtime build: {error}"))
+    match backend {
+        Backend::Claude => {
+            let client = ClaudeClient::messages_api(
+                BASE_URL,
+                "sk-sim",
+                Duration::from_secs(10),
+                Duration::from_secs(600),
+            )
+            .map_err(|error| format!("claude client: {error}"))?
+            .with_transport(ClaudeWire(Arc::clone(wire)));
+            builder.claude(nanocode::ClaudeHarness::new(client).direct_tools_for(|_| true))
+        }
+        Backend::Codex => {
+            let openai = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
+                .api_base_url(BASE_URL)
+                .transport(nanocode::codex::transport::ResponsesTransport::Https)
+                .http_layer(CodexWire(Arc::clone(wire)))
+                .model(nanocode::codex::Model::Luna)
+                .store(false)
+                .build()
+                .map_err(|error| format!("openai client: {error}"))?;
+            builder.openai(nanocode::CodexHarness::new(openai).direct_tools_for(|_| true))
+        }
+        Backend::Antigravity => builder.google(
+            nanocode::antigravity::AntigravityHarness::new()
+                .direct_tools_for(|_| true)
+                .endpoint(nanocode::antigravity::Endpoint {
+                    base_url: "http://model.sim".to_owned(),
+                    auth: nanocode::antigravity::Auth::ApiKey("sim".to_owned()),
+                    user_agent: "sim".to_owned(),
+                    route: nanocode::antigravity::Route::GeminiApi,
+                    notice: None,
+                })
+                .sender(Arc::new(GeminiWire(Arc::clone(wire))))
+                .app_data(dir.join("antigravity")),
+        ),
+    }
+    .build()
+    .map_err(|error| format!("runtime build: {error}"))
+}
+
+async fn spawn(
+    runtime: &Nanocode,
+    backend: Backend,
+    id: &str,
+) -> nanocode_agent::configuration::AgentResult {
+    let spawn = runtime.spawn().session_id(id);
+    match backend {
+        Backend::Claude => {
+            spawn
+                .backend::<nanocode::Claude>()
+                .model(nanocode::ClaudeModel::Haiku55)
+                .build()
+                .await
+        }
+        Backend::Codex => {
+            spawn
+                .backend::<nanocode::Codex>()
+                .model(nanocode::codex::Model::Luna)
+                .build()
+                .await
+        }
+        Backend::Antigravity => {
+            spawn
+                .backend::<crate::antigravitydurable::Gemini>()
+                .model(GEMINI_MODEL)
+                .build()
+                .await
+        }
+    }
 }
 
 fn process<T>(work: impl Future<Output = Result<T, String>>) -> Result<T, String> {
@@ -447,13 +722,8 @@ async fn generate(dir: &Path, plan: &Plan) -> Result<(), String> {
     let mut held = Vec::new();
     for (session, shape) in plan.sessions.iter().enumerate() {
         let wire = Wire::new(session);
-        let runtime = runtime(&wire, store.clone(), None, dir)?;
-        let (agent, events) = runtime
-            .spawn()
-            .session_id(session_id(session))
-            .backend::<nanocode::Claude>()
-            .model(nanocode::ClaudeModel::Haiku55)
-            .build()
+        let runtime = runtime(shape.backend, &wire, store.clone(), None, dir)?;
+        let (agent, events) = spawn(&runtime, shape.backend, &session_id(session))
             .await
             .map_err(|error| format!("spawn session {session}: {error}"))?;
         drop(events);
@@ -473,11 +743,28 @@ async fn generate(dir: &Path, plan: &Plan) -> Result<(), String> {
             .flush()
             .await
             .map_err(|error| format!("flush session {session}: {error}"))?;
+        if shape.forked {
+            let (fork, events) = agent
+                .fork(nanocode::ForkRequest::latest().session_id(fork_id(session)))
+                .await
+                .map_err(|error| format!("fork session {session}: {error}"))?;
+            drop(events);
+            let shaped = TurnShape {
+                rounds: 1,
+                steer: false,
+                compact: false,
+            };
+            turn(&fork, &wire, session, shape.turns.len(), &shaped).await?;
+            fork.flush()
+                .await
+                .map_err(|error| format!("flush the fork of session {session}: {error}"))?;
+            held.push((None, fork, Arc::clone(&wire)));
+        }
         if shape.interrupted {
             interrupt(&agent, &wire, session).await?;
             say("cover migrate_interrupted");
         }
-        held.push((runtime, agent, wire));
+        held.push((Some(runtime), agent, wire));
     }
     store
         .flush()
@@ -490,56 +777,82 @@ async fn generate(dir: &Path, plan: &Plan) -> Result<(), String> {
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Seen {
     briefs: Vec<(String, Option<String>, u64)>,
-    transcripts: BTreeMap<usize, Vec<String>>,
-    requests: BTreeMap<usize, Option<String>>,
+    lineage: BTreeMap<String, String>,
+    transcripts: BTreeMap<String, Vec<String>>,
+    requests: BTreeMap<String, Option<String>>,
+}
+
+struct Observed {
+    id: String,
+    number: usize,
+    backend: Backend,
 }
 
 async fn observe(
-    store: SessionStore,
-    gates: Option<nanocode_agent_host::GateLogs>,
+    stores: &dyn Fn(
+        Backend,
+    ) -> Result<(SessionStore, Option<nanocode_agent_host::GateLogs>), String>,
     dir: &Path,
-    sessions: &[usize],
+    sessions: &[Observed],
 ) -> Result<Seen, String> {
-    let briefs = store
-        .brief_page(Some(dir), LISTED, |origin| origin == nanocode::Origin::Root)
+    let (listing, _) = stores(Backend::Claude)?;
+    let briefs = listing
+        .brief_page(Some(dir), LISTED, |_| true)
         .await
         .map_err(|error| format!("list sessions: {error}"))?
         .into_iter()
         .map(|brief| (brief.session_id, brief.preview, brief.updated_at_ms))
         .collect();
+    let mut lineage = BTreeMap::new();
     let mut transcripts = BTreeMap::new();
     let mut requests = BTreeMap::new();
     let mut held = Vec::new();
-    for &session in sessions {
-        let wire = Wire::new(session);
-        let runtime = runtime(&wire, store.clone(), gates.as_ref(), dir)?;
-        let (agent, events) = runtime
-            .open_session(&session_id(session))
+    for observed in sessions {
+        let id = &observed.id;
+        let (store, gates) = stores(observed.backend)?;
+        let loaded = store
+            .load(id)
             .await
-            .map_err(|error| format!("open session {session}: {error}"))?;
+            .map_err(|error| format!("load session {id}: {error}"))?;
+        let record = &loaded.summary.record.lineage;
+        lineage.insert(
+            id.clone(),
+            format!(
+                "root {} parent {:?} origin {:?} depth {}",
+                record.root_session_id, record.parent_session_id, record.origin, record.depth
+            ),
+        );
+        drop(loaded);
+        let wire = Wire::new(observed.number);
+        let runtime = runtime(observed.backend, &wire, store, gates.as_ref(), dir)?;
+        let (agent, events) = runtime
+            .open_session(id)
+            .await
+            .map_err(|error| format!("open session {id}: {error}"))?;
         drop(events);
         let transcript = agent
             .transcript()
             .await
-            .map_err(|error| format!("session {session} transcript: {error}"))?
+            .map_err(|error| format!("session {id} transcript: {error}"))?
             .into_iter()
             .map(|message| format!("{:?} {}", message.role(), message.content()))
             .collect();
-        transcripts.insert(session, transcript);
+        transcripts.insert(id.clone(), transcript);
         wire.plan(0, false);
         agent
-            .prompt(PromptRequest::new(next_text(session)).request_id(format!("s{session}-next")))
+            .prompt(PromptRequest::new(next_text(observed.number)).request_id(format!("{id}-next")))
             .await
-            .map_err(|error| format!("session {session} next prompt: {error}"))?
+            .map_err(|error| format!("session {id} next prompt: {error}"))?
             .result()
             .await
-            .map_err(|error| format!("session {session} next result: {error}"))?;
-        requests.insert(session, wire.last());
+            .map_err(|error| format!("session {id} next result: {error}"))?;
+        requests.insert(id.clone(), wire.last().map(|body| untimed(&body)));
         held.push((runtime, agent));
     }
     drop(held);
     Ok(Seen {
         briefs,
+        lineage,
         transcripts,
         requests,
     })
@@ -681,10 +994,14 @@ async fn gates(dir: &Path) -> Result<SharedGates, String> {
 }
 
 fn extract(family: &nanocode::HarnessFamily) -> Option<Arc<dyn nanocode_gates::Extract>> {
-    (*family == nanocode::HarnessFamily::Claude).then(|| {
-        Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new()))
-            as Arc<dyn nanocode_gates::Extract>
-    })
+    BACKENDS
+        .into_iter()
+        .find(|backend| match backend {
+            Backend::Claude => *family == nanocode::HarnessFamily::Claude,
+            Backend::Codex => *family == nanocode::HarnessFamily::Codex,
+            Backend::Antigravity => family.as_str() == nanocode::antigravity::FAMILY,
+        })
+        .map(Backend::extract)
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -734,14 +1051,16 @@ async fn migrate(dir: &Path, old: Old, fault: Fault) -> Result<Migration, String
     })
 }
 
-async fn migrated_seen(dir: &Path, sessions: &[usize]) -> Result<Seen, String> {
+async fn migrated_seen(dir: &Path, sessions: &[Observed]) -> Result<Seen, String> {
     let gates = gates(dir).await?;
-    let (store, logs) = nanocode_agent_host::gate_sessions(
-        gates,
-        Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new())),
-    );
-    let store = nanocode::session_store(store).map_err(|error| format!("gate store: {error}"))?;
-    observe(store, Some(logs), dir, sessions).await
+    let stores = |backend: Backend| {
+        let (store, logs) =
+            nanocode_agent_host::gate_sessions(Arc::clone(&gates), backend.extract());
+        let store =
+            nanocode::session_store(store).map_err(|error| format!("gate store: {error}"))?;
+        Ok((store, Some(logs)))
+    };
+    observe(&stores, dir, sessions).await
 }
 
 fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
@@ -809,12 +1128,31 @@ fn say(line: &str) {
 
 struct Sessions {
     kept: Vec<usize>,
-    moved: Vec<usize>,
+    moved: Vec<Observed>,
 }
 
 impl Sessions {
     fn of(plan: &Plan) -> Self {
-        let (kept, moved) = (0..plan.sessions.len()).partition(|&at| plan.sessions[at].interrupted);
+        let mut kept = Vec::new();
+        let mut moved = Vec::new();
+        for (number, shape) in plan.sessions.iter().enumerate() {
+            if shape.interrupted {
+                kept.push(number);
+            } else {
+                moved.push(Observed {
+                    id: session_id(number),
+                    number,
+                    backend: shape.backend,
+                });
+            }
+            if shape.forked {
+                moved.push(Observed {
+                    id: fork_id(number),
+                    number,
+                    backend: shape.backend,
+                });
+            }
+        }
         Self { kept, moved }
     }
 }
@@ -829,7 +1167,8 @@ fn phase(root: &Path, seed: u64, phase: &str, fault: Fault) -> Result<(), String
         "observe-old" => {
             let seen = process(async {
                 let store = old_store(&baseline, plan.old).await?;
-                observe(store, None, &old, &sessions.moved).await
+                let stores = |_| Ok((store.clone(), None));
+                observe(&stores, &old, &sessions.moved).await
             })?;
             let seen = serde_json::to_string(&seen).map_err(|error| error.to_string())?;
             say(&format!("seen {seen}"));
@@ -874,7 +1213,7 @@ pub fn child_main(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     };
     if let Some(mutation) = mutation {
-        nanocode_gates::sim::mutate(mutation.gates());
+        mutation.install();
     }
     match phase(&root, seed, &name, fault) {
         Ok(()) => {
@@ -970,6 +1309,12 @@ fn scenario(run: &mut Run, root: &Path, mutation: Option<Mutation>) -> Result<()
         Old::Jsonl => "migrate_jsonl",
         Old::Rows => "migrate_rows",
     });
+    for shape in &plan.sessions {
+        run.cover(shape.backend.covered());
+        if shape.forked {
+            run.cover("migrate_forked");
+        }
+    }
     let old = root.join("old");
     let baseline = root.join("baseline");
     std::fs::create_dir_all(&old).map_err(|error| format!("create the old home: {error}"))?;
@@ -1019,11 +1364,11 @@ fn scenario(run: &mut Run, root: &Path, mutation: Option<Mutation>) -> Result<()
             Outcome::Done => run.cover("migrate_resumed_recorded"),
         }
     }
-    if first.sessions.len() != plan.sessions.len() {
+    let planned = plan.sessions.len() + plan.sessions.iter().filter(|shape| shape.forked).count();
+    if first.sessions.len() != planned {
         wrong.push(format!(
-            "the migration answered {} sessions, not {}",
+            "the migration answered {} sessions, not {planned}",
             first.sessions.len(),
-            plan.sessions.len()
         ));
     }
     let again: Migration = answer(
@@ -1065,6 +1410,12 @@ fn scenario(run: &mut Run, root: &Path, mutation: Option<Mutation>) -> Result<()
             seen.briefs, expected.briefs
         ));
     }
+    if seen.lineage != expected.lineage {
+        wrong.push(format!(
+            "migrated sessions descend {:?}, the old store's {:?}",
+            seen.lineage, expected.lineage
+        ));
+    }
     if seen.transcripts == expected.transcripts {
         run.cover("migrate_transcripts");
     } else {
@@ -1075,11 +1426,16 @@ fn scenario(run: &mut Run, root: &Path, mutation: Option<Mutation>) -> Result<()
     }
     let mut equal = true;
     for session in &sessions.moved {
-        let (left, right) = (seen.requests.get(session), expected.requests.get(session));
+        let (left, right) = (
+            seen.requests.get(&session.id),
+            expected.requests.get(&session.id),
+        );
         if left != right {
             equal = false;
             wrong.push(format!(
-                "session {session}'s next request differs after migration: {}",
+                "{:?} session {}'s next request differs after migration: {}",
+                session.backend,
+                session.id,
                 diverged(left, right)
             ));
         }

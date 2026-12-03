@@ -29,7 +29,7 @@ fn decided(
     decided_by(facts.keeps_only_facts(), turn, decision)
 }
 
-fn decided_by(
+pub(crate) fn decided_by(
     only: bool,
     turn: &str,
     decision: AntigravityDecision,

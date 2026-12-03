@@ -214,6 +214,13 @@ struct Call {
     raw: bool,
 }
 
+pub(crate) struct Seed {
+    pub(crate) settings: Option<(ModelSelection, Thinking)>,
+    pub(crate) requests: Vec<String>,
+    pub(crate) contents: Vec<Content>,
+    pub(crate) counters: Option<Counters>,
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Reply {
     pub(crate) call: u32,
@@ -511,6 +518,26 @@ impl AntigravityFold {
         self.contents = checkpoint.contents;
         self.requests = checkpoint.requests;
         Ok(())
+    }
+
+    pub(crate) fn seeded(checkpoint: &RawValue) -> Result<Seed, FoldError> {
+        let mut fold = Self::default();
+        fold.base(
+            0,
+            &Base {
+                state: String::new(),
+                revision: 0,
+                checkpoint,
+            },
+        )?;
+        assert!(fold.steers.is_empty(), "a based fold holds no steer");
+        assert!(fold.ready(), "a based fold opens no round");
+        Ok(Seed {
+            settings: fold.settings,
+            requests: fold.requests,
+            contents: fold.contents,
+            counters: fold.counters,
+        })
     }
 
     fn input(&mut self, seq: u64, input: &Input<&RawValue>) -> Result<(), FoldError> {

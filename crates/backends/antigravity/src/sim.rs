@@ -55,6 +55,7 @@ pub enum Mutation {
     FactsForkOverHistory,
     FactsForkRequestsDropped,
     FactsChildUnrecorded,
+    MigrateCountersDropped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -169,6 +169,11 @@ fn seeded(fact: &StoredFact) -> Option<&str> {
         Fact::Decision(nanocode_durability_core::Decision::Backend(decision)) => {
             Some(decision.get())
         }
+        Fact::ModelOut(nanocode_durability_core::ModelOut {
+            response: Value::Inline(response),
+            content: None,
+            ..
+        }) => Some(response.get()),
         _ => None,
     }
 }
@@ -190,7 +195,7 @@ async fn verified(
     assert_eq!(
         wanted.len(),
         expected.len(),
-        "a seed holds harness inputs and backend decisions"
+        "a seed holds harness inputs, backend decisions and model outputs"
     );
     if read != wanted {
         return Err(StoreError::Backend(format!(
