@@ -337,6 +337,11 @@ async fn resumed(config: &Arc<GateConfig>, seed: &Seed) -> Result<bool, StoreErr
     if kept == written.len() {
         return Ok(false);
     }
+    let mut next = last + 1;
+    for (written_at, _) in &written[kept..] {
+        seqs.insert(*written_at, next);
+        next += 1;
+    }
     let rest = written[kept..]
         .iter()
         .map(|(_, fact)| remapped(fact, &seqs))
@@ -467,11 +472,26 @@ pub async fn seed_session(config: Arc<GateConfig>, seed: Seed) -> Result<Seeded,
     if written {
         let mut turns = settled_turn(&seed)?;
         let offset = turns.len() as u64;
-        turns.extend(unfinished_turn(&seed, offset)?);
+        let unfinished = unfinished_turn(&seed, offset)?;
+        let opening = unfinished
+            .iter()
+            .take_while(|fact| {
+                matches!(
+                    fact,
+                    Fact::Marker(Marker::Status { .. })
+                        | Fact::Input(Input {
+                            kind: InputKind::Prompt,
+                            ..
+                        })
+                )
+            })
+            .count();
+        turns.extend_from_slice(&unfinished[..opening]);
         let log = GateFactLog::new(Arc::clone(&config), session.clone());
         appended(&log, &session, 0, turns, BTreeMap::new()).await?;
     }
-    let written = written || resumed(&config, &seed).await?;
+    let resumed = resumed(&config, &seed).await?;
+    let written = written || resumed;
     let seeded = seed
         .facts
         .iter()
