@@ -854,6 +854,7 @@ impl Inner {
         let call_index = state.calls;
         let recorded = replayed.is_some() && self.recorded(&turn.id, index).await?;
         if !recorded {
+            self.sync_inherited(&turn.id, state).await?;
             self.sync_facts(&turn.id, &state.contents).await?;
         }
         let reply = match replayed {

@@ -292,6 +292,27 @@ impl Inner {
             .map(drop)
     }
 
+    pub(crate) async fn sync_inherited(
+        &self,
+        turn: &str,
+        state: &crate::driver::State,
+    ) -> Result<()> {
+        if !self.facts_only() || crate::sim::mutated(crate::sim::Mutation::FactsForkRequestsDropped)
+        {
+            return Ok(());
+        }
+        let inherited = crate::fold::inherited(&state.requests, &state.contents);
+        let keep = self.profile.get().max_user_requests;
+        let kept = &inherited[inherited.len().saturating_sub(keep)..];
+        let Some(facts) = self.config.facts.as_ref().filter(|_| !kept.is_empty()) else {
+            return Ok(());
+        };
+        if !facts.read(crate::fold::AntigravityFold::inherits).await? {
+            return Ok(());
+        }
+        self.fact_requests(turn, kept).await
+    }
+
     pub(crate) async fn fact_requests(&self, turn: &str, requests: &[String]) -> Result<()> {
         let Some(facts) = self
             .config

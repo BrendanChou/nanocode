@@ -35,6 +35,7 @@ pub const COVERAGE: &[&str] = &[
     "antigravity_children_fork",
     "antigravity_children_deferred_parent",
     "antigravity_children_fork_refused",
+    "antigravity_children_compacting_parent",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,9 +47,10 @@ pub enum Mutation {
     DeferredInMemory,
     ForkBased,
     ForkOverHistory,
+    ForkRequestsDropped,
 }
 
-pub const ALL: [Mutation; 7] = [
+pub const ALL: [Mutation; 8] = [
     Mutation::ChildInMemory,
     Mutation::ModelUnrestored,
     Mutation::ForkInMemory,
@@ -56,12 +58,14 @@ pub const ALL: [Mutation; 7] = [
     Mutation::DeferredInMemory,
     Mutation::ForkBased,
     Mutation::ForkOverHistory,
+    Mutation::ForkRequestsDropped,
 ];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
         match self {
             Self::ForkOverHistory => "antigravity_children_fork_over_history",
+            Self::ForkRequestsDropped => "antigravity_children_fork_requests_dropped",
             Self::ChildInMemory => "antigravity_children_in_memory",
             Self::ModelUnrestored => "antigravity_children_model_unrestored",
             Self::ForkInMemory => "antigravity_children_fork_in_memory",
@@ -79,7 +83,8 @@ impl Mutation {
             | Self::ForkInMemory
             | Self::BatchInMemory
             | Self::DeferredInMemory
-            | Self::ForkBased => Invariant::D5,
+            | Self::ForkBased
+            | Self::ForkRequestsDropped => Invariant::D5,
         }
     }
 
@@ -93,6 +98,7 @@ impl Mutation {
             Self::DeferredInMemory => M::FactsDeferredChildInMemory,
             Self::ForkBased => M::FactsForkBased,
             Self::ForkOverHistory => M::FactsForkOverHistory,
+            Self::ForkRequestsDropped => M::FactsForkRequestsDropped,
         }
     }
 }
@@ -107,6 +113,14 @@ const TOOL: &str = "act";
 const MARK: &str = "CHILDTURN ";
 const PARENT_PROMPT: &str = "PARENTTURN";
 const PARENT_TURN: &str = "antigravity-parent-turn";
+const PARENT_AGAIN: &str = "PARENTAGAIN";
+const PARENT_AGAIN_TURN: &str = "antigravity-parent-turn-again";
+const COMPACTING: &str = "Write a continuation summary";
+const SUMMARY: &str = "<CONTEXT_SUMMARY>";
+const PARENT_SUMMARIZED: &str = "the parent summarized";
+const CHILD_SUMMARIZED: &str = "the child summarized";
+const GENERATED: &str = "This summary was generated at ";
+const FILLED: u64 = 1 << 40;
 const TIME: &str = "The current local time is: ";
 const EXECUTION: &str = "\"last_execution_id\":\"";
 const ARMS: u64 = 3;
@@ -125,6 +139,7 @@ struct Shared {
     rounds: Vec<u64>,
     arm: Arm,
     deferred: bool,
+    compact: bool,
     reopened_model: Option<&'static str>,
     spawned: Atom<Option<String>>,
     reforked: Atom<Option<Result<(), String>>>,
@@ -164,7 +179,7 @@ fn position(body: &Value) -> Option<(u64, u64)> {
         .find_map(|(at, content)| {
             (content["role"] == "user")
                 .then(|| text_of(content))?
-                .split_once(MARK)
+                .rsplit_once(MARK)
                 .and_then(|(_, after)| {
                     after
                         .split(|c: char| !c.is_ascii_digit())
@@ -213,7 +228,15 @@ impl nanocode::http::Sender for Wire {
             if self.hold == Some(sent) {
                 return std::future::pending().await;
             }
-            let (turn, answered) = position(&parsed).unwrap_or((u64::MAX, 0));
+            let position = position(&parsed);
+            if text.contains(COMPACTING) {
+                let summarized = match position {
+                    Some(_) => CHILD_SUMMARIZED,
+                    None => PARENT_SUMMARIZED,
+                };
+                return Ok(served(&json!({"text": summarized}), 1));
+            }
+            let (turn, answered) = position.unwrap_or((u64::MAX, 0));
             let wanted = self
                 .shared
                 .rounds
@@ -225,21 +248,38 @@ impl nanocode::http::Sender for Wire {
             } else {
                 json!({"text": done(turn)})
             };
-            let chunk = json!({
-                "candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}],
-                "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
-                "modelVersion": MODEL,
-            });
-            let sse = format!("data: {chunk}\n\n");
-            Ok(nanocode::http::Response::new(
-                nanocode_http::types::StatusCode::OK,
-                crate::memory::event_stream(),
-                Box::pin(nanocode_sync::stream::once(
-                    async move { Ok(sse.into_bytes()) },
-                )),
-            ))
+            let filled = self.shared.compact
+                && match position {
+                    Some(_) => {
+                        !text.contains(CHILD_SUMMARIZED)
+                            && turn + 2 == self.shared.rounds.len() as u64
+                            && answered >= wanted
+                    }
+                    None => {
+                        !text.contains(SUMMARY)
+                            && text.contains(PARENT_PROMPT)
+                            && !text.contains(PARENT_AGAIN)
+                    }
+                };
+            Ok(served(&part, if filled { FILLED } else { 1 }))
         })
     }
+}
+
+fn served(part: &Value, prompt_tokens: u64) -> nanocode::http::Response {
+    let chunk = json!({
+        "candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}],
+        "usageMetadata": {"promptTokenCount": prompt_tokens, "candidatesTokenCount": 1, "totalTokenCount": prompt_tokens + 1},
+        "modelVersion": MODEL,
+    });
+    let sse = format!("data: {chunk}\n\n");
+    nanocode::http::Response::new(
+        nanocode_http::types::StatusCode::OK,
+        crate::memory::event_stream(),
+        Box::pin(nanocode_sync::stream::once(
+            async move { Ok(sse.into_bytes()) },
+        )),
+    )
 }
 
 struct Act(Arc<Shared>);
@@ -459,18 +499,32 @@ async fn parent(
     })
 }
 
-async fn parent_turn(
+async fn parent_turns(
     gates: &Arc<GateFacts>,
     shared: &Shared,
     parent: &Agent,
 ) -> Result<(), String> {
+    let after = parent_turn(gates, shared, parent, (PARENT_PROMPT, PARENT_TURN), 0).await?;
+    if shared.compact {
+        parent_turn(gates, shared, parent, (PARENT_AGAIN, PARENT_AGAIN_TURN), after).await?;
+    }
+    Ok(())
+}
+
+async fn parent_turn(
+    gates: &Arc<GateFacts>,
+    shared: &Shared,
+    parent: &Agent,
+    (text, turn): (&str, &str),
+    after: u64,
+) -> Result<u64, String> {
     let log = gates.scoped(ROOT, false);
-    let request = PromptRequest::new(PARENT_PROMPT).request_id(PARENT_TURN);
+    let request = PromptRequest::new(text).request_id(turn);
     let value = serde_json::value::to_raw_value(&request.prompt)
         .map_err(|error| format!("parent turn prompt: {error}"))?;
-    let prompted = facts::prompted(PARENT_TURN, value)
+    let prompted = facts::prompted(turn, value)
         .map_err(|error| format!("parent turn prompt: {error}"))?;
-    let after = facts::append(&*log, 0, facts::stored(prompted))
+    let after = facts::append(&*log, after, facts::stored(prompted))
         .await
         .map_err(|error| format!("parent turn prompt: {error}"))?;
     parent
@@ -480,12 +534,15 @@ async fn parent_turn(
         .result()
         .await
         .map_err(|error| format!("parent turn result: {error}"))?;
-    let closed = facts::finished(PARENT_TURN, after, Outcome::Completed)
+    let closed = facts::finished(turn, after, Outcome::Completed)
         .map_err(|error| format!("parent turn close: {error}"))?;
-    if facts::append(&*log, after, closed).await.is_err() {
-        shared.unclosed.fetch_add(1, Ordering::AcqRel);
+    match facts::append(&*log, after, closed).await {
+        Ok(seq) => Ok(seq),
+        Err(_) => {
+            shared.unclosed.fetch_add(1, Ordering::AcqRel);
+            Ok(after)
+        }
     }
-    Ok(())
 }
 
 async fn opened(
@@ -496,7 +553,7 @@ async fn opened(
 ) -> Result<Agent, String> {
     let (child, _) = match (shared.arm, reopened) {
         (Arm::Fork, false) => {
-            parent_turn(gates, shared, &parent.agent).await?;
+            parent_turns(gates, shared, &parent.agent).await?;
             parent
                 .agent
                 .fork(nanocode::ForkRequest::latest())
@@ -598,6 +655,7 @@ struct Plan {
     rounds: Vec<u64>,
     arm: Arm,
     deferred: bool,
+    compact: bool,
     reopened_model: Option<&'static str>,
 }
 
@@ -607,6 +665,7 @@ impl Plan {
             rounds: self.rounds.clone(),
             arm: self.arm,
             deferred: self.deferred,
+            compact: self.compact,
             reopened_model: self.reopened_model,
             spawned: Atom::default(),
             reforked: Atom::default(),
@@ -642,11 +701,16 @@ fn plan(run: &mut Run) -> Plan {
     if reopened_model.is_some() {
         run.cover("antigravity_children_reopened_other_model");
     }
+    let compact = arm == Arm::Fork && run.rng.below(4) != 0;
+    if compact {
+        run.cover("antigravity_children_compacting_parent");
+    }
     Plan {
         turns,
         rounds,
         arm,
         deferred,
+        compact,
         reopened_model,
     }
 }
@@ -670,7 +734,7 @@ fn untimed(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
     let mut rest = body;
     loop {
-        let found = [TIME, EXECUTION]
+        let found = [TIME, EXECUTION, GENERATED]
             .into_iter()
             .filter_map(|mark| rest.find(mark).map(|at| (at, mark)))
             .min();

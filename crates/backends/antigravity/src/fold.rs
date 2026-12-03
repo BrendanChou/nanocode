@@ -285,6 +285,15 @@ pub(crate) fn answer(output: ToolOutput) -> (&'static str, String) {
     }
 }
 
+pub(crate) fn inherited<'a>(requests: &'a [String], contents: &[Content]) -> &'a [String] {
+    let visible = requested(contents).count();
+    requests
+        .len()
+        .checked_sub(visible)
+        .and_then(|end| requests.get(..end))
+        .unwrap_or_default()
+}
+
 fn requested(contents: &[Content]) -> impl Iterator<Item = String> + '_ {
     contents
         .iter()
@@ -338,6 +347,10 @@ impl AntigravityFold {
 
     pub(crate) const fn ready(&self) -> bool {
         matches!(self.phase, Phase::Ready)
+    }
+
+    pub(crate) fn inherits(&self) -> bool {
+        self.contents.is_empty() && self.requests.is_empty() && self.compacting.is_none()
     }
 
     pub(crate) fn open_turn(&self) -> Option<&str> {

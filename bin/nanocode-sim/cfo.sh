@@ -821,8 +821,9 @@ default_table='
 1 canary_write_set_antigravity_children_fork_in_memory canary:16 --scenario write_set --subject antigravity_children --mutation antigravity_children_fork_in_memory
 1 canary_write_set_antigravity_children_batch_in_memory canary:16 --scenario write_set --subject antigravity_children --mutation antigravity_children_batch_in_memory
 1 canary_write_set_antigravity_children_deferred_in_memory canary:16 --scenario write_set --subject antigravity_children --mutation antigravity_children_deferred_in_memory
-1 canary_write_set_antigravity_children_fork_based canary:16 --scenario write_set --subject antigravity_children --mutation antigravity_children_fork_based
+1 canary_write_set_antigravity_children_fork_based canary:64 --scenario write_set --subject antigravity_children --mutation antigravity_children_fork_based
 1 canary_write_set_antigravity_children_fork_over_history canary:16 --scenario write_set --subject antigravity_children --mutation antigravity_children_fork_over_history
+1 canary_write_set_antigravity_children_fork_requests_dropped canary:16 --scenario write_set --subject antigravity_children --mutation antigravity_children_fork_requests_dropped
 # write_set records and disk
 1 canary_write_set_ack_before_sync canary:16 --scenario write_set --mutation ack_before_sync
 1 canary_write_set_resume_trusts_torn_tail canary:16 --scenario write_set --mutation resume_trusts_torn_tail
