@@ -3871,68 +3871,23 @@ impl DurableSession {
         let checkpoint = bs.state.latest_checkpoint().cloned();
         bs.next_agent_generation = generation;
         bs.active_agent_generation = Some(generation);
-        let (commands_tx, commands_rx) = mpsc::channel(COMMAND_CAPACITY);
-        let (releases_tx, releases_rx) = mpsc::unbounded_channel();
         let is_subagent = self.described.as_ref().is_some_and(|r| {
             r.lineage.origin == nanocode_agent_core::Origin::Subagent
         });
-        if is_subagent {
-            self.store.sessions.insert(
-                Arc::clone(&self.state_id),
-                Live {
-                    state_id: Arc::clone(&self.state_id),
-                    commands: commands_tx.downgrade(),
-                },
-            );
-        }
-        if spawn_driver(Driver {
-            store: Box::new(self.store.clone()),
-            state_id: Arc::clone(&self.state_id),
-            state: bs.state,
-            checkpoints: bs.checkpoints,
-            terminal_receipt_limit: self.terminal_receipt_limit,
-            logged_prompts: self.store.logged_prompts,
-            deferred_start: self.store.deferred_start,
-            ownership: bs.ownership,
-            next_agent_generation: generation,
-            active_agent_generation: Some(generation),
-            claimed: HashMap::new(),
-            running: HashSet::new(),
-            abandonable: HashSet::new(),
-            poisoned: false,
-            staged: Vec::new(),
-            preview: None,
-            batch: None,
-            rerun_steps: HashSet::new(),
-            unsaved_results: HashSet::new(),
-            deferred_writes: false,
-            committed_records: bs.committed_records,
-            committed: CommittedKeys::default(),
-            next_event: None,
-            sessions: Arc::clone(&self.store.sessions),
-            commands: commands_rx,
-            releases: releases_rx,
-        })
-        .is_err()
-        {
-            return Some(Err(Error::InvalidState(
-                "failed to spawn driver".to_owned(),
-            )));
-        }
-        if self
-            .channels
-            .set(DriverChannels {
-                commands: commands_tx.clone(),
-                releases: releases_tx.clone(),
-            })
-            .is_err()
-        {
-            return None;
-        }
+        self.birth.store(Some(Arc::new(bs)));
         let owner = DurableOwner {
             generation,
-            commands: commands_tx,
-            releases: releases_tx,
+            channels: OwnerChannels::Deferred {
+                channels_cell: Arc::clone(&self.channels),
+                birth: Arc::clone(&self.birth),
+                store: self.store.clone(),
+                state_id: Arc::clone(&self.state_id),
+                sessions: Arc::clone(&self.store.sessions),
+                terminal_receipt_limit: self.terminal_receipt_limit,
+                logged_prompts: self.store.logged_prompts,
+                deferred_start: self.store.deferred_start,
+                is_subagent,
+            },
             release: Arc::new(OwnerReleaseState::new()),
             no_pending,
         };
@@ -3978,8 +3933,10 @@ impl DurableSession {
         let ch = self.channels.get().expect("channels initialized by send");
         let owner = DurableOwner {
             generation: acquired.generation,
-            commands: ch.commands.clone(),
-            releases: ch.releases.clone(),
+            channels: OwnerChannels::Ready {
+                commands: ch.commands.clone(),
+                releases: ch.releases.clone(),
+            },
             release: Arc::new(OwnerReleaseState::new()),
             no_pending: false,
         };
@@ -4498,10 +4455,27 @@ struct DeferredReceivers {
 
 pub struct DurableOwner {
     generation: u64,
-    commands: mpsc::Sender<CommandRequest>,
-    releases: mpsc::UnboundedSender<ReleaseSignal>,
+    channels: OwnerChannels,
     release: Arc<OwnerReleaseState>,
     no_pending: bool,
+}
+
+enum OwnerChannels {
+    Ready {
+        commands: mpsc::Sender<CommandRequest>,
+        releases: mpsc::UnboundedSender<ReleaseSignal>,
+    },
+    Deferred {
+        channels_cell: Arc<nanocode_sync::OnceCell<DriverChannels>>,
+        birth: Arc<SwapOption<DriverBirthState>>,
+        store: SharedStore,
+        state_id: Arc<str>,
+        sessions: Arc<Sessions>,
+        terminal_receipt_limit: Option<usize>,
+        logged_prompts: bool,
+        deferred_start: bool,
+        is_subagent: bool,
+    },
 }
 
 impl DurableOwner {
@@ -4617,11 +4591,127 @@ impl DurableOwner {
         }
     }
 
+    fn commands_sender(&self) -> Result<mpsc::Sender<CommandRequest>> {
+        match &self.channels {
+            OwnerChannels::Ready { commands, .. } => Ok(commands.clone()),
+            OwnerChannels::Deferred { channels_cell, .. } => channels_cell
+                .get()
+                .map(|ch| ch.commands.clone())
+                .ok_or(Error::DriverStopped),
+        }
+    }
+
+    async fn ensure_spawned(&self) -> Result<&DriverChannels> {
+        match &self.channels {
+            OwnerChannels::Ready { .. } => {
+                Err(Error::InvalidState("already spawned".to_owned()))
+            }
+            OwnerChannels::Deferred {
+                channels_cell,
+                birth,
+                store,
+                state_id,
+                sessions,
+                terminal_receipt_limit,
+                logged_prompts,
+                deferred_start,
+                is_subagent,
+            } => {
+                channels_cell
+                    .get_or_try_init(|| {
+                        let store = store.clone();
+                        let state_id = Arc::clone(state_id);
+                        let sessions = Arc::clone(sessions);
+                        let terminal_receipt_limit = *terminal_receipt_limit;
+                        let logged_prompts = *logged_prompts;
+                        let deferred_start = *deferred_start;
+                        let is_subagent = *is_subagent;
+                        let birth = Arc::clone(birth);
+                        async move {
+                            let birth_arc = birth.swap(None).ok_or_else(|| {
+                                Error::InvalidState(
+                                    "birth consumed before deferred owner spawn"
+                                        .to_owned(),
+                                )
+                            })?;
+                            let bs =
+                                Arc::try_unwrap(birth_arc).map_err(|arc| {
+                                    birth.store(Some(arc));
+                                    Error::InvalidState(
+                                        "birth shared during deferred owner spawn"
+                                            .to_owned(),
+                                    )
+                                })?;
+                            let (commands_tx, commands_rx) =
+                                mpsc::channel(COMMAND_CAPACITY);
+                            let (releases_tx, releases_rx) =
+                                mpsc::unbounded_channel();
+                            if is_subagent {
+                                sessions.insert(
+                                    Arc::clone(&state_id),
+                                    Live {
+                                        state_id: Arc::clone(&state_id),
+                                        commands: commands_tx.downgrade(),
+                                    },
+                                );
+                            }
+                            spawn_driver(Driver {
+                                store: Box::new(store),
+                                state_id,
+                                state: bs.state,
+                                checkpoints: bs.checkpoints,
+                                terminal_receipt_limit,
+                                logged_prompts,
+                                deferred_start,
+                                ownership: bs.ownership,
+                                next_agent_generation: bs
+                                    .next_agent_generation,
+                                active_agent_generation: bs
+                                    .active_agent_generation,
+                                claimed: HashMap::new(),
+                                running: HashSet::new(),
+                                abandonable: HashSet::new(),
+                                poisoned: false,
+                                staged: Vec::new(),
+                                preview: None,
+                                batch: None,
+                                rerun_steps: HashSet::new(),
+                                unsaved_results: HashSet::new(),
+                                deferred_writes: false,
+                                committed_records: bs.committed_records,
+                                committed: CommittedKeys::default(),
+                                next_event: None,
+                                sessions,
+                                commands: commands_rx,
+                                releases: releases_rx,
+                            })?;
+                            Ok(DriverChannels {
+                                commands: commands_tx,
+                                releases: releases_tx,
+                            })
+                        }
+                    })
+                    .await
+            }
+        }
+    }
+
     async fn send(&self, command: Command) -> Result<()> {
-        self.commands
-            .send(command.into())
-            .await
-            .map_err(|_| Error::DriverStopped)
+        match &self.channels {
+            OwnerChannels::Ready { commands, .. } => {
+                commands
+                    .send(command.into())
+                    .await
+                    .map_err(|_| Error::DriverStopped)
+            }
+            OwnerChannels::Deferred { .. } => {
+                let ch = self.ensure_spawned().await?;
+                ch.commands
+                    .send(command.into())
+                    .await
+                    .map_err(|_| Error::DriverStopped)
+            }
+        }
     }
 
     pub async fn admit_typed<I, C, O>(
@@ -4634,6 +4724,9 @@ impl DurableOwner {
         C: DeserializeOwned,
         O: DeserializeOwned,
     {
+        if let OwnerChannels::Deferred { .. } = &self.channels {
+            self.ensure_spawned().await?;
+        }
         let (result, receiver) = oneshot::channel();
         let (acknowledge, acknowledged) = oneshot::channel();
         self.send(Command::Admit {
@@ -4641,7 +4734,7 @@ impl DurableOwner {
             operation_id,
             input: EncodedPayload::encode(input)?,
             acknowledged,
-            release_commands: self.commands.clone(),
+            release_commands: self.commands_sender()?,
             result,
         })
         .await?;
@@ -4660,6 +4753,9 @@ impl DurableOwner {
         C: DeserializeOwned,
         O: DeserializeOwned,
     {
+        if let OwnerChannels::Deferred { .. } = &self.channels {
+            self.ensure_spawned().await?;
+        }
         let (result, receiver) = oneshot::channel();
         let (acknowledge, acknowledged) = oneshot::channel();
         self.send(Command::AdmitAutomatic {
@@ -4667,7 +4763,7 @@ impl DurableOwner {
             candidate_operation_id,
             input: EncodedPayload::encode(input)?,
             acknowledged,
-            release_commands: self.commands.clone(),
+            release_commands: self.commands_sender()?,
             result,
         })
         .await?;
@@ -5115,16 +5211,28 @@ impl DurableOwner {
             Ordering::Acquire,
         ) {
             Ok(OWNER_ACTIVE) => {
-                if self
-                    .releases
-                    .send(ReleaseSignal::Agent(AgentRelease {
-                        generation: self.generation,
-                        state: Arc::clone(&self.release),
-                    }))
-                    .is_err()
-                {
+                let releases = match &self.channels {
+                    OwnerChannels::Ready { releases, .. } => Some(releases.clone()),
+                    OwnerChannels::Deferred { channels_cell, .. } => {
+                        channels_cell.get().map(|ch| ch.releases.clone())
+                    }
+                };
+                let sent = releases
+                    .as_ref()
+                    .is_some_and(|r| {
+                        r.send(ReleaseSignal::Agent(AgentRelease {
+                            generation: self.generation,
+                            state: Arc::clone(&self.release),
+                        }))
+                        .is_ok()
+                    });
+                if !sent {
                     self.release.finish();
-                    return Err(Error::DriverStopped);
+                    return if releases.is_some() {
+                        Err(Error::DriverStopped)
+                    } else {
+                        Ok(())
+                    };
                 }
             }
             Err(OWNER_RELEASED) => return Ok(()),
@@ -5139,11 +5247,25 @@ impl DurableOwner {
         if *completed.borrow() {
             return Ok(());
         }
-        nanocode_sync::select! {
-            changed = completed.changed() => changed.map_err(|_| Error::DriverStopped),
-            () = self.commands.closed() => {
+        let commands = match &self.channels {
+            OwnerChannels::Ready { commands, .. } => Some(commands.clone()),
+            OwnerChannels::Deferred { channels_cell, .. } => {
+                channels_cell.get().map(|ch| ch.commands.clone())
+            }
+        };
+        match commands {
+            Some(commands) => {
+                nanocode_sync::select! {
+                    changed = completed.changed() => changed.map_err(|_| Error::DriverStopped),
+                    () = commands.closed() => {
+                        self.release.finish();
+                        Err(Error::DriverStopped)
+                    }
+                }
+            }
+            None => {
                 self.release.finish();
-                Err(Error::DriverStopped)
+                Ok(())
             }
         }
     }
@@ -5162,10 +5284,18 @@ impl Drop for DurableOwner {
             )
             .is_ok()
         {
-            let _ = self.releases.send(ReleaseSignal::Agent(AgentRelease {
-                generation: self.generation,
-                state: Arc::clone(&self.release),
-            }));
+            let releases = match &self.channels {
+                OwnerChannels::Ready { releases, .. } => Some(releases),
+                OwnerChannels::Deferred { channels_cell, .. } => {
+                    channels_cell.get().map(|ch| &ch.releases)
+                }
+            };
+            if let Some(releases) = releases {
+                let _ = releases.send(ReleaseSignal::Agent(AgentRelease {
+                    generation: self.generation,
+                    state: Arc::clone(&self.release),
+                }));
+            }
         }
     }
 }
