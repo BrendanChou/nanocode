@@ -29,6 +29,7 @@ pub enum Mutation {
     PreviewForgotten,
     HistoryRepliesDropped,
     MigrateRecordFirst,
+    MigrateGatesFromAck,
     MigrateReseeded,
     MigrateTurnsDropped,
     NativeResultDropped,
@@ -38,7 +39,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -61,6 +62,7 @@ impl Mutation {
         Self::PreviewForgotten,
         Self::HistoryRepliesDropped,
         Self::MigrateRecordFirst,
+        Self::MigrateGatesFromAck,
         Self::MigrateReseeded,
         Self::MigrateTurnsDropped,
         Self::NativeResultDropped,
@@ -93,6 +95,7 @@ impl Mutation {
             Self::PreviewForgotten => "gates_preview_forgotten",
             Self::HistoryRepliesDropped => "gates_history_replies_dropped",
             Self::MigrateRecordFirst => "migrate_record_first",
+            Self::MigrateGatesFromAck => "migrate_gates_from_ack",
             Self::MigrateReseeded => "migrate_reseeded",
             Self::MigrateTurnsDropped => "migrate_turns_dropped",
             Self::NativeResultDropped => "gates_native_result_dropped",

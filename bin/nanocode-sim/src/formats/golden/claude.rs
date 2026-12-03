@@ -239,6 +239,7 @@ async fn seen(bytes: &[u8]) -> Result<String, String> {
 }
 
 fn read(_version: &str, bytes: &[u8]) -> Result<String, String> {
+    run("golden claude_state migrate", migrated(bytes))?;
     run("golden claude_state read", seen(bytes))
 }
 
@@ -290,4 +291,92 @@ fn refs_read(_version: &str, bytes: &[u8]) -> Result<String, String> {
     let count = run("golden claude_model_out_refs count", referenced(bytes))?;
     let seen = run("golden claude_model_out_refs read", seen(bytes))?;
     Ok(format!("referenced {count}\n{seen}"))
+}
+
+struct MigrationTools;
+
+impl nanocode_gates::Tools for MigrationTools {
+    fn effect(&self, _tool: &str) -> nanocode_tool_host::effects::EffectClass {
+        nanocode_tool_host::effects::EffectClass::External
+    }
+}
+
+async fn gate_records(
+    facts: Vec<(u64, nanocode_durability_core::StoredFact)>,
+    blobs: std::collections::BTreeMap<
+        nanocode_durability_core::Digest,
+        Box<serde_json::value::RawValue>,
+    >,
+) -> Result<u64, String> {
+    let store: Arc<dyn nanocode_gatelog::GateStore + Send + Sync> =
+        Arc::new(nanocode_gatelog::MemoryGates::new());
+    nanocode_gates::migrate::migrate_facts(facts, blobs, store, THREAD, Arc::new(MigrationTools))
+        .await
+        .map(|migrated| migrated.gates)
+        .map_err(failed)
+}
+
+/// Turns that each end on a finished status, the last fact gating on its own: PgLegacyMigrator's
+/// post-migration check reads the gate count, so it must count the gates append committed.
+fn finished_turns(turns: u64) -> Vec<(u64, nanocode_durability_core::StoredFact)> {
+    use nanocode_durability_core::{
+        Input, InputKind, Marker, Outcome, TurnStatus, Value as Stored,
+    };
+    let raw = |json: &str| {
+        serde_json::value::RawValue::from_string(json.to_owned()).expect("a JSON literal parses")
+    };
+    let mut facts = Vec::new();
+    for turn in 0..turns {
+        let id = format!("turn-{turn}");
+        let seq = 2 * turn;
+        facts.push((
+            seq + 1,
+            Fact::Input(Input {
+                turn: id.clone(),
+                kind: InputKind::Prompt,
+                value: Stored::Inline(raw("\"hello\"")),
+                metadata: Stored::Inline(raw("{}")),
+                hand: None,
+                first: None,
+            }),
+        ));
+        facts.push((
+            seq + 2,
+            Fact::Marker(Marker::Status {
+                turn: id,
+                status: TurnStatus::Finished {
+                    last: seq + 2,
+                    outcome: Outcome::Completed,
+                    result: raw("null"),
+                },
+            }),
+        ));
+    }
+    facts
+}
+
+/// Migrates the fixture's legacy session into a gate log as PgLegacyMigrator does, and sessions
+/// whose turns all finish, and fails when either writes no gate records, which PgLegacyMigrator
+/// reports as a failed migration.
+async fn migrated(bytes: &[u8]) -> Result<(), String> {
+    let host: Arc<dyn LogHost> = Arc::new(imaged(bytes)?);
+    let (facts, blobs) = nanocode_turnlog::legacy::migration_facts(host, THREAD)
+        .await
+        .map_err(failed)?;
+    let count = facts.len();
+    let gates = gate_records(facts, blobs).await?;
+    if gates == 0 {
+        return Err(format!(
+            "migrating the legacy claude session wrote 0 gate records from {count} facts"
+        ));
+    }
+    for turns in [1, 3] {
+        let gates = gate_records(finished_turns(turns), std::collections::BTreeMap::new()).await?;
+        if gates < turns {
+            return Err(format!(
+                "migrating {turns} finished turns counts {gates} gate records, fewer than its turns"
+            ));
+        }
+    }
+    Ok(())
 }

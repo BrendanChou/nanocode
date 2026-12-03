@@ -100,6 +100,7 @@ pub async fn write_facts(
     })?;
     let gates = match committed {
         Some(c) => c.head.last,
+        None if crate::sim::mutated(crate::sim::Mutation::MigrateGatesFromAck) => 0,
         None => config
             .store
             .tip(&session)

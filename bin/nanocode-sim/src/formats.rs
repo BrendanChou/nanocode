@@ -68,10 +68,11 @@ pub enum FormatsMutation {
     MigrationReordered,
     CodeCallsDropped,
     GateVersionForgotten,
+    MigrateGatesFromAck,
 }
 
 impl FormatsMutation {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::None,
         Self::WritesUnreleasedFormat,
         Self::DefaultReadOnlyFormat,
@@ -87,6 +88,7 @@ impl FormatsMutation {
         Self::MigrationReordered,
         Self::CodeCallsDropped,
         Self::GateVersionForgotten,
+        Self::MigrateGatesFromAck,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -112,6 +114,7 @@ impl FormatsMutation {
             Self::MigrationReordered => "migration_reordered",
             Self::CodeCallsDropped => "code_calls_dropped",
             Self::GateVersionForgotten => "gate_version_forgotten",
+            Self::MigrateGatesFromAck => "migrate_gates_from_ack",
         }
     }
 
@@ -131,7 +134,8 @@ impl FormatsMutation {
             | Self::StateFormatForgotten
             | Self::MigrationReordered
             | Self::CodeCallsDropped
-            | Self::GateVersionForgotten => Rule::None,
+            | Self::GateVersionForgotten
+            | Self::MigrateGatesFromAck => Rule::None,
             Self::WritesUnreleasedFormat => Rule::WritesUnreleasedFormat,
             Self::OptInIgnored => Rule::OptInIgnored,
             Self::UnwrittenLayoutAccepted => Rule::UnwrittenLayoutAccepted,
@@ -159,7 +163,8 @@ impl FormatsMutation {
             | Self::StateFormatForgotten
             | Self::MigrationReordered
             | Self::CodeCallsDropped
-            | Self::GateVersionForgotten => Gate::Deployed,
+            | Self::GateVersionForgotten
+            | Self::MigrateGatesFromAck => Gate::Deployed,
         }
     }
 
@@ -177,7 +182,8 @@ impl FormatsMutation {
             | Self::LinkerFlushesLines
             | Self::EmptyChainResumed
             | Self::CodeCallsDropped
-            | Self::GateVersionForgotten => durability_sim::Mutation::None,
+            | Self::GateVersionForgotten
+            | Self::MigrateGatesFromAck => durability_sim::Mutation::None,
             Self::StateFormatForgotten => durability_sim::Mutation::StateFormatForgotten,
             Self::MigrationReordered => durability_sim::Mutation::MigrationReordered,
         }
@@ -194,6 +200,12 @@ impl FormatsMutation {
         match self {
             Self::GateVersionForgotten => nanocode_gatelog::sim::Mutation::GateVersionForgotten,
             _ => nanocode_gatelog::sim::Mutation::None,
+        }
+    }
+    const fn gates(self) -> nanocode_gates::sim::Mutation {
+        match self {
+            Self::MigrateGatesFromAck => nanocode_gates::sim::Mutation::MigrateGatesFromAck,
+            _ => nanocode_gates::sim::Mutation::None,
         }
     }
 }
@@ -858,6 +870,7 @@ fn outcome(seed: u64, mutation: FormatsMutation) -> Outcome {
     durability_sim::mutate(mutation.durability());
     claude_sim::mutate(mutation.claude());
     nanocode_gatelog::sim::mutate(mutation.gatelog());
+    nanocode_gates::sim::mutate(mutation.gates());
     let root = tidy::workspace_root();
     let checked = refusals()
         .and_then(|()| opt_ins())
@@ -873,6 +886,7 @@ fn outcome(seed: u64, mutation: FormatsMutation) -> Outcome {
     durability_sim::mutate(durability_sim::Mutation::None);
     claude_sim::mutate(claude_sim::Mutation::None);
     nanocode_gatelog::sim::mutate(nanocode_gatelog::sim::Mutation::None);
+    nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
     let (digest, wrong) = match checked {
         Ok(digest) => (fnv(digest, &seed.to_le_bytes()), None),
         Err(wrong) => (0, Some(wrong)),
