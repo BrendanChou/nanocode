@@ -458,7 +458,6 @@ impl GateSession {
         if let Some(summary) = summarized.take() {
             summarize(&mut facts, &state.turn, summary);
         }
-        self.prefetched_done();
         self.facts = state;
         Ok(facts)
     }

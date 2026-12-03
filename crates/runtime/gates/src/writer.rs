@@ -84,6 +84,12 @@ enum Lane {
     Fenced(Head),
 }
 
+pub struct Resumable {
+    pub live: LiveContext,
+    pub templates: Vec<(Hash, Vec<u8>)>,
+    pub chunks: Vec<(ChunkKey, Vec<u8>)>,
+}
+
 pub struct GateSession {
     store: Arc<dyn GateStore>,
     session: Session,
@@ -170,7 +176,8 @@ impl GateSession {
         prefetched_chunks: Vec<(ChunkKey, Vec<u8>)>,
     ) -> Result<Self, GatesError> {
         let claimed = store.claim(&session).await?;
-        if claimed.epoch != live.head().epoch {
+        let read = live.head();
+        if claimed.epoch < read.epoch || claimed.last != read.last || claimed.root != read.root {
             return Err(GatesError::Fenced(claimed));
         }
         live.claimed(claimed);
@@ -241,6 +248,16 @@ impl GateSession {
     #[must_use]
     pub const fn session(&self) -> &Session {
         &self.session
+    }
+
+    #[must_use]
+    pub fn into_resumable(self) -> Resumable {
+        let (live, templates, chunks) = self.into_resumed();
+        Resumable {
+            live,
+            templates,
+            chunks,
+        }
     }
 
     pub fn into_resumed(self) -> (LiveContext, Vec<(Hash, Vec<u8>)>, Vec<(ChunkKey, Vec<u8>)>) {
@@ -330,7 +347,7 @@ impl GateSession {
             .iter()
             .position(|(known, _)| known == digest)
         {
-            return Ok(self.prefetched.swap_remove(at).1);
+            return Ok(self.prefetched[at].1.clone());
         }
         self.store
             .template(digest)
@@ -345,6 +362,54 @@ impl GateSession {
         self.writing()?
             .reconcile_uses(|blocks, at| crate::extract::used(extract, blocks, at).is_some());
         Ok(())
+    }
+
+    pub async fn prefetch(&mut self) -> Result<(), GatesError> {
+        let live = self.writer()?.live();
+        let mut keys = std::collections::BTreeSet::new();
+        let mut templates = std::collections::BTreeSet::new();
+        for entry in live.entries().iter().map(|live| &live.entry) {
+            if let Entry::Template(digest) = entry
+                && !self.prefetched.iter().any(|(known, _)| known == digest)
+            {
+                templates.insert(*digest);
+            }
+            let Some(Content::Chunks { chunks, .. }) = entry.content().map(|content| live.resolve(content)) else {
+                continue;
+            };
+            for chunk in chunks {
+                let key = live.chunk(&chunk.hash).ok_or_else(|| {
+                    GatesError::Facts("a chunk is outside the live context".to_owned())
+                })?;
+                keys.insert(key);
+            }
+        }
+        for (known, _) in &self.prefetched_chunks {
+            keys.remove(known);
+        }
+        if !keys.is_empty() {
+            let keys: Vec<ChunkKey> = keys.into_iter().collect();
+            let mut rows = Prefetching(Vec::with_capacity(keys.len()));
+            self.store.chunks(&self.session, &keys, &mut rows).await?;
+            self.prefetched_chunks.extend(rows.0);
+        }
+        for digest in templates {
+            let body = self
+                .store
+                .template(&digest)
+                .await?
+                .ok_or_else(|| GatesError::Facts("a template body is missing".to_owned()))?;
+            self.prefetched.push((digest, body));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn prefetched_template(&self, digest: &Hash) -> Option<&[u8]> {
+        self.prefetched
+            .iter()
+            .find(|(known, _)| known == digest)
+            .map(|(_, body)| body.as_slice())
     }
 
     pub(crate) fn prefetched_done(&mut self) {
@@ -503,5 +568,14 @@ impl GateSession {
                 Err(GatesError::Fenced(head))
             }
         }
+    }
+}
+
+struct Prefetching(Vec<(ChunkKey, Vec<u8>)>);
+
+impl ChunkSink for Prefetching {
+    fn chunk(&mut self, key: ChunkKey, body: &[u8]) -> Result<(), StoreError> {
+        self.0.push((key, body.to_vec()));
+        Ok(())
     }
 }

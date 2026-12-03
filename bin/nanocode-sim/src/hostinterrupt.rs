@@ -89,10 +89,11 @@ pub enum HostInterruptMutation {
     HandoffFlushSkipped,
     PendingWireDrops,
     BoundaryUnpinned,
+    ResumableReread,
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
@@ -108,6 +109,7 @@ impl HostInterruptMutation {
         Self::HandoffFlushSkipped,
         Self::PendingWireDrops,
         Self::BoundaryUnpinned,
+        Self::ResumableReread,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -128,6 +130,7 @@ impl HostInterruptMutation {
             Self::HandoffFlushSkipped => "handoff_flush_skipped",
             Self::PendingWireDrops => "pending_wire_drops",
             Self::BoundaryUnpinned => "boundary_unpinned",
+            Self::ResumableReread => "resumable_reread",
         }
     }
 
@@ -171,6 +174,7 @@ impl HostInterruptMutation {
         });
         nanocode_gates::sim::mutate(match self {
             Self::BoundaryUnpinned => nanocode_gates::sim::Mutation::BoundaryUnpinned,
+            Self::ResumableReread => nanocode_gates::sim::Mutation::ResumableReread,
             _ => nanocode_gates::sim::Mutation::None,
         });
         nanocode_subagents::sim::mutate(match self {
@@ -218,6 +222,9 @@ pub struct HostInterruptStats {
     pub pinned_rounds: u64,
     pub pinned_render_reads: u64,
     pub pinned_renders: u64,
+    pub pinned_history: u64,
+    pub pinned_open_reads: u64,
+    pub pinned_opens: u64,
     pub model_calls: u64,
     pub facts_only: u64,
     pub facts_only_epochs: u64,
@@ -240,6 +247,9 @@ impl HostInterruptStats {
         self.pinned_rounds += other.pinned_rounds;
         self.pinned_render_reads += other.pinned_render_reads;
         self.pinned_renders += other.pinned_renders;
+        self.pinned_history += other.pinned_history;
+        self.pinned_open_reads += other.pinned_open_reads;
+        self.pinned_opens += other.pinned_opens;
         self.model_calls += other.model_calls;
         self.facts_only += other.facts_only;
         self.facts_only_epochs += other.facts_only_epochs;
@@ -1185,6 +1195,9 @@ fn simulate(seed: u64) -> Outcome {
         }
         stats.pinned_render_reads += meters.render_reads;
         stats.pinned_renders += meters.renders;
+        stats.pinned_history += meters.history;
+        stats.pinned_open_reads += meters.open_reads;
+        stats.pinned_opens += meters.opens;
         stats.model_calls += calls;
         digest = fnv(
             digest,

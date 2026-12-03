@@ -8,13 +8,13 @@ use nanocode::{
     ClaudeClient, Nanocode, PromptRequest, Thinking, Tools,
     backend::Prompt,
     claude::{
-        durability::{ClaudeExtract, Resumed, resumed},
+        durability::{ClaudeExtract, Resumed, recovered},
         transport::SenderTransport,
     },
     session_host::TurnState,
 };
-use nanocode_gatelog::{AtRisk, Codec, GateStore, MemoryGates, Session, ThinkingRetention};
-use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
+use nanocode_gatelog::{AtRisk, Codec, GateStore, MemoryGates, Reads, Session, ThinkingRetention};
+use nanocode_gates::{GateConfig, GateFacts, Policy, Resumable, SharedGates, Window};
 use nanocode_sync::Atom;
 use nanocode_turnlog::EffectClass;
 use serde_json::json;
@@ -34,6 +34,7 @@ use crate::{
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000000057a5";
 const SEEN_TURNS: u64 = 8;
+const HISTORY_MAX: u64 = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Pinning {
@@ -56,6 +57,7 @@ impl Pinning {
 pub(super) struct Case {
     pinning: Pinning,
     effect: EffectClass,
+    history: u64,
 }
 
 impl Case {
@@ -66,7 +68,12 @@ impl Case {
         } else {
             EffectClass::None
         };
-        Self { pinning, effect }
+        let history = rng.range(0, HISTORY_MAX);
+        Self {
+            pinning,
+            effect,
+            history,
+        }
     }
 
     fn policy(self) -> Policy {
@@ -152,6 +159,13 @@ pub(super) struct Meters {
     pub(super) rounds: u64,
     pub(super) render_reads: u64,
     pub(super) renders: u64,
+    pub(super) history: u64,
+    pub(super) open_reads: u64,
+    pub(super) opens: u64,
+}
+
+fn rows(before: Reads, after: Reads) -> u64 {
+    after.gates - before.gates + after.chunks - before.chunks
 }
 
 async fn rendered(
@@ -159,7 +173,7 @@ async fn rendered(
     case: Case,
     model: &Model,
     meters: &Atom<Meters>,
-) -> Result<(), String> {
+) -> Result<Option<Resumable>, String> {
     let held = model.ledger.read(|ledger| {
         ledger
             .delivered
@@ -170,11 +184,11 @@ async fn rendered(
         return Err("a new host life found no delivered response waiting".to_owned());
     };
     if round == 0 {
-        return Ok(());
+        return Ok(None);
     }
     let before = gates.reads();
     let store = Arc::clone(gates) as Arc<dyn GateStore>;
-    let render = resumed(
+    let (render, resumable) = recovered(
         store,
         Session::new(SESSION),
         case.policy(),
@@ -190,10 +204,13 @@ async fn rendered(
         Resumed::Rendered { body, .. } if body == held => {
             let after = gates.reads();
             meters.update(|meters| {
-                meters.render_reads += after.gates - before.gates + after.chunks - before.chunks;
+                meters.render_reads += rows(before, after);
                 meters.renders += 1;
             });
-            Ok(())
+            resumable.map(Some).ok_or_else(|| {
+                "model_delivery_open_reread: a rendered turn came with nothing to open it from"
+                    .to_owned()
+            })
         }
         Resumed::Rendered { body, .. } => Err(format!(
             "model_delivery_pending_render: {}",
@@ -214,23 +231,41 @@ async fn life(
     answers: &Atom<BTreeMap<String, String>>,
     meters: &Atom<Meters>,
 ) -> Result<(), String> {
-    if number > 0 {
-        rendered(gates, case, model, meters).await?;
-    }
+    let resumable = match number {
+        0 => None,
+        _ => rendered(gates, case, model, meters).await?,
+    };
     let runtime = runtime(model, facts(gates, case))?;
-    let (agent, events) = if number == 0 {
-        runtime
-            .spawn()
-            .session_id(SESSION)
-            .backend::<nanocode::Claude>()
-            .model(nanocode::ClaudeModel::Haiku55)
-            .build()
-            .await
-    } else {
-        runtime.open_session(SESSION).await
+    let before = gates.reads();
+    let recovered = resumable.is_some();
+    let (agent, events) = match (number, resumable) {
+        (0, _) => {
+            runtime
+                .spawn()
+                .session_id(SESSION)
+                .backend::<nanocode::Claude>()
+                .model(nanocode::ClaudeModel::Haiku55)
+                .build()
+                .await
+        }
+        (_, Some(resumable)) => runtime.open_recovered(SESSION, resumable).await,
+        (_, None) => runtime.open_session(SESSION).await,
     }
     .map_err(|error| format!("open: {error}"))?;
     drop(events);
+    if recovered {
+        let read = rows(before, gates.reads());
+        meters.update(|meters| {
+            meters.open_reads += read;
+            meters.opens += 1;
+        });
+        if read > 0 {
+            return Err(format!(
+                "model_delivery_open_reread: opening a turn recovered from its render read {read} gate and chunk rows after {} earlier turns",
+                plan.earlier
+            ));
+        }
+    }
     let mut prompts: Vec<(String, &str)> = Vec::new();
     if number == 0 {
         prompts.extend((0..plan.earlier).map(|at| (format!("delivered-earlier-{at}"), EARLIER)));
@@ -316,6 +351,10 @@ fn lived(
 }
 
 pub(super) fn simulate_case(seed: u64, plan: &Plan, case: Case) -> (Vec<String>, u64, u64, Meters) {
+    let plan = &Plan {
+        earlier: plan.earlier + case.history,
+        ..plan.clone()
+    };
     let reference = match lived(seed, plan, case, BTreeSet::new()) {
         Ok(reference) => reference,
         Err(error) => {
@@ -342,6 +381,9 @@ pub(super) fn simulate_case(seed: u64, plan: &Plan, case: Case) -> (Vec<String>,
     let meters = Meters {
         render_reads: delivered.1.render_reads,
         renders: delivered.1.renders,
+        history: plan.earlier,
+        open_reads: delivered.1.open_reads,
+        opens: delivered.1.opens,
         ..reference.1
     };
     (wrong, calls, digest, meters)

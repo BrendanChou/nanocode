@@ -640,6 +640,7 @@ fn assemble(
         services,
 
         durability,
+        gated,
         subagents,
         subagent_updates,
     });
@@ -1163,6 +1164,7 @@ struct RuntimeState {
     services: Arc<dyn HostServices>,
 
     durability: Option<crate::durability::SessionStore>,
+    gated: Option<Arc<Gated>>,
     subagents: Option<Arc<dyn crate::delegates::Delegates>>,
     subagent_updates: UpdateSlot,
 }
@@ -1286,6 +1288,39 @@ impl AgentRuntime {
             .await
             .map_err(catalog_error)?;
         self.open_resumed(configured, resumable, opening).await
+    }
+
+    pub async fn open_recovered(
+        &self,
+        session_id: &str,
+        resumable: nanocode_gates::Resumable,
+    ) -> AgentResult {
+        let store = self.inner.durability.as_ref().ok_or_else(|| {
+            NanocodeError::InvalidRequest("runtime durability is not configured".into())
+        })?;
+        let gated = self.inner.gated.as_ref().ok_or_else(|| {
+            NanocodeError::InvalidRequest("runtime gates are not configured".into())
+        })?;
+        let configured = self.configured_store(store)?;
+        let opening = match self.inner.ownership.open_session(session_id).await {
+            Opened::Live(agent) => return Ok(attached(agent)),
+            Opened::Vacant(opening) => opening,
+        };
+        let loaded = configured
+            .load_resumable_deferred(session_id)
+            .await
+            .map_err(catalog_error)?;
+        gated.bind(session_id, &loaded.record.model.family())?;
+        gated
+            .facts
+            .log(session_id)
+            .task_resumable(resumable)
+            .await
+            .map_err(|error| NanocodeError::Backend {
+                backend: "gate log",
+                source: Arc::new(error),
+            })?;
+        self.open_resumed(configured, loaded, opening).await
     }
 
     pub async fn open_resumable(
@@ -2375,6 +2410,13 @@ impl<D: RuntimeDefaults> Runtime<D> {
         resumable: crate::durability::ResumableSession,
     ) -> nanocode_tool_host::embedded::HostFuture<'a, AgentResult> {
         Box::pin(self.inner.open_resumable(store, resumable))
+    }
+    pub fn open_recovered<'a>(
+        &'a self,
+        session_id: &'a str,
+        resumable: nanocode_gates::Resumable,
+    ) -> nanocode_tool_host::embedded::HostFuture<'a, AgentResult> {
+        Box::pin(self.inner.open_recovered(session_id, resumable))
     }
     pub fn switch<'a>(
         &'a self,

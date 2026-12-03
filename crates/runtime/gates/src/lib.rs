@@ -18,6 +18,6 @@ pub use input::{prompt_id, unframed};
 pub use open::{Recovery, UNKNOWN_OUTCOME, Unresolved};
 pub use roots::GateRoots;
 pub use task::GateTask;
-pub use writer::{Batch, GateSession, GatesError, Policy};
+pub use writer::{Batch, GateSession, GatesError, Policy, Resumable};
 
 const _: () = assert!(nanocode_gatelog::ID_BYTES == nanocode_tool_contracts::EFFECT_KEY_BYTES);

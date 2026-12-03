@@ -481,6 +481,7 @@ impl GateSession {
         self.drain(extract, tools, keys).await?;
         let base = self.log.last;
         let rebuilt = self.rebuild(base, extract, tools, keys).await?;
+        self.prefetched_done();
         self.log.last = base + rebuilt.len() as u64;
         self.log.prefix = (base + 1..).zip(rebuilt.into_iter().map(inlined)).collect();
         self.log.floor = self.log.last;
@@ -875,6 +876,21 @@ impl GateFactLog {
                 Ok(task)
             })
             .await
+    }
+
+    pub async fn task_resumable(
+        &self,
+        resumable: crate::Resumable,
+    ) -> Result<&GateTask, GatesError> {
+        if crate::sim::mutated(crate::sim::Mutation::ResumableReread) {
+            return self.task().await;
+        }
+        let crate::Resumable {
+            live,
+            templates,
+            chunks,
+        } = resumable;
+        self.task_resumed(live, templates, chunks).await
     }
 
     pub async fn ack(&self) -> Result<Option<Committed>, GatesError> {

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use nanocode_agent_core::input::Prompt;
 use nanocode_durability_core::{DurableFold, Fact, FoldError, Input, InputKind, OwnedFact};
 use nanocode_gatelog::{GateStore, Session};
-use nanocode_gates::{GateSession, Policy, Tools, Workspace, prompt_id};
+use nanocode_gates::{GateSession, Policy, Resumable, Tools, Workspace, prompt_id};
 use nanocode_http::types::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::Deserialize;
 use serde_json::value::{RawValue, to_raw_value};
@@ -139,25 +139,64 @@ pub async fn resumed(
     policy: Policy,
     workspace: Option<Arc<dyn Workspace>>,
     tools: &dyn Tools,
-    mut names: Vec<String>,
+    names: Vec<String>,
     turn: &str,
     prompt: &Prompt,
 ) -> Result<Resumed, String> {
-    let session_id = session.id().to_owned();
+    let gates = GateSession::read(Arc::clone(&store), session, policy)
+        .await
+        .map_err(|error| format!("{error:?}"))?
+        .with_workspace(workspace);
+    rendered(store, gates, tools, names, turn, prompt)
+        .await
+        .map(|(resumed, _)| resumed)
+}
+
+pub async fn recovered(
+    store: Arc<dyn GateStore>,
+    session: Session,
+    policy: Policy,
+    workspace: Option<Arc<dyn Workspace>>,
+    tools: &dyn Tools,
+    names: Vec<String>,
+    turn: &str,
+    prompt: &Prompt,
+) -> Result<(Resumed, Option<Resumable>), String> {
     let mut gates = GateSession::read(Arc::clone(&store), session, policy)
         .await
         .map_err(|error| format!("{error:?}"))?
         .with_workspace(workspace);
+    gates.prefetch().await.map_err(|error| format!("{error:?}"))?;
+    let (resumed, gates) = rendered(store, gates, tools, names, turn, prompt).await?;
+    let resumable = match resumed {
+        Resumed::Rendered { .. } => Some(gates.into_resumable()),
+        Resumed::Declined(_) => None,
+    };
+    Ok((resumed, resumable))
+}
+
+async fn rendered(
+    store: Arc<dyn GateStore>,
+    mut gates: GateSession,
+    tools: &dyn Tools,
+    mut names: Vec<String>,
+    turn: &str,
+    prompt: &Prompt,
+) -> Result<(Resumed, GateSession), String> {
+    let session_id = gates.session().id().to_owned();
     let live = gates.live().map_err(|error| format!("{error:?}"))?;
     let pending = live.seen(&prompt_id(turn));
     let Some(digest) = live.template() else {
-        return Ok(Resumed::Declined("the live context holds no template"));
+        return Ok((Resumed::Declined("the live context holds no template"), gates));
     };
-    let body = store
-        .template(&digest)
-        .await
-        .map_err(|error| error.to_string())?
-        .ok_or("the live template is missing")?;
+    let body = match gates.prefetched_template(&digest) {
+        Some(body) => body.to_vec(),
+        None => store
+            .template(&digest)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or("the live template is missing")?,
+    };
     for name in template_tools(&body)? {
         if !names.contains(&name) {
             names.push(name);
@@ -169,17 +208,18 @@ pub async fn resumed(
         .await
         .map_err(|error| format!("{error:?}"))?
     else {
-        return Ok(Resumed::Declined("the live context holds open effects"));
+        return Ok((Resumed::Declined("the live context holds open effects"), gates));
     };
     let wire = match pending {
         true => pending_wire(facts).map_err(|error| error.to_string())?,
         false => resumed_wire(facts, turn, prompt).map_err(|error| error.to_string())?,
     };
     let Some(wire) = wire else {
-        return Ok(Resumed::Declined(match pending {
+        let reason = match pending {
             true => "the turn is not suspended at a model request",
             false => "the session is inside a turn",
-        }));
+        };
+        return Ok((Resumed::Declined(reason), gates));
     };
     let mut headers = messages_headers(HeaderMap::new(), &wire, None, &session_id, false)
         .map_err(|error| error.to_string())?;
@@ -187,8 +227,9 @@ pub async fn resumed(
         .entry("anthropic-version")
         .or_insert(HeaderValue::from_static(ANTHROPIC_VERSION));
     headers.append(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    Ok(Resumed::Rendered {
+    let rendered = Resumed::Rendered {
         body: wire.body().to_owned(),
         headers,
-    })
+    };
+    Ok((rendered, gates))
 }
