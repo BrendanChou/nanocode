@@ -143,7 +143,11 @@ pub(super) fn fork(
         snapshot.lineage = Some(lineage.clone());
         snapshot.conversation_id = Some(state.conversation_id.clone());
 
-        if let Some(parent) = &state.policy {
+        let (mut recipe, folded) = match state.facts_fork(recipe, &child_id).await? {
+            Ok(folded) => (folded, true),
+            Err(unfolded) => (unfolded, false),
+        };
+        if let Some(parent) = state.policy.as_ref().filter(|_| !folded) {
             let child = nanocode_agent_core::SessionInfo::new(
                 child_id.clone(),
                 HarnessFamily::Claude,

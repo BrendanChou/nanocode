@@ -1129,7 +1129,10 @@ impl ClaudeExecutionPolicy for LazyClaudeExecution {
     }
 
     fn facts_store(&self) -> Option<SharedStore> {
-        Some(self.store.clone()).filter(|_| self.facts_only)
+        Some(self.store.clone()).filter(|_| {
+            self.facts_only
+                && !crate::sim::mutated(crate::sim::Mutation::FactsDeferredChildInMemory)
+        })
     }
 }
 

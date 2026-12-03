@@ -69,6 +69,8 @@ pub enum Mutation {
     ResumeUnadmitted,
     SplicedPromptDropped,
     MaxTokensKeepsThinking,
+    FactsForkInMemory,
+    FactsDeferredChildInMemory,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

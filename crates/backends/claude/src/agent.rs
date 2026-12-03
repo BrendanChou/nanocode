@@ -5054,6 +5054,34 @@ impl State {
             .map(Ok)
     }
 
+    async fn facts_fork(
+        &self,
+        recipe: ClaudeBuilder,
+        child_id: &str,
+    ) -> Result<std::result::Result<ClaudeBuilder, ClaudeBuilder>> {
+        let Some(store) = self.policy.as_ref().and_then(|parent| parent.facts_store()) else {
+            return Ok(Err(recipe));
+        };
+        if crate::sim::mutated(crate::sim::Mutation::FactsForkInMemory) {
+            return Ok(Ok(recipe));
+        }
+        let session =
+            nanocode_durability::DurableSession::open_shared(store, child_id.to_owned(), None)
+                .await
+                .map_err(nanocode_durability::agent_error)?;
+        let recipe = nanocode_durability::DurableAgentExt::durability(recipe, session).await?;
+        if recipe.restored.is_some() {
+            return Err(NanocodeError::InvalidCheckpoint(
+                "a fork opened on a session that already holds history".into(),
+            ));
+        }
+        assert!(
+            recipe.policy.is_some(),
+            "a facts-only fork keeps its own policy"
+        );
+        Ok(Ok(recipe))
+    }
+
     fn durable_child(
         &self,
         recipe: &mut ClaudeBuilder,

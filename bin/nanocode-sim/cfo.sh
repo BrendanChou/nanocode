@@ -775,6 +775,11 @@ default_table='
 1 canary_write_set_codex_children_model_unrestored canary:16 --scenario write_set --subject codex_children --mutation codex_children_model_unrestored
 1 canary_write_set_codex_children_fork_in_memory canary:16 --scenario write_set --subject codex_children --mutation codex_children_fork_in_memory
 1 canary_write_set_codex_children_deferred_in_memory canary:16 --scenario write_set --subject codex_children --mutation codex_children_deferred_in_memory
+1 write_set_claude_children pass --scenario write_set --subject claude_children
+1 canary_write_set_claude_children_in_memory canary:16 --scenario write_set --subject claude_children --mutation claude_children_in_memory
+1 canary_write_set_claude_children_model_unrestored canary:16 --scenario write_set --subject claude_children --mutation claude_children_model_unrestored
+1 canary_write_set_claude_children_fork_in_memory canary:16 --scenario write_set --subject claude_children --mutation claude_children_fork_in_memory
+1 canary_write_set_claude_children_deferred_in_memory canary:16 --scenario write_set --subject claude_children --mutation claude_children_deferred_in_memory
 # write_set records and disk
 1 canary_write_set_ack_before_sync canary:16 --scenario write_set --mutation ack_before_sync
 1 canary_write_set_resume_trusts_torn_tail canary:16 --scenario write_set --mutation resume_trusts_torn_tail

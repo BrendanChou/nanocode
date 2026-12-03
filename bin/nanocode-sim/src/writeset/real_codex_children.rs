@@ -292,7 +292,7 @@ fn catalog(shared: &Arc<Shared>) -> Result<nanocode::Tools, nanocode_tool_host::
 }
 
 #[derive(Clone)]
-struct Announcing(nanocode::Defaults);
+pub(super) struct Announcing(nanocode::Defaults);
 
 impl Default for Announcing {
     fn default() -> Self {
@@ -302,7 +302,7 @@ impl Default for Announcing {
     }
 }
 
-struct Announced(Arc<<nanocode::Defaults as RuntimeDefaults>::Host>);
+pub(super) struct Announced(Arc<<nanocode::Defaults as RuntimeDefaults>::Host>);
 
 impl RuntimeDefaults for Announcing {
     type Codex = <nanocode::Defaults as RuntimeDefaults>::Codex;
@@ -576,7 +576,7 @@ async fn child(
     Ok(())
 }
 
-fn epoch(
+pub(super) fn epoch(
     seed: u64,
     clock: &Arc<Clock>,
     scope: &str,
@@ -595,7 +595,10 @@ fn epoch(
     })
 }
 
-fn finished(what: &str, outcome: (Ended, Option<Result<(), String>>)) -> Result<(), String> {
+pub(super) fn finished(
+    what: &str,
+    outcome: (Ended, Option<Result<(), String>>),
+) -> Result<(), String> {
     match outcome {
         (Ended::Finished, Some(Ok(()))) => Ok(()),
         (ended, Some(Err(error))) => Err(format!("{what} ended {ended:?}: {error}")),
@@ -603,14 +606,14 @@ fn finished(what: &str, outcome: (Ended, Option<Result<(), String>>)) -> Result<
     }
 }
 
-fn first_difference(left: &str, right: &str) -> usize {
+pub(super) fn first_difference(left: &str, right: &str) -> usize {
     left.bytes()
         .zip(right.bytes())
         .take_while(|(left, right)| left == right)
         .count()
 }
 
-fn around(text: &str, at: usize) -> String {
+pub(super) fn around(text: &str, at: usize) -> String {
     String::from_utf8_lossy(&text.as_bytes()[at.saturating_sub(160)..(at + 160).min(text.len())])
         .into_owned()
 }
