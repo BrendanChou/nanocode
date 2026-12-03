@@ -15,7 +15,7 @@ use rusqlite::{
     types::{Value, ValueRef},
 };
 
-const WAL_CHECKPOINT: &str = "PRAGMA wal_autocheckpoint = 128";
+const WAL_CHECKPOINT: &str = "PRAGMA wal_autocheckpoint = 10000";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Synchronous {
@@ -88,6 +88,9 @@ impl Sqlite {
     ) -> Result<Self, StoreError> {
         let connection = Connection::open(path).map_err(backend)?;
         connection.busy_timeout(busy).map_err(backend)?;
+        connection
+            .execute_batch("PRAGMA page_size = 1024")
+            .map_err(backend)?;
         connection
             .query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
             .map_err(backend)?;
