@@ -1268,11 +1268,27 @@ impl State {
         }
 
         if self.persists(cursor) && !self.journals_continuation() {
-            let mut snapshot = self.snapshot(conversation).await?;
+            let committed = std::mem::take(&mut conversation.messages);
+            let snapshot = self.snapshot(conversation).await;
+            conversation.messages = committed;
+            let mut snapshot = snapshot?;
             snapshot.context = None;
-            let mut held = cursor.clone();
-            held.snapshot = snapshot;
             if !crate::sim::mutated(crate::sim::Mutation::RetryReadmits) {
+                let (mut messages, mut pending) = self.held.take().map_or_else(
+                    || (self.spare_history(), self.spare_history()),
+                    |held| (held.snapshot.conversation.messages, held.pending),
+                );
+                conversation.messages.clone_into(&mut messages);
+                snapshot.conversation.messages = messages;
+                let kept_snapshot = std::mem::take(&mut cursor.snapshot);
+                let kept_pending = std::mem::take(&mut cursor.pending);
+                let mut held = cursor.clone();
+                cursor.snapshot = kept_snapshot;
+                cursor.pending = kept_pending;
+                cursor.pending.clone_into(&mut pending);
+                held.pending = pending;
+                held.snapshot = snapshot;
+                assert_eq!(held.pending.len(), cursor.pending.len(), "a held cursor holds the pending history");
                 let round = held.index;
                 drop(self.held.put(held));
                 if let (Some(policy), Some(operation)) =
@@ -1446,7 +1462,10 @@ impl State {
         if !policy.journals_continuation() {
             let settlement = settlement_of(result, None)?;
             if !matches!(settlement, Settlement::FailAttempt(_)) {
-                drop(self.held.take());
+                if let Some(held) = self.held.take() {
+                    self.keep_history(held.snapshot.conversation.messages);
+                    self.keep_history(held.pending);
+                }
                 drop(self.held_response.take());
             }
             let json = serde_json::value::to_raw_value(&Value::Null).map_err(provider_error)?;

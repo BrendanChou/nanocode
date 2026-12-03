@@ -17,7 +17,7 @@ pub(super) fn run_rounds<'a>(
         if cancel.is_cancelled() && state.policy.is_none() {
             return Err(NanocodeError::TurnCancelled);
         }
-        state.publish_side_view(None);
+        state.clear_side_view();
         let mut prompt = prompt_messages(&request.prompt)?;
         let key = request.key;
         let developer_notice_ids = state
@@ -224,7 +224,7 @@ pub(super) fn run_rounds<'a>(
             if !conversation.summary.is_empty() {
                 state.load_all(&[&conversation.messages]).await?;
             }
-            pending = conversation.packed_messages();
+            pending = conversation.packed_into(state.spare_history());
             if cursor.template.effort_updates {
                 let pinned = match conversation.effort_pin {
                     EffortPin::Pinned(pinned) => pinned,
@@ -400,7 +400,7 @@ pub(super) fn run_rounds<'a>(
                     })
                 })
                 .await?;
-            state.publish_side_view(Some(pending.as_slice().into()));
+            state.publish_side_view(&pending, None);
             state.publish_side_request(&cursor.template, cursor.wire_profile.as_ref());
             let step = format!("model-{}", index.saturating_add(cursor.model_step_offset));
             let mut stripped_thinking = false;
@@ -710,7 +710,7 @@ pub(super) fn run_rounds<'a>(
                 }
             };
             let mut call_inputs = inputs.into_iter().map(Some).collect::<Vec<_>>();
-            state.publish_side_view(Some(pending.iter().chain([&assistant]).cloned().collect()));
+            state.publish_side_view(&pending, Some(&assistant));
             if cursor.model_step_offset == 0 {
                 cursor.model_step_offset = 1;
                 cursor.model_receipt_start = Some(index.saturating_add(2));
@@ -1062,11 +1062,9 @@ pub(super) fn run_rounds<'a>(
                 );
             }
 
-            let committed = std::mem::take(&mut conversation.messages);
-            let fork_snapshot = state.snapshot(conversation).await;
-            conversation.messages = committed;
-            let mut fork_snapshot = fork_snapshot?;
-            fork_snapshot.conversation.messages.clone_from(&pending);
+            let mut fork_snapshot = state
+                .boundary_snapshot(conversation, Some(&pending))
+                .await?;
             fork_snapshot.conversation.summary.clear();
 
             conversation

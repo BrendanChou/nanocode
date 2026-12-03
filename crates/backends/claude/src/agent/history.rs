@@ -973,8 +973,17 @@ impl HistoryMessage {
         self.0.swap_stored(&content, stored);
     }
 
-    pub(super) fn hold_indexed(&self) {
-        if self.has_cleared_bit() || self.0.flags.load(Ordering::Acquire) & HOLD_SETTLED != 0 {
+    pub(super) fn hold_indexed(&self) -> bool {
+        self.hold();
+        self.held()
+    }
+
+    fn held(&self) -> bool {
+        self.has_cleared_bit() || self.0.flags.load(Ordering::Acquire) & HOLD_SETTLED != 0
+    }
+
+    fn hold(&self) {
+        if self.held() {
             return;
         }
         let Some(content) = self.0.content() else {

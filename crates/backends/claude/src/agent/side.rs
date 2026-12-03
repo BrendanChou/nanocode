@@ -142,8 +142,34 @@ impl State {
         Ok(claude_transcript(&snapshot.conversation.packed_messages()))
     }
 
-    pub(super) fn publish_side_view(&self, messages: Option<Arc<[HistoryMessage]>>) {
-        self.side_view.set(messages);
+    pub(super) fn clear_side_view(&self) {
+        self.keep_side_spare(self.side_view.set(None));
+    }
+
+    pub(super) fn publish_side_view(
+        &self,
+        pending: &[HistoryMessage],
+        assistant: Option<&HistoryMessage>,
+    ) {
+        let mut view = self
+            .side_spare
+            .take()
+            .and_then(|spare| Arc::try_unwrap(spare).ok())
+            .unwrap_or_default();
+        pending.clone_into(&mut view);
+        view.extend(assistant.cloned());
+        assert_eq!(
+            view.len(),
+            pending.len() + usize::from(assistant.is_some()),
+            "a side view holds the pending history and the answer"
+        );
+        self.keep_side_spare(self.side_view.set(Some(Arc::new(view))));
+    }
+
+    fn keep_side_spare(&self, previous: Arc<Option<Arc<Vec<HistoryMessage>>>>) {
+        if let Some(view) = Arc::try_unwrap(previous).ok().flatten() {
+            drop(self.side_spare.put(view));
+        }
     }
 
     pub(super) fn publish_side_request(
