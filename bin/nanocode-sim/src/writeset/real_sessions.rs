@@ -2,7 +2,6 @@ use std::{
     cell::RefCell,
     collections::BTreeMap,
     future::Future,
-    io,
     path::PathBuf,
     sync::{
         Arc,
@@ -19,15 +18,14 @@ use nanocode::{
 };
 use nanocode_durability_core::{StoreError, StoreFuture};
 use nanocode_gatelog::{
-    AtRisk, ChunkKey, ChunkSink, Codec, Encoded, FileGates, Folder, GateError, GateStore, Hash,
-    Head, LiveSink, Medium, MemoryGates, Opened, Session, ThinkingRetention, Tip,
+    AtRisk, ChunkKey, ChunkSink, Codec, Encoded, GateError, GateStore, Hash, Head, LiveSink,
+    MemoryGates, Opened, Session, SqlGates, ThinkingRetention, Tip,
 };
-use nanocode_sync::Atom;
 use nanocode_gates::{GateConfig, GateFacts, GateStateStore, Policy, Tools, Window};
 use nanocode_tool_host::effects::EffectClass;
 use serde_json::json;
 
-use super::{Invariant, Run, workload::Workload};
+use super::{Invariant, Run, lite::Lite, workload::Workload};
 use crate::{
     executor::{Clock, Ended, Executor, Task},
     rng::Rng,
@@ -42,7 +40,7 @@ pub const COVERAGE: &[&str] = &[
     "sessions_crash_after_reply",
     "sessions_preview_kept",
     "sessions_memory_gates",
-    "sessions_file_gates",
+    "sessions_sqlite_gates",
     "sessions_printed",
     "sessions_title_survives",
     "sessions_title_kept",
@@ -176,178 +174,32 @@ enum Crash {
     After(u64),
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct Disk {
-    names: BTreeMap<String, u64>,
-    inodes: BTreeMap<u64, Vec<u8>>,
-    next: u64,
-    locks: BTreeMap<String, u64>,
-}
-
-type SharedDisk = Arc<Atom<Disk>>;
-
-struct MemFolder {
-    disk: SharedDisk,
-    process: u64,
-}
-
-struct MemFile {
-    disk: SharedDisk,
-    inode: u64,
-}
-
-fn missing() -> io::Error {
-    io::Error::new(io::ErrorKind::NotFound, "the sim file was replaced away")
-}
-
-impl Medium for MemFile {
-    fn size(&self) -> io::Result<u64> {
-        self.disk.read(|disk| {
-            disk.inodes
-                .get(&self.inode)
-                .map(|bytes| bytes.len() as u64)
-                .ok_or_else(missing)
-        })
-    }
-
-    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
-        self.disk.read(|disk| {
-            let bytes = disk.inodes.get(&self.inode).ok_or_else(missing)?;
-            let start = usize::try_from(offset).map_err(io::Error::other)?;
-            let read = bytes
-                .get(start..start + buffer.len())
-                .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "read past the end"))?;
-            buffer.copy_from_slice(read);
-            Ok(())
-        })
-    }
-
-    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
-        let start = usize::try_from(offset).map_err(io::Error::other)?;
-        self.disk.modify(|disk| {
-            let file = disk.inodes.get_mut(&self.inode).ok_or_else(missing)?;
-            if file.len() < start + bytes.len() {
-                file.resize(start + bytes.len(), 0);
-            }
-            file[start..start + bytes.len()].copy_from_slice(bytes);
-            Ok(())
-        })
-    }
-
-    fn truncate(&mut self, len: u64) -> io::Result<()> {
-        let len = usize::try_from(len).map_err(io::Error::other)?;
-        self.disk.modify(|disk| {
-            disk.inodes
-                .get_mut(&self.inode)
-                .ok_or_else(missing)?
-                .resize(len, 0);
-            Ok(())
-        })
-    }
-
-    fn sync(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Folder for MemFolder {
-    type File = MemFile;
-
-    fn lock(&mut self, name: &str) -> io::Result<()> {
-        let process = self.process;
-        self.disk.modify(|disk| match disk.locks.get(name) {
-            Some(holder) if *holder != process => Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!("{name} is held by another process"),
-            )),
-            _ => {
-                disk.locks.insert(name.to_owned(), process);
-                Ok(())
-            }
-        })
-    }
-
-    fn unlock(&mut self, name: &str) {
-        let process = self.process;
-        self.disk.update(|disk| {
-            if disk.locks.get(name) == Some(&process) {
-                disk.locks.remove(name);
-            }
-        });
-    }
-
-    fn open(&mut self, name: &str) -> io::Result<Option<MemFile>> {
-        Ok(self
-            .disk
-            .read(|disk| disk.names.get(name).copied())
-            .map(|inode| MemFile {
-                disk: Arc::clone(&self.disk),
-                inode,
-            }))
-    }
-
-    fn create(&mut self, name: &str) -> io::Result<MemFile> {
-        let inode = self.disk.update(|disk| {
-            disk.next += 1;
-            let inode = disk.next;
-            disk.inodes.insert(inode, Vec::new());
-            disk.names.insert(name.to_owned(), inode);
-            inode
-        });
-        Ok(MemFile {
-            disk: Arc::clone(&self.disk),
-            inode,
-        })
-    }
-
-    fn names(&mut self) -> io::Result<Vec<String>> {
-        Ok(self.disk.read(|disk| disk.names.keys().cloned().collect()))
-    }
-
-    fn replace(&mut self, from: &str, to: &str) -> io::Result<()> {
-        self.disk.modify(|disk| {
-            let inode = disk.names.remove(from).ok_or_else(missing)?;
-            disk.names.insert(to.to_owned(), inode);
-            Ok(())
-        })
-    }
-
-    fn sync(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 #[derive(Clone)]
 pub(crate) enum Media {
     Memory(Arc<MemoryGates>),
-    Files(SharedDisk),
+    Sqlite(Arc<Lite>),
 }
 
 impl Media {
-    pub(crate) fn files() -> Self {
-        Self::Files(SharedDisk::default())
+    pub(crate) fn sqlite() -> Result<Self, String> {
+        Lite::open().map(Self::Sqlite)
     }
 
     pub(crate) const fn name(&self) -> &'static str {
         match self {
             Self::Memory(_) => "memory",
-            Self::Files(_) => "files",
+            Self::Sqlite(_) => "sqlite",
         }
     }
 
-    pub(crate) async fn store(
-        &self,
-        process: u64,
-    ) -> Result<Arc<dyn GateStore + Send + Sync>, String> {
+    pub(crate) async fn store(&self) -> Result<Arc<dyn GateStore + Send + Sync>, String> {
         Ok(match self {
             Self::Memory(memory) => Arc::clone(memory) as Arc<dyn GateStore + Send + Sync>,
-            Self::Files(disk) => {
-                disk.update(|disk| disk.locks.clear());
-                Arc::new(FileGates::new(MemFolder {
-                    disk: Arc::clone(disk),
-                    process,
-                }))
-            }
+            Self::Sqlite(lite) => Arc::new(
+                SqlGates::sole(Arc::clone(lite))
+                    .await
+                    .map_err(|error| format!("open the sim SQLite gate log: {error}"))?,
+            ),
         })
     }
 }
@@ -914,10 +766,9 @@ fn scenario(run: &mut Run) -> Result<(), String> {
         run.cover("sessions_memory_gates");
         Media::Memory(Arc::new(MemoryGates::new()))
     } else {
-        run.cover("sessions_file_gates");
-        Media::Files(SharedDisk::default())
+        run.cover("sessions_sqlite_gates");
+        Media::sqlite()?
     };
-    let processes = AtomicU64::new(0);
     let appends = Arc::new(AtomicU64::new(0));
     let ledger = RefCell::new(BTreeMap::new());
     let steps = plan.steps.len() as u64;
@@ -930,9 +781,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     };
     let gates = async |crash| -> Result<Arc<CrashGates>, String> {
         Ok(Arc::new(CrashGates {
-            inner: media
-                .store(processes.fetch_add(1, Ordering::AcqRel))
-                .await?,
+            inner: media.store().await?,
             crash,
             appends: Arc::clone(&appends),
         }))

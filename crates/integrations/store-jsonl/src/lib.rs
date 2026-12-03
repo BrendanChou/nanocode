@@ -3,7 +3,6 @@
 mod archive;
 mod briefs;
 mod compact;
-mod gates;
 mod index;
 mod listing;
 mod migrate;
@@ -12,7 +11,6 @@ mod sessions;
 mod shared;
 mod summaries;
 
-pub use gates::{LocalFolder, LocalGates};
 use sessions::Sessions;
 
 use nanocode_digest::Sha256;

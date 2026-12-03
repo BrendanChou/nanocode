@@ -32,9 +32,7 @@ claude_state 3 read build-432b8bf deployed 2026-12-02
 gatelog 1 read build-8afb98b
 gatelog 2 unreleased
 gatelog_log 1 read build-8afb98b
-gatelog_file 1 unreleased
 gatelog_shard 2 read build-8afb98b
-gatelog_sessions 1 unreleased
 gatelog_snapshot 1 unreleased
 gatelog_snapshot 2 unreleased
 gatelog_snapshot 3 unreleased

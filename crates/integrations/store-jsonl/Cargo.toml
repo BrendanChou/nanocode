@@ -9,12 +9,11 @@ publish.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Append-only JSONL state store, one file per session: the CLI's default durability"
+description = "The JSONL session journal and its archive, read to migrate old homes into the SQLite gate log"
 
 [dependencies]
 nanocode-sync.workspace = true
 nanocode-durability-core.workspace = true
-nanocode-gatelog.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 nanocode-trace.workspace = true

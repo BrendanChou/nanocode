@@ -13,13 +13,13 @@ pub(crate) use real_sessions::Media;
 mod claims;
 mod current;
 mod disk;
+mod lite;
 mod meter;
 mod real_antigravity_children;
 mod real_claude_children;
 mod real_codex_children;
 mod real_core;
 mod real_deferred;
-mod real_file;
 pub(crate) mod real_migrate;
 mod real_native;
 mod real_runtime;
@@ -113,7 +113,6 @@ pub enum WriteSetMutation {
     Core(real_core::Mutation),
     Sql(real_sql::Mutation),
     Sqlite(real_sqlite::Mutation),
-    File(real_file::Mutation),
     Shard(real_shard::Mutation),
     Subagents(real_subagents::Mutation),
     Runtime(real_runtime::Mutation),
@@ -145,7 +144,6 @@ impl WriteSetMutation {
         all.extend(real_core::ALL.map(Self::Core));
         all.extend(real_sql::ALL.map(Self::Sql));
         all.extend(real_sqlite::ALL.map(Self::Sqlite));
-        all.extend(real_file::ALL.map(Self::File));
         all.extend(real_shard::ALL.map(Self::Shard));
         all.extend(real_subagents::ALL.map(Self::Subagents));
         all.extend(real_runtime::ALL.map(Self::Runtime));
@@ -184,7 +182,6 @@ impl WriteSetMutation {
             Self::Core(mutation) => mutation.name(),
             Self::Sql(mutation) => mutation.name(),
             Self::Sqlite(mutation) => mutation.name(),
-            Self::File(mutation) => mutation.name(),
             Self::Shard(mutation) => mutation.name(),
             Self::Subagents(mutation) => mutation.name(),
             Self::Runtime(mutation) => mutation.name(),
@@ -217,7 +214,6 @@ impl WriteSetMutation {
             Self::Core(mutation) => mutation.target(),
             Self::Sql(mutation) => mutation.target(),
             Self::Sqlite(mutation) => mutation.target(),
-            Self::File(mutation) => mutation.target(),
             Self::Shard(mutation) => mutation.target(),
             Self::Subagents(mutation) => mutation.target(),
             Self::Runtime(mutation) => mutation.target(),
@@ -254,7 +250,6 @@ pub enum Subject {
     Core,
     Sql,
     Sqlite,
-    File,
     Shard,
     Runtime,
     Sessions,
@@ -302,7 +297,6 @@ impl Subject {
             Self::Runtime => &[real_runtime::COVERAGE],
             Self::Sessions => &[real_sessions::COVERAGE],
             Self::Sqlite => &[real_sqlite::COVERAGE, claims::COVERAGE],
-            Self::File => &[real_file::COVERAGE],
             Self::Subagents => &[real_subagents::COVERAGE],
             Self::RuntimeDeferred => &[real_deferred::COVERAGE],
             Self::RuntimeWorkspace => &[real_workspace::COVERAGE],
@@ -377,7 +371,6 @@ impl WriteSetArgs {
                     "core" => Subject::Core,
                     "sql" => Subject::Sql,
                     "sqlite" => Subject::Sqlite,
-                    "file" => Subject::File,
                     "shard" => Subject::Shard,
                     "runtime" => Subject::Runtime,
                     "sessions" => Subject::Sessions,
@@ -483,7 +476,7 @@ impl Run {
             | Subject::ClaudeChildren
             | Subject::AntigravityChildren => store::Shape::Pg,
             Subject::Shard => store::Shape::DoShard,
-            Subject::Sqlite | Subject::File | Subject::Native | Subject::MigrateNative => {
+            Subject::Sqlite | Subject::Native | Subject::MigrateNative => {
                 store::Shape::Do
             }
             Subject::Model | Subject::Core => {
@@ -555,7 +548,6 @@ fn run_seed(seed: u64, args: WriteSetArgs) -> Run {
             Subject::Core => real_core::drive(&mut run, &turns),
             Subject::Sql => real_sql::drive(&mut run, &turns),
             Subject::Sqlite => real_sqlite::drive(&mut run, &turns),
-            Subject::File => real_file::drive(&mut run, &turns),
             Subject::Shard => real_shard::drive(&mut run, &turns),
             Subject::Runtime => real_runtime::drive(&mut run, &turns),
             Subject::Sessions => real_sessions::drive(&mut run, &turns),
@@ -624,9 +616,6 @@ pub fn replay(seed: u64, args: WriteSetArgs) -> String {
     }
     if args.subject == Subject::Sqlite {
         command.push_str(" --subject sqlite");
-    }
-    if args.subject == Subject::File {
-        command.push_str(" --subject file");
     }
     if args.subject == Subject::Shard {
         command.push_str(" --subject shard");

@@ -14,23 +14,9 @@ pub const SHARD_FAMILY: &str = "gatelog_shard";
 
 pub const SHARD_VERSION: u8 = 2;
 
-pub const FILE_FAMILY: &str = "gatelog_file";
-
-pub const FILE_VERSION: u8 = 1;
-
-pub const FILE_MAGIC: [u8; 7] = *b"ncgates";
-
 pub const LOG_FAMILY: &str = "gatelog_log";
 
 pub const LOG_VERSION: u8 = 1;
-
-const FILE_RELEASES: [(u8, Option<&str>); 1] = [(FILE_VERSION, None)];
-
-pub const SESSIONS_FAMILY: &str = "gatelog_sessions";
-
-pub const SESSIONS_VERSION: u8 = 1;
-
-const SESSIONS_RELEASES: [(u8, Option<&str>); 1] = [(SESSIONS_VERSION, None)];
 
 pub const SNAPSHOT_FAMILY: &str = "gatelog_snapshot";
 
@@ -98,17 +84,6 @@ pub fn shard_releases() -> Vec<(u8, Option<&'static str>)> {
 }
 
 #[must_use]
-pub fn sessions_releases() -> Vec<(u8, Option<&'static str>)> {
-    let formats = SESSIONS_RELEASES.to_vec();
-    assert_eq!(
-        formats.last().map(|(format, _)| *format),
-        Some(SESSIONS_VERSION),
-        "the newest session record format is registered last"
-    );
-    formats
-}
-
-#[must_use]
 pub fn snapshot_releases() -> Vec<(u8, Option<&'static str>)> {
     let formats = SNAPSHOT_RELEASES.to_vec();
     assert_eq!(
@@ -137,17 +112,6 @@ pub fn log_releases() -> Vec<(u8, Option<&'static str>)> {
         formats.last().map(|(format, _)| *format),
         Some(LOG_VERSION),
         "the newest append-only gate log format is registered last"
-    );
-    formats
-}
-
-#[must_use]
-pub fn file_releases() -> Vec<(u8, Option<&'static str>)> {
-    let formats = FILE_RELEASES.to_vec();
-    assert_eq!(
-        formats.last().map(|(format, _)| *format),
-        Some(FILE_VERSION),
-        "the newest local gate file format is registered last"
     );
     formats
 }
