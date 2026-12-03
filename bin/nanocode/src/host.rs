@@ -1234,21 +1234,14 @@ pub async fn open_gate_listing(
 }
 
 fn gate_extract(model: &ModelSelection) -> Result<std::sync::Arc<dyn nanocode::gates::Extract>> {
-    Ok(match model.family() {
-        family if family == nanocode::HarnessFamily::Codex => {
-            std::sync::Arc::new(nanocode::gates::CodexExtract::new(false, Vec::new()))
-        }
-        family if family == nanocode::HarnessFamily::Claude => {
-            std::sync::Arc::new(nanocode::gates::ClaudeExtract::new(Vec::new()))
-        }
-        family => {
-            return Err(format!(
-                "{}=gates keeps Codex and Claude sessions, and {} runs on {family}",
-                nanocode_agent_host::SESSIONS,
-                model.as_str()
-            )
-            .into());
-        }
+    let family = model.family();
+    family_extract(&family).ok_or_else(|| {
+        format!(
+            "{}=gates keeps Codex, Claude and Antigravity sessions, and {} runs on {family}",
+            nanocode_agent_host::SESSIONS,
+            model.as_str()
+        )
+        .into()
     })
 }
 
@@ -1279,6 +1272,11 @@ fn family_extract(
         family if *family == nanocode::HarnessFamily::Claude => Some(std::sync::Arc::new(
             nanocode::gates::ClaudeExtract::new(Vec::new()),
         )),
+        family if *family == nanocode::HarnessFamily::new(nanocode::antigravity::FAMILY) => {
+            Some(std::sync::Arc::new(
+                nanocode::gates::AntigravityExtract::new(Vec::new()),
+            ))
+        }
         _ => None,
     }
 }

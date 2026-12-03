@@ -283,6 +283,8 @@ pub mod gates {
     pub use nanocode_agent::GateLog;
     pub use nanocode_backend_claude::durability::ClaudeExtract;
     #[cfg(not(nanocode_claude_only))]
+    pub use nanocode_backend_antigravity::AntigravityExtract;
+    #[cfg(not(nanocode_claude_only))]
     pub use nanocode_backend_codex::durability::CodexExtract;
     pub use nanocode_gatelog as log;
     pub use nanocode_gates::*;
