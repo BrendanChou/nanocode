@@ -56,6 +56,8 @@ const COUNT_BYTES: usize = 4;
 const KIND_BYTES: usize = 1;
 const GATE_FIXED: usize = SEQ_BYTES + SEQ_BYTES + KIND_BYTES + COUNT_BYTES + COUNT_BYTES;
 const CHUNK_FIXED: usize = HASH_BYTES + COUNT_BYTES;
+const PAD_MIN: usize = 64 << 10;
+const PAD_MAX: usize = 1 << 20;
 pub const DATA: &str = ".gates";
 pub const NEXT: &str = ".next";
 pub const LOCK: &str = ".lock";
@@ -95,6 +97,7 @@ struct Open<M> {
     gates: Vec<Placed>,
     chunks: BTreeMap<(u64, u32), Stored>,
     templates: BTreeMap<Hash, Vec<u8>>,
+    appended: bool,
     failed: Option<StoreError>,
 }
 
@@ -782,6 +785,7 @@ impl<F: Folder> GateFiles<F> {
             gates: Vec::new(),
             chunks: BTreeMap::new(),
             templates: BTreeMap::new(),
+            appended: false,
             failed: None,
         };
         let file = self
@@ -1116,8 +1120,10 @@ impl<F: Folder> GateFiles<F> {
         let (range, chunks) = gate_frame(&mut frames, key, &body).map_err(GateError::Backend)?;
         let written = frames.len();
         let end = before + written as u64;
-        let allocated = if end > held {
-            let padding = usize_of(end).map_err(GateError::Backend)?;
+        let allocated = if end > held && open.appended {
+            let padding = usize_of(end)
+                .map_err(GateError::Backend)?
+                .clamp(PAD_MIN, PAD_MAX);
             frames.resize(written + padding, 0);
             self.meter.padded += padding as u64;
             end + padding as u64
@@ -1263,6 +1269,7 @@ impl<F: Folder> GateFiles<F> {
         };
         open.len = staged.before + staged.written as u64;
         open.allocated = open.allocated.max(staged.allocated);
+        open.appended = true;
         open.tip = Tip {
             head: staged.next,
             check: staged.check,
