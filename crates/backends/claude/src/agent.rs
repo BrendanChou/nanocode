@@ -5074,7 +5074,9 @@ impl State {
                 .await
                 .map_err(nanocode_durability::agent_error)?;
         let recipe = nanocode_durability::DurableAgentExt::durability(recipe, session).await?;
-        if recipe.restored.is_some() {
+        if recipe.restored.is_some()
+            && !crate::sim::mutated(crate::sim::Mutation::FactsForkOverHistory)
+        {
             return Err(NanocodeError::InvalidCheckpoint(
                 "a fork opened on a session that already holds history".into(),
             ));

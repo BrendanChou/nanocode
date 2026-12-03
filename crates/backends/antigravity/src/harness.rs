@@ -312,13 +312,13 @@ impl AntigravityHarness {
             _ => None,
         };
         let only = durable.as_ref().is_some_and(|durable| durable.only);
+        let forked = only
+            && explicit.is_some()
+            && stored.is_none()
+            && !crate::sim::mutated(crate::sim::Mutation::FactsForkBased);
         let facts = match durable.as_ref().and_then(|durable| durable.log.clone()) {
             Some(log) => {
                 let facts = crate::facts::AntigravityFacts::open(log, only).await?;
-                let forked = only
-                    && explicit.is_some()
-                    && stored.is_none()
-                    && !crate::sim::mutated(crate::sim::Mutation::FactsForkBased);
                 if let Some(payload) = stored.as_ref().or(imported.as_ref()).filter(|_| !forked) {
                     crate::record::import_base(&facts, &session, payload).await?;
                 }
@@ -354,6 +354,7 @@ impl AntigravityHarness {
         let fresh = folded
             .as_ref()
             .is_none_or(|folded| folded.resumed.contents.is_empty());
+        refuse_held_fork(explicit.as_ref(), forked && imported.is_some() && !fresh)?;
         let initial_notice =
             initial_notice.filter(|_| stored.is_none() && imported.is_none() && fresh);
         let committed = stored.is_some() || imported.is_some() || !fresh;
@@ -672,6 +673,18 @@ async fn acquire(
         initial,
         record,
     })
+}
+
+fn refuse_held_fork(lineage: Option<&Lineage>, held: bool) -> Result<()> {
+    use nanocode_agent_core::Origin;
+    let fork = lineage
+        .is_some_and(|lineage| matches!(lineage.origin, Origin::Fork | Origin::SideConversation));
+    if fork && held && !crate::sim::mutated(crate::sim::Mutation::FactsForkOverHistory) {
+        return Err(NanocodeError::InvalidCheckpoint(
+            "a fork opened on a session that already holds history".into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn acquire_facts(state: nanocode_durability::DurableSession) -> Result<Acquired> {

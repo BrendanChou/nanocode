@@ -52,6 +52,7 @@ pub enum Mutation {
     FactsRoundSpliced,
     ForkIdMinted,
     FactsResultFormatted,
+    FactsForkOverHistory,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

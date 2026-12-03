@@ -170,7 +170,9 @@ impl BranchSpawner {
         if !crate::sim::mutated(crate::sim::Mutation::FactsForkInMemory) {
             let (opened, journal) =
                 crate::durability::open_child(store, session_id.to_string()).await?;
-            if opened.snapshot.is_some() {
+            if opened.snapshot.is_some()
+                && !crate::sim::mutated(crate::sim::Mutation::FactsForkOverHistory)
+            {
                 return Err(NanocodeError::InvalidCheckpoint(
                     "a fork opened on a session that already holds history".into(),
                 ));

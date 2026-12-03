@@ -41,6 +41,7 @@ pub const COVERAGE: &[&str] = &[
     "codex_children_reopened_other_model",
     "codex_children_fork",
     "codex_children_deferred_parent",
+    "codex_children_fork_refused",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,20 +52,23 @@ pub enum Mutation {
     ModelUnrestored,
     ForkInMemory,
     DeferredInMemory,
+    ForkOverHistory,
 }
 
-pub const ALL: [Mutation; 6] = [
+pub const ALL: [Mutation; 7] = [
     Mutation::ChildInMemory,
     Mutation::PromptTwice,
     Mutation::BatchInMemory,
     Mutation::ModelUnrestored,
     Mutation::ForkInMemory,
     Mutation::DeferredInMemory,
+    Mutation::ForkOverHistory,
 ];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
         match self {
+            Self::ForkOverHistory => "codex_children_fork_over_history",
             Self::ChildInMemory => "codex_children_in_memory",
             Self::PromptTwice => "codex_children_prompt_twice",
             Self::BatchInMemory => "codex_children_batch_in_memory",
@@ -76,6 +80,7 @@ impl Mutation {
 
     pub const fn target(self) -> Invariant {
         match self {
+            Self::ForkOverHistory => Invariant::D1,
             Self::ChildInMemory => Invariant::D5,
             Self::PromptTwice => Invariant::D2,
             Self::BatchInMemory => Invariant::D1,
@@ -94,6 +99,7 @@ impl Mutation {
             Self::DeferredInMemory => {
                 nanocode_backend_codex::sim::Mutation::FactsDeferredChildInMemory
             }
+            Self::ForkOverHistory => nanocode_backend_codex::sim::Mutation::FactsForkOverHistory,
         }
     }
 }
@@ -127,6 +133,7 @@ struct Shared {
     deferred: bool,
     reopened_model: Option<Model>,
     spawned: Atom<Option<String>>,
+    reforked: Atom<Option<Result<(), String>>>,
     bodies: Atom<Vec<String>>,
     runs: Atom<BTreeMap<(u64, u64), u64>>,
     unclosed: AtomicU64,
@@ -573,6 +580,12 @@ async fn child(
             }
         }
     }
+    if reopened && shared.arm == Arm::Fork {
+        let request = nanocode::ForkRequest::latest().session_id(session);
+        let reforked = parent.fork(request).await;
+        let reforked = reforked.map(drop).map_err(|error| error.to_string());
+        shared.reforked.set(Some(reforked));
+    }
     Ok(())
 }
 
@@ -652,6 +665,7 @@ fn shared(rounds: &[u64], arm: Arm, deferred: bool, reopened_model: Option<Model
         deferred,
         reopened_model,
         spawned: Atom::default(),
+        reforked: Atom::default(),
         bodies: Atom::default(),
         runs: Atom::default(),
         unclosed: AtomicU64::new(0),
@@ -674,6 +688,24 @@ fn starts(bodies: &[String]) -> Vec<usize> {
             })
         })
         .collect()
+}
+
+fn judge_refork(run: &mut Run, arm: Arm, live: &Shared) {
+    if arm != Arm::Fork {
+        return;
+    }
+    run.checked(Invariant::D1);
+    match live.reforked.read(Clone::clone) {
+        Some(Err(error)) if error.contains("already holds history") => {
+            run.cover("codex_children_fork_refused");
+        }
+        other => run.fail(
+            Invariant::D1,
+            format!(
+                "codex_children_fork_refused: a fork onto the reopened fork's id, which holds history, answered {other:?}"
+            ),
+        ),
+    }
 }
 
 fn scenario(run: &mut Run) -> Result<(), String> {
@@ -906,6 +938,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
             ),
         );
     }
+    judge_refork(run, arm, &live);
     run.count("codex_children_requests", bodies.len() as u64);
     run.count("codex_children_appends", memory.meter().appends);
     for body in &bodies {

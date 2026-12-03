@@ -38,6 +38,7 @@ pub const COVERAGE: &[&str] = &[
     "claude_children_reopened_other_model",
     "claude_children_fork",
     "claude_children_deferred_parent",
+    "claude_children_fork_refused",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,18 +47,21 @@ pub enum Mutation {
     ModelUnrestored,
     ForkInMemory,
     DeferredInMemory,
+    ForkOverHistory,
 }
 
-pub const ALL: [Mutation; 4] = [
+pub const ALL: [Mutation; 5] = [
     Mutation::ChildInMemory,
     Mutation::ModelUnrestored,
     Mutation::ForkInMemory,
     Mutation::DeferredInMemory,
+    Mutation::ForkOverHistory,
 ];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
         match self {
+            Self::ForkOverHistory => "claude_children_fork_over_history",
             Self::ChildInMemory => "claude_children_in_memory",
             Self::ModelUnrestored => "claude_children_model_unrestored",
             Self::ForkInMemory => "claude_children_fork_in_memory",
@@ -67,6 +71,7 @@ impl Mutation {
 
     pub const fn target(self) -> Invariant {
         match self {
+            Self::ForkOverHistory => Invariant::D1,
             Self::ChildInMemory
             | Self::ModelUnrestored
             | Self::ForkInMemory
@@ -80,6 +85,7 @@ impl Mutation {
             Self::ModelUnrestored => nanocode::claude::sim::Mutation::FactsModelUnrestored,
             Self::ForkInMemory => nanocode::claude::sim::Mutation::FactsForkInMemory,
             Self::DeferredInMemory => nanocode::claude::sim::Mutation::FactsDeferredChildInMemory,
+            Self::ForkOverHistory => nanocode::claude::sim::Mutation::FactsForkOverHistory,
         }
     }
 }
@@ -113,6 +119,7 @@ struct Shared {
     deferred: bool,
     reopened_model: Option<ClaudeModel>,
     spawned: Atom<Option<String>>,
+    reforked: Atom<Option<Result<(), String>>>,
     bodies: Atom<Vec<String>>,
     runs: Atom<BTreeMap<(u64, u64), u64>>,
     unclosed: AtomicU64,
@@ -506,6 +513,12 @@ async fn child(
             }
         }
     }
+    if reopened && shared.arm == Arm::Fork {
+        let request = nanocode::ForkRequest::latest().session_id(session);
+        let reforked = parent.agent.fork(request).await;
+        let reforked = reforked.map(drop).map_err(|error| error.to_string());
+        shared.reforked.set(Some(reforked));
+    }
     Ok(())
 }
 
@@ -525,6 +538,7 @@ impl Plan {
             deferred: self.deferred,
             reopened_model: self.reopened_model,
             spawned: Atom::default(),
+            reforked: Atom::default(),
             bodies: Atom::default(),
             runs: Atom::default(),
             unclosed: AtomicU64::new(0),
@@ -712,6 +726,24 @@ fn crash(
     Ok((held, held + 1))
 }
 
+fn judge_refork(run: &mut Run, arm: Arm, live: &Shared) {
+    if arm != Arm::Fork {
+        return;
+    }
+    run.checked(Invariant::D1);
+    match live.reforked.read(Clone::clone) {
+        Some(Err(error)) if error.contains("already holds history") => {
+            run.cover("claude_children_fork_refused");
+        }
+        other => run.fail(
+            Invariant::D1,
+            format!(
+                "claude_children_fork_refused: a fork onto the reopened fork's id, which holds history, answered {other:?}"
+            ),
+        ),
+    }
+}
+
 fn scenario(run: &mut Run) -> Result<(), String> {
     let seed = run.seed;
     let plan = plan(run);
@@ -768,6 +800,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     let bodies = live.bodies.read(Clone::clone);
     judge_render(run, crashed, &bodies[kept..], &expected[resumed_from..]);
     judge_prompts(run, turns, &expected, &bodies);
+    judge_refork(run, plan.arm, &live);
     judge_runs(run, &reference, &live);
     run.count("claude_children_requests", bodies.len() as u64);
     run.count("claude_children_appends", memory.meter().appends);
