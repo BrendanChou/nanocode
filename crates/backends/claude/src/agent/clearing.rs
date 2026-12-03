@@ -29,7 +29,10 @@ pub(super) fn result_tokens(block: &ContentBlock) -> Option<u64> {
     (chars >= MIN_CLEARABLE_CHARS).then_some(tokens)
 }
 
-pub(crate) fn cleared_through(tokens: &[u64], policy: Option<(usize, u64)>) -> (Option<usize>, usize) {
+pub(crate) fn cleared_through(
+    tokens: &[u64],
+    policy: Option<(usize, u64)>,
+) -> (Option<usize>, usize) {
     let (keep, at_least_tokens) = policy.unwrap_or((KEEP_TOOL_RESULTS, CLEAR_AT_LEAST_TOKENS));
     let mut cleared = 0;
     let mut previous = None;
@@ -61,7 +64,6 @@ pub(super) fn clear_tool_results(
                 .result_tokens(result_tokens)
                 .iter()
                 .map(move |&(block, tokens)| (message, block, tokens))
-                .collect::<Vec<_>>()
         })
         .collect();
     let tokens = results.iter().map(|result| result.2).collect::<Vec<_>>();

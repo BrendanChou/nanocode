@@ -33,7 +33,7 @@ const COMPANIONS: u8 = 8;
 const STORED: u8 = 16;
 const WIRE_CLEARED: u8 = 32;
 const INDEXED_AT_RECORD: u8 = 64;
-const HOLD_REFUSED: u8 = 128;
+const HOLD_SETTLED: u8 = 128;
 const IMAGES_UNKNOWN: u32 = u32::MAX;
 
 enum Content {
@@ -61,6 +61,54 @@ const WORDS: [&str; 14] = [
     "tool_reference",
     super::COMPACT_CONTINUED,
 ];
+
+const NOTICE_AT: usize = 0;
+
+fn word_at(text: &str) -> Option<usize> {
+    match text {
+        super::DEVELOPER_NOTICE_OPEN => Some(NOTICE_AT),
+        "image" => Some(1),
+        "document" => Some(2),
+        "thinking" => Some(3),
+        "compaction" => Some(4),
+        "tool_" => Some(5),
+        "tool_use" => Some(6),
+        "server_tool_use" => Some(7),
+        "tool_search_tool_result" => Some(8),
+        "mcp_tool_" => Some(9),
+        "_tool_result" => Some(10),
+        "ToolSearch" => Some(11),
+        "tool_reference" => Some(12),
+        super::COMPACT_CONTINUED => Some(13),
+        _ => None,
+    }
+}
+
+const WORDS_KNOWN: u32 = 1 << 16;
+const PAGED_MARK: u32 = 1 << 17;
+const STORED_MARK: u32 = 1 << 18;
+
+static ESCAPED_WORDS: LazyLock<[String; WORDS.len()]> = LazyLock::new(|| {
+    assert!(
+        WORDS
+            .iter()
+            .enumerate()
+            .all(|(at, word)| word_at(word) == Some(at)),
+        "every word maps to its own bit"
+    );
+    WORDS.map(|word| {
+        let escaped = serde_json::to_string(word).expect("a word serializes");
+        escaped[1..escaped.len() - 1].to_owned()
+    })
+});
+
+fn escaped_words(json: &str) -> u32 {
+    ESCAPED_WORDS
+        .iter()
+        .enumerate()
+        .filter(|(_, word)| json.contains(word.as_str()))
+        .fold(0, |words, (at, _)| words | 1 << at)
+}
 
 fn words(json: &str) -> u16 {
     WORDS
@@ -210,6 +258,7 @@ struct Entry {
     role: Role,
     output: Option<OutputConfig>,
     flags: AtomicU8,
+    marks: AtomicU32,
 }
 
 impl Entry {
@@ -223,6 +272,7 @@ impl Entry {
             role: message.role,
             output: message.output_config.clone(),
             flags: AtomicU8::new(0),
+            marks: AtomicU32::new(0),
         }
     }
 
@@ -305,6 +355,44 @@ impl Entry {
         self.content.load_full()
     }
 
+    fn words(&self) -> Option<u32> {
+        let known = self.marks.load(Ordering::Acquire);
+        if known & WORDS_KNOWN != 0 {
+            return Some(known);
+        }
+        let words = match self.content().as_deref() {
+            Some(Content::Stored(stored)) => u32::from(stored.words),
+            Some(content) => escaped_words(content.json()?),
+            None => escaped_words(&serde_json::to_string(&*self.typed.load_full()?).ok()?),
+        };
+        self.marks.fetch_or(words | WORDS_KNOWN, Ordering::AcqRel);
+        Some(words)
+    }
+
+    fn mark(&self, mark: u32) {
+        self.marks.fetch_or(mark, Ordering::AcqRel);
+    }
+
+    fn swap_stored(&self, content: &Arc<Content>, stored: Stored) -> bool {
+        self.mark(STORED_MARK);
+        let previous = self
+            .content
+            .compare_and_swap(content, Some(Arc::new(Content::Stored(Box::new(stored)))));
+        let swapped = previous
+            .as_ref()
+            .is_some_and(|previous| Arc::ptr_eq(previous, content));
+        if !swapped
+            && self
+                .content()
+                .as_deref()
+                .and_then(Content::stored)
+                .is_none()
+        {
+            self.marks.fetch_and(!STORED_MARK, Ordering::AcqRel);
+        }
+        swapped
+    }
+
     fn typed(&self) -> Arc<Message> {
         if let Some(message) = self.typed.load_full() {
             return message;
@@ -327,6 +415,9 @@ impl Entry {
     }
 
     fn original(&self) -> Option<Arc<str>> {
+        if self.marks.load(Ordering::Acquire) & PAGED_MARK == 0 {
+            return None;
+        }
         self.content()
             .and_then(|content| content.original().map(Arc::clone))
     }
@@ -352,6 +443,7 @@ impl Entry {
                     original: Arc::clone(&stored.key),
                     cleared: EncodedPayload::from_json(Arc::clone(cleared)),
                 };
+                self.mark(PAGED_MARK);
                 self.content
                     .compare_and_swap(&content, Some(Arc::new(paged)));
             }
@@ -383,6 +475,7 @@ impl Entry {
             original: Arc::from(record.key()),
             cleared: EncodedPayload::from_json(json.into()),
         };
+        self.mark(PAGED_MARK);
         self.content
             .compare_and_swap(&content, Some(Arc::new(paged)));
         self.typed.store(None);
@@ -523,6 +616,17 @@ impl HistoryMessage {
     }
 
     pub(super) fn mentions(&self, text: &str) -> bool {
+        if let Some(at) = word_at(text) {
+            if at == NOTICE_AT {
+                if self.0.marks.load(Ordering::Acquire) & STORED_MARK != 0 {
+                    return false;
+                }
+                if self.is_cleared() {
+                    return true;
+                }
+            }
+            return self.0.words().is_none_or(|words| words & 1 << at != 0);
+        }
         if let Some(mentions) = self.0.stored(|stored| stored.mentions(text)) {
             return mentions;
         }
@@ -578,6 +682,7 @@ impl HistoryMessage {
         }
         let json = serde_json::to_string(&message).map_err(|error| error.to_string())?;
         let entry = Entry::new(&message, None, None);
+        entry.mark(PAGED_MARK);
         entry.content.store(Some(Arc::new(Content::Paged {
             original,
             cleared: EncodedPayload::from_json(json.into()),
@@ -778,29 +883,28 @@ impl HistoryMessage {
             "an index names its record by key"
         );
         self.0.cleared.store(None);
-        self.0
-            .content
-            .compare_and_swap(&content, Some(Arc::new(Content::Stored(Box::new(stored)))));
+        self.0.swap_stored(&content, stored);
     }
 
     pub(super) fn hold_indexed(&self) {
-        if self.has_cleared_bit() || self.0.flags.load(Ordering::Acquire) & HOLD_REFUSED != 0 {
+        if self.has_cleared_bit() || self.0.flags.load(Ordering::Acquire) & HOLD_SETTLED != 0 {
             return;
         }
         let Some(content) = self.0.content() else {
             return;
         };
+        let settled = || {
+            self.0.flags.fetch_or(HOLD_SETTLED, Ordering::AcqRel);
+        };
         let Content::Full(record, index) = &*content else {
+            settled();
             return;
         };
         let Ok(owner) = record.shared_json() else {
             return;
         };
-        let refused = || {
-            self.0.flags.fetch_or(HOLD_REFUSED, Ordering::AcqRel);
-        };
         if RESIDENT.iter().any(|word| owner.contains(word)) {
-            refused();
+            settled();
             return;
         }
         let Some(stored) = index
@@ -808,7 +912,7 @@ impl HistoryMessage {
             .cloned()
             .or_else(|| self.0.indexed(record, &self.0.typed()))
         else {
-            refused();
+            settled();
             return;
         };
         let held = Stored {
@@ -816,15 +920,9 @@ impl HistoryMessage {
             ..stored
         };
         self.0.cleared.store(None);
-        let previous = self
-            .0
-            .content
-            .compare_and_swap(&content, Some(Arc::new(Content::Stored(Box::new(held)))));
-        if previous
-            .as_ref()
-            .is_some_and(|previous| Arc::ptr_eq(previous, &content))
-        {
+        if self.0.swap_stored(&content, held) {
             self.0.typed.store(None);
+            settled();
         }
     }
 
@@ -1025,13 +1123,10 @@ pub(super) fn restore_inputs(
     use serde::de::Error as _;
     let recorded = recorded_inputs(record, message);
     let mut whole: Option<Message> = None;
-    let uses = message
-        .content
-        .iter_mut()
-        .filter_map(|block| match block {
-            ContentBlock::ToolUse { input, .. } => Some(input),
-            _ => None,
-        });
+    let uses = message.content.iter_mut().filter_map(|block| match block {
+        ContentBlock::ToolUse { input, .. } => Some(input),
+        _ => None,
+    });
     for (index, (input, recorded)) in uses.zip(recorded).enumerate() {
         if let Some(recorded) = recorded {
             *input = serde_json::from_str(&recorded)?;
