@@ -937,11 +937,8 @@ fn process<T>(work: impl Future<Output = Result<T, String>>) -> Result<T, String
 async fn old_store(dir: &Path, old: Old) -> Result<SessionStore, String> {
     match old {
         Old::Jsonl => {
-            let store = nanocode::JsonlStore::open_home_in_background_with(
-                &dir.join(JOURNAL),
-                nanocode::JsonlSync::Flush,
-            )
-            .map_err(|error| format!("open the journal: {error}"))?;
+            let store = nanocode_store_jsonl::JsonlStore::open_legacy(&dir.join(JOURNAL))
+                .map_err(|error| format!("open the journal: {error}"))?;
             nanocode::session_store(store).map_err(|error| format!("journal store: {error}"))
         }
         Old::Rows => {

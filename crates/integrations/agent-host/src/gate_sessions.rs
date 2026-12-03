@@ -1,11 +1,15 @@
-use std::sync::Arc;
+use std::{path::Path, sync::Arc, time::Duration};
 
 use nanocode_durability::StoreError;
 use nanocode_gatelog::{AtRisk, Codec, Session, ThinkingRetention};
 use nanocode_gates::{Extract, GateConfig, GateFacts, GateStateStore, Policy, SharedGates, Window};
 use nanocode_turnlog::{EffectClass, Effects};
 
-pub const SESSIONS: &str = "NANOCODE_SESSIONS";
+pub const GATES: &str = "gates.sqlite";
+
+pub const MIGRATED: &str = "gates.sqlite.migrated";
+
+const BUSY: Duration = Duration::from_secs(10);
 
 const RESENT_TURNS: u64 = 1;
 
@@ -16,39 +20,14 @@ pub(crate) const POLICY: Policy = Policy {
     thinking: ThinkingRetention::Session,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Sessions {
-    #[default]
-    Journal,
-    Gates,
-    GatesSqlite,
-}
-
-impl Sessions {
-    #[must_use]
-    pub const fn gates(self) -> bool {
-        matches!(self, Self::Gates | Self::GatesSqlite)
-    }
-
-    pub fn from_env() -> Result<Self, String> {
-        let Some(value) = std::env::var_os(SESSIONS) else {
-            return Ok(Self::Journal);
-        };
-        match value.to_str().map(str::trim) {
-            Some("jsonl") => Ok(Self::Journal),
-            Some("gates") => Ok(Self::Gates),
-            Some("gates-sqlite") => Ok(Self::GatesSqlite),
-            _ => Err(format!(
-                "{SESSIONS} must be jsonl, gates or gates-sqlite, not {value:?}"
-            )),
-        }
-    }
-}
-
-pub fn unserved(what: &str) -> String {
-    format!(
-        "{what} needs the JSONL journal, and {SESSIONS}=gates sessions keep only their gate log"
-    )
+pub async fn home_gates(home: &Path) -> Result<SharedGates, StoreError> {
+    std::fs::create_dir_all(home).map_err(|error| StoreError::Backend(error.to_string()))?;
+    let host = nanocode_store_sqlite::Sqlite::waiting(
+        &home.join(GATES),
+        nanocode_store_sqlite::Synchronous::Full,
+        BUSY,
+    )?;
+    Ok(Arc::new(nanocode_gatelog::SqlGates::sole(Arc::new(host)).await?))
 }
 
 pub(crate) struct Builtin(pub(crate) Effects);

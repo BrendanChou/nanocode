@@ -4,14 +4,16 @@ mod stream;
 
 #[cfg(not(target_family = "wasm"))]
 mod native {
-    use std::{error::Error, path::PathBuf, time::Duration};
+    use std::{error::Error, path::PathBuf, sync::Arc, time::Duration};
 
     use nanocode::{
         Claude, ClaudeClient, ClaudeHarness, ClaudeModel, Codex, CodexHarness, HarnessFamily,
-        JsonlStore, Model, ModelSelection, Nanocode, PromptRequest, Thinking, Tools,
+        Model, ModelSelection, Nanocode, PromptRequest, RuntimeDefaults, Thinking,
+        Tools,
         agent::ExecutionEnvironment,
         claude::ClaudeEnvironment,
         durability::{SessionStore, TurnStatus},
+        gates,
     };
 
     type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -22,7 +24,7 @@ Usage: cargo run --locked -p nanocode --example brain -- [OPTIONS] [PROMPT...]
 
 Options:
   --resume ID        Reopen a session and replay interrupted prompts before PROMPT
-  --store DIR        JSONL store directory, one file per session (default: ~/.nanocode/sessions, or under $NANOCODE_HOME)
+  --store DIR        Directory of the gates.sqlite session store (default: ~/.nanocode, or $NANOCODE_HOME)
   --harness NAME     codex or claude (otherwise inferred from --model)
   --model NAME       SDK model name or alias (default: luna; claude: haiku)
   --thinking LEVEL   low, medium, high, xhigh, or max (default: low)
@@ -173,15 +175,19 @@ Examples:
         }
     }
 
-    async fn store(args: &Args) -> Result<SessionStore> {
-        let store = match &args.store {
-            Some(path) => JsonlStore::open_async(path).await?,
-            None => {
-                let home = nanocode_home::AgentHome::from_env()?;
-                JsonlStore::open_home_async(home.nanocode_home()).await?
+    async fn store(args: &Args) -> Result<(SessionStore, Arc<gates::GateFacts>)> {
+        let facts = match &args.store {
+            Some(path) => {
+                let (_, logs) = gates::gate_sessions(
+                    gates::home_gates(path).await?,
+                    Arc::new(gates::ClaudeExtract::new(Vec::new())),
+                );
+                Arc::clone(logs.facts())
             }
+            None => nanocode::Defaults::default_gates().ok_or("no default gate log")??,
         };
-        Ok(nanocode::session_store(store)?)
+        let store = nanocode::session_store(gates::GateStateStore::new(Arc::clone(&facts)))?;
+        Ok((store, facts))
     }
 
     fn token(args: &Args) -> Result<String> {
@@ -256,7 +262,7 @@ Examples:
             .unwrap_or("low")
             .parse::<Thinking>()?;
         let remote = remote(&args).await?;
-        let store = store(&args).await?;
+        let (store, facts) = store(&args).await?;
         let tools = Tools::builder().without_defaults().build()?;
         if tools.workspace_enabled()
             || tools.web_search_enabled()
@@ -285,6 +291,7 @@ Examples:
             .without_cua()
             .runner_management(false)
             .durability(store.clone())
+            .gate_turns(facts)
             .thinking(thinking);
         if let Some((host, _)) = remote {
             builder = builder.code_mode_host(host)?;

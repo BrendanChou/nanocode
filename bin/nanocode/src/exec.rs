@@ -205,11 +205,9 @@ pub(super) fn exec(
             drop(writeln!(stderr, "session {}", agent.session_id()));
         }
         let shutdown = host.runtime.shutdown().await;
-        let archived = host::archive(&host.config).boxed().await;
         outcome?;
         flushed?;
         shutdown?;
-        archived?;
         Ok(())
     })
 }

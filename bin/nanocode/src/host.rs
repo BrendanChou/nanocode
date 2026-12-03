@@ -520,7 +520,6 @@ pub enum Subagents {
 pub struct HostConfig {
     pub workspace: PathBuf,
     pub store: Option<SessionStore>,
-    pub archiver: Option<nanocode_store_jsonl::JsonlArchiver>,
     pub gates: Option<nanocode_agent_host::GateLogs>,
     pub subagents: Subagents,
     pub runners: Vec<Runner>,
@@ -1159,77 +1158,21 @@ pub fn home_dir(explicit: Option<&Path>) -> Result<PathBuf> {
     Ok(home.nanocode_home().to_path_buf())
 }
 
-pub async fn open_store(
-    home: &Path,
-) -> Result<(SessionStore, nanocode_store_jsonl::JsonlArchiver)> {
-    let store =
-        nanocode::JsonlStore::open_home_in_background_with(home, nanocode::JsonlSync::Flush)?;
-    let archiver = store.archiver();
-    Ok((nanocode::session_store(store)?, archiver))
-}
-
-pub async fn open_headless_store(
-    home: &Path,
-) -> Result<(SessionStore, nanocode_store_jsonl::JsonlArchiver)> {
-    let store =
-        nanocode::JsonlStore::open_home_in_background_with(home, nanocode::JsonlSync::Flush)?;
-    let archiver = store.archiver();
-    Ok((
-        nanocode::session_store(store)?.with_deferred_start(),
-        archiver,
-    ))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GateFile {
-    Local,
-    Sqlite,
-}
-
-impl GateFile {
-    pub const fn of(sessions: nanocode_agent_host::Sessions) -> Option<Self> {
-        match sessions {
-            nanocode_agent_host::Sessions::Journal => None,
-            nanocode_agent_host::Sessions::Gates => Some(Self::Local),
-            nanocode_agent_host::Sessions::GatesSqlite => Some(Self::Sqlite),
-        }
-    }
-}
-
-async fn gate_file(home: &Path, file: GateFile) -> Result<nanocode::gates::SharedGates> {
-    let gates = opened_gate_file(home, file).await?;
-    migrate_journal(home, &gates, file).await?;
+async fn home_gates(home: &Path) -> Result<nanocode::gates::SharedGates> {
+    let gates = nanocode_agent_host::home_gates(home).await?;
+    migrate_journal(home, &gates).await?;
     Ok(gates)
-}
-
-async fn opened_gate_file(home: &Path, file: GateFile) -> Result<nanocode::gates::SharedGates> {
-    Ok(match file {
-        GateFile::Local => {
-            std::sync::Arc::new(nanocode_store_jsonl::LocalGates::open(&home.join(GATES))?)
-        }
-        GateFile::Sqlite => {
-            std::fs::create_dir_all(home)?;
-            std::sync::Arc::new(
-                nanocode_store_sqlite::open(
-                    &home.join(GATES_SQLITE),
-                    nanocode_store_sqlite::Synchronous::Full,
-                )
-                .await?,
-            )
-        }
-    })
 }
 
 pub async fn open_gate_listing(
     home: &Path,
-    file: GateFile,
     model: Option<&ModelSelection>,
 ) -> Result<SessionStore> {
     let extract: std::sync::Arc<dyn nanocode::gates::Extract> = match model {
         Some(model) => gate_extract(model)?,
         None => std::sync::Arc::new(nanocode::gates::ClaudeExtract::new(Vec::new())),
     };
-    let (store, _) = nanocode_agent_host::gate_sessions(gate_file(home, file).await?, extract);
+    let (store, _) = nanocode_agent_host::gate_sessions(home_gates(home).await?, extract);
     Ok(nanocode::session_store(store)?)
 }
 
@@ -1237,8 +1180,7 @@ fn gate_extract(model: &ModelSelection) -> Result<std::sync::Arc<dyn nanocode::g
     let family = model.family();
     family_extract(&family).ok_or_else(|| {
         format!(
-            "{}=gates keeps Codex, Claude and Antigravity sessions, and {} runs on {family}",
-            nanocode_agent_host::SESSIONS,
+            "sessions keep a gate log for Codex, Claude and Antigravity, and {} runs on {family}",
             model.as_str()
         )
         .into()
@@ -1249,10 +1191,9 @@ pub async fn open_gate_store(
     home: &Path,
     model: &ModelSelection,
     headless: bool,
-    file: GateFile,
 ) -> Result<(SessionStore, nanocode_agent_host::GateLogs)> {
     let extract = gate_extract(model)?;
-    let (store, gates) = nanocode_agent_host::gate_sessions(gate_file(home, file).await?, extract);
+    let (store, gates) = nanocode_agent_host::gate_sessions(home_gates(home).await?, extract);
     let store = nanocode::session_store(store)?;
     let store = if headless {
         store.with_deferred_start()
@@ -1281,15 +1222,8 @@ fn family_extract(
     }
 }
 
-async fn migrate_journal(
-    home: &Path,
-    gates: &nanocode::gates::SharedGates,
-    file: GateFile,
-) -> Result<()> {
-    let marker = home.join(match file {
-        GateFile::Local => MIGRATED_LOCAL,
-        GateFile::Sqlite => MIGRATED_SQLITE,
-    });
+async fn migrate_journal(home: &Path, gates: &nanocode::gates::SharedGates) -> Result<()> {
+    let marker = home.join(nanocode_agent_host::MIGRATED);
     let migrated = nanocode_agent_host::migrate_journal(
         home,
         gates,
@@ -1314,18 +1248,6 @@ async fn migrate_journal(
     Ok(())
 }
 
-pub async fn archive(config: &HostConfig) -> Result<()> {
-    if let (Some(store), Some(archiver)) = (&config.store, &config.archiver) {
-        store.summarize(&archiver.written().await?).await?;
-        archiver.archive().await?;
-    }
-    Ok(())
-}
-
-const GATES: &str = "gates";
-const GATES_SQLITE: &str = "gates.sqlite";
-const MIGRATED_LOCAL: &str = "gates.migrated";
-const MIGRATED_SQLITE: &str = "gates.sqlite.migrated";
 const HAND_RELAY: &str = "wss://nanocode.xyz/api/hands";
 const HAND_PAGE: &str = "https://nanocode.xyz/hand";
 

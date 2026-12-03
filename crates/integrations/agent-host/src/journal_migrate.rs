@@ -7,7 +7,7 @@ use std::{
 use nanocode_agent_core::HarnessFamily;
 use nanocode_durability::{Error, Result, SessionStore};
 use nanocode_gates::{Extract, SharedGates};
-use nanocode_store_jsonl::{JsonlStore, JsonlSync};
+use nanocode_store_jsonl::JsonlStore;
 
 use crate::gate_migrate::{Migrated, migrate_sessions};
 
@@ -129,10 +129,7 @@ pub async fn migrate_journal(
         })
         .filter_map(|file| session_of(&file.name))
         .collect();
-    let old = SessionStore::new(JsonlStore::open_home_in_background_with(
-        home,
-        JsonlSync::Flush,
-    )?)?;
+    let old = SessionStore::new(JsonlStore::open_legacy(home)?)?;
     formats(&old)?;
     let mut migrated = migrate_sessions(&old, gates, extract).await?;
     old.flush().await?;

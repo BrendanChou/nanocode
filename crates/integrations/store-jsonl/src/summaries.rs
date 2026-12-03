@@ -705,21 +705,6 @@ impl Summaries {
         self.remember(copied)
     }
 
-    pub(super) fn moved(
-        &mut self,
-        from: &str,
-        to: &str,
-        length: u64,
-        anchor: Option<Anchor>,
-    ) -> Result<(), StoreError> {
-        self.record(Change::Moved {
-            from: from.to_owned(),
-            to: to.to_owned(),
-            length,
-            anchor,
-        })
-    }
-
     pub(super) fn remember(
         &mut self,
         remembered: Vec<(String, Summary)>,

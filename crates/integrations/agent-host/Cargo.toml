@@ -19,6 +19,7 @@ nanocode-tool-host.workspace = true
 nanocode-tool-contracts.workspace = true
 nanocode-process-contracts.workspace = true
 nanocode-sync.workspace = true
+nanocode-gates.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
@@ -28,7 +29,7 @@ nanocode-computer-repl = { workspace = true, optional = true }
 nanocode-home.workspace = true
 nanocode-platform.workspace = true
 nanocode-store-jsonl.workspace = true
-nanocode-gates.workspace = true
+nanocode-store-sqlite.workspace = true
 nanocode-gatelog.workspace = true
 nanocode-turnlog.workspace = true
 nanocode-tool-runtime.workspace = true

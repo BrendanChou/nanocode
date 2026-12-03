@@ -38,9 +38,7 @@ pub use journal_migrate::migrate_journal;
 #[cfg(not(target_family = "wasm"))]
 mod gate_sessions;
 #[cfg(not(target_family = "wasm"))]
-pub use gate_sessions::{
-    GateLogs, SESSIONS, Sessions, gate_sessions, unserved,
-};
+pub use gate_sessions::{GATES, GateLogs, MIGRATED, gate_sessions, home_gates};
 #[cfg(not(target_family = "wasm"))]
 mod process_routes;
 #[cfg(not(target_family = "wasm"))]
@@ -139,29 +137,20 @@ impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clo
 
     fn default_store() -> nanocode_durability::Result<SessionStore> {
         #[cfg(not(target_family = "wasm"))]
-        let store = nanocode_home::AgentHome::from_env()
-            .map_err(|error| nanocode_durability::StoreError::Backend(error.to_string()))
-            .and_then(|home| nanocode_store_jsonl::JsonlStore::open_home(home.nanocode_home()))
-            .map_err(nanocode_durability::Error::from)
-            .and_then(SessionStore::new)?;
+        let store =
+            SessionStore::new(nanocode_gates::GateStateStore::new(
+                default_gates::<C, A, F>()?,
+            ))?;
         #[cfg(target_family = "wasm")]
         let store = SessionStore::new(nanocode_durability::MemoryStore::new()?)?;
         register_formats::<C, A, F>(&store)?;
         Ok(store)
     }
 
-    fn default_store_async() -> Option<BackendFuture<nanocode_durability::Result<SessionStore>>> {
+    fn default_gates() -> Option<nanocode_durability::Result<Arc<nanocode_gates::GateFacts>>> {
         #[cfg(not(target_family = "wasm"))]
         {
-            Some(Box::pin(async {
-                let home = nanocode_home::AgentHome::from_env()
-                    .map_err(|error| nanocode_durability::StoreError::Backend(error.to_string()))?;
-                let store =
-                    nanocode_store_jsonl::JsonlStore::open_home_async(home.nanocode_home()).await?;
-                let store = SessionStore::new(store)?;
-                register_formats::<C, A, F>(&store)?;
-                Ok(store)
-            }))
+            Some(default_gates::<C, A, F>())
         }
         #[cfg(target_family = "wasm")]
         {
@@ -475,6 +464,77 @@ impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clo
     fn register_formats(store: &SessionStore) -> nanocode_durability::Result<()> {
         register_formats::<C, A, F>(store)
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn default_gates<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats>()
+-> nanocode_durability::Result<Arc<nanocode_gates::GateFacts>> {
+    let home = nanocode_home::AgentHome::from_env()
+        .map_err(|error| nanocode_durability::StoreError::Backend(error.to_string()))?;
+    let home = home.nanocode_home().to_path_buf();
+    let extracts = [
+        C::native_default().and_then(|backend| {
+            backend
+                .gate_extract(Vec::new())
+                .map(|extract| (C::backend_id(), extract))
+        }),
+        A::native_default().and_then(|backend| {
+            backend
+                .gate_extract(Vec::new())
+                .map(|extract| (A::backend_id(), extract))
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(F::gate_extracts())
+    .map(|(id, extract)| (nanocode_agent_core::HarnessFamily::from(id), extract))
+    .collect::<Vec<_>>();
+    let Some((_, first)) = extracts.first() else {
+        return Err(nanocode_durability::Error::InvalidState(
+            "no default backend keeps a gate log".to_owned(),
+        ));
+    };
+    let first = Arc::clone(first);
+    let marker = home.join(MIGRATED);
+    let gates = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let runtime = nanocode_executor::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|error| nanocode_durability::StoreError::Backend(error.to_string()))?;
+                    let extract = |family: &nanocode_agent_core::HarnessFamily| {
+                        extracts
+                            .iter()
+                            .find(|(known, _)| known == family)
+                            .map(|(_, extract)| Arc::clone(extract))
+                    };
+                    let formats = |store: &SessionStore| register_formats::<C, A, F>(store);
+                    let (gates, migrated) = runtime.block_on(async {
+                        let gates = home_gates(&home).await?;
+                        let migrated =
+                            migrate_journal(&home, &gates, &marker, &extract, &formats).await?;
+                        Ok::<_, nanocode_durability::Error>((gates, migrated))
+                    })?;
+                    for (session, outcome) in migrated {
+                        if !matches!(
+                            outcome,
+                            Migrated::Seeded | Migrated::Recorded | Migrated::Done
+                        ) {
+                            nanocode_trace::warn!(target: "nanocode", %session, ?outcome, "kept a session on the JSONL journal instead of moving it into the gate log");
+                        }
+                    }
+                    Ok::<_, nanocode_durability::Error>(gates)
+                })
+                .join()
+                .map_err(|_| {
+                    nanocode_durability::StoreError::Backend(
+                        "the JSONL journal migration panicked".to_owned(),
+                    )
+                })?
+    })?;
+    let (_, logs) = gate_sessions(gates, first);
+    Ok(Arc::clone(logs.facts()))
 }
 
 fn register_formats<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats>(
