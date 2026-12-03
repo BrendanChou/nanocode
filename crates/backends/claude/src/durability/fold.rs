@@ -1750,7 +1750,10 @@ impl ClaudeFold {
                 (true, _) => Some(self.context_tokens(&self.messages)),
                 (false, _) => Some(self.context()),
             },
-            tokens_anchor: self.open.as_ref().map_or(0, |open| open.anchor),
+            tokens_anchor: self.open.as_ref().map_or_else(
+                || self.context_tokens(&self.messages),
+                |open| open.anchor,
+            ),
             suppressed: self.continuing,
             rapid_compactions: self.rapid,
             rounds_since_compaction: self.rounds.saturating_sub(u8::from(self.replays())),
