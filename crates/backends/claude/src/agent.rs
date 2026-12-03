@@ -941,6 +941,7 @@ pub struct ClaudeBuilder {
     escalation: Option<Escalation>,
     fold_finish: bool,
     lean_cells: bool,
+    meter: bool,
     tool_repair: bool,
     low_effort_rounds: bool,
     persist_finish: bool,
@@ -1055,6 +1056,7 @@ impl ClaudeBuilder {
             escalation: None,
             fold_finish: false,
             lean_cells: false,
+            meter: false,
             tool_repair: false,
             low_effort_rounds: false,
             persist_finish: false,
@@ -1581,6 +1583,11 @@ impl ClaudeBuilder {
 
     pub const fn lean_cells(mut self, lean: bool) -> Self {
         self.lean_cells = lean;
+        self
+    }
+
+    pub const fn meter(mut self, meter: bool) -> Self {
+        self.meter = meter;
         self
     }
 
@@ -3738,6 +3745,7 @@ struct State {
     escalation: Option<Escalation>,
     fold_finish: bool,
     lean_cells: bool,
+    meter: bool,
     low_effort_rounds: bool,
     persist_finish: bool,
     persistence_nudge: bool,

@@ -24,6 +24,7 @@ pub struct ClaudeHarness {
     headless: bool,
     host_reinvokes_root: bool,
     codesign: bool,
+    meter: bool,
     deadline: Option<crate::Deadline>,
 }
 impl ClaudeHarness {
@@ -39,6 +40,7 @@ impl ClaudeHarness {
             headless: false,
             host_reinvokes_root: false,
             codesign: true,
+            meter: false,
             deadline: None,
         }
     }
@@ -58,6 +60,12 @@ impl ClaudeHarness {
     #[must_use]
     pub const fn codesign(mut self, codesign: bool) -> Self {
         self.codesign = codesign;
+        self
+    }
+
+    #[must_use]
+    pub const fn meter(mut self, meter: bool) -> Self {
+        self.meter = meter;
         self
     }
 
@@ -195,6 +203,7 @@ impl RuntimeBackend for ClaudeHarness {
             host_reinvokes_root: self.host_reinvokes_root,
         };
         let codesign = self.codesign;
+        let meter = self.meter;
         Box::pin(async move {
             let remote = settings
                 .tools
@@ -242,7 +251,7 @@ impl RuntimeBackend for ClaudeHarness {
             if let Some(deadline) = deadline {
                 builder = builder.deadline(deadline);
             }
-            builder = builder.headless(headless).codesign(codesign);
+            builder = builder.headless(headless).codesign(codesign).meter(meter);
             #[cfg(not(target_family = "wasm"))]
             if direct {
                 builder = builder.upstream_web().upstream_context();

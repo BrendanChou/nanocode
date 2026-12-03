@@ -75,6 +75,7 @@ pub(super) struct CodexCompatibility {
     pub(super) before_compaction: Option<Arc<dyn execution::BeforeCompaction>>,
     pub(super) before_tool_call: Option<Arc<dyn execution::BeforeToolCall>>,
     pub(super) deadline: Option<crate::Deadline>,
+    pub(super) meter: bool,
     pub(super) images: ImageHistory,
     pub(super) spawn_factory: Option<Arc<dyn backend::AgentFactory>>,
     pub(super) host_context: Option<Arc<str>>,
@@ -91,6 +92,7 @@ impl Default for CodexCompatibility {
             before_compaction: None,
             before_tool_call: None,
             deadline: None,
+            meter: false,
             images: ImageHistory::default(),
             spawn_factory: None,
             host_context: None,
@@ -131,6 +133,12 @@ impl<F> CodexBuilder<F> {
     #[must_use]
     pub const fn deadline(mut self, deadline: crate::Deadline) -> Self {
         self.codex.deadline = Some(deadline);
+        self
+    }
+
+    #[must_use]
+    pub const fn meter(mut self, enabled: bool) -> Self {
+        self.codex.meter = enabled;
         self
     }
 

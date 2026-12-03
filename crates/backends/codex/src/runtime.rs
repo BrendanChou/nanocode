@@ -22,6 +22,7 @@ pub struct CodexHarness {
     direct_subagents: bool,
     headless: bool,
     codesign: bool,
+    meter: bool,
 }
 
 impl CodexHarness {
@@ -37,6 +38,7 @@ impl CodexHarness {
             direct_subagents: false,
             headless: false,
             codesign: true,
+            meter: false,
         }
     }
 
@@ -55,6 +57,12 @@ impl CodexHarness {
     #[must_use]
     pub const fn codesign(mut self, codesign: bool) -> Self {
         self.codesign = codesign;
+        self
+    }
+
+    #[must_use]
+    pub const fn meter(mut self, meter: bool) -> Self {
+        self.meter = meter;
         self
     }
 
@@ -177,6 +185,7 @@ impl RuntimeBackend for CodexHarness {
         let direct_subagents = self.direct_subagents;
         let headless = self.headless;
         let codesign = self.codesign;
+        let meter = self.meter;
         let deadline = self.deadline;
         Box::pin(async move {
             let remote = settings
@@ -205,6 +214,7 @@ impl RuntimeBackend for CodexHarness {
                 .host_context(spec.host_context)
                 .headless(headless)
                 .codesign(codesign)
+                .meter(meter)
                 .workspace(workspace.to_path_buf());
             if let Some(deadline) = deadline {
                 builder = builder.deadline(deadline);

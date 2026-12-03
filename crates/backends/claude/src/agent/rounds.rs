@@ -317,6 +317,10 @@ pub(super) fn run_rounds<'a>(
                     .into(),
                 );
             }
+            if state.meter {
+                cursor.meter_started_unix_ms = Some(nanocode_platform::unix_millis());
+                pending.push(Message::text(Role::System, nanocode_tool_host::meter::NOTE).into());
+            }
             pending.extend(state.tool_changes(&pending));
             cursor.prepared = true;
             state.retain_pending(&mut cursor, &pending);
@@ -1251,6 +1255,14 @@ pub(super) fn run_rounds<'a>(
                         .as_ref()
                         .and_then(crate::deadline::Reminders::notice),
                 );
+                if state.meter {
+                    parts.push(meter_line(
+                        &mut cursor.meter_started_unix_ms,
+                        index,
+                        &response.usage,
+                        usage,
+                    ));
+                }
                 if !parts.is_empty() {
                     let text = parts.join("\n\n");
                     state.emit(
@@ -1844,6 +1856,29 @@ fn round_effort(state: &State, pending: &mut Vec<HistoryMessage>, template: &Mes
     }
 }
 
+fn meter_line(started_unix_ms: &mut Option<u64>, index: u32, last: &Usage, turn: &Usage) -> String {
+    let now_unix_ms = nanocode_platform::unix_millis();
+    let elapsed_ms = now_unix_ms.saturating_sub(*started_unix_ms.get_or_insert(now_unix_ms));
+    let spent = turn_usage(turn);
+    let context_tokens = last
+        .input_tokens
+        .saturating_add(last.cache_read_input_tokens)
+        .saturating_add(last.cache_creation_input_tokens);
+    assert!(
+        spent.input_tokens() >= context_tokens,
+        "the turn's input includes its last request"
+    );
+    nanocode_tool_host::meter::line(&nanocode_tool_host::meter::Reading {
+        model_calls: index.saturating_add(1),
+        context_tokens: Some(context_tokens),
+        input_tokens: spent.input_tokens(),
+        cached_input_tokens: spent.cached_input_tokens(),
+        output_tokens: spent.output_tokens(),
+        cost: spent.estimated_cost().map(|cost| cost.amount()),
+        elapsed: std::time::Duration::from_millis(elapsed_ms),
+    })
+}
+
 fn round_input(pending: &[HistoryMessage]) -> Option<usize> {
     let at = pending
         .iter()
@@ -1852,7 +1887,9 @@ fn round_input(pending: &[HistoryMessage]) -> Option<usize> {
         message.is_effort_update()
             || matches!(
                 message.view().content.as_slice(),
-                [ContentBlock::Text { text, .. }] if nanocode_tool_host::deadline::is_time_left(text)
+                [ContentBlock::Text { text, .. }]
+                    if nanocode_tool_host::deadline::is_time_left(text)
+                        || nanocode_tool_host::meter::is_line(text)
             )
     });
     (quiet_notices && pending[at].role() == Role::User).then_some(at)

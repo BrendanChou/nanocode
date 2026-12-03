@@ -112,6 +112,7 @@ pub(crate) struct ModelRun {
     before_tool_call: Option<Arc<dyn crate::execution::BeforeToolCall>>,
     deadline: Option<nanocode_tool_host::deadline::Reminders>,
     finish_check: bool,
+    meter: bool,
     images: ImageHistory,
     compaction_thinking: Option<Thinking>,
     defaults: Option<crate::durability::Settings>,
@@ -353,6 +354,7 @@ impl ModelRun {
             before_tool_call: None,
             deadline: None,
             finish_check: false,
+            meter: false,
             images: ImageHistory::default(),
             compaction_thinking: None,
             defaults: None,
@@ -443,6 +445,7 @@ impl ModelRun {
             before_tool_call: None,
             deadline: None,
             finish_check: false,
+            meter: false,
             images: ImageHistory::default(),
             compaction_thinking: None,
             defaults: None,
@@ -459,6 +462,10 @@ impl ModelRun {
     pub(crate) fn set_deadline(&mut self, deadline: Option<crate::Deadline>, root: bool) {
         self.finish_check = root && deadline.is_some();
         self.deadline = deadline.map(nanocode_tool_host::deadline::Reminders::new);
+    }
+
+    pub(crate) const fn set_meter(&mut self, meter: bool) {
+        self.meter = meter;
     }
 
     pub(crate) fn set_before_compaction(

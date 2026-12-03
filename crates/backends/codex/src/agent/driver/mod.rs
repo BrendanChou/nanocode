@@ -88,6 +88,7 @@ impl AgentDriver {
             self.spawner.deadline,
             self.spawner.lineage.parent_session_id.is_none(),
         );
+        model.set_meter(self.spawner.meter);
         model.set_images(self.spawner.images.clone());
         if let Some(connect) = model.preconnect() {
             super::executor::spawn_driver(connect)?;
@@ -2402,6 +2403,7 @@ fn model_from_checkpoint(
         spawner.deadline,
         spawner.lineage.parent_session_id.is_none(),
     );
+    model.set_meter(spawner.meter);
     model.set_images(spawner.images.clone());
     model
 }

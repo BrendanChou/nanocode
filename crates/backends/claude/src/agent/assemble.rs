@@ -644,6 +644,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         escalation: builder.escalation,
         fold_finish: builder.fold_finish,
         lean_cells: builder.lean_cells,
+        meter: builder.meter,
         low_effort_rounds: builder.low_effort_rounds,
         persist_finish: builder.persist_finish,
         persistence_nudge: builder.persistence_nudge,

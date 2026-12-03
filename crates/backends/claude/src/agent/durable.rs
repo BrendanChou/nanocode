@@ -345,6 +345,8 @@ pub(super) struct Cursor {
     pub(super) refusal_recovered: bool,
     #[serde(default)]
     pub(super) refusal_continuations: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) meter_started_unix_ms: Option<u64>,
 }
 impl Cursor {
     pub(super) fn host_context(&self, state: &State) -> Option<Arc<str>> {
@@ -1171,6 +1173,7 @@ impl State {
             thinking_only_nudged: false,
             refusal_recovered: false,
             refusal_continuations: 0,
+            meter_started_unix_ms: None,
         };
 
         #[cfg(not(target_family = "wasm"))]

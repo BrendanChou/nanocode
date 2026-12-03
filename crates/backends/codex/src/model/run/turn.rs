@@ -418,6 +418,26 @@ impl ModelRun {
         self.terminated_cell_output.extend(terminated);
     }
 
+    fn meter_line(&self, usage: Option<&Usage>) -> String {
+        let spent = self.stats.turn_usage();
+        let context_tokens = usage.map(|usage| usage.input_tokens);
+        assert!(
+            context_tokens.is_none_or(|tokens| spent.input_tokens() >= tokens),
+            "the turn's input includes its last request"
+        );
+        nanocode_tool_host::meter::line(&nanocode_tool_host::meter::Reading {
+            model_calls: self.stats.model_calls,
+            context_tokens,
+            input_tokens: spent.input_tokens(),
+            cached_input_tokens: spent.cached_input_tokens(),
+            output_tokens: spent.output_tokens(),
+            cost: spent.estimated_cost().map(|cost| cost.amount()),
+            elapsed: self
+                .elapsed_before_attempt
+                .saturating_add(self.started_at.elapsed()),
+        })
+    }
+
     fn append_notice(
         &self,
         conversation: &mut ConversationState,
@@ -946,6 +966,13 @@ impl ModelRun {
         let mut finish_check = FinishCheck::Due;
         let mut persistence_final = None;
         let mut acted = resumed;
+        if self.meter && !resumed {
+            self.append_notice(
+                &mut session.conversation,
+                self.stats.model_calls,
+                nanocode_tool_host::meter::NOTE,
+            )?;
+        }
         loop {
             let call_index = self.stats.model_calls + 1;
             if !first_batch || !resumed {
@@ -1243,6 +1270,10 @@ impl ModelRun {
                 .and_then(nanocode_tool_host::deadline::Reminders::notice)
             {
                 self.append_notice(&mut session.conversation, call_index, &notice)?;
+            }
+            if self.meter {
+                let line = self.meter_line(usage.as_ref());
+                self.append_notice(&mut session.conversation, call_index, &line)?;
             }
             self.maybe_compact(
                 call_index,
