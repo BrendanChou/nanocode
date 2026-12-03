@@ -23,6 +23,7 @@ nanocode-backend-codex.workspace = true
 nanocode-bytes.workspace = true
 nanocode-durability.workspace = true
 nanocode-durability-core.workspace = true
+nanocode-gates.workspace = true
 nanocode-http.workspace = true
 nanocode-platform.workspace = true
 nanocode-python.workspace = true

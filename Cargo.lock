@@ -1727,6 +1727,7 @@ dependencies = [
  "nanocode-durability",
  "nanocode-durability-core",
  "nanocode-executor",
+ "nanocode-gates",
  "nanocode-home",
  "nanocode-http",
  "nanocode-platform",

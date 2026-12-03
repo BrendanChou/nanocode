@@ -19,6 +19,8 @@ mod workspace;
 const PROMPT: &str = include_str!("../prompt.md");
 const DEFAULT_MODEL: &str = "luna";
 const GATES: &str = "gates.sqlite";
+const JOURNAL: &str = "sessions";
+const MIGRATED: &str = "gates.sqlite.migrated";
 
 type Defaults = nanocode_agent_host::Defaults<CodexHarness, CodexHarness>;
 type Nanocode = nanocode_agent::Runtime<Defaults>;
@@ -278,11 +280,64 @@ async fn open_gates(
         Vec::new(),
     ));
     std::fs::create_dir_all(home)?;
-    let gates =
+    let gates: nanocode_gates::SharedGates = std::sync::Arc::new(
         nanocode_store_sqlite::open(&home.join(GATES), nanocode_store_sqlite::Synchronous::Full)
-            .await?;
-    let (store, gates) = nanocode_agent_host::gate_sessions(std::sync::Arc::new(gates), extract);
+            .await?,
+    );
+    migrate_journal(home, &gates).await?;
+    let (store, gates) = nanocode_agent_host::gate_sessions(gates, extract);
     Ok((nanocode_agent::session_store::<Defaults, _>(store)?, gates))
+}
+
+fn codex_extract(
+    family: &nanocode_agent::HarnessFamily,
+) -> Option<std::sync::Arc<dyn nanocode_gates::Extract>> {
+    (*family == nanocode_agent::HarnessFamily::Codex).then(|| {
+        std::sync::Arc::new(nanocode_backend_codex::durability::CodexExtract::new(
+            false,
+            Vec::new(),
+        )) as std::sync::Arc<dyn nanocode_gates::Extract>
+    })
+}
+
+async fn migrate_journal(
+    home: &std::path::Path,
+    gates: &nanocode_gates::SharedGates,
+) -> Result<()> {
+    let marker = home.join(MIGRATED);
+    if marker.exists() || !home.join(JOURNAL).is_dir() {
+        return Ok(());
+    }
+    let old =
+        nanocode_agent::session_store::<Defaults, _>(JsonlStore::open_home_async(home).await?)?;
+    let migrated = nanocode_agent_host::migrate_sessions(&old, gates, &codex_extract).await?;
+    old.flush().await?;
+    let mut unfinished = 0_u64;
+    let mut out = std::io::stderr().lock();
+    for (session, outcome) in &migrated {
+        match outcome {
+            nanocode_agent_host::Migrated::Unfinished(turn) => {
+                unfinished += 1;
+                writeln!(
+                    out,
+                    "nc-lite: kept session {session} on the JSONL journal: its turn {turn} is unfinished; open it once without {}=gates-sqlite to settle it",
+                    nanocode_agent_host::SESSIONS
+                )?;
+            }
+            nanocode_agent_host::Migrated::Unsupported(family) => writeln!(
+                out,
+                "nc-lite: kept session {session} on the JSONL journal: nc-lite keeps no gate log for {family}"
+            )?,
+            nanocode_agent_host::Migrated::Seeded
+            | nanocode_agent_host::Migrated::Recorded
+            | nanocode_agent_host::Migrated::Done => {}
+        }
+    }
+    drop(out);
+    if unfinished == 0 {
+        std::fs::write(&marker, b"")?;
+    }
+    Ok(())
 }
 
 async fn workspace_sessions(store: &SessionStore) -> Result<Vec<SessionBrief>> {
