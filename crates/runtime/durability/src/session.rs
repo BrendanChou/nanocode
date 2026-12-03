@@ -317,9 +317,7 @@ enum Command {
         operation_id: String,
         result: oneshot::Sender<Result<Option<OperationStatus>>>,
     },
-    Acquire {
-        result: oneshot::Sender<Result<()>>,
-    },
+
     CurrentOwner {
         result: oneshot::Sender<Result<bool>>,
     },
@@ -523,8 +521,7 @@ impl Command {
             | Self::PruneReceipts { result, .. }
             | Self::DiscardUnused { result, .. }
             | Self::Abandonable { result, .. }
-            | Self::Stage { result, .. }
-            | Self::Acquire { result } => drop(result.send(Err(error))),
+            | Self::Stage { result, .. } => drop(result.send(Err(error))),
             Self::CommitCheckpoint { result, .. } | Self::Append { result, .. } => {
                 drop(result.send(Err(error)));
             }
@@ -1035,7 +1032,6 @@ impl Driver {
                 });
                 drop(result.send(outcome));
             }
-            Command::Acquire { result } => drop(result.send(Ok(()))),
             Command::CurrentOwner { result } => {
                 let outcome = match &self.ownership {
                     Ownership::Unacquired(_) => Ok(true),
@@ -1582,7 +1578,6 @@ impl Driver {
             Command::IdentifiedSteerAccepted { message_id, .. }
             | Command::SteerReceipt { message_id, .. } => message_id,
             Command::Abandonable { .. }
-            | Command::Acquire { .. }
             | Command::AcquireAgent { .. }
             | Command::Append { .. }
             | Command::CommitCheckpoint { .. }
@@ -3181,12 +3176,23 @@ impl WeakDurableSession {
     }
 }
 
+struct DriverBirthState {
+    state: DurableState,
+    checkpoints: Checkpoints,
+    ownership: Ownership,
+    committed_records: HashSet<String>,
+}
+
+struct DriverChannels {
+    commands: mpsc::Sender<CommandRequest>,
+    releases: mpsc::UnboundedSender<ReleaseSignal>,
+}
+
 pub struct DurableSession {
     state_id: Arc<str>,
     store: SharedStore,
     terminal_receipt_limit: Option<usize>,
-    commands: mpsc::Sender<CommandRequest>,
-    releases: mpsc::UnboundedSender<ReleaseSignal>,
+    channels: Arc<nanocode_sync::OnceCell<DriverChannels>>,
     caller_id: OwnerId,
     active_claims: AtomicUsize,
     seeded: Seeded,
@@ -3194,6 +3200,7 @@ pub struct DurableSession {
     stored: Option<crate::SessionRecord>,
     preload: Arc<SwapOption<CheckpointPreload>>,
     adopted: Arc<SwapOption<crate::JournalClaim>>,
+    birth: Arc<SwapOption<DriverBirthState>>,
 }
 
 pub(crate) type LoadedCheckpoint = (EncodedPayload, Arc<HashSet<String>>);
@@ -3217,8 +3224,7 @@ impl Clone for DurableSession {
             state_id: Arc::clone(&self.state_id),
             store: self.store.clone(),
             terminal_receipt_limit: self.terminal_receipt_limit,
-            commands: self.commands.clone(),
-            releases: self.releases.clone(),
+            channels: Arc::clone(&self.channels),
             caller_id: OwnerId::new(),
             active_claims: AtomicUsize::new(0),
             seeded: self.seeded,
@@ -3226,6 +3232,7 @@ impl Clone for DurableSession {
             stored: self.stored.clone(),
             preload: Arc::clone(&self.preload),
             adopted: Arc::clone(&self.adopted),
+            birth: Arc::clone(&self.birth),
         }
     }
 }
@@ -3233,9 +3240,11 @@ impl Clone for DurableSession {
 impl Drop for DurableSession {
     fn drop(&mut self) {
         if self.active_claims.load(Ordering::Acquire) > 0 {
-            let _ = self
-                .releases
-                .send(ReleaseSignal::Direct(self.caller_id.clone()));
+            if let Some(ch) = self.channels.get() {
+                let _ = ch
+                    .releases
+                    .send(ReleaseSignal::Direct(self.caller_id.clone()));
+            }
         }
     }
 }
@@ -3321,12 +3330,114 @@ impl DurableSession {
     }
 
     async fn acquired(mut self) -> Result<Self> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::Acquire { result }).await?;
-        receive(receiver).await?;
-        if self.described.is_none() {
-            self.stored = self.record().await?;
+        let birth_arc = self.birth.swap(None).ok_or_else(|| {
+            Error::InvalidState("session birth already consumed".to_owned())
+        })?;
+        let mut bs = Arc::try_unwrap(birth_arc).map_err(|_| {
+            Error::InvalidState("session birth shared unexpectedly".to_owned())
+        })?;
+        let seed = match std::mem::replace(
+            &mut bs.ownership,
+            Ownership::Unacquired(Seed::Existing),
+        ) {
+            Ownership::Unacquired(seed) => seed,
+            other => {
+                bs.ownership = other;
+                self.birth.store(Some(Arc::new(bs)));
+                return Ok(self);
+            }
+        };
+        let (record, create) = match &seed {
+            Seed::Described(record) => (Some(record.clone()), false),
+            Seed::New(record) => (Some(record.clone()), true),
+            Seed::Existing => (None, false),
+        };
+        let mut store: Box<dyn StateStore> = Box::new(self.store.clone());
+        if let Some(record) = &record
+            && record.lineage.origin == nanocode_agent_core::Origin::Subagent
+            && let Some(colocation) = store.colocation()
+        {
+            colocation.colocate(&self.state_id, &record.lineage.root_session_id);
         }
+        if create {
+            let peeked = store.peek(&self.state_id).await?;
+            if reduce(peeked)?.session().is_some() {
+                return Err(Error::SessionExists {
+                    session_id: self.state_id.to_string(),
+                });
+            }
+        }
+        let deferred = self.store.deferred_start
+            && create
+            && record
+                .as_ref()
+                .is_some_and(|r| r.lineage.parent_session_id.is_none());
+        let committed = Arc::new(AtomicBool::new(false));
+        let staged = Arc::clone(&committed);
+        let existed = Arc::new(AtomicBool::new(false));
+        let found = Arc::clone(&existed);
+        let update: crate::StoreUpdate = Box::new(move |stored| {
+            if create
+                && reduce(stored.clone()).is_ok_and(|state| state.session().is_some())
+            {
+                found.store(true, Ordering::Release);
+                return Err(StoreError::NotCommitted(
+                    "the session already exists".to_owned(),
+                ));
+            }
+            update_session(stored, record, None, None, &staged)
+        });
+        let acquired = if deferred {
+            store
+                .acquire_with_settle(
+                    &self.state_id,
+                    OwnerId::new(),
+                    update,
+                    Settle::Ordered,
+                )
+                .await
+        } else {
+            store
+                .acquire_with(&self.state_id, OwnerId::new(), update)
+                .await
+        };
+        let acquired = match acquired {
+            Ok(acquired) => acquired,
+            Err(_) if existed.load(Ordering::Acquire) => {
+                return Err(Error::SessionExists {
+                    session_id: self.state_id.to_string(),
+                });
+            }
+            Err(error @ (StoreError::NotCommitted(_) | StoreError::Queued { .. })) => {
+                return Err(error.into());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let mut state = reduce(acquired.state)?;
+        let receipts =
+            !state.receipts_indexed() || self.terminal_receipt_limit.is_some();
+        bs.committed_records.clear();
+        if let Err(error) = state
+            .hydrate(
+                &mut *store,
+                &self.state_id,
+                &mut bs.committed_records,
+                receipts,
+            )
+            .await
+        {
+            return Err(error);
+        }
+        bs.ownership = if deferred {
+            Ownership::Deferred(acquired.owner)
+        } else {
+            Ownership::Owned(acquired.owner)
+        };
+        bs.state = state;
+        if self.described.is_none() {
+            self.stored = bs.state.session().cloned();
+        }
+        self.birth.store(Some(Arc::new(bs)));
         Ok(self)
     }
 
@@ -3404,58 +3515,23 @@ impl DurableSession {
         let terminal_receipt_limit = terminal_receipt_limit.or(store.terminal_receipt_limit);
         let described = seed.record().cloned();
         let seeded = seed.seeded();
-        let subagent = described
-            .as_ref()
-            .filter(|record| record.lineage.origin == nanocode_agent_core::Origin::Subagent);
-        if let Some(record) = subagent {
+        if let Some(record) = described.as_ref()
+            .filter(|record| record.lineage.origin == nanocode_agent_core::Origin::Subagent)
+        {
             store.adopt(&state_id, &record.lineage.root_session_id);
         }
         let state_id = Arc::<str>::from(state_id);
-        let (commands, receiver) = mpsc::channel(COMMAND_CAPACITY);
-        if subagent.is_some() {
-            store.sessions.insert(
-                Arc::clone(&state_id),
-                Live {
-                    state_id: Arc::clone(&state_id),
-                    commands: commands.downgrade(),
-                },
-            );
-        }
-        let (releases, release_receiver) = mpsc::unbounded_channel();
-        spawn_driver(Driver {
-            store: Box::new(store.clone()),
-            state_id: Arc::clone(&state_id),
+        let birth_state = DriverBirthState {
             state: DurableState::default(),
             checkpoints,
-            terminal_receipt_limit,
-            logged_prompts: store.logged_prompts,
-            deferred_start: store.deferred_start,
             ownership: Ownership::Unacquired(seed),
-            next_agent_generation: 0,
-            active_agent_generation: None,
-            claimed: HashMap::new(),
-            running: HashSet::new(),
-            abandonable: HashSet::new(),
-            poisoned: false,
-            staged: Vec::new(),
-            preview: None,
-            batch: None,
-            rerun_steps: HashSet::new(),
-            unsaved_results: HashSet::new(),
-            deferred_writes: false,
             committed_records: HashSet::new(),
-            committed: CommittedKeys::default(),
-            next_event: None,
-            sessions: Arc::clone(&store.sessions),
-            commands: receiver,
-            releases: release_receiver,
-        })?;
+        };
         Ok(Self {
             state_id,
             store,
             terminal_receipt_limit,
-            commands,
-            releases,
+            channels: Arc::new(nanocode_sync::OnceCell::new()),
             caller_id: OwnerId::new(),
             active_claims: AtomicUsize::new(0),
             seeded,
@@ -3463,6 +3539,7 @@ impl DurableSession {
             stored: None,
             preload: Arc::default(),
             adopted: Arc::default(),
+            birth: Arc::new(SwapOption::from_pointee(birth_state)),
         })
     }
 
@@ -3559,9 +3636,15 @@ impl DurableSession {
 
     #[must_use]
     pub fn downgrade(&self) -> WeakDurableSession {
-        WeakDurableSession {
-            commands: self.commands.downgrade(),
-        }
+        let commands = self
+            .channels
+            .get()
+            .map(|ch| ch.commands.downgrade())
+            .unwrap_or_else(|| {
+                let (tx, _) = mpsc::channel(1);
+                tx.downgrade()
+            });
+        WeakDurableSession { commands }
     }
 
     #[must_use]
@@ -3778,10 +3861,11 @@ impl DurableSession {
                 ),
             );
         }
+        let ch = self.channels.get().expect("channels initialized by send");
         let owner = DurableOwner {
             generation: acquired.generation,
-            commands: self.commands.clone(),
-            releases: self.releases.clone(),
+            commands: ch.commands.clone(),
+            releases: ch.releases.clone(),
             release: Arc::new(OwnerReleaseState::new()),
         };
         Ok((owner, acquired.checkpoint, acquired.initial_committed))
@@ -3867,7 +3951,7 @@ impl DurableSession {
             operation_id,
             input,
             acknowledged,
-            release_commands: self.commands.clone(),
+            release_commands: self.channels.get().expect("channels initialized by send").commands.clone(),
             result,
         })
         .await?;
@@ -3894,7 +3978,7 @@ impl DurableSession {
             candidate_operation_id,
             input,
             acknowledged,
-            release_commands: self.commands.clone(),
+            release_commands: self.channels.get().expect("channels initialized by send").commands.clone(),
             result,
         })
         .await?;
@@ -4132,8 +4216,79 @@ impl DurableSession {
         outcome
     }
 
+    async fn ensure_channels(&self) -> Result<&DriverChannels> {
+        self.channels
+            .get_or_try_init(|| async {
+                let birth_opt = self.birth.swap(None);
+                let birth_arc = birth_opt.ok_or_else(|| {
+                    Error::InvalidState(
+                        "session birth consumed before driver spawn".to_owned(),
+                    )
+                })?;
+                let bs = Arc::try_unwrap(birth_arc).map_err(|_| {
+                    Error::InvalidState(
+                        "session birth shared during driver spawn".to_owned(),
+                    )
+                })?;
+                let DriverBirthState {
+                    state,
+                    checkpoints,
+                    ownership,
+                    committed_records,
+                } = bs;
+                let (commands_tx, commands_rx) = mpsc::channel(COMMAND_CAPACITY);
+                let (releases_tx, releases_rx) = mpsc::unbounded_channel();
+                let is_subagent = self.described.as_ref().is_some_and(|r| {
+                    r.lineage.origin == nanocode_agent_core::Origin::Subagent
+                });
+                if is_subagent {
+                    self.store.sessions.insert(
+                        Arc::clone(&self.state_id),
+                        Live {
+                            state_id: Arc::clone(&self.state_id),
+                            commands: commands_tx.downgrade(),
+                        },
+                    );
+                }
+                spawn_driver(Driver {
+                    store: Box::new(self.store.clone()),
+                    state_id: Arc::clone(&self.state_id),
+                    state,
+                    checkpoints,
+                    terminal_receipt_limit: self.terminal_receipt_limit,
+                    logged_prompts: self.store.logged_prompts,
+                    deferred_start: self.store.deferred_start,
+                    ownership,
+                    next_agent_generation: 0,
+                    active_agent_generation: None,
+                    claimed: HashMap::new(),
+                    running: HashSet::new(),
+                    abandonable: HashSet::new(),
+                    poisoned: false,
+                    staged: Vec::new(),
+                    preview: None,
+                    batch: None,
+                    rerun_steps: HashSet::new(),
+                    unsaved_results: HashSet::new(),
+                    deferred_writes: false,
+                    committed_records,
+                    committed: CommittedKeys::default(),
+                    next_event: None,
+                    sessions: Arc::clone(&self.store.sessions),
+                    commands: commands_rx,
+                    releases: releases_rx,
+                })?;
+                Ok(DriverChannels {
+                    commands: commands_tx,
+                    releases: releases_tx,
+                })
+            })
+            .await
+    }
+
     async fn send(&self, command: Command) -> Result<()> {
-        self.commands
+        let ch = self.ensure_channels().await?;
+        ch.commands
             .send(command.into())
             .await
             .map_err(|_| Error::DriverStopped)
