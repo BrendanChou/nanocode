@@ -3,12 +3,16 @@ use std::collections::BTreeMap;
 
 use nanocode_durability_core::{Settle, Sql, SqlAccess, SqlParam, SqlQuery, SqlSink, StoreError};
 
+use crate::dictionary::Level;
+use crate::formats::template_writable;
 use crate::sql::{Rows, SqlGates, invalid, present, signed, unhex, unsigned};
 use crate::store::{
     ChunkKey, ChunkSink, GateError, Head, LiveSink, RECORD_END, RECORD_PREFIX, Resolution,
     Session, Tip, check, record_id, record_key, resolve, snapshot_key,
 };
-use crate::wire::{CHECK_BYTES, Encoded, Hash, Kind, pack_chunks, unpack_chunks};
+use crate::wire::{
+    CHECK_BYTES, Encoded, Hash, Kind, open_template, pack_chunks, seal_template, unpack_chunks,
+};
 
 pub(crate) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS mws_root (session INTEGER PRIMARY KEY, slot INTEGER NOT NULL, root INTEGER NOT NULL, id TEXT NOT NULL)",
@@ -625,7 +629,8 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         }];
         self.batch(SqlAccess::Read, "mws_template", &statements, &mut sink)
             .await?;
-        Ok(body)
+        body.map(|stored| open_template(digest, stored).map_err(|error| invalid(error.to_string())))
+            .transpose()
     }
 
     pub(crate) async fn put_template_sqlite(
@@ -633,10 +638,17 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         digest: &Hash,
         body: &[u8],
     ) -> Result<(), StoreError> {
+        let sealed = match template_writable() {
+            Some(_) => {
+                seal_template(body, Level::MAX).map_err(|error| invalid(error.to_string()))?
+            }
+            None => None,
+        };
+        let stored = sealed.as_deref().unwrap_or(body);
         let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
         let statements = [SqlQuery {
             sql: statements(self.sqlite_rows()).put_template,
-            params: vec![SqlParam::Bytes(digest), SqlParam::Bytes(body)],
+            params: vec![SqlParam::Bytes(digest), SqlParam::Bytes(stored)],
         }];
         self.batch(SqlAccess::Write, "mws_put_template", &statements, &mut sink)
             .await

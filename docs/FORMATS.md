@@ -50,6 +50,7 @@ To freeze a new version: record its first release where the family declares its 
 | SQL schemas | `nanocode_formats` row per component: its migration count | each component's `Schema` (`SCHEMA` or `SCHEMAS` on its store type), run by `migrate_format` in `crates/core/durability/src/sql.rs` |
 | `claude_state` 1 to 3 | what the Claude writer adds: code call pages (2), an indexed fold (3) | `crates/backends/claude/src/formats.rs` |
 | `gatelog` 1 | first byte of a gate record, and the `gatelog` component's migration count | `crates/core/gatelog/src/wire.rs`, `sql.rs`, `sqlite.rs`, `formats.rs` |
+| `gatelog_template` 1 (unreleased) | a SQLite gate store's `mws_template` body that starts with byte 0, then the version, a dictionary id and a zstd frame of the template, checked against its digest on read. Raw JSON bodies read as before. Writers emit it only once `formats::DEFAULT_TEMPLATE` names it | `crates/core/gatelog/src/wire.rs`, `sqlite.rs`, `formats.rs` |
 | `gatelog_log` 1 | the `gatelog_log` component's migration count, which `mws_log_claim` checks | `crates/core/gatelog/src/log.rs` |
 | `gatelog_shard` 2 | the `gatelog_shard` component's migration count: segment tables and packs | `crates/core/gatelog/src/shard.rs` |
 | `session_checkpoint` | `format` string `nanocode-session-checkpoint/1` | `crates/core/agent/src/session/contract.rs` |
