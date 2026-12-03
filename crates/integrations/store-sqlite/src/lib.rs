@@ -153,14 +153,10 @@ impl Sqlite {
         let connection = Connection::open(path).map_err(backend)?;
         connection.busy_timeout(busy).map_err(backend)?;
         connection
-            .execute_batch(PAGE_SIZE)
-            .map_err(backend)?;
-        connection
-            .query_row(WAL, [], |_| Ok(()))
-            .map_err(backend)?;
-        connection
             .execute_batch(synchronous.committed().pragma())
             .map_err(backend)?;
+        connection.execute_batch(PAGE_SIZE).map_err(backend)?;
+        connection.query_row(WAL, [], |_| Ok(())).map_err(backend)?;
         connection
             .execute_batch(wal_checkpoint(synchronous))
             .map_err(backend)?;
