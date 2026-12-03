@@ -1177,6 +1177,13 @@ fn base_below_run(world: &World) {
 }
 
 fn base_evict_with_cold_run_page(world: &World) {
+    // The case evicts base pages beside cold pages of plain index runs, which blob runs replace.
+    nanocode_turnlog::sim::withhold_blob_runs(true);
+    base_evict_with_plain_runs(world);
+    nanocode_turnlog::sim::withhold_blob_runs(false);
+}
+
+fn base_evict_with_plain_runs(world: &World) {
     let snap_policy = Policy {
         max_tail_bytes: Some(1),
         ..runs_policy(Some(1))
