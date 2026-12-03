@@ -21,6 +21,7 @@ use nanocode::{
     },
     session_host::{Submission, Submitted, TurnLog, TurnState},
 };
+use nanocode_backend_antigravity::{AntigravityExtract, AntigravityFold};
 use nanocode_durability_core::{DurableFold, StoreError, StoreFuture, fold_facts};
 use nanocode_gatelog::{
     AtRisk, ChunkKey, ChunkSink, Codec, ENTRY_HEADER_MAX, Encoded, Entry, GATE_ENVELOPE_MAX,
@@ -40,6 +41,8 @@ use crate::{
     rng::Rng,
 };
 
+mod gemini;
+
 pub const COVERAGE: &[&str] = &[
     "runtime_crash_before_gate",
     "runtime_crash_after_gate",
@@ -56,7 +59,51 @@ pub const COVERAGE: &[&str] = &[
     "runtime_ack_early",
     "runtime_at_risk",
     "runtime_compacted_at_turn_start",
+    "runtime_gemini_crash_before_gate",
+    "runtime_gemini_crash_after_gate",
+    "runtime_gemini_unknown_outcome",
+    "runtime_gemini_reply_kept",
+    "runtime_gemini_receipt_recovered",
+    "runtime_gemini_not_dispatched",
+    "runtime_gemini_crash_after_run",
+    "runtime_gemini_ack_early",
+    "runtime_gemini_at_risk",
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    Claude,
+    Gemini,
+}
+
+const BACKENDS: [Backend; 2] = [Backend::Claude, Backend::Gemini];
+
+impl Backend {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Gemini => "gemini",
+        }
+    }
+
+    fn point(self, point: &'static str) -> &'static str {
+        if self == Self::Claude {
+            return point;
+        }
+        match point {
+            "runtime_crash_before_gate" => "runtime_gemini_crash_before_gate",
+            "runtime_crash_after_gate" => "runtime_gemini_crash_after_gate",
+            "runtime_unknown_outcome" => "runtime_gemini_unknown_outcome",
+            "runtime_reply_kept" => "runtime_gemini_reply_kept",
+            "runtime_receipt_recovered" => "runtime_gemini_receipt_recovered",
+            "runtime_not_dispatched" => "runtime_gemini_not_dispatched",
+            "runtime_crash_after_run" => "runtime_gemini_crash_after_run",
+            "runtime_ack_early" => "runtime_gemini_ack_early",
+            "runtime_at_risk" => "runtime_gemini_at_risk",
+            other => other,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mutation {
@@ -74,9 +121,11 @@ pub enum Mutation {
     JournalOnStore,
     ReconcileIgnored,
     FinalAnswerAsked,
+    GeminiPromptOpens,
+    GeminiPromptTwice,
 }
 
-pub const ALL: [Mutation; 14] = [
+pub const ALL: [Mutation; 16] = [
     Mutation::ReplyBeforeGate,
     Mutation::RedispatchOnResume,
     Mutation::RecoverSkipped,
@@ -91,6 +140,8 @@ pub const ALL: [Mutation; 14] = [
     Mutation::JournalOnStore,
     Mutation::ReconcileIgnored,
     Mutation::FinalAnswerAsked,
+    Mutation::GeminiPromptOpens,
+    Mutation::GeminiPromptTwice,
 ];
 
 impl Mutation {
@@ -103,6 +154,8 @@ impl Mutation {
             Self::JournalOnStore => "runtime_journal_on_store",
             Self::ReconcileIgnored => "runtime_reconcile_ignored",
             Self::FinalAnswerAsked => "runtime_final_answer_asked",
+            Self::GeminiPromptOpens => "runtime_gemini_prompt_opens",
+            Self::GeminiPromptTwice => "runtime_gemini_prompt_twice",
             Self::ReplyBeforeGate
             | Self::RedispatchOnResume
             | Self::RecoverSkipped
@@ -126,6 +179,7 @@ impl Mutation {
             }
             Self::CompactionIgnored | Self::CompactionFlushed | Self::AckSkipped => Invariant::D7,
             Self::SeenUnaged => Invariant::D8,
+            Self::GeminiPromptOpens | Self::GeminiPromptTwice => Invariant::D2,
             Self::JournalOnStore => Invariant::D6,
         }
     }
@@ -145,7 +199,9 @@ impl Mutation {
             | Self::ResumeForgetsUsage
             | Self::JournalOnStore
             | Self::ReconcileIgnored
-            | Self::FinalAnswerAsked => nanocode_gates::sim::Mutation::None,
+            | Self::FinalAnswerAsked
+            | Self::GeminiPromptOpens
+            | Self::GeminiPromptTwice => nanocode_gates::sim::Mutation::None,
         }
     }
 
@@ -164,7 +220,9 @@ impl Mutation {
             | Self::CompactionFlushed
             | Self::SeenUnaged
             | Self::AckSkipped
-            | Self::JournalOnStore => nanocode::claude::sim::Mutation::None,
+            | Self::JournalOnStore
+            | Self::GeminiPromptOpens
+            | Self::GeminiPromptTwice => nanocode::claude::sim::Mutation::None,
         }
     }
 
@@ -183,7 +241,21 @@ impl Mutation {
             | Self::ResumeEstimatesContext
             | Self::ResumeForgetsUsage
             | Self::ReconcileIgnored
-            | Self::FinalAnswerAsked => nanocode_durability::sim::Mutation::None,
+            | Self::FinalAnswerAsked
+            | Self::GeminiPromptOpens
+            | Self::GeminiPromptTwice => nanocode_durability::sim::Mutation::None,
+        }
+    }
+
+    const fn antigravity(self) -> nanocode_backend_antigravity::sim::Mutation {
+        match self {
+            Self::GeminiPromptOpens => {
+                nanocode_backend_antigravity::sim::Mutation::FactsPromptOpens
+            }
+            Self::GeminiPromptTwice => {
+                nanocode_backend_antigravity::sim::Mutation::FactsPromptTwice
+            }
+            _ => nanocode_backend_antigravity::sim::Mutation::None,
         }
     }
 }
@@ -224,6 +296,13 @@ struct Shared {
 }
 
 impl Shared {
+    fn before(&self, turn: u64) -> u64 {
+        self.rounds
+            .iter()
+            .take(usize::try_from(turn).unwrap_or(usize::MAX))
+            .sum()
+    }
+
     fn rounds_of(&self, turn: u64) -> u64 {
         usize::try_from(turn)
             .ok()
@@ -542,11 +621,15 @@ impl StateStore for Watched {
 }
 
 fn config(
+    backend: Backend,
     store: Arc<dyn GateStore + Send + Sync>,
     effect: EffectClass,
-    receipts: Option<Arc<Shared>>,
-    at_risk: AtRisk,
+    (receipts, at_risk): (Option<Arc<Shared>>, AtRisk),
 ) -> GateConfig {
+    let extract: Arc<dyn nanocode_gates::Extract> = match backend {
+        Backend::Claude => Arc::new(ClaudeExtract::new(vec![TOOL.to_owned()])),
+        Backend::Gemini => Arc::new(AntigravityExtract::new(vec![TOOL.to_owned()])),
+    };
     GateConfig {
         store,
         policy: Policy {
@@ -555,7 +638,7 @@ fn config(
             seen: Window::Turns(TURNS.1),
             thinking: ThinkingRetention::Session,
         },
-        extract: Arc::new(ClaudeExtract::new(vec![TOOL.to_owned()])),
+        extract,
         tools: Arc::new(Effects { effect, receipts }),
         workspace: None,
     }
@@ -606,43 +689,28 @@ async fn session(
     plan: &Plan,
     meter: Option<&RefCell<Vec<u64>>>,
 ) -> Result<BTreeMap<u64, TurnState>, String> {
-    let effect = plan.gated;
     let facts = Arc::new(GateFacts::new(config(
+        plan.backend,
         Arc::clone(&store) as Arc<dyn GateStore + Send + Sync>,
-        effect,
-        plan.receipts.then(|| Arc::clone(&shared)),
-        plan.at_risk,
+        plan.gated,
+        (plan.receipts.then(|| Arc::clone(&shared)), plan.at_risk),
     )));
     let gate = plan
         .receipts
         .then(|| Arc::new(GateEffects::new(facts.log(SESSION))));
-    let state = DurableSession::open(
-        Watched {
-            inner: GateStateStore::new(Arc::clone(&facts)),
-            shared: Arc::clone(&shared),
-        },
-        SESSION,
-    )
-    .await
-    .map_err(|error| format!("open the session: {error}"))?;
-    let client = ClaudeClient::messages_api(
-        "http://model.sim/v1",
-        "sk-sim",
-        RESPONSE_TIMEOUT,
-        RESPONSE_TIMEOUT,
-    )
-    .map_err(|error| error.to_string())?
-    .with_transport(Wire(Arc::clone(&shared)));
-    let tools = Arc::clone(&shared);
-    let (agent, _): (Agent, _) = Claude::builder(client, MODEL)
-        .session_id(SESSION)
-        .context_window_tokens(WINDOW)
-        .tools_factory(move |_| Ok(catalog(Arc::clone(&tools), gate.clone())))
-        .durability(state)
-        .await
-        .map_err(|error| format!("durability: {error}"))?
-        .build()
-        .map_err(|error| format!("build: {error}"))?;
+    let watched = Watched {
+        inner: GateStateStore::new(Arc::clone(&facts)),
+        shared: Arc::clone(&shared),
+    };
+    let (agent, runtime) = match plan.backend {
+        Backend::Claude => (claude_agent(&shared, watched, gate).await?, None),
+        Backend::Gemini => {
+            let sessions = nanocode::session_store(watched)
+                .map_err(|error| format!("session store: {error}"))?;
+            let (agent, runtime) = gemini::agent(&shared, sessions, gate, SESSION).await?;
+            (agent, Some(runtime))
+        }
+    };
     let log = nanocode_agent::GateLog::open(facts.log(SESSION), SESSION)
         .await
         .map_err(|error| format!("open the gate log: {error}"))?;
@@ -696,7 +764,40 @@ async fn session(
                 .push(store.inner.meter().appends - before);
         }
     }
+    drop(agent);
+    if let Some(runtime) = runtime {
+        drop(runtime.shutdown().await);
+    }
     Ok(existing)
+}
+
+async fn claude_agent(
+    shared: &Arc<Shared>,
+    watched: Watched,
+    gate: Option<Arc<GateEffects>>,
+) -> Result<Agent, String> {
+    let state = DurableSession::open(watched, SESSION)
+        .await
+        .map_err(|error| format!("open the session: {error}"))?;
+    let client = ClaudeClient::messages_api(
+        "http://model.sim/v1",
+        "sk-sim",
+        RESPONSE_TIMEOUT,
+        RESPONSE_TIMEOUT,
+    )
+    .map_err(|error| error.to_string())?
+    .with_transport(Wire(Arc::clone(shared)));
+    let tools = Arc::clone(shared);
+    let (agent, _): (Agent, _) = Claude::builder(client, MODEL)
+        .session_id(SESSION)
+        .context_window_tokens(WINDOW)
+        .tools_factory(move |_| Ok(catalog(Arc::clone(&tools), gate.clone())))
+        .durability(state)
+        .await
+        .map_err(|error| format!("durability: {error}"))?
+        .build()
+        .map_err(|error| format!("build: {error}"))?;
+    Ok(agent)
 }
 
 fn epoch<T>(
@@ -721,12 +822,22 @@ async fn refolded(
     receipts: Option<Arc<Shared>>,
 ) -> Result<Option<Vec<u8>>, String> {
     let facts = GateFacts::new(config(
+        plan.backend,
         Arc::new(gates.copied()),
         plan.gated,
-        receipts,
-        plan.at_risk,
+        (receipts, plan.at_risk),
     ));
-    let folded = fold_facts::<ClaudeFold>(&*facts.log(SESSION))
+    let log = facts.log(SESSION);
+    match plan.backend {
+        Backend::Claude => refold::<ClaudeFold>(&*log).await,
+        Backend::Gemini => refold::<AntigravityFold>(&*log).await,
+    }
+}
+
+async fn refold<F: DurableFold>(
+    log: &dyn nanocode_durability_core::FactLog,
+) -> Result<Option<Vec<u8>>, String> {
+    let folded = fold_facts::<F>(log)
         .await
         .map_err(|error| format!("refold the gate log: {error}"))?;
     if folded.seq() == 0 {
@@ -805,6 +916,21 @@ fn d6(run: &mut Run, gates: &[Vec<u8>]) {
     }
 }
 
+fn judge_prompts(run: &mut Run, what: &str, gates: &[Vec<u8>], turns: u64) {
+    let held = gates.concat();
+    let held = String::from_utf8_lossy(&held);
+    for turn in 0..turns {
+        run.checked(Invariant::D2);
+        let count = held.matches(&prompt(turn)).count();
+        if count > 1 {
+            run.fail(
+                Invariant::D2,
+                format!("runtime: {what}'s gate log holds turn {turn}'s prompt {count} times"),
+            );
+        }
+    }
+}
+
 fn judge_writes(run: &mut Run, what: &str, shared: &Shared) {
     run.checked(Invariant::D6);
     let writes = shared.writes.load(Ordering::Acquire);
@@ -832,6 +958,7 @@ enum Ack {
 }
 
 struct Plan {
+    backend: Backend,
     ack: Ack,
     at_risk: AtRisk,
     turns: u64,
@@ -885,6 +1012,12 @@ fn reference(
     });
     judge_writes(run, "the crash-free run", &shared);
     finished("the crash-free run", ran)?;
+    let (bytes, counted) = match plan.backend {
+        Backend::Claude => ("runtime_claude_gate_bytes", "runtime_claude_turns"),
+        Backend::Gemini => ("runtime_gemini_gate_bytes", "runtime_gemini_turns"),
+    };
+    run.count(bytes, live.inner.meter().gate_bytes);
+    run.count(counted, plan.turns);
     for (turn, commits) in per_turn.into_inner().into_iter().enumerate() {
         run.checked(Invariant::D7);
         let batches = if plan.external { plan.rounds[turn] } else { 0 };
@@ -909,6 +1042,9 @@ fn reference(
         crate::host::entered(seed, clock, || epoch(seed, clock, collected(&live.inner))),
     )?;
     d6(run, &gates);
+    if plan.backend == Backend::Gemini {
+        judge_prompts(run, "the crash-free run", &gates, plan.turns);
+    }
     let marks = shared.marks.read(Clone::clone);
     let carried = marks
         .iter()
@@ -932,13 +1068,14 @@ fn reference(
 
 fn judge_replies(
     run: &mut Run,
+    backend: Backend,
     published: &BTreeSet<u64>,
     existing: &BTreeMap<u64, TurnState>,
     resumed: &[(u64, u64, String)],
 ) {
     for turn in published {
         run.checked(Invariant::D1);
-        run.cover("runtime_reply_kept");
+        run.cover(backend.point("runtime_reply_kept"));
         if existing.get(turn) != Some(&TurnState::Completed) {
             run.fail(
                 Invariant::D1,
@@ -986,7 +1123,7 @@ fn judge_effects(
     }
     if last.contains(UNKNOWN_OUTCOME) {
         unknown = true;
-        run.cover("runtime_unknown_outcome");
+        run.cover(plan.backend.point("runtime_unknown_outcome"));
         run.checked(Invariant::D3);
         if plan.receipts {
             run.fail(
@@ -1050,18 +1187,29 @@ fn ends_in_calls(request: &[u8]) -> bool {
 
 fn judge_render(
     run: &mut Run,
-    expected: Option<&[u8]>,
+    (backend, expected): (Backend, Option<&[u8]>),
     (resumed, live): (&[(u64, u64, String)], &Bodies),
     (unknown, rerun): (bool, bool),
     redecided: Option<(u64, u64)>,
 ) {
+    let expected = expected.map(|expected| match backend {
+        Backend::Claude => expected.to_vec(),
+        Backend::Gemini => gemini::refolded(expected),
+    });
+    let ends = |request: &[u8]| match backend {
+        Backend::Claude => ends_in_round(request) || ends_in_calls(request),
+        Backend::Gemini => gemini::ends_in_round(request) || gemini::ends_in_calls(request),
+    };
     if !rerun
-        && let (Some(expected), Some((turn, _, first))) = (expected, resumed.first())
+        && let (Some(expected), Some((turn, _, first))) = (expected.as_deref(), resumed.first())
         && String::from_utf8_lossy(expected).contains(&prompt(*turn))
-        && !ends_in_round(expected)
-        && !ends_in_calls(expected)
+        && !ends(expected)
     {
         run.checked(Invariant::D5);
+        let first = match backend {
+            Backend::Claude => first.clone(),
+            Backend::Gemini => gemini::contents(first),
+        };
         if expected != first.as_bytes() {
             let at = first_difference(expected, first.as_bytes());
             run.fail(
@@ -1089,7 +1237,11 @@ fn judge_render(
             continue;
         }
         run.checked(Invariant::D5);
-        if *live != body {
+        let (live, body) = match backend {
+            Backend::Claude => ((*live).clone(), body.clone()),
+            Backend::Gemini => (gemini::untimed(live), gemini::untimed(body)),
+        };
+        if live != body {
             let at = first_difference(live.as_bytes(), body.as_bytes());
             run.fail(
                 Invariant::D5,
@@ -1288,12 +1440,14 @@ fn aged(run: &mut Run) -> Result<(), String> {
     Ok(())
 }
 
-fn scenario(run: &mut Run, ungated: bool) -> Result<(), String> {
+fn scenario(run: &mut Run, ungated: bool, backend: Backend) -> Result<(), String> {
     let turns = run.rng.range(TURNS.0, TURNS.1);
     let rounds: Vec<u64> = (0..turns).map(|_| run.rng.below(ROUNDS)).collect();
     let external = run.rng.below(LEANS) != 0;
     let open: Vec<u64> = (0..turns).filter(|turn| rounds[*turn as usize] > 0).collect();
-    let compact = if !open.is_empty() && run.rng.below(LEANS) != 0 {
+    let compact = if backend == Backend::Gemini {
+        None
+    } else if !open.is_empty() && run.rng.below(LEANS) != 0 {
         let at = open[run.rng.below(open.len() as u64) as usize];
         Some((at, run.rng.below(rounds[at as usize])))
     } else if run.rng.below(2) == 0 {
@@ -1304,18 +1458,19 @@ fn scenario(run: &mut Run, ungated: bool) -> Result<(), String> {
         None
     };
     let ack = if run.rng.below(LEANS) == 0 {
-        run.cover("runtime_ack_early");
+        run.cover(backend.point("runtime_ack_early"));
         Ack::Early
     } else {
         Ack::Deferred
     };
     let at_risk = if run.rng.below(LEANS) == 0 {
-        run.cover("runtime_at_risk");
+        run.cover(backend.point("runtime_at_risk"));
         AtRisk { max: Some(0) }
     } else {
         AtRisk { max: None }
     };
     let plan = Plan {
+        backend,
         ack,
         at_risk,
         turns,
@@ -1339,14 +1494,14 @@ fn scenario(run: &mut Run, ungated: bool) -> Result<(), String> {
                 ..plan
             };
             if !after && carried.contains(&at) {
-                run.cover("runtime_crash_after_run");
+                run.cover(backend.point("runtime_crash_after_run"));
             }
             if let Err(error) = trial(run, &plan, &clock, (total, &live), at, after) {
                 run.fail(Invariant::D1, format!("runtime: {error}"));
             }
         }
     }
-    aged(run)
+    Ok(())
 }
 
 fn trial(
@@ -1358,11 +1513,11 @@ fn trial(
     after: bool,
 ) -> Result<(), String> {
     let (turns, external, seed) = (plan.turns, plan.external, run.seed);
-    run.cover(if after {
+    run.cover(plan.backend.point(if after {
         "runtime_crash_after_gate"
     } else {
         "runtime_crash_before_gate"
-    });
+    }));
     let memory = Arc::new(MemoryGates::new());
     let shared = plan.shared();
     let crashing = CrashGates::new(
@@ -1423,13 +1578,22 @@ fn trial(
         ),
         ran,
     )?;
+    let reopened = finished(
+        "reading the reopened gate log",
+        crate::host::entered(seed, clock, || {
+            epoch(seed, clock, collected(&memory.copied()))
+        }),
+    )?;
+    if plan.backend == Backend::Gemini {
+        judge_prompts(run, "the reopened run", &reopened, turns);
+    }
     run.checked(Invariant::D4);
     if let Err(error) = stale_fenced(&memory) {
         run.fail(Invariant::D4, format!("runtime: {error}"));
     }
     let bodies = shared.bodies.read(Clone::clone);
     let resumed = &bodies[sent..];
-    judge_replies(run, &published, &existing, resumed);
+    judge_replies(run, plan.backend, &published, &existing, resumed);
     let last = &bodies.last().ok_or("no model request")?.2;
     let compacted = plan
         .compact
@@ -1463,7 +1627,7 @@ fn trial(
     let runs = shared.runs.read(Clone::clone);
     let undispatched = shared.undispatched.load(Ordering::Acquire) > 0;
     if undispatched {
-        run.cover("runtime_not_dispatched");
+        run.cover(plan.backend.point("runtime_not_dispatched"));
     }
     let unknown = judge_effects(run, plan, &runs, (last, compacted))
         || undispatched
@@ -1472,7 +1636,7 @@ fn trial(
             .any(|(_, _, body)| body.contains(UNKNOWN_OUTCOME));
     let rerun = undispatched;
     if shared.recovered.load(Ordering::Acquire) > 0 {
-        run.cover("runtime_receipt_recovered");
+        run.cover(plan.backend.point("runtime_receipt_recovered"));
     }
     let redecided = plan.compact.filter(|_| compacted.is_none());
     if plan.compact.is_some() && shared.compactions.load(Ordering::Acquire) > before {
@@ -1489,7 +1653,7 @@ fn trial(
     }
     judge_render(
         run,
-        expected.as_deref(),
+        (plan.backend, expected.as_deref()),
         (resumed, live),
         (unknown, rerun),
         redecided,
@@ -1523,10 +1687,24 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
         nanocode_durability::sim::Mutation::None,
         Mutation::durability,
     ));
-    let scenario = scenario(run, mutation == Some(Mutation::ExecUngated));
+    nanocode_backend_antigravity::sim::mutate(mutation.map_or(
+        nanocode_backend_antigravity::sim::Mutation::None,
+        Mutation::antigravity,
+    ));
+    for backend in BACKENDS {
+        let before = run.wrong.len();
+        if let Err(error) = scenario(run, mutation == Some(Mutation::ExecUngated), backend) {
+            run.fail(Invariant::D1, format!("runtime: {error}"));
+        }
+        for (_, message) in &mut run.wrong[before..] {
+            message.insert_str(0, &format!("{}: ", backend.name()));
+        }
+    }
+    let scenario = aged(run);
     nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
     nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
     nanocode_durability::sim::mutate(nanocode_durability::sim::Mutation::None);
+    nanocode_backend_antigravity::sim::mutate(nanocode_backend_antigravity::sim::Mutation::None);
     if let Err(error) = scenario {
         run.fail(Invariant::D1, format!("runtime: {error}"));
     }

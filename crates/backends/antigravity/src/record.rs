@@ -4,7 +4,8 @@ use crate::fold::{AntigravityDecision, Counters};
 use nanocode_agent_core::{NanocodeError, Result};
 use nanocode_backend_antigravity_client::{Content, Part};
 use nanocode_durability::facts::{
-    Base, Decision, EffectResult, Fact, Input, InputKind, Intent, IntentTarget, ModelOut, OwnedFact,
+    Base, Decision, EffectResult, Fact, FoldError, Input, InputKind, Intent, IntentTarget, ModelOut,
+    OwnedFact,
 };
 use nanocode_tool_host::ToolOutput;
 use serde::Serialize;
@@ -25,7 +26,15 @@ fn decided(
     turn: &str,
     decision: AntigravityDecision,
 ) -> Result<OwnedFact<AntigravityDecision>> {
-    if !facts.keeps_only_facts() {
+    decided_by(facts.keeps_only_facts(), turn, decision)
+}
+
+fn decided_by(
+    only: bool,
+    turn: &str,
+    decision: AntigravityDecision,
+) -> Result<OwnedFact<AntigravityDecision>> {
+    if !only {
         return Ok(Fact::Decision(Decision::Backend(decision)));
     }
     Ok(Fact::Input(Input {
@@ -42,8 +51,30 @@ fn index(at: usize) -> Result<u32> {
     u32::try_from(at).map_err(|_| policy("antigravity contents outgrow u32 entries"))
 }
 
+fn prompted(text: &str, added: &[Content]) -> Option<AntigravityDecision> {
+    if crate::sim::mutated(crate::sim::Mutation::FactsPromptTwice) {
+        return None;
+    }
+    added.iter().enumerate().find_map(|(at, content)| {
+        let [part] = content.parts.as_slice() else {
+            return None;
+        };
+        let rendered = part.text.as_deref().filter(|_| content.role == "user")?;
+        if *part != Part::text(rendered.to_owned()) {
+            return None;
+        }
+        let (time, settings) = crate::prompts::request_parts(text, rendered)?;
+        Some(AntigravityDecision::Prompted {
+            before: added[..at].to_vec(),
+            time,
+            settings,
+            after: added[at + 1..].to_vec(),
+        })
+    })
+}
+
 fn decision(
-    contents: &[Content],
+    (contents, prompt): (&[Content], Option<&str>),
     sent: &[Content],
     ready: bool,
 ) -> Result<Option<AntigravityDecision>> {
@@ -53,9 +84,15 @@ fn decision(
         .take_while(|(left, right)| left == right)
         .count();
     if from == contents.len() && ready {
-        return Ok(
-            (from < sent.len()).then(|| AntigravityDecision::Contents(sent[from..].to_vec()))
-        );
+        let added = &sent[from..];
+        if added.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(
+            prompt
+                .and_then(|text| prompted(text, added))
+                .unwrap_or_else(|| AntigravityDecision::Contents(added.to_vec())),
+        ));
     }
     let kept = contents[from..]
         .iter()
@@ -128,16 +165,29 @@ impl Inner {
             self.sync_settings(facts, turn).await?;
         }
         let sent = Arc::clone(contents);
-        let decided_now = facts
-            .read(move |fold| decision(fold.contents(), &sent, fold.ready()))
+        let stale = Arc::clone(contents);
+        let changed = facts
+            .read(move |fold| {
+                decision((fold.contents(), None), &stale, fold.ready()).map(|now| now.is_some())
+            })
             .await??;
-        match decided_now {
-            Some(decision) => facts
-                .commit(decided(facts, turn, decision)?)
-                .await
-                .map(drop),
-            None => Ok(()),
+        if !changed {
+            return Ok(());
         }
+        let only = facts.keeps_only_facts();
+        let turn = turn.to_owned();
+        facts
+            .commit_with(Box::new(move |fold| {
+                let prompt = fold.prompted(&turn).filter(|_| only);
+                decision((fold.contents(), prompt), &sent, fold.ready())
+                    .and_then(|now| {
+                        now.map(|now| decided_by(only, &turn, now))
+                            .transpose()
+                    })
+                    .map_err(|error| FoldError::Encode(error.to_string()))
+            }))
+            .await
+            .map(drop)
     }
 
     async fn sync_settings(&self, facts: &AntigravityFacts, turn: &str) -> Result<()> {

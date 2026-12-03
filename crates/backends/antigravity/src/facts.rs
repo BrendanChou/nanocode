@@ -1,7 +1,9 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use nanocode_agent_core::{NanocodeError, Result};
-use nanocode_durability::facts::{FactLog, Folded, InputKind, OwnedFact, commit_fact, fold_facts};
+use nanocode_durability::facts::{
+    FactLog, FoldError, Folded, InputKind, OwnedFact, commit_fact, commit_fact_with, fold_facts,
+};
 use nanocode_sync::{future, mpsc, oneshot};
 
 use crate::fold::{AntigravityDecision, AntigravityFold};
@@ -12,6 +14,13 @@ type Work<'a, R> = Pin<Box<dyn Future<Output = R> + Send + 'a>>;
 type Work<'a, R> = Pin<Box<dyn Future<Output = R> + 'a>>;
 
 type Job = Box<dyn for<'a> FnOnce(&'a mut Owner) -> Work<'a, ()> + Send>;
+
+pub(crate) type Decide = Box<
+    dyn FnOnce(
+            &AntigravityFold,
+        ) -> std::result::Result<Option<OwnedFact<AntigravityDecision>>, FoldError>
+        + Send,
+>;
 
 pub(crate) struct AntigravityFacts {
     jobs: mpsc::UnboundedSender<Job>,
@@ -78,6 +87,15 @@ impl Owner {
     async fn commit(&mut self, fact: OwnedFact<AntigravityDecision>) -> Result<u64> {
         let folded = self.taken().await?;
         let (folded, seq) = commit_fact(&*self.log, folded, fact)
+            .await
+            .map_err(store_error)?;
+        self.folded = Some(folded);
+        Ok(seq)
+    }
+
+    async fn commit_with(&mut self, decide: Decide) -> Result<Option<u64>> {
+        let folded = self.taken().await?;
+        let (folded, seq) = commit_fact_with(&*self.log, folded, decide)
             .await
             .map_err(store_error)?;
         self.folded = Some(folded);
@@ -168,5 +186,10 @@ impl AntigravityFacts {
 
     pub(crate) async fn refresh(&self) -> Result<()> {
         self.run(|owner| Box::pin(owner.refresh())).await?
+    }
+
+    pub(crate) async fn commit_with(&self, decide: Decide) -> Result<Option<u64>> {
+        self.run(move |owner| Box::pin(owner.commit_with(decide)))
+            .await?
     }
 }

@@ -23,6 +23,15 @@ pub enum AntigravityDecision {
         thinking: Thinking,
     },
     Requests(Vec<String>),
+    Prompted {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        before: Vec<Content>,
+        time: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settings: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        after: Vec<Content>,
+    },
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -45,6 +54,8 @@ pub struct AntigravityFold {
     steers: BTreeMap<String, Steer>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     raw: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompted: Option<(String, String)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
@@ -176,7 +187,7 @@ fn requested(contents: &[Content]) -> impl Iterator<Item = String> + '_ {
 
 impl DurableFold for AntigravityFold {
     const FAMILY: &'static str = crate::harness::FAMILY;
-    const FORMAT: u32 = 1;
+    const FORMAT: u32 = 2;
     type Decision = AntigravityDecision;
 
     fn apply(&mut self, seq: u64, fact: Seen<'_, AntigravityDecision>) -> Result<(), FoldError> {
@@ -191,6 +202,9 @@ impl DurableFold for AntigravityFold {
                 turn,
                 status: TurnStatus::Finished { .. },
             }) => {
+                if self.prompted.as_ref().is_some_and(|(prompted, _)| *prompted == turn) {
+                    self.prompted = None;
+                }
                 if self.open.as_ref() == Some(&turn) {
                     self.open = None;
                     if let Some(counters) = self.counters.as_mut() {
@@ -219,6 +233,13 @@ impl AntigravityFold {
 
     pub(crate) fn open_turn(&self) -> Option<&str> {
         self.open.as_deref()
+    }
+
+    pub(crate) fn prompted(&self, turn: &str) -> Option<&str> {
+        self.prompted
+            .as_ref()
+            .filter(|(prompted, _)| prompted == turn)
+            .map(|(_, text)| text.as_str())
     }
 
     pub(crate) const fn settings(&self) -> Option<&(ModelSelection, Thinking)> {
@@ -386,13 +407,61 @@ impl AntigravityFold {
             InputKind::Harness => {
                 let decision: AntigravityDecision = decode(seq, "harness decision", input.value)?;
                 self.open = Some(input.turn.clone());
+                if let AntigravityDecision::Prompted { .. } = &decision {
+                    return self.prompt(seq, &input.turn, &decision);
+                }
                 self.backend(seq, &decision)
             }
-            InputKind::Prompt | InputKind::Edit { .. } | InputKind::AgentMessage(_) => {
+            InputKind::Prompt => {
+                let prompt: nanocode_agent_core::input::Prompt =
+                    decode(seq, "prompt", input.value)?;
+                let text = crate::driver::prompt_text(&prompt.instruction);
+                self.prompted = Some((input.turn.clone(), text));
+                if crate::sim::mutated(crate::sim::Mutation::FactsPromptOpens) {
+                    self.open = Some(input.turn.clone());
+                }
+                Ok(())
+            }
+            InputKind::Edit { .. } | InputKind::AgentMessage(_) => {
                 self.open = Some(input.turn.clone());
                 Ok(())
             }
         }
+    }
+
+    fn prompt(
+        &mut self,
+        seq: u64,
+        turn: &str,
+        decision: &AntigravityDecision,
+    ) -> Result<(), FoldError> {
+        let AntigravityDecision::Prompted {
+            before,
+            time,
+            settings,
+            after,
+        } = decision
+        else {
+            return self.backend(seq, decision);
+        };
+        if !self.ready() {
+            return Err(rejected(seq, "an antigravity prompt arrived inside a tool round"));
+        }
+        let text = match self.prompted.take() {
+            Some((prompted, text)) if prompted == turn => text,
+            _ => {
+                return Err(rejected(
+                    seq,
+                    "an antigravity prompt decision names no prompt input of its turn",
+                ));
+            }
+        };
+        let request = crate::prompts::user_request(&text, time, settings.as_deref());
+        self.contents.extend(before.iter().cloned());
+        self.contents.push(Content::user(vec![Part::text(request)]));
+        self.contents.extend(after.iter().cloned());
+        self.place();
+        Ok(())
     }
 
     fn place(&mut self) {
@@ -593,6 +662,10 @@ impl AntigravityFold {
                 self.requests.clone_from(requests);
                 Ok(())
             }
+            AntigravityDecision::Prompted { .. } => Err(rejected(
+                seq,
+                "an antigravity prompt decision arrived outside a harness input",
+            )),
         }
     }
 

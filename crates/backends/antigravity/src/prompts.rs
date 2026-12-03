@@ -44,16 +44,37 @@ pub fn system(environment: &Environment<'_>) -> String {
         .replace("{{artifact_dir}}", &artifacts.display().to_string())
 }
 
+const REQUEST_HEAD: &str = "<USER_REQUEST>\n";
+const REQUEST_TIME: &str = "\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: ";
+const REQUEST_TAIL: &str = ".\n</ADDITIONAL_METADATA>";
+const SETTINGS_HEAD: &str =
+    "\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to ";
+const SETTINGS_TAIL: &str = ". No need to comment on this change if the user doesn't ask about it. If reporting what model you are, please use a human readable name instead of the exact string.\n</USER_SETTINGS_CHANGE>";
+
 pub fn user_request(text: &str, local_time: &str, settings_change: Option<&str>) -> String {
-    let mut out = format!(
-        "<USER_REQUEST>\n{text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: {local_time}.\n</ADDITIONAL_METADATA>"
-    );
+    let mut out = format!("{REQUEST_HEAD}{text}{REQUEST_TIME}{local_time}{REQUEST_TAIL}");
     if let Some(model) = settings_change {
-        out.push_str(&format!(
-            "\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to {model}. No need to comment on this change if the user doesn't ask about it. If reporting what model you are, please use a human readable name instead of the exact string.\n</USER_SETTINGS_CHANGE>"
-        ));
+        out.push_str(SETTINGS_HEAD);
+        out.push_str(model);
+        out.push_str(SETTINGS_TAIL);
     }
     out
+}
+
+pub(crate) fn request_parts(text: &str, rendered: &str) -> Option<(String, Option<String>)> {
+    let rest = rendered
+        .strip_prefix(REQUEST_HEAD)?
+        .strip_prefix(text)?
+        .strip_prefix(REQUEST_TIME)?;
+    let end = rest.find(REQUEST_TAIL)?;
+    let time = rest.get(..end)?;
+    let tail = rest.get(end + REQUEST_TAIL.len()..)?;
+    let settings = match tail.is_empty() {
+        true => None,
+        false => Some(tail.strip_prefix(SETTINGS_HEAD)?.strip_suffix(SETTINGS_TAIL)?),
+    };
+    let parts = (time.to_owned(), settings.map(str::to_owned));
+    (user_request(text, &parts.0, parts.1.as_deref()) == rendered).then_some(parts)
 }
 
 pub fn context_summary(generated: &str, requests: &[String], summary: &str, logs: bool) -> String {
