@@ -125,12 +125,49 @@ struct Layouts {
 }
 
 #[derive(Default)]
+pub(crate) struct CachedBody {
+    buffer: String,
+    ids: Vec<Option<u64>>,
+    offsets: Vec<usize>,
+}
+
+impl CachedBody {
+    pub(crate) fn known<M: WireMessage>(&self, messages: &[M]) -> usize {
+        known(&self.ids, messages)
+    }
+
+    pub(crate) fn truncate(&mut self, at: usize) {
+        if at == 0 {
+            self.buffer.clear();
+        } else if at < self.ids.len() {
+            self.buffer.truncate(self.offsets[at - 1]);
+        }
+        self.ids.truncate(at);
+        self.offsets.truncate(at);
+    }
+
+    pub(crate) fn append(&mut self, json: &str, id: Option<u64>) {
+        if !self.buffer.is_empty() {
+            self.buffer.push(',');
+        }
+        self.buffer.push_str(json);
+        self.offsets.push(self.buffer.len());
+        self.ids.push(id);
+    }
+
+    pub(crate) fn buffer(&self) -> &str {
+        &self.buffer
+    }
+}
+
+#[derive(Default)]
 pub struct WireCache {
     tools: Atom<Option<Arc<Encoded<Vec<ClaudeToolSpec>>>>>,
     system: Atom<Option<Arc<Encoded<Arc<Value>>>>>,
     hashed: Slot<Hashed>,
     layouts: Slot<Layouts>,
     planning: std::sync::OnceLock<Option<Arc<dyn RecordSource>>>,
+    body: Slot<CachedBody>,
 }
 
 impl std::fmt::Debug for WireCache {
@@ -204,6 +241,14 @@ impl WireCache {
             |value| Arc::ptr_eq(value, system) || value == system,
             || Arc::clone(system),
         )
+    }
+
+    pub(crate) fn body(&self) -> Option<CachedBody> {
+        self.body.take()
+    }
+
+    pub(crate) fn keep_body(&self, body: CachedBody) {
+        self.body.put(body);
     }
 
     pub fn tools_fingerprint(&self, tools: &[ClaudeToolSpec]) -> Result<String, ClaudeError> {

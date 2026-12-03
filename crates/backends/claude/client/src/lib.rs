@@ -3931,39 +3931,24 @@ fn api_body<M: WireMessage>(
         .map(|message| message.digests(&encode))
         .collect::<Result<Vec<_>, _>>()?;
     let shared = previous.shared(known, &fresh);
-    let encoded = messages
-        .iter()
-        .map(|message| {
-            message.encoded(false, &encode).map(|json| match json {
-                Encoded::Owned(json) => Err(json.len()),
-                kept => Ok(kept),
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let added = tail.iter().map(|part| part.len()).sum::<usize>()
-        + "],".len()
-        + encoded
-            .iter()
-            .map(|json| json.as_ref().map_or_else(|len| *len, |json| json.len()) + 1)
-            .sum::<usize>();
-    let mut body = String::with_capacity(start + added);
-    opening.iter().for_each(|part| body.push_str(part));
-    body.push_str(OPEN);
     let hashed = previous.resume(
         shared,
         known,
         messages[known..].iter().map(WireMessage::wire_id),
         fresh,
     );
-    for (index, (message, json)) in messages.iter().zip(&encoded).enumerate() {
-        if index > 0 {
-            body.push(',');
-        }
-        match json {
-            Ok(json) => body.push_str(json),
-            Err(_) => body.push_str(&message.encoded(false, &encode)?),
-        }
+    let mut cached = cache.and_then(WireCache::body).unwrap_or_default();
+    let body_known = cached.known(messages);
+    cached.truncate(body_known);
+    for message in &messages[body_known..] {
+        let json = message.encoded(false, &encode)?;
+        cached.append(&json, message.wire_id());
     }
+    let tail_len = tail.iter().map(|part| part.len()).sum::<usize>() + "],".len();
+    let mut body = String::with_capacity(start + cached.buffer().len() + tail_len);
+    opening.iter().for_each(|part| body.push_str(part));
+    body.push_str(OPEN);
+    body.push_str(cached.buffer());
     let end = body.len();
     body.push_str("],");
     let at = body.len() + tail[..4].iter().map(|part| part.len()).sum::<usize>();
@@ -3980,10 +3965,10 @@ fn api_body<M: WireMessage>(
         digest: cached_tools.as_ref().map(|encoded| encoded.digest),
     });
     let conversation = (hashed.read.finalize(), hashed.sent.finalize());
-    drop(encoded);
     let body = Arc::new(body);
     if let Some(cache) = cache {
         cache.keep_hashed(hashed);
+        cache.keep_body(cached);
     }
     Ok(WireBody {
         body: WireBytes::Whole(body),
