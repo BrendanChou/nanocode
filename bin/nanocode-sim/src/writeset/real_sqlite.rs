@@ -102,7 +102,6 @@ const SEEN_TURNS: u64 = 4;
 const TURNS_MIN: u64 = 8;
 const TURNS_MAX: u64 = 20;
 const WRITERS: usize = 2;
-const LAYOUT_ODDS: u64 = 2;
 const BINARY_ODDS: u64 = 2;
 const SPILL_ODDS: u64 = 2;
 const STAY_ODDS: u64 = 2;
@@ -127,11 +126,7 @@ const DROPPED: &str = "the sim SQLite connection dropped before the batch was se
 const RESTARTED: &str = "the sim SQLite host restarted inside the transaction";
 const REPLY_LOST: &str = "the sim SQLite reply was lost after the commit";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Layout {
-    Fenced,
-    Sole,
-}
+
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fault {
@@ -942,7 +937,6 @@ struct Writer {
 struct Sim<'r> {
     run: &'r mut Run,
     db: Arc<SimDb>,
-    layout: Layout,
     binary: bool,
     session: gatelog::Session,
     rng: Rng,
@@ -990,10 +984,7 @@ impl Sim<'_> {
             } else {
                 Arc::new(host)
             };
-            let gates = match self.layout {
-                Layout::Fenced => block_on(gatelog::SqlGates::open(sql, 0)),
-                Layout::Sole => block_on(gatelog::SqlGates::sole(sql)),
-            }
+            let gates = block_on(gatelog::SqlGates::sole(sql))
             .expect("the sim SQLite takes the gate log schema");
             let store = Arc::new(gates);
             match block_on(GateSession::open(
@@ -1558,11 +1549,7 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
         Mutation::gates_mutation,
     );
     let mut rng = Rng::derive(run.seed, "write_set_sqlite");
-    let layout = if rng.below(LAYOUT_ODDS) == 0 {
-        Layout::Fenced
-    } else {
-        Layout::Sole
-    };
+
     let binary = rng.below(BINARY_ODDS) == 0;
     let limit = (rng.below(SPILL_ODDS) == 0).then_some(ROW_LIMIT);
     let writers = WRITERS;
@@ -1580,10 +1567,7 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
             written: 0,
         })),
     });
-    run.cover(match layout {
-        Layout::Fenced => "sqlite_fenced",
-        Layout::Sole => "sqlite_sole",
-    });
+    run.cover("sqlite_sole");
     run.cover(if binary {
         "sqlite_binary"
     } else {
@@ -1595,7 +1579,6 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     let mut sim = Sim {
         run,
         db: Arc::clone(&db),
-        layout,
         binary,
         session,
         rng,

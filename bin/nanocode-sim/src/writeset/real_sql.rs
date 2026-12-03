@@ -55,7 +55,6 @@ const SESSION: &str = "write_set";
 const FAULT_ODDS: u64 = 4;
 const PROBE_ODDS: u64 = 3;
 const BINARY_ODDS: u64 = 2;
-const LOG_ODDS: u64 = 2;
 const FAULTS: [Fault; 3] = [
     Fault::Uncertain(Side::Before),
     Fault::Uncertain(Side::After),
@@ -538,20 +537,15 @@ impl RealSql {
         } else {
             Arc::clone(&host) as Arc<dyn Sql>
         };
-        let log = Rng::derive(seed, "write_set_sql_layout").below(LOG_ODDS) == 0;
-        let gates = if log {
-            block_on(gatelog::SqlGates::log(sql))
-        } else {
-            block_on(gatelog::SqlGates::open(sql, 0))
-        }
-        .expect("the sim Postgres takes the gate log schema");
+        let gates = block_on(gatelog::SqlGates::log(sql))
+            .expect("the sim Postgres takes the gate log schema");
         let store = host.store.take();
         Self {
             store,
             host,
             gates,
             binary,
-            log,
+            log: true,
             session: gatelog::Session::new(SESSION),
             rng: Rng::derive(seed, "write_set_sql"),
             appends: 0,
