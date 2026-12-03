@@ -55,6 +55,15 @@ To freeze a new version: record its first release where the family declares its 
 | `session_checkpoint` | `format` string `nanocode-session-checkpoint/1` | `crates/core/agent/src/session/contract.rs` |
 | `antigravity_state` | `format` string `antigravity.v1` or `antigravity.v2` (paged contents) | `crates/backends/antigravity/src/durability.rs`, `pages.rs` |
 
+## Migrate-only formats
+
+The only durability design is gatelog + gates on every backend. Older formats below are migrate-only: their writers and readers are removed, and only the one-shot migrator for each retains enough to read old data on first open.
+
+- **Partitioned PG gate layout** (`mws_head`, `mws_gate` partitioned by day, `mws_chunk` partitioned by day, `mws_template`; `gatelog` component): replaced by the append-only log layout (`SqlGates::log`: `mws_log`, `mws_log_base`, `mws_log_chunk`, `mws_log_owner`, `mws_log_template`; `gatelog_log 1`). The `gatelog` component's SQL schema stays frozen (its DDL remains in the migration so the partition-to-log migration can read old tables). The migration SQL in `log.rs` (`migrate_session`, `migrate_all`) reads old tables and copies rows to the log layout on first open. `PgLegacyMigrator` (in `gates::migrate`) converts sessions with only turn-log data (`nanocode_log`) to gatelog_log records.
+- **OneLog** (`crates/runtime/agent/src/one_log`; SQLite turn-log tables `nanocode_log`, `nanocode_checkpoint`, `state_rows`): the original Durable Object durability. Replaced by gatelog + sole writer (`SqlGates::sole`). The OneLog-to-gatelog migration in nanocode-ts (`migrate_onelog` in `wasm.rs`) reads old turn-log facts through `OneLog::over` and writes them as gatelog records through `gates::migrate::migrate_facts`, verified by read-back. OneLog read paths remain for this migration; its writer is not used for new sessions.
+
+The frozen gate log families are `gatelog 1`, `gatelog_log 1`, and `gatelog_shard 2`.
+
 ## Not frozen
 
 - Local stores: the JSONL session store (`crates/integrations/store-jsonl`: journal lines, `jsonl_archive`, indexes, summaries) and the local file turn log image (`nctlog01`). They keep their own readers but carry no 1.0 promise.
