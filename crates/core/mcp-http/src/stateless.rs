@@ -11,7 +11,7 @@ use nanocode_http::types::{
     header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE},
 };
 use nanocode_mcp::{
-    Implementation, Message, RequestId, RpcError,
+    Implementation, Message, RequestId, RpcError, ServerCapabilities,
     events::{
         ListEventsResult, PollEventsParams, PollEventsResult, StreamEventsParams,
         SubscribeEventsParams, SubscribeEventsResult, UnsubscribeEventsParams,
@@ -150,6 +150,16 @@ impl Stateless {
         })?;
         self.keep(endpoint, negotiated.0);
         Ok(negotiated)
+    }
+
+    pub async fn negotiate_capabilities(
+        &self,
+        endpoint: &str,
+        headers: &HeaderMap,
+    ) -> Result<(&'static str, Value, ServerCapabilities), StatelessError> {
+        let (version, info) = self.negotiate(endpoint, headers).await?;
+        let capabilities = ServerCapabilities::from_negotiated(&info);
+        Ok((version, info, capabilities))
     }
 
     pub async fn request(

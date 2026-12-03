@@ -20,10 +20,10 @@ use nanocode_mcp::{
     protocol::{EVENTS_ACTIVE, EVENTS_EVENT, FORBIDDEN, JsonObject, SUBSCRIPTION_ID_META_KEY},
 };
 use nanocode_mcp_events::{
-    ChannelSink, EventDriverConfig, McpDelivery, McpEventDriver, McpEventStream, McpFuture,
-    McpStateStore, McpTaskDriver, McpTaskStream, McpTransport, McpTransportError, MemoryMcpStore,
-    SqlMcpStore, StaticSecretResolver, SubscriptionSpec, SubscriptionStatus, TaskCallResult,
-    TaskDriverConfig, WebhookAck, delivery_to_wake,
+    ChannelSink, EventDriverConfig, McpDelivery, McpEventDriver, McpEventSink, McpEventStream,
+    McpFuture, McpStateStore, McpTaskDriver, McpTaskStream, McpTransport, McpTransportError,
+    MemoryMcpStore, NoopSink, SqlMcpStore, StaticSecretResolver, SubscriptionSpec,
+    SubscriptionStatus, TaskCallResult, TaskDriverConfig, WebhookAck, delivery_to_wake,
     sim::{self as mcp_sim, Mutation as McpEventsMutation},
 };
 use nanocode_sync::{Atom, block_on};
@@ -387,7 +387,7 @@ async fn simulate(seed: u64) -> Result<(u64, McpEventsStats), String> {
         seeds: 1,
         ..McpEventsStats::default()
     };
-    let use_sql = rng.draw() % 2 == 0;
+    let use_sql = rng.draw().is_multiple_of(2);
     let store: Arc<dyn McpStateStore> = if use_sql {
         let sqlite = Arc::new(SimSqlite::open().map_err(|error| error.to_string())?);
         let migrated = Migrated::migrate(
@@ -855,8 +855,17 @@ async fn check_webhook(
         webhook_signature: &dual_sig,
         subscription_id: &webhook_id,
     };
+    let wrong_server = driver
+        .ingest_webhook_for_server(Some("other-server"), &valid_headers, &event_body, now_secs)
+        .await
+        .map_err(|error| error.to_string())?;
+    if wrong_server != WebhookAck::UnknownSubscription {
+        return Err(format!(
+            "webhook accepted for mismatched server: {wrong_server:?}"
+        ));
+    }
     let accepted = driver
-        .ingest_webhook(&valid_headers, &event_body, now_secs)
+        .ingest_webhook_for_server(Some(SERVER), &valid_headers, &event_body, now_secs)
         .await
         .map_err(|error| error.to_string())?;
     if !matches!(accepted, WebhookAck::Accepted { .. }) {
@@ -1045,6 +1054,33 @@ async fn check_tasks(
             after_terminal.task.status()
         ));
     }
+    let task_events = store
+        .tail_events(0, 256)
+        .await
+        .map_err(|error| error.to_string())?;
+    let completed_event = task_events
+        .iter()
+        .rev()
+        .find(|row| row.subscription_key == "task:task-slow_tool")
+        .ok_or_else(|| "missing persisted task update event".to_owned())?;
+    if completed_event.payload["scope"] != "scope-1"
+        || completed_event.payload["toolName"] != "slow_tool"
+    {
+        return Err(format!(
+            "task event payload missing scope/toolName: {}",
+            completed_event.payload
+        ));
+    }
+    NoopSink
+        .emit(McpDelivery::TaskUpdated {
+            seq: Some(completed_event.seq),
+            scope: "scope-1".to_owned(),
+            call_id: "call-1".to_owned(),
+            server: SERVER.to_owned(),
+            task: finished.task.clone(),
+        })
+        .await
+        .map_err(|error| error.to_string())?;
     stats.tasks_completed += 1;
 
     let _ = driver

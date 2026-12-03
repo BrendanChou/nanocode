@@ -636,6 +636,9 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> McpStateStore for SqlMcpStore<H> {
 impl<H: Sql + Send + Sync + ?Sized + 'static> McpEventSink for SqlMcpStore<H> {
     fn emit<'a>(&'a self, delivery: McpDelivery) -> McpFuture<'a, Result<(), McpSinkError>> {
         Box::pin(async move {
+            if delivery.seq().is_some() {
+                return Ok(());
+            }
             let now_ms = unix_millis();
             let incoming = match delivery {
                 McpDelivery::Event {
@@ -688,22 +691,39 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> McpEventSink for SqlMcpStore<H> {
                     payload: serde_json::to_value(&error).unwrap_or(Value::Null),
                     cursor: None,
                 },
-                McpDelivery::TaskUpdated { server, task, .. } => IncomingEvent {
-                    kind: EventKind::TaskUpdated,
-                    subscription_key: format!("task:{}", task.task_id()),
-                    event_id: format!(
-                        "task:{}:{}:{}",
-                        task.task_id(),
-                        task.status().as_str(),
-                        task.meta().last_updated_at
-                    ),
+                McpDelivery::TaskUpdated {
+                    scope,
+                    call_id,
                     server,
-                    name: task.task_id().to_owned(),
-                    occurred_at_ms: now_ms,
-                    received_at_ms: now_ms,
-                    payload: serde_json::to_value(&task).unwrap_or(Value::Null),
-                    cursor: None,
-                },
+                    task,
+                    ..
+                } => {
+                    let mut payload = serde_json::to_value(&task).unwrap_or(Value::Null);
+                    if let Some(object) = payload.as_object_mut() {
+                        object
+                            .entry("scope".to_owned())
+                            .or_insert_with(|| Value::String(scope));
+                        object
+                            .entry("callId".to_owned())
+                            .or_insert_with(|| Value::String(call_id));
+                    }
+                    IncomingEvent {
+                        kind: EventKind::TaskUpdated,
+                        subscription_key: format!("task:{}", task.task_id()),
+                        event_id: format!(
+                            "task:{}:{}:{}",
+                            task.task_id(),
+                            task.status().as_str(),
+                            task.meta().last_updated_at
+                        ),
+                        server,
+                        name: task.task_id().to_owned(),
+                        occurred_at_ms: now_ms,
+                        received_at_ms: now_ms,
+                        payload,
+                        cursor: None,
+                    }
+                }
             };
             self.record_event_if_new(&incoming)
                 .await

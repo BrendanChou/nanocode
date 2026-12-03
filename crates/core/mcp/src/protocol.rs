@@ -112,6 +112,14 @@ pub struct ServerCapabilities {
 
 impl ServerCapabilities {
     #[must_use]
+    pub fn from_negotiated(info: &Value) -> Self {
+        info.get("capabilities")
+            .cloned()
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default()
+    }
+
+    #[must_use]
     pub const fn supports_tools(&self) -> bool {
         self.tools.is_some()
     }

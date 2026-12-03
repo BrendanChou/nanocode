@@ -286,7 +286,7 @@ impl McpTaskDriver {
             record.task.status().as_str(),
             record.task.meta().last_updated_at
         );
-        let payload = serde_json::to_value(&record.task).unwrap_or(Value::Null);
+        let payload = task_event_payload(record);
         let incoming = IncomingEvent {
             kind: EventKind::TaskUpdated,
             subscription_key: format!("task:{}", record.task_id),
@@ -725,6 +725,17 @@ impl McpEventDriver {
         body: &[u8],
         now_secs: i64,
     ) -> Result<WebhookAck, DriverError> {
+        self.ingest_webhook_for_server(None, headers, body, now_secs)
+            .await
+    }
+
+    pub async fn ingest_webhook_for_server(
+        &self,
+        expected_server: Option<&str>,
+        headers: &WebhookHeaders<'_>,
+        body: &[u8],
+        now_secs: i64,
+    ) -> Result<WebhookAck, DriverError> {
         let resolver = self.secrets.as_ref().ok_or_else(|| {
             DriverError::InvalidSpec("webhook ingestion requires WebhookSecretResolver".to_owned())
         })?;
@@ -732,6 +743,11 @@ impl McpEventDriver {
             .store
             .get_subscription_by_webhook_id(headers.subscription_id)
             .await?;
+        if let (Some(expected), Some(sub)) = (expected_server, subscription.as_ref())
+            && sub.server != expected
+        {
+            return Ok(WebhookAck::UnknownSubscription);
+        }
         let secret_values = match &subscription {
             Some(sub) => match sub.secret_ref.as_deref() {
                 Some(secret_ref) => resolver.secrets_for(secret_ref).await?,
@@ -969,6 +985,22 @@ fn parse_unverified_for_sim(body: &[u8]) -> Result<WebhookBody, DriverError> {
         }),
         Some(other) => Err(DriverError::InvalidSpec(format!("unknown type {other}"))),
     }
+}
+
+pub fn task_event_payload(record: &TaskRecord) -> Value {
+    let mut payload = serde_json::to_value(&record.task).unwrap_or(Value::Null);
+    if let Some(object) = payload.as_object_mut() {
+        object
+            .entry("scope".to_owned())
+            .or_insert_with(|| Value::String(record.scope.clone()));
+        object
+            .entry("callId".to_owned())
+            .or_insert_with(|| Value::String(record.call_id.clone()));
+        object
+            .entry("toolName".to_owned())
+            .or_insert_with(|| Value::String(record.tool_name.clone()));
+    }
+    payload
 }
 
 pub fn parse_iso8601_millis(text: &str) -> Option<u64> {

@@ -186,6 +186,18 @@ pub enum McpDelivery {
     },
 }
 
+impl McpDelivery {
+    #[must_use]
+    pub const fn seq(&self) -> Option<u64> {
+        match self {
+            Self::Event { seq, .. }
+            | Self::Gap { seq, .. }
+            | Self::Terminated { seq, .. }
+            | Self::TaskUpdated { seq, .. } => *seq,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum TaskCallResult {
     Completed(CallToolResult),

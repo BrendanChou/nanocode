@@ -293,6 +293,14 @@ impl McpStateStore for MemoryMcpStore {
     }
 }
 
+pub struct NoopSink;
+
+impl McpEventSink for NoopSink {
+    fn emit<'a>(&'a self, _delivery: McpDelivery) -> McpFuture<'a, Result<(), McpSinkError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
 pub struct ChannelSink {
     sender: mpsc::Sender<McpDelivery>,
 }

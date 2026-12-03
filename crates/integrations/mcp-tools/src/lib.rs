@@ -1183,7 +1183,7 @@ async fn emit_task_event(
     record: &TaskRecord,
     now_ms: u64,
 ) {
-    let payload = serde_json::to_value(&record.task).unwrap_or(Value::Null);
+    let payload = nanocode_mcp_events::task_event_payload(record);
     let incoming = IncomingEvent {
         kind: EventKind::TaskUpdated,
         subscription_key: format!("task:{}", record.task_id),
