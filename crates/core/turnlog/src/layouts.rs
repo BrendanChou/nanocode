@@ -185,6 +185,9 @@ impl Formats {
         let Ok(layout) = Self::layout(layout) else {
             return false;
         };
+        if crate::sim::withheld(layout) {
+            return false;
+        }
         crate::sim::released(layout)
             || layout.release() == Release::Unreleased
             || layout.default_written() == Written::Written

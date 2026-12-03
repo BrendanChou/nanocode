@@ -133,6 +133,7 @@ thread_local! {
     static RESPONDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static REFERRING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BLOB_RUNS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BLOB_RUNS_WITHHELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static INTERIOR_PAGES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static FETCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static BLOBS_RESCANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -387,6 +388,16 @@ pub fn release_model_out_refs(released: bool) {
         released,
         "a seed's thread holds the model output references it released"
     );
+}
+
+/// Writes the base index instead of blob runs on this thread even where blob_runs is written by
+/// default, for a case that exercises plain index runs.
+pub fn withhold_blob_runs(withheld: bool) {
+    BLOB_RUNS_WITHHELD.set(withheld);
+}
+
+pub(crate) fn withheld(layout: crate::Layout) -> bool {
+    layout == crate::Layout::BlobRuns && BLOB_RUNS_WITHHELD.get()
 }
 
 pub fn release_blob_runs(released: bool) {
