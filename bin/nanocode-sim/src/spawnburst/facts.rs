@@ -1,7 +1,4 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 
 use nanocode_backend_codex::durability::{CodexDecision, CodexFacts};
 use nanocode_durability_core::{
@@ -16,8 +13,6 @@ use super::host::FaultHost;
 pub(super) struct Replayed {
     pub(super) scans: u64,
     pub(super) held_ms: u64,
-    pub(super) facts: u64,
-    pub(super) opening: bool,
 }
 
 pub(super) type Replays = Arc<Atom<Vec<Replayed>>>;
@@ -25,7 +20,6 @@ pub(super) type Replays = Arc<Atom<Vec<Replayed>>>;
 struct Watched {
     log: Arc<dyn FactLog>,
     scope: String,
-    opened: AtomicBool,
     host: Arc<FaultHost>,
     replays: Replays,
 }
@@ -38,18 +32,16 @@ impl Watched {
         let scans = self.host.scans_of(&self.scope);
         let started = nanocode_platform::now();
         let replayed = replay.await?;
-        self.record(scans, started, replayed.facts.len() as u64);
+        self.record(scans, started);
         Ok(replayed)
     }
 
-    fn record(&self, scans: u64, started: nanocode_platform::Instant, facts: u64) {
+    fn record(&self, scans: u64, started: nanocode_platform::Instant) {
         let held = nanocode_platform::now().saturating_duration_since(started);
         let record = Replayed {
             scans: self.host.scans_of(&self.scope) - scans,
             held_ms: u64::try_from(held.as_millis())
                 .expect("a virtual replay fits in u64 milliseconds"),
-            facts,
-            opening: !self.opened.swap(true, Ordering::Relaxed),
         };
         self.replays.update(|replays| replays.push(record));
     }
@@ -58,12 +50,7 @@ impl Watched {
         let scans = self.host.scans_of(&self.scope);
         let started = nanocode_platform::now();
         let opened = self.log.opening(family, format).await?;
-        let facts = match &opened {
-            Opening::Replayed { replay, .. } | Opening::Indexed { replay, .. } => {
-                replay.facts.len() as u64
-            }
-        };
-        self.record(scans, started, facts);
+        self.record(scans, started);
         Ok(opened)
     }
 }
@@ -131,7 +118,6 @@ pub(super) async fn opened(
     let watched = Watched {
         log,
         scope,
-        opened: AtomicBool::new(false),
         host: Arc::clone(host),
         replays: Arc::clone(replays),
     };

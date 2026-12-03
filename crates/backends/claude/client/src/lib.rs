@@ -16,6 +16,7 @@ use nanocode_agent_types::{ClaudeTokens, EstimatedUsdCost, UsdAmount};
 use nanocode_sync::{Stream, StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 mod admission;
 mod auth;
@@ -293,6 +294,89 @@ pub enum Role {
     System,
 }
 
+/// Tool input JSON kept as raw bytes: serializes without a parsed-tree peak.
+/// Wire-identical to serde_json::Value for JSON objects.
+#[derive(Debug)]
+pub struct RawInput(Box<RawValue>);
+
+impl RawInput {
+    pub fn get(&self) -> &str {
+        self.0.get()
+    }
+
+    pub fn to_value(&self) -> Value {
+        serde_json::from_str(self.0.get()).unwrap_or(Value::Null)
+    }
+
+    pub fn from_value(v: &Value) -> Self {
+        Self(serde_json::value::to_raw_value(v).expect("a Value serializes to JSON"))
+    }
+
+    pub fn from_string(s: String) -> Result<Self, serde_json::Error> {
+        RawValue::from_string(s).map(Self)
+    }
+
+    pub fn empty_object() -> Self {
+        Self(RawValue::from_string("{}".to_owned()).expect("valid JSON"))
+    }
+
+    pub fn is_object(&self) -> bool {
+        self.0.get().as_bytes().first() == Some(&b'{')
+    }
+}
+
+impl Clone for RawInput {
+    fn clone(&self) -> Self {
+        Self(RawValue::from_string(self.0.get().to_owned()).expect("a RawInput holds valid JSON"))
+    }
+}
+
+impl PartialEq for RawInput {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.get() == other.0.get()
+    }
+}
+
+impl Default for RawInput {
+    fn default() -> Self {
+        Self::empty_object()
+    }
+}
+
+impl std::fmt::Display for RawInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.get())
+    }
+}
+
+impl Serialize for RawInput {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RawInput {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Value::deserialize(deserializer).map(|v| Self::from_value(&v))
+    }
+}
+
+impl From<Value> for RawInput {
+    fn from(v: Value) -> Self {
+        Self::from_value(&v)
+    }
+}
+
+impl From<Box<RawValue>> for RawInput {
+    fn from(raw: Box<RawValue>) -> Self {
+        Self(raw)
+    }
+}
+
+fn empty_raw_input() -> RawInput {
+    RawInput::empty_object()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[cfg_attr(not(target_family = "wasm"), derive(Deserialize))]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -315,15 +399,15 @@ pub enum ContentBlock {
     ToolUse {
         id: String,
         name: String,
-        input: Value,
+        input: RawInput,
         #[serde(flatten)]
         extra: BTreeMap<String, Value>,
     },
     ServerToolUse {
         id: String,
         name: String,
-        #[serde(default = "empty_object")]
-        input: Value,
+        #[serde(default = "empty_raw_input")]
+        input: RawInput,
         #[serde(flatten)]
         extra: BTreeMap<String, Value>,
     },
@@ -367,8 +451,8 @@ pub enum ContentBlock {
         id: String,
         name: String,
         server_name: String,
-        #[serde(default = "empty_object")]
-        input: Value,
+        #[serde(default = "empty_raw_input")]
+        input: RawInput,
         #[serde(flatten)]
         extra: BTreeMap<String, Value>,
     },
@@ -544,13 +628,13 @@ impl ContentBlock {
             "tool_use" => Self::ToolUse {
                 id: fields.string("id")?,
                 name: fields.string("name")?,
-                input: fields.value("input")?,
+                input: RawInput::from_value(&fields.value("input")?),
                 extra: fields.extra(),
             },
             "server_tool_use" => Self::ServerToolUse {
                 id: fields.string("id")?,
                 name: fields.string("name")?,
-                input: fields.object("input"),
+                input: RawInput::from_value(&fields.object("input")),
                 extra: fields.extra(),
             },
             "web_search_tool_result" => Self::WebSearchToolResult {
@@ -587,7 +671,7 @@ impl ContentBlock {
                 id: fields.string("id")?,
                 name: fields.string("name")?,
                 server_name: fields.string("server_name")?,
-                input: fields.object("input"),
+                input: RawInput::from_value(&fields.object("input")),
                 extra: fields.extra(),
             },
             "mcp_tool_result" => Self::McpToolResult {
@@ -641,6 +725,7 @@ impl ContentBlock {
     }
 }
 
+#[cfg(target_family = "wasm")]
 fn empty_object() -> Value {
     serde_json::json!({})
 }
@@ -661,7 +746,7 @@ impl ContentBlock {
         Self::ToolUse {
             id: id.into(),
             name: name.into(),
-            input,
+            input: RawInput::from_value(&input),
             extra: BTreeMap::new(),
         }
     }
@@ -2881,7 +2966,11 @@ impl ClaudeClient {
                     }
                 }
             }
-            let body = wire.request_body();
+            let body = if self.root.is_some() || self.gzip_request_body(wire.sent_len()) {
+                wire.contiguous_request_body()
+            } else {
+                wire.request_body()
+            };
             let adopted = if hedge || retried || !wire.streaming {
                 None
             } else {
@@ -3405,21 +3494,105 @@ pub struct PreparedWire {
 #[derive(Clone, Debug)]
 enum WireBytes {
     Whole(Arc<String>),
+    Joined(Arc<Joined>),
     Plan(Arc<wire_plan::Plan>),
+}
+
+#[derive(Debug)]
+struct Joined {
+    head: String,
+    messages: Arc<String>,
+    tail: String,
+    whole: std::sync::OnceLock<String>,
+}
+
+impl Joined {
+    fn len(&self) -> usize {
+        self.head.len() + self.messages.len() + self.tail.len()
+    }
+
+    fn slice(&self, range: std::ops::Range<usize>) -> &str {
+        let messages = self.head.len();
+        let tail = messages + self.messages.len();
+        if range.end <= messages {
+            return &self.head[range];
+        }
+        if range.start >= messages && range.end <= tail {
+            return &self.messages[range.start - messages..range.end - messages];
+        }
+        assert!(
+            range.start >= tail,
+            "a joined body's spans stay inside its parts"
+        );
+        &self.tail[range.start - tail..range.end - tail]
+    }
+}
+
+struct JoinedPart(Arc<Joined>, usize);
+
+impl AsRef<[u8]> for JoinedPart {
+    fn as_ref(&self) -> &[u8] {
+        match self.1 {
+            0 => self.0.head.as_bytes(),
+            1 => self.0.messages.as_bytes(),
+            _ => self.0.tail.as_bytes(),
+        }
+    }
+}
+
+struct JoinedWhole(Arc<Joined>);
+
+impl AsRef<[u8]> for JoinedWhole {
+    fn as_ref(&self) -> &[u8] {
+        WireBytes::joined_whole(&self.0).as_bytes()
+    }
+}
+
+struct JoinedSource(Arc<Joined>);
+
+impl transport::layer::BodySource for JoinedSource {
+    fn length(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn open(&self) -> transport::layer::BodyChunks {
+        let parts = (0..3)
+            .map(|part| nanocode_bytes::Bytes::from_owner(JoinedPart(Arc::clone(&self.0), part)))
+            .filter(|part| !part.is_empty())
+            .map(Ok)
+            .collect::<Vec<_>>();
+        Box::pin(stream::iter(parts))
+    }
 }
 
 impl WireBytes {
     fn len(&self) -> usize {
         match self {
             Self::Whole(body) => body.len(),
+            Self::Joined(joined) => joined.len(),
             Self::Plan(plan) => plan.length(),
         }
+    }
+
+    fn joined_whole(joined: &Joined) -> &str {
+        joined
+            .whole
+            .get_or_init(|| [joined.head.as_str(), &joined.messages, &joined.tail].concat())
     }
 
     fn whole(&self) -> &str {
         match self {
             Self::Whole(body) => body,
+            Self::Joined(joined) => Self::joined_whole(joined),
             Self::Plan(plan) => plan.whole(),
+        }
+    }
+
+    fn slice(&self, range: std::ops::Range<usize>) -> &str {
+        match self {
+            Self::Whole(body) => &body[range],
+            Self::Joined(joined) => joined.slice(range),
+            Self::Plan(plan) => &plan.whole()[range],
         }
     }
 }
@@ -3489,10 +3662,19 @@ impl PreparedWire {
         self.thread.as_ref().unwrap_or(&self.body).whole()
     }
 
+    fn sent_len(&self) -> usize {
+        self.thread.as_ref().unwrap_or(&self.body).len()
+    }
+
     #[must_use]
     pub fn request_body(&self) -> transport::layer::RequestBody {
         let body = match self.thread.as_ref().unwrap_or(&self.body) {
             WireBytes::Whole(body) => Arc::clone(body),
+            WireBytes::Joined(joined) => {
+                return transport::layer::RequestBody::shared(Arc::new(JoinedSource(Arc::clone(
+                    joined,
+                ))));
+            }
             WireBytes::Plan(plan) => {
                 return transport::layer::RequestBody::shared(Arc::new(wire_plan::Source::from(
                     Arc::clone(plan),
@@ -3502,10 +3684,19 @@ impl PreparedWire {
         nanocode_bytes::Bytes::from_owner(SharedBody(body)).into()
     }
 
+    fn contiguous_request_body(&self) -> transport::layer::RequestBody {
+        match self.thread.as_ref().unwrap_or(&self.body) {
+            WireBytes::Joined(joined) => {
+                nanocode_bytes::Bytes::from_owner(JoinedWhole(Arc::clone(joined))).into()
+            }
+            _ => self.request_body(),
+        }
+    }
+
     fn pieces(&self) -> Box<dyn Iterator<Item = (&str, wire_plan::Kind)> + '_> {
         let body = match &self.body {
             WireBytes::Plan(plan) => return Box::new(plan.pieces()),
-            WireBytes::Whole(body) => body.as_str(),
+            body => body,
         };
         let mut cuts = vec![(self.messages.clone(), wire_plan::Kind::Message)];
         cuts.extend(
@@ -3523,11 +3714,11 @@ impl PreparedWire {
         let mut from = 0;
         for (range, kind) in cuts {
             assert!(from <= range.start, "a body's spans do not overlap");
-            pieces.push((&body[from..range.start], wire_plan::Kind::Literal));
+            pieces.push((body.slice(from..range.start), wire_plan::Kind::Literal));
             from = range.end;
-            pieces.push((&body[range], kind));
+            pieces.push((body.slice(range), kind));
         }
-        pieces.push((&body[from..], wire_plan::Kind::Literal));
+        pieces.push((body.slice(from..body.len()), wire_plan::Kind::Literal));
         assert_eq!(
             pieces.iter().map(|(piece, _)| piece.len()).sum::<usize>(),
             body.len(),
@@ -3945,14 +4136,14 @@ fn api_body<M: WireMessage>(
         cached.append(&json, message.wire_id());
     }
     let tail_len = tail.iter().map(|part| part.len()).sum::<usize>() + "],".len();
-    let mut body = String::with_capacity(start + cached.buffer().len() + tail_len);
-    opening.iter().for_each(|part| body.push_str(part));
-    body.push_str(OPEN);
-    body.push_str(cached.buffer());
-    let end = body.len();
-    body.push_str("],");
-    let at = body.len() + tail[..4].iter().map(|part| part.len()).sum::<usize>();
-    tail.iter().for_each(|part| body.push_str(part));
+    let mut head = String::with_capacity(start);
+    opening.iter().for_each(|part| head.push_str(part));
+    head.push_str(OPEN);
+    let end = start + cached.buffer().len();
+    let mut closing = String::with_capacity(tail_len);
+    closing.push_str("],");
+    let at = end + closing.len() + tail[..4].iter().map(|part| part.len()).sum::<usize>();
+    tail.iter().for_each(|part| closing.push_str(part));
     let system = system_raw.map(|raw| {
         let at = fields.len() + SYSTEM.len();
         Encoding {
@@ -3965,13 +4156,25 @@ fn api_body<M: WireMessage>(
         digest: cached_tools.as_ref().map(|encoded| encoded.digest),
     });
     let conversation = (hashed.read.finalize(), hashed.sent.finalize());
-    let body = Arc::new(body);
-    if let Some(cache) = cache {
-        cache.keep_hashed(hashed);
-        cache.keep_body(cached);
-    }
+    let body = match cache {
+        Some(cache) => {
+            let body = WireBytes::Joined(Arc::new(Joined {
+                head,
+                messages: Arc::clone(cached.buffer()),
+                tail: closing,
+                whole: std::sync::OnceLock::new(),
+            }));
+            cache.keep_hashed(hashed);
+            cache.keep_body(cached);
+            body
+        }
+        None => WireBytes::Whole(Arc::new(
+            [head.as_str(), cached.buffer(), &closing].concat(),
+        )),
+    };
+    assert_eq!(body.len(), end + tail_len, "a body has its parts' length");
     Ok(WireBody {
-        body: WireBytes::Whole(body),
+        body,
         messages: start..end,
         system,
         tools,
@@ -4300,7 +4503,7 @@ enum BlockAccumulator {
     ToolUse {
         id: String,
         name: String,
-        initial: Value,
+        initial: RawInput,
         fragments: String,
         extra: BTreeMap<String, Value>,
     },
@@ -4312,7 +4515,7 @@ enum BlockAccumulator {
     ServerToolUse {
         id: String,
         name: String,
-        initial: Value,
+        initial: RawInput,
         fragments: String,
         extra: BTreeMap<String, Value>,
     },
@@ -4320,7 +4523,7 @@ enum BlockAccumulator {
         id: String,
         name: String,
         server_name: String,
-        initial: Value,
+        initial: RawInput,
         fragments: String,
         extra: BTreeMap<String, Value>,
     },
@@ -4412,14 +4615,13 @@ impl BlockAccumulator {
             | Self::McpToolUse { fragments, .. }
                 if !fragments.is_empty() =>
             {
-                match serde_json::from_str::<Value>(fragments) {
-                    Ok(input) if input.is_object() => input,
+                match RawValue::from_string(fragments.clone()) {
+                    Ok(raw) if raw.get().as_bytes().first() == Some(&b'{') => RawInput(raw),
                     _ => return self,
                 }
             }
             _ => return self,
         };
-        assert!(input.is_object(), "a parsed tool input is an object");
         Self::Other(match self {
             Self::ToolUse {
                 id, name, extra, ..
@@ -4465,27 +4667,27 @@ impl BlockAccumulator {
                 extra,
             } => {
                 let input = if fragments.is_empty() {
-                    Ok(initial)
+                    initial
                 } else {
-                    serde_json::from_str::<Value>(&fragments)
-                };
-                let input = match input {
-                    Ok(input) if input.is_object() => input,
-                    Err(_) => {
-                        let mut units = 0;
-                        let raw: String = fragments
-                            .chars()
-                            .take_while(|c| {
-                                units += c.len_utf16();
-                                units <= 2048
-                            })
-                            .collect();
-                        serde_json::json!({"__unparsedToolInput": {"raw": raw, "len": fragments.encode_utf16().count()}})
-                    }
-                    _ => {
-                        return Err(ClaudeError::Protocol(
-                            "tool input must be a JSON object".into(),
-                        ));
+                    match RawValue::from_string(fragments.clone()) {
+                        Ok(raw) if raw.get().as_bytes().first() == Some(&b'{') => RawInput(raw),
+                        Ok(_) => {
+                            return Err(ClaudeError::Protocol(
+                                "tool input must be a JSON object".into(),
+                            ));
+                        }
+                        Err(_) => {
+                            let mut units = 0;
+                            let raw: String = fragments
+                                .chars()
+                                .take_while(|c| {
+                                    units += c.len_utf16();
+                                    units <= 2048
+                                })
+                                .collect();
+                            let unparsed = serde_json::json!({"__unparsedToolInput": {"raw": raw, "len": fragments.encode_utf16().count()}});
+                            RawInput::from_value(&unparsed)
+                        }
                     }
                 };
                 ContentBlock::ToolUse {
@@ -4505,13 +4707,14 @@ impl BlockAccumulator {
                 let input = if fragments.is_empty() {
                     initial
                 } else {
-                    serde_json::from_str(&fragments)?
+                    let raw = RawValue::from_string(fragments)?;
+                    if raw.get().as_bytes().first() != Some(&b'{') {
+                        return Err(ClaudeError::Protocol(
+                            "server tool input must be a JSON object".into(),
+                        ));
+                    }
+                    RawInput(raw)
                 };
-                if !input.is_object() {
-                    return Err(ClaudeError::Protocol(
-                        "server tool input must be a JSON object".into(),
-                    ));
-                }
                 ContentBlock::ServerToolUse {
                     id,
                     name,
@@ -4539,13 +4742,14 @@ impl BlockAccumulator {
                 let input = if fragments.is_empty() {
                     initial
                 } else {
-                    serde_json::from_str(&fragments)?
+                    let raw = RawValue::from_string(fragments)?;
+                    if raw.get().as_bytes().first() != Some(&b'{') {
+                        return Err(ClaudeError::Protocol(
+                            "MCP tool input must be a JSON object".into(),
+                        ));
+                    }
+                    RawInput(raw)
                 };
-                if !input.is_object() {
-                    return Err(ClaudeError::Protocol(
-                        "MCP tool input must be a JSON object".into(),
-                    ));
-                }
                 ContentBlock::McpToolUse {
                     id,
                     name,

@@ -1,9 +1,11 @@
+pub mod cells;
 mod compact;
 mod effects;
 mod extract;
 mod facts;
 mod input;
 mod kept;
+#[cfg(not(nanocode_gates_only))]
 pub mod migrate;
 mod open;
 mod roots;

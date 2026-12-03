@@ -6,7 +6,6 @@ use memchr::memmem::Finder;
 use nanocode_durability::EncodedPayload;
 use nanocode_sync::SwapOption;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::Value;
 use std::{
     collections::HashSet,
     ops::{Deref, DerefMut},
@@ -16,8 +15,20 @@ use std::{
     },
 };
 
-#[derive(Clone)]
 pub(super) struct HistoryMessage(Arc<Entry>, u64);
+
+impl Clone for HistoryMessage {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0), self.1)
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        if !Arc::ptr_eq(&self.0, &source.0) {
+            self.0 = Arc::clone(&source.0);
+        }
+        self.1 = source.1;
+    }
+}
 
 static WIRE_IDS: AtomicU64 = AtomicU64::new(0);
 
@@ -118,8 +129,54 @@ fn found(finders: &[Finder<'static>; WORDS.len()], json: &str) -> u32 {
     words
 }
 
+pub(crate) fn json_words(json: &str) -> u32 {
+    escaped_words(json) | WORDS_KNOWN
+}
+
 fn escaped_words(json: &str) -> u32 {
     found(&ESCAPED_FINDERS, json)
+}
+
+const ALL_WORDS: u32 = (1 << WORDS.len()) - 1;
+
+pub(super) fn word_bits(words: &[&str]) -> u32 {
+    let bits = words.iter().fold(0, |bits, word| {
+        let at = word_at(word).expect("a summarized word is one of the indexed words");
+        bits | 1 << at
+    });
+    assert_ne!(bits, 0, "a summary query names a word");
+    bits
+}
+
+#[derive(Default)]
+pub(super) struct Words {
+    ids: Vec<u64>,
+    seen: Vec<u32>,
+}
+
+impl Words {
+    pub(super) fn mentioned(&mut self, messages: &[HistoryMessage]) -> u32 {
+        let known = self
+            .ids
+            .iter()
+            .zip(messages)
+            .take_while(|(id, message)| **id == message.1)
+            .count();
+        self.ids.truncate(known);
+        self.seen.truncate(known);
+        let mut seen = self.seen.last().copied().unwrap_or(0);
+        let unread = known > 0 && crate::sim::mutated(crate::sim::Mutation::WordSummaryTailUnread);
+        for message in &messages[known..] {
+            if !unread {
+                seen |= message.word_mask();
+            }
+            self.ids.push(message.1);
+            self.seen.push(seen);
+        }
+        assert_eq!(self.ids.len(), messages.len());
+        assert_eq!(self.seen.len(), self.ids.len());
+        seen
+    }
 }
 
 fn words(json: &str) -> u16 {
@@ -632,6 +689,15 @@ impl HistoryMessage {
         self.0.output.as_ref()
     }
 
+    fn word_mask(&self) -> u32 {
+        let words = self.0.words().map_or(ALL_WORDS, |words| words & ALL_WORDS);
+        if self.has_cleared_bit() {
+            words | 1 << NOTICE_AT
+        } else {
+            words
+        }
+    }
+
     pub(super) fn mentions(&self, text: &str) -> bool {
         if let Some(at) = word_at(text) {
             if at == NOTICE_AT {
@@ -714,6 +780,10 @@ impl HistoryMessage {
 
     pub(super) fn cleared(&self) -> Self {
         Self(Arc::clone(&self.0), self.1 | CLEARED_WIRE)
+    }
+
+    pub(super) const fn clear_wire(&mut self) {
+        self.1 |= CLEARED_WIRE;
     }
 
     fn cleared_form(&self) -> Option<Arc<ClearedForm>> {
@@ -853,10 +923,13 @@ impl HistoryMessage {
     }
 
     pub(super) fn committed(&self) {
-        if self.has_cleared_bit() || self.0.content().is_none() {
+        if self.0.content().is_none() {
             return;
         }
         self.0.typed.store(None);
+        if self.has_cleared_bit() {
+            return;
+        }
         let flags = self.0.flags.fetch_or(STORED, Ordering::AcqRel);
         if flags & WIRE_CLEARED != 0 {
             self.0.page();
@@ -903,8 +976,17 @@ impl HistoryMessage {
         self.0.swap_stored(&content, stored);
     }
 
-    pub(super) fn hold_indexed(&self) {
-        if self.has_cleared_bit() || self.0.flags.load(Ordering::Acquire) & HOLD_SETTLED != 0 {
+    pub(super) fn hold_indexed(&self) -> bool {
+        self.hold();
+        self.held()
+    }
+
+    fn held(&self) -> bool {
+        self.has_cleared_bit() || self.0.flags.load(Ordering::Acquire) & HOLD_SETTLED != 0
+    }
+
+    fn hold(&self) {
+        if self.held() {
             return;
         }
         let Some(content) = self.0.content() else {
@@ -1091,7 +1173,7 @@ impl HistoryMessage {
 /// A tool call's input: its value, and its bytes within the response record when the response
 /// has one, which its event and handler share instead of a second encoding.
 pub(super) struct ToolInput {
-    pub(super) value: Value,
+    pub(super) value: crate::RawInput,
     pub(super) recorded: Option<nanocode_sync::SharedStr>,
 }
 
@@ -1144,7 +1226,7 @@ pub(super) fn restore_inputs(
     });
     for (index, (input, recorded)) in uses.zip(recorded).enumerate() {
         if let Some(recorded) = recorded {
-            *input = serde_json::from_str(&recorded)?;
+            *input = crate::RawInput::from_string(recorded.to_string())?;
             continue;
         }
         if whole.is_none() {
@@ -1237,6 +1319,16 @@ fn recorded_inputs(
             }))
         })
         .collect()
+}
+
+impl HistoryMessage {
+    pub(super) fn with_words(self, words: Option<u32>) -> Self {
+        if let Some(words) = words {
+            assert_ne!(words & WORDS_KNOWN, 0, "seeded words are known");
+            self.0.marks.fetch_or(words, Ordering::AcqRel);
+        }
+        self
+    }
 }
 
 impl From<Message> for HistoryMessage {

@@ -1,7 +1,5 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use serde_json::value::RawValue;
-
 use crate::rng::Rng;
 
 const UNFORCED: u8 = 0;
@@ -65,32 +63,5 @@ impl Wiring {
 
     pub(crate) fn flag() -> String {
         Self::forced().map_or_else(String::new, |wiring| format!(" --wiring {}", wiring.name()))
-    }
-}
-
-pub(crate) fn recorded<'a>(
-    mut hosts: impl Iterator<Item = (&'a str, &'a RawValue)>,
-    scope: &str,
-) -> bool {
-    assert!(!scope.is_empty(), "a child scope has a name");
-    hosts.any(|(_, value)| {
-        serde_json::from_str::<String>(value.get()).is_ok_and(|named| named == scope)
-    })
-}
-
-pub(crate) fn misplaced(
-    state: &str,
-    scope: &str,
-    recorded: bool,
-    own_rows: usize,
-) -> Option<String> {
-    match (recorded, own_rows) {
-        (true, 0) => Some(format!(
-            "child {state} is recorded in its own scope {scope}, which holds no rows: its state stayed on the parent"
-        )),
-        (false, rows) if rows > 0 => Some(format!(
-            "child {state} holds {rows} rows in its own scope {scope} with no record on the parent"
-        )),
-        _ => None,
     }
 }

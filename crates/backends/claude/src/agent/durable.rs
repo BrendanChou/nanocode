@@ -17,6 +17,7 @@ impl ClaudeBuilder {
     ) -> Result<Self> {
         let crate::durability::Restored {
             mut messages,
+            mut words,
             round,
             previous_message_id,
             container,
@@ -33,6 +34,7 @@ impl ClaudeBuilder {
         let summary = match summary {
             Some(summary) => {
                 messages.remove(0);
+                words.remove(0);
                 summary
             }
             None => String::new(),
@@ -96,7 +98,11 @@ impl ClaudeBuilder {
         }
         let snapshot = Snapshot {
             conversation: Conversation {
-                messages: messages.into_iter().map(HistoryMessage::from).collect(),
+                messages: messages
+                    .into_iter()
+                    .zip(words.into_iter().chain(std::iter::repeat(None)))
+                    .map(|(message, words)| HistoryMessage::from(message).with_words(words))
+                    .collect(),
                 auto_compaction_suppressed: !summary.is_empty(),
                 summary,
                 previous_message_id,
@@ -1066,7 +1072,7 @@ impl State {
             let state = self.shared();
             let operation = operation.to_owned();
             let loaded = self
-                .session
+                .session()
                 .persist(move || {
                     Box::pin(async move { state.load(operation, developer_notice_ids).await })
                 })
@@ -1246,7 +1252,7 @@ impl State {
 
     pub(super) fn retain_pending(&self, cursor: &mut Cursor, pending: &[HistoryMessage]) {
         if self.persists(cursor) {
-            cursor.pending = pending.to_vec();
+            pending.clone_into(&mut cursor.pending);
         }
     }
     pub(super) async fn defer_cursor(
@@ -1262,11 +1268,27 @@ impl State {
         }
 
         if self.persists(cursor) && !self.journals_continuation() {
-            let mut snapshot = self.snapshot(conversation).await?;
+            let committed = std::mem::take(&mut conversation.messages);
+            let snapshot = self.snapshot(conversation).await;
+            conversation.messages = committed;
+            let mut snapshot = snapshot?;
             snapshot.context = None;
-            let mut held = cursor.clone();
-            held.snapshot = snapshot;
             if !crate::sim::mutated(crate::sim::Mutation::RetryReadmits) {
+                let (mut messages, mut pending) = self.held.take().map_or_else(
+                    || (self.spare_history(), self.spare_history()),
+                    |held| (held.snapshot.conversation.messages, held.pending),
+                );
+                conversation.messages.clone_into(&mut messages);
+                snapshot.conversation.messages = messages;
+                let kept_snapshot = std::mem::take(&mut cursor.snapshot);
+                let kept_pending = std::mem::take(&mut cursor.pending);
+                let mut held = cursor.clone();
+                cursor.snapshot = kept_snapshot;
+                cursor.pending = kept_pending;
+                cursor.pending.clone_into(&mut pending);
+                held.pending = pending;
+                held.snapshot = snapshot;
+                assert_eq!(held.pending.len(), cursor.pending.len(), "a held cursor holds the pending history");
                 let round = held.index;
                 drop(self.held.put(held));
                 if let (Some(policy), Some(operation)) =
@@ -1391,7 +1413,7 @@ impl State {
         let (policy, operation, key) = (Arc::clone(policy), operation.clone(), request.key);
         if matches!(result, Err(NanocodeError::TurnCancelled)) && self.life.closing() {
             return self
-                .session
+                .session()
                 .persist(move || {
                     Box::pin(async move {
                         let released = policy.release(operation).await;
@@ -1403,12 +1425,12 @@ impl State {
                 .await?;
         }
         loop {
-            let seen = self.session.revision();
+            let seen = self.session.get().map_or(0, crate::session::Session::revision);
             let (checkpoint, settlement) = self.settlement(conversation, &policy, result).await?;
             let (state, policy, operation) =
                 (Arc::clone(&state), Arc::clone(&policy), operation.clone());
             let settled = self
-                .session
+                .session()
                 .persist_at(seen, move || {
                     Box::pin(async move {
                         let settled = policy
@@ -1440,7 +1462,10 @@ impl State {
         if !policy.journals_continuation() {
             let settlement = settlement_of(result, None)?;
             if !matches!(settlement, Settlement::FailAttempt(_)) {
-                drop(self.held.take());
+                if let Some(held) = self.held.take() {
+                    self.keep_history(held.snapshot.conversation.messages);
+                    self.keep_history(held.pending);
+                }
                 drop(self.held_response.take());
             }
             let json = serde_json::value::to_raw_value(&Value::Null).map_err(provider_error)?;
@@ -1471,7 +1496,7 @@ impl State {
     }
 
     async fn clear_operation(&self, key: BackendTurnKey) -> Result<()> {
-        self.steering
+        self.steering()
             .call(move |turns| {
                 if let Some(turn) = turns.get_mut(&key) {
                     turn.operation = None;
@@ -1490,7 +1515,7 @@ impl State {
         #[derive(Serialize)]
         struct Call<'a> {
             id: &'a str,
-            input: &'a Value,
+            input: &'a crate::RawInput,
             name: &'a str,
         }
         #[derive(Serialize)]
@@ -1508,6 +1533,7 @@ impl State {
                 recorded: shared,
             },
         ) = call;
+        let input_value = input.to_value();
         let (writes, timing) = journal;
         let index = cursor.index;
         let step = format!("tool-{index}-{id}");
@@ -1530,7 +1556,7 @@ impl State {
         let interrupted = match &admitted {
             Step::Interrupted => true,
             Step::Replay(_) => false,
-            Step::Execute => self.unanswered_intent(id).await?,
+            Step::Execute => self.unanswered_intent(id, name).await?,
         };
         if let Step::Replay(value) = admitted {
             #[derive(Deserialize)]
@@ -1586,12 +1612,12 @@ impl State {
             .and_then(|_| {
                 cursor.template.tools.iter().find_map(|tool| match tool {
                     ClaudeToolSpec::Client(tool) if tool.name == name => Some(
-                        crate::tools::input::validate(name, tool.input_schema.as_value(), &input),
+                        crate::tools::input::validate(name, tool.input_schema.as_value(), &input_value),
                     ),
                     _ => None,
                 })
             });
-        let unparsed = input
+        let unparsed = input_value
             .as_object()
             .filter(|input| input.len() == 1)
             .and_then(|input| input.get("__unparsedToolInput"))
@@ -1606,10 +1632,10 @@ impl State {
             });
         // A coerced input no longer matches the recorded bytes, so only an uncoerced one shares them.
         let (called, invalid) = match checked {
-            _ if recovered.is_some() => ((input, shared), None),
+            _ if recovered.is_some() => ((input_value, shared), None),
             Some(Ok(Some(coerced))) => ((coerced, None), None),
-            Some(Err(error)) => ((input, shared), Some(error)),
-            Some(Ok(None)) | None => ((input, shared), None),
+            Some(Err(error)) => ((input_value, shared), Some(error)),
+            Some(Ok(None)) | None => ((input_value, shared), None),
         };
         let mut emit_unknown = interrupted;
         let result = if let Some((reply, handler)) = recovered {
@@ -3797,7 +3823,7 @@ mod scan_tests {
             let block: ContentBlock = serde_json::from_value(block.clone()).unwrap();
             let json = serde_json::to_string(&block).unwrap();
             assert_eq!(
-                serializes_str_containing(&block, needle),
+                serializes_str_containing(&block, &memchr::memmem::Finder::new(needle)),
                 json.contains(needle),
                 "{json}"
             );

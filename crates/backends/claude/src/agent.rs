@@ -1,7 +1,7 @@
 use crate::{
     ClaudeClient, ClaudeError, ClaudeToolSpec, ContentBlock, ContentDelta, CreateReason, Message,
-    MessageAccumulator, MessagesRequest, Role, ServerToolDefinition, StopReason, StreamEvent,
-    ThreadMode, ThreadRecovery, ThreadTurn, ToolDefinition, ToolResultContent, Usage,
+    MessageAccumulator, MessagesRequest, RawInput, Role, ServerToolDefinition, StopReason,
+    StreamEvent, ThreadMode, ThreadRecovery, ThreadTurn, ToolDefinition, ToolResultContent, Usage,
     collect_stream,
 };
 use nanocode_agent_core::{
@@ -30,6 +30,7 @@ mod event;
 mod factory;
 mod facts;
 mod history;
+pub(crate) use history::json_words;
 mod images;
 mod keep;
 mod owner;
@@ -2642,11 +2643,14 @@ const BACKGROUND_STARTED: [&str; 2] = [
 ];
 /// Whether any string `value` would serialize (values, map keys, field and
 /// variant names) contains `needle`, without serializing it.
-fn serializes_str_containing<T: Serialize + ?Sized>(value: &T, needle: &str) -> bool {
+fn serializes_str_containing<T: Serialize + ?Sized>(
+    value: &T,
+    needle: &memchr::memmem::Finder<'_>,
+) -> bool {
     use serde::ser;
 
-    struct Scan<'a> {
-        needle: &'a str,
+    struct Scan<'a, 'n> {
+        needle: &'a memchr::memmem::Finder<'n>,
     }
     #[derive(Debug)]
     struct Found;
@@ -2661,9 +2665,11 @@ fn serializes_str_containing<T: Serialize + ?Sized>(value: &T, needle: &str) -> 
             Self
         }
     }
-    impl Scan<'_> {
+    impl Scan<'_, '_> {
         fn text(&self, text: &str) -> std::result::Result<(), Found> {
-            if text.contains(self.needle) {
+            if text.len() >= self.needle.needle().len()
+                && self.needle.find(text.as_bytes()).is_some()
+            {
                 return Err(Found);
             }
             Ok(())
@@ -2674,7 +2680,7 @@ fn serializes_str_containing<T: Serialize + ?Sized>(value: &T, needle: &str) -> 
             $(fn $name(self, _: $type) -> std::result::Result<(), Found> { Ok(()) })*
         };
     }
-    impl ser::Serializer for &mut Scan<'_> {
+    impl ser::Serializer for &mut Scan<'_, '_> {
         type Ok = ();
         type Error = Found;
         type SerializeSeq = Self;
@@ -2779,7 +2785,7 @@ fn serializes_str_containing<T: Serialize + ?Sized>(value: &T, needle: &str) -> 
     }
     macro_rules! compound {
         ($($trait:ident: $method:ident),*) => {$(
-            impl ser::$trait for &mut Scan<'_> {
+            impl ser::$trait for &mut Scan<'_, '_> {
                 type Ok = ();
                 type Error = Found;
                 fn $method<T: Serialize + ?Sized>(&mut self, value: &T) -> std::result::Result<(), Found> {
@@ -2793,7 +2799,7 @@ fn serializes_str_containing<T: Serialize + ?Sized>(value: &T, needle: &str) -> 
     }
     compound!(SerializeSeq: serialize_element, SerializeTuple: serialize_element,
         SerializeTupleStruct: serialize_field, SerializeTupleVariant: serialize_field);
-    impl ser::SerializeMap for &mut Scan<'_> {
+    impl ser::SerializeMap for &mut Scan<'_, '_> {
         type Ok = ();
         type Error = Found;
         fn serialize_key<T: Serialize + ?Sized>(
@@ -2814,7 +2820,7 @@ fn serializes_str_containing<T: Serialize + ?Sized>(value: &T, needle: &str) -> 
     }
     macro_rules! fields {
         ($($trait:ident),*) => {$(
-            impl ser::$trait for &mut Scan<'_> {
+            impl ser::$trait for &mut Scan<'_, '_> {
                 type Ok = ();
                 type Error = Found;
                 fn serialize_field<T: Serialize + ?Sized>(
@@ -2852,6 +2858,7 @@ fn background_texts(session_id: &str, messages: &[HistoryMessage]) -> Vec<String
     // JSON holds it exactly when one of its strings does, so a block whose
     // strings don't is skipped without serializing it: on a session of
     // thousands of messages, serializing every block was most of an open.
+    let finder = memchr::memmem::Finder::new(&local);
     let plain = local
         .chars()
         .all(|character| character.is_ascii_alphanumeric() || character == '-' || character == '_');
@@ -2863,7 +2870,7 @@ fn background_texts(session_id: &str, messages: &[HistoryMessage]) -> Vec<String
                 .view()
                 .content
                 .iter()
-                .filter(|block| !plain || serializes_str_containing(block, &local))
+                .filter(|block| !plain || serializes_str_containing(block, &finder))
                 .filter_map(|block| serde_json::to_string(block).ok())
                 .collect::<Vec<_>>()
         })
@@ -3194,14 +3201,20 @@ impl Conversation {
     }
 
     fn packed_messages(&self) -> Vec<HistoryMessage> {
-        let mut messages = Vec::new();
-        if !self.summary.is_empty() {
+        self.packed_into(Vec::new())
+    }
+
+    fn packed_into(&self, mut messages: Vec<HistoryMessage>) -> Vec<HistoryMessage> {
+        if self.summary.is_empty() {
+            self.messages.clone_into(&mut messages);
+        } else {
+            messages.clear();
             messages.push(HistoryMessage::from(Message::text(
                 Role::User,
                 format!("{COMPACT_CONTINUED}\n\n{}", self.summary),
             )));
+            messages.extend(self.messages.iter().cloned());
         }
-        messages.extend(self.messages.iter().cloned());
         if !self.summary.is_empty() {
             history::strip_thinking(&mut messages);
         }
@@ -3241,13 +3254,13 @@ impl Conversation {
     }
 }
 
+const SERVER_TURN_WORDS: [&str; 3] = ["server_tool_use", "mcp_tool_", "_tool_result"];
+const DISCOVERY_WORDS: [&str; 2] = ["ToolSearch", "tool_reference"];
+
 fn unfinished_server_turn_start(messages: &[HistoryMessage]) -> Option<usize> {
     let mut unresolved = HashMap::new();
     for (index, message) in messages.iter().enumerate() {
-        if !message.mentions("server_tool_use")
-            && !message.mentions("mcp_tool_")
-            && !message.mentions("_tool_result")
-        {
+        if !SERVER_TURN_WORDS.iter().any(|word| message.mentions(word)) {
             continue;
         }
         for block in &message.view().content {
@@ -3316,12 +3329,91 @@ fn wire_messages(
     suffix: &[HistoryMessage],
     effort_updates: bool,
 ) -> Vec<HistoryMessage> {
-    let mut sent = messages
-        .iter()
-        .chain(suffix)
-        .filter(|message| effort_updates || !message.is_effort_update())
-        .map(separated_result_companions)
-        .collect::<Vec<_>>();
+    let mut sent = Vec::new();
+    wire_messages_into(
+        &mut sent,
+        messages,
+        suffix,
+        effort_updates,
+        &mut WireTraits::default(),
+    );
+    sent
+}
+
+#[derive(Default)]
+struct WireTraits {
+    ids: Vec<u64>,
+    traits: Vec<u8>,
+}
+
+impl WireTraits {
+    const EFFORT_UPDATE: u8 = 1;
+    const COMPANIONS: u8 = 2;
+    const CHANGES: u8 = 4;
+
+    fn of(message: &HistoryMessage) -> u8 {
+        let effort = message.is_effort_update();
+        let mut traits = 0;
+        if effort {
+            traits |= Self::EFFORT_UPDATE;
+        }
+        if message.has_companions(has_result_companions) {
+            traits |= Self::COMPANIONS;
+        }
+        if message.role() == Role::System && !effort {
+            traits |= Self::CHANGES;
+        }
+        traits
+    }
+
+    fn read<'a>(&mut self, messages: impl Iterator<Item = &'a HistoryMessage> + Clone) -> &[u8] {
+        let known = self
+            .ids
+            .iter()
+            .zip(messages.clone())
+            .take_while(|(id, message)| **id == message.wire())
+            .count();
+        self.ids.truncate(known);
+        self.traits.truncate(known);
+        for message in messages.skip(known) {
+            self.ids.push(message.wire());
+            self.traits.push(Self::of(message));
+        }
+        assert_eq!(self.ids.len(), self.traits.len(), "each read message has its traits");
+        &self.traits
+    }
+}
+
+fn wire_messages_into(
+    sent: &mut Vec<HistoryMessage>,
+    messages: &[HistoryMessage],
+    suffix: &[HistoryMessage],
+    effort_updates: bool,
+    traits: &mut WireTraits,
+) {
+    let traits = traits.read(messages.iter().chain(suffix));
+    assert_eq!(traits.len(), messages.len() + suffix.len(), "every message has its traits");
+    let mut placed = 0;
+    let mut changes_any = false;
+    for (message, &traits) in messages.iter().chain(suffix).zip(traits) {
+        if !effort_updates && traits & WireTraits::EFFORT_UPDATE != 0 {
+            continue;
+        }
+        changes_any |= traits & WireTraits::CHANGES != 0;
+        let separated = (traits & WireTraits::COMPANIONS != 0)
+            .then(|| separated_result_companions(message));
+        let message = separated.as_ref().unwrap_or(message);
+        match sent.get_mut(placed) {
+            Some(slot) => slot.clone_from(message),
+            None => sent.push(message.clone()),
+        }
+        placed += 1;
+    }
+    sent.truncate(placed);
+    assert_eq!(sent.len(), placed, "the wire list holds each placed message");
+    if !changes_any {
+        return;
+    }
     let changes =
         |message: &HistoryMessage| message.role() == Role::System && !message.is_effort_update();
     for index in (0..sent.len().saturating_sub(1)).rev() {
@@ -3331,7 +3423,6 @@ fn wire_messages(
             at += 1;
         }
     }
-    sent
 }
 
 fn has_result_companions(message: &Message) -> bool {
@@ -3411,7 +3502,7 @@ fn separate_result_companions(messages: &mut [Message]) {
 fn client_discovered_tools(messages: &[HistoryMessage]) -> HashSet<String> {
     let views = messages
         .iter()
-        .filter(|message| message.mentions("ToolSearch") || message.mentions("tool_reference"))
+        .filter(|message| DISCOVERY_WORDS.iter().any(|word| message.mentions(word)))
         .map(HistoryMessage::view)
         .collect::<Vec<_>>();
     let search_ids = views
@@ -3821,13 +3912,20 @@ struct State {
     developer_notices: Atom<Vec<(String, String)>>,
     persistence_ready: Notify,
     paging: Slot<durable::Paging>,
+    words: Slot<history::Words>,
+    facts_held: std::sync::atomic::AtomicUsize,
+    wire_sent: Slot<Vec<Arc<Vec<HistoryMessage>>>>,
+    history_spares: Slot<Vec<Vec<HistoryMessage>>>,
+    wire_traits: Slot<WireTraits>,
     held: Slot<durable::Cursor>,
     held_response: Slot<durable::HeldResponse>,
     memory_budget: Option<nanocode_sync::Budget>,
 
     round_boundary: Atom<Arc<Snapshot>>,
+    boundary_spare: Slot<Arc<Snapshot>>,
 
-    side_view: Atom<Option<Arc<[HistoryMessage]>>>,
+    side_view: Atom<Option<Arc<Vec<HistoryMessage>>>>,
+    side_spare: Slot<Arc<Vec<HistoryMessage>>>,
     side_request: Atom<Option<Arc<side::SideRequest>>>,
 
     kept: Atom<Option<Arc<keep::KeptRequest>>>,
@@ -3849,7 +3947,7 @@ struct State {
     boundary_stale: AtomicBool,
     summary_refused: AtomicBool,
     policy: Option<Arc<dyn ClaudeExecutionPolicy>>,
-    session: crate::session::Session,
+    session: std::sync::OnceLock<crate::session::Session>,
     idle: Notify,
 
     attempts: std::sync::atomic::AtomicUsize,
@@ -3865,7 +3963,7 @@ struct State {
     life: AgentLife,
 
     accepted_turns: AtomicU64,
-    steering: Owner<HashMap<BackendTurnKey, TurnSteering>>,
+    steering: std::sync::OnceLock<Owner<HashMap<BackendTurnKey, TurnSteering>>>,
 
     live_nested_starts: Atom<LiveNestedStarts>,
 
@@ -4072,6 +4170,21 @@ impl Drop for AttemptGuard {
     }
 }
 impl State {
+    const WIRE_LISTS_KEPT: usize = 2;
+    const HISTORY_SPARES: usize = 2;
+
+    fn session(&self) -> &crate::session::Session {
+        self.session.get_or_init(|| {
+            crate::session::Session::spawn().expect("a session lane starts on a Tokio runtime")
+        })
+    }
+
+    fn steering(&self) -> &Owner<HashMap<BackendTurnKey, TurnSteering>> {
+        self.steering.get_or_init(|| {
+            Owner::spawn(HashMap::new()).expect("a steering lane starts on a Tokio runtime")
+        })
+    }
+
     fn local_blocker(&self, order: u64) -> bool {
         !self.life.stopped()
             && (self.attempts.load(Ordering::SeqCst) > 0
@@ -4173,7 +4286,7 @@ async fn start_turn(
         events: request.events.clone(),
     };
     if let Err(error) = state
-        .steering
+        .steering()
         .call(move |turns| {
             turns.insert(key, steering);
         })
@@ -4207,7 +4320,7 @@ async fn start_turn(
                 cancel.cancel();
             }
             let model_call_index = running
-                .steering
+                .steering()
                 .call(move |turns| turns.get(&key).map_or(0, |turn| turn.model_call_index))
                 .await
                 .unwrap_or(0);
@@ -4223,7 +4336,7 @@ async fn start_turn(
         }
         drop(
             running
-                .steering
+                .steering()
                 .call(move |turns| {
                     turns.remove(&key);
                 })
@@ -4312,7 +4425,7 @@ async fn defer_turn(
                     order,
                     cancellation: Arc::clone(&cancellation),
                 };
-                state.session.admit(move || {
+                state.session().admit(move || {
                     Box::pin(async move {
                         if claimed.swap(true, Ordering::SeqCst) {
                             return None;
@@ -4635,7 +4748,9 @@ impl State {
 
     fn publish_boundary(&self, snapshot: Snapshot) -> Arc<Snapshot> {
         let snapshot = Arc::new(snapshot);
-        self.round_boundary.set(Arc::clone(&snapshot));
+        if let Ok(previous) = Arc::try_unwrap(self.round_boundary.set(Arc::clone(&snapshot))) {
+            drop(self.boundary_spare.put(previous));
+        }
         self.boundary_stale.store(false, Ordering::SeqCst);
         snapshot
     }
@@ -5228,12 +5343,18 @@ impl State {
     }
     fn context_notices(&self, conversation: &Conversation) -> Vec<String> {
         let context = self.context.get_or_init(|| self.resolve_context());
+        let noticed = self.mentions_any(&conversation.messages, &[DEVELOPER_NOTICE_OPEN]);
+        let delivered = |prefix: &str| {
+            noticed
+                .then(|| delivered_notice(conversation, prefix))
+                .flatten()
+        };
         let mut notices = Vec::new();
         let shown = context.date.as_str();
         if !self.fixed_date && !shown.is_empty() {
             let today = crate::environment::current_date();
-            let delivered = delivered_notice(conversation, DATE_CHANGED);
-            let told = delivered
+            let sent = delivered(DATE_CHANGED);
+            let told = sent
                 .as_deref()
                 .and_then(|rest| rest.strip_suffix(DATE_CHANGED_END))
                 .unwrap_or(shown);
@@ -5256,7 +5377,7 @@ impl State {
                     .filter(|text| !sent.iter().any(|sent| sent["text"].as_str() == Some(*text))),
             );
         }
-        let told = delivered_notice(conversation, INSTRUCTIONS_CHANGED);
+        let told = delivered(INSTRUCTIONS_CHANGED);
         if told.is_some() && sections.is_empty() {
             sections.push(context.fresh.as_deref().unwrap_or_default());
         }
@@ -5447,8 +5568,37 @@ impl State {
         }))
     }
 
-    async fn publish_round_boundary(&self, conversation: &Conversation) -> Option<Arc<Snapshot>> {
-        match self.snapshot(conversation).await {
+    async fn boundary_snapshot(
+        &self,
+        conversation: &mut Conversation,
+        messages: Option<&[HistoryMessage]>,
+    ) -> Result<Snapshot> {
+        let mut recycled = self
+            .boundary_spare
+            .take()
+            .and_then(|spare| Arc::try_unwrap(spare).ok())
+            .map(|spare| spare.conversation.messages)
+            .unwrap_or_default();
+        let committed = std::mem::take(&mut conversation.messages);
+        let snapshot = self.snapshot(conversation).await;
+        conversation.messages = committed;
+        let mut snapshot = snapshot?;
+        assert!(
+            snapshot.conversation.messages.is_empty(),
+            "a boundary snapshot copies its messages once"
+        );
+        messages
+            .unwrap_or(&conversation.messages)
+            .clone_into(&mut recycled);
+        snapshot.conversation.messages = recycled;
+        Ok(snapshot)
+    }
+
+    async fn publish_round_boundary(
+        &self,
+        conversation: &mut Conversation,
+    ) -> Option<Arc<Snapshot>> {
+        match self.boundary_snapshot(conversation, None).await {
             Ok(boundary) => Some(self.publish_boundary(boundary)),
             Err(_) => {
                 self.boundary_stale.store(true, Ordering::SeqCst);
@@ -5810,7 +5960,11 @@ impl State {
         suffix: &[HistoryMessage],
         effort_updates: bool,
     ) -> Result<(Vec<HistoryMessage>, [Option<usize>; 2])> {
-        let (mut sent, floors) = self.cleared(wire_messages(messages, suffix, effort_updates));
+        let mut sent = self.wire_scratch();
+        let mut traits = self.wire_traits.take().unwrap_or_default();
+        wire_messages_into(&mut sent, messages, suffix, effort_updates, &mut traits);
+        self.wire_traits.put(traits);
+        let (mut sent, floors) = self.cleared(sent);
         let uncleared = sent
             .iter()
             .enumerate()
@@ -5834,8 +5988,47 @@ impl State {
         }
         Ok((sent, floors))
     }
+    fn wire_scratch(&self) -> Vec<HistoryMessage> {
+        let mut kept = self.wire_sent.take().unwrap_or_default();
+        let scratch = kept
+            .iter()
+            .position(|sent| Arc::strong_count(sent) == 1)
+            .map(|at| kept.swap_remove(at))
+            .and_then(|sent| Arc::try_unwrap(sent).ok())
+            .unwrap_or_default();
+        self.wire_sent.put(kept);
+        scratch
+    }
+
+    fn recycle_wire(&self, sent: &Arc<Vec<HistoryMessage>>) {
+        let mut kept = self.wire_sent.take().unwrap_or_default();
+        kept.push(Arc::clone(sent));
+        if kept.len() > Self::WIRE_LISTS_KEPT {
+            drop(kept.remove(0));
+        }
+        assert!(kept.len() <= Self::WIRE_LISTS_KEPT, "the wire keeps its latest lists");
+        self.wire_sent.put(kept);
+    }
+
+    fn spare_history(&self) -> Vec<HistoryMessage> {
+        let mut spares = self.history_spares.take().unwrap_or_default();
+        let spare = spares.pop().unwrap_or_default();
+        self.history_spares.put(spares);
+        spare
+    }
+
+    fn keep_history(&self, history: Vec<HistoryMessage>) {
+        let mut spares = self.history_spares.take().unwrap_or_default();
+        if spares.len() < Self::HISTORY_SPARES {
+            spares.push(history);
+        }
+        assert!(spares.len() <= Self::HISTORY_SPARES, "spare histories stay bounded");
+        self.history_spares.put(spares);
+    }
+
     fn cleared(&self, messages: Vec<HistoryMessage>) -> (Vec<HistoryMessage>, [Option<usize>; 2]) {
-        self.render_policy().cleared(messages, Some(&self.wire_cache))
+        self.render_policy()
+            .cleared(messages, Some(&self.wire_cache))
     }
     fn render_policy(&self) -> request::RenderPolicy {
         request::RenderPolicy {
@@ -6069,7 +6262,7 @@ impl State {
 
         let key = request.key;
         let model_call_index = match self
-            .steering
+            .steering()
             .call(move |turns| {
                 turns.get_mut(&key).map_or(0, |turn| {
                     turn.accepting = false;
@@ -6443,8 +6636,43 @@ impl State {
         true
     }
 
+    fn mentions_any(&self, messages: &[HistoryMessage], words: &[&str]) -> bool {
+        let bits = history::word_bits(words);
+        let mut seen = self.words.take().unwrap_or_default();
+        let mentioned = seen.mentioned(messages) & bits != 0;
+        self.words.put(seen);
+        let verified = crate::sim::word_summaries_verified();
+        let missed = (cfg!(debug_assertions) || verified)
+            && !mentioned
+            && messages
+                .iter()
+                .any(|message| words.iter().any(|word| message.mentions(word)));
+        if missed && verified {
+            crate::sim::word_summary_missed();
+        }
+        debug_assert!(
+            !missed || verified,
+            "the history's word summary misses a mention"
+        );
+        mentioned
+    }
+
+    fn server_turn_start(&self, messages: &[HistoryMessage]) -> Option<usize> {
+        if !self.mentions_any(messages, &SERVER_TURN_WORDS) {
+            return None;
+        }
+        unfinished_server_turn_start(messages)
+    }
+
+    fn discovered_tools(&self, messages: &[HistoryMessage]) -> HashSet<String> {
+        if !self.mentions_any(messages, &DISCOVERY_WORDS) {
+            return HashSet::new();
+        }
+        client_discovered_tools(messages)
+    }
+
     async fn finalize_server_turn(&self, conversation: &mut Conversation) {
-        if unfinished_server_turn_start(&conversation.messages).is_none() {
+        if self.server_turn_start(&conversation.messages).is_none() {
             return;
         }
         if self.load_all(&[&conversation.messages]).await.is_err() {
@@ -6509,7 +6737,7 @@ impl State {
     async fn hold_turn(&self, key: &BackendTurnKey, cancel: &Cancellation) -> Result<bool> {
         let key = *key;
         let waiting = || {
-            self.steering
+            self.steering()
                 .call(move |turns| turns.get(&key).is_some_and(|turn| turn.pending.is_empty()))
         };
         if self.turn_hold.is_empty()
@@ -6518,7 +6746,7 @@ impl State {
             return Ok(!waiting().await?);
         }
         let steered = self
-            .steering
+            .steering()
             .call(move |turns| {
                 turns
                     .get(&key)
@@ -6578,7 +6806,7 @@ impl State {
         let state = self.shared();
         let key = request.key;
         let events = request.events.clone();
-        self.steering
+        self.steering()
             .run(move |turns| {
                 Box::pin(async move {
                     state
@@ -6891,7 +7119,7 @@ impl Driver {
             };
             let owner = Arc::clone(&state);
             let steered = state
-                .steering
+                .steering()
                 .run(move |turns| {
                     Box::pin(async move {
                         let turn = turns.get_mut(&key).ok_or(NanocodeError::TurnNotSteerable)?;
@@ -7100,7 +7328,7 @@ impl LifecycleBackend for Driver {
         let owner = Arc::clone(&state);
         Box::pin(async move {
             owner
-                .steering
+                .steering()
                 .run(move |turns| {
                     Box::pin(async move {
                         let Some(turn) = turns.get_mut(&key) else {
@@ -7338,7 +7566,7 @@ impl State {
         F: FnOnce(&Self) -> R + Send + 'static,
     {
         let state = Arc::clone(self);
-        self.session
+        self.session()
             .admit(move || Box::pin(async move { work(&state) }))
     }
 
@@ -7490,13 +7718,17 @@ fn upstream_tool_defaults(content: &mut [ContentBlock]) {
     for block in content {
         if let ContentBlock::ToolUse { name, input, .. } = block
             && name == "Edit"
-            && let Value::Object(fields) = input
-            && !fields.contains_key("replace_all")
         {
-            let mut filled = serde_json::Map::new();
-            filled.insert("replace_all".to_owned(), Value::Bool(false));
-            filled.extend(std::mem::take(fields));
-            *fields = filled;
+            let mut value = input.to_value();
+            if let Value::Object(fields) = &mut value
+                && !fields.contains_key("replace_all")
+            {
+                let mut filled = serde_json::Map::new();
+                filled.insert("replace_all".to_owned(), Value::Bool(false));
+                filled.extend(std::mem::take(fields));
+                *fields = filled;
+                *input = RawInput::from_value(&value);
+            }
         }
     }
 }

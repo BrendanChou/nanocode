@@ -1,41 +1,34 @@
-mod rollback;
-
 use std::ops::Range;
 
-use nanocode::turnlog::{
-    ChildScope, OneLogOver, ServedStore, ThreadPath, child_scope, child_scope_keyed,
-};
+use nanocode::turnlog::{OneLogOver, ServedStore, ThreadPath};
 use nanocode_durability_core::{
-    ChildPlace, Decision, DurableFold, Fact, FoldError, Seen, StateStore, StoreError, commit_fact,
-    fold_facts,
+    ChildPlace, Decision, DurableFold, Fact, FoldError, Input, InputKind, ModelOut, OwnedFact,
+    OwnerId, Seen, StateStore, StoreError, StoredState, commit_fact, fold_facts,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
-use super::{Run, THREAD, failed};
+use super::{Run, failed};
 use crate::{
     rng::Rng,
-    threadcompat,
-    threadscope::{World, driven, flag},
-    wiring::{self, Wiring},
+    threadscope::{World, driven, flag, raw},
+    wiring::Wiring,
 };
 
 const SPAWNS: Range<u64> = 1..4;
 const REWRITE_PPM: u64 = 500_000;
+const SESSION_PPM: u64 = 500_000;
+const TURN_PPM: u64 = 500_000;
 
 #[derive(Default)]
 pub(super) struct Kids {
     rounds: u64,
+    turns: u64,
     spawned: Vec<Kid>,
-    released: bool,
     wiring: Wiring,
-    kept: rollback::Kept,
 }
 
 impl Kids {
-    pub(super) const fn release(&mut self, released: bool) {
-        self.released = released;
-    }
-
     pub(super) const fn wire(&mut self, wiring: Wiring) {
         self.wiring = wiring;
     }
@@ -63,8 +56,8 @@ pub(super) async fn wired(
 
 struct Kid {
     id: String,
-    place: ChildPlace,
     said: Vec<u64>,
+    pending: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -89,13 +82,34 @@ impl DurableFold for Said {
     }
 }
 
-const fn expected(setting: ChildScope, wiring: Wiring) -> ChildPlace {
-    match (wiring, setting) {
-        (Wiring::Routed, ChildScope::Own) => ChildPlace::Own,
-        (Wiring::Routed, ChildScope::Parent) | (Wiring::Served | Wiring::Plain, _) => {
-            ChildPlace::Parent
+#[derive(Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+struct Resumed {
+    said: Vec<u64>,
+    pending: Vec<String>,
+}
+
+impl DurableFold for Resumed {
+    const FAMILY: &'static str = "sim.child.resumed";
+    const FORMAT: u32 = 1;
+    type Decision = u64;
+
+    fn apply(&mut self, _seq: u64, fact: Seen<'_, u64>) -> Result<(), FoldError> {
+        match fact {
+            Fact::Decision(Decision::Backend(said)) => self.said.push(*said),
+            Fact::Input(input) => self.pending.push(input.turn.clone()),
+            Fact::ModelOut(out) => self.pending.retain(|turn| *turn != out.turn),
+            _ => {}
         }
+        Ok(())
     }
+
+    fn request(&self) -> Result<Vec<u8>, FoldError> {
+        Ok(Vec::new())
+    }
+}
+
+fn unlogged() -> StoreError {
+    StoreError::NotCommitted("the facade keeps no fact log".to_owned())
 }
 
 async fn spawned(
@@ -113,9 +127,7 @@ async fn spawned(
 }
 
 async fn said(states: &dyn StateStore, id: &str, said: u64) -> Result<u64, StoreError> {
-    let logs = states
-        .facts()
-        .ok_or_else(|| StoreError::NotCommitted("the facade keeps no fact log".to_owned()))?;
+    let logs = states.facts().ok_or_else(unlogged)?;
     let scoped = logs.scoped(id, false);
     let fold = fold_facts::<Said>(&*scoped).await?;
     commit_fact(&*scoped, fold, Fact::Decision(Decision::Backend(said))).await?;
@@ -123,12 +135,29 @@ async fn said(states: &dyn StateStore, id: &str, said: u64) -> Result<u64, Store
 }
 
 async fn folded(states: &dyn StateStore, id: &str) -> Result<Vec<u64>, StoreError> {
-    let logs = states
-        .facts()
-        .ok_or_else(|| StoreError::NotCommitted("the facade keeps no fact log".to_owned()))?;
-    let scoped = logs.scoped(id, false);
-    let fold = fold_facts::<Said>(&*scoped).await?;
+    let logs = states.facts().ok_or_else(unlogged)?;
+    let fold = fold_facts::<Said>(&*logs.scoped(id, false)).await?;
     Ok(fold.state().said.clone())
+}
+
+async fn session(
+    states: &mut dyn StateStore,
+    id: &str,
+    payload: &str,
+) -> Result<StoredState, StoreError> {
+    let owned = states.acquire(id, OwnerId::new()).await?;
+    states
+        .replace(id, &owned.owner, owned.state.revision, payload, &[])
+        .await?;
+    states.peek(id).await
+}
+
+async fn turn(states: &dyn StateStore, id: &str, fact: OwnedFact<u64>) -> Result<(), StoreError> {
+    let logs = states.facts().ok_or_else(unlogged)?;
+    let scoped = logs.scoped(id, false);
+    let fold = fold_facts::<Resumed>(&*scoped).await?;
+    commit_fact(&*scoped, fold, fact).await?;
+    Ok(())
 }
 
 fn spawn(rng: &mut Rng, world: &World, run: &mut Run, states: &dyn StateStore) -> Option<()> {
@@ -142,10 +171,17 @@ fn spawn(rng: &mut Rng, world: &World, run: &mut Run, states: &dyn StateStore) -
                 return None;
             }
         };
+        if place != ChildPlace::Parent {
+            flag(
+                &world.wrong,
+                format!("flips: child {id} was placed {place:?}, off its parent's log"),
+            );
+            return None;
+        }
         run.kids.spawned.push(Kid {
             id,
-            place,
             said: Vec::new(),
+            pending: None,
         });
     }
     Some(())
@@ -175,88 +211,123 @@ fn write(rng: &mut Rng, world: &World, run: &mut Run, states: &dyn StateStore) -
     Some(())
 }
 
-fn keyed(world: &World, run: &Run, kid: &Kid) -> Option<()> {
-    if kid.place != ChildPlace::Own {
+fn next_turn(
+    rng: &mut Rng,
+    kids: &mut Kids,
+    index: usize,
+) -> Option<(Vec<String>, OwnedFact<u64>)> {
+    let kid = &kids.spawned[index];
+    match kid.pending.as_deref() {
+        None | Some([]) => {
+            if !rng.chance(TURN_PPM) {
+                return None;
+            }
+            let turn = format!("{}-turn-{}", kid.id, kids.turns);
+            kids.turns += 1;
+            let fact = Fact::Input(Input {
+                turn: turn.clone(),
+                kind: InputKind::Prompt,
+                value: raw(&json!("a child's turn")),
+                metadata: raw(&json!(null)),
+                hand: None,
+                first: None,
+            });
+            Some((vec![turn], fact))
+        }
+        Some([turn, ..]) => {
+            if !rng.chance(TURN_PPM) {
+                return None;
+            }
+            let fact = Fact::ModelOut(ModelOut {
+                turn: turn.clone(),
+                response: raw(&json!("a child's answer")),
+                content: None,
+            });
+            Some((Vec::new(), fact))
+        }
+    }
+}
+
+fn kept_session(
+    rng: &mut Rng,
+    world: &World,
+    kids: &mut Kids,
+    index: usize,
+    states: &mut dyn StateStore,
+) -> Option<()> {
+    let id = kids.spawned[index].id.clone();
+    let fresh = kids.spawned[index].pending.is_none();
+    if !fresh && !rng.chance(SESSION_PPM) {
         return Some(());
     }
-    let scope = child_scope(THREAD, &kid.id);
-    if !child_scope_keyed(&scope) {
+    let payload = format!("{id} at round {}", kids.rounds);
+    match driven(world, "a child's session", session(states, &id, &payload))? {
+        Ok(stored) if stored.payload.as_deref() == Some(payload.as_str()) => {
+            kids.spawned[index].pending.get_or_insert_with(Vec::new);
+            Some(())
+        }
+        Ok(stored) => {
+            flag(
+                &world.wrong,
+                format!("flips: child {id}'s session reads {stored:?} after it wrote {payload}"),
+            );
+            None
+        }
+        Err(error) => {
+            flag(
+                &world.wrong,
+                format!("flips: child {id}'s session answers {error}"),
+            );
+            None
+        }
+    }
+}
+
+fn kept_turn(
+    rng: &mut Rng,
+    world: &World,
+    kids: &mut Kids,
+    index: usize,
+    states: &dyn StateStore,
+) -> Option<()> {
+    let Some((pending, fact)) = next_turn(rng, kids, index) else {
+        return Some(());
+    };
+    let id = kids.spawned[index].id.clone();
+    if let Err(error) = driven(world, "a child's turn", turn(states, &id, fact))? {
         flag(
             &world.wrong,
-            format!(
-                "flips: child {} lives in scope {scope}, not a fixed-width child scope key",
-                kid.id
-            ),
+            format!("flips: child {id}'s turn fact answers {error}"),
         );
         return None;
     }
-    let path = match driven(world, "a child path", run.over.child_path(&scope))? {
-        Ok(path) => path,
-        Err(error) => {
-            failed(world, run, "a child path", &error);
-            return None;
-        }
-    };
-    let wanted = format!("{THREAD}/{}", kid.id);
-    if path.as_deref() != Some(wanted.as_str()) {
-        flag(
-            &world.wrong,
-            format!(
-                "flips: child scope {scope} resolves to {path:?} where its parent recorded {wanted}"
-            ),
-        );
-        return None;
+    kids.spawned[index].pending = Some(pending);
+    Some(())
+}
+
+fn sessions(
+    rng: &mut Rng,
+    world: &World,
+    kids: &mut Kids,
+    states: &mut dyn StateStore,
+) -> Option<()> {
+    for index in 0..kids.spawned.len() {
+        kept_session(rng, world, kids, index, states)?;
+        kept_turn(rng, world, kids, index, states)?;
     }
     Some(())
 }
 
-fn placed(world: &World, run: &Run, kid: &Kid) -> Option<()> {
-    keyed(world, run, kid)?;
-    let rows = world.rows(&child_scope(THREAD, &kid.id));
-    let own = kid.place == ChildPlace::Own;
-    if own == rows.is_empty() {
-        flag(
-            &world.wrong,
-            format!(
-                "flips: child {} placed {:?} holds {} rows in its own scope",
-                kid.id,
-                kid.place,
-                rows.len()
-            ),
-        );
-        return None;
-    }
-    let mut inner = Vec::with_capacity(rows.len());
-    for (seq, row) in &rows {
-        match nanocode_turnlog::tagged_row(row) {
-            Ok(tagged) => inner.push((*seq, tagged.to_owned())),
-            Err(error) => {
-                flag(
-                    &world.wrong,
-                    format!(
-                        "flips: child {} row {seq} opens to no format 1 row: {error}",
-                        kid.id
-                    ),
-                );
-                return None;
-            }
-        }
-    }
-    threadcompat::previous_rows(world, &inner, "in a child's own scope")
-}
-
 fn agree(world: &World, run: &Run, states: &dyn StateStore) -> Option<()> {
     for kid in &run.kids.spawned {
-        placed(world, run, kid)?;
         match driven(world, "a child's fold", folded(states, &kid.id))? {
             Ok(said) if said == kid.said => {}
             Ok(said) => {
                 flag(
                     &world.wrong,
                     format!(
-                        "flips: child {} placed {:?} folds {} acknowledged facts as {}",
+                        "flips: child {} folds {} acknowledged facts as {}",
                         kid.id,
-                        kid.place,
                         kid.said.len(),
                         said.len()
                     ),
@@ -272,98 +343,26 @@ fn agree(world: &World, run: &Run, states: &dyn StateStore) -> Option<()> {
     Some(())
 }
 
-async fn records(over: &OneLogOver, scope: &str) -> Result<bool, StoreError> {
-    if let Some(log) = over.legacy() {
-        let named = scope.to_owned();
-        return Ok(log
-            .read(move |fold| wiring::recorded(fold.hosts(), &named))
-            .await);
-    }
-    over.read(|state| wiring::recorded(state.hosts(), scope))
-        .await
-}
-
-fn recorded(world: &World, run: &Run, kid: &Kid) -> Option<()> {
-    let scope = child_scope(THREAD, &kid.id);
-    let found = match driven(world, "a child's record", records(&run.over, &scope))? {
-        Ok(found) => found,
-        Err(error) => {
-            failed(world, run, "a child's record", &error);
-            return None;
-        }
-    };
-    let own = world.rows(&scope).len();
-    let Some(wrong) = wiring::misplaced(&kid.id, &scope, found, own) else {
-        return Some(());
-    };
-    flag(
-        &world.wrong,
-        format!("flips: placed {:?}: {wrong}", kid.place),
-    );
-    None
-}
-
-fn placements(world: &World, run: &Run, from: usize) -> Option<()> {
-    let setting = run.over.child_scope();
-    let want = expected(setting, run.kids.wiring);
-    for kid in run.kids.spawned.iter().skip(from) {
-        recorded(world, run, kid)?;
-        if kid.place != want {
-            flag(
-                &world.wrong,
-                format!(
-                    "flips: child {} spawned with child_scope {} through the {} store was placed {:?}",
-                    kid.id,
-                    setting.setting(),
-                    run.kids.wiring.name(),
-                    kid.place
-                ),
-            );
-            return None;
-        }
-    }
-    Some(())
-}
-
 pub(super) fn round(rng: &mut Rng, world: &World, run: &mut Run) -> Option<()> {
     if run.kids.wiring() == Wiring::Routed && run.over.path() != ThreadPath::Resident {
         return Some(());
     }
     let wired = wired(&run.over, run.kids.wiring);
-    let mut states = match driven(world, "a child scope store", wired)? {
+    let mut states = match driven(world, "a child store", wired)? {
         Ok(states) => states,
         Err(error) => {
-            failed(world, run, "the child scope store", &error);
+            failed(world, run, "the child store", &error);
             return None;
         }
     };
     agree(world, run, &*states)?;
-    let setting = if run.kids.rounds % 2 == 0 {
-        ChildScope::Own
-    } else {
-        ChildScope::Parent
-    };
     run.kids.rounds += 1;
-    if let Err(error) = run.over.set_child_scope(setting)
-        && (setting == ChildScope::Parent || run.kids.released)
-    {
-        flag(
-            &world.wrong,
-            format!(
-                "flips: child_scope {} is refused: {error}",
-                setting.setting()
-            ),
-        );
-        return None;
-    }
-    let from = run.kids.spawned.len();
     spawn(rng, world, run, &*states)?;
     write(rng, world, run, &*states)?;
-    rollback::write(rng, world, &mut run.kids, &mut *states)?;
-    if let Err(error) = driven(world, "a child scope flush", states.flush())? {
-        failed(world, run, "the child scope flush", &error);
+    sessions(rng, world, &mut run.kids, &mut *states)?;
+    if let Err(error) = driven(world, "a child store flush", states.flush())? {
+        failed(world, run, "the child store flush", &error);
         return None;
     }
-    placements(world, run, from)?;
-    rollback::check(world, &run.kids)
+    Some(())
 }

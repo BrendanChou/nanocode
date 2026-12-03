@@ -49,6 +49,7 @@ struct Memory {
     templates: OrdMap<Hash, Arc<[u8]>>,
     records: OrdMap<String, Arc<[u8]>>,
     snapshots: OrdMap<String, Arc<[u8]>>,
+    cells: OrdMap<String, Arc<[u8]>>,
     meter: Meter,
 }
 
@@ -283,6 +284,36 @@ impl GateStore for MemoryGates {
             Ok(self
                 .memory
                 .read(|memory| memory.snapshots.get(session.id()).map(|body| body.to_vec())))
+        })
+    }
+
+    fn keeps_cells(&self) -> bool {
+        true
+    }
+
+    fn put_cells<'a>(
+        &'a self,
+        session: &'a Session,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            self.memory.update(|memory| {
+                memory
+                    .cells
+                    .insert(session.id().to_owned(), Arc::from(body));
+            });
+            Ok(())
+        })
+    }
+
+    fn cells<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        Box::pin(async move {
+            Ok(self
+                .memory
+                .read(|memory| memory.cells.get(session.id()).map(|body| body.to_vec())))
         })
     }
 

@@ -784,6 +784,11 @@ mod store {
             StateStore::facts_only(&self.store)
         }
 
+        #[must_use]
+        pub fn shared_store(&self) -> SharedStore {
+            self.store.clone()
+        }
+
         pub fn new<S: StateStore + 'static>(store: S) -> Result<Self> {
             Ok(Self {
                 reader: None,

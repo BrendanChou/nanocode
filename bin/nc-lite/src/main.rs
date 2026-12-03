@@ -19,7 +19,6 @@ mod workspace;
 const PROMPT: &str = include_str!("../prompt.md");
 const DEFAULT_MODEL: &str = "luna";
 const GATES: &str = "gates.sqlite";
-const JOURNAL: &str = "sessions";
 const MIGRATED: &str = "gates.sqlite.migrated";
 
 type Defaults = nanocode_agent_host::Defaults<CodexHarness, CodexHarness>;
@@ -304,14 +303,14 @@ async fn migrate_journal(
     home: &std::path::Path,
     gates: &nanocode_gates::SharedGates,
 ) -> Result<()> {
-    let marker = home.join(MIGRATED);
-    if marker.exists() || !home.join(JOURNAL).is_dir() {
-        return Ok(());
-    }
-    let old =
-        nanocode_agent::session_store::<Defaults, _>(JsonlStore::open_home_async(home).await?)?;
-    let migrated = nanocode_agent_host::migrate_sessions(&old, gates, &codex_extract).await?;
-    old.flush().await?;
+    let migrated = nanocode_agent_host::migrate_journal(
+        home,
+        gates,
+        &home.join(MIGRATED),
+        &codex_extract,
+        &<Defaults as nanocode_agent::CheckpointFormats>::register_formats,
+    )
+    .await?;
     let mut out = std::io::stderr().lock();
     for (session, outcome) in &migrated {
         match outcome {
@@ -319,13 +318,15 @@ async fn migrate_journal(
                 out,
                 "nc-lite: kept session {session} on the JSONL journal: nc-lite keeps no gate log for {family}"
             )?,
+            nanocode_agent_host::Migrated::Diverged => writeln!(
+                out,
+                "nc-lite: session {session} changed in the JSONL journal after it migrated; its gate log lacks the turns an older release added"
+            )?,
             nanocode_agent_host::Migrated::Seeded
             | nanocode_agent_host::Migrated::Recorded
             | nanocode_agent_host::Migrated::Done => {}
         }
     }
-    drop(out);
-    std::fs::write(&marker, b"")?;
     Ok(())
 }
 

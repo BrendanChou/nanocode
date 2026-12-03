@@ -810,10 +810,11 @@ pub enum MemoryMutation {
     KeepTaskOutlivesState,
     ReceiptHitHydratesAll,
     FactsUnsealed,
+    HeldChainsUnbounded,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 40] = [
+    const ALL: [Self; 41] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -854,6 +855,7 @@ impl MemoryMutation {
         Self::KeepTaskOutlivesState,
         Self::ReceiptHitHydratesAll,
         Self::FactsUnsealed,
+        Self::HeldChainsUnbounded,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -899,6 +901,7 @@ impl MemoryMutation {
             Self::EstimatedDeclinesUnmeasured => "estimated_declines_unmeasured",
             Self::KeepTaskOutlivesState => "keep_task_outlives_state",
             Self::ReceiptHitHydratesAll => "receipt_hit_hydrates_all",
+            Self::HeldChainsUnbounded => "held_chains_unbounded",
             Self::DeclineKeepsCommitSize => "decline_keeps_commit_size",
             Self::RestoreReadsHistory => "restore_reads_history",
             Self::FactsUnsealed => "facts_unsealed",
@@ -987,6 +990,12 @@ impl MemoryMutation {
             Self::BatchReadsDropped => {
                 entry.case.reads_per_turn.is_some() && entry.gated() && entry.thinking()
             }
+            Self::HeldChainsUnbounded => {
+                entry.combo == "claude/cold"
+                    && entry.verdict == Verdict::Report
+                    && entry.case.budget.is_none()
+                    && entry.case.reopen.is_some()
+            }
             Self::HeldChainsUncounted => {
                 entry.verdict == Verdict::Measure
                     && entry.combo == "claude/warm"
@@ -1033,7 +1042,7 @@ impl MemoryMutation {
             Self::FactsResident
             | Self::FirstTurnRehydrates
             | Self::RestoredOwnersHeld => &["REOPEN", "FLAT", "BUDGET"],
-            Self::LoadsDecodedWhole => &["REOPEN"],
+            Self::LoadsDecodedWhole | Self::HeldChainsUnbounded => &["REOPEN"],
             Self::KeepTaskOutlivesState => &["LEAK"],
             Self::ReceiptHitHydratesAll => &["READS"],
             Self::EstimatePerCommitPages
@@ -1065,6 +1074,7 @@ impl MemoryMutation {
     const fn claude(self) -> ClaudeMutation {
         match self {
             Self::None
+            | Self::HeldChainsUnbounded
             | Self::ReceiptHitHydratesAll
             | Self::StepTransientAlloc
             | Self::BudgetOverrun
@@ -1146,6 +1156,7 @@ impl MemoryMutation {
             Self::ShelvedKeysWhole => TurnLogMutation::ShelvedKeysWhole,
             Self::LoadsDecodedWhole => TurnLogMutation::LoadsDecodedWhole,
             Self::HeldChainsUncounted => TurnLogMutation::HeldChainsUncounted,
+            Self::HeldChainsUnbounded => TurnLogMutation::HeldChainsUnbounded,
             Self::LeavesResident => TurnLogMutation::LeavesResident,
             Self::FactsUnsealed => TurnLogMutation::FactsUnsealed,
         }

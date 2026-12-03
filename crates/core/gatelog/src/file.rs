@@ -252,6 +252,10 @@ const SHARED_RECORDS: &str = "sessions.records.lock";
 
 const RECORD_NEXT: &str = ".record.next";
 
+pub const CELLS: &str = ".cells";
+
+const CELLS_NEXT: &str = ".cells.next";
+
 const RECORD_SEED: u64 = 0;
 
 fn encode_record(id: &str, body: &[u8]) -> Result<Vec<u8>, StoreError> {
@@ -708,6 +712,51 @@ impl<F: Folder> GateFiles<F> {
             .map_err(|error| failed("replace the session record", &error))?;
         self.meter.folder_syncs += 1;
         Ok(())
+    }
+
+    pub fn put_cells(&mut self, session: &Session, body: &[u8]) -> Result<(), StoreError> {
+        let key = session.key();
+        let bytes = encode_record(session.id(), body)?;
+        let next = file_name(key, CELLS_NEXT);
+        let mut file = self
+            .folder
+            .create(&next)
+            .map_err(|error| failed("create the next cell journals", &error))?;
+        file.write_at(0, &bytes)
+            .and_then(|()| file.sync())
+            .map_err(|error| failed("write the next cell journals", &error))?;
+        self.meter.written += bytes.len() as u64;
+        self.meter.syncs += 1;
+        self.folder
+            .replace(&next, &file_name(key, CELLS))
+            .map_err(|error| failed("replace the cell journals", &error))?;
+        self.meter.folder_syncs += 1;
+        Ok(())
+    }
+
+    pub fn cells(&mut self, session: &Session) -> Result<Option<Vec<u8>>, StoreError> {
+        let Some(file) = self
+            .folder
+            .open(&file_name(session.key(), CELLS))
+            .map_err(|error| failed("open the cell journals", &error))?
+        else {
+            return Ok(None);
+        };
+        let len = file
+            .size()
+            .map_err(|error| failed("length of the cell journals", &error))?;
+        let mut buffer = vec![0; usize_of(len)?];
+        file.read_at(0, &mut buffer)
+            .map_err(|error| failed("read the cell journals", &error))?;
+        self.meter.read += len;
+        let (id, body) = decode_record(&buffer)?;
+        if id != session.id() {
+            return Err(invalid(format!(
+                "the cell journals of session {} name session {id}",
+                session.id()
+            )));
+        }
+        Ok(Some(body))
     }
 
     pub const fn folder(&mut self) -> &mut F {
@@ -1397,6 +1446,31 @@ where
 
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
         Box::pin(self.files.call(GateFiles::records))
+    }
+
+    fn keeps_cells(&self) -> bool {
+        true
+    }
+
+    fn put_cells<'a>(
+        &'a self,
+        session: &'a Session,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        let session = session.clone();
+        let body = body.to_vec();
+        Box::pin(
+            self.files
+                .call(move |files| files.put_cells(&session, &body)),
+        )
+    }
+
+    fn cells<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        let session = session.clone();
+        Box::pin(self.files.call(move |files| files.cells(&session)))
     }
 
     fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {

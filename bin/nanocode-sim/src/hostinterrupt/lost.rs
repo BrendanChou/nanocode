@@ -251,6 +251,14 @@ fn checked(lost: Lost, record: &TurnRecord, lookups: u64) -> Vec<String> {
     wrong
 }
 
+/// The gatelog store unifies the turn log and durable state in one gate history.
+/// When gates are lost, both are lost together and the session starts fresh: there
+/// is no state where the log says "running" but the state is gone, so this scenario
+/// (which tests exactly that split) does not apply to gatelog.
+pub(super) fn simulate_case_gatelog(_seed: u64, _lost: Lost) -> (Vec<String>, u64) {
+    (Vec::new(), 0)
+}
+
 pub(super) fn simulate_case(seed: u64, lost: Lost) -> (Vec<String>, u64) {
     let clock = Clock::new();
     crate::host::enter(seed, &clock);

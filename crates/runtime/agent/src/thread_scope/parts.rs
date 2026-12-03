@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
 
 use super::{
-    finished::{Filter, Fixed, Moved, Parts, Sealed, Span},
+    finished::{Filter, Moved},
     sim::{self, Mutation},
-    state::{FinishedFilter, KeptEvent, KeptFact, Legacy, Reserved, ThreadState, invalid},
+    state::{KeptEvent, KeptFact, Legacy, Reserved, ThreadState, invalid},
 };
 use crate::durability::{StoreError, facts::Digest};
 
@@ -43,21 +43,6 @@ struct MovedPart {
     bits: Bits,
 }
 
-#[derive(Deserialize, Serialize)]
-struct PagePart {
-    turns: u64,
-    hashes: u32,
-    bytes: usize,
-    bits: Bits,
-}
-
-#[derive(Deserialize, Serialize)]
-struct IndexPart {
-    first: u64,
-    spilled: u64,
-    below: u64,
-}
-
 fn set_bits(bytes: &[u8]) -> Vec<u64> {
     let mut set = Vec::new();
     for (at, byte) in (0_u64..).zip(bytes) {
@@ -81,11 +66,8 @@ fn bits_of(bytes: &[u8]) -> Bits {
 }
 
 fn bytes_of(name: &str, moved: &MovedPart) -> Result<Vec<u8>, StoreError> {
-    filter_bytes(name, &moved.bits, moved.bytes)
-}
-
-fn filter_bytes(name: &str, bits: &Bits, length: usize) -> Result<Vec<u8>, StoreError> {
-    let bytes = match bits {
+    let length = moved.bytes;
+    let bytes = match &moved.bits {
         Bits::Dense(text) => unhex(name, text)?,
         Bits::Sparse(set) => {
             let mut bytes = vec![0_u8; length];
@@ -173,36 +155,6 @@ fn chunked<T: Serialize>(
     }
 }
 
-fn grouped<T: Serialize>(parts: &mut Vec<Part>, kind: &str, first: usize, values: &[T]) {
-    let mut start = 0;
-    for bit in (0..usize::BITS).rev() {
-        let size = 1_usize << bit;
-        if values.len() & size == 0 {
-            continue;
-        }
-        parts.push(Part {
-            name: format!("{kind}/{}", first + start),
-            body: json(&&values[start..start + size]),
-        });
-        start += size;
-    }
-    assert_eq!(start, values.len(), "a grouped list encodes every value");
-}
-
-fn regrouped<T>(kind: &str, groups: BTreeMap<u64, Vec<T>>) -> Result<Vec<T>, StoreError> {
-    let mut values = Vec::new();
-    for (start, group) in groups {
-        if start != values.len() as u64 || group.is_empty() {
-            return Err(invalid(format!(
-                "{kind} group at {start} does not follow the {} values before it",
-                values.len()
-            )));
-        }
-        values.extend(group);
-    }
-    Ok(values)
-}
-
 pub(crate) fn encode(state: &ThreadState, rows: usize) -> Vec<Part> {
     let mut parts = vec![Part {
         name: "meta".to_owned(),
@@ -248,54 +200,16 @@ pub(crate) fn encode(state: &ThreadState, rows: usize) -> Vec<Part> {
         state.ends.iter().map(|(row, id)| (*row, id.as_ref())),
     );
     if let Some(moved) = &state.moved {
-        if let Some(fixed) = moved.fixed() {
-            parts.push(Part {
-                name: "moved".to_owned(),
-                body: json(&MovedPart {
-                    turns: fixed.filter().turns(),
-                    below: fixed.below(),
-                    hashes: fixed.filter().hashes(),
-                    bytes: fixed.filter().bits().len(),
-                    bits: bits_of(fixed.filter().bits()),
-                }),
-            });
-        }
-        chunked(
-            &mut parts,
-            "finished",
-            rows,
-            moved.spans().map(Span::listed),
-        );
-        let mut pages: Vec<PagePart> = moved
-            .filter_pages()
-            .map(|page| PagePart {
-                turns: page.turns(),
-                hashes: page.hashes(),
-                bytes: page.bits().len(),
-                bits: bits_of(page.bits()),
-            })
-            .collect();
-        let open = pages.pop();
-        grouped(&mut parts, "filter", 0, &pages);
-        if let Some(open) = open {
-            grouped(&mut parts, "filter", pages.len(), &[open]);
-        }
-        let sealed: Vec<(u64, u64)> = moved
-            .sealed_pages()
-            .map(|sealed| (sealed.row, sealed.first))
-            .collect();
-        grouped(&mut parts, "sealed", 0, &sealed);
-        if moved.indexed() > 0 {
-            let (first, spilled, below) = moved.bounds();
-            parts.push(Part {
-                name: "index".to_owned(),
-                body: json(&IndexPart {
-                    first,
-                    spilled,
-                    below,
-                }),
-            });
-        }
+        parts.push(Part {
+            name: "moved".to_owned(),
+            body: json(&MovedPart {
+                turns: moved.filter().turns(),
+                below: moved.below(),
+                hashes: moved.filter().hashes(),
+                bytes: moved.filter().bits().len(),
+                bits: bits_of(moved.filter().bits()),
+            }),
+        });
     }
     chunked(
         &mut parts,
@@ -366,9 +280,6 @@ struct Pieces {
     starts: BTreeMap<u64, Vec<(String, u64)>>,
     ends: BTreeMap<u64, Vec<(u64, String)>>,
     models: BTreeMap<(Arc<str>, u64), Vec<Box<RawValue>>>,
-    finished: BTreeMap<u64, Vec<(String, u64, u64)>>,
-    filters: BTreeMap<u64, Vec<PagePart>>,
-    sealed: BTreeMap<u64, Vec<(u64, u64)>>,
 }
 
 fn index(name: &str, at: &str) -> Result<u64, StoreError> {
@@ -387,17 +298,11 @@ fn ordered<T>(kind: &str, chunks: BTreeMap<u64, Vec<T>>) -> Result<Vec<T>, Store
     Ok(values)
 }
 
-pub(crate) fn decode(parts: Vec<Part>, filter: FinishedFilter) -> Result<ThreadState, StoreError> {
+pub(crate) fn decode(parts: Vec<Part>) -> Result<ThreadState, StoreError> {
     let mut state = ThreadState::default();
     let mut pieces = Pieces::default();
     let mut meta = None;
-    let mut fixed = None;
-    let mut index = None;
     for part in parts {
-        if part.name == "index" {
-            index = Some(parsed::<IndexPart>(&part.name, &part.body)?);
-            continue;
-        }
         if part.name == "meta" {
             meta = Some(parsed::<Meta>(&part.name, &part.body)?);
             continue;
@@ -408,7 +313,7 @@ pub(crate) fn decode(parts: Vec<Part>, filter: FinishedFilter) -> Result<ThreadS
                 return Err(invalid("part moved sets no bits per turn"));
             }
             let bits = bytes_of(&part.name, &moved)?;
-            fixed = Some(Fixed::of(
+            state.moved = Some(Moved::of(
                 Filter::of(moved.hashes, moved.turns, bits),
                 moved.below,
             ));
@@ -429,56 +334,6 @@ pub(crate) fn decode(parts: Vec<Part>, filter: FinishedFilter) -> Result<ThreadS
     state.fact_base = meta.fact_base;
     state.legacy = meta.legacy;
     state.cache_only = meta.cache_only.into_iter().collect();
-    let spans = ordered("finished", pieces.finished)?
-        .iter()
-        .map(Span::parsed)
-        .collect::<Result<Vec<Span>, StoreError>>()?;
-    let mut pages = Vec::new();
-    for page in regrouped("filter", pieces.filters)? {
-        if page.hashes == 0 {
-            return Err(invalid("a finished filter page sets no bits per turn"));
-        }
-        let bits = filter_bytes("filter", &page.bits, page.bytes)?;
-        pages.push(Filter::of(page.hashes, page.turns, bits));
-    }
-    let sealed: Vec<Sealed> = regrouped("sealed", pieces.sealed)?
-        .into_iter()
-        .map(|(row, first)| Sealed { row, first })
-        .collect();
-    match index {
-        Some(IndexPart {
-            first,
-            spilled,
-            below,
-        }) => {
-            let parts = Parts {
-                pages,
-                sealed,
-                spans,
-                first,
-                spilled,
-                below,
-            };
-            state.moved = Some(Moved::of(filter, fixed, parts)?);
-        }
-        None if !spans.is_empty() || !pages.is_empty() || !sealed.is_empty() => {
-            return Err(invalid(
-                "the checkpoint holds finished index parts without their bounds",
-            ));
-        }
-        None if fixed.is_some() => {
-            let parts = Parts {
-                pages,
-                sealed,
-                spans,
-                first: 0,
-                spilled: 0,
-                below: 0,
-            };
-            state.moved = Some(Moved::of(filter, fixed, parts)?);
-        }
-        None => {}
-    }
     for event in ordered("events", pieces.events)? {
         state.events.push_back(Arc::new(event));
     }
@@ -565,21 +420,6 @@ fn place(
         }
         "ends" => {
             pieces.ends.insert(index(name, rest)?, parsed(name, body)?);
-        }
-        "finished" => {
-            pieces
-                .finished
-                .insert(index(name, rest)?, parsed(name, body)?);
-        }
-        "filter" => {
-            pieces
-                .filters
-                .insert(index(name, rest)?, parsed(name, body)?);
-        }
-        "sealed" => {
-            pieces
-                .sealed
-                .insert(index(name, rest)?, parsed(name, body)?);
         }
         "cell" => {
             let Some((cell, session)) = rest.split_once('/') else {

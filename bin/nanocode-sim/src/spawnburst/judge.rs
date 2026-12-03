@@ -1,26 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use nanocode::{durability::EncodedPayload, turnlog::ChildScope};
+use nanocode::durability::EncodedPayload;
 use nanocode_subagents::AgentStartReport;
 use serde_json::{Value, json};
 
-use super::{
-    SpawnBurstStats,
-    bytes::{LEGACY_SCOPE_BYTES, Layouts, RESIDENT_SCOPE_BYTES},
-    facts::Replayed,
-};
+use super::{SpawnBurstStats, facts::Replayed};
 
 const HELD: &str = "stayed held";
 const QUEUED: &str = "queued";
 const FENCED: &str = "fenced";
 const CAPACITY: &str = "at most";
-const PARENT_APPENDS_BESIDE_SPAWNS: u64 = 32;
 
-pub(super) const INVARIANTS: [&str; 14] = [
+pub(super) const INVARIANTS: [&str; 10] = [
     "started_or_queued",
     "parent_survives",
     "no_duplicate_children",
-    "fold_exactly_once",
     "no_held_wait",
     "writer_cliff",
     "fenced_during_work",
@@ -28,9 +22,6 @@ pub(super) const INVARIANTS: [&str; 14] = [
     "resume_bounded",
     "new_scope_no_replay",
     "restored_child_no_turns",
-    "parent_appends",
-    "child_bytes",
-    "child_placement",
 ];
 
 #[derive(Clone, Debug)]
@@ -43,7 +34,6 @@ pub(super) enum Answer {
     Failed(String),
     ParentStore(String),
     Replayed(Value),
-    Folded(String),
     Interrupted,
 }
 
@@ -88,7 +78,7 @@ impl Answer {
 
     pub(super) fn output(&self) -> Value {
         match self {
-            Self::Started(id) | Self::Folded(id) => json!({"started": id}),
+            Self::Started(id) => json!({"started": id}),
             Self::Queued(answer) => json!({"queued": answer}),
             Self::Refused(answer) => json!({"refused": answer}),
             Self::Held(error)
@@ -101,24 +91,6 @@ impl Answer {
             Self::Interrupted => json!({"interrupted": true}),
         }
     }
-
-    fn started(&self) -> Option<String> {
-        match self {
-            Self::Started(id) | Self::Folded(id) => Some(id.clone()),
-            Self::Replayed(value) => value
-                .get("started")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Appended {
-    appends: u64,
-    spawns: u64,
-    attempts: u64,
 }
 
 #[derive(Debug, Default)]
@@ -126,17 +98,12 @@ pub(super) struct Verdict {
     answers: Vec<BTreeMap<u64, Answer>>,
     parent: Vec<String>,
     listed: Option<Result<Vec<(String, String)>, String>>,
-    spawned: Option<Vec<String>>,
-    appended: Option<Appended>,
     replays: Vec<Replayed>,
     finished: bool,
     stuck: bool,
     crashes: u64,
     exhausted: Option<u64>,
     restored: Option<String>,
-    parent_layout: bool,
-    misplaced: Vec<String>,
-    bytes: Option<Measured>,
     late: Option<Late>,
 }
 
@@ -146,12 +113,6 @@ pub(super) struct Late {
     pub(super) scans: u64,
     pub(super) bytes: u64,
     pub(super) opened: Result<(), String>,
-}
-
-#[derive(Debug)]
-struct Measured {
-    children: u64,
-    layouts: Result<(Layouts, Layouts), String>,
 }
 
 impl Verdict {
@@ -172,22 +133,6 @@ impl Verdict {
         self.listed = Some(listed);
     }
 
-    pub(super) const fn appended(&mut self, appends: u64, spawns: u64, attempts: u64) {
-        self.appended = Some(Appended {
-            appends,
-            spawns,
-            attempts,
-        });
-    }
-
-    pub(super) fn misplaced(&mut self, misplaced: Vec<String>) {
-        self.misplaced.extend(misplaced);
-    }
-
-    pub(super) fn spawned(&mut self, spawned: Option<Vec<String>>) {
-        self.spawned = spawned;
-    }
-
     pub(super) fn late(&mut self, late: Late) {
         self.late = Some(late);
     }
@@ -204,21 +149,8 @@ impl Verdict {
         self.crashes += 1;
     }
 
-    pub(super) fn layout(&mut self, layout: ChildScope) {
-        self.parent_layout = layout == ChildScope::Parent;
-    }
-
     pub(super) fn restored(&mut self, wrong: Option<String>) {
         self.restored = wrong;
-    }
-
-    pub(super) fn bytes(&mut self, children: u64, layouts: Result<(Layouts, Layouts), String>) {
-        assert!(children > 0, "a byte measurement spawns children");
-        assert!(
-            self.bytes.is_none(),
-            "a seed measures its children's bytes once"
-        );
-        self.bytes = Some(Measured { children, layouts });
     }
 
     pub(super) const fn resumes_exhausted(&mut self, attempts: u64) {
@@ -232,21 +164,6 @@ impl Verdict {
             crashes: self.crashes,
             ..SpawnBurstStats::default()
         };
-        if let Some(Measured {
-            children,
-            layouts: Ok((legacy, resident)),
-        }) = &self.bytes
-        {
-            stats.measured_children += children;
-            stats.legacy_own_bytes += legacy.own.bytes;
-            stats.legacy_parent_bytes += legacy.parent.bytes;
-            stats.legacy_own_rows += legacy.own.rows;
-            stats.legacy_parent_rows += legacy.parent.rows;
-            stats.resident_own_rows += resident.own.rows;
-            stats.resident_parent_rows += resident.parent.rows;
-            stats.resident_own_bytes += resident.own.bytes;
-            stats.resident_parent_bytes += resident.parent.bytes;
-        }
         for replay in &self.replays {
             stats.replays += 1;
             stats.replay_scans += replay.scans;
@@ -259,7 +176,6 @@ impl Verdict {
                 Answer::Refused(_) => stats.refused += 1,
                 Answer::Held(_) => stats.held += 1,
                 Answer::Replayed(_) => stats.replayed += 1,
-                Answer::Folded(_) => stats.folded += 1,
                 Answer::Interrupted => stats.interrupted += 1,
                 _ => stats.failed += 1,
             }
@@ -275,7 +191,6 @@ impl Verdict {
         let answers = self.last()?;
         answers.iter().find_map(|(index, answer)| match answer {
             Answer::Started(_)
-            | Answer::Folded(_)
             | Answer::Queued(_)
             | Answer::Refused(_)
             | Answer::Replayed(_)
@@ -350,92 +265,12 @@ impl Verdict {
         None
     }
 
-    fn fold_exactly_once(&self) -> Option<String> {
-        if self.parent_layout {
-            return None;
-        }
-        let answers = self.last()?;
-        let spawned = self.spawned.as_ref()?;
-        let mut folded = BTreeSet::new();
-        for answer in answers.values() {
-            if let Some(child) = answer.started()
-                && !folded.insert(child.clone())
-            {
-                return Some(format!("the parent folded child {child} twice"));
-            }
-        }
-        let held: BTreeSet<String> = spawned.iter().cloned().collect();
-        if let Some(missing) = folded.difference(&held).next() {
-            return Some(format!(
-                "the parent folded child {missing}, which it holds no spawn record of"
-            ));
-        }
-        held.difference(&folded).next().map(|unfolded| {
-            format!("the parent holds child {unfolded} but folded no result for it")
-        })
-    }
-
-    fn parent_appends(&self) -> Option<String> {
-        if self.parent_layout {
-            return None;
-        }
-        let appended = self.appended?;
-        let bound = appended.spawns + appended.attempts * PARENT_APPENDS_BESIDE_SPAWNS;
-        (appended.appends > bound).then(|| {
-            format!(
-                "the parent made {} appends for {} spawns over {} attempts, past one per spawn and {PARENT_APPENDS_BESIDE_SPAWNS} per attempt ({bound})",
-                appended.appends, appended.spawns, appended.attempts
-            )
-        })
-    }
-
     fn new_scope_no_replay(&self) -> Option<String> {
-        if let Some(late) = &self.late
-            && late.scans > 0
-        {
-            return Some(format!(
-                "a child spawned after {} history facts scanned {} segments ({} bytes) of the parent's log to open and commit its first fact (opened: {:?})",
-                late.history_facts, late.scans, late.bytes, late.opened
-            ));
-        }
-        if self.parent_layout {
-            return None;
-        }
-        self.replays
-            .iter()
-            .filter(|replay| replay.opening && replay.scans > 0)
-            .max_by_key(|replay| replay.held_ms)
-            .map(|replay| {
-                format!(
-                    "opening a new child's facts replayed {} segment scans of the parent's log over {} ms and folded {} facts",
-                    replay.scans, replay.held_ms, replay.facts
-                )
-            })
-    }
-
-    fn child_bytes(&self) -> Option<String> {
-        let measured = self.bytes.as_ref()?;
-        let (legacy, resident) = match &measured.layouts {
-            Ok(layouts) => layouts,
-            Err(error) => return Some(format!("the byte measurement failed: {error}")),
-        };
-        let paths = [
-            ("legacy", legacy, LEGACY_SCOPE_BYTES),
-            ("resident", resident, RESIDENT_SCOPE_BYTES),
-        ];
-        paths.into_iter().find_map(|(path, layouts, scope_bytes)| {
-            let bound = layouts.parent.bytes + measured.children * scope_bytes;
-            (layouts.own.bytes > bound).then(|| {
-                format!(
-                    "on the {path} path {} children in their own scopes wrote {} bytes in {} rows, past the {} bytes and {} rows on the parent's log plus {scope_bytes} per scope ({bound})",
-                    measured.children,
-                    layouts.own.bytes,
-                    layouts.own.rows,
-                    layouts.parent.bytes,
-                    layouts.parent.rows
-                )
-            })
-        })
+        let late = self.late.as_ref().filter(|late| late.scans > 0)?;
+        Some(format!(
+            "a child spawned after {} history facts scanned {} segments ({} bytes) of the parent's log to open and commit its first fact (opened: {:?})",
+            late.history_facts, late.scans, late.bytes, late.opened
+        ))
     }
 
     fn children_report(&self) -> Option<String> {
@@ -464,7 +299,6 @@ impl Verdict {
                     "started_or_queued" => self.started_or_queued(),
                     "parent_survives" => self.parent_survives(),
                     "no_duplicate_children" => self.no_duplicate_children(),
-                    "fold_exactly_once" => self.fold_exactly_once(),
                     "no_held_wait" => self.no_held_wait(),
                     "writer_cliff" => self.writer_cliff(),
                     "fenced_during_work" => self.fenced_during_work(),
@@ -472,9 +306,6 @@ impl Verdict {
                     "resume_bounded" => self.resume_bounded(),
                     "new_scope_no_replay" => self.new_scope_no_replay(),
                     "restored_child_no_turns" => self.restored.clone(),
-                    "parent_appends" => self.parent_appends(),
-                    "child_bytes" => self.child_bytes(),
-                    "child_placement" => self.misplaced.first().cloned(),
                     _ => None,
                 };
                 found.map(|message| format!("{name}: {message}"))

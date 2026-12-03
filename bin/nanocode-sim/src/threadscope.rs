@@ -81,7 +81,6 @@ const EVENTS_AHEAD: Range<u64> = 0..6;
 const FILTER_BYTES: Range<u64> = 1..64;
 const FILTER_HASHES: Range<u64> = 1..4;
 const RESUBMIT_PPM: u64 = 80_000;
-const INDEXED_PPM: u64 = 500_000;
 const COMPAT_RECENT_ROWS: usize = 1 << 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -370,8 +369,6 @@ pub struct ThreadScopeStats {
     pub handover_moved: u64,
     pub probe_checks: u64,
     pub probe_rows_max: u64,
-    pub probe_pages_max: u64,
-    pub probe_paged: u64,
 }
 
 impl ThreadScopeStats {
@@ -457,8 +454,6 @@ impl ThreadScopeStats {
         self.handover_moved += other.handover_moved;
         self.probe_checks += other.probe_checks;
         self.probe_rows_max = self.probe_rows_max.max(other.probe_rows_max);
-        self.probe_pages_max = self.probe_pages_max.max(other.probe_pages_max);
-        self.probe_paged += other.probe_paged;
     }
 }
 
@@ -609,10 +604,6 @@ impl World {
     pub(crate) fn expire(&self) {
         self.db
             .fetch_add(TTL_MS + GRACE_MS + MARGIN_MS, Ordering::Relaxed);
-    }
-
-    pub(crate) fn checkpoint_stats(&self) -> nanocode_scope::MemoryStats {
-        self.witness.stats()
     }
 
     pub(crate) fn checkpointed(&self, thread: &str) -> bool {
@@ -2142,9 +2133,6 @@ fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>, twice: bo
         seeds: 1,
         ..ThreadScopeStats::default()
     };
-    let released = Rng::derive(seed, "thread_scope-index").chance(INDEXED_PPM);
-    nanocode_turnlog::sim::release_finished_index(released);
-    thread_scope_sim::release_indexed(released);
     let mut world = world(&mut rng, time);
     history(&mut rng, &mut world, &mut stats);
     let mut nodes: Vec<Node> = (0..rng.range(NODES.start, NODES.end))
@@ -2343,12 +2331,8 @@ fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>, twice: bo
         }
     }
     if !twice && world.wrong.read(Option::is_none) {
-        nanocode_turnlog::sim::release_finished_index(true);
-        thread_scope_sim::release_indexed(true);
         let growth = self::world(&mut rng, time);
         crate::threadgrowth::run(&mut rng, &growth);
-        nanocode_turnlog::sim::release_finished_index(released);
-        thread_scope_sim::release_indexed(released);
         growth.net.nodes.set(Vec::new());
         if let Some(wrong) = growth.wrong.read(Clone::clone) {
             flag(&world.wrong, wrong);
@@ -2357,7 +2341,7 @@ fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>, twice: bo
     if world.wrong.read(Option::is_none) {
         let mut probing = Rng::derive(seed, "thread_scope-probes");
         let probes = self::world(&mut probing, time);
-        let probes = crate::threadprobes::run(&mut probing, probes, released, &mut stats);
+        let probes = crate::threadprobes::run(&mut probing, probes, &mut stats);
         if let Some(wrong) = probes.wrong.read(Clone::clone) {
             flag(&world.wrong, wrong);
         }
@@ -2373,8 +2357,6 @@ fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>, twice: bo
     thread_scope_sim::mutate(Mutation::None);
     scope_sim::mutate(ScopeMutation::None);
     nanocode_turnlog::sim::mutate(TurnLogMutation::None);
-    nanocode_turnlog::sim::release_finished_index(false);
-    thread_scope_sim::release_indexed(false);
     nanocode::claude::sim::mutate(ClaudeMutation::None);
     nanocode_durability::sim::mutate(DurabilityMutation::None);
     let (adoptions, adoption_rows) = world.gone.get();

@@ -1290,25 +1290,27 @@ async fn migrate_journal(
         GateFile::Local => MIGRATED_LOCAL,
         GateFile::Sqlite => MIGRATED_SQLITE,
     });
-    if marker.exists() || !home.join(JOURNAL).is_dir() {
-        return Ok(());
-    }
-    let journal =
-        nanocode::JsonlStore::open_home_in_background_with(home, nanocode::JsonlSync::Flush)?;
-    let old = nanocode::session_store(journal)?;
-    let migrated = nanocode_agent_host::migrate_sessions(&old, gates, &family_extract).await?;
+    let migrated = nanocode_agent_host::migrate_journal(
+        home,
+        gates,
+        &marker,
+        &family_extract,
+        &<nanocode::Defaults as nanocode::CheckpointFormats>::register_formats,
+    )
+    .await?;
     for (session, outcome) in &migrated {
         match outcome {
             nanocode_agent_host::Migrated::Unsupported(family) => {
                 nanocode_trace::warn!(target: "nanocode", %session, %family, "kept a session whose backend keeps no gate log on the JSONL journal");
+            }
+            nanocode_agent_host::Migrated::Diverged => {
+                nanocode_trace::warn!(target: "nanocode", %session, "the JSONL journal of this session changed after it migrated, so its gate log lacks the turns an older release added");
             }
             nanocode_agent_host::Migrated::Seeded
             | nanocode_agent_host::Migrated::Recorded
             | nanocode_agent_host::Migrated::Done => {}
         }
     }
-    old.flush().await?;
-    std::fs::write(&marker, b"")?;
     Ok(())
 }
 
@@ -1322,7 +1324,6 @@ pub async fn archive(config: &HostConfig) -> Result<()> {
 
 const GATES: &str = "gates";
 const GATES_SQLITE: &str = "gates.sqlite";
-const JOURNAL: &str = "sessions";
 const MIGRATED_LOCAL: &str = "gates.migrated";
 const MIGRATED_SQLITE: &str = "gates.sqlite.migrated";
 const HAND_RELAY: &str = "wss://nanocode.xyz/api/hands";

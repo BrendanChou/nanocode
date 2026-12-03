@@ -11,7 +11,7 @@ pub(super) fn compact(this: &Driver) -> BackendFuture<Result<()>> {
             let cleanup_cancellation = cancellation.clone();
             let admitted = Arc::clone(&state);
             let result = admitted
-                .session
+                .session()
                 .admit(move || {
                     Box::pin(async move {
                         state.compaction_cancel.set(Some(cancellation.clone()));
@@ -84,7 +84,7 @@ pub(super) fn submit(
         let task = async move {
             let admitted = Arc::clone(&state);
             let result = state
-                .session
+                .session()
                 .admit(move || Box::pin(admit_prompt(admitted, request)))
                 .await
                 .and_then(std::convert::identity)
@@ -234,7 +234,7 @@ pub(super) fn shutdown(this: &Driver) -> BackendFuture<Result<()>> {
         }
         let admitted = Arc::clone(&state);
         state
-            .session
+            .session()
             .admit(move || {
                 Box::pin(async move {
                     let state = admitted;
@@ -287,7 +287,7 @@ pub(super) fn route(
         }
         let owner = Arc::clone(&state);
         let accepted = state
-            .steering
+            .steering()
             .run(move |turns| {
                 Box::pin(async move {
                     if let (Some(policy), Some(id)) = (&owner.policy, &request_id)
@@ -337,7 +337,7 @@ pub(super) fn cancel(this: &Driver, key: BackendTurnKey) -> BackendFuture<Result
                 .cancel();
         }
         state
-            .steering
+            .steering()
             .call(move |turns| {
                 if let Some(turn) = turns.get_mut(&key) {
                     turn.accepting = false;

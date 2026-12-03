@@ -38,6 +38,8 @@ pub const COVERAGE: &[&str] = &[
     "migrate_forked",
     "migrate_jsonl",
     "migrate_rows",
+    "migrate_into_sqlite",
+    "migrate_into_file",
     "migrate_tool_rounds",
     "migrate_steered",
     "migrate_compacted",
@@ -51,6 +53,7 @@ pub const COVERAGE: &[&str] = &[
     "migrate_interrupted_steer_pending",
     "migrate_interrupted_compacted",
     "migrate_code",
+    "migrate_interrupted_code",
     "migrate_crash_before",
     "migrate_crash_after",
     "migrate_resumed_seeded",
@@ -61,6 +64,9 @@ pub const COVERAGE: &[&str] = &[
     "migrate_requests",
     "migrate_resent",
     "migrate_old_kept",
+    "migrate_marker_skipped",
+    "migrate_marker_rescanned",
+    "migrate_diverged",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,9 +83,13 @@ pub enum Mutation {
     SteersDropped,
     PartialUnresumed,
     ContextUnreinjected,
+    CellsUnreplayed,
+    CellsRedispatched,
+    CellsDropped,
+    MarkerTrusted,
 }
 
-pub const ALL: [Mutation; 12] = [
+pub const ALL: [Mutation; 16] = [
     Mutation::RecordFirst,
     Mutation::Reseeded,
     Mutation::CacheKeyUnrestored,
@@ -92,6 +102,10 @@ pub const ALL: [Mutation; 12] = [
     Mutation::SteersDropped,
     Mutation::PartialUnresumed,
     Mutation::ContextUnreinjected,
+    Mutation::CellsUnreplayed,
+    Mutation::CellsRedispatched,
+    Mutation::CellsDropped,
+    Mutation::MarkerTrusted,
 ];
 
 impl Mutation {
@@ -113,6 +127,10 @@ impl Mutation {
             Self::SteersDropped => "migrate_steers_dropped",
             Self::PartialUnresumed => nanocode_gates::sim::Mutation::MigratePartialUnresumed.name(),
             Self::ContextUnreinjected => "migrate_context_unreinjected",
+            Self::CellsUnreplayed => nanocode_gates::sim::Mutation::CellsUnreplayed.name(),
+            Self::CellsRedispatched => nanocode_gates::sim::Mutation::CellsRedispatched.name(),
+            Self::CellsDropped => nanocode_gates::sim::Mutation::MigrateCellsDropped.name(),
+            Self::MarkerTrusted => nanocode_agent_host::sim::Mutation::MigrateMarkerTrusted.name(),
         }
     }
 
@@ -129,7 +147,11 @@ impl Mutation {
             | Self::SteersKept
             | Self::SteersDropped
             | Self::PartialUnresumed
-            | Self::ContextUnreinjected => Invariant::D1,
+            | Self::ContextUnreinjected
+            | Self::CellsUnreplayed
+            | Self::CellsRedispatched
+            | Self::CellsDropped
+            | Self::MarkerTrusted => Invariant::D1,
         }
     }
 
@@ -181,6 +203,18 @@ impl Mutation {
             Self::ContextUnreinjected => nanocode_backend_codex::sim::mutate(
                 nanocode_backend_codex::sim::Mutation::FactsContextUnreinjected,
             ),
+            Self::CellsUnreplayed => {
+                nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::CellsUnreplayed);
+            }
+            Self::CellsRedispatched => {
+                nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::CellsRedispatched);
+            }
+            Self::CellsDropped => {
+                nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::MigrateCellsDropped);
+            }
+            Self::MarkerTrusted => nanocode_agent_host::sim::mutate(
+                nanocode_agent_host::sim::Mutation::MigrateMarkerTrusted,
+            ),
         }
     }
 }
@@ -193,11 +227,16 @@ const GEMINI_COMPACTION: &str = "Write a continuation summary";
 const TIME: &str = "The current local time is: ";
 const EXECUTION: &str = "\"last_execution_id\":\"";
 const GENERATED: &str = "This summary was generated at ";
+const WALL: &str = "Wall time ";
+const SECONDS: &str = " seconds";
 const BASE_URL: &str = "http://model.sim/v1";
 const POLL: Duration = Duration::from_millis(1);
 const JOURNAL: &str = "journal";
 const ROWS: &str = "rows.sqlite";
 const GATES: &str = "gates.sqlite";
+const GATE_FILE: &str = "gates";
+const MARKER: &str = "gates.migrated";
+const OLDER: usize = 100;
 const SESSIONS_MAX: u64 = 3;
 const TURNS_MAX: u64 = 3;
 const ROUNDS_MAX: u64 = 2;
@@ -206,6 +245,7 @@ const EPOCHS_MAX: u64 = 8;
 const PLAN_SCOPE: &str = "write_set_migrate_plan";
 const INTERRUPT_SCOPE: &str = "write_set_migrate_interrupt";
 const CODE_SCOPE: &str = "write_set_migrate_code";
+const INTO_SCOPE: &str = "write_set_migrate_into";
 const EXEC: &str = "exec";
 const EFFECT_CODE: &str = "text(JSON.stringify(await tools.effect({})));";
 const CHILD_FLAG: &str = "--write-set-migrate-child";
@@ -250,6 +290,29 @@ impl Backend {
 pub(crate) enum Old {
     Jsonl,
     Rows,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dest {
+    Sqlite,
+    File,
+}
+
+impl Dest {
+    fn draw(seed: u64) -> Self {
+        if Rng::derive(seed, INTO_SCOPE).below(2) == 0 {
+            Self::Sqlite
+        } else {
+            Self::File
+        }
+    }
+
+    const fn covered(self) -> &'static str {
+        match self {
+            Self::Sqlite => "migrate_into_sqlite",
+            Self::File => "migrate_into_file",
+        }
+    }
 }
 
 pub(crate) struct TurnShape {
@@ -326,30 +389,28 @@ impl Plan {
                         })
                         .collect(),
                     code,
-                    interrupted: (rng.below(4) == 0)
-                        .then(|| {
-                            let kind = if kinds.below(2) == 0 {
-                                Interrupt::Dispatched
-                            } else {
-                                Interrupt::Undispatched
-                            };
-                            let rounds = kinds.below(ROUNDS_MAX + 1);
-                            let steer = match kinds.below(3) {
-                                0 if rounds > 0 => Some(Steered::Consumed),
-                                1 if backend != Backend::Antigravity
-                                    || kind == Interrupt::Dispatched =>
-                                {
-                                    Some(Steered::Pending)
-                                }
-                                _ => None,
-                            };
-                            Interrupted {
-                                kind,
-                                rounds,
-                                steer,
+                    interrupted: (rng.below(4) == 0).then(|| {
+                        let kind = if kinds.below(2) == 0 {
+                            Interrupt::Dispatched
+                        } else {
+                            Interrupt::Undispatched
+                        };
+                        let rounds = kinds.below(ROUNDS_MAX + 1);
+                        let steer = match kinds.below(3) {
+                            0 if rounds > 0 => Some(Steered::Consumed),
+                            1 if backend != Backend::Antigravity
+                                || kind == Interrupt::Dispatched =>
+                            {
+                                Some(Steered::Pending)
                             }
-                        })
-                        .filter(|_| !code),
+                            _ => None,
+                        };
+                        Interrupted {
+                            kind,
+                            rounds,
+                            steer,
+                        }
+                    }),
                     resent: kinds.below(2) == 0,
                 }
             })
@@ -370,6 +431,19 @@ impl Plan {
                     steer: Some(Steered::Pending),
                 });
             }
+        }
+
+        let code_crashed = sessions.iter().any(|s| {
+            s.code
+                && s.interrupted
+                    .is_some_and(|i| i.kind == Interrupt::Dispatched)
+        });
+        if !code_crashed && let Some(target) = sessions.iter_mut().find(|s| s.code) {
+            target.interrupted = Some(Interrupted {
+                kind: Interrupt::Dispatched,
+                rounds: 0,
+                steer: None,
+            });
         }
 
         let span = 2 * sessions.len() as u64;
@@ -642,7 +716,28 @@ impl nanocode::http::Sender for GeminiWire {
     }
 }
 
+fn unwalled(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(WALL) {
+        let start = at + WALL.len();
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let timed = rest
+            .find(SECONDS)
+            .filter(|end| rest[..*end].chars().all(|c| c.is_ascii_digit() || c == '.'));
+        if let Some(end) = timed {
+            out.push('T');
+            rest = &rest[end..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn untimed(body: &str) -> String {
+    let body = unwalled(body);
+    let body = body.as_str();
     let mut out = String::with_capacity(body.len());
     let mut rest = body;
     loop {
@@ -1020,6 +1115,9 @@ pub(crate) async fn generated(store: SessionStore, dir: &Path, plan: &Plan) -> R
         if let Some(interrupted) = shape.interrupted {
             interrupt(&agent, &wire, session, interrupted).await?;
             say("cover migrate_interrupted");
+            if shape.code {
+                say("cover migrate_interrupted_code");
+            }
             say(match interrupted.kind {
                 Interrupt::Dispatched => "cover migrate_interrupted_dispatched",
                 Interrupt::Undispatched => "cover migrate_interrupted_undispatched",
@@ -1152,7 +1250,7 @@ pub(crate) async fn observe(
             .await
             .map_err(|error| format!("session {id} transcript: {error}"))?
             .into_iter()
-            .map(|message| format!("{:?} {}", message.role(), message.content()))
+            .map(|message| unwalled(&format!("{:?} {}", message.role(), message.content())))
             .collect();
         transcripts.insert(id.clone(), transcript);
         let prompt = prompt_text(observed.number, usize::MAX);
@@ -1241,6 +1339,25 @@ impl GateStore for CrashGates {
 
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
         self.inner.records()
+    }
+
+    fn keeps_cells(&self) -> bool {
+        self.inner.keeps_cells()
+    }
+
+    fn put_cells<'a>(
+        &'a self,
+        session: &'a Session,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(self.write(self.inner.put_cells(session, body), stored_crash))
+    }
+
+    fn cells<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        self.inner.cells(session)
     }
 
     fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
@@ -1333,12 +1450,18 @@ fn sqlite(path: &Path) -> Result<nanocode_store_sqlite::Sqlite, String> {
         .map_err(|error| format!("open {}: {error}", path.display()))
 }
 
-async fn gates(dir: &Path) -> Result<SharedGates, String> {
-    Ok(Arc::new(
-        nanocode_gatelog::SqlGates::sole(Arc::new(sqlite(&dir.join(GATES))?))
-            .await
-            .map_err(|error| format!("open the gate log: {error}"))?,
-    ))
+async fn gates(dir: &Path, into: Dest) -> Result<SharedGates, String> {
+    Ok(match into {
+        Dest::Sqlite => Arc::new(
+            nanocode_gatelog::SqlGates::sole(Arc::new(sqlite(&dir.join(GATES))?))
+                .await
+                .map_err(|error| format!("open the gate log: {error}"))?,
+        ),
+        Dest::File => Arc::new(
+            nanocode_store_jsonl::LocalGates::open(&dir.join(GATE_FILE))
+                .map_err(|error| format!("open the gate file: {error}"))?,
+        ),
+    })
 }
 
 fn extract(family: &nanocode::HarnessFamily) -> Option<Arc<dyn nanocode_gates::Extract>> {
@@ -1357,6 +1480,7 @@ pub(crate) enum Outcome {
     Seeded,
     Recorded,
     Done,
+    Diverged,
     Unsupported,
 }
 
@@ -1366,6 +1490,7 @@ impl From<&Migrated> for Outcome {
             Migrated::Seeded => Self::Seeded,
             Migrated::Recorded => Self::Recorded,
             Migrated::Done => Self::Done,
+            Migrated::Diverged => Self::Diverged,
             Migrated::Unsupported(_) => Self::Unsupported,
         }
     }
@@ -1377,17 +1502,30 @@ pub(crate) struct Migration {
     pub(crate) writes: u64,
 }
 
-async fn migrate(dir: &Path, old: Old, fault: Fault) -> Result<Migration, String> {
-    let store = old_store(dir, old).await?;
-    migrated_into(&store, gates(dir).await?, fault, Crashes::Exit).await
+async fn migrate(dir: &Path, old: Old, into: Dest, fault: Fault) -> Result<Migration, String> {
+    let inner = gates(dir, into).await?;
+    match old {
+        Old::Jsonl => {
+            let (gates, writes) = crashing(inner, fault, Crashes::Exit);
+            let migrated = nanocode_agent_host::migrate_journal(
+                &dir.join(JOURNAL),
+                &gates,
+                &dir.join(MARKER),
+                &extract,
+                &<nanocode::Defaults as nanocode::CheckpointFormats>::register_formats,
+            )
+            .await
+            .map_err(|error| format!("migrate: {error}"))?;
+            Ok(migration(&migrated, &writes))
+        }
+        Old::Rows => {
+            let store = old_store(dir, old).await?;
+            migrated_into(&store, inner, fault, Crashes::Exit).await
+        }
+    }
 }
 
-pub(crate) async fn migrated_into(
-    store: &SessionStore,
-    inner: SharedGates,
-    fault: Fault,
-    crashes: Crashes,
-) -> Result<Migration, String> {
+fn crashing(inner: SharedGates, fault: Fault, crashes: Crashes) -> (SharedGates, Arc<AtomicU64>) {
     let writes = Arc::new(AtomicU64::new(0));
     let gates: SharedGates = Arc::new(CrashGates {
         inner,
@@ -1396,20 +1534,134 @@ pub(crate) async fn migrated_into(
         writes: Arc::clone(&writes),
         dead: AtomicBool::new(false),
     });
+    (gates, writes)
+}
+
+pub(crate) async fn migrated_into(
+    store: &SessionStore,
+    inner: SharedGates,
+    fault: Fault,
+    crashes: Crashes,
+) -> Result<Migration, String> {
+    let (gates, writes) = crashing(inner, fault, crashes);
     let migrated = nanocode_agent_host::migrate_sessions(store, &gates, &extract)
         .await
         .map_err(|error| format!("migrate: {error}"))?;
-    Ok(Migration {
+    Ok(migration(&migrated, &writes))
+}
+
+fn migration(migrated: &[(String, Migrated)], writes: &AtomicU64) -> Migration {
+    Migration {
         sessions: migrated
             .iter()
             .map(|(session, migrated)| (session.clone(), Outcome::from(migrated)))
             .collect(),
         writes: writes.load(Ordering::Acquire),
+    }
+}
+
+fn continued(plan: &Plan) -> Option<usize> {
+    plan.sessions.iter().position(|shape| {
+        shape.interrupted.is_none() && !shape.code && shape.backend == Backend::Claude
     })
 }
 
-async fn migrated_seen(dir: &Path, sessions: &[Observed]) -> Result<Seen, String> {
-    let gates = gates(dir).await?;
+async fn older(dir: &Path, plan: &Plan) -> Result<(), String> {
+    let store = old_store(dir, plan.old).await?;
+    let shape = TurnShape {
+        rounds: 1,
+        steer: false,
+        compact: false,
+    };
+    let number = OLDER + plan.sessions.len();
+    let wire = Wire::new(number, false);
+    let first = runtime(Backend::Claude, false, &wire, store.clone(), None, dir)?;
+    let (agent, events) = spawn(&first, Backend::Claude, &session_id(number))
+        .await
+        .map_err(|error| format!("spawn the older release's session: {error}"))?;
+    drop(events);
+    turn(&agent, &wire, number, 0, &shape).await?;
+    let mut held = vec![(first, agent)];
+    if let Some(at) = continued(plan) {
+        let wire = Wire::new(OLDER + at, false);
+        let reopened = runtime(Backend::Claude, false, &wire, store.clone(), None, dir)?;
+        let (agent, events) = reopened
+            .open_session(&session_id(at))
+            .await
+            .map_err(|error| format!("reopen session {at} in the older release: {error}"))?;
+        drop(events);
+        turn(&agent, &wire, OLDER + at, 0, &shape).await?;
+        held.push((reopened, agent));
+    }
+    for (_, agent) in &held {
+        agent
+            .flush()
+            .await
+            .map_err(|error| format!("flush the older release's session: {error}"))?;
+    }
+    store
+        .flush()
+        .await
+        .map_err(|error| format!("flush the older release's journal: {error}"))?;
+    drop(held);
+    Ok(())
+}
+
+fn rescanned(
+    run: &mut Run,
+    root: &Path,
+    plan: &Plan,
+    mutation: Option<Mutation>,
+) -> Result<Vec<String>, String> {
+    let mut wrong = Vec::new();
+    let untouched: Migration = answer(
+        child(run, root, "migrate", Fault::Never, mutation)?,
+        "migrated",
+    )?;
+    if untouched.sessions.is_empty() && untouched.writes == 0 {
+        run.cover("migrate_marker_skipped");
+    } else {
+        wrong.push(format!(
+            "a migration of an unchanged journal wrote {} times and answered {:?}",
+            untouched.writes, untouched.sessions
+        ));
+    }
+    child(run, root, "older", Fault::Never, mutation)?;
+    let after: Migration = answer(
+        child(run, root, "migrate", Fault::Never, mutation)?,
+        "migrated",
+    )?;
+    let outcome = |id: &str| {
+        after
+            .sessions
+            .iter()
+            .find(|(session, _)| session == id)
+            .map(|(_, outcome)| outcome)
+    };
+    let added = session_id(OLDER + plan.sessions.len());
+    if outcome(&added) == Some(&Outcome::Seeded) {
+        run.cover("migrate_marker_rescanned");
+    } else {
+        wrong.push(format!(
+            "a session an older release wrote after the marker migrated as {:?}",
+            outcome(&added)
+        ));
+    }
+    if let Some(at) = continued(plan) {
+        if outcome(&session_id(at)) == Some(&Outcome::Diverged) {
+            run.cover("migrate_diverged");
+        } else {
+            wrong.push(format!(
+                "session {at}, continued by an older release after it migrated, answered {:?}",
+                outcome(&session_id(at))
+            ));
+        }
+    }
+    Ok(wrong)
+}
+
+async fn migrated_seen(dir: &Path, into: Dest, sessions: &[Observed]) -> Result<Seen, String> {
+    let gates = gates(dir, into).await?;
     let stores = |backend: Backend| {
         let (store, logs) =
             nanocode_agent_host::gate_sessions(Arc::clone(&gates), backend.extract());
@@ -1540,6 +1792,7 @@ impl Observed {
 
 fn phase(root: &Path, seed: u64, phase: &str, fault: Fault) -> Result<(), String> {
     let plan = Plan::draw(seed);
+    let into = Dest::draw(seed);
     let sessions = Observed::of(&plan);
     let old = root.join("old");
     let baseline = root.join("baseline");
@@ -1556,13 +1809,14 @@ fn phase(root: &Path, seed: u64, phase: &str, fault: Fault) -> Result<(), String
             Ok(())
         }
         "observe-new" => {
-            let seen = process(migrated_seen(&old, &sessions))?;
+            let seen = process(migrated_seen(&old, into, &sessions))?;
             let seen = serde_json::to_string(&seen).map_err(|error| error.to_string())?;
             say(&format!("seen {seen}"));
             Ok(())
         }
+        "older" => process(older(&old, &plan)),
         "migrate" => {
-            let migrated = process(migrate(&old, plan.old, fault))?;
+            let migrated = process(migrate(&old, plan.old, into, fault))?;
             let migrated = serde_json::to_string(&migrated).map_err(|error| error.to_string())?;
             say(&format!("migrated {migrated}"));
             Ok(())
@@ -1690,6 +1944,7 @@ fn scenario(run: &mut Run, root: &Path, mutation: Option<Mutation>) -> Result<()
         Old::Jsonl => "migrate_jsonl",
         Old::Rows => "migrate_rows",
     });
+    run.cover(Dest::draw(run.seed).covered());
     for shape in &plan.sessions {
         run.cover(shape.backend.covered());
         if shape.forked {
@@ -1728,7 +1983,7 @@ fn scenario(run: &mut Run, root: &Path, mutation: Option<Mutation>) -> Result<()
     let mut wrong = Vec::new();
     for (session, outcome) in &first.sessions {
         match outcome {
-            Outcome::Unsupported => {
+            Outcome::Unsupported | Outcome::Diverged => {
                 wrong.push(format!("session {session} was kept: {outcome:?}"));
             }
             Outcome::Seeded => {}
@@ -1837,6 +2092,9 @@ fn scenario(run: &mut Run, root: &Path, mutation: Option<Mutation>) -> Result<()
         run.mix(format!("{session} {preview:?}").as_bytes());
     }
     run.mix(format!("{:?}", first.sessions).as_bytes());
+    if plan.old == Old::Jsonl {
+        wrong.extend(rescanned(run, root, &plan, mutation)?);
+    }
     if let Some(first) = wrong.first() {
         run.fail(Invariant::D1, format!("migrate: {first}"));
     }

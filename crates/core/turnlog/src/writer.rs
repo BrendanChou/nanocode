@@ -1229,7 +1229,13 @@ impl Chains {
         self.touched.insert(keyframe);
         crate::sim::chains_held(held_chains_bytes(self.held.len()));
         let budget = self.plains.budget.clone();
-        if !budget.is_bounded() || crate::sim::mutated(crate::sim::Mutation::HeldChainsUncounted) {
+        if !budget.is_bounded() {
+            if !crate::sim::mutated(crate::sim::Mutation::HeldChainsUnbounded) {
+                self.hold_unbudgeted(keyframe);
+            }
+            return;
+        }
+        if crate::sim::mutated(crate::sim::Mutation::HeldChainsUncounted) {
             return;
         }
         let reserved = self.held_reserved.get_or_insert_with(|| budget.empty());
@@ -1241,6 +1247,18 @@ impl Chains {
             self.held.remove(&oldest);
         }
         self.reheld();
+    }
+
+    /// Keeps an unbudgeted writer's held chains within HELD_CHAINS_UNBUDGETED_BYTES, older
+    /// chains evicted first: a read that warms owners across hundreds of chains (a receipt
+    /// lookup over every turn's section) otherwise holds a window and a decoder for each.
+    fn hold_unbudgeted(&mut self, keyframe: u64) {
+        while held_chains_bytes(self.held.len()) > HELD_CHAINS_UNBUDGETED_BYTES {
+            let Some(oldest) = self.held.keys().copied().find(|held| *held != keyframe) else {
+                break;
+            };
+            self.held.remove(&oldest);
+        }
     }
 
     fn reheld(&mut self) {
@@ -1377,6 +1395,8 @@ fn held_chains_bytes(chains: usize) -> u64 {
 }
 
 const SECTIONS_PER_CALL: usize = 64;
+/// The held chains (each a window and an LZMA2 decoder, about 100 KB) an unbudgeted writer keeps.
+const HELD_CHAINS_UNBUDGETED_BYTES: u64 = 8 << 20;
 const PLAIN_BYTES_MAX: usize = codec::WINDOW * SECTIONS_PER_CALL * SECTIONS_PER_CALL;
 const PLAINS_IN_BUDGET: u64 = 4;
 const READS_IN_BUDGET: u64 = 2;
@@ -3446,7 +3466,6 @@ impl Follower {
             retain: None,
             rows: None,
             scope: Arc::clone(&scope),
-            tail_min: None,
             whole: false,
             writer,
         };
@@ -3461,7 +3480,6 @@ impl Follower {
             letters,
             loads,
             memory_budget: nanocode_sync::Atom::new(None),
-            reads_released: AtomicU64::new(0),
             queued,
             queue_depth_max,
             finished,
@@ -3852,7 +3870,6 @@ pub struct TurnLog {
     letters: mpsc::UnboundedSender<Job>,
     loads: Arc<AtomicU32>,
     memory_budget: nanocode_sync::Atom<Option<Budget>>,
-    reads_released: AtomicU64,
     queued: Arc<AtomicU32>,
     queue_depth_max: Arc<AtomicU32>,
     finished: Arc<AtomicU64>,
@@ -3884,7 +3901,6 @@ pub struct Writing {
     retain: Option<usize>,
     rows: Option<usize>,
     scope: Arc<str>,
-    tail_min: Option<usize>,
     whole: bool,
     writer: Writer,
 }
@@ -4019,16 +4035,6 @@ impl TurnLog {
     }
 
     #[must_use]
-    pub fn snapshot_tail_min(self, min: Option<usize>) -> Self {
-        assert!(
-            min.is_none_or(|min| min > 0),
-            "a held first snapshot waits for some tail"
-        );
-        self.configure(move |writing| writing.tail_min = min);
-        self
-    }
-
-    #[must_use]
     pub fn max_tail_bytes(self, max: Option<usize>) -> Self {
         self.configure(move |writing| writing.max_tail = max);
         self
@@ -4093,7 +4099,6 @@ impl TurnLog {
         if crate::sim::mutated(crate::sim::Mutation::PlainsKeptAfterLoad) {
             return;
         }
-        self.reads_released.fetch_add(1, Ordering::AcqRel);
         let posted = self.post(Kind::Read, true, |writing| {
             if writing.loads.load(Ordering::Acquire) == 0 {
                 writing.writer.chains.release();
@@ -4106,11 +4111,6 @@ impl TurnLog {
     #[must_use]
     pub fn loading(&self) -> nanocode_durability_core::Loading {
         nanocode_durability_core::Loading::counted(&self.loads)
-    }
-
-    #[must_use]
-    pub fn reads_released(&self) -> u64 {
-        self.reads_released.load(Ordering::Acquire)
     }
 
     pub async fn kept_rows(&self) -> (usize, usize) {
@@ -6394,16 +6394,13 @@ impl Writing {
             || self
                 .max_rows
                 .is_some_and(|max| writer.tail_rows + placed_rows + 1 >= max);
-        let held = self
-            .tail_min
-            .is_some_and(|min| writer.tail + body.len() < min);
         let tail = writer.tail + body.len();
         let parted = !crate::sim::mutated(crate::sim::Mutation::PartsSnapshotted)
             && writer
                 .buffer
                 .iter()
                 .any(|record| matches!(record, Record::Part { .. }));
-        let trial = !parted && (due || bound || (!held && tail >= writer.check));
+        let trial = !parted && (due || bound || tail >= writer.check);
         let estimate = match writer.measured {
             Some(measured) if trial && !due && !bound => {
                 Some(writer.estimate(measured, keep, keep_fact)?)

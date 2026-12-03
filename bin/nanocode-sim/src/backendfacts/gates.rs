@@ -72,7 +72,7 @@ const COMPACT_ODDS: u64 = 4;
 const COMPACTED_GATE: usize = 2;
 const COMPACTED_ROUNDS: u64 = 2;
 const COMPACTED_MAX_ROUNDS: u64 = 8;
-const THOUGHT: &str = "weighing the next gated round";
+const THOUGHT: &str = "weighing the next gated round and its tool_reference";
 const SIGNATURE: &str = "sig-gated-round";
 const SEEN_TURNS: u64 = 1;
 const PLAIN_TOKENS: u64 = 1;
@@ -436,7 +436,7 @@ fn definition(name: &str, description: &str) -> ToolDefinition {
     ToolDefinition {
         name: name.into(),
         description: description.into(),
-        input_schema: json!({"type": "object"}).into(),
+        input_schema: nanocode::tool_contract::json_schema!({"type": "object", "properties": {}}),
         strict: None,
         defer_loading: false,
         cache_control: None,
@@ -554,6 +554,7 @@ async fn turn(gates: Arc<MemoryGates>, wire: Wire) -> Result<String, String> {
         false => builder,
     };
     let scratches = nanocode::claude::sim::scratch_opened();
+    nanocode::claude::sim::verify_word_summaries(true);
     let (agent, _): (Agent, _) = builder
         .tools_factory(move |_| Ok(catalog(Arc::clone(&tooled), boarded.clone())))
         .durability(state)
@@ -620,6 +621,12 @@ async fn turn(gates: Arc<MemoryGates>, wire: Wire) -> Result<String, String> {
                 .await
                 .map_err(|error| error.to_string())?;
         }
+    }
+    let misses = nanocode::claude::sim::word_summary_misses();
+    if misses > 0 {
+        return Err(format!(
+            "claude_gates_word_summary_missed: the history's word summary skipped {misses} scans for a word a message holds"
+        ));
     }
     if shared.shutdown {
         agent.shutdown().await.map_err(|error| error.to_string())?;
@@ -851,9 +858,7 @@ fn spliced_closed(
             resumed.len()
         ));
     };
-    let parsed =
-        |body: &[u8]| serde_json::from_slice::<Value>(body).map_err(|error| error.to_string());
-    if parsed(&spliced)? != parsed(&resumed)? {
+    if spliced != resumed {
         let at = first_difference(&spliced, &resumed);
         return Err(format!(
             "claude_gates_spliced_closed: the spliced renderer's request for a closed session differs from the resume renderer's at byte {at}: spliced {:?} resumed {:?}",

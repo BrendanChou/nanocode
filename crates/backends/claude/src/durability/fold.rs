@@ -81,6 +81,7 @@ enum Kept {
 #[derive(Clone, Debug, Default)]
 struct Memo {
     units: OnceLock<u64>,
+    words: Option<u32>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -104,6 +105,7 @@ impl<'de> Deserialize<'de> for Kept {
         if let Ok(message) = serde_json::from_str::<Message>(json) {
             let memo = Memo {
                 units: OnceLock::from(units(json.as_bytes())),
+                words: Some(crate::agent::json_words(json)),
             };
             return Ok(Self::Message(message, memo));
         }
@@ -131,6 +133,13 @@ impl Kept {
         match self {
             Self::Message(message, _) => Some(message_digest(message)),
             Self::Indexed { digest } => *digest,
+        }
+    }
+
+    fn restored(&self) -> Option<(Message, Option<u32>)> {
+        match self {
+            Self::Message(message, memo) => Some((message.clone(), memo.words)),
+            Self::Indexed { .. } => None,
         }
     }
 
@@ -277,6 +286,7 @@ pub struct Lasting {
 
 pub(crate) struct Restored {
     pub(crate) messages: Vec<Message>,
+    pub(crate) words: Vec<Option<u32>>,
     pub(crate) round: Vec<(String, Option<ContentBlock>)>,
     pub(crate) previous_message_id: Option<String>,
     pub(crate) container: Option<String>,
@@ -764,13 +774,10 @@ impl ClaudeFold {
                 .collect(),
             Phase::Ready | Phase::Compacting { .. } | Phase::Replacing { .. } => Vec::new(),
         };
+        let (messages, words) = self.messages.iter().filter_map(Kept::restored).unzip();
         Restored {
-            messages: self
-                .messages
-                .iter()
-                .filter_map(Kept::message)
-                .cloned()
-                .collect(),
+            messages,
+            words,
             round,
             previous_message_id: self.previous_message_id.clone(),
             container: self.container.clone(),
@@ -1530,8 +1537,18 @@ impl ClaudeFold {
                 if !request.messages.is_empty() {
                     return Err(rejected(seq, "a Claude template carries messages"));
                 }
+                let mut request = request.clone();
+                if crate::sim::mutated(crate::sim::Mutation::ResumeSchemaSorted) {
+                    for tool in &mut request.tools {
+                        if let crate::ClaudeToolSpec::Client(definition) = tool {
+                            let mut sorted = definition.input_schema.as_value().clone();
+                            sorted.sort_all_objects();
+                            definition.input_schema = sorted.into();
+                        }
+                    }
+                }
                 self.template = Some(Template {
-                    request: request.clone(),
+                    request,
                     tool_result_tokens: *tool_result_tokens,
                     rendering: Some(Rendering {
                         policy: policy.clone(),

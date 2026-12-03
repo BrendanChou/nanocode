@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use nanocode_gatelog::{Block, Status};
 use nanocode_tool_contracts::ToolOutput;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
@@ -184,7 +186,41 @@ impl Messages {
     }
 }
 
-struct Fields<'a>(Vec<(String, &'a RawValue)>);
+#[derive(serde::Deserialize)]
+struct NativeUse<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Cow<'a, str>,
+    #[serde(default, borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    name: Option<Cow<'a, str>>,
+}
+
+struct Key<'a>(Cow<'a, str>);
+
+impl<'de> Deserialize<'de> for Key<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> Visitor<'de> for Visit {
+            type Value = Key<'de>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an object key")
+            }
+
+            fn visit_borrowed_str<E: serde::de::Error>(self, value: &'de str) -> Result<Key<'de>, E> {
+                Ok(Key(Cow::Borrowed(value)))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Key<'de>, E> {
+                Ok(Key(Cow::Owned(value.to_owned())))
+            }
+        }
+        deserializer.deserialize_str(Visit)
+    }
+}
+
+struct Fields<'a>(Vec<(Cow<'a, str>, &'a RawValue)>);
 
 impl<'de> Deserialize<'de> for Fields<'de> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -198,8 +234,10 @@ impl<'de> Deserialize<'de> for Fields<'de> {
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut fields = Vec::new();
-                while let Some(field) = map.next_entry::<String, &'de RawValue>()? {
-                    fields.push(field);
+                while let Some((Key(field), value)) =
+                    map.next_entry::<Key<'de>, &'de RawValue>()?
+                {
+                    fields.push((field, value));
                 }
                 Ok(Fields(fields))
             }
@@ -403,14 +441,15 @@ impl Extract for Messages {
         let Block::Native(bytes) = blocks.get(block)? else {
             return None;
         };
-        let value: Value = serde_json::from_slice(bytes).ok()?;
-        if value.get(KIND)?.as_str()? != "tool_use" {
+        let block = u32::try_from(block.checked_sub(1)?).ok()?;
+        let native: NativeUse<'_> = serde_json::from_slice(bytes).ok()?;
+        if native.kind != "tool_use" {
             return None;
         }
         Some(Used {
-            id: value.get("id")?.as_str()?.to_owned(),
-            tool: value.get("name")?.as_str()?.to_owned(),
-            block: u32::try_from(block.checked_sub(1)?).ok()?,
+            id: native.id?.into_owned(),
+            tool: native.name?.into_owned(),
+            block,
         })
     }
 

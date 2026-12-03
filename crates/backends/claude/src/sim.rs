@@ -75,6 +75,8 @@ pub enum Mutation {
     SplicedHarnessDeclined,
     PendingWireDrops,
     ScratchOpenedEagerly,
+    ResumeSchemaSorted,
+    WordSummaryTailUnread,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -129,6 +131,34 @@ pub fn verify_request_bodies(verified: bool) {
 
 pub(crate) fn request_bodies_verified() -> bool {
     REQUEST_BODIES_VERIFIED.get()
+}
+
+std::thread_local! {
+    static WORD_SUMMARY_MISSES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn verify_word_summaries(verified: bool) {
+    WORD_SUMMARY_MISSES.set(verified.then_some(0));
+    assert_eq!(
+        word_summaries_verified(),
+        verified,
+        "a seed's thread holds whether it verifies word summaries"
+    );
+}
+
+#[must_use]
+pub fn word_summary_misses() -> u64 {
+    WORD_SUMMARY_MISSES.get().unwrap_or(0)
+}
+
+pub(crate) fn word_summaries_verified() -> bool {
+    WORD_SUMMARY_MISSES.get().is_some()
+}
+
+pub(crate) fn word_summary_missed() {
+    let missed = WORD_SUMMARY_MISSES.get().map(|misses| misses + 1);
+    assert!(missed.is_some(), "only a verifying seed counts word summary misses");
+    WORD_SUMMARY_MISSES.set(missed);
 }
 
 std::thread_local! {

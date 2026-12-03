@@ -517,11 +517,17 @@ impl GateSession {
         if !self.store().keeps_snapshots() {
             return Ok(());
         }
-        let Some(body) = self.store().snapshot(self.session()).await? else {
-            return Ok(());
-        };
-        let Some(kept) = Kept::decode(&body) else {
-            return Ok(());
+        let kept = match self.held.take() {
+            Some(kept) => kept,
+            None => {
+                let Some(body) = self.store().snapshot(self.session()).await? else {
+                    return Ok(());
+                };
+                let Some(kept) = Kept::decode(self.session().key(), &body) else {
+                    return Ok(());
+                };
+                kept
+            }
         };
         if kept.fold.family != family || kept.fold.format != format {
             return Ok(());
@@ -604,6 +610,7 @@ impl GateSession {
         else {
             return Ok(false);
         };
+        let live = writer.live().kept();
         let body = Kept {
             last: tip.head.last,
             root: tip.head.root,
@@ -611,8 +618,9 @@ impl GateSession {
             template: self.facts.template,
             route: self.facts.route.clone(),
             fold: snapshot,
+            live,
         }
-        .encode()
+        .encode(self.session().key(), self.policy().codec)
         .map_err(GatesError::Facts)?;
         self.store().put_snapshot(self.session(), &body).await?;
         Ok(true)
@@ -1297,6 +1305,8 @@ pub struct GateFacts {
     index: Arc<SessionIndex>,
     pub(crate) calls: AtomMap<String, String>,
     pins: bool,
+    #[cfg(not(target_family = "wasm"))]
+    cells: Option<Arc<crate::cells::GateCells>>,
 }
 
 impl GateFacts {
@@ -1307,12 +1317,23 @@ impl GateFacts {
             sessions: OnceCell::new(),
         });
         Self {
+            #[cfg(not(target_family = "wasm"))]
+            cells: config
+                .store
+                .keeps_cells()
+                .then(|| crate::cells::GateCells::new(Arc::clone(&config.store))),
             config: Arc::new(config),
             logs: AtomMap::new(),
             index,
             calls: AtomMap::new(),
             pins: false,
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn cell_journals(&self) -> Option<Arc<crate::cells::GateCells>> {
+        self.cells.clone()
     }
 
     pub(crate) fn config(&self) -> &GateConfig {

@@ -1,4 +1,3 @@
-mod bytes;
 mod facts;
 mod host;
 mod judge;
@@ -12,13 +11,10 @@ use std::{
 };
 
 use nanocode::durability::{Admission, BeginStep, DurableOwner, EncodedPayload, SessionRecord};
-use nanocode::turnlog::{
-    ChildScope, OneLog, OneLogOver, ServedStore, ThreadPath, ThreadPaths, child_scope,
-};
+use nanocode::turnlog::{OneLog, OneLogOver, ServedStore, ThreadPath, ThreadPaths};
 use nanocode_agent_core::{AgentHandle, Lineage, Origin};
 use nanocode_durability_core::FactLogs;
 use nanocode_subagents::{AgentTask, DEFAULT_MAX_SUBAGENTS, Registry};
-use nanocode_sync::Atom;
 use nanocode_turnlog::MemoryLog;
 use serde_json::{Value, json};
 
@@ -49,8 +45,6 @@ const HISTORY_FACTS_MAX: u64 = 600;
 const HISTORY_TEXT_BYTES_MAX: u64 = 4_096;
 const HISTORY_SNAPSHOT_ROWS_MIN: u64 = 2;
 const HISTORY_SNAPSHOT_ROWS_MAX: u64 = 64;
-const PARENT_LAYOUT_PPM: u64 = 250_000;
-const MEASURED_PPM: u64 = 250_000;
 const PLAIN_PPM: u64 = 250_000;
 const ROUTED_PPM: u64 = 500_000;
 const LONG_PPM: u64 = 125_000;
@@ -70,17 +64,12 @@ pub enum SpawnBurstMutation {
     RestoredChildTakesTurns,
     QueuedUntyped,
     FactsScanOnWriter,
-    ChildOnParentLog,
-    SpawnBatchSplit,
-    ChildSnapshotsEveryRow,
-    FacadeOnlyChildScope,
     NewChildReplaysHistory,
-    ChildLoadsReleaseParent,
     SplitReadsBoundWhole,
 }
 
 impl SpawnBurstMutation {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 10] = [
         Self::None,
         Self::ChildNeverAnswers,
         Self::ReplayRespawns,
@@ -89,12 +78,7 @@ impl SpawnBurstMutation {
         Self::RestoredChildTakesTurns,
         Self::QueuedUntyped,
         Self::FactsScanOnWriter,
-        Self::ChildOnParentLog,
-        Self::SpawnBatchSplit,
-        Self::ChildSnapshotsEveryRow,
-        Self::FacadeOnlyChildScope,
         Self::NewChildReplaysHistory,
-        Self::ChildLoadsReleaseParent,
         Self::SplitReadsBoundWhole,
     ];
 
@@ -114,12 +98,7 @@ impl SpawnBurstMutation {
             Self::RestoredChildTakesTurns => "restored_child_takes_turns",
             Self::QueuedUntyped => "queued_untyped",
             Self::FactsScanOnWriter => "facts_scan_on_writer",
-            Self::ChildOnParentLog => "child_on_parent_log",
-            Self::SpawnBatchSplit => "spawn_batch_split",
-            Self::ChildSnapshotsEveryRow => "child_snapshots_every_row",
-            Self::FacadeOnlyChildScope => "facade_only_child_scope",
             Self::NewChildReplaysHistory => "new_child_replays_history",
-            Self::ChildLoadsReleaseParent => "child_loads_release_parent",
             Self::SplitReadsBoundWhole => "split_reads_bound_whole",
         }
     }
@@ -143,7 +122,6 @@ pub struct SpawnBurstStats {
     pub held: u64,
     pub failed: u64,
     pub interrupted: u64,
-    pub folded: u64,
     pub replayed: u64,
     pub crashes: u64,
     pub appends: u64,
@@ -156,15 +134,6 @@ pub struct SpawnBurstStats {
     pub replays: u64,
     pub replay_scans: u64,
     pub replay_held_ms_max: u64,
-    pub measured_children: u64,
-    pub legacy_own_bytes: u64,
-    pub legacy_parent_bytes: u64,
-    pub legacy_own_rows: u64,
-    pub legacy_parent_rows: u64,
-    pub resident_own_bytes: u64,
-    pub resident_parent_bytes: u64,
-    pub resident_own_rows: u64,
-    pub resident_parent_rows: u64,
 }
 
 impl SpawnBurstStats {
@@ -177,7 +146,6 @@ impl SpawnBurstStats {
         self.held += other.held;
         self.failed += other.failed;
         self.interrupted += other.interrupted;
-        self.folded += other.folded;
         self.replayed += other.replayed;
         self.crashes += other.crashes;
         self.appends += other.appends;
@@ -190,15 +158,6 @@ impl SpawnBurstStats {
         self.replays += other.replays;
         self.replay_scans += other.replay_scans;
         self.replay_held_ms_max = self.replay_held_ms_max.max(other.replay_held_ms_max);
-        self.measured_children += other.measured_children;
-        self.legacy_own_bytes += other.legacy_own_bytes;
-        self.legacy_parent_bytes += other.legacy_parent_bytes;
-        self.legacy_own_rows += other.legacy_own_rows;
-        self.legacy_parent_rows += other.legacy_parent_rows;
-        self.resident_own_rows += other.resident_own_rows;
-        self.resident_parent_rows += other.resident_parent_rows;
-        self.resident_own_bytes += other.resident_own_bytes;
-        self.resident_parent_bytes += other.resident_parent_bytes;
     }
 }
 
@@ -212,8 +171,6 @@ struct Shape {
     crash_at_ms: Option<u64>,
     poison: Option<u64>,
     script: Script,
-    layout: ChildScope,
-    measured: bool,
     wiring: Wiring,
     long: bool,
 }
@@ -241,15 +198,9 @@ impl Shape {
             shutdown_latency_ms_max: 0,
             mutation: crate::agents::AgentsMutation::None,
         };
-        let layout = if rng.chance(PARENT_LAYOUT_PPM) {
-            ChildScope::Parent
-        } else {
-            ChildScope::Own
-        };
-        let measured = rng.chance(MEASURED_PPM);
         let wiring = Wiring::drawn(&mut rng, Wiring::Plain, PLAIN_PPM);
-        let wiring = match (Wiring::forced(), wiring, rng.chance(ROUTED_PPM), layout) {
-            (None, Wiring::Served, true, ChildScope::Parent) => Wiring::Routed,
+        let wiring = match (Wiring::forced(), wiring, rng.chance(ROUTED_PPM)) {
+            (None, Wiring::Served, true) => Wiring::Routed,
             _ => wiring,
         };
         let long = rng.chance(LONG_PPM);
@@ -262,8 +213,6 @@ impl Shape {
             crash_at_ms,
             poison,
             script,
-            layout,
-            measured,
             wiring,
             long,
         };
@@ -281,7 +230,6 @@ impl Shape {
 
     fn corpus() -> Self {
         Self::corpus_of(Self {
-            layout: ChildScope::Parent,
             wiring: Wiring::Plain,
             crash_at_ms: None,
             poison: None,
@@ -290,16 +238,9 @@ impl Shape {
         })
     }
 
-    const fn placed(&self) -> ChildScope {
-        match self.wiring {
-            Wiring::Served => ChildScope::Parent,
-            Wiring::Plain | Wiring::Routed => self.layout,
-        }
-    }
-
     fn describe(&self) -> String {
         format!(
-            "scenario=spawn_burst spawns={} long={} history_facts={} history_bytes={} snapshot_rows={} {} crash_at_ms={:?} poison={:?} children={} wiring={}",
+            "scenario=spawn_burst spawns={} long={} history_facts={} history_bytes={} snapshot_rows={} {} crash_at_ms={:?} poison={:?} wiring={}",
             self.spawns,
             self.long,
             self.history_facts,
@@ -308,7 +249,6 @@ impl Shape {
             self.faults.describe(),
             self.crash_at_ms,
             self.poison,
-            self.layout.setting(),
             self.wiring.name()
         )
     }
@@ -345,12 +285,9 @@ impl ThreadPaths for Legacy {
     }
 }
 
-type Placements = Arc<Atom<Vec<String>>>;
-
 struct Parent {
-    over: Option<Arc<OneLogOver>>,
+    _over: Option<Arc<OneLogOver>>,
     routed: Option<Arc<dyn FactLogs>>,
-    placements: Placements,
     owner: DurableOwner,
     session: nanocode::durability::DurableSession,
     store: nanocode::durability::SessionStore,
@@ -368,21 +305,11 @@ struct Opened {
     store: nanocode::durability::SessionStore,
 }
 
-async fn plain(
-    host: &Arc<FaultHost>,
-    policy: nanocode::turnlog::Policy,
-    layout: ChildScope,
-) -> Result<Opened, String> {
+async fn plain(host: &Arc<FaultHost>, policy: nanocode::turnlog::Policy) -> Result<Opened, String> {
     let shared: Arc<dyn nanocode::turnlog::LogHost> = Arc::clone(host) as _;
     let log = nanocode::turnlog::thread_scope_sim::open(shared, THREAD, policy)
         .await
         .map_err(|error| format!("the parent's thread log did not open: {error}"))?;
-    log.set_child_scope(layout).map_err(|error| {
-        format!(
-            "the parent refused child scope {}: {error}",
-            layout.setting()
-        )
-    })?;
     let store = nanocode::session_store(log.store())
         .map_err(|error| format!("the parent's session store did not open: {error}"))?;
     Ok(Opened {
@@ -399,7 +326,6 @@ async fn served(
     policy: &nanocode::turnlog::Policy,
     shape: &Shape,
 ) -> Result<Opened, String> {
-    let layout = shape.layout;
     let shared: Arc<dyn nanocode::turnlog::LogHost> = Arc::clone(host) as _;
     let node = world.node_wrapped(THREAD, |_| (shared, None));
     let logs = Arc::new(node.logs.clone().with_paths(Arc::new(Legacy)));
@@ -409,12 +335,6 @@ async fn served(
     over.claim()
         .await
         .map_err(|error| format!("the parent's facade did not claim: {error}"))?;
-    over.set_child_scope(layout).map_err(|error| {
-        format!(
-            "the parent's facade refused child scope {}: {error}",
-            layout.setting()
-        )
-    })?;
     let ServedStore::Legacy(served) = over
         .served_store()
         .await
@@ -427,8 +347,8 @@ async fn served(
         .ok_or_else(|| "a thread on the legacy path holds no old writer".to_owned())?;
     let store = nanocode::session_store(served)
         .map_err(|error| format!("the parent's session store did not open: {error}"))?;
-    let routed = match (shape.wiring, layout) {
-        (Wiring::Routed, ChildScope::Parent) => Some(
+    let routed = match shape.wiring {
+        Wiring::Routed => Some(
             over.states()
                 .await
                 .map_err(|error| format!("the parent's routed store did not open: {error}"))?
@@ -459,7 +379,7 @@ async fn open(
         store,
     } = match shape.wiring {
         Wiring::Served | Wiring::Routed => served(world, host, &policy, shape).await?,
-        Wiring::Plain => plain(host, policy, shape.layout).await?,
+        Wiring::Plain => plain(host, policy).await?,
     };
     let session = store
         .session(SessionRecord::root(ROOT, simulated_model(), None))
@@ -477,9 +397,8 @@ async fn open(
     .with_child_journal(Some(session.child_journal()));
     let (registry, _control, _updates) = nanocode_subagents::channel(DEFAULT_MAX_SUBAGENTS);
     Ok(Parent {
-        over,
+        _over: over,
         routed,
-        placements: Placements::default(),
         owner,
         session,
         store,
@@ -534,11 +453,7 @@ async fn spawn_one(
         Ok(BeginStep::Replay(_)) => {}
         Ok(BeginStep::Interrupted) if mutation == SpawnBurstMutation::InterruptedReruns => {}
         Ok(BeginStep::Interrupted) => {
-            let answer = if parent.log.spawned(&child_state(index)) {
-                Answer::Folded(child_state(index))
-            } else {
-                Answer::Interrupted
-            };
+            let answer = Answer::Interrupted;
             let completed = parent
                 .owner
                 .complete_step(OPERATION.to_owned(), step, &answer.output())
@@ -564,10 +479,7 @@ async fn spawn_one(
         nanocode_subagents::start_agent(&parent.root, &parent.registry, ROOT, task(index)).await;
     let answer = match Answer::of(started.map_err(|error| error.to_string())) {
         Answer::Started(_) => match child_facts(parent, index).await {
-            Ok(()) => {
-                placement(parent, index).await;
-                Answer::Started(child_state(index))
-            }
+            Ok(()) => Answer::Started(child_state(index)),
             Err(error) => Answer::failed(error),
         },
         other => other,
@@ -595,48 +507,12 @@ async fn child_facts(parent: &Parent, index: u64) -> Result<(), String> {
             .facts()
             .ok_or_else(|| format!("child {index}'s session keeps no facts"))?,
     };
-    let scope = if parent.log.spawned(&state) {
-        nanocode::turnlog::child_scope(THREAD, &state)
-    } else {
-        THREAD.to_owned()
-    };
-    let owner = facts::opened(log, scope, &parent.host, &parent.replays).await?;
+    let owner = facts::opened(log, THREAD.to_owned(), &parent.host, &parent.replays).await?;
     owner
         .commit(facts::notice(&format!("child {index} began"))?)
         .await
         .map_err(|error| error.to_string())?;
     Ok(())
-}
-
-async fn misplaced(parent: &Parent, index: u64) -> Result<Option<String>, String> {
-    let state = child_state(index);
-    let scope = child_scope(THREAD, &state);
-    let own = parent.host.raw_rows(&scope).await?;
-    let named = scope.clone();
-    let found = parent
-        .log
-        .read(move |fold| crate::wiring::recorded(fold.hosts(), &named))
-        .await;
-    if let Some(over) = &parent.over {
-        assert_eq!(
-            over.path(),
-            ThreadPath::Legacy,
-            "a served parent stays on the legacy path"
-        );
-    }
-    Ok(crate::wiring::misplaced(&state, &scope, found, own.len()))
-}
-
-async fn placement(parent: &Parent, index: u64) {
-    let wrong = match misplaced(parent, index).await {
-        Ok(wrong) => wrong,
-        Err(error) => Some(format!("child {index}'s placement did not read: {error}")),
-    };
-    if let Some(wrong) = wrong {
-        parent
-            .placements
-            .update(|placements| placements.push(wrong.clone()));
-    }
 }
 
 async fn history(
@@ -706,9 +582,6 @@ async fn attempt(
     }
     let (answers, completed) = burst(&parent, shape, mutation).await;
     verdict.borrow_mut().answered(answers);
-    verdict
-        .borrow_mut()
-        .misplaced(parent.placements.read(Clone::clone));
     if let Err(error) = completed {
         verdict.borrow_mut().parent_failed(error);
     }
@@ -782,7 +655,7 @@ struct Run {
     digest: u64,
 }
 
-fn simulate(seed: u64, mutation: SpawnBurstMutation, only: Option<&str>) -> Run {
+fn simulate(seed: u64, mutation: SpawnBurstMutation) -> Run {
     let shape = Shape::of(seed);
     let base = shape.long.then(corpus);
     nanocode_durability::sim::mutate(match mutation {
@@ -799,31 +672,12 @@ fn simulate(seed: u64, mutation: SpawnBurstMutation, only: Option<&str>) -> Run 
         }
         _ => nanocode_turnlog::sim::Mutation::None,
     });
-    nanocode::turnlog::thread_scope_sim::mutate(match mutation {
-        SpawnBurstMutation::ChildOnParentLog => {
-            nanocode::turnlog::thread_scope_sim::Mutation::ChildOnParentLog
-        }
-        SpawnBurstMutation::SpawnBatchSplit => {
-            nanocode::turnlog::thread_scope_sim::Mutation::SpawnBatchSplit
-        }
-        SpawnBurstMutation::ChildSnapshotsEveryRow => {
-            nanocode::turnlog::thread_scope_sim::Mutation::ChildSnapshotsEveryRow
-        }
-        SpawnBurstMutation::FacadeOnlyChildScope => {
-            nanocode::turnlog::thread_scope_sim::Mutation::FacadeOnlyChildScope
-        }
-        SpawnBurstMutation::ChildLoadsReleaseParent => {
-            nanocode::turnlog::thread_scope_sim::Mutation::ChildLoadsReleaseParent
-        }
-        _ => nanocode::turnlog::thread_scope_sim::Mutation::None,
-    });
     nanocode::turnlog::facts_sim::mutate(match mutation {
         SpawnBurstMutation::NewChildReplaysHistory => {
             nanocode::turnlog::facts_sim::Mutation::NewChildReplaysHistory
         }
         _ => nanocode::turnlog::facts_sim::Mutation::None,
     });
-    nanocode_turnlog::sim::release_layouts(shape.layout == ChildScope::Own);
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
     let ledger = Ledger::new(seed, shape.script, Arc::clone(&clock));
@@ -890,29 +744,10 @@ fn simulate(seed: u64, mutation: SpawnBurstMutation, only: Option<&str>) -> Run 
         Arc::clone(&host) as _,
         &restored,
     ));
-    verdict.borrow_mut().layout(shape.placed());
-    let late = child_state(shape.spawns);
-    verdict
-        .borrow_mut()
-        .spawned(logs.borrow().last().map(|log| {
-            log.spawned_children()
-                .into_iter()
-                .filter(|child| *child != late)
-                .collect()
-        }));
-    verdict
-        .borrow_mut()
-        .appended(host.parent_appends(), shape.spawns, attempts);
-    if shape.measured && only.is_none_or(|only| only == "child_bytes") {
-        verdict
-            .borrow_mut()
-            .bytes(shape.spawns, bytes::measured(seed, shape.spawns));
-    }
     let verdict = verdict.into_inner();
     let mut stats = verdict.stats(shape.spawns);
     host.count(&mut stats);
     stats.parent_jobs = logs.borrow().iter().map(|log| log.jobs()).sum();
-    nanocode_turnlog::sim::release_layouts(false);
     Run {
         digest: host.digest() ^ ledger.digest(),
         verdict,
@@ -937,7 +772,7 @@ fn panicked(panic: &(dyn std::any::Any + Send)) -> String {
 
 fn run_seed(seed: u64, mutation: SpawnBurstMutation, only: Option<&str>) -> Outcome {
     let shape = Shape::of(seed).describe();
-    match std::panic::catch_unwind(|| simulate(seed, mutation, only)) {
+    match std::panic::catch_unwind(|| simulate(seed, mutation)) {
         Ok(run) => Outcome {
             digest: run.digest,
             wrong: run.verdict.wrong(only),

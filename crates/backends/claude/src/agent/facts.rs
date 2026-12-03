@@ -211,7 +211,18 @@ impl State {
         self.splice_facts(turn, facts, known, live).await?;
         facts.put_synced(wires).await?;
         if facts.facts_only() {
-            messages.iter().for_each(HistoryMessage::hold_indexed);
+            let start = known.min(self.facts_held.load(Ordering::Acquire));
+            let held = messages[start..]
+                .iter()
+                .enumerate()
+                .fold(None, |unsettled, (at, message)| {
+                    let held = message.hold_indexed();
+                    unsettled.or((!held).then_some(start + at))
+                })
+                .unwrap_or(messages.len());
+            assert!(held >= start, "settled holds only grow past the synced prefix");
+            assert!(held <= messages.len(), "settled holds lie within the history");
+            self.facts_held.store(held, Ordering::Release);
         }
         Ok(())
     }
@@ -589,10 +600,11 @@ impl State {
         Ok(result)
     }
 
-    pub(super) async fn unanswered_intent(&self, id: &str) -> Result<bool> {
+    pub(super) async fn unanswered_intent(&self, id: &str, tool: &str) -> Result<bool> {
         let Some(facts) = self.facts().filter(|facts| {
             facts.facts_only()
                 && (!facts.reconciles()
+                    || nanocode_gates::cells::replayed(tool)
                     || crate::sim::mutated(crate::sim::Mutation::FactsReconcileIgnored))
         }) else {
             return Ok(false);

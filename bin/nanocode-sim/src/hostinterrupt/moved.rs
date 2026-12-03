@@ -614,3 +614,277 @@ pub(super) fn simulate_case(seed: u64, case: Case) -> (Vec<String>, u64) {
     }
     (wrong, wire.0.calls.load(Ordering::Acquire))
 }
+
+/// Gatelog variant: the same moved-operation test with a gatelog-backed runtime.
+pub(super) fn simulate_case_gatelog(seed: u64, case: Case) -> (Vec<String>, u64) {
+    use nanocode::{
+        ClaudeClient, Nanocode, PromptRequest, Thinking, Tools,
+        claude::transport::SenderTransport,
+    };
+    use nanocode_gatelog::{Codec, MemoryGates};
+    use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
+    use nanocode_turnlog::EffectClass;
+
+    struct GateEffects;
+    impl nanocode_gates::Tools for GateEffects {
+        fn effect(&self, _tool: &str) -> EffectClass {
+            EffectClass::External
+        }
+    }
+
+    fn gate_facts(gates: &Arc<MemoryGates>) -> Arc<GateFacts> {
+        Arc::new(
+            GateFacts::new(GateConfig {
+                store: Arc::clone(gates) as SharedGates,
+                policy: Policy {
+                    codec: Codec::Plain,
+                    at_risk: Default::default(),
+                    seen: Window::Turns(8),
+                    thinking: nanocode_gatelog::ThinkingRetention::Session,
+                },
+                extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(vec![
+                    TOOL.to_owned(),
+                    "exec".to_owned(),
+                    "wait".to_owned(),
+                    "spawn_agent".to_owned(),
+                    "submit_result".to_owned(),
+                ])),
+                tools: Arc::new(GateEffects),
+                workspace: None,
+            })
+            .pin_model_boundaries(),
+        )
+    }
+
+    fn gate_runtime(gates: &Arc<MemoryGates>, wire: &Wire) -> Result<Nanocode, String> {
+        let facts = gate_facts(gates);
+        let tools = Tools::builder()
+            .without_defaults()
+            .tool(nanocode::FunctionTool::new(
+                TOOL,
+                "Look the value up",
+                json!({"type": "object", "properties": {}}),
+                Arc::new(Lookup(Arc::clone(&wire.0))),
+            ))
+            .build()
+            .map_err(|error| format!("tools: {error}"))?;
+        let client = ClaudeClient::messages_api(
+            BASE_URL,
+            "sk-sim",
+            Duration::from_secs(10),
+            Duration::from_secs(600),
+        )
+        .map_err(|error| format!("claude client: {error}"))?
+        .with_transport(SenderTransport(wire.clone()));
+        Nanocode::builder()
+            .tools(tools)
+            .runner_management(false)
+            .thinking(Thinking::Low)
+            .workspace(std::env::temp_dir())
+            .gates(facts)
+            .claude(nanocode::ClaudeHarness::new(client).direct_tools_for(|_| false))
+            .build()
+            .map_err(|error| format!("runtime build: {error}"))
+    }
+
+    async fn gate_before_move(gates: &Arc<MemoryGates>, wire: &Wire) -> Result<(), String> {
+        let runtime = gate_runtime(gates, wire)?;
+        let control = runtime
+            .subagents()
+            .ok_or("the durable runtime has no subagents")?;
+        control.set_manual_resume(true);
+        control.set_deferred_restore(true);
+        let (root, _events) = runtime
+            .spawn()
+            .session_id(SESSION)
+            .build()
+            .await
+            .map_err(|error| format!("root: {error}"))?;
+        let turn = root
+            .prompt(PromptRequest::new(ROOT_PROMPT).request_id(REQUEST))
+            .await
+            .map_err(|error| format!("root turn: {error}"))?;
+        reached(&runtime, wire).await?;
+        if wire.0.case.ending == Ending::Shutdown {
+            root.shutdown()
+                .await
+                .map_err(|error| format!("root shutdown before the move: {error}"))?;
+            runtime
+                .shutdown()
+                .await
+                .map_err(|error| format!("runtime shutdown before the move: {error}"))?;
+        }
+        drop(turn);
+        Ok(())
+    }
+
+    async fn gate_after_move(gates: &Arc<MemoryGates>, wire: &Wire) -> Result<(), String> {
+        let runtime = gate_runtime(gates, wire)?;
+        let control = runtime
+            .subagents()
+            .ok_or("the durable runtime has no subagents")?;
+        control.set_manual_resume(true);
+        control.set_deferred_restore(true);
+        let (root, _events) = runtime
+            .open_session(SESSION)
+            .await
+            .map_err(|error| format!("open: {error}"))?;
+        gate_moved(&runtime, &root, wire).await
+    }
+
+    async fn gate_handed_over(gates: &Arc<MemoryGates>, wire: &Wire) -> Result<(), String> {
+        let old_runtime = gate_runtime(gates, wire)?;
+        let old_control = old_runtime
+            .subagents()
+            .cloned()
+            .ok_or("the old runtime has no subagents")?;
+        old_control.set_manual_resume(true);
+        old_control.set_deferred_restore(true);
+        let (old_root, _old_events) = old_runtime
+            .spawn()
+            .session_id(SESSION)
+            .build()
+            .await
+            .map_err(|error| format!("root: {error}"))?;
+        let old_turn = old_root
+            .prompt(PromptRequest::new(ROOT_PROMPT).request_id(REQUEST))
+            .await
+            .map_err(|error| format!("root turn: {error}"))?;
+        reached(&old_runtime, wire).await?;
+        old_control
+            .persist(SESSION)
+            .await
+            .map_err(|error| format!("persist before the handover: {error}"))?;
+        let runtime = gate_runtime(gates, wire)?;
+        let new_control = runtime
+            .subagents()
+            .ok_or("the new durable runtime has no subagents")?;
+        new_control.set_manual_resume(true);
+        new_control.set_deferred_restore(true);
+        let (root, _events) = runtime
+            .open_session(SESSION)
+            .await
+            .map_err(|error| format!("open after the claim: {error}"))?;
+        if wire.0.case.ending == Ending::Cancelled {
+            drop(old_turn.cancel().await);
+        } else {
+            drop(old_control.close_all(SESSION).await);
+            drop(old_root.shutdown().await);
+            drop(old_runtime.shutdown().await);
+        }
+        drop(old_turn.result().await);
+        wire.0.moved.store(true, Ordering::Release);
+        gate_moved(&runtime, &root, wire).await
+    }
+
+    async fn gate_moved(
+        runtime: &Nanocode,
+        root: &nanocode::Agent,
+        wire: &Wire,
+    ) -> Result<(), String> {
+        let control = runtime
+            .subagents()
+            .cloned()
+            .ok_or("the durable runtime has no subagents")?;
+        let root = root.clone();
+        let prompt = runtime
+            .durable_prompt(&root, REQUEST)
+            .await
+            .map_err(|error| format!("durable prompt: {error}"))?
+            .ok_or("the moved operation has no stored prompt")?;
+        let running = async {
+            let turn = root
+                .prompt(PromptRequest::new(prompt).request_id(REQUEST))
+                .await
+                .map_err(|error| format!("moved turn: {error}"))?;
+            let steering = turn.control();
+            let resuming = async {
+                let discarded = discard(&control, wire.0.case.discard_delay_ms).await;
+                noted(&steering, wire.0.case.steers).await?;
+                Ok::<_, String>(discarded)
+            };
+            let ended = async {
+                turn.result()
+                    .await
+                    .map_err(|error| format!("the moved operation ended with: {error}"))
+            };
+            let (result, resumed) = nanocode_sync::join!(ended, resuming);
+            let discarded = resumed?;
+            match (result, discarded) {
+                (Ok(result), Ok(())) => Ok(result),
+                (Ok(_), Err(error)) => Err(format!("the root answered, but {error}")),
+                (Err(error), Ok(())) => Err(error),
+                (Err(error), Err(discarded)) => Err(format!("{error}, after {discarded}")),
+            }
+        };
+        let result = running.await?;
+        if result.final_message != ANSWER {
+            return Err(format!(
+                "the moved operation answered {:?} instead of {ANSWER:?}",
+                result.final_message
+            ));
+        }
+        let pending = runtime
+            .pending_turns(SESSION)
+            .await
+            .map_err(|error| format!("pending turns: {error}"))?;
+        if pending.iter().any(|id| id == REQUEST) {
+            return Err("the moved operation stayed pending after it answered".to_owned());
+        }
+        root.shutdown()
+            .await
+            .map_err(|error| format!("root shutdown: {error}"))?;
+        runtime
+            .shutdown()
+            .await
+            .map_err(|error| format!("runtime shutdown: {error}"))
+    }
+
+    let clock = Clock::new();
+    crate::host::enter(seed, &clock);
+    let gates = Arc::new(MemoryGates::new());
+    let wire = Wire(Arc::new(Model {
+        case,
+        moved: AtomicBool::new(false),
+        reached: AtomicBool::new(false),
+        calls: AtomicU64::new(0),
+        lookups: AtomicU64::new(0),
+        finished_children: AtomicU64::new(0),
+        replays: AtomicU64::new(0),
+    }));
+    let label = format!("host_interrupt moved gatelog {case:?}");
+    if case.ending.hands_over() {
+        let run = epoch(seed, &clock, &label, gate_handed_over(&gates, &wire));
+        let mut wrong: Vec<String> = ended("handed over", run).into_iter().collect();
+        if wrong.is_empty() && wire.0.lookups.load(Ordering::Acquire) == 0 {
+            wrong.push("the moved root never looked the value up".to_owned());
+        }
+        return (wrong, wire.0.calls.load(Ordering::Acquire));
+    }
+    let before = epoch(
+        seed,
+        &clock,
+        &format!("{label} before"),
+        gate_before_move(&gates, &wire),
+    );
+    let mut wrong: Vec<String> = ended("before the move", before).into_iter().collect();
+    if wrong.is_empty() {
+        wire.0.moved.store(true, Ordering::Release);
+        let after = epoch(
+            seed,
+            &clock,
+            &format!("{label} after"),
+            gate_after_move(&gates, &wire),
+        );
+        wrong.extend(ended("after the move", after));
+    }
+    let lookups = wire.0.lookups.load(Ordering::Acquire);
+    if wrong.is_empty() && lookups == 0 {
+        wrong.push("the moved root never looked the value up".to_owned());
+    }
+    let replays = wire.0.replays.load(Ordering::Acquire);
+    if wrong.is_empty() && case.cut == Cut::ModelCall && replays == 0 {
+        wrong.push("the moved root never sent its cut-off model call again".to_owned());
+    }
+    (wrong, wire.0.calls.load(Ordering::Acquire))
+}

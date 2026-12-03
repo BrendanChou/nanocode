@@ -1,11 +1,10 @@
-use std::{collections::BTreeMap, ops::Range, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
 use nanocode_turnlog::{Event, LogHost, Record};
 
 use super::{
     adopt,
-    finished::{Key, Moved, PAGE_KEY, Page, Span},
-    state::{Legacy, Probe, Probing, ThreadState},
+    state::{Probe, Probing, ThreadState},
 };
 use crate::durability::{BlobKey, StoreError, facts::StoredFact};
 
@@ -126,8 +125,7 @@ pub async fn probe(
     rows_per_call: u64,
 ) -> Result<Probe, StoreError> {
     assert!(rows_per_call > 0, "a probe reads at least one row per call");
-    let through = probing.through();
-    let probing = &resolve(host, scope, probing).await?;
+    let through = probing.to;
     assert!(
         probing.from <= probing.to,
         "a probe reads rows that end after they start"
@@ -158,124 +156,6 @@ pub async fn probe(
         through,
         turn: traced.turns.get(probing.request_id.as_str()).cloned(),
     })
-}
-
-pub async fn resolve(
-    host: &Arc<dyn LogHost>,
-    scope: &str,
-    probing: &Probing,
-) -> Result<Probing, StoreError> {
-    let Some(paged) = &probing.paged else {
-        return Ok(probing.clone());
-    };
-    let id = Key::id(&probing.request_id);
-    let tag = probing
-        .legacy
-        .map(|_| Key::Tag(nanocode_turnlog::tag(&probing.request_id)));
-    let span = latest(host, scope, &paged.rows, id, tag).await?;
-    if let Some(below) = paged.fixed
-        && span.is_none_or(|span| span.from() < below)
-    {
-        return Ok(Probing {
-            paged: None,
-            ..probing.clone()
-        });
-    }
-    Ok(match span {
-        Some(span) => span.probing(&probing.request_id, probing.legacy),
-        None => Probing {
-            request_id: probing.request_id.clone(),
-            from: probing.to,
-            to: probing.to,
-            legacy: None,
-            paged: None,
-        },
-    })
-}
-
-pub(crate) async fn holds(
-    host: &Arc<dyn LogHost>,
-    scope: &str,
-    moved: &Moved,
-    legacy: Option<Legacy>,
-    id: &str,
-) -> Result<bool, StoreError> {
-    let Some(probing) = moved.probing(id, legacy) else {
-        return Ok(false);
-    };
-    let Some(paged) = &probing.paged else {
-        return Ok(true);
-    };
-    if paged.fixed.is_some() {
-        return Ok(true);
-    }
-    Ok(latest(host, scope, &paged.rows, Key::id(id), None)
-        .await?
-        .is_some())
-}
-
-async fn latest(
-    host: &Arc<dyn LogHost>,
-    scope: &str,
-    rows: &[u64],
-    id: Key,
-    tag: Option<Key>,
-) -> Result<Option<Span>, StoreError> {
-    let ranges: Vec<Range<u64>> = rows.iter().map(|row| *row..row + 1).collect();
-    let read = host.scan_ranges(scope, &ranges);
-    let read = match host.call_bound() {
-        None => read.await?,
-        Some(within) => nanocode_platform::timeout(within, read)
-            .await
-            .unwrap_or_else(|_| {
-                Err(StoreError::Backend(format!(
-                    "a finished page read of {scope} did not read {} rows within the host's call bound of {} ms",
-                    rows.len(),
-                    within.as_millis()
-                )))
-            })?,
-    };
-    if read.len() != rows.len() {
-        return Err(StoreError::Backend(format!(
-            "the thread's history answers {} row ranges to a read of {} finished pages",
-            read.len(),
-            rows.len()
-        )));
-    }
-    let mut found: Option<(u64, Span)> = None;
-    for (row, answered) in rows.iter().zip(read) {
-        let mut pages = 0_usize;
-        for (seq, body) in answered {
-            if seq != *row {
-                return Err(StoreError::Backend(format!(
-                    "the thread's history answers row {seq} to a read of finished page row {row}"
-                )));
-            }
-            for record in super::state::records(seq, &body)? {
-                let Record::Host { key, value } = record else {
-                    continue;
-                };
-                if key != PAGE_KEY {
-                    continue;
-                }
-                let page: Page = serde_json::from_str(value.get()).map_err(|error| {
-                    super::state::invalid(format!("finished page at row {seq}: {error}"))
-                })?;
-                pages += 1;
-                if let Some((at, span)) = page.latest(id, tag)?
-                    && found.is_none_or(|(held, _)| at > held)
-                {
-                    found = Some((at, span));
-                }
-            }
-        }
-        if pages == 0 {
-            return Err(StoreError::Backend(format!(
-                "row {row} of {scope} holds no finished page the thread's index names"
-            )));
-        }
-    }
-    Ok(found.map(|(_, span)| span))
 }
 
 async fn bounded(

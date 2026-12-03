@@ -124,7 +124,6 @@ impl Default for Policy {
 
 pub struct OneLog {
     answered: Atom<BTreeMap<(String, u64), u64>>,
-    children: children::Children,
     retired_max: Option<usize>,
     dispatched: Atom<BTreeMap<(String, u64), BTreeSet<u64>>>,
     deferred_settles: Atom<bool>,
@@ -376,7 +375,6 @@ impl OneLog {
     pub(crate) async fn opened(
         log: nanocode_turnlog::TurnLog,
         policy: Policy,
-        routed: Option<Arc<dyn nanocode_turnlog::LogHost>>,
     ) -> Result<Arc<Self>, StoreError> {
         let log = log
             .retain_finished(policy.retain_finished)
@@ -400,22 +398,11 @@ impl OneLog {
             .chain_bytes_max(policy.chain_bytes_max)
             .snapshot_ratio(policy.snapshot_ratio)
             .snapshot_rows(policy.snapshot_rows);
-        let tail_min = children::snapshot_tail_min(log.scope(), &policy);
-        let log = log.snapshot_tail_min(tail_min);
         log.write_within(|writing| {
             writing.retire_finished();
             Box::pin(std::future::ready(Ok::<_, StoreError>(())))
         })
         .await?;
-        let spawned = log
-            .read(|fold| {
-                children::spawned_ids(fold.hosts())
-                    .into_iter()
-                    .filter(|state| children::routed(fold.knows_state(state), true))
-                    .collect()
-            })
-            .await;
-        let children = children::Children::new(routed, &policy, spawned);
         let recovering = log
             .read(|fold| {
                 fold.turns()
@@ -427,7 +414,6 @@ impl OneLog {
             .await;
         Ok(Arc::new_cyclic(|this| Self {
             answered: Atom::default(),
-            children,
             deferred_settles: Atom::new(false),
             dispatched: Atom::default(),
             durable_settles: Atom::new(false),
@@ -646,11 +632,7 @@ impl OneLog {
     }
 
     pub async fn held_bytes(&self) -> usize {
-        let mut held = self.folded_bytes().await + self.log.cached_bytes();
-        for child in self.opened_children() {
-            held += Box::pin(child.held_bytes()).await;
-        }
-        held
+        self.folded_bytes().await + self.log.cached_bytes()
     }
 
     pub(crate) async fn folded_bytes(&self) -> usize {
@@ -663,14 +645,6 @@ impl OneLog {
 
     pub(crate) async fn kept_rows(&self) -> (usize, usize) {
         self.log.kept_rows().await
-    }
-
-    pub(crate) fn reads_released(&self) -> u64 {
-        self.log.reads_released()
-    }
-
-    pub(crate) fn memory_budget(&self) -> Option<nanocode_sync::Budget> {
-        self.log.memory_budget()
     }
 
     pub(crate) fn owner_tokens(&self) -> Vec<(String, OwnerToken)> {
@@ -719,12 +693,12 @@ impl OneLog {
 
     #[must_use]
     pub fn gate(self: &Arc<Self>) -> Arc<dyn EffectGate> {
-        Arc::new(children::ChildGate(Arc::clone(self)))
+        Arc::clone(self) as Arc<dyn EffectGate>
     }
 
     #[must_use]
     pub fn sink(self: &Arc<Self>) -> Arc<dyn CellJournalSink> {
-        Arc::new(children::ChildSink(Arc::clone(self)))
+        Arc::new(OneLogJournals(Arc::clone(self)))
     }
 
     pub async fn journals(self: &Arc<Self>) -> Result<CellJournals, StoreError> {
@@ -2414,21 +2388,15 @@ impl ParentStore {
 
 impl crate::durability::MemoryBudgeted for OneLog {
     fn set_memory_budget(&self, budget: nanocode_sync::Budget) {
-        self.budget_children(&budget);
         self.log.set_memory_budget(budget);
     }
 
-    fn loading(&self, state_id: &str) -> crate::durability::Loading {
-        self.loaded_log(state_id)
-            .map_or_else(crate::durability::Loading::default, |log| log.log.loading())
+    fn loading(&self, _state_id: &str) -> crate::durability::Loading {
+        self.log.loading()
     }
 
-    fn loaded<'a>(&'a self, state_id: &'a str) -> crate::durability::StoreFuture<'a, ()> {
-        Box::pin(async move {
-            if let Some(log) = self.loaded_log(state_id) {
-                log.log.release_reads().await;
-            }
-        })
+    fn loaded<'a>(&'a self, _state_id: &'a str) -> crate::durability::StoreFuture<'a, ()> {
+        Box::pin(self.log.release_reads())
     }
 }
 

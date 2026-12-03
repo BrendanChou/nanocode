@@ -5,19 +5,37 @@ use nanocode_durability::{
     Error, Result, SessionStore, Unfinished,
     facts::{Fact, Marker},
 };
+use nanocode_gatelog::Session;
 use nanocode_gates::{
     Extract, GateConfig, SharedGates,
+    cells::Cells,
     migrate::{SEED_TURN, Seed, Seeded, seed_session},
 };
+use nanocode_tool_host::code_mode::CellJournalSink;
 use nanocode_turnlog::Effects;
 
+use crate::cell_journals::DurableCellJournals;
 use crate::gate_sessions::{Builtin, POLICY};
+
+async fn cells(old: &SessionStore, session_id: &str) -> Result<Cells> {
+    let journals = DurableCellJournals::new(old.shared_store());
+    let loaded = journals
+        .load(session_id)
+        .await
+        .map_err(Error::InvalidState)?;
+    let stored = journals
+        .load_stored(session_id)
+        .await
+        .map_err(Error::InvalidState)?;
+    Ok(Cells::of(loaded, stored))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Migrated {
     Seeded,
     Recorded,
     Done,
+    Diverged,
     Unsupported(HarnessFamily),
 }
 
@@ -61,6 +79,15 @@ pub async fn migrate_sessions(
                 continue;
             }
         };
+        let cells = cells(old, &id).await?;
+        if !cells.is_empty() {
+            if !gates.keeps_cells() {
+                migrated.push((id, Migrated::Unsupported(family)));
+                continue;
+            }
+            let body = cells.encode().map_err(Error::InvalidState)?;
+            gates.put_cells(&Session::new(&id), &body).await?;
+        }
         let prompted = old.seed_turns(&id).await?;
         let turn = match prompted.last() {
             Some(Fact::Marker(Marker::Status { turn, .. })) => turn.clone(),

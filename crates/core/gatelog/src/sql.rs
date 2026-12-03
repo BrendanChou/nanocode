@@ -12,7 +12,7 @@ use crate::formats::{FAMILY, LOG_FAMILY};
 use crate::log::Retention;
 use crate::store::{
     ChunkKey, ChunkSink, GateError, GateStore, Head, LegacyMigrator, LiveSink, Opened, Resolution,
-    Session, Tip, check, resolve,
+    Session, Tip, cells_key, check, resolve,
 };
 use crate::wire::{Encoded, HASH_BYTES, Hash, Kind};
 
@@ -755,6 +755,40 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         Box::pin(async move {
             match self.layout {
                 Layout::Sole(_) => self.snapshot_sqlite(session).await,
+                Layout::Postgres(_) | Layout::Log(_) | Layout::Sqlite(_) => Ok(None),
+            }
+        })
+    }
+
+    fn keeps_cells(&self) -> bool {
+        matches!(self.layout, Layout::Sole(_))
+    }
+
+    fn put_cells<'a>(
+        &'a self,
+        session: &'a Session,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            match self.layout {
+                Layout::Sole(_) => {
+                    self.put_keyed_sqlite(&cells_key(session), body, "mws_put_cells")
+                        .await
+                }
+                Layout::Postgres(_) | Layout::Log(_) | Layout::Sqlite(_) => Err(invalid(
+                    "Code Mode cell journals live only in the sole writer's gate layout",
+                )),
+            }
+        })
+    }
+
+    fn cells<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        Box::pin(async move {
+            match self.layout {
+                Layout::Sole(_) => self.keyed_sqlite(&cells_key(session), "mws_cells").await,
                 Layout::Postgres(_) | Layout::Log(_) | Layout::Sqlite(_) => Ok(None),
             }
         })
