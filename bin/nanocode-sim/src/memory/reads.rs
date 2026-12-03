@@ -5,6 +5,7 @@ pub(crate) struct Reads {
     calls: AtomicU64,
     rows: AtomicU64,
     bytes: AtomicU64,
+    written: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -12,6 +13,7 @@ pub(crate) struct Read {
     pub(crate) calls: u64,
     pub(crate) rows: u64,
     pub(crate) bytes: u64,
+    pub(crate) written: u64,
 }
 
 impl Reads {
@@ -39,11 +41,16 @@ impl Reads {
         self.returned(rows.len() as u64, bytes);
     }
 
+    pub(crate) fn wrote(&self, bytes: u64) {
+        self.written.fetch_add(bytes, Ordering::AcqRel);
+    }
+
     pub(crate) fn read(&self) -> Read {
         let read = Read {
             calls: self.calls.load(Ordering::Acquire),
             rows: self.rows.load(Ordering::Acquire),
             bytes: self.bytes.load(Ordering::Acquire),
+            written: self.written.load(Ordering::Acquire),
         };
         assert!(read.rows > 0 || read.bytes == 0, "bytes come back in rows");
         read
@@ -59,6 +66,7 @@ impl Read {
             calls: self.calls - earlier.calls,
             rows: self.rows - earlier.rows,
             bytes: self.bytes - earlier.bytes,
+            written: self.written - earlier.written,
         }
     }
 }

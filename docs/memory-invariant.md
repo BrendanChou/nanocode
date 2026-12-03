@@ -69,6 +69,8 @@ Every Claude combo gates re-parsing: a response the session indexed from its typ
 
 `reread=on` gates the host rows that the first turn after each reopen reads. A turn that reads more than 2 rows per message of its request breaches `REREAD`, so those reads follow the live conversation, not the whole history. A `combo=reads` line gates only `PREFIX`, `REPLAY`, `WRITE`, `READS`, `REREAD` and `TAIL`, for an unbudgeted `warm` line whose reopen bound is still open. Canary `restore_reads_history` restores every stored Claude message on a reopen, compacted ones too, and that line catches it as `REREAD`.
 
+`reread_bytes=N` gates the bytes that the first turn after each reopen reads at N per message of its request, also as `REREAD`. The `layout=blob_runs` reads line holds it at 1,792 B per message. Canary `blob_owners_sought` makes a loaded section seek the sealed run page of every b3 owner its records name, not only the owners waiting on it, and that line catches it as `REREAD`.
+
 Every combo also gates the largest single durable write: a turn log row or a stored value above the host's row limit breaches `WRITE`. The limit is 8,388,608 bytes (Cloudflare's SQLite value limit) unless a line sets `row_bytes=N`.
 
 A `log` or `warm` combo gates the turn log's tail, which a reopen replays. A snapshot falls due once its tail passes the snapshot ratio times its bytes, or the previous snapshot if larger. Ending a tail more than one commit past that point breaches `TAIL`.

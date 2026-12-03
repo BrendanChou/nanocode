@@ -695,7 +695,7 @@ fn packed_pages(
     spare: &mut codec::Spare,
     index: &mut Index,
     records: impl IntoIterator<Item = (String, Record)>,
-    level: i32,
+    (level, window): (i32, usize),
     limit: Option<usize>,
 ) -> Result<BTreeMap<String, Page>, StoreError> {
     let mut pages = BTreeMap::new();
@@ -712,7 +712,7 @@ fn packed_pages(
             packer.write(b"\n")?;
         }
         packer.write(&lines)?;
-        if packer.plain() >= WINDOW
+        if packer.plain() >= window
             && let Some((first, packer)) = open.take()
         {
             let section = sealed_rows(spare, index, packer, limit)?;
@@ -819,8 +819,15 @@ fn index_runs(
     });
     let before = index.bytes;
     let level = codec::FAST_LEVEL;
-    let pages = packed_pages(spare, index, records.collect::<Vec<_>>(), level, limit)?;
     let blobs = fold.blob_runs();
+    let window = if blobs { SEALED_PAGE_BYTES } else { WINDOW };
+    let pages = packed_pages(
+        spare,
+        index,
+        records.collect::<Vec<_>>(),
+        (level, window),
+        limit,
+    )?;
     let firsts = pages.keys().cloned().collect::<Vec<_>>();
     let listing = pages
         .iter()
@@ -851,7 +858,7 @@ fn index_runs(
             (first.clone(), record)
         })
         .collect::<Vec<_>>();
-    let chunks = packed_pages(spare, index, listing, level, limit)?;
+    let chunks = packed_pages(spare, index, listing, (level, WINDOW), limit)?;
     index.run_bytes = index.bytes - before;
     index.runs.insert(
         slot,
@@ -1846,6 +1853,7 @@ fn chained(fold: &Fold, chains: &Chains, section: Section) -> Range<u64> {
 }
 
 const SOUGHT_PAGES: usize = 16;
+const SEALED_PAGE_BYTES: usize = WINDOW / 8;
 
 async fn read_sections(
     host: &dyn LogHost,
@@ -7157,7 +7165,12 @@ impl Writing {
                 }
             };
             writer.state = packed.plain;
-            let rewrite = index.bytes - index.run_bytes
+            let runs = if writer.fold.blob_runs() {
+                0
+            } else {
+                index.run_bytes
+            };
+            let rewrite = index.bytes - runs
                 + usize::try_from(
                     (sections.bytes as u128 * u128::from(sections.rewritten))
                         .checked_div(u128::from(sections.plain))

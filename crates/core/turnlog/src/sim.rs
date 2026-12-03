@@ -120,6 +120,7 @@ pub enum Mutation {
     LoadsDecodedWhole,
     ModelOutUncounted,
     BlobRunsSkipped,
+    RecordOwnersSought,
 }
 
 #[derive(Clone, Copy)]

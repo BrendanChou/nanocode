@@ -249,6 +249,7 @@ impl DiskLog {
         }
         for (seq, body) in rows.iter().chain(compaction.archived) {
             self.largest.fetch_max(body.len() as u64, Ordering::AcqRel);
+            self.reads.wrote(body.len() as u64);
             files.write(&mut tail, *seq, body)?;
         }
         let mut removed_snapshot = false;
@@ -291,6 +292,7 @@ impl DiskLog {
         files.clear(extension.row..extension.row + 1)?;
         let moved_snapshot = tail.snapshot == Some(extension.row);
         self.largest.fetch_max(body.len() as u64, Ordering::AcqRel);
+        self.reads.wrote(body.len() as u64);
         files.write(&mut tail, extension.seq, &body)?;
         if moved_snapshot {
             tail.snapshot = files.latest_snapshot(tail.end)?;

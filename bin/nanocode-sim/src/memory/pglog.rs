@@ -73,6 +73,13 @@ impl Pg {
             .max()
             .unwrap_or(0);
         self.largest.fetch_max(widest as u64, Ordering::AcqRel);
+        self.reads.wrote(
+            statements
+                .iter()
+                .flat_map(|statement| statement.params.iter())
+                .map(|param| param.len() as u64)
+                .sum(),
+        );
     }
 
     fn call(

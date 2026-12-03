@@ -315,6 +315,7 @@ struct Case {
     row_bytes: Option<u64>,
     reads_per_turn: Option<u64>,
     reread: bool,
+    reread_bytes: Option<u64>,
     released: bool,
     defaults: bool,
     threads: bool,
@@ -366,6 +367,7 @@ impl Gated {
                 ("row_bytes", bytes) => case.row_bytes = Some(bytes.parse().ok()?),
                 ("reads_per_turn", reads) => case.reads_per_turn = Some(reads.parse().ok()?),
                 ("reread", "on") => case.reread = true,
+                ("reread_bytes", bytes) => case.reread_bytes = Some(bytes.parse().ok()?),
                 ("threads", "on") => case.threads = true,
                 ("rebuilt", "on") => case.rebuilt = true,
                 _ => return None,
@@ -441,6 +443,7 @@ struct Options {
     row_bytes: u64,
     reads_per_turn: Option<u64>,
     reread: bool,
+    reread_bytes: Option<u64>,
     released: bool,
     /// Writes only the default formats under a budget, as consumers do, rather than the newest
     /// Claude format and model_out_refs that a budget otherwise releases.
@@ -485,6 +488,7 @@ impl Options {
             row_bytes: CLOUDFLARE_VALUE_BYTES,
             reads_per_turn: None,
             reread: false,
+            reread_bytes: None,
             seed: 1,
             only: Vec::new(),
             gate: false,
@@ -592,6 +596,7 @@ impl Options {
         options.row_bytes = case.row_bytes.unwrap_or(options.row_bytes);
         options.reads_per_turn = case.reads_per_turn.or(options.reads_per_turn);
         options.reread |= case.reread;
+        options.reread_bytes = case.reread_bytes.or(options.reread_bytes);
         options.threads |= case.threads;
         assert!(options.rounds > 0, "a case runs at least one round");
         options
@@ -700,7 +705,7 @@ fn verdict(options: &Options, entry: Option<&Gated>, combo: &str, report: &Repor
 pub fn main(args: &[String]) -> ExitCode {
     let Some(options) = Options::parse(args) else {
         eprintln!(
-            "usage: nanocode-sim --memory [--memory-gate | --memory-gate-retained] [--only 'BACKEND/MODE[=retained|=limits|=reads|=report|=measure] [peak_bytes=N margin_bytes=N] [turns=N] [rounds=N] [profile=P] [rule=index] [compact=N] [budget=N] [reopen_bytes=N] [row_bytes=N] [formats=released|default] [layout=blob_runs] [rebuilt=on] [reread=on]',...] [--mutation {}] [--turns N] [--rounds N] [--size-profile mixed|tools|chat|agent|thinking|record|response|input] [--memory-budget N] [--reopen-bytes N] [--row-bytes N] [--compact N] [--released] [--min-bytes N] [--max-bytes N] [--seed S] [--retained-k K] [--retained-m M] [--verbose]",
+            "usage: nanocode-sim --memory [--memory-gate | --memory-gate-retained] [--only 'BACKEND/MODE[=retained|=limits|=reads|=report|=measure] [peak_bytes=N margin_bytes=N] [turns=N] [rounds=N] [profile=P] [rule=index] [compact=N] [budget=N] [reopen_bytes=N] [row_bytes=N] [formats=released|default] [layout=blob_runs] [rebuilt=on] [reread=on] [reread_bytes=N]',...] [--mutation {}] [--turns N] [--rounds N] [--size-profile mixed|tools|chat|agent|thinking|record|response|input] [--memory-budget N] [--reopen-bytes N] [--row-bytes N] [--compact N] [--released] [--min-bytes N] [--max-bytes N] [--seed S] [--retained-k K] [--retained-m M] [--verbose]",
             MemoryMutation::names()
         );
         return ExitCode::FAILURE;
@@ -798,6 +803,7 @@ pub enum MemoryMutation {
     EstimatePerCommitPages,
     DeclineKeepsCommitSize,
     RestoreReadsHistory,
+    BlobOwnersSought,
     EstimatedDeclinesUnmeasured,
     KeepTaskOutlivesState,
     ReceiptHitHydratesAll,
@@ -805,7 +811,7 @@ pub enum MemoryMutation {
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 39] = [
+    const ALL: [Self; 40] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -841,6 +847,7 @@ impl MemoryMutation {
         Self::EstimatePerCommitPages,
         Self::DeclineKeepsCommitSize,
         Self::RestoreReadsHistory,
+        Self::BlobOwnersSought,
         Self::EstimatedDeclinesUnmeasured,
         Self::KeepTaskOutlivesState,
         Self::ReceiptHitHydratesAll,
@@ -894,6 +901,7 @@ impl MemoryMutation {
             Self::DeclineKeepsCommitSize => "decline_keeps_commit_size",
             Self::RestoreReadsHistory => "restore_reads_history",
             Self::FactsUnsealed => "facts_unsealed",
+            Self::BlobOwnersSought => "blob_owners_sought",
         }
     }
 
@@ -921,6 +929,7 @@ impl MemoryMutation {
             Self::RestoreReadsHistory | Self::EstimatedDeclinesUnmeasured => {
                 entry.case.reread && entry.gated()
             }
+            Self::BlobOwnersSought => entry.case.reread_bytes.is_some() && entry.gated(),
             Self::CommittedKeysOwned | Self::ShelvedKeysWhole => entry.case.slope.is_some(),
             Self::LoadsDecodedWhole => {
                 entry.combo == "claude/cold"
@@ -1043,7 +1052,7 @@ impl MemoryMutation {
             Self::CommittedKeysOwned | Self::ShelvedKeysWhole => &["SLOPE"],
             Self::ResumableReadsHistory => &["TRANSIENT", "PEAK"],
             Self::RecordsUnkept | Self::BatchReadsDropped => &["READS"],
-            Self::RestoreReadsHistory => &["REREAD"],
+            Self::RestoreReadsHistory | Self::BlobOwnersSought => &["REREAD"],
         }
     }
 
@@ -1068,6 +1077,7 @@ impl MemoryMutation {
             | Self::HeldChainsUncounted
             | Self::EstimatedDeclinesUnmeasured
             | Self::LeavesResident
+            | Self::BlobOwnersSought
             | Self::FactsUnsealed => ClaudeMutation::None,
             Self::FirstTurnRehydrates | Self::RestoreReadsHistory => {
                 ClaudeMutation::FirstTurnRehydratesConversation
@@ -1099,6 +1109,7 @@ impl MemoryMutation {
             Self::EstimatePerCommitPages => TurnLogMutation::EstimatePerCommitPages,
             Self::EstimatedDeclinesUnmeasured => TurnLogMutation::EstimatedDeclinesUnmeasured,
             Self::DeclineKeepsCommitSize => TurnLogMutation::DeclineKeepsCommitSize,
+            Self::BlobOwnersSought => TurnLogMutation::RecordOwnersSought,
             Self::None
             | Self::FirstTurnRehydrates
             | Self::StepTransientAlloc
@@ -1352,6 +1363,7 @@ struct Report {
     reads_limit: Option<u64>,
     rereads: Vec<Reread>,
     reread: bool,
+    reread_bytes: Option<u64>,
     tail_past: u64,
     reparsed: u64,
 }
@@ -1368,6 +1380,11 @@ impl Reread {
         assert!(self.turn > 0, "a reopen follows a first turn");
         assert!(self.messages > 0, "a reopened turn sends messages");
         self.read.rows > REREAD_ROWS_PER_MESSAGE * self.messages as u64
+    }
+
+    fn over_bytes(self, limit: u64) -> bool {
+        assert!(self.messages > 0, "a reopened turn sends messages");
+        self.read.bytes > limit * self.messages as u64
     }
 }
 
@@ -1515,7 +1532,11 @@ impl Report {
         if self.reads_limit.is_some_and(|limit| self.reads_max > limit) {
             breaches.push("READS");
         }
-        if self.reread && self.rereads.iter().any(|reread| reread.over()) {
+        if (self.reread && self.rereads.iter().any(|reread| reread.over()))
+            || self.reread_bytes.is_some_and(|limit| {
+                self.rereads.iter().any(|reread| reread.over_bytes(limit))
+            })
+        {
             breaches.push("REREAD");
         }
         if let Some(limit) = self.slope_limit
@@ -1810,6 +1831,7 @@ async fn run(
         write_limit: options.row_bytes,
         reads_limit: options.reads_per_turn,
         reread: options.reread,
+        reread_bytes: options.reread_bytes,
         ..Report::default()
     };
     let reparsed = nanocode::claude::sim::records_reparsed();
@@ -1849,14 +1871,15 @@ async fn run(
         report.turns = turn + 1;
         if options.verbose {
             println!(
-                "  turn {turn}: history {:.2} MiB retained {:.2} MiB transient {:.2} MiB peak {} B host reads {} rows {} bytes {}",
+                "  turn {turn}: history {:.2} MiB retained {:.2} MiB transient {:.2} MiB peak {} B host reads {} rows {} bytes {} writes {} bytes",
                 model.history() as f64 / MIB,
                 retained as f64 / MIB,
                 transient as f64 / MIB,
                 end.peak,
                 reads.calls,
                 reads.rows,
-                reads.bytes
+                reads.bytes,
+                reads.written
             );
         }
         if options.stop_on_breach && report.caught(options) {

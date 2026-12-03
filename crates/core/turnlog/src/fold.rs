@@ -935,6 +935,7 @@ pub struct Fold {
     folded_through: u64,
     uncached: BTreeMap<String, u64>,
     warmed: Vec<String>,
+    sought: Vec<String>,
     blob_seqs: Vec<u64>,
     runs: BTreeMap<u64, IndexRun>,
     run_entries: BTreeMap<u64, BTreeMap<String, Indexed>>,
@@ -1035,6 +1036,19 @@ pub(crate) fn legacy_name(key: &str) -> Option<String> {
 }
 
 const SEALED_RUN_ENTRIES: u64 = 8192;
+const SEALED_FAN: usize = 4;
+const SEALED_TIER_ENTRIES: u64 = 64;
+const SOUGHT_KEPT: usize = 256;
+
+fn sealed_tier(entries: u64) -> u32 {
+    let mut tier = 0;
+    let mut bound = SEALED_TIER_ENTRIES;
+    while entries > bound {
+        bound = bound.saturating_mul(SEALED_FAN as u64);
+        tier += 1;
+    }
+    tier
+}
 
 fn run_owner(
     slot: u64,
@@ -1782,6 +1796,9 @@ impl Fold {
         let mut newer = fresh;
         let mut merged = Vec::new();
         let sealed = self.blob_runs();
+        if sealed && !whole {
+            return self.tiered_merge(fresh);
+        }
         for (slot, run) in self.runs.iter().rev() {
             if !whole && run.entries > 2 * newer {
                 break;
@@ -1793,6 +1810,25 @@ impl Fold {
             merged.push(*slot);
         }
         merged
+    }
+
+    fn tiered_merge(&self, fresh: u64) -> Vec<u64> {
+        let runs = self.runs.iter().rev().collect::<Vec<_>>();
+        let mut newer = fresh;
+        let mut merged = Vec::new();
+        loop {
+            let tier = sealed_tier(newer);
+            let tiered = runs[merged.len()..]
+                .iter()
+                .take_while(|(_, run)| sealed_tier(run.entries) <= tier)
+                .collect::<Vec<_>>();
+            let entries = tiered.iter().map(|(_, run)| run.entries).sum::<u64>();
+            if tiered.len() + 1 < SEALED_FAN || newer + entries > SEALED_RUN_ENTRIES {
+                return merged;
+            }
+            newer += entries;
+            merged.extend(tiered.iter().map(|(slot, _)| **slot));
+        }
     }
 
     pub(crate) fn merging_cold(&self, slots: &[u64]) -> (bool, Vec<(u64, String, Section)>) {
@@ -1991,6 +2027,7 @@ impl Fold {
         drop(records);
         for (owner, entry) in found {
             self.settled(&owner, Some(entry), false)?;
+            self.sought.push(owner);
         }
         Ok(())
     }
@@ -2035,7 +2072,11 @@ impl Fold {
         records
             .iter()
             .filter_map(owner_of)
-            .filter(|owner| matches!(self.owners.get(*owner), None | Some(Owner::Waiting { .. })))
+            .filter(|owner| match self.owners.get(*owner) {
+                Some(Owner::Waiting { .. }) => true,
+                None => crate::sim::mutated(crate::sim::Mutation::RecordOwnersSought),
+                Some(_) => false,
+            })
             .collect()
     }
 
@@ -2825,9 +2866,17 @@ impl Fold {
 
     fn evict_runs(&mut self) {
         if self.blob_runs() {
+            let unkept = self.sought.len().saturating_sub(SOUGHT_KEPT);
+            self.sought.drain(..unkept);
+            let kept = self
+                .sought
+                .iter()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>();
             let sealed = self
                 .owners
                 .iter()
+                .filter(|(owner, _)| !kept.contains(owner.as_str()))
                 .filter(|(owner, state)| self.sealed_owner(owner, state))
                 .map(|(owner, _)| owner.clone())
                 .collect::<Vec<_>>();
