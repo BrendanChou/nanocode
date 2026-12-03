@@ -369,6 +369,28 @@ impl State {
         }
     }
 
+    async fn interrupted(
+        &mut self,
+        request_id: &str,
+        note: &str,
+    ) -> Result<(), StoreError> {
+        let Some(index) = self.position(request_id) else {
+            return Ok(());
+        };
+        if self.turns[index].state != TurnState::Running {
+            return Ok(());
+        }
+        let fact = Fact::Marker(Marker::Status {
+            turn: request_id.to_owned(),
+            status: TurnStatus::Interrupted {
+                note: note.to_owned(),
+            },
+        });
+        put(&self.facts, fact).await?;
+        self.turns[index].note = Some(note.to_owned());
+        Ok(())
+    }
+
     async fn withdrawn(
         &mut self,
         request_id: &str,
@@ -438,6 +460,15 @@ impl GateLog {
         let submission = submission.clone();
         self.state
             .run(move |state| Box::pin(async move { state.submitted(&submission).await }))
+            .await
+            .map_err(stopped)?
+    }
+
+    pub async fn interrupted(&self, request_id: &str, note: &str) -> Result<(), StoreError> {
+        let id = request_id.to_owned();
+        let note = note.to_owned();
+        self.state
+            .run(move |state| Box::pin(async move { state.interrupted(&id, &note).await }))
             .await
             .map_err(stopped)?
     }
