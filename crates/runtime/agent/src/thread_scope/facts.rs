@@ -236,7 +236,7 @@ impl Scoped {
 
 impl FactLog for Scoped {
     fn content_refs(&self) -> bool {
-        nanocode_turnlog::Formats::writes(nanocode_turnlog::Layout::ModelOutRefs)
+        false
     }
 
     fn replay(&self) -> StoreFuture<'_, Result<Replay, StoreError>> {

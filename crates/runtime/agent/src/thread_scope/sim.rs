@@ -1,6 +1,24 @@
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 pub use crate::one_log::legacy::{claim, open};
+
+thread_local! {
+    static INDEXED: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn release_indexed(released: bool) {
+    INDEXED.set(released);
+    assert_eq!(
+        INDEXED.get(),
+        released,
+        "a seed's thread holds the finished turn index it released"
+    );
+}
+
+pub(crate) fn indexed() -> bool {
+    INDEXED.get()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

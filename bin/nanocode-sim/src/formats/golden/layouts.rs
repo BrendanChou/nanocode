@@ -65,7 +65,10 @@ fn release(layout: Layout, released: bool) {
         Layout::Compacted => log_sim::release_compaction(released),
         Layout::SegmentEnds => log_sim::release_segment_ends(released),
         Layout::PagedRoot => log_sim::release_paged_root(released),
-        Layout::FinishedIndex => log_sim::release_finished_index(released),
+        Layout::FinishedIndex => {
+            log_sim::release_finished_index(released);
+            thread_scope_sim::release_indexed(released);
+        }
         Layout::PagedBlobs => log_sim::release_paged_blobs(released),
         Layout::ResponseParts => log_sim::release_response_parts(released),
         Layout::ModelOutRefs => log_sim::release_model_out_refs(released),

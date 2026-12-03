@@ -1,7 +1,6 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use nanocode_sync::{OrdMap, Vector};
-use nanocode_turnlog::{Formats, Layout};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -661,7 +660,7 @@ impl Moved {
 
     pub(crate) fn took(&mut self, key: Key, from: u64, to: u64) {
         let span = Span::new(key, from, to);
-        if Formats::writes(Layout::FinishedIndex) {
+        if sim::indexed() {
             self.index.push(span);
             return;
         }
@@ -675,7 +674,7 @@ impl Moved {
     }
 
     pub(crate) fn spill(&self, rows: usize) -> Vec<Page> {
-        if !Formats::writes(Layout::FinishedIndex) || sim::mutated(Mutation::PagesResident) {
+        if !sim::indexed() || sim::mutated(Mutation::PagesResident) {
             return Vec::new();
         }
         self.index.spill(rows)

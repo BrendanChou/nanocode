@@ -10,6 +10,8 @@ use nanocode_durability_core::InputKind;
 use nanocode_turnlog::Record;
 use serde_json::{Map, json};
 
+use nanocode::turnlog::thread_scope_sim;
+
 use crate::{
     rng::Rng,
     threadscope::{
@@ -283,6 +285,7 @@ fn drove(rng: &mut Rng, world: &World, stats: &mut ThreadScopeStats) {
     let node = world.node("probes0");
     publish(world, std::slice::from_ref(&node));
     nanocode_turnlog::sim::release_finished_index(false);
+    thread_scope_sim::release_indexed(false);
     for at in 0..filtered {
         if !turn(world, &node, &format!("long-{at}")) {
             return;
@@ -290,6 +293,7 @@ fn drove(rng: &mut Rng, world: &World, stats: &mut ThreadScopeStats) {
     }
     let switch = world.rows(THREAD).last().map_or(0, |(seq, _)| seq + 1);
     nanocode_turnlog::sim::release_finished_index(true);
+    thread_scope_sim::release_indexed(true);
     for at in filtered..filtered + indexed {
         if !turn(world, &node, &format!("long-{at}")) {
             return;
@@ -324,6 +328,7 @@ pub(crate) fn run(
     let world = world.filtering(filter);
     drove(rng, &world, stats);
     nanocode_turnlog::sim::release_finished_index(released);
+    thread_scope_sim::release_indexed(released);
     world.net_cleared();
     world
 }
