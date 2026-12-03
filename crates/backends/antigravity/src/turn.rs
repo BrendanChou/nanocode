@@ -9,7 +9,9 @@ use nanocode_agent_core::{
     events::{AgentEventKind, AgentEventPublisher},
     input::{Prompt, PromptMessageRole},
 };
-use nanocode_backend_antigravity_client::{ClientError, Content, FunctionCall, Part, Reply};
+use nanocode_backend_antigravity_client::{
+    ClientError, Content, FunctionCall, Part, Reply, StreamEvent,
+};
 use nanocode_backend_antigravity_tools::{
     REMINDER, local_timestamp, system_message, truncate, with_header,
 };
@@ -31,6 +33,131 @@ pub(crate) const INTERRUPTED: &str =
 pub(crate) enum Output {
     Published,
     Withheld,
+}
+
+struct ModelStream<'a> {
+    call: u64,
+    output: Output,
+    events: &'a AgentEventPublisher,
+    started: nanocode_platform::Instant,
+    first_event: Option<u64>,
+    first_output: Option<u64>,
+}
+
+fn elapsed_ns(started: nanocode_platform::Instant) -> u64 {
+    u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX)
+}
+
+impl ModelStream<'_> {
+    fn observe(&mut self, event: StreamEvent<'_>) {
+        match event {
+            StreamEvent::Part(part) => self.part(part),
+            StreamEvent::Retrying {
+                attempt,
+                next_attempt,
+                max_attempts,
+                delay,
+                error,
+                error_class,
+            } => {
+                self.first_event = None;
+                self.first_output = None;
+                if !crate::sim::mutated(crate::sim::Mutation::RetryEventMissing) {
+                    emit(
+                        self.events,
+                        AgentEventKind::ModelAttemptRetrying,
+                        json!({
+                            "model_call_index": self.call,
+                            "error_class": error_class,
+                            "attempt": attempt,
+                            "next_attempt": next_attempt,
+                            "max_attempts": max_attempts,
+                            "delay_ns": u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX),
+                            "error": error.to_string(),
+                        }),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn part(&mut self, part: &Part) {
+        self.first_event
+            .get_or_insert_with(|| elapsed_ns(self.started));
+        let Some(text) = part.text.as_deref().filter(|text| !text.is_empty()) else {
+            return;
+        };
+        self.first_output
+            .get_or_insert_with(|| elapsed_ns(self.started));
+        if self.output == Output::Withheld {
+            return;
+        }
+        let call = self.call;
+        if part.is_thought() {
+            emit(
+                self.events,
+                AgentEventKind::ReasoningSummaryDelta,
+                json!({"model_call_index": call, "text": text}),
+            );
+        } else {
+            emit(
+                self.events,
+                AgentEventKind::AssistantDelta,
+                json!({"model_call_index": call, "item_id": format!("call-{call}"), "text": text}),
+            );
+        }
+    }
+
+    fn completed(&self, model: &str, reply: &Reply, attempt: u32) {
+        let attempt = if crate::sim::mutated(crate::sim::Mutation::RetryAttemptLost) {
+            1
+        } else {
+            attempt
+        };
+        let call = self.call;
+        let duration_ns = elapsed_ns(self.started);
+        let usage = reply.usage;
+        let output_tokens = usage.candidates_token_count + usage.thoughts_token_count;
+        let total_tokens = usage
+            .total_token_count
+            .max(usage.prompt_token_count + output_tokens);
+        let tool_calls = reply
+            .parts
+            .iter()
+            .filter(|part| part.function_call.is_some())
+            .count();
+        emit(
+            self.events,
+            AgentEventKind::ModelCallCompleted,
+            json!({
+                "call_index": call,
+                "model_call_index": call,
+                "model": model,
+                "attempt": attempt,
+                "connection_generation": 0,
+                "status": reply
+                    .finish_reason
+                    .as_deref()
+                    .unwrap_or("STOP")
+                    .to_ascii_lowercase(),
+                "duration_ns": duration_ns,
+                "time_to_first_event_ns": self.first_event.unwrap_or(duration_ns),
+                "time_to_first_output_ns": self.first_output,
+                "tool_calls": tool_calls,
+                "usage": {
+                    "input_tokens": usage.prompt_token_count,
+                    "input_tokens_details": {
+                        "cached_tokens": usage.cached_content_token_count,
+                        "cache_write_tokens": 0,
+                    },
+                    "output_tokens": output_tokens,
+                    "output_tokens_details": {"reasoning_tokens": usage.thoughts_token_count},
+                    "total_tokens": total_tokens,
+                },
+            }),
+        );
+    }
 }
 
 #[derive(Debug)]
@@ -260,56 +387,45 @@ impl Inner {
             execution: state.last_execution.as_deref(),
             labels: !config.client.endpoint().route.is_vertex(),
         };
+        self.request_stream(&request, output, events).await
+    }
+
+    async fn request_stream(
+        &self,
+        request: &Request<'_>,
+        output: Output,
+        events: &AgentEventPublisher,
+    ) -> Result<Reply> {
         let body = request.body();
         let facts = request.facts();
+        let call = request.call;
+        let model = &request.profile.model;
         emit(
             events,
             AgentEventKind::ModelCallStarted,
             json!({
                 "call_index": call,
                 "model_call_index": call,
-                "model": profile.model,
+                "model": model,
                 "reasoning_mode": "standard",
-                "effort": effort(&profile),
+                "effort": effort(request.profile),
             }),
         );
-        let started = nanocode_platform::now();
-        let nanos = |since: nanocode_platform::Instant| {
-            u64::try_from(nanocode_platform::elapsed(since).as_nanos()).unwrap_or(u64::MAX)
+        let mut stream = ModelStream {
+            call,
+            output,
+            events,
+            started: nanocode_platform::now(),
+            first_event: None,
+            first_output: None,
         };
-        let mut first_event = None;
-        let mut first_output = None;
-        let mut on_part = |part: &Part| {
-            first_event.get_or_insert_with(|| nanos(started));
-            match (part.text.as_deref(), part.is_thought()) {
-                (Some(text), _) if !text.is_empty() && output == Output::Withheld => {
-                    first_output.get_or_insert_with(|| nanos(started));
-                }
-                (Some(text), true) if !text.is_empty() => {
-                    first_output.get_or_insert_with(|| nanos(started));
-                    emit(
-                        events,
-                        AgentEventKind::ReasoningSummaryDelta,
-                        json!({"model_call_index": call, "text": text}),
-                    );
-                }
-                (Some(text), false) if !text.is_empty() => {
-                    first_output.get_or_insert_with(|| nanos(started));
-                    emit(
-                        events,
-                        AgentEventKind::AssistantDelta,
-                        json!({"model_call_index": call, "item_id": format!("call-{call}"), "text": text}),
-                    );
-                }
-                _ => {}
-            }
-        };
-        let reply = config
+        let result = self
+            .config
             .client
-            .stream_contents(&profile.model, body, &facts, &mut on_part)
+            .stream_contents_events(model, body, &facts, &mut |event| stream.observe(event))
             .await;
-        let reply = match reply {
-            Ok(reply) => reply,
+        let (reply, attempt) = match result {
+            Ok(completed) => completed,
             Err(error) => {
                 emit(
                     events,
@@ -317,47 +433,16 @@ impl Inner {
                     json!({
                         "call_index": call,
                         "model_call_index": call,
-                        "model": profile.model,
-                        "duration_ns": nanos(started),
+                        "model": model,
+                        "duration_ns": elapsed_ns(stream.started),
                         "error": error.to_string(),
                     }),
                 );
                 return Err(model_error(&error));
             }
         };
-        let usage = reply.usage;
-        let output_tokens = usage.candidates_token_count + usage.thoughts_token_count;
-        emit(
-            events,
-            AgentEventKind::ModelCallCompleted,
-            json!({
-                "call_index": call,
-                "model_call_index": call,
-                "model": profile.model,
-                "attempt": 1,
-                "connection_generation": 0,
-                "status": reply
-                    .finish_reason
-                    .as_deref()
-                    .unwrap_or("STOP")
-                    .to_ascii_lowercase(),
-                "duration_ns": nanos(started),
-                "time_to_first_event_ns": first_event.unwrap_or_else(|| nanos(started)),
-                "time_to_first_output_ns": first_output,
-                "tool_calls": reply.parts.iter().filter(|part| part.function_call.is_some()).count(),
-                "usage": {
-                    "input_tokens": usage.prompt_token_count,
-                    "input_tokens_details": {
-                        "cached_tokens": usage.cached_content_token_count,
-                        "cache_write_tokens": 0,
-                    },
-                    "output_tokens": output_tokens,
-                    "output_tokens_details": {"reasoning_tokens": usage.thoughts_token_count},
-                    "total_tokens": usage.total_token_count.max(usage.prompt_token_count + output_tokens),
-                },
-            }),
-        );
-        self.log_usage(call, &profile.model, usage);
+        stream.completed(model, &reply, attempt);
+        self.log_usage(call, model, reply.usage);
         Ok(reply)
     }
 

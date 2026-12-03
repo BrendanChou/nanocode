@@ -56,6 +56,8 @@ pub enum Mutation {
     FactsForkRequestsDropped,
     FactsChildUnrecorded,
     MigrateCountersDropped,
+    RetryEventMissing,
+    RetryAttemptLost,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

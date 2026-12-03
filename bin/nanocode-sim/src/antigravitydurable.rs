@@ -6,6 +6,7 @@ mod environment;
 mod notices;
 mod output;
 mod placement;
+mod retry;
 mod steers;
 mod workspace;
 
@@ -99,10 +100,12 @@ pub enum AntigravityMutation {
     RunSteeredMissing,
     EnvironmentDropped,
     CostDropped,
+    RetryEventMissing,
+    RetryAttemptLost,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 37] = [
+    const ALL: [Self; 39] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -140,6 +143,8 @@ impl AntigravityMutation {
         Self::RunSteeredMissing,
         Self::EnvironmentDropped,
         Self::CostDropped,
+        Self::RetryEventMissing,
+        Self::RetryAttemptLost,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -187,6 +192,8 @@ impl AntigravityMutation {
             Self::RunSteeredMissing => "antigravity_run_steered_missing",
             Self::EnvironmentDropped => "antigravity_environment_dropped",
             Self::CostDropped => "antigravity_cost_dropped",
+            Self::RetryEventMissing => "antigravity_retry_event_missing",
+            Self::RetryAttemptLost => "antigravity_retry_attempt_lost",
         }
     }
 
@@ -217,6 +224,8 @@ impl AntigravityMutation {
             Self::SteerBoundaryPerProcess => Production::SteerBoundaryPerProcess,
             Self::RunSteeredMissing => Production::RunSteeredMissing,
             Self::CostDropped => Production::CostDropped,
+            Self::RetryEventMissing => Production::RetryEventMissing,
+            Self::RetryAttemptLost => Production::RetryAttemptLost,
             Self::Gemini4OffersNone
             | Self::Gemini4DefaultsHigh
             | Self::IgnorePlacementResolver
@@ -270,7 +279,9 @@ impl AntigravityMutation {
             | Self::SteerBoundaryPerProcess
             | Self::RunSteeredMissing
             | Self::EnvironmentDropped
-            | Self::CostDropped => Types::None,
+            | Self::CostDropped
+            | Self::RetryEventMissing
+            | Self::RetryAttemptLost => Types::None,
         }
     }
 
@@ -874,18 +885,23 @@ impl Media {
                 Ok((parts.store.clone(), Some(parts)))
             }
             Store::GateLog => {
-                let facts = Arc::new(GateFacts::new(GateConfig {
-                    store: Arc::clone(&self.gates) as SharedGates,
-                    policy: nanocode_gates::Policy {
-                        codec: Codec::Plain,
-                        at_risk: Default::default(),
-                        seen: Window::Turns(8),
-                        thinking: nanocode_gatelog::ThinkingRetention::Session,
-                    },
-                    extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new())),
-                    tools: Arc::new(NoEffects),
-                    workspace: None,
-                }).pin_model_boundaries());
+                let facts = Arc::new(
+                    GateFacts::new(GateConfig {
+                        store: Arc::clone(&self.gates) as SharedGates,
+                        policy: nanocode_gates::Policy {
+                            codec: Codec::Plain,
+                            at_risk: Default::default(),
+                            seen: Window::Turns(8),
+                            thinking: nanocode_gatelog::ThinkingRetention::Session,
+                        },
+                        extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(
+                            Vec::new(),
+                        )),
+                        tools: Arc::new(NoEffects),
+                        workspace: None,
+                    })
+                    .pin_model_boundaries(),
+                );
                 let store = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
                     .map_err(|error| format!("session store: {error}"))?;
                 Ok((store, None))
@@ -1245,7 +1261,11 @@ fn simulate(seed: u64, mutation: AntigravityMutation, gatelog: bool) -> Outcome 
     };
     let mut digest = FNV_OFFSET;
     let mut wrong = Vec::new();
-    let stores = if gatelog { vec![Store::GateLog] } else { vec![Store::Kv, Store::Log] };
+    let stores = if gatelog {
+        vec![Store::GateLog]
+    } else {
+        vec![Store::Kv, Store::Log]
+    };
     for store in stores {
         for crash in [false, true] {
             let hold = usize::try_from(rng.below(u64::try_from(CALLS).expect("calls fit u64")))
@@ -1270,29 +1290,47 @@ fn simulate(seed: u64, mutation: AntigravityMutation, gatelog: bool) -> Outcome 
             }
         }
     }
+    wrong.extend(check_behaviors(seed, mutation, &mut stats, &mut digest));
+    nanocode_backend_antigravity::sim::mutate(Production::None);
+    nanocode_agent_types::sim::mutate(Types::None);
+    nanocode_backend_antigravity_tools::sim::mutate(ToolsMutation::None);
+    Outcome {
+        digest,
+        stats,
+        wrong: (!wrong.is_empty()).then(|| wrong.join(" | ")),
+    }
+}
+
+fn check_behaviors(
+    seed: u64,
+    mutation: AntigravityMutation,
+    stats: &mut AntigravityStats,
+    digest: &mut u64,
+) -> Vec<String> {
+    let mut wrong = Vec::new();
     let (calls, errors) = delegation::simulate(seed);
     stats.cases += 1;
     stats.epochs += 1;
     stats.model_calls += calls;
-    digest = fnv(digest, &calls.to_le_bytes());
+    *digest = fnv(*digest, &calls.to_le_bytes());
     wrong.extend(errors);
     let (calls, errors) = cancel::simulate(seed);
     stats.cases += 2;
     stats.epochs += 2;
     stats.model_calls += calls;
-    digest = fnv(digest, &calls.to_le_bytes());
+    *digest = fnv(*digest, &calls.to_le_bytes());
     wrong.extend(errors);
     let (calls, errors) = workspace::simulate(seed);
     stats.cases += 1;
     stats.epochs += 1;
     stats.model_calls += calls;
-    digest = fnv(digest, &calls.to_le_bytes());
+    *digest = fnv(*digest, &calls.to_le_bytes());
     wrong.extend(errors);
     let (calls, errors) = placement::simulate(seed, mutation);
     stats.cases += 1;
     stats.epochs += 1;
     stats.model_calls += calls;
-    digest = fnv(digest, &calls.to_le_bytes());
+    *digest = fnv(*digest, &calls.to_le_bytes());
     wrong.extend(errors);
     let errors = close::simulate(seed);
     stats.cases += 2;
@@ -1302,35 +1340,29 @@ fn simulate(seed: u64, mutation: AntigravityMutation, gatelog: bool) -> Outcome 
     stats.cases += 1;
     stats.epochs += 1;
     stats.model_calls += calls;
-    digest = fnv(digest, &calls.to_le_bytes());
+    *digest = fnv(*digest, &calls.to_le_bytes());
     wrong.extend(errors);
     let (calls, errors) = defaults::simulate(seed);
     stats.cases += 1;
     stats.epochs += 1;
     stats.model_calls += calls;
-    digest = fnv(digest, &calls.to_le_bytes());
+    *digest = fnv(*digest, &calls.to_le_bytes());
     wrong.extend(errors);
     let (calls, errors) = steers::simulate(seed);
     stats.cases += 4;
     stats.model_calls += calls;
-    digest = fnv(digest, &calls.to_le_bytes());
+    *digest = fnv(*digest, &calls.to_le_bytes());
     wrong.extend(errors);
-    wrong.extend(check_levels(seed, &mut stats, &mut digest));
-    let (polls, errors) = output::simulate(seed, &mut digest);
+    wrong.extend(check_levels(seed, stats, digest));
+    let (polls, errors) = output::simulate(seed, digest);
     stats.output_polls += polls;
     wrong.extend(errors);
     stats.cases += 1;
     stats.epochs += 1;
     wrong.extend(environment::simulate(seed));
     wrong.extend(check_pricing());
-    nanocode_backend_antigravity::sim::mutate(Production::None);
-    nanocode_agent_types::sim::mutate(Types::None);
-    nanocode_backend_antigravity_tools::sim::mutate(ToolsMutation::None);
-    Outcome {
-        digest,
-        stats,
-        wrong: (!wrong.is_empty()).then(|| wrong.join(" | ")),
-    }
+    wrong.extend(retry::simulate(seed, stats, digest));
+    wrong
 }
 
 pub fn judge(
