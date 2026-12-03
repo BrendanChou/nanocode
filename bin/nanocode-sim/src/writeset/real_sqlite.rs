@@ -23,14 +23,16 @@ pub enum Mutation {
     UncertainRetried,
     LiveErrorMasked,
     ClaimUnchecked,
+    SoleLiveTip,
 }
 
-pub const ALL: [Mutation; 5] = [
+pub const ALL: [Mutation; 6] = [
     Mutation::DuplicateCommitted,
     Mutation::FenceUnchecked,
     Mutation::UncertainRetried,
     Mutation::LiveErrorMasked,
     Mutation::ClaimUnchecked,
+    Mutation::SoleLiveTip,
 ];
 
 pub const COVERAGE: &[&str] = &[
@@ -68,7 +70,7 @@ impl Mutation {
 
     pub const fn target(self) -> Invariant {
         match self {
-            Self::DuplicateCommitted | Self::LiveErrorMasked => Invariant::D1,
+            Self::DuplicateCommitted | Self::LiveErrorMasked | Self::SoleLiveTip => Invariant::D1,
             Self::FenceUnchecked | Self::ClaimUnchecked => Invariant::D4,
             Self::UncertainRetried => Invariant::D3,
         }
@@ -79,6 +81,7 @@ impl Mutation {
             Self::DuplicateCommitted => gatelog::sim::Mutation::SqliteDuplicateCommitted,
             Self::FenceUnchecked => gatelog::sim::Mutation::SqliteFenceUnchecked,
             Self::UncertainRetried => gatelog::sim::Mutation::SqliteUncertainRetried,
+            Self::SoleLiveTip => gatelog::sim::Mutation::SoleLiveTip,
             Self::LiveErrorMasked | Self::ClaimUnchecked => gatelog::sim::Mutation::None,
         }
     }

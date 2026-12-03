@@ -885,6 +885,9 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
             match self.layout {
                 Layout::Postgres(_) => self.live_now(session, sink).await,
                 Layout::Log(_) => self.live_log(session, sink).await,
+                Layout::Sole(_) if crate::sim::mutated(crate::sim::Mutation::SoleLiveTip) => {
+                    self.live_tip_sqlite(session, sink).await
+                }
                 Layout::Sole(_) | Layout::Sqlite(_) => self.live_sqlite(session, sink).await,
             }
         })
