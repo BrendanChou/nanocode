@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use nanocode_durability_core::{
-    Digest, Fact, FactLog, Intent, Sql, StoreError, StoreFuture, StoredFact,
+    Digest, Fact, FactLog, Intent, Marker, Sql, StoreError, StoreFuture, StoredFact,
 };
 use nanocode_gatelog::{
     AtRisk, Codec, GateStore, LegacyMigrator, Session, SqlGates, ThinkingRetention,
@@ -122,39 +122,19 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> LegacyMigrator for PgLegacyMigrato
             let migrated = SqlLog::check(&*self.host).await?;
             let log_host: Arc<dyn nanocode_turnlog::LogHost> =
                 Arc::new(SqlLog::new(Arc::clone(&self.host), &migrated));
-            let turn_log = nanocode_turnlog::legacy::open(log_host, session_id).await?;
-            let (facts, digests) = turn_log
-                .facts_from(
-                    0,
-                    (Vec::<(u64, StoredFact)>::new(), Vec::<Digest>::new()),
-                    |(facts, digests), seq, _state, fact| {
-                        facts.push((seq, fact.clone()));
-                        for d in nanocode_durability_core::referenced(std::iter::once(fact)) {
-                            digests.push(d);
-                        }
-                    },
-                )
-                .await?;
+            let (facts, blobs) =
+                nanocode_turnlog::legacy::migration_facts(log_host, session_id).await?;
             if facts.is_empty() {
                 return Ok(());
             }
             let source_turns = facts
                 .iter()
-                .filter(|(_, f)| matches!(f, Fact::Marker(nanocode_durability_core::Marker::Status { .. })))
+                .filter(|(_, f)| matches!(f, Fact::Marker(Marker::Status { .. })))
                 .count() as u64;
             let source_inputs = facts
                 .iter()
                 .filter(|(_, f)| matches!(f, Fact::Input(_)))
                 .count() as u64;
-            let blobs = if digests.is_empty() {
-                BTreeMap::new()
-            } else {
-                turn_log
-                    .write(move |writing| {
-                        Box::pin(async move { writing.blobs(&digests).await })
-                    })
-                    .await?
-            };
             let store: Arc<dyn GateStore + Send + Sync> =
                 Arc::new(SqlGates::log(Arc::clone(&self.host)).await?);
             let tools: Arc<dyn Tools> = Arc::new(MigrationTools);
