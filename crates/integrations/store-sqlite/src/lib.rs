@@ -24,7 +24,7 @@ use rusqlite::{
 
 const fn wal_checkpoint(synchronous: Synchronous) -> &'static str {
     match synchronous {
-        Synchronous::Full => "PRAGMA wal_autocheckpoint = 10000",
+        Synchronous::Full => "PRAGMA wal_autocheckpoint = 128",
         Synchronous::Normal => "PRAGMA wal_autocheckpoint = 0",
     }
 }
@@ -235,15 +235,21 @@ fn settled(
     Ok(())
 }
 
+fn passive_checkpoint(connection: &Connection) {
+    let _ = connection.execute_batch("PRAGMA wal_checkpoint(PASSIVE)");
+}
+
 fn serve(
     connection: Connection,
     synchronous: Synchronous,
     mut requests: unbounded::Receiver<Request>,
 ) {
     let mut current = synchronous;
+    let mut writes_since_checkpoint: u32 = 0;
     while let Some(request) = block_on(requests.next()) {
         match request {
             Request::Run(job) => {
+                let is_write = job.access != SqlAccess::Read;
                 let wanted = match (synchronous, job.access, job.settle) {
                     (Synchronous::Full, SqlAccess::Write, Settle::Ordered) => Synchronous::Normal,
                     _ => synchronous,
@@ -255,8 +261,18 @@ fn serve(
                     Err(error) => Answer::Failed(error),
                 };
                 let _ = job.reply.send(answer);
+                if is_write && synchronous == Synchronous::Normal {
+                    writes_since_checkpoint += 1;
+                    if writes_since_checkpoint >= 1000 {
+                        passive_checkpoint(&connection);
+                        writes_since_checkpoint = 0;
+                    }
+                }
             }
             Request::Close(reply) => {
+                if synchronous == Synchronous::Normal {
+                    passive_checkpoint(&connection);
+                }
                 let closed = connection.close().map_err(|(_, error)| backend(error));
                 let _ = reply.send(closed);
                 return;

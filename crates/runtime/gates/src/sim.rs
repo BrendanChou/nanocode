@@ -44,10 +44,13 @@ pub enum Mutation {
     SnapshotUnvalidated,
     SnapshotUnchecked,
     MigrateToolsIndexed,
+    CellsUnreplayed,
+    CellsRedispatched,
+    MigrateCellsDropped,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 40] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -85,6 +88,9 @@ impl Mutation {
         Self::SnapshotUnvalidated,
         Self::SnapshotUnchecked,
         Self::MigrateToolsIndexed,
+        Self::CellsUnreplayed,
+        Self::CellsRedispatched,
+        Self::MigrateCellsDropped,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -126,6 +132,9 @@ impl Mutation {
             Self::SnapshotUnvalidated => "gates_snapshot_unvalidated",
             Self::SnapshotUnchecked => "gates_snapshot_unchecked",
             Self::MigrateToolsIndexed => "migrate_tools_indexed",
+            Self::CellsUnreplayed => "gates_cells_unreplayed",
+            Self::CellsRedispatched => "gates_cells_redispatched",
+            Self::MigrateCellsDropped => "migrate_cells_dropped",
         }
     }
 }

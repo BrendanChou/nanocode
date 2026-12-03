@@ -6,9 +6,8 @@ use nanocode_durability_core::{
 };
 use nanocode_sync::FutureExt;
 use nanocode_turnlog::{
-    BLOB_PAGE_ROWS, Event, Floor, LogHost, MemoryLog, Phase, Point, RETIRED_KEY,
-    RETIRED_PAGE_PREFIX, RETIRED_PAGES_KEY, RETIRED_RUN_KEY, Record, SCAN_END, TurnLog, Writing,
-    cache_key,
+    BLOB_PAGE_ROWS, LogHost, MemoryLog, Phase, Point, RETIRED_KEY, RETIRED_PAGE_PREFIX,
+    RETIRED_PAGES_KEY, RETIRED_RUN_KEY, Record, SCAN_END, TurnLog, Writing, cache_key,
     sim::{self as log_sim, Mutation as Rule},
 };
 use serde_json::{json, value::RawValue};
@@ -32,9 +31,6 @@ const FAMILY: &str = "sim-retention";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetentionMutation {
     None,
-    SkipsDrop,
-    DropsRetired,
-    ReadsEmpty,
     RetiredInline,
     RunsUnmerged,
     MergeDrops,
@@ -44,11 +40,8 @@ pub enum RetentionMutation {
 }
 
 impl RetentionMutation {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 7] = [
         Self::None,
-        Self::SkipsDrop,
-        Self::DropsRetired,
-        Self::ReadsEmpty,
         Self::RetiredInline,
         Self::RunsUnmerged,
         Self::MergeDrops,
@@ -66,9 +59,6 @@ impl RetentionMutation {
     pub const fn name(self) -> &'static str {
         match self {
             Self::None => "none",
-            Self::SkipsDrop => "compaction_skips_drop",
-            Self::DropsRetired => "compaction_drops_retired",
-            Self::ReadsEmpty => "compacted_reads_empty",
             Self::RetiredInline => "paged_root_retired_inline",
             Self::RunsUnmerged => "paged_root_runs_unmerged",
             Self::MergeDrops => "paged_root_merge_drops",
@@ -89,9 +79,6 @@ impl RetentionMutation {
     const fn rule(self) -> Rule {
         match self {
             Self::None => Rule::None,
-            Self::SkipsDrop => Rule::CompactionSkipsDrop,
-            Self::DropsRetired => Rule::CompactionDropsRetired,
-            Self::ReadsEmpty => Rule::CompactedReadsEmpty,
             Self::RetiredInline => Rule::RetiredInline,
             Self::RunsUnmerged => Rule::RetiredRunsUnmerged,
             Self::MergeDrops => Rule::RetiredMergeDrops,
@@ -108,7 +95,6 @@ pub struct RetentionStats {
     pub turns: u64,
     pub checks: u64,
     pub reopens: u64,
-    pub refused_reads: u64,
     pub blobs: u64,
     pub rows_peak: u64,
     pub rows_end: u64,
@@ -125,7 +111,6 @@ impl RetentionStats {
         self.turns += other.turns;
         self.checks += other.checks;
         self.reopens += other.reopens;
-        self.refused_reads += other.refused_reads;
         self.blobs += other.blobs;
         self.rows_peak = if other.rows_peak > self.rows_peak {
             other.rows_peak
@@ -317,9 +302,7 @@ fn finish(log: &TurnLog, turn: &Turn) -> Result<(), String> {
 struct Stored {
     rows: u64,
     bytes: u64,
-    plain: u64,
     retired: u64,
-    paged: u64,
     head: u64,
     filter: u64,
     resident: u64,
@@ -330,15 +313,12 @@ fn stored(host: &Arc<dyn LogHost>) -> Result<Stored, String> {
     let rows = ready(host.scan(SCOPE, 0, SCAN_END)).map_err(|error| format!("scan: {error}"))?;
     let bytes = rows.iter().map(|(_, body)| body.len() as u64).sum::<u64>();
     let decoded = nanocode_turnlog::rows(&rows).map_err(|error| format!("decode: {error}"))?;
-    let mut plain = 0;
     let mut retired = 0;
     let mut head = 0;
-    let mut paged = 0;
     let mut filter = 0;
     let mut resident = 0;
     let mut blobs = 0;
     for row in &decoded {
-        plain += row.plain.len() as u64;
         let records = row.records().map_err(|error| format!("decode: {error}"))?;
         if row.snapshot {
             filter = records
@@ -366,22 +346,6 @@ fn stored(host: &Arc<dyn LogHost>) -> Result<Stored, String> {
                 })
                 .sum();
         }
-        if !records.is_empty()
-            && records.iter().all(|record| {
-                matches!(record, Record::Stored { key, .. } if key.starts_with(RETIRED_PAGE_PREFIX))
-                    || matches!(record, Record::Host { key, .. } if key == RETIRED_RUN_KEY)
-                    || matches!(
-                        record,
-                        Record::Owner { .. }
-                            | Record::Index { .. }
-                            | Record::Groups { .. }
-                            | Record::Interior { .. }
-                            | Record::Leaf { .. }
-                    )
-            })
-        {
-            paged += 1;
-        }
         for record in records {
             match record {
                 Record::Host { key, value } if key == RETIRED_KEY => {
@@ -400,34 +364,12 @@ fn stored(host: &Arc<dyn LogHost>) -> Result<Stored, String> {
     Ok(Stored {
         rows: rows.len() as u64,
         bytes,
-        plain,
         retired,
-        paged,
         head,
         filter,
         resident,
         blobs,
     })
-}
-
-fn refused<T: std::fmt::Debug>(
-    what: &str,
-    floor: u64,
-    read: Result<T, StoreError>,
-) -> Result<(), String> {
-    match read {
-        Err(StoreError::Compacted { floor: refused, .. }) if refused == floor => Ok(()),
-        other => Err(format!(
-            "a {what} read before the retention floor {floor} answers {other:?} instead of a compacted error"
-        )),
-    }
-}
-
-fn events(log: &TurnLog, after: u64) -> Result<Vec<(u64, Option<String>)>, StoreError> {
-    ready(log.history(after, Vec::new(), |kept, event: &Event| {
-        kept.push((event.seq, event.turn.clone()));
-        true
-    }))
 }
 
 fn facts(log: &TurnLog, after: u64) -> Result<Vec<BlobRef>, StoreError> {
@@ -445,12 +387,7 @@ fn facts(log: &TurnLog, after: u64) -> Result<Vec<BlobRef>, StoreError> {
     }))
 }
 
-fn check(
-    log: &TurnLog,
-    finished: &[String],
-    retain: usize,
-    stats: &mut RetentionStats,
-) -> Result<Floor, String> {
+fn check(log: &TurnLog, finished: &[String], stats: &mut RetentionStats) -> Result<(), String> {
     stats.checks += 1;
     let ids = finished.to_vec();
     let lost = ready(log.read_retired(move |fold| {
@@ -470,34 +407,11 @@ fn check(
     .map_err(|error| format!("read the retired turns: {error}"))?;
     if let Some(id) = lost.first() {
         return Err(format!(
-            "finished turn {id} is neither kept nor retired after compaction, so a redelivered request would run again ({} such turns)",
+            "finished turn {id} is neither kept nor retired, so a redelivered request would run again ({} such turns)",
             lost.len()
         ));
     }
-    let floor = ready(log.read(|fold| fold.floor().clone()));
-    if floor.events > 0 {
-        refused("history", floor.events, events(log, 0))?;
-        stats.refused_reads += 1;
-        let read = events(log, floor.events)
-            .map_err(|error| format!("history from the floor: {error}"))?;
-        for id in finished.iter().rev().take(retain) {
-            if !read
-                .iter()
-                .any(|(_, turn)| turn.as_deref() == Some(id.as_str()))
-            {
-                return Err(format!(
-                    "retained turn {id} has no event in history from the floor {}",
-                    floor.events
-                ));
-            }
-        }
-    }
-    if floor.facts > 0 {
-        refused("facts", floor.facts, facts(log, 0))?;
-        stats.refused_reads += 1;
-    }
-    let named =
-        facts(log, floor.facts).map_err(|error| format!("facts from the floor: {error}"))?;
+    let named = facts(log, 0).map_err(|error| format!("facts: {error}"))?;
     let digests = ready(log.read(move |fold| {
         named
             .iter()
@@ -513,7 +427,7 @@ fn check(
             missing.key()
         ));
     }
-    Ok(floor)
+    Ok(())
 }
 
 fn run(seed: u64, stats: &mut RetentionStats, digest: &mut u64) -> Result<(), String> {
@@ -526,7 +440,7 @@ fn run(seed: u64, stats: &mut RetentionStats, digest: &mut u64) -> Result<(), St
     let shared_text = format!("shared {seed} {}", "x".repeat(VALUE_INLINE_BYTES));
     let shared_value = raw(&json!(shared_text));
     let mut finished = Vec::new();
-    let (mut rows_warm, mut plain_warm, mut bytes_warm) = (0_u64, 0_u64, 0_u64);
+    let mut bytes_warm = 0_u64;
     for step in 0..TURNS {
         let id = format!("t{step}");
         let prompt = if step % BIG_EVERY == 0 {
@@ -569,18 +483,13 @@ fn run(seed: u64, stats: &mut RetentionStats, digest: &mut u64) -> Result<(), St
         {
             continue;
         }
-        let floor = check(&log, &finished, retain, stats)?;
+        check(&log, &finished, stats)?;
         let now = stored(&memory)?;
         *digest = fnv(*digest, &now.rows.to_le_bytes());
         *digest = fnv(*digest, &now.bytes.to_le_bytes());
-        *digest = fnv(*digest, &floor.row.to_le_bytes());
         stats.rows_peak = stats.rows_peak.max(now.rows);
-        let plain = now.plain - now.retired;
-        let rows = now.rows - now.paged;
         let (runs, retired) = ready(log.read(|fold| (fold.retired_pages(), fold.retired_turns())));
         if step <= WARMUP {
-            rows_warm = rows_warm.max(rows);
-            plain_warm = plain_warm.max(plain);
             bytes_warm = now.bytes;
         } else if now.resident > ROWS_SLACK * now.head {
             return Err(format!(
@@ -597,10 +506,6 @@ fn run(seed: u64, stats: &mut RetentionStats, digest: &mut u64) -> Result<(), St
                 "after {step} turns the head lists {runs} retired runs ({} bytes) for {retired} retired turns, more than 1 + log2 of them, with retention {retain}",
                 now.filter
             ));
-        } else if rows > ROWS_SLACK * rows_warm || plain > ROWS_SLACK * plain_warm {
-            return Err(format!(
-                "after {step} turns the log holds {rows} rows and {plain} bytes besides the retired turns, more than {ROWS_SLACK} x the {rows_warm} rows and {plain_warm} bytes it held by turn {WARMUP} with retention {retain}"
-            ));
         }
     }
     let (runs, leaves) =
@@ -612,7 +517,7 @@ fn run(seed: u64, stats: &mut RetentionStats, digest: &mut u64) -> Result<(), St
             stats.fetches_late
         ));
     }
-    let live = check(&log, &finished, retain, stats)?;
+    check(&log, &finished, stats)?;
     let interned = ready(log.read(|fold| fold.values().digests().to_vec()));
     drop(log);
     let reopened = open(&memory, retain, rows)?;
@@ -624,17 +529,7 @@ fn run(seed: u64, stats: &mut RetentionStats, digest: &mut u64) -> Result<(), St
             interned.len()
         ));
     }
-    let floor = check(&reopened, &finished, retain, stats)?;
-    if floor != live {
-        return Err(format!(
-            "a reopen reads the retention floor {floor:?}, but the writer held {live:?}"
-        ));
-    }
-    if floor.events == 0 || floor.facts == 0 {
-        return Err(format!(
-            "{TURNS} turns with retention {retain} discarded nothing: floor {floor:?}"
-        ));
-    }
+    check(&reopened, &finished, stats)?;
     let end = stored(&memory)?;
     stats.rows_end = end.rows;
     stats.bytes_warm = bytes_warm;
@@ -644,7 +539,6 @@ fn run(seed: u64, stats: &mut RetentionStats, digest: &mut u64) -> Result<(), St
 }
 
 fn simulate(seed: u64, mutation: RetentionMutation) -> Outcome {
-    log_sim::release_compaction(true);
     log_sim::release_paged_root(true);
     log_sim::release_paged_blobs(true);
     log_sim::mutate(mutation.rule());
@@ -657,7 +551,6 @@ fn simulate(seed: u64, mutation: RetentionMutation) -> Outcome {
     log_sim::mutate(Rule::None);
     log_sim::release_paged_blobs(false);
     log_sim::release_paged_root(false);
-    log_sim::release_compaction(false);
     Outcome {
         digest,
         stats,

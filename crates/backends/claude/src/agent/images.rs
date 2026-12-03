@@ -216,35 +216,25 @@ pub(super) fn evict_images_cached(
     mut messages: Vec<HistoryMessage>,
     cache: Option<&crate::WireCache>,
 ) -> (Vec<HistoryMessage>, [Option<usize>; 2]) {
-    let mut img_cache = cache.and_then(crate::WireCache::images_cache);
-    let known = img_cache.as_ref().map_or(0, |c| c.known(&messages));
-
-    let counts: Vec<usize> = if let Some(ref mut c) = img_cache {
-        c.truncate(known);
-        let mut counts = c.counts().to_vec();
-        for message in &messages[known..] {
-            let count = message.image_count(image_total);
-            c.push(message.wire_id(), count);
-            counts.push(count);
-        }
-        counts
-    } else {
-        messages
-            .iter()
-            .map(|message| message.image_count(image_total))
-            .collect()
-    };
-
+    let mut counted = cache
+        .and_then(crate::WireCache::images_cache)
+        .unwrap_or_default();
+    let known = counted.known(&messages);
+    counted.truncate(known);
+    for message in &messages[known..] {
+        counted.push(message.wire_id(), message.image_count(image_total));
+    }
     debug_assert_eq!(
-        counts,
+        counted.counts(),
         messages
             .iter()
             .map(|message| message.image_count(image_total))
             .collect::<Vec<_>>(),
         "image cache diverged"
     );
-
-    let total: usize = counts.iter().sum();
+    let counts = counted.counts();
+    assert_eq!(counts.len(), messages.len());
+    let total = counted.total();
     let evicted = window.evicted(total);
     let earlier = window.evicted(
         total
@@ -277,12 +267,9 @@ pub(super) fn evict_images_cached(
         });
     }
 
-    if let Some(c) = img_cache {
-        if let Some(w) = cache {
-            w.keep_images(c);
-        }
+    if let Some(cache) = cache {
+        cache.keep_images(counted);
     }
-
     (messages, kept)
 }
 

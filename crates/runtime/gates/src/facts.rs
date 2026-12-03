@@ -520,7 +520,7 @@ impl GateSession {
         let Some(body) = self.store().snapshot(self.session()).await? else {
             return Ok(());
         };
-        let Some(kept) = Kept::decode(&body) else {
+        let Some(kept) = Kept::decode(self.session().key(), &body) else {
             return Ok(());
         };
         if kept.fold.family != family || kept.fold.format != format {
@@ -612,7 +612,7 @@ impl GateSession {
             route: self.facts.route.clone(),
             fold: snapshot,
         }
-        .encode()
+        .encode(self.session().key(), self.policy().codec)
         .map_err(GatesError::Facts)?;
         self.store().put_snapshot(self.session(), &body).await?;
         Ok(true)
@@ -1297,6 +1297,8 @@ pub struct GateFacts {
     index: Arc<SessionIndex>,
     pub(crate) calls: AtomMap<String, String>,
     pins: bool,
+    #[cfg(not(target_family = "wasm"))]
+    cells: Option<Arc<crate::cells::GateCells>>,
 }
 
 impl GateFacts {
@@ -1307,12 +1309,23 @@ impl GateFacts {
             sessions: OnceCell::new(),
         });
         Self {
+            #[cfg(not(target_family = "wasm"))]
+            cells: config
+                .store
+                .keeps_cells()
+                .then(|| crate::cells::GateCells::new(Arc::clone(&config.store))),
             config: Arc::new(config),
             logs: AtomMap::new(),
             index,
             calls: AtomMap::new(),
             pins: false,
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn cell_journals(&self) -> Option<Arc<crate::cells::GateCells>> {
+        self.cells.clone()
     }
 
     pub(crate) fn config(&self) -> &GateConfig {

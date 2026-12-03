@@ -885,6 +885,7 @@ async fn open_gatelog(
     .with_transport(WireTransport(Arc::clone(wire)));
     let tools = Tools::builder()
         .without_defaults()
+        .effect_gate(Arc::clone(&facts) as Arc<dyn nanocode_tool_host::effects::EffectGate>)
         .build()
         .map_err(|error| format!("tools: {error}"))?;
     let runtime = Nanocode::builder()
@@ -1029,9 +1030,6 @@ async fn gate_inspect(process: &GateProcess) -> Result<Option<TurnRecord>, Strin
 }
 
 fn simulate_case_gatelog(seed: u64, case: Case) -> (Run, u64) {
-    if matches!(case, Case::HostOwnedCancel | Case::HostOwnedCancelLate) {
-        return (Run::default(), 0);
-    }
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
     let gates = Arc::new(MemoryGates::new());

@@ -691,6 +691,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         developer_notices: Atom::new(restored.developer_notices),
         persistence_ready: Notify::new(),
         paging: Slot::default(),
+        words: Slot::default(),
         held: Slot::default(),
         held_response: Slot::default(),
         memory_budget,
@@ -715,7 +716,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         boundary_stale: AtomicBool::new(false),
         summary_refused: AtomicBool::new(summary_refused),
         policy: builder.policy,
-        session: crate::session::Session::spawn()?,
+        session: std::sync::OnceLock::new(),
         idle: Notify::new(),
         attempts: std::sync::atomic::AtomicUsize::new(0),
         admission_order: AtomicU64::new(0),
@@ -726,7 +727,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         cancellations: Atom::default(),
         life: AgentLife::new(),
         accepted_turns: AtomicU64::new(accepted_turns),
-        steering: Owner::spawn(HashMap::new())?,
+        steering: std::sync::OnceLock::new(),
         live_nested_starts: Atom::default(),
         code_call_summaries: Atom::default(),
     });
@@ -741,7 +742,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
             };
             let owner = Arc::clone(&state);
             let accepted = state
-                .steering
+                .steering()
                 .run(move |turns| {
                     Box::pin(async move {
                         let (_, turn) = turns

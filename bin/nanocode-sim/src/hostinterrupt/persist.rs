@@ -192,3 +192,105 @@ pub(super) fn simulate_case(seed: u64, follow_up: FollowUp) -> (Vec<String>, u64
     };
     (wrong, calls)
 }
+
+/// Gatelog variant: the same persistence-reply test with a gatelog-backed runtime.
+pub(super) fn simulate_case_gatelog(seed: u64, follow_up: FollowUp) -> (Vec<String>, u64) {
+    use std::sync::Arc;
+    use nanocode::{Nanocode, PromptRequest, Thinking, Tools};
+    use nanocode_gatelog::{Codec, MemoryGates};
+    use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
+    use nanocode_turnlog::EffectClass;
+
+    struct GateEffects;
+    impl nanocode_gates::Tools for GateEffects {
+        fn effect(&self, _tool: &str) -> EffectClass {
+            EffectClass::External
+        }
+    }
+
+    async fn gate_answered(wire: &Wire) -> Result<String, String> {
+        let gates = Arc::new(MemoryGates::new());
+        let facts = Arc::new(
+            GateFacts::new(GateConfig {
+                store: Arc::clone(&gates) as SharedGates,
+                policy: Policy {
+                    codec: Codec::Plain,
+                    at_risk: Default::default(),
+                    seen: Window::Turns(8),
+                    thinking: nanocode_gatelog::ThinkingRetention::Session,
+                },
+                extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(vec![
+                    "exec".to_owned(),
+                ])),
+                tools: Arc::new(GateEffects),
+                workspace: None,
+            })
+            .pin_model_boundaries(),
+        );
+        let tools = Tools::builder()
+            .without_defaults()
+            .build()
+            .map_err(|error| format!("tools: {error}"))?;
+        let openai = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
+            .api_base_url(BASE_URL)
+            .transport(nanocode::codex::transport::ResponsesTransport::Https)
+            .host_transport(wire.clone())
+            .model(nanocode::codex::Model::Luna)
+            .build()
+            .map_err(|error| format!("openai client: {error}"))?;
+        let runtime = Nanocode::builder()
+            .tools(tools)
+            .runner_management(false)
+            .thinking(Thinking::Low)
+            .workspace(std::env::temp_dir())
+            .gates(facts)
+            .openai(nanocode::CodexHarness::new(openai).headless(true))
+            .build()
+            .map_err(|error| format!("runtime build: {error}"))?;
+        let (root, _events) = runtime
+            .spawn()
+            .session_id(SESSION)
+            .build()
+            .await
+            .map_err(|error| format!("root: {error}"))?;
+        let result = root
+            .prompt(PromptRequest::new(PROMPT))
+            .await
+            .map_err(|error| format!("turn: {error}"))?
+            .result()
+            .await
+            .map_err(|error| format!("turn result: {error}"));
+        root.shutdown()
+            .await
+            .map_err(|error| format!("root shutdown: {error}"))?;
+        runtime
+            .shutdown()
+            .await
+            .map_err(|error| format!("runtime shutdown: {error}"))?;
+        Ok(result?.final_message)
+    }
+
+    let clock = Clock::new();
+    crate::host::enter(seed, &clock);
+    let wire = Wire(Arc::new(Model {
+        follow_up,
+        calls: AtomicU64::new(0),
+    }));
+    let (ended, result) = epoch(
+        seed,
+        &clock,
+        &format!("host_interrupt persistence gatelog {follow_up:?}"),
+        gate_answered(&wire),
+    );
+    let calls = wire.0.calls.load(Ordering::Acquire);
+    let wrong = match (ended, result) {
+        (Ended::Finished, Some(Ok(message))) if message == follow_up.expected() => Vec::new(),
+        (Ended::Finished, Some(Ok(message))) => vec![format!(
+            "the turn ended with {message:?} instead of {:?}",
+            follow_up.expected()
+        )],
+        (Ended::Finished, Some(Err(error))) => vec![error],
+        (ended, _) => vec![format!("ended {ended:?} without a result")],
+    };
+    (wrong, calls)
+}

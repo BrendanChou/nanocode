@@ -890,7 +890,8 @@ impl RenderPolicy {
         }
         let mut floors = [None; 2];
         if self.clears {
-            let boundaries = clearing::clear_tool_results_cached(&mut messages, self.clearing, cache);
+            let boundaries =
+                clearing::clear_tool_results_cached(&mut messages, self.clearing, cache);
             if self.clearing_cache_floors {
                 floors = boundaries;
             }
@@ -939,7 +940,10 @@ pub(crate) fn rendered_wire(
         .map(HistoryMessage::from)
         .collect::<Vec<_>>();
     let cache = crate::WireCache::default();
-    let (cleared, floors) = policy.cleared(wire_messages(&messages, &[], request.effort_updates), Some(&cache));
+    let (cleared, floors) = policy.cleared(
+        wire_messages(&messages, &[], request.effort_updates),
+        Some(&cache),
+    );
     let (_, wire) =
         policy
             .render(&cache, profile.view())

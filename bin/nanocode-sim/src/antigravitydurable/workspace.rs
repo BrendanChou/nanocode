@@ -232,6 +232,7 @@ pub(super) fn simulate(seed: u64) -> (u64, Vec<String>) {
             Arc::clone(&clock),
         ),
         disk: Disk::new(),
+        gates: Arc::new(nanocode_gatelog::MemoryGates::new()),
     };
     let model = Arc::new(ProbeModel::default());
     let (ended, result) = epoch(

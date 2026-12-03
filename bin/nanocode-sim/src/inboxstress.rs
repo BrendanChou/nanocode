@@ -24,6 +24,9 @@ use nanocode::{
     },
     turnlog::OneLog,
 };
+use nanocode_agent::GateLog;
+use nanocode_gatelog::{Codec, MemoryGates};
+use nanocode_gates::{GateConfig, GateFacts, GateStateStore, SharedGates, Window};
 use nanocode_sync::Atom;
 use serde_json::{Map, Value, json};
 
@@ -445,6 +448,90 @@ async fn both<A, B>(left: impl Future<Output = A>, right: impl Future<Output = B
         }
     })
     .await
+}
+
+struct NoEffects;
+impl nanocode_gates::Tools for NoEffects {
+    fn effect(&self, _tool: &str) -> nanocode_turnlog::EffectClass {
+        nanocode_turnlog::EffectClass::External
+    }
+}
+
+struct GateProcess {
+    inbox: TurnInbox<GateLog>,
+    pump: HostFuture<'static, ()>,
+    runtime: Nanocode,
+}
+
+async fn open_gatelog(gates: &Arc<MemoryGates>, wire: &Arc<Wire>, host: &Arc<Host>) -> Result<GateProcess, String> {
+    let facts = Arc::new(GateFacts::new(GateConfig {
+        store: Arc::clone(gates) as SharedGates,
+        policy: nanocode_gates::Policy { codec: Codec::Plain, at_risk: Default::default(), seen: nanocode_gates::Window::Turns(8), thinking: nanocode_gatelog::ThinkingRetention::Session },
+        extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(vec!["exec".to_owned(), "wait".to_owned()])),
+        tools: Arc::new(NoEffects),
+        workspace: None,
+    }).pin_model_boundaries());
+    let store = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
+        .map_err(|error| format!("session store: {error}"))?;
+    let gate_log = GateLog::open(facts.log(SESSION), SESSION).await.map_err(|error| format!("gate log: {error}"))?;
+    let claude = ClaudeClient::messages_api("http://model.sim/v1", "sk-sim", Duration::from_secs(10), Duration::from_secs(120))
+        .map_err(|error| format!("claude client: {error}"))?.with_transport(WireTransport(Arc::clone(wire)));
+    let tools = Tools::builder().without_defaults().build().map_err(|error| format!("tools: {error}"))?;
+    let runtime = Nanocode::builder().claude(nanocode::ClaudeHarness::new(claude)).tools(tools).runner_management(false)
+        .thinking(Thinking::Low).workspace(std::path::PathBuf::from("/nonexistent/nanocode-sim")).durability(store.clone())
+        .build().map_err(|error| format!("runtime build: {error}"))?;
+    let record = SessionRecord::root(SESSION, ModelSelection::new(HarnessFamily::Claude, MODEL), None);
+    let inbox_host: Arc<dyn InboxHost> = Arc::clone(host) as Arc<dyn InboxHost>;
+    let gate_log = Arc::new(gate_log);
+    let (inbox, pump) = TurnInbox::open((*runtime).clone(), &store, record, gate_log, inbox_host, Duration::from_millis(5))
+        .await.map_err(|error| format!("open inbox: {error}"))?;
+    Ok(GateProcess { inbox, pump, runtime })
+}
+
+async fn gate_serve(process: &GateProcess, world: &World) -> Result<(), String> {
+    if !world.script.submitted.swap(true, Ordering::AcqRel) {
+        process.inbox.log().submit(&submission(R1, "plain question one")).await.map_err(|error| format!("submit: {error}"))?;
+    }
+    for _ in 0..DRIVES_MAX {
+        match process.inbox.drive(None).await {
+            Ok(nanocode::session_host::Driven::Idle) => {
+                let settled = process.runtime.settle(SESSION).await.map_err(|error| format!("settle: {error}"))?;
+                if settled && process.inbox.agent().turn_controls().is_empty() { return Ok(()); }
+            }
+            Ok(_) => {}
+            Err(error) => return Err(format!("drive: {error}")),
+        }
+        nanocode_platform::sleep(DRIVE_PAUSE).await;
+    }
+    Err(format!("the inbox did not settle after {DRIVES_MAX} drives"))
+}
+
+fn simulate_case_gatelog(seed: u64, case: Case, mutation: InboxStressMutation) -> (Run, u64, bool) {
+    let clock = Clock::new();
+    crate::host::enter(seed, &clock);
+    let gates = Arc::new(MemoryGates::new());
+    let world = World { case, mutation, seed, disk: Disk::new(), wire: Arc::new(Wire::default()), host: Arc::new(Host::default()), script: Script::default() };
+    world.wire.gate.store(true, Ordering::Release);
+    let mut run = Run::default();
+    let mut done = false;
+    for number in 0..EPOCHS_MAX {
+        run.epochs += 1;
+        let (ended, result) = epoch(seed, &clock, &format!("inbox_stress_gatelog {case:?} {number}"), async {
+            let mut process = open_gatelog(&gates, &world.wire, &world.host).await?;
+            let mut pump = std::mem::replace(&mut process.pump, Box::pin(async {}));
+            pumped(&mut pump, gate_serve(&process, &world)).await
+        });
+        match (ended, result) {
+            (Ended::Finished, Some(Ok(()))) => { done = true; break; }
+            (Ended::Finished, Some(Err(error))) => { run.wrong.push(format!("epoch {number}: {error}")); break; }
+            (Ended::Crashed | Ended::Stuck, _) => run.crashes += 1,
+            (Ended::Finished, None) => { run.wrong.push(format!("epoch {number} ended without a result")); break; }
+        }
+    }
+    if !done && run.wrong.is_empty() { run.wrong.push(format!("still open after {EPOCHS_MAX} epochs")); }
+    let calls = *world.wire.calls.get();
+    let refused = run.refused;
+    (run, calls, refused)
 }
 
 fn submission(request_id: &str, prompt: &str) -> Submission {
@@ -1295,7 +1382,7 @@ struct Outcome {
     wrong: Option<String>,
 }
 
-fn simulate(seed: u64, only: Option<&str>, mutation: InboxStressMutation) -> Outcome {
+fn simulate(seed: u64, only: Option<&str>, mutation: InboxStressMutation, gatelog: bool) -> Outcome {
     let mut stats = InboxStressStats {
         seeds: 1,
         ..InboxStressStats::default()
@@ -1306,7 +1393,7 @@ fn simulate(seed: u64, only: Option<&str>, mutation: InboxStressMutation) -> Out
         if only.is_some_and(|only| format!("{case:?}") != only) {
             continue;
         }
-        let (run, calls, moved) = simulate_case(seed, case, mutation);
+        let (run, calls, moved) = if gatelog { simulate_case_gatelog(seed, case, mutation) } else { simulate_case(seed, case, mutation) };
         stats.cases += 1;
         stats.epochs += run.epochs;
         stats.crashes += run.crashes;
@@ -1338,9 +1425,10 @@ pub fn judge(
     twice: bool,
     verbose: bool,
     totals: &mut InboxStressStats,
+    gatelog: bool,
 ) -> Option<String> {
     let only = std::env::var("INBOX_STRESS_CASE").ok();
-    let first = simulate(seed, only.as_deref(), mutation);
+    let first = simulate(seed, only.as_deref(), mutation, gatelog);
     totals.add(&first.stats);
     if verbose {
         println!("seed {seed} digest {:016x} {:?}", first.digest, first.stats);
@@ -1348,7 +1436,7 @@ pub fn judge(
     if first.wrong.is_some() || !twice {
         return first.wrong;
     }
-    let second = simulate(seed, only.as_deref(), mutation);
+    let second = simulate(seed, only.as_deref(), mutation, gatelog);
     (second.digest != first.digest || second.wrong.is_some()).then(|| {
         format!(
             "nondeterminism: digest {:016x} then {:016x}",

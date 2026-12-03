@@ -53,7 +53,7 @@ pub use journals::ThreadJournals;
 pub(crate) use path::legacy_refused;
 pub use path::{ThreadPath, ThreadPaths};
 pub use state::{
-    FinishedFilter, Found, KeptEvent, KeptFact, Legacy, Paged, Probe, Probes, Probing, Reserved,
+    FinishedFilter, Found, KeptEvent, KeptFact, Legacy, Probe, Probes, Probing, Reserved,
     ThreadState, Window,
 };
 pub use store::ThreadStore;
@@ -727,19 +727,6 @@ impl Resident for ThreadFold {
         if records.is_empty() {
             return (Vec::new(), reply);
         }
-        let pages = state.paged(self.policy.part_rows);
-        if !pages.is_empty() {
-            let mut sealed = pages;
-            sealed.extend(records.iter().cloned());
-            if let Ok(body) = self.row(&sealed)
-                && self
-                    .policy
-                    .row_bytes_max
-                    .is_none_or(|limit| body.len() <= limit)
-            {
-                return (vec![body], reply);
-            }
-        }
         let body = match self.row(&records) {
             Ok(body) => body,
             Err(error) => return (Vec::new(), ThreadReply::Refused(error.to_string())),
@@ -783,7 +770,7 @@ impl Resident for ThreadFold {
     }
 
     fn decode(&self, parts: Vec<Part>) -> Result<ThreadState, StoreError> {
-        parts::decode(parts, self.policy.finished_filter)
+        parts::decode(parts)
     }
 
     fn weight(&self, state: &ThreadState) -> usize {
@@ -997,7 +984,7 @@ impl ThreadLog {
     async fn probe_into(&self, probes: &mut Probes, probing: Probing) -> Result<(), ScopeError> {
         let previous = probes.get(&probing.request_id).map(|probe| probe.through);
         assert!(
-            previous.is_none_or(|through| through < probing.through()),
+            previous.is_none_or(|through| through < probing.to),
             "a thread asks for a history probe only past the one it was given"
         );
         let probe = history::probe(&self.host, &self.scope, &probing, self.probe_rows).await?;

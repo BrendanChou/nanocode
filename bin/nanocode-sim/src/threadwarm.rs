@@ -468,7 +468,6 @@ pub struct Reopen {
     pub heap: u64,
     pub receipts: u64,
     pub conversation: Loaded,
-    pub past_ends: u64,
     pub load: Fetched,
 }
 
@@ -713,7 +712,6 @@ async fn reopened(host: &Host, shape: Shape, whole: bool) -> Result<Reopen, Stri
         heap: 0,
         receipts: 0,
         conversation: Loaded::default(),
-        past_ends: 0,
         load: Fetched::default(),
     })
 }
@@ -878,7 +876,6 @@ fn first_bounded(
 ) -> Option<String> {
     let receipts = short.receipts.max(long.receipts);
     let (short_loaded, long_loaded) = (short.conversation, long.conversation);
-    let past_ends = short.past_ends.max(long.past_ends);
     if receipts > 0 {
         Some(format!(
             "loads {receipts} sealed receipt pages in its first turn, which needs none"
@@ -892,10 +889,6 @@ fn first_bounded(
         Some(format!(
             "loads {} conversation payload bytes in its first turn, past the {} after {} turns plus {slack_bytes}",
             long_loaded.bytes, short_loaded.bytes, shape.turns
-        ))
-    } else if past_ends > 0 {
-        Some(format!(
-            "reads {past_ends} rows past its sealed segments' recorded ends in its first turn, which needs none"
         ))
     } else if long.first.resident > short.first.resident + slack_bytes {
         Some(format!(
@@ -939,7 +932,6 @@ pub(crate) fn run(rng: &mut Rng, world: &World) {
         agent_fetched(rng, world, shape);
     }
     nanocode::claude::sim::release_formats(true);
-    nanocode_turnlog::sim::release_segment_ends(true);
     nanocode_turnlog::sim::release_paged_root(true);
     if world.wrong.read(Option::is_none) {
         agent_bounded(rng, world, shape);
@@ -947,7 +939,6 @@ pub(crate) fn run(rng: &mut Rng, world: &World) {
     if world.wrong.read(Option::is_none) {
         cells_bounded(rng, world, shape);
     }
-    nanocode_turnlog::sim::release_segment_ends(false);
     nanocode_turnlog::sim::release_paged_root(false);
     nanocode::claude::sim::release_formats(false);
 }
@@ -960,7 +951,6 @@ pub(crate) fn run_blob_runs(rng: &mut Rng, world: &World) {
         compact: rng.range(COMPACT_TURNS.start, COMPACT_TURNS.end),
     };
     nanocode::claude::sim::release_formats(true);
-    nanocode_turnlog::sim::release_segment_ends(true);
     nanocode_turnlog::sim::release_paged_root(true);
     nanocode_turnlog::sim::release_blob_runs(true);
     agent_bounded(rng, world, shape);
@@ -968,7 +958,6 @@ pub(crate) fn run_blob_runs(rng: &mut Rng, world: &World) {
         cells_bounded(rng, world, shape);
     }
     nanocode_turnlog::sim::release_blob_runs(false);
-    nanocode_turnlog::sim::release_segment_ends(false);
     nanocode_turnlog::sim::release_paged_root(false);
     nanocode::claude::sim::release_formats(false);
 }
@@ -1274,12 +1263,10 @@ async fn agent_reopen(seed: u64, shape: Shape, loaded: bool) -> Result<(Reopen, 
     let live = memory::Heap::reset_peak();
     let pages = nanocode_durability::sim::hydrated_receipt_pages();
     let conversed = nanocode::claude::sim::conversation_loaded();
-    let scanned = nanocode_turnlog::sim::segment_rows_past_ends();
     agent_turn(&agent, &model, &mut rng, shape.turns).await?;
     let conversation = Loaded::since(conversed);
     let heap = memory::Heap::count().peak.saturating_sub(live) as u64;
     let receipts = nanocode_durability::sim::hydrated_receipt_pages() - pages;
-    let past_ends = nanocode_turnlog::sim::segment_rows_past_ends() - scanned;
     let first = host
         .meter
         .cost()
@@ -1311,7 +1298,6 @@ async fn agent_reopen(seed: u64, shape: Shape, loaded: bool) -> Result<(Reopen, 
         heap,
         receipts,
         conversation,
-        past_ends,
         load,
     };
     Ok((reopen, row_bytes))
@@ -1445,7 +1431,6 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
     memory::Heap::start();
     let released = args.iter().any(|arg| arg == "--released");
     nanocode::claude::sim::release_formats(released);
-    nanocode_turnlog::sim::release_segment_ends(released);
     nanocode_turnlog::sim::release_paged_root(released);
     let loaded = args.iter().any(|arg| arg == "--load");
     if let Some(writers) = args
@@ -1465,7 +1450,6 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
                 heap,
                 receipts,
                 conversation,
-                past_ends,
                 load,
                 ..
             }) => {
@@ -1494,7 +1478,7 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
                     );
                 }
                 println!(
-                    "WARM turns={turns} mode={mode:?} root={root} open_calls={} open_rows={} open_bytes={} open_resident={} restore_calls={} restore_rows={} restore_bytes={} restore_resident={} first_calls={} first_rows={} first_bytes={} first_resident={} first_heap={heap} first_receipt_pages={receipts} first_conversation_keys={} first_conversation_bytes={} first_rows_past_ends={past_ends}",
+                    "WARM turns={turns} mode={mode:?} root={root} open_calls={} open_rows={} open_bytes={} open_resident={} restore_calls={} restore_rows={} restore_bytes={} restore_resident={} first_calls={} first_rows={} first_bytes={} first_resident={} first_heap={heap} first_receipt_pages={receipts} first_conversation_keys={} first_conversation_bytes={}",
                     open.calls,
                     open.rows,
                     open.bytes,

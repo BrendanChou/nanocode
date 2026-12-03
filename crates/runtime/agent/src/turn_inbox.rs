@@ -1785,7 +1785,18 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
                 .await
             }
             DurableOutcome::Waiting => Ok(Driven::Waiting(id.to_owned())),
-            DurableOutcome::Interrupted => Ok(Driven::Interrupted(id.to_owned())),
+            DurableOutcome::Interrupted => {
+                if self.shared.state.read(|state| state.cancelled(id)) {
+                    self.finish(
+                        id,
+                        TurnState::Cancelled,
+                        fields(serde_json::json!({"cancelled": true})),
+                    )
+                    .await
+                } else {
+                    Ok(Driven::Interrupted(id.to_owned()))
+                }
+            }
         }
     }
 

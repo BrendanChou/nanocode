@@ -41,10 +41,8 @@ pub enum Mutation {
     FactsScanOnWriter,
     QueueDepthUncounted,
     SettleReloadsLog,
-    ChildScopeIrreversible,
     AdoptionRescans,
     AdoptionRaceFails,
-    ChildKeyFullPath,
     LegacyOpenRaceFails,
     LegacyOpenUnbounded,
     WarmLoadsHistory,
@@ -54,11 +52,7 @@ pub enum Mutation {
     SessionReadsLastSection,
     WarmOwnerWritesDelta,
     DeclinedTrialWarms,
-    CompactionSkipsDrop,
-    CompactionDropsRetired,
-    CompactedReadsEmpty,
     EstimatedTrialWrites,
-    SegmentEndsIgnored,
     ReadsPerJob,
     ArchiveKeepsHead,
     RangesPerStatement,
@@ -105,8 +99,6 @@ pub enum Mutation {
     RetiredPrintsIgnored,
     BlobsRescanned,
     CacheRescanned,
-    FactRowsIgnored,
-    FactRowsUnlisted,
     ReleasedBlobsEmpty,
     LinkerFlushesLines,
     EmptyChainResumed,
@@ -125,34 +117,16 @@ pub enum Mutation {
     SealedTierKept,
 }
 
-#[derive(Clone, Copy)]
-struct WrittenRow {
-    end: u64,
-    first: u64,
-    last: u64,
-}
-
-type WrittenRows = BTreeMap<String, BTreeMap<u64, WrittenRow>>;
-
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
 thread_local! {
     static FORCED: std::cell::Cell<Option<crate::Format>> = const { std::cell::Cell::new(None) };
-    static RELEASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static COMPACTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static ENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PAGING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static INDEXING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BLOBBING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RUNNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RESPONDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static REFERRING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BLOB_RUNS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static FACT_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static INTERIOR_PAGES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    static FACT_ROWS_WRITTEN: std::cell::RefCell<WrittenRows> = const { std::cell::RefCell::new(BTreeMap::new()) };
-    static FACT_ROWS_STRAYED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static FACT_ROWS_TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static SEGMENT_ROWS_PAST_END: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FETCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static BLOBS_RESCANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static CACHES_RESCANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -209,24 +183,6 @@ pub fn owner_sections_max(fold: &crate::Fold) -> usize {
     fold.owner_sections_max()
 }
 
-pub fn release_layouts(released: bool) {
-    RELEASED.set(released);
-    assert_eq!(
-        RELEASED.get(),
-        released,
-        "a seed's thread holds the layouts it released"
-    );
-}
-
-pub fn release_compaction(released: bool) {
-    COMPACTING.set(released);
-    assert_eq!(
-        COMPACTING.get(),
-        released,
-        "a seed's thread holds the compaction it released"
-    );
-}
-
 pub fn release_paged_root(released: bool) {
     PAGING.set(released);
     assert_eq!(
@@ -279,24 +235,6 @@ pub fn root_bytes(stored: &[(u64, String)]) -> u64 {
         .iter()
         .map(|record| serde_json::to_string(record).map_or(0, |line| line.len() as u64 + 1))
         .sum()
-}
-
-pub fn release_segment_ends(released: bool) {
-    ENDING.set(released);
-    assert_eq!(
-        ENDING.get(),
-        released,
-        "a seed's thread holds the segment ends it released"
-    );
-}
-
-#[must_use]
-pub fn segment_rows_past_ends() -> u64 {
-    SEGMENT_ROWS_PAST_END.get()
-}
-
-pub(crate) fn segment_rows_past_end(rows: u64) {
-    SEGMENT_ROWS_PAST_END.set(SEGMENT_ROWS_PAST_END.get() + rows);
 }
 
 #[must_use]
@@ -379,15 +317,6 @@ pub(crate) fn facts_plain(bytes: u64) {
     FACTS_PLAIN.set(FACTS_PLAIN.get() + bytes);
 }
 
-pub fn release_finished_index(released: bool) {
-    INDEXING.set(released);
-    assert_eq!(
-        INDEXING.get(),
-        released,
-        "a seed's thread holds the finished turn index it released"
-    );
-}
-
 pub fn release_paged_blobs(released: bool) {
     BLOBBING.set(released);
     assert_eq!(
@@ -404,66 +333,6 @@ pub fn release_model_out_refs(released: bool) {
         released,
         "a seed's thread holds the model output references it released"
     );
-}
-
-pub fn release_fact_rows(released: bool) {
-    FACT_ROWS.set(released);
-    assert_eq!(
-        FACT_ROWS.get(),
-        released,
-        "a seed's thread holds the fact row index it released"
-    );
-}
-
-pub fn forget_fact_rows() {
-    FACT_ROWS_WRITTEN.with_borrow_mut(BTreeMap::clear);
-    FACT_ROWS_STRAYED.set(0);
-    FACT_ROWS_TAKEN.set(0);
-    assert!(
-        FACT_ROWS_WRITTEN.with_borrow(BTreeMap::is_empty),
-        "a forgotten log holds no written fact rows"
-    );
-}
-
-pub(crate) fn fact_row_written(scope: &str, rows: std::ops::Range<u64>, first: u64, last: u64) {
-    assert!(!rows.is_empty(), "a written fact row spans a row");
-    assert!(first <= last, "a written fact row holds a fact");
-    FACT_ROWS_WRITTEN.with_borrow_mut(|written| {
-        written.entry(scope.to_owned()).or_default().insert(
-            rows.start,
-            WrittenRow {
-                end: rows.end,
-                first,
-                last,
-            },
-        );
-    });
-}
-
-pub(crate) fn fact_rows_read(
-    scope: &str,
-    rows: &[(u64, String)],
-    wanted: impl Fn(u64, u64) -> bool,
-) {
-    let strayed = FACT_ROWS_WRITTEN.with_borrow(|written| {
-        let held = written.get(scope);
-        rows.iter()
-            .filter(|(seq, _)| {
-                !held.is_some_and(|held| {
-                    held.range(..=*seq)
-                        .next_back()
-                        .is_some_and(|(_, row)| *seq < row.end && wanted(row.first, row.last))
-                })
-            })
-            .count() as u64
-    });
-    FACT_ROWS_STRAYED.set(FACT_ROWS_STRAYED.get() + strayed);
-    FACT_ROWS_TAKEN.set(FACT_ROWS_TAKEN.get() + rows.len() as u64);
-}
-
-#[must_use]
-pub fn fact_rows_strayed() -> (u64, u64) {
-    (FACT_ROWS_STRAYED.replace(0), FACT_ROWS_TAKEN.replace(0))
 }
 
 pub fn release_blob_runs(released: bool) {
@@ -511,16 +380,11 @@ pub(crate) fn released(layout: crate::Layout) -> bool {
         "a released layout is registered"
     );
     match layout {
-        crate::Layout::ChildScopes => RELEASED.get(),
-        crate::Layout::Compacted => COMPACTING.get(),
-        crate::Layout::SegmentEnds => ENDING.get(),
         crate::Layout::PagedRoot => PAGING.get(),
-        crate::Layout::FinishedIndex => INDEXING.get(),
         crate::Layout::PagedBlobs => BLOBBING.get(),
         crate::Layout::ResponseParts => RESPONDING.get(),
         crate::Layout::ModelOutRefs => REFERRING.get(),
         crate::Layout::IndexRuns => RUNNING.get(),
-        crate::Layout::FactRows => FACT_ROWS.get(),
         crate::Layout::BlobRuns => BLOB_RUNS.get(),
     }
 }

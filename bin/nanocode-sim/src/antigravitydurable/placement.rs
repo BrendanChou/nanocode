@@ -578,6 +578,7 @@ pub(super) fn simulate(seed: u64, mutation: AntigravityMutation) -> (u64, Vec<St
             Arc::clone(&clock),
         ),
         disk: Disk::new(),
+        gates: Arc::new(nanocode_gatelog::MemoryGates::new()),
     };
     let model = Arc::new(ProbeModel::default());
     let (ended, result) = epoch(

@@ -38,30 +38,31 @@ fn end(bytes: &[u8], at: usize) -> Option<usize> {
         b'"' => {
             let mut index = at + 1;
             loop {
-                match *bytes.get(index)? {
-                    b'\\' => index += 2,
-                    b'"' => return Some(index + 1),
-                    _ => index += 1,
+                index += memchr::memchr2(b'"', b'\\', bytes.get(index..)?)?;
+                if bytes[index] == b'"' {
+                    return Some(index + 1);
                 }
+                index += 2;
             }
         }
-        b'{' | b'[' => {
+        open @ (b'{' | b'[') => {
+            let close = if open == b'{' { b'}' } else { b']' };
             let mut depth = 0_usize;
             let mut index = at;
             loop {
-                match *bytes.get(index)? {
+                index += memchr::memchr3(b'"', open, close, bytes.get(index..)?)?;
+                match bytes[index] {
                     b'"' => {
                         index = end(bytes, index)?;
                         continue;
                     }
-                    b'{' | b'[' => depth += 1,
-                    b'}' | b']' => {
+                    byte if byte == open => depth += 1,
+                    _ => {
                         depth -= 1;
                         if depth == 0 {
                             return Some(index + 1);
                         }
                     }
-                    _ => {}
                 }
                 index += 1;
             }

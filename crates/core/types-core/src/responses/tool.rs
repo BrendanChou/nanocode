@@ -1,4 +1,7 @@
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor},
+};
 use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -357,6 +360,145 @@ enum Schema {
     Lazy(&'static LazySchema),
     Static(&'static StaticSchema),
     Value(std::sync::Arc<Value>),
+    Decoded(std::sync::Arc<DecodedSchema>),
+}
+
+struct DecodedSchema {
+    json: Box<serde_json::value::RawValue>,
+    value: std::sync::OnceLock<std::sync::Arc<Value>>,
+}
+
+impl DecodedSchema {
+    fn value(&self) -> &std::sync::Arc<Value> {
+        self.value.get_or_init(|| {
+            std::sync::Arc::new(
+                serde_json::from_str(self.json.get()).unwrap_or_else(|error| panic!("{error}")),
+            )
+        })
+    }
+}
+
+struct Ordered<'a>(&'a mut Vec<u8>);
+
+struct OrderedKey<'a>(&'a mut Vec<u8>);
+
+fn written<E: serde::de::Error, T: Serialize + ?Sized>(
+    out: &mut Vec<u8>,
+    value: &T,
+) -> Result<(), E> {
+    serde_json::to_writer(out, value).map_err(E::custom)
+}
+
+impl<'de> DeserializeSeed<'de> for Ordered<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for OrderedKey<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for OrderedKey<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON object key")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<(), E> {
+        written(self.0, value)
+    }
+}
+
+impl<'de> Visitor<'de> for Ordered<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<(), E> {
+        written(self.0, &value)
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<(), E> {
+        written(self.0, &value)
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<(), E> {
+        written(self.0, &value)
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<(), E> {
+        written(self.0, &Value::from(value))
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<(), E> {
+        written(self.0, value)
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<(), E> {
+        self.visit_unit()
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+        written(self.0, &Value::Null)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        self.deserialize(deserializer)
+    }
+
+    fn visit_newtype_struct<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        self.deserialize(deserializer)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let out = self.0;
+        out.push(b'[');
+        let mut first = true;
+        loop {
+            let mark = out.len();
+            if !first {
+                out.push(b',');
+            }
+            if seq.next_element_seed(Ordered(out))?.is_none() {
+                out.truncate(mark);
+                break;
+            }
+            first = false;
+        }
+        out.push(b']');
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let out = self.0;
+        out.push(b'{');
+        let mut first = true;
+        loop {
+            let mark = out.len();
+            if !first {
+                out.push(b',');
+            }
+            if map.next_key_seed(OrderedKey(out))?.is_none() {
+                out.truncate(mark);
+                break;
+            }
+            out.push(b':');
+            map.next_value_seed(Ordered(out))?;
+            first = false;
+        }
+        out.push(b'}');
+        Ok(())
+    }
 }
 
 pub struct LazySchema {
@@ -611,6 +753,7 @@ impl JsonSchema {
             Schema::Lazy(schema) => schema.value(),
             Schema::Static(schema) => schema.value(),
             Schema::Value(value) => value,
+            Schema::Decoded(schema) => schema.value(),
         }
     }
 
@@ -620,6 +763,16 @@ impl JsonSchema {
             Schema::Lazy(schema) => schema.json().get().starts_with('{'),
             Schema::Static(schema) => schema.json.starts_with('{'),
             Schema::Value(value) => value.is_object(),
+            Schema::Decoded(schema) => schema.json.get().starts_with('{'),
+        }
+    }
+
+    fn text(&self) -> std::borrow::Cow<'_, str> {
+        match &self.0 {
+            Schema::Lazy(schema) => std::borrow::Cow::Borrowed(schema.json().get()),
+            Schema::Static(schema) => std::borrow::Cow::Borrowed(schema.json),
+            Schema::Value(value) => std::borrow::Cow::Owned(value.to_string()),
+            Schema::Decoded(schema) => std::borrow::Cow::Borrowed(schema.json.get()),
         }
     }
 
@@ -629,6 +782,7 @@ impl JsonSchema {
             Schema::Lazy(schema) => std::sync::Arc::clone(schema.value()),
             Schema::Static(schema) => std::sync::Arc::clone(schema.value()),
             Schema::Value(value) => std::sync::Arc::clone(value),
+            Schema::Decoded(schema) => std::sync::Arc::clone(schema.value()),
         }
     }
 }
@@ -645,6 +799,10 @@ impl std::fmt::Debug for JsonSchema {
                 .field(&schema.json)
                 .finish(),
             Schema::Value(value) => formatter.debug_tuple("JsonSchema").field(value).finish(),
+            Schema::Decoded(schema) => formatter
+                .debug_tuple("JsonSchema")
+                .field(&schema.json.get())
+                .finish(),
         }
     }
 }
@@ -654,7 +812,14 @@ impl<'de> Deserialize<'de> for JsonSchema {
     where
         D: Deserializer<'de>,
     {
-        Value::deserialize(deserializer).map(Self::from)
+        let mut json = Vec::new();
+        Ordered(&mut json).deserialize(deserializer)?;
+        let json = String::from_utf8(json).map_err(D::Error::custom)?;
+        let json = serde_json::value::RawValue::from_string(json).map_err(D::Error::custom)?;
+        Ok(Self(Schema::Decoded(std::sync::Arc::new(DecodedSchema {
+            json,
+            value: std::sync::OnceLock::new(),
+        }))))
     }
 }
 
@@ -675,10 +840,15 @@ impl PartialEq for JsonSchema {
         match (&self.0, &other.0) {
             (Schema::Lazy(left), Schema::Lazy(right)) if std::ptr::eq(*left, *right) => true,
             (Schema::Static(left), Schema::Static(right)) if std::ptr::eq(*left, *right) => true,
-            (Schema::Value(left), Schema::Value(right)) if std::sync::Arc::ptr_eq(left, right) => {
+            (Schema::Decoded(left), Schema::Decoded(right))
+                if std::sync::Arc::ptr_eq(left, right) =>
+            {
                 true
             }
-            _ => self.as_value() == other.as_value(),
+            (Schema::Value(left), Schema::Value(right)) => {
+                std::sync::Arc::ptr_eq(left, right) || left == right
+            }
+            _ => self.text() == other.text(),
         }
     }
 }
@@ -696,6 +866,7 @@ impl Serialize for JsonSchema {
                     .serialize(serializer)
             }
             Schema::Value(value) => value.serialize(serializer),
+            Schema::Decoded(schema) => schema.json.serialize(serializer),
         }
     }
 }

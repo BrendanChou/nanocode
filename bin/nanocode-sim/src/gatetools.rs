@@ -33,6 +33,10 @@ const CLAUDE_MODEL: &str = "claude-haiku-5-5";
 const GEMINI_MODEL: &str = "gemini-4-neon";
 const POLL: Duration = Duration::from_millis(5);
 const RESULT_KEYS: [&str; 3] = ["tool_use_id", "call_id", "functionResponse"];
+const EXEC: &str = "exec";
+const SCRIPT: &str = "// @exec: {\"yield_time_ms\": 3600000}\ntext(JSON.stringify(await tools.mcp__ledger__probe({})));";
+const REPLAYED: &str = "This nested call was running when its cell moved to another host";
+const GATE_UNKNOWN: &str = "Tool execution interrupted by a host crash";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Backend {
@@ -47,9 +51,16 @@ const LANES: [(Backend, &str); 3] = [
     (Backend::Gemini, "0190f5a2-7c1e-7000-8000-0000006a7e03"),
 ];
 
+const CODE_LANES: [(Backend, &str); 3] = [
+    (Backend::Claude, "0190f5a2-7c1e-7000-8000-0000006a7c01"),
+    (Backend::Codex, "0190f5a2-7c1e-7000-8000-0000006a7c02"),
+    (Backend::Gemini, "0190f5a2-7c1e-7000-8000-0000006a7c03"),
+];
+
 struct Lane {
     backend: Backend,
     session: &'static str,
+    code: bool,
     bodies: Atom<Vec<String>>,
     hung_at: Atom<Option<usize>>,
     issued: AtomicU64,
@@ -63,7 +74,11 @@ impl Lane {
 
     async fn reply(&self, body: &[u8]) -> Option<u64> {
         let body = String::from_utf8_lossy(body).into_owned();
-        let resulted = body.contains(MARKER);
+        let resulted = if self.code {
+            self.issued.load(Ordering::Acquire) > 0
+        } else {
+            body.contains(MARKER)
+        };
         let at = self.bodies.update(|bodies| {
             bodies.push(body.clone());
             bodies.len() - 1
@@ -79,6 +94,7 @@ impl Lane {
 
 struct Lanes {
     lanes: Vec<Arc<Lane>>,
+    code: bool,
     effect: EffectClass,
     runs: AtomicU64,
     entered: AtomicU64,
@@ -134,6 +150,11 @@ impl HttpTransport for ClaudeWire {
             let call = self.0.reply(request.body.as_bytes()).await;
             drop(request);
             let (block, delta, stop) = match call {
+                Some(number) if self.0.code => (
+                    json!({"type": "tool_use", "id": format!("toolu_probe{number}"), "name": EXEC, "input": {}}),
+                    json!({"type": "input_json_delta", "partial_json": json!({"code": SCRIPT}).to_string()}),
+                    "tool_use",
+                ),
                 Some(number) => (
                     json!({"type": "tool_use", "id": format!("toolu_probe{number}"), "name": TOOL, "input": {}}),
                     json!({"type": "input_json_delta", "partial_json": "{}"}),
@@ -172,6 +193,13 @@ impl nanocode::http::Layer for CodexWire {
             let number = self.0.bodies.read(Vec::len);
             let id = format!("resp_probe{number}");
             let item = match call {
+                Some(call) if self.0.code => json!({
+                    "type": "custom_tool_call",
+                    "id": format!("ctc_probe{call}"),
+                    "call_id": format!("call_probe{call}"),
+                    "name": EXEC,
+                    "input": SCRIPT,
+                }),
                 Some(call) => json!({
                     "type": "function_call",
                     "id": format!("fc_probe{call}"),
@@ -225,6 +253,9 @@ impl nanocode::http::Sender for GeminiWire {
         Box::pin(async move {
             let body = request.body.collect().await?;
             let part = match self.0.reply(&body).await {
+                Some(_) if self.0.code => {
+                    json!({"functionCall": {"name": EXEC, "args": {"code": SCRIPT}}})
+                }
                 Some(_) => json!({"functionCall": {"name": TOOL, "args": {}}}),
                 None => json!({"text": "done"}),
             };
@@ -293,15 +324,16 @@ fn runtime(lanes: &Arc<Lanes>, facts: Arc<nanocode_gates::GateFacts>) -> Result<
         .build()
         .map_err(|error| format!("openai client: {error}"))?;
     let held = Arc::clone(lanes);
+    let direct = !lanes.code;
     Nanocode::builder()
         .runner_management(false)
         .tools_factory(move |_| probe_tools(&held))
         .gates(facts)
-        .claude(nanocode::ClaudeHarness::new(claude).direct_tools_for(|_| true))
-        .openai(nanocode::CodexHarness::new(openai).direct_tools_for(|_| true))
+        .claude(nanocode::ClaudeHarness::new(claude).direct_tools_for(move |_| direct))
+        .openai(nanocode::CodexHarness::new(openai).direct_tools_for(move |_| direct))
         .google(
             nanocode::antigravity::AntigravityHarness::new()
-                .direct_tools_for(|_| true)
+                .direct_tools_for(move |_| direct)
                 .endpoint(nanocode::antigravity::Endpoint {
                     base_url: "http://model.sim".to_owned(),
                     auth: nanocode::antigravity::Auth::ApiKey("sim".to_owned()),
@@ -366,6 +398,16 @@ async fn killed(
     }
     while lanes.entered.load(Ordering::Acquire) < LANES.len() as u64 {
         nanocode_platform::sleep(POLL).await;
+    }
+    if lanes.code {
+        for lane in &lanes.lanes {
+            facts
+                .log(lane.session)
+                .ack()
+                .await
+                .map_err(|error| format!("{:?} ack: {error}", lane.backend))?;
+        }
+        std::future::pending::<()>().await;
     }
     for (lane, (_, turn)) in lanes.lanes.iter().zip(&turns) {
         turn.steer_with_id(STEER_ID.to_owned(), Prompt::new(lane.steer()))
@@ -487,6 +529,26 @@ fn fragment(body: &str) -> Option<&str> {
     innermost(serde_json::from_str(body).ok()?, MARKER)
 }
 
+fn judged_cell(lane: &Lane, resumed_from: usize) -> Result<(), String> {
+    let backend = lane.backend;
+    let bodies = lane.bodies.get();
+    let after = bodies
+        .get(resumed_from)
+        .ok_or_else(|| format!("{backend:?} sent no request after the resume"))?;
+    if after.contains(GATE_UNKNOWN) || !after.contains(REPLAYED) {
+        let at = after
+            .rfind("tool_result")
+            .or_else(|| after.rfind("custom_tool_call_output"))
+            .or_else(|| after.rfind("functionResponse"))
+            .unwrap_or(0);
+        let shown: String = after[at..].chars().take(600).collect();
+        return Err(format!(
+            "{backend:?}'s exec result after the resume is not Code Mode's replay of its journal: ...{shown}"
+        ));
+    }
+    Ok(())
+}
+
 fn judged(lane: &Lane, resumed_from: usize) -> Result<(), String> {
     let backend = lane.backend;
     let bodies = lane.bodies.get();
@@ -523,20 +585,26 @@ fn judged(lane: &Lane, resumed_from: usize) -> Result<(), String> {
 }
 
 pub fn check(seed: u64) -> Result<u64, String> {
+    Ok(run(seed, false)? + run(seed, true)?)
+}
+
+fn run(seed: u64, code: bool) -> Result<u64, String> {
     let clock = &Clock::new();
     crate::host::enter(seed, clock);
     let mut rng = Rng::derive(seed, "gate_tools");
     let effect = match rng.pick(2) {
+        _ if code => EffectClass::External,
         0 => EffectClass::External,
         _ => EffectClass::mcp(true, false),
     };
     let lanes = Arc::new(Lanes {
-        lanes: LANES
+        lanes: if code { CODE_LANES } else { LANES }
             .iter()
             .map(|(backend, session)| {
                 Arc::new(Lane {
                     backend: *backend,
                     session,
+                    code,
                     bodies: Atom::default(),
                     hung_at: Atom::new(None),
                     issued: AtomicU64::new(0),
@@ -544,13 +612,18 @@ pub fn check(seed: u64) -> Result<u64, String> {
                 })
             })
             .collect(),
+        code,
         effect,
         runs: AtomicU64::new(0),
         entered: AtomicU64::new(0),
         released: AtomicBool::new(false),
     });
     let gates = Arc::new(nanocode_gatelog::MemoryGates::new());
-    let label = format!("gate_tools {effect:?}");
+    let label = if code {
+        format!("gate_cells {effect:?}")
+    } else {
+        format!("gate_tools {effect:?}")
+    };
     match epoch(
         seed,
         clock,
@@ -563,7 +636,11 @@ pub fn check(seed: u64) -> Result<u64, String> {
         }
         (Ended::Crashed | Ended::Stuck, _) => {}
     }
-    if let Some(lane) = lanes.lanes.iter().find(|lane| lane.hung_at.get().is_none()) {
+    if let Some(lane) = lanes
+        .lanes
+        .iter()
+        .find(|lane| !code && lane.hung_at.get().is_none())
+    {
         return Err(format!(
             "{label}: {:?} never sent its tool result before the kill",
             lane.backend
@@ -595,7 +672,12 @@ pub fn check(seed: u64) -> Result<u64, String> {
         ));
     }
     for (lane, from) in lanes.lanes.iter().zip(resumed_from) {
-        judged(lane, from).map_err(|error| format!("{label}: {error}"))?;
+        if code {
+            judged_cell(lane, from)
+        } else {
+            judged(lane, from)
+        }
+        .map_err(|error| format!("{label}: {error}"))?;
     }
     Ok(lanes
         .lanes

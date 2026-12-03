@@ -55,7 +55,6 @@ pub struct OneLogOver {
     index: Atom<Option<Arc<dyn WakeRider>>>,
     durable: AtomicBool,
     deferred: AtomicBool,
-    kids: children::Kids,
     this: Weak<Self>,
 }
 
@@ -309,7 +308,6 @@ impl OneLog {
             index: Atom::new(None),
             durable: AtomicBool::new(false),
             deferred: AtomicBool::new(false),
-            kids: children::Kids::default(),
             this: Weak::clone(this),
         }))
     }
@@ -842,14 +840,10 @@ impl OneLogOver {
     }
 
     pub async fn held_bytes(&self) -> usize {
-        let mut held = match self.current() {
+        match self.current() {
             Serving::Resident(_) => self.remembered_bytes(),
             Serving::Legacy(old) => old.log.held_bytes().await,
-        };
-        for child in self.kids.children() {
-            held += Box::pin(child.held_bytes()).await;
         }
-        held
     }
 
     pub async fn sink(&self) -> Result<Arc<dyn CellJournalSink>, StoreError> {
@@ -939,7 +933,7 @@ impl OneLogOver {
 
     #[must_use]
     pub fn gate(&self) -> Arc<dyn EffectGate> {
-        Arc::new(children::FacadeGate(self.this()))
+        self.this()
     }
 
     #[must_use]

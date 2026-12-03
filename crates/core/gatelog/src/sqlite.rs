@@ -672,6 +672,41 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             .await
     }
 
+    pub(crate) async fn put_keyed_sqlite(
+        &self,
+        key: &[u8],
+        body: &[u8],
+        name: &'static str,
+    ) -> Result<(), StoreError> {
+        let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
+        let statements = [SqlQuery {
+            sql: statements(self.sqlite_rows()).put_record,
+            params: vec![SqlParam::Bytes(key), SqlParam::Bytes(body)],
+        }];
+        self.batch(SqlAccess::Write, name, &statements, &mut sink)
+            .await
+    }
+
+    pub(crate) async fn keyed_sqlite(
+        &self,
+        key: &[u8],
+        name: &'static str,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let rows = self.sqlite_rows();
+        let mut body = None;
+        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
+            body = Some(blob(rows, columns, 0)?.into_owned());
+            Ok(())
+        };
+        let statements = [SqlQuery {
+            sql: statements(rows).template,
+            params: vec![SqlParam::Bytes(key)],
+        }];
+        self.batch(SqlAccess::Read, name, &statements, &mut sink)
+            .await?;
+        Ok(body)
+    }
+
     pub(crate) async fn snapshot_sqlite(
         &self,
         session: &Session,

@@ -21,7 +21,7 @@ pub(super) fn run_rounds<'a>(
         let mut prompt = prompt_messages(&request.prompt)?;
         let key = request.key;
         let developer_notice_ids = state
-            .steering
+            .steering()
             .call(move |turns| {
                 turns
                     .get(&key)
@@ -45,7 +45,7 @@ pub(super) fn run_rounds<'a>(
             let carried = request.carried_steers.clone();
             let (steers, index) = (cursor.steers, cursor.index);
             state
-                .steering
+                .steering()
                 .run(move |turns| {
                     Box::pin(async move {
                         let turn = turns.get_mut(&key).ok_or(NanocodeError::TurnStopped)?;
@@ -382,12 +382,12 @@ pub(super) fn run_rounds<'a>(
             {
                 round_effort(state, &mut pending, &cursor.template);
             }
-            let discovered = client_discovered_tools(&pending);
+            let discovered = state.discovered_tools(&pending);
             state.discovered.set(discovered.clone());
             let model_call_index = index.saturating_add(cursor.model_step_offset).max(1);
             let watches = state.steer_preempts_model && !replaying_boundary;
             let mut preempt = state
-                .steering
+                .steering()
                 .call(move |turns| {
                     let turn = turns.get_mut(&key)?;
                     turn.model_call_index = model_call_index;
@@ -578,7 +578,7 @@ pub(super) fn run_rounds<'a>(
                             "Claude refused the request as larger than the Messages API accepts; compacting the conversation without its images and documents and retrying once"
                         );
                         cursor.context_recovery_attempted = true;
-                        conversation.messages = pending.clone();
+                        conversation.messages.clone_from(&pending);
                         conversation.pending_continuation = false;
                         state.flush_journal(journal).await?;
                         add_usage(
@@ -634,7 +634,7 @@ pub(super) fn run_rounds<'a>(
                         cursor.model_step_offset = 1;
                         cursor.model_receipt_start = Some(index.saturating_add(2));
                     }
-                    conversation.messages = pending.clone();
+                    conversation.messages.clone_from(&pending);
                     cursor.index = index + 1;
                     state.retain_pending(&mut cursor, &pending);
                     cursor.usage = usage.clone();
@@ -741,7 +741,7 @@ pub(super) fn run_rounds<'a>(
                     scope: state.refusal_fallback_scope,
                 });
                 cursor.template.model = fallback.to_owned();
-                conversation.messages = pending.clone();
+                conversation.messages.clone_from(&pending);
                 cursor.index = index + 1;
                 state.retain_pending(&mut cursor, &pending);
                 cursor.usage = usage.clone();
@@ -812,7 +812,7 @@ pub(super) fn run_rounds<'a>(
                 if continuing {
                     pending.push(Message::text(Role::User, REFUSAL_CONTINUATION).into());
                 }
-                conversation.messages = pending.clone();
+                conversation.messages.clone_from(&pending);
                 cursor.index = index + 1;
                 state.retain_pending(&mut cursor, &pending);
                 cursor.usage = usage.clone();
@@ -853,14 +853,19 @@ pub(super) fn run_rounds<'a>(
                 )
             });
 
-            let searched = pending
-                .iter()
-                .filter(|message| {
-                    message.mentions("server_tool_use")
-                        || message.mentions("tool_search_tool_result")
-                })
-                .map(HistoryMessage::view)
-                .collect::<Vec<_>>();
+            let searched =
+                if state.mentions_any(&pending, &["server_tool_use", "tool_search_tool_result"]) {
+                    pending
+                        .iter()
+                        .filter(|message| {
+                            message.mentions("server_tool_use")
+                                || message.mentions("tool_search_tool_result")
+                        })
+                        .map(HistoryMessage::view)
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
             let server_discovered = server_discovered_tools(
                 searched
                     .iter()
@@ -1016,7 +1021,7 @@ pub(super) fn run_rounds<'a>(
                     validated
                 }
                 Err(error) => {
-                    if has_server_effects || unfinished_server_turn_start(&pending).is_some() {
+                    if has_server_effects || state.server_turn_start(&pending).is_some() {
                         const EVIDENCE_LIMIT: usize = 64 * 1024;
                         const TRUNCATED: &str =
                             "\n[provider content truncated; omitted effects remain unknown]";
@@ -1067,7 +1072,7 @@ pub(super) fn run_rounds<'a>(
             let fork_snapshot = state.snapshot(conversation).await;
             conversation.messages = committed;
             let mut fork_snapshot = fork_snapshot?;
-            fork_snapshot.conversation.messages = pending.clone();
+            fork_snapshot.conversation.messages.clone_from(&pending);
             fork_snapshot.conversation.summary.clear();
 
             conversation
@@ -1272,7 +1277,7 @@ pub(super) fn run_rounds<'a>(
                     pending.push(Message::text(Role::System, text).into());
                 }
 
-                conversation.messages = pending.clone();
+                conversation.messages.clone_from(&pending);
                 let retained = state.code_call_summaries.update(|summaries| {
                     code_call_ids
                         .iter()
@@ -1353,7 +1358,7 @@ pub(super) fn run_rounds<'a>(
                 }
             }
             if response.stop_reason == Some(StopReason::PauseTurn) {
-                conversation.messages = pending.clone();
+                conversation.messages.clone_from(&pending);
                 conversation.previous_message_id = previous_message_id.clone();
                 conversation.summary.clear();
                 conversation.pending_continuation = true;
@@ -1394,7 +1399,7 @@ pub(super) fn run_rounds<'a>(
                 }
             }
             if has_server_effects || exhausted || output_exhausted {
-                conversation.messages = pending.clone();
+                conversation.messages.clone_from(&pending);
                 conversation.previous_message_id = previous_message_id.clone();
                 conversation.summary.clear();
                 conversation.pending_continuation = true;
@@ -1406,7 +1411,7 @@ pub(super) fn run_rounds<'a>(
                     .saturating_add(response.usage.cache_creation_input_tokens)
                     .saturating_add(response.usage.output_tokens);
             }
-            if unfinished_server_turn_start(&pending).is_some() {
+            if state.server_turn_start(&pending).is_some() {
                 conversation.messages = pending;
                 conversation.summary.clear();
                 return Err(provider_error(
@@ -1429,7 +1434,7 @@ pub(super) fn run_rounds<'a>(
                     && (images::omit_images(&mut pending) | images::omit_documents(&mut pending))
                 {
                     push_user_continuation(&mut pending, continuation);
-                    conversation.messages = pending.clone();
+                    conversation.messages.clone_from(&pending);
                     cursor.index = index + 1;
                     state.retain_pending(&mut cursor, &pending);
                     cursor.usage = usage.clone();
@@ -1451,7 +1456,7 @@ pub(super) fn run_rounds<'a>(
                 }
                 push_user_continuation(&mut pending, continuation);
 
-                conversation.messages = pending.clone();
+                conversation.messages.clone_from(&pending);
                 cursor.index = index + 1;
                 state.retain_pending(&mut cursor, &pending);
                 cursor.usage = usage.clone();
@@ -1524,7 +1529,7 @@ pub(super) fn run_rounds<'a>(
                         .push(ContentBlock::text(NO_VISIBLE_OUTPUT)),
                     _ => pending.push(Message::text(Role::User, NO_VISIBLE_OUTPUT).into()),
                 }
-                conversation.messages = pending.clone();
+                conversation.messages.clone_from(&pending);
                 cursor.index = index + 1;
                 state.retain_pending(&mut cursor, &pending);
                 cursor.usage = usage.clone();
@@ -1580,13 +1585,13 @@ pub(super) fn run_rounds<'a>(
                 pending.extend(brief.into_iter().map(HistoryMessage::from));
                 pending.extend(state.tool_changes(&pending));
                 if cursor.tool_search {
-                    let references = client_discovered_tools(&pending);
+                    let references = state.discovered_tools(&pending);
                     state.discovered.update(|discovered| {
                         discovered.retain(|name| references.contains(name.as_str()));
                     });
                 }
                 state.load_all(&[&pending]).await?;
-                conversation.messages = pending.clone();
+                conversation.messages.clone_from(&pending);
                 if !state.archives_compacted() {
                     conversation.admitted_tool_ids = conversation
                         .admitted_tool_ids
@@ -1635,7 +1640,7 @@ pub(super) fn run_rounds<'a>(
                     state
                         .consume_steering(request, &mut cursor, &mut pending, false)
                         .await?;
-                    conversation.messages = pending.clone();
+                    conversation.messages.clone_from(&pending);
                     conversation.previous_message_id = previous_message_id.clone();
                     conversation.summary.clear();
                     conversation.advance_boundary();
@@ -1676,7 +1681,7 @@ pub(super) fn run_rounds<'a>(
                         }),
                     );
                     pending.push(Message::text(Role::User, notice).into());
-                    conversation.messages = pending.clone();
+                    conversation.messages.clone_from(&pending);
                     cursor.output_continuations = 0;
                     cursor.index = index + 1;
                     state.retain_pending(&mut cursor, &pending);
@@ -1705,7 +1710,7 @@ pub(super) fn run_rounds<'a>(
                     }),
                 );
                 pending.push(Message::text(Role::User, notice).into());
-                conversation.messages = pending.clone();
+                conversation.messages.clone_from(&pending);
                 cursor.output_continuations = 0;
                 cursor.index = index + 1;
                 state.retain_pending(&mut cursor, &pending);
@@ -1716,7 +1721,7 @@ pub(super) fn run_rounds<'a>(
                 continue;
             }
 
-            conversation.messages = pending.clone();
+            conversation.messages.clone_from(&pending);
             conversation.previous_message_id = previous_message_id.clone();
             conversation.summary.clear();
             conversation.pending_continuation = false;
@@ -1772,7 +1777,7 @@ pub(super) fn run_rounds<'a>(
 
             state.hold_turn(&request.key, cancel).await?;
             let more_instructions = state
-                .steering
+                .steering()
                 .call(move |turns| {
                     turns.get_mut(&key).is_some_and(|turn| {
                         if turn.pending.is_empty() {
@@ -1791,7 +1796,7 @@ pub(super) fn run_rounds<'a>(
                 state
                     .consume_steering(request, &mut cursor, &mut pending, false)
                     .await?;
-                conversation.messages = pending.clone();
+                conversation.messages.clone_from(&pending);
                 conversation.previous_message_id = previous_message_id.clone();
                 conversation.summary.clear();
                 conversation.advance_boundary();

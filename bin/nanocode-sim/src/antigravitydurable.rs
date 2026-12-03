@@ -30,6 +30,8 @@ use nanocode_agent_types::sim::Mutation as Types;
 use nanocode_backend_antigravity::{AntigravityFold, sim::Mutation as Production};
 use nanocode_backend_antigravity_tools::sim::Mutation as ToolsMutation;
 use nanocode_durability_core::{Digest, Fact, FoldError, Folded, KeyValueStore};
+use nanocode_gatelog::{Codec, MemoryGates};
+use nanocode_gates::{GateConfig, GateFacts, GateStateStore, SharedGates, Window};
 use nanocode_sync::{Atom, Signal};
 use serde_json::{Value, json};
 
@@ -326,6 +328,7 @@ impl AntigravityStats {
 enum Store {
     Kv,
     Log,
+    GateLog,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -822,9 +825,17 @@ fn check_levels(seed: u64, stats: &mut AntigravityStats, digest: &mut u64) -> Ve
     wrong
 }
 
+struct NoEffects;
+impl nanocode_gates::Tools for NoEffects {
+    fn effect(&self, _tool: &str) -> nanocode_turnlog::EffectClass {
+        nanocode_turnlog::EffectClass::External
+    }
+}
+
 struct Media {
     kv: SimKv,
     disk: Arc<Disk>,
+    gates: Arc<MemoryGates>,
 }
 
 impl Media {
@@ -861,6 +872,23 @@ impl Media {
                     .map_err(|error| format!("turn log: {error}"))?;
                 parts.log.settle_durably();
                 Ok((parts.store.clone(), Some(parts)))
+            }
+            Store::GateLog => {
+                let facts = Arc::new(GateFacts::new(GateConfig {
+                    store: Arc::clone(&self.gates) as SharedGates,
+                    policy: nanocode_gates::Policy {
+                        codec: Codec::Plain,
+                        at_risk: Default::default(),
+                        seen: Window::Turns(8),
+                        thinking: nanocode_gatelog::ThinkingRetention::Session,
+                    },
+                    extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new())),
+                    tools: Arc::new(NoEffects),
+                    workspace: None,
+                }).pin_model_boundaries());
+                let store = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
+                    .map_err(|error| format!("session store: {error}"))?;
+                Ok((store, None))
             }
         }
     }
@@ -1081,6 +1109,7 @@ fn media(seed: u64, clock: &Arc<Clock>) -> Media {
     Media {
         kv: SimKv::new(seed, profile, StoreMutation::None, false, Arc::clone(clock)),
         disk: Disk::new(),
+        gates: Arc::new(MemoryGates::new()),
     }
 }
 
@@ -1205,7 +1234,7 @@ struct Outcome {
     wrong: Option<String>,
 }
 
-fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
+fn simulate(seed: u64, mutation: AntigravityMutation, gatelog: bool) -> Outcome {
     nanocode_backend_antigravity::sim::mutate(mutation.production());
     nanocode_agent_types::sim::mutate(mutation.types());
     nanocode_backend_antigravity_tools::sim::mutate(mutation.tools());
@@ -1216,7 +1245,8 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     };
     let mut digest = FNV_OFFSET;
     let mut wrong = Vec::new();
-    for store in [Store::Kv, Store::Log] {
+    let stores = if gatelog { vec![Store::GateLog] } else { vec![Store::Kv, Store::Log] };
+    for store in stores {
         for crash in [false, true] {
             let hold = usize::try_from(rng.below(u64::try_from(CALLS).expect("calls fit u64")))
                 .expect("a call position fits usize");
@@ -1309,8 +1339,9 @@ pub fn judge(
     twice: bool,
     verbose: bool,
     totals: &mut AntigravityStats,
+    gatelog: bool,
 ) -> Option<String> {
-    let first = simulate(seed, mutation);
+    let first = simulate(seed, mutation, gatelog);
     totals.add(&first.stats);
     if verbose {
         println!("seed {seed} digest {:016x} {:?}", first.digest, first.stats);
@@ -1318,7 +1349,7 @@ pub fn judge(
     if first.wrong.is_some() || !twice {
         return first.wrong;
     }
-    let second = simulate(seed, mutation);
+    let second = simulate(seed, mutation, gatelog);
     (second.digest != first.digest || second.wrong.is_some()).then(|| {
         format!(
             "nondeterminism: digest {:016x} then {:016x}",

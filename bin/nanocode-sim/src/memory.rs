@@ -1689,7 +1689,6 @@ async fn session(
 fn release_formats(released: bool, budgeted: bool) {
     nanocode::claude::sim::release_formats(released || budgeted);
     nanocode_turnlog::sim::release_model_out_refs(released || budgeted);
-    nanocode_turnlog::sim::release_segment_ends(released);
     nanocode_turnlog::sim::release_paged_root(released);
 }
 

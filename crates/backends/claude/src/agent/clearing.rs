@@ -70,60 +70,53 @@ pub(super) fn clear_tool_results_cached(
     policy: Option<(usize, u64)>,
     cache: Option<&crate::WireCache>,
 ) -> [Option<usize>; 2] {
-    let mut cached = cache.and_then(crate::WireCache::clearing);
-    let known = cached.as_ref().map_or(0, |c| c.known(messages));
-
-    let mut results: Vec<(usize, usize, u64)> = if let Some(ref mut c) = cached {
-        c.truncate(known);
-        c.entries().to_vec()
-    } else {
-        Vec::new()
-    };
-
-    for (message, entry) in messages.iter().enumerate().skip(if cached.is_some() { known } else { 0 }) {
-        let new_entries: Vec<(usize, usize, u64)> = entry
-            .result_tokens(result_tokens)
-            .iter()
-            .map(|&(block, tokens)| (message, block, tokens))
-            .collect();
-        if let Some(ref mut c) = cached {
-            c.push(entry.wire_id(), &new_entries);
-        }
-        results.extend(new_entries);
+    let mut cached = cache
+        .and_then(crate::WireCache::clearing)
+        .unwrap_or_default();
+    let known = cached.known(messages);
+    cached.truncate(known);
+    let mut fresh = Vec::new();
+    for (message, entry) in messages.iter().enumerate().skip(known) {
+        fresh.clear();
+        fresh.extend(
+            entry
+                .result_tokens(result_tokens)
+                .iter()
+                .map(|&(block, tokens)| (message, block, tokens)),
+        );
+        cached.push(entry.wire_id(), &fresh);
     }
-
-    debug_assert_eq!(results, scan_results(messages), "clearing cache diverged");
-
-    let tokens: Vec<u64> = results.iter().map(|r| r.2).collect();
-    let (previous, cleared) = cleared_through(&tokens, policy);
-
+    debug_assert_eq!(
+        cached.entries(),
+        scan_results(messages),
+        "clearing cache diverged"
+    );
+    let results = cached.entries();
+    assert_eq!(results.len(), cached.tokens().len());
+    let (previous, cleared) = cleared_through(cached.tokens(), policy);
     let mut at = 0;
     while at < cleared {
         let message = results[at].0;
-        let end = at
-            + results[at..cleared]
-                .iter()
-                .take_while(|result| result.0 == message)
-                .count();
-        let blocks = &results[at..end];
-        if end - at == messages[message].result_tokens(result_tokens).len() {
-            messages[message] = messages[message].cleared();
+        let whole = results[at..]
+            .iter()
+            .take_while(|result| result.0 == message)
+            .count();
+        let end = at + whole.min(cleared - at);
+        if end - at == whole {
+            messages[message].clear_wire();
         } else {
-            clear(&mut messages[message].make_mut().content, blocks);
+            clear(&mut messages[message].make_mut().content, &results[at..end]);
         }
         at = end;
     }
-
-    if let Some(c) = cached {
-        if let Some(w) = cache {
-            w.keep_clearing(c);
-        }
-    }
-
-    [
+    let floors = [
         previous.map(|at| results[at].0),
         results.get(cleared).map(|result| result.0),
-    ]
+    ];
+    if let Some(cache) = cache {
+        cache.keep_clearing(cached);
+    }
+    floors
 }
 
 fn clear(content: &mut [ContentBlock], blocks: &[(usize, usize, u64)]) {

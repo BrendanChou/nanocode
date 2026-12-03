@@ -264,7 +264,6 @@ pub enum Record {
         last: u64,
         row: u64,
     },
-    Standalone {},
     Status {
         status: Status,
         turn: String,

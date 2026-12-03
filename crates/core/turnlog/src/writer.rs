@@ -25,15 +25,14 @@ use nanocode_trace::Instrument as _;
 use serde_json::value::RawValue;
 
 use crate::{
-    Checkpoint, Compaction, Event, Extension, Floor, Fold, Layout, LogHost, Pinned, Record, Rider,
-    Segment, Write,
+    Checkpoint, Compaction, Event, Extension, Fold, Layout, LogHost, Record, Rider, Segment, Write,
     codec::{
         self, ARCHIVE, BOUNDARY, History, LINKED, PART, RECORDS, SEAL, SECTION, SNAPSHOT, Stream,
         WINDOW,
     },
     fold::{
-        CachedAt, CachedFold, Entry, FOLD_SNAPSHOT_KEY, FactRow, IndexRun, Indexed, Page, Paged,
-        Run, Section, legacy_name, run_prints,
+        CachedAt, CachedFold, Entry, FOLD_SNAPSHOT_KEY, IndexRun, Indexed, Page, Paged, Run,
+        Section, legacy_name, run_prints,
     },
     formats::{self, Formats},
     stamps::{self, Landed, Stamps},
@@ -404,77 +403,6 @@ fn placing(
         rows,
         section,
     }))
-}
-
-fn standalone(mut plain: Vec<u8>, alone: bool) -> Result<Vec<u8>, StoreError> {
-    if alone {
-        assert!(
-            !plain.is_empty(),
-            "a standalone row holds the facts it marks"
-        );
-        plain.push(b'\n');
-        crate::record::write(&Record::Standalone {}, &mut plain)?;
-    }
-    Ok(plain)
-}
-
-fn commit_body(
-    spare: &mut codec::Spare,
-    stream: &mut Stream,
-    plain: &[u8],
-    framed: Option<&[u8]>,
-    alone: bool,
-) -> Result<String, StoreError> {
-    if alone {
-        assert!(framed.is_none(), "a standalone row frames no extension");
-        return codec::pack(spare, RECORDS, plain, &[]);
-    }
-    stream.pack(RECORDS, framed.unwrap_or(plain))
-}
-
-fn fact_row_landed(
-    scope: &str,
-    fold: &mut Fold,
-    (row, rows, first): (u64, usize, u64),
-    alone: bool,
-) {
-    let last = fold.next_fact() - 1;
-    assert!(first <= last, "a landed fact row holds a fact");
-    let rows = rows as u64;
-    fold.fact_row_landed(row, rows, first, alone);
-    if alone {
-        crate::sim::fact_row_written(scope, row..row + rows, first, last);
-    }
-}
-
-fn merged(kept: Vec<(u64, String)>, read: Vec<(u64, String)>) -> Vec<(u64, String)> {
-    let merged = kept
-        .into_iter()
-        .chain(read)
-        .collect::<BTreeMap<_, _>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    assert!(
-        merged.windows(2).all(|pair| pair[0].0 < pair[1].0),
-        "merged fact rows hold each row once, in order"
-    );
-    merged
-}
-
-fn row_spans(stored: &[(u64, String)]) -> BTreeMap<u64, u64> {
-    let mut spans = BTreeMap::new();
-    let mut start = None;
-    for (seq, body) in stored {
-        if body.starts_with(PART) {
-            if let Some(rows) = start.and_then(|start| spans.get_mut(&start)) {
-                *rows += 1;
-            }
-        } else {
-            start = Some(*seq);
-            spans.insert(*seq, 1_u64);
-        }
-    }
-    spans
 }
 
 fn frame_plain(plain: &[u8]) -> Vec<u8> {
@@ -2261,8 +2189,7 @@ struct Landing {
     recovered: Vec<String>,
     plain: Vec<u8>,
     framed: Option<Vec<u8>>,
-    records: Option<nanocode_compression::xz::LzmaState>,
-    alone: bool,
+    records: nanocode_compression::xz::LzmaState,
     keep: u64,
     keep_fact: u64,
     written_len: usize,
@@ -2728,31 +2655,6 @@ async fn forgetting(
     Ok(fold.cold_owners())
 }
 
-struct Planned {
-    dropped: Vec<Range<u64>>,
-    floor: Floor,
-}
-
-fn subtract(from: Vec<Range<u64>>, kept: &[Range<u64>]) -> Vec<Range<u64>> {
-    let mut left = Vec::new();
-    for range in from {
-        let mut start = range.start;
-        for keep in kept {
-            if keep.end <= start || keep.start >= range.end {
-                continue;
-            }
-            if keep.start > start {
-                left.push(start..keep.start);
-            }
-            start = start.max(keep.end);
-        }
-        if start < range.end {
-            left.push(start..range.end);
-        }
-    }
-    left
-}
-
 async fn runs(
     host: &dyn LogHost,
     scope: &str,
@@ -2808,180 +2710,6 @@ async fn blob_runs(
         );
     }
     Ok(found)
-}
-
-async fn cached_seq(
-    host: &dyn LogHost,
-    scope: &str,
-    (fold, stats, chains): (&mut Fold, &mut Stats, &mut Chains),
-    state: &str,
-) -> Result<(Option<u64>, Option<Digest>), StoreError> {
-    match fold.cached_state(state)? {
-        None => Ok((None, None)),
-        Some(CachedFold::Inline(snapshot)) => Ok((Some(snapshot.seq), None)),
-        Some(CachedFold::At(at)) => {
-            let found = blobs(
-                host,
-                scope,
-                (fold, stats, chains),
-                (&[at.blob], FactBlobs::default(), None),
-            )
-            .await?;
-            let json = found
-                .get(&at.blob)
-                .ok_or(FoldError::MissingBlob { digest: at.blob })?;
-            let snapshot: FoldSnapshot = serde_json::from_str(json.get()).map_err(|error| {
-                StoreError::Backend(format!("cached fold of {state} does not decode: {error}"))
-            })?;
-            Ok((Some(snapshot.seq), Some(at.blob)))
-        }
-    }
-}
-
-async fn planned(
-    host: &dyn LogHost,
-    scope: &str,
-    (fold, stats, chains): (&mut Fold, &mut Stats, &mut Chains),
-    previous: Option<Range<u64>>,
-) -> Result<Option<Planned>, StoreError> {
-    let old = fold.floor().clone();
-    let first_event = fold
-        .turns()
-        .iter()
-        .map(|turn| turn.first)
-        .min()
-        .unwrap_or(fold.last_event() + 1);
-    let mut first_fact = fold.next_fact();
-    let mut wanted = BTreeSet::new();
-    for state in fold.compacted_states() {
-        let (seq, blob) =
-            cached_seq(host, scope, (&mut *fold, &mut *stats, &mut *chains), &state).await?;
-        first_fact = first_fact.min(seq.map_or(1, |seq| seq + 1));
-        wanted.extend(blob);
-    }
-    let event_runs = runs(
-        host,
-        scope,
-        (&mut *fold, &mut *stats, &mut *chains),
-        (Run::Events, 0, first_event),
-    )
-    .await?;
-    let fact_runs = runs(
-        host,
-        scope,
-        (&mut *fold, &mut *stats, &mut *chains),
-        (Run::Facts, 0, first_fact),
-    )
-    .await?;
-    let events = event_runs
-        .iter()
-        .map(|paged| paged.segment())
-        .take_while(|segment| segment.last < first_event)
-        .last()
-        .map_or(old.events, |segment| segment.last.max(old.events));
-    let facts = fact_runs
-        .iter()
-        .map(|paged| paged.segment())
-        .take_while(|segment| segment.last < first_fact)
-        .last()
-        .map_or(old.facts, |segment| segment.last.max(old.facts));
-    if events == old.events && facts == old.facts {
-        return Ok(None);
-    }
-    let row = event_runs
-        .iter()
-        .map(|paged| paged.segment())
-        .find(|segment| segment.last > events)
-        .map_or(fold.segment_row(), |segment| segment.row)
-        .min(
-            fact_runs
-                .iter()
-                .map(|paged| paged.segment())
-                .find(|segment| segment.last > facts)
-                .map_or(fold.fact_row(), |segment| segment.row),
-        );
-    let mut named = Vec::new();
-    facts_from(
-        host,
-        scope,
-        (&mut *fold, &mut *stats, &mut *chains),
-        (FactsSite::Load, facts, None),
-        |_, _, fact| {
-            let found: Result<_, std::convert::Infallible> = fact.try_map(
-                |value| {
-                    if let Value::Blob(blob) = value {
-                        named.push(*blob);
-                    }
-                    Ok(())
-                },
-                |_| Ok(()),
-            );
-            let Ok(_) = found;
-        },
-    )
-    .await?;
-    let fold = &*fold;
-    wanted.extend(
-        named
-            .iter()
-            .filter_map(|blob| fold.values().digest(*blob))
-            .copied(),
-    );
-    let candidates = fact_runs
-        .iter()
-        .take_while(|paged| paged.segment().last <= facts)
-        .map(|paged| Pinned {
-            end: paged.end(),
-            segment: paged.segment(),
-        })
-        .chain(old.blobs.iter().copied())
-        .collect::<Vec<_>>();
-    let mut blobs = Vec::new();
-    for digest in &wanted {
-        if fold.blob_resident(digest) {
-            continue;
-        }
-        let Some(seq) = fold.blob_seq(digest).filter(|seq| *seq <= facts) else {
-            continue;
-        };
-        let pinned = candidates
-            .iter()
-            .find(|pinned| pinned.segment.first <= seq && seq <= pinned.segment.last)
-            .ok_or(FoldError::MissingBlob { digest: *digest })?;
-        if !blobs.contains(pinned) {
-            blobs.push(*pinned);
-        }
-    }
-    blobs.sort_by_key(|pinned| pinned.segment.row);
-    let mut kept = fold.pinned_rows();
-    kept.extend(blobs.iter().map(|pinned| pinned.segment.row..pinned.end));
-    kept.extend(previous);
-    kept.sort_by_key(|range| range.start);
-    let lowest = if old.row == 0 { FIRST_ROW } else { old.row };
-    let released = old
-        .blobs
-        .iter()
-        .filter(|pinned| !blobs.contains(pinned))
-        .map(|pinned| pinned.segment.row..pinned.end);
-    let mut from = std::iter::once(lowest..row.max(lowest))
-        .chain(released)
-        .filter(|range| !range.is_empty())
-        .collect::<Vec<_>>();
-    from.sort_by_key(|range| range.start);
-    let dropped = if crate::sim::mutated(crate::sim::Mutation::CompactionSkipsDrop) {
-        Vec::new()
-    } else {
-        subtract(from, &kept)
-    };
-    Ok(Some(Planned {
-        dropped,
-        floor: Floor {
-            blobs,
-            events,
-            facts,
-            row: row.max(lowest),
-        },
-    }))
 }
 
 async fn warm_state(
@@ -3232,15 +2960,14 @@ async fn scan(
     host: &dyn LogHost,
     scope: &str,
     stats: &mut Stats,
-    range: (Segment, u64, Option<u64>),
+    (segment, end): (Segment, u64),
     after: u64,
     take: &mut impl FnMut(&Event) -> bool,
 ) -> Result<bool, StoreError> {
-    let (segment, end, recorded) = range;
     if segment.last <= after {
         return Ok(true);
     }
-    let stored = segment_rows(host.scan(scope, segment.row, end).await?, recorded);
+    let stored = unsectioned(host.scan(scope, segment.row, end).await?);
     stats.pages += 1;
     stats.page_rows += stored.len() as u64;
     each_row(stored, &mut History::default(), |row| {
@@ -3291,15 +3018,6 @@ fn unsectioned(stored: Vec<(u64, String)>) -> Vec<(u64, String)> {
             !section
         })
         .collect()
-}
-
-fn segment_rows(stored: Vec<(u64, String)>, recorded: Option<u64>) -> Vec<(u64, String)> {
-    let past = stored
-        .iter()
-        .filter(|(seq, _)| recorded.is_some_and(|end| *seq >= end))
-        .count();
-    crate::sim::segment_rows_past_end(past as u64);
-    unsectioned(stored)
 }
 
 fn sealed(record: &Record, blobs: &BTreeSet<String>) -> bool {
@@ -3557,7 +3275,6 @@ impl Follower {
     ) -> Result<Option<TailRow>, StoreError> {
         let mut extensible = extensible;
         let mut tail_row = None;
-        let spans = row_spans(&stored);
         let last = stored
             .iter()
             .rposition(|(_, body)| stamps::tag(body) == Some(SNAPSHOT))
@@ -3606,34 +3323,16 @@ impl Follower {
                 self.tail_body_max = self.tail_body_max.max(row.bytes);
                 self.tail_plain += row.plain.len();
             }
-            let before = self.fold.next_fact();
             self.fold.load(row.seq, &row.plain)?;
-            let marked = self.fold.alone(row.seq);
-            if !marked
-                && extensible
-                    .as_ref()
-                    .is_some_and(|candidate| candidate.seq == row.seq)
+            if extensible
+                .as_ref()
+                .is_some_and(|candidate| candidate.seq == row.seq)
                 && !row
                     .records()?
                     .iter()
                     .any(|record| matches!(record, Record::Recovery { .. }))
             {
                 tail_row = extensible.take();
-            }
-            let alone = marked || row.snapshot || row.boundary;
-            let first = if row.snapshot {
-                self.fold.resident_first()
-            } else {
-                (self.fold.next_fact() > before).then_some(before)
-            };
-            if let Some(first) = first {
-                let Some(rows) = spans.get(&row.seq).copied() else {
-                    return Err(StoreError::Backend(format!(
-                        "turn log row {} of {} holds facts but no stored row",
-                        row.seq, self.scope
-                    )));
-                };
-                self.fold.fact_row_landed(row.seq, rows, first, alone);
             }
             if let Some((seq, parts)) = last
                 && row.seq == seq
@@ -3747,7 +3446,6 @@ impl Follower {
             retain: None,
             rows: None,
             scope: Arc::clone(&scope),
-            tail_min: None,
             whole: false,
             writer,
         };
@@ -3762,7 +3460,6 @@ impl Follower {
             letters,
             loads,
             memory_budget: nanocode_sync::Atom::new(None),
-            reads_released: AtomicU64::new(0),
             queued,
             queue_depth_max,
             finished,
@@ -3990,11 +3687,8 @@ impl Writer {
             .runs_indexed(part.index.runs, &part.index.merged, part.index.run_written);
         self.stats.sections += sectioned_rows;
         self.stats.snapshot_bytes += rewritten as u64;
-        self.fold
-            .ending(Formats::writes(Layout::SegmentEnds).then_some(seq - sectioned_rows));
         self.fold.seal(seq, keep);
         self.fold.seal_facts(seq, keep_fact);
-        self.fold.prune_ends();
         self.history.clear();
         self.history.extend(packed.suffix());
         self.previous = packed.trimmed().then(|| Previous {
@@ -4156,7 +3850,6 @@ pub struct TurnLog {
     letters: mpsc::UnboundedSender<Job>,
     loads: Arc<AtomicU32>,
     memory_budget: nanocode_sync::Atom<Option<Budget>>,
-    reads_released: AtomicU64,
     queued: Arc<AtomicU32>,
     queue_depth_max: Arc<AtomicU32>,
     finished: Arc<AtomicU64>,
@@ -4188,7 +3881,6 @@ pub struct Writing {
     retain: Option<usize>,
     rows: Option<usize>,
     scope: Arc<str>,
-    tail_min: Option<usize>,
     whole: bool,
     writer: Writer,
 }
@@ -4323,16 +4015,6 @@ impl TurnLog {
     }
 
     #[must_use]
-    pub fn snapshot_tail_min(self, min: Option<usize>) -> Self {
-        assert!(
-            min.is_none_or(|min| min > 0),
-            "a held first snapshot waits for some tail"
-        );
-        self.configure(move |writing| writing.tail_min = min);
-        self
-    }
-
-    #[must_use]
     pub fn max_tail_bytes(self, max: Option<usize>) -> Self {
         self.configure(move |writing| writing.max_tail = max);
         self
@@ -4397,7 +4079,6 @@ impl TurnLog {
         if crate::sim::mutated(crate::sim::Mutation::PlainsKeptAfterLoad) {
             return;
         }
-        self.reads_released.fetch_add(1, Ordering::AcqRel);
         let posted = self.post(Kind::Read, true, |writing| {
             if writing.loads.load(Ordering::Acquire) == 0 {
                 writing.writer.chains.release();
@@ -4410,11 +4091,6 @@ impl TurnLog {
     #[must_use]
     pub fn loading(&self) -> nanocode_durability_core::Loading {
         nanocode_durability_core::Loading::counted(&self.loads)
-    }
-
-    #[must_use]
-    pub fn reads_released(&self) -> u64 {
-        self.reads_released.load(Ordering::Acquire)
     }
 
     pub async fn kept_rows(&self) -> (usize, usize) {
@@ -5109,11 +4785,10 @@ struct HeldSegment {
     row: u64,
     end: u64,
     rows: Vec<(u64, String)>,
-    whole: bool,
 }
 
 impl CacheRead {
-    fn keep(&mut self, row: u64, end: u64, rows: &[(u64, String)], whole: bool) {
+    fn keep(&mut self, row: u64, end: u64, rows: &[(u64, String)]) {
         assert!(
             self.held.is_none(),
             "a cache read keeps the rows of one segment"
@@ -5123,34 +4798,13 @@ impl CacheRead {
             row,
             end,
             rows: rows.to_vec(),
-            whole,
         });
     }
 
     fn holds(&self, row: u64, end: u64) -> bool {
         self.held
             .as_ref()
-            .is_some_and(|held| held.whole && held.row == row && held.end == end)
-    }
-
-    fn holds_row(&self, row: u64, end: u64, seq: u64) -> bool {
-        self.held.as_ref().is_some_and(|held| {
-            !held.whole
-                && held.row == row
-                && held.end == end
-                && held.rows.iter().any(|(held, _)| *held == seq)
-        })
-    }
-
-    fn rows_held(&mut self, row: u64, end: u64) -> Vec<(u64, String)> {
-        let partial = self
-            .held
-            .as_ref()
-            .is_some_and(|held| !held.whole && held.row == row && held.end == end);
-        if !partial || crate::sim::mutated(crate::sim::Mutation::CacheRescanned) {
-            return Vec::new();
-        }
-        self.held.take().map_or_else(Vec::new, |held| held.rows)
+            .is_some_and(|held| held.row == row && held.end == end)
     }
 
     fn rows_of(&mut self, row: u64, end: u64) -> Option<Vec<(u64, String)>> {
@@ -5513,10 +5167,6 @@ impl Writing {
     ) -> Result<(), StoreError> {
         let writer = &mut self.writer;
         writer.live()?;
-        let floor = writer.fold.floor().events;
-        if after < floor && !crate::sim::mutated(crate::sim::Mutation::CompactedReadsEmpty) {
-            return Err(StoreError::Compacted { after, floor });
-        }
         let unsealed = writer.fold.unsealed();
         let end = match unsealed {
             Some(_) => writer.next,
@@ -5530,21 +5180,15 @@ impl Writing {
         )
         .await?
         .into_iter()
-        .map(|paged| (paged.segment(), paged.end(), paged.recorded()))
+        .map(|paged| (paged.segment(), paged.end()))
         .collect::<Vec<_>>();
-        segments.extend(unsealed.map(|segment| {
-            (
-                segment,
-                writer.fold.scan_end(segment.row, end),
-                writer.fold.recorded_end(segment.row),
-            )
-        }));
-        for (segment, end, recorded) in segments {
+        segments.extend(unsealed.map(|segment| (segment, end)));
+        for (segment, end) in segments {
             if !scan(
                 &*self.host,
                 &self.scope,
                 &mut writer.stats,
-                (segment, end, recorded),
+                (segment, end),
                 after,
                 &mut take,
             )
@@ -5608,72 +5252,6 @@ impl FactBlobs {
     }
 }
 
-fn marker_rows(paged: &Paged, seqs: &[u64]) -> Option<Vec<Range<u64>>> {
-    if crate::sim::mutated(crate::sim::Mutation::FactRowsIgnored) {
-        return None;
-    }
-    let rows = paged.fact_rows()?;
-    let segment = paged.segment();
-    let mut ranges = Vec::with_capacity(seqs.len());
-    for seq in seqs {
-        if *seq < segment.first || *seq > segment.last {
-            return None;
-        }
-        let at = rows
-            .partition_point(|row| row.first() <= *seq)
-            .checked_sub(1)?;
-        ranges.push(rows.get(at)?.range());
-    }
-    ranges.sort_by_key(|range| range.start);
-    ranges.dedup();
-    (!ranges.is_empty()).then_some(ranges)
-}
-
-async fn blob_rows(
-    host: &dyn LogHost,
-    scope: &str,
-    sealed: &BTreeMap<u64, (Paged, Vec<Digest>)>,
-    marked: &BTreeMap<u64, Vec<u64>>,
-) -> Result<BTreeMap<u64, Vec<(u64, String)>>, StoreError> {
-    let mut ranges = Vec::new();
-    let mut owners = Vec::new();
-    for (row, (paged, wanted)) in sealed {
-        let Some(seqs) = marked.get(row).filter(|seqs| seqs.len() == wanted.len()) else {
-            continue;
-        };
-        for range in marker_rows(paged, seqs).into_iter().flatten() {
-            ranges.push(range);
-            owners.push(*row);
-        }
-    }
-    let mut fetched: BTreeMap<u64, Vec<(u64, String)>> = BTreeMap::new();
-    if ranges.is_empty() {
-        return Ok(fetched);
-    }
-    let answered = host.scan_ranges(scope, &ranges).await?;
-    if answered.len() != ranges.len() {
-        return Err(StoreError::Backend(format!(
-            "turn log host answered {} of {} blob fact row ranges of {scope}",
-            answered.len(),
-            ranges.len()
-        )));
-    }
-    for ((range, row), rows) in ranges.iter().zip(owners).zip(answered) {
-        if rows.first().map(|(seq, _)| *seq) != Some(range.start)
-            || rows.iter().any(|(seq, _)| !range.contains(seq))
-        {
-            return Err(StoreError::Backend(format!(
-                "turn log host answered {} rows of {scope} for blob fact rows {}..{}",
-                rows.len(),
-                range.start,
-                range.end
-            )));
-        }
-        fetched.entry(row).or_default().extend(rows);
-    }
-    Ok(fetched)
-}
-
 async fn blobs(
     host: &dyn LogHost,
     scope: &str,
@@ -5722,35 +5300,14 @@ async fn blobs(
     }
     let (mut scanned, mut rows, mut plain) = (0_u64, 0_u64, 0_u64);
     let looked = digests.len() as u64;
-    let marked = sealed
-        .values()
-        .map(|(paged, wanted)| {
-            let seqs = wanted
-                .iter()
-                .filter_map(|digest| fold.blob_seq(digest))
-                .collect::<Vec<_>>();
-            (paged.segment().row, seqs)
-        })
-        .collect::<BTreeMap<_, _>>();
-    let mut fetched = blob_rows(host, scope, &sealed, &marked).await?;
     for (paged, wanted) in sealed.into_values() {
         let segment = paged.segment();
         let end = paged.end();
-        let (held, whole) = match fetched.remove(&segment.row) {
-            Some(held) => (held, false),
-            None => (host.scan(scope, segment.row, end).await?, true),
-        };
+        let held = host.scan(scope, segment.row, end).await?;
         if let Some(kept) = kept.as_deref_mut() {
-            kept.keep(segment.row, end, &held, whole);
+            kept.keep(segment.row, end, &held);
         }
-        if paged.fact_rows().is_some()
-            && let Some(seqs) = marked.get(&segment.row)
-        {
-            crate::sim::fact_rows_read(scope, &held, |first, last| {
-                seqs.iter().any(|seq| first <= *seq && *seq <= last)
-            });
-        }
-        let stored = segment_rows(held, paged.recorded());
+        let stored = unsectioned(held);
         stats.pages += 1;
         stats.page_rows += stored.len() as u64;
         scanned += 1;
@@ -5824,102 +5381,14 @@ fn facts_scanned(site: FactsSite, scanned: u64, rows: u64, total: u64) {
 struct Sealed {
     segments: Vec<Segment>,
     ends: Vec<u64>,
-    recorded: Vec<Option<u64>>,
-    rows: Vec<Option<Vec<FactRow>>>,
-    floor: u64,
 }
 
 impl Sealed {
-    fn of(fold: &Fold, paged: &[Paged]) -> Self {
+    fn of(paged: &[Paged]) -> Self {
         Self {
             segments: paged.iter().map(Paged::segment).collect(),
             ends: paged.iter().map(Paged::end).collect(),
-            recorded: paged.iter().map(Paged::recorded).collect(),
-            rows: paged
-                .iter()
-                .map(|paged| paged.fact_rows().map(<[FactRow]>::to_vec))
-                .collect(),
-            floor: fold.floor().facts,
         }
-    }
-
-    fn wanted(&self, after: u64, cache: &CacheRead) -> (Vec<Range<u64>>, Vec<usize>) {
-        let mut ranges = Vec::new();
-        let mut owners = Vec::new();
-        if crate::sim::mutated(crate::sim::Mutation::FactRowsIgnored) {
-            return (ranges, owners);
-        }
-        let ends = self.ends.iter().copied();
-        for (index, ((segment, rows), end)) in
-            self.segments.iter().zip(&self.rows).zip(ends).enumerate()
-        {
-            let Some(rows) = rows
-                .as_deref()
-                .filter(|_| segment.last > after && !cache.holds(segment.row, end))
-            else {
-                continue;
-            };
-            let nexts = rows
-                .iter()
-                .skip(1)
-                .map(|row| row.first())
-                .chain([segment.last + 1]);
-            for (row, next) in rows.iter().zip(nexts) {
-                if next <= after + 1 {
-                    continue;
-                }
-                if cache.holds_row(segment.row, end, row.range().start) {
-                    if !crate::sim::mutated(crate::sim::Mutation::CacheRescanned) {
-                        continue;
-                    }
-                    crate::sim::cache_rescanned();
-                }
-                ranges.push(row.range());
-                owners.push(index);
-            }
-        }
-        assert_eq!(
-            ranges.len(),
-            owners.len(),
-            "each wanted fact row names its segment"
-        );
-        (ranges, owners)
-    }
-
-    async fn fact_rows(
-        &self,
-        host: &dyn LogHost,
-        scope: &str,
-        after: u64,
-        cache: &CacheRead,
-    ) -> Result<BTreeMap<usize, Vec<(u64, String)>>, StoreError> {
-        let (ranges, owners) = self.wanted(after, cache);
-        let mut fetched: BTreeMap<usize, Vec<(u64, String)>> = BTreeMap::new();
-        if ranges.is_empty() {
-            return Ok(fetched);
-        }
-        let answered = host.scan_ranges(scope, &ranges).await?;
-        if answered.len() != ranges.len() {
-            return Err(StoreError::Backend(format!(
-                "turn log host answered {} of {} fact row ranges of {scope}",
-                answered.len(),
-                ranges.len()
-            )));
-        }
-        for ((range, index), rows) in ranges.iter().zip(owners).zip(answered) {
-            if rows.first().map(|(seq, _)| *seq) != Some(range.start)
-                || rows.iter().any(|(seq, _)| !range.contains(seq))
-            {
-                return Err(StoreError::Backend(format!(
-                    "turn log host answered {} rows of {scope} for fact rows {}..{}",
-                    rows.len(),
-                    range.start,
-                    range.end
-                )));
-            }
-            fetched.entry(index).or_default().extend(rows);
-        }
-        Ok(fetched)
     }
 
     async fn warmed(
@@ -5928,7 +5397,7 @@ impl Sealed {
         (fold, stats, chains): (&mut Fold, &mut Stats, &mut Chains),
         after: u64,
     ) -> Result<Self, StoreError> {
-        let from = after.saturating_add(1).max(fold.floor().facts);
+        let from = after.saturating_add(1);
         let paged = runs(
             host,
             scope,
@@ -5936,7 +5405,7 @@ impl Sealed {
             (Run::Facts, from, u64::MAX),
         )
         .await?;
-        Ok(Self::of(fold, &paged))
+        Ok(Self::of(&paged))
     }
 }
 
@@ -6007,50 +5476,24 @@ async fn sealed_facts(
     (site, after): (FactsSite, u64),
     mut take: impl FnMut(u64, Option<&str>, &StoredFact),
 ) -> Result<(u64, u64), StoreError> {
-    if after < sealed.floor && !crate::sim::mutated(crate::sim::Mutation::CompactedReadsEmpty) {
-        return Err(StoreError::Compacted {
-            after,
-            floor: sealed.floor,
-        });
-    }
     let segments = &sealed.segments;
-    let ends = sealed
-        .ends
-        .iter()
-        .copied()
-        .zip(sealed.recorded.iter().copied());
+    let ends = sealed.ends.iter().copied();
     let (mut scanned, mut rows, mut plain, mut taken) = (0_u64, 0_u64, 0_u64, 0_u64);
     let mut skipped = 0_u64;
-    let mut fetched = sealed.fact_rows(host, scope, after, cache).await?;
-    for (index, (segment, (end, recorded))) in segments.iter().zip(ends).enumerate() {
+    for (segment, end) in segments.iter().zip(ends) {
         if segment.last <= after {
             continue;
         }
         let (held, read) = match cache.rows_of(segment.row, end) {
             Some(held) => (held, 0),
             None => {
-                let kept = cache.rows_held(segment.row, end);
-                let indexed = sealed.rows.get(index).is_some_and(Option::is_some);
-                match fetched.remove(&index) {
-                    Some(read) => {
-                        crate::sim::fact_rows_read(scope, &read, |_, last| last > after);
-                        (merged(kept, read), 1)
-                    }
-                    None if indexed && !kept.is_empty() => (kept, 0),
-                    None => {
-                        if cache.holds(segment.row, end) {
-                            crate::sim::cache_rescanned();
-                        }
-                        let held = host.scan(scope, segment.row, end).await?;
-                        if indexed {
-                            crate::sim::fact_rows_read(scope, &held, |_, last| last > after);
-                        }
-                        (held, 1)
-                    }
+                if cache.holds(segment.row, end) {
+                    crate::sim::cache_rescanned();
                 }
+                (host.scan(scope, segment.row, end).await?, 1)
             }
         };
-        let stored = segment_rows(held, recorded);
+        let stored = unsectioned(held);
         stats.pages += read;
         stats.page_rows += read * stored.len() as u64;
         scanned += 1;
@@ -6327,7 +5770,7 @@ impl Writing {
                 &*self.host,
                 &self.scope,
                 &mut writer.stats,
-                (segment, writer.next, None),
+                (segment, writer.next),
                 after,
                 &mut take,
             )
@@ -6894,20 +6337,11 @@ impl Writing {
             self.limit,
             self.chain_bytes,
         )?;
-        let alone = Formats::writes(Layout::FactRows)
-            && writer
-                .buffer
-                .iter()
-                .any(|record| matches!(record, Record::Fact { .. }));
-        let plain = standalone(
-            commit_plain(writer, floor.as_ref(), placing.as_ref())?,
-            alone,
-        )?;
+        let plain = commit_plain(writer, floor.as_ref(), placing.as_ref())?;
         let mut stream = Stream::new(&writer.history);
-        let framing =
-            !alone && self.rows.is_some() && recovered.is_empty() && writer.tail_row.is_some();
+        let framing = self.rows.is_some() && recovered.is_empty() && writer.tail_row.is_some();
         let framed = framing.then(|| frame_plain(&plain));
-        let mut body = commit_body(&mut spare, &mut stream, &plain, framed.as_deref(), alone)?;
+        let mut body = stream.pack(RECORDS, framed.as_deref().unwrap_or(&plain))?;
         let keep = writer
             .buffer
             .iter()
@@ -6928,7 +6362,6 @@ impl Writing {
             writer.fold.start_segment(seq);
         }
         let mut snapshot = None;
-        let mut dropping = Vec::new();
         let placed_rows = placing
             .as_ref()
             .map_or(0, |placing| placing.section.rows as usize);
@@ -6941,16 +6374,13 @@ impl Writing {
             || self
                 .max_rows
                 .is_some_and(|max| writer.tail_rows + placed_rows + 1 >= max);
-        let held = self
-            .tail_min
-            .is_some_and(|min| writer.tail + body.len() < min);
         let tail = writer.tail + body.len();
         let parted = !crate::sim::mutated(crate::sim::Mutation::PartsSnapshotted)
             && writer
                 .buffer
                 .iter()
                 .any(|record| matches!(record, Record::Part { .. }));
-        let trial = !parted && (due || bound || (!held && tail >= writer.check));
+        let trial = !parted && (due || bound || tail >= writer.check);
         let estimate = match writer.measured {
             Some(measured) if trial && !due && !bound => {
                 Some(writer.estimate(measured, keep, keep_fact)?)
@@ -7015,25 +6445,7 @@ impl Writing {
             writer.stats.collected += writer.fold.collect(&writer.collectable) as u64;
             let level = snapshot_level(due, bound);
             let sections = sections(&mut spare, &writer.fold, seq, level, self.limit, self.ratio)?;
-            let mut leaves = writer.fold.recounted_leaves(&sections.entries);
-            if self.retain.is_some()
-                && Formats::writes(Layout::Compacted)
-                && !writer.fold.runs_writing()
-            {
-                let (interiors, compacted) = writer.fold.compacted_index();
-                interior_pages(
-                    &*self.host,
-                    &self.scope,
-                    &mut writer.fold,
-                    &mut writer.stats,
-                    &mut writer.chains,
-                    interiors,
-                )
-                .await?;
-                leaves.extend(compacted);
-                leaves.sort_by_key(|(first, _)| *first);
-                leaves.dedup_by_key(|(first, _)| *first);
-            }
+            let leaves = writer.fold.recounted_leaves(&sections.entries);
             group_leaves_of(
                 &*self.host,
                 &self.scope,
@@ -7087,28 +6499,7 @@ impl Writing {
             for turn in &recovered {
                 writer.fold.recovered_at(turn, head);
             }
-            let planned = match self.retain {
-                Some(_) if Formats::writes(Layout::Compacted) && !writer.fold.runs_writing() => {
-                    planned(
-                        &*self.host,
-                        &self.scope,
-                        (&mut writer.fold, &mut writer.stats, &mut writer.chains),
-                        writer
-                            .previous
-                            .as_ref()
-                            .map(|previous| previous.seq..previous.seq + previous.parts as u64),
-                    )
-                    .await?
-                }
-                _ => None,
-            };
-            let compacted = planned
-                .as_ref()
-                .map(|planned| writer.fold.compact(planned.floor.clone()));
             writer.fold.committed(head);
-            writer
-                .fold
-                .ending(Formats::writes(Layout::SegmentEnds).then_some(seq));
             let packed = packed(
                 &mut spare,
                 &writer.fold,
@@ -7116,17 +6507,8 @@ impl Writing {
                 level,
                 index.root,
             );
-            writer.fold.ending(None);
             writer.fold.committed(previous);
-            let packed = match packed {
-                Ok(packed) => packed,
-                Err(error) => {
-                    if let Some(compacted) = compacted {
-                        writer.fold.uncompact(compacted);
-                    }
-                    return Err(error);
-                }
-            };
+            let packed = packed?;
             writer.state = packed.plain;
             let indexed = if writer.fold.blob_runs() {
                 sealed_rewrite(&index)
@@ -7175,11 +6557,6 @@ impl Writing {
                     sections,
                     seq: head,
                 });
-                if let Some(planned) = planned {
-                    dropping = planned.dropped;
-                }
-            } else if let Some(compacted) = compacted {
-                writer.fold.uncompact(compacted);
             }
         }
         if snapshot.is_some() {
@@ -7221,7 +6598,6 @@ impl Writing {
         let extension = match (&snapshot, &boundary, &writer.tail_row) {
             (None, None, Some(tail))
                 if self.rows.is_some()
-                    && !alone
                     && placing.is_none()
                     && recovered.is_empty()
                     && stored.len() == 1
@@ -7251,7 +6627,6 @@ impl Writing {
                 let mut rows = std::mem::take(&mut part.sections.rows);
                 rows.append(&mut part.index.rows);
                 let mut superseded = std::mem::take(&mut part.index.superseded);
-                superseded.append(&mut dropping);
                 superseded.sort_by_key(|range| range.start);
                 (rows, superseded)
             }
@@ -7293,8 +6668,7 @@ impl Writing {
             seq,
             point,
             rows: stored.len(),
-            extensible: !alone
-                && recovered.is_empty()
+            extensible: recovered.is_empty()
                 && stored.len() == 1
                 && codec::extensible(&stored[0].1),
             bytes,
@@ -7316,8 +6690,7 @@ impl Writing {
             recovered,
             plain,
             framed,
-            records: (!alone).then(|| stream.state()),
-            alone,
+            records: stream.state(),
             keep,
             keep_fact,
             written_len,
@@ -7442,7 +6815,6 @@ impl Writing {
             plain,
             framed,
             records,
-            alone,
             keep,
             keep_fact,
             written_len,
@@ -7502,9 +6874,6 @@ impl Writing {
                 let due = writer.snapshot.max(self.ratio * (bytes + part.rewrite));
                 crate::sim::snapshot_ended(writer.tail, due + writer.tail_body_max);
                 writer.snapshotted(part, &sealing);
-                if let Some(first) = writer.fold.resident_first() {
-                    fact_row_landed(&self.scope, &mut writer.fold, (seq, rows, first), true);
-                }
             }
             None => {
                 let added = if extended.is_some() {
@@ -7517,21 +6886,9 @@ impl Writing {
                     writer.history.clear();
                     writer.stats.boundaries += 1;
                     writer.history.extend(&plain);
-                } else if let Some(records) = records {
+                } else {
                     writer.history.extend(framed.as_deref().unwrap_or(&plain));
                     writer.history.resume_records(records);
-                } else {
-                    assert!(alone, "only a standalone row leaves no compressed stream");
-                    writer.history.extend(&plain);
-                }
-                if keep_fact != u64::MAX {
-                    let standalone = extended.is_none() && (alone || boundary);
-                    fact_row_landed(
-                        &self.scope,
-                        &mut writer.fold,
-                        (seq, rows, keep_fact),
-                        standalone,
-                    );
                 }
                 writer.tail += added;
                 writer.tail_body_max = writer.tail_body_max.max(added);

@@ -305,11 +305,16 @@ async fn resumed(config: &Arc<GateConfig>, seed: &Seed) -> Result<bool, StoreErr
         return Ok(false);
     }
     let Some(prompted) = prompted else {
-        let turn = unfinished_turn(seed, last)?;
+        let mut turn = unfinished_turn(seed, last)?;
         if turn.is_empty() {
             return Ok(false);
         }
+        let rest = turn.split_off(opening(&turn));
+        let after = last + turn.len() as u64;
         appended(&log, &session, last, turn, BTreeMap::new()).await?;
+        if !rest.is_empty() {
+            appended(&log, &session, after, rest, BTreeMap::new()).await?;
+        }
         return Ok(true);
     };
     let written: Vec<(u64, StoredFact)> = (1..)
@@ -348,6 +353,21 @@ async fn resumed(config: &Arc<GateConfig>, seed: &Seed) -> Result<bool, StoreErr
         .collect::<Result<Vec<_>, _>>()?;
     appended(&log, &session, last, rest, BTreeMap::new()).await?;
     Ok(true)
+}
+
+fn opening(turn: &[StoredFact]) -> usize {
+    turn.iter()
+        .take_while(|fact| {
+            matches!(
+                fact,
+                Fact::Marker(Marker::Status { .. })
+                    | Fact::Input(Input {
+                        kind: InputKind::Prompt,
+                        ..
+                    })
+            )
+        })
+        .count()
 }
 
 fn settled_turn(seed: &Seed) -> Result<Vec<StoredFact>, StoreError> {
@@ -473,20 +493,7 @@ pub async fn seed_session(config: Arc<GateConfig>, seed: Seed) -> Result<Seeded,
         let mut turns = settled_turn(&seed)?;
         let offset = turns.len() as u64;
         let unfinished = unfinished_turn(&seed, offset)?;
-        let opening = unfinished
-            .iter()
-            .take_while(|fact| {
-                matches!(
-                    fact,
-                    Fact::Marker(Marker::Status { .. })
-                        | Fact::Input(Input {
-                            kind: InputKind::Prompt,
-                            ..
-                        })
-                )
-            })
-            .count();
-        turns.extend_from_slice(&unfinished[..opening]);
+        turns.extend_from_slice(&unfinished[..opening(&unfinished)]);
         let log = GateFactLog::new(Arc::clone(&config), session.clone());
         appended(&log, &session, 0, turns, BTreeMap::new()).await?;
     }

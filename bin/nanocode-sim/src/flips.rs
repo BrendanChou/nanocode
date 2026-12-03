@@ -57,7 +57,7 @@ const START_LEGACY_PPM: u64 = 500_000;
 const START_STAMPED_PPM: u64 = 500_000;
 const SESSIONS_PPM: u64 = 500_000;
 const RECENT_ROWS: usize = 1 << 16;
-const DRIVEN: [&str; 3] = ["thread_path", "row_format", "child_scope"];
+const DRIVEN: [&str; 2] = ["thread_path", "row_format"];
 const RESTARTS: u64 = 2 * ROUNDS.end;
 const QUIET_PASSES: u64 = 2;
 const RACE_PPM: u64 = 500_000;
@@ -67,7 +67,6 @@ const SWITCHES: u64 = 2;
 const ADOPTION_PASSES: u64 = 4;
 const SNAPSHOT_PPM: u64 = 750_000;
 const SNAPSHOT_ROWS: Range<u64> = 2..8;
-const RELEASED_PPM: u64 = 500_000;
 const ROUTED_PPM: u64 = 250_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,14 +84,9 @@ pub enum FlipsMutation {
     AdoptionReadsHistory,
     OverReopensLegacyWriter,
     ClaimIgnoresSeal,
-    ChildScopeIrreversible,
-    UnroutedSpawnsOwn,
-    MixedChildRouted,
     BackfillStopsAtBudget,
-    FacadeOnlyChildScope,
     AdoptionRaceFails,
     AdoptionRescans,
-    ChildKeyFullPath,
     LegacyOpenRaceFails,
     LegacyOpenUnbounded,
     AdoptionLeavesOldWriters,
@@ -101,7 +95,7 @@ pub enum FlipsMutation {
 }
 
 impl FlipsMutation {
-    const ALL: [Self; 26] = [
+    const ALL: [Self; 21] = [
         Self::None,
         Self::FlipOffUnreadable,
         Self::LegacyOpenClaims,
@@ -115,14 +109,9 @@ impl FlipsMutation {
         Self::AdoptionReadsHistory,
         Self::OverReopensLegacyWriter,
         Self::ClaimIgnoresSeal,
-        Self::ChildScopeIrreversible,
-        Self::UnroutedSpawnsOwn,
-        Self::MixedChildRouted,
         Self::BackfillStopsAtBudget,
-        Self::FacadeOnlyChildScope,
         Self::AdoptionRaceFails,
         Self::AdoptionRescans,
-        Self::ChildKeyFullPath,
         Self::LegacyOpenRaceFails,
         Self::LegacyOpenUnbounded,
         Self::AdoptionLeavesOldWriters,
@@ -145,14 +134,9 @@ impl FlipsMutation {
             Self::AdoptionReadsHistory => "adoption_reads_history",
             Self::OverReopensLegacyWriter => "over_reopens_legacy_writer",
             Self::ClaimIgnoresSeal => "claim_ignores_seal",
-            Self::ChildScopeIrreversible => "child_scope_irreversible",
-            Self::UnroutedSpawnsOwn => "unrouted_spawns_own",
-            Self::MixedChildRouted => "mixed_child_routed",
             Self::BackfillStopsAtBudget => "backfill_stops_at_budget",
-            Self::FacadeOnlyChildScope => "facade_only_child_scope",
             Self::AdoptionRaceFails => "adoption_race_fails",
             Self::AdoptionRescans => "adoption_rescans",
-            Self::ChildKeyFullPath => "child_key_full_path",
             Self::LegacyOpenRaceFails => "legacy_open_race_fails",
             Self::LegacyOpenUnbounded => "legacy_open_unbounded",
             Self::AdoptionLeavesOldWriters => "adoption_leaves_old_writers",
@@ -169,24 +153,20 @@ impl FlipsMutation {
             Self::ResidentDropsBlob => Mutation::ResidentDropsBlob,
             Self::ClaimSkipsRow => Mutation::ClaimSkipsRow,
             Self::AdoptedServesLegacy => Mutation::AdoptedServesLegacy,
-            Self::BackfillRereadsHistory | Self::ChildScopeIrreversible => Mutation::None,
+            Self::BackfillRereadsHistory => Mutation::None,
             Self::SwitchMissesTail => Mutation::SwitchMissesTail,
             Self::HandedOverWrites => Mutation::HandedOverWrites,
             Self::ServedHandlesPinned => Mutation::ServedHandlesPinned,
             Self::AdoptionReadsHistory => Mutation::AdoptionReadsHistory,
             Self::OverReopensLegacyWriter => Mutation::OverReopensLegacyWriter,
             Self::ClaimIgnoresSeal => Mutation::ClaimIgnoresSeal,
-            Self::UnroutedSpawnsOwn => Mutation::UnroutedSpawnsOwn,
-            Self::MixedChildRouted => Mutation::MixedChildRouted,
             Self::BackfillStopsAtBudget
             | Self::AdoptionRaceFails
             | Self::AdoptionRescans
-            | Self::ChildKeyFullPath
             | Self::LegacyOpenRaceFails
             | Self::LegacyOpenUnbounded
             | Self::StaleReadsUnfenced
             | Self::AppendsIntoHoles => Mutation::None,
-            Self::FacadeOnlyChildScope => Mutation::FacadeOnlyChildScope,
             Self::AdoptionLeavesOldWriters => Mutation::AdoptionLeavesOldWriters,
         }
     }
@@ -201,10 +181,8 @@ impl FlipsMutation {
 
     const fn log(self) -> log_sim::Mutation {
         match self {
-            Self::ChildScopeIrreversible => log_sim::Mutation::ChildScopeIrreversible,
             Self::AdoptionRescans => log_sim::Mutation::AdoptionRescans,
             Self::AdoptionRaceFails => log_sim::Mutation::AdoptionRaceFails,
-            Self::ChildKeyFullPath => log_sim::Mutation::ChildKeyFullPath,
             Self::LegacyOpenRaceFails => log_sim::Mutation::LegacyOpenRaceFails,
             Self::LegacyOpenUnbounded => log_sim::Mutation::LegacyOpenUnbounded,
             Self::StaleReadsUnfenced => log_sim::Mutation::StaleReadsUnfenced,
@@ -1706,12 +1684,9 @@ fn seeded(seed: u64, mutation: FlipsMutation, time: &Arc<Clock>) -> Outcome {
     thread_scope_sim::mutate(mutation.mutation());
     scope_sim::mutate(mutation.scope());
     log_sim::mutate(mutation.log());
-    let released = Rng::derive(seed, "flips-layouts").chance(RELEASED_PPM);
-    log_sim::release_layouts(released);
     if registered(&world)
         && let Some(mut run) = started(&mut rng, &world, fenced)
     {
-        run.kids.release(released);
         run.kids.wire(wiring);
         for _ in 0..rounds {
             if round(&mut rng, &world, &mut run, &mut stats).is_none() {
@@ -1727,7 +1702,6 @@ fn seeded(seed: u64, mutation: FlipsMutation, time: &Arc<Clock>) -> Outcome {
     thread_scope_sim::mutate(Mutation::None);
     scope_sim::mutate(ScopeMutation::None);
     log_sim::mutate(log_sim::Mutation::None);
-    log_sim::release_layouts(false);
     log_sim::force(None);
     publish(&world, &[]);
     let mut digest = fnv(FNV_OFFSET, &seed.to_le_bytes());

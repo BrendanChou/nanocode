@@ -1067,7 +1067,7 @@ impl State {
             let state = self.shared();
             let operation = operation.to_owned();
             let loaded = self
-                .session
+                .session()
                 .persist(move || {
                     Box::pin(async move { state.load(operation, developer_notice_ids).await })
                 })
@@ -1247,7 +1247,7 @@ impl State {
 
     pub(super) fn retain_pending(&self, cursor: &mut Cursor, pending: &[HistoryMessage]) {
         if self.persists(cursor) {
-            cursor.pending = pending.to_vec();
+            pending.clone_into(&mut cursor.pending);
         }
     }
     pub(super) async fn defer_cursor(
@@ -1392,7 +1392,7 @@ impl State {
         let (policy, operation, key) = (Arc::clone(policy), operation.clone(), request.key);
         if matches!(result, Err(NanocodeError::TurnCancelled)) && self.life.closing() {
             return self
-                .session
+                .session()
                 .persist(move || {
                     Box::pin(async move {
                         let released = policy.release(operation).await;
@@ -1404,12 +1404,12 @@ impl State {
                 .await?;
         }
         loop {
-            let seen = self.session.revision();
+            let seen = self.session.get().map_or(0, crate::session::Session::revision);
             let (checkpoint, settlement) = self.settlement(conversation, &policy, result).await?;
             let (state, policy, operation) =
                 (Arc::clone(&state), Arc::clone(&policy), operation.clone());
             let settled = self
-                .session
+                .session()
                 .persist_at(seen, move || {
                     Box::pin(async move {
                         let settled = policy
@@ -1472,7 +1472,7 @@ impl State {
     }
 
     async fn clear_operation(&self, key: BackendTurnKey) -> Result<()> {
-        self.steering
+        self.steering()
             .call(move |turns| {
                 if let Some(turn) = turns.get_mut(&key) {
                     turn.operation = None;
@@ -1531,7 +1531,7 @@ impl State {
         let interrupted = match &admitted {
             Step::Interrupted => true,
             Step::Replay(_) => false,
-            Step::Execute => self.unanswered_intent(id).await?,
+            Step::Execute => self.unanswered_intent(id, name).await?,
         };
         if let Step::Replay(value) = admitted {
             #[derive(Deserialize)]
@@ -3798,7 +3798,7 @@ mod scan_tests {
             let block: ContentBlock = serde_json::from_value(block.clone()).unwrap();
             let json = serde_json::to_string(&block).unwrap();
             assert_eq!(
-                serializes_str_containing(&block, needle),
+                serializes_str_containing(&block, &memchr::memmem::Finder::new(needle)),
                 json.contains(needle),
                 "{json}"
             );

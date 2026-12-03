@@ -681,7 +681,6 @@ pub(crate) fn defaults_blob_runs(rng: &mut Rng, world: &World) {
 fn blob_runs(released: bool) {
     nanocode_turnlog::sim::release_paged_root(released);
     nanocode_turnlog::sim::release_paged_blobs(released);
-    nanocode_turnlog::sim::release_compaction(released);
     nanocode_turnlog::sim::release_blob_runs(released);
 }
 

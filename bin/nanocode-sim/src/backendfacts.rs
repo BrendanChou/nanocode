@@ -91,10 +91,11 @@ pub enum BackendFactsMutation {
     SnapshotUnvalidated,
     SnapshotUnchecked,
     ScratchOpenedEagerly,
+    ResumeSchemaSorted,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 35] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -129,6 +130,7 @@ impl BackendFactsMutation {
         Self::SnapshotUnvalidated,
         Self::SnapshotUnchecked,
         Self::ScratchOpenedEagerly,
+        Self::ResumeSchemaSorted,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -168,6 +170,7 @@ impl BackendFactsMutation {
             Self::SnapshotUnvalidated => "snapshot_unvalidated",
             Self::SnapshotUnchecked => "snapshot_unchecked",
             Self::ScratchOpenedEagerly => "scratch_opened_eagerly",
+            Self::ResumeSchemaSorted => "resume_schema_sorted",
         }
     }
 
@@ -1101,6 +1104,10 @@ fn owned_mutation(mutation: BackendFactsMutation) {
         ),
         BackendFactsMutation::ScratchOpenedEagerly => (
             nanocode::claude::sim::Mutation::ScratchOpenedEagerly,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::ResumeSchemaSorted => (
+            nanocode::claude::sim::Mutation::ResumeSchemaSorted,
             nanocode_backend_codex::sim::Mutation::None,
         ),
         _ => (

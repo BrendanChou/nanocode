@@ -1,22 +1,18 @@
 use std::{collections::BTreeSet, ops::Range, sync::Arc};
 
-use nanocode::{
-    backend::Prompt,
-    session_host::{Submission, TurnState},
-    turnlog::{ChildScope, Policy, child_scope, thread_scope_sim},
-};
+use nanocode::turnlog::{Policy, thread_scope_sim};
 use nanocode_digest::blake3;
 use nanocode_durability_core::{
     Fact, Input, InputKind, OwnerId, StateStore, StoreError, StoreRecord, VALUE_INLINE_BYTES,
 };
 use nanocode_turnlog::{
-    BLOB_PAGE_PREFIX, BLOB_PAGE_ROWS, FLOOR_KEY, Formats, Layout, LogHost, MemoryLog, Point,
-    Record, Release, SCAN_END, sim as log_sim,
+    BLOB_PAGE_PREFIX, BLOB_PAGE_ROWS, Formats, Layout, LogHost, MemoryLog, Point, Record, Release,
+    SCAN_END, sim as log_sim,
 };
-use serde_json::{Map, json, value::RawValue};
+use serde_json::{json, value::RawValue};
 
 use super::{Family, run};
-use crate::{executor::Clock, rng::Rng, threadlegacy, threadscope};
+use crate::{rng::Rng, threadlegacy};
 
 pub(super) const FAMILY: Family = Family {
     name: "layout",
@@ -30,19 +26,11 @@ const SEEDS: Range<u64> = 0..64;
 const ROWS: &str = "rows";
 const STAMP_SEPARATOR: char = ':';
 const SCOPE: &str = "@";
-const CHILD: &str = "golden-child";
-const CHILD_KEY: &str = "$nanocode_child
-";
-const FINISHED_KEY: &str = "$thread_finished";
-const FINISHED_TURNS: u64 = 32;
 const SEALED_STATE: &str = "golden-sealed";
 const SEALED_TURNS: u64 = 16;
 const SEALED_BLOBS: u64 = 8;
 const SEALED_ROWS: usize = 2;
-const NODE: &str = "golden0";
 const BLOB_FILL: &str = "y";
-const SEGMENT_ENDS_KEY: &str = "$turnlog_segment_ends";
-const FACT_ROWS_KEY: &str = "$turnlog_fact_rows";
 
 fn versions() -> Vec<String> {
     Formats::layouts()
@@ -61,20 +49,12 @@ fn failed(error: impl std::fmt::Display) -> String {
 
 fn release(layout: Layout, released: bool) {
     match layout {
-        Layout::ChildScopes => log_sim::release_layouts(released),
-        Layout::Compacted => log_sim::release_compaction(released),
-        Layout::SegmentEnds => log_sim::release_segment_ends(released),
         Layout::PagedRoot => log_sim::release_paged_root(released),
-        Layout::FinishedIndex => {
-            log_sim::release_finished_index(released);
-            thread_scope_sim::release_indexed(released);
-        }
         Layout::PagedBlobs => log_sim::release_paged_blobs(released),
         Layout::ResponseParts => log_sim::release_response_parts(released),
         Layout::ModelOutRefs => log_sim::release_model_out_refs(released),
         Layout::IndexRuns => log_sim::release_index_runs(released),
         Layout::BlobRuns => log_sim::release_blob_runs(released),
-        Layout::FactRows => log_sim::release_fact_rows(released),
     }
 }
 
@@ -218,73 +198,6 @@ async fn sealed() -> Result<Scoped, String> {
     )])
 }
 
-async fn children() -> Result<Scoped, String> {
-    let host: Arc<dyn LogHost> = Arc::new(MemoryLog::new());
-    let log = thread_scope_sim::open(Arc::clone(&host), THREAD, Policy::default())
-        .await
-        .map_err(failed)?;
-    log.set_child_scope(ChildScope::Own).map_err(failed)?;
-    let spawns = log
-        .store()
-        .child_scopes()
-        .ok_or("the parent's store places no children")?;
-    spawns.spawn(CHILD).await.map_err(failed)?;
-    let mut store = log.store();
-    let owner = store
-        .acquire(CHILD, OwnerId::from(CHILD.to_owned()))
-        .await
-        .map_err(failed)?
-        .owner;
-    store
-        .replace(CHILD, &owner, 0, "{}", &[])
-        .await
-        .map_err(failed)?;
-    store.flush().await.map_err(failed)?;
-    let child = child_scope(THREAD, CHILD);
-    Ok(vec![
-        (
-            THREAD.to_owned(),
-            host.scan(THREAD, 0, SCAN_END).await.map_err(failed)?,
-        ),
-        (
-            child.clone(),
-            host.scan(&child, 0, SCAN_END).await.map_err(failed)?,
-        ),
-    ])
-}
-
-fn finished() -> Result<Scoped, String> {
-    let clock = Clock::new();
-    crate::host::entered(0, &clock, || {
-        let world = threadscope::world(&mut Rng::derive(0, "golden layout finished"), &clock);
-        let node = world.node(NODE);
-        threadscope::publish(&world, std::slice::from_ref(&node));
-        for at in 0..FINISHED_TURNS {
-            let id = format!("turn-{at}");
-            let log = threadscope::reach(&world, &node, THREAD)
-                .ok_or("the thread is not reached")?
-                .map_err(failed)?;
-            let submission = Submission {
-                request_id: id.clone(),
-                prompt: Prompt::new(format!("prompt of {id}")),
-                hand: None,
-                metadata: threadscope::raw(&json!({})),
-            };
-            threadscope::driven(&world, "a golden submit", log.submit(&submission));
-            threadscope::driven(&world, "a golden start", log.start(&id));
-            threadscope::driven(
-                &world,
-                "a golden finish",
-                log.finish(&id, TurnState::Completed, &Map::new()),
-            );
-        }
-        match world.wrong.read(Clone::clone) {
-            Some(wrong) => Err(wrong),
-            None => Ok(vec![(THREAD.to_owned(), world.rows(THREAD))]),
-        }
-    })
-}
-
 fn scoped_records(_scope: &str, rows: &[(u64, String)]) -> Result<Vec<Record>, String> {
     let mut records = Vec::new();
     for row in nanocode_turnlog::rows(rows).map_err(failed)? {
@@ -305,16 +218,7 @@ fn shows(layout: Layout, scoped: &Scoped) -> Result<bool, String> {
         records.extend(scoped_records(scope, rows)?);
     }
     Ok(match layout {
-        Layout::ChildScopes => {
-            keyed(&records, |key| key.starts_with(CHILD_KEY))
-                && scoped
-                    .iter()
-                    .any(|(scope, rows)| scope != THREAD && !rows.is_empty())
-        }
-        Layout::FinishedIndex => keyed(&records, |key| key == FINISHED_KEY),
         Layout::PagedBlobs => keyed(&records, |key| key.starts_with(BLOB_PAGE_PREFIX)),
-        Layout::Compacted => keyed(&records, |key| key == FLOOR_KEY),
-        Layout::SegmentEnds => keyed(&records, |key| key == SEGMENT_ENDS_KEY),
         Layout::PagedRoot => records
             .iter()
             .any(|record| matches!(record, Record::Interior { .. })),
@@ -324,20 +228,12 @@ fn shows(layout: Layout, scoped: &Scoped) -> Result<bool, String> {
         Layout::BlobRuns => records
             .iter()
             .any(|record| matches!(record, Record::Run { blobs: true, .. })),
-        Layout::FactRows => {
-            keyed(&records, |key| key == FACT_ROWS_KEY)
-                && records
-                    .iter()
-                    .any(|record| matches!(record, Record::Standalone {}))
-        }
         Layout::ResponseParts | Layout::ModelOutRefs => false,
     })
 }
 
 fn laid(layout: Layout, seed: u64) -> Result<Scoped, String> {
     match layout {
-        Layout::ChildScopes => run("golden layout children", children()),
-        Layout::FinishedIndex => finished(),
         Layout::PagedBlobs => run("golden layout blobs", blobs()),
         Layout::BlobRuns => run("golden layout sealed", sealed()),
         _ => run("golden layout write", rows(seed)).map(|rows| vec![(THREAD.to_owned(), rows)]),
@@ -350,7 +246,6 @@ fn write(version: &str) -> Result<Vec<u8>, String> {
         release(layout, true);
         let laid = laid(layout, seed);
         release(layout, false);
-        log_sim::forget_fact_rows();
         let laid = laid?;
         if shows(layout, &laid)? {
             return Ok(text(&laid));
