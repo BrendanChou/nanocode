@@ -1501,6 +1501,33 @@ fn simulate_gatelog(seed: u64) -> Outcome {
             wrong.push(format!("pinned {case:?} {plan:?}: {}", failed.join("; ")));
         }
     }
+    let moved = moved::Case::of(seed);
+    let (failed, calls) = moved::simulate_case_gatelog(seed, moved);
+    stats.moved += 1;
+    stats.model_calls += calls;
+    digest = fnv(digest, format!("moved {moved:?} {calls}").as_bytes());
+    if !failed.is_empty() {
+        wrong.push(format!("moved root {moved:?}: {}", failed.join("; ")));
+    }
+    for lost in lost::LOSSES {
+        let (failed, calls) = lost::simulate_case_gatelog(seed, lost);
+        stats.model_calls += calls;
+        digest = fnv(digest, format!("lost {lost:?} {calls}").as_bytes());
+        if !failed.is_empty() {
+            wrong.push(format!("lost state {lost:?}: {}", failed.join("; ")));
+        }
+    }
+    for follow_up in persist::FOLLOW_UPS {
+        let (failed, calls) = persist::simulate_case_gatelog(seed, follow_up);
+        stats.model_calls += calls;
+        digest = fnv(digest, format!("persist {follow_up:?} {calls}").as_bytes());
+        if !failed.is_empty() {
+            wrong.push(format!(
+                "persistence reply {follow_up:?}: {}",
+                failed.join("; ")
+            ));
+        }
+    }
     Outcome {
         digest,
         stats,
