@@ -295,13 +295,23 @@ fn undeployed(line: &str) -> (String, Option<&str>) {
     (kept.join(" "), date)
 }
 
+/// A line's words through 'read <tag>': what a deployed date belongs to, so the date survives a
+/// change to the digest a layout or row format line ends with.
+fn released(line: &str) -> String {
+    let words: Vec<&str> = line.split(' ').collect();
+    match words.iter().position(|word| *word == READ) {
+        Some(at) if at + 1 < words.len() => words[..at + 2].join(" "),
+        _ => line.to_owned(),
+    }
+}
+
 fn deployments(recorded: &str) -> BTreeMap<String, String> {
     recorded
         .lines()
         .filter(|line| !line.starts_with(COMMENT) && !line.starts_with(DEFAULT))
         .filter_map(|line| {
             let (key, date) = undeployed(line);
-            Some((key, date?.to_owned()))
+            Some((released(&key), date?.to_owned()))
         })
         .collect()
 }
@@ -311,7 +321,7 @@ fn with_deployments(generated: &str, deployed: &BTreeMap<String, String>) -> Str
     for line in generated.lines() {
         let words: Vec<&str> = line.split(' ').collect();
         let read = words.iter().position(|word| *word == READ);
-        match (deployed.get(line), read) {
+        match (deployed.get(&released(line)), read) {
             (Some(date), Some(at)) if at + 1 < words.len() => {
                 let mut placed = words[..at + 2].to_vec();
                 placed.extend([DEPLOYED, date.as_str()]);
