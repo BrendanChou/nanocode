@@ -51,10 +51,8 @@ default_table='
 4 store_slots_twice pass --scenario store --records slots --twice
 16 agents pass --scenario agents
 4 agents_twice pass --scenario agents --twice
-8 turns_reference pass --scenario turns
 8 turns_turnlog pass --scenario turns --policy turnlog
 2 turns_turnlog_twice pass --scenario turns --policy turnlog --twice
-2 turns_reference_calm pass --scenario turns --calm
 2 turns_turnlog_row_limit pass --scenario turns --policy turnlog --row-limit 1024
 8 turns_gatelog pass --scenario turns --policy gatelog
 2 turns_gatelog_twice pass --scenario turns --policy gatelog --twice
@@ -107,13 +105,6 @@ default_table='
 1 canary_recovery_skips_clientless canary --scenario turns --mutation recovery_skips_clientless
 1 canary_tick_not_atomic canary --scenario turns --mutation tick_not_atomic
 1 canary_seal_skipped canary:250 --scenario turns --live-seqs floor --mutation seal_skipped
-1 canary_gatelog_durable_seq_before_commit canary --scenario turns --policy gatelog --mutation durable_seq_before_commit
-1 canary_gatelog_finish_before_row canary --scenario turns --policy gatelog --mutation finish_before_row
-1 canary_gatelog_gate_releases_early canary --scenario turns --policy gatelog --mutation gate_releases_early
-1 canary_gatelog_idempotent_reported_unknown canary --scenario turns --policy gatelog --mutation idempotent_reported_unknown
-1 canary_gatelog_recovery_skips_clientless canary --scenario turns --policy gatelog --mutation recovery_skips_clientless
-1 canary_gatelog_tick_not_atomic canary --scenario turns --policy gatelog --mutation tick_not_atomic
-1 canary_gatelog_seal_skipped canary:250 --scenario turns --policy gatelog --live-seqs floor --mutation seal_skipped
 1 canary_http_reuse_dirty canary:100 --scenario runtime --store kv --wire http --mutation http-reuse-dirty
 1 canary_http_no_read_timeout canary:200 --scenario runtime --store kv --wire http --mutation http-no-read-timeout
 1 canary_tool_result_twice canary:40 --scenario runtime --store kv --wire http --mutation tool-result-twice
