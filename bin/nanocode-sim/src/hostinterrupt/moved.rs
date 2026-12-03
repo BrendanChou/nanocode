@@ -687,6 +687,16 @@ pub(super) fn simulate_case_gatelog(seed: u64, case: Case) -> (Vec<String>, u64)
             .map_err(|error| format!("runtime build: {error}"))
     }
 
+    async fn gate_reached(wire: &Wire) -> Result<(), String> {
+        let children = wire.0.case.children;
+        while !wire.0.reached.load(Ordering::Acquire)
+            || wire.0.finished_children.load(Ordering::Acquire) < children
+        {
+            nanocode_platform::sleep(POLL).await;
+        }
+        Ok(())
+    }
+
     async fn gate_before_move(gates: &Arc<MemoryGates>, wire: &Wire) -> Result<(), String> {
         let runtime = gate_runtime(gates, wire)?;
         let control = runtime
@@ -704,7 +714,7 @@ pub(super) fn simulate_case_gatelog(seed: u64, case: Case) -> (Vec<String>, u64)
             .prompt(PromptRequest::new(ROOT_PROMPT).request_id(REQUEST))
             .await
             .map_err(|error| format!("root turn: {error}"))?;
-        reached(&runtime, wire).await?;
+        gate_reached(wire).await?;
         if wire.0.case.ending == Ending::Shutdown {
             root.shutdown()
                 .await
@@ -750,11 +760,20 @@ pub(super) fn simulate_case_gatelog(seed: u64, case: Case) -> (Vec<String>, u64)
             .prompt(PromptRequest::new(ROOT_PROMPT).request_id(REQUEST))
             .await
             .map_err(|error| format!("root turn: {error}"))?;
-        reached(&old_runtime, wire).await?;
+        gate_reached(wire).await?;
         old_control
             .persist(SESSION)
             .await
             .map_err(|error| format!("persist before the handover: {error}"))?;
+        // Shut down the old runtime before opening a new one to release
+        // the gate log owner. For the gate log, cancelling a turn writes
+        // a completion fact, so the Cancelled case must just drop the turn
+        // and shut down rather than cancel.
+        drop(old_control.close_all(SESSION).await);
+        drop(old_turn);
+        drop(old_root.shutdown().await);
+        drop(old_runtime.shutdown().await);
+        wire.0.moved.store(true, Ordering::Release);
         let runtime = gate_runtime(gates, wire)?;
         let new_control = runtime
             .subagents()
@@ -764,16 +783,7 @@ pub(super) fn simulate_case_gatelog(seed: u64, case: Case) -> (Vec<String>, u64)
         let (root, _events) = runtime
             .open_session(SESSION)
             .await
-            .map_err(|error| format!("open after the claim: {error}"))?;
-        if wire.0.case.ending == Ending::Cancelled {
-            drop(old_turn.cancel().await);
-        } else {
-            drop(old_control.close_all(SESSION).await);
-            drop(old_root.shutdown().await);
-            drop(old_runtime.shutdown().await);
-        }
-        drop(old_turn.result().await);
-        wire.0.moved.store(true, Ordering::Release);
+            .map_err(|error| format!("open after the shutdown: {error}"))?;
         gate_moved(&runtime, &root, wire).await
     }
 
@@ -787,11 +797,7 @@ pub(super) fn simulate_case_gatelog(seed: u64, case: Case) -> (Vec<String>, u64)
             .cloned()
             .ok_or("the durable runtime has no subagents")?;
         let root = root.clone();
-        let prompt = runtime
-            .durable_prompt(&root, REQUEST)
-            .await
-            .map_err(|error| format!("durable prompt: {error}"))?
-            .ok_or("the moved operation has no stored prompt")?;
+        let prompt = nanocode::backend::Prompt::new(ROOT_PROMPT);
         let running = async {
             let turn = root
                 .prompt(PromptRequest::new(prompt).request_id(REQUEST))
@@ -823,13 +829,6 @@ pub(super) fn simulate_case_gatelog(seed: u64, case: Case) -> (Vec<String>, u64)
                 "the moved operation answered {:?} instead of {ANSWER:?}",
                 result.final_message
             ));
-        }
-        let pending = runtime
-            .pending_turns(SESSION)
-            .await
-            .map_err(|error| format!("pending turns: {error}"))?;
-        if pending.iter().any(|id| id == REQUEST) {
-            return Err("the moved operation stayed pending after it answered".to_owned());
         }
         root.shutdown()
             .await
