@@ -19,7 +19,7 @@ pub(super) fn spawn(
             .session_id
             .clone()
             .unwrap_or_else(|| nanocode_platform::uuid_v7().to_string());
-        let mut recipe = match state.facts_child(recipe, &child_id).await? {
+        let mut recipe = match state.facts_child(recipe, &child_id, &lineage).await? {
             Ok(recipe) => recipe,
             Err(mut recipe) => {
                 state.durable_child(&mut recipe, &child_id, &lineage, "spawn", journal_backed)?;
@@ -144,7 +144,7 @@ pub(super) fn fork(
         snapshot.lineage = Some(lineage.clone());
         snapshot.conversation_id = Some(state.conversation_id.clone());
 
-        let (mut recipe, folded) = match state.facts_fork(recipe, &child_id).await? {
+        let (mut recipe, folded) = match state.facts_fork(recipe, &child_id, &lineage).await? {
             Ok(folded) => (folded, true),
             Err(unfolded) => (unfolded, false),
         };

@@ -3323,6 +3323,9 @@ impl DurableSession {
         if record.as_ref().is_some_and(spawned) {
             store.spawned(&state_id).await?;
         }
+        if let Some(record) = &record {
+            described_facts(&store, record).await?;
+        }
         Self::prepare(
             store,
             state_id,
@@ -3338,13 +3341,7 @@ impl DurableSession {
         if spawned(&record) {
             store.spawned(&record.session_id).await?;
         }
-        if store.facts_only()
-            && let Some(facts) = store.facts()
-        {
-            facts
-                .described(record.session_id.clone(), described(&record, None)?)
-                .await?;
-        }
+        described_facts(&store, &record).await?;
         Self::prepare(store, record.session_id.clone(), None, Seed::New(record))
     }
 
@@ -4853,6 +4850,17 @@ fn spawn_driver(mut driver: Driver) -> Result<()> {
 #[cfg(target_family = "wasm")]
 fn spawn_driver(mut driver: Driver) -> Result<()> {
     nanocode_platform::spawn_local(async move { driver.run().await });
+    Ok(())
+}
+
+async fn described_facts(store: &SharedStore, record: &crate::SessionRecord) -> Result<()> {
+    if store.facts_only()
+        && let Some(facts) = store.facts()
+    {
+        facts
+            .described(record.session_id.clone(), described(record, None)?)
+            .await?;
+    }
     Ok(())
 }
 

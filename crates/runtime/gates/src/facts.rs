@@ -1055,6 +1055,15 @@ fn invalid(error: serde_json::Error) -> StoreError {
     StoreError::Backend(format!("a session record is invalid: {error}"))
 }
 
+const FACING: [&str; 3] = ["root", "fork", "branch"];
+
+fn facing(summary: &StateSummary) -> bool {
+    match summary.attributes.get("origin") {
+        Some(origin) => FACING.contains(&origin.as_str()),
+        None => summary.parent.is_none(),
+    }
+}
+
 fn stable(summary: Option<&StateSummary>) -> Result<String, StoreError> {
     let Some(summary) = summary else {
         return Ok(String::new());
@@ -1095,8 +1104,7 @@ impl SessionIndex {
                         let summary: Option<StateSummary> =
                             serde_json::from_slice(&body).map_err(invalid)?;
                         let kept = Some(stable(summary.as_ref())?);
-                        if let Some(summary) =
-                            summary.as_ref().filter(|summary| summary.parent.is_none())
+                        if let Some(summary) = summary.as_ref().filter(|summary| facing(summary))
                             && sessions
                                 .newest
                                 .as_ref()
@@ -1184,7 +1192,7 @@ impl SessionIndex {
             && !crate::sim::mutated(crate::sim::Mutation::SessionUnindexed);
         let root = summary
             .as_ref()
-            .filter(|summary| summary.parent.is_none())
+            .filter(|summary| facing(summary))
             .map(|summary| summary.updated_at_ms);
         let write = atom.update(|sessions| {
             let previous = sessions.known.get(state_id).and_then(|known| known.kept.clone());
@@ -1289,7 +1297,7 @@ impl FactSink for Prompted<'_> {
 
     fn append(&mut self, fact: StoredFact) -> Result<u64, FoldError> {
         if let Fact::Input(input) = &fact
-            && input.kind == InputKind::Prompt
+            && input.kind != InputKind::Harness
         {
             let text = match &input.value {
                 Value::Inline(json) => serde_json::from_str::<serde_json::Value>(json.get())
@@ -1389,7 +1397,9 @@ impl StateStore for GateStateStore {
             let listed = self
                 .facts
                 .index
-                .listed(scope.as_deref(), limit, |state_id, _| keep(state_id))
+                .listed(scope.as_deref(), limit, |state_id, summary| {
+                    keep(state_id) && facing(summary)
+                })
                 .await?;
             Ok(Some(
                 listed

@@ -5036,10 +5036,30 @@ impl State {
         )
     }
 
+    fn child_record(
+        &self,
+        child_id: &str,
+        lineage: &Lineage,
+    ) -> Option<nanocode_durability::SessionRecord> {
+        if crate::sim::mutated(crate::sim::Mutation::FactsChildUnrecorded) {
+            return None;
+        }
+        let workspace = self.workspace();
+        Some(
+            nanocode_durability::SessionRecord::root(
+                child_id,
+                claude_selection(&self.model()),
+                (!workspace.is_empty()).then(|| std::path::PathBuf::from(workspace)),
+            )
+            .with_lineage(lineage.clone()),
+        )
+    }
+
     async fn facts_child(
         &self,
         recipe: ClaudeBuilder,
         child_id: &str,
+        lineage: &Lineage,
     ) -> Result<std::result::Result<ClaudeBuilder, ClaudeBuilder>> {
         let Some(store) = self
             .policy
@@ -5049,10 +5069,14 @@ impl State {
         else {
             return Ok(Err(recipe));
         };
-        let session =
-            nanocode_durability::DurableSession::open_shared(store, child_id.to_owned(), None)
-                .await
-                .map_err(nanocode_durability::agent_error)?;
+        let session = nanocode_durability::DurableSession::open_shared_described(
+            store,
+            child_id.to_owned(),
+            None,
+            self.child_record(child_id, lineage),
+        )
+        .await
+        .map_err(nanocode_durability::agent_error)?;
         nanocode_durability::DurableAgentExt::durability(recipe, session)
             .await
             .map(Ok)
@@ -5062,6 +5086,7 @@ impl State {
         &self,
         recipe: ClaudeBuilder,
         child_id: &str,
+        lineage: &Lineage,
     ) -> Result<std::result::Result<ClaudeBuilder, ClaudeBuilder>> {
         let Some(store) = self.policy.as_ref().and_then(|parent| parent.facts_store()) else {
             return Ok(Err(recipe));
@@ -5069,10 +5094,14 @@ impl State {
         if crate::sim::mutated(crate::sim::Mutation::FactsForkInMemory) {
             return Ok(Ok(recipe));
         }
-        let session =
-            nanocode_durability::DurableSession::open_shared(store, child_id.to_owned(), None)
-                .await
-                .map_err(nanocode_durability::agent_error)?;
+        let session = nanocode_durability::DurableSession::open_shared_described(
+            store,
+            child_id.to_owned(),
+            None,
+            self.child_record(child_id, lineage),
+        )
+        .await
+        .map_err(nanocode_durability::agent_error)?;
         let recipe = nanocode_durability::DurableAgentExt::durability(recipe, session).await?;
         if recipe.restored.is_some()
             && !crate::sim::mutated(crate::sim::Mutation::FactsForkOverHistory)

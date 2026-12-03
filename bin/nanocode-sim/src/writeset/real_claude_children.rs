@@ -38,6 +38,7 @@ pub const COVERAGE: &[&str] = &[
     "claude_children_reopened_other_model",
     "claude_children_fork",
     "claude_children_deferred_parent",
+    "claude_children_recorded",
     "claude_children_fork_refused",
 ];
 
@@ -48,20 +49,23 @@ pub enum Mutation {
     ForkInMemory,
     DeferredInMemory,
     ForkOverHistory,
+    ChildUnrecorded,
 }
 
-pub const ALL: [Mutation; 5] = [
+pub const ALL: [Mutation; 6] = [
     Mutation::ChildInMemory,
     Mutation::ModelUnrestored,
     Mutation::ForkInMemory,
     Mutation::DeferredInMemory,
     Mutation::ForkOverHistory,
+    Mutation::ChildUnrecorded,
 ];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
         match self {
             Self::ForkOverHistory => "claude_children_fork_over_history",
+            Self::ChildUnrecorded => "claude_children_unrecorded",
             Self::ChildInMemory => "claude_children_in_memory",
             Self::ModelUnrestored => "claude_children_model_unrestored",
             Self::ForkInMemory => "claude_children_fork_in_memory",
@@ -71,7 +75,7 @@ impl Mutation {
 
     pub const fn target(self) -> Invariant {
         match self {
-            Self::ForkOverHistory => Invariant::D1,
+            Self::ForkOverHistory | Self::ChildUnrecorded => Invariant::D1,
             Self::ChildInMemory
             | Self::ModelUnrestored
             | Self::ForkInMemory
@@ -86,12 +90,14 @@ impl Mutation {
             Self::ForkInMemory => nanocode::claude::sim::Mutation::FactsForkInMemory,
             Self::DeferredInMemory => nanocode::claude::sim::Mutation::FactsDeferredChildInMemory,
             Self::ForkOverHistory => nanocode::claude::sim::Mutation::FactsForkOverHistory,
+            Self::ChildUnrecorded => nanocode::claude::sim::Mutation::FactsChildUnrecorded,
         }
     }
 }
 
 const SCOPE: &str = "write-set-claude-children";
 const REOPENED: &str = "write-set-claude-children-reopened";
+const RESTARTED: &str = "write-set-claude-children-restarted";
 const ROOT: &str = "0190f5a2-7c1e-7000-8000-0000005c1a0d";
 const SPAWN_CALL: &str = "toolu_spawn_claude_child";
 const BASE_URL: &str = "http://model.sim/v1";
@@ -744,6 +750,51 @@ fn judge_refork(run: &mut Run, arm: Arm, live: &Shared) {
     }
 }
 
+async fn recorded(
+    memory: Arc<MemoryGates>,
+    spawned: Option<String>,
+    arm: Arm,
+) -> Result<(), String> {
+    let child = spawned.ok_or("the reopened run spawned no child")?;
+    let gates = Arc::new(GateFacts::new(config(memory)));
+    let sessions = nanocode::session_store(GateStateStore::new(gates))
+        .map_err(|error| format!("session store: {error}"))?;
+    let stored = sessions
+        .load(&child)
+        .await
+        .map_err(|error| format!("a restarted store cannot load child {child}: {error}"))?;
+    let lineage = &stored.summary.record.lineage;
+    if lineage.root_session_id != ROOT {
+        return Err(format!(
+            "child {child} is recorded under {}, not under its root {ROOT}",
+            lineage.root_session_id
+        ));
+    }
+    let prompts = stored
+        .into_transcript()
+        .map_err(|error| format!("child {child}'s transcript: {error}"))?
+        .into_iter()
+        .filter(|item| {
+            matches!(item, nanocode::durability::TranscriptItem::User(text) if text.contains(MARK))
+        })
+        .count();
+    if prompts == 0 {
+        return Err(format!("child {child} reloads with no prompts after a restart"));
+    }
+    let listed = sessions
+        .brief_page(None, usize::MAX, |_| true)
+        .await
+        .map_err(|error| format!("list sessions: {error}"))?;
+    let shown = listed.iter().any(|brief| brief.session_id == child);
+    match (arm, shown) {
+        (Arm::Fork, false) => Err(format!("fork {child} is missing from the user's sessions")),
+        (Arm::Spawn | Arm::Batch, true) => {
+            Err(format!("subagent {child} is listed among the user's sessions"))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn scenario(run: &mut Run) -> Result<(), String> {
     let seed = run.seed;
     let plan = plan(run);
@@ -802,6 +853,13 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     judge_prompts(run, turns, &expected, &bodies);
     judge_refork(run, plan.arm, &live);
     judge_runs(run, &reference, &live);
+    if plan.deferred {
+        let work = recorded(Arc::clone(&memory), live.spawned.read(Clone::clone), plan.arm);
+        match finished("the restarted session store", epoch(seed, &clock, RESTARTED, work)) {
+            Ok(()) => run.cover("claude_children_recorded"),
+            Err(error) => run.fail(Invariant::D1, error),
+        }
+    }
     run.count("claude_children_requests", bodies.len() as u64);
     run.count("claude_children_appends", memory.meter().appends);
     for body in &bodies {
