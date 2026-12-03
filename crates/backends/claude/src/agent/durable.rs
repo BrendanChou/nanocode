@@ -17,6 +17,7 @@ impl ClaudeBuilder {
     ) -> Result<Self> {
         let crate::durability::Restored {
             mut messages,
+            mut words,
             round,
             previous_message_id,
             container,
@@ -33,6 +34,7 @@ impl ClaudeBuilder {
         let summary = match summary {
             Some(summary) => {
                 messages.remove(0);
+                words.remove(0);
                 summary
             }
             None => String::new(),
@@ -96,7 +98,11 @@ impl ClaudeBuilder {
         }
         let snapshot = Snapshot {
             conversation: Conversation {
-                messages: messages.into_iter().map(HistoryMessage::from).collect(),
+                messages: messages
+                    .into_iter()
+                    .zip(words.into_iter().chain(std::iter::repeat(None)))
+                    .map(|(message, words)| HistoryMessage::from(message).with_words(words))
+                    .collect(),
                 auto_compaction_suppressed: !summary.is_empty(),
                 summary,
                 previous_message_id,

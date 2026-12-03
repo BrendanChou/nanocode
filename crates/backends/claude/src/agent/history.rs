@@ -129,6 +129,10 @@ fn found(finders: &[Finder<'static>; WORDS.len()], json: &str) -> u32 {
     words
 }
 
+pub(crate) fn json_words(json: &str) -> u32 {
+    escaped_words(json) | WORDS_KNOWN
+}
+
 fn escaped_words(json: &str) -> u32 {
     found(&ESCAPED_FINDERS, json)
 }
@@ -1303,6 +1307,16 @@ fn recorded_inputs(
             }))
         })
         .collect()
+}
+
+impl HistoryMessage {
+    pub(super) fn with_words(self, words: Option<u32>) -> Self {
+        if let Some(words) = words {
+            assert_ne!(words & WORDS_KNOWN, 0, "seeded words are known");
+            self.0.marks.fetch_or(words, Ordering::AcqRel);
+        }
+        self
+    }
 }
 
 impl From<Message> for HistoryMessage {
