@@ -360,7 +360,7 @@ impl<B, D: RuntimeDefaults> RuntimeBuilder<B, D> {
     {
         #[cfg(not(target_family = "wasm"))]
         {
-            let runtime = nanocode_platform::Handle::try_current()
+            nanocode_platform::Handle::try_current()
                 .map_err(|_| NanocodeError::TokioRuntimeUnavailable)?;
             let mut builder = self;
             if builder.data.durability.is_none()
@@ -368,21 +368,7 @@ impl<B, D: RuntimeDefaults> RuntimeBuilder<B, D> {
             {
                 builder.data.durability = Some(store.await.map_err(Arc::new));
             }
-            let span = nanocode_trace::Span::current();
-            let (completed, result) = nanocode_sync::oneshot::channel();
-            std::thread::Builder::new()
-                .name("nanocode-runtime-construction".into())
-                .spawn(move || {
-                    if completed.is_closed() {
-                        return;
-                    }
-                    let _runtime = runtime.enter();
-                    let _ = completed.send(span.in_scope(|| builder.build()));
-                })
-                .map_err(|error| NanocodeError::backend("runtime construction", error))?;
-            result
-                .await
-                .map_err(|error| NanocodeError::backend("runtime construction", error))?
+            builder.build()
         }
         #[cfg(target_family = "wasm")]
         {

@@ -123,12 +123,6 @@ const ALLOWED: &[Allowed] = &[
         why: "blocking file I/O runs on the store's owning writer and syncer threads behind channels, as AGENTS.md requires",
     },
     Allowed {
-        path: "crates/runtime/agent/src/runtime.rs",
-        call: "thread::Builder",
-        uses: 1,
-        why: "build_async opens the default store and assembles the runtime on its own thread, off the caller's Tokio worker; a host builds with build",
-    },
-    Allowed {
         path: "crates/runtime/durability/src/shared_store.rs",
         call: "nanocode_executor::Handle",
         uses: 3,
