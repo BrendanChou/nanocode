@@ -90,10 +90,11 @@ pub enum HostInterruptMutation {
     PendingWireDrops,
     BoundaryUnpinned,
     ResumableReread,
+    RecoveredTurnsDropped,
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
@@ -110,6 +111,7 @@ impl HostInterruptMutation {
         Self::PendingWireDrops,
         Self::BoundaryUnpinned,
         Self::ResumableReread,
+        Self::RecoveredTurnsDropped,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -131,6 +133,7 @@ impl HostInterruptMutation {
             Self::PendingWireDrops => "pending_wire_drops",
             Self::BoundaryUnpinned => "boundary_unpinned",
             Self::ResumableReread => "resumable_reread",
+            Self::RecoveredTurnsDropped => "recovered_turns_dropped",
         }
     }
 
@@ -176,6 +179,10 @@ impl HostInterruptMutation {
             Self::BoundaryUnpinned => nanocode_gates::sim::Mutation::BoundaryUnpinned,
             Self::ResumableReread => nanocode_gates::sim::Mutation::ResumableReread,
             _ => nanocode_gates::sim::Mutation::None,
+        });
+        nanocode_agent::gate_log_sim::mutate(match self {
+            Self::RecoveredTurnsDropped => nanocode_agent::gate_log_sim::Mutation::RecoveredTurnsDropped,
+            _ => nanocode_agent::gate_log_sim::Mutation::None,
         });
         nanocode_subagents::sim::mutate(match self {
             Self::ReadyStopsRoot => SubagentsMutation::ReadyStopsRoot,
@@ -225,6 +232,9 @@ pub struct HostInterruptStats {
     pub pinned_history: u64,
     pub pinned_open_reads: u64,
     pub pinned_opens: u64,
+    pub pinned_life_reads: u64,
+    pub pinned_direct_gates: u64,
+    pub pinned_direct_opens: u64,
     pub model_calls: u64,
     pub facts_only: u64,
     pub facts_only_epochs: u64,
@@ -250,6 +260,9 @@ impl HostInterruptStats {
         self.pinned_history += other.pinned_history;
         self.pinned_open_reads += other.pinned_open_reads;
         self.pinned_opens += other.pinned_opens;
+        self.pinned_life_reads += other.pinned_life_reads;
+        self.pinned_direct_gates += other.pinned_direct_gates;
+        self.pinned_direct_opens += other.pinned_direct_opens;
         self.model_calls += other.model_calls;
         self.facts_only += other.facts_only;
         self.facts_only_epochs += other.facts_only_epochs;
@@ -1181,23 +1194,33 @@ fn simulate(seed: u64) -> Outcome {
         }
     }
     let plan = delivered::Plan::of(seed, Backend::Claude);
-    for pinning in pinned::PINNINGS {
-        let case = pinned::Case::of(seed, pinning);
+    for (pinning, host) in pinned::PINNINGS
+        .into_iter()
+        .flat_map(|pinning| pinned::HOSTS.map(|host| (pinning, host)))
+    {
+        let case = pinned::Case::of(seed, pinning, host);
         let (failed, calls, pinned, meters) = pinned::simulate_case(seed, &plan, case);
         stats.pinned += 1;
-        match pinning {
-            pinned::Pinning::Pinned => {
+        match (pinning, host) {
+            (pinned::Pinning::Pinned, pinned::Host::Runtime) => {
                 stats.pinned_gates += meters.gates;
                 stats.pinned_turns += meters.turns;
                 stats.pinned_rounds += meters.rounds;
             }
-            pinned::Pinning::PinnedAtRisk => stats.pinned_at_risk_gates += meters.gates,
+            (pinned::Pinning::PinnedAtRisk, pinned::Host::Runtime) => {
+                stats.pinned_at_risk_gates += meters.gates;
+            }
+            (_, pinned::Host::Direct) => stats.pinned_direct_gates += meters.gates,
         }
         stats.pinned_render_reads += meters.render_reads;
         stats.pinned_renders += meters.renders;
         stats.pinned_history += meters.history;
         stats.pinned_open_reads += meters.open_reads;
         stats.pinned_opens += meters.opens;
+        stats.pinned_life_reads += meters.life_reads;
+        if host == pinned::Host::Direct {
+            stats.pinned_direct_opens += meters.opens;
+        }
         stats.model_calls += calls;
         digest = fnv(
             digest,

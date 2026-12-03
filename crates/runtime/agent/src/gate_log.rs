@@ -31,6 +31,7 @@ pub mod sim {
         TurnsUnhooked,
         EffectsUngated,
         ExtractUnbound,
+        RecoveredTurnsDropped,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -494,6 +495,21 @@ impl GateLog {
             session_id: Arc::from(session_id),
             resumed: false,
         })
+    }
+
+    pub async fn open_recovered(
+        facts: Arc<GateFactLog>,
+        session_id: &str,
+        resumable: nanocode_gates::Resumable,
+    ) -> Result<Self, StoreError> {
+        facts
+            .task_resumable(resumable)
+            .await
+            .map_err(|error| StoreError::NotCommitted(error.to_string()))?;
+        if sim::mutated(sim::Mutation::RecoveredTurnsDropped) {
+            return Self::open_resumed(facts, session_id);
+        }
+        Self::open(facts, session_id).await
     }
 
     pub fn open_resumed(facts: Arc<GateFactLog>, session_id: &str) -> Result<Self, StoreError> {

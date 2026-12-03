@@ -162,11 +162,22 @@ pub async fn recovered(
     turn: &str,
     prompt: &Prompt,
 ) -> Result<(Resumed, Option<Resumable>), String> {
-    let mut gates = GateSession::read(Arc::clone(&store), session, policy)
+    let gates = GateSession::read(store, session, policy)
         .await
         .map_err(|error| format!("{error:?}"))?
         .with_workspace(workspace);
+    recovered_session(gates, tools, names, turn, prompt).await
+}
+
+pub async fn recovered_session(
+    mut gates: GateSession,
+    tools: &dyn Tools,
+    names: Vec<String>,
+    turn: &str,
+    prompt: &Prompt,
+) -> Result<(Resumed, Option<Resumable>), String> {
     gates.prefetch().await.map_err(|error| format!("{error:?}"))?;
+    let store = Arc::clone(gates.store());
     let (resumed, gates) = rendered(store, gates, tools, names, turn, prompt).await?;
     let resumable = match resumed {
         Resumed::Rendered { .. } => Some(gates.into_resumable()),

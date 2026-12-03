@@ -11,10 +11,11 @@ use nanocode::{
         durability::{ClaudeExtract, Resumed, recovered},
         transport::SenderTransport,
     },
-    session_host::TurnState,
+    session_host::{Submission, Submitted, TurnLog, TurnState},
 };
+use nanocode_agent::GateLog;
 use nanocode_gatelog::{AtRisk, Codec, GateStore, MemoryGates, Reads, Session, ThinkingRetention};
-use nanocode_gates::{GateConfig, GateFacts, Policy, Resumable, SharedGates, Window};
+use nanocode_gates::{GateConfig, GateFacts, GateStateStore, Policy, Resumable, SharedGates, Window};
 use nanocode_sync::Atom;
 use nanocode_turnlog::EffectClass;
 use serde_json::json;
@@ -44,6 +45,14 @@ pub(super) enum Pinning {
 
 pub(super) const PINNINGS: [Pinning; 2] = [Pinning::Pinned, Pinning::PinnedAtRisk];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Host {
+    Runtime,
+    Direct,
+}
+
+pub(super) const HOSTS: [Host; 2] = [Host::Runtime, Host::Direct];
+
 impl Pinning {
     const fn at_risk(self) -> AtRisk {
         match self {
@@ -56,12 +65,13 @@ impl Pinning {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Case {
     pinning: Pinning,
+    host: Host,
     effect: EffectClass,
     history: u64,
 }
 
 impl Case {
-    pub(super) fn of(seed: u64, pinning: Pinning) -> Self {
+    pub(super) fn of(seed: u64, pinning: Pinning, host: Host) -> Self {
         let mut rng = Rng::derive(seed, &format!("host_interrupt pinned {pinning:?}"));
         let effect = if rng.chance(500_000) {
             EffectClass::External
@@ -71,6 +81,7 @@ impl Case {
         let history = rng.range(0, HISTORY_MAX);
         Self {
             pinning,
+            host,
             effect,
             history,
         }
@@ -111,7 +122,7 @@ fn facts(gates: &Arc<MemoryGates>, case: Case) -> Arc<GateFacts> {
     )
 }
 
-fn runtime(model: &Arc<Model>, facts: Arc<GateFacts>) -> Result<Nanocode, String> {
+fn runtime(model: &Arc<Model>, facts: Arc<GateFacts>, host: Host) -> Result<Nanocode, String> {
     let tools = Tools::builder()
         .without_defaults()
         .tool(nanocode::FunctionTool::new(
@@ -130,12 +141,16 @@ fn runtime(model: &Arc<Model>, facts: Arc<GateFacts>) -> Result<Nanocode, String
     )
     .map_err(|error| format!("claude client: {error}"))?
     .with_transport(SenderTransport(Wire(Arc::clone(model))));
-    Nanocode::builder()
+    let builder = Nanocode::builder()
         .tools(tools)
         .runner_management(false)
         .thinking(Thinking::Low)
-        .workspace(std::env::temp_dir())
-        .gates(facts)
+        .workspace(std::env::temp_dir());
+    let builder = match host {
+        Host::Runtime => builder.gates(facts),
+        Host::Direct => builder.durability(GateStateStore::new(facts)),
+    };
+    builder
         .claude(nanocode::ClaudeHarness::new(client).direct_tools_for(|_| true))
         .build()
         .map_err(|error| format!("runtime build: {error}"))
@@ -162,6 +177,17 @@ pub(super) struct Meters {
     pub(super) history: u64,
     pub(super) open_reads: u64,
     pub(super) opens: u64,
+    pub(super) life_reads: u64,
+    recovered_from: Option<Reads>,
+}
+
+fn settled(gates: &MemoryGates, meters: &Atom<Meters>) -> u64 {
+    let now = gates.reads();
+    meters.update(|meters| {
+        let read = meters.recovered_from.take().map_or(0, |from| rows(from, now));
+        meters.life_reads += read;
+        read
+    })
 }
 
 fn rows(before: Reads, after: Reads) -> u64 {
@@ -183,6 +209,12 @@ async fn rendered(
     let Some((round, held)) = held else {
         return Err("a new host life found no delivered response waiting".to_owned());
     };
+    let read = settled(gates, meters);
+    if read > 0 {
+        return Err(format!(
+            "model_delivery_life_reread: a host life opened from its render read {read} gate and chunk rows before it ended"
+        ));
+    }
     if round == 0 {
         return Ok(None);
     }
@@ -235,9 +267,21 @@ async fn life(
         0 => None,
         _ => rendered(gates, case, model, meters).await?,
     };
-    let runtime = runtime(model, facts(gates, case))?;
+    let facts = facts(gates, case);
+    let runtime = runtime(model, Arc::clone(&facts), case.host)?;
     let before = gates.reads();
     let recovered = resumable.is_some();
+    let (log, resumable) = match (case.host, resumable) {
+        (Host::Direct, Some(resumable)) => (
+            Some(
+                GateLog::open_recovered(facts.log(SESSION), SESSION, resumable)
+                    .await
+                    .map_err(|error| format!("open the recovered gate log: {error}"))?,
+            ),
+            None,
+        ),
+        (_, resumable) => (None, resumable),
+    };
     let (agent, events) = match (number, resumable) {
         (0, _) => {
             runtime
@@ -253,11 +297,20 @@ async fn life(
     }
     .map_err(|error| format!("open: {error}"))?;
     drop(events);
+    let log = match (case.host, log) {
+        (Host::Direct, None) => Some(
+            GateLog::open(facts.log(SESSION), SESSION)
+                .await
+                .map_err(|error| format!("open the gate log: {error}"))?,
+        ),
+        (_, log) => log,
+    };
     if recovered {
         let read = rows(before, gates.reads());
         meters.update(|meters| {
             meters.open_reads += read;
             meters.opens += 1;
+            meters.recovered_from = Some(before);
         });
         if read > 0 {
             return Err(format!(
@@ -273,12 +326,55 @@ async fn life(
     prompts.push((MAIN_ID.to_owned(), MAIN));
     prompts.push((NEXT_ID.to_owned(), NEXT));
     for (id, prompt) in prompts {
+        if let Some(log) = &log
+            && !submitted(log, &id, prompt, recovered).await?
+        {
+            continue;
+        }
         let answer = turn(&agent, &id, prompt).await?;
         answers.update(|answers| {
             answers.insert(id.clone(), answer.clone());
         });
+        if let Some(log) = &log {
+            log.finish(&id, TurnState::Completed, &serde_json::Map::new())
+                .await
+                .map_err(|error| format!("finish {id}: {error}"))?;
+        }
     }
     Ok(())
+}
+
+async fn submitted(log: &GateLog, id: &str, prompt: &str, recovered: bool) -> Result<bool, String> {
+    let submission = Submission {
+        request_id: id.to_owned(),
+        prompt: Prompt::new(prompt),
+        hand: None,
+        metadata: crate::threadscope::raw(&json!({})),
+    };
+    let running = match log.submit(&submission).await {
+        Ok(Submitted::Accepted { .. }) => false,
+        Ok(Submitted::Existing(record)) if record.state == TurnState::Running => true,
+        Ok(Submitted::Existing(record)) if !(recovered && id == MAIN_ID) => {
+            if record.state.is_terminal() {
+                return Ok(false);
+            }
+            false
+        }
+        answer => {
+            return Err(format!(
+                "model_delivery_turn_not_pending: submitting {id} to a gate log opened for a running turn answered {answer:?}"
+            ));
+        }
+    };
+    if recovered && id == MAIN_ID && !running {
+        return Err(format!(
+            "model_delivery_turn_not_pending: {id} was running when the last host life ended, but the recovered gate log accepted it as new"
+        ));
+    }
+    log.start(id)
+        .await
+        .map_err(|error| format!("start {id}: {error}"))?;
+    Ok(true)
 }
 
 fn lived(
@@ -311,6 +407,12 @@ fn lived(
         );
         match (ended, result) {
             (Ended::Finished, Some(Ok(()))) => {
+                let read = settled(&gates, &meters);
+                if read > 0 {
+                    return Err(format!(
+                        "host life {number}: model_delivery_life_reread: a host life opened from its render read {read} gate and chunk rows before it ended"
+                    ));
+                }
                 let answers = answers.read(Clone::clone);
                 let ids = (0..plan.earlier)
                     .map(|at| format!("delivered-earlier-{at}"))
@@ -384,6 +486,7 @@ pub(super) fn simulate_case(seed: u64, plan: &Plan, case: Case) -> (Vec<String>,
         history: plan.earlier,
         open_reads: delivered.1.open_reads,
         opens: delivered.1.opens,
+        life_reads: delivered.1.life_reads,
         ..reference.1
     };
     (wrong, calls, digest, meters)
