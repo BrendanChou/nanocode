@@ -205,6 +205,10 @@ impl FactLog for RoutedFact {
         })
     }
 
+    fn remembers(&self) -> bool {
+        true
+    }
+
     fn remember(&self, snapshot: Snapshot) {
         let over = self
             .over

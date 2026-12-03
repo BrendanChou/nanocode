@@ -623,6 +623,10 @@ impl FactLog for ChildFact {
         Box::pin(async move { self.on().await?.logs_facts().await })
     }
 
+    fn remembers(&self) -> bool {
+        true
+    }
+
     fn remember(&self, snapshot: Snapshot) {
         let opened = self
             .log

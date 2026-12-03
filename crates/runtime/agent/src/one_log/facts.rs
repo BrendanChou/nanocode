@@ -597,6 +597,10 @@ impl FactLog for Scoped {
         Box::pin(async move { Ok(self.log.log.read(move |fold| fold.logs_facts(&state)).await) })
     }
 
+    fn remembers(&self) -> bool {
+        true
+    }
+
     fn remember(&self, snapshot: Snapshot) {
         self.log.remember(&self.scope, snapshot);
     }

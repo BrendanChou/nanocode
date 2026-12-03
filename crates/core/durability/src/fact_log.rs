@@ -101,6 +101,10 @@ pub trait FactLog: Send + Sync {
         Box::pin(async { Ok(false) })
     }
 
+    fn remembers(&self) -> bool {
+        false
+    }
+
     fn remember(&self, _snapshot: Snapshot) {}
 }
 

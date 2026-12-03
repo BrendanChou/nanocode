@@ -78,7 +78,8 @@ fn serve(mut owner: Owner, mut jobs: mpsc::UnboundedReceiver<Job>) -> impl Futur
         while let Some(job) = jobs.recv().await {
             job(&mut owner).await;
         }
-        if let Some(folded) = owner.folded.take()
+        if owner.log.remembers()
+            && let Some(folded) = owner.folded.take()
             && let Ok(snapshot) = folded.snapshot()
         {
             owner.log.remember(snapshot);

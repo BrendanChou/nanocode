@@ -101,6 +101,10 @@ impl FactLog for Watched {
         self.log.append(after, write)
     }
 
+    fn remembers(&self) -> bool {
+        self.log.remembers()
+    }
+
     fn remember(&self, snapshot: Snapshot) {
         self.log.remember(snapshot);
     }
