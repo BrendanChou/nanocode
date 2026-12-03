@@ -50,7 +50,6 @@ const TOOLS: [Tool; 5] = [
     Tool::Spawn,
 ];
 const CHILD_TOOLS: usize = 4;
-const AHEAD_PPM: u64 = 500_000;
 const ORIGINS: [Origin; 2] = [Origin::Alarm, Origin::Completion];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,7 +211,6 @@ impl TurnMutation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Invariant {
     AdmissionKept,
-    AppendBounded,
     CellCallsForgotten,
     CellExternalOnce,
     CellLost,
@@ -235,7 +233,6 @@ impl Invariant {
     pub const fn name(self) -> &'static str {
         match self {
             Self::AdmissionKept => "admission_kept",
-            Self::AppendBounded => "append_bounded",
             Self::CellCallsForgotten => "cell_calls_forgotten",
             Self::CellExternalOnce => "cell_external_once",
             Self::CellLost => "cell_lost",
@@ -2459,26 +2456,6 @@ pub fn simulate(seed: u64, options: TurnOptions) -> TurnOutcome {
 }
 
 pub fn run_seed(seed: u64, options: TurnOptions) -> TurnOutcome {
-    let ahead =
-        options.policy == PolicyKind::Turnlog && Rng::derive(seed, "turns-ahead").chance(AHEAD_PPM);
-    nanocode_turnlog::sim::release_written_ahead(ahead);
-    let _ = nanocode_turnlog::sim::appended_max();
-    let mut outcome = run_released(seed, options);
-    let appended = nanocode_turnlog::sim::appended_max();
-    nanocode_turnlog::sim::release_written_ahead(false);
-    if ahead && outcome.wrong.is_none() && appended > nanocode_turnlog::APPEND_BYTES_MAX as u64 {
-        outcome.wrong = Some((
-            Invariant::AppendBounded,
-            format!(
-                "a host append wrote {appended} bytes, past the {} one append may hold",
-                nanocode_turnlog::APPEND_BYTES_MAX
-            ),
-        ));
-    }
-    outcome
-}
-
-fn run_released(seed: u64, options: TurnOptions) -> TurnOutcome {
     std::panic::catch_unwind(|| simulate(seed, options)).unwrap_or_else(|panic| {
         let message = panic
             .downcast_ref::<String>()

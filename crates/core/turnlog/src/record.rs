@@ -1,4 +1,4 @@
-use nanocode_durability_core::{Digest, StoreError, StoredFact, Values};
+use nanocode_durability_core::{StoreError, StoredFact, Values};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -34,10 +34,6 @@ pub struct PartBlock {
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     Cancelling,
-    Edited {
-        edit: String,
-        edit_id: String,
-    },
     Finished {
         last: u64,
         outcome: Outcome,
@@ -72,27 +68,10 @@ pub enum Record {
         prompt: Box<RawValue>,
         turn: String,
     },
-    AdmittedBody {
-        blob: Digest,
-        bytes: u64,
-        digest: String,
-        first: u64,
-        hand: Option<String>,
-        metadata: Box<RawValue>,
-        row: u64,
-        rows: u64,
-        turn: String,
-    },
     Armed {
         generation: u64,
         key: String,
         wake: Wake,
-    },
-    Body {
-        bytes: u64,
-        key: String,
-        row: u64,
-        rows: u64,
     },
     Call {
         call_id: String,

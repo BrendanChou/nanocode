@@ -1663,9 +1663,6 @@ fn moved(turn: &mut Turn, status: &Status) {
             turn.prompt = prompt.clone();
             turn.edits.insert(edit_id.clone(), edit.clone());
         }
-        Status::Edited { edit, edit_id } => {
-            turn.edits.insert(edit_id.clone(), edit.clone());
-        }
         Status::Retrying {
             attempts,
             error,

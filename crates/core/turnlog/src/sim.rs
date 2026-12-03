@@ -93,17 +93,9 @@ pub enum Mutation {
     SnapshotCostIgnored,
     ReadRowsHeld,
     PlainsUnshared,
-    AheadInline,
-    AheadUnskipped,
     StaleReadsUnfenced,
     AppendsIntoHoles,
-    AheadLinked,
-    AheadAdmitted,
     ExtendsPastNext,
-    AheadRewritten,
-    AheadLandedEarly,
-    AheadEdited,
-    AheadOrphaned,
     SplitReadsBoundWhole,
     LoadReadsDropped,
     HeldChainsUncounted,
@@ -149,19 +141,12 @@ thread_local! {
     static RUNNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RESPONDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static REFERRING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static AHEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BLOB_RUNS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FACT_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static INTERIOR_PAGES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static FACT_ROWS_WRITTEN: std::cell::RefCell<WrittenRows> = const { std::cell::RefCell::new(BTreeMap::new()) };
     static FACT_ROWS_STRAYED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FACT_ROWS_TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static APPENDED_MAX: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static APPENDS_AHEAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static BODIES_REWRITTEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static ROWS_UNPOINTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static ORPHANS: std::cell::RefCell<BTreeMap<String, BTreeMap<u64, u64>>> = const { std::cell::RefCell::new(BTreeMap::new()) };
-    static ORPHAN_ROWS_SCANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static SEGMENT_ROWS_PAST_END: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FETCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static BLOBS_RESCANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -485,111 +470,6 @@ pub fn release_blob_runs(released: bool) {
     );
 }
 
-pub fn release_written_ahead(released: bool) {
-    AHEAD.set(released);
-    assert_eq!(
-        AHEAD.get(),
-        released,
-        "a seed's thread holds the rows written ahead it released"
-    );
-}
-
-#[must_use]
-pub fn appended_max() -> u64 {
-    APPENDED_MAX.replace(0)
-}
-
-pub fn appends_ahead() -> u64 {
-    APPENDS_AHEAD.get()
-}
-
-pub(crate) fn appended_ahead() {
-    APPENDS_AHEAD.set(APPENDS_AHEAD.get() + 1);
-}
-
-#[must_use]
-pub fn bodies_rewritten() -> u64 {
-    BODIES_REWRITTEN.replace(0)
-}
-
-#[must_use]
-pub fn orphan_rows_scanned() -> u64 {
-    ORPHAN_ROWS_SCANNED.replace(0)
-}
-
-pub fn forget_orphans() {
-    ORPHANS.with_borrow_mut(BTreeMap::clear);
-    ORPHAN_ROWS_SCANNED.set(0);
-    assert!(
-        ORPHANS.with_borrow(BTreeMap::is_empty),
-        "a forgotten log holds no orphaned rows"
-    );
-}
-
-pub(crate) fn orphaned(scope: &str, rows: std::ops::Range<u64>) {
-    assert!(!rows.is_empty(), "an orphaned run holds a row");
-    ORPHANS.with_borrow_mut(|orphans| {
-        let runs = orphans.entry(scope.to_owned()).or_default();
-        let end = runs.entry(rows.start).or_insert(rows.end);
-        *end = (*end).max(rows.end);
-    });
-}
-
-pub(crate) fn unorphaned(scope: &str, from: u64) {
-    ORPHANS.with_borrow_mut(|orphans| {
-        if let Some(runs) = orphans.get_mut(scope) {
-            runs.remove(&from);
-        }
-    });
-}
-
-pub(crate) fn scanned(scope: &str, rows: &[(u64, String)]) {
-    let orphan = ORPHANS.with_borrow(|orphans| {
-        let Some(runs) = orphans.get(scope) else {
-            return 0;
-        };
-        rows.iter()
-            .filter(|(seq, _)| {
-                runs.range(..=*seq)
-                    .next_back()
-                    .is_some_and(|(_, end)| *seq < *end)
-            })
-            .count() as u64
-    });
-    let before = ORPHAN_ROWS_SCANNED.get();
-    ORPHAN_ROWS_SCANNED.set(before + orphan);
-    assert!(
-        ORPHAN_ROWS_SCANNED.get() >= before,
-        "scanned orphan rows add up"
-    );
-}
-
-#[must_use]
-pub fn segment_rows_unpointed() -> u64 {
-    ROWS_UNPOINTED.replace(0)
-}
-
-pub(crate) fn unpointed_rows(rows: u64) {
-    let before = ROWS_UNPOINTED.get();
-    ROWS_UNPOINTED.set(before + rows);
-    assert!(ROWS_UNPOINTED.get() >= before, "unpointed rows add up");
-}
-
-pub(crate) fn body_rewritten() {
-    let before = BODIES_REWRITTEN.get();
-    BODIES_REWRITTEN.set(before + 1);
-    assert!(BODIES_REWRITTEN.get() > before, "a rewritten body counts");
-}
-
-pub(crate) fn appended(bytes: usize) {
-    let bytes = bytes as u64;
-    APPENDED_MAX.set(APPENDED_MAX.get().max(bytes));
-    assert!(
-        APPENDED_MAX.get() >= bytes,
-        "the largest append covers this one"
-    );
-}
-
 pub fn release_response_parts(released: bool) {
     RESPONDING.set(released);
     assert_eq!(
@@ -635,7 +515,6 @@ pub(crate) fn released(layout: crate::Layout) -> bool {
         crate::Layout::ResponseParts => RESPONDING.get(),
         crate::Layout::ModelOutRefs => REFERRING.get(),
         crate::Layout::IndexRuns => RUNNING.get(),
-        crate::Layout::WrittenAhead => AHEAD.get(),
         crate::Layout::FactRows => FACT_ROWS.get(),
         crate::Layout::BlobRuns => BLOB_RUNS.get(),
     }

@@ -1097,14 +1097,6 @@ default_table='
 1 canary_facts_facts_resident canary:20 --scenario facts --mutation facts_resident
 1 canary_facts_blobs_resident canary:20 --scenario facts --mutation blobs_resident
 1 canary_facts_archive_keeps_head canary:16 --scenario facts --mutation archive_keeps_head
-1 canary_facts_ahead_inline canary:8 --scenario facts --mutation ahead_inline
-1 canary_facts_ahead_unskipped canary:20 --scenario facts --mutation ahead_unskipped
-1 canary_facts_ahead_linked canary:8 --scenario facts --mutation ahead_linked
-1 canary_facts_ahead_admitted canary:8 --scenario facts --mutation ahead_admitted
-1 canary_facts_ahead_rewritten canary:8 --scenario facts --mutation ahead_rewritten
-1 canary_facts_ahead_landed_early canary:8 --scenario facts --mutation ahead_landed_early
-1 canary_facts_ahead_edited canary:8 --scenario facts --mutation ahead_edited
-1 canary_facts_ahead_orphaned canary:8 --scenario facts --mutation ahead_orphaned
 1 canary_facts_released_blobs_empty canary:20 --scenario facts --mutation released_blobs_empty
 8 backend_facts pass --scenario backend_facts
 2 backend_facts_twice pass --scenario backend_facts --twice

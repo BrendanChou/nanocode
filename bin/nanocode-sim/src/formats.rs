@@ -1453,12 +1453,10 @@ async fn forged(rng: &mut Rng, stats: &mut FormatsStats) -> Result<(), String> {
 async fn response_parts(rng: &mut Rng, stats: &mut FormatsStats) -> Result<(), String> {
     let released = rng.chance(RESPONDED_PPM);
     log_sim::release_response_parts(released);
-    log_sim::release_written_ahead(released);
     let mut checked = responded(rng, stats, released).await;
     if released && checked.is_ok() {
         checked = forged(rng, stats).await;
     }
-    log_sim::release_written_ahead(false);
     log_sim::release_response_parts(false);
     checked
 }

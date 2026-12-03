@@ -534,7 +534,6 @@ fn fold_status(
         Status::Cancelling => ("cancelling", "", String::new()),
         Status::Interrupted { note } => ("interrupted", "", bounded(note, MAX_TEXT_BYTES)),
         Status::Retrying { error, .. } => ("retrying", "", bounded(error, MAX_TEXT_BYTES)),
-        Status::Edited { edit, .. } => ("edited", "", bounded(edit, MAX_TEXT_BYTES)),
         Status::Replaced { prompt, .. } => ("replaced", "", extract_text(prompt)),
         Status::Finished {
             outcome, result, ..

@@ -63,7 +63,6 @@ fn release(layout: Layout, released: bool) {
         Layout::ResponseParts => log_sim::release_response_parts(released),
         Layout::ModelOutRefs => log_sim::release_model_out_refs(released),
         Layout::IndexRuns => log_sim::release_index_runs(released),
-        Layout::WrittenAhead => log_sim::release_written_ahead(released),
         Layout::BlobRuns => log_sim::release_blob_runs(released),
         Layout::FactRows => log_sim::release_fact_rows(released),
     }
@@ -286,7 +285,7 @@ fn shows(layout: Layout, scoped: &Scoped) -> Result<bool, String> {
                     .iter()
                     .any(|record| matches!(record, Record::Standalone {}))
         }
-        Layout::ResponseParts | Layout::ModelOutRefs | Layout::WrittenAhead => false,
+        Layout::ResponseParts | Layout::ModelOutRefs => false,
     })
 }
 

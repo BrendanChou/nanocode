@@ -14,7 +14,6 @@ const PAGED_BLOBS_RELEASE: Release = Release::First("build-1510879");
 const RESPONSE_PARTS_RELEASE: Release = Release::Unreleased;
 const MODEL_OUT_REFS_RELEASE: Release = Release::Unreleased;
 const INDEX_RUNS_RELEASE: Release = Release::First("build-2296406");
-const WRITTEN_AHEAD_RELEASE: Release = Release::Unreleased;
 const FACT_ROWS_RELEASE: Release = Release::First("build-35273e2");
 const BLOB_RUNS_RELEASE: Release = Release::Unreleased;
 const CHILD_SCOPES_DEFAULT: Written = Written::Unwritten;
@@ -26,7 +25,6 @@ const PAGED_BLOBS_DEFAULT: Written = Written::Unwritten;
 const RESPONSE_PARTS_DEFAULT: Written = Written::Unwritten;
 const MODEL_OUT_REFS_DEFAULT: Written = Written::Unwritten;
 const INDEX_RUNS_DEFAULT: Written = Written::Unwritten;
-const WRITTEN_AHEAD_DEFAULT: Written = Written::Unwritten;
 const FACT_ROWS_DEFAULT: Written = Written::Unwritten;
 const BLOB_RUNS_DEFAULT: Written = Written::Unwritten;
 const NONE_OPTED: u16 = 0;
@@ -55,13 +53,12 @@ pub enum Layout {
     ResponseParts,
     ModelOutRefs,
     IndexRuns,
-    WrittenAhead,
     FactRows,
     BlobRuns,
 }
 
 impl Layout {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 11] = [
         Self::ChildScopes,
         Self::Compacted,
         Self::SegmentEnds,
@@ -71,7 +68,6 @@ impl Layout {
         Self::ResponseParts,
         Self::ModelOutRefs,
         Self::IndexRuns,
-        Self::WrittenAhead,
         Self::FactRows,
         Self::BlobRuns,
     ];
@@ -88,7 +84,6 @@ impl Layout {
             Self::ResponseParts => "response_parts",
             Self::ModelOutRefs => "model_out_refs",
             Self::IndexRuns => "index_runs",
-            Self::WrittenAhead => "written_ahead",
             Self::FactRows => "fact_rows",
             Self::BlobRuns => "blob_runs",
         }
@@ -105,7 +100,6 @@ impl Layout {
             Self::ResponseParts => RESPONSE_PARTS_RELEASE,
             Self::ModelOutRefs => MODEL_OUT_REFS_RELEASE,
             Self::IndexRuns => INDEX_RUNS_RELEASE,
-            Self::WrittenAhead => WRITTEN_AHEAD_RELEASE,
             Self::FactRows => FACT_ROWS_RELEASE,
             Self::BlobRuns => BLOB_RUNS_RELEASE,
         }
@@ -123,7 +117,6 @@ impl Layout {
             Self::ResponseParts => RESPONSE_PARTS_DEFAULT,
             Self::ModelOutRefs => MODEL_OUT_REFS_DEFAULT,
             Self::IndexRuns => INDEX_RUNS_DEFAULT,
-            Self::WrittenAhead => WRITTEN_AHEAD_DEFAULT,
             Self::FactRows => FACT_ROWS_DEFAULT,
             Self::BlobRuns => BLOB_RUNS_DEFAULT,
         }

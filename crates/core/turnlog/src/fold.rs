@@ -1,5 +1,4 @@
 use std::{
-    borrow::Cow,
     cell::Cell,
     collections::{BTreeMap, BTreeSet, HashMap},
     ops::{Bound, Range},
@@ -650,78 +649,6 @@ fn blob_entries(page: u32, value: &str) -> Result<(Vec<Digest>, Vec<u64>), Store
     Ok((digests, seqs))
 }
 pub const UNPINNED_RECOVERY_ROW: u64 = u64::MAX;
-const UNRESOLVED_PROMPT: &str = "null";
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Body {
-    pub(crate) bytes: u64,
-    pub(crate) row: u64,
-    pub(crate) rows: u64,
-}
-
-impl Body {
-    pub(crate) const fn range(self) -> Range<u64> {
-        self.row..self.row + self.rows
-    }
-
-    pub(crate) fn record(self, key: &str) -> Record {
-        Record::Body {
-            bytes: self.bytes,
-            key: key.to_owned(),
-            row: self.row,
-            rows: self.rows,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Prompted {
-    blob: Digest,
-    body: Option<Body>,
-}
-
-pub(crate) fn body_value(
-    digest: &Digest,
-    body: Body,
-    rows: Vec<(u64, String)>,
-) -> Result<Box<RawValue>, StoreError> {
-    let missing = || StoreError::from(FoldError::MissingBlob { digest: *digest });
-    let count = u64::try_from(rows.len()).map_err(|_| missing())?;
-    let mut rows = rows.into_iter();
-    let Some((first, mut joined)) = rows.next() else {
-        return Err(missing());
-    };
-    if first != body.row || count != body.rows {
-        return Err(missing());
-    }
-    for (_, part) in rows {
-        let rest = part.strip_prefix(crate::codec::PART).ok_or_else(missing)?;
-        joined.push_str(rest);
-    }
-    let opened = crate::formats::open(first, &joined)?;
-    if opened.tag != crate::codec::SECTION {
-        return Err(missing());
-    }
-    let plain = crate::codec::unpack(&joined[opened.body..], &[])?;
-    drop(joined);
-    let plain = String::from_utf8(plain)
-        .map_err(|error| invalid(format!("blob rows at {first} are not UTF-8: {error}")))?;
-    let mut records = crate::decode(&plain)?;
-    drop(plain);
-    let key = digest.key();
-    let value = records.drain(..).find_map(|record| match record {
-        Record::Stored { key: held, value } if held == key.as_str() => Some(value),
-        _ => None,
-    });
-    let Some(value) = value else {
-        return Err(missing());
-    };
-    if Digest::of(value.as_bytes()) != *digest || value.len() as u64 != body.bytes {
-        return Err(FoldError::CorruptBlob { digest: *digest }.into());
-    }
-    RawValue::from_string(value.to_string())
-        .map_err(|_| FoldError::CorruptBlob { digest: *digest }.into())
-}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1043,7 +970,6 @@ pub struct Fold {
     segment_ends: BTreeMap<u64, u64>,
     segment_pages: SegmentPages,
     ending: Option<u64>,
-    fact_ending: Option<u64>,
     segments: Vec<Segment>,
     shelved: BTreeMap<u64, Shelf>,
     seq: u64,
@@ -1051,13 +977,7 @@ pub struct Fold {
     released: BTreeMap<String, u64>,
     released_through: u64,
     released_end: u64,
-    bodies: BTreeMap<String, Body>,
-    ahead: BTreeMap<String, Body>,
-    on_hand: BTreeMap<u64, String>,
-    prompted: BTreeMap<String, Prompted>,
     lent: BTreeMap<Digest, Box<RawValue>>,
-    unresolved: BTreeMap<String, Digest>,
-    lowered: BTreeSet<String>,
     retired: BTreeMap<u128, Retired>,
     retired_runs: RetiredRuns,
     retired_prints: Vec<RunPrints>,
@@ -1257,9 +1177,6 @@ impl Fold {
             }
             self.take(record, Some(seq))
         })?;
-        if self.fact_row == seq {
-            self.fact_row = self.ahead_floor(seq);
-        }
         self.seq = seq;
         Ok(())
     }
@@ -4586,22 +4503,7 @@ impl Fold {
         })
     }
 
-    pub(crate) fn seal_facts(&mut self, row: u64, keep: u64, end: Option<u64>) {
-        if let Some(end) = end {
-            assert!(
-                self.fact_row < end,
-                "a sealed fact segment ends past its first row"
-            );
-            assert!(
-                end <= row,
-                "a sealed fact segment ends at or below its head"
-            );
-            let held = *self.segment_ends.entry(self.fact_row).or_insert(end);
-            assert_eq!(
-                held, end,
-                "a fact segment ends where its event segment ends"
-            );
-        }
+    pub(crate) fn seal_facts(&mut self, row: u64, keep: u64) {
         let indexing = std::mem::take(&mut self.indexing);
         if let Some(segment) = self.sealed_fact_segment(keep) {
             if let Some(rows) = self.listed_rows(&indexing, segment, row) {
@@ -4618,7 +4520,6 @@ impl Fold {
             let cut = self.fact_cut(keep);
             for key in self.blob_keys(|seq| seq < cut) {
                 self.stored.remove(&key);
-                self.bodies.remove(&key);
                 self.released.remove(&key);
             }
         }
@@ -4626,7 +4527,7 @@ impl Fold {
             self.released.is_empty(),
             "a snapshot seals every released blob"
         );
-        self.fact_row = self.ahead_floor(row);
+        self.fact_row = row;
         self.folded_through = self.next_fact() - 1;
     }
 
@@ -4681,48 +4582,8 @@ impl Fold {
 
     fn pending_fact_rows(&self, keep: u64) -> Option<(u64, &[FactRow])> {
         let segment = self.sealed_fact_segment(keep)?;
-        self.listed_rows(
-            &self.indexing,
-            segment,
-            self.fact_ending.unwrap_or(self.seq + 1),
-        )
-        .map(|rows| (segment.row, rows))
-    }
-
-    fn ahead_floor(&self, head: u64) -> u64 {
-        let floor = if crate::sim::mutated(crate::sim::Mutation::AheadLandedEarly) {
-            self.bodies
-                .values()
-                .map(|body| body.row)
-                .fold(head, u64::min)
-        } else {
-            let starts = self
-                .bodies
-                .values()
-                .map(|body| (body.row + body.rows, body.row))
-                .collect::<BTreeMap<_, _>>();
-            let mut floor = head;
-            for _ in 0..starts.len() {
-                let Some(start) = starts.get(&floor) else {
-                    break;
-                };
-                floor = *start;
-            }
-            floor
-        };
-        assert!(floor <= head, "a fact segment starts at or below its head");
-        let pointed = self
-            .bodies
-            .values()
-            .filter(|body| body.row >= floor && body.row < head)
-            .map(|body| body.rows.min(head - body.row))
-            .sum::<u64>();
-        assert!(
-            pointed <= head - floor,
-            "bodies below a head do not overlap"
-        );
-        crate::sim::unpointed_rows(head - floor - pointed);
-        floor
+        self.listed_rows(&self.indexing, segment, self.seq + 1)
+            .map(|rows| (segment.row, rows))
     }
 
     fn blob_keys(&self, sealed: impl Fn(u64) -> bool) -> Vec<String> {
@@ -4802,30 +4663,13 @@ impl Fold {
         self.ending = end;
     }
 
-    pub(crate) const fn ending_facts(&mut self, end: Option<u64>) {
-        self.fact_ending = end;
-    }
-
     fn recorded_ends(&self) -> Vec<(u64, u64)> {
-        let facts = self
-            .fact_ending
-            .filter(|_| self.fact_row != self.segment_row)
-            .map(|end| (self.fact_row, end));
-        let pending = self
-            .ending
-            .map(|end| (self.segment_row, end))
-            .into_iter()
-            .chain(facts)
-            .collect::<Vec<_>>();
-        assert!(
-            facts.is_none_or(|(row, end)| row < end),
-            "a pending fact segment end follows its first row"
-        );
+        let pending = self.ending.map(|end| (self.segment_row, end));
         self.segment_ends
             .range(self.first_segment_row()..)
             .map(|(row, end)| (*row, *end))
-            .filter(|(row, _)| pending.iter().all(|(sealing, _)| row != sealing))
-            .chain(pending.iter().copied())
+            .filter(|(row, _)| pending.is_none_or(|(sealing, _)| *row != sealing))
+            .chain(pending)
             .collect()
     }
 
@@ -5019,55 +4863,8 @@ impl Fold {
         self.released_through = self.next_fact() - 1;
     }
 
-    pub(crate) fn blob_body(&self, digest: &Digest) -> Option<Body> {
-        self.bodies.get(digest.key().as_str()).copied()
-    }
-
-    pub(crate) fn body_ranges(&self) -> Vec<Range<u64>> {
-        self.bodies
-            .values()
-            .copied()
-            .chain(self.prompted.values().filter_map(|prompted| prompted.body))
-            .map(Body::range)
-            .collect()
-    }
-
-    pub(crate) fn point_ahead(&mut self, pointers: BTreeMap<String, Body>) {
-        assert!(
-            pointers.keys().all(|key| self.stored.contains_key(key)),
-            "a blob written ahead is resident until its commit lands"
-        );
-        self.ahead = pointers;
-    }
-
-    pub(crate) fn ahead_body(&self, key: &str) -> Option<Body> {
-        self.ahead.get(key).copied()
-    }
-
-    pub(crate) fn land_ahead(&mut self) -> BTreeMap<String, Body> {
-        let landed = std::mem::take(&mut self.ahead);
-        for (key, body) in &landed {
-            let removed = self.stored.remove(key);
-            assert!(removed.is_some(), "a blob written ahead was resident");
-            self.bodies.insert(key.clone(), *body);
-        }
-        for prompted in self.prompted.values_mut() {
-            if prompted.body.is_none() {
-                prompted.body = landed.get(prompted.blob.key().as_str()).copied();
-            }
-        }
-        assert!(
-            self.ahead.is_empty(),
-            "landed rows leave no pointer pending"
-        );
-        landed
-    }
-
     pub(crate) fn lend(&mut self, digest: Digest, json: Box<RawValue>) {
-        assert!(
-            self.blob_body(&digest).is_some() || self.blob_released(&digest),
-            "a lent blob has a body written ahead or was released"
-        );
+        assert!(self.blob_released(&digest), "a lent blob was released");
         assert_eq!(
             Digest::of(json.get().as_bytes()),
             digest,
@@ -5084,15 +4881,6 @@ impl Fold {
         );
     }
 
-    pub(crate) fn hand(&mut self, rows: BTreeMap<u64, String>) {
-        assert!(self.on_hand.is_empty(), "a fold holds one batch of rows");
-        self.on_hand = rows;
-    }
-
-    pub(crate) fn unhand(&mut self) -> BTreeMap<u64, String> {
-        std::mem::take(&mut self.on_hand)
-    }
-
     #[must_use]
     pub fn unowned_stored(&self) -> usize {
         self.stored.keys().filter(|key| !key.contains('\n')).count()
@@ -5106,19 +4894,13 @@ impl Fold {
                 .stored
                 .keys()
                 .filter(|key| !key.contains('\n'))
-                .chain(self.bodies.keys())
-                .chain(self.ahead.keys())
                 .cloned()
                 .collect();
         }
         let cut = self.fact_cut(keep_fact);
         self.blob_keys(|seq| seq >= cut)
             .into_iter()
-            .filter(|key| {
-                self.stored.contains_key(key)
-                    || self.bodies.contains_key(key)
-                    || self.ahead.contains_key(key)
-            })
+            .filter(|key| self.stored.contains_key(key))
             .collect()
     }
 
@@ -5377,15 +5159,9 @@ impl Fold {
         let models = &mut self.models;
         let responses = &mut self.responses;
         let streaming = &mut self.streaming;
-        let prompted = &mut self.prompted;
-        let unresolved = &mut self.unresolved;
-        let lowered = &mut self.lowered;
         self.turns.retain(|turn| {
             let gone = drop(turn);
             if gone {
-                prompted.remove(&turn.id);
-                unresolved.remove(&turn.id);
-                lowered.remove(&turn.id);
                 models.remove(&turn.id);
                 responses.remove(&turn.id);
                 streaming.retain(|_, open| open.turn != turn.id);
@@ -5883,29 +5659,21 @@ impl Fold {
             .flatten()
     }
 
-    fn value<'a>(&'a self, value: &'a Value) -> Result<Cow<'a, RawValue>, StoreError> {
+    fn value<'a>(&'a self, value: &'a Value) -> Result<&'a RawValue, StoreError> {
         match value {
-            Value::Inline(json) => Ok(Cow::Borrowed(json)),
+            Value::Inline(json) => Ok(json),
             Value::Blob(blob) => {
                 let digest = self
                     .values
                     .digest(*blob)
                     .ok_or_else(|| invalid(format!("blob {} was never interned", blob.index())))?;
-                match (self.blob(digest), self.blob_body(digest)) {
-                    (Err(FoldError::MissingBlob { .. }), _)
+                match self.blob(digest) {
+                    Err(FoldError::MissingBlob { .. })
                         if let Some(json) = self.lent.get(digest) =>
                     {
-                        Ok(Cow::Borrowed(&**json))
+                        Ok(&**json)
                     }
-                    (Err(FoldError::MissingBlob { .. }), Some(body)) => {
-                        let rows = self
-                            .on_hand
-                            .range(body.range())
-                            .map(|(seq, row)| (*seq, row.clone()))
-                            .collect::<Vec<_>>();
-                        body_value(digest, body, rows).map(Cow::Owned)
-                    }
-                    (found, _) => found.map(Cow::Borrowed).map_err(StoreError::from),
+                    found => found.map_err(StoreError::from),
                 }
             }
         }
@@ -5990,98 +5758,15 @@ impl Fold {
             }
             self.drop_turns(|old| old.id == turn);
         }
-        assert!(
-            !self.prompted.contains_key(&turn),
-            "a turn admitted afresh points at no prompt body yet"
-        );
         self.retired.remove(&tag(&turn));
         self.index.insert(turn, self.turns.len());
         self.turns.push(admitted);
         Ok(())
     }
 
-    fn held_prompt(&self, blob: Digest, body: Body) -> Result<Option<Box<RawValue>>, StoreError> {
-        let held = self
-            .on_hand
-            .range(body.range())
-            .map(|(seq, row)| (*seq, row.clone()))
-            .collect::<Vec<_>>();
-        if held.len() as u64 != body.rows {
-            return Ok(None);
-        }
-        body_value(&blob, body, held).map(Some)
-    }
-
-    pub(crate) fn unresolved_prompts(&self) -> BTreeMap<Digest, Body> {
-        self.unresolved
-            .iter()
-            .filter_map(|(turn, blob)| {
-                let body = self.prompted.get(turn).and_then(|prompted| prompted.body)?;
-                Some((*blob, body))
-            })
-            .collect()
-    }
-
-    pub(crate) fn resolve_prompts(
-        &mut self,
-        found: &BTreeMap<Digest, Box<RawValue>>,
-    ) -> Result<(), StoreError> {
-        for (turn, blob) in std::mem::take(&mut self.unresolved) {
-            let prompt = found
-                .get(&blob)
-                .ok_or(FoldError::MissingBlob { digest: blob })?;
-            let lowered = self.lowered.remove(&turn);
-            let Some(held) = self.turn_mut(&turn) else {
-                continue;
-            };
-            let digest = input_digest(prompt, held.hand.as_deref());
-            if lowered {
-                held.digest = digest;
-            } else if digest != held.digest {
-                return Err(FoldError::CorruptBlob { digest: blob }.into());
-            }
-            held.prompt.clone_from(prompt);
-        }
-        assert!(self.unresolved.is_empty(), "every prompt body resolves");
-        self.lowered.clear();
-        Ok(())
-    }
-
-    fn prompt_body(&self, turn: &str) -> Option<(Digest, Body)> {
-        if crate::sim::mutated(crate::sim::Mutation::AheadAdmitted) {
-            return None;
-        }
-        let prompted = self.prompted.get(turn)?;
-        let key = prompted.blob.key();
-        let body = prompted
-            .body
-            .or_else(|| self.ahead.get(key.as_str()).copied())?;
-        Some((prompted.blob, body))
-    }
-
-    fn deferred_prompt(&self, input: &Input<Value>) -> Option<Digest> {
-        let (InputKind::Prompt | InputKind::Edit { .. }, Value::Blob(blob)) =
-            (&input.kind, &input.value)
-        else {
-            return None;
-        };
-        let digest = *self.values.digest(*blob)?;
-        let body = self.blob_body(&digest)?;
-        let held = self.blob_resident(&digest)
-            || self.lent.contains_key(&digest)
-            || self.on_hand.range(body.range()).count() as u64 == body.rows;
-        (!held).then_some(digest)
-    }
-
     fn lower_input(&mut self, seq: u64, input: &Input<Value>) -> Result<(), StoreError> {
-        let deferred = self.deferred_prompt(input);
-        let prompt = match deferred {
-            Some(_) => RawValue::from_string(UNRESOLVED_PROMPT.to_owned()).map_err(|error| {
-                invalid(format!("an unresolved prompt does not encode: {error}"))
-            })?,
-            None => self.value(&input.value)?.into_owned(),
-        };
-        let metadata = self.value(&input.metadata)?.into_owned();
+        let prompt = self.value(&input.value)?.to_owned();
+        let metadata = self.value(&input.metadata)?.to_owned();
         let record = match &input.kind {
             InputKind::Prompt => Record::Admitted {
                 digest: input_digest(&prompt, input.hand.as_deref()),
@@ -6107,43 +5792,7 @@ impl Fold {
                 return Ok(());
             }
         };
-        self.fold_in(&record, None)?;
-        self.prompted_by(input, deferred);
-        Ok(())
-    }
-
-    fn prompted_by(&mut self, input: &Input<Value>, deferred: Option<Digest>) {
-        let edit = matches!(input.kind, InputKind::Edit { .. });
-        if let Some(blob) = deferred {
-            self.unresolved.insert(input.turn.clone(), blob);
-            self.lowered.insert(input.turn.clone());
-        } else if edit {
-            self.unresolved.remove(&input.turn);
-            self.lowered.remove(&input.turn);
-        }
-        let blob = match &input.value {
-            Value::Blob(blob) => self.values.digest(*blob).copied(),
-            Value::Inline(_) => None,
-        };
-        match blob {
-            Some(blob) => {
-                let body = self.blob_body(&blob);
-                self.prompted
-                    .insert(input.turn.clone(), Prompted { blob, body });
-            }
-            None if edit => {
-                self.prompted.remove(&input.turn);
-            }
-            None => {}
-        }
-        assert!(
-            deferred.is_none() || self.prompted.contains_key(&input.turn),
-            "a deferred prompt names the blob it waits on"
-        );
-        assert!(
-            !edit || blob.is_some() == self.prompted.contains_key(&input.turn),
-            "an edited turn points at its new prompt's blob or at none"
-        );
+        self.fold_in(&record, None)
     }
 
     #[must_use]
@@ -6215,15 +5864,7 @@ impl Fold {
                             Value::Blob(blob) => self.values.digest(*blob).map_or(0, |digest| {
                                 let key = digest.key();
                                 self.stored.get(key.as_str()).map_or_else(
-                                    || {
-                                        self.released.get(key.as_str()).copied().unwrap_or_else(
-                                            || {
-                                                self.bodies
-                                                    .get(key.as_str())
-                                                    .map_or(0, |body| body.bytes)
-                                            },
-                                        )
-                                    },
+                                    || self.released.get(key.as_str()).copied().unwrap_or(0),
                                     |json| json.len() as u64,
                                 )
                             }),
@@ -6292,59 +5933,6 @@ impl Fold {
                 prompt: prompt.clone(),
                 recovered: None,
             })?,
-            Record::AdmittedBody {
-                blob,
-                bytes,
-                digest,
-                first,
-                hand,
-                metadata,
-                row,
-                rows,
-                turn,
-            } => {
-                if *rows == 0 {
-                    return Err(invalid(format!(
-                        "the prompt of turn {turn} points at no rows"
-                    )));
-                }
-                let body = Body {
-                    bytes: *bytes,
-                    row: *row,
-                    rows: *rows,
-                };
-                let held = self.held_prompt(*blob, body)?;
-                let unresolved = held.is_none();
-                let prompt = match held {
-                    Some(prompt) => prompt,
-                    None => {
-                        RawValue::from_string(UNRESOLVED_PROMPT.to_owned()).map_err(|error| {
-                            invalid(format!("an unresolved prompt does not encode: {error}"))
-                        })?
-                    }
-                };
-                self.admit(Turn {
-                    digest: digest.clone(),
-                    edits: BTreeMap::new(),
-                    first: *first,
-                    hand: hand.clone(),
-                    id: turn.clone(),
-                    metadata: metadata.clone(),
-                    phase: Phase::Queued { retry: None },
-                    prompt,
-                    recovered: None,
-                })?;
-                if unresolved {
-                    self.unresolved.insert(turn.clone(), *blob);
-                }
-                self.prompted.insert(
-                    turn.clone(),
-                    Prompted {
-                        blob: *blob,
-                        body: Some(body),
-                    },
-                );
-            }
             Record::Fact { fact, seq, state } => {
                 let next = self.next_fact();
                 if *seq != next {
@@ -6860,25 +6448,6 @@ impl Fold {
                 self.dead.remove(key);
                 self.stored.insert(key.clone(), value.clone());
             }
-            Record::Body {
-                bytes,
-                key,
-                row,
-                rows,
-            } => {
-                if *rows == 0 {
-                    return Err(invalid(format!("blob {key} points at no rows")));
-                }
-                self.stored.remove(key);
-                self.bodies.insert(
-                    key.clone(),
-                    Body {
-                        bytes: *bytes,
-                        row: *row,
-                        rows: *rows,
-                    },
-                );
-            }
         }
         Ok(())
     }
@@ -6926,9 +6495,6 @@ impl Fold {
             } => {
                 turn.digest.clone_from(digest);
                 turn.prompt = prompt.clone();
-                turn.edits.insert(edit_id.clone(), edit.clone());
-            }
-            Status::Edited { edit, edit_id } => {
                 turn.edits.insert(edit_id.clone(), edit.clone());
             }
             Status::Retrying {
@@ -7131,47 +6697,24 @@ impl Fold {
             })?;
         }
         for turn in &self.turns {
-            let pointed = self.prompt_body(&turn.id);
-            take(match pointed {
-                Some((blob, body)) => Record::AdmittedBody {
-                    blob,
-                    bytes: body.bytes,
-                    digest: turn.digest.clone(),
-                    first: turn.first,
-                    hand: turn.hand.clone(),
-                    metadata: turn.metadata.clone(),
-                    row: body.row,
-                    rows: body.rows,
-                    turn: turn.id.clone(),
-                },
-                None => Record::Admitted {
-                    digest: turn.digest.clone(),
-                    first: turn.first,
-                    hand: turn.hand.clone(),
-                    metadata: turn.metadata.clone(),
-                    prompt: turn.prompt.clone(),
-                    turn: turn.id.clone(),
-                },
+            take(Record::Admitted {
+                digest: turn.digest.clone(),
+                first: turn.first,
+                hand: turn.hand.clone(),
+                metadata: turn.metadata.clone(),
+                prompt: turn.prompt.clone(),
+                turn: turn.id.clone(),
             })?;
             let status = |status| Record::Status {
                 status,
                 turn: turn.id.clone(),
             };
-            let inline =
-                pointed.is_none() || crate::sim::mutated(crate::sim::Mutation::AheadEdited);
             for (edit_id, edit) in &turn.edits {
-                take(status(if inline {
-                    Status::Replaced {
-                        digest: turn.digest.clone(),
-                        edit: edit.clone(),
-                        edit_id: edit_id.clone(),
-                        prompt: turn.prompt.clone(),
-                    }
-                } else {
-                    Status::Edited {
-                        edit: edit.clone(),
-                        edit_id: edit_id.clone(),
-                    }
+                take(status(Status::Replaced {
+                    digest: turn.digest.clone(),
+                    edit: edit.clone(),
+                    edit_id: edit_id.clone(),
+                    prompt: turn.prompt.clone(),
                 }))?;
             }
             match &turn.phase {
@@ -7282,9 +6825,7 @@ impl Fold {
         }
         self.wakes.records(&mut take)?;
         for key in &resident_blobs {
-            if let Some(body) = self.ahead.get(key).or_else(|| self.bodies.get(key)) {
-                take(body.record(key))?;
-            } else if let Some(value) = self.stored.get(key) {
+            if let Some(value) = self.stored.get(key) {
                 take(Record::Stored {
                     key: key.clone(),
                     value: value.clone(),
