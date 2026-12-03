@@ -7,7 +7,8 @@ use nanocode_agent_core::{
 use nanocode_durability::{
     AdmittedTurn, Advanced, Checkpoint, CheckpointFormat, EncodedPayload, Error, FormatFuture,
     Hydrated, PayloadReader, Previous, RenderCheckpoint, Result, SeedFact, Sequence, SessionRecord,
-    load_sequence, load_sequence_from, load_sequence_payloads, sequence_references_from,
+    UnfinishedFacts, UnfinishedTurn, load_sequence, load_sequence_from, load_sequence_payloads,
+    sequence_references_from,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -894,6 +895,126 @@ pub(super) async fn hydrate_output(reader: PayloadReader<'_>, mut output: Value)
     Ok(output)
 }
 
+const MODEL_CALL: &str = "model_call";
+const TOOL_CALL: &str = "tool";
+
+fn based(checkpoint: &Value) -> Result<Vec<crate::Message>> {
+    let checkpoint = serde_json::value::to_raw_value(checkpoint).map_err(Error::InvalidPayload)?;
+    super::ClaudeFold::based(&checkpoint).map_err(|error| {
+        Error::InvalidState(format!("a Claude checkpoint holds no messages: {error}"))
+    })
+}
+
+fn same(left: &crate::Message, right: &crate::Message) -> Result<bool> {
+    Ok(serde_json::to_value(left).map_err(Error::InvalidPayload)?
+        == serde_json::to_value(right).map_err(Error::InvalidPayload)?)
+}
+
+async fn unfinished_facts(
+    reader: PayloadReader<'_>,
+    checkpoint: Option<&Value>,
+    snapshot: &Value,
+    unfinished: &UnfinishedTurn,
+) -> Result<Option<Vec<SeedFact>>> {
+    use nanocode_durability::facts::{BlockRef, Fact, Intent, IntentTarget, ModelOut};
+    let invalid = |what: &str| Error::InvalidState(format!("a Claude unfinished turn: {what}"));
+    let turn = &unfinished.turn;
+    let (models, calls): (Vec<_>, Vec<_>) = unfinished
+        .steps
+        .iter()
+        .partition(|step| step.kind == MODEL_CALL);
+    let [model] = models.as_slice() else {
+        return Ok(None);
+    };
+    if calls
+        .iter()
+        .any(|call| call.kind != TOOL_CALL || call.output.is_some())
+    {
+        return Ok(None);
+    }
+    let Some(output) = &model.output else {
+        return Ok(None);
+    };
+    let settled = checkpoint.map(based).transpose()?.unwrap_or_default();
+    let inflight = based(snapshot)?;
+    if inflight.len() <= settled.len() {
+        return Ok(None);
+    }
+    for (left, right) in settled.iter().zip(&inflight) {
+        if !same(left, right)? {
+            return Ok(None);
+        }
+    }
+    let tail = &inflight[settled.len()..];
+    let prompt: nanocode_agent_core::input::Prompt =
+        serde_json::from_value(unfinished.prompt.clone()).map_err(Error::InvalidPayload)?;
+    let queued = crate::prompt::messages(&prompt).map_err(|error| invalid(&error.to_string()))?;
+    let ([queued], [user, between @ ..]) = (queued.as_slice(), tail) else {
+        return Ok(None);
+    };
+    let admitted = if same(queued, user)? {
+        super::ClaudeDecision::Admitted { input: 0 }
+    } else {
+        let Some(at) = (0..user.content.len()).find(|at| {
+            user.content[*at..]
+                .iter()
+                .zip(&queued.content)
+                .filter(|(left, right)| left == right)
+                .count()
+                == queued.content.len()
+        }) else {
+            return Ok(None);
+        };
+        super::ClaudeDecision::Admit {
+            input: 0,
+            before: user.content[..at].to_vec(),
+            after: user.content[at + queued.content.len()..].to_vec(),
+        }
+    };
+    let mut facts = vec![seed(turn, admitted)?];
+    for message in between {
+        if message.role != crate::Role::System {
+            return Ok(None);
+        }
+        facts.push(seed(turn, super::ClaudeDecision::Message(message.clone()))?);
+    }
+    let mut response = hydrate_receipt(reader, output.clone()).await?;
+    object(&mut response, "")?.remove("usage");
+    let content = response["content"]
+        .as_array()
+        .ok_or_else(|| invalid("its model call holds no content"))?;
+    let model_out = unfinished.first + facts.len() as u64;
+    let mut intents = Vec::with_capacity(calls.len());
+    for call in calls {
+        let id = call.input["id"]
+            .as_str()
+            .ok_or_else(|| invalid("a call has no id"))?;
+        let block = content
+            .iter()
+            .position(|block| block["type"] == "tool_use" && block["id"].as_str() == Some(id))
+            .ok_or_else(|| invalid("a call is not in its model output"))?;
+        intents.push(Fact::Intent(Intent {
+            turn: Some(turn.clone()),
+            call_id: id.to_owned(),
+            tool: call.input["name"]
+                .as_str()
+                .ok_or_else(|| invalid("a call has no name"))?
+                .to_owned(),
+            target: IntentTarget::ToolUse(BlockRef {
+                model_out,
+                block: u32::try_from(block).map_err(|error| invalid(&error.to_string()))?,
+            }),
+        }));
+    }
+    facts.push(Fact::ModelOut(ModelOut {
+        turn: turn.clone(),
+        response: serde_json::value::to_raw_value(&response).map_err(Error::InvalidPayload)?,
+        content: None,
+    }));
+    facts.extend(intents);
+    Ok(Some(facts))
+}
+
 fn seed(turn: &str, decision: super::ClaudeDecision) -> Result<SeedFact> {
     let fact = super::facts::decided(true, turn, decision)
         .map_err(|error| Error::InvalidState(format!("a Claude seed fact: {error}")))?;
@@ -1102,6 +1223,31 @@ impl CheckpointFormat for ClaudeCheckpointFormat {
             .map(|decision| seed(turn, decision))
             .collect::<Result<Vec<_>>>()
             .map(Some)
+    }
+
+    fn unfinished_facts<'a>(
+        &'a self,
+        reader: PayloadReader<'a>,
+        checkpoint: Option<&'a Value>,
+        unfinished: &'a UnfinishedTurn,
+    ) -> FormatFuture<'a, Result<Option<UnfinishedFacts>>> {
+        Box::pin(async move {
+            let turn = match unfinished.continuation.clone() {
+                None => unfinished.steps.is_empty().then(Vec::new),
+                Some(continuation) => {
+                    match self.hydrate_continuation(reader, continuation).await? {
+                        Some(snapshot) => {
+                            unfinished_facts(reader, checkpoint, &snapshot, unfinished).await?
+                        }
+                        None => None,
+                    }
+                }
+            };
+            Ok(turn.map(|turn| UnfinishedFacts {
+                settled: Vec::new(),
+                turn,
+            }))
+        })
     }
 
     fn thinking_typed(

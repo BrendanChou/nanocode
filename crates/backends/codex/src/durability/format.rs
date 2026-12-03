@@ -7,6 +7,7 @@ use nanocode_agent_core::{
 use nanocode_durability::{
     AdmittedTurn, Advanced, Checkpoint, CheckpointFormat, EncodedPayload, Error, FormatFuture,
     Hydrated, PayloadReader, Previous, RenderCheckpoint, Result, SeedFact, SessionRecord,
+    UnfinishedFacts, UnfinishedTurn,
 };
 use nanocode_durability::facts::DurableFold as _;
 use serde::Deserialize as _;
@@ -153,6 +154,22 @@ impl CheckpointFormat for CodexCheckpointFormat {
             .map(Some)
     }
 
+    fn unfinished_facts<'a>(
+        &'a self,
+        reader: PayloadReader<'a>,
+        checkpoint: Option<&'a Value>,
+        unfinished: &'a UnfinishedTurn,
+    ) -> FormatFuture<'a, Result<Option<UnfinishedFacts>>> {
+        Box::pin(async move {
+            Ok(unfinished_facts(reader, checkpoint, unfinished)
+                .await?
+                .map(|turn| UnfinishedFacts {
+                    settled: Vec::new(),
+                    turn,
+                }))
+        })
+    }
+
     fn transcript(&self, checkpoint: &Value, _turns: &[AdmittedTurn<'_>]) -> Vec<TranscriptItem> {
         let mut items = Vec::new();
         for item in checkpoint["history"].as_array().into_iter().flatten() {
@@ -239,6 +256,110 @@ fn transcript_item(item: &Value, items: &mut Vec<TranscriptItem>) {
         }
         _ => {}
     }
+}
+
+const MODEL_CALL: &str = "model_call";
+const COMPACTION: &str = "compaction";
+const TOOL_CALL: &str = "tool_call";
+
+async fn unfinished_facts(
+    reader: PayloadReader<'_>,
+    checkpoint: Option<&Value>,
+    unfinished: &UnfinishedTurn,
+) -> Result<Option<Vec<SeedFact>>> {
+    use nanocode_durability::facts::{BlockRef, Fact, Intent, IntentTarget, ModelOut};
+    let invalid = |what: &str| Error::InvalidState(format!("a Codex unfinished turn: {what}"));
+    let turn = &unfinished.turn;
+    let (models, calls): (Vec<_>, Vec<_>) = unfinished
+        .steps
+        .iter()
+        .partition(|step| step.kind == MODEL_CALL);
+    let held = checkpoint
+        .and_then(|checkpoint| checkpoint["history"].as_array())
+        .map_or(&[][..], Vec::as_slice);
+    let settled = held.len();
+    let from = u32::try_from(settled).map_err(|error| invalid(&error.to_string()))?;
+    let Some(continuation) = unfinished.continuation.clone() else {
+        let compacted = held.last().is_some_and(|item| item["type"] == COMPACTION);
+        return Ok((unfinished.steps.is_empty() && !compacted).then(Vec::new));
+    };
+    let [model] = models.as_slice() else {
+        return Ok(None);
+    };
+    if calls
+        .iter()
+        .any(|call| call.kind != TOOL_CALL || call.output.is_some())
+    {
+        return Ok(None);
+    }
+    let Some(output) = &model.output else {
+        return Ok(None);
+    };
+    let history: Vec<crate::client::responses::ResponseItem> =
+        context::continuation_history(reader, continuation)
+            .await?
+            .into_iter()
+            .map(serde_json::from_value)
+            .collect::<std::result::Result<_, _>>()
+            .map_err(Error::InvalidPayload)?;
+    if !matches!(
+        history.last(),
+        Some(crate::client::responses::ResponseItem::Message {
+            role: crate::client::responses::MessageRole::User,
+            ..
+        })
+    ) {
+        return Ok(None);
+    }
+    let receipt: Value = serde_json::from_str(
+        &context::restore_receipt(
+            reader,
+            serde_json::to_string(output).map_err(Error::InvalidPayload)?,
+        )
+        .await?,
+    )
+    .map_err(Error::InvalidPayload)?;
+    let response = &receipt["response"];
+    let items = response["output_items"]
+        .as_array()
+        .ok_or_else(|| invalid("its model call holds no output"))?;
+    let raw = |value: &Value| serde_json::value::to_raw_value(value).map_err(Error::InvalidPayload);
+    let mut facts = vec![seed(
+        turn,
+        crate::durability::CodexDecision::Splice {
+            from: 0,
+            to: from + 1,
+            items: history,
+        },
+    )?];
+    let model_out = unfinished.first + facts.len() as u64;
+    facts.push(Fact::ModelOut(ModelOut {
+        turn: turn.clone(),
+        response: raw(&serde_json::json!({"id": response["id"], "output": items}))?,
+        content: None,
+    }));
+    for call in calls {
+        let call_id = call.input["call_id"]
+            .as_str()
+            .ok_or_else(|| invalid("a call has no id"))?;
+        let block = items
+            .iter()
+            .position(|item| item["call_id"].as_str() == Some(call_id))
+            .ok_or_else(|| invalid("a call is not in its model output"))?;
+        let name = call.input["name"]
+            .as_str()
+            .ok_or_else(|| invalid("a call has no name"))?;
+        facts.push(Fact::Intent(Intent {
+            turn: Some(turn.clone()),
+            call_id: call_id.to_owned(),
+            tool: crate::client::tower::qualified_tool_name(name, call.input["namespace"].as_str()),
+            target: IntentTarget::ToolUse(BlockRef {
+                model_out,
+                block: u32::try_from(block).map_err(|error| invalid(&error.to_string()))?,
+            }),
+        }));
+    }
+    Ok(Some(facts))
 }
 
 async fn hydrate(

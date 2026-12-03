@@ -606,6 +606,24 @@ impl ClaudeFold {
             .find_map(|message| message.content.iter().find(answered))
     }
 
+    pub(crate) fn based(checkpoint: &RawValue) -> Result<Vec<Message>, FoldError> {
+        let mut fold = Self::default();
+        fold.base(
+            0,
+            &Base {
+                state: String::new(),
+                revision: 0,
+                checkpoint,
+            },
+        )?;
+        Ok(fold
+            .messages
+            .iter()
+            .filter_map(Kept::message)
+            .cloned()
+            .collect())
+    }
+
     pub(crate) fn seeded(checkpoint: &RawValue) -> Result<Vec<ClaudeDecision>, FoldError> {
         let mut fold = Self::default();
         fold.base(

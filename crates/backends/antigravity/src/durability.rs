@@ -242,6 +242,23 @@ impl CheckpointFormat for AntigravityCheckpointFormat {
         transcript_items(&contents(checkpoint))
     }
 
+    fn unfinished_facts<'a>(
+        &'a self,
+        reader: PayloadReader<'a>,
+        checkpoint: Option<&'a Value>,
+        unfinished: &'a nanocode_durability::UnfinishedTurn,
+    ) -> FormatFuture<'a, Result<Option<nanocode_durability::UnfinishedFacts>>> {
+        Box::pin(async move {
+            let Some(continuation) = unfinished.continuation.clone() else {
+                return Ok(None);
+            };
+            let Some(snapshot) = self.hydrate_continuation(reader, continuation).await? else {
+                return Ok(None);
+            };
+            unfinished_facts(checkpoint, &snapshot, unfinished)
+        })
+    }
+
     fn seed_facts(
         &self,
         turn: &str,
@@ -253,29 +270,12 @@ impl CheckpointFormat for AntigravityCheckpointFormat {
         let seed = crate::fold::AntigravityFold::seeded(&checkpoint).map_err(|error| {
             Error::InvalidState(format!("an antigravity checkpoint seeds no facts: {error}"))
         })?;
-        let decided = |decision: AntigravityDecision| -> Result<SeedFact> {
-            let fact = crate::record::decided_by(true, turn, decision).map_err(|error| {
-                Error::InvalidState(format!("an antigravity seed fact: {error}"))
-            })?;
-            fact.try_map(
-                |value| Ok(value.clone()),
-                |decision| serde_json::value::to_raw_value(decision).map_err(Error::InvalidPayload),
-            )
-        };
+        let decided = |decision| decided(turn, decision);
         let mut facts = Vec::new();
         if let Some((model, thinking)) = seed.settings {
             facts.push(decided(AntigravityDecision::Settings { model, thinking })?);
         }
-        let counted = seed
-            .counters
-            .filter(|counters| {
-                counters.executions > 0
-                    && !crate::sim::mutated(crate::sim::Mutation::MigrateCountersDropped)
-            })
-            .map(|mut counters| {
-                counters.executions -= 1;
-                counters
-            });
+        let counted = seed.counters.and_then(counted);
         if let Some(counters) = counted {
             let reply = crate::fold::Reply {
                 call: 0,
@@ -305,6 +305,151 @@ impl CheckpointFormat for AntigravityCheckpointFormat {
         );
         Ok(Some(facts))
     }
+}
+
+fn decided(turn: &str, decision: AntigravityDecision) -> Result<SeedFact> {
+    let fact = crate::record::decided_by(true, turn, decision)
+        .map_err(|error| Error::InvalidState(format!("an antigravity seed fact: {error}")))?;
+    fact.try_map(
+        |value| Ok(value.clone()),
+        |decision| serde_json::value::to_raw_value(decision).map_err(Error::InvalidPayload),
+    )
+}
+
+fn based(checkpoint: &Value) -> Result<crate::fold::Seed> {
+    let checkpoint = serde_json::value::to_raw_value(checkpoint).map_err(Error::InvalidPayload)?;
+    crate::fold::AntigravityFold::seeded(&checkpoint).map_err(|error| {
+        Error::InvalidState(format!(
+            "an antigravity checkpoint holds no contents: {error}"
+        ))
+    })
+}
+
+fn unfinished_facts(
+    checkpoint: Option<&Value>,
+    snapshot: &Value,
+    unfinished: &nanocode_durability::UnfinishedTurn,
+) -> Result<Option<nanocode_durability::UnfinishedFacts>> {
+    use nanocode_durability::facts::EffectResult;
+    let invalid =
+        |what: &str| Error::InvalidState(format!("an antigravity unfinished turn: {what}"));
+    let turn = &unfinished.turn;
+    if !unfinished.steps.is_empty() {
+        return Ok(None);
+    }
+    let settled = checkpoint
+        .map(based)
+        .transpose()?
+        .map(|seed| seed.contents)
+        .unwrap_or_default();
+    let inflight = based(snapshot)?;
+    let contents = &inflight.contents;
+    if contents.len() <= settled.len() || !contents.starts_with(&settled) {
+        return Ok(None);
+    }
+    let (sent, reply) = match contents.split_last() {
+        Some((last, sent)) if last.role == "model" && sent.len() > settled.len() => {
+            (sent, Some(last))
+        }
+        _ => (contents.as_slice(), None),
+    };
+    let prompt: nanocode_agent_core::input::Prompt =
+        serde_json::from_value(unfinished.prompt.clone()).map_err(Error::InvalidPayload)?;
+    let text = crate::driver::prompt_text(&prompt.instruction);
+    let Some(prompted) = crate::record::decision((&settled, Some(&text)), sent, true)
+        .map_err(|error| invalid(&error.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let mut facts = vec![decided(turn, prompted)?];
+    let Some(reply) = reply else {
+        let settled = match inflight.counters {
+            Some(counters) => resumed(turn, counters, settled.len())?,
+            None => Vec::new(),
+        };
+        return Ok(Some(nanocode_durability::UnfinishedFacts {
+            settled,
+            turn: facts,
+        }));
+    };
+    let progress: crate::driver::Progress =
+        serde_json::from_value(snapshot["progress"].clone()).map_err(Error::InvalidPayload)?;
+    let counters = inflight
+        .counters
+        .map(|counters| crate::fold::Counters {
+            usage: progress.usage,
+            ..counters
+        })
+        .ok_or_else(|| invalid("it holds no counters"))?;
+    let ids = crate::record::call_ids(turn, u64::from(progress.calls), &reply.parts);
+    let mut response = serde_json::to_value(crate::fold::Reply {
+        call: progress.calls,
+        parts: reply.parts.to_vec(),
+        ids: ids.clone(),
+        counters: Some(counters),
+    })
+    .map_err(Error::InvalidPayload)?;
+    response["output_tokens"] = progress.usage.output.into();
+    facts.push(Fact::ModelOut(ModelOut {
+        turn: turn.clone(),
+        response: serde_json::value::to_raw_value(&response).map_err(Error::InvalidPayload)?,
+        content: None,
+    }));
+    let moved = serde_json::value::to_raw_value(&nanocode_tool_host::contract::ToolOutputWire {
+        output: nanocode_tool_host::contract::ToolOutputBody::Text(crate::turn::MOVED.to_owned()),
+        success: false,
+        structured_result: None,
+        metadata: Some(
+            serde_json::value::RawValue::from_string(crate::fold::FORMATTED.to_owned())
+                .map_err(Error::InvalidPayload)?,
+        ),
+        process_trace: None,
+    })
+    .map_err(Error::InvalidPayload)?;
+    for id in ids {
+        facts.push(Fact::EffectResult(EffectResult {
+            call_id: id,
+            output: moved.clone(),
+        }));
+    }
+    Ok(Some(nanocode_durability::UnfinishedFacts {
+        settled: Vec::new(),
+        turn: facts,
+    }))
+}
+
+fn counted(mut counters: crate::fold::Counters) -> Option<crate::fold::Counters> {
+    if counters.executions == 0 || crate::sim::mutated(crate::sim::Mutation::MigrateCountersDropped)
+    {
+        return None;
+    }
+    counters.executions -= 1;
+    Some(counters)
+}
+
+fn resumed(turn: &str, counters: crate::fold::Counters, held: usize) -> Result<Vec<SeedFact>> {
+    let reply = crate::fold::Reply {
+        call: 0,
+        parts: Vec::new(),
+        ids: Vec::new(),
+        counters: Some(counters),
+    };
+    let at = u32::try_from(held).map_err(|error| Error::InvalidState(error.to_string()))?;
+    Ok(vec![
+        Fact::ModelOut(ModelOut {
+            turn: turn.to_owned(),
+            response: serde_json::value::to_raw_value(&reply).map_err(Error::InvalidPayload)?,
+            content: None,
+        }),
+        decided(
+            turn,
+            AntigravityDecision::Splice {
+                from: at,
+                to: at + 1,
+                contents: Vec::new(),
+            },
+        )?,
+    ])
 }
 
 impl AntigravityCheckpointFormat {

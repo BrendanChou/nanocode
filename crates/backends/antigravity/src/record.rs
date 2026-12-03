@@ -121,7 +121,7 @@ fn appended(held: &Content, sent: &Content, after: &[Content]) -> Option<Antigra
     })
 }
 
-fn decision(
+pub(crate) fn decision(
     (contents, prompt): (&[Content], Option<&str>),
     sent: &[Content],
     ready: bool,

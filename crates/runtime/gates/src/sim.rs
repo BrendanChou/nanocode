@@ -36,10 +36,12 @@ pub enum Mutation {
     NativeUsesUnreconciled,
     BoundaryUnpinned,
     ResumableReread,
+    MigrateUnfinishedDropped,
+    MigrateUnfinishedSettled,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 31] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -69,6 +71,8 @@ impl Mutation {
         Self::NativeUsesUnreconciled,
         Self::BoundaryUnpinned,
         Self::ResumableReread,
+        Self::MigrateUnfinishedDropped,
+        Self::MigrateUnfinishedSettled,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -102,6 +106,8 @@ impl Mutation {
             Self::NativeUsesUnreconciled => "gates_native_uses_unreconciled",
             Self::BoundaryUnpinned => "gates_boundary_unpinned",
             Self::ResumableReread => "gates_resumable_reread",
+            Self::MigrateUnfinishedDropped => "migrate_unfinished_dropped",
+            Self::MigrateUnfinishedSettled => "migrate_unfinished_settled",
         }
     }
 }

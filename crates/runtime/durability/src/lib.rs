@@ -36,13 +36,13 @@ pub use catalog::{
     Advance, BranchCursor, BranchExport, BranchExportMode, BranchImport, BranchPage, BranchPoint,
     CancelTo, CancelledPending, IntoSessionStore, LIST_LIMIT, Resumable, ResumableSession,
     SessionBrief, SessionPage, SessionQuery, SessionReader, SessionStore, SessionSummary,
-    StoredSession, StoredTurn, TranscriptItem, TurnStatus,
+    StoredSession, StoredTurn, TranscriptItem, TurnStatus, Unfinished,
 };
 pub use catalog::{BranchBoundary, InitialSettings, SessionRecord};
 pub use child_journal::{JournalClaim, JournalSeed};
 pub use format::{
     AdmittedTurn, Advanced, Checkpoint, CheckpointFormat, FormatFuture, Hydrated, Previous,
-    RenderCheckpoint, SeedFact,
+    RenderCheckpoint, SeedFact, UnfinishedFacts, UnfinishedStep, UnfinishedTurn,
 };
 pub use kept_checkpoints::{ChildPreload, ChildReuse};
 pub use memory::MemoryStore;

@@ -2,7 +2,7 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use nanocode_agent_core::HarnessFamily;
 use nanocode_durability::{
-    Error, Result, SessionStore, TurnStatus,
+    Error, Result, SessionStore, Unfinished,
     facts::{Fact, Marker},
 };
 use nanocode_gates::{
@@ -54,23 +54,24 @@ pub async fn migrate_sessions(
             continue;
         };
         let stored = old.load(&id).await?;
-        if let Some(turn) = stored
-            .turns
-            .iter()
-            .find(|turn| turn.status == TurnStatus::Pending)
-        {
-            migrated.push((id, Migrated::Unfinished(turn.id.clone())));
-            continue;
-        }
+        let (settled, unfinished) = match old.unfinished(&stored).await? {
+            None => (Vec::new(), Vec::new()),
+            Some(Unfinished::Seeded { settled, facts, .. }) => (settled, facts),
+            Some(Unfinished::Kept(turn)) => {
+                migrated.push((id, Migrated::Unfinished(turn)));
+                continue;
+            }
+        };
         let prompted = old.seed_turns(&id).await?;
         let turn = match prompted.last() {
             Some(Fact::Marker(Marker::Status { turn, .. })) => turn.clone(),
             _ => SEED_TURN.to_owned(),
         };
-        let Some(facts) = stored.seed_facts(&turn, &prompted)? else {
+        let Some(mut facts) = stored.seed_facts(&turn, &prompted)? else {
             migrated.push((id, Migrated::Unsupported(family)));
             continue;
         };
+        facts.extend(settled);
         let config = Arc::new(GateConfig {
             store: Arc::clone(gates),
             policy: POLICY,
@@ -84,6 +85,7 @@ pub async fn migrate_sessions(
             turn,
             facts,
             prompted,
+            unfinished,
         };
         let seeded = match seed_session(config, seed).await? {
             Seeded::Written => Migrated::Seeded,

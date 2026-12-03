@@ -42,6 +42,10 @@ pub const COVERAGE: &[&str] = &[
     "migrate_steered",
     "migrate_compacted",
     "migrate_interrupted",
+    "migrate_interrupted_dispatched",
+    "migrate_interrupted_undispatched",
+    "migrate_interrupted_resumed",
+    "migrate_interrupted_resent",
     "migrate_interrupted_kept",
     "migrate_crash_before",
     "migrate_crash_after",
@@ -62,14 +66,18 @@ pub enum Mutation {
     CacheKeyUnrestored,
     CountersDropped,
     TurnsDropped,
+    UnfinishedDropped,
+    UnfinishedSettled,
 }
 
-pub const ALL: [Mutation; 5] = [
+pub const ALL: [Mutation; 7] = [
     Mutation::RecordFirst,
     Mutation::Reseeded,
     Mutation::CacheKeyUnrestored,
     Mutation::CountersDropped,
     Mutation::TurnsDropped,
+    Mutation::UnfinishedDropped,
+    Mutation::UnfinishedSettled,
 ];
 
 impl Mutation {
@@ -80,6 +88,12 @@ impl Mutation {
             Self::CacheKeyUnrestored => "migrate_cache_key_unrestored",
             Self::CountersDropped => "migrate_counters_dropped",
             Self::TurnsDropped => nanocode_gates::sim::Mutation::MigrateTurnsDropped.name(),
+            Self::UnfinishedDropped => {
+                nanocode_gates::sim::Mutation::MigrateUnfinishedDropped.name()
+            }
+            Self::UnfinishedSettled => {
+                nanocode_gates::sim::Mutation::MigrateUnfinishedSettled.name()
+            }
         }
     }
 
@@ -89,7 +103,9 @@ impl Mutation {
             | Self::Reseeded
             | Self::CacheKeyUnrestored
             | Self::CountersDropped
-            | Self::TurnsDropped => Invariant::D1,
+            | Self::TurnsDropped
+            | Self::UnfinishedDropped
+            | Self::UnfinishedSettled => Invariant::D1,
         }
     }
 
@@ -109,6 +125,16 @@ impl Mutation {
             ),
             Self::TurnsDropped => {
                 nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::MigrateTurnsDropped);
+            }
+            Self::UnfinishedDropped => {
+                nanocode_gates::sim::mutate(
+                    nanocode_gates::sim::Mutation::MigrateUnfinishedDropped,
+                );
+            }
+            Self::UnfinishedSettled => {
+                nanocode_gates::sim::mutate(
+                    nanocode_gates::sim::Mutation::MigrateUnfinishedSettled,
+                );
             }
         }
     }
@@ -133,6 +159,7 @@ const ROUNDS_MAX: u64 = 2;
 const CRASHES_MAX: u64 = 2;
 const EPOCHS_MAX: u64 = 8;
 const PLAN_SCOPE: &str = "write_set_migrate_plan";
+const INTERRUPT_SCOPE: &str = "write_set_migrate_interrupt";
 const CHILD_FLAG: &str = "--write-set-migrate-child";
 const CRASHED: u8 = 9;
 const SAID: &str = "MIGRATE ";
@@ -183,11 +210,26 @@ struct TurnShape {
     compact: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Interrupt {
+    Dispatched,
+    Undispatched,
+}
+
 struct SessionShape {
     backend: Backend,
     turns: Vec<TurnShape>,
     forked: bool,
-    interrupted: bool,
+    interrupted: Option<Interrupt>,
+    resent: bool,
+}
+
+impl SessionShape {
+    fn kept(&self) -> bool {
+        self.backend == Backend::Codex
+            && self.interrupted == Some(Interrupt::Undispatched)
+            && self.turns.last().is_some_and(|turn| turn.compact)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,6 +247,7 @@ struct Plan {
 impl Plan {
     fn draw(seed: u64) -> Self {
         let rng = &mut Rng::derive(seed, PLAN_SCOPE);
+        let kinds = &mut Rng::derive(seed, INTERRUPT_SCOPE);
         let old = if rng.below(2) == 0 {
             Old::Jsonl
         } else {
@@ -224,7 +267,14 @@ impl Plan {
                         }
                     })
                     .collect(),
-                interrupted: rng.below(4) == 0,
+                interrupted: (rng.below(4) == 0).then(|| {
+                    if kinds.below(2) == 0 {
+                        Interrupt::Dispatched
+                    } else {
+                        Interrupt::Undispatched
+                    }
+                }),
+                resent: kinds.below(2) == 0,
             })
             .collect();
         let span = 2 * sessions.len() as u64;
@@ -262,6 +312,10 @@ fn steer_text(session: usize, turn: usize) -> String {
     format!("MIGRATESTEER-s{session}-t{turn}-END")
 }
 
+fn interrupted_id(session: usize) -> String {
+    format!("s{session}-interrupted")
+}
+
 fn next_text(session: usize) -> String {
     format!("MIGRATENEXT-s{session}-END")
 }
@@ -273,6 +327,7 @@ struct Wire {
     calls: AtomicU64,
     hold: AtomicBool,
     forever: AtomicBool,
+    stall: AtomicBool,
     entered: AtomicBool,
     released: AtomicBool,
 }
@@ -286,6 +341,7 @@ impl Wire {
             calls: AtomicU64::new(0),
             hold: AtomicBool::new(false),
             forever: AtomicBool::new(false),
+            stall: AtomicBool::new(false),
             entered: AtomicBool::new(false),
             released: AtomicBool::new(false),
         })
@@ -309,8 +365,15 @@ impl Wire {
         self.released.store(false, Ordering::Release);
     }
 
-    fn last(&self) -> Option<String> {
-        self.bodies.read(|bodies| bodies.last().cloned())
+    async fn stalled(&self) {
+        if self.stall.load(Ordering::Acquire) {
+            self.entered.store(true, Ordering::Release);
+            std::future::pending::<()>().await;
+        }
+    }
+
+    fn sent(&self) -> Vec<String> {
+        self.bodies.read(Clone::clone)
     }
 }
 
@@ -321,6 +384,7 @@ impl HttpTransport for ClaudeWire {
         Box::pin(async move {
             let (tool, number) = self.0.reply(request.body.as_bytes());
             drop(request);
+            self.0.stalled().await;
             let tag = format!("s{}n{number}", self.0.session);
             let (block, delta, stop) = if tool {
                 (
@@ -367,6 +431,7 @@ impl nanocode::http::Layer for CodexWire {
             drop(request);
             let compacting = String::from_utf8_lossy(&body).contains(CODEX_COMPACTION);
             let (tool, number) = self.0.reply(&body);
+            self.0.stalled().await;
             let tag = format!("s{}n{number}", self.0.session);
             let id = format!("resp_migrate_{tag}");
             let item = if compacting {
@@ -431,6 +496,7 @@ impl nanocode::http::Sender for GeminiWire {
             let text = format!("{url}\n{}", String::from_utf8_lossy(&body));
             let compacting = text.contains(GEMINI_COMPACTION);
             let (tool, number) = self.0.reply(text.as_bytes());
+            self.0.stalled().await;
             let tag = format!("s{}n{number}", self.0.session);
             let part = if compacting {
                 json!({"text": format!("MIGRATESUMMARY-{tag}-END")})
@@ -491,6 +557,17 @@ fn untimed(body: &str) -> String {
     }
     masked.push_str(stamped);
     masked
+}
+
+fn recovered(body: &str, prompt: &str) -> String {
+    let held = format!(r#"","role":"user","content":[{{"type":"input_text","text":"{prompt}"}}]"#);
+    let Some(end) = body.find(&held) else {
+        return body.to_owned();
+    };
+    let Some(start) = body[..end].rfind("\"msg_").map(|at| at + "\"msg_".len()) else {
+        return body.to_owned();
+    };
+    format!("{}recovered{}", &body[..start], &body[end..])
 }
 
 struct Effect(Arc<Wire>);
@@ -710,10 +787,14 @@ async fn interrupt(
     agent: &nanocode::Agent,
     wire: &Arc<Wire>,
     session: usize,
+    kind: Interrupt,
 ) -> Result<(), String> {
-    let request = format!("s{session}-interrupted");
+    let request = interrupted_id(session);
     wire.plan(1, false);
-    wire.forever.store(true, Ordering::Release);
+    match kind {
+        Interrupt::Dispatched => wire.forever.store(true, Ordering::Release),
+        Interrupt::Undispatched => wire.stall.store(true, Ordering::Release),
+    }
     let started = agent
         .prompt(PromptRequest::new(prompt_text(session, usize::MAX)).request_id(&request))
         .await
@@ -768,9 +849,13 @@ async fn generate(dir: &Path, plan: &Plan) -> Result<(), String> {
                 .map_err(|error| format!("flush the fork of session {session}: {error}"))?;
             held.push((None, fork, Arc::clone(&wire)));
         }
-        if shape.interrupted {
-            interrupt(&agent, &wire, session).await?;
+        if let Some(kind) = shape.interrupted {
+            interrupt(&agent, &wire, session, kind).await?;
             say("cover migrate_interrupted");
+            say(match kind {
+                Interrupt::Dispatched => "cover migrate_interrupted_dispatched",
+                Interrupt::Undispatched => "cover migrate_interrupted_undispatched",
+            });
         }
         held.push((Some(runtime), agent, wire));
     }
@@ -788,14 +873,14 @@ struct Seen {
     lineage: BTreeMap<String, String>,
     resends: BTreeMap<String, String>,
     transcripts: BTreeMap<String, Vec<String>>,
-    requests: BTreeMap<String, Option<String>>,
+    requests: BTreeMap<String, Vec<String>>,
 }
 
 struct Observed {
     id: String,
     number: usize,
     backend: Backend,
-    resend: (String, String),
+    resend: Option<(String, String)>,
 }
 
 async fn observe(
@@ -806,13 +891,15 @@ async fn observe(
     sessions: &[Observed],
 ) -> Result<Seen, String> {
     let (listing, _) = stores(Backend::Claude)?;
-    let briefs = listing
+    let listed = listing
         .brief_page(Some(dir), LISTED, |_| true)
         .await
-        .map_err(|error| format!("list sessions: {error}"))?
+        .map_err(|error| format!("list sessions: {error}"))?;
+    let mut briefs: Vec<(String, Option<String>, u64)> = listed
         .into_iter()
         .map(|brief| (brief.session_id, brief.preview, brief.updated_at_ms))
         .collect();
+    briefs.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0)));
     let mut lineage = BTreeMap::new();
     let mut resends = BTreeMap::new();
     let mut transcripts = BTreeMap::new();
@@ -841,38 +928,30 @@ async fn observe(
             .await
             .map_err(|error| format!("open session {id}: {error}"))?;
         drop(events);
-        let transcript = agent
-            .transcript()
-            .await
-            .map_err(|error| format!("session {id} transcript: {error}"))?
-            .into_iter()
-            .map(|message| format!("{:?} {}", message.role(), message.content()))
-            .collect();
-        transcripts.insert(id.clone(), transcript);
         wire.plan(0, false);
-        let before = wire.calls.load(Ordering::Acquire);
-        let (request, prompt) = &observed.resend;
-        let resent = match agent
-            .prompt(PromptRequest::new(prompt.clone()).request_id(request.clone()))
-            .await
-        {
-            Err(error) => format!("refused {error}"),
-            Ok(started) => match started.result().await {
-                Ok(result) => format!("finished {:?}", result.final_message()),
-                Err(error) => format!("failed {error}"),
-            },
-        };
-        let calls = wire.calls.load(Ordering::Acquire) - before;
-        let finished =
-            format!("refused invalid task request: request ID `{request}` already finished");
-        let kept = resent.starts_with("finished ") || resent.starts_with(&finished);
-        resends.insert(
-            format!("{:?} {id}", observed.backend),
-            match (calls, kept) {
-                (0, true) => "kept".to_owned(),
-                _ => format!("{resent} after {calls} model calls"),
-            },
-        );
+        if let Some((request, prompt)) = &observed.resend {
+            let resent = match agent
+                .prompt(PromptRequest::new(prompt.clone()).request_id(request.clone()))
+                .await
+            {
+                Err(error) => format!("refused {error}"),
+                Ok(started) => match started.result().await {
+                    Ok(result) => format!("finished {:?}", result.final_message()),
+                    Err(error) => format!("failed {error}"),
+                },
+            };
+            let calls = wire.calls.load(Ordering::Acquire);
+            let finished =
+                format!("refused invalid task request: request ID `{request}` already finished");
+            let kept = resent.starts_with("finished ") || resent.starts_with(&finished);
+            resends.insert(
+                format!("{:?} {id}", observed.backend),
+                match (calls, kept) {
+                    (0, true) => "kept".to_owned(),
+                    _ => format!("{resent} after {calls} model calls"),
+                },
+            );
+        }
         wire.plan(0, false);
         agent
             .prompt(PromptRequest::new(next_text(observed.number)).request_id(format!("{id}-next")))
@@ -881,7 +960,22 @@ async fn observe(
             .result()
             .await
             .map_err(|error| format!("session {id} next result: {error}"))?;
-        requests.insert(id.clone(), wire.last().map(|body| untimed(&body)));
+        let transcript = agent
+            .transcript()
+            .await
+            .map_err(|error| format!("session {id} transcript: {error}"))?
+            .into_iter()
+            .map(|message| format!("{:?} {}", message.role(), message.content()))
+            .collect();
+        transcripts.insert(id.clone(), transcript);
+        let prompt = prompt_text(observed.number, usize::MAX);
+        requests.insert(
+            id.clone(),
+            wire.sent()
+                .iter()
+                .map(|body| recovered(&untimed(body), &prompt))
+                .collect(),
+        );
         held.push((runtime, agent));
     }
     drop(held);
@@ -1121,10 +1215,19 @@ fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn diverged(left: Option<&Option<String>>, right: Option<&Option<String>>) -> String {
-    let (Some(Some(left)), Some(Some(right))) = (left, right) else {
-        return format!("migrated {left:?}, old {right:?}");
+fn diverged(left: &[String], right: &[String]) -> String {
+    let Some((at, (left, right))) = left
+        .iter()
+        .zip(right)
+        .enumerate()
+        .find(|(_, (left, right))| left != right)
+    else {
+        return format!("migrated sent {} requests, old {}", left.len(), right.len());
     };
+    format!("request {at} differs, {}", parted(left, right))
+}
+
+fn parted(left: &str, right: &str) -> String {
     let at = left
         .char_indices()
         .zip(right.chars())
@@ -1162,46 +1265,43 @@ fn say(line: &str) {
     drop(out.flush());
 }
 
-struct Sessions {
-    kept: Vec<usize>,
-    moved: Vec<Observed>,
-}
-
-impl Sessions {
-    fn of(plan: &Plan) -> Self {
-        let mut kept = Vec::new();
+impl Observed {
+    fn of(plan: &Plan) -> Vec<Self> {
         let mut moved = Vec::new();
         for (number, shape) in plan.sessions.iter().enumerate() {
             let last = shape.turns.len() - 1;
-            if shape.interrupted {
-                kept.push(number);
-            } else {
-                moved.push(Observed {
+            if !shape.kept() {
+                moved.push(Self {
                     id: session_id(number),
                     number,
                     backend: shape.backend,
-                    resend: (format!("s{number}-t{last}"), prompt_text(number, last)),
+                    resend: match shape.interrupted {
+                        Some(_) => shape
+                            .resent
+                            .then(|| (interrupted_id(number), prompt_text(number, usize::MAX))),
+                        None => Some((format!("s{number}-t{last}"), prompt_text(number, last))),
+                    },
                 });
             }
             if shape.forked {
-                moved.push(Observed {
+                moved.push(Self {
                     id: fork_id(number),
                     number,
                     backend: shape.backend,
-                    resend: (
+                    resend: Some((
                         format!("s{number}-t{}", shape.turns.len()),
                         prompt_text(number, shape.turns.len()),
-                    ),
+                    )),
                 });
             }
         }
-        Self { kept, moved }
+        moved
     }
 }
 
 fn phase(root: &Path, seed: u64, phase: &str, fault: Fault) -> Result<(), String> {
     let plan = Plan::draw(seed);
-    let sessions = Sessions::of(&plan);
+    let sessions = Observed::of(&plan);
     let old = root.join("old");
     let baseline = root.join("baseline");
     match phase {
@@ -1210,14 +1310,14 @@ fn phase(root: &Path, seed: u64, phase: &str, fault: Fault) -> Result<(), String
             let seen = process(async {
                 let store = old_store(&baseline, plan.old).await?;
                 let stores = |_| Ok((store.clone(), None));
-                observe(&stores, &old, &sessions.moved).await
+                observe(&stores, &old, &sessions).await
             })?;
             let seen = serde_json::to_string(&seen).map_err(|error| error.to_string())?;
             say(&format!("seen {seen}"));
             Ok(())
         }
         "observe-new" => {
-            let seen = process(migrated_seen(&old, &sessions.moved))?;
+            let seen = process(migrated_seen(&old, &sessions))?;
             let seen = serde_json::to_string(&seen).map_err(|error| error.to_string())?;
             say(&format!("seen {seen}"));
             Ok(())
@@ -1362,15 +1462,18 @@ fn scenario(run: &mut Run, root: &Path, mutation: Option<Mutation>) -> Result<()
     std::fs::create_dir_all(&old).map_err(|error| format!("create the old home: {error}"))?;
     child(run, root, "generate", Fault::Never, mutation)?;
     copy_dir(&old, &baseline)?;
-    let sessions = Sessions::of(&plan);
-    let unmoved: Vec<String> = sessions.kept.iter().map(|&at| session_id(at)).collect();
+    let sessions = Observed::of(&plan);
+    let kept: Vec<String> = (0..plan.sessions.len())
+        .filter(|&number| plan.sessions[number].kept())
+        .map(session_id)
+        .collect();
     let mut expected: Seen = answer(
         child(run, root, "observe-old", Fault::Never, mutation)?,
         "seen",
     )?;
     expected
         .briefs
-        .retain(|(listed, _, _)| !unmoved.contains(listed));
+        .retain(|(listed, _, _)| !kept.contains(listed));
     let mut faults: VecDeque<Crash> = plan.crashes.iter().copied().collect();
     let mut epochs = 0;
     let first: Migration = loop {
@@ -1392,11 +1495,10 @@ fn scenario(run: &mut Run, root: &Path, mutation: Option<Mutation>) -> Result<()
     run.checked(Invariant::D1);
     let mut wrong = Vec::new();
     for (session, outcome) in &first.sessions {
-        let unfinished = unmoved.contains(session);
         match outcome {
-            Outcome::Unfinished if unfinished => {}
-            _ if unfinished => wrong.push(format!(
-                "session {session} holds an unfinished turn and was migrated: {outcome:?}"
+            Outcome::Unfinished if kept.contains(session) => run.cover("migrate_interrupted_kept"),
+            _ if kept.contains(session) => wrong.push(format!(
+                "session {session} needs the old runtime to start its unfinished turn and was migrated: {outcome:?}"
             )),
             Outcome::Unfinished | Outcome::Unsupported => {
                 wrong.push(format!("session {session} was kept: {outcome:?}"));
@@ -1418,13 +1520,10 @@ fn scenario(run: &mut Run, root: &Path, mutation: Option<Mutation>) -> Result<()
         "migrated",
     )?;
     let settled = again.sessions.iter().all(|(session, outcome)| {
-        *outcome == Outcome::Done || (unmoved.contains(session) && *outcome == Outcome::Unfinished)
+        *outcome == Outcome::Done || (kept.contains(session) && *outcome == Outcome::Unfinished)
     });
     if again.writes == 0 && settled {
         run.cover("migrate_idempotent");
-        if !sessions.kept.is_empty() {
-            run.cover("migrate_interrupted_kept");
-        }
     } else {
         wrong.push(format!(
             "a second migration wrote {} times and answered {:?}",
@@ -1475,19 +1574,31 @@ fn scenario(run: &mut Run, root: &Path, mutation: Option<Mutation>) -> Result<()
         ));
     }
     let mut equal = true;
-    for session in &sessions.moved {
+    for session in &sessions {
         let (left, right) = (
-            seen.requests.get(&session.id),
-            expected.requests.get(&session.id),
+            seen.requests
+                .get(&session.id)
+                .map_or(&[][..], Vec::as_slice),
+            expected
+                .requests
+                .get(&session.id)
+                .map_or(&[][..], Vec::as_slice),
         );
-        if left != right {
+        if left != right || right.is_empty() {
             equal = false;
             wrong.push(format!(
-                "{:?} session {}'s next request differs after migration: {}",
+                "{:?} session {}'s requests after migration differ: {}",
                 session.backend,
                 session.id,
                 diverged(left, right)
             ));
+        } else if plan.sessions[session.number].interrupted.is_some()
+            && session.id == session_id(session.number)
+        {
+            run.cover(match session.resend {
+                Some(_) => "migrate_interrupted_resent",
+                None => "migrate_interrupted_resumed",
+            });
         }
     }
     if equal {

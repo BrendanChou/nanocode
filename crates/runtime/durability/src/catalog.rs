@@ -464,6 +464,26 @@ mod store {
         pub input: Value,
     }
 
+    #[derive(Debug)]
+    pub enum Unfinished {
+        Seeded {
+            turn: String,
+            settled: Vec<crate::SeedFact>,
+            facts: Vec<crate::SeedFact>,
+        },
+        Kept(String),
+    }
+
+    fn prompt_input(input: &Value) -> Option<&Value> {
+        let input = match input.get("prompt") {
+            Some(prompt) if input.get("kind").and_then(Value::as_str) == Some("prompt") => prompt,
+            _ => input,
+        };
+        serde_json::from_value::<Prompt>(input.clone())
+            .is_ok()
+            .then_some(input)
+    }
+
     #[derive(Clone, Debug)]
     pub struct Resumable {
         pub record: SessionRecord,
@@ -1200,6 +1220,90 @@ mod store {
             loading::turn(self, id, request_id).await
         }
 
+        pub async fn unfinished(&self, stored: &StoredSession) -> Result<Option<Unfinished>> {
+            use crate::facts::{Fact, Input, InputKind, Marker, TurnStatus as Status};
+            let id = &stored.summary.record.session_id;
+            let Some(state) = self.peek_head(id).await? else {
+                return Ok(None);
+            };
+            let Some((turn, operation)) = state.first_pending_operation() else {
+                return Ok(None);
+            };
+            let turn = turn.to_owned();
+            let input: Value = self.load_payload(id, &operation.input).await?.decode()?;
+            let Some(prompt) = prompt_input(&input).filter(|_| operation.steers.is_empty()) else {
+                return Ok(Some(Unfinished::Kept(turn)));
+            };
+            let raw = |value: &Value| {
+                serde_json::value::to_raw_value(value).map_err(Error::InvalidPayload)
+            };
+            let mut facts = vec![
+                Fact::Marker(Marker::Status {
+                    turn: turn.clone(),
+                    status: Status::Running,
+                }),
+                Fact::Input(Input {
+                    turn: turn.clone(),
+                    kind: InputKind::Prompt,
+                    value: raw(prompt)?,
+                    metadata: raw(&Value::Object(serde_json::Map::new()))?,
+                    hand: None,
+                    first: None,
+                }),
+            ];
+            let continuation = match &operation.continuation {
+                Some(continuation) => Some(self.load_payload(id, continuation).await?.decode()?),
+                None => None,
+            };
+            let mut steps = Vec::with_capacity(operation.steps.len());
+            for (key, step) in &operation.steps {
+                let output = match &step.status {
+                    crate::StepStatus::EffectPending => None,
+                    crate::StepStatus::Completed(output) => {
+                        Some(self.load_payload(id, output).await?.decode()?)
+                    }
+                };
+                steps.push(crate::UnfinishedStep {
+                    key: key.clone(),
+                    kind: step.kind.clone(),
+                    input: self.load_payload(id, &step.input).await?.decode()?,
+                    output,
+                });
+            }
+            let checkpoint = stored
+                .checkpoint
+                .as_ref()
+                .map(crate::Checkpoint::value)
+                .transpose()?;
+            let unfinished = crate::UnfinishedTurn {
+                turn: turn.clone(),
+                prompt: prompt.clone(),
+                first: facts.len() as u64 + 1,
+                continuation,
+                steps,
+            };
+            let backend = self
+                .formats
+                .family(stored.summary.record.family())?
+                .unfinished_facts(
+                    PayloadReader::store(&self.store, id),
+                    checkpoint.as_deref(),
+                    &unfinished,
+                )
+                .await?;
+            Ok(Some(match backend {
+                Some(backend) => {
+                    facts.extend(backend.turn);
+                    Unfinished::Seeded {
+                        turn,
+                        settled: backend.settled,
+                        facts,
+                    }
+                }
+                None => Unfinished::Kept(turn),
+            }))
+        }
+
         pub async fn seed_turns(&self, id: &str) -> Result<Vec<crate::SeedFact>> {
             use crate::facts::{Fact, Input, InputKind, Marker, Outcome, TurnStatus as Status};
             let raw = |value: &Value| {
@@ -1212,17 +1316,7 @@ mod store {
                     TurnStatus::Failed => (Outcome::Failed, "failed"),
                     TurnStatus::Cancelled => (Outcome::Cancelled, "cancelled"),
                 };
-                let input = match turn.input.get("prompt") {
-                    Some(prompt)
-                        if turn.input.get("kind").and_then(Value::as_str) == Some("prompt") =>
-                    {
-                        prompt
-                    }
-                    _ => &turn.input,
-                };
-                serde_json::from_value::<Prompt>(input.clone())
-                    .is_ok()
-                    .then_some((input, outcome))
+                prompt_input(&turn.input).map(|input| (input, outcome))
             }
             let turns = self.sealed_turns(id).await?;
             let carried = turns

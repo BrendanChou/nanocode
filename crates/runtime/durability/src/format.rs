@@ -197,6 +197,26 @@ impl Advanced {
     }
 }
 
+pub struct UnfinishedStep {
+    pub key: String,
+    pub kind: String,
+    pub input: Value,
+    pub output: Option<Value>,
+}
+
+pub struct UnfinishedTurn {
+    pub turn: String,
+    pub prompt: Value,
+    pub first: u64,
+    pub continuation: Option<Value>,
+    pub steps: Vec<UnfinishedStep>,
+}
+
+pub struct UnfinishedFacts {
+    pub settled: Vec<SeedFact>,
+    pub turn: Vec<SeedFact>,
+}
+
 pub struct AdmittedTurn<'a> {
     pub input: &'a Value,
     pub steers: usize,
@@ -309,6 +329,15 @@ pub trait CheckpointFormat: Send + Sync {
 
     /// `thinking` read from a typed checkpoint without rendering its JSON
     /// form; `None` when the format reads only the JSON form.
+    fn unfinished_facts<'a>(
+        &'a self,
+        _reader: PayloadReader<'a>,
+        _checkpoint: Option<&'a Value>,
+        _unfinished: &'a UnfinishedTurn,
+    ) -> FormatFuture<'a, Result<Option<UnfinishedFacts>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn thinking_typed(
         &self,
         _record: &SessionRecord,

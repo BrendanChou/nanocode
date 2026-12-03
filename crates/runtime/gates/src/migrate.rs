@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use nanocode_durability_core::{
-    Digest, Fact, FactLog, Input, InputKind, Intent, Marker, Outcome, OwnedFact, Sql, StateSummary,
-    StoreError, StoreFuture, StoredFact, TurnStatus, Value,
+    BlockRef, Digest, Fact, FactLog, Input, InputKind, Intent, IntentTarget, Marker, Outcome,
+    OwnedFact, Sql, StateSummary, StoreError, StoreFuture, StoredFact, TurnStatus, Value,
 };
 use nanocode_gatelog::{
     AtRisk, Codec, GateStore, LegacyMigrator, Session, SqlGates, ThinkingRetention,
@@ -78,16 +78,33 @@ pub async fn write_facts(
     blobs: BTreeMap<Digest, Box<RawValue>>,
 ) -> Result<Migrated, StoreError> {
     let session = Session::new(session_id);
-    let log = GateFactLog::new(Arc::clone(&config), session.clone());
+    let log = GateFactLog::new(config, session.clone());
+    appended(
+        &log,
+        &session,
+        0,
+        facts.into_iter().map(|(_, fact)| fact).collect(),
+        blobs,
+    )
+    .await
+}
+
+async fn appended(
+    log: &GateFactLog,
+    session: &Session,
+    after: u64,
+    facts: Vec<StoredFact>,
+    blobs: BTreeMap<Digest, Box<RawValue>>,
+) -> Result<Migrated, StoreError> {
     let fact_count = facts.len() as u64;
     log.append(
-        0,
+        after,
         Box::new(move |_unseen, sink| {
             for (digest, blob) in &blobs {
                 sink.put_blob(digest, blob)?;
             }
-            let mut last = 0;
-            for (_, fact) in facts {
+            let mut last = after;
+            for fact in facts {
                 last = sink.append(fact)?;
             }
             Ok(last)
@@ -101,9 +118,10 @@ pub async fn write_facts(
     let gates = match committed {
         Some(c) => c.head.last,
         None if crate::sim::mutated(crate::sim::Mutation::MigrateGatesFromAck) => 0,
-        None => config
+        None => log
+            .config
             .store
-            .tip(&session)
+            .tip(session)
             .await?
             .map_or(0, |tip| tip.head.last),
     };
@@ -121,6 +139,7 @@ pub struct Seed {
     pub turn: String,
     pub facts: Vec<OwnedFact<Box<RawValue>>>,
     pub prompted: Vec<OwnedFact<Box<RawValue>>>,
+    pub unfinished: Vec<OwnedFact<Box<RawValue>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,7 +163,86 @@ fn stored(fact: &OwnedFact<Box<RawValue>>) -> StoredFact {
     }
 }
 
-fn seed_turn(seed: &Seed) -> Result<Vec<(u64, StoredFact)>, StoreError> {
+fn rebased(fact: &OwnedFact<Box<RawValue>>, offset: u64) -> StoredFact {
+    match stored(fact) {
+        Fact::Intent(Intent {
+            turn,
+            call_id,
+            tool,
+            target: IntentTarget::ToolUse(BlockRef { model_out, block }),
+        }) => Fact::Intent(Intent {
+            turn,
+            call_id,
+            tool,
+            target: IntentTarget::ToolUse(BlockRef {
+                model_out: model_out + offset,
+                block,
+            }),
+        }),
+        fact => fact,
+    }
+}
+
+fn unfinished_turn(seed: &Seed, offset: u64) -> Result<Vec<StoredFact>, StoreError> {
+    if crate::sim::mutated(crate::sim::Mutation::MigrateUnfinishedDropped) {
+        return Ok(Vec::new());
+    }
+    let mut turn: Vec<StoredFact> = seed
+        .unfinished
+        .iter()
+        .map(|fact| rebased(fact, offset))
+        .collect();
+    if let Some(open) = unfinished_id(seed)
+        && crate::sim::mutated(crate::sim::Mutation::MigrateUnfinishedSettled)
+    {
+        let result = serde_json::value::to_raw_value(&serde_json::json!({
+            "type": "result",
+            "request_id": open,
+            "status": "completed",
+        }))
+        .map_err(|error| invalid("a seeded turn's result", error))?;
+        turn.push(Fact::Marker(Marker::Status {
+            turn: open.to_owned(),
+            status: TurnStatus::Finished {
+                last: offset + turn.len() as u64,
+                outcome: Outcome::Completed,
+                result,
+            },
+        }));
+    }
+    Ok(turn)
+}
+
+fn unfinished_id(seed: &Seed) -> Option<&str> {
+    match seed.unfinished.first() {
+        Some(Fact::Marker(Marker::Status { turn, .. })) => Some(turn),
+        _ => None,
+    }
+}
+
+async fn resumed(config: &Arc<GateConfig>, seed: &Seed) -> Result<bool, StoreError> {
+    let Some(open) = unfinished_id(seed) else {
+        return Ok(false);
+    };
+    let session = Session::new(&seed.session_id);
+    let log = GateFactLog::new(Arc::clone(config), session.clone());
+    let replay = log.replay().await?;
+    let held = replay.facts.iter().any(|(_, fact)| {
+        matches!(fact, Fact::Input(Input { turn, kind: InputKind::Prompt, .. }) if turn == open)
+    });
+    if held {
+        return Ok(false);
+    }
+    let last = log.last();
+    let turn = unfinished_turn(seed, last)?;
+    if turn.is_empty() {
+        return Ok(false);
+    }
+    appended(&log, &session, last, turn, BTreeMap::new()).await?;
+    Ok(true)
+}
+
+fn settled_turn(seed: &Seed) -> Result<Vec<StoredFact>, StoreError> {
     let mut turn: Vec<StoredFact> = seed
         .prompted
         .iter()
@@ -154,7 +252,7 @@ fn seed_turn(seed: &Seed) -> Result<Vec<(u64, StoredFact)>, StoreError> {
     if let Some(closing) = turn.pop() {
         turn.extend(seed.facts.iter().map(stored));
         turn.push(closing);
-        return Ok((1..).zip(turn).collect());
+        return Ok(turn);
     }
     let result = serde_json::value::to_raw_value(&serde_json::json!({
         "type": "result",
@@ -177,7 +275,7 @@ fn seed_turn(seed: &Seed) -> Result<Vec<(u64, StoredFact)>, StoreError> {
         },
     }));
     assert!(turn.len() >= 2, "a seeded turn opens and closes");
-    Ok((1..).zip(turn).collect())
+    Ok(turn)
 }
 
 fn seeded(fact: &StoredFact) -> Option<&str> {
@@ -197,6 +295,26 @@ fn seeded(fact: &StoredFact) -> Option<&str> {
         }) => Some(response.get()),
         _ => None,
     }
+}
+
+fn kept(
+    extract: &dyn Extract,
+    fact: &OwnedFact<Box<RawValue>>,
+) -> Result<OwnedFact<Box<RawValue>>, StoreError> {
+    let Fact::ModelOut(out) = fact else {
+        return Ok(fact.clone());
+    };
+    let blocks = extract
+        .blocks(&out.response)
+        .map_err(|error| invalid("a seeded model output", error))?
+        .blocks;
+    Ok(Fact::ModelOut(nanocode_durability_core::ModelOut {
+        turn: out.turn.clone(),
+        response: extract
+            .response(&blocks)
+            .map_err(|error| invalid("a seeded model output", error))?,
+        content: out.content.clone(),
+    }))
 }
 
 async fn verified(
@@ -240,18 +358,25 @@ pub async fn seed_session(config: Arc<GateConfig>, seed: Seed) -> Result<Seeded,
         .tip(&session)
         .await?
         .is_none_or(|tip| tip.head.last == 0);
-    let written = !(seed.facts.is_empty() && seed.prompted.is_empty())
-        && (unwritten || crate::sim::mutated(crate::sim::Mutation::MigrateReseeded));
+    let written =
+        !(seed.facts.is_empty() && seed.prompted.is_empty() && seed.unfinished.is_empty())
+            && (unwritten || crate::sim::mutated(crate::sim::Mutation::MigrateReseeded));
     if written {
-        write_facts(
-            Arc::clone(&config),
-            &seed.session_id,
-            seed_turn(&seed)?,
-            BTreeMap::new(),
-        )
-        .await?;
+        let mut turns = settled_turn(&seed)?;
+        let offset = turns.len() as u64;
+        turns.extend(unfinished_turn(&seed, offset)?);
+        let log = GateFactLog::new(Arc::clone(&config), session.clone());
+        appended(&log, &session, 0, turns, BTreeMap::new()).await?;
     }
-    verified(&config, &seed.session_id, &seed.facts).await?;
+    let written = written || resumed(&config, &seed).await?;
+    let seeded = seed
+        .facts
+        .iter()
+        .chain(&seed.unfinished)
+        .filter(|fact| seeded(&stored(fact)).is_some())
+        .map(|fact| kept(&*config.extract, fact))
+        .collect::<Result<Vec<_>, _>>()?;
+    verified(&config, &seed.session_id, &seeded).await?;
     config.store.put_record(&session, &body).await?;
     Ok(if written {
         Seeded::Written
