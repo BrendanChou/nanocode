@@ -16,8 +16,20 @@ use std::{
     },
 };
 
-#[derive(Clone)]
 pub(super) struct HistoryMessage(Arc<Entry>, u64);
+
+impl Clone for HistoryMessage {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0), self.1)
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        if !Arc::ptr_eq(&self.0, &source.0) {
+            self.0 = Arc::clone(&source.0);
+        }
+        self.1 = source.1;
+    }
+}
 
 static WIRE_IDS: AtomicU64 = AtomicU64::new(0);
 

@@ -1246,7 +1246,7 @@ impl State {
 
     pub(super) fn retain_pending(&self, cursor: &mut Cursor, pending: &[HistoryMessage]) {
         if self.persists(cursor) {
-            cursor.pending = pending.to_vec();
+            pending.clone_into(&mut cursor.pending);
         }
     }
     pub(super) async fn defer_cursor(
