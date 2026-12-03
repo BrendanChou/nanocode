@@ -87,7 +87,28 @@ impl Owner {
 
     async fn commit(&mut self, fact: OwnedFact<AntigravityDecision>) -> Result<u64> {
         let folded = self.taken().await?;
-        let (folded, seq) = commit_fact(&*self.log, folded, fact)
+        let at = folded.seq();
+        let again = fact.clone();
+        let refused = match commit_fact(&*self.log, folded, fact).await {
+            Ok((folded, seq)) => {
+                self.folded = Some(folded);
+                return Ok(seq);
+            }
+            Err(error) => error,
+        };
+        if !matches!(refused, nanocode_durability::StoreError::NotCommitted(_))
+            || crate::sim::mutated(crate::sim::Mutation::FactsStaleFoldKept)
+        {
+            return Err(store_error(refused));
+        }
+        let folded = fold_facts::<AntigravityFold>(&*self.log)
+            .await
+            .map_err(store_error)?;
+        if folded.seq() == at {
+            self.folded = Some(folded);
+            return Err(store_error(refused));
+        }
+        let (folded, seq) = commit_fact(&*self.log, folded, again)
             .await
             .map_err(store_error)?;
         self.folded = Some(folded);

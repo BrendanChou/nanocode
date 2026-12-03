@@ -328,6 +328,7 @@ default_table='
 1 canary_antigravity_facts_steer_unwritten canary:16 --scenario steer_carry --mutation antigravity_facts_steer_unwritten
 1 canary_antigravity_facts_steer_fold_ignored canary:16 --scenario steer_carry --mutation antigravity_facts_steer_fold_ignored
 1 canary_antigravity_folded_settings_override canary:16 --scenario steer_carry --mutation antigravity_folded_settings_override
+1 canary_antigravity_facts_stale_fold_kept canary:16 --scenario steer_carry --mutation antigravity_facts_stale_fold_kept
 4 request_close pass --scenario request_close
 2 request_close_twice pass --scenario request_close --twice
 1 canary_request_close_owned_request_held canary:8 --scenario request_close --mutation owned_request_held

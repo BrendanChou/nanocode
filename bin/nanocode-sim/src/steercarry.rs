@@ -110,10 +110,11 @@ pub enum CarryMutation {
     AntigravityFactsSteerUnwritten,
     AntigravityFactsSteerFoldIgnored,
     AntigravityFoldedSettingsOverride,
+    AntigravityFactsStaleFoldKept,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 44] = [
+    const ALL: [Self; 45] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -158,6 +159,7 @@ impl CarryMutation {
         Self::AntigravityFactsSteerUnwritten,
         Self::AntigravityFactsSteerFoldIgnored,
         Self::AntigravityFoldedSettingsOverride,
+        Self::AntigravityFactsStaleFoldKept,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -212,6 +214,7 @@ impl CarryMutation {
             Self::AntigravityFactsSteerUnwritten => "antigravity_facts_steer_unwritten",
             Self::AntigravityFactsSteerFoldIgnored => "antigravity_facts_steer_fold_ignored",
             Self::AntigravityFoldedSettingsOverride => "antigravity_folded_settings_override",
+            Self::AntigravityFactsStaleFoldKept => "antigravity_facts_stale_fold_kept",
         }
     }
 
@@ -225,6 +228,7 @@ impl CarryMutation {
             Self::AntigravityFactsSteerUnwritten => Mutation::FactsSteerUnwritten,
             Self::AntigravityFactsSteerFoldIgnored => Mutation::FactsSteerFoldIgnored,
             Self::AntigravityFoldedSettingsOverride => Mutation::FoldedSettingsOverride,
+            Self::AntigravityFactsStaleFoldKept => Mutation::FactsStaleFoldKept,
             _ => Mutation::None,
         }
     }
@@ -276,6 +280,7 @@ impl CarryMutation {
             | Self::AntigravityFactsSteerUnwritten
             | Self::AntigravityFactsSteerFoldIgnored
             | Self::AntigravityFoldedSettingsOverride
+            | Self::AntigravityFactsStaleFoldKept
             | Self::ClaudeMaxTokensKeepsThinking => nanocode_durability::sim::Mutation::None,
         }
     }
@@ -975,6 +980,33 @@ async fn settled(log: &nanocode::turnlog::OneLog, what: &str) -> Result<(), Stri
     ))
 }
 
+async fn settled_gated(facts: &Arc<nanocode_gates::GateFacts>, what: &str) -> Result<(), String> {
+    let store = nanocode_gates::GateStateStore::new(Arc::clone(facts));
+    let logs = nanocode_durability_core::StateStore::facts(&store)
+        .ok_or("a gate log store serves no fact logs")?;
+    let replay = logs
+        .scoped(SESSION, true)
+        .replay()
+        .await
+        .map_err(|error| format!("gate log facts unreadable: {error}"))?;
+    let mut open = Vec::new();
+    for (_, fact) in &replay.facts {
+        match fact {
+            nanocode_durability_core::Fact::Intent(intent) => open.push(intent.call_id.clone()),
+            nanocode_durability_core::Fact::EffectResult(result) => {
+                open.retain(|call_id| *call_id != result.call_id);
+            }
+            _ => {}
+        }
+    }
+    if open.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{what} ended with intents {open:?} and no result for them"
+    ))
+}
+
 async fn carry_turn(
     agent: &nanocode::Agent,
     wire: &Wire,
@@ -1028,6 +1060,7 @@ async fn carry_turn(
         | CarryMutation::AntigravityFactsSteerUnwritten
         | CarryMutation::AntigravityFactsSteerFoldIgnored
         | CarryMutation::AntigravityFoldedSettingsOverride
+        | CarryMutation::AntigravityFactsStaleFoldKept
         | CarryMutation::ClaudeMaxTokensKeepsThinking => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
         }
@@ -1336,9 +1369,9 @@ impl Media {
                             ))
                         }
                         Backend::Gemini => {
-                            return Err(
-                                "a gated steer_carry case runs no Gemini session".to_owned()
-                            );
+                            Arc::new(nanocode_backend_antigravity::AntigravityExtract::new(vec![
+                                TOOL.to_owned(),
+                            ]))
                         }
                     },
                     tools: Arc::new(HoldEffects),
@@ -1726,7 +1759,10 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
     }
     if case.store.facts_only() && case.backend == Backend::Gemini {
         let checked = epoch(seed, &clock, &format!("{label} gemini facts"), async {
-            let (_, parts, _) = media.open(case.store).await?;
+            let (_, parts, gated) = media.open(case.store).await?;
+            if let Some(facts) = gated {
+                return settled_gated(&facts, "a gated Antigravity session").await;
+            }
             let parts = parts.ok_or("a log store opened without its turn log")?;
             settled(&parts.log, "a facts-only Antigravity session").await
         });
@@ -2067,7 +2103,7 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
             }
         }
     }
-    for backend in BACKENDS {
+    for backend in [Backend::Claude, Backend::Codex, Backend::Gemini] {
         for crash in FACTS_CRASHES {
             cases.push(Case {
                 backend,
