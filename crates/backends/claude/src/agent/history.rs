@@ -687,6 +687,10 @@ impl Entry {
             .and_then(|content| content.original().map(Arc::clone))
     }
 
+    fn has_original(&self) -> bool {
+        self.marks.load(Ordering::Acquire) & PAGED_MARK != 0
+    }
+
     fn flag(&self, known: u8, set: u8, check: impl FnOnce() -> bool) -> bool {
         let flags = self.flags.load(Ordering::Acquire);
         if flags & known != 0 {
@@ -708,9 +712,7 @@ impl Entry {
                     original: Arc::clone(&stored.key),
                     cleared: EncodedPayload::from_json(Arc::clone(cleared)),
                 };
-                self.mark(PAGED_MARK);
-                self.content
-                    .compare_and_swap(&content, Some(Arc::new(paged)));
+                self.paged(&content, paged);
             }
             return;
         }
@@ -740,11 +742,21 @@ impl Entry {
             original: Arc::from(record.key()),
             cleared: EncodedPayload::from_json(json.into()),
         };
-        self.mark(PAGED_MARK);
-        self.content
-            .compare_and_swap(&content, Some(Arc::new(paged)));
+        self.paged(&content, paged);
         self.typed.store(None);
         self.cleared.store(None);
+    }
+
+    fn paged(&self, content: &Arc<Content>, paged: Content) {
+        let previous = self
+            .content
+            .compare_and_swap(content, Some(Arc::new(paged)));
+        if previous
+            .as_ref()
+            .is_some_and(|previous| Arc::ptr_eq(previous, content))
+        {
+            self.mark(PAGED_MARK);
+        }
     }
 }
 
@@ -834,7 +846,7 @@ impl HistoryMessage {
     }
 
     fn is_cleared(&self) -> bool {
-        self.has_cleared_bit() && self.0.original().is_none()
+        self.has_cleared_bit() && !self.0.has_original()
     }
 
     pub(super) fn paged_original(&self) -> Option<Arc<str>> {
@@ -851,7 +863,7 @@ impl HistoryMessage {
     }
 
     pub(super) fn reaches_wire_uncleared(&self) -> bool {
-        !self.has_cleared_bit() && self.0.original().is_some()
+        !self.has_cleared_bit() && self.0.has_original()
     }
 
     fn typed(&self) -> Arc<Message> {
