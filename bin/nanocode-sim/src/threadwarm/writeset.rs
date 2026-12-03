@@ -1020,7 +1020,8 @@ impl GateTurn {
             | Entry::Value { .. }
             | Entry::Summary(_)
             | Entry::Seen(_)
-            | Entry::Close(_) => self.other += payload,
+            | Entry::Close(_)
+            | Entry::Tools(_) => self.other += payload,
         }
     }
 }

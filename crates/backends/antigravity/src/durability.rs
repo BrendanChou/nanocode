@@ -18,6 +18,8 @@ use std::collections::HashSet;
 
 pub const FORMAT: &str = "antigravity.v1";
 
+const MODEL_CALL: &str = "model_call";
+
 const REQUEST_OPEN: &str = "<USER_REQUEST>\n";
 const REQUEST_CLOSE: &str = "\n</USER_REQUEST>";
 const SYSTEM: &str = "<SYSTEM_MESSAGE>";
@@ -250,12 +252,25 @@ impl CheckpointFormat for AntigravityCheckpointFormat {
     ) -> FormatFuture<'a, Result<Option<nanocode_durability::UnfinishedFacts>>> {
         Box::pin(async move {
             let Some(continuation) = unfinished.continuation.clone() else {
-                return Ok(None);
+                let mut turn = Vec::new();
+                for steer in &unfinished.steers {
+                    turn.push(steered(&unfinished.turn, steer)?);
+                }
+                return Ok(Some(nanocode_durability::UnfinishedFacts {
+                    settled: Vec::new(),
+                    turn,
+                }));
             };
-            let Some(snapshot) = self.hydrate_continuation(reader, continuation).await? else {
-                return Ok(None);
-            };
-            unfinished_facts(checkpoint, &snapshot, unfinished)
+            let snapshot = self
+                .hydrate_continuation(reader, continuation)
+                .await?
+                .ok_or_else(|| {
+                    Error::InvalidState(
+                        "an antigravity unfinished turn holds another format's continuation"
+                            .to_owned(),
+                    )
+                })?;
+            unfinished_facts(checkpoint, &snapshot, unfinished).map(Some)
         })
     }
 
@@ -325,18 +340,47 @@ fn based(checkpoint: &Value) -> Result<crate::fold::Seed> {
     })
 }
 
+fn steered(turn: &str, steer: &nanocode_durability::UnfinishedSteer) -> Result<SeedFact> {
+    use nanocode_durability::facts::{Input, InputKind};
+    let raw = |value: &Value| serde_json::value::to_raw_value(value).map_err(Error::InvalidPayload);
+    Ok(Fact::Input(Input {
+        turn: turn.to_owned(),
+        kind: InputKind::Steer {
+            message_id: steer.message_id.clone(),
+        },
+        value: raw(&steer.input)?,
+        metadata: raw(&Value::Null)?,
+        hand: None,
+        first: None,
+    }))
+}
+
 fn unfinished_facts(
     checkpoint: Option<&Value>,
     snapshot: &Value,
     unfinished: &nanocode_durability::UnfinishedTurn,
-) -> Result<Option<nanocode_durability::UnfinishedFacts>> {
+) -> Result<nanocode_durability::UnfinishedFacts> {
     use nanocode_durability::facts::EffectResult;
     let invalid =
         |what: &str| Error::InvalidState(format!("an antigravity unfinished turn: {what}"));
     let turn = &unfinished.turn;
-    if !unfinished.steps.is_empty() {
-        return Ok(None);
+    if unfinished
+        .steps
+        .iter()
+        .any(|step| step.kind != MODEL_CALL || step.output.is_some())
+    {
+        return Err(invalid(
+            "it holds a step other than its model call in flight",
+        ));
     }
+    let progress: crate::driver::Progress =
+        serde_json::from_value(snapshot["progress"].clone()).map_err(Error::InvalidPayload)?;
+    let steers = unfinished.steers.iter().filter(|steer| {
+        !progress
+            .steers
+            .iter()
+            .any(|(index, _)| *index == steer.index)
+    });
     let settled = checkpoint
         .map(based)
         .transpose()?
@@ -345,7 +389,7 @@ fn unfinished_facts(
     let inflight = based(snapshot)?;
     let contents = &inflight.contents;
     if contents.len() <= settled.len() || !contents.starts_with(&settled) {
-        return Ok(None);
+        return Err(invalid("its continuation does not extend its checkpoint"));
     }
     let (sent, reply) = match contents.split_last() {
         Some((last, sent)) if last.role == "model" && sent.len() > settled.len() => {
@@ -356,24 +400,23 @@ fn unfinished_facts(
     let prompt: nanocode_agent_core::input::Prompt =
         serde_json::from_value(unfinished.prompt.clone()).map_err(Error::InvalidPayload)?;
     let text = crate::driver::prompt_text(&prompt.instruction);
-    let Some(prompted) = crate::record::decision((&settled, Some(&text)), sent, true)
+    let prompted = crate::record::decision((&settled, Some(&text)), sent, true)
         .map_err(|error| invalid(&error.to_string()))?
-    else {
-        return Ok(None);
-    };
+        .ok_or_else(|| invalid("its continuation does not open with its prompt"))?;
     let mut facts = vec![decided(turn, prompted)?];
     let Some(reply) = reply else {
         let settled = match inflight.counters {
             Some(counters) => resumed(turn, counters, settled.len())?,
             None => Vec::new(),
         };
-        return Ok(Some(nanocode_durability::UnfinishedFacts {
+        for steer in steers {
+            facts.push(steered(turn, steer)?);
+        }
+        return Ok(nanocode_durability::UnfinishedFacts {
             settled,
             turn: facts,
-        }));
+        });
     };
-    let progress: crate::driver::Progress =
-        serde_json::from_value(snapshot["progress"].clone()).map_err(Error::InvalidPayload)?;
     let counters = inflight
         .counters
         .map(|counters| crate::fold::Counters {
@@ -412,10 +455,13 @@ fn unfinished_facts(
             output: moved.clone(),
         }));
     }
-    Ok(Some(nanocode_durability::UnfinishedFacts {
+    for steer in steers {
+        facts.push(steered(turn, steer)?);
+    }
+    Ok(nanocode_durability::UnfinishedFacts {
         settled: Vec::new(),
         turn: facts,
-    }))
+    })
 }
 
 fn counted(mut counters: crate::fold::Counters) -> Option<crate::fold::Counters> {

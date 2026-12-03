@@ -360,7 +360,7 @@ impl<B, D: RuntimeDefaults> RuntimeBuilder<B, D> {
     {
         #[cfg(not(target_family = "wasm"))]
         {
-            let runtime = nanocode_platform::Handle::try_current()
+            nanocode_platform::Handle::try_current()
                 .map_err(|_| NanocodeError::TokioRuntimeUnavailable)?;
             let mut builder = self;
             if builder.data.durability.is_none()
@@ -368,21 +368,7 @@ impl<B, D: RuntimeDefaults> RuntimeBuilder<B, D> {
             {
                 builder.data.durability = Some(store.await.map_err(Arc::new));
             }
-            let span = nanocode_trace::Span::current();
-            let (completed, result) = nanocode_sync::oneshot::channel();
-            std::thread::Builder::new()
-                .name("nanocode-runtime-construction".into())
-                .spawn(move || {
-                    if completed.is_closed() {
-                        return;
-                    }
-                    let _runtime = runtime.enter();
-                    let _ = completed.send(span.in_scope(|| builder.build()));
-                })
-                .map_err(|error| NanocodeError::backend("runtime construction", error))?;
-            result
-                .await
-                .map_err(|error| NanocodeError::backend("runtime construction", error))?
+            builder.build()
         }
         #[cfg(target_family = "wasm")]
         {
@@ -900,6 +886,7 @@ impl nanocode_agent_core::backend::SessionDurability for Durability {
                 ),
                 nanocode_agent_core::SessionTitle::Chosen(text) => (None, text),
             };
+            let generated = expect.is_some();
             match durable
                 .append(crate::durability::SessionWrite {
                     metadata: Some(crate::durability::MetadataWrite {
@@ -913,15 +900,39 @@ impl nanocode_agent_core::backend::SessionDurability for Durability {
             {
                 Ok(receipt) => Ok(receipt.record.and_then(|record| record.title)),
                 Err(crate::durability::Error::DriverStopped) => {
-                    if let Some(mut summary) = crate::durability::StateStore::read_summary(
+                    let Some(mut summary) = crate::durability::StateStore::read_summary(
                         &mut store,
                         &state_id,
                     )
                     .await
                     .map_err(crate::durability::agent_store_error)?
+                    else {
+                        return Err(crate::durability::agent_error(
+                            crate::durability::Error::InvalidState(format!(
+                                "session {state_id} has no summary to title"
+                            )),
+                        ));
+                    };
+                    if generated && summary.title.is_some() {
+                        return Ok(summary.title);
+                    }
                     {
+                        let mut value: serde_json::Value = serde_json::from_str(&summary.value)
+                            .map_err(|error| {
+                                crate::durability::agent_error(
+                                    crate::durability::Error::InvalidState(error.to_string()),
+                                )
+                            })?;
+                        let now = nanocode_platform::unix_millis().max(summary.updated_at_ms);
+                        if let Some(record) = value.as_object_mut().filter(|_| {
+                            !crate::gate_log::sim::mutated(crate::gate_log::sim::Mutation::TitleValueStale)
+                        }) {
+                            record.insert("title".to_owned(), text.clone().into());
+                            record.insert("updated_at_ms".to_owned(), now.into());
+                        }
+                        summary.value = value.to_string();
                         summary.title = Some(text.clone());
-                        summary.updated_at_ms = nanocode_platform::unix_millis();
+                        summary.updated_at_ms = now;
                         crate::durability::StateStore::remember_summaries(
                             &mut store,
                             vec![crate::durability::KnownSummary {

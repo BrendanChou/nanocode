@@ -13,7 +13,7 @@ use crate::{
         Committed, FactLogs, OwnedState, OwnerId, OwnerToken, Settle, StateCommit, StateStore,
         StoreError, StoreFuture, StoreRecord, StoredState,
     },
-    one_log::{
+    log_common::{
         STORED_MARK,
         shared::{self, Held},
         stored_key,

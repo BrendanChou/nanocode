@@ -20,16 +20,22 @@ pub trait HttpTransport: Send + Sync + 'static {
         request: nanocode_http::layer::Request,
     ) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
         Box::pin(async move {
-            let body = request.body.collect().await?;
-            let body = String::from_utf8(body.to_vec()).map_err(|error| HttpError::Transport {
+            let nanocode_http::layer::Request {
+                url,
+                headers,
+                body,
+                method: _,
+            } = request;
+            let body = Vec::from(body.collect().await?);
+            let body = String::from_utf8(body).map_err(|error| HttpError::Transport {
                 detail: format!("the Messages request body is not UTF-8: {error}"),
                 retryable: false,
                 timeout: false,
                 unsent: true,
             })?;
             self.post(HttpRequest {
-                endpoint: request.url,
-                headers: request.headers,
+                endpoint: url,
+                headers,
                 body,
             })
             .await

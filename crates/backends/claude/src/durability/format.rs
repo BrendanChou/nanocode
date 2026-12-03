@@ -910,109 +910,222 @@ fn same(left: &crate::Message, right: &crate::Message) -> Result<bool> {
         == serde_json::to_value(right).map_err(Error::InvalidPayload)?)
 }
 
+fn step_index(key: &str) -> Option<u32> {
+    key.strip_prefix("model-")?.parse().ok()
+}
+
+fn pending(
+    turn: &str,
+    steer: &nanocode_durability::UnfinishedSteer,
+    after: u32,
+) -> Result<SeedFact> {
+    use nanocode_durability::facts::{Fact, Input, InputKind};
+    let raw = |value: &Value| serde_json::value::to_raw_value(value).map_err(Error::InvalidPayload);
+    Ok(Fact::Input(Input {
+        turn: turn.to_owned(),
+        kind: InputKind::Steer {
+            message_id: steer.message_id.clone(),
+        },
+        value: raw(&steer.input)?,
+        metadata: raw(&serde_json::json!({ super::fold::PENDING_AFTER: after }))?,
+        hand: None,
+        first: None,
+    }))
+}
+
+fn steered(turn: &str, steer: &nanocode_durability::UnfinishedSteer) -> Result<[SeedFact; 2]> {
+    use nanocode_durability::facts::{Fact, Input, InputKind};
+    let raw = |value: &Value| serde_json::value::to_raw_value(value).map_err(Error::InvalidPayload);
+    Ok([
+        Fact::Input(Input {
+            turn: turn.to_owned(),
+            kind: InputKind::Steer {
+                message_id: steer.message_id.clone(),
+            },
+            value: raw(&steer.input)?,
+            metadata: raw(&Value::Null)?,
+            hand: None,
+            first: None,
+        }),
+        seed(turn, super::ClaudeDecision::Admitted { input: 0 })?,
+    ])
+}
+
 async fn unfinished_facts(
     reader: PayloadReader<'_>,
     checkpoint: Option<&Value>,
-    snapshot: &Value,
+    snapshot: Option<(&Value, u32)>,
     unfinished: &UnfinishedTurn,
-) -> Result<Option<Vec<SeedFact>>> {
-    use nanocode_durability::facts::{BlockRef, Fact, Intent, IntentTarget, ModelOut};
+) -> Result<Vec<SeedFact>> {
+    use nanocode_durability::facts::{
+        BlockRef, EffectResult, Fact, Intent, IntentTarget, ModelOut,
+    };
     let invalid = |what: &str| Error::InvalidState(format!("a Claude unfinished turn: {what}"));
     let turn = &unfinished.turn;
-    let (models, calls): (Vec<_>, Vec<_>) = unfinished
-        .steps
-        .iter()
-        .partition(|step| step.kind == MODEL_CALL);
-    let [model] = models.as_slice() else {
-        return Ok(None);
-    };
-    if calls
-        .iter()
-        .any(|call| call.kind != TOOL_CALL || call.output.is_some())
-    {
-        return Ok(None);
-    }
-    let Some(output) = &model.output else {
-        return Ok(None);
-    };
-    let settled = checkpoint.map(based).transpose()?.unwrap_or_default();
-    let inflight = based(snapshot)?;
-    if inflight.len() <= settled.len() {
-        return Ok(None);
-    }
-    for (left, right) in settled.iter().zip(&inflight) {
-        if !same(left, right)? {
-            return Ok(None);
+    let mut models = Vec::new();
+    let mut calls = Vec::new();
+    for step in &unfinished.steps {
+        match step.kind.as_str() {
+            MODEL_CALL => models.push((
+                step_index(&step.key).ok_or_else(|| invalid("a model step has no index"))?,
+                step,
+            )),
+            TOOL_CALL => calls.push(step),
+            other => return Err(invalid(&format!("a step of kind {other}"))),
         }
     }
-    let tail = &inflight[settled.len()..];
-    let prompt: nanocode_agent_core::input::Prompt =
-        serde_json::from_value(unfinished.prompt.clone()).map_err(Error::InvalidPayload)?;
-    let queued = crate::prompt::messages(&prompt).map_err(|error| invalid(&error.to_string()))?;
-    let ([queued], [user, between @ ..]) = (queued.as_slice(), tail) else {
-        return Ok(None);
-    };
-    let admitted = if same(queued, user)? {
-        super::ClaudeDecision::Admitted { input: 0 }
-    } else {
-        let Some(at) = (0..user.content.len()).find(|at| {
-            user.content[*at..]
-                .iter()
-                .zip(&queued.content)
-                .filter(|(left, right)| left == right)
-                .count()
-                == queued.content.len()
-        }) else {
-            return Ok(None);
+    models.sort_by_key(|(index, _)| *index);
+    let mut facts = Vec::new();
+    let mut steers: Vec<&nanocode_durability::UnfinishedSteer> = unfinished
+        .steers
+        .iter()
+        .filter(|steer| snapshot.is_none_or(|(_, read)| steer.index > read))
+        .collect();
+    if let Some((snapshot, _)) = snapshot {
+        let settled = checkpoint.map(based).transpose()?.unwrap_or_default();
+        let inflight = based(snapshot)?;
+        if inflight.len() <= settled.len() {
+            return Err(invalid("its continuation holds no prompt"));
+        }
+        for (left, right) in settled.iter().zip(&inflight) {
+            if !same(left, right)? {
+                return Err(invalid(
+                    "its continuation rewrites the settled conversation",
+                ));
+            }
+        }
+        let tail = &inflight[settled.len()..];
+        let prompt: nanocode_agent_core::input::Prompt =
+            serde_json::from_value(unfinished.prompt.clone()).map_err(Error::InvalidPayload)?;
+        let queued =
+            crate::prompt::messages(&prompt).map_err(|error| invalid(&error.to_string()))?;
+        let ([queued], [user, between @ ..]) = (queued.as_slice(), tail) else {
+            return Err(invalid("its prompt is not one message"));
         };
-        super::ClaudeDecision::Admit {
-            input: 0,
-            before: user.content[..at].to_vec(),
-            after: user.content[at + queued.content.len()..].to_vec(),
+        let admitted = if same(queued, user)? {
+            super::ClaudeDecision::Admitted { input: 0 }
+        } else {
+            let at = (0..user.content.len())
+                .find(|at| {
+                    user.content[*at..]
+                        .iter()
+                        .zip(&queued.content)
+                        .filter(|(left, right)| left == right)
+                        .count()
+                        == queued.content.len()
+                })
+                .ok_or_else(|| invalid("its continuation does not hold its prompt"))?;
+            super::ClaudeDecision::Admit {
+                input: 0,
+                before: user.content[..at].to_vec(),
+                after: user.content[at + queued.content.len()..].to_vec(),
+            }
+        };
+        facts.push(seed(turn, admitted)?);
+        for message in between {
+            facts.push(seed(turn, super::ClaudeDecision::Message(message.clone()))?);
         }
-    };
-    let mut facts = vec![seed(turn, admitted)?];
-    for message in between {
-        if message.role != crate::Role::System {
-            return Ok(None);
-        }
-        facts.push(seed(turn, super::ClaudeDecision::Message(message.clone()))?);
     }
-    let mut response = hydrate_receipt(reader, output.clone()).await?;
-    object(&mut response, "")?.remove("usage");
-    let content = response["content"]
-        .as_array()
-        .ok_or_else(|| invalid("its model call holds no content"))?;
-    let model_out = unfinished.first + facts.len() as u64;
-    let mut intents = Vec::with_capacity(calls.len());
-    for call in calls {
-        let id = call.input["id"]
-            .as_str()
-            .ok_or_else(|| invalid("a call has no id"))?;
-        let block = content
+    let mut open = false;
+    let mut calls_out = 0_u32;
+    let mut inflight = unfinished.retired_model_calls + 1;
+    let last = models.last().map(|(index, _)| *index);
+    for (index, model) in &models {
+        let (bound, rest): (Vec<_>, Vec<_>) = steers
+            .into_iter()
+            .partition(|steer| steer.model_call.is_some_and(|call| call <= *index));
+        steers = rest;
+        for steer in bound {
+            facts.extend(steered(turn, steer)?);
+        }
+        let Some(output) = &model.output else {
+            open = true;
+            inflight = *index;
+            continue;
+        };
+        if open {
+            return Err(invalid("a model call follows an unsettled tool round"));
+        }
+        calls_out += 1;
+        inflight = index + 1;
+        let mut response = hydrate_receipt(reader, output.clone()).await?;
+        let content = response["content"]
+            .as_array()
+            .ok_or_else(|| invalid("its model call holds no content"))?
+            .clone();
+        let round: Vec<_> = calls
             .iter()
-            .position(|block| block["type"] == "tool_use" && block["id"].as_str() == Some(id))
-            .ok_or_else(|| invalid("a call is not in its model output"))?;
-        intents.push(Fact::Intent(Intent {
-            turn: Some(turn.clone()),
-            call_id: id.to_owned(),
-            tool: call.input["name"]
-                .as_str()
-                .ok_or_else(|| invalid("a call has no name"))?
-                .to_owned(),
-            target: IntentTarget::ToolUse(BlockRef {
-                model_out,
-                block: u32::try_from(block).map_err(|error| invalid(&error.to_string()))?,
-            }),
+            .filter(|call| {
+                content
+                    .iter()
+                    .any(|block| block["type"] == "tool_use" && block["id"] == call.input["id"])
+            })
+            .collect();
+        if Some(*index) == last && round.iter().any(|call| call.output.is_none()) {
+            object(&mut response, "")?.remove("usage");
+        }
+        let model_out = unfinished.first + facts.len() as u64;
+        facts.push(Fact::ModelOut(ModelOut {
+            turn: turn.clone(),
+            response: serde_json::value::to_raw_value(&response).map_err(Error::InvalidPayload)?,
+            content: None,
         }));
+        let mut results = Vec::new();
+        for call in round {
+            let id = call.input["id"]
+                .as_str()
+                .ok_or_else(|| invalid("a call has no id"))?;
+            let block = content
+                .iter()
+                .position(|block| block["type"] == "tool_use" && block["id"].as_str() == Some(id))
+                .ok_or_else(|| invalid("a call is not in its model output"))?;
+            facts.push(Fact::Intent(Intent {
+                turn: Some(turn.clone()),
+                call_id: id.to_owned(),
+                tool: call.input["name"]
+                    .as_str()
+                    .ok_or_else(|| invalid("a call has no name"))?
+                    .to_owned(),
+                target: IntentTarget::ToolUse(BlockRef {
+                    model_out,
+                    block: u32::try_from(block).map_err(|error| invalid(&error.to_string()))?,
+                }),
+            }));
+            let Some(output) = &call.output else {
+                open = true;
+                continue;
+            };
+            let result: crate::ContentBlock = serde_json::from_value(
+                hydrate_output(reader, output.clone()).await?["result"].clone(),
+            )
+            .map_err(Error::InvalidPayload)?;
+            let crate::ContentBlock::ToolResult {
+                content, is_error, ..
+            } = result
+            else {
+                return Err(invalid("a settled call holds no tool result"));
+            };
+            let wire = super::tool_output(&content, is_error.unwrap_or(false), None)
+                .map_err(Error::InvalidPayload)?;
+            results.push(Fact::EffectResult(EffectResult {
+                call_id: id.to_owned(),
+                output: serde_json::value::to_raw_value(&wire).map_err(Error::InvalidPayload)?,
+            }));
+        }
+        facts.extend(results);
     }
-    facts.push(Fact::ModelOut(ModelOut {
-        turn: turn.clone(),
-        response: serde_json::value::to_raw_value(&response).map_err(Error::InvalidPayload)?,
-        content: None,
-    }));
-    facts.extend(intents);
-    Ok(Some(facts))
+    let reissued = models
+        .last()
+        .is_none_or(|(_, model)| model.output.is_none());
+    for steer in steers {
+        let after = if reissued && steer.accepted_after >= inflight {
+            calls_out + 1
+        } else {
+            calls_out
+        };
+        facts.push(pending(turn, steer, after)?);
+    }
+    Ok(facts)
 }
 
 fn seed(turn: &str, decision: super::ClaudeDecision) -> Result<SeedFact> {
@@ -1232,20 +1345,36 @@ impl CheckpointFormat for ClaudeCheckpointFormat {
         unfinished: &'a UnfinishedTurn,
     ) -> FormatFuture<'a, Result<Option<UnfinishedFacts>>> {
         Box::pin(async move {
-            let turn = match unfinished.continuation.clone() {
-                None => unfinished.steps.is_empty().then(Vec::new),
-                Some(continuation) => {
-                    match self.hydrate_continuation(reader, continuation).await? {
-                        Some(snapshot) => {
-                            unfinished_facts(reader, checkpoint, &snapshot, unfinished).await?
-                        }
-                        None => None,
-                    }
-                }
+            let read = unfinished
+                .continuation
+                .as_ref()
+                .and_then(|continuation| continuation["cursor"]["steers"].as_u64())
+                .map(u32::try_from)
+                .transpose()
+                .map_err(|error| Error::InvalidState(error.to_string()))?
+                .unwrap_or(0);
+            let snapshot = match unfinished.continuation.clone() {
+                Some(continuation) => Some(
+                    self.hydrate_continuation(reader, continuation)
+                        .await?
+                        .ok_or_else(|| {
+                            Error::InvalidState(
+                                "a Claude unfinished turn holds another format's continuation"
+                                    .to_owned(),
+                            )
+                        })?,
+                ),
+                None => None,
             };
-            Ok(turn.map(|turn| UnfinishedFacts {
+            Ok(Some(UnfinishedFacts {
                 settled: Vec::new(),
-                turn,
+                turn: unfinished_facts(
+                    reader,
+                    checkpoint,
+                    snapshot.as_ref().map(|snapshot| (snapshot, read)),
+                    unfinished,
+                )
+                .await?,
             }))
         })
     }

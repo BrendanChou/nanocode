@@ -24,6 +24,12 @@ pub enum Mutation {
     CommittedKeysUnbounded,
     /// A receipt lookup the sealed index cannot rule out hydrates every sealed page.
     ReceiptHitHydratesAll,
+    /// The migration keeps a turn that crashed after a tool round on the old store.
+    MigrateRoundsKept,
+    /// The migration keeps a turn with steers on the old store.
+    MigrateSteersKept,
+    /// The migration drops the steers of an unfinished turn.
+    MigrateSteersDropped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -317,6 +317,7 @@ fn entry(entry: &Entry) -> String {
                 .join(" ")
         ),
         Entry::Close(outcome) => format!("close {outcome:?}"),
+        Entry::Tools(names) => format!("tools {}", names.join(" ")),
     }
 }
 

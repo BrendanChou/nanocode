@@ -33,6 +33,7 @@ struct Resumed {
     open: Option<String>,
     logical_turn: (u64, Option<String>),
     round: Option<Round>,
+    steers: Vec<(String, String, u32)>,
 }
 
 struct Round {
@@ -134,6 +135,7 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
         open,
         logical_turn,
         round,
+        steers: fold.pending_steers(),
     }))
 }
 
@@ -152,15 +154,16 @@ async fn opened(state: &DurableSession, log: Arc<dyn FactLog>) -> AgentResult<Fa
             move |fold| resumed(fold, &state_id)
         })
         .await??;
-    let (snapshot, settings, open, logical_turn, round) = match resumed {
+    let (snapshot, settings, open, logical_turn, round, steers) = match resumed {
         Some(resumed) => (
             Some(resumed.snapshot),
             resumed.settings,
             resumed.open,
             resumed.logical_turn,
             resumed.round,
+            resumed.steers,
         ),
-        None => (None, None, None, (0, None), None),
+        None => (None, None, None, (0, None), None, Vec::new()),
     };
     let steps = round.map(|round| {
         facts.replay_model(round.model);
@@ -182,6 +185,7 @@ async fn opened(state: &DurableSession, log: Arc<dyn FactLog>) -> AgentResult<Fa
         open: SwapOption::empty(),
         logical_turn,
         round: SwapOption::from_pointee(steps),
+        pending: nanocode_sync::Slot::new(Some(steers)),
     };
     if let Some(open) = open {
         policy.open.store(Some(Arc::new(open)));
@@ -240,6 +244,7 @@ struct FactsExecution {
     logical_turn: (u64, Option<String>),
     round: SwapOption<BTreeMap<String, RoundStep>>,
     journal: DurableExecution,
+    pending: nanocode_sync::Slot<Vec<(String, String, u32)>>,
 }
 
 impl FactsExecution {
@@ -295,6 +300,18 @@ impl FactsExecution {
             .await
             .map(drop)
             .map_err(agent_error)
+    }
+
+    async fn pend(&self, operation_id: &str) -> AgentResult<()> {
+        if !self.resumes(operation_id) {
+            return Ok(());
+        }
+        for (message_id, input, after) in self.pending.take().unwrap_or_default() {
+            self.journal
+                .accept_identified_steer(operation_id.to_owned(), message_id, after, input)
+                .await?;
+        }
+        Ok(())
     }
 
     fn resumes(&self, operation_id: &str) -> bool {
@@ -462,14 +479,20 @@ impl ExecutionPolicy for FactsExecution {
         &'a self,
         operation_id: String,
     ) -> ExecutionFuture<'a, AgentResult<Vec<ExecutionSteer>>> {
-        self.journal.retained_steers(operation_id)
+        Box::pin(async move {
+            self.pend(&operation_id).await?;
+            self.journal.retained_steers(operation_id).await
+        })
     }
 
     fn retained_identified_steers<'a>(
         &'a self,
         operation_id: String,
     ) -> ExecutionFuture<'a, AgentResult<Vec<IdentifiedExecutionSteer>>> {
-        self.journal.retained_identified_steers(operation_id)
+        Box::pin(async move {
+            self.pend(&operation_id).await?;
+            self.journal.retained_identified_steers(operation_id).await
+        })
     }
 
     fn withdraw_steer<'a>(

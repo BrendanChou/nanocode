@@ -22,7 +22,7 @@ use nanocode_sync::{Atom, FutureExt};
 use serde_json::{Map, Value, json, value::to_raw_value};
 
 use crate::{
-    onelog::RESTART_CAP,
+    dlog::RESTART_CAP,
     rng::{FNV_OFFSET, Rng, fnv},
 };
 

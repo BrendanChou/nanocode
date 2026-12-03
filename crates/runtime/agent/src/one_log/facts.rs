@@ -4,11 +4,12 @@ use nanocode_tool_host::ToolOutput;
 use nanocode_turnlog::{CacheRead, Fold, Point, Writing};
 use serde_json::value::RawValue;
 
-use super::OneLog;
+use super::{UNKNOWN_OUTCOME, OneLog, unknown_outcome};
+use crate::log_common::in_scope;
 use crate::durability::{
     StoreError, StoreFuture,
     facts::{
-        Append, Decision, Digest, EffectResult, Fact, FactLog, FactLogs, FactSink, FoldError,
+        Append, Digest, EffectResult, Fact, FactLog, FactLogs, FactSink, FoldError,
         Marker, Opening, OwnedFact, Replay, Snapshot, StoredFact, Value, Values,
     },
 };
@@ -130,19 +131,7 @@ fn unseen(fold: &Fold, scope: &Scope) -> u64 {
     fold.floor().facts
 }
 
-pub(crate) fn in_scope(scope: &Scope, held: Option<&str>, fact: &StoredFact) -> bool {
-    if sim::mutated(sim::Mutation::ScopeLeaks) {
-        return true;
-    }
-    match held {
-        Some(state) => state == scope.state,
-        None => match fact {
-            Fact::Marker(Marker::Blob { .. }) => true,
-            Fact::Decision(Decision::Host { .. }) => false,
-            _ => scope.turns,
-        },
-    }
-}
+
 
 fn wanted(fold: &Fold, facts: &[(u64, StoredFact)]) -> Vec<Digest> {
     let mut wanted = BTreeSet::new();
@@ -232,11 +221,7 @@ pub(super) fn intended(fold: &Fold, call_id: &str) -> Option<String> {
     fold.intent(call_id).map(|call| call.tool.clone())
 }
 
-#[derive(Clone)]
-pub(crate) struct Scope {
-    pub(crate) state: String,
-    pub(crate) turns: bool,
-}
+pub(crate) type Scope = super::FactScope;
 
 enum Cached {
     Remembered(Snapshot),
@@ -620,34 +605,20 @@ impl FactLogs for Logs {
     }
 }
 
-pub(crate) const UNKNOWN_OUTCOME: &str = "Tool execution interrupted by a host crash; outcome unknown. Do not assume it did not run or automatically repeat it.";
 
-pub(crate) fn unknown_outcome() -> Result<Box<RawValue>, StoreError> {
-    let wire = ToolOutput::error(UNKNOWN_OUTCOME)
-        .into_wire()
-        .map_err(|error| StoreError::NotCommitted(format!("encode an unknown outcome: {error}")))?;
-    serde_json::value::to_raw_value(&wire)
-        .map_err(|error| StoreError::NotCommitted(format!("encode an unknown outcome: {error}")))
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum Owners {
-    TurnOrNone,
-    Turn,
-}
 
 pub(super) fn settle(
     writing: &mut Writing,
     turn: &str,
-    owners: Owners,
+    owners: super::Owners,
 ) -> Result<Vec<String>, StoreError> {
     let dangling = writing
         .fold()
         .intents()
         .filter(|(_, _, call)| match (owners, call.turn.as_deref()) {
             (_, Some(owner)) => owner == turn,
-            (Owners::TurnOrNone, None) => true,
-            (Owners::Turn, None) => false,
+            (super::Owners::TurnOrNone, None) => true,
+            (super::Owners::Turn, None) => false,
         })
         .map(|(call_id, state, _)| (call_id.to_owned(), state.map(str::to_owned)))
         .collect::<Vec<_>>();
@@ -703,7 +674,7 @@ impl OneLog {
                 if sim::mutated(sim::Mutation::IntentReplayed) {
                     return Ok(Vec::new());
                 }
-                let settled = settle(writing, turn, Owners::TurnOrNone)?;
+                let settled = settle(writing, turn, super::Owners::TurnOrNone)?;
                 if !settled.is_empty() {
                     writing.commit(Point::Recovery).await?;
                 }

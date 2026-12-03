@@ -264,6 +264,7 @@ pub(crate) struct Resumed {
     pub(crate) counters: Option<Counters>,
     pub(crate) answered: Option<(String, u32)>,
     pub(crate) requests: Vec<String>,
+    pub(crate) steers: Vec<(String, String)>,
 }
 
 fn rejected(seq: u64, reason: impl Into<String>) -> FoldError {
@@ -327,7 +328,11 @@ impl DurableFold for AntigravityFold {
                 turn,
                 status: TurnStatus::Finished { .. },
             }) => {
-                if self.prompted.as_ref().is_some_and(|(prompted, _)| *prompted == turn) {
+                if self
+                    .prompted
+                    .as_ref()
+                    .is_some_and(|(prompted, _)| *prompted == turn)
+                {
                     self.prompted = None;
                 }
                 if self.open.as_ref() == Some(&turn) {
@@ -426,6 +431,12 @@ impl AntigravityFold {
             contents,
             round,
             counters: self.counters,
+            steers: self
+                .steers
+                .iter()
+                .filter(|(_, steer)| !steer.placed && self.open.is_some())
+                .map(|(id, steer)| (id.clone(), steer.input.clone()))
+                .collect(),
             answered: self.answered.clone(),
             requests: self
                 .requests
@@ -601,7 +612,10 @@ impl AntigravityFold {
             return self.backend(seq, decision);
         };
         if !self.ready() {
-            return Err(rejected(seq, "an antigravity prompt arrived inside a tool round"));
+            return Err(rejected(
+                seq,
+                "an antigravity prompt arrived inside a tool round",
+            ));
         }
         let text = match self.prompted.take() {
             Some((prompted, text)) if prompted == turn => text,
@@ -883,7 +897,10 @@ impl AntigravityFold {
 
     fn appended(&mut self, seq: u64, text: &str, reminder: bool) -> Result<(), FoldError> {
         if !self.ready() {
-            return Err(rejected(seq, "antigravity notices arrived inside a tool round"));
+            return Err(rejected(
+                seq,
+                "antigravity notices arrived inside a tool round",
+            ));
         }
         let appended = self
             .contents

@@ -1,62 +1,16 @@
 use std::sync::Arc;
 
 use nanocode_turnlog::{
-    ArmedWake, Point, Record, Rider, Unfit, Wake, WakeRider, Writing,
+    ArmedWake, Point, Record, Rider, Wake, WakeRider, Writing,
     wake_sim::{Mutation, mutated},
 };
 use serde_json::{Map, Value, value::RawValue};
 
-use super::{Lifecycle, OneLog, invalid, logged, raw, record_of, upgraded};
+use super::{Fire, Heard, Lifecycle, OneLog, WakeError, invalid, logged, raw, record_of, upgraded};
 use crate::{
     durability::{SqlStatement, StoreError},
-    session_log::{LoggedEvent, Submission, TurnRecord, now, submission_digest},
+    session_log::{Submission, now, submission_digest},
 };
-
-#[derive(Debug)]
-pub enum WakeError {
-    Full { max: usize },
-    Store(StoreError),
-    Unfit(Unfit),
-}
-
-impl std::fmt::Display for WakeError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Full { max } => write!(
-                formatter,
-                "this session already holds its {max} wakes: disarm one or raise the policy's wakes_max"
-            ),
-            Self::Store(error) => error.fmt(formatter),
-            Self::Unfit(unfit) => unfit.fmt(formatter),
-        }
-    }
-}
-
-impl std::error::Error for WakeError {}
-
-impl From<StoreError> for WakeError {
-    fn from(error: StoreError) -> Self {
-        Self::Store(error)
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct Heard {
-    pub full: Vec<(String, u64)>,
-    pub heard: Vec<(String, u64)>,
-}
-
-#[derive(Clone, Debug)]
-pub enum Fire {
-    Fired {
-        event: LoggedEvent,
-        next: Option<u64>,
-        record: TurnRecord,
-    },
-    NotDue,
-    Stale,
-    Taken(TurnRecord),
-}
 
 impl OneLog {
     pub async fn index_wakes(&self, index: Arc<dyn WakeRider>) -> Result<(), StoreError> {

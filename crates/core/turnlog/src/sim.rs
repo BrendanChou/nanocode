@@ -117,9 +117,11 @@ pub enum Mutation {
     FactsUnsealed,
     DeclineKeepsCommitSize,
     EvictOmitsBaseHeld,
+    LoadsDecodedWhole,
     ModelOutUncounted,
     BlobRunsSkipped,
     RecordOwnersSought,
+    SealedFactsHeld,
 }
 
 #[derive(Clone, Copy)]

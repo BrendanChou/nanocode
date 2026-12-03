@@ -8,7 +8,7 @@ use serde_json::{Map, Value, value::RawValue};
 use super::{Staged, ThreadLog, ThreadState, event_at, facts::refused, record_in, sim};
 use crate::{
     durability::StoreError,
-    one_log::{Fire, Heard, Lifecycle, WakeError, logged, raw, record_of},
+    log_common::{Fire, Heard, Lifecycle, WakeError, logged, raw, record_of},
     session_log::{Submission, now, submission_digest},
 };
 

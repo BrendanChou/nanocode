@@ -308,12 +308,53 @@ async fn gate_records(
         Box<serde_json::value::RawValue>,
     >,
 ) -> Result<u64, String> {
-    let store: Arc<dyn nanocode_gatelog::GateStore + Send + Sync> =
-        Arc::new(nanocode_gatelog::MemoryGates::new());
+    gate_records_in(Arc::new(nanocode_gatelog::MemoryGates::new()), facts, blobs).await
+}
+
+async fn gate_records_in(
+    store: Arc<dyn nanocode_gatelog::GateStore + Send + Sync>,
+    facts: Vec<(u64, nanocode_durability_core::StoredFact)>,
+    blobs: std::collections::BTreeMap<
+        nanocode_durability_core::Digest,
+        Box<serde_json::value::RawValue>,
+    >,
+) -> Result<u64, String> {
     nanocode_gates::migrate::migrate_facts(facts, blobs, store, THREAD, Arc::new(MigrationTools))
         .await
         .map(|migrated| migrated.gates)
         .map_err(failed)
+}
+
+async fn migrated_tools(
+    store: Arc<dyn nanocode_gatelog::GateStore + Send + Sync>,
+    listed: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let extract = nanocode::claude::durability::ClaudeExtract::new(listed);
+    let mut gates = nanocode_gates::GateSession::read(
+        store,
+        nanocode_gatelog::Session::new(THREAD),
+        nanocode_gates::Policy {
+            codec: nanocode_gatelog::Codec::Plain,
+            at_risk: nanocode_gatelog::AtRisk { max: None },
+            seen: nanocode_gates::Window::Turns(1),
+            thinking: nanocode_gatelog::ThinkingRetention::Session,
+        },
+    )
+    .await
+    .map_err(failed)?;
+    gates.tool_table(&extract).map_err(failed)?;
+    let live = gates.live().map_err(failed)?;
+    let mut named = Vec::new();
+    for entry in live.entries() {
+        if let nanocode_gatelog::Entry::Output { blocks, .. } = &entry.entry {
+            for at in 0..blocks.len() {
+                if let Some(used) = nanocode_gates::used(&extract, blocks, at) {
+                    named.push(used.tool);
+                }
+            }
+        }
+    }
+    Ok(named)
 }
 
 /// Turns that each end on a finished status, the last fact gating on its own: PgLegacyMigrator's
@@ -364,7 +405,25 @@ async fn migrated(bytes: &[u8]) -> Result<(), String> {
         .await
         .map_err(failed)?;
     let count = facts.len();
-    let gates = gate_records(facts, blobs).await?;
+    let intents: Vec<String> = facts
+        .iter()
+        .filter_map(|(_, fact)| match fact {
+            Fact::Intent(intent) => Some(intent.tool.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut listed = nanocode_gates::migrate::tool_names(&facts);
+    listed.reverse();
+    listed.insert(0, "UnlistedByTheMigration".to_owned());
+    let store: Arc<dyn nanocode_gatelog::GateStore + Send + Sync> =
+        Arc::new(nanocode_gatelog::MemoryGates::new());
+    let gates = gate_records_in(Arc::clone(&store), facts, blobs).await?;
+    let named = migrated_tools(store, listed).await?;
+    if named != intents {
+        return Err(format!(
+            "the migrated claude session reads its tool uses as {named:?} under a reordered tool list, not {intents:?}"
+        ));
+    }
     if gates == 0 {
         return Err(format!(
             "migrating the legacy claude session wrote 0 gate records from {count} facts"

@@ -7,10 +7,11 @@ use crate::{
     cells::{self, CellStats},
     disk::Disk,
     faults::Profile,
-    onelog::{
-        Call, Class, Decision, EventId, Kind, Log, OneLog, Origin, Outcome, Phase, Point,
-        Protections, Record, Reply, Row, Scan, ScopeState, Status, Tool, TurnDurability, decode,
+    dlog::{
+        Call, Class, Decision, EventId, Kind, Log, Origin, Outcome, Phase, Point, Protections,
+        Record, Reply, Row, Scan, ScopeState, Status, Tool, TurnDurability, decode,
     },
+    onelog::OneLog,
     rng::{FNV_OFFSET, Rng, fnv},
     turnlog::TurnLogPolicy,
 };
@@ -1530,7 +1531,7 @@ impl Sim {
         self.trace(&format!("  row {seq} {scope} {point:?}"));
     }
 
-    fn active(&self, scope: &str) -> Option<crate::onelog::Active> {
+    fn active(&self, scope: &str) -> Option<crate::dlog::Active> {
         self.object.as_ref()?.scopes.get(scope)?.active.clone()
     }
 

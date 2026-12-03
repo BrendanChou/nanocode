@@ -410,43 +410,70 @@ pub fn trigram_migration_sql(role: Option<&str>) -> Result<Vec<String>, LogQuery
            scope TEXT, turn_id TEXT, seq BIGINT, kind TEXT, tool TEXT, snippet TEXT, at_ms BIGINT\
          ) LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, public SET enable_seqscan = off SET plan_cache_mode = force_generic_plan AS $$\
            #variable_conflict use_column \
-           DECLARE \
-             like_pat TEXT := '%' || replace(replace(replace(pattern, E'\\\\', E'\\\\\\\\'), '%', E'\\\\%'), '_', E'\\\\_') || '%'; \
-             needle TEXT := lower(pattern); \
-             req_tenant TEXT := COALESCE(current_setting('nanocode.tenant', true), ''); \
-             req_exclude TEXT[] := CASE \
-               WHEN COALESCE(current_setting('nanocode.exclude_kinds', true), '') = '' THEN NULL \
-               ELSE string_to_array(current_setting('nanocode.exclude_kinds', true), ',') \
-             END; \
-             lim INTEGER := LEAST(GREATEST(max_hits, 1), 500); \
-             cand_lim INTEGER := LEAST(GREATEST(LEAST(GREATEST(max_hits, 1), 500) * 8, 160), 1200); \
-           BEGIN \
-             IF pattern IS NULL OR pattern = '' THEN \
-               RETURN; \
-             END IF; \
-             IF scope_filter <> '' THEN \
-               RETURN QUERY \
-               WITH top_hits AS MATERIALIZED (\
-                 SELECT e.scope, e.turn_id, e.seq, e.ordinal, e.kind, e.tool, e.at_ms \
-                 FROM public.nanocode_log_events e \
-                 WHERE NOT e.excluded \
-                   AND e.scope = scope_filter \
-                   AND e.tenant = req_tenant \
-                   AND left(e.text, 8192) ILIKE like_pat ESCAPE E'\\\\' \
-                   AND (tool_filter = '' OR e.tool = tool_filter) \
-                   AND (req_exclude IS NULL OR NOT (e.scope_kind = ANY(req_exclude))) \
-                 ORDER BY e.at_ms DESC \
-                 LIMIT lim\
-               ) \
-               SELECT h.scope, h.turn_id, h.seq, h.kind, h.tool, \
-                 substr(left(e.text, 8192), GREATEST(strpos(lower(left(e.text, 8192)), needle) - 80, 1), 240) AS snippet, \
-                 h.at_ms \
-               FROM top_hits h \
-               JOIN public.nanocode_log_events e \
-                 ON e.scope = h.scope AND e.seq = h.seq AND e.ordinal = h.ordinal AND e.at_ms = h.at_ms \
-               ORDER BY h.at_ms DESC; \
-             ELSE \
-               RETURN QUERY \
+          DECLARE \
+            like_pat TEXT := '%' || replace(replace(replace(pattern, E'\\\\', E'\\\\\\\\'), '%', E'\\\\%'), '_', E'\\\\_') || '%'; \
+            needle TEXT := lower(pattern); \
+            has_trgm BOOLEAN := pattern ~ '[[:alnum:]]{3}'; \
+            req_tenant TEXT := COALESCE(current_setting('nanocode.tenant', true), ''); \
+            req_exclude TEXT[] := CASE \
+              WHEN COALESCE(current_setting('nanocode.exclude_kinds', true), '') = '' THEN NULL \
+              ELSE string_to_array(current_setting('nanocode.exclude_kinds', true), ',') \
+            END; \
+            lim INTEGER := LEAST(GREATEST(max_hits, 1), 500); \
+            cand_lim INTEGER := LEAST(GREATEST(LEAST(GREATEST(max_hits, 1), 500) * 8, 160), 1200); \
+          BEGIN \
+            IF pattern IS NULL OR pattern = '' THEN \
+              RETURN; \
+            END IF; \
+            IF scope_filter <> '' THEN \
+              IF has_trgm THEN \
+                RETURN QUERY \
+                WITH top_hits AS MATERIALIZED (\
+                  SELECT e.scope, e.turn_id, e.seq, e.ordinal, e.kind, e.tool, e.at_ms \
+                  FROM public.nanocode_log_events e \
+                  WHERE NOT e.excluded \
+                    AND e.scope = scope_filter \
+                    AND e.tenant = req_tenant \
+                    AND left(e.text, 8192) ILIKE like_pat ESCAPE E'\\\\' \
+                    AND (tool_filter = '' OR e.tool = tool_filter) \
+                    AND (req_exclude IS NULL OR NOT (e.scope_kind = ANY(req_exclude))) \
+                  ORDER BY e.at_ms DESC \
+                  LIMIT lim\
+                ) \
+                SELECT h.scope, h.turn_id, h.seq, h.kind, h.tool, \
+                  substr(left(e.text, 8192), GREATEST(strpos(lower(left(e.text, 8192)), needle) - 80, 1), 240) AS snippet, \
+                  h.at_ms \
+                FROM top_hits h \
+                JOIN public.nanocode_log_events e \
+                  ON e.scope = h.scope AND e.seq = h.seq AND e.ordinal = h.ordinal AND e.at_ms = h.at_ms \
+                ORDER BY h.at_ms DESC; \
+              ELSE \
+                RETURN QUERY \
+                WITH top_hits AS MATERIALIZED (\
+                  SELECT e.scope, e.turn_id, e.seq, e.ordinal, e.kind, e.tool, e.at_ms \
+                  FROM public.nanocode_log_events e \
+                  WHERE NOT e.excluded \
+                    AND e.scope = scope_filter \
+                    AND e.tenant = req_tenant \
+                    AND (left(e.text, 8192) || '') ILIKE like_pat ESCAPE E'\\\\' \
+                    AND (tool_filter = '' OR e.tool = tool_filter) \
+                    AND (req_exclude IS NULL OR NOT (e.scope_kind = ANY(req_exclude))) \
+                  ORDER BY e.at_ms DESC \
+                  LIMIT lim\
+                ) \
+                SELECT h.scope, h.turn_id, h.seq, h.kind, h.tool, \
+                  substr(left(e.text, 8192), GREATEST(strpos(lower(left(e.text, 8192)), needle) - 80, 1), 240) AS snippet, \
+                  h.at_ms \
+                FROM top_hits h \
+                JOIN public.nanocode_log_events e \
+                  ON e.scope = h.scope AND e.seq = h.seq AND e.ordinal = h.ordinal AND e.at_ms = h.at_ms \
+                ORDER BY h.at_ms DESC; \
+              END IF; \
+            ELSE \
+              IF NOT has_trgm THEN \
+                RAISE EXCEPTION 'nanocode_log_grep_events requires at least 3 consecutive alphanumeric characters when unscoped (or pass scope_filter)' USING ERRCODE = '22023'; \
+              END IF; \
+              RETURN QUERY \
                WITH matched AS MATERIALIZED (\
                  SELECT e.scope, e.turn_id, e.seq, e.ordinal, e.kind, e.tool, e.at_ms \
                  FROM public.nanocode_log_events e \
@@ -489,9 +516,9 @@ fn direct_policy(table: &str, kind_col: &str, quoted_role: &str) -> String {
         "DROP POLICY IF EXISTS {table}_visible ON {table}; \
          CREATE POLICY {table}_visible ON {table} FOR SELECT TO {quoted_role} USING (\
            NOT excluded \
-           AND tenant = COALESCE(current_setting('nanocode.tenant', true), '') \
-           AND (NULLIF(COALESCE(current_setting('nanocode.exclude_kinds', true), ''), '') IS NULL \
-             OR NOT ({kind_col} = ANY(string_to_array(current_setting('nanocode.exclude_kinds', true), ','))))\
+           AND tenant = (SELECT COALESCE(current_setting('nanocode.tenant', true), '')) \
+           AND ((SELECT NULLIF(COALESCE(current_setting('nanocode.exclude_kinds', true), ''), '')) IS NULL \
+             OR NOT ({kind_col} = ANY((SELECT string_to_array(current_setting('nanocode.exclude_kinds', true), ',')))))\
          )"
     )
 }

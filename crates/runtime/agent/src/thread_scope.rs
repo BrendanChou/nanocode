@@ -20,7 +20,8 @@ use crate::{
             Fact, Input, InputKind, Marker, OwnedFact, StoredFact, TurnStatus, Value as Stored,
         },
     },
-    one_log::{Finished, Handles, Lifecycle, fact_outcome, logged, outcome, raw, record_of},
+    log_common::{Finished, Lifecycle, fact_outcome, logged, outcome, raw, record_of},
+    one_log::Handles,
     session_log::{
         LogEntry, LogPage, LoggedEvent, Started, Submission, Submitted, TurnRecord, TurnState, now,
         submission_digest,

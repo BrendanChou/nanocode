@@ -22,7 +22,7 @@ use super::{
 };
 use crate::{
     durability::StoreError,
-    one_log::{STORED_MARK, TOOLS_MARK, raw, shared, stored_key},
+    log_common::{STORED_MARK, TOOLS_MARK, raw, shared, stored_key},
 };
 
 type Cell = (String, u64);
@@ -399,7 +399,7 @@ fn catalog(
     let held = state
         .stored(&stored_key(TOOLS_MARK, digest))
         .ok_or_else(|| invalid(format!("tool catalog {digest}")))?;
-    let tools = crate::one_log::shared::shared_catalog(digest, || {
+    let tools = crate::log_common::shared::shared_catalog(digest, || {
         serde_json::from_str::<Vec<Value>>(held)
             .map(Into::into)
             .map_err(|error| invalid(format!("tool catalog: {error}")))

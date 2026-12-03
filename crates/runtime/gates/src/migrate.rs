@@ -9,7 +9,7 @@ use nanocode_gatelog::{
     AtRisk, Codec, GateStore, LegacyMigrator, Session, SqlGates, ThinkingRetention,
 };
 use nanocode_tool_host::effects::EffectClass;
-use nanocode_turnlog::SqlLog;
+use nanocode_turnlog::legacy_read::SqlLog;
 use serde_json::value::RawValue;
 
 use crate::extract::Messages;
@@ -28,6 +28,19 @@ impl Extract for MigrationExtract {
 
     fn intended(&self, blocks: &[nanocode_gatelog::Block], block: usize) -> Option<Intended> {
         self.0.intended(blocks, block)
+    }
+
+    fn tools(&self) -> Option<&[String]> {
+        self.0.tools()
+    }
+
+    fn unlisted(
+        &self,
+        id: &str,
+        tool: &str,
+        input: &[u8],
+    ) -> Result<nanocode_gatelog::Block, String> {
+        self.0.unlisted(id, tool, input)
     }
 }
 
@@ -220,6 +233,53 @@ fn unfinished_id(seed: &Seed) -> Option<&str> {
     }
 }
 
+fn same(held: &StoredFact, written: &StoredFact) -> bool {
+    match (held, written) {
+        (Fact::ModelOut(held), Fact::ModelOut(written)) => held.turn == written.turn,
+        (Fact::Intent(held), Fact::Intent(written)) => held.call_id == written.call_id,
+        (Fact::EffectResult(held), Fact::EffectResult(written)) => held.call_id == written.call_id,
+        (Fact::Input(held), Fact::Input(written)) if written.kind != InputKind::Harness => {
+            held.turn == written.turn && held.kind == written.kind
+        }
+        (held, written) => seeded(held).is_some() && seeded(held) == seeded(written),
+    }
+}
+
+fn synthetic(held: &StoredFact, written: &[(u64, StoredFact)]) -> bool {
+    let Fact::EffectResult(held) = held else {
+        return false;
+    };
+    !written.iter().any(
+        |(_, fact)| matches!(fact, Fact::EffectResult(result) if result.call_id == held.call_id),
+    )
+}
+
+fn remapped(fact: &StoredFact, seqs: &BTreeMap<u64, u64>) -> Result<StoredFact, StoreError> {
+    let Fact::Intent(Intent {
+        turn,
+        call_id,
+        tool,
+        target: IntentTarget::ToolUse(BlockRef { model_out, block }),
+    }) = fact
+    else {
+        return Ok(fact.clone());
+    };
+    let model_out = *seqs.get(model_out).ok_or_else(|| {
+        StoreError::Backend(format!(
+            "a resumed unfinished turn's call {call_id} names a model output the log does not hold"
+        ))
+    })?;
+    Ok(Fact::Intent(Intent {
+        turn: turn.clone(),
+        call_id: call_id.clone(),
+        tool: tool.clone(),
+        target: IntentTarget::ToolUse(BlockRef {
+            model_out,
+            block: *block,
+        }),
+    }))
+}
+
 async fn resumed(config: &Arc<GateConfig>, seed: &Seed) -> Result<bool, StoreError> {
     let Some(open) = unfinished_id(seed) else {
         return Ok(false);
@@ -227,18 +287,51 @@ async fn resumed(config: &Arc<GateConfig>, seed: &Seed) -> Result<bool, StoreErr
     let session = Session::new(&seed.session_id);
     let log = GateFactLog::new(Arc::clone(config), session.clone());
     let replay = log.replay().await?;
-    let held = replay.facts.iter().any(|(_, fact)| {
+    let prompted = replay.facts.iter().position(|(_, fact)| {
         matches!(fact, Fact::Input(Input { turn, kind: InputKind::Prompt, .. }) if turn == open)
     });
-    if held {
-        return Ok(false);
-    }
     let last = log.last();
-    let turn = unfinished_turn(seed, last)?;
-    if turn.is_empty() {
+    if prompted.is_some() && crate::sim::mutated(crate::sim::Mutation::MigratePartialUnresumed) {
         return Ok(false);
     }
-    appended(&log, &session, last, turn, BTreeMap::new()).await?;
+    let Some(prompted) = prompted else {
+        let turn = unfinished_turn(seed, last)?;
+        if turn.is_empty() {
+            return Ok(false);
+        }
+        appended(&log, &session, last, turn, BTreeMap::new()).await?;
+        return Ok(true);
+    };
+    let written: Vec<(u64, StoredFact)> = (1..)
+        .zip(unfinished_turn(seed, 0)?)
+        .filter(|(_, fact)| !matches!(fact, Fact::Marker(Marker::Status { .. })))
+        .collect();
+    let held = &replay.facts[prompted..];
+    let mut seqs = BTreeMap::new();
+    let mut at = 0;
+    let mut kept = 0;
+    for (written_at, fact) in &written {
+        while held
+            .get(at)
+            .is_some_and(|(_, held)| !same(held, fact) && synthetic(held, &written[kept..]))
+        {
+            at += 1;
+        }
+        let Some((seq, _)) = held.get(at).filter(|(_, held)| same(held, fact)) else {
+            break;
+        };
+        seqs.insert(*written_at, *seq);
+        at += 1;
+        kept += 1;
+    }
+    if kept == written.len() {
+        return Ok(false);
+    }
+    let rest = written[kept..]
+        .iter()
+        .map(|(_, fact)| remapped(fact, &seqs))
+        .collect::<Result<Vec<_>, _>>()?;
+    appended(&log, &session, last, rest, BTreeMap::new()).await?;
     Ok(true)
 }
 
@@ -410,10 +503,10 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> LegacyMigrator for PgLegacyMigrato
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             let migrated = SqlLog::check(&*self.host).await?;
-            let log_host: Arc<dyn nanocode_turnlog::LogHost> =
+            let log_host: Arc<dyn nanocode_turnlog::legacy_read::LogHost> =
                 Arc::new(SqlLog::new(Arc::clone(&self.host), &migrated));
             let (facts, blobs) =
-                nanocode_turnlog::legacy::migration_facts(log_host, session_id).await?;
+                nanocode_turnlog::legacy_read::migration_facts(log_host, session_id).await?;
             if facts.is_empty() {
                 return Ok(());
             }

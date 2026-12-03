@@ -102,6 +102,8 @@ pub(crate) fn message_digest(message: &Message) -> Digest {
     digest
 }
 
+pub(crate) const PENDING_AFTER: &str = "accepted_after_model_call_index";
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ClaudeFold {
     template: Option<Template>,
@@ -136,6 +138,15 @@ pub struct ClaudeFold {
     steers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     unplaced: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending: BTreeMap<String, PendingSteer>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct PendingSteer {
+    pub(crate) turn: String,
+    pub(crate) input: String,
+    pub(crate) after: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -190,6 +201,7 @@ pub(crate) struct Restored {
     pub(crate) previous_message_id: Option<String>,
     pub(crate) container: Option<String>,
     pub(crate) open: Option<(String, u32)>,
+    pub(crate) steers: Vec<(String, PendingSteer)>,
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<crate::Effort>,
     pub(crate) summary: Option<String>,
@@ -686,6 +698,16 @@ impl ClaudeFold {
                 .open
                 .as_ref()
                 .map(|open| (open.turn.clone(), open.calls)),
+            steers: self
+                .pending
+                .iter()
+                .filter(|(_, steer)| {
+                    self.open
+                        .as_ref()
+                        .is_some_and(|open| open.turn == steer.turn)
+                })
+                .map(|(id, steer)| (id.clone(), steer.clone()))
+                .collect(),
             model: self
                 .template
                 .as_ref()
@@ -861,6 +883,9 @@ impl ClaudeFold {
     }
 
     fn placed(&mut self, queued: &Queued) {
+        if let Some(id) = &queued.steer {
+            self.pending.remove(id);
+        }
         if let Some(id) = &queued.steer
             && let Some(input) = self.unplaced.remove(id)
         {
@@ -988,6 +1013,19 @@ impl ClaudeFold {
                 }
                 self.unplaced
                     .insert(message_id.clone(), input.value.get().to_owned());
+                let metadata: Value = decode(seq, "steer metadata", input.metadata)?;
+                if let Some(after) = metadata[PENDING_AFTER].as_u64() {
+                    self.pending.insert(
+                        message_id.clone(),
+                        PendingSteer {
+                            turn: input.turn.clone(),
+                            input: input.value.get().to_owned(),
+                            after: u32::try_from(after).map_err(|error| {
+                                rejected(seq, format!("a pending steer's call: {error}"))
+                            })?,
+                        },
+                    );
+                }
                 Some(message_id.clone())
             }
             _ => None,
@@ -1750,7 +1788,10 @@ impl ClaudeFold {
                 (true, _) => Some(self.context_tokens(&self.messages)),
                 (false, _) => Some(self.context()),
             },
-            tokens_anchor: self.open.as_ref().map_or(0, |open| open.anchor),
+            tokens_anchor: self.open.as_ref().map_or_else(
+                || self.context_tokens(&self.messages),
+                |open| open.anchor,
+            ),
             suppressed: self.continuing,
             rapid_compactions: self.rapid,
             rounds_since_compaction: self.rounds.saturating_sub(u8::from(self.replays())),

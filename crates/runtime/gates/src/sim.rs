@@ -39,10 +39,12 @@ pub enum Mutation {
     MigrateUnfinishedDropped,
     MigrateUnfinishedSettled,
     ClaimUnchecked,
+    ToolTableDropped,
+    MigratePartialUnresumed,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 34] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -75,6 +77,8 @@ impl Mutation {
         Self::MigrateUnfinishedDropped,
         Self::MigrateUnfinishedSettled,
         Self::ClaimUnchecked,
+        Self::ToolTableDropped,
+        Self::MigratePartialUnresumed,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -111,6 +115,8 @@ impl Mutation {
             Self::MigrateUnfinishedDropped => "migrate_unfinished_dropped",
             Self::MigrateUnfinishedSettled => "migrate_unfinished_settled",
             Self::ClaimUnchecked => "gates_claim_unchecked",
+            Self::ToolTableDropped => "tool_table_dropped",
+            Self::MigratePartialUnresumed => "migrate_partial_unresumed",
         }
     }
 }

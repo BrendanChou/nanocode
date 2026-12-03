@@ -45,6 +45,14 @@ pub trait Extract: Send + Sync {
         None
     }
 
+    fn tools(&self) -> Option<&[String]> {
+        None
+    }
+
+    fn unlisted(&self, _id: &str, _tool: &str, _input: &[u8]) -> Result<Block, String> {
+        Err("this backend keeps no tool use outside its tool list".to_owned())
+    }
+
     fn result(&self, output: &RawValue) -> Result<(Status, Vec<u8>), String> {
         Ok((Status::Ok, output.get().as_bytes().to_vec()))
     }
@@ -72,6 +80,11 @@ pub trait Extract: Send + Sync {
 
     fn decided(&self, _decision: &RawValue) -> Decided {
         Decided::Template
+    }
+
+    /// Transcript items from a spliced harness decision (migration seed).
+    fn spliced(&self, _decision: &RawValue) -> Vec<serde_json::Value> {
+        Vec::new()
     }
 
     fn compaction(&self, _decision: &RawValue, _response: &RawValue) -> Result<Vec<u8>, String> {
@@ -366,6 +379,24 @@ impl Extract for Messages {
         let tool = self.tools.get(usize::try_from(*tool).ok()?)?.clone();
         let block = u32::try_from(block.checked_sub(1)?).ok()?;
         Some(Intended { tool, block })
+    }
+
+    fn tools(&self) -> Option<&[String]> {
+        Some(&self.tools)
+    }
+
+    fn unlisted(&self, id: &str, tool: &str, input: &[u8]) -> Result<Block, String> {
+        let named = [tool.to_owned()];
+        serde_json::to_vec(&RenderedBlock {
+            tools: &named,
+            block: &Block::ToolUse {
+                id: id.to_owned(),
+                tool: 0,
+                input: input.to_vec(),
+            },
+        })
+        .map(Block::Native)
+        .map_err(|error| error.to_string())
     }
 
     fn native(&self, blocks: &[Block], block: usize) -> Option<Used> {

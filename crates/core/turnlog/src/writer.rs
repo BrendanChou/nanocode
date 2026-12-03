@@ -35,14 +35,11 @@ use crate::{
         CachedAt, CachedFold, Entry, FOLD_SNAPSHOT_KEY, FactRow, IndexRun, Indexed, Page, Paged,
         Run, Section, legacy_name, run_prints,
     },
-    formats::{self, Formats, Stamp},
+    formats::{self, Formats},
     stamps::{self, Landed, Stamps},
 };
 
-pub const EVENT_GAP: u64 = 1 << 14;
-pub const SNAPSHOT_RATIO: usize = 2;
-pub const FIRST_ROW: u64 = 1;
-pub const LEGACY_OPEN_RETRIES: u32 = 8;
+use crate::{EVENT_GAP, FIRST_ROW, LEGACY_OPEN_RETRIES, SNAPSHOT_RATIO};
 const CLAIM: &str = "writer";
 const SETTLE_ROUNDS: usize = 2;
 
@@ -116,21 +113,7 @@ impl Stats {
     }
 }
 
-#[derive(Debug)]
-pub struct Row {
-    pub boundary: bool,
-    pub bytes: usize,
-    pub plain: String,
-    pub seq: u64,
-    pub snapshot: bool,
-    pub stamp: Option<Stamp>,
-}
-
-impl Row {
-    pub fn records(&self) -> Result<Vec<Record>, StoreError> {
-        crate::decode(&self.plain)
-    }
-}
+use crate::reader::Row;
 
 struct Snapshot {
     base: usize,
@@ -1853,6 +1836,20 @@ fn chained(fold: &Fold, chains: &Chains, section: Section) -> Range<u64> {
 }
 
 const SOUGHT_PAGES: usize = 16;
+const SEALED_REWRITES: usize = 6;
+const SEALED_FACT_SHARE: usize = 4;
+
+fn sealed_rewrite(index: &Index) -> usize {
+    let written = index
+        .run_written
+        .as_ref()
+        .map_or(0, |(_, held)| held.len() as u64);
+    let fresh = (index.run_bytes as u128 * u128::from(index.run_fresh))
+        .checked_div(u128::from(written))
+        .unwrap_or(0);
+    let fresh = usize::try_from(fresh).unwrap_or(usize::MAX);
+    (index.bytes - index.run_bytes).saturating_add(fresh.saturating_mul(SEALED_REWRITES))
+}
 const SEALED_PAGE_BYTES: usize = WINDOW / 8;
 
 async fn read_sections(
@@ -2569,12 +2566,13 @@ async fn load_many(
         let leaves = fold.section_leaves(&order);
         group_leaves_of(host, scope, fold, stats, chains, leaves).await?;
     }
+    let whole = crate::sim::mutated(crate::sim::Mutation::LoadsDecodedWhole);
     let mut fetched = 0;
     let mut decoded = BTreeMap::new();
     let mut bytes = 0;
     let mut taken = vec![false; owners.len()];
     for (index, owner) in owners.iter().enumerate() {
-        if bytes >= LOAD_DECODED_BYTES_MAX {
+        if bytes >= LOAD_DECODED_BYTES_MAX && !whole {
             break;
         }
         taken[index] = true;
@@ -3061,8 +3059,14 @@ fn packed(
 }
 
 fn sealing_due(writer: &Writer, rows: Option<usize>) -> bool {
-    let bounded = writer.chains.plains.budget.is_bounded() || rows.is_some();
-    let held = writer.snapshot.max(writer.state);
+    let sealed = writer.fold.blob_runs()
+        && !crate::sim::mutated(crate::sim::Mutation::SealedFactsHeld);
+    let bounded = (writer.chains.plains.budget.is_bounded() && !sealed) || rows.is_some();
+    let held = if sealed {
+        (writer.snapshot / SEALED_FACT_SHARE).max(writer.state)
+    } else {
+        writer.snapshot.max(writer.state)
+    };
     assert!(
         held >= writer.state,
         "resident facts seal past the larger of the snapshot and its head"
@@ -3088,27 +3092,14 @@ fn measured(fold: &Fold, keep: u64, keep_fact: u64) -> Result<usize, StoreError>
     Ok(bytes)
 }
 
-pub fn rows(stored: &[(u64, String)]) -> Result<Vec<Row>, StoreError> {
-    let mut decoded = Vec::new();
-    each_row(stored.to_vec(), &mut History::default(), |row| {
-        decoded.push(row);
-        Ok(true)
-    })?;
-    Ok(decoded)
-}
-
-struct Logical {
-    bytes: usize,
-    seq: u64,
-    text: String,
-}
+pub use crate::reader::rows;
 
 fn each_row(
     stored: Vec<(u64, String)>,
     history: &mut History,
     take: impl FnMut(Row) -> Result<bool, StoreError>,
 ) -> Result<bool, StoreError> {
-    each_row_with(stored, history, None, take)
+    crate::reader::each_row(stored, history, take)
 }
 
 fn each_row_with(
@@ -3117,6 +3108,7 @@ fn each_row_with(
     mut plains: Option<&mut Plains>,
     mut take: impl FnMut(Row) -> Result<bool, StoreError>,
 ) -> Result<bool, StoreError> {
+    use crate::reader::Logical;
     let mut pending: Option<Logical> = None;
     for (seq, body) in stored {
         let mut chars = body.chars();
@@ -3163,42 +3155,14 @@ fn job_site(site: &std::panic::Location<'_>) -> String {
     format!("{name}:{}", site.line())
 }
 
-fn timed() -> bool {
-    nanocode_trace::enabled!(target: "nc_metrics", nanocode_trace::Level::INFO)
-}
-
-fn decoded(tag: char, started: nanocode_platform::Instant, bytes: usize) {
-    let micros = u64::try_from(
-        nanocode_platform::now()
-            .saturating_duration_since(started)
-            .as_micros(),
-    )
-    .unwrap_or(u64::MAX);
-    let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
-    if tag == LINKED {
-        nanocode_trace::event!(target: "nc_metrics", nanocode_trace::Level::INFO, {
-            histogram.nc.turnlog.decode_linked_micros = micros,
-            monotonic_counter.nc.turnlog.decoded_linked_bytes = bytes
-        });
-    } else if tag == SECTION {
-        nanocode_trace::event!(target: "nc_metrics", nanocode_trace::Level::INFO, {
-            histogram.nc.turnlog.decode_section_micros = micros,
-            monotonic_counter.nc.turnlog.decoded_section_bytes = bytes
-        });
-    } else {
-        nanocode_trace::event!(target: "nc_metrics", nanocode_trace::Level::INFO, {
-            histogram.nc.turnlog.decode_records_micros = micros,
-            monotonic_counter.nc.turnlog.decoded_records_bytes = bytes
-        });
-    }
-}
+use crate::reader::{decoded, timed};
 
 fn decode_row(
-    logical: Logical,
+    logical: crate::reader::Logical,
     history: &mut History,
     plains: Option<&mut Plains>,
 ) -> Result<Row, StoreError> {
-    let Logical { bytes, seq, text } = logical;
+    let crate::reader::Logical { bytes, seq, text } = logical;
     let formats::Opened { stamp, tag, body } = formats::open(seq, &text)?;
     let snapshot = tag == SNAPSHOT;
     let section = tag == SECTION || tag == LINKED;
@@ -7164,12 +7128,12 @@ impl Writing {
                 }
             };
             writer.state = packed.plain;
-            let runs = if writer.fold.blob_runs() {
-                0
+            let indexed = if writer.fold.blob_runs() {
+                sealed_rewrite(&index)
             } else {
-                index.run_bytes
+                index.bytes - index.run_bytes
             };
-            let rewrite = index.bytes - runs
+            let rewrite = indexed
                 + usize::try_from(
                     (sections.bytes as u128 * u128::from(sections.rewritten))
                         .checked_div(u128::from(sections.plain))

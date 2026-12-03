@@ -453,6 +453,7 @@ impl GateSession {
                         summarize(&mut facts, &state.turn, summary);
                     }
                 }
+                Entry::Tools(_) => {}
             }
         }
         if let Some(summary) = summarized.take() {
@@ -498,9 +499,15 @@ pub(crate) async fn history(
         Err(error) => return Err(GatesError::Store(error)),
     };
     let prefetched = resume.take_chunks();
-    let live = resume
+    let mut live = resume
         .finish(head)
         .map_err(|error| GatesError::Facts(error.to_string()))?;
+    if let Some(names) = extract
+        .tools()
+        .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ToolTableDropped))
+    {
+        live.retable(names, |id, tool, input| extract.unlisted(id, tool, input))?;
+    }
     let mut keys = Vec::new();
     for entry in live.entries() {
         if let Some(Content::Chunks { chunks, .. }) = entry.entry.content().map(|content| live.resolve(content)) {
@@ -571,7 +578,15 @@ pub(crate) async fn history(
                         let text = text_of(&value, input.value.get().as_bytes());
                         transcript.push(serde_json::json!({"kind": "user", "text": text}));
                     }
-                    InputKind::Harness => {}
+                    InputKind::Harness => {
+                        let raw = serde_json::value::RawValue::from_string(
+                            input.value.get().to_owned(),
+                        )
+                        .ok();
+                        if let Some(decision) = &raw {
+                            transcript.extend(extract.spliced(decision));
+                        }
+                    }
                 }
             }
             Entry::Output { call, blocks } => {
@@ -651,7 +666,11 @@ pub(crate) async fn history(
                 }
                 outputs.clear();
             }
-            Entry::Template(_) | Entry::Value { .. } | Entry::Summary(_) | Entry::Seen(_) => {}
+            Entry::Template(_)
+            | Entry::Value { .. }
+            | Entry::Summary(_)
+            | Entry::Seen(_)
+            | Entry::Tools(_) => {}
         }
     }
     Ok(Some(serde_json::json!({"turns": turns, "transcript": transcript})))

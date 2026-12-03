@@ -281,6 +281,7 @@ impl DurableAgentExt for ClaudeBuilder {
             deferred: stored,
             pages: true,
             resumes: nanocode_sync::Slot::default(),
+            pending: nanocode_sync::Slot::default(),
             kept: nanocode_sync::AtomMap::default(),
         });
         let builder = builder.child_journal(journal);
@@ -355,6 +356,7 @@ impl ClaudeBuilder {
             deferred: None,
             pages: false,
             resumes: nanocode_sync::Slot::new(restored.open.clone()),
+            pending: nanocode_sync::Slot::new(Some(restored.steers.clone())),
             kept: nanocode_sync::AtomMap::default(),
         });
         self.child_journal(journal)
@@ -461,6 +463,7 @@ struct ClaudeExecution {
     deferred: Option<Value>,
     pages: bool,
     resumes: nanocode_sync::Slot<(String, u32)>,
+    pending: nanocode_sync::Slot<Vec<(String, fold::PendingSteer)>>,
     kept: nanocode_sync::AtomMap<(String, String), KeptStep>,
 }
 
@@ -661,6 +664,7 @@ impl LazyClaudeExecution {
                         deferred: None,
                         pages: true,
                         resumes: nanocode_sync::Slot::default(),
+                        pending: nanocode_sync::Slot::default(),
                         kept: nanocode_sync::AtomMap::default(),
                     },
                     reopened,
@@ -722,6 +726,7 @@ impl LazyClaudeExecution {
                 facts: Some(facts),
                 deferred: None,
                 pages: false,
+                pending: nanocode_sync::Slot::new(Some(restored.steers)),
                 resumes: nanocode_sync::Slot::new(restored.open),
                 kept: nanocode_sync::AtomMap::default(),
             },
@@ -1334,6 +1339,20 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     }
     fn retained_steers(&self, id: String) -> PolicyFuture<'_, Vec<ClaudeSteer>> {
         Box::pin(async move {
+            let pending = self.pending.take().unwrap_or_default();
+            for (message_id, steer) in pending {
+                if steer.turn != id {
+                    continue;
+                }
+                let input =
+                    serde_json::from_str::<Box<RawValue>>(&steer.input).map_err(|error| {
+                        nanocode_agent_core::NanocodeError::InvalidRequest(error.to_string())
+                    })?;
+                self.owner
+                    .accept_identified_steer(id.clone(), message_id, steer.after, &input, &input)
+                    .await
+                    .map_err(agent_error)?;
+            }
             self.owner
                 .retained_steers(id)
                 .await

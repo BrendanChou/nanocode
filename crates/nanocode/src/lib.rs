@@ -64,16 +64,16 @@ pub use runners::{
 
 #[cfg(not(nanocode_claude_only))]
 pub use nanocode_backend_codex::{Codex, client::OpenAi};
-#[cfg(not(nanocode_gates_only))]
+#[cfg(all(feature = "code-mode", not(nanocode_gates_only)))]
 pub use nanocode_code_mode::Tool;
 pub use nanocode_tool_host::image::{ImageHistory, SharedBlobStore};
 
-#[cfg(not(nanocode_gates_only))]
+#[cfg(all(feature = "code-mode", not(nanocode_gates_only)))]
 pub use nanocode_code_mode::embedded::{
     CodeModeExecution, CodeModeHost, CodeModeHostError, CodeModeObserver, CodeModeUpdate,
     HostFuture,
 };
-#[cfg(not(nanocode_gates_only))]
+#[cfg(all(feature = "code-mode", not(nanocode_gates_only)))]
 pub use nanocode_code_mode::remote::{
     CodeModeExecutors, ExecutorSelection, HandAuthorizer, HandCallDecision, HandCapability,
     HandDescription, HandEnvironment, HandHostInfo, HandList, HandListener, HandPermission,
@@ -81,7 +81,7 @@ pub use nanocode_code_mode::remote::{
     HostInfoLimits, HostInfoSource, RemoteCatalog, RemoteClient, RemoteCodeModeHost, RemoteContext,
     RemoteDelivery, RemoteFrame, RemoteLink, RemoteOperation, RemoteTransport, ResumedReply,
 };
-#[cfg(not(nanocode_gates_only))]
+#[cfg(all(feature = "code-mode", not(nanocode_gates_only)))]
 pub use nanocode_code_mode::tool;
 pub use nanocode_tool_runtime::{
     Failure, FunctionHandler, FunctionTool, ToolRecovery, Tools, ToolsBuilder, TypedHandler,
@@ -174,6 +174,7 @@ pub mod turnlog {
     pub use nanocode_tool_runtime::effects::{EffectCall, EffectGate};
     pub use nanocode_turnlog::*;
 
+    #[cfg(feature = "code-mode")]
     pub struct Parts {
         pub gate: std::sync::Arc<dyn EffectGate>,
         pub journals: nanocode_code_mode::code_mode::CellJournals,
@@ -369,7 +370,7 @@ pub mod prelude {
     pub use crate::Nanocode;
     #[cfg(not(nanocode_gates_only))]
     pub use crate::SubagentUpdates;
-    #[cfg(not(nanocode_gates_only))]
+    #[cfg(all(feature = "code-mode", not(nanocode_gates_only)))]
     pub use crate::Tool;
     #[cfg(not(nanocode_gates_only))]
     pub use crate::{AgentStatus, AgentUpdate, ScopedAgentUpdate, SubagentControl};
@@ -377,7 +378,7 @@ pub mod prelude {
     pub use crate::{Runner, RunnerPool, RunnerServerConfig};
 
     pub use crate::Tools;
-    #[cfg(not(nanocode_gates_only))]
+    #[cfg(all(feature = "code-mode", not(nanocode_gates_only)))]
     pub use crate::tool;
     pub use crate::{Agent, ClaudeModel, HarnessFamily, Model, ModelSelection, Thinking};
     pub use crate::{Claude, ClaudeClient};

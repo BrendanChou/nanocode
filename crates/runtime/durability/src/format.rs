@@ -204,12 +204,22 @@ pub struct UnfinishedStep {
     pub output: Option<Value>,
 }
 
+pub struct UnfinishedSteer {
+    pub index: u32,
+    pub message_id: Option<String>,
+    pub input: Value,
+    pub accepted_after: u32,
+    pub model_call: Option<u32>,
+}
+
 pub struct UnfinishedTurn {
     pub turn: String,
     pub prompt: Value,
     pub first: u64,
     pub continuation: Option<Value>,
     pub steps: Vec<UnfinishedStep>,
+    pub steers: Vec<UnfinishedSteer>,
+    pub retired_model_calls: u32,
 }
 
 pub struct UnfinishedFacts {

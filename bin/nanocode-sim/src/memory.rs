@@ -55,14 +55,17 @@ pub const TRANSIENT_CONSTANT_BYTES: usize = 4 << 20;
 pub const REOPEN_GROWTH_MAX: usize = 2;
 /// Prompt-cache keep tasks one open session may run: a closed agent's task must end with it.
 const KEEP_TASKS_PER_SESSION: u64 = 1;
-/// Settled turns after which a durable session first merges sixteen sealed receipt leaves.
+/// Turns a session runs before its first sealed receipt lookup that the index filters cannot
+/// rule out (memory-turn-38's id): that lookup reads the claimed leaves, each in its own turn's
+/// section, through the turn log's warm-owners path.
+const RECEIPT_HIT_TURNS: u64 = 39;
 const PLATEAU_GROWTH_NUMERATOR: usize = 5;
 const PLATEAU_GROWTH_DENOMINATOR: usize = 4;
 const HOST_LIMITS: [&str; 13] = [
     "PREFIX", "REPLAY", "BUDGET", "WRITE", "REOPEN", "FLAT", "BUILD", "READS", "SLOPE", "TAIL",
     "REPARSE", "REREAD", "LEAK",
 ];
-const READ_LIMITS: [&str; 6] = ["PREFIX", "REPLAY", "WRITE", "READS", "REREAD", "TAIL"];
+const READ_LIMITS: [&str; 7] = ["PREFIX", "REPLAY", "WRITE", "REOPEN", "READS", "REREAD", "TAIL"];
 const REREAD_ROWS_PER_MESSAGE: u64 = 2;
 const REBUILT_FIELD: &str = "rebuilt=on";
 
@@ -798,10 +801,12 @@ pub enum MemoryMutation {
     LeavesResident,
     CommittedKeysOwned,
     ShelvedKeysWhole,
+    LoadsDecodedWhole,
     EstimatePerCommitPages,
     DeclineKeepsCommitSize,
     RestoreReadsHistory,
     BlobOwnersSought,
+    SealedFactsHeld,
     EstimatedDeclinesUnmeasured,
     KeepTaskOutlivesState,
     ReceiptHitHydratesAll,
@@ -809,7 +814,7 @@ pub enum MemoryMutation {
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 39] = [
+    const ALL: [Self; 41] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -841,10 +846,12 @@ impl MemoryMutation {
         Self::LeavesResident,
         Self::CommittedKeysOwned,
         Self::ShelvedKeysWhole,
+        Self::LoadsDecodedWhole,
         Self::EstimatePerCommitPages,
         Self::DeclineKeepsCommitSize,
         Self::RestoreReadsHistory,
         Self::BlobOwnersSought,
+        Self::SealedFactsHeld,
         Self::EstimatedDeclinesUnmeasured,
         Self::KeepTaskOutlivesState,
         Self::ReceiptHitHydratesAll,
@@ -890,7 +897,7 @@ impl MemoryMutation {
             Self::LeavesResident => "leaves_resident",
             Self::CommittedKeysOwned => "committed_keys_owned",
             Self::ShelvedKeysWhole => "shelved_keys_whole",
-
+            Self::LoadsDecodedWhole => "loads_decoded_whole",
             Self::EstimatePerCommitPages => "estimate_per_commit_pages",
             Self::EstimatedDeclinesUnmeasured => "estimated_declines_unmeasured",
             Self::KeepTaskOutlivesState => "keep_task_outlives_state",
@@ -899,6 +906,7 @@ impl MemoryMutation {
             Self::RestoreReadsHistory => "restore_reads_history",
             Self::FactsUnsealed => "facts_unsealed",
             Self::BlobOwnersSought => "blob_owners_sought",
+            Self::SealedFactsHeld => "sealed_facts_held",
         }
     }
 
@@ -927,7 +935,19 @@ impl MemoryMutation {
                 entry.case.reread && entry.gated()
             }
             Self::BlobOwnersSought => entry.case.reread_bytes.is_some() && entry.gated(),
+            Self::SealedFactsHeld => {
+                entry.case.blob_runs && entry.case.reopen.is_some() && entry.gated()
+            }
             Self::CommittedKeysOwned | Self::ShelvedKeysWhole => entry.case.slope.is_some(),
+            Self::LoadsDecodedWhole => {
+                entry.combo == "claude/cold"
+                    && entry.case.reopen.is_some()
+                    && entry.profiled(RESPONSE_PROFILE)
+                    && entry
+                        .case
+                        .turns
+                        .is_some_and(|turns| turns >= RECEIPT_HIT_TURNS)
+            }
             Self::EstimatePerCommitPages | Self::DeclineKeepsCommitSize => {
                 entry.case.reopen.is_some() && entry.gated()
             }
@@ -1016,11 +1036,13 @@ impl MemoryMutation {
             Self::FactsResident
             | Self::FirstTurnRehydrates
             | Self::RestoredOwnersHeld => &["REOPEN", "FLAT", "BUDGET"],
+            Self::LoadsDecodedWhole => &["REOPEN"],
             Self::KeepTaskOutlivesState => &["LEAK"],
             Self::ReceiptHitHydratesAll => &["READS"],
             Self::EstimatePerCommitPages
             | Self::DeclineKeepsCommitSize
             | Self::EstimatedDeclinesUnmeasured => &["TAIL"],
+            Self::SealedFactsHeld => &["REOPEN"],
             Self::BufferRequestBody
             | Self::ReadRowsHeld
             | Self::PlainsUnshared
@@ -1059,12 +1081,14 @@ impl MemoryMutation {
             | Self::CommittedKeysOwned
             | Self::CommittedKeysUnbounded
             | Self::ShelvedKeysWhole
+            | Self::LoadsDecodedWhole
             | Self::EstimatePerCommitPages
             | Self::DeclineKeepsCommitSize
             | Self::HeldChainsUncounted
             | Self::EstimatedDeclinesUnmeasured
             | Self::LeavesResident
             | Self::BlobOwnersSought
+            | Self::SealedFactsHeld
             | Self::FactsUnsealed => ClaudeMutation::None,
             Self::FirstTurnRehydrates | Self::RestoreReadsHistory => {
                 ClaudeMutation::FirstTurnRehydratesConversation
@@ -1097,6 +1121,7 @@ impl MemoryMutation {
             Self::EstimatedDeclinesUnmeasured => TurnLogMutation::EstimatedDeclinesUnmeasured,
             Self::DeclineKeepsCommitSize => TurnLogMutation::DeclineKeepsCommitSize,
             Self::BlobOwnersSought => TurnLogMutation::RecordOwnersSought,
+            Self::SealedFactsHeld => TurnLogMutation::SealedFactsHeld,
             Self::None
             | Self::FirstTurnRehydrates
             | Self::StepTransientAlloc
@@ -1125,6 +1150,7 @@ impl MemoryMutation {
             | Self::ReceiptHitHydratesAll
             | Self::RestoreReadsHistory => TurnLogMutation::None,
             Self::ShelvedKeysWhole => TurnLogMutation::ShelvedKeysWhole,
+            Self::LoadsDecodedWhole => TurnLogMutation::LoadsDecodedWhole,
             Self::HeldChainsUncounted => TurnLogMutation::HeldChainsUncounted,
             Self::LeavesResident => TurnLogMutation::LeavesResident,
             Self::FactsUnsealed => TurnLogMutation::FactsUnsealed,

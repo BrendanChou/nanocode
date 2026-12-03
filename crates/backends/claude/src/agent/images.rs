@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::{
-    ContentBlock, ToolResultContent,
+    ContentBlock, ToolResultContent, WireMessage,
     prompt::{IMAGE_URL_UNSUPPORTED, ImageResolution, prepare_base64},
 };
 use nanocode_agent_core::NanocodeError;
@@ -211,14 +211,39 @@ pub(super) fn omit_documents(messages: &mut [HistoryMessage]) -> bool {
 
 const DOCUMENT_OMITTED: &str = "[document omitted after the provider returned an empty reply]";
 
-pub(super) fn evict_images(
+pub(super) fn evict_images_cached(
     window: ImageWindow,
     mut messages: Vec<HistoryMessage>,
+    cache: Option<&crate::WireCache>,
 ) -> (Vec<HistoryMessage>, [Option<usize>; 2]) {
-    let counts: Vec<usize> = messages
-        .iter()
-        .map(|message| message.image_count(image_total))
-        .collect();
+    let mut img_cache = cache.and_then(crate::WireCache::images_cache);
+    let known = img_cache.as_ref().map_or(0, |c| c.known(&messages));
+
+    let counts: Vec<usize> = if let Some(ref mut c) = img_cache {
+        c.truncate(known);
+        let mut counts = c.counts().to_vec();
+        for message in &messages[known..] {
+            let count = message.image_count(image_total);
+            c.push(message.wire_id(), count);
+            counts.push(count);
+        }
+        counts
+    } else {
+        messages
+            .iter()
+            .map(|message| message.image_count(image_total))
+            .collect()
+    };
+
+    debug_assert_eq!(
+        counts,
+        messages
+            .iter()
+            .map(|message| message.image_count(image_total))
+            .collect::<Vec<_>>(),
+        "image cache diverged"
+    );
+
     let total: usize = counts.iter().sum();
     let evicted = window.evicted(total);
     let earlier = window.evicted(
@@ -251,6 +276,13 @@ pub(super) fn evict_images(
             (ordinal <= evicted).then(|| Rewrite::Omit(window.omitted(&reference(source))))
         });
     }
+
+    if let Some(c) = img_cache {
+        if let Some(w) = cache {
+            w.keep_images(c);
+        }
+    }
+
     (messages, kept)
 }
 

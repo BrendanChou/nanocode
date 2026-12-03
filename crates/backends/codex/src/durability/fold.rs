@@ -125,7 +125,11 @@ pub struct CodexFold {
 struct Unplaced {
     input: String,
     text: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<(String, u32)>,
 }
+
+pub(crate) const PENDING_AFTER: &str = "accepted_after_model_call_index";
 
 pub(crate) enum SteerReceipt<'a> {
     Placed(&'a str),
@@ -415,6 +419,19 @@ impl CodexFold {
         }
     }
 
+    pub(crate) fn pending_steers(&self) -> Vec<(String, String, u32)> {
+        let Some(open) = self.open_turn() else {
+            return Vec::new();
+        };
+        self.unplaced
+            .iter()
+            .filter_map(|(id, unplaced)| {
+                let (turn, after) = unplaced.pending.as_ref()?;
+                (turn == open).then(|| (id.clone(), unplaced.input.clone(), *after))
+            })
+            .collect()
+    }
+
     pub(crate) fn open_turn(&self) -> Option<&str> {
         self.open
             .as_deref()
@@ -498,7 +515,10 @@ impl CodexFold {
     }
 
     pub(crate) fn open_call(&self, id: &str) -> Option<OpenCall> {
-        let Phase::Tools { model_out, calls, .. } = &self.phase else {
+        let Phase::Tools {
+            model_out, calls, ..
+        } = &self.phase
+        else {
             return None;
         };
         calls
@@ -573,12 +593,20 @@ impl CodexFold {
         } = &input.kind
         {
             let prompt: Prompt = decode(seq, "steer", input.value)?;
+            let metadata: serde_json::Value = decode(seq, "steer metadata", input.metadata)?;
+            let pending = metadata[PENDING_AFTER]
+                .as_u64()
+                .map(u32::try_from)
+                .transpose()
+                .map_err(|error| rejected(seq, format!("a pending steer's call: {error}")))?
+                .map(|after| (input.turn.clone(), after));
             if !self.steers.contains_key(message_id) {
                 self.unplaced.insert(
                     message_id.clone(),
                     Unplaced {
                         input: input.value.get().to_owned(),
                         text: instruction_text(&prompt.instruction),
+                        pending,
                     },
                 );
             }
@@ -697,7 +725,10 @@ impl CodexFold {
     }
 
     fn call(&mut self, seq: u64, id: &str) -> Result<(u64, &mut Call), FoldError> {
-        let Phase::Tools { model_out, calls, .. } = &mut self.phase else {
+        let Phase::Tools {
+            model_out, calls, ..
+        } = &mut self.phase
+        else {
             return Err(rejected(
                 seq,
                 "a Codex tool call arrived outside a tool round",
@@ -865,7 +896,10 @@ impl CodexFold {
             }
             CodexDecision::Continued(continued) => {
                 let rendered = self.render.as_mut().ok_or_else(|| {
-                    rejected(seq, "a Codex continuation arrived before its render template")
+                    rejected(
+                        seq,
+                        "a Codex continuation arrived before its render template",
+                    )
                 })?;
                 rendered.sent = continued.as_ref().map(|(_, sent)| *sent);
                 self.previous_response_id = continued.as_ref().map(|(id, _)| id.clone());
@@ -903,7 +937,10 @@ impl CodexFold {
     }
 
     pub(crate) fn continuation(&self) -> Option<(String, usize)> {
-        let rendered = self.render.as_ref().filter(|rendered| rendered.template.stores())?;
+        let rendered = self
+            .render
+            .as_ref()
+            .filter(|rendered| rendered.template.stores())?;
         let sent = rendered.sent?.checked_sub(self.prefix.len())?;
         Some((self.previous_response_id.clone()?, sent))
     }
@@ -1106,7 +1143,7 @@ fn call(block: usize, item: &ResponseItem) -> Option<Call> {
     })
 }
 
-fn instruction_text(instruction: &PromptInput) -> Vec<String> {
+pub(crate) fn instruction_text(instruction: &PromptInput) -> Vec<String> {
     match instruction {
         PromptInput::Text(text) => vec![text.as_str().to_owned()],
         PromptInput::Content(items) => items
@@ -1129,7 +1166,7 @@ fn content_text(content: &[ContentItem]) -> Vec<&str> {
         .collect()
 }
 
-fn text_content(instruction: &PromptInput) -> Option<Vec<ContentItem>> {
+pub(crate) fn text_content(instruction: &PromptInput) -> Option<Vec<ContentItem>> {
     match instruction {
         PromptInput::Text(text) => Some(vec![ContentItem::input_text(text.as_str())]),
         PromptInput::Content(items) => items

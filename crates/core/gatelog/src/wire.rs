@@ -3,7 +3,7 @@ use std::fmt;
 use nanocode_digest::{BLAKE3_OUTPUT_BYTES, blake3, xxh64};
 
 use crate::dictionary::{self, Codec};
-use crate::formats::VERSION;
+use crate::formats::{BASE_VERSION, VERSION};
 use crate::sim::{self, Mutation};
 
 pub const VARINT_MAX: usize = 10;
@@ -146,6 +146,7 @@ pub enum Entry {
     Summary(Content),
     Seen(Vec<(u64, ClientId)>),
     Close(Outcome),
+    Tools(Vec<String>),
 }
 
 const INPUT: u8 = 0x01;
@@ -156,6 +157,7 @@ const VALUE: u8 = 0x05;
 const SUMMARY: u8 = 0x06;
 const SEEN: u8 = 0x07;
 const CLOSE: u8 = 0x08;
+const TOOLS: u8 = 0x09;
 
 const TEXT: u8 = 0x01;
 const TOOL_USE: u8 = 0x02;
@@ -221,6 +223,7 @@ impl Entry {
                 })
                 .sum(),
             Self::Close(_) => 0,
+            Self::Tools(names) => names.iter().map(String::len).sum(),
         }
     }
 
@@ -284,7 +287,12 @@ impl fmt::Display for WireError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Truncated => f.write_str("gate record is truncated"),
-            Self::Version(version) => write!(f, "gate record version {version} is not {VERSION}"),
+            Self::Version(version) => {
+                write!(
+                    f,
+                    "gate record version {version} is not {BASE_VERSION} or {VERSION}"
+                )
+            }
             Self::Flags(flags) => write!(f, "gate record flags {flags:#04x} are unknown"),
             Self::Tag { what, byte } => write!(f, "unknown {what} tag {byte:#04x}"),
             Self::Utf8 => f.write_str("gate text is not UTF-8"),
@@ -472,6 +480,13 @@ fn put_payload(out: &mut Vec<u8>, entry: &Entry) -> u8 {
             out.push(outcome.byte());
             CLOSE
         }
+        Entry::Tools(names) => {
+            put_var(out, names.len() as u64);
+            for name in names {
+                put_bytes(out, name.as_bytes());
+            }
+            TOOLS
+        }
     }
 }
 
@@ -529,7 +544,13 @@ pub fn encode(
             .collect::<Result<_, _>>()?,
     };
     let mut bytes = Vec::with_capacity(GATE_ENVELOPE_MAX + body.len());
-    bytes.push(VERSION);
+    bytes.push(
+        if entries.iter().any(|entry| matches!(entry, Entry::Tools(_))) {
+            VERSION
+        } else {
+            BASE_VERSION
+        },
+    );
     bytes.push(flags);
     put_var(&mut bytes, header.epoch);
     put_var(&mut bytes, header.seq);
@@ -719,6 +740,14 @@ fn entry(kind: u8, reader: &mut Reader<'_>) -> Result<Entry, WireError> {
             Entry::Seen(ids)
         }
         CLOSE => Entry::Close(reader.tag("outcome", Outcome::from_byte)?),
+        TOOLS => {
+            let count = reader.var()?;
+            let mut names = Vec::new();
+            for _ in 0..count {
+                names.push(reader.text()?);
+            }
+            Entry::Tools(names)
+        }
         byte => {
             return Err(WireError::Tag {
                 what: "entry",
@@ -744,7 +773,9 @@ pub fn decode_entries(body: &[u8]) -> Result<Vec<Entry>, WireError> {
 pub fn decode(session_key: u64, bytes: &[u8]) -> Result<Decoded, WireError> {
     let mut reader = Reader::new(bytes);
     let version = reader.u8()?;
-    if version != VERSION || sim::mutated(Mutation::GateVersionForgotten) {
+    if (version != BASE_VERSION && version != VERSION)
+        || sim::mutated(Mutation::GateVersionForgotten)
+    {
         return Err(WireError::Version(version));
     }
     let flags = reader.u8()?;
@@ -799,6 +830,12 @@ pub fn decode(session_key: u64, bytes: &[u8]) -> Result<Decoded, WireError> {
     } else {
         decode_entries(&plain)?
     };
+    if version == BASE_VERSION && entries.iter().any(|entry| matches!(entry, Entry::Tools(_))) {
+        return Err(WireError::Tag {
+            what: "entry",
+            byte: TOOLS,
+        });
+    }
     Ok(Decoded {
         header: Header {
             kind,

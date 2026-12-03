@@ -88,6 +88,14 @@ impl Extract for ClaudeExtract {
         self.messages.native(blocks, block)
     }
 
+    fn tools(&self) -> Option<&[String]> {
+        self.messages.tools()
+    }
+
+    fn unlisted(&self, id: &str, tool: &str, input: &[u8]) -> Result<Block, String> {
+        self.messages.unlisted(id, tool, input)
+    }
+
     fn result(&self, output: &RawValue) -> Result<(Status, Vec<u8>), String> {
         let wire: ToolOutputWire =
             serde_json::from_str(output.get()).map_err(|error| error.to_string())?;
@@ -160,5 +168,51 @@ impl Extract for ClaudeExtract {
 
     fn summary(&self, bytes: &[u8]) -> Result<Summarized, String> {
         self.messages.summary(bytes)
+    }
+
+    fn spliced(&self, decision: &serde_json::value::RawValue) -> Vec<serde_json::Value> {
+        #[derive(Deserialize)]
+        struct Splice {
+            messages: Vec<serde_json::Value>,
+        }
+        #[derive(Deserialize)]
+        enum Decision {
+            Splice(Splice),
+            #[serde(other)]
+            Other,
+        }
+        let Ok(Decision::Splice(splice)) = serde_json::from_str::<Decision>(decision.get())
+        else {
+            return Vec::new();
+        };
+        splice
+            .messages
+            .into_iter()
+            .filter_map(|message| {
+                let role = message.get("role")?.as_str()?;
+                let content = message.get("content")?;
+                let text = match content {
+                    serde_json::Value::String(s) => s.clone(),
+                    serde_json::Value::Array(blocks) => blocks
+                        .iter()
+                        .filter_map(|block| {
+                            if block.get("type")?.as_str()? == "text" {
+                                block.get("text")?.as_str().map(str::to_owned)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(""),
+                    _ => return None,
+                };
+                let kind = match role {
+                    "user" => "user",
+                    "assistant" => "assistant",
+                    _ => return None,
+                };
+                Some(serde_json::json!({"kind": kind, "text": text}))
+            })
+            .collect()
     }
 }

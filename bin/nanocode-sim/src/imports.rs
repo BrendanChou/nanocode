@@ -16,7 +16,7 @@ use nanocode_durability_core::{OwnerId, StateStore, StoreError, StoreFuture, Sto
 use nanocode_sync::{Atom, FutureExt};
 
 use crate::{
-    onelog::RESTART_CAP,
+    dlog::RESTART_CAP,
     rng::{FNV_OFFSET, Rng, fnv},
 };
 

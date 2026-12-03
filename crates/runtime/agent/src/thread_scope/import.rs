@@ -5,7 +5,7 @@ use nanocode_turnlog::Record;
 use super::{Staged, ThreadState, ThreadStore, facts::refused, sim, store::records_of};
 use crate::{
     durability::{StoreError, StoreRecord},
-    one_log::{Exported, Imported, shared, stored_key},
+    log_common::{Exported, Imported, shared, stored_key},
 };
 
 type Unsaved = Vec<(String, String)>;

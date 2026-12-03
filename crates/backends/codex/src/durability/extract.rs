@@ -157,6 +157,14 @@ impl Extract for CodexExtract {
         })
     }
 
+    fn tools(&self) -> Option<&[String]> {
+        Some(&self.tools)
+    }
+
+    fn unlisted(&self, _id: &str, _tool: &str, input: &[u8]) -> Result<Block, String> {
+        Ok(Block::Native(input.to_vec()))
+    }
+
     fn native(&self, blocks: &[Block], block: usize) -> Option<Used> {
         let Block::Native(bytes) = blocks.get(block)? else {
             return None;

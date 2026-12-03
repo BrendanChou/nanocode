@@ -26,7 +26,7 @@ use serde_json::{Map, Value, json, value::to_raw_value};
 
 use crate::{
     executor::Clock,
-    onelog::RESTART_CAP,
+    dlog::RESTART_CAP,
     rng::{FNV_OFFSET, PPM, Rng, fnv},
     turns::{
         Invariant, SESSION_TURNS_MAX, STEP_LATENCY_MS_MAX, STEP_LATENCY_MS_MIN,

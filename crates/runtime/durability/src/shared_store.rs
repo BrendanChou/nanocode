@@ -2277,6 +2277,14 @@ pub(crate) fn spawn_driver(driver: impl Future<Output = ()> + Send + 'static) ->
         host.spawn(Box::pin(driver));
         return Ok(());
     }
+    if let Some(Some(runtime)) = RUNTIME.get() {
+        drop(nanocode_platform::spawn_on(runtime, driver));
+        return Ok(());
+    }
+    if let Ok(current) = nanocode_executor::Handle::try_current() {
+        drop(nanocode_platform::spawn_on(&current, driver));
+        return Ok(());
+    }
     let runtime = RUNTIME
         .get_or_init(|| {
             let runtime = nanocode_executor::Builder::new_current_thread()
@@ -2285,17 +2293,11 @@ pub(crate) fn spawn_driver(driver: impl Future<Output = ()> + Send + 'static) ->
                 .build()
                 .ok()?;
             let handle = runtime.handle().clone();
-            let start = move || {
-                drop(
-                    std::thread::Builder::new()
-                        .name("nanocode-durability-store".into())
-                        .spawn(move || runtime.block_on(std::future::pending::<()>())),
-                );
-            };
-            match nanocode_executor::Handle::try_current() {
-                Ok(current) => drop(current.spawn(async move { start() })),
-                Err(_) => start(),
-            }
+            drop(
+                std::thread::Builder::new()
+                    .name("nanocode-durability-store".into())
+                    .spawn(move || runtime.block_on(std::future::pending::<()>())),
+            );
             Some(handle)
         })
         .as_ref()

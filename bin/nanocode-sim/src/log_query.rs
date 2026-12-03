@@ -298,6 +298,8 @@ fn check_readonly_guard() -> Result<(), String> {
         "SELECT scope, text FROM nanocode_log_events WHERE text LIKE '%DELETE%' LIMIT 5",
         "WITH recent AS (SELECT scope FROM nanocode_log_sessions) SELECT * FROM recent",
         "SELECT $$DELETE FROM nanocode_log_turns; DROP TABLE x$$ AS literal",
+        "SELECT 'set_config' AS literal",
+        "SELECT E'\\'' AS quote",
         "-- leading comment
 SELECT COUNT(*) FROM nanocode_log_turns;",
     ];
@@ -312,7 +314,14 @@ SELECT COUNT(*) FROM nanocode_log_turns;",
         "DROP TABLE nanocode_log_events",
         "SELECT 1; DELETE FROM nanocode_log_turns",
         "SET ROLE postgres",
+        "SELECT set_config('nanocode.tenant', 'other', true)",
+        "SELECT \"set_config\"('nanocode.tenant', 'other', true)",
         "EXPLAIN ANALYZE SELECT * FROM nanocode_log_events",
+        "EXPLAIN ANALYSE SELECT * FROM nanocode_log_events",
+        "EXPLAIN (FORMAT JSON, ANALYZE) SELECT * FROM nanocode_log_events",
+        "EXPLAIN (VERBOSE, ANALYSE) SELECT * FROM nanocode_log_events",
+        "SELECT E'\\''; DELETE FROM nanocode_log_turns -- '",
+        "SELECT E'\\'' || set_config('nanocode.tenant', 'other', true) -- '",
     ];
     for sql in refused {
         if validate_readonly_sql(sql).is_ok() {

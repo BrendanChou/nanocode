@@ -12,7 +12,7 @@ use std::{
 };
 
 use nanocode::{
-    Nanocode, Origin, PromptRequest, SessionTitle, Thinking,
+    Nanocode, Origin, PromptRequest, Thinking,
     claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     durability::SessionStore,
     session_host::{Submission, Submitted, TurnLog, TurnState},
@@ -45,6 +45,7 @@ pub const COVERAGE: &[&str] = &[
     "sessions_file_gates",
     "sessions_printed",
     "sessions_title_survives",
+    "sessions_title_kept",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,24 +53,32 @@ pub enum Mutation {
     SessionUnindexed,
     PreviewForgotten,
     HistoryRepliesDropped,
+    TitleValueStale,
 }
 
-pub const ALL: [Mutation; 3] = [
+pub const ALL: [Mutation; 4] = [
     Mutation::SessionUnindexed,
     Mutation::PreviewForgotten,
     Mutation::HistoryRepliesDropped,
+    Mutation::TitleValueStale,
 ];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
-        self.gates().name()
+        match self {
+            Self::TitleValueStale => "runtime_title_value_stale",
+            Self::SessionUnindexed | Self::PreviewForgotten | Self::HistoryRepliesDropped => {
+                self.gates().name()
+            }
+        }
     }
 
     pub const fn target(self) -> Invariant {
         match self {
-            Self::SessionUnindexed | Self::PreviewForgotten | Self::HistoryRepliesDropped => {
-                Invariant::D1
-            }
+            Self::SessionUnindexed
+            | Self::PreviewForgotten
+            | Self::HistoryRepliesDropped
+            | Self::TitleValueStale => Invariant::D1,
         }
     }
 
@@ -78,6 +87,16 @@ impl Mutation {
             Self::SessionUnindexed => nanocode_gates::sim::Mutation::SessionUnindexed,
             Self::PreviewForgotten => nanocode_gates::sim::Mutation::PreviewForgotten,
             Self::HistoryRepliesDropped => nanocode_gates::sim::Mutation::HistoryRepliesDropped,
+            Self::TitleValueStale => nanocode_gates::sim::Mutation::None,
+        }
+    }
+
+    const fn runtime(self) -> nanocode_agent::gate_log_sim::Mutation {
+        match self {
+            Self::TitleValueStale => nanocode_agent::gate_log_sim::Mutation::TitleValueStale,
+            Self::SessionUnindexed | Self::PreviewForgotten | Self::HistoryRepliesDropped => {
+                nanocode_agent::gate_log_sim::Mutation::None
+            }
         }
     }
 }
@@ -90,7 +109,6 @@ const TURNS: (u64, u64) = (3, 8);
 const SEEN_TURNS: u64 = 8;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 const EPOCH_LIMIT: Duration = Duration::from_secs(600);
-const TITLE: &str = "session under test";
 
 fn session_id(index: u64) -> String {
     format!("0190f5a2-7c1e-7000-8000-{:012x}", 0x5e55_0000 + index)
@@ -98,6 +116,14 @@ fn session_id(index: u64) -> String {
 
 fn prompt(session: u64, turn: u64) -> String {
     format!("session {session} turn {turn}: act on the world")
+}
+
+fn chosen(session: u64) -> String {
+    format!("named session {session}")
+}
+
+fn generated(session: u64) -> String {
+    format!("generated title {session}")
 }
 
 fn workspace() -> PathBuf {
@@ -151,7 +177,7 @@ enum Crash {
 }
 
 #[derive(Clone, Default)]
-struct Disk {
+pub(crate) struct Disk {
     names: BTreeMap<String, u64>,
     inodes: BTreeMap<u64, Vec<u8>>,
     next: u64,
@@ -292,13 +318,27 @@ impl Folder for MemFolder {
 }
 
 #[derive(Clone)]
-enum Media {
+pub(crate) enum Media {
     Memory(Arc<MemoryGates>),
     Files(SharedDisk),
 }
 
 impl Media {
-    async fn store(&self, process: u64) -> Result<Arc<dyn GateStore + Send + Sync>, String> {
+    pub(crate) fn files() -> Self {
+        Self::Files(SharedDisk::default())
+    }
+
+    pub(crate) const fn name(&self) -> &'static str {
+        match self {
+            Self::Memory(_) => "memory",
+            Self::Files(_) => "files",
+        }
+    }
+
+    pub(crate) async fn store(
+        &self,
+        process: u64,
+    ) -> Result<Arc<dyn GateStore + Send + Sync>, String> {
         Ok(match self {
             Self::Memory(memory) => Arc::clone(memory) as Arc<dyn GateStore + Send + Sync>,
             Self::Files(disk) => {
@@ -530,6 +570,7 @@ async fn turn(
 
 struct Plan {
     sessions: u64,
+    named: Vec<bool>,
     steps: Vec<u64>,
     crash: u64,
     after: bool,
@@ -556,6 +597,15 @@ async fn first_run(
                     .await
                     .map_err(|error| format!("spawn session {session}: {error}"))?;
                 drop(events);
+                if plan.named[usize::try_from(session).expect("few sessions")] {
+                    let titled = agent
+                        .set_title(nanocode::SessionTitle::Chosen(chosen(session)))
+                        .await
+                        .map_err(|error| format!("name session {session}: {error}"))?;
+                    if titled.as_deref() != Some(chosen(session).as_str()) {
+                        return Err(format!("naming session {session} answered {titled:?}"));
+                    }
+                }
                 agents.insert(session, agent.clone());
                 agent
             }
@@ -563,13 +613,6 @@ async fn first_run(
         let at = turns.borrow().get(&session).copied().unwrap_or(0);
         turn(&process, &agent, session, at).await?;
         turns.borrow_mut().insert(session, at + 1);
-    }
-    for (&session, agent) in &agents {
-        let title = format!("{TITLE} {session}");
-        agent
-            .set_title(SessionTitle::Chosen(title))
-            .await
-            .map_err(|error| format!("set_title on session {session}: {error}"))?;
     }
     let agent = agents
         .get(&plan.crash)
@@ -592,10 +635,12 @@ fn spoken(content: &str) -> String {
         .to_owned()
 }
 
+type Titles = BTreeMap<u64, (Option<String>, Option<String>)>;
+
 struct Restarted {
     briefs: Briefs,
+    titles: Titles,
     newest: Option<String>,
-    titles: BTreeMap<u64, Option<String>>,
     transcripts: BTreeMap<u64, Vec<String>>,
     printed: BTreeMap<u64, (Spoken, Spoken, Vec<String>)>,
 }
@@ -656,11 +701,15 @@ async fn restarted(
             .await
             .map_err(|error| format!("open session {session}: {error}"))?;
         drop(events);
-        let title = agent
+        let reopened = agent
             .title()
             .await
-            .map_err(|error| format!("session {session} title: {error}"))?;
-        titles.insert(session, title);
+            .map_err(|error| format!("session {session}'s title: {error}"))?;
+        let kept = agent
+            .set_title(nanocode::SessionTitle::Generated(generated(session)))
+            .await
+            .map_err(|error| format!("title session {session}: {error}"))?;
+        titles.insert(session, (reopened, kept));
         let users = agent
             .transcript()
             .await
@@ -698,17 +747,30 @@ async fn restarted(
     drop(process.runtime.shutdown().await);
     Ok(Restarted {
         briefs,
-        newest,
         titles,
+        newest,
         transcripts,
         printed,
     })
 }
 
-async fn relisted(process: Process) -> Result<Briefs, String> {
+async fn relisted(process: Process, plan: &Plan) -> Result<(Briefs, Vec<Option<String>>), String> {
     let briefs = listed(&process.store).await?;
+    let pages = process
+        .store
+        .list_page(None, usize::MAX, |_| true)
+        .await
+        .map_err(|error| format!("list session titles: {error}"))?;
+    let titles = (0..plan.sessions)
+        .map(|session| {
+            pages
+                .iter()
+                .find(|page| page.record.session_id == session_id(session))
+                .and_then(|page| page.record.title.clone())
+        })
+        .collect();
     drop(process.runtime.shutdown().await);
-    Ok(briefs)
+    Ok((briefs, titles))
 }
 
 fn epoch<T>(
@@ -743,8 +805,10 @@ fn plan(run: &mut Run) -> Plan {
     steps.extend((0..extra).map(|_| run.rng.below(sessions)));
     let crash = run.rng.below(sessions);
     let after = run.rng.below(2) == 0;
+    let named = (0..sessions).map(|_| run.rng.below(2) == 0).collect();
     Plan {
         sessions,
+        named,
         steps,
         crash,
         after,
@@ -761,6 +825,38 @@ fn previews_wrong(plan: &Plan, briefs: &Briefs, when: &str, wrong: &mut Vec<Stri
                 "session {session} lists preview {preview:?} {when}"
             )),
             None => wrong.push(format!("session {session} is not listed {when}")),
+        }
+    }
+    wrong.len() > before
+}
+
+fn titles_wrong(
+    plan: &Plan,
+    second: &Restarted,
+    third: &[Option<String>],
+    wrong: &mut Vec<String>,
+) -> bool {
+    let before = wrong.len();
+    for session in 0..plan.sessions {
+        let named = plan.named[usize::try_from(session).expect("few sessions")];
+        let first = named.then(|| chosen(session));
+        let last = Some(if named { chosen(session) } else { generated(session) });
+        let (reopened, kept) = second.titles.get(&session).cloned().unwrap_or_default();
+        if reopened != first {
+            wrong.push(format!(
+                "session {session} reopens titled {reopened:?}, not {first:?}"
+            ));
+        }
+        if kept != last {
+            wrong.push(format!(
+                "a generated title of session {session} answered {kept:?}, not {last:?}"
+            ));
+        }
+        let listed = third.get(usize::try_from(session).expect("few sessions")).cloned().flatten();
+        if listed != last {
+            wrong.push(format!(
+                "session {session} lists title {listed:?} after a restart, not {last:?}"
+            ));
         }
     }
     wrong.len() > before
@@ -883,33 +979,25 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     if !printed_wrong(&second, &mut wrong) {
         run.cover("sessions_printed");
     }
-    let mut titles_ok = true;
-    for session in 0..plan.sessions {
-        let expected = format!("{TITLE} {session}");
-        match second.titles.get(&session) {
-            Some(Some(title)) if title == &expected => {}
-            other => {
-                titles_ok = false;
-                wrong.push(format!(
-                    "session {session} title is {other:?}, expected Some({expected:?})"
-                ));
-            }
-        }
-    }
-    if titles_ok {
-        run.cover("sessions_title_survives");
-    }
     let third = finished(
         "the second restart",
         crate::host::entered(seed, &clock, || {
             epoch(seed, &clock, async {
-                relisted(process(gates(Crash::Never).await?)?).await
+                relisted(process(gates(Crash::Never).await?)?, &plan).await
             })
         }),
     )?;
+    let (third, titled) = third;
     if !previews_wrong(&plan, &third, "after a second restart", &mut wrong) {
         run.cover("sessions_preview_kept");
     }
+    if !titles_wrong(&plan, &second, &titled, &mut wrong) {
+        run.cover("sessions_title_survives");
+        if plan.named.iter().any(|named| *named) {
+            run.cover("sessions_title_kept");
+        }
+    }
+    run.mix(format!("{titled:?}").as_bytes());
     run.mix(format!("{:?}", second.briefs).as_bytes());
     run.mix(format!("{:?}", second.transcripts).as_bytes());
     run.mix(format!("{:?}", second.printed).as_bytes());
@@ -926,8 +1014,12 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     nanocode_gates::sim::mutate(
         mutation.map_or(nanocode_gates::sim::Mutation::None, Mutation::gates),
     );
+    nanocode_agent::gate_log_sim::mutate(
+        mutation.map_or(nanocode_agent::gate_log_sim::Mutation::None, Mutation::runtime),
+    );
     let scenario = scenario(run);
     nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
+    nanocode_agent::gate_log_sim::mutate(nanocode_agent::gate_log_sim::Mutation::None);
     if let Err(error) = scenario {
         run.fail(Invariant::D1, format!("sessions: {error}"));
     }

@@ -322,6 +322,7 @@ default_table='
 1 canary_steer_carry_gates_compaction_buffered canary:16 --scenario steer_carry --mutation gates_compaction_buffered
 1 canary_steer_carry_gates_native_result_dropped canary:16 --scenario steer_carry --mutation gates_native_result_dropped
 1 canary_steer_carry_gates_native_uses_unreconciled canary:16 --scenario steer_carry --mutation gates_native_uses_unreconciled
+1 canary_steer_carry_gates_tool_table_dropped canary:8 --scenario steer_carry --mutation gates_tool_table_dropped
 1 canary_claude_facts_stale_fold_kept canary:16 --scenario steer_carry --mutation claude_facts_stale_fold_kept
 1 canary_claude_max_tokens_keeps_thinking canary:8 --scenario steer_carry --mutation claude_max_tokens_keeps_thinking
 1 canary_claude_context_edit_splits_pair canary:8 --scenario steer_carry --mutation claude_context_edit_splits_pair
@@ -625,6 +626,7 @@ default_table='
 1 canary_formats_writes_unreleased_format canary:8 --scenario formats --mutation writes_unreleased_format
 1 canary_formats_claude_format_unreleased_default canary:8 --scenario formats --mutation claude_format_unreleased_default
 1 canary_formats_migrate_gates_from_ack canary:8 --scenario formats --mutation migrate_gates_from_ack
+1 canary_formats_migrate_tool_table_dropped canary:8 --scenario formats --mutation migrate_tool_table_dropped
 1 canary_formats_default_read_only_format canary:8 --scenario formats --mutation default_read_only_format
 1 canary_formats_opt_in_ignored canary:8 --scenario formats --mutation opt_in_ignored
 1 canary_formats_unwritten_layout_accepted canary:8 --scenario formats --mutation unwritten_layout_accepted
@@ -665,6 +667,7 @@ default_table='
 1 canary_memory_held_chains_uncounted canary:1:1 --scenario memory --mutation held_chains_uncounted
 1 canary_memory_leaves_resident canary:1:1 --scenario memory --mutation leaves_resident
 1 canary_memory_restored_owners_held canary:1:1 --scenario memory --mutation restored_owners_held
+1 canary_memory_loads_decoded_whole canary:1:1:1:900 --scenario memory --mutation loads_decoded_whole
 1 canary_memory_keep_task_outlives_state canary:1:1 --scenario memory --mutation keep_task_outlives_state
 1 canary_memory_receipt_hit_hydrates_all canary:1:1 --scenario memory --mutation receipt_hit_hydrates_all
 1 canary_memory_admitted_base_kept canary:1:1 --scenario memory --mutation admitted_base_kept
@@ -673,6 +676,7 @@ default_table='
 1 canary_memory_shelved_keys_whole canary:1:1 --scenario memory --mutation shelved_keys_whole
 1 canary_memory_restore_reads_history canary:2:2 --scenario memory --mutation restore_reads_history
 1 canary_memory_blob_owners_sought canary:2:2 --scenario memory --mutation blob_owners_sought
+1 canary_memory_sealed_facts_held canary:1:1 --scenario memory --mutation sealed_facts_held
 1 canary_memory_estimated_declines_unmeasured canary:2:2 --scenario memory --mutation estimated_declines_unmeasured
 1 canary_memory_facts_unsealed canary:1:1 --scenario memory --mutation facts_unsealed
 8 one_log_facts pass --scenario one_log_facts
@@ -805,6 +809,7 @@ default_table='
 1 canary_write_set_gates_session_unindexed canary:16 --scenario write_set --subject sessions --mutation gates_session_unindexed
 1 canary_write_set_gates_preview_forgotten canary:16 --scenario write_set --subject sessions --mutation gates_preview_forgotten
 1 canary_write_set_gates_history_replies_dropped canary:16 --scenario write_set --subject sessions --mutation gates_history_replies_dropped
+1 canary_write_set_runtime_title_value_stale canary:16 --scenario write_set --subject sessions --mutation runtime_title_value_stale
 1 write_set_migrate_native pass --scenario write_set --subject migrate_native
 1 canary_write_set_migrate_record_first canary:16 --scenario write_set --subject migrate_native --mutation migrate_record_first
 1 canary_write_set_migrate_reseeded canary:16 --scenario write_set --subject migrate_native --mutation migrate_reseeded
@@ -813,6 +818,10 @@ default_table='
 1 canary_write_set_migrate_turns_dropped canary:16 --scenario write_set --subject migrate_native --mutation migrate_turns_dropped
 1 canary_write_set_migrate_unfinished_dropped canary:16 --scenario write_set --subject migrate_native --mutation migrate_unfinished_dropped
 1 canary_write_set_migrate_unfinished_settled canary:16 --scenario write_set --subject migrate_native --mutation migrate_unfinished_settled
+1 canary_write_set_migrate_rounds_kept canary:16 --scenario write_set --subject migrate_native --mutation migrate_rounds_kept
+1 canary_write_set_migrate_steers_kept canary:16 --scenario write_set --subject migrate_native --mutation migrate_steers_kept
+1 canary_write_set_migrate_steers_dropped canary:16 --scenario write_set --subject migrate_native --mutation migrate_steers_dropped
+1 canary_write_set_migrate_partial_unresumed canary:32 --scenario write_set --subject migrate_native --mutation migrate_partial_unresumed
 1 write_set_shard pass --scenario write_set --subject shard
 1 canary_write_set_shard_acks_before_flush canary:16 --scenario write_set --subject shard --mutation shard_acks_before_flush
 1 canary_write_set_shard_row_per_frame canary:16 --scenario write_set --subject shard --mutation shard_row_per_frame

@@ -11,7 +11,7 @@ use crate::{
         StoreError,
         facts::{EffectResult, Fact, Marker, OwnedFact, TurnStatus},
     },
-    one_log::{Owners, Retrying, encoded, logged, raw, record_of, unknown_outcome},
+    log_common::{Owners, Retrying, encoded, logged, raw, record_of, unknown_outcome},
     session_log::{
         LogEntry, LoggedEvent, Started, Submission, Submitted, TurnRecord, TurnState, now,
     },

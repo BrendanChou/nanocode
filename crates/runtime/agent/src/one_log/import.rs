@@ -1,6 +1,6 @@
 use nanocode_turnlog::{Point, Record};
 
-use super::{OneLog, staging, stored_key, upgraded};
+use super::{Imported, OneLog, staging, stored_key, upgraded};
 use crate::durability::{StoreError, StoreRecord};
 
 pub mod sim {
@@ -54,11 +54,7 @@ pub mod sim {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Imported {
-    Copied,
-    Held,
-}
+
 
 impl OneLog {
     pub async fn import_state(

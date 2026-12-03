@@ -1223,15 +1223,28 @@ mod store {
         pub async fn unfinished(&self, stored: &StoredSession) -> Result<Option<Unfinished>> {
             use crate::facts::{Fact, Input, InputKind, Marker, TurnStatus as Status};
             let id = &stored.summary.record.session_id;
-            let Some(state) = self.peek_head(id).await? else {
+            let Some(state) = self.peek(id).await? else {
                 return Ok(None);
             };
             let Some((turn, operation)) = state.first_pending_operation() else {
                 return Ok(None);
             };
             let turn = turn.to_owned();
+            let rounds = operation.retired_model_calls > 0
+                || operation
+                    .steps
+                    .values()
+                    .filter(|step| step.kind == "model_call")
+                    .count()
+                    > 1;
+            if (rounds && crate::sim::mutated(crate::sim::Mutation::MigrateRoundsKept))
+                || (!operation.steers.is_empty()
+                    && crate::sim::mutated(crate::sim::Mutation::MigrateSteersKept))
+            {
+                return Ok(Some(Unfinished::Kept(turn)));
+            }
             let input: Value = self.load_payload(id, &operation.input).await?.decode()?;
-            let Some(prompt) = prompt_input(&input).filter(|_| operation.steers.is_empty()) else {
+            let Some(prompt) = prompt_input(&input) else {
                 return Ok(Some(Unfinished::Kept(turn)));
             };
             let raw = |value: &Value| {
@@ -1270,6 +1283,20 @@ mod store {
                     output,
                 });
             }
+            let mut steers = Vec::with_capacity(operation.steers.len());
+            let dropped = crate::sim::mutated(crate::sim::Mutation::MigrateSteersDropped);
+            for (index, steer) in (operation.retired_steers + 1..)
+                .zip(operation.steers.iter())
+                .filter(|_| !dropped)
+            {
+                steers.push(crate::UnfinishedSteer {
+                    index,
+                    message_id: steer.message_id.clone(),
+                    input: self.load_payload(id, &steer.input).await?.decode()?,
+                    accepted_after: steer.accepted_after_model_call_index,
+                    model_call: steer.model_call_index,
+                });
+            }
             let checkpoint = stored
                 .checkpoint
                 .as_ref()
@@ -1281,6 +1308,8 @@ mod store {
                 first: facts.len() as u64 + 1,
                 continuation,
                 steps,
+                steers,
+                retired_model_calls: operation.retired_model_calls,
             };
             let backend = self
                 .formats
@@ -1291,16 +1320,21 @@ mod store {
                     &unfinished,
                 )
                 .await?;
-            Ok(Some(match backend {
-                Some(backend) => {
-                    facts.extend(backend.turn);
-                    Unfinished::Seeded {
-                        turn,
-                        settled: backend.settled,
-                        facts,
-                    }
+            let backend = match backend {
+                Some(backend) => backend,
+                None if unfinished.continuation.is_some() || !unfinished.steps.is_empty() => {
+                    return Ok(Some(Unfinished::Kept(turn)));
                 }
-                None => Unfinished::Kept(turn),
+                None => crate::UnfinishedFacts {
+                    turn: Vec::new(),
+                    settled: Vec::new(),
+                },
+            };
+            facts.extend(backend.turn);
+            Ok(Some(Unfinished::Seeded {
+                turn,
+                settled: backend.settled,
+                facts,
             }))
         }
 

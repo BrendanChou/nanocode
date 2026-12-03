@@ -8,6 +8,7 @@ use crate::rng::{FNV_OFFSET, Rng, fnv};
 
 pub use real_migrate::child_main as migrate_child;
 pub use real_native::child_main as native_child;
+pub(crate) use real_sessions::Media;
 
 mod claims;
 mod current;

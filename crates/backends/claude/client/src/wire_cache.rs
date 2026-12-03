@@ -161,6 +161,75 @@ impl CachedBody {
 }
 
 #[derive(Default)]
+pub struct ClearingCache {
+    ids: Vec<Option<u64>>,
+    entries: Vec<(usize, usize, u64)>,
+    tokens: Vec<u64>,
+}
+
+impl ClearingCache {
+    pub fn known<M: WireMessage>(&self, messages: &[M]) -> usize {
+        known(&self.ids, messages)
+    }
+
+    pub fn truncate(&mut self, at: usize) {
+        self.ids.truncate(at);
+        self.entries.retain(|&(msg, _, _)| msg < at);
+        self.tokens.truncate(self.entries.len());
+    }
+
+    pub fn push(&mut self, id: Option<u64>, new_entries: &[(usize, usize, u64)]) {
+        self.ids.push(id);
+        for &entry in new_entries {
+            self.tokens.push(entry.2);
+            self.entries.push(entry);
+        }
+    }
+
+    pub fn entries(&self) -> &[(usize, usize, u64)] {
+        &self.entries
+    }
+
+    pub fn tokens(&self) -> &[u64] {
+        &self.tokens
+    }
+}
+
+#[derive(Default)]
+pub struct ImageCache {
+    ids: Vec<Option<u64>>,
+    counts: Vec<usize>,
+    total: usize,
+}
+
+impl ImageCache {
+    pub fn known<M: WireMessage>(&self, messages: &[M]) -> usize {
+        known(&self.ids, messages)
+    }
+
+    pub fn truncate(&mut self, at: usize) {
+        let removed: usize = self.counts[at..].iter().sum();
+        self.total -= removed;
+        self.ids.truncate(at);
+        self.counts.truncate(at);
+    }
+
+    pub fn push(&mut self, id: Option<u64>, count: usize) {
+        self.ids.push(id);
+        self.counts.push(count);
+        self.total += count;
+    }
+
+    pub fn counts(&self) -> &[usize] {
+        &self.counts
+    }
+
+    pub fn total(&self) -> usize {
+        self.total
+    }
+}
+
+#[derive(Default)]
 pub struct WireCache {
     tools: Atom<Option<Arc<Encoded<Vec<ClaudeToolSpec>>>>>,
     system: Atom<Option<Arc<Encoded<Arc<Value>>>>>,
@@ -168,6 +237,8 @@ pub struct WireCache {
     layouts: Slot<Layouts>,
     planning: std::sync::OnceLock<Option<Arc<dyn RecordSource>>>,
     body: Slot<CachedBody>,
+    clearing: Slot<ClearingCache>,
+    images: Slot<ImageCache>,
 }
 
 impl std::fmt::Debug for WireCache {
@@ -249,6 +320,22 @@ impl WireCache {
 
     pub(crate) fn keep_body(&self, body: CachedBody) {
         self.body.put(body);
+    }
+
+    pub fn clearing(&self) -> Option<ClearingCache> {
+        self.clearing.take()
+    }
+
+    pub fn keep_clearing(&self, cache: ClearingCache) {
+        self.clearing.put(cache);
+    }
+
+    pub fn images_cache(&self) -> Option<ImageCache> {
+        self.images.take()
+    }
+
+    pub fn keep_images(&self, cache: ImageCache) {
+        self.images.put(cache);
     }
 
     pub fn tools_fingerprint(&self, tools: &[ClaudeToolSpec]) -> Result<String, ClaudeError> {

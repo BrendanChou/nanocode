@@ -19,7 +19,7 @@ use crate::{
         StoreError,
         facts::{EffectResult, Fact, OwnedFact},
     },
-    one_log::{UNKNOWN_OUTCOME, raw, tool_input, unknown_outcome},
+    log_common::{UNKNOWN_OUTCOME, raw, tool_input, unknown_outcome},
 };
 
 type Decided<T> = Result<(Option<Hold>, T), HoldError>;

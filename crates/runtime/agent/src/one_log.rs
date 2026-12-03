@@ -6,10 +6,9 @@ use std::{
     },
 };
 
-use nanocode_subagents::{AgentUpdate, ScopedAgentUpdate};
 use nanocode_sync::{Atom, Slot};
 use nanocode_tool_host::{
-    ToolInput, ToolOutput,
+    ToolOutput,
     code_mode::{
         CellJournal, CellJournalSink, CellJournalUpdate, CellJournals, JournalEntry,
         JournaledCallState,
@@ -20,29 +19,26 @@ use nanocode_tool_host::{
 };
 use nanocode_turnlog::{
     Answer, EffectClass, Effects, Fold, HeldCall, Hold, Outcome, Phase, Point, Record, Resumption,
-    Retired, Rider, Stats, Status, Turn, WakeRider, Writing, input_digest, tag,
+    Retired, Rider, Stats, Status, WakeRider, Writing, input_digest, tag,
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json, value::RawValue};
 
 use crate::{
-    SessionEvent,
     durability::{
         Committed, OwnedState, OwnerId, OwnerToken, Settle, SqlStatement, StateCommit, StateStore,
         StoreError, StoreFuture, StoreRecord, StoredState,
         facts::{
-            Decision, Fact, Input, InputKind, Marker, Outcome as FactOutcome, OwnedFact, TurnStatus,
+            Decision, Fact, Input, InputKind, Marker, OwnedFact, TurnStatus,
         },
     },
-    events::AgentEventKind,
     input::Prompt,
     session_log::{
         ImportedTurn, LogEntry, LogPage, LoggedEvent, Replaced, Started, Submission, Submitted,
-        TurnRecord, TurnRetry, TurnState, edited, now, submission_digest,
+        TurnRecord, TurnState, edited, now, submission_digest,
     },
-    stored_event::{Stored, calls_tool},
+    stored_event::calls_tool,
     thread_scope::sim as thread_scope_sim,
-    turn_inbox::Envelope,
     turn_log::{Dispatch, EventLog, Guarded, Logged, Recording, TurnLog},
 };
 
@@ -53,20 +49,20 @@ mod handles;
 mod import;
 pub(crate) mod legacy;
 mod over;
-pub(crate) mod shared;
 mod wakes;
 
 pub use children::{ChildScope, child_scope};
-pub use export::Exported;
 pub use facts::sim as facts_sim;
-pub(crate) use facts::{Owners, Scope as FactScope, UNKNOWN_OUTCOME, in_scope, unknown_outcome};
 pub(crate) use handles::Handles;
-pub use import::{Imported, sim as import_sim};
+pub use import::sim as import_sim;
 pub use over::{OneLogOver, ServedStore};
-pub use wakes::{Fire, Heard, WakeError};
 
-pub(crate) const TOOLS_MARK: &str = "$nanocode_tools";
-pub(crate) const STORED_MARK: &str = "$nanocode_stored";
+pub(crate) use crate::log_common::{
+    Exported, FactScope, Finished, Fire, Heard, Imported, Lifecycle, Owners, Retrying,
+    STORED_MARK, TOOLS_MARK, UNKNOWN_OUTCOME, WakeError, encoded, fact_outcome,
+    invalid, logged, outcome, raw, record_of, stored_key, tool_input, unknown_outcome,
+};
+pub(crate) use crate::log_common::shared;
 
 #[derive(Clone, Debug)]
 pub struct Policy {
@@ -163,22 +159,7 @@ pub(crate) struct ParentStore(pub(crate) Arc<OneLog>);
 
 pub struct OneLogJournals(Arc<OneLog>);
 
-#[derive(Serialize)]
-pub(crate) struct Lifecycle<'a> {
-    #[serde(rename = "type")]
-    pub(crate) kind: &'static str,
-    pub(crate) request_id: &'a str,
-}
 
-#[derive(Serialize)]
-pub(crate) struct Finished<'a> {
-    #[serde(rename = "type")]
-    pub(crate) kind: &'static str,
-    pub(crate) request_id: &'a str,
-    pub(crate) status: &'static str,
-    #[serde(flatten)]
-    pub(crate) fields: &'a Map<String, Value>,
-}
 
 #[derive(Serialize)]
 struct Replacement<'a> {
@@ -189,24 +170,7 @@ struct Replacement<'a> {
     request_id: &'a str,
 }
 
-#[derive(Serialize)]
-pub(crate) struct Retrying<'a> {
-    #[serde(rename = "type")]
-    pub(crate) tag: &'static str,
-    pub(crate) request_id: &'a str,
-    pub(crate) error: &'a str,
-    pub(crate) kind: &'a str,
-    pub(crate) attempts: u64,
-    pub(crate) retry_at: u64,
-}
 
-fn encoding(error: serde_json::Error) -> StoreError {
-    StoreError::NotCommitted(format!("encode turn log record: {error}"))
-}
-
-pub(crate) fn raw(value: &impl Serialize) -> Result<Box<RawValue>, StoreError> {
-    serde_json::value::to_raw_value(value).map_err(encoding)
-}
 
 fn restored(
     fold: &nanocode_turnlog::Fold,
@@ -242,53 +206,9 @@ fn restored(
     });
 }
 
-fn invalid(detail: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(format!("turn log state is invalid: {detail}"))
-}
 
-pub(crate) const fn outcome(state: TurnState) -> Option<Outcome> {
-    match state {
-        TurnState::Cancelled => Some(Outcome::Cancelled),
-        TurnState::Completed => Some(Outcome::Completed),
-        TurnState::Failed => Some(Outcome::Failed),
-        TurnState::Queued | TurnState::Running => None,
-    }
-}
 
-const fn telemetry(event: &SessionEvent) -> bool {
-    let kind = match event {
-        SessionEvent::Agent { event, .. } => event.kind,
-        SessionEvent::Subagent(ScopedAgentUpdate {
-            update: AgentUpdate::Event { event, .. },
-            ..
-        }) => event.kind,
-        SessionEvent::Subagent(_) => return false,
-    };
-    matches!(
-        kind,
-        AgentEventKind::ApiEvent
-            | AgentEventKind::ModelAttemptFailed
-            | AgentEventKind::ModelAttemptRetrying
-            | AgentEventKind::ModelAttemptStarted
-            | AgentEventKind::ModelCallCompleted
-            | AgentEventKind::ModelCallStarted
-            | AgentEventKind::ModelConnectionCompleted
-            | AgentEventKind::ModelConnectionFailed
-            | AgentEventKind::ModelConnectionStarted
-            | AgentEventKind::ModelWarmupCompleted
-            | AgentEventKind::ModelWarmupFailed
-            | AgentEventKind::ModelWarmupStarted
-    )
-}
 
-fn retry_of(retry: Option<&nanocode_turnlog::Retry>) -> Option<TurnRetry> {
-    retry.map(|retry| TurnRetry {
-        attempts: retry.attempts,
-        error: retry.error.clone(),
-        kind: retry.kind.clone(),
-        retry_at: retry.retry_at,
-    })
-}
 
 const fn state_of(outcome: Outcome) -> TurnState {
     match outcome {
@@ -319,82 +239,7 @@ fn retired_record(
     })
 }
 
-pub(crate) fn record_of(turn: &Turn) -> Result<TurnRecord, StoreError> {
-    let prompt = || {
-        serde_json::from_str::<Prompt>(turn.prompt.get())
-            .map(Some)
-            .map_err(|error| invalid(format!("prompt of turn {}: {error}", turn.id)))
-    };
-    let (state, prompt, cancel_requested, note, last_seq, result, retry) = match &turn.phase {
-        Phase::Queued { retry } => (
-            TurnState::Queued,
-            prompt()?,
-            false,
-            None,
-            None,
-            None,
-            retry_of(retry.as_ref()),
-        ),
-        Phase::Running {
-            cancelling,
-            note,
-            retry,
-        } => (
-            TurnState::Running,
-            prompt()?,
-            *cancelling,
-            note.clone(),
-            None,
-            None,
-            retry_of(retry.as_ref()),
-        ),
-        Phase::Finished {
-            last,
-            outcome,
-            result,
-        } => (
-            match outcome {
-                Outcome::Cancelled => TurnState::Cancelled,
-                Outcome::Completed => TurnState::Completed,
-                Outcome::Failed => TurnState::Failed,
-            },
-            None,
-            false,
-            None,
-            Some(*last),
-            Some(result.clone()),
-            None,
-        ),
-    };
-    Ok(TurnRecord {
-        request_id: turn.id.clone(),
-        state,
-        digest: turn.digest.clone(),
-        prompt,
-        hand: turn.hand.clone(),
-        metadata: turn.metadata.clone(),
-        cancel_requested,
-        note,
-        first_seq: turn.first,
-        last_seq,
-        result,
-        retry,
-    })
-}
 
-pub(crate) fn logged(
-    seq: u64,
-    request_id: Option<&str>,
-    at: u64,
-    event: Box<RawValue>,
-) -> LoggedEvent {
-    LoggedEvent {
-        seq,
-        request_id: request_id.map(str::to_owned),
-        created_at: at,
-        event,
-    }
-}
 
 async fn staging(
     writing: &mut Writing,
@@ -449,7 +294,7 @@ fn settle_stopped(writing: &mut Writing, turn: &str) -> Result<(), StoreError> {
     if facts::sim::mutated(facts::sim::Mutation::CancelLeavesIntent) {
         return Ok(());
     }
-    facts::settle(writing, turn, facts::Owners::Turn).map(drop)
+    facts::settle(writing, turn, Owners::Turn).map(drop)
 }
 
 fn status_fact(turn: &str, status: TurnStatus) -> RuntimeFact {
@@ -459,17 +304,6 @@ fn status_fact(turn: &str, status: TurnStatus) -> RuntimeFact {
     })
 }
 
-pub(crate) const fn fact_outcome(outcome: Outcome) -> FactOutcome {
-    match outcome {
-        Outcome::Cancelled => FactOutcome::Cancelled,
-        Outcome::Completed => FactOutcome::Completed,
-        Outcome::Failed => FactOutcome::Failed,
-    }
-}
-
-pub(crate) fn stored_key(state: &str, key: &str) -> String {
-    format!("{state}\n{key}")
-}
 
 async fn retried(
     writing: &mut Writing,
@@ -525,32 +359,6 @@ async fn retried(
     )?;
     let record = writing.fold().turn(request_id).map(record_of).transpose()?;
     Ok(Some(record.map(|record| (record, event))))
-}
-
-pub(crate) type Encoded = Vec<(Option<Box<RawValue>>, Box<RawValue>, Option<String>)>;
-
-pub(crate) fn encoded(recording: &Recording<'_>) -> Result<Encoded, String> {
-    let mut encoded = Vec::with_capacity(recording.events.len());
-    for (event, request_id) in recording.events.iter().zip(recording.request_ids) {
-        let stored = if telemetry(event) {
-            None
-        } else {
-            Some(
-                serde_json::value::to_raw_value(&Stored {
-                    event,
-                    compact: None,
-                })
-                .map_err(|error| format!("encode agent event: {error}"))?,
-            )
-        };
-        let live = serde_json::value::to_raw_value(&Envelope {
-            event,
-            annotation: recording.annotation,
-        })
-        .map_err(|error| format!("encode agent event: {error}"))?;
-        encoded.push((stored, live, request_id.clone()));
-    }
-    Ok(encoded)
 }
 
 fn refuses(handed: &AtomicBool, superseded: &AtomicBool) -> bool {
@@ -2035,14 +1843,6 @@ impl TurnLog for OneLog {
 
     fn dispatch<'a>(&'a self, request_id: &'a str) -> Logged<'a, Dispatch> {
         Box::pin(Self::dispatch(self, request_id))
-    }
-}
-
-pub(crate) fn tool_input(input: &ToolInput) -> Result<Box<RawValue>, StoreError> {
-    match input {
-        ToolInput::Function(input) => Ok(input.clone()),
-        ToolInput::SharedFunction(input) => Ok(input.to_raw()),
-        ToolInput::Freeform(input) => raw(input),
     }
 }
 
