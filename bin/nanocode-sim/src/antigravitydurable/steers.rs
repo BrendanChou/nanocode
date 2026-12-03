@@ -101,9 +101,8 @@ impl nanocode::ToolRecovery for Unknown {
 
 fn steer_tools(
     wire: &Arc<SteerWire>,
-    parts: Option<&nanocode::turnlog::Parts>,
 ) -> Result<Tools, String> {
-    let builder = Tools::builder()
+    Tools::builder()
         .without_defaults()
         .tool(nanocode::FunctionTool::new(
             HOLD,
@@ -111,13 +110,9 @@ fn steer_tools(
             json!({"type": "object", "properties": {}}),
             Arc::new(SteerHold(Arc::clone(wire))),
         ))
-        .tool_recovery(Arc::new(Unknown));
-    match parts {
-        Some(parts) => builder.effect_gate(Arc::clone(&parts.gate)),
-        None => builder,
-    }
-    .build()
-    .map_err(|error| error.to_string())
+        .tool_recovery(Arc::new(Unknown))
+        .build()
+        .map_err(|error| error.to_string())
 }
 
 async fn run(
@@ -127,12 +122,12 @@ async fn run(
     start: Start,
     resumed: bool,
 ) -> Result<(), String> {
-    let (session, parts) = media.open(store).await?;
+    let session = media.open(store).await?;
     let sender = SteerSender {
         wire: Arc::clone(&wire),
         start,
     };
-    let tools = steer_tools(&wire, parts.as_ref())?;
+    let tools = steer_tools(&wire)?;
     let runtime = runtime(Arc::new(sender), session, tools, true)?;
     let (agent, mut events) = match resumed {
         false => runtime.spawn().session_id(SESSION).build().await,
@@ -573,7 +568,7 @@ fn simulate_model_preempt(seed: u64) -> (u64, Vec<String>) {
 pub(super) fn simulate(seed: u64) -> (u64, Vec<String>) {
     let mut calls = 0;
     let mut wrong = Vec::new();
-    for store in [Store::Kv, Store::Log] {
+    for store in [Store::Kv, Store::GateLog] {
         for start in [Start::Fresh, Start::Recovered] {
             let (made, errors) = simulate_start(seed, store, start);
             calls += made;

@@ -154,7 +154,7 @@ impl nanocode_http::layer::Sender for NoticeSender {
 }
 
 async fn run(wire: Arc<NoticeWire>, shell: Arc<TaskShell>, media: &Media) -> Result<(), String> {
-    let (store, _) = media.open(Store::Kv).await?;
+    let store = media.open(Store::Kv).await?;
     let tools = nanocode::antigravity::host_tools(
         std::env::temp_dir(),
         std::env::temp_dir().join("nanocode-sim-antigravity"),

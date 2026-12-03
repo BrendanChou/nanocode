@@ -1382,7 +1382,7 @@ struct Outcome {
     wrong: Option<String>,
 }
 
-fn simulate(seed: u64, only: Option<&str>, mutation: InboxStressMutation, gatelog: bool) -> Outcome {
+fn simulate(seed: u64, only: Option<&str>, mutation: InboxStressMutation) -> Outcome {
     let mut stats = InboxStressStats {
         seeds: 1,
         ..InboxStressStats::default()
@@ -1393,7 +1393,7 @@ fn simulate(seed: u64, only: Option<&str>, mutation: InboxStressMutation, gatelo
         if only.is_some_and(|only| format!("{case:?}") != only) {
             continue;
         }
-        let (run, calls, moved) = if gatelog { simulate_case_gatelog(seed, case, mutation) } else { simulate_case(seed, case, mutation) };
+        let (run, calls, moved) = simulate_case_gatelog(seed, case, mutation);
         stats.cases += 1;
         stats.epochs += run.epochs;
         stats.crashes += run.crashes;
@@ -1425,10 +1425,9 @@ pub fn judge(
     twice: bool,
     verbose: bool,
     totals: &mut InboxStressStats,
-    gatelog: bool,
 ) -> Option<String> {
     let only = std::env::var("INBOX_STRESS_CASE").ok();
-    let first = simulate(seed, only.as_deref(), mutation, gatelog);
+    let first = simulate(seed, only.as_deref(), mutation);
     totals.add(&first.stats);
     if verbose {
         println!("seed {seed} digest {:016x} {:?}", first.digest, first.stats);
@@ -1436,7 +1435,7 @@ pub fn judge(
     if first.wrong.is_some() || !twice {
         return first.wrong;
     }
-    let second = simulate(seed, only.as_deref(), mutation, gatelog);
+    let second = simulate(seed, only.as_deref(), mutation);
     (second.digest != first.digest || second.wrong.is_some()).then(|| {
         format!(
             "nondeterminism: digest {:016x} then {:016x}",

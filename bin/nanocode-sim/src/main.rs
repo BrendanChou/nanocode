@@ -327,8 +327,7 @@ struct Args {
     request_close: RequestCloseMutation,
     request_close_gatelog: bool,
     steer_carry_gatelog: bool,
-    antigravity_durable_gatelog: bool,
-    inbox_stress_gatelog: bool,
+
     host_interrupt: HostInterruptMutation,
     host_interrupt_gatelog: bool,
     tasks: TasksMutation,
@@ -580,8 +579,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut request_close = RequestCloseMutation::None;
     let mut request_close_gatelog = false;
     let mut steer_carry_gatelog = false;
-    let mut antigravity_durable_gatelog = false;
-    let mut inbox_stress_gatelog = false;
+
     let mut host_interrupt = HostInterruptMutation::None;
     let mut host_interrupt_gatelog = false;
     let mut tasks = TasksMutation::None;
@@ -955,8 +953,6 @@ fn parse_args(args: &[String]) -> Option<Args> {
         request_close,
         request_close_gatelog,
         steer_carry_gatelog,
-        antigravity_durable_gatelog,
-        inbox_stress_gatelog,
         host_interrupt,
         host_interrupt_gatelog,
         tasks,
@@ -1925,7 +1921,6 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.antigravity_durable_totals,
-            args.antigravity_durable_gatelog,
         ),
         Scenario::InboxStress => inboxstress::judge(
             seed,
@@ -1933,7 +1928,6 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.inbox_stress_totals,
-            args.inbox_stress_gatelog,
         ),
         Scenario::Hands => hands::judge_seed(
             seed,
