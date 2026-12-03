@@ -2,6 +2,7 @@ use std::{
     cell::RefCell,
     collections::BTreeMap,
     future::Future,
+    io,
     path::PathBuf,
     sync::{
         Arc,
@@ -18,9 +19,10 @@ use nanocode::{
 };
 use nanocode_durability_core::{StoreError, StoreFuture};
 use nanocode_gatelog::{
-    AtRisk, ChunkKey, ChunkSink, Codec, Encoded, GateError, GateStore, Hash, Head, LiveSink,
-    MemoryGates, Session, ThinkingRetention, Tip,
+    AtRisk, ChunkKey, ChunkSink, Codec, Encoded, FileGates, Folder, GateError, GateStore, Hash,
+    Head, LiveSink, Medium, MemoryGates, Opened, Session, ThinkingRetention, Tip,
 };
+use nanocode_sync::Atom;
 use nanocode_gates::{GateConfig, GateFacts, GateStateStore, Policy, Tools, Window};
 use nanocode_tool_host::effects::EffectClass;
 use serde_json::json;
@@ -39,6 +41,8 @@ pub const COVERAGE: &[&str] = &[
     "sessions_crash_before_reply",
     "sessions_crash_after_reply",
     "sessions_preview_kept",
+    "sessions_memory_gates",
+    "sessions_file_gates",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,8 +139,166 @@ enum Crash {
     After(u64),
 }
 
+#[derive(Clone, Default)]
+struct Disk {
+    names: BTreeMap<String, u64>,
+    inodes: BTreeMap<u64, Vec<u8>>,
+    next: u64,
+    locks: BTreeMap<String, u64>,
+}
+
+type SharedDisk = Arc<Atom<Disk>>;
+
+struct MemFolder {
+    disk: SharedDisk,
+    process: u64,
+}
+
+struct MemFile {
+    disk: SharedDisk,
+    inode: u64,
+}
+
+fn missing() -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, "the sim file was replaced away")
+}
+
+impl Medium for MemFile {
+    fn size(&self) -> io::Result<u64> {
+        self.disk.read(|disk| {
+            disk.inodes
+                .get(&self.inode)
+                .map(|bytes| bytes.len() as u64)
+                .ok_or_else(missing)
+        })
+    }
+
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+        self.disk.read(|disk| {
+            let bytes = disk.inodes.get(&self.inode).ok_or_else(missing)?;
+            let start = usize::try_from(offset).map_err(io::Error::other)?;
+            let read = bytes
+                .get(start..start + buffer.len())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "read past the end"))?;
+            buffer.copy_from_slice(read);
+            Ok(())
+        })
+    }
+
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        let start = usize::try_from(offset).map_err(io::Error::other)?;
+        self.disk.modify(|disk| {
+            let file = disk.inodes.get_mut(&self.inode).ok_or_else(missing)?;
+            if file.len() < start + bytes.len() {
+                file.resize(start + bytes.len(), 0);
+            }
+            file[start..start + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        })
+    }
+
+    fn truncate(&mut self, len: u64) -> io::Result<()> {
+        let len = usize::try_from(len).map_err(io::Error::other)?;
+        self.disk.modify(|disk| {
+            disk.inodes
+                .get_mut(&self.inode)
+                .ok_or_else(missing)?
+                .resize(len, 0);
+            Ok(())
+        })
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Folder for MemFolder {
+    type File = MemFile;
+
+    fn lock(&mut self, name: &str) -> io::Result<()> {
+        let process = self.process;
+        self.disk.modify(|disk| match disk.locks.get(name) {
+            Some(holder) if *holder != process => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("{name} is held by another process"),
+            )),
+            _ => {
+                disk.locks.insert(name.to_owned(), process);
+                Ok(())
+            }
+        })
+    }
+
+    fn unlock(&mut self, name: &str) {
+        let process = self.process;
+        self.disk.update(|disk| {
+            if disk.locks.get(name) == Some(&process) {
+                disk.locks.remove(name);
+            }
+        });
+    }
+
+    fn open(&mut self, name: &str) -> io::Result<Option<MemFile>> {
+        Ok(self
+            .disk
+            .read(|disk| disk.names.get(name).copied())
+            .map(|inode| MemFile {
+                disk: Arc::clone(&self.disk),
+                inode,
+            }))
+    }
+
+    fn create(&mut self, name: &str) -> io::Result<MemFile> {
+        let inode = self.disk.update(|disk| {
+            disk.next += 1;
+            let inode = disk.next;
+            disk.inodes.insert(inode, Vec::new());
+            disk.names.insert(name.to_owned(), inode);
+            inode
+        });
+        Ok(MemFile {
+            disk: Arc::clone(&self.disk),
+            inode,
+        })
+    }
+
+    fn replace(&mut self, from: &str, to: &str) -> io::Result<()> {
+        self.disk.modify(|disk| {
+            let inode = disk.names.remove(from).ok_or_else(missing)?;
+            disk.names.insert(to.to_owned(), inode);
+            Ok(())
+        })
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+enum Media {
+    Memory(Arc<MemoryGates>),
+    Files(SharedDisk),
+}
+
+impl Media {
+    fn store(&self, process: u64) -> Arc<dyn GateStore + Send + Sync> {
+        match self {
+            Self::Memory(memory) => Arc::clone(memory) as Arc<dyn GateStore + Send + Sync>,
+            Self::Files(disk) => {
+                disk.update(|disk| disk.locks.clear());
+                Arc::new(FileGates::new(MemFolder {
+                    disk: Arc::clone(disk),
+                    process,
+                }))
+            }
+        }
+    }
+}
+
 struct CrashGates {
-    inner: Arc<MemoryGates>,
+    inner: Arc<dyn GateStore + Send + Sync>,
     crash: Crash,
     appends: Arc<AtomicU64>,
 }
@@ -185,6 +347,43 @@ impl GateStore for CrashGates {
                 }
             }
         })
+    }
+
+    fn append_templated<'a>(
+        &'a self,
+        session: &'a Session,
+        head: Head,
+        gate: &'a Encoded,
+        templates: &'a [Hash],
+        uploads: &'a [(Hash, &'a [u8])],
+    ) -> StoreFuture<'a, Result<Head, GateError>> {
+        Box::pin(async move {
+            let op = self.appends.fetch_add(1, Ordering::AcqRel);
+            match self.crash {
+                Crash::Before(at) if at == op => std::future::pending().await,
+                Crash::After(at) if at == op => {
+                    drop(
+                        self.inner
+                            .append_templated(session, head, gate, templates, uploads)
+                            .await,
+                    );
+                    std::future::pending().await
+                }
+                Crash::Never | Crash::Before(_) | Crash::After(_) => {
+                    self.inner
+                        .append_templated(session, head, gate, templates, uploads)
+                        .await
+                }
+            }
+        })
+    }
+
+    fn open<'a>(
+        &'a self,
+        session: &'a Session,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Opened, StoreError>> {
+        self.inner.open(session, sink)
     }
 
     fn live<'a>(
@@ -518,7 +717,14 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     let plan = plan(run);
     let seed = run.seed;
     let clock = Clock::new();
-    let memory = Arc::new(MemoryGates::new());
+    let media = if run.rng.below(2) == 0 {
+        run.cover("sessions_memory_gates");
+        Media::Memory(Arc::new(MemoryGates::new()))
+    } else {
+        run.cover("sessions_file_gates");
+        Media::Files(SharedDisk::default())
+    };
+    let processes = AtomicU64::new(0);
     let appends = Arc::new(AtomicU64::new(0));
     let ledger = RefCell::new(BTreeMap::new());
     let steps = plan.steps.len() as u64;
@@ -531,7 +737,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     };
     let gates = |crash| {
         Arc::new(CrashGates {
-            inner: Arc::clone(&memory),
+            inner: media.store(processes.fetch_add(1, Ordering::AcqRel)),
             crash,
             appends: Arc::clone(&appends),
         })

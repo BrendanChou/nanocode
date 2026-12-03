@@ -187,6 +187,8 @@ enum Job {
     Append(Box<Append>),
     Meter(Reply<FileMeter>),
     Close(Session, Reply<()>),
+    PutRecord(Session, Vec<u8>, Reply<Result<(), StoreError>>),
+    Records(Reply<Result<Vec<(String, Vec<u8>)>, StoreError>>),
 }
 
 struct Append {
@@ -323,11 +325,34 @@ fn answer(files: &mut GateFiles<LocalFolder>, job: Job) {
             files.close(&session);
             reply.send(()).unwrap_or_default();
         }
+        Job::PutRecord(session, body, reply) => drop(reply.send(files.put_record(&session, &body))),
+        Job::Records(reply) => drop(reply.send(files.records())),
         Job::Append(append) => drop(append.reply.send(Err(GateError::Uncertain))),
     }
 }
 
 impl GateStore for LocalGates {
+    fn keeps_records(&self) -> bool {
+        true
+    }
+
+    fn put_record<'a>(
+        &'a self,
+        session: &'a Session,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        let session = session.clone();
+        let body = body.to_vec();
+        Box::pin(async move {
+            self.ask(|reply| Job::PutRecord(session, body, reply))
+                .await?
+        })
+    }
+
+    fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
+        Box::pin(async move { self.ask(Job::Records).await? })
+    }
+
     fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
         let session = session.clone();
         Box::pin(async move { self.ask(|reply| Job::Claim(session, reply)).await? })

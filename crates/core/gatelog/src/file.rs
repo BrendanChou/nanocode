@@ -7,7 +7,7 @@ use nanocode_durability_core::{StoreError, StoreFuture};
 use nanocode_platform::MaybeSend;
 use nanocode_sync::Mailbox;
 
-use crate::formats::{FILE_MAGIC, FILE_VERSION};
+use crate::formats::{FILE_MAGIC, FILE_VERSION, SESSIONS_VERSION};
 use crate::sim::{self, Mutation};
 use crate::store::{
     ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Opened, Session, Tip, check,
@@ -187,6 +187,62 @@ fn slice<'b>(buffer: &'b [u8], range: &Range<usize>) -> Result<&'b [u8], StoreEr
 #[must_use]
 pub fn file_name(key: u64, suffix: &str) -> String {
     format!("{key:016x}{suffix}")
+}
+
+pub const RECORDS: &str = "sessions.records";
+
+const RECORDS_NEXT: &str = "sessions.records.next";
+
+const RECORDS_LOCK: &str = "sessions.records.lock";
+
+const RECORDS_KEY: u64 = 0;
+
+fn encode_records(records: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, StoreError> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&FILE_MAGIC);
+    out.push(SESSIONS_VERSION);
+    for (id, body) in records {
+        out.extend_from_slice(&u32_of(id.len())?.to_le_bytes());
+        out.extend_from_slice(id.as_bytes());
+        out.extend_from_slice(&u32_of(body.len())?.to_le_bytes());
+        out.extend_from_slice(body);
+    }
+    let sum = xxh64(&out, RECORDS_KEY);
+    out.extend_from_slice(&sum.to_le_bytes());
+    Ok(out)
+}
+
+fn decode_records(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, StoreError> {
+    let torn = || invalid("the session records file does not check");
+    let at = bytes.len().checked_sub(SUM_BYTES).ok_or_else(torn)?;
+    let (body, sum) = bytes.split_at(at);
+    let sum: [u8; SUM_BYTES] = sum.try_into().map_err(|_| torn())?;
+    if u64::from_le_bytes(sum) != xxh64(body, RECORDS_KEY) {
+        return Err(torn());
+    }
+    let short = || invalid("a session records file ends inside a record");
+    let mut reader = Reader { bytes: body, at: 0 };
+    if reader.array::<{ FILE_MAGIC.len() }>() != Some(FILE_MAGIC) {
+        return Err(invalid("the session records file has no gate file magic"));
+    }
+    let version = reader.u8().ok_or_else(short)?;
+    if version != SESSIONS_VERSION {
+        return Err(invalid(format!(
+            "the session records file is version {version}, not {SESSIONS_VERSION}"
+        )));
+    }
+    let mut records = Vec::new();
+    while reader.at < body.len() {
+        let id_len = reader.u32().ok_or_else(short)?;
+        let id = reader.take(usize_of(u64::from(id_len))?).ok_or_else(short)?;
+        let id = std::str::from_utf8(id)
+            .map_err(|_| invalid("a session record names a session that is not UTF-8"))?
+            .to_owned();
+        let body_len = reader.u32().ok_or_else(short)?;
+        let record = reader.take(usize_of(u64::from(body_len))?).ok_or_else(short)?;
+        records.push((id, record.to_vec()));
+    }
+    Ok(records)
 }
 
 fn u32_of(len: usize) -> Result<u32, StoreError> {
@@ -550,6 +606,54 @@ impl<F: Folder> GateFiles<F> {
     #[must_use]
     pub const fn meter(&self) -> FileMeter {
         self.meter
+    }
+
+    pub fn records(&mut self) -> Result<Vec<(String, Vec<u8>)>, StoreError> {
+        let Some(file) = self
+            .folder
+            .open(RECORDS)
+            .map_err(|error| failed("open the session records", &error))?
+        else {
+            return Ok(Vec::new());
+        };
+        let len = file
+            .size()
+            .map_err(|error| failed("length of the session records", &error))?;
+        let mut buffer = vec![0; usize_of(len)?];
+        file.read_at(0, &mut buffer)
+            .map_err(|error| failed("read the session records", &error))?;
+        self.meter.read += len;
+        decode_records(&buffer)
+    }
+
+    pub fn put_record(&mut self, session: &Session, body: &[u8]) -> Result<(), StoreError> {
+        self.folder
+            .lock(RECORDS_LOCK)
+            .map_err(|error| failed("lock the session records", &error))?;
+        let written = self.rewrite_records(session, body);
+        self.folder.unlock(RECORDS_LOCK);
+        written
+    }
+
+    fn rewrite_records(&mut self, session: &Session, body: &[u8]) -> Result<(), StoreError> {
+        let mut records: BTreeMap<String, Vec<u8>> = self.records()?.into_iter().collect();
+        records.insert(session.id().to_owned(), body.to_vec());
+        let bytes = encode_records(&records)?;
+        let mut file = self
+            .folder
+            .create(RECORDS_NEXT)
+            .map_err(|error| failed("create the next session records", &error))?;
+        file.write_at(0, &bytes)
+            .and_then(|()| file.sync())
+            .map_err(|error| failed("write the next session records", &error))?;
+        self.meter.written += bytes.len() as u64;
+        self.meter.syncs += 1;
+        self.folder
+            .replace(RECORDS_NEXT, RECORDS)
+            .and_then(|()| self.folder.sync())
+            .map_err(|error| failed("replace the session records", &error))?;
+        self.meter.folder_syncs += 1;
+        Ok(())
     }
 
     pub const fn folder(&mut self) -> &mut F {
@@ -1220,6 +1324,24 @@ where
     F: Folder + Send + 'static,
     F::File: Send,
 {
+    fn keeps_records(&self) -> bool {
+        true
+    }
+
+    fn put_record<'a>(
+        &'a self,
+        session: &'a Session,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        let session = session.clone();
+        let body = body.to_vec();
+        Box::pin(self.files.call(move |files| files.put_record(&session, &body)))
+    }
+
+    fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
+        Box::pin(self.files.call(GateFiles::records))
+    }
+
     fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
         let session = session.clone();
         Box::pin(self.files.call(move |files| files.claim(&session)))
