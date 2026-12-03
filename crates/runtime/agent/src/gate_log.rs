@@ -6,7 +6,7 @@ use nanocode_durability::facts::{
     Fact, FactLog, Input, InputKind, Marker, Outcome as FactOutcome, StoredFact, TurnStatus, Value,
 };
 use nanocode_gates::{GateFactLog, GatesError, prompt_id};
-use nanocode_sync::{Actor, Stopped};
+use nanocode_sync::{Actor, OnceCell, Stopped};
 use nanocode_tool_host::embedded::HostFuture;
 use serde::Serialize;
 use serde_json::{Map, Value as Json, value::RawValue};
@@ -71,9 +71,10 @@ struct State {
 }
 
 pub struct GateLog {
-    state: Actor<State>,
+    state: OnceCell<Actor<State>>,
     facts: Arc<GateFactLog>,
     session_id: Arc<str>,
+    resumed: bool,
 }
 
 fn refused(error: GatesError) -> StoreError {
@@ -487,35 +488,43 @@ impl State {
 
 impl GateLog {
     pub async fn open(facts: Arc<GateFactLog>, session_id: &str) -> Result<Self, StoreError> {
-        let window = facts.resend_turns();
-        let (turns, seq) = facts.visit(move |facts| rebuilt(facts, window)).await??;
-        let state = State {
-            facts: Arc::clone(&facts),
-            turns,
-            seq,
-        };
-        let state =
-            Actor::spawn(state).map_err(|error| StoreError::NotCommitted(error.to_string()))?;
         Ok(Self {
-            state,
+            state: OnceCell::new(),
             facts,
             session_id: Arc::from(session_id),
+            resumed: false,
         })
     }
 
     pub fn open_resumed(facts: Arc<GateFactLog>, session_id: &str) -> Result<Self, StoreError> {
-        let state = State {
-            facts: Arc::clone(&facts),
-            turns: Vec::new(),
-            seq: 0,
-        };
-        let state =
-            Actor::spawn(state).map_err(|error| StoreError::NotCommitted(error.to_string()))?;
         Ok(Self {
-            state,
+            state: OnceCell::new(),
             facts,
             session_id: Arc::from(session_id),
+            resumed: true,
         })
+    }
+
+    async fn state(&self) -> Result<&Actor<State>, StoreError> {
+        self.state
+            .get_or_try_init(|| async {
+                let (turns, seq) = if self.resumed {
+                    (Vec::new(), 0)
+                } else {
+                    let window = self.facts.resend_turns();
+                    self.facts
+                        .visit(move |facts| rebuilt(facts, window))
+                        .await??
+                };
+                let state = State {
+                    facts: Arc::clone(&self.facts),
+                    turns,
+                    seq,
+                };
+                Actor::spawn(state)
+                    .map_err(|error| StoreError::NotCommitted(error.to_string()))
+            })
+            .await
     }
 
     #[must_use]
@@ -530,7 +539,7 @@ impl GateLog {
 
     pub async fn submit(&self, submission: &Submission) -> Result<Submitted, StoreError> {
         let submission = submission.clone();
-        self.state
+        self.state().await?
             .run(move |state| Box::pin(async move { state.submitted(&submission).await }))
             .await
             .map_err(stopped)?
@@ -538,7 +547,7 @@ impl GateLog {
 
     pub async fn adopt(&self, request_id: &str) -> Result<(), StoreError> {
         let id = request_id.to_owned();
-        self.state
+        self.state().await?
             .run(move |state| Box::pin(async move { state.adopted(&id) }))
             .await
             .map_err(stopped)
@@ -547,7 +556,7 @@ impl GateLog {
     pub async fn interrupted(&self, request_id: &str, note: &str) -> Result<(), StoreError> {
         let id = request_id.to_owned();
         let note = note.to_owned();
-        self.state
+        self.state().await?
             .run(move |state| Box::pin(async move { state.interrupted(&id, &note).await }))
             .await
             .map_err(stopped)?
@@ -556,8 +565,8 @@ impl GateLog {
     async fn recorded(&self, recording: Recording<'_>) -> Result<Vec<LoggedEvent>, String> {
         let encoded = encoded(&recording)?;
         let at = now();
-        let (first, encoded) = self
-            .state
+        let state = self.state().await.map_err(|error| error.to_string())?;
+        let (first, encoded) = state
             .run(move |state| {
                 Box::pin(async move {
                     let first = state.seq + 1;
@@ -592,7 +601,7 @@ impl TurnLog for GateLog {
     fn turn<'a>(&'a self, request_id: &'a str) -> Logged<'a, Option<TurnRecord>> {
         let id = request_id.to_owned();
         Box::pin(async move {
-            self.state
+            self.state().await?
                 .run(move |state| {
                     Box::pin(
                         async move { state.position(&id).map(|index| state.turns[index].clone()) },
@@ -605,7 +614,7 @@ impl TurnLog for GateLog {
 
     fn pending(&self) -> Logged<'_, Vec<TurnRecord>> {
         Box::pin(async move {
-            self.state
+            self.state().await?
                 .run(|state| {
                     Box::pin(async move {
                         state
@@ -624,7 +633,7 @@ impl TurnLog for GateLog {
     fn start<'a>(&'a self, request_id: &'a str) -> Logged<'a, Option<Started>> {
         let id = request_id.to_owned();
         Box::pin(async move {
-            self.state
+            self.state().await?
                 .run(move |state| Box::pin(async move { state.started(&id).await }))
                 .await
                 .map_err(stopped)?
@@ -640,7 +649,7 @@ impl TurnLog for GateLog {
         let id = request_id.to_owned();
         let fields = fields.clone();
         Box::pin(async move {
-            self.state
+            self.state().await?
                 .run(move |held| Box::pin(async move { held.finished(&id, state, &fields).await }))
                 .await
                 .map_err(stopped)?
@@ -655,7 +664,7 @@ impl TurnLog for GateLog {
         let id = request_id.to_owned();
         let fields = fields.clone();
         Box::pin(async move {
-            self.state
+            self.state().await?
                 .run(move |state| Box::pin(async move { state.cancelled(&id, &fields).await }))
                 .await
                 .map_err(stopped)?
@@ -670,7 +679,7 @@ impl TurnLog for GateLog {
         let id = request_id.to_owned();
         let digest = digest.to_owned();
         Box::pin(async move {
-            self.state
+            self.state().await?
                 .run(move |state| Box::pin(async move { state.withdrawn(&id, &digest).await }))
                 .await
                 .map_err(stopped)?
