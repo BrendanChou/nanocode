@@ -7,7 +7,7 @@ use std::{
 
 use nanocode::{
     backend::Prompt,
-    durability::facts::{Fact, Intent, IntentTarget},
+    durability::facts::{Fact, Intent, IntentTarget, ModelOut},
     session_host::{LogEntry, Submission, TurnState},
     turnlog::{OneLog, Policy, ThreadFacts, ThreadTurns},
 };
@@ -24,6 +24,7 @@ const RESTARTS: Range<u64> = 1..4;
 const TURNS: u64 = 6;
 const STATES: u64 = 2;
 const START: Range<u64> = 3..5;
+const MODEL_OUT: u64 = 12;
 
 struct Sides {
     one: Arc<OneLog>,
@@ -159,6 +160,25 @@ fn intent(rng: &mut Rng, world: &World, sides: &Sides, id: u64) -> Option<(Strin
             input: raw(&json!({ "call": id })),
         },
     });
+    committed(world, sides, &state, fact)
+}
+
+fn model_out(rng: &mut Rng, world: &World, sides: &Sides, id: u64) -> Option<(String, String)> {
+    let state = format!("state{}", rng.below(STATES));
+    let fact: OwnedFact<u64> = Fact::ModelOut(ModelOut {
+        turn: format!("operation{}", rng.below(TURNS)),
+        response: raw(&json!({ "response": id })),
+        content: None,
+    });
+    committed(world, sides, &state, fact)
+}
+
+fn committed(
+    world: &World,
+    sides: &Sides,
+    state: &str,
+    fact: OwnedFact<u64>,
+) -> Option<(String, String)> {
     let Some(ours) = sides.one.store().facts() else {
         flag(
             &world.wrong,
@@ -166,8 +186,8 @@ fn intent(rng: &mut Rng, world: &World, sides: &Sides, id: u64) -> Option<(Strin
         );
         return None;
     };
-    let ours = ours.scoped(&state, true);
-    let theirs = ThreadFacts::new(Arc::clone(sides.turns.log())).scoped(&state, true);
+    let ours = ours.scoped(state, true);
+    let theirs = ThreadFacts::new(Arc::clone(sides.turns.log())).scoped(state, true);
     let committed = |log: &dyn FactLog, fact: OwnedFact<u64>| {
         driven(world, "a fact commit", async move {
             let folded = fold_facts::<Tally>(log).await?;
@@ -318,6 +338,10 @@ fn op(
             let (one, other) = intent(rng, world, sides, id)?;
             ("intent", one, other)
         }
+        MODEL_OUT => {
+            let (one, other) = model_out(rng, world, sides, id)?;
+            ("model_out", one, other)
+        }
         _ => (
             "settle_intents",
             shown(&driven(world, "a settle", one.settle_intents(&turn))),
@@ -453,7 +477,7 @@ pub(crate) fn run(rng: &mut Rng, world: &World, stats: &mut ThreadScopeStats) {
             sides = next;
             continue;
         }
-        let kind = rng.below(12);
+        let kind = rng.below(MODEL_OUT + 1);
         stats.turn_ops += 1;
         if START.contains(&kind) {
             let turn = format!("t{}", rng.below(TURNS));
@@ -483,9 +507,23 @@ pub(crate) fn run(rng: &mut Rng, world: &World, stats: &mut ThreadScopeStats) {
             );
             return;
         }
+        if kind == MODEL_OUT {
+            progressed(&sides, &mut attempts);
+        }
         compared(world, &sides, step);
         if world.wrong.read(Option::is_some) {
             return;
         }
     }
+}
+
+fn progressed(sides: &Sides, attempts: &mut BTreeMap<String, u64>) {
+    let Some(state) = sides.turns.log().state() else {
+        return;
+    };
+    attempts.retain(|turn, _| {
+        !state
+            .turn(turn)
+            .is_some_and(|kept| matches!(kept.phase, Phase::Running { .. }))
+    });
 }

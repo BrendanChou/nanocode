@@ -124,6 +124,7 @@ pub enum Mutation {
     DeclineKeepsCommitSize,
     EvictOmitsBaseHeld,
     LoadsDecodedWhole,
+    ModelOutUncounted,
 }
 
 #[derive(Clone, Copy)]

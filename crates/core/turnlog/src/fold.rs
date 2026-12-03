@@ -932,6 +932,13 @@ pub struct Recovered {
     pub attempt: u64,
 }
 
+impl Recovered {
+    #[must_use]
+    pub const fn unpinned(self) -> bool {
+        matches!(self.at, None | Some(UNPINNED_RECOVERY_ROW))
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Turn {
     pub digest: String,
@@ -5638,6 +5645,16 @@ impl Fold {
                     return Err(invalid(format!("host field {key} names a turn log key")));
                 }
                 self.hosts.insert(key.clone(), value.clone());
+                Ok(())
+            }
+            Fact::ModelOut(_) if !crate::sim::mutated(crate::sim::Mutation::ModelOutUncounted) => {
+                for turn in &mut self.turns {
+                    if matches!(turn.phase, Phase::Running { .. })
+                        && turn.recovered.is_some_and(Recovered::unpinned)
+                    {
+                        turn.recovered = None;
+                    }
+                }
                 Ok(())
             }
             _ => Ok(()),

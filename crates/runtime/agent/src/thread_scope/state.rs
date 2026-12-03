@@ -1260,6 +1260,22 @@ impl ThreadState {
                 self.hosts.insert(Arc::from(key.as_str()), value.clone());
                 Ok(())
             }
+            Fact::ModelOut(_) => {
+                let progressed = self
+                    .turns
+                    .iter()
+                    .filter(|(_, turn)| {
+                        matches!(turn.phase, Phase::Running { .. })
+                            && turn.recovered.is_some_and(Recovered::unpinned)
+                    })
+                    .map(|(id, turn)| (Arc::clone(id), turn.as_ref().clone()))
+                    .collect::<Vec<_>>();
+                for (id, mut turn) in progressed {
+                    turn.recovered = None;
+                    self.turns.insert(id, Arc::new(turn));
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }

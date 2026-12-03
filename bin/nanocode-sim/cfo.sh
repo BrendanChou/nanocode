@@ -945,6 +945,7 @@ default_table='
 1 canary_thread_scope_facts_unseen_skipped canary:16:1:2 --scenario thread_scope --mutation facts_unseen_skipped
 1 canary_thread_scope_recovery_uncounted canary:16:1:2 --scenario thread_scope --mutation recovery_uncounted
 1 canary_thread_scope_snapshot_resets_recovery canary:256:1:2 --scenario thread_scope --mutation snapshot_resets_recovery
+1 canary_thread_scope_model_out_uncounted canary:64:1:2 --scenario thread_scope --mutation model_out_uncounted
 1 canary_thread_scope_hold_staged canary:16:1:2 --scenario thread_scope --mutation hold_staged
 1 canary_thread_scope_wakes_unbounded canary:16:1:2 --scenario thread_scope --mutation wakes_unbounded
 1 canary_thread_scope_run_keeps_turns canary:16:1:2 --scenario thread_scope --mutation run_keeps_turns
@@ -970,7 +971,7 @@ default_table='
 1 canary_thread_scope_index_runs_oldest_wins canary:16:1:2 --scenario thread_scope --mutation index_runs_oldest_wins
 1 canary_thread_scope_unindexed_interiors_unloaded canary:16:1:2 --scenario thread_scope --mutation unindexed_interiors_unloaded
 1 canary_thread_scope_evict_omits_base_held canary:16:1:2 --scenario thread_scope --mutation evict_omits_base_held
-1 canary_thread_scope_snapshot_cost_ignored canary:16:1:2 --scenario thread_scope --mutation snapshot_cost_ignored
+1 canary_thread_scope_snapshot_cost_ignored canary:64:1:2 --scenario thread_scope --mutation snapshot_cost_ignored
 1 canary_thread_scope_warm_loads_history canary:16:1:2 --scenario thread_scope --mutation warm_loads_history
 1 canary_thread_scope_read_keeps_warm canary:16:1:2 --scenario thread_scope --mutation read_keeps_warm
 1 canary_thread_scope_reads_per_job canary:16:1:2 --scenario thread_scope --mutation reads_per_job
