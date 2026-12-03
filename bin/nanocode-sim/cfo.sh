@@ -638,6 +638,8 @@ default_table='
 1 canary_formats_migrate_gates_from_ack canary:8 --scenario formats --mutation migrate_gates_from_ack
 1 canary_formats_migrate_tool_table_dropped canary:8 --scenario formats --mutation migrate_tool_table_dropped
 1 canary_formats_migrate_tool_table_ungated canary:8 --scenario formats --mutation migrate_tool_table_ungated
+1 canary_formats_migrate_record_first canary:8 --scenario formats --mutation migrate_record_first
+1 canary_formats_migrate_reseeded canary:8 --scenario formats --mutation migrate_reseeded
 1 canary_formats_default_read_only_format canary:8 --scenario formats --mutation default_read_only_format
 1 canary_formats_opt_in_ignored canary:8 --scenario formats --mutation opt_in_ignored
 1 canary_formats_unwritten_layout_accepted canary:8 --scenario formats --mutation unwritten_layout_accepted

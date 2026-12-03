@@ -71,10 +71,12 @@ pub enum FormatsMutation {
     MigrateGatesFromAck,
     MigrateToolTableDropped,
     MigrateToolTableUngated,
+    MigrateRecordFirst,
+    MigrateReseeded,
 }
 
 impl FormatsMutation {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 20] = [
         Self::None,
         Self::WritesUnreleasedFormat,
         Self::DefaultReadOnlyFormat,
@@ -93,6 +95,8 @@ impl FormatsMutation {
         Self::MigrateGatesFromAck,
         Self::MigrateToolTableDropped,
         Self::MigrateToolTableUngated,
+        Self::MigrateRecordFirst,
+        Self::MigrateReseeded,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -121,6 +125,8 @@ impl FormatsMutation {
             Self::MigrateGatesFromAck => "migrate_gates_from_ack",
             Self::MigrateToolTableDropped => "migrate_tool_table_dropped",
             Self::MigrateToolTableUngated => "migrate_tool_table_ungated",
+            Self::MigrateRecordFirst => "migrate_record_first",
+            Self::MigrateReseeded => "migrate_reseeded",
         }
     }
 
@@ -143,7 +149,9 @@ impl FormatsMutation {
             | Self::GateVersionForgotten
             | Self::MigrateGatesFromAck
             | Self::MigrateToolTableDropped
-            | Self::MigrateToolTableUngated => Rule::None,
+            | Self::MigrateToolTableUngated
+            | Self::MigrateRecordFirst
+            | Self::MigrateReseeded => Rule::None,
             Self::WritesUnreleasedFormat => Rule::WritesUnreleasedFormat,
             Self::OptInIgnored => Rule::OptInIgnored,
             Self::UnwrittenLayoutAccepted => Rule::UnwrittenLayoutAccepted,
@@ -174,7 +182,9 @@ impl FormatsMutation {
             | Self::GateVersionForgotten
             | Self::MigrateGatesFromAck
             | Self::MigrateToolTableDropped
-            | Self::MigrateToolTableUngated => Gate::Deployed,
+            | Self::MigrateToolTableUngated
+            | Self::MigrateRecordFirst
+            | Self::MigrateReseeded => Gate::Deployed,
         }
     }
 
@@ -195,7 +205,9 @@ impl FormatsMutation {
             | Self::GateVersionForgotten
             | Self::MigrateGatesFromAck
             | Self::MigrateToolTableDropped
-            | Self::MigrateToolTableUngated => durability_sim::Mutation::None,
+            | Self::MigrateToolTableUngated
+            | Self::MigrateRecordFirst
+            | Self::MigrateReseeded => durability_sim::Mutation::None,
             Self::StateFormatForgotten => durability_sim::Mutation::StateFormatForgotten,
             Self::MigrationReordered => durability_sim::Mutation::MigrationReordered,
         }
@@ -219,6 +231,8 @@ impl FormatsMutation {
         match self {
             Self::MigrateGatesFromAck => nanocode_gates::sim::Mutation::MigrateGatesFromAck,
             Self::MigrateToolTableDropped => nanocode_gates::sim::Mutation::ToolTableDropped,
+            Self::MigrateRecordFirst => nanocode_gates::sim::Mutation::MigrateRecordFirst,
+            Self::MigrateReseeded => nanocode_gates::sim::Mutation::MigrateReseeded,
             _ => nanocode_gates::sim::Mutation::None,
         }
     }

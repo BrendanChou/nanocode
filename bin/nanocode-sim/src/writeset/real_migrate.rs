@@ -215,7 +215,7 @@ const BUSY: Duration = Duration::from_secs(10);
 const LISTED: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Backend {
+pub(crate) enum Backend {
     Claude,
     Codex,
     Antigravity,
@@ -232,7 +232,7 @@ impl Backend {
         }
     }
 
-    fn extract(self) -> Arc<dyn nanocode_gates::Extract> {
+    pub(crate) fn extract(self) -> Arc<dyn nanocode_gates::Extract> {
         match self {
             Self::Claude => Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new())),
             Self::Codex => Arc::new(nanocode_backend_codex::durability::CodexExtract::new(
@@ -247,55 +247,55 @@ impl Backend {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Old {
+pub(crate) enum Old {
     Jsonl,
     Rows,
 }
 
-struct TurnShape {
-    rounds: u64,
-    steer: bool,
-    compact: bool,
+pub(crate) struct TurnShape {
+    pub(crate) rounds: u64,
+    pub(crate) steer: bool,
+    pub(crate) compact: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Interrupt {
+pub(crate) enum Interrupt {
     Dispatched,
     Undispatched,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Steered {
+pub(crate) enum Steered {
     Consumed,
     Pending,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Interrupted {
-    kind: Interrupt,
-    rounds: u64,
-    steer: Option<Steered>,
+pub(crate) struct Interrupted {
+    pub(crate) kind: Interrupt,
+    pub(crate) rounds: u64,
+    pub(crate) steer: Option<Steered>,
 }
 
-struct SessionShape {
-    backend: Backend,
-    turns: Vec<TurnShape>,
-    forked: bool,
-    code: bool,
-    interrupted: Option<Interrupted>,
-    resent: bool,
+pub(crate) struct SessionShape {
+    pub(crate) backend: Backend,
+    pub(crate) turns: Vec<TurnShape>,
+    pub(crate) forked: bool,
+    pub(crate) code: bool,
+    pub(crate) interrupted: Option<Interrupted>,
+    pub(crate) resent: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Crash {
-    op: u64,
-    after: bool,
+pub(crate) struct Crash {
+    pub(crate) op: u64,
+    pub(crate) after: bool,
 }
 
-struct Plan {
-    old: Old,
-    sessions: Vec<SessionShape>,
-    crashes: Vec<Crash>,
+pub(crate) struct Plan {
+    pub(crate) old: Old,
+    pub(crate) sessions: Vec<SessionShape>,
+    pub(crate) crashes: Vec<Crash>,
 }
 
 impl Plan {
@@ -391,7 +391,7 @@ impl Plan {
     }
 }
 
-fn session_id(session: usize) -> String {
+pub(crate) fn session_id(session: usize) -> String {
     format!("0190f5a2-7c1e-7000-8000-00{session:010x}")
 }
 
@@ -969,7 +969,10 @@ async fn interrupt(
 }
 
 async fn generate(dir: &Path, plan: &Plan) -> Result<(), String> {
-    let store = old_store(dir, plan.old).await?;
+    generated(old_store(dir, plan.old).await?, dir, plan).await
+}
+
+pub(crate) async fn generated(store: SessionStore, dir: &Path, plan: &Plan) -> Result<(), String> {
     let mut held = Vec::new();
     for (session, shape) in plan.sessions.iter().enumerate() {
         let wire = Wire::new(session, shape.code);
@@ -1044,23 +1047,23 @@ async fn generate(dir: &Path, plan: &Plan) -> Result<(), String> {
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct Seen {
-    briefs: Vec<(String, Option<String>, u64)>,
-    lineage: BTreeMap<String, String>,
-    resends: BTreeMap<String, String>,
-    transcripts: BTreeMap<String, Vec<String>>,
-    requests: BTreeMap<String, Vec<String>>,
+pub(crate) struct Seen {
+    pub(crate) briefs: Vec<(String, Option<String>, u64)>,
+    pub(crate) lineage: BTreeMap<String, String>,
+    pub(crate) resends: BTreeMap<String, String>,
+    pub(crate) transcripts: BTreeMap<String, Vec<String>>,
+    pub(crate) requests: BTreeMap<String, Vec<String>>,
 }
 
-struct Observed {
-    id: String,
+pub(crate) struct Observed {
+    pub(crate) id: String,
     number: usize,
-    backend: Backend,
+    pub(crate) backend: Backend,
     code: bool,
     resend: Option<(String, String)>,
 }
 
-async fn observe(
+pub(crate) async fn observe(
     stores: &dyn Fn(
         Backend,
     ) -> Result<(SessionStore, Option<nanocode_agent_host::GateLogs>), String>,
@@ -1173,15 +1176,25 @@ async fn observe(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Fault {
+pub(crate) enum Fault {
     Never,
     At(Crash),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Crashes {
+    Exit,
+    Fail,
+}
+
+const CRASHED_WRITE: &str = "the migration crashed at this write";
+
 struct CrashGates {
     inner: SharedGates,
     fault: Fault,
+    crashes: Crashes,
     writes: Arc<AtomicU64>,
+    dead: AtomicBool,
 }
 
 fn crash() -> ! {
@@ -1190,13 +1203,23 @@ fn crash() -> ! {
 }
 
 impl CrashGates {
-    async fn write<T>(&self, write: impl Future<Output = T>) -> T {
+    async fn write<T>(&self, write: impl Future<Output = T>, crashed: impl FnOnce() -> T) -> T {
+        if self.dead.load(Ordering::Acquire) {
+            return crashed();
+        }
         let op = self.writes.fetch_add(1, Ordering::AcqRel);
         match self.fault {
-            Fault::At(crash) if crash.op == op && !crash.after => self::crash(),
             Fault::At(crash) if crash.op == op => {
-                drop(write.await);
-                self::crash()
+                if crash.after {
+                    drop(write.await);
+                }
+                match self.crashes {
+                    Crashes::Exit => self::crash(),
+                    Crashes::Fail => {
+                        self.dead.store(true, Ordering::Release);
+                        crashed()
+                    }
+                }
             }
             Fault::Never | Fault::At(_) => write.await,
         }
@@ -1213,7 +1236,7 @@ impl GateStore for CrashGates {
         session: &'a Session,
         body: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(self.write(self.inner.put_record(session, body)))
+        Box::pin(self.write(self.inner.put_record(session, body), stored_crash))
     }
 
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
@@ -1234,7 +1257,7 @@ impl GateStore for CrashGates {
         head: Head,
         gate: &'a Encoded,
     ) -> StoreFuture<'a, Result<Head, GateError>> {
-        Box::pin(self.write(self.inner.append(session, head, gate)))
+        Box::pin(self.write(self.inner.append(session, head, gate), gate_crash))
     }
 
     fn append_templated<'a>(
@@ -1249,6 +1272,7 @@ impl GateStore for CrashGates {
             self.write(
                 self.inner
                     .append_templated(session, head, gate, templates, uploads),
+                gate_crash,
             ),
         )
     }
@@ -1290,8 +1314,18 @@ impl GateStore for CrashGates {
         digest: &'a Hash,
         body: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(self.write(self.inner.put_template(digest, body)))
+        Box::pin(self.write(self.inner.put_template(digest, body), stored_crash))
     }
+}
+
+fn stored_crash() -> Result<(), StoreError> {
+    Err(StoreError::Backend(CRASHED_WRITE.to_owned()))
+}
+
+fn gate_crash() -> Result<Head, GateError> {
+    Err(GateError::Backend(StoreError::Backend(
+        CRASHED_WRITE.to_owned(),
+    )))
 }
 
 fn sqlite(path: &Path) -> Result<nanocode_store_sqlite::Sqlite, String> {
@@ -1319,7 +1353,7 @@ fn extract(family: &nanocode::HarnessFamily) -> Option<Arc<dyn nanocode_gates::E
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-enum Outcome {
+pub(crate) enum Outcome {
     Seeded,
     Recorded,
     Done,
@@ -1338,20 +1372,31 @@ impl From<&Migrated> for Outcome {
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
-struct Migration {
-    sessions: Vec<(String, Outcome)>,
-    writes: u64,
+pub(crate) struct Migration {
+    pub(crate) sessions: Vec<(String, Outcome)>,
+    pub(crate) writes: u64,
 }
 
 async fn migrate(dir: &Path, old: Old, fault: Fault) -> Result<Migration, String> {
     let store = old_store(dir, old).await?;
+    migrated_into(&store, gates(dir).await?, fault, Crashes::Exit).await
+}
+
+pub(crate) async fn migrated_into(
+    store: &SessionStore,
+    inner: SharedGates,
+    fault: Fault,
+    crashes: Crashes,
+) -> Result<Migration, String> {
     let writes = Arc::new(AtomicU64::new(0));
     let gates: SharedGates = Arc::new(CrashGates {
-        inner: gates(dir).await?,
+        inner,
         fault,
+        crashes,
         writes: Arc::clone(&writes),
+        dead: AtomicBool::new(false),
     });
-    let migrated = nanocode_agent_host::migrate_sessions(&store, &gates, &extract)
+    let migrated = nanocode_agent_host::migrate_sessions(store, &gates, &extract)
         .await
         .map_err(|error| format!("migrate: {error}"))?;
     Ok(Migration {
@@ -1460,7 +1505,7 @@ fn say(line: &str) {
 }
 
 impl Observed {
-    fn of(plan: &Plan) -> Vec<Self> {
+    pub(crate) fn of(plan: &Plan) -> Vec<Self> {
         let mut moved = Vec::new();
         for (number, shape) in plan.sessions.iter().enumerate() {
             let last = shape.turns.len() - 1;

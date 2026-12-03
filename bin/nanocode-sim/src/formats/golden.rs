@@ -3,6 +3,7 @@ mod claude;
 mod code_calls;
 mod gatelog;
 mod layouts;
+mod row_sessions;
 mod rows;
 mod schema;
 mod session;
@@ -35,9 +36,10 @@ pub(super) struct Family {
     pub read: fn(&str, &[u8]) -> Result<String, String>,
 }
 
-const FAMILIES: [Family; 13] = [
+const FAMILIES: [Family; 14] = [
     state::FAMILY,
     rows::FAMILY,
+    row_sessions::FAMILY,
     layouts::FAMILY,
     session::FAMILY,
     antigravity::FAMILY,
