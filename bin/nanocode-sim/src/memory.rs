@@ -815,7 +815,7 @@ pub enum MemoryMutation {
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 41] = [
+    const ALL: [Self; 42] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
