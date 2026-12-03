@@ -33,6 +33,7 @@ pub struct Head {
     pub epoch: u64,
     pub last: u64,
     pub root: u64,
+    pub deferred_base: u64,
 }
 
 impl Head {
@@ -56,6 +57,30 @@ impl Head {
             } else {
                 self.root
             },
+            deferred_base: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn after_log(self, kind: Kind, seq: u64) -> Self {
+        if kind == Kind::Compaction {
+            Self {
+                epoch: self.epoch,
+                last: seq,
+                root: self.root,
+                deferred_base: seq,
+            }
+        } else {
+            Self {
+                epoch: self.epoch,
+                last: seq,
+                root: if self.deferred_base > 0 {
+                    self.deferred_base
+                } else {
+                    self.root
+                },
+                deferred_base: 0,
+            }
         }
     }
 }

@@ -1599,6 +1599,7 @@ impl RealShard {
             epoch: 1,
             last: request.seq - 1,
             root: 0,
+            deferred_base: 0,
         };
         self.clock += 1;
         let flushes = self.home().flushes.len();

@@ -691,6 +691,7 @@ fn open(run: &mut Run, store: &mut dyn Store, world: &mut World) -> Result<Core,
                 epoch: claimed.epoch,
                 last: before.last,
                 root: before.root,
+                deferred_base: 0,
             },
         );
     }
@@ -722,6 +723,7 @@ fn open(run: &mut Run, store: &mut dyn Store, world: &mut World) -> Result<Core,
         epoch: claimed.epoch,
         last: stored.last,
         root: stored.root,
+        deferred_base: 0,
     };
     let live = if started {
         resume.finish(head).map_err(Stop::Live)?

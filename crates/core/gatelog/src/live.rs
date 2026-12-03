@@ -274,6 +274,7 @@ impl LiveContext {
             } else {
                 self.head.root
             },
+            deferred_base: 0,
         };
         Ok(())
     }

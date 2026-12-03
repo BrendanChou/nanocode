@@ -573,6 +573,7 @@ impl RealSql {
             epoch: stale,
             last: gate.header.seq - 1,
             root: 0,
+            deferred_base: 0,
         };
         let written = self.store().meter().written;
         let fenced_wrote = self.host.calls.fenced_wrote.load(Ordering::SeqCst);
@@ -654,6 +655,7 @@ impl Store for RealSql {
             epoch,
             last: seq - 1,
             root: 0,
+            deferred_base: 0,
         };
         let calls = &self.host.calls;
         let before = [

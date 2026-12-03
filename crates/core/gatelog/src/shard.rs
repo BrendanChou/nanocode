@@ -343,6 +343,7 @@ impl AgentTip {
             epoch: EPOCH,
             last: self.last,
             root: self.root,
+            deferred_base: 0,
         }
     }
 }

@@ -140,6 +140,7 @@ impl Rows {
             epoch: unsigned(self.int(columns, 0)?),
             last: unsigned(self.int(columns, 1)?),
             root: unsigned(self.int(columns, 2)?),
+            deferred_base: 0,
         })
     }
 }
@@ -404,6 +405,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 epoch: unsigned(epoch),
                 last: unsigned(last),
                 root: unsigned(root),
+                deferred_base: 0,
             }),
             None => Err(StoreError::NotCommitted(format!(
                 "session {} shares its key with another session",
@@ -428,6 +430,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             epoch: unsigned(epoch),
             last: unsigned(last),
             root: unsigned(root),
+            deferred_base: 0,
         };
         let check = (head.last > 0).then_some(unsigned(checksum));
         Ok(Some(Tip { head, check }))
