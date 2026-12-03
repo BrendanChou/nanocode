@@ -164,6 +164,7 @@ impl AgentRuntime {
         Ok(PromptRequest::new(stored).request_id(operation))
     }
 
+    #[cfg(feature = "full")]
     pub async fn persist_subagents(&self, agent: &Agent) -> Option<std::io::Result<()>> {
         Some(self.delegates()?.persist(agent.session_id()).await)
     }
