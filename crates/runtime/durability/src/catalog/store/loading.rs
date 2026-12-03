@@ -1,6 +1,54 @@
 use super::*;
 use crate::format::FormatFuture;
 
+async fn facts_history(
+    this: &SessionStore,
+    id: &str,
+) -> Result<Option<(Vec<TranscriptItem>, Vec<StoredTurn>)>> {
+    if !this.store.facts_only() {
+        return Ok(None);
+    }
+    let Some(facts) = this.store.facts() else {
+        return Ok(None);
+    };
+    let Some(mut history) = facts.history(id.to_owned()).await? else {
+        return Ok(None);
+    };
+    let items: Vec<TranscriptItem> = serde_json::from_value(history["transcript"].take())?;
+    let Value::Array(listed) = history["turns"].take() else {
+        return Err(Error::InvalidState(
+            "a gate log history carries no turns".to_owned(),
+        ));
+    };
+    let turns = listed
+        .into_iter()
+        .map(|mut turn| {
+            let status = match turn["status"].as_str() {
+                Some("completed") => TurnStatus::Completed,
+                Some("failed") => TurnStatus::Failed,
+                Some("cancelled") => TurnStatus::Cancelled,
+                Some("pending") => TurnStatus::Pending,
+                other => {
+                    return Err(Error::InvalidState(format!(
+                        "a gate log turn has status {other:?}"
+                    )));
+                }
+            };
+            let id = turn["id"]
+                .as_str()
+                .ok_or_else(|| Error::InvalidState("a gate log turn has no id".to_owned()))?
+                .to_owned();
+            Ok(StoredTurn {
+                id,
+                preview: turn["preview"].as_str().map(str::to_owned),
+                status,
+                input: turn["input"].take(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some((items, turns)))
+}
+
 #[inline(never)]
 pub(super) fn load<'a>(
     this: &'a SessionStore,
@@ -42,6 +90,13 @@ pub(super) fn load<'a>(
             (None, None) => Transcript::Read(Vec::new()),
         };
         drop(admitted);
+        let (transcript, turns) = match (&progress, &checkpoint) {
+            (None, None) if turns.is_empty() => match facts_history(this, id).await? {
+                Some((items, turns)) => (Transcript::Read(items), turns),
+                None => (transcript, turns),
+            },
+            _ => (transcript, turns),
+        };
         let mut stored = StoredSession {
             summary: SessionSummary {
                 record,

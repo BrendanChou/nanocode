@@ -27,10 +27,11 @@ pub enum Mutation {
     CompactionRouteDropped,
     SessionUnindexed,
     PreviewForgotten,
+    HistoryRepliesDropped,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -51,6 +52,7 @@ impl Mutation {
         Self::CompactionRouteDropped,
         Self::SessionUnindexed,
         Self::PreviewForgotten,
+        Self::HistoryRepliesDropped,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -75,6 +77,7 @@ impl Mutation {
             Self::CompactionRouteDropped => "gates_compaction_route_dropped",
             Self::SessionUnindexed => "gates_session_unindexed",
             Self::PreviewForgotten => "gates_preview_forgotten",
+            Self::HistoryRepliesDropped => "gates_history_replies_dropped",
         }
     }
 }

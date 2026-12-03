@@ -849,6 +849,11 @@ impl<F: Folder> GateFiles<F> {
     }
 
     pub fn live(&mut self, session: &Session) -> Result<Loaded, StoreError> {
+        if !self.sessions.contains_key(&session.key())
+            && let Some(buffer) = self.load(session)?
+        {
+            return self.loaded(session, buffer, 0);
+        }
         let open = self.open_mut(session)?;
         let Some(from) = open.gates.first().map(|first| first.frame.start) else {
             return Ok(Loaded {

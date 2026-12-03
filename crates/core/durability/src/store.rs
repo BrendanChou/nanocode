@@ -271,6 +271,11 @@ pub fn preview_text(text: &str) -> Option<String> {
 
 #[must_use]
 pub fn prompt_preview(input: &serde_json::Value) -> Option<String> {
+    prompt_text(input).and_then(|text| preview_text(&text))
+}
+
+#[must_use]
+pub fn prompt_text(input: &serde_json::Value) -> Option<String> {
     fn find(value: &serde_json::Value, depth: usize) -> Option<&str> {
         if depth > PREVIEW_DEPTH {
             return None;
@@ -290,7 +295,7 @@ pub fn prompt_preview(input: &serde_json::Value) -> Option<String> {
             _ => None,
         }
     }
-    find(input, 0).and_then(preview_text)
+    find(input, 0).map(str::to_owned)
 }
 
 pub type BriefFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
