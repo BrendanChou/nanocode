@@ -2566,12 +2566,13 @@ async fn load_many(
         let leaves = fold.section_leaves(&order);
         group_leaves_of(host, scope, fold, stats, chains, leaves).await?;
     }
+    let whole = crate::sim::mutated(crate::sim::Mutation::LoadsDecodedWhole);
     let mut fetched = 0;
     let mut decoded = BTreeMap::new();
     let mut bytes = 0;
     let mut taken = vec![false; owners.len()];
     for (index, owner) in owners.iter().enumerate() {
-        if bytes >= LOAD_DECODED_BYTES_MAX {
+        if bytes >= LOAD_DECODED_BYTES_MAX && !whole {
             break;
         }
         taken[index] = true;
