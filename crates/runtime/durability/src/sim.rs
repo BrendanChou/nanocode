@@ -20,6 +20,8 @@ pub enum Mutation {
     FactsOnlyHidden,
     /// The session keeps every committed record key as a string.
     CommittedKeysOwned,
+    /// The session never forgets a committed record key, so its set grows with the session.
+    CommittedKeysUnbounded,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

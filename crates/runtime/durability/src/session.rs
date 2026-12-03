@@ -2740,7 +2740,7 @@ impl Driver {
             return;
         }
         for key in self.committed_records.drain() {
-            self.committed.insert(key);
+            self.committed.insert(&key);
         }
     }
 
@@ -2799,6 +2799,7 @@ impl Driver {
         let (committed, noted) = (&self.committed, &self.committed_records);
         let records =
             next.stage_records_unless(&|key| committed.contains(key) || noted.contains(key));
+        self.committed.renew();
         if let Some(session) = next.session_mut() {
             session.touch();
         }
@@ -2903,6 +2904,7 @@ impl Driver {
         self.committed_records
             .extend(records.into_iter().map(|record| record.key));
         self.settle_committed();
+        self.committed.persisted();
         if !assigned.is_empty() {
             self.next_event = Some(assigned.end);
         }
@@ -4851,37 +4853,54 @@ fn spawned(record: &crate::SessionRecord) -> bool {
     record.lineage.origin == nanocode_agent_core::Origin::Subagent
 }
 
-/// The record keys a session knows are committed. A content key (a short prefix, a colon and 64
-/// hex digits, such as c: or b3:) keeps the first 128 bits of its hash under its prefix, any other
-/// key its string: a long conversation commits tens of thousands of records, and each key string
-/// costs several times those 16 bytes.
+/// The record keys a session knows are committed, so staging skips records the store holds. A
+/// content key (a short prefix, a colon and 64 hex digits, such as c: or b3:) keeps the first 128
+/// bits of its hash under its prefix, any other key its string. Keys live in two generations: a
+/// lookup that finds a key in the older one renews it, and every ROTATE_PERSISTS persists the
+/// older generation is dropped. A session keeps the keys it uses again (the few its every state
+/// carries, the chunks a new record shares with recent ones) and forgets the rest, so the set
+/// stays flat however long the session runs. A forgotten key costs at most one rewrite of a
+/// record the store already holds: a store keeps the first value of a key, and a released
+/// payload stages nothing.
 #[derive(Default)]
 struct CommittedKeys {
+    current: KeyGeneration,
+    previous: KeyGeneration,
+    renewed: std::cell::RefCell<Vec<String>>,
+    persists: u32,
+}
+
+const ROTATE_PERSISTS: u32 = 256;
+
+#[derive(Default)]
+struct KeyGeneration {
     hashes: Vec<(String, HashSet<u128>)>,
     others: HashSet<String>,
 }
 
-impl CommittedKeys {
+impl KeyGeneration {
     fn hash(key: &str) -> Option<(&str, u128)> {
         let (prefix, hex) = key.rsplit_once(':')?;
-        if hex.len() != 64 || !hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+        if hex.len() != 64
+            || !hex
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
             return None;
         }
         Some((prefix, u128::from_str_radix(&hex[..32], 16).ok()?))
     }
 
-    fn insert(&mut self, key: String) {
-        let Some((prefix, hash)) = Self::hash(&key) else {
-            self.others.insert(key);
+    fn insert(&mut self, key: &str) {
+        let Some((prefix, hash)) = Self::hash(key) else {
+            self.others.insert(key.to_owned());
             return;
         };
         match self.hashes.iter_mut().find(|(kept, _)| kept == prefix) {
             Some((_, hashes)) => {
                 hashes.insert(hash);
             }
-            None => self
-                .hashes
-                .push((prefix.to_owned(), HashSet::from([hash]))),
+            None => self.hashes.push((prefix.to_owned(), HashSet::from([hash]))),
         }
     }
 
@@ -4892,6 +4911,41 @@ impl CommittedKeys {
                 .iter()
                 .any(|(kept, hashes)| kept == prefix && hashes.contains(&hash)),
             None => self.others.contains(key),
+        }
+    }
+}
+
+impl CommittedKeys {
+    fn insert(&mut self, key: &str) {
+        self.current.insert(key);
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        if self.current.contains(key) {
+            return true;
+        }
+        let found = self.previous.contains(key);
+        if found {
+            self.renewed.borrow_mut().push(key.to_owned());
+        }
+        found
+    }
+
+    /// Moves the keys a lookup found only in the older generation into the current one.
+    fn renew(&mut self) {
+        for key in std::mem::take(self.renewed.get_mut()) {
+            self.current.insert(&key);
+        }
+    }
+
+    fn persisted(&mut self) {
+        if crate::sim::mutated(crate::sim::Mutation::CommittedKeysUnbounded) {
+            return;
+        }
+        self.persists += 1;
+        if self.persists >= ROTATE_PERSISTS {
+            self.previous = std::mem::take(&mut self.current);
+            self.persists = 0;
         }
     }
 }
