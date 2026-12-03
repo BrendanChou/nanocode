@@ -414,6 +414,17 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
             }
         }
     }
+    if builder.context_edits {
+        if builder.tool_result_clearing.is_some() || builder.clearing_cache_floors {
+            return Err(unsupported(
+                "context_edits replaces tool result clearing: drop tool_result_clearing",
+            ));
+        }
+        if handlers.contains_key(super::edits::TOOL) {
+            return Err(unsupported("reserved Claude context tool name"));
+        }
+        definitions.push(super::edits::definition());
+    }
     let mut names = handlers.keys().map(String::as_str).collect::<HashSet<_>>();
     for tool in &builder.server_tools {
         if tool.kind.is_empty() || tool.name.is_empty() || !names.insert(&tool.name) {
@@ -662,6 +673,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         tool_result_tokens: builder.tool_result_tokens,
         tool_result_clearing: builder.tool_result_clearing,
         clearing_cache_floors: builder.clearing_cache_floors,
+        context_edits: builder.context_edits,
         working_directory: working_directory.map(crate::environment::WorkingDirectory::new),
         nested_tools,
         recovery,

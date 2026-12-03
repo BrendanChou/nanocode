@@ -324,6 +324,7 @@ default_table='
 1 canary_steer_carry_gates_native_uses_unreconciled canary:16 --scenario steer_carry --mutation gates_native_uses_unreconciled
 1 canary_claude_facts_stale_fold_kept canary:16 --scenario steer_carry --mutation claude_facts_stale_fold_kept
 1 canary_claude_max_tokens_keeps_thinking canary:8 --scenario steer_carry --mutation claude_max_tokens_keeps_thinking
+1 canary_claude_context_edit_splits_pair canary:8 --scenario steer_carry --mutation claude_context_edit_splits_pair
 1 canary_codex_facts_stale_fold_kept canary:16 --scenario steer_carry --mutation codex_facts_stale_fold_kept
 1 canary_codex_continuation_unrestored canary:16 --scenario steer_carry --mutation codex_continuation_unrestored
 1 canary_codex_result_untruncated canary:16 --scenario steer_carry --mutation codex_result_untruncated

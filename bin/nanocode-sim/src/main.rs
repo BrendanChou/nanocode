@@ -18,6 +18,7 @@ mod capture;
 mod cellcalls;
 mod cells;
 mod children;
+mod contextedits;
 mod claudefacts;
 mod codexfacts;
 mod controlplane;

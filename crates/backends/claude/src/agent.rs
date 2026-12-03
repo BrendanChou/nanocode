@@ -26,6 +26,7 @@ pub(crate) mod clearing;
 mod context;
 mod driver;
 mod durable;
+mod edits;
 mod event;
 mod factory;
 mod facts;
@@ -961,6 +962,7 @@ pub struct ClaudeBuilder {
     tool_result_tokens: Option<std::num::NonZeroU64>,
     tool_result_clearing: Option<(usize, u64)>,
     clearing_cache_floors: bool,
+    context_edits: bool,
     spawn_factory: Option<Arc<dyn AgentFactory>>,
     child_journal: Option<nanocode_agent_core::backend::ChildJournal>,
     host_context: Option<Arc<str>>,
@@ -1075,6 +1077,7 @@ impl ClaudeBuilder {
             tool_result_tokens: None,
             tool_result_clearing: None,
             clearing_cache_floors: false,
+            context_edits: false,
             spawn_factory: None,
             child_journal: None,
             host_context: None,
@@ -1690,6 +1693,11 @@ impl ClaudeBuilder {
 
     pub const fn clearing_cache_floors(mut self) -> Self {
         self.clearing_cache_floors = true;
+        self
+    }
+
+    pub const fn context_edits(mut self, enabled: bool) -> Self {
+        self.context_edits = enabled;
         self
     }
 
@@ -3756,6 +3764,7 @@ struct State {
     tool_result_tokens: Option<std::num::NonZeroU64>,
     tool_result_clearing: Option<(usize, u64)>,
     clearing_cache_floors: bool,
+    context_edits: bool,
     working_directory: Option<crate::environment::WorkingDirectory>,
     lifecycle_opened: Atom<Option<String>>,
     subagent_type: Option<String>,
@@ -5841,7 +5850,7 @@ impl State {
         request::RenderPolicy {
             model: self.model(),
             context_window_tokens: self.context_window_tokens,
-            clears: self.message_thread.is_none(),
+            clears: self.message_thread.is_none() && !self.context_edits,
             clearing: self.tool_result_clearing,
             clearing_cache_floors: self.clearing_cache_floors,
             omit_custom_model_thinking: self.omit_custom_model_thinking,

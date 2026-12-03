@@ -77,6 +77,7 @@ pub enum Mutation {
     FactsChildUnrecorded,
     SplicedHarnessDeclined,
     PendingWireDrops,
+    ContextEditSplitsPair,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

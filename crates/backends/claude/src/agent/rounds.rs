@@ -1006,7 +1006,7 @@ pub(super) fn run_rounds<'a>(
                 }
                 Ok((tool_calls, text, citations))
             })();
-            let (tool_calls, text, citations) = match validated {
+            let (mut tool_calls, text, citations) = match validated {
                 Ok(validated) => {
                     assert_eq!(
                         validated.0.len(),
@@ -1043,6 +1043,12 @@ pub(super) fn run_rounds<'a>(
                     return Err(error);
                 }
             };
+            let context_edits = state
+                .context_edits(&pending, &tool_calls, &call_inputs)
+                .await?;
+            for (position, outcome) in &context_edits {
+                tool_calls[*position].3 = Some(&outcome.handler);
+            }
             if !text.is_empty() {
                 state.emit(
                     &request.events,
@@ -1201,6 +1207,7 @@ pub(super) fn run_rounds<'a>(
                 .iter()
                 .map(|(id, _, _, _)| id.to_string())
                 .collect::<Vec<_>>();
+            let freed = edits::applied(&context_edits, &results, &mut pending);
             if response.stop_reason != Some(StopReason::MaxTokens) || has_tool_calls {
                 drop_cut_thinking(&mut pending);
             }
@@ -1298,6 +1305,8 @@ pub(super) fn run_rounds<'a>(
                             .with_json(estimate_text_tokens)
                             .unwrap_or(0),
                     );
+                conversation.active_context_tokens =
+                    conversation.active_context_tokens.saturating_sub(freed);
 
                 if let Some(escalation) = &state.escalation
                     && !conversation.escalated

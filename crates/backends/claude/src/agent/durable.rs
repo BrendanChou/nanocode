@@ -568,12 +568,13 @@ impl CodeOnlyUpgrade {
     }
 }
 pub(super) fn is_code_only_catalog(tools: &[ClaudeToolSpec]) -> bool {
-    tools.len() == 2
-        && ["exec", "wait"].iter().all(|name| {
-            tools
-                .iter()
-                .any(|tool| matches!(tool, ClaudeToolSpec::Client(tool) if tool.name == *name))
-        })
+    let has = |name: &str| {
+        tools
+            .iter()
+            .any(|tool| matches!(tool, ClaudeToolSpec::Client(tool) if tool.name == name))
+    };
+    tools.len() == 2 + usize::from(has(super::edits::TOOL))
+        && ["exec", "wait"].iter().all(|name| has(name))
 }
 
 struct RestoreBatch {
@@ -834,7 +835,7 @@ impl State {
 
     pub(super) fn code_only_tools(&self) -> Vec<ClaudeToolSpec> {
         self.available_tools().into_iter().filter(|tool| {
-            matches!(tool, ClaudeToolSpec::Client(tool) if tool.name == "exec" || tool.name == "wait")
+            matches!(tool, ClaudeToolSpec::Client(tool) if matches!(tool.name.as_str(), "exec" | "wait" | super::edits::TOOL))
         }).collect()
     }
     pub(super) fn classify_code_only_tools(&self, cursor: &mut Cursor) {
