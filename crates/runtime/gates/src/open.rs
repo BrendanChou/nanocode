@@ -620,6 +620,7 @@ pub(crate) async fn history(
         }
     };
     let mut transcript = Vec::new();
+    let mut prompted: Option<usize> = None;
     let mut turns: Vec<serde_json::Value> = Vec::new();
     let mut outputs: HashMap<u64, Vec<Block>> = HashMap::new();
     for entry in live.entries() {
@@ -638,6 +639,7 @@ pub(crate) async fn history(
                             "status": PENDING,
                             "input": value,
                         }));
+                        prompted = Some(transcript.len());
                         transcript.push(serde_json::json!({"kind": "user", "text": text}));
                     }
                     InputKind::Steer { .. } | InputKind::Edit { .. } | InputKind::AgentMessage(_) => {
@@ -650,7 +652,19 @@ pub(crate) async fn history(
                         )
                         .ok();
                         if let Some(decision) = &raw {
-                            transcript.extend(extract.spliced(decision));
+                            let spliced = extract.spliced(decision);
+                            let held = prompted
+                                .filter(|at| at + 1 == transcript.len())
+                                .is_some_and(|at| {
+                                    spliced.iter().any(|item| {
+                                        item["kind"] == "user"
+                                            && item["text"] == transcript[at]["text"]
+                                    })
+                                });
+                            if held {
+                                transcript.pop();
+                            }
+                            transcript.extend(spliced);
                         }
                     }
                 }
