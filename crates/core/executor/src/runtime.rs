@@ -530,8 +530,10 @@ fn park_on<F: Future>(future: F) -> F::Output {
                 ) {
                     continue;
                 }
+                reactor.park_for_driver(|| parked.notified.load(Ordering::SeqCst));
+            } else {
+                std::thread::park();
             }
-            std::thread::park();
         }
     };
     if let Some(reactor) = reactor {

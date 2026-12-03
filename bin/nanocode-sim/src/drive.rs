@@ -429,6 +429,29 @@ pub fn park_on_wakes() -> Result<(), String> {
     }
 }
 
+const PARK_ON_SETTLE: Duration = Duration::from_millis(10);
+
+pub fn park_on_driver_handoff() -> Result<(), String> {
+    let rt = runtime(true);
+    std::thread::sleep(PARK_ON_SETTLE);
+    let (sender, receiver) = nanocode_sync::oneshot::channel::<u64>();
+    let started = Instant::now();
+    std::thread::spawn(move || {
+        std::thread::sleep(PARK_ON_DELAY);
+        let _ = sender.send(42);
+    });
+    let result = rt.block_on(receiver);
+    let elapsed = started.elapsed();
+    match result {
+        Ok(42) if elapsed < PARK_ON_DEADLINE => Ok(()),
+        Ok(42) => Err(format!(
+            "park_on driver handoff woke after {elapsed:?} (expected under {PARK_ON_DEADLINE:?}): park_on was not woken when the concurrent driver released"
+        )),
+        Ok(other) => Err(format!("park_on received {other} instead of 42")),
+        Err(_) => Err("park_on's oneshot sender was dropped without sending".into()),
+    }
+}
+
 pub struct Slept {
     pub naps: u64,
     pub stalled: Option<String>,
