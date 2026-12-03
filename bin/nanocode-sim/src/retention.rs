@@ -284,6 +284,7 @@ fn finish(log: &TurnLog, turn: &Turn) -> Result<(), String> {
                     applied: seq,
                     values: Values::default(),
                     state: raw(&json!({ "through": seq })),
+                    packed: None,
                 };
                 writing.push(Record::Host {
                     key: cache_key(state),

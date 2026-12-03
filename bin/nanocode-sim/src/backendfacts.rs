@@ -96,10 +96,11 @@ pub enum BackendFactsMutation {
     WordSummaryTailUnread,
     SnapshotRecordStale,
     HistoryMirrorStale,
+    SnapshotIndexStale,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 40] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -139,6 +140,7 @@ impl BackendFactsMutation {
         Self::WordSummaryTailUnread,
         Self::SnapshotRecordStale,
         Self::HistoryMirrorStale,
+        Self::SnapshotIndexStale,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -183,6 +185,7 @@ impl BackendFactsMutation {
             Self::WordSummaryTailUnread => "word_summary_tail_unread",
             Self::SnapshotRecordStale => "snapshot_record_stale",
             Self::HistoryMirrorStale => "history_mirror_stale",
+            Self::SnapshotIndexStale => "snapshot_index_stale",
         }
     }
 
@@ -1132,6 +1135,10 @@ fn owned_mutation(mutation: BackendFactsMutation) {
         ),
         BackendFactsMutation::HistoryMirrorStale => (
             nanocode::claude::sim::Mutation::HistoryMirrorStale,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::SnapshotIndexStale => (
+            nanocode::claude::sim::Mutation::SnapshotIndexStale,
             nanocode_backend_codex::sim::Mutation::None,
         ),
         _ => (

@@ -404,10 +404,19 @@ static UNLOADED: LazyLock<Weak<str>> = LazyLock::new(|| Arc::downgrade(&Arc::fro
 
 impl Stored {
     fn mentions(&self, text: &str) -> bool {
-        WORDS
-            .iter()
-            .position(|word| *word == text)
-            .is_none_or(|at| self.words & 1 << at != 0)
+        if let Some(at) = WORDS.iter().position(|word| *word == text) {
+            return self.words & 1 << at != 0;
+        }
+        let Some(owner) = &self.loaded else {
+            return true;
+        };
+        match serde_json::to_string(text) {
+            Ok(escaped) => {
+                memchr::memmem::find(owner.as_bytes(), &escaped.as_bytes()[1..escaped.len() - 1])
+                    .is_some()
+            }
+            Err(_) => true,
+        }
     }
 
     fn owner(&self) -> Arc<str> {
@@ -2026,4 +2035,215 @@ pub(super) fn strip_thinking(messages: &mut Vec<HistoryMessage>) {
         }
         !message.view().content.is_empty() || message.is_effort_update()
     });
+}
+
+struct IndexReader<'a>(&'a [u8]);
+
+impl<'a> IndexReader<'a> {
+    fn take(&mut self, count: usize) -> Option<&'a [u8]> {
+        let (taken, rest) = self.0.split_at_checked(count)?;
+        self.0 = rest;
+        Some(taken)
+    }
+
+    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        self.take(N)?.try_into().ok()
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        self.array().map(u32::from_le_bytes)
+    }
+
+    fn flag(&mut self) -> Option<bool> {
+        match self.array::<1>()? {
+            [0] => Some(false),
+            [1] => Some(true),
+            _ => None,
+        }
+    }
+
+    fn text(&mut self) -> Option<&'a str> {
+        let length = usize::try_from(self.u32()?).ok()?;
+        std::str::from_utf8(self.take(length)?).ok()
+    }
+
+    fn splices(&mut self, length: u32) -> Option<Vec<Splice>> {
+        let mut splices = Vec::new();
+        for _ in 0..self.u32()? {
+            let (start, end) = (self.u32()?, self.u32()?);
+            if start > end
+                || end > length
+                || splices.last().is_some_and(|last: &Splice| last.end > start)
+            {
+                return None;
+            }
+            splices.push(Splice {
+                start,
+                end,
+                with: CLEARED_JSON,
+            });
+        }
+        Some(splices)
+    }
+
+    fn results(&mut self) -> Option<Vec<(usize, u64)>> {
+        let mut results = Vec::new();
+        for _ in 0..self.u32()? {
+            let block = usize::try_from(self.u32()?).ok()?;
+            results.push((block, u64::from_le_bytes(self.array()?)));
+        }
+        Some(results)
+    }
+
+    fn tool_uses(&mut self) -> Option<Vec<String>> {
+        let mut tool_uses = Vec::new();
+        for _ in 0..self.u32()? {
+            tool_uses.push(self.text()?.to_owned());
+        }
+        Some(tool_uses)
+    }
+
+    fn key(&mut self, digests: &MessageDigests) -> Option<Arc<str>> {
+        match self.flag()? {
+            false => Some(Arc::from(derived_key(digests))),
+            true => self.text().map(Arc::from),
+        }
+    }
+}
+
+fn put_index_text(index: &mut Vec<u8>, text: &str) -> Option<()> {
+    index.extend_from_slice(&u32::try_from(text.len()).ok()?.to_le_bytes());
+    index.extend_from_slice(text.as_bytes());
+    Some(())
+}
+
+fn derived_key(digests: &MessageDigests) -> String {
+    format!("b3:{}", digests.sent().to_hex())
+}
+
+pub(crate) fn packed_index(json: &Arc<str>, message: &Message) -> Option<Vec<u8>> {
+    if message.output_config.is_some() || resident(json) {
+        return None;
+    }
+    let role = match message.role {
+        Role::User => 0,
+        Role::Assistant => 1,
+        Role::System => return None,
+    };
+    let entry = Entry::new(message, None, None);
+    let stored = entry.indexed(&EncodedPayload::from_json(Arc::clone(json)), message)?;
+    let layout = stored.layout.packed()?;
+    let results = entry.results.get()?;
+    assert_eq!(
+        entry.images.load(Ordering::Acquire),
+        0,
+        "an indexed message holds no image"
+    );
+    assert!(
+        entry.flags.load(Ordering::Acquire) & COMPANIONS_KNOWN != 0,
+        "an index knows its companions"
+    );
+    let mut index = vec![role];
+    let derived = *stored.key == *derived_key(&stored.digests);
+    index.push(u8::from(!derived));
+    if !derived {
+        put_index_text(&mut index, &stored.key)?;
+    }
+    index.extend_from_slice(&layout);
+    index.extend_from_slice(&stored.words.to_le_bytes());
+    index.push(u8::from(stored.turn_start));
+    index.push(u8::from(stored.compacted));
+    index.push(u8::from(
+        entry.flags.load(Ordering::Acquire) & COMPANIONS != 0,
+    ));
+    index.push(u8::from(stored.paged.is_some()));
+    assert_eq!(
+        stored.cleared.is_some(),
+        !results.is_empty(),
+        "an index clears exactly the messages with results"
+    );
+    index.extend_from_slice(&u32::try_from(stored.splices.len()).ok()?.to_le_bytes());
+    for splice in stored.splices.iter() {
+        assert_eq!(
+            splice.with, CLEARED_JSON,
+            "an index splices only cleared results"
+        );
+        index.extend_from_slice(&splice.start.to_le_bytes());
+        index.extend_from_slice(&splice.end.to_le_bytes());
+    }
+    index.extend_from_slice(&u32::try_from(results.len()).ok()?.to_le_bytes());
+    for &(block, tokens) in results.iter() {
+        index.extend_from_slice(&u32::try_from(block).ok()?.to_le_bytes());
+        index.extend_from_slice(&tokens.to_le_bytes());
+    }
+    index.extend_from_slice(&u32::try_from(stored.tool_uses.len()).ok()?.to_le_bytes());
+    for id in stored.tool_uses.iter() {
+        put_index_text(&mut index, id)?;
+    }
+    Some(index)
+}
+
+impl HistoryMessage {
+    pub(super) fn unpacked(json: Arc<str>, words: u32, index: &[u8]) -> Option<Self> {
+        let mut reader = IndexReader(index);
+        let role = match reader.array::<1>()? {
+            [0] => Role::User,
+            [1] => Role::Assistant,
+            _ => return None,
+        };
+        let digests = MessageDigests::of(&json);
+        let key = reader.key(&digests)?;
+        if !EncodedPayload::is_key(&key) || words & WORDS_KNOWN == 0 {
+            return None;
+        }
+        let layout = MessageLayout::unpacked(reader.array()?)?;
+        let stored_words = u16::from_le_bytes(reader.array()?);
+        let turn_start = reader.flag()?;
+        let compacted = reader.flag()?;
+        let companions = reader.flag()?;
+        let paged = reader.flag()?;
+        let length = u32::try_from(json.len()).ok()?;
+        let splices = reader.splices(length)?;
+        let results = reader.results()?;
+        let tool_uses = reader.tool_uses()?;
+        if !reader.0.is_empty() || splices.len() != results.len() {
+            return None;
+        }
+        let splices: Arc<[Splice]> = splices.into();
+        let written = (!results.is_empty()).then(|| crate::spliced(&json, &splices));
+        let cleared = written.as_deref().map(MessageDigests::of);
+        let paged = match (paged, written) {
+            (true, Some(written)) => Some(Arc::from(written)),
+            (true, None) => return None,
+            (false, _) => None,
+        };
+        let stored = Stored {
+            key,
+            length,
+            digests,
+            layout,
+            words: stored_words,
+            turn_start,
+            compacted,
+            paged,
+            splices,
+            cleared,
+            tool_uses: tool_uses.into(),
+            loaded: Some(json),
+        };
+        let flags = COMPANIONS_KNOWN | HOLD_SETTLED | if companions { COMPANIONS } else { 0 };
+        let entry = Entry {
+            typed: SwapOption::empty(),
+            content: SwapOption::new(Some(Arc::new(Content::Stored(Box::new(stored))))),
+            cleared: SwapOption::empty(),
+            seed: SwapOption::empty(),
+            results: OnceLock::from(results.into_boxed_slice()),
+            images: AtomicU32::new(0),
+            role,
+            output: None,
+            flags: AtomicU8::new(flags),
+            marks: AtomicU32::new(words | STORED_MARK),
+        };
+        Some(Self(Arc::new(entry), wire_id()))
+    }
 }

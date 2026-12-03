@@ -30,7 +30,7 @@ mod event;
 mod factory;
 mod facts;
 mod history;
-pub(crate) use history::json_words;
+pub(crate) use history::{json_words, packed_index};
 mod images;
 mod keep;
 mod owner;

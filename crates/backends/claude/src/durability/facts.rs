@@ -189,7 +189,7 @@ impl Owner {
             Err(error) => return Err(store_error(error)),
         };
         let snapshot = folded
-            .snapshot()
+            .packed()
             .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
         self.folded = Some(folded);
         self.log.persist(snapshot).await.map_err(store_error)
@@ -351,6 +351,17 @@ impl ClaudeFacts {
             })
         })
         .await
+    }
+
+    pub(crate) fn seed_synced(&self, synced: Vec<u64>) {
+        let job: Job = Box::new(move |owner| {
+            Box::pin(async move {
+                if owner.synced.is_empty() {
+                    owner.synced = synced;
+                }
+            })
+        });
+        drop(self.jobs.send(job));
     }
 
     pub(crate) async fn put_synced(&self, synced: Vec<u64>) -> Result<()> {

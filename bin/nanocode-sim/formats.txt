@@ -36,6 +36,7 @@ gatelog_shard 2 read build-8afb98b
 gatelog_snapshot 1 unreleased
 gatelog_snapshot 2 unreleased
 gatelog_snapshot 3 unreleased
+gatelog_snapshot 4 unreleased
 gatelog_template 1 unreleased
 gatelog_cells 1 unreleased
 session_checkpoint nanocode-session-checkpoint/1 read build-de300ce deployed 2026-11-28

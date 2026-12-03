@@ -6,7 +6,6 @@ use nanocode_durability_core::{
     Base, BlockRef, ContentRef, Decision, Digest, DurableFold, EffectResult, Fact, FoldError,
     Input, InputKind, Intent, IntentTarget, Marker, ModelOut, Seen, TurnStatus,
 };
-use nanocode_sync::Slot;
 use nanocode_tool_host::{
     ToolOutput,
     contract::{ToolOutputContent, ToolOutputWire},
@@ -76,34 +75,133 @@ pub enum ClaudeDecision {
 #[derive(Clone, Debug)]
 enum Kept {
     Message(Message, Memo),
+    Raw(Raw),
     Indexed { digest: Option<Digest> },
 }
 
-#[derive(Default)]
-struct Memo {
-    units: OnceLock<u64>,
-    words: Option<u32>,
-    json: Slot<Arc<str>>,
+#[derive(Clone, Debug)]
+struct Raw {
+    json: Arc<str>,
+    words: u32,
+    index: Option<Arc<[u8]>>,
+    typed: OnceLock<Message>,
 }
 
-impl Clone for Memo {
-    fn clone(&self) -> Self {
-        Self {
-            units: self.units.clone(),
-            words: self.words,
-            json: Slot::default(),
+pub(crate) enum RestoredMessage {
+    Typed(Message),
+    Packed { json: Arc<str>, index: Arc<[u8]> },
+}
+
+impl RestoredMessage {
+    pub(crate) fn message(&self) -> Message {
+        match self {
+            Self::Typed(message) => message.clone(),
+            Self::Packed { json, .. } => {
+                serde_json::from_str(json).expect("a packed Claude message parses")
+            }
         }
     }
 }
 
-impl std::fmt::Debug for Memo {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Memo")
-            .field("units", &self.units)
-            .field("words", &self.words)
-            .finish_non_exhaustive()
+impl Raw {
+    fn typed(&self) -> &Message {
+        self.typed.get_or_init(|| self.parsed())
     }
+
+    fn parsed(&self) -> Message {
+        serde_json::from_str(&self.json).expect("a packed Claude message parses")
+    }
+}
+
+const OUTPUT_CONFIG: &str = "\"output_config\":";
+
+const PACKED_MESSAGE: u8 = 0;
+
+const PACKED_INDEXED: u8 = 1;
+
+const PACKED_DIGEST: u8 = 2;
+
+struct Unpacking<'a> {
+    seq: u64,
+    bytes: &'a [u8],
+}
+
+impl<'a> Unpacking<'a> {
+    fn malformed(&self, what: &str) -> FoldError {
+        FoldError::Decode {
+            seq: self.seq,
+            reason: format!("a packed Claude fold has no {what}"),
+        }
+    }
+
+    fn take(&mut self, count: usize, what: &str) -> Result<&'a [u8], FoldError> {
+        let Some((taken, rest)) = self.bytes.split_at_checked(count) else {
+            return Err(self.malformed(what));
+        };
+        self.bytes = rest;
+        Ok(taken)
+    }
+
+    fn array<const N: usize>(&mut self, what: &str) -> Result<[u8; N], FoldError> {
+        let mut array = [0; N];
+        array.copy_from_slice(self.take(N, what)?);
+        Ok(array)
+    }
+
+    fn length(&mut self, what: &str) -> Result<usize, FoldError> {
+        let length = u64::from_le_bytes(self.array(what)?);
+        usize::try_from(length).map_err(|_| self.malformed(what))
+    }
+
+    fn text(&mut self, what: &str) -> Result<&'a str, FoldError> {
+        let length = self.length(what)?;
+        let bytes = self.take(length, what)?;
+        std::str::from_utf8(bytes).map_err(|error| FoldError::Decode {
+            seq: self.seq,
+            reason: format!("a packed Claude {what} is not UTF-8: {error}"),
+        })
+    }
+
+    fn kept(&mut self) -> Result<Kept, FoldError> {
+        let [tag] = self.array("message tag")?;
+        match tag {
+            PACKED_MESSAGE => {
+                let words = u32::from_le_bytes(self.array("message words")?);
+                let json = self.text("message")?;
+                if !json.starts_with('{') || !json.ends_with('}') {
+                    return Err(self.malformed("message object"));
+                }
+                let length = self.length("message index")?;
+                let index = self.take(length, "message index")?;
+                Ok(Kept::Raw(Raw {
+                    json: Arc::from(json),
+                    words,
+                    index: (!index.is_empty()).then(|| Arc::from(index)),
+                    typed: OnceLock::new(),
+                }))
+            }
+            PACKED_INDEXED => Ok(Kept::Indexed { digest: None }),
+            PACKED_DIGEST => Ok(Kept::Indexed {
+                digest: Some(Digest::from_bytes(self.array("message digest")?)),
+            }),
+            _ => Err(self.malformed("known message tag")),
+        }
+    }
+}
+
+fn put_text(packed: &mut Vec<u8>, text: &str) {
+    put_bytes(packed, text.as_bytes());
+}
+
+fn put_bytes(packed: &mut Vec<u8>, bytes: &[u8]) {
+    packed.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    packed.extend_from_slice(bytes);
+}
+
+#[derive(Clone, Debug, Default)]
+struct Memo {
+    units: OnceLock<u64>,
+    words: Option<u32>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -115,6 +213,9 @@ impl Serialize for Kept {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Message(message, _) => message.serialize(serializer),
+            Self::Raw(raw) => serde_json::from_str::<&RawValue>(&raw.json)
+                .map_err(serde::ser::Error::custom)?
+                .serialize(serializer),
             Self::Indexed { digest } => IndexedKept { digest: *digest }.serialize(serializer),
         }
     }
@@ -128,7 +229,6 @@ impl<'de> Deserialize<'de> for Kept {
             let memo = Memo {
                 units: OnceLock::from(units(json.as_bytes())),
                 words: Some(crate::agent::json_words(json)),
-                json: Slot::new(Some(Arc::from(json))),
             };
             return Ok(Self::Message(message, memo));
         }
@@ -145,9 +245,37 @@ impl Kept {
         Self::Message(message, Memo::default())
     }
 
-    const fn message(&self) -> Option<&Message> {
+    fn message(&self) -> Option<&Message> {
         match self {
             Self::Message(message, _) => Some(message),
+            Self::Raw(raw) => Some(raw.typed()),
+            Self::Indexed { .. } => None,
+        }
+    }
+
+    fn output_config(&self) -> Option<&crate::OutputConfig> {
+        match self {
+            Self::Message(message, _) => message.output_config.as_ref(),
+            Self::Raw(raw) => match raw.typed.get() {
+                Some(message) => message.output_config.as_ref(),
+                None if memchr::memmem::find(raw.json.as_bytes(), OUTPUT_CONFIG.as_bytes())
+                    .is_some() =>
+                {
+                    raw.typed().output_config.as_ref()
+                }
+                None => None,
+            },
+            Self::Indexed { .. } => None,
+        }
+    }
+
+    fn into_message(self) -> Option<Message> {
+        match self {
+            Self::Message(message, _) => Some(message),
+            Self::Raw(raw) => Some(match raw.typed.into_inner() {
+                Some(message) => message,
+                None => serde_json::from_str(&raw.json).expect("a packed Claude message parses"),
+            }),
             Self::Indexed { .. } => None,
         }
     }
@@ -155,20 +283,69 @@ impl Kept {
     fn digest(&self) -> Option<Digest> {
         match self {
             Self::Message(message, _) => Some(message_digest(message)),
+            Self::Raw(raw) => Some(Digest::of(raw.json.as_bytes())),
             Self::Indexed { digest } => *digest,
         }
     }
 
-    fn restored(&self) -> Option<(Message, Option<u32>, Option<Arc<str>>)> {
+    fn restored(&self) -> Option<(RestoredMessage, Option<u32>, Option<Arc<str>>)> {
         match self {
-            Self::Message(message, memo) => Some((message.clone(), memo.words, memo.json.take())),
+            Self::Message(message, memo) => {
+                Some((RestoredMessage::Typed(message.clone()), memo.words, None))
+            }
+            Self::Raw(raw) => {
+                let message = match &raw.index {
+                    Some(index) => RestoredMessage::Packed {
+                        json: Arc::clone(&raw.json),
+                        index: Arc::clone(index),
+                    },
+                    None => RestoredMessage::Typed(
+                        raw.typed.get().cloned().unwrap_or_else(|| raw.parsed()),
+                    ),
+                };
+                Some((message, Some(raw.words), Some(Arc::clone(&raw.json))))
+            }
             Self::Indexed { .. } => None,
         }
     }
 
+    fn pack(&self, packed: &mut Vec<u8>) -> Result<(), FoldError> {
+        match self {
+            Self::Message(message, memo) => {
+                let json: Arc<str> = serde_json::to_string(message)
+                    .map_err(|error| FoldError::Encode(error.to_string()))?
+                    .into();
+                let words = memo
+                    .words
+                    .unwrap_or_else(|| crate::agent::json_words(&json));
+                let index = crate::agent::packed_index(&json, message);
+                packed.push(PACKED_MESSAGE);
+                packed.extend_from_slice(&words.to_le_bytes());
+                put_text(packed, &json);
+                put_bytes(packed, index.as_deref().unwrap_or_default());
+            }
+            Self::Raw(raw) => {
+                packed.push(PACKED_MESSAGE);
+                packed.extend_from_slice(&raw.words.to_le_bytes());
+                put_text(packed, &raw.json);
+                put_bytes(packed, raw.index.as_deref().unwrap_or_default());
+            }
+            Self::Indexed { digest: None } => packed.push(PACKED_INDEXED),
+            Self::Indexed {
+                digest: Some(digest),
+            } => {
+                packed.push(PACKED_DIGEST);
+                packed.extend_from_slice(digest.as_bytes());
+            }
+        }
+        Ok(())
+    }
+
     fn units(&self) -> Option<u64> {
-        let Self::Message(message, memo) = self else {
-            return None;
+        let (message, memo) = match self {
+            Self::Message(message, memo) => (message, memo),
+            Self::Raw(raw) => return Some(units(raw.json.as_bytes())),
+            Self::Indexed { .. } => return None,
         };
         Some(*memo.units.get_or_init(|| {
             let mut counted = Units(0);
@@ -308,7 +485,7 @@ pub struct Lasting {
 }
 
 pub(crate) struct Restored {
-    pub(crate) messages: Vec<Message>,
+    pub(crate) messages: Vec<RestoredMessage>,
     pub(crate) words: Vec<Option<u32>>,
     pub(crate) records: Vec<Option<Arc<str>>>,
     pub(crate) round: Vec<(String, Option<ContentBlock>)>,
@@ -543,9 +720,81 @@ impl DurableFold for ClaudeFold {
         };
         encoded.map_err(|error| FoldError::Encode(error.to_string()))
     }
+
+    fn pack(&self) -> Result<Option<Vec<u8>>, FoldError> {
+        let skeleton = serde_json::to_string(&self.skeleton())
+            .map_err(|error| FoldError::Encode(error.to_string()))?;
+        let mut packed = Vec::new();
+        put_text(&mut packed, &skeleton);
+        packed.extend_from_slice(&(self.messages.len() as u64).to_le_bytes());
+        for kept in &self.messages {
+            kept.pack(&mut packed)?;
+        }
+        assert!(
+            packed.len() > skeleton.len() + self.messages.len(),
+            "a packed fold holds its skeleton and a tag per message"
+        );
+        Ok(Some(packed))
+    }
+
+    fn unpack(seq: u64, packed: &[u8]) -> Result<Self, FoldError> {
+        let mut reader = Unpacking { seq, bytes: packed };
+        let skeleton = reader.text("skeleton")?;
+        let mut fold: Self = serde_json::from_str(skeleton).map_err(|error| FoldError::Decode {
+            seq,
+            reason: format!("a packed Claude skeleton does not decode: {error}"),
+        })?;
+        if !fold.messages.is_empty() {
+            return Err(reader.malformed("skeleton without messages"));
+        }
+        let count = reader.length("message count")?;
+        if count > reader.bytes.len() {
+            return Err(reader.malformed("tag for every message"));
+        }
+        let mut messages = Vec::with_capacity(count);
+        for _ in 0..count {
+            messages.push(reader.kept()?);
+        }
+        if !reader.bytes.is_empty() {
+            return Err(reader.malformed("end after its messages"));
+        }
+        assert_eq!(
+            messages.len(),
+            count,
+            "an unpacked fold holds every message"
+        );
+        fold.messages = messages;
+        Ok(fold)
+    }
 }
 
 impl ClaudeFold {
+    fn skeleton(&self) -> Self {
+        Self {
+            template: self.template.clone(),
+            messages: Vec::new(),
+            indexed: self.indexed,
+            settled: self.settled.clone(),
+            previous_message_id: self.previous_message_id.clone(),
+            container: self.container.clone(),
+            inputs: self.inputs.clone(),
+            nested: self.nested.clone(),
+            abandoned: self.abandoned.clone(),
+            phase: self.phase.clone(),
+            open: self.open.clone(),
+            course: self.course.clone(),
+            tasks: self.tasks.clone(),
+            code_calls: self.code_calls.clone(),
+            continuing: self.continuing,
+            answered: self.answered.clone(),
+            rapid: self.rapid,
+            rounds: self.rounds,
+            steers: self.steers.clone(),
+            unplaced: self.unplaced.clone(),
+            pending: self.pending.clone(),
+        }
+    }
+
     fn render(
         &self,
         template: &MessagesRequest,
@@ -683,9 +932,9 @@ impl ClaudeFold {
     fn index(&mut self) {
         self.indexed = true;
         for kept in &mut self.messages {
-            if let Kept::Message(message, _) = kept {
+            if !matches!(kept, Kept::Indexed { .. }) {
                 *kept = Kept::Indexed {
-                    digest: Some(message_digest(message)),
+                    digest: kept.digest(),
                 };
             }
         }
@@ -844,8 +1093,7 @@ impl ClaudeFold {
                 .messages
                 .iter()
                 .rev()
-                .filter_map(Kept::message)
-                .find_map(|message| message.output_config.as_ref())
+                .find_map(Kept::output_config)
                 .or_else(|| {
                     self.template
                         .as_ref()
@@ -893,14 +1141,11 @@ impl ClaudeFold {
         if !self.continuing {
             return None;
         }
-        let Some(Kept::Message(
-            Message {
-                role: Role::User,
-                content,
-                output_config: None,
-            },
-            _,
-        )) = self.messages.first()
+        let Some(Message {
+            role: Role::User,
+            content,
+            output_config: None,
+        }) = self.messages.first().and_then(Kept::message)
         else {
             return None;
         };
@@ -1402,12 +1647,7 @@ impl ClaudeFold {
         if !self.indexed {
             self.messages = summarized(
                 &summary,
-                kept.into_iter()
-                    .filter_map(|kept| match kept {
-                        Kept::Message(message, _) => Some(message),
-                        Kept::Indexed { .. } => None,
-                    })
-                    .collect(),
+                kept.into_iter().filter_map(Kept::into_message).collect(),
             )
             .into_iter()
             .map(Kept::of)

@@ -391,6 +391,17 @@ pub trait DurableFold: Default + Serialize + DeserializeOwned {
     fn apply(&mut self, seq: u64, fact: Seen<'_, Self::Decision>) -> Result<(), FoldError>;
 
     fn request(&self) -> Result<Vec<u8>, FoldError>;
+
+    fn pack(&self) -> Result<Option<Vec<u8>>, FoldError> {
+        Ok(None)
+    }
+
+    fn unpack(seq: u64, _packed: &[u8]) -> Result<Self, FoldError> {
+        Err(FoldError::Decode {
+            seq,
+            reason: format!("a {} fold keeps no packed state", Self::FAMILY),
+        })
+    }
 }
 
 pub trait FactSink {
@@ -536,6 +547,8 @@ pub struct Snapshot {
     pub applied: u64,
     pub values: Values,
     pub state: Box<RawValue>,
+    #[serde(skip)]
+    pub packed: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -678,11 +691,15 @@ impl<F: DurableFold> Folded<F> {
             let stale = Some(snapshot.format);
             return Ok((Self::default(), Start::Replayed { stale }));
         }
-        let state =
-            serde_json::from_str(snapshot.state.get()).map_err(|error| FoldError::Decode {
-                seq: snapshot.seq,
-                reason: format!("snapshot does not decode: {error}"),
-            })?;
+        let state = match &snapshot.packed {
+            Some(packed) => F::unpack(snapshot.seq, packed)?,
+            None => {
+                serde_json::from_str(snapshot.state.get()).map_err(|error| FoldError::Decode {
+                    seq: snapshot.seq,
+                    reason: format!("snapshot does not decode: {error}"),
+                })?
+            }
+        };
         let mut values = snapshot.values;
         values.reindex();
         let seq = snapshot.seq;
@@ -838,6 +855,23 @@ impl<F: DurableFold> Folded<F> {
             applied: self.applied,
             values: self.values.clone(),
             state,
+            packed: None,
+        })
+    }
+
+    pub fn packed(&self) -> Result<Snapshot, FoldError> {
+        let Some(packed) = self.state.pack()? else {
+            return self.snapshot();
+        };
+        assert!(!packed.is_empty(), "a packed fold holds its bytes");
+        Ok(Snapshot {
+            family: F::FAMILY.to_owned(),
+            format: F::FORMAT,
+            seq: self.seq,
+            applied: self.applied,
+            values: self.values.clone(),
+            state: RawValue::NULL.to_owned(),
+            packed: Some(packed),
         })
     }
 

@@ -14,7 +14,7 @@ impl ClaudeBuilder {
         self,
         policy: Arc<dyn ClaudeExecutionPolicy>,
         restored: crate::durability::Restored,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Vec<u64>)> {
         let crate::durability::Restored {
             mut messages,
             mut words,
@@ -44,6 +44,13 @@ impl ClaudeBuilder {
         if crate::sim::mutated(crate::sim::Mutation::SnapshotRecordStale) {
             records.rotate_left(1);
         }
+        if crate::sim::mutated(crate::sim::Mutation::SnapshotIndexStale) {
+            stale_indexes(&mut messages);
+        }
+        let folded = match summary.is_empty() {
+            true => messages.len(),
+            false => 0,
+        };
         let settled = settled && !crate::sim::mutated(crate::sim::Mutation::SettledRoundUnreplayed);
         let replayed = match (round.iter().any(|(_, result)| result.is_none()), settled) {
             (true, _) => messages.last(),
@@ -62,7 +69,7 @@ impl ClaudeBuilder {
                 id: previous_message_id.clone().unwrap_or_default(),
                 role: Role::Assistant,
                 model: model.unwrap_or_default(),
-                content: assistant.content.clone(),
+                content: assistant.message().content,
                 stop_reason: Some(stop_reason),
                 stop_details,
                 usage: Usage {
@@ -79,19 +86,21 @@ impl ClaudeBuilder {
             None => None,
         };
         if !round.is_empty() {
-            messages.push(Message::tool_results(
-                round
-                    .into_iter()
-                    .map(|(id, result)| {
-                        result.unwrap_or_else(|| {
-                            ContentBlock::tool_result_content(
-                                id,
-                                ToolResultContent::Text(HOST_CRASHED.into()),
-                                true,
-                            )
+            messages.push(crate::durability::RestoredMessage::Typed(
+                Message::tool_results(
+                    round
+                        .into_iter()
+                        .map(|(id, result)| {
+                            result.unwrap_or_else(|| {
+                                ContentBlock::tool_result_content(
+                                    id,
+                                    ToolResultContent::Text(HOST_CRASHED.into()),
+                                    true,
+                                )
+                            })
                         })
-                    })
-                    .collect(),
+                        .collect(),
+                ),
             ));
         }
         if messages.is_empty()
@@ -99,22 +108,14 @@ impl ClaudeBuilder {
             && previous_message_id.is_none()
             && container.is_none()
         {
-            return this.restored_execution_policy(policy, None);
+            return this
+                .restored_execution_policy(policy, None)
+                .map(|this| (this, Vec::new()));
         }
+        let messages = restored_history(messages, words, records)?;
         let snapshot = Snapshot {
             conversation: Conversation {
-                messages: messages
-                    .into_iter()
-                    .zip(
-                        words
-                            .into_iter()
-                            .zip(records)
-                            .chain(std::iter::repeat((None, None))),
-                    )
-                    .map(|(message, (words, record))| {
-                        HistoryMessage::folded(message, record).with_words(words)
-                    })
-                    .collect(),
+                messages: messages.into(),
                 auto_compaction_suppressed: !summary.is_empty(),
                 summary,
                 previous_message_id,
@@ -124,8 +125,60 @@ impl ClaudeBuilder {
             },
             ..Snapshot::default()
         };
+        let synced = snapshot.conversation.messages[..folded]
+            .iter()
+            .map(HistoryMessage::wire)
+            .collect();
         this.restored_execution_policy(policy, Some(snapshot))
+            .map(|this| (this, synced))
     }
+}
+
+fn stale_indexes(messages: &mut [crate::durability::RestoredMessage]) {
+    let mut indexes = messages
+        .iter()
+        .filter_map(|message| match message {
+            crate::durability::RestoredMessage::Packed { index, .. } => Some(Arc::clone(index)),
+            crate::durability::RestoredMessage::Typed(_) => None,
+        })
+        .collect::<Vec<_>>();
+    indexes.rotate_left(1);
+    let mut indexes = indexes.into_iter();
+    for message in messages.iter_mut() {
+        if let crate::durability::RestoredMessage::Packed { index, .. } = message
+            && let Some(stale) = indexes.next()
+        {
+            *index = stale;
+        }
+    }
+}
+
+fn restored_history(
+    messages: Vec<crate::durability::RestoredMessage>,
+    words: Vec<Option<u32>>,
+    records: Vec<Option<Arc<str>>>,
+) -> Result<Vec<HistoryMessage>> {
+    let records = words
+        .into_iter()
+        .zip(records)
+        .chain(std::iter::repeat((None, None)));
+    let history = messages
+        .into_iter()
+        .zip(records)
+        .map(|(message, (words, record))| match message {
+            crate::durability::RestoredMessage::Typed(message) => {
+                Ok(HistoryMessage::folded(message, record).with_words(words))
+            }
+            crate::durability::RestoredMessage::Packed { json, index } => words
+                .and_then(|words| HistoryMessage::unpacked(record.unwrap_or(json), words, &index))
+                .ok_or_else(|| {
+                    NanocodeError::InvalidRequest(
+                        "a packed Claude history index does not decode".into(),
+                    )
+                }),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(history)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

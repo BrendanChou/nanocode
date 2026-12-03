@@ -1128,6 +1128,8 @@ impl CacheLayout {
     }
 }
 
+pub const LAYOUT_BYTES: usize = 6;
+
 #[doc(hidden)]
 #[derive(Clone, Copy, Default)]
 pub struct MessageLayout {
@@ -1154,6 +1156,56 @@ impl MessageLayout {
             cache: self.cache.then(next.cache),
             tool_changes: self.tool_changes || next.tool_changes,
         }
+    }
+
+    #[must_use]
+    pub fn packed(&self) -> Option<[u8; LAYOUT_BYTES]> {
+        if self.cache.invalid.is_some() {
+            return None;
+        }
+        let breakpoints = u32::try_from(self.cache.breakpoints).ok()?;
+        let last = match self.cache.last_eligible {
+            None => 0,
+            Some(None) => 1,
+            Some(Some(CacheTtl::FiveMinutes)) => 2,
+            Some(Some(CacheTtl::OneHour)) => 3,
+        };
+        let flags = u8::from(self.cache.short_ttl)
+            | u8::from(self.cache.long_ttl) << 1
+            | u8::from(self.cache.long_after_short) << 2
+            | u8::from(self.tool_changes) << 3;
+        let mut packed = [0; LAYOUT_BYTES];
+        packed[..4].copy_from_slice(&breakpoints.to_le_bytes());
+        packed[4] = last;
+        packed[5] = flags;
+        Some(packed)
+    }
+
+    #[must_use]
+    pub fn unpacked(packed: [u8; LAYOUT_BYTES]) -> Option<Self> {
+        let [b0, b1, b2, b3, last, flags] = packed;
+        let last_eligible = match last {
+            0 => None,
+            1 => Some(None),
+            2 => Some(Some(CacheTtl::FiveMinutes)),
+            3 => Some(Some(CacheTtl::OneHour)),
+            _ => return None,
+        };
+        if flags >> 4 != 0 {
+            return None;
+        }
+        let cache = CacheLayout {
+            breakpoints: usize::try_from(u32::from_le_bytes([b0, b1, b2, b3])).ok()?,
+            short_ttl: flags & 1 != 0,
+            long_ttl: flags & 2 != 0,
+            long_after_short: flags & 4 != 0,
+            last_eligible,
+            invalid: None,
+        };
+        Some(Self {
+            cache,
+            tool_changes: flags & 8 != 0,
+        })
     }
 
     #[must_use]
