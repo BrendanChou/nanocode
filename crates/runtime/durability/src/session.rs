@@ -3530,6 +3530,7 @@ impl DurableSession {
         {
             return Err(error);
         }
+        bs.committed_records.shrink_to_fit();
         bs.ownership = if deferred {
             Ownership::Deferred(acquired.owner)
         } else {
