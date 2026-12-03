@@ -4016,6 +4016,10 @@ impl DurableSession {
         operation_id: String,
         input: EncodedPayload,
     ) -> Result<StoredAdmission> {
+        let ch = match self.channels.get() {
+            Some(ch) => ch,
+            None => self.ensure_channels().await?,
+        };
         let (result, receiver) = oneshot::channel();
         let (acknowledge, acknowledged) = oneshot::channel();
         self.send(Command::Admit {
@@ -4023,7 +4027,7 @@ impl DurableSession {
             operation_id,
             input,
             acknowledged,
-            release_commands: self.channels.get().expect("channels initialized by send").commands.clone(),
+            release_commands: ch.commands.clone(),
             result,
         })
         .await?;
@@ -4043,6 +4047,10 @@ impl DurableSession {
         candidate_operation_id: String,
         input: EncodedPayload,
     ) -> Result<(String, StoredAdmission)> {
+        let ch = match self.channels.get() {
+            Some(ch) => ch,
+            None => self.ensure_channels().await?,
+        };
         let (result, receiver) = oneshot::channel();
         let (acknowledge, acknowledged) = oneshot::channel();
         self.send(Command::AdmitAutomatic {
@@ -4050,7 +4058,7 @@ impl DurableSession {
             candidate_operation_id,
             input,
             acknowledged,
-            release_commands: self.channels.get().expect("channels initialized by send").commands.clone(),
+            release_commands: ch.commands.clone(),
             result,
         })
         .await?;
