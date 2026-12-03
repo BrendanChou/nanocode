@@ -937,10 +937,10 @@ fn d6(run: &mut Run, gates: &[Vec<u8>]) {
     }
 }
 
-fn judge_prompts(run: &mut Run, what: &str, gates: &[Vec<u8>], turns: u64) {
+fn judge_prompts(run: &mut Run, what: &str, gates: &[Vec<u8>], plan: &Plan) {
     let held = gates.concat();
     let held = String::from_utf8_lossy(&held);
-    for turn in 0..turns {
+    for turn in plan.compacting().map_or(0, |at| at + 1)..plan.turns {
         run.checked(Invariant::D2);
         let count = held.matches(&prompt(turn)).count();
         if count > 1 {
@@ -1103,8 +1103,8 @@ fn reference(
         },
         gates.iter().map(|gate| gate.len() as u64).sum(),
     );
-    if plan.backend == Backend::Gemini && plan.compact.is_none() {
-        judge_prompts(run, "the crash-free run", &gates, plan.turns);
+    if plan.backend == Backend::Gemini {
+        judge_prompts(run, "the crash-free run", &gates, plan);
     }
     if plan.backend == Backend::Gemini {
         judge_results(run, &gates, &plan.rounds);
@@ -1658,8 +1658,8 @@ fn trial(
             epoch(seed, clock, collected(&memory.copied()))
         }),
     )?;
-    if plan.backend == Backend::Gemini && plan.compact.is_none() {
-        judge_prompts(run, "the reopened run", &reopened, turns);
+    if plan.backend == Backend::Gemini {
+        judge_prompts(run, "the reopened run", &reopened, plan);
     }
     run.checked(Invariant::D4);
     if let Err(error) = stale_fenced(&memory) {
