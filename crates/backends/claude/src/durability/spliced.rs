@@ -332,19 +332,49 @@ fn template(body: &[u8]) -> Option<Template<'_>> {
 
 type Results = Vec<(Range<usize>, u64)>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Speaker {
+    User,
+    Assistant,
+    System,
+}
+
+fn wire_order(speakers: &[Speaker]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..speakers.len()).collect();
+    for index in (0..order.len().saturating_sub(1)).rev() {
+        let mut at = index;
+        while at + 1 < order.len()
+            && speakers[order[at]] == Speaker::System
+            && speakers[order[at + 1]] == Speaker::User
+        {
+            order.swap(at, at + 1);
+            at += 1;
+        }
+    }
+    assert_eq!(
+        order.len(),
+        speakers.len(),
+        "a wire order places every message"
+    );
+    order
+}
+
 fn message(
     bytes: &[u8],
     range: Range<usize>,
     results: &mut Results,
     thinking: &mut bool,
-) -> Option<()> {
+) -> Option<Speaker> {
     let message = fields(bytes, range)?;
     let [(b"role", role), (b"content", content)] = message.as_slice() else {
         return None;
     };
-    if !matches!(&bytes[role.clone()], b"\"user\"" | b"\"assistant\"") {
-        return None;
-    }
+    let speaker = match &bytes[role.clone()] {
+        b"\"user\"" => Speaker::User,
+        b"\"assistant\"" => Speaker::Assistant,
+        b"\"system\"" => Speaker::System,
+        _ => return None,
+    };
     for block in elements(bytes, content.clone())? {
         let block = fields(bytes, block)?;
         match block.as_slice() {
@@ -372,7 +402,7 @@ fn message(
             _ => return None,
         }
     }
-    Some(())
+    Some(speaker)
 }
 
 fn container_free(bytes: &[u8], fields: &Fields<'_>) -> bool {
@@ -392,12 +422,13 @@ enum Phase {
 }
 
 struct Queued {
-    message: Option<Vec<u8>>,
+    block: Option<Vec<u8>>,
     turn: String,
 }
 
 struct Log<'a> {
     messages: Vec<Vec<u8>>,
+    speakers: Vec<Speaker>,
     names: &'a [String],
     open: Option<String>,
     phase: Phase,
@@ -418,32 +449,55 @@ fn prompted(bytes: &[u8]) -> Option<Option<Vec<u8>>> {
     let Some(instruction) = text(bytes, field(&prompt, "instruction")?) else {
         return Some(None);
     };
-    Some(Some(user(&instruction)?))
+    Some(Some(text_block(&instruction)?))
+}
+
+fn text_block(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() + 32);
+    out.extend_from_slice(br#"{"type":"text","text":"#);
+    quoted(&mut out, text)?;
+    out.push(b'}');
+    Some(out)
+}
+
+fn user_message<'a>(blocks: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
+    let mut out = br#"{"role":"user","content":["#.to_vec();
+    for (index, block) in blocks.enumerate() {
+        if index > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(block);
+    }
+    out.extend_from_slice(b"]}");
+    out
 }
 
 fn user(text: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(text.len() + 64);
-    out.extend_from_slice(br#"{"role":"user","content":[{"type":"text","text":"#);
-    quoted(&mut out, text)?;
-    out.extend_from_slice(b"}]}");
-    Some(out)
+    let block = text_block(text)?;
+    Some(user_message(std::iter::once(block.as_slice())))
 }
 
 impl Log<'_> {
     fn push(&mut self, message: Vec<u8>) -> Option<()> {
         let mut results = Vec::new();
-        self::message(&message, 0..message.len(), &mut results, &mut self.thinking)?;
+        let speaker = self::message(&message, 0..message.len(), &mut results, &mut self.thinking)?;
         let at = self.messages.len();
         self.results
             .extend(results.into_iter().map(|(range, tokens)| (at, range, tokens)));
         self.messages.push(message);
+        self.speakers.push(speaker);
+        assert_eq!(
+            self.messages.len(),
+            self.speakers.len(),
+            "every message has its speaker"
+        );
         Some(())
     }
 
     fn prompt(&mut self, turn: String, value: &[u8]) -> Option<()> {
-        let message = prompted(value)?;
+        let block = prompted(value)?;
         self.open = Some(turn.clone());
-        self.queued.push(Queued { message, turn });
+        self.queued.push(Queued { block, turn });
         Some(())
     }
 
@@ -471,19 +525,43 @@ impl Log<'_> {
                 if input >= self.queued.len() {
                     return None;
                 }
-                let message = self.queued.remove(input).message?;
-                self.push(message)?;
+                let block = self.queued.remove(input).block?;
+                self.push(user_message(std::iter::once(block.as_slice())))?;
             }
+            b"admit" if matches!(self.phase, Phase::Ready) => self.admit(value, inner.clone())?,
             b"carried" => {
                 let carried = fields(value, inner.clone())?;
                 if !container_free(value, &carried) {
                     return None;
                 }
             }
-            tag if IGNORED_DECISIONS.iter().any(|known| known.as_bytes() == tag) => {}
+            tag if IGNORED_DECISIONS
+                .iter()
+                .any(|known| known.as_bytes() == tag)
+                && !crate::sim::mutated(crate::sim::Mutation::SplicedHarnessDeclined) => {}
             _ => return None,
         }
         Some(())
+    }
+
+    fn admit(&mut self, value: &[u8], inner: Range<usize>) -> Option<()> {
+        let admit = fields(value, inner)?;
+        let [(b"input", input), (b"before", before), (b"after", after)] = admit.as_slice() else {
+            return None;
+        };
+        let input: usize = std::str::from_utf8(&value[input.clone()]).ok()?.parse().ok()?;
+        if input >= self.queued.len() {
+            return None;
+        }
+        let before = elements(value, before.clone())?;
+        let after = elements(value, after.clone())?;
+        let block = self.queued.remove(input).block?;
+        let blocks = before
+            .into_iter()
+            .map(|range| &value[range])
+            .chain(std::iter::once(block.as_slice()))
+            .chain(after.into_iter().map(|range| &value[range]));
+        self.push(user_message(blocks))
     }
 
     fn summary(&mut self, bytes: &[u8]) -> Option<()> {
@@ -517,6 +595,7 @@ impl Log<'_> {
         }
         self.results.clear();
         self.messages.clear();
+        self.speakers.clear();
         for message in messages {
             self.push(message)?;
         }
@@ -833,6 +912,7 @@ async fn spliced_inner(
     }
     let mut log = Log {
         messages: Vec::new(),
+        speakers: Vec::new(),
         names: &names,
         open: None,
         phase: Phase::Ready,
@@ -892,15 +972,16 @@ async fn spliced_inner(
         out.extend_from_slice(b",\"system\":");
         out.extend_from_slice(system);
     }
-    out.extend_from_slice(b",\"messages\":[");
-    for message in &log.messages {
-        out.extend_from_slice(message);
-        out.push(b',');
-    }
     if !crate::sim::mutated(crate::sim::Mutation::SplicedPromptDropped) {
-        out.extend_from_slice(&user(instruction).ok_or("the prompt does not encode")?);
-    } else {
-        out.pop();
+        log.push(user(instruction).ok_or("the prompt does not encode")?)
+            .ok_or("the prompt is not a user message")?;
+    }
+    out.extend_from_slice(b",\"messages\":[");
+    for (index, at) in wire_order(&log.speakers).into_iter().enumerate() {
+        if index > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(&log.messages[at]);
     }
     out.extend_from_slice(b"],");
     if let Some(tools) = &template.tools {

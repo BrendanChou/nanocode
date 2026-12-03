@@ -43,6 +43,7 @@ use crate::{
 
 const SCOPE: &str = "backend-facts-gates";
 const TASKS_SCOPE: &str = "backend-facts-gates-tasks";
+const UPSTREAM_SCOPE: &str = "backend-facts-gates-upstream";
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000005a7e03";
 const OPERATION: &str = "gated-turn";
 const NEXT_OPERATION: &str = "gated-turn-next";
@@ -88,6 +89,7 @@ struct Shared {
     between: bool,
     close_compact: bool,
     tasks: bool,
+    upstream: bool,
     turns: AtomicU64,
     board: Atom<Option<Value>>,
     bodies: Atom<Vec<String>>,
@@ -107,6 +109,7 @@ impl Shared {
             at_risk,
             between,
             tasks,
+            upstream,
         } = draws;
         Arc::new(Self {
             rounds,
@@ -118,6 +121,7 @@ impl Shared {
             between,
             close_compact: false,
             tasks,
+            upstream,
             turns: AtomicU64::new(0),
             board: Atom::default(),
             bodies: Atom::default(),
@@ -527,6 +531,10 @@ async fn turn(gates: Arc<MemoryGates>, wire: Wire) -> Result<String, String> {
         Some(board) => builder.tasks(Arc::clone(board)),
         None => builder,
     };
+    let builder = match shared.upstream {
+        true => builder.upstream_context(),
+        false => builder,
+    };
     let (agent, _): (Agent, _) = builder
         .tools_factory(move |_| Ok(catalog(Arc::clone(&tooled), boarded.clone())))
         .durability(state)
@@ -786,12 +794,50 @@ fn reference(
         hold: None,
     };
     match epoch(seed, clock, &gates, wire, RESPONSE_TIMEOUT) {
-        (Ended::Finished, Some(Ok(text))) if text == DONE => Ok((
-            shared.bodies.read(Clone::clone),
-            shared.board.read(Clone::clone),
-        )),
-        outcome => Err(format!("the uncrashed gated Claude turn: {outcome:?}")),
+        (Ended::Finished, Some(Ok(text))) if text == DONE => {}
+        outcome => return Err(format!("the uncrashed gated Claude turn: {outcome:?}")),
     }
+    spliced_closed(seed, clock, &gates, shared)?;
+    Ok((
+        shared.bodies.read(Clone::clone),
+        shared.board.read(Clone::clone),
+    ))
+}
+
+fn spliced_closed(
+    seed: u64,
+    clock: &Arc<Clock>,
+    gates: &MemoryGates,
+    shared: &Arc<Shared>,
+) -> Result<(), String> {
+    let (resumed, spliced) = render(seed, clock, gates, shared)?;
+    let Some(resumed) = resumed.filter(|_| !shared.reads) else {
+        return Ok(());
+    };
+    let Some(spliced) = spliced else {
+        return Err(format!(
+            "claude_gates_spliced_closed: the spliced renderer declines a closed session (upstream {}, compact {}, tasks {}) that the resume renderer renders in {} bytes",
+            shared.upstream,
+            shared.compact,
+            shared.tasks,
+            resumed.len()
+        ));
+    };
+    let parsed =
+        |body: &[u8]| serde_json::from_slice::<Value>(body).map_err(|error| error.to_string());
+    if parsed(&spliced)? != parsed(&resumed)? {
+        let at = first_difference(&spliced, &resumed);
+        return Err(format!(
+            "claude_gates_spliced_closed: the spliced renderer's request for a closed session differs from the resume renderer's at byte {at}: spliced {:?} resumed {:?}",
+            String::from_utf8_lossy(
+                &spliced[at.saturating_sub(120)..(at + 120).min(spliced.len())]
+            ),
+            String::from_utf8_lossy(
+                &resumed[at.saturating_sub(120)..(at + 120).min(resumed.len())]
+            )
+        ));
+    }
+    Ok(())
 }
 
 fn resumed_matches(
@@ -838,6 +884,7 @@ struct Draws {
     at_risk: bool,
     between: bool,
     tasks: bool,
+    upstream: bool,
 }
 
 async fn close_checked(gates: &MemoryGates, shared: Arc<Shared>) -> Result<(), String> {
@@ -921,6 +968,7 @@ pub(super) fn run(seed: u64) -> Result<u64, String> {
         at_risk: rng.below(2) == 1,
         between: false,
         tasks: Rng::derive(seed, TASKS_SCOPE).below(2) == 1,
+        upstream: !compact && Rng::derive(seed, UPSTREAM_SCOPE).below(2) == 1,
     };
     let escalated = (compact && !draws.escalate).then_some(Draws {
         escalate: true,
@@ -1001,9 +1049,10 @@ fn crash_and_resume(
         at_risk,
         between,
         tasks,
+        upstream,
     } = draws;
     let shape = format!(
-        "rounds {rounds}, crash at request {crash} of {}, reads {reads}, compact {compact}, receipts {receipts}, escalate {escalate}, at risk {at_risk}, between turns {between}, tasks {tasks}",
+        "rounds {rounds}, crash at request {crash} of {}, reads {reads}, compact {compact}, receipts {receipts}, escalate {escalate}, at risk {at_risk}, between turns {between}, tasks {tasks}, upstream {upstream}",
         live.len()
     );
     let shared = Shared::new(draws);
