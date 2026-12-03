@@ -309,6 +309,10 @@ pub struct ClaudeToolInvocation {
     pub host_context: Option<Arc<str>>,
 
     pub progress: Option<ClaudeToolProgress>,
+
+    /// The call's input as the response record holds its bytes, when the input is exactly those
+    /// bytes, so a tool can read it in place rather than from a second copy.
+    pub recorded_input: Option<nanocode_sync::SharedStr>,
 }
 
 #[derive(Clone, Debug)]
@@ -5456,6 +5460,40 @@ impl State {
             },
         );
     }
+    /// Publishes payload, whose JSON holds event::SPLICED once in place of a value whose bytes
+    /// shared holds, as a payload sharing shared's text rather than copying it. It publishes
+    /// nothing and returns false when the encoding holds no placeholder or does not splice.
+    fn emit_shared<T: Serialize>(
+        &self,
+        events: &AgentEventPublisher,
+        kind: AgentEventKind,
+        payload: T,
+        shared: &nanocode_sync::SharedStr,
+    ) -> bool {
+        let Ok(json) = nanocode_agent_core::events::exact_json(&event::InTurn {
+            payload,
+            turn_id: events.turn_id().unwrap_or(events.request_id()),
+        }) else {
+            return false;
+        };
+        let placeholder = event::spliced_placeholder();
+        let Some(at) = json.find(placeholder) else {
+            return false;
+        };
+        let tail: Box<str> = json[at + placeholder.len()..].into();
+        let mut head = json;
+        head.truncate(at);
+        let Ok(payload) = nanocode_agent_core::events::EventPayload::spliced(
+            head.into_boxed_str(),
+            shared.owner().clone(),
+            shared.range(),
+            tail,
+        ) else {
+            return false;
+        };
+        let _ = events.publish_next(kind, payload);
+        true
+    }
     fn publish<T: Serialize>(events: &AgentEventPublisher, kind: AgentEventKind, payload: &T) {
         let payload = if crate::sim::mutated(crate::sim::Mutation::EventPayloadCopied) {
             serde_json::value::to_raw_value(payload)
@@ -6634,6 +6672,7 @@ impl State {
             instruction_revision: cursor.instruction_revision,
             host_context: cursor.host_context(self),
             progress: None,
+            recorded_input: None,
         }
     }
 
@@ -6664,7 +6703,7 @@ impl State {
         &self,
         id: &str,
         name: &str,
-        input: Value,
+        input: (Value, Option<nanocode_sync::SharedStr>),
         handler: &Handler,
         events: &AgentEventPublisher,
         control: (&Cursor, &Cancellation, Option<ClaudeToolReply>),

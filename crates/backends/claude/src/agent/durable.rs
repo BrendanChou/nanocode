@@ -494,15 +494,23 @@ impl Effect<'_> {
         if !paged {
             return Ok((self.completion(response)?, None));
         }
-        let message = Message {
+        let mut message = Message {
             role: Role::Assistant,
             content: std::mem::take(&mut response.content),
             output_config: None,
         };
         // Encoded at its exact length, so the record holds its response once beside the
-        // parsed message rather than through a doubling buffer as well.
-        let record = nanocode_agent_core::events::exact_json(&message)
-            .map(|json| EncodedPayload::from_json(Arc::from(json)));
+        // parsed message rather than through a doubling buffer as well. A large message's tool
+        // inputs go while the encoding moves into its owner and come back from the record, so a
+        // large input is held at most twice while it is recorded.
+        let record = nanocode_agent_core::events::exact_json(&message).and_then(|json| {
+            let shed = super::history::shed_inputs(&json, &mut message);
+            let record = EncodedPayload::from_json(Arc::from(json));
+            if shed {
+                super::history::restore_inputs(&record, &mut message)?;
+            }
+            Ok(record)
+        });
         let output = record.as_ref().map_err(provider_error).and_then(|record| {
             serde_json::value::to_raw_value(&Receipt {
                 content_record: record.reference(),
@@ -1494,6 +1502,7 @@ impl State {
                 recorded,
             },
         ) = call;
+        let shared = recorded.clone();
         let (writes, timing) = journal;
         let index = cursor.index;
         let step = format!("tool-{index}-{id}");
@@ -1589,11 +1598,12 @@ impl State {
                     unparsed.get("len").and_then(Value::as_u64),
                 )
             });
+        // A coerced input no longer matches the recorded bytes, so only an uncoerced one shares them.
         let (called, invalid) = match checked {
-            _ if recovered.is_some() => (input, None),
-            Some(Ok(Some(coerced))) => (coerced, None),
-            Some(Err(error)) => (input, Some(error)),
-            Some(Ok(None)) | None => (input, None),
+            _ if recovered.is_some() => ((input, shared), None),
+            Some(Ok(Some(coerced))) => ((coerced, None), None),
+            Some(Err(error)) => ((input, shared), Some(error)),
+            Some(Ok(None)) | None => ((input, shared), None),
         };
         let result = if let Some((reply, handler)) = recovered {
             self.call_tool(

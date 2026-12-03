@@ -997,6 +997,72 @@ pub(super) fn tool_inputs(view: &MessageView<'_>) -> Vec<ToolInput> {
 /// record for it: the copy is smaller than the scan is worth.
 const SHARED_INPUT_RECORD: usize = 64 * 1024;
 
+/// Before a large message's encoding is copied into the record that owns it, its tool uses give
+/// up their parsed inputs, which [`restore_inputs`] reads back from the record: the encoding, its
+/// owner and a large parsed input are never all held at once. Whether it shed them.
+pub(super) fn shed_inputs(json: &str, message: &mut Message) -> bool {
+    if json.len() < SHARED_INPUT_RECORD
+        || crate::sim::mutated(crate::sim::Mutation::ToolInputKept)
+        || crate::sim::mutated(crate::sim::Mutation::ToolInputCopied)
+    {
+        return false;
+    }
+    let mut shed = false;
+    for block in &mut message.content {
+        if let ContentBlock::ToolUse { input, .. } = block {
+            drop(std::mem::take(input));
+            shed = true;
+        }
+    }
+    shed
+}
+
+/// The tool use inputs [`shed_inputs`] dropped, parsed again from the record of their message.
+pub(super) fn restore_inputs(
+    record: &EncodedPayload,
+    message: &mut Message,
+) -> std::result::Result<(), serde_json::Error> {
+    use serde::de::Error as _;
+    let recorded = recorded_inputs(record, message);
+    let mut whole: Option<Message> = None;
+    let uses = message
+        .content
+        .iter_mut()
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { input, .. } => Some(input),
+            _ => None,
+        });
+    for (index, (input, recorded)) in uses.zip(recorded).enumerate() {
+        if let Some(recorded) = recorded {
+            *input = serde_json::from_str(&recorded)?;
+            continue;
+        }
+        if whole.is_none() {
+            let json = record
+                .json()
+                .map_err(|error| serde_json::Error::custom(error.to_string()))?;
+            whole = Some(serde_json::from_str(json)?);
+        }
+        let parsed = whole.as_mut().and_then(|whole| {
+            whole
+                .content
+                .iter_mut()
+                .filter_map(|block| match block {
+                    ContentBlock::ToolUse { input, .. } => Some(input),
+                    _ => None,
+                })
+                .nth(index)
+        });
+        let Some(parsed) = parsed else {
+            return Err(serde_json::Error::custom(
+                "a recorded message holds each of its tool uses",
+            ));
+        };
+        *input = std::mem::take(parsed);
+    }
+    Ok(())
+}
+
 /// Where each tool use's input lies in its message's record, one entry per tool use in order.
 /// The record is the message's own encoding, so those bytes are the input's encoding, and a
 /// tool step that begins with them holds no second copy of a large input.

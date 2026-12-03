@@ -112,6 +112,18 @@ pub(super) struct AssistantMessage<'a> {
     pub(super) citations: &'a [Value],
 }
 
+/// The value a shared event encodes in place of the value it splices in: a string no event
+/// field holds, whose encoding (quotes included) cannot appear inside another string.
+const SPLICED: &str = "\0nanocode:spliced\0";
+
+pub(super) fn spliced_arguments() -> Value {
+    Value::String(SPLICED.into())
+}
+
+pub(super) const fn spliced_placeholder() -> &'static str {
+    r#""\u0000nanocode:spliced\u0000""#
+}
+
 #[derive(Serialize)]
 pub(super) struct ToolCall<'a> {
     pub(super) call_id: &'a str,

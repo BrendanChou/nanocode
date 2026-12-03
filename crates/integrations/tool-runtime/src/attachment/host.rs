@@ -952,8 +952,8 @@ impl RemoteTool {
         context: ToolContext<'_>,
     ) -> Result<(ToolOutput, Option<Box<str>>), ToolError> {
         let input = match input {
-            ToolInput::Function(input) => {
-                let input: Value = serde_json::from_str(input.get())?;
+            ToolInput::Function(_) | ToolInput::SharedFunction(_) => {
+                let input: Value = serde_json::from_str(input.function_str()?)?;
                 if !input.is_object() {
                     return Err(format!("`{}` requires an object input", self.name()).into());
                 }

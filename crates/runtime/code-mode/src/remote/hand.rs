@@ -1051,6 +1051,7 @@ impl Tool for CallbackTool {
         Box::pin(async move {
             let (input, freeform) = match input {
                 ToolInput::Function(input) => (serde_json::from_str(input.get())?, false),
+                ToolInput::SharedFunction(input) => (serde_json::from_str(input.get())?, false),
                 ToolInput::Freeform(input) => (Value::String(input), true),
             };
             let answers = self.bus.answering.load(Ordering::SeqCst);

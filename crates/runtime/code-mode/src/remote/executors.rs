@@ -648,6 +648,7 @@ impl Tool for HandsTool {
         let session_id = context.session_id().to_owned();
         let input = match &input {
             ToolInput::Function(raw) => serde_json::from_str::<Value>(raw.get()).ok(),
+            ToolInput::SharedFunction(raw) => serde_json::from_str::<Value>(raw.get()).ok(),
             ToolInput::Freeform(text) => serde_json::from_str::<Value>(text).ok(),
         }
         .unwrap_or(Value::Null);

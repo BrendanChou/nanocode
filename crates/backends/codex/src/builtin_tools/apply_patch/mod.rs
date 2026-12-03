@@ -212,7 +212,7 @@ struct FunctionPatch {
 fn patch_input(input: ToolInput) -> Result<String, nanocode_tools::ToolInputError> {
     match input {
         ToolInput::Freeform(input) => Ok(input),
-        ToolInput::Function(_) => input
+        ToolInput::Function(_) | ToolInput::SharedFunction(_) => input
             .decode_json::<FunctionPatch>()
             .map(|arguments| arguments.input),
     }

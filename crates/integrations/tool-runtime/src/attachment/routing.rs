@@ -380,10 +380,10 @@ impl Tool for RemoteOnlyTool {
     {
         Box::pin(async move {
             let output: ToolResult = {
-                let ToolInput::Function(input) = input else {
+                let Ok(input) = input.function_str() else {
                     return Err("dynamic provider requires object arguments".into());
                 };
-                let value: Value = serde_json::from_str(input.get())?;
+                let value: Value = serde_json::from_str(input)?;
                 for provider in &self.providers {
                     if let Some(output) = provider
                         .execute(self.definition.name(), value.clone(), context)
@@ -625,7 +625,7 @@ impl RoutedTool {
             .iter()
             .position(|route| route.mode == RemoteMode::Replace);
         let mut requested = None;
-        let input = match input {
+        let input = match input.into_owned() {
             ToolInput::Function(raw) => {
                 let mut value: Value = serde_json::from_str(raw.get())?;
                 let mut translated = None;
@@ -763,6 +763,7 @@ impl RoutedTool {
                 }
                 ToolInput::Function(serde_json::value::to_raw_value(&value)?)
             }
+            ToolInput::SharedFunction(_) => unreachable!("into_owned copies shared arguments"),
             ToolInput::Freeform(mut patch) => {
                 let mut machine = None;
                 for line in patch.lines() {

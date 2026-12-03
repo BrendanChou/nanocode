@@ -747,12 +747,12 @@ impl EmbeddedToolRuntime {
 
 pub(crate) fn hand_input(name: &str, input: ToolInput) -> Result<serde_json::Value, ToolOutput> {
     match input {
-        ToolInput::Function(arguments) => serde_json::from_str(arguments.get()).map_err(|error| {
+        ToolInput::Freeform(input) => Ok(serde_json::Value::String(input)),
+        input => serde_json::from_str(input.function_str().unwrap_or_default()).map_err(|error| {
             ToolOutput::error(format!(
                 "failed to decode {name} arguments: {error}; nothing was dispatched"
             ))
         }),
-        ToolInput::Freeform(input) => Ok(serde_json::Value::String(input)),
     }
 }
 

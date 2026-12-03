@@ -5,7 +5,7 @@ pub(super) fn call_tool<'a>(
     state: &'a State,
     id: &'a str,
     name: &'a str,
-    input: Value,
+    input: (Value, Option<nanocode_sync::SharedStr>),
     handler: &'a Handler,
     events: &'a AgentEventPublisher,
     control: (&'a Cursor, &'a Cancellation, Option<ClaudeToolReply>),
@@ -13,19 +13,36 @@ pub(super) fn call_tool<'a>(
     Box::pin(async move {
         let (cursor, cancel, recovered) = control;
         let index = cursor.index;
-        state.emit(
-            events,
-            AgentEventKind::ToolCall,
-            event::ToolCall {
-                call_id: id,
-                tool: name,
-                arguments: std::borrow::Cow::Borrowed(&input),
-                model_call_index: index,
-                parent_call_id: None,
-                truncated: None,
-                original_bytes: None,
-            },
-        );
+        let (input, recorded) = input;
+        let call = |arguments| event::ToolCall {
+            call_id: id,
+            tool: name,
+            arguments,
+            model_call_index: index,
+            parent_call_id: None,
+            truncated: None,
+            original_bytes: None,
+        };
+        // A recorded input's bytes already lie in the response record, so the event shares them
+        // rather than encoding a second copy of a large call's arguments.
+        let shared = recorded
+            .as_ref()
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::EventPayloadCopied))
+            .is_some_and(|recorded| {
+                state.emit_shared(
+                    events,
+                    AgentEventKind::ToolCall,
+                    call(std::borrow::Cow::Owned(event::spliced_arguments())),
+                    recorded,
+                )
+            });
+        if !shared {
+            state.emit(
+                events,
+                AgentEventKind::ToolCall,
+                call(std::borrow::Cow::Borrowed(&input)),
+            );
+        }
         let began = nanocode_platform::now();
         let mut started = StartedToolCall {
             state,
@@ -35,7 +52,8 @@ pub(super) fn call_tool<'a>(
             began,
             open: true,
         };
-        let invocation = state.invocation(id, events, cursor);
+        let mut invocation = state.invocation(id, events, cursor);
+        invocation.recorded_input = recorded;
 
         let mut live = LiveNestedCalls {
             state,

@@ -157,6 +157,7 @@ impl Tool for Mailer {
         let call_id = context.call_id().to_owned();
         let input = match &input {
             ToolInput::Function(raw) => raw.get().to_owned(),
+            ToolInput::SharedFunction(raw) => raw.get().to_owned(),
             ToolInput::Freeform(text) => text.clone(),
         };
         self.runs.update(|runs| {

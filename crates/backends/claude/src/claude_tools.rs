@@ -833,13 +833,30 @@ impl Call {
                     )),
                     _ => context,
                 };
-                let raw = nanocode_agent_core::events::exact_raw_value(&input)
-                    .map_err(|error| error.to_string())?;
-                // The tool decodes its input from these bytes alone: drop the value first, so a
-                // large input is held once beside its record while the tool decodes and runs.
-                drop(input);
+                // The tool decodes its input from the response record's own bytes when they are
+                // the input, and else from one copy: either way the value goes first, so a large
+                // input is held at most once beside its record while the tool decodes and runs.
+                let recorded = invocation
+                    .recorded_input
+                    .as_ref()
+                    .and_then(|recorded| {
+                        nanocode_tools::SharedJson::new(recorded.owner().clone(), recorded.range())
+                            .ok()
+                    });
+                let input = match recorded {
+                    Some(recorded) => {
+                        drop(input);
+                        ToolInput::SharedFunction(recorded)
+                    }
+                    None => {
+                        let raw = nanocode_agent_core::events::exact_raw_value(&input)
+                            .map_err(|error| error.to_string())?;
+                        drop(input);
+                        ToolInput::Function(raw)
+                    }
+                };
                 let output = runtime
-                    .execute_tool(&name, ToolInput::Function(raw), context)
+                    .execute_tool(&name, input, context)
                     .await
                     .map_err(|error| error.to_string())?;
                 return tool_reply(output);

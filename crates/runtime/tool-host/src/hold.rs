@@ -127,6 +127,7 @@ struct Holding {
 pub fn raw_input(input: &ToolInput) -> Result<Box<RawValue>, String> {
     match input {
         ToolInput::Function(arguments) => Ok(arguments.clone()),
+        ToolInput::SharedFunction(arguments) => Ok(arguments.to_raw()),
         ToolInput::Freeform(text) => {
             serde_json::value::to_raw_value(text).map_err(|error| error.to_string())
         }

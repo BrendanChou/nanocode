@@ -2041,6 +2041,7 @@ impl TurnLog for OneLog {
 pub(crate) fn tool_input(input: &ToolInput) -> Result<Box<RawValue>, StoreError> {
     match input {
         ToolInput::Function(input) => Ok(input.clone()),
+        ToolInput::SharedFunction(input) => Ok(input.to_raw()),
         ToolInput::Freeform(input) => raw(input),
     }
 }

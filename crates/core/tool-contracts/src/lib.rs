@@ -285,24 +285,97 @@ pub enum ToolInput {
     Function(Box<RawValue>),
 
     Freeform(String),
+
+    /// Function arguments whose JSON lies in text shared with its owner, such as the recorded
+    /// model response that called the tool, read in place rather than copied.
+    SharedFunction(SharedJson),
+}
+
+/// One JSON value within text it shares with its owner.
+#[derive(Clone)]
+pub struct SharedJson {
+    text: Arc<str>,
+    range: std::ops::Range<usize>,
+}
+
+impl SharedJson {
+    /// The JSON value the bytes of range within text hold. It refuses a range off text's char
+    /// boundaries and bytes that are not one JSON value, and keeps only the value's own bytes,
+    /// without the whitespace around it.
+    pub fn new(text: Arc<str>, range: std::ops::Range<usize>) -> Result<Self, serde_json::Error> {
+        use serde::de::Error as _;
+        let Some(slice) = text.get(range.clone()) else {
+            return Err(serde_json::Error::custom(
+                "shared JSON lies on its text's char boundaries",
+            ));
+        };
+        let value = serde_json::from_str::<&RawValue>(slice)?.get();
+        let start = range.start + (value.as_ptr() as usize - slice.as_ptr() as usize);
+        let range = start..start + value.len();
+        Ok(Self { text, range })
+    }
+
+    #[must_use]
+    pub fn get(&self) -> &str {
+        &self.text[self.range.clone()]
+    }
+
+    /// The value as a raw value, read in place: it parses the bytes again, without copying them.
+    pub fn raw(&self) -> Result<&RawValue, serde_json::Error> {
+        serde_json::from_str(self.get())
+    }
+
+    /// An owned copy of the value's bytes.
+    #[must_use]
+    pub fn to_raw(&self) -> Box<RawValue> {
+        RawValue::from_string(self.get().to_owned()).expect("shared JSON holds one JSON value")
+    }
 }
 
 impl ToolInput {
     pub fn function_json(&self) -> Result<&RawValue, ToolInputError> {
         match self {
             Self::Function(input) => Ok(input),
+            Self::SharedFunction(input) => input.raw().map_err(ToolInputError::Decode),
+            Self::Freeform(_) => Err(ToolInputError::ExpectedFunction),
+        }
+    }
+
+    /// The function arguments' JSON text, read in place.
+    pub fn function_str(&self) -> Result<&str, ToolInputError> {
+        match self {
+            Self::Function(input) => Ok(input.get()),
+            Self::SharedFunction(input) => Ok(input.get()),
             Self::Freeform(_) => Err(ToolInputError::ExpectedFunction),
         }
     }
 
     pub fn decode_json<T: DeserializeOwned>(&self) -> Result<T, ToolInputError> {
-        serde_json::from_str(self.function_json()?.get()).map_err(ToolInputError::Decode)
+        serde_json::from_str(self.function_str()?).map_err(ToolInputError::Decode)
+    }
+
+    /// The function arguments as an owned raw value, copying shared ones.
+    pub fn function_raw(&self) -> Result<Box<RawValue>, ToolInputError> {
+        match self {
+            Self::Function(input) => Ok(input.clone()),
+            Self::SharedFunction(input) => Ok(input.to_raw()),
+            Self::Freeform(_) => Err(ToolInputError::ExpectedFunction),
+        }
+    }
+
+    /// The input with shared function arguments copied into their own raw value.
+    #[must_use]
+    pub fn into_owned(self) -> Self {
+        match self {
+            Self::SharedFunction(input) => Self::Function(input.to_raw()),
+            input => input,
+        }
     }
 
     pub fn into_freeform(self) -> Result<String, ToolInputError> {
         match self {
             Self::Freeform(input) => Ok(input),
-            Self::Function(_) => Err(ToolInputError::ExpectedFreeform),
+            Self::Function(_) | Self::SharedFunction(_) => Err(ToolInputError::ExpectedFreeform),
         }
     }
 }

@@ -237,6 +237,7 @@ impl ToolRegistry {
         );
         let (arguments_kind, arguments) = match &input {
             ToolInput::Function(arguments) => ("function", arguments.get()),
+            ToolInput::SharedFunction(arguments) => ("function", arguments.get()),
             ToolInput::Freeform(arguments) => ("freeform", arguments.as_str()),
         };
         let arguments_content = trace_content.then(|| arguments.to_owned());
@@ -254,8 +255,8 @@ impl ToolRegistry {
                 };
             }
             let provider_input = match input {
-                ToolInput::Function(arguments) => {
-                    match serde_json::from_str::<Value>(arguments.get()) {
+                ToolInput::Function(_) | ToolInput::SharedFunction(_) => {
+                    match serde_json::from_str::<Value>(input.function_str().unwrap_or_default()) {
                         Ok(arguments) => arguments,
                         Err(error) => {
                             return ToolOutput::error(format!(
