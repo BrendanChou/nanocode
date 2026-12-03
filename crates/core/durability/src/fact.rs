@@ -696,7 +696,7 @@ impl<F: DurableFold> Folded<F> {
         Ok((folded, Start::Snapshot { seq }))
     }
 
-    fn replay<'b>(
+    pub(crate) fn replay<'b>(
         &mut self,
         seq: u64,
         fact: &StoredFact,

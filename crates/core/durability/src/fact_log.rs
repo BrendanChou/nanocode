@@ -170,22 +170,32 @@ fn indexed<F: DurableFold>(replay: Replay, values: Values) -> Result<Folded<F>, 
 }
 
 fn caught_up<F: DurableFold>(
-    folded: Folded<F>,
-    mut unseen: Replay,
+    mut folded: Folded<F>,
+    unseen: Replay,
 ) -> Result<Folded<F>, FoldError> {
+    let Replay {
+        snapshot,
+        facts,
+        blobs,
+    } = unseen;
     assert!(
-        unseen.snapshot.is_none(),
+        snapshot.is_none(),
         "the facts a fold has not seen come without a snapshot"
     );
     assert!(
-        unseen.facts.iter().all(|(seq, _)| *seq > folded.seq()),
+        facts.iter().all(|(seq, _)| *seq > folded.seq()),
         "the facts a fold has not seen follow it"
     );
-    if unseen.facts.is_empty() {
-        return Ok(folded);
+    let blob = |digest: &Digest| {
+        blobs
+            .get(digest)
+            .map(|json| &**json)
+            .ok_or(FoldError::MissingBlob { digest: *digest })
+    };
+    for (seq, fact) in &facts {
+        folded.replay(*seq, fact, &blob)?;
     }
-    unseen.snapshot = Some(folded.snapshot()?);
-    self::folded(unseen)
+    Ok(folded)
 }
 
 pub async fn fold_facts<F: DurableFold>(log: &dyn FactLog) -> Result<Folded<F>, StoreError> {
