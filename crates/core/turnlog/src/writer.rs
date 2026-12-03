@@ -35,7 +35,7 @@ use crate::{
         CachedAt, CachedFold, Entry, FOLD_SNAPSHOT_KEY, FactRow, IndexRun, Indexed, Page, Paged,
         Run, Section, legacy_name, run_prints,
     },
-    formats::{self, Formats, Stamp},
+    formats::{self, Formats},
     stamps::{self, Landed, Stamps},
 };
 
@@ -113,21 +113,7 @@ impl Stats {
     }
 }
 
-#[derive(Debug)]
-pub struct Row {
-    pub boundary: bool,
-    pub bytes: usize,
-    pub plain: String,
-    pub seq: u64,
-    pub snapshot: bool,
-    pub stamp: Option<Stamp>,
-}
-
-impl Row {
-    pub fn records(&self) -> Result<Vec<Record>, StoreError> {
-        crate::decode(&self.plain)
-    }
-}
+use crate::reader::Row;
 
 struct Snapshot {
     base: usize,

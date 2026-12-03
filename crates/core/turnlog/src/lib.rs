@@ -14,6 +14,7 @@ pub mod legacy;
 pub mod legacy_read;
 pub mod parted;
 mod patch;
+pub(crate) mod reader;
 mod record;
 pub mod sim;
 mod stamps;
@@ -51,6 +52,7 @@ pub const EVENT_GAP: u64 = 1 << 14;
 pub const FIRST_ROW: u64 = 1;
 pub const LEGACY_OPEN_RETRIES: u32 = 8;
 pub const SNAPSHOT_RATIO: usize = 2;
+pub use reader::Row;
 pub use writer::{
-    CacheRead, FactBlobs, FactsRead, Follower, Point, Row, Stats, TurnLog, Writing, rows,
+    CacheRead, FactBlobs, FactsRead, Follower, Point, Stats, TurnLog, Writing, rows,
 };
