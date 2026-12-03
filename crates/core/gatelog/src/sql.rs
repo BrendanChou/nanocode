@@ -133,6 +133,7 @@ pub struct SqlGates<H: ?Sized> {
     pub(crate) checked: AtomicBool,
     pub(crate) retention: Retention,
     pub(crate) legacy: Option<Arc<dyn LegacyMigrator + Send + Sync>>,
+    snapshots: bool,
 }
 
 impl<H: ?Sized> SqlGates<H> {
@@ -165,6 +166,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             checked: AtomicBool::new(true),
             retention: Retention::History,
             legacy: None,
+            snapshots: false,
         })
     }
 
@@ -190,6 +192,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             checked: AtomicBool::new(false),
             retention,
             legacy: None,
+            snapshots: false,
         })
     }
 
@@ -211,11 +214,18 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             checked: AtomicBool::new(true),
             retention: Retention::History,
             legacy: None,
+            snapshots: false,
         })
     }
 
     pub fn with_legacy(mut self, migrator: Arc<dyn LegacyMigrator + Send + Sync>) -> Self {
         self.legacy = Some(migrator);
+        self
+    }
+
+    #[must_use]
+    pub fn with_snapshots(mut self) -> Self {
+        self.snapshots = true;
         self
     }
 
@@ -281,6 +291,7 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
 
     fn keeps_snapshots(&self) -> bool {
         matches!(self.layout, Layout::Sole(_))
+            && (self.snapshots || crate::sim::mutated(crate::sim::Mutation::SnapshotBeforeRelease))
     }
 
     fn put_snapshot<'a>(

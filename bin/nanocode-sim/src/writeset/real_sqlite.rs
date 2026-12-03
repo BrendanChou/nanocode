@@ -25,9 +25,10 @@ pub enum Mutation {
     ClaimUnchecked,
     SoleLiveTip,
     TemplateMarkIgnored,
+    SnapshotBeforeRelease,
 }
 
-pub const ALL: [Mutation; 7] = [
+pub const ALL: [Mutation; 8] = [
     Mutation::DuplicateCommitted,
     Mutation::FenceUnchecked,
     Mutation::UncertainRetried,
@@ -35,6 +36,7 @@ pub const ALL: [Mutation; 7] = [
     Mutation::ClaimUnchecked,
     Mutation::SoleLiveTip,
     Mutation::TemplateMarkIgnored,
+    Mutation::SnapshotBeforeRelease,
 ];
 
 pub const COVERAGE: &[&str] = &[
@@ -77,7 +79,8 @@ impl Mutation {
             Self::DuplicateCommitted
             | Self::LiveErrorMasked
             | Self::SoleLiveTip
-            | Self::TemplateMarkIgnored => Invariant::D1,
+            | Self::TemplateMarkIgnored
+            | Self::SnapshotBeforeRelease => Invariant::D1,
             Self::FenceUnchecked | Self::ClaimUnchecked => Invariant::D4,
             Self::UncertainRetried => Invariant::D3,
         }
@@ -90,6 +93,7 @@ impl Mutation {
             Self::UncertainRetried => gatelog::sim::Mutation::SqliteUncertainRetried,
             Self::SoleLiveTip => gatelog::sim::Mutation::SoleLiveTip,
             Self::TemplateMarkIgnored => gatelog::sim::Mutation::TemplateMarkIgnored,
+            Self::SnapshotBeforeRelease => gatelog::sim::Mutation::SnapshotBeforeRelease,
             Self::LiveErrorMasked | Self::ClaimUnchecked => gatelog::sim::Mutation::None,
         }
     }
@@ -1584,6 +1588,17 @@ fn claims(run: &mut Run, binary: bool, limit: Option<u64>) {
         let gates = block_on(gatelog::SqlGates::sole(sql));
         Arc::new(gates.expect("the sim SQLite takes the gate log schema"))
     };
+    let default = open();
+    run.checked(Invariant::D1);
+    if default.keeps_snapshots() {
+        run.fail(
+            Invariant::D1,
+            format!(
+                "a sole-writer SQL gate store keeps fold snapshots by default while {} is unreleased",
+                gatelog::formats::SNAPSHOT_FAMILY
+            ),
+        );
+    }
     super::claims::check(run, label, &open, &|| db.with(|state| state.written));
     let memory = Arc::new(gatelog::MemoryGates::new());
     super::claims::check(

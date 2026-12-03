@@ -784,6 +784,7 @@ default_table='
 1 canary_write_set_sqlite_claim_unchecked canary:16 --scenario write_set --subject sqlite --mutation gates_claim_unchecked
 1 canary_write_set_sqlite_sole_live_tip canary:16 --scenario write_set --subject sqlite --mutation sole_live_tip
 1 canary_write_set_sqlite_template_mark_ignored canary:16 --scenario write_set --subject sqlite --mutation template_mark_ignored
+1 canary_write_set_sqlite_snapshot_before_release canary:16 --scenario write_set --subject sqlite --mutation snapshot_before_release
 1 write_set_native pass:128 --scenario write_set --subject native
 1 canary_write_set_native_ordered_acknowledged canary:64 --scenario write_set --subject native --mutation native_ordered_acknowledged
 1 canary_write_set_native_wal_discarded canary:16 --scenario write_set --subject native --mutation native_wal_discarded

@@ -26,10 +26,11 @@ pub enum Mutation {
     TableBeforeRelease,
     SoleLiveTip,
     TemplateMarkIgnored,
+    SnapshotBeforeRelease,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -52,6 +53,7 @@ impl Mutation {
         Self::TableBeforeRelease,
         Self::SoleLiveTip,
         Self::TemplateMarkIgnored,
+        Self::SnapshotBeforeRelease,
     ];
 
     #[must_use]
@@ -80,6 +82,7 @@ impl Mutation {
             Self::TableBeforeRelease => "table_before_release",
             Self::SoleLiveTip => "sole_live_tip",
             Self::TemplateMarkIgnored => "template_mark_ignored",
+            Self::SnapshotBeforeRelease => "snapshot_before_release",
         }
     }
 
