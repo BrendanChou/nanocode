@@ -725,6 +725,11 @@ struct Archive {
 }
 
 impl Archive {
+    fn empty() -> Arc<Self> {
+        static EMPTY: std::sync::OnceLock<Arc<Archive>> = std::sync::OnceLock::new();
+        Arc::clone(EMPTY.get_or_init(|| Arc::new(Archive::default())))
+    }
+
     fn insert(&mut self, operation_id: String, operation: OperationState) {
         if self
             .first
@@ -945,7 +950,7 @@ impl Default for JournalState {
         Self {
             revision: 0,
             operations: BTreeMap::new(),
-            archive: Arc::default(),
+            archive: Archive::empty(),
             latest_checkpoint: None,
             sealed: SealedReceipts::default(),
             unloaded: 0,
@@ -1731,7 +1736,7 @@ impl JournalState {
         let state = Self {
             revision,
             operations: checkpoint.operations,
-            archive: Arc::default(),
+            archive: Archive::empty(),
             latest_checkpoint,
             unloaded: sealed.count,
             resident: 0,
