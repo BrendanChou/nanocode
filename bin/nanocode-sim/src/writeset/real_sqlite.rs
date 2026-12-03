@@ -26,9 +26,10 @@ pub enum Mutation {
     SoleLiveTip,
     TemplateMarkIgnored,
     SnapshotBeforeRelease,
+    RootWrittenEveryGate,
 }
 
-pub const ALL: [Mutation; 8] = [
+pub const ALL: [Mutation; 9] = [
     Mutation::DuplicateCommitted,
     Mutation::FenceUnchecked,
     Mutation::UncertainRetried,
@@ -37,6 +38,7 @@ pub const ALL: [Mutation; 8] = [
     Mutation::SoleLiveTip,
     Mutation::TemplateMarkIgnored,
     Mutation::SnapshotBeforeRelease,
+    Mutation::RootWrittenEveryGate,
 ];
 
 pub const COVERAGE: &[&str] = &[
@@ -64,12 +66,15 @@ pub const COVERAGE: &[&str] = &[
     "sqlite_reopened",
     "sqlite_template_sealed",
     "sqlite_template_raw",
+    "sqlite_gate_single_row",
+    "sqlite_sole_ordered_meta",
 ];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
         match self {
             Self::LiveErrorMasked | Self::ClaimUnchecked => self.gates_mutation().name(),
+            Self::RootWrittenEveryGate => "sqlite_root_written_every_gate",
             _ => self.crate_mutation().name(),
         }
     }
@@ -83,6 +88,7 @@ impl Mutation {
             | Self::SnapshotBeforeRelease => Invariant::D1,
             Self::FenceUnchecked | Self::ClaimUnchecked => Invariant::D4,
             Self::UncertainRetried => Invariant::D3,
+            Self::RootWrittenEveryGate => Invariant::D6,
         }
     }
 
@@ -94,7 +100,9 @@ impl Mutation {
             Self::SoleLiveTip => gatelog::sim::Mutation::SoleLiveTip,
             Self::TemplateMarkIgnored => gatelog::sim::Mutation::TemplateMarkIgnored,
             Self::SnapshotBeforeRelease => gatelog::sim::Mutation::SnapshotBeforeRelease,
-            Self::LiveErrorMasked | Self::ClaimUnchecked => gatelog::sim::Mutation::None,
+            Self::LiveErrorMasked
+            | Self::ClaimUnchecked
+            | Self::RootWrittenEveryGate => gatelog::sim::Mutation::None,
         }
     }
 
@@ -624,13 +632,15 @@ struct State {
     binary: bool,
     limit: Option<u64>,
     key: u64,
+    root_written_every_gate: bool,
     points: BTreeSet<&'static str>,
     oversized: Vec<String>,
+    write_amp: Vec<String>,
     written: u64,
 }
 
 impl State {
-    fn gate_of(&self, statements: &[(&'static str, Params<'_>)]) -> (u64, Sent) {
+    fn gate_of(&self, statements: &[(&'static str, Params<'_>)]) -> (u64, Kind, Sent) {
         let mut body = None;
         let mut inline = Vec::new();
         let mut pieces = Vec::new();
@@ -656,20 +666,76 @@ impl State {
         } else {
             inline
         };
-        let seq = gatelog::decode(self.key, &body)
+        let header = gatelog::decode(self.key, &body)
             .expect("SqlGates sends gates the wire decodes")
-            .header
-            .seq;
-        (seq, Sent { body, packed })
+            .header;
+        (header.seq, header.kind, Sent { body, packed })
     }
 
     fn batch(
         &mut self,
         conn: usize,
         operation: &str,
+        settle: Option<Settle>,
         statements: &[(&'static str, Params<'_>)],
     ) -> Result<Vec<Vec<Vec<Cell>>>, StoreError> {
         let gate = (operation == "mws_gate").then(|| self.gate_of(statements));
+        if let Some((seq, kind, _)) = &gate
+            && *kind != Kind::Compaction
+        {
+            let mut root_writes = statements
+                .iter()
+                .filter(|(sql, _)| {
+                    matches!(
+                        Statement::of(sql),
+                        Statement::MoveRoot | Statement::MoveRootSole
+                    )
+                })
+                .count();
+            if self.root_written_every_gate {
+                root_writes += 1;
+            }
+            let spills = statements
+                .iter()
+                .filter(|(sql, _)| {
+                    matches!(Statement::of(sql), Statement::Spill | Statement::SoleSpill)
+                })
+                .count();
+            let writes = statements
+                .iter()
+                .filter(|(sql, _)| Statement::of(sql).writes())
+                .count()
+                + usize::from(self.root_written_every_gate);
+            if root_writes > 0 {
+                self.write_amp.push(format!(
+                    "non-compaction gate {seq} wrote mws_root {root_writes} times"
+                ));
+            } else if spills == 0 && writes != 1 {
+                self.write_amp.push(format!(
+                    "unspilled non-compaction gate {seq} ran {writes} write statements instead of 1"
+                ));
+            } else {
+                self.points.insert("sqlite_gate_single_row");
+            }
+        }
+        if let Some(settle) = settle {
+            match operation {
+                "mws_gate" if settle != Settle::Durable => {
+                    self.write_amp
+                        .push("sole mws_gate did not request Settle::Durable".to_owned());
+                }
+                "mws_claim" | "mws_put_template" | "mws_put_snapshot" => {
+                    if settle != Settle::Ordered {
+                        self.write_amp.push(format!(
+                            "sole {operation} requested {settle:?} instead of Settle::Ordered"
+                        ));
+                    } else {
+                        self.points.insert("sqlite_sole_ordered_meta");
+                    }
+                }
+                _ => {}
+            }
+        }
         let trace = &mut self.traces[conn];
         if matches!(operation, "mws_tip" | "mws_claim" | "mws_live")
             && trace.unresolved.take().is_some()
@@ -692,8 +758,8 @@ impl State {
             }
             _ => None,
         };
-        let seq = gate.as_ref().map(|(seq, _)| *seq);
-        if let Some((seq, sent)) = gate {
+        let seq = gate.as_ref().map(|(seq, _, _)| *seq);
+        if let Some((seq, _, sent)) = gate {
             trace.writes += 1;
             if trace.unresolved == Some(seq) {
                 trace.blind.push(seq);
@@ -798,7 +864,7 @@ impl Sql for Conn {
                 .collect();
             let results = self
                 .db
-                .with(|state| state.batch(self.id, operation, &statements))?;
+                .with(|state| state.batch(self.id, operation, None, &statements))?;
             Ok(results
                 .iter()
                 .map(|rows| {
@@ -843,7 +909,7 @@ impl Sql for BinaryConn {
     fn stream<'a>(
         &'a self,
         _access: SqlAccess,
-        _settle: Settle,
+        settle: Settle,
         operation: &'static str,
         statements: &'a [SqlQuery<'a>],
         sink: &'a mut dyn SqlSink,
@@ -856,7 +922,7 @@ impl Sql for BinaryConn {
             let results = self
                 .0
                 .db
-                .with(|state| state.batch(self.0.id, operation, &typed))?;
+                .with(|state| state.batch(self.0.id, operation, Some(settle), &typed))?;
             for (statement, rows) in results.iter().enumerate() {
                 for row in rows {
                     let cells: Vec<Option<Vec<u8>>> = row.iter().map(Cell::binary).collect();
@@ -1566,8 +1632,10 @@ fn claims(run: &mut Run, binary: bool, limit: Option<u64>) {
             binary,
             limit,
             key: gatelog::Session::new(label).key(),
+            root_written_every_gate: false,
             points: BTreeSet::new(),
             oversized: Vec::new(),
+            write_amp: Vec::new(),
             written: 0,
         })),
     });
@@ -1636,8 +1704,10 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
             binary,
             limit,
             key: session.key(),
+            root_written_every_gate: picked == Some(Mutation::RootWrittenEveryGate),
             points: BTreeSet::new(),
             oversized: Vec::new(),
+            write_amp: Vec::new(),
             written: 0,
         })),
     });
@@ -1670,10 +1740,11 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     gatelog::sim::release_formats(false);
     gatelog::sim::mutate(gatelog::sim::Mutation::None);
     nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
-    let (points, oversized, blind, spilled, bodies) = db.with(|state| {
+    let (points, oversized, write_amp, blind, spilled, bodies) = db.with(|state| {
         (
             std::mem::take(&mut state.points),
             std::mem::take(&mut state.oversized),
+            std::mem::take(&mut state.write_amp),
             state
                 .traces
                 .iter()
@@ -1697,6 +1768,10 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     run.checked(Invariant::D1);
     for message in oversized {
         run.fail(Invariant::D1, message);
+    }
+    run.checked(Invariant::D6);
+    for message in write_amp {
+        run.fail(Invariant::D6, message);
     }
     run.checked(Invariant::D3);
     for seq in blind {

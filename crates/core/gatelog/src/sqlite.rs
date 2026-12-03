@@ -116,8 +116,14 @@ const fn statements(rows: Rows) -> &'static Statements {
     }
 }
 
-fn digits(value: i64) -> u64 {
-    value.to_string().len() as u64
+const fn digits(value: i64) -> u64 {
+    let mut n = value.unsigned_abs();
+    let mut count = if value < 0 { 2 } else { 1 };
+    while n >= 10 {
+        n /= 10;
+        count += 1;
+    }
+    count
 }
 
 struct Row {
@@ -156,6 +162,19 @@ impl Row {
 }
 
 impl<H: Sql + ?Sized> SqlGates<H> {
+    async fn batch_settled(
+        &self,
+        access: SqlAccess,
+        settle: Settle,
+        operation: &'static str,
+        statements: &[SqlQuery<'_>],
+        sink: &mut dyn SqlSink,
+    ) -> Result<(), StoreError> {
+        self.host
+            .stream(access, settle, operation, statements, sink)
+            .await
+    }
+
     async fn batch(
         &self,
         access: SqlAccess,
@@ -163,14 +182,14 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         statements: &[SqlQuery<'_>],
         sink: &mut dyn SqlSink,
     ) -> Result<(), StoreError> {
-        self.host
-            .stream(access, Settle::Durable, operation, statements, sink)
+        self.batch_settled(access, Settle::Durable, operation, statements, sink)
             .await
     }
 
     async fn row(
         &self,
         access: SqlAccess,
+        settle: Settle,
         operation: &'static str,
         statements: &[SqlQuery<'_>],
     ) -> Result<Option<Row>, StoreError> {
@@ -186,7 +205,8 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             read = Some(Row::read(self.sqlite_rows(), columns)?);
             Ok(())
         };
-        self.batch(access, operation, statements, &mut sink).await?;
+        self.batch_settled(access, settle, operation, statements, &mut sink)
+            .await?;
         Ok(read)
     }
 
@@ -222,8 +242,13 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             },
             self.head_query(session),
         ];
+        let settle = if self.sole_writer() {
+            Settle::Ordered
+        } else {
+            Settle::Durable
+        };
         let row = self
-            .row(SqlAccess::Write, "mws_claim", &statements)
+            .row(SqlAccess::Write, settle, "mws_claim", &statements)
             .await?
             .ok_or_else(|| invalid("mws_claim answered no head"))?;
         let row = Self::owned(session, row)?;
@@ -235,7 +260,12 @@ impl<H: Sql + ?Sized> SqlGates<H> {
 
     pub(crate) async fn tip_sqlite(&self, session: &Session) -> Result<Option<Tip>, StoreError> {
         let Some(row) = self
-            .row(SqlAccess::Read, "mws_tip", &[self.head_query(session)])
+            .row(
+                SqlAccess::Read,
+                Settle::Durable,
+                "mws_tip",
+                &[self.head_query(session)],
+            )
             .await?
         else {
             return Ok(None);
@@ -320,52 +350,8 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             }
             _ => Vec::new(),
         };
-        let piece_numbers: Vec<i64> = (0..pieces.len())
-            .map(|piece| i64::try_from(piece).unwrap_or(i64::MAX))
-            .collect();
-        let mut statements = Vec::with_capacity(templates.len() + pieces.len() + 2);
-        for (digest, body) in templates {
-            statements.push(SqlQuery {
-                sql: sql.put_template,
-                params: vec![SqlParam::Bytes(digest.as_slice()), SqlParam::Bytes(body)],
-            });
-        }
-        if gate.header.kind == Kind::Compaction {
-            statements.push(match sole {
-                Some(_) => SqlQuery {
-                    sql: MOVE_ROOT_SOLE,
-                    params: vec![SqlParam::Int(key), SqlParam::Int(at)],
-                },
-                None => SqlQuery {
-                    sql: MOVE_ROOT,
-                    params: vec![SqlParam::Int(key), SqlParam::Int(SPAN), SqlParam::Int(at)],
-                },
-            });
-        }
-        for (piece, number) in pieces.iter().zip(&piece_numbers) {
-            statements.push(match sole {
-                Some(id) => SqlQuery {
-                    sql: sql.sole_spill,
-                    params: vec![
-                        SqlParam::Int(id),
-                        SqlParam::Int(*number),
-                        SqlParam::Bytes(piece),
-                    ],
-                },
-                None => SqlQuery {
-                    sql: sql.spill,
-                    params: vec![
-                        SqlParam::Int(key),
-                        SqlParam::Int(SPAN),
-                        SqlParam::Int(at),
-                        SqlParam::Int(*number),
-                        SqlParam::Bytes(piece),
-                    ],
-                },
-            });
-        }
         let inline: &[u8] = if spilled { &[] } else { &packed };
-        statements.push(match sole {
+        let gate_query = match sole {
             Some(id) => SqlQuery {
                 sql: sql.sole_gate,
                 params: vec![
@@ -384,18 +370,73 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                     SqlParam::Bytes(inline),
                 ],
             },
-        });
-        let last = statements.len() - 1;
-        let mut landed = 0_u64;
-        let mut sink = |statement: usize, _: &[Option<&[u8]>]| {
-            if statement == last {
-                landed += 1;
-            }
-            Ok(())
         };
-        match self
-            .batch(SqlAccess::Write, "mws_gate", &statements, &mut sink)
-            .await
+        let mut landed = 0_u64;
+        let outcome = if templates.is_empty() && pieces.is_empty() && gate.header.kind != Kind::Compaction {
+            let statements = [gate_query];
+            let mut sink = |statement: usize, _: &[Option<&[u8]>]| {
+                if statement == 0 {
+                    landed += 1;
+                }
+                Ok(())
+            };
+            self.batch(SqlAccess::Write, "mws_gate", &statements, &mut sink)
+                .await
+        } else {
+            let mut statements = Vec::with_capacity(templates.len() + pieces.len() + 2);
+            for (digest, body) in templates {
+                statements.push(SqlQuery {
+                    sql: sql.put_template,
+                    params: vec![SqlParam::Bytes(digest.as_slice()), SqlParam::Bytes(body)],
+                });
+            }
+            if gate.header.kind == Kind::Compaction {
+                statements.push(match sole {
+                    Some(_) => SqlQuery {
+                        sql: MOVE_ROOT_SOLE,
+                        params: vec![SqlParam::Int(key), SqlParam::Int(at)],
+                    },
+                    None => SqlQuery {
+                        sql: MOVE_ROOT,
+                        params: vec![SqlParam::Int(key), SqlParam::Int(SPAN), SqlParam::Int(at)],
+                    },
+                });
+            }
+            for (index, piece) in pieces.iter().enumerate() {
+                let number = i64::try_from(index).unwrap_or(i64::MAX);
+                statements.push(match sole {
+                    Some(id) => SqlQuery {
+                        sql: sql.sole_spill,
+                        params: vec![
+                            SqlParam::Int(id),
+                            SqlParam::Int(number),
+                            SqlParam::Bytes(piece),
+                        ],
+                    },
+                    None => SqlQuery {
+                        sql: sql.spill,
+                        params: vec![
+                            SqlParam::Int(key),
+                            SqlParam::Int(SPAN),
+                            SqlParam::Int(at),
+                            SqlParam::Int(number),
+                            SqlParam::Bytes(piece),
+                        ],
+                    },
+                });
+            }
+            statements.push(gate_query);
+            let last = statements.len() - 1;
+            let mut sink = |statement: usize, _: &[Option<&[u8]>]| {
+                if statement == last {
+                    landed += 1;
+                }
+                Ok(())
+            };
+            self.batch(SqlAccess::Write, "mws_gate", &statements, &mut sink)
+                .await
+        };
+        match outcome
         {
             Ok(()) => {}
             Err(StoreError::Unadmitted { .. } | StoreError::Queued { .. }) => {
@@ -661,8 +702,19 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             sql: statements(self.sqlite_rows()).put_template,
             params: vec![SqlParam::Bytes(digest), SqlParam::Bytes(&stored)],
         }];
-        self.batch(SqlAccess::Write, "mws_put_template", &statements, &mut sink)
-            .await
+        let settle = if self.sole_writer() {
+            Settle::Ordered
+        } else {
+            Settle::Durable
+        };
+        self.batch_settled(
+            SqlAccess::Write,
+            settle,
+            "mws_put_template",
+            &statements,
+            &mut sink,
+        )
+        .await
     }
 
     pub(crate) async fn put_record_sqlite(
@@ -691,8 +743,14 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             sql: statements(self.sqlite_rows()).put_record,
             params: vec![SqlParam::Bytes(&key), SqlParam::Bytes(body)],
         }];
-        self.batch(SqlAccess::Write, "mws_put_snapshot", &statements, &mut sink)
-            .await
+        self.batch_settled(
+            SqlAccess::Write,
+            Settle::Ordered,
+            "mws_put_snapshot",
+            &statements,
+            &mut sink,
+        )
+        .await
     }
 
     pub(crate) async fn put_keyed_sqlite(
