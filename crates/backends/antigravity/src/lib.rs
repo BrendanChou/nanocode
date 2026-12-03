@@ -23,6 +23,8 @@ mod turn;
 pub use durability::AntigravityCheckpointFormat;
 pub use extract::AntigravityExtract;
 #[doc(hidden)]
+pub use facts::AntigravityFacts;
+#[doc(hidden)]
 pub use fold::{AntigravityDecision, AntigravityFold};
 pub use harness::{AntigravityHarness, DEFAULT_MODEL, FAMILY};
 pub use nanocode_backend_antigravity_client::{

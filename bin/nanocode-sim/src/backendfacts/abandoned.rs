@@ -7,6 +7,7 @@ use std::{
 };
 
 use nanocode::claude::durability::{ClaudeFacts, ClaudeFold};
+use nanocode_backend_antigravity::{AntigravityDecision, AntigravityFacts, AntigravityFold};
 use nanocode_backend_codex::durability::{CodexFacts, CodexFold};
 use nanocode_durability_core::{
     Append, Decision, Digest, Fact, FactLog, FactSink, FoldError, OwnedFact, Replay, StoreError,
@@ -167,6 +168,26 @@ impl OwnedFacts for CodexFacts {
     }
 }
 
+impl OwnedFacts for AntigravityFacts {
+    type Fold = AntigravityFold;
+
+    async fn open(log: Arc<dyn FactLog>) -> Result<Self, String> {
+        Self::open(log, true)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn commit(&self, fact: OwnedFact<AntigravityDecision>) -> Result<u64, String> {
+        Self::commit(self, fact)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn seq(&self) -> Result<u64, String> {
+        Self::seq(self).await.map_err(|error| error.to_string())
+    }
+}
+
 fn decided<F: Family>(decision: F::Decision) -> OwnedFact<F::Decision> {
     Fact::Decision(Decision::Backend(decision))
 }
@@ -262,5 +283,12 @@ pub(super) fn run(seed: u64, claude: bool) -> Result<u64, String> {
         } else {
             drive(check::<CodexFacts>(landed))
         }
+    })
+}
+
+pub(super) fn antigravity(seed: u64) -> Result<u64, String> {
+    let landed = Rng::derive(seed, SCOPE).chance(LANDED_PPM);
+    crate::host::entered(seed, &Clock::new(), || {
+        drive(check::<AntigravityFacts>(landed))
     })
 }

@@ -9,6 +9,7 @@ use std::{
 };
 
 use nanocode::claude::durability::{ClaudeDecision, ClaudeFold};
+use nanocode_backend_antigravity::{AntigravityDecision, AntigravityFold};
 use nanocode_backend_codex::durability::{CodexDecision, CodexFold};
 use nanocode_code_mode::contract::{ToolOutput, ToolOutputContent};
 use nanocode_durability_core::{
@@ -50,6 +51,7 @@ const CACHE_PPM: u64 = 100_000;
 const TOOL_RESULT_TOKENS: u64 = 12_000;
 const UNKNOWN_OUTCOME: &str = "outcome unknown: the call was dispatched before a restart";
 const MEDIA_URL: &str = "data:image/png;base64,iVBORw0KGgo=";
+const PROMPTED_TIME: &str = "2026-01-01T00:00:00Z";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -84,10 +86,11 @@ pub enum BackendFactsMutation {
     ResumeUnadmitted,
     CompactionCloseDropped,
     SplicedPromptDropped,
+    AntigravityAbandonedCommitPoisons,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -117,6 +120,7 @@ impl BackendFactsMutation {
         Self::ResumeUnadmitted,
         Self::CompactionCloseDropped,
         Self::SplicedPromptDropped,
+        Self::AntigravityAbandonedCommitPoisons,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -151,6 +155,7 @@ impl BackendFactsMutation {
             Self::ResumeUnadmitted => "resume_unadmitted",
             Self::CompactionCloseDropped => "compaction_close_dropped",
             Self::SplicedPromptDropped => "spliced_prompt_dropped",
+            Self::AntigravityAbandonedCommitPoisons => "antigravity_abandoned_commit_poisons",
         }
     }
 
@@ -202,10 +207,14 @@ trait Family: DurableFold<Decision: Send> + Clone + Send + 'static {
     fn response(seq: u64, text: &str, calls: &[String]) -> Value;
     fn notice(text: &str) -> Result<Self::Decision, String>;
     fn rendered(call: &str) -> Result<Option<Self::Decision>, String>;
-    fn admitted() -> Option<Self::Decision>;
+    fn admitted(text: &str) -> Result<Option<Self::Decision>, String>;
     fn messages(request: &[u8]) -> Result<Vec<String>, String>;
     fn expect_response(text: &str, calls: &[String], oracle: &mut Vec<Vec<String>>);
     fn expect_result(calls: &[String], index: usize, oracle: &mut Vec<Vec<String>>);
+
+    fn decided(_turn: &str, decision: Self::Decision) -> Result<OwnedFact<Self::Decision>, String> {
+        Ok(Fact::Decision(Decision::Backend(decision)))
+    }
 }
 
 impl Family for ClaudeFold {
@@ -250,8 +259,8 @@ impl Family for ClaudeFold {
             .map_err(|error| error.to_string())
     }
 
-    fn admitted() -> Option<ClaudeDecision> {
-        Some(ClaudeDecision::Admitted { input: 0 })
+    fn admitted(_text: &str) -> Result<Option<ClaudeDecision>, String> {
+        Ok(Some(ClaudeDecision::Admitted { input: 0 }))
     }
 
     fn rendered(call: &str) -> Result<Option<ClaudeDecision>, String> {
@@ -313,8 +322,8 @@ impl Family for CodexFold {
             .map_err(|error| error.to_string())
     }
 
-    fn admitted() -> Option<CodexDecision> {
-        None
+    fn admitted(_text: &str) -> Result<Option<CodexDecision>, String> {
+        Ok(None)
     }
 
     fn rendered(_call: &str) -> Result<Option<CodexDecision>, String> {
@@ -338,6 +347,91 @@ impl Family for CodexFold {
 
     fn expect_result(calls: &[String], index: usize, oracle: &mut Vec<Vec<String>>) {
         oracle.push(vec![calls[index].clone()]);
+    }
+}
+
+fn user_text(text: &str) -> Value {
+    json!({"role": "user", "parts": [{"text": text}]})
+}
+
+fn contents(text: &str) -> Result<AntigravityDecision, String> {
+    serde_json::from_value(json!({"contents": [user_text(text)]}))
+        .map_err(|error| error.to_string())
+}
+
+impl Family for AntigravityFold {
+    const NAME: &'static str = "antigravity";
+
+    fn template() -> Result<AntigravityDecision, String> {
+        Ok(AntigravityDecision::Requests(Vec::new()))
+    }
+
+    fn legacy(texts: &[String]) -> Value {
+        let contents = texts.iter().map(|text| user_text(text)).collect::<Vec<_>>();
+        json!({"contents": contents})
+    }
+
+    fn response(seq: u64, text: &str, calls: &[String]) -> Value {
+        let parts = std::iter::once(json!({"text": text}))
+            .chain(
+                calls
+                    .iter()
+                    .map(|call| json!({"functionCall": {"id": call, "name": "exec", "args": {}}})),
+            )
+            .collect::<Vec<_>>();
+        json!({"call": seq, "parts": parts, "ids": calls})
+    }
+
+    fn notice(text: &str) -> Result<AntigravityDecision, String> {
+        contents(text)
+    }
+
+    fn admitted(_text: &str) -> Result<Option<AntigravityDecision>, String> {
+        serde_json::from_value(json!({"prompted": {"time": PROMPTED_TIME}}))
+            .map(Some)
+            .map_err(|error| error.to_string())
+    }
+
+    fn rendered(_call: &str) -> Result<Option<AntigravityDecision>, String> {
+        Ok(None)
+    }
+
+    fn messages(request: &[u8]) -> Result<Vec<String>, String> {
+        let request: Value = serde_json::from_slice(request).map_err(|error| error.to_string())?;
+        Ok(request
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(Value::to_string)
+            .collect())
+    }
+
+    fn expect_response(text: &str, calls: &[String], oracle: &mut Vec<Vec<String>>) {
+        oracle.push(
+            std::iter::once(text.to_owned())
+                .chain(calls.iter().cloned())
+                .collect(),
+        );
+    }
+
+    fn expect_result(calls: &[String], index: usize, oracle: &mut Vec<Vec<String>>) {
+        if index + 1 == calls.len() {
+            oracle.push(calls.to_vec());
+        }
+    }
+
+    fn decided(
+        turn: &str,
+        decision: AntigravityDecision,
+    ) -> Result<OwnedFact<AntigravityDecision>, String> {
+        Ok(Fact::Input(Input {
+            turn: turn.to_owned(),
+            kind: InputKind::Harness,
+            value: raw(&decision)?,
+            metadata: raw(&Value::Null)?,
+            hand: None,
+            first: None,
+        }))
     }
 }
 
@@ -570,10 +664,7 @@ impl<F: Family> World<F> {
         }
         if self.durable.request.is_none()
             && self
-                .commit(
-                    Fact::Decision(Decision::Backend(F::template()?)),
-                    Point::Progress,
-                )?
+                .commit(self.decided(F::template()?)?, Point::Progress)?
                 .is_none()
         {
             return Ok(());
@@ -693,7 +784,7 @@ impl<F: Family> World<F> {
         if mutated(BackendFactsMutation::MediaUnrendered) {
             return Ok(true);
         }
-        let fact = Fact::Decision(Decision::Backend(decision));
+        let fact = self.decided(decision)?;
         Ok(self.commit(fact, Point::Progress)?.is_some())
     }
 
@@ -762,7 +853,7 @@ impl<F: Family> World<F> {
     fn prompt(&mut self) -> Result<(), String> {
         self.turns += 1;
         let text = self.words("prompt");
-        if F::admitted().is_some() {
+        if F::admitted(&text)?.is_some() {
             self.queued.push(text.clone());
         } else {
             self.oracle.push(vec![text.clone()]);
@@ -782,19 +873,22 @@ impl<F: Family> World<F> {
     }
 
     fn admit(&mut self) -> Result<(), String> {
-        while let Some(decision) = F::admitted()
-            && !self.queued.is_empty()
-        {
-            let text = self.queued.remove(0);
+        while let Some(text) = self.queued.first().cloned() {
+            let Some(decision) = F::admitted(&text)? else {
+                return Ok(());
+            };
+            self.queued.remove(0);
             self.oracle.push(vec![text]);
-            if self
-                .commit(Fact::Decision(Decision::Backend(decision)), Point::Progress)?
-                .is_none()
-            {
+            let fact = self.decided(decision)?;
+            if self.commit(fact, Point::Progress)?.is_none() {
                 return Ok(());
             }
         }
         Ok(())
+    }
+
+    fn decided(&self, decision: F::Decision) -> Result<OwnedFact<F::Decision>, String> {
+        F::decided(&format!("turn-{}", self.turns), decision)
     }
 
     fn model(&mut self) -> Result<(), String> {
@@ -849,9 +943,8 @@ impl<F: Family> World<F> {
         if mutated(BackendFactsMutation::UndecidedNotice) {
             return Ok(());
         }
-        let decision = F::notice(&text)?;
-        self.commit(Fact::Decision(Decision::Backend(decision)), Point::Progress)
-            .map(drop)
+        let fact = self.decided(F::notice(&text)?)?;
+        self.commit(fact, Point::Progress).map(drop)
     }
 
     fn cache(&mut self) -> Result<(), String> {
@@ -997,6 +1090,12 @@ fn owned_mutation(mutation: BackendFactsMutation) {
     };
     nanocode::claude::sim::mutate(claude);
     nanocode_backend_codex::sim::mutate(codex);
+    nanocode_backend_antigravity::sim::mutate(match mutation {
+        BackendFactsMutation::AntigravityAbandonedCommitPoisons => {
+            nanocode_backend_antigravity::sim::Mutation::AbandonedCommitPoisons
+        }
+        _ => nanocode_backend_antigravity::sim::Mutation::None,
+    });
     nanocode_gatelog::sim::mutate(match mutation {
         BackendFactsMutation::CompactionValuesDropped => {
             nanocode_gatelog::sim::Mutation::CompactionValuesDropped
@@ -1025,7 +1124,9 @@ fn run_seed(seed: u64, mutation: BackendFactsMutation) -> Result<u64, String> {
         } else {
             World::<CodexFold>::run(seed)
         }?;
+        let antigravity = World::<AntigravityFold>::run(seed)?;
         let owned = abandoned::run(seed, claude)?;
+        let owned_antigravity = abandoned::antigravity(seed)?;
         let prefetched = prefetch::run(seed)?;
         let session = session::run(seed)?;
         let streamed = stream::run(seed)?;
@@ -1035,7 +1136,9 @@ fn run_seed(seed: u64, mutation: BackendFactsMutation) -> Result<u64, String> {
         let standing = standing::run(seed)?;
         let resent = resend::run(seed)?;
         Ok([
+            antigravity.to_le_bytes(),
             owned.to_le_bytes(),
+            owned_antigravity.to_le_bytes(),
             prefetched.to_le_bytes(),
             session.to_le_bytes(),
             streamed.to_le_bytes(),

@@ -1093,6 +1093,7 @@ default_table='
 1 canary_backend_facts_compaction_tasks_stale canary:20 --scenario backend_facts --mutation compaction_tasks_stale
 1 canary_backend_facts_resume_unadmitted canary:20 --scenario backend_facts --mutation resume_unadmitted
 1 canary_backend_facts_spliced_prompt_dropped canary:20 --scenario backend_facts --mutation spliced_prompt_dropped
+1 canary_backend_facts_antigravity_abandoned_commit_poisons canary:20 --scenario backend_facts --mutation antigravity_abandoned_commit_poisons
 8 secrets pass --scenario secrets
 2 secrets_twice pass --scenario secrets --twice
 1 canary_secrets_paths_ignored canary:20 --scenario secrets --mutation paths_ignored

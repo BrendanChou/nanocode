@@ -22,7 +22,7 @@ pub(crate) type Decide = Box<
         + Send,
 >;
 
-pub(crate) struct AntigravityFacts {
+pub struct AntigravityFacts {
     jobs: mpsc::UnboundedSender<Job>,
     only: bool,
     reconciles: bool,
@@ -72,6 +72,11 @@ impl Owner {
     async fn taken(&mut self) -> Result<Folded<AntigravityFold>> {
         if let Some(folded) = self.folded.take() {
             return Ok(folded);
+        }
+        if crate::sim::mutated(crate::sim::Mutation::AbandonedCommitPoisons) {
+            return Err(NanocodeError::InvalidExecutionPolicy(
+                "the antigravity fact log could not be refolded after an abandoned commit".into(),
+            ));
         }
         fold_facts::<AntigravityFold>(&*self.log)
             .await
@@ -134,7 +139,8 @@ impl Owner {
 }
 
 impl AntigravityFacts {
-    pub(crate) async fn open(log: Arc<dyn FactLog>, only: bool) -> Result<Self> {
+    #[doc(hidden)]
+    pub async fn open(log: Arc<dyn FactLog>, only: bool) -> Result<Self> {
         let reconciles = log.reconciles();
         let folded = fold_facts::<AntigravityFold>(&*log)
             .await
@@ -201,7 +207,8 @@ impl AntigravityFacts {
         self.run(move |owner| Box::pin(owner.read(read))).await?
     }
 
-    pub(crate) async fn seq(&self) -> Result<u64> {
+    #[doc(hidden)]
+    pub async fn seq(&self) -> Result<u64> {
         self.run(|owner| {
             Box::pin(async move {
                 let folded = owner.taken().await?;
@@ -213,7 +220,8 @@ impl AntigravityFacts {
         .await?
     }
 
-    pub(crate) async fn commit(&self, fact: OwnedFact<AntigravityDecision>) -> Result<u64> {
+    #[doc(hidden)]
+    pub async fn commit(&self, fact: OwnedFact<AntigravityDecision>) -> Result<u64> {
         self.run(move |owner| Box::pin(owner.commit(fact))).await?
     }
 
