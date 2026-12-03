@@ -60,3 +60,4 @@ claude/log=limits profile=thinking turns=6 rounds=6 rule=index budget=16777216 r
 claude/cold=limits turns=10 rounds=2 profile=thinking budget=16777216 formats=released reopen_bytes=33554432 flat=plateau
 claude/cold=limits turns=6 rounds=1 profile=response budget=33554432 formats=released reopen_bytes=33554432 slope_ppm=17000
 claude/warm=measure turns=800 rounds=2 profile=agent compact=32 budget=8388608 reopen_bytes=33554432 peak_bytes=11807234 margin_bytes=262144
+claude/cold=report turns=16 rounds=1 profile=response budget=8388608 formats=released reopen_bytes=33554432 flat=plateau

@@ -53,6 +53,8 @@ pub const TRANSIENT_PER_LARGEST_MESSAGE: usize = 4;
 pub const TRANSIENT_PER_REQUEST_BODY: usize = 1;
 pub const TRANSIENT_CONSTANT_BYTES: usize = 4 << 20;
 pub const REOPEN_GROWTH_MAX: usize = 2;
+/// Settled turns after which a durable session first merges sixteen sealed receipt leaves.
+const RECEIPT_MERGE_TURNS: u64 = 16;
 const PLATEAU_GROWTH_NUMERATOR: usize = 5;
 const PLATEAU_GROWTH_DENOMINATOR: usize = 4;
 const HOST_LIMITS: [&str; 12] = [
@@ -784,6 +786,7 @@ pub enum MemoryMutation {
     LeavesResident,
     CommittedKeysOwned,
     ShelvedKeysWhole,
+    LoadsDecodedWhole,
     EstimatePerCommitPages,
     DeclineKeepsCommitSize,
     RestoreReadsHistory,
@@ -791,7 +794,7 @@ pub enum MemoryMutation {
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 36] = [
+    const ALL: [Self; 37] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -824,6 +827,7 @@ impl MemoryMutation {
         Self::LeavesResident,
         Self::CommittedKeysOwned,
         Self::ShelvedKeysWhole,
+        Self::LoadsDecodedWhole,
         Self::EstimatePerCommitPages,
         Self::DeclineKeepsCommitSize,
         Self::RestoreReadsHistory,
@@ -870,6 +874,7 @@ impl MemoryMutation {
             Self::LeavesResident => "leaves_resident",
             Self::CommittedKeysOwned => "committed_keys_owned",
             Self::ShelvedKeysWhole => "shelved_keys_whole",
+            Self::LoadsDecodedWhole => "loads_decoded_whole",
             Self::EstimatePerCommitPages => "estimate_per_commit_pages",
             Self::EstimatedDeclinesUnmeasured => "estimated_declines_unmeasured",
             Self::DeclineKeepsCommitSize => "decline_keeps_commit_size",
@@ -896,6 +901,14 @@ impl MemoryMutation {
                 entry.case.reread && entry.gated()
             }
             Self::CommittedKeysOwned | Self::ShelvedKeysWhole => entry.case.slope.is_some(),
+            Self::LoadsDecodedWhole => {
+                entry.combo == "claude/cold"
+                    && entry.case.reopen.is_some()
+                    && entry
+                        .case
+                        .turns
+                        .is_some_and(|turns| turns >= RECEIPT_MERGE_TURNS)
+            }
             Self::EstimatePerCommitPages | Self::DeclineKeepsCommitSize => {
                 entry.case.reopen.is_some() && entry.gated()
             }
@@ -983,9 +996,10 @@ impl MemoryMutation {
             Self::RecordReadUncapped => &["ERROR"],
             Self::BudgetOverrun => &["BUDGET"],
             Self::RowsUnsplit => &["WRITE"],
-            Self::FactsResident | Self::FirstTurnRehydrates | Self::RestoredOwnersHeld => {
-                &["REOPEN", "FLAT", "BUDGET"]
-            }
+            Self::FactsResident
+            | Self::FirstTurnRehydrates
+            | Self::RestoredOwnersHeld => &["REOPEN", "FLAT", "BUDGET"],
+            Self::LoadsDecodedWhole => &["REOPEN"],
             Self::EstimatePerCommitPages
             | Self::DeclineKeepsCommitSize
             | Self::EstimatedDeclinesUnmeasured => &["TAIL"],
@@ -1027,6 +1041,7 @@ impl MemoryMutation {
             | Self::CommittedKeysOwned
             | Self::CommittedKeysUnbounded
             | Self::ShelvedKeysWhole
+            | Self::LoadsDecodedWhole
             | Self::EstimatePerCommitPages
             | Self::DeclineKeepsCommitSize
             | Self::HeldChainsUncounted
@@ -1088,6 +1103,7 @@ impl MemoryMutation {
             | Self::CommittedKeysUnbounded
             | Self::RestoreReadsHistory => TurnLogMutation::None,
             Self::ShelvedKeysWhole => TurnLogMutation::ShelvedKeysWhole,
+            Self::LoadsDecodedWhole => TurnLogMutation::LoadsDecodedWhole,
             Self::HeldChainsUncounted => TurnLogMutation::HeldChainsUncounted,
             Self::LeavesResident => TurnLogMutation::LeavesResident,
         }

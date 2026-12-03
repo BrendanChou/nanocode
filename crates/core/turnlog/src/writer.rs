@@ -1533,8 +1533,12 @@ struct Plains {
 }
 
 impl Plains {
-    fn section(&mut self, stored: &[(u64, String)]) -> Result<Option<Vec<Record>>, StoreError> {
+    fn section(
+        &mut self,
+        stored: &[(u64, String)],
+    ) -> Result<Option<(Vec<Record>, usize)>, StoreError> {
         let mut records = Vec::new();
+        let mut bytes = 0;
         for (seq, body) in stored {
             if body.starts_with(PART) {
                 continue;
@@ -1543,12 +1547,13 @@ impl Plains {
                 return Ok(None);
             };
             self.touched.insert(*seq);
+            bytes += plain.len();
             crate::record::each(plain, |record| {
                 records.push(record);
                 Ok(())
             })?;
         }
-        Ok(Some(records))
+        Ok(Some((records, bytes)))
     }
 
     fn holds(&self, row: u64) -> bool {
@@ -1907,6 +1912,28 @@ async fn read_sections(
 ) -> Result<Vec<Vec<Record>>, StoreError> {
     let mut read = Vec::with_capacity(sections.len());
     for batch in sections.chunks(SECTIONS_PER_CALL) {
+        fetch_sections(host, scope, fold, chains, batch).await?;
+        for (owner, section) in batch {
+            read.push(section_records(host, scope, owner, *section, chains).await?);
+        }
+    }
+    Ok(read)
+}
+
+/// Fetches the rows of up to SECTIONS_PER_CALL sections in one host call, for section_records to
+/// decode.
+async fn fetch_sections(
+    host: &dyn LogHost,
+    scope: &str,
+    fold: &Fold,
+    chains: &mut Chains,
+    batch: &[(String, Section)],
+) -> Result<(), StoreError> {
+    assert!(
+        batch.len() <= SECTIONS_PER_CALL,
+        "a fetch reads at most SECTIONS_PER_CALL sections"
+    );
+    {
         let mut wanted = Vec::with_capacity(batch.len());
         for (_, section) in batch {
             let range = chained(fold, chains, *section);
@@ -1929,11 +1956,8 @@ async fn read_sections(
             }
         }
         chains.reads.fetch(host, scope, wanted).await?;
-        for (owner, section) in batch {
-            read.push(section_records(host, scope, owner, *section, chains).await?);
-        }
     }
-    Ok(read)
+    Ok(())
 }
 
 async fn index_pages(
@@ -2079,6 +2103,19 @@ async fn section_records(
     section: Section,
     chains: &mut Chains,
 ) -> Result<Vec<Record>, StoreError> {
+    Ok(section_records_sized(host, scope, owner, section, chains)
+        .await?
+        .0)
+}
+
+/// A section's records and the plain bytes they decoded from.
+async fn section_records_sized(
+    host: &dyn LogHost,
+    scope: &str,
+    owner: &str,
+    section: Section,
+    chains: &mut Chains,
+) -> Result<(Vec<Record>, usize), StoreError> {
     let end = section.row + section.rows;
     let mut stored = chains.reads.scan(host, scope, section.row, end).await?;
     let linked = stored
@@ -2105,8 +2142,8 @@ async fn section_records(
             ))
         })?;
         keyframe = Some(first);
-        if let Some(records) = chains.plains.section(&stored)? {
-            return Ok(records);
+        if let Some(sized) = chains.plains.section(&stored)? {
+            return Ok(sized);
         }
         if first < section.row {
             let from = match chains.held.remove(&first) {
@@ -2130,8 +2167,10 @@ async fn section_records(
         }
     }
     let mut records = Vec::new();
+    let mut bytes = 0;
     each_row_with(stored, &mut history, Some(&mut chains.plains), |row| {
         if row.seq >= section.row {
+            bytes += row.plain.len();
             crate::record::each(&row.plain, |record| {
                 records.push(record);
                 Ok(())
@@ -2144,7 +2183,7 @@ async fn section_records(
     {
         chains.hold(keyframe, end, history);
     }
-    Ok(records)
+    Ok((records, bytes))
 }
 
 async fn root(
@@ -2369,7 +2408,24 @@ async fn warm(
     owners: &[String],
 ) -> Result<(), StoreError> {
     locate(host, scope, fold, stats, chains, owners).await?;
-    load_many(host, scope, fold, stats, chains, owners).await
+    let mut left = owners.to_vec();
+    while !left.is_empty() {
+        let warmed = load_many(host, scope, fold, stats, chains, &left).await?;
+        left = unwarmed(left, &warmed);
+    }
+    Ok(())
+}
+
+/// The owners a load did not warm, in their order.
+fn unwarmed(owners: Vec<String>, warmed: &[usize]) -> Vec<String> {
+    assert!(!warmed.is_empty(), "a load warms at least one owner");
+    let mut warmed = warmed.iter().copied().peekable();
+    owners
+        .into_iter()
+        .enumerate()
+        .filter(|(at, _)| warmed.next_if_eq(at).is_none())
+        .map(|(_, owner)| owner)
+        .collect()
 }
 
 fn batched(fold: &Fold, owners: &[String], batch_bytes: u64) -> (usize, u64) {
@@ -2503,6 +2559,15 @@ async fn load(
     fold.warm(owner, groups)
 }
 
+/// The plain bytes of decoded sections a load holds before it warms the owners they belong to.
+/// Owners whose sections decode to more (a receipt merge that reads one small record from each
+/// of sixteen turns, each in a section that holds its turn's whole response) are warmed in
+/// chunks, so a load holds one chunk's records instead of every section's.
+const LOAD_DECODED_BYTES_MAX: usize = codec::WINDOW * SECTIONS_PER_CALL;
+
+/// Warms owners whose sections decode to about LOAD_DECODED_BYTES_MAX (at least one owner, and
+/// every owner whose sections it decoded) and returns their indices in ascending order, so a
+/// caller can read and cool them before it warms the rest.
 async fn load_many(
     host: &dyn LogHost,
     scope: &str,
@@ -2510,37 +2575,101 @@ async fn load_many(
     stats: &mut Stats,
     chains: &mut Chains,
     owners: &[String],
-) -> Result<(), StoreError> {
-    let mut plain = Vec::with_capacity(owners.len());
+) -> Result<Vec<usize>, StoreError> {
+    assert!(!owners.is_empty(), "a load warms at least one owner");
+    let mut order = Vec::new();
+    let mut position = BTreeMap::new();
+    let mut newest = Vec::with_capacity(owners.len());
     for owner in owners {
-        if fold.is_legacy(owner) {
+        let sections = match fold.is_legacy(owner) {
+            true => None,
+            false => Some(fold.newest(owner).unwrap_or_default()),
+        };
+        for section in sections.iter().flatten() {
+            if let std::collections::btree_map::Entry::Vacant(vacant) = position.entry(section.row)
+            {
+                vacant.insert(order.len());
+                order.push((owner.clone(), *section));
+            }
+        }
+        newest.push(sections);
+    }
+    if !order.is_empty() {
+        let leaves = fold.section_leaves(&order);
+        group_leaves_of(host, scope, fold, stats, chains, leaves).await?;
+    }
+    let whole = crate::sim::mutated(crate::sim::Mutation::LoadsDecodedWhole);
+    let mut fetched = 0;
+    let mut decoded = BTreeMap::new();
+    let mut bytes = 0;
+    let mut taken = vec![false; owners.len()];
+    for (index, owner) in owners.iter().enumerate() {
+        if bytes >= LOAD_DECODED_BYTES_MAX && !whole {
+            break;
+        }
+        taken[index] = true;
+        let Some(sections) = &newest[index] else {
             load(host, scope, fold, stats, chains, owner).await?;
-        } else {
-            plain.push(owner);
+            continue;
+        };
+        for section in sections {
+            if decoded.contains_key(&section.row) {
+                continue;
+            }
+            if let Some(&at) = position.get(&section.row) {
+                while fetched <= at {
+                    let end = (fetched + SECTIONS_PER_CALL).min(order.len());
+                    fetch_sections(host, scope, fold, chains, &order[fetched..end]).await?;
+                    fetched = end;
+                }
+            }
+            let (records, size) = section_records_sized(host, scope, owner, *section, chains).await?;
+            bytes += size;
+            decoded.insert(section.row, records);
         }
     }
-    let mut wanted = BTreeMap::new();
+    for (index, sections) in newest.iter().enumerate() {
+        if !taken[index]
+            && let Some(sections) = sections
+            && sections.iter().all(|section| decoded.contains_key(&section.row))
+        {
+            taken[index] = true;
+        }
+    }
+    let chunk = owners
+        .iter()
+        .zip(&taken)
+        .zip(&newest)
+        .filter(|((_, taken), newest)| **taken && newest.is_some())
+        .map(|((owner, _), _)| owner)
+        .collect::<Vec<_>>();
+    if !chunk.is_empty() {
+        warm_decoded(host, scope, fold, stats, chains, &chunk, decoded).await?;
+    }
+    Ok(taken
+        .iter()
+        .enumerate()
+        .filter(|(_, taken)| **taken)
+        .map(|(index, _)| index)
+        .collect())
+}
+
+/// Warms owners from their decoded sections, after loading the index pages those records name.
+async fn warm_decoded(
+    host: &dyn LogHost,
+    scope: &str,
+    fold: &mut Fold,
+    stats: &mut Stats,
+    chains: &mut Chains,
+    owners: &[&String],
+    mut decoded: BTreeMap<u64, Vec<Record>>,
+) -> Result<(), StoreError> {
     let mut uses = BTreeMap::new();
-    for owner in &plain {
+    for owner in owners {
         for section in fold.newest(owner).unwrap_or_default() {
-            wanted
-                .entry(section.row)
-                .or_insert_with(|| ((*owner).clone(), section));
             *uses.entry(section.row).or_insert(0_usize) += 1;
         }
     }
-    if wanted.is_empty() {
-        return Ok(());
-    }
-    let sections = wanted.into_values().collect::<Vec<_>>();
-    let leaves = fold.section_leaves(&sections);
-    group_leaves_of(host, scope, fold, stats, chains, leaves).await?;
-    let read = read_sections(host, scope, fold, chains, &sections).await?;
-    let mut decoded = sections
-        .iter()
-        .map(|(_, section)| section.row)
-        .zip(read)
-        .collect::<BTreeMap<_, _>>();
     let mut interiors = BTreeMap::new();
     for records in decoded.values() {
         interiors.extend(fold.record_interiors(records));
@@ -2573,7 +2702,7 @@ async fn load_many(
         cold.extend(fold.cold_record_run_pages(records));
     }
     run_pages(host, scope, fold, stats, chains, cold.into_iter().collect()).await?;
-    for owner in plain {
+    for owner in owners {
         let Some(sections) = fold.newest(owner) else {
             continue;
         };
@@ -5572,7 +5701,68 @@ impl Writing {
     }
 
     async fn stored_batch(&mut self, owners: &[String]) -> Result<Vec<Option<String>>, StoreError> {
-        self.warm_owners(owners).await?;
+        self.located(owners).await?;
+        let mut values = vec![None; owners.len()];
+        let mut left = (0..owners.len()).collect::<Vec<_>>();
+        while !left.is_empty() {
+            let wanted = left.iter().map(|at| owners[*at].clone()).collect::<Vec<_>>();
+            let warmed = self.warm_some(&wanted).await?;
+            let read = warmed.iter().map(|at| left[*at]).collect::<Vec<_>>();
+            for (at, value) in read.iter().zip(self.stored_warmed(owners, &read)) {
+                values[*at] = value;
+            }
+            let mut warmed = warmed.into_iter().peekable();
+            left = left
+                .into_iter()
+                .enumerate()
+                .filter(|(at, _)| warmed.next_if_eq(at).is_none())
+                .map(|(_, owner)| owner)
+                .collect();
+        }
+        Ok(values)
+    }
+
+    async fn located(&mut self, owners: &[String]) -> Result<(), StoreError> {
+        let writer = &mut self.writer;
+        writer.live()?;
+        let located = locate(
+            &*self.host,
+            &self.scope,
+            &mut writer.fold,
+            &mut writer.stats,
+            &mut writer.chains,
+            owners,
+        )
+        .await;
+        match located {
+            Ok(()) => Ok(()),
+            Err(error) => Err(self.moved_on(error).await),
+        }
+    }
+
+    /// Warms the first of these located owners whose sections fit one load's decoded bytes, and
+    /// returns how many: a batch reads and cools them before it warms the rest, so it holds one
+    /// load's sections instead of every section its owners live in.
+    async fn warm_some(&mut self, owners: &[String]) -> Result<Vec<usize>, StoreError> {
+        let writer = &mut self.writer;
+        let loaded = load_many(
+            &*self.host,
+            &self.scope,
+            &mut writer.fold,
+            &mut writer.stats,
+            &mut writer.chains,
+            owners,
+        )
+        .await;
+        match loaded {
+            Ok(warmed) => Ok(warmed),
+            Err(error) => Err(self.moved_on(error).await),
+        }
+    }
+
+    /// The values of the owners at these ascending indices, which the last load warmed, cooling
+    /// what it warmed.
+    fn stored_warmed(&mut self, owners: &[String], read: &[usize]) -> Vec<Option<String>> {
         let warmed = self.writer.fold.take_warmed();
         let cooling = !crate::sim::mutated(crate::sim::Mutation::ReadKeepsWarm);
         let last = owners
@@ -5582,8 +5772,9 @@ impl Writing {
             .collect::<BTreeMap<_, _>>();
         let fresh = warmed.iter().map(String::as_str).collect::<BTreeSet<_>>();
         let fold = &mut self.writer.fold;
-        let mut values = Vec::with_capacity(owners.len());
-        for (at, owner) in owners.iter().enumerate() {
+        let mut values = Vec::with_capacity(read.len());
+        for &at in read {
+            let owner = &owners[at];
             values.push(fold.stored(owner).map(str::to_owned));
             if cooling && last.get(owner.as_str()) == Some(&at) && fresh.contains(owner.as_str()) {
                 fold.cool(std::slice::from_ref(owner));
@@ -5592,12 +5783,7 @@ impl Writing {
         if cooling {
             fold.cool(&warmed);
         }
-        assert_eq!(
-            values.len(),
-            owners.len(),
-            "a batch reads one value per owner"
-        );
-        Ok(values)
+        values
     }
 
     async fn warm_owners(&mut self, owners: &[String]) -> Result<(), StoreError> {

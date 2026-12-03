@@ -122,6 +122,7 @@ pub enum Mutation {
     EstimatedDeclinesUnmeasured,
     DeclineKeepsCommitSize,
     EvictOmitsBaseHeld,
+    LoadsDecodedWhole,
 }
 
 #[derive(Clone, Copy)]
