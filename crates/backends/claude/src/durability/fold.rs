@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use nanocode_agent_core::input::Prompt;
 use nanocode_durability_core::{
     Base, BlockRef, ContentRef, Decision, Digest, DurableFold, EffectResult, Fact, FoldError,
     Input, InputKind, Intent, IntentTarget, Marker, ModelOut, Seen, TurnStatus,
 };
+use nanocode_sync::Slot;
 use nanocode_tool_host::{
     ToolOutput,
     contract::{ToolOutputContent, ToolOutputWire},
@@ -78,10 +79,31 @@ enum Kept {
     Indexed { digest: Option<Digest> },
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 struct Memo {
     units: OnceLock<u64>,
     words: Option<u32>,
+    json: Slot<Arc<str>>,
+}
+
+impl Clone for Memo {
+    fn clone(&self) -> Self {
+        Self {
+            units: self.units.clone(),
+            words: self.words,
+            json: Slot::default(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Memo {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Memo")
+            .field("units", &self.units)
+            .field("words", &self.words)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -106,6 +128,7 @@ impl<'de> Deserialize<'de> for Kept {
             let memo = Memo {
                 units: OnceLock::from(units(json.as_bytes())),
                 words: Some(crate::agent::json_words(json)),
+                json: Slot::new(Some(Arc::from(json))),
             };
             return Ok(Self::Message(message, memo));
         }
@@ -136,9 +159,9 @@ impl Kept {
         }
     }
 
-    fn restored(&self) -> Option<(Message, Option<u32>)> {
+    fn restored(&self) -> Option<(Message, Option<u32>, Option<Arc<str>>)> {
         match self {
-            Self::Message(message, memo) => Some((message.clone(), memo.words)),
+            Self::Message(message, memo) => Some((message.clone(), memo.words, memo.json.take())),
             Self::Indexed { .. } => None,
         }
     }
@@ -287,6 +310,7 @@ pub struct Lasting {
 pub(crate) struct Restored {
     pub(crate) messages: Vec<Message>,
     pub(crate) words: Vec<Option<u32>>,
+    pub(crate) records: Vec<Option<Arc<str>>>,
     pub(crate) round: Vec<(String, Option<ContentBlock>)>,
     pub(crate) previous_message_id: Option<String>,
     pub(crate) container: Option<String>,
@@ -774,10 +798,27 @@ impl ClaudeFold {
                 .collect(),
             Phase::Ready | Phase::Compacting { .. } | Phase::Replacing { .. } => Vec::new(),
         };
-        let (messages, words) = self.messages.iter().filter_map(Kept::restored).unzip();
+        let mut words = Vec::with_capacity(self.messages.len());
+        let mut records = Vec::with_capacity(self.messages.len());
+        let messages = self
+            .messages
+            .iter()
+            .filter_map(Kept::restored)
+            .map(|(message, word, record)| {
+                words.push(word);
+                records.push(record);
+                message
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            messages.len(),
+            records.len(),
+            "every restored message has its record slot"
+        );
         Restored {
             messages,
             words,
+            records,
             round,
             previous_message_id: self.previous_message_id.clone(),
             container: self.container.clone(),

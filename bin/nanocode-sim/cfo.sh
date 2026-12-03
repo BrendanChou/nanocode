@@ -1166,6 +1166,7 @@ default_table='
 1 canary_backend_facts_scratch_opened_eagerly canary:20 --scenario backend_facts --mutation scratch_opened_eagerly
 1 canary_backend_facts_resume_schema_sorted canary:20 --scenario backend_facts --mutation resume_schema_sorted
 1 canary_backend_facts_word_summary_tail_unread canary:8 --scenario backend_facts --mutation word_summary_tail_unread
+1 canary_backend_facts_snapshot_record_stale canary:20 --scenario backend_facts --mutation snapshot_record_stale
 8 secrets pass --scenario secrets
 2 secrets_twice pass --scenario secrets --twice
 1 canary_secrets_paths_ignored canary:20 --scenario secrets --mutation paths_ignored

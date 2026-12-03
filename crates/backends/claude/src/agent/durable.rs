@@ -18,6 +18,7 @@ impl ClaudeBuilder {
         let crate::durability::Restored {
             mut messages,
             mut words,
+            mut records,
             round,
             previous_message_id,
             container,
@@ -35,10 +36,14 @@ impl ClaudeBuilder {
             Some(summary) => {
                 messages.remove(0);
                 words.remove(0);
+                records.remove(0);
                 summary
             }
             None => String::new(),
         };
+        if crate::sim::mutated(crate::sim::Mutation::SnapshotRecordStale) {
+            records.rotate_left(1);
+        }
         let settled = settled && !crate::sim::mutated(crate::sim::Mutation::SettledRoundUnreplayed);
         let replayed = match (round.iter().any(|(_, result)| result.is_none()), settled) {
             (true, _) => messages.last(),
@@ -100,8 +105,15 @@ impl ClaudeBuilder {
             conversation: Conversation {
                 messages: messages
                     .into_iter()
-                    .zip(words.into_iter().chain(std::iter::repeat(None)))
-                    .map(|(message, words)| HistoryMessage::from(message).with_words(words))
+                    .zip(
+                        words
+                            .into_iter()
+                            .zip(records)
+                            .chain(std::iter::repeat((None, None))),
+                    )
+                    .map(|(message, (words, record))| {
+                        HistoryMessage::folded(message, record).with_words(words)
+                    })
                     .collect(),
                 auto_compaction_suppressed: !summary.is_empty(),
                 summary,

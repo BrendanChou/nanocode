@@ -77,6 +77,7 @@ pub enum Mutation {
     ScratchOpenedEagerly,
     ResumeSchemaSorted,
     WordSummaryTailUnread,
+    SnapshotRecordStale,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

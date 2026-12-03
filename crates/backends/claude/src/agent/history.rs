@@ -327,6 +327,7 @@ struct Entry {
     typed: SwapOption<Message>,
     content: SwapOption<Content>,
     cleared: SwapOption<ClearedForm>,
+    seed: SwapOption<Arc<str>>,
     results: OnceLock<Box<[(usize, u64)]>>,
     images: AtomicU32,
     role: Role,
@@ -341,6 +342,7 @@ impl Entry {
             typed: SwapOption::new(typed),
             content: SwapOption::new(record.map(|record| Arc::new(Content::Full(record, None)))),
             cleared: SwapOption::empty(),
+            seed: SwapOption::empty(),
             results: OnceLock::new(),
             images: AtomicU32::new(IMAGES_UNKNOWN),
             role: message.role,
@@ -876,6 +878,7 @@ impl HistoryMessage {
 
     pub(super) fn record(&self) -> serde_json::Result<EncodedPayload> {
         if self.is_cleared() {
+            self.0.seed.store(None);
             return Ok(EncodedPayload::from_json(
                 serde_json::to_string(&*self.typed())?.into(),
             ));
@@ -887,7 +890,11 @@ impl HistoryMessage {
             Some(Content::Stored(stored)) => return Ok(EncodedPayload::from_key(&stored.key)),
             None => {}
         }
-        let record = EncodedPayload::from_json(serde_json::to_string(&*self.0.typed())?.into());
+        let json = match self.0.seed.swap(None) {
+            Some(seed) => Arc::unwrap_or_clone(seed),
+            None => serde_json::to_string(&*self.0.typed())?.into(),
+        };
+        let record = EncodedPayload::from_json(json);
         let previous = self
             .0
             .content
@@ -1328,6 +1335,22 @@ impl HistoryMessage {
             self.0.marks.fetch_or(words, Ordering::AcqRel);
         }
         self
+    }
+}
+
+impl HistoryMessage {
+    pub(super) fn folded(message: Message, record: Option<Arc<str>>) -> Self {
+        let Some(json) = record else {
+            return Self::from(message);
+        };
+        assert!(
+            json.starts_with('{'),
+            "a restored message record is an object"
+        );
+        let typed = Arc::new(message);
+        let entry = Entry::new(&typed, Some(Arc::clone(&typed)), None);
+        entry.seed.store(Some(Arc::new(json)));
+        Self(Arc::new(entry), wire_id())
     }
 }
 
