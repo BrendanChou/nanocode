@@ -3356,11 +3356,13 @@ fn has_result_companions(message: &Message) -> bool {
 }
 
 fn separated_result_companions(message: &HistoryMessage) -> HistoryMessage {
-    let mut message = message.clone();
     if message.has_companions(has_result_companions) {
+        let mut message = message.clone();
         separate_result_companions(std::slice::from_mut(&mut *message.make_mut()));
+        message
+    } else {
+        message.clone()
     }
-    message
 }
 
 fn separate_result_companions(messages: &mut [Message]) {
