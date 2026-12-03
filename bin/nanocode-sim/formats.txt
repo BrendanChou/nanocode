@@ -20,7 +20,7 @@ finished_index read build-eebf5b4 0040991de3babc90f80b253a977b7de25c335ef69feef1
 paged_blobs read build-1510879 0040991de3babc90f80b253a977b7de25c335ef69feef1707f1712f928cbcd10
 response_parts unreleased 0040991de3babc90f80b253a977b7de25c335ef69feef1707f1712f928cbcd10
 model_out_refs unreleased 0040991de3babc90f80b253a977b7de25c335ef69feef1707f1712f928cbcd10
-index_runs read build-2296406 0040991de3babc90f80b253a977b7de25c335ef69feef1707f1712f928cbcd10
+index_runs read build-2296406 deployed 2026-12-02 0040991de3babc90f80b253a977b7de25c335ef69feef1707f1712f928cbcd10
 written_ahead unreleased 0040991de3babc90f80b253a977b7de25c335ef69feef1707f1712f928cbcd10
 fact_rows read build-35273e2 0040991de3babc90f80b253a977b7de25c335ef69feef1707f1712f928cbcd10
 durability_state 4 read build-de300ce
@@ -29,14 +29,14 @@ durability_state 7 read build-de300ce
 durability_state 8 read build-de300ce
 durability_state 9 read build-a0221eb
 durability_state 10 read build-b9cf33f deployed 2026-11-28
-durability_state 11 read build-4de86a6
+durability_state 11 read build-4de86a6 deployed 2026-12-02
 durability_state 12 unreleased
 row_tail 1 read build-b9cf33f deployed 2026-11-28
 row_tail 2 unreleased
 row_tail 3 unreleased
 claude_state 1 read build-db12e71 deployed 2026-11-28
 claude_state 2 read build-eebf5b4
-claude_state 3 read build-432b8bf
+claude_state 3 read build-432b8bf deployed 2026-12-02
 gatelog 1 unreleased
 gatelog_log 1 unreleased
 gatelog_shard 2 unreleased
@@ -56,9 +56,9 @@ default model_out_refs unwritten
 default index_runs unwritten
 default written_ahead unwritten
 default fact_rows unwritten
-default durability_state 10
+default durability_state 11
 default row_tail 1
-default claude_state 1
+default claude_state 3
 default session_checkpoint nanocode-session-checkpoint/1
 default jsonl_archive 2
 default antigravity_state antigravity.v2

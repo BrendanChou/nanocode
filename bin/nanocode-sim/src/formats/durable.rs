@@ -11,6 +11,7 @@ use serde_json::Value;
 
 const STATE_FORMAT: u8 = 4;
 const INDEX_STATE_FORMAT: u8 = 10;
+const STEER_INDEX_STATE_FORMAT: u8 = 11;
 const RECEIPT_PAGE: u64 = 16;
 const INDEX_BITS_PER_ID: u64 = 16;
 const BYTE_BITS: u64 = 8;
@@ -162,7 +163,7 @@ fn checked(checkpoint: &Checkpoint, revision: u64) -> Result<(), String> {
     let empty = sealed.count == 0;
     let format = checkpoint.format;
     if !(format == STATE_FORMAT && empty
-        || (STATE_FORMAT + 1..=INDEX_STATE_FORMAT).contains(&format))
+        || (STATE_FORMAT + 1..=STEER_INDEX_STATE_FORMAT).contains(&format))
     {
         return Err(format!("unsupported state format {format}"));
     }
@@ -173,7 +174,7 @@ fn checked(checkpoint: &Checkpoint, revision: u64) -> Result<(), String> {
     if sealed.through > revision
         || sealed.count > sealed.through
         || empty != sealed.levels.iter().all(Vec::is_empty)
-        || (format == INDEX_STATE_FORMAT && !empty) != sealed.index.is_some()
+        || (format >= INDEX_STATE_FORMAT && !empty) != sealed.index.is_some()
         || !indexed
     {
         return Err("sealed receipts do not match their head".to_owned());

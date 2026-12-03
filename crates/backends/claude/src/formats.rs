@@ -6,7 +6,7 @@ pub(crate) const CODE_CALL_PAGES: u8 = 2;
 
 pub(crate) const INDEXED_FOLD: u8 = 3;
 
-const DEFAULT_FORMAT: u8 = 1;
+const DEFAULT_FORMAT: u8 = INDEXED_FOLD;
 
 const RELEASES: [(u8, Option<&str>); 3] = [
     (1, Some("build-db12e71")),

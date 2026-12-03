@@ -33,7 +33,7 @@ const INDEX_FIRST_RELEASE: &str = "build-b9cf33f";
 
 const STEER_INDEX_FIRST_RELEASE: &str = "build-4de86a6";
 
-const DEFAULT_STATE_FORMAT: u8 = INDEX_STATE_FORMAT;
+const DEFAULT_STATE_FORMAT: u8 = STEER_INDEX_STATE_FORMAT;
 
 const STATE_RELEASES: [(u8, Option<&str>); 8] = [
     (STATE_FORMAT, Some(RECEIPT_FIRST_RELEASE)),
