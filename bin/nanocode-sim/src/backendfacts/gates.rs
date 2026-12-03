@@ -22,7 +22,7 @@ use nanocode_durability_core::{
     DurableFold, Fact, FactLog, Marker, Outcome, TurnStatus, commit_fact, fold_facts,
 };
 use nanocode_gatelog::{
-    AtRisk, Codec, MemoryGates, Meter, Reads, Session, Status, ThinkingRetention,
+    AtRisk, Codec, GateStore, MemoryGates, Meter, Reads, Session, Status, ThinkingRetention,
 };
 use nanocode_gates::{
     Extract, GateConfig, GateFacts, GateStateStore, Policy, Tools, Window, Workspace,
@@ -477,11 +477,25 @@ struct Refolded {
 
 async fn refolded(gates: &MemoryGates, shared: Arc<Shared>) -> Result<Refolded, String> {
     let copy = Arc::new(gates.copied());
+    let session = Session::new(SESSION);
+    let stored = async || {
+        copy.tip(&session)
+            .await
+            .map(|tip| (tip, copy.meter()))
+            .map_err(|error| format!("read the gate log's tip: {error}"))
+    };
+    let before = stored().await?;
     let facts = GateFacts::new(config(Arc::clone(&copy), shared));
     let log = facts.log(SESSION);
     let folded = fold_facts::<ClaudeFold>(&*log)
         .await
         .map_err(|error| format!("refold the gate log: {error}"))?;
+    let after = stored().await?;
+    if after != before {
+        return Err(format!(
+            "claude_gates_read_writes: refolding the gate log moved the store from {before:?} to {after:?}"
+        ));
+    }
     let request = if folded.seq() == 0 {
         None
     } else {

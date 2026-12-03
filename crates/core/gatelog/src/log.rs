@@ -394,6 +394,21 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         session: &Session,
         sink: &mut dyn LiveSink,
     ) -> Result<Head, StoreError> {
+        let read = self.live_log_once(session, sink).await;
+        if !matches!(read, Err(StoreError::NotCommitted(_))) {
+            return read;
+        }
+        match self.migrate_session(session).await {
+            Ok(Some(_)) => self.live_log_once(session, sink).await,
+            Ok(None) | Err(_) => read,
+        }
+    }
+
+    async fn live_log_once(
+        &self,
+        session: &Session,
+        sink: &mut dyn LiveSink,
+    ) -> Result<Head, StoreError> {
         let mut live = LiveRows::new(self.log_rows()?, sink);
         let mut gates = |_: usize, columns: &[Option<&[u8]>]| live.row(columns);
         self.log_query(

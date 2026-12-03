@@ -38,10 +38,11 @@ pub enum Mutation {
     ResumableReread,
     MigrateUnfinishedDropped,
     MigrateUnfinishedSettled,
+    ClaimUnchecked,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 32] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -73,6 +74,7 @@ impl Mutation {
         Self::ResumableReread,
         Self::MigrateUnfinishedDropped,
         Self::MigrateUnfinishedSettled,
+        Self::ClaimUnchecked,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -108,6 +110,7 @@ impl Mutation {
             Self::ResumableReread => "gates_resumable_reread",
             Self::MigrateUnfinishedDropped => "migrate_unfinished_dropped",
             Self::MigrateUnfinishedSettled => "migrate_unfinished_settled",
+            Self::ClaimUnchecked => "gates_claim_unchecked",
         }
     }
 }

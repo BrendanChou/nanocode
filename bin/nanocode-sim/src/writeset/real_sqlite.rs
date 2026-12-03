@@ -22,13 +22,15 @@ pub enum Mutation {
     FenceUnchecked,
     UncertainRetried,
     LiveErrorMasked,
+    ClaimUnchecked,
 }
 
-pub const ALL: [Mutation; 4] = [
+pub const ALL: [Mutation; 5] = [
     Mutation::DuplicateCommitted,
     Mutation::FenceUnchecked,
     Mutation::UncertainRetried,
     Mutation::LiveErrorMasked,
+    Mutation::ClaimUnchecked,
 ];
 
 pub const COVERAGE: &[&str] = &[
@@ -59,7 +61,7 @@ pub const COVERAGE: &[&str] = &[
 impl Mutation {
     pub const fn name(self) -> &'static str {
         match self {
-            Self::LiveErrorMasked => self.gates_mutation().name(),
+            Self::LiveErrorMasked | Self::ClaimUnchecked => self.gates_mutation().name(),
             _ => self.crate_mutation().name(),
         }
     }
@@ -67,7 +69,7 @@ impl Mutation {
     pub const fn target(self) -> Invariant {
         match self {
             Self::DuplicateCommitted | Self::LiveErrorMasked => Invariant::D1,
-            Self::FenceUnchecked => Invariant::D4,
+            Self::FenceUnchecked | Self::ClaimUnchecked => Invariant::D4,
             Self::UncertainRetried => Invariant::D3,
         }
     }
@@ -77,13 +79,14 @@ impl Mutation {
             Self::DuplicateCommitted => gatelog::sim::Mutation::SqliteDuplicateCommitted,
             Self::FenceUnchecked => gatelog::sim::Mutation::SqliteFenceUnchecked,
             Self::UncertainRetried => gatelog::sim::Mutation::SqliteUncertainRetried,
-            Self::LiveErrorMasked => gatelog::sim::Mutation::None,
+            Self::LiveErrorMasked | Self::ClaimUnchecked => gatelog::sim::Mutation::None,
         }
     }
 
     const fn gates_mutation(self) -> nanocode_gates::sim::Mutation {
         match self {
             Self::LiveErrorMasked => nanocode_gates::sim::Mutation::LiveErrorMasked,
+            Self::ClaimUnchecked => nanocode_gates::sim::Mutation::ClaimUnchecked,
             _ => nanocode_gates::sim::Mutation::None,
         }
     }
@@ -360,6 +363,14 @@ impl Statement {
         )
     }
 
+    const fn writes(self) -> bool {
+        self.writes_rows()
+            || matches!(
+                self,
+                Self::WriteFormat | Self::Enrol | Self::MoveRootSole | Self::MoveRoot
+            )
+    }
+
     const fn writes_rows(self) -> bool {
         matches!(
             self,
@@ -598,6 +609,7 @@ struct State {
     key: u64,
     points: BTreeSet<&'static str>,
     oversized: Vec<String>,
+    written: u64,
 }
 
 impl State {
@@ -722,6 +734,10 @@ impl State {
             }
         }
         self.tables = staged;
+        self.written += statements
+            .iter()
+            .filter(|(sql, _)| Statement::of(sql).writes())
+            .count() as u64;
         if fault == Some(Fault::After) {
             return uncertain(self, StoreError::Backend(REPLY_LOST.to_owned()));
         }
@@ -1100,6 +1116,13 @@ impl Sim<'_> {
                 );
             }
         }
+        let enrolled = i64::from_ne_bytes(key.to_ne_bytes());
+        let unclaimed = self
+            .db
+            .with(|state| !state.tables.roots.contains_key(&enrolled));
+        if rows.is_empty() && unclaimed {
+            return;
+        }
         let store = Arc::clone(&self.writer(w).store);
         let session = self.session.clone();
         let mut live = Collect(Vec::new(), None);
@@ -1467,6 +1490,54 @@ impl Sim<'_> {
     }
 }
 
+fn claims(run: &mut Run, layout: Layout, binary: bool, limit: Option<u64>) {
+    let label = "write_set_sqlite_claims";
+    let db = Arc::new(SimDb {
+        state: Slot::new(Some(State {
+            tables: Tables::default(),
+            traces: Vec::new(),
+            rng: Rng::derive(run.seed, label),
+            binary,
+            limit,
+            key: gatelog::Session::new(label).key(),
+            points: BTreeSet::new(),
+            oversized: Vec::new(),
+            written: 0,
+        })),
+    });
+    let open = || -> Arc<dyn GateStore> {
+        let id = db.with(|state| {
+            state.traces.push(Trace::default());
+            state.traces.len() - 1
+        });
+        let host = Conn {
+            db: Arc::clone(&db),
+            id,
+        };
+        let sql: Arc<dyn Sql> = if binary {
+            Arc::new(BinaryConn(host))
+        } else {
+            Arc::new(host)
+        };
+        let gates = match layout {
+            Layout::Fenced => block_on(gatelog::SqlGates::open(sql, 0)),
+            Layout::Sole => block_on(gatelog::SqlGates::sole(sql)),
+        };
+        Arc::new(gates.expect("the sim SQLite takes the gate log schema"))
+    };
+    super::claims::check(run, label, &open, &|| db.with(|state| state.written));
+    let memory = Arc::new(gatelog::MemoryGates::new());
+    super::claims::check(
+        run,
+        "write_set_memory_claims",
+        &|| Arc::clone(&memory) as Arc<dyn GateStore>,
+        &|| {
+            let meter = memory.meter();
+            meter.appends + meter.chunk_rows + meter.templates
+        },
+    );
+}
+
 pub fn drive(run: &mut Run, _workload: &Workload) {
     let picked = ALL
         .into_iter()
@@ -1496,6 +1567,7 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
             key: session.key(),
             points: BTreeSet::new(),
             oversized: Vec::new(),
+            written: 0,
         })),
     });
     run.cover(match layout {
@@ -1509,6 +1581,7 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     });
     gatelog::sim::mutate(mutation);
     nanocode_gates::sim::mutate(gates);
+    claims(run, layout, binary, limit);
     let mut sim = Sim {
         run,
         db: Arc::clone(&db),

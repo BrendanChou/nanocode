@@ -4,7 +4,7 @@ use std::sync::Arc;
 use nanocode_durability_core::StoreError;
 use nanocode_gatelog::{
     Accepted, Block, Call, ChunkKey, ChunkSink, ClientId, Codec, Committed, Content, Encoded,
-    Entry, GateError, GateStore, Hash, Head, InputClass, Key, Kind, LiveContext, LiveError, Opened,
+    Entry, GateError, GateStore, Hash, Head, InputClass, Key, Kind, LiveContext, LiveError,
     Outcome, Resolution, Resume, Session, Status, ValueKind, Writer, WriterError, resolve,
 };
 use nanocode_workspace_fs::Digest;
@@ -80,6 +80,7 @@ pub enum Batch {
 }
 
 enum Lane {
+    Reading(Writer),
     Writing(Writer),
     Fenced(Head),
 }
@@ -111,23 +112,32 @@ impl GateSession {
         policy: Policy,
     ) -> Result<Self, GatesError> {
         let mut resume = Resume::new(session.key());
-        let Opened { claimed, stored } = store.open(&session, &mut resume).await?;
-        let prefetched = resume.take_templates();
-        let prefetched_chunks = resume.take_chunks();
-        let stored = match stored {
+        let stored = match store.live(&session, &mut resume).await {
             Ok(head) => head,
             Err(error) => {
+                let tip = store.tip(&session).await;
+                if let Ok(None) = tip {
+                    let live = LiveContext::new(Head::default());
+                    return Ok(Self::over(
+                        store,
+                        session,
+                        policy,
+                        live,
+                        Vec::new(),
+                        Vec::new(),
+                    ));
+                }
                 if crate::sim::mutated(crate::sim::Mutation::LiveErrorMasked)
-                    && let Err(live) = resume.finish(claimed)
+                    && let Ok(Some(tip)) = tip
+                    && let Err(live) = resume.finish(tip.head)
                 {
                     return Err(GatesError::Live(live));
                 }
                 return Err(GatesError::Store(error));
             }
         };
-        if stored.epoch != claimed.epoch {
-            return Err(GatesError::Fenced(stored));
-        }
+        let prefetched = resume.take_templates();
+        let prefetched_chunks = resume.take_chunks();
         let live = if stored.last == 0 {
             LiveContext::new(stored)
         } else {
@@ -148,39 +158,17 @@ impl GateSession {
         session: Session,
         policy: Policy,
     ) -> Result<Self, GatesError> {
-        let mut resume = Resume::new(session.key());
-        let stored = store.live(&session, &mut resume).await?;
-        let prefetched = resume.take_templates();
-        let prefetched_chunks = resume.take_chunks();
-        let live = if stored.last == 0 {
-            LiveContext::new(stored)
-        } else {
-            resume.finish(stored)?
-        };
-        Ok(Self::over(
-            store,
-            session,
-            policy,
-            live,
-            prefetched,
-            prefetched_chunks,
-        ))
+        Self::open(store, session, policy).await
     }
 
     pub async fn open_resumed(
         store: Arc<dyn GateStore>,
         session: Session,
         policy: Policy,
-        mut live: LiveContext,
+        live: LiveContext,
         prefetched: Vec<(Hash, Vec<u8>)>,
         prefetched_chunks: Vec<(ChunkKey, Vec<u8>)>,
     ) -> Result<Self, GatesError> {
-        let claimed = store.claim(&session).await?;
-        let read = live.head();
-        if claimed.epoch < read.epoch || claimed.last != read.last || claimed.root != read.root {
-            return Err(GatesError::Fenced(claimed));
-        }
-        live.claimed(claimed);
         Ok(Self::over(
             store,
             session,
@@ -205,7 +193,7 @@ impl GateSession {
             store,
             session,
             policy,
-            lane: Lane::Writing(writer),
+            lane: Lane::Reading(writer),
             facts: crate::facts::FactState::default(),
             log: crate::facts::FactSeq::default(),
             workspace: None,
@@ -262,7 +250,7 @@ impl GateSession {
 
     pub fn into_resumed(self) -> (LiveContext, Vec<(Hash, Vec<u8>)>, Vec<(ChunkKey, Vec<u8>)>) {
         let live = match self.lane {
-            Lane::Writing(writer) => {
+            Lane::Reading(writer) | Lane::Writing(writer) => {
                 let (session, live) = writer.into_parts();
                 drop(session);
                 live
@@ -280,21 +268,21 @@ impl GateSession {
     #[must_use]
     pub const fn fenced(&self) -> Option<Head> {
         match self.lane {
-            Lane::Writing(_) => None,
+            Lane::Reading(_) | Lane::Writing(_) => None,
             Lane::Fenced(head) => Some(head),
         }
     }
 
     pub const fn writer(&self) -> Result<&Writer, GatesError> {
         match &self.lane {
-            Lane::Writing(writer) => Ok(writer),
+            Lane::Reading(writer) | Lane::Writing(writer) => Ok(writer),
             Lane::Fenced(head) => Err(GatesError::Fenced(*head)),
         }
     }
 
     pub(crate) const fn writing(&mut self) -> Result<&mut Writer, GatesError> {
         match &mut self.lane {
-            Lane::Writing(writer) => Ok(writer),
+            Lane::Reading(writer) | Lane::Writing(writer) => Ok(writer),
             Lane::Fenced(head) => Err(GatesError::Fenced(*head)),
         }
     }
@@ -517,7 +505,39 @@ impl GateSession {
         Ok(())
     }
 
+    async fn claim(&mut self) -> Result<(), GatesError> {
+        let read = match &self.lane {
+            Lane::Reading(writer) => writer.live().head(),
+            Lane::Writing(_) => return Ok(()),
+            Lane::Fenced(head) => return Err(GatesError::Fenced(*head)),
+        };
+        let claimed = self.store.claim(&self.session).await?;
+        if (claimed.last != read.last || claimed.root != read.root)
+            && !crate::sim::mutated(crate::sim::Mutation::ClaimUnchecked)
+        {
+            self.lane = Lane::Fenced(claimed);
+            return Err(GatesError::Fenced(claimed));
+        }
+        let claimed = Head {
+            deferred_base: read.deferred_base,
+            ..claimed
+        };
+        let (lane, claiming) = match std::mem::replace(&mut self.lane, Lane::Fenced(claimed)) {
+            Lane::Reading(mut writer) => match writer.claimed(claimed) {
+                Ok(()) => (Lane::Writing(writer), Ok(())),
+                Err(error) => (Lane::Reading(writer), Err(error)),
+            },
+            other => (other, Ok(())),
+        };
+        self.lane = lane;
+        claiming?;
+        assert!(matches!(self.lane, Lane::Writing(_)));
+        assert_eq!(self.writer()?.live().head(), claimed);
+        Ok(())
+    }
+
     pub async fn flush(&mut self) -> Result<Committed, GatesError> {
+        self.claim().await?;
         let writer = self.writer()?;
         let gate: Encoded = writer
             .sending()

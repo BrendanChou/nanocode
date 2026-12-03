@@ -99,6 +99,7 @@ struct Open<M> {
     templates: BTreeMap<Hash, Vec<u8>>,
     appended: bool,
     failed: Option<StoreError>,
+    owned: bool,
 }
 
 pub struct Loaded {
@@ -688,7 +689,7 @@ impl<F: Folder> GateFiles<F> {
                 .lock(SHARED_RECORDS)
                 .map_err(|error| failed("lock the session records", &error))?;
         } else {
-            self.load(session)?;
+            self.load(session, true)?;
         }
         let key = session.key();
         let bytes = encode_record(session.id(), body)?;
@@ -720,8 +721,11 @@ impl<F: Folder> GateFiles<F> {
             "a staged session closes after its flush"
         );
         if let Some(open) = self.sessions.remove(&session.key()) {
+            let owned = open.owned;
             Self::trim(open);
-            self.folder.unlock(&file_name(session.key(), LOCK));
+            if owned {
+                self.folder.unlock(&file_name(session.key(), LOCK));
+            }
         }
     }
 
@@ -733,9 +737,12 @@ impl<F: Folder> GateFiles<F> {
         let keys: Vec<u64> = self.sessions.keys().copied().collect();
         for key in keys {
             if let Some(open) = self.sessions.remove(&key) {
+                let owned = open.owned;
                 Self::trim(open);
+                if owned {
+                    self.folder.unlock(&file_name(key, LOCK));
+                }
             }
-            self.folder.unlock(&file_name(key, LOCK));
         }
     }
 
@@ -748,7 +755,7 @@ impl<F: Folder> GateFiles<F> {
         }
     }
 
-    fn load(&mut self, session: &Session) -> Result<Option<Vec<u8>>, StoreError> {
+    fn load(&mut self, session: &Session, own: bool) -> Result<Option<Vec<u8>>, StoreError> {
         let key = session.key();
         if let Some(open) = self.sessions.get(&key) {
             if open.id != session.id() {
@@ -757,12 +764,19 @@ impl<F: Folder> GateFiles<F> {
             if let Some(error) = &open.failed {
                 return Err(error.clone());
             }
-            return Ok(None);
+            if open.owned {
+                return Ok(None);
+            }
+            assert!(!self.is_staged(session), "only an owned session stages");
+            self.sessions.remove(&key);
+        }
+        if !own {
+            return self.read_new(session, false).map(Some);
         }
         self.folder
             .lock(&file_name(key, LOCK))
             .map_err(|error| failed("lock", &error))?;
-        match self.read_new(session) {
+        match self.read_new(session, true) {
             Ok(buffer) => Ok(Some(buffer)),
             Err(error) => {
                 self.folder.unlock(&file_name(key, LOCK));
@@ -771,7 +785,7 @@ impl<F: Folder> GateFiles<F> {
         }
     }
 
-    fn read_new(&mut self, session: &Session) -> Result<Vec<u8>, StoreError> {
+    fn read_new(&mut self, session: &Session, own: bool) -> Result<Vec<u8>, StoreError> {
         let key = session.key();
         let empty = Open {
             id: session.id().to_owned(),
@@ -787,6 +801,7 @@ impl<F: Folder> GateFiles<F> {
             templates: BTreeMap::new(),
             appended: false,
             failed: None,
+            owned: own,
         };
         let file = self
             .folder
@@ -807,7 +822,9 @@ impl<F: Folder> GateFiles<F> {
         } else {
             scanned.valid
         };
-        if valid < len {
+        if !own {
+            buffer.truncate(usize_of(valid)?);
+        } else if valid < len {
             self.meter.torn += 1;
             self.meter.syncs += 1;
             file.truncate(valid)
@@ -823,10 +840,12 @@ impl<F: Folder> GateFiles<F> {
             self.sessions.insert(key, empty);
             return Ok(Vec::new());
         }
-        self.meter.folder_syncs += 1;
-        self.folder
-            .sync()
-            .map_err(|error| failed("sync the folder of a reopened file", &error))?;
+        if own {
+            self.meter.folder_syncs += 1;
+            self.folder
+                .sync()
+                .map_err(|error| failed("sync the folder of a reopened file", &error))?;
+        }
         self.sessions.insert(
             key,
             Open {
@@ -861,7 +880,7 @@ impl<F: Folder> GateFiles<F> {
     }
 
     pub fn claim(&mut self, session: &Session) -> Result<Head, StoreError> {
-        self.load(session)?;
+        self.load(session, true)?;
         let open = self.open_mut(session)?;
         open.tip.head.epoch += 1;
         assert!(open.tip.head.epoch > 0);
@@ -878,7 +897,7 @@ impl<F: Folder> GateFiles<F> {
                 return Ok(None);
             }
         }
-        self.load(session)?;
+        self.load(session, false)?;
         let open = self.open_mut(session)?;
         if open.file.is_none() && open.tip.head.epoch == 0 {
             return Ok(None);
@@ -890,7 +909,7 @@ impl<F: Folder> GateFiles<F> {
         &mut self,
         session: &Session,
     ) -> Result<(Head, Result<Loaded, StoreError>), StoreError> {
-        let buffer = self.load(session)?;
+        let buffer = self.load(session, true)?;
         let claimed = {
             let open = self.open_mut(session)?;
             open.tip.head.epoch += 1;
@@ -905,21 +924,15 @@ impl<F: Folder> GateFiles<F> {
 
     pub fn live(&mut self, session: &Session) -> Result<Loaded, StoreError> {
         let key = session.key();
-        if !self.sessions.contains_key(&key) {
+        if sim::mutated(Mutation::FileSnapshotRefused) && !self.sessions.contains_key(&key) {
             let lock = file_name(key, LOCK);
-            match self.folder.lock(&lock) {
-                Ok(()) => self.folder.unlock(&lock),
-                Err(error)
-                    if error.kind() == io::ErrorKind::WouldBlock
-                        && !sim::mutated(Mutation::FileSnapshotRefused) =>
-                {
-                    return self.snapshot(session);
-                }
-                Err(error) => return Err(failed("lock", &error)),
-            }
-            if let Some(buffer) = self.load(session)? {
-                return self.loaded(session, buffer, 0);
-            }
+            self.folder
+                .lock(&lock)
+                .map_err(|error| failed("lock", &error))?;
+            self.folder.unlock(&lock);
+        }
+        if let Some(buffer) = self.load(session, false)? {
+            return self.loaded(session, buffer, 0);
         }
         let open = self.open_mut(session)?;
         let Some(from) = open.gates.first().map(|first| first.frame.start) else {
@@ -956,42 +969,6 @@ impl<F: Folder> GateFiles<F> {
             open.tip.head,
             buffer,
             base,
-        )
-    }
-
-    fn snapshot(&mut self, session: &Session) -> Result<Loaded, StoreError> {
-        let key = session.key();
-        let file = self
-            .folder
-            .open(&file_name(key, DATA))
-            .map_err(|error| failed("open a held session read-only", &error))?;
-        let Some(file) = file else {
-            return Ok(Loaded {
-                head: Head::default(),
-                buffer: Vec::new(),
-                templates: Vec::new(),
-                chunks: Vec::new(),
-                gates: Vec::new(),
-            });
-        };
-        let len = file
-            .size()
-            .map_err(|error| failed("length of a held session", &error))?;
-        let mut buffer = vec![0; usize_of(len)?];
-        file.read_at(0, &mut buffer)
-            .map_err(|error| failed("read a held session", &error))?;
-        self.meter.read += len;
-        let scanned = scan(&buffer, session)?;
-        buffer.truncate(usize_of(scanned.valid)?);
-        loaded_from(
-            key,
-            (&scanned.gates, &scanned.chunks, &scanned.templates),
-            Head {
-                epoch: scanned.epoch,
-                ..scanned.tip.head
-            },
-            buffer,
-            0,
         )
     }
 
@@ -1082,7 +1059,7 @@ impl<F: Folder> GateFiles<F> {
             !self.is_staged(session),
             "a session stages one gate per flush"
         );
-        self.load(session).map_err(GateError::Backend)?;
+        self.load(session, true).map_err(GateError::Backend)?;
         let key = session.key();
         let uploaded = self.uploads(key, templates, uploads)?;
         let open = self.open_mut(session).map_err(GateError::Backend)?;

@@ -460,6 +460,7 @@ struct CrashGates {
     starts: nanocode_sync::Atom<Vec<(u64, u64)>>,
     ops: nanocode_sync::Atom<Vec<(u64, u64)>>,
     claims: nanocode_sync::Atom<Vec<(u64, u64)>>,
+    opened: nanocode_sync::Atom<Vec<u64>>,
     root_last: AtomicU64,
     dead: std::sync::atomic::AtomicBool,
     ledgers: Vec<u64>,
@@ -553,6 +554,7 @@ impl GateStore for CrashGates {
         session: &'a Session,
         sink: &'a mut dyn LiveSink,
     ) -> StoreFuture<'a, Result<Head, StoreError>> {
+        self.opened.update(|opened| opened.push(session.key()));
         self.inner.live(session, sink)
     }
 
@@ -1300,6 +1302,7 @@ fn ledger_store(memory: &Arc<MemoryGates>, crash: Crash, ledgers: Vec<u64>) -> A
         starts: nanocode_sync::Atom::default(),
         ops: nanocode_sync::Atom::default(),
         claims: nanocode_sync::Atom::default(),
+        opened: nanocode_sync::Atom::default(),
         root_last: AtomicU64::new(0),
         dead: std::sync::atomic::AtomicBool::new(false),
         ledgers,
@@ -1318,7 +1321,8 @@ async fn reopened<'a>(
     memory: &Arc<MemoryGates>,
     plan: &'a Plan,
 ) -> Result<(Tree, BTreeSet<&'static str>, World), String> {
-    let facts = gate_facts(store(memory, Crash::Never));
+    let gates = store(memory, Crash::Never);
+    let facts = gate_facts(Arc::clone(&gates));
     let mut headless = Vec::new();
     for agent in &plan.agents {
         if memory
@@ -1338,14 +1342,16 @@ async fn reopened<'a>(
     )
     .await
     .map_err(|error| format!("rebuild the task tree: {error}"))?;
+    let opened = gates.opened.read(Clone::clone);
     let mut headed = Vec::new();
     for state in headless {
-        if memory
+        let key = Session::new(state.as_str()).key();
+        let wrote = memory
             .tip(&Session::new(state.as_str()))
             .await
             .map_err(|error| error.to_string())?
-            .is_some()
-        {
+            .is_some();
+        if wrote || opened.contains(&key) {
             headed.push(state);
         }
     }
@@ -1466,7 +1472,7 @@ fn judge(
         run.fail(
             Invariant::D6,
             format!(
-                "subagents: rebuilding the task tree wrote a head for {} child sessions that held no gate",
+                "subagents: rebuilding the task tree opened or wrote a head for {} child sessions that held no gate",
                 world.headed.len()
             ),
         );

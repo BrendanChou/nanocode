@@ -9,6 +9,7 @@ use crate::rng::{FNV_OFFSET, Rng, fnv};
 pub use real_migrate::child_main as migrate_child;
 pub use real_native::child_main as native_child;
 
+mod claims;
 mod current;
 mod disk;
 mod meter;
@@ -299,7 +300,7 @@ impl Subject {
             ],
             Self::Runtime => &[real_runtime::COVERAGE],
             Self::Sessions => &[real_sessions::COVERAGE],
-            Self::Sqlite => &[real_sqlite::COVERAGE],
+            Self::Sqlite => &[real_sqlite::COVERAGE, claims::COVERAGE],
             Self::File => &[real_file::COVERAGE],
             Self::Subagents => &[real_subagents::COVERAGE],
             Self::RuntimeDeferred => &[real_deferred::COVERAGE],

@@ -674,6 +674,30 @@ impl Writer {
             .gate)
     }
 
+    pub fn claimed(&mut self, head: Head) -> Result<(), WriterError> {
+        if let Some(sending) = &mut self.sending {
+            let header = Header {
+                epoch: head.epoch,
+                seq: head.next(),
+                ..sending.gate.header.clone()
+            };
+            if header != sending.gate.header {
+                let decoded = decode(self.session.key(), &sending.gate.bytes)?;
+                sending.gate = encode(
+                    self.session.key(),
+                    header,
+                    &decoded.entries,
+                    sending.gate.chunks.clone(),
+                    self.codec,
+                )?;
+            }
+            assert_eq!(sending.gate.header.epoch, head.epoch);
+            assert_eq!(sending.gate.header.seq, head.next());
+        }
+        self.live.claimed(head);
+        Ok(())
+    }
+
     pub fn committed(&mut self, head: Head) -> Result<Committed, WriterError> {
         let Some(Sending {
             gate,

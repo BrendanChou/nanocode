@@ -65,6 +65,7 @@ pub const COVERAGE: &[&str] = &[
     "file_rival_refused",
     "file_rival_records",
     "file_rival_snapshot",
+    "file_read_only_open",
     "file_reopened",
     "file_reconciled",
     "file_resumed_same",
@@ -1265,11 +1266,19 @@ impl Sim<'_> {
             if attempt == 0 && self.rng.below(OPEN_ODDS) == 0 {
                 self.arm(LOAD_OPS);
             }
+            let before = self.view();
             let opened = block_on(GateSession::open(
                 Arc::clone(&self.store) as Arc<dyn GateStore>,
                 self.session.clone(),
                 POLICY,
             ));
+            self.read_only(&before, "a session's read-only open");
+            let opened = match opened {
+                Ok(session) => block_on(self.store.claim(&self.session))
+                    .map(|_| session)
+                    .map_err(GatesError::Store),
+                Err(error) => Err(error),
+            };
             self.disk.with(|disk| disk.armed.clear());
             match opened {
                 Ok(session) => {
@@ -1728,7 +1737,7 @@ impl Sim<'_> {
             self.session.clone(),
             POLICY,
         ));
-        if head.last != tip.head.last || counted.gates != live || reopened.is_ok() {
+        if head.last != tip.head.last || counted.gates != live || reopened.is_err() {
             self.run.fail(
                 Invariant::D4,
                 format!(
@@ -1794,37 +1803,72 @@ impl Sim<'_> {
         }
     }
 
-    fn rival(&mut self) {
+    fn view(&self) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
         let name = self.name.clone();
-        let view = |disk: &Disk| (disk.current(&name), disk.durable(&name));
-        let (process, before) = self.disk.with(|disk| (disk.spawn(), view(disk)));
+        self.disk
+            .with(|disk| (disk.current(&name), disk.durable(&name)))
+    }
+
+    fn read_only(&mut self, before: &(Option<Vec<u8>>, Option<Vec<u8>>), what: &str) {
+        self.run.checked(Invariant::D6);
+        if self.view() == *before {
+            self.run.cover("file_read_only_open");
+            return;
+        }
+        self.run
+            .fail(Invariant::D6, format!("{what} changed the data file"));
+    }
+
+    fn rival(&mut self) {
+        let before = self.view();
+        let process = self.disk.with(Disk::spawn);
         let store = traced(&self.disk, process, &self.name);
         let opened = block_on(GateSession::open(
             Arc::clone(&store) as Arc<dyn GateStore>,
             self.session.clone(),
             POLICY,
         ));
+        self.read_only(&before, "a second process's read-only open");
         self.rival_records(&store);
         self.rival_snapshot(&store);
-        let after = self.disk.with(|disk| {
-            let after = view(disk);
-            disk.retire(process);
-            after
-        });
+        let written = match opened {
+            Ok(mut session) => {
+                let id = [0xfe; gatelog::ID_BYTES];
+                session
+                    .input(InputClass::Prompt, id, b"a rival turn")
+                    .map_err(|error| error.to_string())
+                    .map(|_| {
+                        block_on(async {
+                            let answer = vec![Block::Text("a rival answer".to_owned())];
+                            session.output(0, answer, 0, true).await?;
+                            session.reply(Outcome::Completed).await
+                        })
+                    })
+            }
+            Err(error) => Err(error.to_string()),
+        };
+        let after = self.view();
+        self.disk.with(|disk| disk.retire(process));
         self.run.checked(Invariant::D4);
-        match opened {
-            Err(GatesError::Store(_)) if after == before => self.run.cover("file_rival_refused"),
-            Err(GatesError::Store(_)) => self.run.fail(
+        match written {
+            Ok(Err(GatesError::Store(_))) if after == before => {
+                self.run.cover("file_rival_refused");
+            }
+            Ok(Err(GatesError::Store(_))) => self.run.fail(
                 Invariant::D4,
                 "a refused second process changed the data file".to_owned(),
             ),
-            Ok(_) => self.run.fail(
+            Ok(Ok(_)) => self.run.fail(
                 Invariant::D4,
-                "a second process opened a session another process holds".to_owned(),
+                "a second process wrote a session another process holds".to_owned(),
+            ),
+            Ok(Err(error)) => self.run.fail(
+                Invariant::D4,
+                format!("a second process failed with {error} instead of the lock"),
             ),
             Err(error) => self.run.fail(
                 Invariant::D4,
-                format!("a second process failed with {error} instead of the lock"),
+                format!("a second process could not read the session: {error}"),
             ),
         }
     }
