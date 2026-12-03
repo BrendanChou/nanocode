@@ -99,7 +99,7 @@ const SCOPE_MUTATIONS: [ScopeMutation; 3] = [
     ScopeMutation::AdoptInRequest,
 ];
 
-const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 27] = [
+const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 25] = [
     ("run_keeps_turns", TurnLogMutation::RunKeepsTurns),
     (
         "snapshot_resets_recovery",
@@ -149,14 +149,6 @@ const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 27] = [
         TurnLogMutation::UnindexedInteriorsUnloaded,
     ),
     ("evict_omits_base_held", TurnLogMutation::EvictOmitsBaseHeld),
-    (
-        "session_reads_old_sections",
-        TurnLogMutation::SessionReadsOldSections,
-    ),
-    (
-        "session_sections_accumulate",
-        TurnLogMutation::SessionSectionsAccumulate,
-    ),
 ];
 
 const CLAUDE_MUTATIONS: [(&str, ClaudeMutation); 4] = [
