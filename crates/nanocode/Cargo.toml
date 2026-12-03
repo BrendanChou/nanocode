@@ -62,7 +62,7 @@ default = ["code-mode", "local-cells", "cua"]
 code-mode = ["dep:nanocode-code-mode"]
 # Computer use: re-exports nanocode-computer and lets agents use it.
 cua = ["dep:nanocode-computer", "nanocode-agent-host/cua"]
-local-cells = ["nanocode-code-mode?/local-cells"]
+local-cells = ["code-mode", "nanocode-code-mode/local-cells"]
 
 [lints]
 workspace = true
