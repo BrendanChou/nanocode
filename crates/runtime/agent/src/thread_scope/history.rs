@@ -5,7 +5,7 @@ use nanocode_turnlog::{Event, LogHost, Record};
 use super::{
     adopt,
     finished::{Key, Moved, PAGE_KEY, Page, Span},
-    state::{Probe, Probing, ThreadState},
+    state::{Legacy, Probe, Probing, ThreadState},
 };
 use crate::durability::{BlobKey, StoreError, facts::StoredFact};
 
@@ -197,9 +197,10 @@ pub(crate) async fn holds(
     host: &Arc<dyn LogHost>,
     scope: &str,
     moved: &Moved,
+    legacy: Option<Legacy>,
     id: &str,
 ) -> Result<bool, StoreError> {
-    let Some(probing) = moved.probing(id, None) else {
+    let Some(probing) = moved.probing(id, legacy) else {
         return Ok(false);
     };
     let Some(paged) = &probing.paged else {

@@ -546,7 +546,7 @@ async fn moved_turns(
         return Ok(moved);
     };
     for turn in view.turns.iter().filter(|turn| unknown(known, turn)) {
-        if history::holds(log, scope, held, &turn.id).await? {
+        if history::holds(log, scope, held, checkpointed.legacy, &turn.id).await? {
             moved.insert(turn.id.clone());
         }
     }
