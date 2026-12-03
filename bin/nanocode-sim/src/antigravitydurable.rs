@@ -742,15 +742,20 @@ fn harness(sender: Arc<dyn nanocode_http::layer::Sender>, direct: bool) -> Antig
 fn runtime(
     sender: Arc<dyn nanocode_http::layer::Sender>,
     store: SessionStore,
+    facts: Option<Arc<GateFacts>>,
     tools: Tools,
     direct: bool,
 ) -> Result<Nanocode, String> {
-    Nanocode::builder()
+    let builder = Nanocode::builder()
         .tools(tools)
         .runner_management(false)
         .thinking(Thinking::Low)
-        .workspace(std::env::temp_dir())
-        .durability(store)
+        .workspace(std::env::temp_dir());
+    let builder = match facts {
+        Some(facts) => builder.gates(facts),
+        None => builder.durability(store),
+    };
+    builder
         .google(harness(sender, direct))
         .for_backend::<Gemini>()
         .model(MODEL)
@@ -850,11 +855,12 @@ impl Media {
     async fn open(
         &self,
         store: Store,
-    ) -> Result<SessionStore, String> {
+    ) -> Result<(SessionStore, Option<Arc<GateFacts>>), String> {
         match store {
             Store::Kv => {
-                nanocode::session_store(KeyValueStore::new(self.kv.clone()))
-                    .map_err(|error| format!("session store: {error}"))
+                let store = nanocode::session_store(KeyValueStore::new(self.kv.clone()))
+                    .map_err(|error| format!("session store: {error}"))?;
+                Ok((store, None))
             }
             Store::GateLog => {
                 let facts = Arc::new(GateFacts::new(GateConfig {
@@ -869,8 +875,9 @@ impl Media {
                     tools: Arc::new(NoEffects),
                     workspace: None,
                 }).pin_model_boundaries());
-                nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
-                    .map_err(|error| format!("session store: {error}"))
+                let store = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
+                    .map_err(|error| format!("session store: {error}"))?;
+                Ok((store, Some(facts)))
             }
         }
     }
@@ -898,10 +905,11 @@ async fn epoch_work(
     media: &Media,
     stage: &Atom<Stage>,
 ) -> Result<(), String> {
-    let store = media.open(case.store).await?;
+    let (store, facts) = media.open(case.store).await?;
     let runtime = runtime(
         Arc::new(Sender(Arc::clone(wire))),
         store,
+        facts,
         tools(wire, None),
         true,
     )?;
@@ -1142,9 +1150,9 @@ fn simulate_case(seed: u64, case: &Case) -> (Run, u64) {
     if case.store == Store::GateLog {
         let bodies = wire.bodies.get();
         let checked = epoch(seed, &clock, &format!("{label} facts"), async {
-            let store = media.open(Store::GateLog).await?;
-            let facts = nanocode_durability_core::StateStore::facts(&store.shared_store())
-                .ok_or("antigravity_facts: a gatelog store serves no fact logs")?;
+            let (_store, facts) = media.open(Store::GateLog).await?;
+            let facts = facts.ok_or("antigravity_facts: a gatelog store serves no fact logs")?;
+            let facts: Arc<dyn nanocode_durability_core::FactLogs> = facts;
             refolds(&*facts, &bodies).await
         });
         match checked {

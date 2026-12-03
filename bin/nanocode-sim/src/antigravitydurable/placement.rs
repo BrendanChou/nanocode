@@ -411,7 +411,7 @@ async fn source(
     mutation: AntigravityMutation,
     source_model: ModelSelection,
 ) -> Result<(SessionStore, nanocode::SessionCheckpoint), String> {
-    let store = media.open(Store::Kv).await?;
+    let (store, _facts) = media.open(Store::Kv).await?;
     let original = runtime_for(Arc::clone(&model), store.clone(), None, mutation)?;
     let (source, _) = original
         .spawn()

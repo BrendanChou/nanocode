@@ -182,7 +182,7 @@ impl nanocode::FunctionHandler for CheckHost {
 }
 
 async fn run(wire: Arc<DelegationWire>, media: &Media) -> Result<(), String> {
-    let store = media.open(Store::Kv).await?;
+    let (store, _facts) = media.open(Store::Kv).await?;
     let tools = Tools::builder()
         .without_defaults()
         .tool(nanocode::FunctionTool::new(
@@ -196,6 +196,7 @@ async fn run(wire: Arc<DelegationWire>, media: &Media) -> Result<(), String> {
     let runtime = runtime(
         Arc::new(DelegationSender(Arc::clone(&wire))),
         store,
+        None,
         tools,
         false,
     )?;

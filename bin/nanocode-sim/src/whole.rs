@@ -667,8 +667,11 @@ fn runtime(
         .tools(tools(world, parts))
         .runner_management(false)
         .thinking(Thinking::Low)
-        .workspace(PathBuf::from(WORKSPACE))
-        .durability(store);
+        .workspace(PathBuf::from(WORKSPACE));
+    let builder = match parts {
+        Some(parts) => builder.gates(Arc::clone(&parts.facts)),
+        None => builder.durability(store),
+    };
     let builder = match crate::boardagents::plane() {
         Some(plane) => builder.subagent_coordination(plane),
         None => builder,

@@ -48,7 +48,7 @@ impl nanocode::FunctionHandler for Hang {
 }
 
 async fn run(wire: Arc<CancelWire>, media: &Media, store: Store) -> Result<(), String> {
-    let session = media.open(store).await?;
+    let (session, _facts) = media.open(store).await?;
     let builder = Tools::builder()
         .without_defaults()
         .tool(nanocode::FunctionTool::new(
@@ -63,6 +63,7 @@ async fn run(wire: Arc<CancelWire>, media: &Media, store: Store) -> Result<(), S
     let runtime = runtime(
         Arc::new(CancelSender(Arc::clone(&wire))),
         session,
+        _facts,
         tools,
         true,
     )?;

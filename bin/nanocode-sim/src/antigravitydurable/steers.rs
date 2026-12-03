@@ -122,13 +122,13 @@ async fn run(
     start: Start,
     resumed: bool,
 ) -> Result<(), String> {
-    let session = media.open(store).await?;
+    let (session, _facts) = media.open(store).await?;
     let sender = SteerSender {
         wire: Arc::clone(&wire),
         start,
     };
     let tools = steer_tools(&wire)?;
-    let runtime = runtime(Arc::new(sender), session, tools, true)?;
+    let runtime = runtime(Arc::new(sender), session, None, tools, true)?;
     let (agent, mut events) = match resumed {
         false => runtime.spawn().session_id(SESSION).build().await,
         true => runtime.open_session(SESSION).await,
@@ -338,6 +338,7 @@ async fn run_tool_preempt(wire: Arc<PreemptWire>, kv: SimKv) -> Result<(), Strin
     let runtime = runtime(
         Arc::new(ToolPreemptSender(Arc::clone(&wire))),
         store,
+        None,
         tools,
         false,
     )?;
