@@ -2,26 +2,61 @@ use std::sync::{Arc, atomic::Ordering};
 
 use nanocode::{
     Agent, Nanocode, Thinking, Tools, antigravity::GoogleBuilder, durability::SessionStore,
+    http::Response,
 };
 use nanocode_gates::GateEffects;
 use nanocode_tool_host::effects::EffectGate;
 use serde_json::{Value, json};
 
-use super::{DONE, Shared, TOOL};
+use super::{DONE, Shared, TOOL, summary};
 
 pub(super) const MODEL: &str = "gemini-4-neon";
 const TIME: &str = "The current local time is: ";
 const EXECUTION: &str = "\"last_execution_id\":\"";
 
-fn results(body: &Value) -> u64 {
+const COMPACTING: &str = "Write a continuation summary";
+const SUMMARY: &str = "<CONTEXT_SUMMARY>";
+const FILLED: u64 = 1 << 40;
+
+fn own(body: &Value, turn: u64) -> u64 {
     body["contents"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|content| content["parts"].as_array())
         .flatten()
-        .filter(|part| part.get("functionResponse").is_some())
+        .filter_map(|part| part.get("functionCall"))
+        .filter(|call| call["args"]["turn"].as_u64() == Some(turn))
         .count() as u64
+}
+
+fn served(text: String) -> Response {
+    Response::new(
+        nanocode_http::types::StatusCode::OK,
+        crate::memory::event_stream(),
+        Box::pin(nanocode_sync::stream::once(
+            async move { Ok(text.into_bytes()) },
+        )),
+    )
+}
+
+fn chunk(part: &Value, prompt_tokens: u64) -> String {
+    let chunk = json!({
+        "candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}],
+        "usageMetadata": {"promptTokenCount": prompt_tokens, "candidatesTokenCount": 1, "totalTokenCount": prompt_tokens + 1},
+        "modelVersion": MODEL,
+    });
+    format!("data: {chunk}\n\n")
+}
+
+pub(super) fn unsummarized(body: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<Value>(body) else {
+        return body.to_owned();
+    };
+    if let Some(contents) = value["contents"].as_array_mut() {
+        contents.retain(|content| !content.to_string().contains(SUMMARY));
+    }
+    value.to_string()
 }
 
 struct Wire(Arc<Shared>);
@@ -37,7 +72,16 @@ impl nanocode::http::Sender for Wire {
             let body: Value = serde_json::from_str(&text).expect("Gemini sends a JSON request");
             let shared = &self.0;
             let turn = shared.turn.load(Ordering::Acquire);
-            let answered = results(&body).saturating_sub(shared.before(turn));
+            if text.contains(COMPACTING) {
+                shared.compactions.fetch_add(1, Ordering::AcqRel);
+                return Ok(served(chunk(&json!({"text": summary(turn)}), 1)));
+            }
+            let answered = match shared.compact {
+                Some((at, round)) if at == turn && text.contains(&summary(turn)) => {
+                    own(&body, turn) + round + 1
+                }
+                _ => own(&body, turn),
+            };
             shared
                 .bodies
                 .update(|bodies| bodies.push((turn, answered, text.clone())));
@@ -46,19 +90,8 @@ impl nanocode::http::Sender for Wire {
             } else {
                 json!({"text": DONE})
             };
-            let chunk = json!({
-                "candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}],
-                "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
-                "modelVersion": MODEL,
-            });
-            let sse = format!("data: {chunk}\n\n");
-            Ok(nanocode::http::Response::new(
-                nanocode_http::types::StatusCode::OK,
-                crate::memory::event_stream(),
-                Box::pin(nanocode_sync::stream::once(
-                    async move { Ok(sse.into_bytes()) },
-                )),
-            ))
+            let filled = shared.compact == Some((turn, answered));
+            Ok(served(chunk(&part, if filled { FILLED } else { 1 })))
         })
     }
 }

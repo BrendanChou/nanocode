@@ -32,6 +32,40 @@ pub enum AntigravityDecision {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         after: Vec<Content>,
     },
+    Compacting(Compaction),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Compaction {
+    requests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings: Option<(ModelSelection, Thinking)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    call: Option<u32>,
+}
+
+impl Compaction {
+    pub(crate) fn new(
+        requests: Vec<String>,
+        settings: (ModelSelection, Thinking),
+        (turn, call): (Option<String>, Option<u32>),
+    ) -> Self {
+        Self {
+            requests,
+            settings: Some(settings),
+            turn,
+            call,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Summary {
+    pub(crate) text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) counters: Option<Counters>,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -56,6 +90,8 @@ pub struct AntigravityFold {
     raw: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prompted: Option<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compacting: Option<Compaction>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
@@ -187,7 +223,7 @@ fn requested(contents: &[Content]) -> impl Iterator<Item = String> + '_ {
 
 impl DurableFold for AntigravityFold {
     const FAMILY: &'static str = crate::harness::FAMILY;
-    const FORMAT: u32 = 2;
+    const FORMAT: u32 = 3;
     type Decision = AntigravityDecision;
 
     fn apply(&mut self, seq: u64, fact: Seen<'_, AntigravityDecision>) -> Result<(), FoldError> {
@@ -233,6 +269,13 @@ impl AntigravityFold {
 
     pub(crate) fn open_turn(&self) -> Option<&str> {
         self.open.as_deref()
+    }
+
+    pub(crate) fn answered_call(&self, turn: &str) -> Option<u32> {
+        self.answered
+            .as_ref()
+            .filter(|(answered, _)| answered == turn)
+            .map(|(_, call)| *call)
     }
 
     pub(crate) fn prompted(&self, turn: &str) -> Option<&str> {
@@ -476,7 +519,43 @@ impl AntigravityFold {
         }
     }
 
+    fn install(&mut self, seq: u64, out: &ModelOut<&RawValue>) -> Result<bool, FoldError> {
+        let Some(compaction) = self.compacting.take() else {
+            return Ok(false);
+        };
+        if !self.ready() {
+            return Err(rejected(
+                seq,
+                "an antigravity compaction arrived inside a tool round",
+            ));
+        }
+        let summary: Summary = decode(seq, "compaction summary", out.response)?;
+        self.contents = vec![Content::user(vec![Part::text(summary.text)])];
+        self.settled.clear();
+        self.raw.clear();
+        if let Some(counters) = summary.counters {
+            self.counters = Some(counters);
+        }
+        if let Some(settings) = compaction.settings {
+            self.settings = Some(settings);
+        }
+        if let Some(turn) = compaction.turn {
+            self.answered = compaction.call.map(|call| (turn.clone(), call));
+            self.open = Some(turn);
+        }
+        for steer in self.steers.values_mut() {
+            if compaction.requests.contains(&steer.text) {
+                steer.placed = true;
+            }
+        }
+        self.requests = compaction.requests;
+        Ok(true)
+    }
+
     fn model_out(&mut self, seq: u64, out: &ModelOut<&RawValue>) -> Result<(), FoldError> {
+        if self.install(seq, out)? {
+            return Ok(());
+        }
         if out.content.is_some() {
             return Err(rejected(
                 seq,
@@ -666,6 +745,13 @@ impl AntigravityFold {
                 seq,
                 "an antigravity prompt decision arrived outside a harness input",
             )),
+            AntigravityDecision::Compacting(compaction) => {
+                if self.compacting.is_some() {
+                    return Err(rejected(seq, "an antigravity compaction began twice"));
+                }
+                self.compacting = Some(compaction.clone());
+                Ok(())
+            }
         }
     }
 

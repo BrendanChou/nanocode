@@ -1,6 +1,8 @@
 use nanocode_backend_antigravity_client::Part;
 use nanocode_gatelog::{Block, Status};
-use nanocode_gates::{Extract, Extracted, Intended};
+use nanocode_gates::{Decided, Extract, Extracted, Intended, Summarized};
+
+use crate::fold::AntigravityDecision;
 use nanocode_tool_host::{
     ToolOutput,
     contract::{ToolOutputBody, ToolOutputWire},
@@ -190,5 +192,22 @@ impl Extract for AntigravityExtract {
 
     fn failed(&self, text: &str) -> Result<Box<RawValue>, String> {
         wire(ToolOutputBody::Text(text.to_owned()), false)
+    }
+
+    fn decided(&self, decision: &RawValue) -> Decided {
+        match serde_json::from_str::<AntigravityDecision>(decision.get()) {
+            Ok(AntigravityDecision::Compacting(_)) => Decided::Compaction,
+            _ => Decided::Template,
+        }
+    }
+
+    fn compaction(&self, decision: &RawValue, response: &RawValue) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(&(decision, response)).map_err(|error| error.to_string())
+    }
+
+    fn summary(&self, bytes: &[u8]) -> Result<Summarized, String> {
+        let (decision, response): (Box<RawValue>, Box<RawValue>) =
+            serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+        Ok(Summarized { decision, response })
     }
 }

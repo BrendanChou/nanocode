@@ -152,14 +152,43 @@ impl Inner {
         Ok(state)
     }
 
-    pub(crate) async fn fact_compacted(&self, turn: &str, state: &State) -> Result<()> {
+    pub(crate) async fn fact_compacted(
+        &self,
+        turn: &str,
+        state: &State,
+        within: bool,
+    ) -> Result<()> {
         if !self.facts_only() {
             return Ok(());
         }
         let keep = self.profile.get().max_user_requests;
         let kept = &state.requests[state.requests.len().saturating_sub(keep)..];
-        self.fact_requests(turn, kept).await?;
-        self.sync_facts(turn, &state.contents).await
+        let summary = match state.contents.as_slice() {
+            [content] if !crate::sim::mutated(crate::sim::Mutation::FactsCompactionSpliced) => {
+                match content.parts.as_slice() {
+                    [part] if *part == Part::text(part.text.clone().unwrap_or_default()) => {
+                        part.text.clone()
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let Some(summary) = summary else {
+            self.fact_requests(turn, kept).await?;
+            return self.sync_facts(turn, &state.contents).await;
+        };
+        let counters = crate::fold::Counters {
+            step: state.step,
+            calls: state.calls,
+            executions: state.executions,
+            streak: state.streak,
+            prompt_tokens: state.prompt_tokens,
+            settings_sent: state.settings_sent,
+            usage: state.progress.usage,
+        };
+        self.fact_summary(turn, (summary, counters), kept.to_vec(), within)
+            .await
     }
 
     pub(crate) async fn close_folded_round(&self) -> Result<()> {

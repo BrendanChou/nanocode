@@ -124,9 +124,10 @@ pub enum Mutation {
     GeminiPromptOpens,
     GeminiPromptTwice,
     GeminiUndispatchedUnknown,
+    GeminiCompactionSpliced,
 }
 
-pub const ALL: [Mutation; 17] = [
+pub const ALL: [Mutation; 18] = [
     Mutation::ReplyBeforeGate,
     Mutation::RedispatchOnResume,
     Mutation::RecoverSkipped,
@@ -144,6 +145,7 @@ pub const ALL: [Mutation; 17] = [
     Mutation::GeminiPromptOpens,
     Mutation::GeminiPromptTwice,
     Mutation::GeminiUndispatchedUnknown,
+    Mutation::GeminiCompactionSpliced,
 ];
 
 impl Mutation {
@@ -159,6 +161,7 @@ impl Mutation {
             Self::GeminiPromptOpens => "runtime_gemini_prompt_opens",
             Self::GeminiPromptTwice => "runtime_gemini_prompt_twice",
             Self::GeminiUndispatchedUnknown => "runtime_gemini_undispatched_unknown",
+            Self::GeminiCompactionSpliced => "runtime_gemini_compaction_spliced",
             Self::ReplyBeforeGate
             | Self::RedispatchOnResume
             | Self::RecoverSkipped
@@ -184,6 +187,7 @@ impl Mutation {
             Self::SeenUnaged => Invariant::D8,
             Self::GeminiPromptOpens | Self::GeminiPromptTwice => Invariant::D2,
             Self::GeminiUndispatchedUnknown => Invariant::D3,
+            Self::GeminiCompactionSpliced => Invariant::D7,
             Self::JournalOnStore => Invariant::D6,
         }
     }
@@ -206,7 +210,8 @@ impl Mutation {
             | Self::FinalAnswerAsked
             | Self::GeminiPromptOpens
             | Self::GeminiPromptTwice
-            | Self::GeminiUndispatchedUnknown => nanocode_gates::sim::Mutation::None,
+            | Self::GeminiUndispatchedUnknown
+            | Self::GeminiCompactionSpliced => nanocode_gates::sim::Mutation::None,
         }
     }
 
@@ -228,7 +233,8 @@ impl Mutation {
             | Self::JournalOnStore
             | Self::GeminiPromptOpens
             | Self::GeminiPromptTwice
-            | Self::GeminiUndispatchedUnknown => nanocode::claude::sim::Mutation::None,
+            | Self::GeminiUndispatchedUnknown
+            | Self::GeminiCompactionSpliced => nanocode::claude::sim::Mutation::None,
         }
     }
 
@@ -250,7 +256,8 @@ impl Mutation {
             | Self::FinalAnswerAsked
             | Self::GeminiPromptOpens
             | Self::GeminiPromptTwice
-            | Self::GeminiUndispatchedUnknown => nanocode_durability::sim::Mutation::None,
+            | Self::GeminiUndispatchedUnknown
+            | Self::GeminiCompactionSpliced => nanocode_durability::sim::Mutation::None,
         }
     }
 
@@ -264,6 +271,9 @@ impl Mutation {
             }
             Self::GeminiUndispatchedUnknown => {
                 nanocode_backend_antigravity::sim::Mutation::FactsUndispatchedUnknown
+            }
+            Self::GeminiCompactionSpliced => {
+                nanocode_backend_antigravity::sim::Mutation::FactsCompactionSpliced
             }
             _ => nanocode_backend_antigravity::sim::Mutation::None,
         }
@@ -306,13 +316,6 @@ struct Shared {
 }
 
 impl Shared {
-    fn before(&self, turn: u64) -> u64 {
-        self.rounds
-            .iter()
-            .take(usize::try_from(turn).unwrap_or(usize::MAX))
-            .sum()
-    }
-
     fn rounds_of(&self, turn: u64) -> u64 {
         usize::try_from(turn)
             .ok()
@@ -1027,6 +1030,13 @@ fn reference(
         Backend::Gemini => ("runtime_gemini_gate_bytes", "runtime_gemini_turns"),
     };
     run.count(bytes, live.inner.meter().gate_bytes);
+    run.count(
+        match plan.backend {
+            Backend::Claude => "runtime_claude_template_bytes",
+            Backend::Gemini => "runtime_gemini_template_bytes",
+        },
+        live.inner.meter().template_bytes,
+    );
     run.count(counted, plan.turns);
     for (turn, commits) in per_turn.into_inner().into_iter().enumerate() {
         run.checked(Invariant::D7);
@@ -1052,7 +1062,14 @@ fn reference(
         crate::host::entered(seed, clock, || epoch(seed, clock, collected(&live.inner))),
     )?;
     d6(run, &gates);
-    if plan.backend == Backend::Gemini {
+    run.count(
+        match plan.backend {
+            Backend::Claude => "runtime_claude_live_bytes",
+            Backend::Gemini => "runtime_gemini_live_bytes",
+        },
+        gates.iter().map(|gate| gate.len() as u64).sum(),
+    );
+    if plan.backend == Backend::Gemini && plan.compact.is_none() {
         judge_prompts(run, "the crash-free run", &gates, plan.turns);
     }
     let marks = shared.marks.read(Clone::clone);
@@ -1467,9 +1484,7 @@ fn scenario(run: &mut Run, ungated: bool, backend: Backend) -> Result<(), String
     let rounds: Vec<u64> = (0..turns).map(|_| run.rng.below(ROUNDS)).collect();
     let external = run.rng.below(LEANS) != 0;
     let open: Vec<u64> = (0..turns).filter(|turn| rounds[*turn as usize] > 0).collect();
-    let compact = if backend == Backend::Gemini {
-        None
-    } else if !open.is_empty() && run.rng.below(LEANS) != 0 {
+    let compact = if !open.is_empty() && run.rng.below(LEANS) != 0 {
         let at = open[run.rng.below(open.len() as u64) as usize];
         Some((at, run.rng.below(rounds[at as usize])))
     } else if run.rng.below(2) == 0 {
@@ -1606,7 +1621,7 @@ fn trial(
             epoch(seed, clock, collected(&memory.copied()))
         }),
     )?;
-    if plan.backend == Backend::Gemini {
+    if plan.backend == Backend::Gemini && plan.compact.is_none() {
         judge_prompts(run, "the reopened run", &reopened, turns);
     }
     run.checked(Invariant::D4);
@@ -1623,10 +1638,18 @@ fn trial(
     if compacted.is_some() {
         run.cover("runtime_compacted_mid_turn");
     }
+    let scanned = match plan.backend {
+        Backend::Claude => last.clone(),
+        Backend::Gemini => gemini::unsummarized(last),
+    };
     for turn in 0..turns {
         run.checked(Invariant::D2);
-        let held = last.matches(&prompt(turn)).count();
-        let kept = usize::from(compacted.is_none_or(|(at, _)| turn > at));
+        let held = scanned.matches(&prompt(turn)).count();
+        let summarized = match plan.backend {
+            Backend::Claude => compacted.map(|(at, _)| at),
+            Backend::Gemini => compacted.and(plan.compacting()),
+        };
+        let kept = usize::from(summarized.is_none_or(|at| turn > at));
         if held != kept {
             run.fail(
                 Invariant::D2,

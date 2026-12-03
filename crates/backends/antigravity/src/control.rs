@@ -1042,7 +1042,7 @@ impl Inner {
             .scope(self.compact(&mut state, &events))
             .await;
         if result.is_ok()
-            && let Err(error) = self.fact_compacted(&id, &state).await
+            && let Err(error) = self.fact_compacted(&id, &state, false).await
         {
             self.stop();
             return Err(recovery_error(error));

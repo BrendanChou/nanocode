@@ -714,7 +714,7 @@ impl Inner {
             if !answered {
                 if state.prompt_tokens >= self.compaction_limit() {
                     self.compact(state, events).await?;
-                    self.fact_compacted(&turn.id, state).await?;
+                    self.fact_compacted(&turn.id, state, true).await?;
                     self.persist(state).await?;
                 }
                 let binds = self.inject_steers(state, turn);

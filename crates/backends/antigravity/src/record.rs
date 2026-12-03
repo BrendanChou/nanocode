@@ -1,6 +1,6 @@
 use crate::driver::Inner;
 use crate::facts::AntigravityFacts;
-use crate::fold::{AntigravityDecision, Counters};
+use crate::fold::{AntigravityDecision, Compaction, Counters, Summary};
 use nanocode_agent_core::{NanocodeError, Result};
 use nanocode_backend_antigravity_client::{Content, Part};
 use nanocode_durability::facts::{
@@ -34,7 +34,11 @@ fn decided_by(
     turn: &str,
     decision: AntigravityDecision,
 ) -> Result<OwnedFact<AntigravityDecision>> {
-    if !only {
+    let gated = matches!(
+        decision,
+        AntigravityDecision::Settings { .. } | AntigravityDecision::Compacting(_)
+    ) && !crate::sim::mutated(crate::sim::Mutation::FactsCompactionSpliced);
+    if !only || gated {
         return Ok(Fact::Decision(Decision::Backend(decision)));
     }
     Ok(Fact::Input(Input {
@@ -185,6 +189,39 @@ impl Inner {
             }))
             .await
             .map(drop)
+    }
+
+    pub(crate) async fn fact_summary(
+        &self,
+        turn: &str,
+        (text, counters): (String, Counters),
+        requests: Vec<String>,
+        within: bool,
+    ) -> Result<()> {
+        let Some(facts) = &self.config.facts else {
+            return Ok(());
+        };
+        self.sync_settings(facts, turn).await?;
+        let open = turn.to_owned();
+        let call = match within {
+            true => facts.read(move |fold| fold.answered_call(&open)).await?,
+            false => None,
+        };
+        let settings = (self.config.model.clone(), self.thinking());
+        let compaction =
+            Compaction::new(requests, settings, (within.then(|| turn.to_owned()), call));
+        let decision = AntigravityDecision::Compacting(compaction);
+        facts.commit(decided(facts, turn, decision)?).await?;
+        let summary = Summary {
+            text,
+            counters: Some(counters),
+        };
+        let fact = Fact::ModelOut(ModelOut {
+            turn: turn.to_owned(),
+            response: raw(&summary)?,
+            content: None,
+        });
+        facts.commit(fact).await.map(drop)
     }
 
     async fn sync_settings(&self, facts: &AntigravityFacts, turn: &str) -> Result<()> {
