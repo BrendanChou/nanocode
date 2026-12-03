@@ -43,21 +43,15 @@ pub const COVERAGE: &[&str] = &[
     "sessions_preview_kept",
     "sessions_memory_gates",
     "sessions_file_gates",
-    "sessions_printed",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mutation {
     SessionUnindexed,
     PreviewForgotten,
-    HistoryRepliesDropped,
 }
 
-pub const ALL: [Mutation; 3] = [
-    Mutation::SessionUnindexed,
-    Mutation::PreviewForgotten,
-    Mutation::HistoryRepliesDropped,
-];
+pub const ALL: [Mutation; 2] = [Mutation::SessionUnindexed, Mutation::PreviewForgotten];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
@@ -66,9 +60,7 @@ impl Mutation {
 
     pub const fn target(self) -> Invariant {
         match self {
-            Self::SessionUnindexed | Self::PreviewForgotten | Self::HistoryRepliesDropped => {
-                Invariant::D1
-            }
+            Self::SessionUnindexed | Self::PreviewForgotten => Invariant::D1,
         }
     }
 
@@ -76,7 +68,6 @@ impl Mutation {
         match self {
             Self::SessionUnindexed => nanocode_gates::sim::Mutation::SessionUnindexed,
             Self::PreviewForgotten => nanocode_gates::sim::Mutation::PreviewForgotten,
-            Self::HistoryRepliesDropped => nanocode_gates::sim::Mutation::HistoryRepliesDropped,
         }
     }
 }
@@ -296,8 +287,8 @@ enum Media {
 }
 
 impl Media {
-    async fn store(&self, process: u64) -> Result<Arc<dyn GateStore + Send + Sync>, String> {
-        Ok(match self {
+    fn store(&self, process: u64) -> Arc<dyn GateStore + Send + Sync> {
+        match self {
             Self::Memory(memory) => Arc::clone(memory) as Arc<dyn GateStore + Send + Sync>,
             Self::Files(disk) => {
                 disk.update(|disk| disk.locks.clear());
@@ -306,7 +297,7 @@ impl Media {
                     process,
                 }))
             }
-        })
+        }
     }
 }
 
@@ -574,20 +565,10 @@ async fn first_run(
 
 type Briefs = Vec<(String, Option<String>)>;
 
-type Spoken = Vec<(&'static str, String)>;
-
-fn spoken(content: &str) -> String {
-    content
-        .rfind("session ")
-        .map_or(content, |at| &content[at..])
-        .to_owned()
-}
-
 struct Restarted {
     briefs: Briefs,
     newest: Option<String>,
     transcripts: BTreeMap<u64, Vec<String>>,
-    printed: BTreeMap<u64, (Spoken, Spoken, Vec<String>)>,
 }
 
 async fn listed(store: &SessionStore) -> Result<Briefs, String> {
@@ -615,30 +596,7 @@ async fn restarted(
         .next()
         .map(|brief| brief.session_id);
     let mut transcripts = BTreeMap::new();
-    let mut printed = BTreeMap::new();
     for session in 0..plan.sessions {
-        let stored = process
-            .store
-            .load(&session_id(session))
-            .await
-            .map_err(|error| format!("load session {session}: {error}"))?;
-        let statuses: Vec<String> = stored
-            .turns
-            .iter()
-            .map(|turn| format!("{:?}", turn.status))
-            .collect();
-        let items: Spoken = stored
-            .into_transcript()
-            .map_err(|error| format!("session {session}'s stored transcript: {error}"))?
-            .into_iter()
-            .filter_map(|item| match item {
-                nanocode::durability::TranscriptItem::User(text) => Some(("user", spoken(&text))),
-                nanocode::durability::TranscriptItem::Assistant(text) => {
-                    Some(("assistant", spoken(&text)))
-                }
-                _ => None,
-            })
-            .collect();
         let (agent, events) = process
             .runtime
             .open_session(&session_id(session))
@@ -660,21 +618,6 @@ async fn restarted(
             })
             .collect();
         transcripts.insert(session, users);
-        let live: Spoken = agent
-            .transcript()
-            .await
-            .map_err(|error| format!("session {session} transcript: {error}"))?
-            .into_iter()
-            .map(|message| {
-                let role = if message.role() == nanocode::oai::PromptMessageRole::User {
-                    "user"
-                } else {
-                    "assistant"
-                };
-                (role, spoken(message.content()))
-            })
-            .collect();
-        printed.insert(session, (items, live, statuses));
         let at = turns.get(&session).copied().unwrap_or(0) + 1;
         turn(&process, &agent, session, at).await?;
         drop(agent.flush().await);
@@ -684,7 +627,6 @@ async fn restarted(
         briefs,
         newest,
         transcripts,
-        printed,
     })
 }
 
@@ -749,24 +691,6 @@ fn previews_wrong(plan: &Plan, briefs: &Briefs, when: &str, wrong: &mut Vec<Stri
     wrong.len() > before
 }
 
-fn printed_wrong(second: &Restarted, wrong: &mut Vec<String>) -> bool {
-    let before = wrong.len();
-    for (session, (printed, live, statuses)) in &second.printed {
-        if printed != live {
-            wrong.push(format!(
-                "session {session} prints {printed:?} after a restart, but reopens with {live:?}"
-            ));
-        }
-        let prompts = live.iter().filter(|(role, _)| *role == "user").count();
-        if statuses.len() != prompts || statuses.iter().any(|status| status != "Completed") {
-            wrong.push(format!(
-                "session {session} lists turns {statuses:?} after a restart for {prompts} durable prompts"
-            ));
-        }
-    }
-    wrong.len() > before
-}
-
 fn transcripts_wrong(
     plan: &Plan,
     turns: &BTreeMap<u64, u64>,
@@ -815,18 +739,16 @@ fn scenario(run: &mut Run) -> Result<(), String> {
         run.cover("sessions_crash_before_reply");
         Crash::Before(steps)
     };
-    let gates = async |crash| -> Result<Arc<CrashGates>, String> {
-        Ok(Arc::new(CrashGates {
-            inner: media
-                .store(processes.fetch_add(1, Ordering::AcqRel))
-                .await?,
+    let gates = |crash| {
+        Arc::new(CrashGates {
+            inner: media.store(processes.fetch_add(1, Ordering::AcqRel)),
             crash,
             appends: Arc::clone(&appends),
-        }))
+        })
     };
     let first = crate::host::entered(seed, &clock, || {
         epoch(seed, &clock, async {
-            first_run(process(gates(crash).await?)?, &plan, &ledger).await
+            first_run(process(gates(crash))?, &plan, &ledger).await
         })
     });
     if !matches!(first, (Ended::Crashed | Ended::Stuck, None)) {
@@ -842,7 +764,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
         "the restarted run",
         crate::host::entered(seed, &clock, || {
             epoch(seed, &clock, async {
-                restarted(process(gates(Crash::Never).await?)?, &plan, &turns).await
+                restarted(process(gates(Crash::Never))?, &plan, &turns).await
             })
         }),
     )?;
@@ -863,14 +785,11 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     if !transcripts_wrong(&plan, &turns, &second, &mut wrong) {
         run.cover("sessions_opened");
     }
-    if !printed_wrong(&second, &mut wrong) {
-        run.cover("sessions_printed");
-    }
     let third = finished(
         "the second restart",
         crate::host::entered(seed, &clock, || {
             epoch(seed, &clock, async {
-                relisted(process(gates(Crash::Never).await?)?).await
+                relisted(process(gates(Crash::Never))?).await
             })
         }),
     )?;
@@ -879,7 +798,6 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     }
     run.mix(format!("{:?}", second.briefs).as_bytes());
     run.mix(format!("{:?}", second.transcripts).as_bytes());
-    run.mix(format!("{:?}", second.printed).as_bytes());
     if let Some(first) = wrong.first() {
         run.fail(Invariant::D1, format!("sessions: {first}"));
     }

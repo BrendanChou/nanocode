@@ -1019,18 +1019,6 @@ impl FactLogs for GateFacts {
     ) -> StoreFuture<'_, Result<(), StoreError>> {
         Box::pin(async move { self.index.describe(&state, summary).await })
     }
-
-    fn history(&self, state: String) -> StoreFuture<'_, Result<Option<serde_json::Value>, StoreError>> {
-        Box::pin(async move {
-            crate::open::history(
-                &*self.config.store,
-                &Session::new(state),
-                &*self.config.extract,
-            )
-            .await
-            .map_err(stored)
-        })
-    }
 }
 
 #[derive(Clone)]

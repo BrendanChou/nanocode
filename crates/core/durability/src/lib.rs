@@ -39,7 +39,7 @@ pub use state::{
     Transition,
 };
 pub use store::{
-    BriefFilter, BriefState, ChildPlace, preview_text, prompt_preview, prompt_text, ChildScopes, Colocation, Committed, EventCursor, EventHit, EventHits, EventOrder,
+    BriefFilter, BriefState, ChildPlace, preview_text, prompt_preview, ChildScopes, Colocation, Committed, EventCursor, EventHit, EventHits, EventOrder,
     EventPage, EventQuery, EventRange, IndexedState, KnownSummary, Lease, ListedState,
     ListedSummary, Loading, MemoryBudgeted, OwnedCommit, OwnedState, OwnerId, OwnerToken, Settle, StateCommit, StateCursor,
     StatePage, StateQuery, StateReader, StateStore, StateSummary, StoreError, StoreEvent,
