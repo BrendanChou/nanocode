@@ -141,6 +141,22 @@ impl DurableState {
         }
     }
 
+    pub(crate) async fn sealed(
+        &mut self,
+        store: &mut dyn StateStore,
+        state_id: &str,
+    ) -> Result<BTreeMap<String, OperationState>> {
+        let mut sealed = BTreeMap::new();
+        let mut pages = self.journal.receipt_pages_oldest_first();
+        while let Some(page) = pages.pop() {
+            let loaded = page.load(store, state_id).await?;
+            let (operations, children) = JournalState::receipt_page(&loaded)?;
+            pages.extend(children);
+            sealed.extend(operations);
+        }
+        Ok(sealed)
+    }
+
     pub(crate) async fn sealed_since(
         &mut self,
         store: &mut dyn StateStore,

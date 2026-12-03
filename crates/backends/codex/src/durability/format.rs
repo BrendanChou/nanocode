@@ -8,6 +8,7 @@ use nanocode_durability::{
     AdmittedTurn, Advanced, Checkpoint, CheckpointFormat, EncodedPayload, Error, FormatFuture,
     Hydrated, PayloadReader, Previous, RenderCheckpoint, Result, SeedFact, SessionRecord,
 };
+use nanocode_durability::facts::DurableFold as _;
 use serde::Deserialize as _;
 use serde_json::Value;
 
@@ -119,12 +120,34 @@ impl CheckpointFormat for CodexCheckpointFormat {
         }
     }
 
-    fn seed_facts(&self, turn: &str, checkpoint: &Value) -> Result<Option<Vec<SeedFact>>> {
+    fn seed_facts(
+        &self,
+        turn: &str,
+        checkpoint: &Value,
+        prompted: &[SeedFact],
+    ) -> Result<Option<Vec<SeedFact>>> {
         let snapshot: SessionSnapshot =
             serde_json::from_value(checkpoint.clone()).map_err(Error::InvalidPayload)?;
-        snapshot
-            .seeded()
+        let mut fold = crate::durability::CodexFold::default();
+        for (seq, fact) in (1..).zip(prompted) {
+            let fact = fact.try_map(
+                |value| Ok(value.clone()),
+                |decision| serde_json::from_str(decision.get()).map_err(Error::InvalidPayload),
+            )?;
+            fold.apply(seq, fact.seen()).map_err(|error| {
+                Error::InvalidState(format!("a Codex session's carried turn: {error}"))
+            })?;
+        }
+        let prompts = u32::try_from(fold.history().len())
+            .map_err(|error| Error::InvalidState(format!("a Codex history index: {error}")))?;
+        let cleared = (prompts > 0).then_some(crate::durability::CodexDecision::Splice {
+            from: 0,
+            to: prompts,
+            items: Vec::new(),
+        });
+        cleared
             .into_iter()
+            .chain(snapshot.seeded())
             .map(|decision| seed(turn, decision))
             .collect::<Result<Vec<_>>>()
             .map(Some)

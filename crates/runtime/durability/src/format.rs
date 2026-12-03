@@ -298,7 +298,12 @@ pub trait CheckpointFormat: Send + Sync {
 
     fn transcript(&self, checkpoint: &Value, turns: &[AdmittedTurn<'_>]) -> Vec<TranscriptItem>;
 
-    fn seed_facts(&self, _turn: &str, _checkpoint: &Value) -> Result<Option<Vec<SeedFact>>> {
+    fn seed_facts(
+        &self,
+        _turn: &str,
+        _checkpoint: &Value,
+        _prompted: &[SeedFact],
+    ) -> Result<Option<Vec<SeedFact>>> {
         Ok(None)
     }
 

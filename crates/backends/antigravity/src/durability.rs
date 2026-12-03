@@ -242,7 +242,12 @@ impl CheckpointFormat for AntigravityCheckpointFormat {
         transcript_items(&contents(checkpoint))
     }
 
-    fn seed_facts(&self, turn: &str, checkpoint: &Value) -> Result<Option<Vec<SeedFact>>> {
+    fn seed_facts(
+        &self,
+        turn: &str,
+        checkpoint: &Value,
+        _prompted: &[SeedFact],
+    ) -> Result<Option<Vec<SeedFact>>> {
         let checkpoint =
             serde_json::value::to_raw_value(checkpoint).map_err(Error::InvalidPayload)?;
         let seed = crate::fold::AntigravityFold::seeded(&checkpoint).map_err(|error| {

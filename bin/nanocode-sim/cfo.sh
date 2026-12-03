@@ -801,6 +801,7 @@ default_table='
 1 canary_write_set_migrate_reseeded canary:16 --scenario write_set --subject migrate_native --mutation migrate_reseeded
 1 canary_write_set_migrate_cache_key_unrestored canary:16 --scenario write_set --subject migrate_native --mutation migrate_cache_key_unrestored
 1 canary_write_set_migrate_counters_dropped canary:16 --scenario write_set --subject migrate_native --mutation migrate_counters_dropped
+1 canary_write_set_migrate_turns_dropped canary:16 --scenario write_set --subject migrate_native --mutation migrate_turns_dropped
 1 write_set_shard pass --scenario write_set --subject shard
 1 canary_write_set_shard_acks_before_flush canary:16 --scenario write_set --subject shard --mutation shard_acks_before_flush
 1 canary_write_set_shard_row_per_frame canary:16 --scenario write_set --subject shard --mutation shard_row_per_frame

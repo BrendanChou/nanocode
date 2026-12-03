@@ -30,10 +30,11 @@ pub enum Mutation {
     HistoryRepliesDropped,
     MigrateRecordFirst,
     MigrateReseeded,
+    MigrateTurnsDropped,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -57,6 +58,7 @@ impl Mutation {
         Self::HistoryRepliesDropped,
         Self::MigrateRecordFirst,
         Self::MigrateReseeded,
+        Self::MigrateTurnsDropped,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -84,6 +86,7 @@ impl Mutation {
             Self::HistoryRepliesDropped => "gates_history_replies_dropped",
             Self::MigrateRecordFirst => "migrate_record_first",
             Self::MigrateReseeded => "migrate_reseeded",
+            Self::MigrateTurnsDropped => "migrate_turns_dropped",
         }
     }
 }

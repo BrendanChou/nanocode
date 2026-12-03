@@ -635,7 +635,11 @@ mod store {
             session_checkpoint(&self.formats, &self.summary.record, &*checkpoint.value()?).map(Some)
         }
 
-        pub fn seed_facts(&self, turn: &str) -> Result<Option<Vec<crate::SeedFact>>> {
+        pub fn seed_facts(
+            &self,
+            turn: &str,
+            prompted: &[crate::SeedFact],
+        ) -> Result<Option<Vec<crate::SeedFact>>> {
             let Some(checkpoint) = &self.checkpoint else {
                 return Ok(Some(Vec::new()));
             };
@@ -647,7 +651,7 @@ mod store {
             };
             self.formats
                 .family(self.summary.record.family())?
-                .seed_facts(turn, payload)
+                .seed_facts(turn, payload, prompted)
         }
 
         pub fn listed_summary(&self) -> Result<StateSummary> {
@@ -1194,6 +1198,84 @@ mod store {
 
         pub async fn turn(&self, id: &str, request_id: &str) -> Result<Option<StoredTurn>> {
             loading::turn(self, id, request_id).await
+        }
+
+        pub async fn seed_turns(&self, id: &str) -> Result<Vec<crate::SeedFact>> {
+            use crate::facts::{Fact, Input, InputKind, Marker, Outcome, TurnStatus as Status};
+            let raw = |value: &Value| {
+                serde_json::value::to_raw_value(value).map_err(Error::InvalidPayload)
+            };
+            fn prompted(turn: &StoredTurn) -> Option<(&Value, (Outcome, &'static str))> {
+                let outcome = match turn.status {
+                    TurnStatus::Pending => return None,
+                    TurnStatus::Completed => (Outcome::Completed, "completed"),
+                    TurnStatus::Failed => (Outcome::Failed, "failed"),
+                    TurnStatus::Cancelled => (Outcome::Cancelled, "cancelled"),
+                };
+                let input = match turn.input.get("prompt") {
+                    Some(prompt)
+                        if turn.input.get("kind").and_then(Value::as_str) == Some("prompt") =>
+                    {
+                        prompt
+                    }
+                    _ => &turn.input,
+                };
+                serde_json::from_value::<Prompt>(input.clone())
+                    .is_ok()
+                    .then_some((input, outcome))
+            }
+            let turns = self.sealed_turns(id).await?;
+            let carried = turns
+                .iter()
+                .rev()
+                .find_map(|turn| prompted(turn).map(|(input, outcome)| (turn, input, outcome)));
+            let Some((turn, input, (outcome, status))) = carried else {
+                return Ok(Vec::new());
+            };
+            let result = raw(&serde_json::json!({
+                "type": "result",
+                "request_id": turn.id,
+                "status": status,
+            }))?;
+            let facts = vec![
+                Fact::Marker(Marker::Status {
+                    turn: turn.id.clone(),
+                    status: Status::Running,
+                }),
+                Fact::Input(Input {
+                    turn: turn.id.clone(),
+                    kind: InputKind::Prompt,
+                    value: raw(input)?,
+                    metadata: raw(&Value::Object(serde_json::Map::new()))?,
+                    hand: None,
+                    first: None,
+                }),
+                Fact::Marker(Marker::Status {
+                    turn: turn.id.clone(),
+                    status: Status::Finished {
+                        last: 2,
+                        outcome,
+                        result,
+                    },
+                }),
+            ];
+            assert_eq!(facts.len(), 3, "a carried turn opens, prompts and closes");
+            Ok(facts)
+        }
+
+        async fn sealed_turns(&self, id: &str) -> Result<Vec<StoredTurn>> {
+            let Some(mut state) = self.peek_head(id).await? else {
+                return Ok(Vec::new());
+            };
+            let sealed = state.sealed(&mut self.store.clone(), id).await?;
+            let mut operations: Vec<(&str, &OperationState)> = state
+                .operations()
+                .iter()
+                .chain(sealed.iter())
+                .map(|(operation_id, operation)| (operation_id.as_str(), operation))
+                .collect();
+            operations.sort_by_key(|(_, operation)| operation.accepted_order());
+            self.stored_turns(id, operations, true).await
         }
 
         pub async fn completed_after(&self, id: &str, request_id: &str) -> Result<Vec<String>> {

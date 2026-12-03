@@ -1,7 +1,10 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use nanocode_agent_core::HarnessFamily;
-use nanocode_durability::{Error, Result, SessionStore, TurnStatus};
+use nanocode_durability::{
+    Error, Result, SessionStore, TurnStatus,
+    facts::{Fact, Marker},
+};
 use nanocode_gates::{
     Extract, GateConfig, SharedGates,
     migrate::{SEED_TURN, Seed, Seeded, seed_session},
@@ -59,7 +62,12 @@ pub async fn migrate_sessions(
             migrated.push((id, Migrated::Unfinished(turn.id.clone())));
             continue;
         }
-        let Some(facts) = stored.seed_facts(SEED_TURN)? else {
+        let prompted = old.seed_turns(&id).await?;
+        let turn = match prompted.last() {
+            Some(Fact::Marker(Marker::Status { turn, .. })) => turn.clone(),
+            _ => SEED_TURN.to_owned(),
+        };
+        let Some(facts) = stored.seed_facts(&turn, &prompted)? else {
             migrated.push((id, Migrated::Unsupported(family)));
             continue;
         };
@@ -73,7 +81,9 @@ pub async fn migrate_sessions(
         let seed = Seed {
             session_id: id.clone(),
             summary: stored.listed_summary()?,
+            turn,
             facts,
+            prompted,
         };
         let seeded = match seed_session(config, seed).await? {
             Seeded::Written => Migrated::Seeded,

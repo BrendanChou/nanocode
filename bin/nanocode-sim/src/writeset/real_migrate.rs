@@ -51,6 +51,7 @@ pub const COVERAGE: &[&str] = &[
     "migrate_listed",
     "migrate_transcripts",
     "migrate_requests",
+    "migrate_resent",
     "migrate_old_kept",
 ];
 
@@ -60,13 +61,15 @@ pub enum Mutation {
     Reseeded,
     CacheKeyUnrestored,
     CountersDropped,
+    TurnsDropped,
 }
 
-pub const ALL: [Mutation; 4] = [
+pub const ALL: [Mutation; 5] = [
     Mutation::RecordFirst,
     Mutation::Reseeded,
     Mutation::CacheKeyUnrestored,
     Mutation::CountersDropped,
+    Mutation::TurnsDropped,
 ];
 
 impl Mutation {
@@ -76,6 +79,7 @@ impl Mutation {
             Self::Reseeded => nanocode_gates::sim::Mutation::MigrateReseeded.name(),
             Self::CacheKeyUnrestored => "migrate_cache_key_unrestored",
             Self::CountersDropped => "migrate_counters_dropped",
+            Self::TurnsDropped => nanocode_gates::sim::Mutation::MigrateTurnsDropped.name(),
         }
     }
 
@@ -84,7 +88,8 @@ impl Mutation {
             Self::RecordFirst
             | Self::Reseeded
             | Self::CacheKeyUnrestored
-            | Self::CountersDropped => Invariant::D1,
+            | Self::CountersDropped
+            | Self::TurnsDropped => Invariant::D1,
         }
     }
 
@@ -102,6 +107,9 @@ impl Mutation {
             Self::CountersDropped => nanocode_backend_antigravity::sim::mutate(
                 nanocode_backend_antigravity::sim::Mutation::MigrateCountersDropped,
             ),
+            Self::TurnsDropped => {
+                nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::MigrateTurnsDropped);
+            }
         }
     }
 }
@@ -778,6 +786,7 @@ async fn generate(dir: &Path, plan: &Plan) -> Result<(), String> {
 struct Seen {
     briefs: Vec<(String, Option<String>, u64)>,
     lineage: BTreeMap<String, String>,
+    resends: BTreeMap<String, String>,
     transcripts: BTreeMap<String, Vec<String>>,
     requests: BTreeMap<String, Option<String>>,
 }
@@ -786,6 +795,7 @@ struct Observed {
     id: String,
     number: usize,
     backend: Backend,
+    resend: (String, String),
 }
 
 async fn observe(
@@ -804,6 +814,7 @@ async fn observe(
         .map(|brief| (brief.session_id, brief.preview, brief.updated_at_ms))
         .collect();
     let mut lineage = BTreeMap::new();
+    let mut resends = BTreeMap::new();
     let mut transcripts = BTreeMap::new();
     let mut requests = BTreeMap::new();
     let mut held = Vec::new();
@@ -839,6 +850,30 @@ async fn observe(
             .collect();
         transcripts.insert(id.clone(), transcript);
         wire.plan(0, false);
+        let before = wire.calls.load(Ordering::Acquire);
+        let (request, prompt) = &observed.resend;
+        let resent = match agent
+            .prompt(PromptRequest::new(prompt.clone()).request_id(request.clone()))
+            .await
+        {
+            Err(error) => format!("refused {error}"),
+            Ok(started) => match started.result().await {
+                Ok(result) => format!("finished {:?}", result.final_message()),
+                Err(error) => format!("failed {error}"),
+            },
+        };
+        let calls = wire.calls.load(Ordering::Acquire) - before;
+        let finished =
+            format!("refused invalid task request: request ID `{request}` already finished");
+        let kept = resent.starts_with("finished ") || resent.starts_with(&finished);
+        resends.insert(
+            format!("{:?} {id}", observed.backend),
+            match (calls, kept) {
+                (0, true) => "kept".to_owned(),
+                _ => format!("{resent} after {calls} model calls"),
+            },
+        );
+        wire.plan(0, false);
         agent
             .prompt(PromptRequest::new(next_text(observed.number)).request_id(format!("{id}-next")))
             .await
@@ -853,6 +888,7 @@ async fn observe(
     Ok(Seen {
         briefs,
         lineage,
+        resends,
         transcripts,
         requests,
     })
@@ -1136,6 +1172,7 @@ impl Sessions {
         let mut kept = Vec::new();
         let mut moved = Vec::new();
         for (number, shape) in plan.sessions.iter().enumerate() {
+            let last = shape.turns.len() - 1;
             if shape.interrupted {
                 kept.push(number);
             } else {
@@ -1143,6 +1180,7 @@ impl Sessions {
                     id: session_id(number),
                     number,
                     backend: shape.backend,
+                    resend: (format!("s{number}-t{last}"), prompt_text(number, last)),
                 });
             }
             if shape.forked {
@@ -1150,6 +1188,10 @@ impl Sessions {
                     id: fork_id(number),
                     number,
                     backend: shape.backend,
+                    resend: (
+                        format!("s{number}-t{}", shape.turns.len()),
+                        prompt_text(number, shape.turns.len()),
+                    ),
                 });
             }
         }
@@ -1414,6 +1456,14 @@ fn scenario(run: &mut Run, root: &Path, mutation: Option<Mutation>) -> Result<()
         wrong.push(format!(
             "migrated sessions descend {:?}, the old store's {:?}",
             seen.lineage, expected.lineage
+        ));
+    }
+    if seen.resends == expected.resends {
+        run.cover("migrate_resent");
+    } else {
+        wrong.push(format!(
+            "migrated sessions answer a resent request {:?}, the old store's {:?}",
+            seen.resends, expected.resends
         ));
     }
     if seen.transcripts == expected.transcripts {

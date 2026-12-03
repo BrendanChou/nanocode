@@ -110,7 +110,9 @@ pub const SEED_TURN: &str = "nanocode-migrated";
 pub struct Seed {
     pub session_id: String,
     pub summary: StateSummary,
+    pub turn: String,
     pub facts: Vec<OwnedFact<Box<RawValue>>>,
+    pub prompted: Vec<OwnedFact<Box<RawValue>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,21 +136,32 @@ fn stored(fact: &OwnedFact<Box<RawValue>>) -> StoredFact {
     }
 }
 
-fn seed_turn(facts: &[OwnedFact<Box<RawValue>>]) -> Result<Vec<(u64, StoredFact)>, StoreError> {
+fn seed_turn(seed: &Seed) -> Result<Vec<(u64, StoredFact)>, StoreError> {
+    let mut turn: Vec<StoredFact> = seed
+        .prompted
+        .iter()
+        .filter(|_| !crate::sim::mutated(crate::sim::Mutation::MigrateTurnsDropped))
+        .map(stored)
+        .collect();
+    if let Some(closing) = turn.pop() {
+        turn.extend(seed.facts.iter().map(stored));
+        turn.push(closing);
+        return Ok((1..).zip(turn).collect());
+    }
     let result = serde_json::value::to_raw_value(&serde_json::json!({
         "type": "result",
-        "request_id": SEED_TURN,
+        "request_id": seed.turn,
         "status": "completed",
     }))
     .map_err(|error| invalid("a seeded turn's result", error))?;
-    let mut turn = vec![Fact::Marker(Marker::Status {
-        turn: SEED_TURN.to_owned(),
+    turn.push(Fact::Marker(Marker::Status {
+        turn: seed.turn.clone(),
         status: TurnStatus::Running,
-    })];
-    turn.extend(facts.iter().map(stored));
+    }));
+    turn.extend(seed.facts.iter().map(stored));
     let last = turn.len() as u64;
     turn.push(Fact::Marker(Marker::Status {
-        turn: SEED_TURN.to_owned(),
+        turn: seed.turn.clone(),
         status: TurnStatus::Finished {
             last,
             outcome: Outcome::Completed,
@@ -219,13 +232,13 @@ pub async fn seed_session(config: Arc<GateConfig>, seed: Seed) -> Result<Seeded,
         .tip(&session)
         .await?
         .is_none_or(|tip| tip.head.last == 0);
-    let written = !seed.facts.is_empty()
+    let written = !(seed.facts.is_empty() && seed.prompted.is_empty())
         && (unwritten || crate::sim::mutated(crate::sim::Mutation::MigrateReseeded));
     if written {
         write_facts(
             Arc::clone(&config),
             &seed.session_id,
-            seed_turn(&seed.facts)?,
+            seed_turn(&seed)?,
             BTreeMap::new(),
         )
         .await?;

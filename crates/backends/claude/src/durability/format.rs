@@ -1086,7 +1086,12 @@ impl CheckpointFormat for ClaudeCheckpointFormat {
         claude_transcript(checkpoint, &admitted_prompts(turns))
     }
 
-    fn seed_facts(&self, turn: &str, checkpoint: &Value) -> Result<Option<Vec<SeedFact>>> {
+    fn seed_facts(
+        &self,
+        turn: &str,
+        checkpoint: &Value,
+        _prompted: &[SeedFact],
+    ) -> Result<Option<Vec<SeedFact>>> {
         let checkpoint =
             serde_json::value::to_raw_value(checkpoint).map_err(Error::InvalidPayload)?;
         let decisions = super::ClaudeFold::seeded(&checkpoint).map_err(|error| {
