@@ -449,9 +449,16 @@ async fn reading(version: &str, dump: &Dump, dir: &Path) -> Result<String, Strin
                 return Err(format!("the migration crashed {when} write {op} finished"));
             }
             migrated(dump, &crashed, Fault::Never).await?;
-            if settled(&crashed, &sessions).await? != whole {
+            let resumed = settled(&crashed, &sessions).await?;
+            if resumed != whole {
+                let parted: Vec<String> = resumed
+                    .iter()
+                    .zip(&whole)
+                    .filter(|(left, right)| left != right)
+                    .map(|(left, right)| format!("{left} vs {right}"))
+                    .collect();
                 return Err(format!(
-                    "a migration crashed {when} write {op} and resumed holds other gate records than one that never crashed"
+                    "a migration crashed {when} write {op} and resumed holds other gate records than one that never crashed: {parted:?}"
                 ));
             }
         }
