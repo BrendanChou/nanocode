@@ -43,7 +43,10 @@ const FACT_ROWS_KEY: &str = "$turnlog_fact_rows";
 fn versions() -> Vec<String> {
     Formats::layouts()
         .into_iter()
-        .filter(|(_, release)| *release != Release::Unreleased)
+        // Only a Claude writer adds model_out_refs: claude_model_out_refs freezes it.
+        .filter(|(layout, release)| {
+            *release != Release::Unreleased && *layout != Layout::ModelOutRefs
+        })
         .map(|(layout, _)| layout.name().to_owned())
         .collect()
 }

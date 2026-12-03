@@ -35,7 +35,7 @@ pub(super) struct Family {
     pub read: fn(&str, &[u8]) -> Result<String, String>,
 }
 
-const FAMILIES: [Family; 12] = [
+const FAMILIES: [Family; 13] = [
     state::FAMILY,
     rows::FAMILY,
     layouts::FAMILY,
@@ -43,6 +43,7 @@ const FAMILIES: [Family; 12] = [
     antigravity::FAMILY,
     schema::FAMILY,
     claude::FAMILY,
+    claude::REFS,
     code_calls::FAMILY,
     code_calls::REOPENED,
     gatelog::FAMILY,

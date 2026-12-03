@@ -4,7 +4,9 @@ use nanocode::turnlog::{Policy, thread_scope_sim};
 use nanocode_digest::blake3;
 use nanocode_durability_core::{Decision, Fact, StateStore};
 use nanocode_sync::Budget;
-use nanocode_turnlog::{LogHost, MemoryLog, StoredCheckpoint};
+use nanocode_turnlog::{
+    Formats, Layout, LogHost, MemoryLog, Release, StoredCheckpoint, sim as log_sim,
+};
 use serde_json::{Value, json};
 
 use super::{Family, run};
@@ -17,6 +19,16 @@ pub(super) const FAMILY: Family = Family {
     read,
 };
 
+/// The turn log layout model_out_refs, which only a Claude writer adds: model outputs that name
+/// their response record instead of carrying it, written by the newest Claude format into an
+/// indexed fold. The layout family leaves it to this one.
+pub(super) const REFS: Family = Family {
+    name: "claude_model_out_refs",
+    versions: refs_versions,
+    write: refs_write,
+    read: refs_read,
+};
+
 const THREAD: &str = "golden-claude";
 const TURNS: u64 = 6;
 const REOPEN_AT: u64 = 3;
@@ -24,6 +36,9 @@ const ROUNDS: u64 = 2;
 const BLOB_BYTES: (usize, usize) = (64, 512);
 const SEED: u64 = 7;
 const BUDGET_BYTES: u64 = 64 << 20;
+/// Tight enough that the writer indexes its fold, which a model output by reference needs.
+const REFS_BUDGET_BYTES: u64 = 1 << 20;
+const REFS_VERSION: &str = "1";
 const SCOPES: &str = "scopes";
 const CHECKPOINTS: &str = "checkpoints";
 const TEMP: &str = "$TMPDIR";
@@ -81,15 +96,14 @@ pub(super) async fn flushed(log: Arc<nanocode::turnlog::OneLog>) -> Result<(), S
         .map_err(|error| format!("the log does not flush: {error}"))
 }
 
-async fn written(budgeted: bool) -> Result<Vec<u8>, String> {
+async fn written(budget: Option<u64>) -> Result<Vec<u8>, String> {
     let host = Arc::new(MemoryLog::new());
     let log = opened(Arc::clone(&host)).await?;
     let model = Arc::new(model());
     let store = nanocode::session_store(log.store()).map_err(failed)?;
-    let store = if budgeted {
-        store.with_memory_budget(Budget::bounded(BUDGET_BYTES))
-    } else {
-        store
+    let store = match budget {
+        Some(bytes) => store.with_memory_budget(Budget::bounded(bytes)),
+        None => store,
     };
     let runtime = memory::claude_runtime(&model, Some(store), memory::tools())?;
     let mut agent = Some(memory::claude_spawn(&runtime, true).await?);
@@ -123,7 +137,10 @@ pub(super) fn image_bytes(host: &MemoryLog) -> Result<Vec<u8>, String> {
 fn write(version: &str) -> Result<Vec<u8>, String> {
     let (released, budgeted) = writer(version)?;
     nanocode::claude::sim::release_formats(released);
-    let fixture = run("golden claude_state write", written(budgeted));
+    let fixture = run(
+        "golden claude_state write",
+        written(budgeted.then_some(BUDGET_BYTES)),
+    );
     nanocode::claude::sim::release_formats(false);
     fixture
 }
@@ -223,4 +240,54 @@ async fn seen(bytes: &[u8]) -> Result<String, String> {
 
 fn read(_version: &str, bytes: &[u8]) -> Result<String, String> {
     run("golden claude_state read", seen(bytes))
+}
+
+fn refs_versions() -> Vec<String> {
+    Formats::layouts()
+        .into_iter()
+        .filter(|(layout, release)| {
+            *layout == Layout::ModelOutRefs && *release != Release::Unreleased
+        })
+        .map(|_| REFS_VERSION.to_owned())
+        .collect()
+}
+
+/// How many model outputs in a fixture's fold name their content instead of carrying it.
+async fn referenced(bytes: &[u8]) -> Result<u64, String> {
+    let log = opened(Arc::new(imaged(bytes)?)).await?;
+    let count = log
+        .read(|fold| {
+            fold.facts()
+                .filter(|(_, fact)| matches!(fact, Fact::ModelOut(out) if out.content.is_some()))
+                .count() as u64
+        })
+        .await;
+    drop(log);
+    Ok(count)
+}
+
+fn refs_write(version: &str) -> Result<Vec<u8>, String> {
+    if version != REFS_VERSION {
+        return Err(format!("no writer writes claude_model_out_refs {version}"));
+    }
+    nanocode::claude::sim::release_formats(true);
+    log_sim::release_model_out_refs(true);
+    let fixture = run(
+        "golden claude_model_out_refs write",
+        written(Some(REFS_BUDGET_BYTES)),
+    );
+    log_sim::release_model_out_refs(false);
+    nanocode::claude::sim::release_formats(false);
+    let fixture = fixture?;
+    let count = run("golden claude_model_out_refs count", referenced(&fixture))?;
+    if count == 0 {
+        return Err("the writer named no model output by reference".to_owned());
+    }
+    Ok(fixture)
+}
+
+fn refs_read(_version: &str, bytes: &[u8]) -> Result<String, String> {
+    let count = run("golden claude_model_out_refs count", referenced(bytes))?;
+    let seen = run("golden claude_model_out_refs read", seen(bytes))?;
+    Ok(format!("referenced {count}\n{seen}"))
 }
