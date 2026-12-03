@@ -62,6 +62,22 @@ impl Head {
     }
 
     #[must_use]
+    pub fn deferring(self, compacted: u64) -> Self {
+        if compacted > self.root
+            && compacted <= self.last
+            && self.deferred_base == 0
+            && !crate::sim::mutated(crate::sim::Mutation::SqlLogDeferredBaseDropped)
+        {
+            Self {
+                deferred_base: compacted,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+
+    #[must_use]
     pub fn after_log(self, kind: Kind, seq: u64) -> Self {
         if kind == Kind::Compaction {
             Self {
@@ -126,7 +142,12 @@ pub fn resolve(sent: &Encoded, before: Head, tip: Tip) -> Resolution {
         return Resolution::Fenced(tip.head);
     }
     if tip.head.last == seq && tip.check.is_some() && tip.check == check(&sent.bytes) {
-        return Resolution::Committed(before.after(sent.header.kind, seq));
+        let kind = sent.header.kind;
+        return Resolution::Committed(if kind == Kind::Compaction && tip.head.root == seq {
+            before.after(kind, seq)
+        } else {
+            before.after_log(kind, seq)
+        });
     }
     if tip.head.last == before.last && before.next() == seq {
         return Resolution::Retry;

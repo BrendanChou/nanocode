@@ -95,8 +95,16 @@ impl LiveContext {
         self.head
     }
 
-    pub const fn claimed(&mut self, head: Head) {
-        self.head = head;
+    pub fn claimed(&mut self, head: Head) {
+        self.head = head.deferring(self.compacted());
+    }
+
+    fn compacted(&self) -> u64 {
+        self.gates
+            .iter()
+            .rev()
+            .find(|gate| gate.kind == Kind::Compaction)
+            .map_or(0, |gate| gate.seq)
     }
 
     #[must_use]
@@ -372,7 +380,7 @@ impl Resume {
         if last != head.last {
             return Err(LiveError::Head { head, last });
         }
-        live.head = head;
+        live.head = head.deferring(live.compacted());
         Ok(live)
     }
 }

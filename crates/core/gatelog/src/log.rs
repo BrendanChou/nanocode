@@ -1027,13 +1027,6 @@ impl<'s> LiveRows<'s> {
                 head.last
             )));
         }
-        let deferred_base = if self.last_compaction > head.root
-            && !crate::sim::mutated(crate::sim::Mutation::SqlLogDeferredBaseDropped)
-        {
-            self.last_compaction
-        } else {
-            0
-        };
-        Ok(Head { deferred_base, ..head })
+        Ok(head.deferring(self.last_compaction))
     }
 }
