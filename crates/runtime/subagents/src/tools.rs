@@ -1986,7 +1986,7 @@ impl Tool for SendAgentMessage {
         memoized(SEND_AGENT_MESSAGE_TOOL, || {
             ToolDefinition::function(
                 SEND_AGENT_MESSAGE_TOOL,
-                "Sends a bounded directed message to any other agent in the same task tree. Deferred messages start an idle agent or queue behind its active turn. If a send is queued, do not wait for it inside the current turn; finish the turn so queued messages can be delivered. Urgent messages steer a running agent at its next safe model boundary. Delegate messages replace the recipient's assigned task, retain its output schema, and require management authority.",
+                "Sends a bounded directed message to any other agent in the same task tree. Deferred messages start an idle agent or queue behind its active turn. A queued message waits until the recipient can start its next turn. If the recipient is waiting for your result, finish your work; do not wait for a reply. Urgent messages steer a running agent at its next safe model boundary. Delegate messages replace the recipient's assigned task, retain its output schema, and require management authority.",
                 nanocode_tool_contracts::lazy_json_schema!({
                     let mut parameters = schema(
                         r##"{
@@ -2006,7 +2006,7 @@ impl Tool for SendAgentMessage {
                         "type": "string",
                         "enum": ["deferred", "urgent"],
                         "default": "deferred",
-                        "description": "Urgent steers an active turn; deferred preserves turn boundaries. A queued deferred send requires the current turn to finish before delivery."
+                        "description": "Urgent steers an active turn; deferred preserves turn boundaries. A queued deferred send waits until the recipient can start its next turn."
                     },
                     "purpose": {
                         "type": "string",

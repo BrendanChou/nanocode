@@ -287,11 +287,11 @@ pub(super) fn agent_prompt(id: AgentId, task: &str, budget: Option<UsdAmount>) -
                         concurrent changes as owned by their authors and avoid overwriting them. \
                         You may exchange bounded directed messages with any other agent in this \
                         task tree through send_agent_message. Deferred messages start an idle \
-                        agent or wait for its active turn to finish. If a send is queued, do not \
-                        wait for it inside your current turn: finish the turn so queued messages \
-                        can be delivered. Urgent messages steer active turns. Ordinary messages \
-                        provide coordination context; only a delegate message from an authorized \
-                        manager replaces your assigned task.";
+                        agent or wait for its active turn to finish. A queued message waits until \
+                        the recipient can start its next turn. If the recipient is waiting for \
+                        your result, finish your work; do not wait for a reply. Urgent messages \
+                        steer active turns. Ordinary messages provide coordination context; only a \
+                        delegate message from an authorized manager replaces your assigned task.";
     format!(
         "Act as a specialist subagent. You have no inherited conversation context. Work only on \
          the delegated task and produce the required evidence-backed structured result. Your \
