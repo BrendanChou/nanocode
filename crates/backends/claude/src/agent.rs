@@ -3136,7 +3136,7 @@ struct Conversation {
     code_calls_omitted_rounds: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     code_call_pages: Option<CodeCallPages>,
-    messages: Vec<HistoryMessage>,
+    messages: history::History,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     compacted: Vec<HistoryMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3200,13 +3200,13 @@ impl Conversation {
         self.rounds_since_compaction = self.rounds_since_compaction.saturating_add(1);
     }
 
-    fn packed_messages(&self) -> Vec<HistoryMessage> {
-        self.packed_into(Vec::new())
+    fn packed_messages(&self) -> history::History {
+        self.packed_into(history::History::default())
     }
 
-    fn packed_into(&self, mut messages: Vec<HistoryMessage>) -> Vec<HistoryMessage> {
+    fn packed_into(&self, mut messages: history::History) -> history::History {
         if self.summary.is_empty() {
-            self.messages.clone_into(&mut messages);
+            messages.refill(&self.messages);
         } else {
             messages.clear();
             messages.push(HistoryMessage::from(Message::text(
@@ -3915,17 +3915,18 @@ struct State {
     words: Slot<history::Words>,
     facts_held: std::sync::atomic::AtomicUsize,
     wire_sent: Slot<Vec<Arc<Vec<HistoryMessage>>>>,
-    history_spares: Slot<Vec<Vec<HistoryMessage>>>,
     wire_traits: Slot<WireTraits>,
     held: Slot<durable::Cursor>,
+    held_lists: Slot<(history::History, history::History)>,
+    round_lists: Slot<history::History>,
     held_response: Slot<durable::HeldResponse>,
     memory_budget: Option<nanocode_sync::Budget>,
 
     round_boundary: Atom<Arc<Snapshot>>,
     boundary_spare: Slot<Arc<Snapshot>>,
 
-    side_view: Atom<Option<Arc<Vec<HistoryMessage>>>>,
-    side_spare: Slot<Arc<Vec<HistoryMessage>>>,
+    side_view: Atom<Option<Arc<history::History>>>,
+    side_spare: Slot<Arc<history::History>>,
     side_request: Atom<Option<Arc<side::SideRequest>>>,
 
     kept: Atom<Option<Arc<keep::KeptRequest>>>,
@@ -4171,7 +4172,6 @@ impl Drop for AttemptGuard {
 }
 impl State {
     const WIRE_LISTS_KEPT: usize = 2;
-    const HISTORY_SPARES: usize = 2;
 
     fn session(&self) -> &crate::session::Session {
         self.session.get_or_init(|| {
@@ -5571,7 +5571,7 @@ impl State {
     async fn boundary_snapshot(
         &self,
         conversation: &mut Conversation,
-        messages: Option<&[HistoryMessage]>,
+        messages: Option<&history::History>,
     ) -> Result<Snapshot> {
         let mut recycled = self
             .boundary_spare
@@ -5587,9 +5587,7 @@ impl State {
             snapshot.conversation.messages.is_empty(),
             "a boundary snapshot copies its messages once"
         );
-        messages
-            .unwrap_or(&conversation.messages)
-            .clone_into(&mut recycled);
+        recycled.refill(messages.unwrap_or(&conversation.messages));
         snapshot.conversation.messages = recycled;
         Ok(snapshot)
     }
@@ -6008,22 +6006,6 @@ impl State {
         }
         assert!(kept.len() <= Self::WIRE_LISTS_KEPT, "the wire keeps its latest lists");
         self.wire_sent.put(kept);
-    }
-
-    fn spare_history(&self) -> Vec<HistoryMessage> {
-        let mut spares = self.history_spares.take().unwrap_or_default();
-        let spare = spares.pop().unwrap_or_default();
-        self.history_spares.put(spares);
-        spare
-    }
-
-    fn keep_history(&self, history: Vec<HistoryMessage>) {
-        let mut spares = self.history_spares.take().unwrap_or_default();
-        if spares.len() < Self::HISTORY_SPARES {
-            spares.push(history);
-        }
-        assert!(spares.len() <= Self::HISTORY_SPARES, "spare histories stay bounded");
-        self.history_spares.put(spares);
     }
 
     fn cleared(&self, messages: Vec<HistoryMessage>) -> (Vec<HistoryMessage>, [Option<usize>; 2]) {

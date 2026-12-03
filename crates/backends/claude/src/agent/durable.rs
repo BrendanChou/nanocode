@@ -294,7 +294,7 @@ impl Snapshot {
         AgentSessionContext::from_backend(workspace, history)
     }
 
-    pub(super) const fn has_conversation(&self) -> bool {
+    pub(super) fn has_conversation(&self) -> bool {
         !self.conversation.messages.is_empty() || !self.conversation.summary.is_empty()
     }
 }
@@ -342,7 +342,7 @@ pub(super) struct Cursor {
     pub(super) frozen_prompt: Option<Prompt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) pending_base: Option<u32>,
-    pub(super) pending: Vec<HistoryMessage>,
+    pub(super) pending: history::History,
     pub(super) usage: Usage,
     pub(super) index: u32,
     #[serde(default)]
@@ -743,7 +743,7 @@ impl State {
         let texts = match referenced {
             true => {
                 let indexed = self.indexed_messages(policy, payloads).await?;
-                restored.messages = indexed.messages;
+                restored.messages = indexed.messages.into();
                 if let Some(unadmitted) = admits {
                     restored.admitted_tool_ids.extend(
                         indexed
@@ -1028,7 +1028,7 @@ impl State {
                 .iter()
                 .cloned()
                 .chain(std::mem::take(&mut cursor.pending))
-                .collect();
+                .collect::<history::History>();
         }
         self.resume_cursor(policy, operation, cursor, restored)
             .await
@@ -1178,7 +1178,7 @@ impl State {
                 })
                 .cloned(),
             pending_base: None,
-            pending: Vec::new(),
+            pending: history::History::default(),
             usage: Usage::default(),
             index: 0,
             steers: 0,
@@ -1262,9 +1262,9 @@ impl State {
             .is_none_or(|policy| policy.journals_continuation())
     }
 
-    pub(super) fn retain_pending(&self, cursor: &mut Cursor, pending: &[HistoryMessage]) {
+    pub(super) fn retain_pending(&self, cursor: &mut Cursor, pending: &history::History) {
         if self.persists(cursor) {
-            pending.clone_into(&mut cursor.pending);
+            cursor.pending.refill(pending);
         }
     }
     pub(super) async fn defer_cursor(
@@ -1287,17 +1287,17 @@ impl State {
             snapshot.context = None;
             if !crate::sim::mutated(crate::sim::Mutation::RetryReadmits) {
                 let (mut messages, mut pending) = self.held.take().map_or_else(
-                    || (self.spare_history(), self.spare_history()),
+                    || self.held_lists.take().unwrap_or_default(),
                     |held| (held.snapshot.conversation.messages, held.pending),
                 );
-                conversation.messages.clone_into(&mut messages);
+                messages.refill(&conversation.messages);
                 snapshot.conversation.messages = messages;
                 let kept_snapshot = std::mem::take(&mut cursor.snapshot);
                 let kept_pending = std::mem::take(&mut cursor.pending);
                 let mut held = cursor.clone();
                 cursor.snapshot = kept_snapshot;
                 cursor.pending = kept_pending;
-                cursor.pending.clone_into(&mut pending);
+                pending.refill(&cursor.pending);
                 held.pending = pending;
                 held.snapshot = snapshot;
                 assert_eq!(held.pending.len(), cursor.pending.len(), "a held cursor holds the pending history");
@@ -1475,8 +1475,8 @@ impl State {
             let settlement = settlement_of(result, None)?;
             if !matches!(settlement, Settlement::FailAttempt(_)) {
                 if let Some(held) = self.held.take() {
-                    self.keep_history(held.snapshot.conversation.messages);
-                    self.keep_history(held.pending);
+                    self.held_lists
+                        .put((held.snapshot.conversation.messages, held.pending));
                 }
                 drop(self.held_response.take());
             }
@@ -1817,7 +1817,7 @@ pub(super) fn decode_pages<T: serde::de::DeserializeOwned>(
 }
 
 fn apply_pages(conversation: &mut Conversation, pages: ContinuationPages) -> Result<()> {
-    conversation.messages = decode_stored(pages.messages)?;
+    conversation.messages = decode_stored(pages.messages)?.into();
     if let Some(code_calls) = pages.code_calls {
         conversation.code_calls = decode_pages(code_calls)?;
     }
@@ -2265,7 +2265,7 @@ impl Detached {
     }
 
     fn restore(self, conversation: &mut Conversation) {
-        conversation.messages = self.messages;
+        conversation.messages = self.messages.into();
         conversation.code_calls = self.code_calls;
         conversation.code_call_pages = self.code_call_pages;
         conversation.compacted = self.compacted;
@@ -3244,7 +3244,7 @@ fn encode_cursor(cursor: &mut Cursor, paged: bool, paging: &mut Paging) -> Resul
         return encoded;
     }
     let pending = std::mem::take(&mut cursor.pending);
-    cursor.pending = pending.get(skipped..).unwrap_or_default().to_vec();
+    cursor.pending = pending.get(skipped..).unwrap_or_default().to_vec().into();
     cursor.pending_base = base;
     let encoded = serde_json::value::to_raw_value(&*cursor);
     cursor.pending = pending;

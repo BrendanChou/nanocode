@@ -224,7 +224,7 @@ pub(super) fn run_rounds<'a>(
             if !conversation.summary.is_empty() {
                 state.load_all(&[&conversation.messages]).await?;
             }
-            pending = conversation.packed_into(state.spare_history());
+            pending = conversation.packed_into(state.round_lists.take().unwrap_or_default());
             if cursor.template.effort_updates {
                 let pinned = match conversation.effort_pin {
                     EffortPin::Pinned(pinned) => pinned,
@@ -1797,7 +1797,8 @@ pub(super) fn run_rounds<'a>(
                     .await?;
                 continue;
             }
-            conversation.messages = pending;
+            conversation.messages.refill(&pending);
+            state.round_lists.put(pending);
             conversation.previous_message_id = previous_message_id;
             conversation.summary.clear();
             conversation.pending_continuation = false;

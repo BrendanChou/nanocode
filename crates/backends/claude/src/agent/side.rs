@@ -148,7 +148,7 @@ impl State {
 
     pub(super) fn publish_side_view(
         &self,
-        pending: &[HistoryMessage],
+        pending: &super::history::History,
         assistant: Option<&HistoryMessage>,
     ) {
         let mut view = self
@@ -156,7 +156,7 @@ impl State {
             .take()
             .and_then(|spare| Arc::try_unwrap(spare).ok())
             .unwrap_or_default();
-        pending.clone_into(&mut view);
+        view.refill(pending);
         view.extend(assistant.cloned());
         assert_eq!(
             view.len(),
@@ -166,7 +166,7 @@ impl State {
         self.keep_side_spare(self.side_view.set(Some(Arc::new(view))));
     }
 
-    fn keep_side_spare(&self, previous: Arc<Option<Arc<Vec<HistoryMessage>>>>) {
+    fn keep_side_spare(&self, previous: Arc<Option<Arc<super::history::History>>>) {
         if let Some(view) = Arc::try_unwrap(previous).ok().flatten() {
             drop(self.side_spare.put(view));
         }
@@ -208,7 +208,7 @@ impl State {
         if let Some(Some(messages)) = live {
             return Ok(messages.to_vec());
         }
-        Ok(self.latest_boundary().await?.conversation.packed_messages())
+        Ok(self.latest_boundary().await?.conversation.packed_messages().into_vec())
     }
 }
 

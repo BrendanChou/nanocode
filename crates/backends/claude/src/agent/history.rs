@@ -30,6 +30,186 @@ impl Clone for HistoryMessage {
     }
 }
 
+static HISTORY_LISTS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    list: u64,
+    edits: u64,
+}
+
+impl Stamp {
+    fn fresh() -> Self {
+        Self {
+            list: HISTORY_LISTS.fetch_add(1, Ordering::Relaxed),
+            edits: 0,
+        }
+    }
+}
+
+pub(super) struct History {
+    messages: Vec<HistoryMessage>,
+    stamp: Stamp,
+    mirrors: Option<(Stamp, usize)>,
+}
+
+impl History {
+    pub(super) fn refill(&mut self, source: &Self) {
+        let stale = crate::sim::mutated(crate::sim::Mutation::HistoryMirrorStale);
+        let shared = match (self.mirrors, source.mirrors) {
+            (Some((stamp, upto)), _) if stamp == source.stamp || stale => Some(upto),
+            (_, Some((stamp, upto))) if stamp == self.stamp => Some(upto),
+            _ => None,
+        }
+        .filter(|upto| *upto <= self.messages.len() && *upto <= source.messages.len());
+        match shared {
+            Some(upto) => {
+                let tail = self.messages.get(upto..).unwrap_or_default();
+                let fresh = source.messages.get(upto..).unwrap_or_default();
+                let same = upto
+                    + tail
+                        .iter()
+                        .zip(fresh)
+                        .take_while(|(kept, message)| kept.same(message))
+                        .count();
+                if same < self.messages.len() {
+                    self.messages.truncate(same);
+                    self.stamp.edits += 1;
+                }
+                self.messages
+                    .extend_from_slice(source.messages.get(same..).unwrap_or_default());
+            }
+            None => {
+                self.messages.clone_from(&source.messages);
+                self.stamp.edits += 1;
+            }
+        }
+        self.mirrors = Some((source.stamp, source.messages.len()));
+        assert_eq!(
+            self.messages.len(),
+            source.messages.len(),
+            "a refilled history holds its source's messages"
+        );
+        assert!(
+            self.messages.last().map(|last| last.1) == source.messages.last().map(|last| last.1),
+            "a refilled history ends where its source ends"
+        );
+    }
+
+    pub(super) fn push(&mut self, message: HistoryMessage) {
+        self.messages.push(message);
+    }
+
+    pub(super) fn pop(&mut self) -> Option<HistoryMessage> {
+        let popped = self.messages.pop();
+        if popped.is_some() {
+            self.stamp.edits += 1;
+            if let Some((_, upto)) = &mut self.mirrors {
+                *upto = (*upto).min(self.messages.len());
+            }
+        }
+        popped
+    }
+
+    pub(super) fn into_vec(self) -> Vec<HistoryMessage> {
+        self.messages
+    }
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self::from(Vec::new())
+    }
+}
+
+impl From<Vec<HistoryMessage>> for History {
+    fn from(messages: Vec<HistoryMessage>) -> Self {
+        Self {
+            messages,
+            stamp: Stamp::fresh(),
+            mirrors: None,
+        }
+    }
+}
+
+impl Clone for History {
+    fn clone(&self) -> Self {
+        Self {
+            messages: self.messages.clone(),
+            stamp: Stamp::fresh(),
+            mirrors: Some((self.stamp, self.messages.len())),
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.refill(source);
+    }
+}
+
+impl Deref for History {
+    type Target = Vec<HistoryMessage>;
+
+    fn deref(&self) -> &Vec<HistoryMessage> {
+        &self.messages
+    }
+}
+
+impl DerefMut for History {
+    fn deref_mut(&mut self) -> &mut Vec<HistoryMessage> {
+        self.stamp.edits += 1;
+        self.mirrors = None;
+        &mut self.messages
+    }
+}
+
+impl Extend<HistoryMessage> for History {
+    fn extend<I: IntoIterator<Item = HistoryMessage>>(&mut self, messages: I) {
+        self.messages.extend(messages);
+    }
+}
+
+impl IntoIterator for History {
+    type Item = HistoryMessage;
+    type IntoIter = std::vec::IntoIter<HistoryMessage>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.messages.into_iter()
+    }
+}
+
+impl FromIterator<HistoryMessage> for History {
+    fn from_iter<I: IntoIterator<Item = HistoryMessage>>(messages: I) -> Self {
+        Self::from(messages.into_iter().collect::<Vec<_>>())
+    }
+}
+
+impl<'a> IntoIterator for &'a History {
+    type Item = &'a HistoryMessage;
+    type IntoIter = std::slice::Iter<'a, HistoryMessage>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.messages.iter()
+    }
+}
+
+impl PartialEq for History {
+    fn eq(&self, other: &Self) -> bool {
+        self.messages == other.messages
+    }
+}
+
+impl Serialize for History {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.messages.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for History {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::deserialize(deserializer).map(Self::from)
+    }
+}
+
 static WIRE_IDS: AtomicU64 = AtomicU64::new(0);
 
 const CLEARED_WIRE: u64 = 1 << 63;
@@ -617,6 +797,10 @@ struct StoredMessage {
 }
 
 impl HistoryMessage {
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) && self.1 == other.1
+    }
+
     pub(super) const fn wire(&self) -> u64 {
         self.1
     }
