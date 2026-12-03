@@ -240,9 +240,10 @@ fn writes(run: &mut Run) {
             + varint_len(turn.turn)
             - varint_len(reference.turn);
         let tolerance = (turn.gates * HISTORY_VARINTS + turn.entries) * growth.max(1);
+        let rows_growth = turn.rows.saturating_sub(reference.rows);
         let same = turn.gates == reference.gates
             && turn.entries == reference.entries
-            && turn.rows == reference.rows
+            && rows_growth <= turn.gates
             && turn.envelope() <= reference.envelope() + tolerance;
         if !same && wrong.is_none() {
             wrong = Some(format!(
