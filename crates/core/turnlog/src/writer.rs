@@ -1785,7 +1785,15 @@ fn chained(fold: &Fold, chains: &Chains, section: Section) -> Range<u64> {
 
 const SOUGHT_PAGES: usize = 16;
 const SEALED_REWRITES: usize = 6;
-const SEALED_FACT_SHARE: usize = 4;
+const SEALED_FACT_SHARE: usize = 8;
+const SEALED_FACT_BYTES_MAX: usize = 1 << 19;
+
+fn sealed_facts_held(snapshot: usize) -> usize {
+    if crate::sim::mutated(crate::sim::Mutation::SealedFactsLate) {
+        return snapshot;
+    }
+    (snapshot / SEALED_FACT_SHARE).min(SEALED_FACT_BYTES_MAX)
+}
 
 fn sealed_rewrite(index: &Index) -> usize {
     let written = index
@@ -2811,7 +2819,7 @@ fn sealing_due(writer: &Writer, rows: Option<usize>) -> bool {
         && !crate::sim::mutated(crate::sim::Mutation::SealedFactsHeld);
     let bounded = (writer.chains.plains.budget.is_bounded() && !sealed) || rows.is_some();
     let held = if sealed {
-        (writer.snapshot / SEALED_FACT_SHARE).max(writer.state)
+        sealed_facts_held(writer.snapshot).max(writer.state)
     } else {
         writer.snapshot.max(writer.state)
     };

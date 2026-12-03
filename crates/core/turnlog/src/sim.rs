@@ -114,6 +114,7 @@ pub enum Mutation {
     BlobRunsSkipped,
     RecordOwnersSought,
     SealedFactsHeld,
+    SealedFactsLate,
     SealedTierKept,
     HeldChainsUnbounded,
 }

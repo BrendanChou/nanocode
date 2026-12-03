@@ -806,6 +806,7 @@ pub enum MemoryMutation {
     RestoreReadsHistory,
     BlobOwnersSought,
     SealedFactsHeld,
+    SealedFactsLate,
     EstimatedDeclinesUnmeasured,
     KeepTaskOutlivesState,
     ReceiptHitHydratesAll,
@@ -851,6 +852,7 @@ impl MemoryMutation {
         Self::RestoreReadsHistory,
         Self::BlobOwnersSought,
         Self::SealedFactsHeld,
+        Self::SealedFactsLate,
         Self::EstimatedDeclinesUnmeasured,
         Self::KeepTaskOutlivesState,
         Self::ReceiptHitHydratesAll,
@@ -907,6 +909,7 @@ impl MemoryMutation {
             Self::FactsUnsealed => "facts_unsealed",
             Self::BlobOwnersSought => "blob_owners_sought",
             Self::SealedFactsHeld => "sealed_facts_held",
+            Self::SealedFactsLate => "sealed_facts_late",
         }
     }
 
@@ -937,6 +940,12 @@ impl MemoryMutation {
             Self::BlobOwnersSought => entry.case.reread_bytes.is_some() && entry.gated(),
             Self::SealedFactsHeld => {
                 entry.case.blob_runs && entry.case.reopen.is_some() && entry.gated()
+            }
+            Self::SealedFactsLate => {
+                entry.case.blob_runs
+                    && !entry.case.released
+                    && entry.case.reopen.is_some()
+                    && entry.gated()
             }
             Self::CommittedKeysOwned | Self::ShelvedKeysWhole => entry.case.slope.is_some(),
             Self::LoadsDecodedWhole => {
@@ -1048,7 +1057,7 @@ impl MemoryMutation {
             Self::EstimatePerCommitPages
             | Self::DeclineKeepsCommitSize
             | Self::EstimatedDeclinesUnmeasured => &["TAIL"],
-            Self::SealedFactsHeld => &["REOPEN"],
+            Self::SealedFactsHeld | Self::SealedFactsLate => &["REOPEN"],
             Self::BufferRequestBody
             | Self::ReadRowsHeld
             | Self::PlainsUnshared
@@ -1095,6 +1104,7 @@ impl MemoryMutation {
             | Self::LeavesResident
             | Self::BlobOwnersSought
             | Self::SealedFactsHeld
+            | Self::SealedFactsLate
             | Self::FactsUnsealed => ClaudeMutation::None,
             Self::FirstTurnRehydrates | Self::RestoreReadsHistory => {
                 ClaudeMutation::FirstTurnRehydratesConversation
@@ -1127,6 +1137,7 @@ impl MemoryMutation {
             Self::DeclineKeepsCommitSize => TurnLogMutation::DeclineKeepsCommitSize,
             Self::BlobOwnersSought => TurnLogMutation::RecordOwnersSought,
             Self::SealedFactsHeld => TurnLogMutation::SealedFactsHeld,
+            Self::SealedFactsLate => TurnLogMutation::SealedFactsLate,
             Self::None
             | Self::FirstTurnRehydrates
             | Self::StepTransientAlloc
