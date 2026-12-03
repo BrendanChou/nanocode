@@ -409,6 +409,21 @@ impl GateLog {
         })
     }
 
+    pub fn open_resumed(facts: Arc<GateFactLog>, session_id: &str) -> Result<Self, StoreError> {
+        let state = State {
+            facts: Arc::clone(&facts),
+            turns: Vec::new(),
+            seq: 0,
+        };
+        let state =
+            Actor::spawn(state).map_err(|error| StoreError::NotCommitted(error.to_string()))?;
+        Ok(Self {
+            state,
+            facts,
+            session_id: Arc::from(session_id),
+        })
+    }
+
     #[must_use]
     pub fn session_id(&self) -> &str {
         &self.session_id
