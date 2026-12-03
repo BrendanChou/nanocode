@@ -235,6 +235,7 @@ pub struct Reactor {
     drivers: AtomicUsize,
     fallback_driving: AtomicBool,
     fallback: OnceLock<Thread>,
+    caller_prefers: AtomicBool,
     next_token: AtomicU64,
     next_wake_ns: AtomicU64,
     origin: Instant,
@@ -268,6 +269,7 @@ fn start() -> Result<Reactor, String> {
         drivers: AtomicUsize::new(0),
         fallback_driving: AtomicBool::new(false),
         fallback: OnceLock::new(),
+        caller_prefers: AtomicBool::new(false),
         next_token: AtomicU64::new(0),
         next_wake_ns: AtomicU64::new(AWAKE),
         origin: Instant::now(),
@@ -380,6 +382,17 @@ impl Reactor {
 
     pub fn wake(&self) {
         let _ = self.poller.wake();
+    }
+
+    pub fn set_caller_prefers(&self, prefer: bool) {
+        self.caller_prefers.store(prefer, Ordering::SeqCst);
+        if prefer {
+            self.wake();
+        }
+    }
+
+    pub fn caller_prefers(&self) -> bool {
+        self.caller_prefers.load(Ordering::SeqCst)
     }
 
     fn release(&self, driver: Box<Driver>) {

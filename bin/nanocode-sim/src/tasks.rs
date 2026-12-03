@@ -586,6 +586,7 @@ fn simulate(seed: u64, mutation: TasksMutation) -> TasksOutcome {
     });
     let threaded = script.threads.map(drive::threads);
     let slept = script.sleepers.as_ref().map(drive::sleepers);
+    let park_on = drive::park_on_wakes();
     let refused = refusals::refusals(script.refusals);
     let rescued = guard.finish();
     sim::mutate(sim::Mutation::None);
@@ -623,6 +624,7 @@ fn simulate(seed: u64, mutation: TasksMutation) -> TasksOutcome {
                 None => Ok(()),
             },
         )
+        .and(park_on)
         .and_then(|()| rescued.map_or(Ok(()), Err));
     let count =
         |test: fn(&(usize, Joined)) -> bool| wide(joined.iter().filter(|item| test(item)).count());

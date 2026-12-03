@@ -407,6 +407,28 @@ pub fn threads(plan: Threads) -> Threaded {
     }
 }
 
+const PARK_ON_DELAY: Duration = Duration::from_millis(5);
+const PARK_ON_DEADLINE: Duration = Duration::from_millis(500);
+
+pub fn park_on_wakes() -> Result<(), String> {
+    let (sender, receiver) = nanocode_sync::oneshot::channel::<u64>();
+    let started = Instant::now();
+    std::thread::spawn(move || {
+        std::thread::sleep(PARK_ON_DELAY);
+        let _ = sender.send(42);
+    });
+    let result = runtime(true).block_on(receiver);
+    let elapsed = started.elapsed();
+    match result {
+        Ok(42) if elapsed < PARK_ON_DEADLINE => Ok(()),
+        Ok(42) => Err(format!(
+            "park_on woke on a non-I/O send after {elapsed:?} (expected under {PARK_ON_DEADLINE:?}): Parked::wake_by_ref did not interrupt the reactor"
+        )),
+        Ok(other) => Err(format!("park_on received {other} instead of 42")),
+        Err(_) => Err("park_on's oneshot sender was dropped without sending".into()),
+    }
+}
+
 pub struct Slept {
     pub naps: u64,
     pub stalled: Option<String>,

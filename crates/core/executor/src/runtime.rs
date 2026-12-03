@@ -215,6 +215,14 @@ impl Shared {
             slot.state.store(RUNNING, Ordering::SeqCst);
             return;
         }
+        if self.reactor.caller_prefers() {
+            slot.state.store(PARKED, Ordering::SeqCst);
+            if !pending() {
+                std::thread::park();
+            }
+            slot.state.store(RUNNING, Ordering::SeqCst);
+            return;
+        }
         slot.state.store(DRIVING, Ordering::SeqCst);
         if pending() {
             slot.state.store(RUNNING, Ordering::SeqCst);
@@ -476,6 +484,7 @@ impl Wake for Main {
 struct Parked {
     thread: Thread,
     notified: AtomicBool,
+    reactor: Option<&'static Reactor>,
 }
 
 impl Wake for Parked {
@@ -486,28 +495,49 @@ impl Wake for Parked {
     fn wake_by_ref(self: &Arc<Self>) {
         self.notified.store(true, Ordering::Release);
         self.thread.unpark();
+        if let Some(reactor) = self.reactor {
+            reactor.wake();
+        }
     }
 }
 
 fn park_on<F: Future>(future: F) -> F::Output {
+    let reactor = reactor::shared().ok();
     let parked = Arc::new(Parked {
         thread: std::thread::current(),
         notified: AtomicBool::new(false),
+        reactor,
     });
     let waker = Waker::from(parked.clone());
     let mut context = Context::from_waker(&waker);
     let mut future = std::pin::pin!(future);
-    loop {
+    if let Some(reactor) = reactor {
+        reactor.set_caller_prefers(true);
+    }
+    let output = loop {
         {
             let _budget = Budget::enter();
             if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
-                return output;
+                break output;
             }
         }
         while !parked.notified.swap(false, Ordering::Acquire) {
+            if let Some(reactor) = reactor {
+                if reactor.try_turn(
+                    None,
+                    || parked.notified.load(Ordering::SeqCst),
+                    || {},
+                ) {
+                    continue;
+                }
+            }
             std::thread::park();
         }
+    };
+    if let Some(reactor) = reactor {
+        reactor.set_caller_prefers(false);
     }
+    output
 }
 
 pub struct Builder {
