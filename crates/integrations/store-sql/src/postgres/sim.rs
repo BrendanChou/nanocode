@@ -47,3 +47,16 @@ pub fn mutate(mutation: Mutation) {
 pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
 }
+
+static ROWS_BUFFERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Reads every data row through the connection's read buffer, growing it to the largest row, as
+/// connections did before they read large rows column by column: for measuring what that costs.
+pub fn buffer_rows(buffered: bool) {
+    ROWS_BUFFERED.store(buffered, Ordering::SeqCst);
+}
+
+#[must_use]
+pub(crate) fn rows_buffered() -> bool {
+    ROWS_BUFFERED.load(Ordering::Relaxed)
+}

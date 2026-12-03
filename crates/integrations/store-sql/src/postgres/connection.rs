@@ -79,6 +79,11 @@ enum Work<'s, 'k> {
     Stream(&'s [SqlQuery<'s>], &'k mut dyn SqlSink),
 }
 
+enum Received {
+    Message(u8, std::ops::Range<usize>),
+    Row(Vec<Option<Vec<u8>>>),
+}
+
 enum Rows<'k> {
     Collect,
     Stream {
@@ -519,7 +524,41 @@ impl PgConnection {
         let mut parse_completes = parses.iter();
         let first = self.statements.len();
         loop {
-            let (code, range) = self.receive().await?;
+            let (code, range) = match self.receive_or_row().await? {
+                Received::Message(code, range) => (code, range),
+                Received::Row(columns) => {
+                    match &mut target {
+                        Rows::Collect => rows.push(
+                            columns
+                                .into_iter()
+                                .map(|column| column.map(String::from_utf8).transpose())
+                                .collect::<Result<SqlRow, _>>()
+                                .map_err(|_| {
+                                    self.broken(PgError::Protocol(
+                                        "a text column that is not UTF-8".to_owned(),
+                                    ))
+                                })?,
+                        ),
+                        Rows::Stream {
+                            sink,
+                            first,
+                            statements,
+                        } => {
+                            let columns = columns.iter().map(Option::as_deref).collect::<Vec<_>>();
+                            let Some(at) = answer.completed.checked_sub(*first) else {
+                                continue;
+                            };
+                            if at < *statements
+                                && answer.refused.is_none()
+                                && let Err(error) = sink.row(at, &columns)
+                            {
+                                answer.refused = Some(error);
+                            }
+                        }
+                    }
+                    continue;
+                }
+            };
             let body = self.inbox.body(range);
             match code {
                 tag::PARSE_COMPLETE => {
@@ -884,6 +923,110 @@ impl PgConnection {
             self.out = Vec::with_capacity(wire::READ_BUFFER_BYTES);
         }
         Ok(())
+    }
+
+    /// The next message, or a data row too large for the base read buffer, read column by column
+    /// straight from the stream: each large column is read once, into the allocation that keeps
+    /// it, and the inbox never grows to hold the row.
+    async fn receive_or_row(&mut self) -> Result<Received, PgError> {
+        loop {
+            match self.inbox.next() {
+                Ok(Some((code, range))) => return Ok(Received::Message(code, range)),
+                Ok(None) => {}
+                Err(error) => return Err(self.broken(error)),
+            }
+            match self.inbox.large_row() {
+                Ok(Some(body)) => return self.large_row(body).await.map(Received::Row),
+                Ok(None) => {}
+                Err(error) => return Err(self.broken(error)),
+            }
+            self.fill().await?;
+        }
+    }
+
+    async fn fill(&mut self) -> Result<(), PgError> {
+        match self.stream.read(self.inbox.room()).await {
+            Ok(0) => Err(self.broken(PgError::Io(std::io::ErrorKind::UnexpectedEof.into()))),
+            Ok(read) => {
+                self.inbox.filled(read);
+                Ok(())
+            }
+            Err(error) => Err(self.broken(error.into())),
+        }
+    }
+
+    async fn held(&mut self, bytes: usize) -> Result<(), PgError> {
+        while self.inbox.available() < bytes {
+            self.fill().await?;
+        }
+        Ok(())
+    }
+
+    async fn large_row(&mut self, body: usize) -> Result<Vec<Option<Vec<u8>>>, PgError> {
+        const COUNT_BYTES: usize = 2;
+        const LENGTH_BYTES: usize = 4;
+        self.held(wire::HEADER_BYTES).await?;
+        let _ = self.inbox.split(wire::HEADER_BYTES);
+        self.held(COUNT_BYTES).await?;
+        let count = i16::from_be_bytes(
+            self.inbox
+                .split(COUNT_BYTES)
+                .try_into()
+                .expect("two count bytes"),
+        );
+        let count = usize::try_from(count).map_err(|_| {
+            self.broken(PgError::Protocol(
+                "a data row with a negative column count".to_owned(),
+            ))
+        })?;
+        let mut read = COUNT_BYTES;
+        let mut row = Vec::with_capacity(count);
+        for _ in 0..count {
+            self.held(LENGTH_BYTES).await?;
+            let declared = i32::from_be_bytes(
+                self.inbox
+                    .split(LENGTH_BYTES)
+                    .try_into()
+                    .expect("four length bytes"),
+            );
+            read += LENGTH_BYTES;
+            if declared == wire::NULL_LENGTH {
+                row.push(None);
+                continue;
+            }
+            let bytes = usize::try_from(declared)
+                .ok()
+                .filter(|bytes| read + bytes <= body)
+                .ok_or_else(|| {
+                    self.broken(PgError::Protocol(format!(
+                        "a column of length {declared} in a row of {body} bytes"
+                    )))
+                })?;
+            // Zeroed pages straight from the allocator, written once by the reads below.
+            let mut column = vec![0; bytes];
+            let buffered = self.inbox.available().min(bytes);
+            column[..buffered].copy_from_slice(self.inbox.split(buffered));
+            let mut filled = buffered;
+            while filled < bytes {
+                match self.stream.read(&mut column[filled..]).await {
+                    Ok(0) => {
+                        return Err(
+                            self.broken(PgError::Io(std::io::ErrorKind::UnexpectedEof.into()))
+                        );
+                    }
+                    Ok(read) => filled += read,
+                    Err(error) => return Err(self.broken(error.into())),
+                }
+            }
+            read += bytes;
+            row.push(Some(column));
+        }
+        if read != body {
+            return Err(self.broken(PgError::Protocol(format!(
+                "a data row of {body} bytes held {read}"
+            ))));
+        }
+        Ok(row)
     }
 
     async fn receive(&mut self) -> Result<(u8, std::ops::Range<usize>), PgError> {

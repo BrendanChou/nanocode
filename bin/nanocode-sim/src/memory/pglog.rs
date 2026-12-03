@@ -26,6 +26,9 @@ static RUNTIME: OnceLock<nanocode_executor::Runtime> = OnceLock::new();
 static DATABASES: AtomicU64 = AtomicU64::new(0);
 
 pub fn url() -> Option<String> {
+    nanocode_store_sql::sim::buffer_rows(
+        std::env::var_os("NANOCODE_MEMORY_PG_ROWS_BUFFERED").is_some(),
+    );
     let url = std::env::var(ENV).ok().filter(|url| !url.is_empty())?;
     crate::host::real_outside_seeds();
     Some(url)

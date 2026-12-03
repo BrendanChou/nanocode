@@ -16,11 +16,11 @@ const ARRAY_LOWER_BOUND: i32 = 1;
 const ARRAY_WITHOUT_NULLS: i32 = 0;
 const MESSAGE_BYTES_MAX: usize = 0x3fff_ffff;
 const LENGTH_BYTES: usize = 4;
-const HEADER_BYTES: usize = 1 + LENGTH_BYTES;
+pub(super) const HEADER_BYTES: usize = 1 + LENGTH_BYTES;
 pub(super) const READ_BUFFER_BYTES: usize = 8192;
 const TEXT_FORMAT: i16 = 0;
 const BINARY_FORMAT: i16 = 1;
-const NULL_LENGTH: i32 = -1;
+pub(super) const NULL_LENGTH: i32 = -1;
 
 pub(super) mod tag {
     pub const AUTHENTICATION: u8 = b'R';
@@ -317,7 +317,8 @@ impl Inbox {
         }
     }
 
-    pub(super) fn next(&mut self) -> Result<Option<(u8, Range<usize>)>, PgError> {
+    /// The tag and body length of the message whose header the inbox holds.
+    fn header(&self) -> Result<Option<(u8, usize)>, PgError> {
         let available = &self.bytes[self.start..self.end];
         let Some(header) = available.get(..HEADER_BYTES) else {
             return Ok(None);
@@ -334,7 +335,14 @@ impl Inbox {
                     tag as char
                 ))
             })?;
-        if available.len() < HEADER_BYTES + body {
+        Ok(Some((tag, body)))
+    }
+
+    pub(super) fn next(&mut self) -> Result<Option<(u8, Range<usize>)>, PgError> {
+        let Some((tag, body)) = self.header()? else {
+            return Ok(None);
+        };
+        if self.end - self.start < HEADER_BYTES + body {
             return Ok(None);
         }
         let begin = self.start + HEADER_BYTES;
@@ -363,6 +371,36 @@ impl Inbox {
                 .resize(message.max(self.end + READ_BUFFER_BYTES), 0);
         }
         &mut self.bytes[self.end..]
+    }
+
+    /// The body length of a data row too large for the base read buffer whose header is next and
+    /// whose body the inbox does not hold whole: a call reads it column by column into its own
+    /// allocations instead of growing the inbox to hold it.
+    pub(super) fn large_row(&self) -> Result<Option<usize>, PgError> {
+        if crate::postgres::sim::rows_buffered() {
+            return Ok(None);
+        }
+        Ok(self.header()?.and_then(|(tag, body)| {
+            (tag == tag::DATA_ROW
+                && HEADER_BYTES + body > READ_BUFFER_BYTES
+                && self.end - self.start < HEADER_BYTES + body)
+                .then_some(body)
+        }))
+    }
+
+    pub(super) const fn available(&self) -> usize {
+        self.end - self.start
+    }
+
+    /// The next bytes the inbox holds, consumed.
+    pub(super) fn split(&mut self, bytes: usize) -> &[u8] {
+        assert!(
+            bytes <= self.available(),
+            "an inbox splits only the bytes it holds"
+        );
+        let start = self.start;
+        self.start += bytes;
+        &self.bytes[start..self.start]
     }
 
     pub(super) const fn filled(&mut self, read: usize) {
