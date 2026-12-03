@@ -192,6 +192,7 @@ impl Mutation {
             Self::ChildInMemory | Self::CodexChildInMemory => {
                 nanocode_backend_codex::sim::Mutation::FactsChildInMemory
             }
+            Self::ModelUnrestored => nanocode_backend_codex::sim::Mutation::FactsModelUnrestored,
             _ => nanocode_backend_codex::sim::Mutation::None,
         }
     }
@@ -233,6 +234,8 @@ pub const COVERAGE: &[&str] = &[
     "subagents_live_codex_resumed_history_identical",
     "subagents_live_crash_before_child_gate",
     "subagents_live_crash_between_deliveries",
+    "subagents_live_crash_between_sends",
+    "subagents_live_sends_added",
     "subagents_live_later_sends",
     "subagents_live_crash_after_child_closed",
     "subagents_live_crash_after_children_closed",
@@ -452,6 +455,7 @@ struct CrashGates {
     appends: AtomicU64,
     children: nanocode_sync::Atom<Vec<u64>>,
     deliveries: nanocode_sync::Atom<Vec<u64>>,
+    sent: nanocode_sync::Atom<Vec<u64>>,
     lasts: nanocode_sync::Atom<BTreeMap<u64, u64>>,
     starts: nanocode_sync::Atom<Vec<(u64, u64)>>,
     ops: nanocode_sync::Atom<Vec<(u64, u64)>>,
@@ -496,6 +500,13 @@ impl GateStore for CrashGates {
                     .fetch_add(gate.bytes.len() as u64, Ordering::AcqRel);
             } else if session.key() == Session::new(ROOT).key() {
                 self.root_last.fetch_max(op, Ordering::AcqRel);
+                if gate
+                    .bytes
+                    .windows(RECEIPT_ID_MARK.len())
+                    .any(|window| window == RECEIPT_ID_MARK.as_bytes())
+                {
+                    self.sent.update(|sent| sent.push(op));
+                }
             } else {
                 self.children.update(|children| children.push(op));
                 if nanocode_gatelog::decode(session.key(), &gate.bytes).is_ok_and(|decoded| {
@@ -1284,6 +1295,7 @@ fn ledger_store(memory: &Arc<MemoryGates>, crash: Crash, ledgers: Vec<u64>) -> A
         appends: AtomicU64::new(0),
         children: nanocode_sync::Atom::default(),
         deliveries: nanocode_sync::Atom::default(),
+        sent: nanocode_sync::Atom::default(),
         lasts: nanocode_sync::Atom::default(),
         starts: nanocode_sync::Atom::default(),
         ops: nanocode_sync::Atom::default(),
@@ -1657,6 +1669,7 @@ const LIVE_POLLS: u64 = 60_000;
 
 #[derive(Clone, Copy)]
 enum LiveCrash {
+    BetweenSends,
     Reply,
     Anywhere,
     BetweenDeliveries,
@@ -2304,6 +2317,7 @@ async fn codex_host(
     facts: &Arc<GateFacts>,
     answers: &Arc<Answers>,
     registry: &Arc<nanocode_subagents::Registry>,
+    model: nanocode::codex::Model,
 ) -> Result<(nanocode::Agent, nanocode_agent_core::AgentHandle), String> {
     let state = nanocode_durability::DurableSession::open(
         nanocode_gates::GateStateStore::new(Arc::clone(facts)),
@@ -2315,7 +2329,7 @@ async fn codex_host(
         .api_base_url("http://model.sim/v1")
         .transport(nanocode::codex::transport::ResponsesTransport::Https)
         .http_layer(CodexWire(Arc::clone(answers)))
-        .model(nanocode::codex::Model::Luna)
+        .model(model)
         .store(false)
         .build()
         .map_err(|error| format!("openai client: {error}"))?;
@@ -2374,7 +2388,11 @@ async fn open_live(
             (host, handle, None)
         }
         Family::Codex => {
-            let (host, handle) = codex_host(&facts, answers, &registry).await?;
+            let model = match model {
+                LIVE_MODEL_MOVED => nanocode::codex::Model::Sol,
+                _ => nanocode::codex::Model::Luna,
+            };
+            let (host, handle) = codex_host(&facts, answers, &registry, model).await?;
             (host, handle, None)
         }
         Family::Gemini => {
@@ -3428,6 +3446,24 @@ fn ledgered(run: &mut Run, plan: &Plan) -> Plan {
             spawns: Vec::new(),
         });
     }
+    let targets: Vec<usize> = plan
+        .roots
+        .iter()
+        .copied()
+        .filter(|&at| plan.fork.is_none() || at != plan.roots[0])
+        .collect();
+    if !targets.is_empty() && plan.sends.len() < 2 && run.rng.below(2) == 0 {
+        run.cover("subagents_live_sends_added");
+        while plan.sends.len() < 2 {
+            let at = plan.sends.len();
+            plan.sends.push(Send {
+                call: format!("send-added-{at}"),
+                to: targets[run.rng.pick(targets.len())],
+                sync: run.rng.chance(SYNC_PPM),
+                after: at > 0 && run.rng.chance(AFTER_PPM),
+            });
+        }
+    }
     plan
 }
 
@@ -3465,7 +3501,17 @@ fn live_scenario(run: &mut Run, plan: &Plan, family: Family) -> Result<(), Strin
         "subagents_spawn_record_bytes",
         counted.spawn_bytes.load(Ordering::Acquire),
     );
-    let (at, after) = match LiveCrash::ALL[run.rng.pick(LiveCrash::ALL.len())] {
+    let sent = counted.sent.get();
+    let crash = if sent.len() > 1 && run.rng.below(2) == 0 {
+        LiveCrash::BetweenSends
+    } else {
+        LiveCrash::ALL[run.rng.pick(LiveCrash::ALL.len())]
+    };
+    let (at, after) = match crash {
+        LiveCrash::BetweenSends => {
+            run.cover("subagents_live_crash_between_sends");
+            (sent[run.rng.pick(sent.len() - 1)], true)
+        }
         LiveCrash::Spawned if !spawns.is_empty() => {
             run.cover("subagents_live_crash_after_spawn_record");
             (spawns[run.rng.pick(spawns.len())], true)
@@ -3531,8 +3577,8 @@ fn live_scenario(run: &mut Run, plan: &Plan, family: Family) -> Result<(), Strin
             epoch(seed, &clock, held_ids(&memory, plan))
         }),
     )?;
-    let moved = run.rng.below(2) == 0
-        && family == Family::Claude
+    let moved = run.rng.below(4) != 0
+        && family != Family::Gemini
         && crashed_logs.iter().all(|spoken| spoken.outputs > 0);
     if moved {
         run.cover("subagents_live_reopened_other_model");
