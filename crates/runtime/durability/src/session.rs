@@ -3137,7 +3137,7 @@ pub(crate) fn retains_no_operation(payload: &str) -> bool {
 #[derive(Clone)]
 pub struct WeakDurableSession {
     channels: std::sync::Weak<nanocode_sync::OnceCell<DriverChannels>>,
-    birth: std::sync::Weak<SwapOption<DriverBirthState>>,
+    slots: std::sync::Weak<SessionSlots>,
     store: SharedStore,
     state_id: Arc<str>,
     terminal_receipt_limit: Option<usize>,
@@ -3150,11 +3150,11 @@ impl WeakDurableSession {
         if let Some(ch) = channels.get() {
             return Some(ch.commands.clone());
         }
-        let birth = self.birth.upgrade()?;
+        let slots = self.slots.upgrade()?;
         channels
             .get_or_try_init(|| async {
                 spawn_born(
-                    &birth,
+                    &slots.birth,
                     &self.store,
                     &self.state_id,
                     self.terminal_receipt_limit,
@@ -3287,6 +3287,13 @@ struct DriverChannels {
     releases: mpsc::UnboundedSender<ReleaseSignal>,
 }
 
+struct SessionSlots {
+    preload: SwapOption<CheckpointPreload>,
+    adopted: SwapOption<crate::JournalClaim>,
+    birth: SwapOption<DriverBirthState>,
+    deferred_rx: SwapOption<DeferredReceivers>,
+}
+
 pub struct DurableSession {
     state_id: Arc<str>,
     store: SharedStore,
@@ -3297,10 +3304,7 @@ pub struct DurableSession {
     seeded: Seeded,
     described: Option<crate::SessionRecord>,
     stored: Option<crate::SessionRecord>,
-    preload: Arc<SwapOption<CheckpointPreload>>,
-    adopted: Arc<SwapOption<crate::JournalClaim>>,
-    birth: Arc<SwapOption<DriverBirthState>>,
-    deferred_rx: Arc<SwapOption<DeferredReceivers>>,
+    slots: Arc<SessionSlots>,
 }
 
 pub(crate) type LoadedCheckpoint = (EncodedPayload, Arc<HashSet<String>>);
@@ -3330,10 +3334,7 @@ impl Clone for DurableSession {
             seeded: self.seeded,
             described: self.described.clone(),
             stored: self.stored.clone(),
-            preload: Arc::clone(&self.preload),
-            adopted: Arc::clone(&self.adopted),
-            birth: Arc::clone(&self.birth),
-            deferred_rx: Arc::clone(&self.deferred_rx),
+            slots: Arc::clone(&self.slots),
         }
     }
 }
@@ -3431,7 +3432,7 @@ impl DurableSession {
     }
 
     async fn acquired(mut self) -> Result<Self> {
-        let birth_arc = self.birth.swap(None).ok_or_else(|| {
+        let birth_arc = self.slots.birth.swap(None).ok_or_else(|| {
             Error::InvalidState("session birth already consumed".to_owned())
         })?;
         let mut bs = Arc::try_unwrap(birth_arc).map_err(|_| {
@@ -3444,7 +3445,7 @@ impl DurableSession {
             Ownership::Unacquired(seed) => seed,
             other => {
                 bs.ownership = other;
-                self.birth.store(Some(Arc::new(bs)));
+                self.slots.birth.store(Some(Arc::new(bs)));
                 return Ok(self);
             }
         };
@@ -3538,7 +3539,7 @@ impl DurableSession {
         if self.described.is_none() {
             self.stored = bs.state.session().cloned();
         }
-        self.birth.store(Some(Arc::new(bs)));
+        self.slots.birth.store(Some(Arc::new(bs)));
         Ok(self)
     }
 
@@ -3640,10 +3641,12 @@ impl DurableSession {
             seeded,
             described,
             stored: None,
-            preload: Arc::default(),
-            adopted: Arc::default(),
-            birth: Arc::new(SwapOption::from_pointee(birth_state)),
-            deferred_rx: Arc::new(SwapOption::empty()),
+            slots: Arc::new(SessionSlots {
+                preload: SwapOption::empty(),
+                adopted: SwapOption::empty(),
+                birth: SwapOption::from_pointee(birth_state),
+                deferred_rx: SwapOption::empty(),
+            }),
         })
     }
 
@@ -3655,7 +3658,7 @@ impl DurableSession {
         hydrated: Option<crate::Hydrated>,
     ) {
         let loaded = loaded.filter(|(payload, _)| payload.key() == key);
-        self.preload.store(Some(Arc::new(CheckpointPreload {
+        self.slots.preload.store(Some(Arc::new(CheckpointPreload {
             key,
             checkpoint,
             hydrated,
@@ -3677,7 +3680,7 @@ impl DurableSession {
     }
 
     pub fn take_checkpoint_preload_hydrated(&self, key: &str) -> Option<HydratedPreload> {
-        self.preload
+        self.slots.preload
             .swap(None)
             .filter(|preloaded| preloaded.key == key)
             .map(|preloaded| {
@@ -3742,7 +3745,7 @@ impl DurableSession {
     pub fn downgrade(&self) -> WeakDurableSession {
         WeakDurableSession {
             channels: Arc::downgrade(&self.channels),
-            birth: Arc::downgrade(&self.birth),
+            slots: Arc::downgrade(&self.slots),
             store: self.store.clone(),
             state_id: Arc::clone(&self.state_id),
             terminal_receipt_limit: self.terminal_receipt_limit,
@@ -3809,12 +3812,12 @@ impl DurableSession {
                 "the journal seed does not belong to this session".to_owned(),
             ));
         }
-        self.adopted.store(Some(Arc::new(seed.claim())));
+        self.slots.adopted.store(Some(Arc::new(seed.claim())));
         Ok(())
     }
 
     fn adopted_seed(&self) -> Option<crate::child_journal::Seed> {
-        self.adopted.swap(None)?.take()
+        self.slots.adopted.swap(None)?.take()
     }
 
     #[must_use]
@@ -3941,25 +3944,25 @@ impl DurableSession {
         if self.channels.get().is_some() {
             return None;
         }
-        let birth_arc = self.birth.swap(None)?;
+        let birth_arc = self.slots.birth.swap(None)?;
         let mut bs = match Arc::try_unwrap(birth_arc) {
             Ok(bs) => bs,
             Err(arc) => {
-                self.birth.store(Some(arc));
+                self.slots.birth.store(Some(arc));
                 return None;
             }
         };
         match &bs.ownership {
             Ownership::Owned(_) | Ownership::Deferred(_) => {}
             _ => {
-                self.birth.store(Some(Arc::new(bs)));
+                self.slots.birth.store(Some(Arc::new(bs)));
                 return None;
             }
         }
         let generation = match bs.next_agent_generation.checked_add(1) {
             Some(g) => g,
             None => {
-                self.birth.store(Some(Arc::new(bs)));
+                self.slots.birth.store(Some(Arc::new(bs)));
                 return Some(Err(Error::InvalidState(
                     "agent generation overflow".to_owned(),
                 )));
@@ -3972,12 +3975,12 @@ impl DurableSession {
         let is_subagent = self.described.as_ref().is_some_and(|r| {
             r.lineage.origin == nanocode_agent_core::Origin::Subagent
         });
-        self.birth.store(Some(Arc::new(bs)));
+        self.slots.birth.store(Some(Arc::new(bs)));
         let owner = DurableOwner {
             generation,
             channels: OwnerChannels::Deferred {
                 channels_cell: Arc::clone(&self.channels),
-                birth: Arc::clone(&self.birth),
+                slots: Arc::clone(&self.slots),
                 store: self.store.clone(),
                 state_id: Arc::clone(&self.state_id),
                 sessions: Arc::clone(&self.store.sessions),
@@ -4005,7 +4008,7 @@ impl DurableSession {
         }
         let (result, receiver) = oneshot::channel();
         let preloaded = self
-            .preload
+            .slots.preload
             .load()
             .as_ref()
             .and_then(|preload| preload.loaded.clone());
@@ -4401,7 +4404,7 @@ impl DurableSession {
         self.channels
             .get_or_try_init(|| async {
                 spawn_born(
-                    &self.birth,
+                    &self.slots.birth,
                     &self.store,
                     &self.state_id,
                     self.terminal_receipt_limit,
@@ -4412,13 +4415,13 @@ impl DurableSession {
     }
 
     fn spawn_deferred_driver(&self) -> Result<()> {
-        let Some(rx_arc) = self.deferred_rx.swap(None) else {
+        let Some(rx_arc) = self.slots.deferred_rx.swap(None) else {
             return Ok(());
         };
         let rx = Arc::try_unwrap(rx_arc).map_err(|_| {
             Error::InvalidState("deferred receivers shared unexpectedly".to_owned())
         })?;
-        let Some(birth_arc) = self.birth.swap(None) else {
+        let Some(birth_arc) = self.slots.birth.swap(None) else {
             return Err(Error::InvalidState(
                 "birth state consumed before deferred driver spawn".to_owned(),
             ));
@@ -4474,7 +4477,7 @@ impl DurableSession {
 
     async fn send(&self, command: Command) -> Result<()> {
         if let Some(ch) = self.channels.get() {
-            if self.deferred_rx.load().is_some() {
+            if self.slots.deferred_rx.load().is_some() {
                 self.spawn_deferred_driver()?;
             }
             ch.commands
@@ -4518,7 +4521,7 @@ enum OwnerChannels {
     },
     Deferred {
         channels_cell: Arc<nanocode_sync::OnceCell<DriverChannels>>,
-        birth: Arc<SwapOption<DriverBirthState>>,
+        slots: Arc<SessionSlots>,
         store: SharedStore,
         state_id: Arc<str>,
         sessions: Arc<Sessions>,
@@ -4659,7 +4662,7 @@ impl DurableOwner {
             }
             OwnerChannels::Deferred {
                 channels_cell,
-                birth,
+                slots,
                 store,
                 state_id,
                 sessions,
@@ -4677,9 +4680,9 @@ impl DurableOwner {
                         let logged_prompts = *logged_prompts;
                         let deferred_start = *deferred_start;
                         let is_subagent = *is_subagent;
-                        let birth = Arc::clone(birth);
+                        let slots = Arc::clone(slots);
                         async move {
-                            let birth_arc = birth.swap(None).ok_or_else(|| {
+                            let birth_arc = slots.birth.swap(None).ok_or_else(|| {
                                 Error::InvalidState(
                                     "birth consumed before deferred owner spawn"
                                         .to_owned(),
@@ -4687,7 +4690,7 @@ impl DurableOwner {
                             })?;
                             let bs =
                                 Arc::try_unwrap(birth_arc).map_err(|arc| {
-                                    birth.store(Some(arc));
+                                    slots.birth.store(Some(arc));
                                     Error::InvalidState(
                                         "birth shared during deferred owner spawn"
                                             .to_owned(),
