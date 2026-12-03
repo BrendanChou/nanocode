@@ -39,10 +39,7 @@ use crate::{
     stamps::{self, Landed, Stamps},
 };
 
-pub const EVENT_GAP: u64 = 1 << 14;
-pub const SNAPSHOT_RATIO: usize = 2;
-pub const FIRST_ROW: u64 = 1;
-pub const LEGACY_OPEN_RETRIES: u32 = 8;
+use crate::{EVENT_GAP, FIRST_ROW, LEGACY_OPEN_RETRIES, SNAPSHOT_RATIO};
 const CLAIM: &str = "writer";
 const SETTLE_ROUNDS: usize = 2;
 

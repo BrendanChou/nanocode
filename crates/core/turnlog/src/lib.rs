@@ -46,7 +46,10 @@ pub use stamps::{Landed, Stamps, tagged_row};
 pub use wake::{ArmedWake, Trigger, Unfit, Wake, Wakes, sim as wake_sim};
 pub use wake_index::{Statements, WakeIndex, WakeRider, WakeSummary};
 pub const CHAIN_WINDOW_BYTES: usize = codec::WINDOW;
+pub const EVENT_GAP: u64 = 1 << 14;
+pub const FIRST_ROW: u64 = 1;
+pub const LEGACY_OPEN_RETRIES: u32 = 8;
+pub const SNAPSHOT_RATIO: usize = 2;
 pub use writer::{
-    CacheRead, EVENT_GAP, FIRST_ROW, FactBlobs, FactsRead, Follower, LEGACY_OPEN_RETRIES, Point,
-    Row, SNAPSHOT_RATIO, Stats, TurnLog, Writing, rows,
+    CacheRead, FactBlobs, FactsRead, Follower, Point, Row, Stats, TurnLog, Writing, rows,
 };
