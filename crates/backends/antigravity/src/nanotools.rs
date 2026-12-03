@@ -2,7 +2,9 @@ use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
 use nanocode_backend_antigravity_client::Json;
 use nanocode_backend_antigravity_tools::READ_FILE_CLAUDE;
 use nanocode_tool_host::contract::{ToolOutputBody, ToolOutputContent};
-use nanocode_tool_host::embedded::{CodeModeObserver, CodeModeUpdate, OwnedToolContext};
+use nanocode_tool_host::embedded::{
+    CodeModeExecution, CodeModeObserver, CodeModeUpdate, OwnedToolContext,
+};
 use nanocode_tool_host::runtime::ToolRuntime;
 use nanocode_tool_host::{CodeModeToolPolicy, ToolContext, ToolDefinition, ToolInput, Tools};
 use serde_json::{Value, json};
@@ -28,6 +30,62 @@ pub struct Notices {
     pub unavailable: bool,
 }
 
+pub(crate) struct Called {
+    pub(crate) result: std::result::Result<String, String>,
+    pub(crate) load: u8,
+}
+
+pub(crate) const BATCHED: u8 = 2;
+
+pub(crate) fn passive_tool(name: &str, args: &Value) -> bool {
+    match name {
+        "schedule" => true,
+        "manage_task" => args.get("Action").and_then(Value::as_str) != Some("list"),
+        _ => false,
+    }
+}
+
+fn counted(name: &str, args: &Value) -> bool {
+    !passive_tool(name, args)
+        || crate::sim::mutated(crate::sim::Mutation::CodeModeNestedPassiveCounted)
+}
+
+fn completed(execution: Option<&CodeModeExecution>) -> (u32, u32) {
+    let calls = execution.map_or(&[][..], |execution| execution.nested_calls.as_slice());
+    calls.iter().fold((0_u32, 0_u32), |(total, active), call| {
+        (
+            total.saturating_add(1),
+            active.saturating_add(u32::from(counted(&call.name, &call.input))),
+        )
+    })
+}
+
+fn cell_load(
+    waited: bool,
+    execution: Option<&CodeModeExecution>,
+    observed: Option<(u32, u32)>,
+) -> u8 {
+    if crate::sim::mutated(crate::sim::Mutation::CodeModeStreakIgnored) {
+        return 0;
+    }
+    let running = execution
+        .and_then(|execution| execution.cell.as_ref())
+        .is_some_and(|cell| cell.running);
+    let (total, active) = observed.unwrap_or_else(|| completed(execution));
+    let pending =
+        (waited || running) && !crate::sim::mutated(crate::sim::Mutation::CodeModeWaitCounted);
+    if pending {
+        return match active >= u32::from(BATCHED) {
+            true => BATCHED,
+            false => 0,
+        };
+    }
+    if total == 0 || crate::sim::mutated(crate::sim::Mutation::CodeModeBatchUncounted) {
+        return 1;
+    }
+    u8::try_from(active.min(u32::from(BATCHED))).unwrap_or(BATCHED)
+}
+
 #[derive(Clone)]
 enum Route {
     Function(String),
@@ -39,6 +97,8 @@ struct Observer<'a> {
     events: &'a AgentEventPublisher,
     parent_call_id: &'a str,
     model_call_index: u64,
+    total: u32,
+    active: u32,
 }
 
 impl<'a> Observer<'a> {
@@ -60,6 +120,10 @@ impl CodeModeObserver for Observer<'_> {
                 name,
                 input,
             } => {
+                self.total = self.total.saturating_add(1);
+                if counted(name, input) {
+                    self.active = self.active.saturating_add(1);
+                }
                 let parent = self.parent(call_id);
                 crate::driver::emit(
                     self.events,
@@ -219,65 +283,96 @@ impl NanoTools {
         matches!(self.routes.get(name), Some(Route::Exec | Route::Wait))
     }
 
-    pub async fn call(
+    pub(crate) fn is_wait(&self, name: &str) -> bool {
+        matches!(self.routes.get(name), Some(Route::Wait))
+    }
+
+    pub(crate) async fn call(
         &self,
         name: &str,
         args: &Value,
         context: ToolContext<'_>,
         events: &AgentEventPublisher,
         model_call_index: u64,
-    ) -> std::result::Result<String, String> {
-        let route = self
-            .routes
-            .get(name)
-            .cloned()
-            .ok_or_else(|| format!("unknown tool {name:?}"))?;
+    ) -> Called {
         let mut observer = Observer {
             events,
             parent_call_id: context.call_id(),
             model_call_index,
+            total: 0,
+            active: 0,
         };
-        match route {
-            Route::Exec => {
-                let source = args.get("code").and_then(Value::as_str).unwrap_or_default();
-                let code = nanocode_tool_host::code_mode::source_with_options(
-                    source,
-                    args.get("yield_time_ms"),
-                    args.get("max_output_tokens"),
-                )?;
-                let execution = self
-                    .runtime
-                    .execute_code_owned_with_updates(
-                        &code,
-                        OwnedToolContext::from_context(context),
-                        &mut observer,
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?;
-                rendered(execution)
-            }
-            Route::Wait => {
-                let execution = self
-                    .runtime
-                    .wait_for_code_with_updates(&args.to_string(), context, &mut observer)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                rendered(execution)
-            }
+        let direct = u8::from(!passive_tool(name, args));
+        let Some(route) = self.routes.get(name) else {
+            return Called {
+                result: Err(format!("unknown tool {name:?}")),
+                load: direct,
+            };
+        };
+        let execution = match route {
             Route::Function(target) => {
-                let raw =
-                    serde_json::value::to_raw_value(args).map_err(|error| error.to_string())?;
-                let output = self
-                    .runtime
-                    .execute_tool(&target, ToolInput::Function(raw), context)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                let text = body_text(&output.output);
-                match output.success {
-                    true => Ok(text),
-                    false => Err(text),
-                }
+                return Called {
+                    result: self.function(target, args, context).await,
+                    load: direct,
+                };
             }
+            Route::Exec => self.exec(args, context, &mut observer).await,
+            Route::Wait => self
+                .runtime
+                .wait_for_code_with_updates(&args.to_string(), context, &mut observer)
+                .await
+                .map_err(|error| error.to_string()),
+        };
+        let observed = Some((observer.total, observer.active));
+        let load = cell_load(
+            matches!(route, Route::Wait),
+            execution.as_ref().ok(),
+            observed,
+        );
+        Called {
+            result: execution.and_then(rendered),
+            load,
+        }
+    }
+
+    async fn exec(
+        &self,
+        args: &Value,
+        context: ToolContext<'_>,
+        observer: &mut Observer<'_>,
+    ) -> std::result::Result<CodeModeExecution, String> {
+        let source = args.get("code").and_then(Value::as_str).unwrap_or_default();
+        let code = nanocode_tool_host::code_mode::source_with_options(
+            source,
+            args.get("yield_time_ms"),
+            args.get("max_output_tokens"),
+        )?;
+        self.runtime
+            .execute_code_owned_with_updates(
+                &code,
+                OwnedToolContext::from_context(context),
+                observer,
+            )
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn function(
+        &self,
+        target: &str,
+        args: &Value,
+        context: ToolContext<'_>,
+    ) -> std::result::Result<String, String> {
+        let raw = serde_json::value::to_raw_value(args).map_err(|error| error.to_string())?;
+        let output = self
+            .runtime
+            .execute_tool(target, ToolInput::Function(raw), context)
+            .await
+            .map_err(|error| error.to_string())?;
+        let text = body_text(&output.output);
+        match output.success {
+            true => Ok(text),
+            false => Err(text),
         }
     }
 }
@@ -360,22 +455,31 @@ impl NanoTools {
         self.runtime.abandon(call_id).await
     }
 
-    pub async fn recover(
+    pub(crate) async fn recover(
         &self,
         name: &str,
+        args: &Value,
         context: ToolContext<'_>,
-    ) -> Option<std::result::Result<String, String>> {
-        match self.routes.get(name)? {
+    ) -> Option<Called> {
+        let route = self.routes.get(name)?;
+        match route {
             Route::Exec | Route::Wait => {
                 let execution = self.runtime.recover_code(context).await.ok()??;
-                Some(rendered(execution))
+                let load = cell_load(matches!(route, Route::Wait), Some(&execution), None);
+                Some(Called {
+                    result: rendered(execution),
+                    load,
+                })
             }
             Route::Function(target) => {
                 let output = self.runtime.recover_tool(target, context).await?;
                 let text = body_text(&output.output);
-                Some(match output.success {
-                    true => Ok(text),
-                    false => Err(text),
+                Some(Called {
+                    result: match output.success {
+                        true => Ok(text),
+                        false => Err(text),
+                    },
+                    load: u8::from(!passive_tool(name, args)),
                 })
             }
         }
@@ -408,9 +512,7 @@ fn flatten(definitions: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
     flat
 }
 
-fn rendered(
-    execution: nanocode_tool_host::embedded::CodeModeExecution,
-) -> std::result::Result<String, String> {
+fn rendered(execution: CodeModeExecution) -> std::result::Result<String, String> {
     let text = std::iter::once(body_text(&execution.output))
         .chain(
             execution

@@ -56,6 +56,12 @@ pub enum Mutation {
     FactsForkRequestsDropped,
     FactsChildUnrecorded,
     MigrateCountersDropped,
+    CodeModeBatchUncounted,
+    CodeModeStreakIgnored,
+    CodeModeWaitCounted,
+    CodeModeNestedPassiveCounted,
+    CodeModeLoadUnpersisted,
+    CodeModeNoticeStreakLost,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -191,6 +191,13 @@ pub(crate) async fn import_base(
     facts.commit(base).await.map(drop)
 }
 
+pub(crate) struct Answered {
+    pub(crate) key: &'static str,
+    pub(crate) body: String,
+    pub(crate) raw: bool,
+    pub(crate) load: Option<u8>,
+}
+
 pub(crate) fn answer(part: &Part) -> Option<(&'static str, String)> {
     let response = part.function_response.as_ref()?;
     let (key, body) = response.response.as_object()?.iter().next()?;
@@ -445,6 +452,7 @@ impl Inner {
         call_id: &str,
         (key, body): (&str, &str),
         wrapped: Option<&(String, crate::fold::Wrap)>,
+        load: Option<u8>,
     ) -> Result<()> {
         let Some(facts) = &self.config.facts else {
             return Ok(());
@@ -471,10 +479,7 @@ impl Inner {
         let mut wire = output.into_wire().map_err(policy)?;
         wire.metadata = match wrapped {
             Some((_, wrap)) => Some(wrap.metadata().map_err(policy)?),
-            None if only => {
-                Some(RawValue::from_string(crate::fold::FORMATTED.to_owned()).map_err(policy)?)
-            }
-            None => None,
+            None => crate::fold::marked(only, load).map_err(policy)?,
         };
         let fact = Fact::EffectResult(EffectResult {
             call_id: call_id.to_owned(),
@@ -483,10 +488,7 @@ impl Inner {
         facts.commit(fact).await.map(drop)
     }
 
-    pub(crate) async fn settled_result(
-        &self,
-        call_id: &str,
-    ) -> Result<Option<(&'static str, String, bool)>> {
+    pub(crate) async fn settled_result(&self, call_id: &str) -> Result<Option<Answered>> {
         let Some(facts) = &self.config.facts else {
             return Ok(None);
         };
@@ -494,9 +496,15 @@ impl Inner {
         facts
             .read(move |fold| {
                 let raw = fold.raw(&id);
+                let load = fold.load(&id);
                 fold.settled(&id)
                     .and_then(answer)
-                    .map(|(key, body)| (key, body, raw))
+                    .map(|(key, body)| Answered {
+                        key,
+                        body,
+                        raw,
+                        load,
+                    })
             })
             .await
     }
@@ -520,7 +528,7 @@ impl Inner {
             if abandoned.is_some() || !crate::sim::mutated(crate::sim::Mutation::AbandonKeepsFold) {
                 facts.refresh().await?;
             }
-            self.fact_result(id, ("error", answer), None).await?;
+            self.fact_result(id, ("error", answer), None, None).await?;
         }
         Ok(())
     }

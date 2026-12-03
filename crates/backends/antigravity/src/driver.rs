@@ -71,6 +71,8 @@ pub(crate) struct Progress {
     pub(crate) responses: Vec<Part>,
     #[serde(default)]
     pub(crate) message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) load: Option<u8>,
 }
 
 #[derive(Clone, Default)]

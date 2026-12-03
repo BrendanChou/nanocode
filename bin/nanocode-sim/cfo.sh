@@ -430,6 +430,12 @@ default_table='
 1 canary_antigravity_run_steered_missing canary:8 --scenario antigravity_durable --mutation antigravity_run_steered_missing
 1 canary_antigravity_environment_dropped canary:8 --scenario antigravity_durable --mutation antigravity_environment_dropped
 1 canary_antigravity_cost_dropped canary:8 --scenario antigravity_durable --mutation antigravity_cost_dropped
+1 canary_antigravity_code_mode_batch_uncounted canary:8 --scenario antigravity_durable --mutation antigravity_code_mode_batch_uncounted
+1 canary_antigravity_code_mode_streak_ignored canary:8 --scenario antigravity_durable --mutation antigravity_code_mode_streak_ignored
+1 canary_antigravity_code_mode_wait_counted canary:8 --scenario antigravity_durable --mutation antigravity_code_mode_wait_counted
+1 canary_antigravity_code_mode_nested_passive_counted canary:8 --scenario antigravity_durable --mutation antigravity_code_mode_nested_passive_counted
+1 canary_antigravity_code_mode_load_unpersisted canary:8 --scenario antigravity_durable --mutation antigravity_code_mode_load_unpersisted
+1 canary_antigravity_code_mode_notice_streak_lost canary:8 --scenario antigravity_durable --mutation antigravity_code_mode_notice_streak_lost
 4 antigravity_durable_gatelog pass --scenario antigravity_durable --policy gatelog
 2 antigravity_durable_gatelog_twice pass --scenario antigravity_durable --policy gatelog --twice
 4 inbox_stress pass --scenario inbox_stress

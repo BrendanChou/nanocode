@@ -96,10 +96,14 @@ pub struct AntigravityFold {
     steers: BTreeMap<String, Steer>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     raw: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    loads: BTreeMap<String, u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prompted: Option<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compacting: Option<Compaction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settled_load: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
@@ -137,6 +141,60 @@ enum Phase {
 }
 
 pub(crate) const FORMATTED: &str = r#"{"antigravity":"formatted"}"#;
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Tag {
+    Formatted,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum Mark {
+    Tagged(Tag),
+    Loaded {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        formatted: bool,
+        load: u8,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+struct Marked {
+    antigravity: Mark,
+}
+
+impl Marked {
+    fn of(metadata: Option<&RawValue>) -> Option<Self> {
+        serde_json::from_str(metadata?.get()).ok()
+    }
+
+    const fn formatted(&self) -> bool {
+        match self.antigravity {
+            Mark::Tagged(Tag::Formatted) => true,
+            Mark::Loaded { formatted, .. } => formatted,
+        }
+    }
+
+    const fn load(&self) -> Option<u8> {
+        match self.antigravity {
+            Mark::Tagged(Tag::Formatted) => None,
+            Mark::Loaded { load, .. } => Some(load),
+        }
+    }
+}
+
+pub(crate) fn marked(
+    formatted: bool,
+    load: Option<u8>,
+) -> Result<Option<Box<RawValue>>, serde_json::Error> {
+    let antigravity = match (formatted, load) {
+        (false, None) => return Ok(None),
+        (true, None) => Mark::Tagged(Tag::Formatted),
+        (formatted, Some(load)) => Mark::Loaded { formatted, load },
+    };
+    serde_json::value::to_raw_value(&Marked { antigravity }).map(Some)
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Wrap {
@@ -176,6 +234,14 @@ impl Wrap {
     }
 }
 
+fn responds(content: &Content) -> bool {
+    content.role == "user"
+        && content
+            .parts
+            .iter()
+            .any(|part| part.function_response.is_some())
+}
+
 pub(crate) fn appended_to(content: &mut Content, text: &str, reminder: bool) -> bool {
     if content.role != "user" {
         return false;
@@ -212,6 +278,16 @@ struct Call {
     response: Option<Part>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     raw: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    load: Option<u8>,
+}
+
+impl Call {
+    fn effective_load(&self) -> u8 {
+        self.load
+            .filter(|_| nanocode_gates::cells::CELL_TOOLS.contains(&self.call.name.as_str()))
+            .unwrap_or_else(|| crate::turn::default_load(&self.call.name, &self.call.args))
+    }
 }
 
 pub(crate) struct Seed {
@@ -258,9 +334,15 @@ pub(crate) struct OpenCall {
     pub(crate) answered: bool,
 }
 
+pub(crate) struct Settled {
+    pub(crate) part: Part,
+    pub(crate) raw: bool,
+    pub(crate) load: Option<u8>,
+}
+
 pub(crate) struct Resumed {
     pub(crate) contents: Vec<Content>,
-    pub(crate) round: Option<Vec<(Part, bool)>>,
+    pub(crate) round: Option<Vec<Settled>>,
     pub(crate) counters: Option<Counters>,
     pub(crate) answered: Option<(String, u32)>,
     pub(crate) requests: Vec<String>,
@@ -313,7 +395,7 @@ fn requested(contents: &[Content]) -> impl Iterator<Item = String> + '_ {
 
 impl DurableFold for AntigravityFold {
     const FAMILY: &'static str = crate::harness::FAMILY;
-    const FORMAT: u32 = 5;
+    const FORMAT: u32 = 6;
     type Decision = AntigravityDecision;
 
     fn apply(&mut self, seq: u64, fact: Seen<'_, AntigravityDecision>) -> Result<(), FoldError> {
@@ -413,7 +495,13 @@ impl AntigravityFold {
             Phase::Tools { calls, .. } => Some(
                 calls
                     .iter()
-                    .map_while(|call| Some((call.response.clone()?, call.raw)))
+                    .map_while(|call| {
+                        Some(Settled {
+                            part: call.response.clone()?,
+                            raw: call.raw,
+                            load: call.load,
+                        })
+                    })
                     .collect(),
             ),
             Phase::Ready if self.just_settled() => {
@@ -421,7 +509,11 @@ impl AntigravityFold {
                 Some(
                     self.settled
                         .iter()
-                        .map(|(id, part)| (part.clone(), self.raw.contains(id)))
+                        .map(|(id, part)| Settled {
+                            part: part.clone(),
+                            raw: self.raw.contains(id),
+                            load: self.loads.get(id).copied(),
+                        })
                         .collect(),
                 )
             }
@@ -498,6 +590,16 @@ impl AntigravityFold {
         match &self.phase {
             Phase::Tools { calls, .. } => calls.iter().any(|call| call.id == id && call.raw),
             Phase::Ready => false,
+        }
+    }
+
+    pub(crate) fn load(&self, id: &str) -> Option<u8> {
+        match &self.phase {
+            Phase::Tools { calls, .. } => calls
+                .iter()
+                .find(|call| call.id == id)
+                .and_then(|call| call.load),
+            Phase::Ready => self.loads.get(id).copied(),
         }
     }
 
@@ -660,6 +762,8 @@ impl AntigravityFold {
         self.contents = vec![Content::user(vec![Part::text(summary.text)])];
         self.settled.clear();
         self.raw.clear();
+        self.loads.clear();
+        self.settled_load = None;
         if let Some(counters) = summary.counters {
             self.counters = Some(counters);
         }
@@ -720,6 +824,7 @@ impl AntigravityFold {
                 intended: false,
                 response: None,
                 raw: false,
+                load: None,
             });
         }
         self.contents.push(Content::model(reply.parts));
@@ -729,6 +834,8 @@ impl AntigravityFold {
             self.counters = reply.counters;
         }
         self.settled.clear();
+        self.loads.clear();
+        self.settled_load = None;
         if !calls.is_empty() {
             self.phase = Phase::Tools {
                 model_out: seq,
@@ -797,11 +904,9 @@ impl AntigravityFold {
         }
         let wire: ToolOutputWire = decode(seq, "tool output", result.output)?;
         let wrap = Wrap::of(wire.metadata.as_deref());
-        let raw = wrap.is_none()
-            && wire
-                .metadata
-                .as_deref()
-                .is_none_or(|metadata| metadata.get() != FORMATTED);
+        let marked = Marked::of(wire.metadata.as_deref());
+        let raw = wrap.is_none() && !marked.as_ref().is_some_and(Marked::formatted);
+        let load = marked.as_ref().and_then(Marked::load);
         let output =
             ToolOutput::from_wire(wire).map_err(|error| rejected(seq, error.to_string()))?;
         let (_, call) = self.call(seq, &result.call_id)?;
@@ -812,6 +917,7 @@ impl AntigravityFold {
         let body = wrap.map_or(body.clone(), |wrap| wrap.render(&body));
         call.response = Some(crate::driver::response(&call.call, key, body));
         call.raw = raw;
+        call.load = load;
         self.settle();
         Ok(())
     }
@@ -826,10 +932,17 @@ impl AntigravityFold {
         let Phase::Tools { calls, .. } = std::mem::take(&mut self.phase) else {
             return;
         };
+        self.settled_load = Some(calls.iter().fold(0, |load, call| {
+            crate::turn::added(load, call.effective_load())
+        }));
         self.raw = calls
             .iter()
             .filter(|call| call.raw)
             .map(|call| call.id.clone())
+            .collect();
+        self.loads = calls
+            .iter()
+            .filter_map(|call| Some((call.id.clone(), call.load?)))
             .collect();
         self.settled = calls
             .into_iter()
@@ -845,6 +958,22 @@ impl AntigravityFold {
         ));
     }
 
+    fn finalize_settled(&mut self) {
+        if crate::sim::mutated(crate::sim::Mutation::CodeModeNoticeStreakLost) {
+            return;
+        }
+        let Some(load) = self.settled_load.take() else {
+            return;
+        };
+        if let Some(counters) = self.counters.as_mut() {
+            counters.streak = match load {
+                0 => counters.streak,
+                1 => counters.streak.saturating_add(1),
+                _ => 0,
+            };
+        }
+    }
+
     fn backend(&mut self, seq: u64, decision: &AntigravityDecision) -> Result<(), FoldError> {
         match decision {
             AntigravityDecision::Contents(contents) => {
@@ -853,6 +982,9 @@ impl AntigravityFold {
                         seq,
                         "antigravity contents arrived inside a tool round",
                     ));
+                }
+                if !contents.is_empty() {
+                    self.finalize_settled();
                 }
                 self.contents.extend(contents.iter().cloned());
                 self.place();
@@ -881,6 +1013,10 @@ impl AntigravityFold {
                 after,
             } => {
                 self.appended(seq, text, *reminder)?;
+                self.finalize_settled();
+                if *reminder && let Some(counters) = self.counters.as_mut() {
+                    counters.streak = 0;
+                }
                 self.contents.extend(after.iter().cloned());
                 self.place();
                 Ok(())
@@ -927,6 +1063,24 @@ impl AntigravityFold {
                 "an antigravity splice falls outside the contents",
             ));
         }
+        if self.ready()
+            && to == self.contents.len()
+            && from + 1 == to
+            && let Some(round) = contents.first().filter(|content| responds(content))
+        {
+            self.finalize_settled();
+            let reminded = round
+                .parts
+                .iter()
+                .rev()
+                .find_map(crate::record::answer)
+                .is_some_and(|(_, body)| {
+                    body.contains(nanocode_backend_antigravity_tools::REMINDER)
+                });
+            if reminded && let Some(counters) = self.counters.as_mut() {
+                counters.streak = 0;
+            }
+        }
         if let Phase::Tools { calls, .. } = std::mem::take(&mut self.phase) {
             self.abandoned.extend(
                 calls
@@ -936,6 +1090,8 @@ impl AntigravityFold {
             );
         }
         self.settled.clear();
+        self.loads.clear();
+        self.settled_load = None;
         self.contents.splice(from..to, contents.iter().cloned());
         Ok(())
     }

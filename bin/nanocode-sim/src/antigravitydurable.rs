@@ -7,6 +7,7 @@ mod notices;
 mod output;
 mod placement;
 mod steers;
+mod streak;
 mod workspace;
 
 use std::{
@@ -99,10 +100,16 @@ pub enum AntigravityMutation {
     RunSteeredMissing,
     EnvironmentDropped,
     CostDropped,
+    CodeModeBatchUncounted,
+    CodeModeStreakIgnored,
+    CodeModeWaitCounted,
+    CodeModeNestedPassiveCounted,
+    CodeModeLoadUnpersisted,
+    CodeModeNoticeStreakLost,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 37] = [
+    const ALL: [Self; 43] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -140,6 +147,12 @@ impl AntigravityMutation {
         Self::RunSteeredMissing,
         Self::EnvironmentDropped,
         Self::CostDropped,
+        Self::CodeModeBatchUncounted,
+        Self::CodeModeStreakIgnored,
+        Self::CodeModeWaitCounted,
+        Self::CodeModeNestedPassiveCounted,
+        Self::CodeModeLoadUnpersisted,
+        Self::CodeModeNoticeStreakLost,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -187,6 +200,12 @@ impl AntigravityMutation {
             Self::RunSteeredMissing => "antigravity_run_steered_missing",
             Self::EnvironmentDropped => "antigravity_environment_dropped",
             Self::CostDropped => "antigravity_cost_dropped",
+            Self::CodeModeBatchUncounted => "antigravity_code_mode_batch_uncounted",
+            Self::CodeModeStreakIgnored => "antigravity_code_mode_streak_ignored",
+            Self::CodeModeWaitCounted => "antigravity_code_mode_wait_counted",
+            Self::CodeModeNestedPassiveCounted => "antigravity_code_mode_nested_passive_counted",
+            Self::CodeModeLoadUnpersisted => "antigravity_code_mode_load_unpersisted",
+            Self::CodeModeNoticeStreakLost => "antigravity_code_mode_notice_streak_lost",
         }
     }
 
@@ -217,6 +236,12 @@ impl AntigravityMutation {
             Self::SteerBoundaryPerProcess => Production::SteerBoundaryPerProcess,
             Self::RunSteeredMissing => Production::RunSteeredMissing,
             Self::CostDropped => Production::CostDropped,
+            Self::CodeModeBatchUncounted => Production::CodeModeBatchUncounted,
+            Self::CodeModeStreakIgnored => Production::CodeModeStreakIgnored,
+            Self::CodeModeWaitCounted => Production::CodeModeWaitCounted,
+            Self::CodeModeNestedPassiveCounted => Production::CodeModeNestedPassiveCounted,
+            Self::CodeModeLoadUnpersisted => Production::CodeModeLoadUnpersisted,
+            Self::CodeModeNoticeStreakLost => Production::CodeModeNoticeStreakLost,
             Self::Gemini4OffersNone
             | Self::Gemini4DefaultsHigh
             | Self::IgnorePlacementResolver
@@ -270,7 +295,13 @@ impl AntigravityMutation {
             | Self::SteerBoundaryPerProcess
             | Self::RunSteeredMissing
             | Self::EnvironmentDropped
-            | Self::CostDropped => Types::None,
+            | Self::CostDropped
+            | Self::CodeModeBatchUncounted
+            | Self::CodeModeStreakIgnored
+            | Self::CodeModeWaitCounted
+            | Self::CodeModeNestedPassiveCounted
+            | Self::CodeModeLoadUnpersisted
+            | Self::CodeModeNoticeStreakLost => Types::None,
         }
     }
 
@@ -839,6 +870,26 @@ struct Media {
 }
 
 impl Media {
+    fn gate_facts(&self, tools: Arc<dyn nanocode_gates::Tools>) -> Arc<GateFacts> {
+        Arc::new(
+            GateFacts::new(GateConfig {
+                store: Arc::clone(&self.gates) as SharedGates,
+                policy: nanocode_gates::Policy {
+                    codec: Codec::Plain,
+                    at_risk: Default::default(),
+                    seen: Window::Turns(8),
+                    thinking: nanocode_gatelog::ThinkingRetention::Session,
+                },
+                extract: Arc::new(nanocode_backend_antigravity::AntigravityExtract::new(
+                    Vec::new(),
+                )),
+                tools,
+                workspace: None,
+            })
+            .pin_model_boundaries(),
+        )
+    }
+
     async fn open(
         &self,
         store: Store,
@@ -874,18 +925,7 @@ impl Media {
                 Ok((parts.store.clone(), Some(parts)))
             }
             Store::GateLog => {
-                let facts = Arc::new(GateFacts::new(GateConfig {
-                    store: Arc::clone(&self.gates) as SharedGates,
-                    policy: nanocode_gates::Policy {
-                        codec: Codec::Plain,
-                        at_risk: Default::default(),
-                        seen: Window::Turns(8),
-                        thinking: nanocode_gatelog::ThinkingRetention::Session,
-                    },
-                    extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new())),
-                    tools: Arc::new(NoEffects),
-                    workspace: None,
-                }).pin_model_boundaries());
+                let facts = self.gate_facts(Arc::new(NoEffects));
                 let store = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
                     .map_err(|error| format!("session store: {error}"))?;
                 Ok((store, None))
@@ -1270,29 +1310,47 @@ fn simulate(seed: u64, mutation: AntigravityMutation, gatelog: bool) -> Outcome 
             }
         }
     }
+    wrong.extend(simulate_extra(seed, mutation, &mut stats, &mut digest));
+    nanocode_backend_antigravity::sim::mutate(Production::None);
+    nanocode_agent_types::sim::mutate(Types::None);
+    nanocode_backend_antigravity_tools::sim::mutate(ToolsMutation::None);
+    Outcome {
+        digest,
+        stats,
+        wrong: (!wrong.is_empty()).then(|| wrong.join(" | ")),
+    }
+}
+
+fn simulate_extra(
+    seed: u64,
+    mutation: AntigravityMutation,
+    stats: &mut AntigravityStats,
+    digest: &mut u64,
+) -> Vec<String> {
+    let mut wrong = Vec::new();
     let (calls, errors) = delegation::simulate(seed);
     stats.cases += 1;
     stats.epochs += 1;
     stats.model_calls += calls;
-    digest = fnv(digest, &calls.to_le_bytes());
+    *digest = fnv(*digest, &calls.to_le_bytes());
     wrong.extend(errors);
     let (calls, errors) = cancel::simulate(seed);
     stats.cases += 2;
     stats.epochs += 2;
     stats.model_calls += calls;
-    digest = fnv(digest, &calls.to_le_bytes());
+    *digest = fnv(*digest, &calls.to_le_bytes());
     wrong.extend(errors);
     let (calls, errors) = workspace::simulate(seed);
     stats.cases += 1;
     stats.epochs += 1;
     stats.model_calls += calls;
-    digest = fnv(digest, &calls.to_le_bytes());
+    *digest = fnv(*digest, &calls.to_le_bytes());
     wrong.extend(errors);
     let (calls, errors) = placement::simulate(seed, mutation);
     stats.cases += 1;
     stats.epochs += 1;
     stats.model_calls += calls;
-    digest = fnv(digest, &calls.to_le_bytes());
+    *digest = fnv(*digest, &calls.to_le_bytes());
     wrong.extend(errors);
     let errors = close::simulate(seed);
     stats.cases += 2;
@@ -1302,35 +1360,34 @@ fn simulate(seed: u64, mutation: AntigravityMutation, gatelog: bool) -> Outcome 
     stats.cases += 1;
     stats.epochs += 1;
     stats.model_calls += calls;
-    digest = fnv(digest, &calls.to_le_bytes());
+    *digest = fnv(*digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    let run = streak::simulate(seed);
+    stats.cases += 5;
+    stats.epochs += run.epochs;
+    stats.model_calls += run.calls;
+    *digest = fnv(*digest, &run.calls.to_le_bytes());
+    wrong.extend(run.errors);
     let (calls, errors) = defaults::simulate(seed);
     stats.cases += 1;
     stats.epochs += 1;
     stats.model_calls += calls;
-    digest = fnv(digest, &calls.to_le_bytes());
+    *digest = fnv(*digest, &calls.to_le_bytes());
     wrong.extend(errors);
     let (calls, errors) = steers::simulate(seed);
     stats.cases += 4;
     stats.model_calls += calls;
-    digest = fnv(digest, &calls.to_le_bytes());
+    *digest = fnv(*digest, &calls.to_le_bytes());
     wrong.extend(errors);
-    wrong.extend(check_levels(seed, &mut stats, &mut digest));
-    let (polls, errors) = output::simulate(seed, &mut digest);
+    wrong.extend(check_levels(seed, stats, digest));
+    let (polls, errors) = output::simulate(seed, digest);
     stats.output_polls += polls;
     wrong.extend(errors);
     stats.cases += 1;
     stats.epochs += 1;
     wrong.extend(environment::simulate(seed));
     wrong.extend(check_pricing());
-    nanocode_backend_antigravity::sim::mutate(Production::None);
-    nanocode_agent_types::sim::mutate(Types::None);
-    nanocode_backend_antigravity_tools::sim::mutate(ToolsMutation::None);
-    Outcome {
-        digest,
-        stats,
-        wrong: (!wrong.is_empty()).then(|| wrong.join(" | ")),
-    }
+    wrong
 }
 
 pub fn judge(

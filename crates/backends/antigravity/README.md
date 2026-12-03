@@ -159,6 +159,10 @@ tasks report through the tools' Code Mode notices, so the harness hears of them 
   back as `<SYSTEM_MESSAGE>` messages, appended to the last tool result or sent as their own user turn when idle,
   and a turn stays open while a non-daemon task runs. Closing an agent ends the commands it started.
 - **Reminders.** The efficiency reminder after two rounds in a row of at most one effective call, as agy counts them.
+- **Code Mode counts.** A finished `exec` counts active nested calls, or one when empty. A running cell
+  or `wait` counts only two or more active calls. Live calls count starts, and recovered cells count
+  returned completions. `schedule` and non-`list` `manage_task` stay passive. Results store non-default
+  counts for resumes.
 - **Requests.** `streamGenerateContent?alt=sse`, agy's labels, headers and generation config per model, its JSON
   spacing, sorted argument keys, echoed thought signatures and its placeholder signature on unsigned calls. The
   system instruction and tools never change during a session, so Gemini's implicit cache keeps the prefix.

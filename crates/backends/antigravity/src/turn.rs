@@ -1,5 +1,6 @@
 use crate::driver::{Inner, Progress, State, Turn, emit, prompt_text, response};
 use crate::fold::Wrap;
+use crate::nanotools::{BATCHED, Called, passive_tool};
 use crate::profile::{Profile, SKIP_SIGNATURE, Thinking as ProfileThinking};
 use crate::prompts;
 use crate::request::Request;
@@ -102,7 +103,32 @@ pub(crate) fn visible(parts: &[Part]) -> String {
         .join("\n")
 }
 
-type Ran = (&'static str, String, Option<(String, Wrap)>);
+struct Ran {
+    key: &'static str,
+    body: String,
+    wrapped: Option<(String, Wrap)>,
+    load: u8,
+}
+
+impl Ran {
+    const fn plain(key: &'static str, body: String, load: u8) -> Self {
+        Self {
+            key,
+            body,
+            wrapped: None,
+            load,
+        }
+    }
+
+    fn wrapped(key: &'static str, body: String, wrap: Wrap, load: u8) -> Self {
+        Self {
+            key,
+            body: wrap.render(&body),
+            wrapped: Some((body, wrap)),
+            load,
+        }
+    }
+}
 
 pub(crate) fn append(part: &mut Part, text: &str) {
     if let Some(response) = part.function_response.as_mut()
@@ -114,12 +140,12 @@ pub(crate) fn append(part: &mut Part, text: &str) {
     }
 }
 
-fn passive(call: &FunctionCall) -> bool {
-    match call.name.as_str() {
-        "schedule" => true,
-        "manage_task" => call.args.get("Action").and_then(Value::as_str) != Some("list"),
-        _ => false,
-    }
+pub(crate) fn default_load(name: &str, args: &Value) -> u8 {
+    u8::from(!passive_tool(name, args))
+}
+
+pub(crate) fn added(load: u8, call: u8) -> u8 {
+    load.saturating_add(call).min(BATCHED)
 }
 
 pub(crate) fn effort(profile: &Profile) -> String {
@@ -198,6 +224,7 @@ impl State {
         };
         let calls = last.calls().cloned().collect::<Vec<_>>();
         let mut responses = std::mem::take(&mut self.progress.responses);
+        self.progress.load = None;
         for call in calls.iter().skip(responses.len()) {
             responses.push(response(call, "error", answer.to_owned()));
         }
@@ -529,31 +556,28 @@ impl Inner {
         let created = Self::now();
         let nano = &self.config.nano;
         if !nano.handles(name) {
-            return (
+            return Ran::plain(
                 "error",
                 format!("Encountered error in tool validation: tool {name:?} not found"),
-                None,
+                default_load(name, args),
             );
         }
         let own_format = nano.is_code_mode(name) || nano.is_builtin(name);
-        let (key, body, wrap) = match nano
+        let Called { result, load } = nano
             .call(name, args, context, events, model_call_index)
-            .await
-        {
-            Ok(body) if own_format => return ("output", body, None),
-            Err(error) if own_format => return ("error", error, None),
-            Ok(body) => (
-                "output",
-                body,
-                Wrap::new(with_header(created, Self::now(), ""), true),
-            ),
-            Err(error) => (
-                "error",
-                error,
-                Wrap::new("Encountered error in tool execution: ".to_owned(), false),
-            ),
-        };
-        (key, wrap.render(&body), Some((body, wrap)))
+            .await;
+        match result {
+            Ok(body) if own_format => Ran::plain("output", body, load),
+            Err(error) if own_format => Ran::plain("error", error, load),
+            Ok(body) => {
+                let wrap = Wrap::new(with_header(created, Self::now(), ""), true);
+                Ran::wrapped("output", body, wrap, load)
+            }
+            Err(error) => {
+                let wrap = Wrap::new("Encountered error in tool execution: ".to_owned(), false);
+                Ran::wrapped("error", error, wrap, load)
+            }
+        }
     }
 
     pub(crate) fn formatted(
@@ -579,12 +603,13 @@ impl Inner {
         }
     }
 
-    async fn recover(&self, name: &str, context: ToolContext<'_>) -> (&'static str, String) {
+    async fn recover(&self, call: &FunctionCall, context: ToolContext<'_>) -> Ran {
         let nano = &self.config.nano;
+        let name = call.name.as_str();
         if nano.handles(name)
-            && let Some(recovered) = nano.recover(name, context).await
+            && let Some(Called { result, load }) = nano.recover(name, &call.args, context).await
         {
-            return match recovered {
+            let (key, body) = match result {
                 Ok(body) => ("output", body),
                 Err(error) if nano.is_code_mode(name) || nano.is_builtin(name) => ("error", error),
                 Err(error) => (
@@ -592,8 +617,13 @@ impl Inner {
                     format!("Encountered error in tool execution: {error}"),
                 ),
             };
+            return Ran::plain(key, body, load);
         }
-        ("error", MOVED.to_owned())
+        Ran::plain(
+            "error",
+            MOVED.to_owned(),
+            u8::from(!nano.is_wait(name) && !passive_tool(name, &call.args)),
+        )
     }
 
     fn finish_execution(&self, state: &mut State) {
@@ -918,8 +948,6 @@ impl Inner {
     }
 
     async fn calls(&self, state: &mut State, turn: &Turn, recovering: bool) -> Result<()> {
-        let events = &turn.events;
-        let id = &turn.id;
         let calls = state
             .contents
             .last()
@@ -930,64 +958,117 @@ impl Inner {
         let ids = state
             .contents
             .last()
-            .map(|content| crate::record::call_ids(id, call_index, &content.parts))
+            .map(|content| crate::record::call_ids(&turn.id, call_index, &content.parts))
             .unwrap_or_default();
+        let unpersisted = crate::sim::mutated(crate::sim::Mutation::CodeModeLoadUnpersisted);
+        let saved = state.progress.load.filter(|_| start > 0);
+        let mut load = saved.unwrap_or_else(|| {
+            calls.iter().take(start).fold(0, |load, call| {
+                added(load, default_load(&call.name, &call.args))
+            })
+        });
         for (index, call) in calls.iter().enumerate().skip(start) {
             state.step += 1;
             let call_id = ids[index].clone();
             let recover = recovering && index == start;
-            let settled = match recover {
-                true => self.settled_result(&call_id).await?,
-                false => None,
-            };
-            let replayed = self.config.nano.is_code_mode(&call.name)
-                && nanocode_gates::cells::replayed(&call.name);
-            let unstarted =
-                recover && settled.is_none() && self.undispatched(&call_id, replayed).await?;
-            let context = self.context(&call_id, turn, state.progress.instruction_revision);
-            let (key, body, wrapped) = match settled {
-                Some((key, body, true)) if self.facts_only() => {
-                    let (key, body) = self.formatted(&call.name, key, body, Self::now());
-                    (key, body, None)
-                }
-                Some((key, body, _)) => (key, body, None),
-                None if recover && !unstarted => {
-                    let (key, body) = self.recover(&call.name, context).await;
-                    (key, body, None)
-                }
-                None => {
-                    emit(
-                        events,
-                        AgentEventKind::ToolCall,
-                        json!({"call_id": call_id, "tool": call.name, "arguments": call.args, "model_call_index": call_index}),
-                    );
-                    self.fact_intent(id, &call_id, &call.name).await?;
-                    self.execute(&call.name, &call.args, context, events, call_index)
-                        .await
-                }
-            };
-            self.fact_result(&call_id, (key, &body), wrapped.as_ref())
+            let ran = self
+                .run_call(state, turn, (call, &call_id), recover)
                 .await?;
+            load = added(load, ran.load);
+            let differs = ran.load != default_load(&call.name, &call.args);
+            let persisted = (differs && !unpersisted).then_some(ran.load);
+            self.fact_result(
+                &call_id,
+                (ran.key, &ran.body),
+                ran.wrapped.as_ref(),
+                persisted,
+            )
+            .await?;
             emit(
-                events,
+                &turn.events,
                 AgentEventKind::ToolResult,
-                json!({"call_id": call_id, "tool": call.name, "result": body, "status": if key == "error" { "failed" } else { "completed" }}),
+                json!({
+                    "call_id": call_id,
+                    "tool": call.name,
+                    "result": ran.body,
+                    "status": if ran.key == "error" { "failed" } else { "completed" },
+                }),
             );
-            state.progress.responses.push(response(call, key, body));
+            state
+                .progress
+                .responses
+                .push(response(call, ran.key, ran.body));
+            if !unpersisted {
+                state.progress.load = Some(load);
+            }
             if index + 1 < calls.len()
                 && !crate::sim::mutated(crate::sim::Mutation::MovedForgetsResults)
             {
                 self.persist(state).await?;
             }
         }
+        self.finish_calls(state, load).await
+    }
+
+    async fn run_call(
+        &self,
+        state: &State,
+        turn: &Turn,
+        (call, call_id): (&FunctionCall, &str),
+        recover: bool,
+    ) -> Result<Ran> {
+        let events = &turn.events;
+        let call_index = state.calls.saturating_sub(1);
+        let fallback = default_load(&call.name, &call.args);
+        let code_mode = self.config.nano.is_code_mode(&call.name);
+        let settled = match recover {
+            true => self.settled_result(call_id).await?,
+            false => None,
+        };
+        let replayed = code_mode && nanocode_gates::cells::replayed(&call.name);
+        let unstarted =
+            recover && settled.is_none() && self.undispatched(call_id, replayed).await?;
+        let context = self.context(call_id, turn, state.progress.instruction_revision);
+        Ok(match settled {
+            Some(settled) if settled.raw && self.facts_only() => {
+                let load = settled.load.filter(|_| code_mode).unwrap_or(fallback);
+                let (key, body) =
+                    self.formatted(&call.name, settled.key, settled.body, Self::now());
+                Ran::plain(key, body, load)
+            }
+            Some(settled) => {
+                let load = settled.load.filter(|_| code_mode).unwrap_or(fallback);
+                Ran::plain(settled.key, settled.body, load)
+            }
+            None if recover && !unstarted => self.recover(call, context).await,
+            None => {
+                emit(
+                    events,
+                    AgentEventKind::ToolCall,
+                    json!({
+                        "call_id": call_id,
+                        "tool": call.name,
+                        "arguments": call.args,
+                        "model_call_index": call_index,
+                    }),
+                );
+                self.fact_intent(&turn.id, call_id, &call.name).await?;
+                self.execute(&call.name, &call.args, context, events, call_index)
+                    .await
+            }
+        })
+    }
+
+    async fn finish_calls(&self, state: &mut State, load: u8) -> Result<()> {
         let mut responses = std::mem::take(&mut state.progress.responses);
+        state.progress.load = None;
         for notice in self.config.nano.notices(false).await.notices {
             state.step += 1;
             if let Some(last) = responses.last_mut() {
                 append(last, &notice);
             }
         }
-        state.streak = match calls.iter().filter(|call| !passive(call)).count() {
+        state.streak = match load {
             0 => state.streak,
             1 => state.streak + 1,
             _ => 0,

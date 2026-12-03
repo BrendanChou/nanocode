@@ -1,5 +1,6 @@
 use crate::driver::{Inner, Progress, State, Turn};
 use crate::fold::{AntigravityFold, Resumed};
+use crate::nanotools::NanoTools;
 use nanocode_agent_core::{Result, input::Prompt};
 use nanocode_backend_antigravity_client::{Content, Part};
 use std::sync::Arc;
@@ -23,6 +24,16 @@ fn message(contents: &[Content]) -> String {
         .map(|content| crate::turn::visible(&content.parts))
         .find(|text| !text.is_empty())
         .unwrap_or_default()
+}
+
+fn round_load(nano: &NanoTools, resumed: &Resumed) -> Option<u8> {
+    let round = resumed.round.as_deref()?;
+    let calls = resumed.contents.last()?.calls();
+    Some(calls.zip(round).fold(0, |load, (call, settled)| {
+        let fallback = || crate::turn::default_load(&call.name, &call.args);
+        let saved = settled.load.filter(|_| nano.is_code_mode(&call.name));
+        crate::turn::added(load, saved.unwrap_or_else(fallback))
+    }))
 }
 
 fn sent(contents: &[Content]) -> bool {
@@ -53,6 +64,7 @@ impl Inner {
         let unseeded = crate::sim::mutated(crate::sim::Mutation::FactsTurnUnseeded);
         let counters = resumed.counters.filter(|_| !unseeded).unwrap_or_default();
         let settings_sent = counters.settings_sent || sent(&resumed.contents);
+        let load = round_load(&self.config.nano, &resumed);
         let mut state = State {
             transcript: self.config.logs.is_some().then(|| resumed.contents.clone()),
             contents: Arc::new(resumed.contents),
@@ -75,9 +87,9 @@ impl Inner {
         let round = resumed.round.map(|round| {
             round
                 .into_iter()
-                .map(|(part, recovered)| match recovered {
-                    true => self.reformatted(part),
-                    false => part,
+                .map(|settled| match settled.raw {
+                    true => self.reformatted(settled.part),
+                    false => settled.part,
                 })
                 .collect::<Vec<_>>()
         });
@@ -109,6 +121,7 @@ impl Inner {
         state.progress = Progress {
             calls: answered.unwrap_or(0),
             usage: answered.map(|_| counters.usage).unwrap_or_default(),
+            load: round.as_ref().and(load),
             responses: round.unwrap_or_default(),
             message: message(&state.contents),
             ..Progress::default()
