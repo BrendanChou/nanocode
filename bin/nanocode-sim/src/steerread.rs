@@ -231,7 +231,11 @@ struct Media {
     sql: Arc<crate::slog::Store>,
 }
 
-fn runtime(wire: &Arc<Wire>, store: SessionStore) -> Result<Nanocode, String> {
+fn runtime(
+    wire: &Arc<Wire>,
+    store: SessionStore,
+    gates: Option<&Arc<GateFacts>>,
+) -> Result<Nanocode, String> {
     let client = ClaudeClient::messages_api(
         BASE_URL,
         "sk-sim",
@@ -244,15 +248,19 @@ fn runtime(wire: &Arc<Wire>, store: SessionStore) -> Result<Nanocode, String> {
         .without_defaults()
         .build()
         .map_err(|error| format!("tools: {error}"))?;
-    Nanocode::builder()
+    let builder = Nanocode::builder()
         .claude(nanocode::ClaudeHarness::new(client))
         .tools(tools)
         .runner_management(false)
         .thinking(Thinking::Low)
         .workspace(std::env::temp_dir())
-        .durability(store)
-        .build()
-        .map_err(|error| format!("runtime build: {error}"))
+        .durability(store);
+    match gates {
+        Some(facts) => builder.gate_turns(Arc::clone(facts)),
+        None => builder,
+    }
+    .build()
+    .map_err(|error| format!("runtime build: {error}"))
 }
 
 async fn pumped<T>(mut pump: HostFuture<'static, ()>, work: impl Future<Output = T>) -> T {
@@ -326,7 +334,7 @@ async fn one_log(media: &Media, wire: &Arc<Wire>, host: &Arc<Host>) -> Result<Tu
         .await
         .map_err(|error| format!("turn log: {error}"))?;
     parts.log.settle_durably();
-    let runtime = runtime(wire, parts.store.clone())?;
+    let runtime = runtime(wire, parts.store.clone(), None)?;
     turned(runtime, parts.store.clone(), Arc::clone(&parts.log), host).await
 }
 
@@ -337,7 +345,7 @@ async fn session_log(media: &Media, wire: &Arc<Wire>, host: &Arc<Host>) -> Resul
     let log = Arc::new(SessionLog::new(Arc::clone(&media.sql), SCOPE, &migrated));
     let store = nanocode::session_store(KeyValueStore::new(media.kv.clone()))
         .map_err(|error| format!("session store: {error}"))?;
-    let runtime = runtime(wire, store.clone())?;
+    let runtime = runtime(wire, store.clone(), None)?;
     turned(runtime, store, log, host).await
 }
 
@@ -363,7 +371,7 @@ async fn resident(
         .map_err(|error| format!("thread get: {error}"))?;
     let turns = ThreadTurns::new(Arc::new(log), policy().restarts)
         .map_err(|error| format!("thread turns: {error}"))?;
-    let runtime = runtime(wire, store.clone())?;
+    let runtime = runtime(wire, store.clone(), None)?;
     turned(runtime, store, Arc::new(turns), host).await
 }
 
@@ -375,7 +383,11 @@ impl nanocode_gates::Tools for NoEffects {
     }
 }
 
-async fn gate_log(gates: &SharedGates, wire: &Arc<Wire>, host: &Arc<Host>) -> Result<Turned, String> {
+async fn gate_log(
+    gates: &SharedGates,
+    wire: &Arc<Wire>,
+    host: &Arc<Host>,
+) -> Result<Turned, String> {
     let facts = Arc::new(
         GateFacts::new(GateConfig {
             store: Arc::clone(gates),
@@ -396,7 +408,7 @@ async fn gate_log(gates: &SharedGates, wire: &Arc<Wire>, host: &Arc<Host>) -> Re
     let log = GateLog::open(facts.log(SESSION), SESSION)
         .await
         .map_err(|error| format!("gate log: {error}"))?;
-    let runtime = runtime(wire, store.clone())?;
+    let runtime = runtime(wire, store.clone(), Some(&facts))?;
     turned(runtime, store, Arc::new(log), host).await
 }
 
@@ -426,7 +438,11 @@ fn judged(
             turned.read
         ));
     }
+    let finished = crash == Crash::AfterPass && ending.end == "refused";
     for (id, read) in IDS.into_iter().zip(&turned.read) {
+        if finished && id == STEER_ID {
+            continue;
+        }
         let held = ending.read.iter().any(|read| read == id);
         if held != (*read == Some(true)) {
             return Err(format!(

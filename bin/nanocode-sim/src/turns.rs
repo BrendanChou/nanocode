@@ -12,7 +12,6 @@ use crate::{
         Record, Reply, Row, Scan, ScopeState, Status, Tool, TurnDurability, decode,
     },
     gatelog_sim::GateLogPolicy,
-    onelog::OneLog,
     rng::{FNV_OFFSET, Rng, fnv},
     turnlog::TurnLogPolicy,
 };
@@ -685,7 +684,6 @@ impl Log for TickLog<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolicyKind {
     Gatelog,
-    Reference,
     Turnlog,
 }
 
@@ -693,13 +691,12 @@ impl PolicyKind {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Gatelog => "gatelog",
-            Self::Reference => "reference",
             Self::Turnlog => "turnlog",
         }
     }
 
     pub fn parse(name: &str) -> Option<Self> {
-        [Self::Gatelog, Self::Reference, Self::Turnlog]
+        [Self::Gatelog, Self::Turnlog]
             .into_iter()
             .find(|policy| policy.name() == name)
     }
@@ -727,31 +724,6 @@ fn seen(policy: PolicyKind, seq: u64, body: &str) -> Vec<Seen> {
         PolicyKind::Gatelog => {
             let mut index = 0;
             crate::gatelog_sim::decode_body(body)
-                .into_iter()
-                .map(|record| match record {
-                    Record::Admitted { request, .. } => Seen::Admitted { request },
-                    Record::Ended {
-                        nonce,
-                        request,
-                        status,
-                    } => Seen::Ended {
-                        request,
-                        text: format!("{}:{nonce}", status.code()),
-                        status,
-                    },
-                    Record::Event { id, text } => {
-                        let id = id.unwrap_or((seq, index));
-                        index += 1;
-                        Seen::Event { id, text }
-                    }
-                    Record::Restart { .. } => Seen::Restart,
-                    _ => Seen::Other,
-                })
-                .collect()
-        }
-        PolicyKind::Reference => {
-            let mut index = 0;
-            decode(body)
                 .into_iter()
                 .map(|record| match record {
                     Record::Admitted { request, .. } => Seen::Admitted { request },
@@ -1329,10 +1301,6 @@ impl Sim {
         });
         let policy: Box<dyn TurnDurability> = match self.options.policy {
             PolicyKind::Gatelog => Box::new(GateLogPolicy::new(
-                self.options.protections,
-                self.options.mutation != TurnMutation::SealSkipped,
-            )),
-            PolicyKind::Reference => Box::new(OneLog::new(
                 self.options.protections,
                 self.options.mutation != TurnMutation::SealSkipped,
             )),

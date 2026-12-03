@@ -232,7 +232,7 @@ impl SharedStore {
         WeakSharedStore(self.commands.downgrade())
     }
 
-    pub(crate) fn new<S>(store: S) -> crate::Result<Self>
+    pub fn new<S>(store: S) -> crate::Result<Self>
     where
         S: StateStore + 'static,
     {

@@ -34,9 +34,9 @@ const SESSIONS_RELEASES: [(u8, Option<&str>); 1] = [(SESSIONS_VERSION, None)];
 
 pub const SNAPSHOT_FAMILY: &str = "gatelog_snapshot";
 
-pub const SNAPSHOT_VERSION: u8 = 2;
+pub const SNAPSHOT_VERSION: u8 = 3;
 
-const SNAPSHOT_RELEASES: [(u8, Option<&str>); 2] = [(1, None), (SNAPSHOT_VERSION, None)];
+const SNAPSHOT_RELEASES: [(u8, Option<&str>); 3] = [(1, None), (2, None), (SNAPSHOT_VERSION, None)];
 
 pub const CELLS_FAMILY: &str = "gatelog_cells";
 

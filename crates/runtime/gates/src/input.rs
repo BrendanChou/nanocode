@@ -45,6 +45,10 @@ pub fn prompt_id(turn: &str) -> ClientId {
     client_id(InputClass::Prompt, &[turn.as_bytes()])
 }
 
+pub(crate) fn steer_id(message_id: &str) -> ClientId {
+    client_id(InputClass::Steer, &[message_id.as_bytes()])
+}
+
 pub(crate) fn keyed_id(kind: &InputKind) -> Option<ClientId> {
     match kind {
         InputKind::Steer {

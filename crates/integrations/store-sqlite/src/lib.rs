@@ -1,6 +1,8 @@
 #![cfg(not(target_family = "wasm"))]
 
 use std::{
+    cell::Cell,
+    ffi::c_int,
     fs::File,
     io::ErrorKind,
     ops::Range,
@@ -17,6 +19,7 @@ use nanocode_gatelog::SqlGates;
 use nanocode_sync::{StreamExt, block_on, oneshot, unbounded};
 use rusqlite::{
     Connection,
+    hooks::Wal,
     limits::Limit,
     params_from_iter,
     types::{Value, ValueRef},
@@ -35,6 +38,16 @@ const WAL: &str = "PRAGMA journal_mode = WAL";
 
 const UNSYNCED: &str = "PRAGMA synchronous = OFF";
 
+const WAL_INDEX_BLOCK_FRAMES: c_int = 4096;
+
+const WAL_INDEX_HEADER_BYTES: c_int = 136;
+
+const WAL_INDEX_FIRST_BLOCK_FRAMES: c_int = WAL_INDEX_BLOCK_FRAMES - WAL_INDEX_HEADER_BYTES / 4;
+
+thread_local! {
+    static WAL_FRAMES: Cell<c_int> = const { Cell::new(0) };
+}
+
 const BEGIN_READ: &str = "BEGIN DEFERRED";
 
 const BEGIN_WRITE: &str = "BEGIN IMMEDIATE";
@@ -51,13 +64,35 @@ pub enum Synchronous {
     Normal,
 }
 
-impl Synchronous {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Level {
+    Full,
+    Normal,
+    Off,
+}
+
+impl Level {
     const fn pragma(self) -> &'static str {
         match self {
             Self::Full => "PRAGMA synchronous = FULL",
             Self::Normal => "PRAGMA synchronous = NORMAL",
+            Self::Off => UNSYNCED,
         }
     }
+}
+
+impl Synchronous {
+    const fn committed(self) -> Level {
+        match self {
+            Self::Full => Level::Full,
+            Self::Normal => Level::Off,
+        }
+    }
+}
+
+fn wal_frames(_wal: &Wal, frames: c_int) -> rusqlite::Result<()> {
+    WAL_FRAMES.set(frames);
+    Ok(())
 }
 
 pub async fn open(path: &Path, synchronous: Synchronous) -> Result<SqlGates<Sqlite>, StoreError> {
@@ -114,21 +149,20 @@ impl Sqlite {
         synchronous: Synchronous,
         busy: Duration,
     ) -> Result<Self, StoreError> {
-        create(path)?;
+        create(path, synchronous)?;
         let connection = Connection::open(path).map_err(backend)?;
         connection.busy_timeout(busy).map_err(backend)?;
         connection
-            .execute_batch(PAGE_SIZE)
+            .execute_batch(synchronous.committed().pragma())
             .map_err(backend)?;
-        connection
-            .query_row(WAL, [], |_| Ok(()))
-            .map_err(backend)?;
-        connection
-            .execute_batch(synchronous.pragma())
-            .map_err(backend)?;
+        connection.execute_batch(PAGE_SIZE).map_err(backend)?;
+        connection.query_row(WAL, [], |_| Ok(())).map_err(backend)?;
         connection
             .execute_batch(wal_checkpoint(synchronous))
             .map_err(backend)?;
+        if synchronous == Synchronous::Normal {
+            connection.wal_hook(Some(wal_frames));
+        }
         let length = connection
             .limit(Limit::SQLITE_LIMIT_LENGTH)
             .map_err(backend)?;
@@ -223,11 +257,7 @@ async fn drain(
     }
 }
 
-fn settled(
-    connection: &Connection,
-    current: &mut Synchronous,
-    wanted: Synchronous,
-) -> Result<(), StoreError> {
+fn settled(connection: &Connection, current: &mut Level, wanted: Level) -> Result<(), StoreError> {
     if *current != wanted {
         connection.execute_batch(wanted.pragma()).map_err(backend)?;
         *current = wanted;
@@ -235,8 +265,15 @@ fn settled(
     Ok(())
 }
 
-fn passive_checkpoint(connection: &Connection) {
-    let _ = connection.execute_batch("PRAGMA wal_checkpoint(PASSIVE)");
+fn passive_checkpoint(
+    connection: &Connection,
+    current: &mut Level,
+    synchronous: Synchronous,
+) -> Result<(), StoreError> {
+    settled(connection, current, synchronous.committed())?;
+    connection
+        .execute_batch("PRAGMA wal_checkpoint(PASSIVE)")
+        .map_err(backend)
 }
 
 fn serve(
@@ -244,15 +281,13 @@ fn serve(
     synchronous: Synchronous,
     mut requests: unbounded::Receiver<Request>,
 ) {
-    let mut current = synchronous;
-    let mut writes_since_checkpoint: u32 = 0;
+    let mut current = synchronous.committed();
     while let Some(request) = block_on(requests.next()) {
         match request {
             Request::Run(job) => {
-                let is_write = job.access != SqlAccess::Read;
                 let wanted = match (synchronous, job.access, job.settle) {
-                    (Synchronous::Full, SqlAccess::Write, Settle::Ordered) => Synchronous::Normal,
-                    _ => synchronous,
+                    (Synchronous::Full, SqlAccess::Write, Settle::Ordered) => Level::Normal,
+                    _ => synchronous.committed(),
                 };
                 let answer = match settled(&connection, &mut current, wanted)
                     .and_then(|()| run(&connection, &job))
@@ -261,19 +296,19 @@ fn serve(
                     Err(error) => Answer::Failed(error),
                 };
                 let _ = job.reply.send(answer);
-                if is_write && synchronous == Synchronous::Normal {
-                    writes_since_checkpoint += 1;
-                    if writes_since_checkpoint >= 1000 {
-                        passive_checkpoint(&connection);
-                        writes_since_checkpoint = 0;
-                    }
+                if WAL_FRAMES.get() >= WAL_INDEX_FIRST_BLOCK_FRAMES
+                    && passive_checkpoint(&connection, &mut current, synchronous).is_ok()
+                {
+                    WAL_FRAMES.set(0);
                 }
             }
             Request::Close(reply) => {
-                if synchronous == Synchronous::Normal {
-                    passive_checkpoint(&connection);
-                }
-                let closed = connection.close().map_err(|(_, error)| backend(error));
+                let closing = match (synchronous, current) {
+                    (Synchronous::Full, Level::Off) => Level::Normal,
+                    (_, level) => level,
+                };
+                let closed = settled(&connection, &mut current, closing)
+                    .and_then(|()| connection.close().map_err(|(_, error)| backend(error)));
                 let _ = reply.send(closed);
                 return;
             }
@@ -287,8 +322,11 @@ fn staged(path: &Path) -> Option<PathBuf> {
     Some(path.with_file_name(name))
 }
 
-fn create(path: &Path) -> Result<(), StoreError> {
+fn create(path: &Path, synchronous: Synchronous) -> Result<(), StoreError> {
     if path.try_exists().map_err(io)? {
+        return Ok(());
+    }
+    if synchronous == Synchronous::Normal {
         return Ok(());
     }
     let Some(staged) = staged(path) else {
@@ -299,13 +337,16 @@ fn create(path: &Path) -> Result<(), StoreError> {
     connection.execute_batch(PAGE_SIZE).map_err(backend)?;
     connection.query_row(WAL, [], |_| Ok(())).map_err(backend)?;
     connection.close().map_err(|(_, error)| backend(error))?;
-    File::open(&staged)
-        .and_then(|file| file.sync_all())
-        .map_err(io)?;
+    if synchronous == Synchronous::Full {
+        File::open(&staged)
+            .and_then(|file| file.sync_all())
+            .map_err(io)?;
+    }
     let linked = std::fs::hard_link(&staged, path);
     std::fs::remove_file(&staged).map_err(io)?;
     match linked {
-        Ok(()) => synced_folder(path),
+        Ok(()) if synchronous == Synchronous::Full => synced_folder(path),
+        Ok(()) => Ok(()),
         Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(io(error)),
     }

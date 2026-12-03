@@ -126,10 +126,11 @@ pub enum CarryMutation {
     GatesTableBeforeRelease,
     GatesCellsUnreplayed,
     GatesCellsRedispatched,
+    GatesSteerReadFromOperations,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 58] = [
+    const ALL: [Self; 59] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -188,6 +189,7 @@ impl CarryMutation {
         Self::GatesTableBeforeRelease,
         Self::GatesCellsUnreplayed,
         Self::GatesCellsRedispatched,
+        Self::GatesSteerReadFromOperations,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -256,6 +258,7 @@ impl CarryMutation {
             Self::GatesTableBeforeRelease => "gates_table_before_release",
             Self::GatesCellsUnreplayed => "gates_cells_unreplayed",
             Self::GatesCellsRedispatched => "gates_cells_redispatched",
+            Self::GatesSteerReadFromOperations => "gates_steer_read_from_operations",
         }
     }
 
@@ -334,6 +337,7 @@ impl CarryMutation {
             | Self::GatesTableBeforeRelease
             | Self::GatesCellsUnreplayed
             | Self::GatesCellsRedispatched
+            | Self::GatesSteerReadFromOperations
             | Self::ClaudeMaxTokensKeepsThinking
             | Self::ClaudeContextEditSplitsPair => nanocode_durability::sim::Mutation::None,
         }
@@ -351,6 +355,9 @@ impl CarryMutation {
             Self::GatesToolTableDropped => nanocode_gates::sim::Mutation::ToolTableDropped,
             Self::GatesCellsUnreplayed => nanocode_gates::sim::Mutation::CellsUnreplayed,
             Self::GatesCellsRedispatched => nanocode_gates::sim::Mutation::CellsRedispatched,
+            Self::GatesSteerReadFromOperations => {
+                nanocode_gates::sim::Mutation::SteerReadFromOperations
+            }
             _ => nanocode_gates::sim::Mutation::None,
         }
     }
@@ -1256,6 +1263,7 @@ async fn carry_turn(
         | CarryMutation::GatesTableBeforeRelease
         | CarryMutation::GatesCellsUnreplayed
         | CarryMutation::GatesCellsRedispatched
+        | CarryMutation::GatesSteerReadFromOperations
         | CarryMutation::ClaudeMaxTokensKeepsThinking
         | CarryMutation::ClaudeContextEditSplitsPair => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
@@ -2083,6 +2091,14 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
             run.wrong.push(
                 "no facts-only model request that got an answer held the carried steer".to_owned(),
             );
+        }
+        if case.store == Store::FactsGated && answered {
+            let read = check_read(seed, &clock, &media, case.store);
+            if read != Some(true) {
+                run.wrong.push(format!(
+                    "after a model request that got an answer held the carried steer, the gate log's steer_read was {read:?}"
+                ));
+            }
         }
         let turns = wire.bodies.read(|bodies| {
             bodies

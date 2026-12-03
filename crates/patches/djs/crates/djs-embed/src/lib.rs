@@ -267,7 +267,7 @@ pub use error::{Error, ErrorKind, Exception, Throw};
 pub use instance::{CallId, HostCall, Instance, Interrupt, Limits, Step};
 pub use module::{Loader, ModuleMap, ModuleSource, SyntheticModule};
 pub use park::Parked;
-pub use snapshot::{Builder, HostFn, Snapshot, Source, SourceKind};
+pub use snapshot::{Builder, HostFn, Snapshot, Source, SourceKind, StoreLoad};
 pub use value::{Value, ValueRef};
 
 const _: () = {

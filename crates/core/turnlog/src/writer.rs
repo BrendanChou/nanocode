@@ -31,8 +31,8 @@ use crate::{
         WINDOW,
     },
     fold::{
-        CachedAt, CachedFold, Entry, FOLD_SNAPSHOT_KEY, IndexRun, Indexed, Page, Paged, Run,
-        Section, legacy_name, run_prints,
+        CachedAt, CachedFold, Entry, FOLD_SNAPSHOT_KEY, GroupChanges, IndexRun, Indexed, Page,
+        Paged, Run, Section, legacy_name, run_prints,
     },
     formats::{self, Formats},
     stamps::{self, Landed, Stamps},
@@ -152,7 +152,7 @@ struct Sections {
 
 struct Index {
     bytes: usize,
-    groups: BTreeMap<u64, (u64, u64)>,
+    groups: GroupChanges,
     interiors: BTreeMap<String, Page>,
     leaves: BTreeMap<u64, Page>,
     merged: Vec<u64>,
@@ -880,7 +880,7 @@ fn index(
             if index.pages.is_empty()
                 && index.interiors.is_empty()
                 && index.leaves.is_empty()
-                && index.groups.is_empty()
+                && fold.planned_groups(&index.groups, ..).next().is_none()
                 && index.runs.is_empty()
             {
                 None
@@ -964,15 +964,14 @@ fn index(
                     }
                     packer.write(&lines)?;
                 }
-                if !leafing && !index.groups.is_empty() {
+                if !leafing && fold.planned_groups(&index.groups, ..).next().is_some() {
                     lines.clear();
                     line(
                         &mut lines,
                         &Record::Groups {
-                            groups: index
-                                .groups
-                                .iter()
-                                .map(|(&row, &(rows, count))| (row, rows, count))
+                            groups: fold
+                                .planned_groups(&index.groups, ..)
+                                .map(|(row, (rows, count))| (row, rows, count))
                                 .collect(),
                             chains: fold.chains_of(&index.groups),
                         },
@@ -1013,7 +1012,7 @@ fn group_leaves(
             .collect::<Vec<_>>()
     };
     if let Some((last, Some(Page::Cold(_)))) = ranges.last().copied()
-        && let Some((&fresh, _)) = index.groups.range(last..).next()
+        && let Some((fresh, _)) = fold.planned_groups(&index.groups, last..).next()
     {
         ranges.push((fresh, None));
     }
@@ -1023,10 +1022,8 @@ fn group_leaves(
             Bound::Included(*first),
             end.map_or(Bound::Unbounded, Bound::Excluded),
         );
-        let listed = index
-            .groups
-            .range(bounds)
-            .map(|(row, group)| (*row, *group))
+        let listed = fold
+            .planned_groups(&index.groups, bounds)
             .collect::<Vec<_>>();
         match page {
             Some(Page::Cold(section)) => {
@@ -1229,7 +1226,13 @@ impl Chains {
         self.touched.insert(keyframe);
         crate::sim::chains_held(held_chains_bytes(self.held.len()));
         let budget = self.plains.budget.clone();
-        if !budget.is_bounded() || crate::sim::mutated(crate::sim::Mutation::HeldChainsUncounted) {
+        if !budget.is_bounded() {
+            if !crate::sim::mutated(crate::sim::Mutation::HeldChainsUnbounded) {
+                self.hold_unbudgeted(keyframe);
+            }
+            return;
+        }
+        if crate::sim::mutated(crate::sim::Mutation::HeldChainsUncounted) {
             return;
         }
         let reserved = self.held_reserved.get_or_insert_with(|| budget.empty());
@@ -1241,6 +1244,18 @@ impl Chains {
             self.held.remove(&oldest);
         }
         self.reheld();
+    }
+
+    /// Keeps an unbudgeted writer's held chains within HELD_CHAINS_UNBUDGETED_BYTES, older
+    /// chains evicted first: a read that warms owners across hundreds of chains (a receipt
+    /// lookup over every turn's section) otherwise holds a window and a decoder for each.
+    fn hold_unbudgeted(&mut self, keyframe: u64) {
+        while held_chains_bytes(self.held.len()) > HELD_CHAINS_UNBUDGETED_BYTES {
+            let Some(oldest) = self.held.keys().copied().find(|held| *held != keyframe) else {
+                break;
+            };
+            self.held.remove(&oldest);
+        }
     }
 
     fn reheld(&mut self) {
@@ -1377,6 +1392,8 @@ fn held_chains_bytes(chains: usize) -> u64 {
 }
 
 const SECTIONS_PER_CALL: usize = 64;
+/// The held chains (each a window and an LZMA2 decoder, about 100 KB) an unbudgeted writer keeps.
+const HELD_CHAINS_UNBUDGETED_BYTES: u64 = 8 << 20;
 const PLAIN_BYTES_MAX: usize = codec::WINDOW * SECTIONS_PER_CALL * SECTIONS_PER_CALL;
 const PLAINS_IN_BUDGET: u64 = 4;
 const READS_IN_BUDGET: u64 = 2;
@@ -1765,7 +1782,15 @@ fn chained(fold: &Fold, chains: &Chains, section: Section) -> Range<u64> {
 
 const SOUGHT_PAGES: usize = 16;
 const SEALED_REWRITES: usize = 6;
-const SEALED_FACT_SHARE: usize = 4;
+const SEALED_FACT_SHARE: usize = 8;
+const SEALED_FACT_BYTES_MAX: usize = 1 << 19;
+
+fn sealed_facts_held(snapshot: usize) -> usize {
+    if crate::sim::mutated(crate::sim::Mutation::SealedFactsLate) {
+        return snapshot;
+    }
+    (snapshot / SEALED_FACT_SHARE).min(SEALED_FACT_BYTES_MAX)
+}
 
 fn sealed_rewrite(index: &Index) -> usize {
     let written = index
@@ -2518,7 +2543,8 @@ async fn load_many(
                     fetched = end;
                 }
             }
-            let (records, size) = section_records_sized(host, scope, owner, *section, chains).await?;
+            let (records, size) =
+                section_records_sized(host, scope, owner, *section, chains).await?;
             bytes += size;
             decoded.insert(section.row, records);
         }
@@ -2526,7 +2552,9 @@ async fn load_many(
     for (index, sections) in newest.iter().enumerate() {
         if !taken[index]
             && let Some(sections) = sections
-            && sections.iter().all(|section| decoded.contains_key(&section.row))
+            && sections
+                .iter()
+                .all(|section| decoded.contains_key(&section.row))
         {
             taken[index] = true;
         }
@@ -2787,11 +2815,11 @@ fn packed(
 }
 
 fn sealing_due(writer: &Writer, rows: Option<usize>) -> bool {
-    let sealed = writer.fold.blob_runs()
-        && !crate::sim::mutated(crate::sim::Mutation::SealedFactsHeld);
+    let sealed =
+        writer.fold.blob_runs() && !crate::sim::mutated(crate::sim::Mutation::SealedFactsHeld);
     let bounded = (writer.chains.plains.budget.is_bounded() && !sealed) || rows.is_some();
     let held = if sealed {
-        (writer.snapshot / SEALED_FACT_SHARE).max(writer.state)
+        sealed_facts_held(writer.snapshot).max(writer.state)
     } else {
         writer.snapshot.max(writer.state)
     };
@@ -3515,7 +3543,10 @@ impl Measured {
 #[derive(Clone, Copy)]
 struct Trial {
     estimated: bool,
+    floor: usize,
     later: usize,
+    least: usize,
+    least_later: usize,
     rewrite: usize,
     size: usize,
 }
@@ -3588,10 +3619,21 @@ impl Writer {
             later >= rewrite,
             "a later snapshot's size holds its rewrite"
         );
+        let floor = basis.rewrite;
+        let least = basis.size(plain - inline.min(plain), floor);
+        let least_later = basis.size(plain - committed.min(plain), floor);
+        assert!(least <= size, "a measured rewrite sizes no more than its estimate");
+        assert!(
+            least_later <= later,
+            "a measured rewrite sizes a later snapshot no more than its estimate"
+        );
         self.state = plain;
         Ok(Trial {
             estimated: true,
+            floor,
             later,
+            least,
+            least_later,
             rewrite,
             size,
         })
@@ -3600,7 +3642,10 @@ impl Writer {
     fn decide(&mut self, (ratio, cost): (usize, Option<usize>), tail: usize, trial: Trial) -> bool {
         let Trial {
             estimated,
+            floor,
             later,
+            least,
+            least_later,
             rewrite,
             size,
         } = trial;
@@ -3610,18 +3655,28 @@ impl Writer {
         if reopened && tail >= ratio * rewrite {
             return true;
         }
-        if reopened
-            && estimated
-            && !self.remeasured
+        let scaled = estimated
+            && !self.fold.blob_runs()
+            && !crate::sim::mutated(crate::sim::Mutation::EstimatedDeclineMeasuredOnce);
+        let unscaled = self.snapshot + self.tail > ratio * least
+            && tail >= cost.map_or(0, |cost| cost * least)
+            && tail >= ratio * floor;
+        if estimated
+            && ((scaled && unscaled) || (reopened && !self.remeasured))
             && !crate::sim::mutated(crate::sim::Mutation::EstimatedDeclinesUnmeasured)
         {
             self.remeasured = true;
             assert!(
-                tail < ratio * rewrite,
+                !reopened || tail < ratio * rewrite,
                 "a trial measures only an estimated rewrite its tail has not paid"
             );
             return true;
         }
+        let (later, rewrite) = if scaled {
+            (least_later, floor)
+        } else {
+            (later, rewrite)
+        };
         let size = if crate::sim::mutated(crate::sim::Mutation::DeclineKeepsCommitSize) {
             size
         } else {
@@ -5044,7 +5099,10 @@ impl Writing {
         let mut values = vec![None; owners.len()];
         let mut left = (0..owners.len()).collect::<Vec<_>>();
         while !left.is_empty() {
-            let wanted = left.iter().map(|at| owners[*at].clone()).collect::<Vec<_>>();
+            let wanted = left
+                .iter()
+                .map(|at| owners[*at].clone())
+                .collect::<Vec<_>>();
             let warmed = self.warm_some(&wanted).await?;
             let read = warmed.iter().map(|at| left[*at]).collect::<Vec<_>>();
             for (at, value) in read.iter().zip(self.stored_warmed(owners, &read)) {
@@ -6543,7 +6601,10 @@ impl Writing {
                     let later = measured.size(packed.plain - committed.min(packed.plain), rewrite);
                     let trial = Trial {
                         estimated: false,
+                        floor: rewrite,
                         later,
+                        least: size,
+                        least_later: later,
                         rewrite,
                         size,
                     };

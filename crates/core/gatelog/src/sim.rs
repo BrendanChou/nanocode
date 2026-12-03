@@ -29,10 +29,11 @@ pub enum Mutation {
     FileRecordsShared,
     FileSnapshotRefused,
     TableBeforeRelease,
+    SoleLiveTip,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 26] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -58,6 +59,7 @@ impl Mutation {
         Self::FileRecordsShared,
         Self::FileSnapshotRefused,
         Self::TableBeforeRelease,
+        Self::SoleLiveTip,
     ];
 
     #[must_use]
@@ -89,6 +91,7 @@ impl Mutation {
             Self::FileRecordsShared => "file_records_shared",
             Self::FileSnapshotRefused => "file_snapshot_refused",
             Self::TableBeforeRelease => "table_before_release",
+            Self::SoleLiveTip => "sole_live_tip",
         }
     }
 

@@ -116,7 +116,7 @@ pub(super) fn request_response<'a>(
                 .wire_profile
                 .map_or_else(|| client.wire_profile(), crate::FrozenWireProfile::view),
         );
-        let (mut sent, mut wire) = render.wire(&mut request, cleared, floors, true)?;
+        let (mut sent, mut wire, mut imaged) = render.wire(&mut request, cleared, floors, true)?;
         telemetry::record_prompt(
             &nanocode_trace::Span::current(),
             &request,
@@ -219,7 +219,7 @@ pub(super) fn request_response<'a>(
             let (cleared, floors) = state
                 .wire_cleared(messages, &suffix, request.effort_updates)
                 .await?;
-            (sent, wire) = render.wire(&mut request, cleared, floors, false)?;
+            (sent, wire, imaged) = render.wire(&mut request, cleared, floors, false)?;
 
             recovery = Some(ServerRecovery {
                 retirement_notice: Some(upgrade.notice.clone()),
@@ -253,7 +253,10 @@ pub(super) fn request_response<'a>(
             }
         }
 
-        let inlined = images::inline_images(&state.images, &sent).await?;
+        let inlined = match imaged {
+            true => images::inline_images(&state.images, &sent).await?,
+            false => None,
+        };
         if let Some(inlined) = &inlined {
             wire = render.body(&request, inlined)?;
         }
@@ -278,6 +281,7 @@ pub(super) fn request_response<'a>(
         }
         let request = Arc::new(request);
         let sent = Arc::new(sent);
+        state.recycle_wire(&sent);
         let outgoing = inlined.as_deref().unwrap_or(&sent);
         let thread = state
             .message_thread
@@ -944,7 +948,7 @@ pub(crate) fn rendered_wire(
         wire_messages(&messages, &[], request.effort_updates),
         Some(&cache),
     );
-    let (_, wire) =
+    let (_, wire, _) =
         policy
             .render(&cache, profile.view())
             .wire(&mut request, cleared, floors, true)?;
@@ -974,9 +978,10 @@ impl Render<'_> {
         cleared: Vec<HistoryMessage>,
         floors: [Option<usize>; 2],
         prefix: bool,
-    ) -> Result<(Vec<HistoryMessage>, crate::PreparedWire)> {
+    ) -> Result<(Vec<HistoryMessage>, crate::PreparedWire, bool)> {
         let subscription = self.profile.uses_subscription();
-        let (mut sent, kept) = images::evict_images_cached(self.images, cleared, Some(self.cache));
+        let (mut sent, kept, images) =
+            images::evict_images_cached(self.images, cleared, Some(self.cache));
         let kept = if kept.iter().any(Option::is_some) {
             kept
         } else {
@@ -997,7 +1002,7 @@ impl Render<'_> {
                 .map_err(provider_error)?;
         }
         let wire = self.body(request, &sent)?;
-        Ok((sent, wire))
+        Ok((sent, wire, images > 0))
     }
 
     pub(super) fn body(

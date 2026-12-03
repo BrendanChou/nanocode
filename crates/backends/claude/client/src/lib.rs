@@ -16,6 +16,7 @@ use nanocode_agent_types::{ClaudeTokens, EstimatedUsdCost, UsdAmount};
 use nanocode_sync::{Stream, StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 mod admission;
 mod auth;
@@ -293,6 +294,89 @@ pub enum Role {
     System,
 }
 
+/// Tool input JSON kept as raw bytes: serializes without a parsed-tree peak.
+/// Wire-identical to serde_json::Value for JSON objects.
+#[derive(Debug)]
+pub struct RawInput(Box<RawValue>);
+
+impl RawInput {
+    pub fn get(&self) -> &str {
+        self.0.get()
+    }
+
+    pub fn to_value(&self) -> Value {
+        serde_json::from_str(self.0.get()).unwrap_or(Value::Null)
+    }
+
+    pub fn from_value(v: &Value) -> Self {
+        Self(serde_json::value::to_raw_value(v).expect("a Value serializes to JSON"))
+    }
+
+    pub fn from_string(s: String) -> Result<Self, serde_json::Error> {
+        RawValue::from_string(s).map(Self)
+    }
+
+    pub fn empty_object() -> Self {
+        Self(RawValue::from_string("{}".to_owned()).expect("valid JSON"))
+    }
+
+    pub fn is_object(&self) -> bool {
+        self.0.get().as_bytes().first() == Some(&b'{')
+    }
+}
+
+impl Clone for RawInput {
+    fn clone(&self) -> Self {
+        Self(RawValue::from_string(self.0.get().to_owned()).expect("a RawInput holds valid JSON"))
+    }
+}
+
+impl PartialEq for RawInput {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.get() == other.0.get()
+    }
+}
+
+impl Default for RawInput {
+    fn default() -> Self {
+        Self::empty_object()
+    }
+}
+
+impl std::fmt::Display for RawInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.get())
+    }
+}
+
+impl Serialize for RawInput {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RawInput {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Value::deserialize(deserializer).map(|v| Self::from_value(&v))
+    }
+}
+
+impl From<Value> for RawInput {
+    fn from(v: Value) -> Self {
+        Self::from_value(&v)
+    }
+}
+
+impl From<Box<RawValue>> for RawInput {
+    fn from(raw: Box<RawValue>) -> Self {
+        Self(raw)
+    }
+}
+
+fn empty_raw_input() -> RawInput {
+    RawInput::empty_object()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[cfg_attr(not(target_family = "wasm"), derive(Deserialize))]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -315,15 +399,15 @@ pub enum ContentBlock {
     ToolUse {
         id: String,
         name: String,
-        input: Value,
+        input: RawInput,
         #[serde(flatten)]
         extra: BTreeMap<String, Value>,
     },
     ServerToolUse {
         id: String,
         name: String,
-        #[serde(default = "empty_object")]
-        input: Value,
+        #[serde(default = "empty_raw_input")]
+        input: RawInput,
         #[serde(flatten)]
         extra: BTreeMap<String, Value>,
     },
@@ -367,8 +451,8 @@ pub enum ContentBlock {
         id: String,
         name: String,
         server_name: String,
-        #[serde(default = "empty_object")]
-        input: Value,
+        #[serde(default = "empty_raw_input")]
+        input: RawInput,
         #[serde(flatten)]
         extra: BTreeMap<String, Value>,
     },
@@ -544,13 +628,13 @@ impl ContentBlock {
             "tool_use" => Self::ToolUse {
                 id: fields.string("id")?,
                 name: fields.string("name")?,
-                input: fields.value("input")?,
+                input: RawInput::from_value(&fields.value("input")?),
                 extra: fields.extra(),
             },
             "server_tool_use" => Self::ServerToolUse {
                 id: fields.string("id")?,
                 name: fields.string("name")?,
-                input: fields.object("input"),
+                input: RawInput::from_value(&fields.object("input")),
                 extra: fields.extra(),
             },
             "web_search_tool_result" => Self::WebSearchToolResult {
@@ -587,7 +671,7 @@ impl ContentBlock {
                 id: fields.string("id")?,
                 name: fields.string("name")?,
                 server_name: fields.string("server_name")?,
-                input: fields.object("input"),
+                input: RawInput::from_value(&fields.object("input")),
                 extra: fields.extra(),
             },
             "mcp_tool_result" => Self::McpToolResult {
@@ -641,6 +725,7 @@ impl ContentBlock {
     }
 }
 
+#[cfg(target_family = "wasm")]
 fn empty_object() -> Value {
     serde_json::json!({})
 }
@@ -661,7 +746,7 @@ impl ContentBlock {
         Self::ToolUse {
             id: id.into(),
             name: name.into(),
-            input,
+            input: RawInput::from_value(&input),
             extra: BTreeMap::new(),
         }
     }
@@ -4418,7 +4503,7 @@ enum BlockAccumulator {
     ToolUse {
         id: String,
         name: String,
-        initial: Value,
+        initial: RawInput,
         fragments: String,
         extra: BTreeMap<String, Value>,
     },
@@ -4430,7 +4515,7 @@ enum BlockAccumulator {
     ServerToolUse {
         id: String,
         name: String,
-        initial: Value,
+        initial: RawInput,
         fragments: String,
         extra: BTreeMap<String, Value>,
     },
@@ -4438,7 +4523,7 @@ enum BlockAccumulator {
         id: String,
         name: String,
         server_name: String,
-        initial: Value,
+        initial: RawInput,
         fragments: String,
         extra: BTreeMap<String, Value>,
     },
@@ -4530,14 +4615,13 @@ impl BlockAccumulator {
             | Self::McpToolUse { fragments, .. }
                 if !fragments.is_empty() =>
             {
-                match serde_json::from_str::<Value>(fragments) {
-                    Ok(input) if input.is_object() => input,
+                match RawValue::from_string(fragments.clone()) {
+                    Ok(raw) if raw.get().as_bytes().first() == Some(&b'{') => RawInput(raw),
                     _ => return self,
                 }
             }
             _ => return self,
         };
-        assert!(input.is_object(), "a parsed tool input is an object");
         Self::Other(match self {
             Self::ToolUse {
                 id, name, extra, ..
@@ -4583,27 +4667,27 @@ impl BlockAccumulator {
                 extra,
             } => {
                 let input = if fragments.is_empty() {
-                    Ok(initial)
+                    initial
                 } else {
-                    serde_json::from_str::<Value>(&fragments)
-                };
-                let input = match input {
-                    Ok(input) if input.is_object() => input,
-                    Err(_) => {
-                        let mut units = 0;
-                        let raw: String = fragments
-                            .chars()
-                            .take_while(|c| {
-                                units += c.len_utf16();
-                                units <= 2048
-                            })
-                            .collect();
-                        serde_json::json!({"__unparsedToolInput": {"raw": raw, "len": fragments.encode_utf16().count()}})
-                    }
-                    _ => {
-                        return Err(ClaudeError::Protocol(
-                            "tool input must be a JSON object".into(),
-                        ));
+                    match RawValue::from_string(fragments.clone()) {
+                        Ok(raw) if raw.get().as_bytes().first() == Some(&b'{') => RawInput(raw),
+                        Ok(_) => {
+                            return Err(ClaudeError::Protocol(
+                                "tool input must be a JSON object".into(),
+                            ));
+                        }
+                        Err(_) => {
+                            let mut units = 0;
+                            let raw: String = fragments
+                                .chars()
+                                .take_while(|c| {
+                                    units += c.len_utf16();
+                                    units <= 2048
+                                })
+                                .collect();
+                            let unparsed = serde_json::json!({"__unparsedToolInput": {"raw": raw, "len": fragments.encode_utf16().count()}});
+                            RawInput::from_value(&unparsed)
+                        }
                     }
                 };
                 ContentBlock::ToolUse {
@@ -4623,13 +4707,14 @@ impl BlockAccumulator {
                 let input = if fragments.is_empty() {
                     initial
                 } else {
-                    serde_json::from_str(&fragments)?
+                    let raw = RawValue::from_string(fragments)?;
+                    if raw.get().as_bytes().first() != Some(&b'{') {
+                        return Err(ClaudeError::Protocol(
+                            "server tool input must be a JSON object".into(),
+                        ));
+                    }
+                    RawInput(raw)
                 };
-                if !input.is_object() {
-                    return Err(ClaudeError::Protocol(
-                        "server tool input must be a JSON object".into(),
-                    ));
-                }
                 ContentBlock::ServerToolUse {
                     id,
                     name,
@@ -4657,13 +4742,14 @@ impl BlockAccumulator {
                 let input = if fragments.is_empty() {
                     initial
                 } else {
-                    serde_json::from_str(&fragments)?
+                    let raw = RawValue::from_string(fragments)?;
+                    if raw.get().as_bytes().first() != Some(&b'{') {
+                        return Err(ClaudeError::Protocol(
+                            "MCP tool input must be a JSON object".into(),
+                        ));
+                    }
+                    RawInput(raw)
                 };
-                if !input.is_object() {
-                    return Err(ClaudeError::Protocol(
-                        "MCP tool input must be a JSON object".into(),
-                    ));
-                }
                 ContentBlock::McpToolUse {
                     id,
                     name,

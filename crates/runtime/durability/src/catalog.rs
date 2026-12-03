@@ -1440,6 +1440,14 @@ mod store {
         }
 
         pub async fn steer_read(&self, id: &str, message_id: &str) -> Result<Option<bool>> {
+            if self.store.facts_only()
+                && let Some(facts) = self.store.facts()
+                && let Some(read) = facts
+                    .steer_read(id.to_owned(), message_id.to_owned())
+                    .await?
+            {
+                return Ok(read);
+            }
             let Some(state) = self.peek(id).await? else {
                 return Ok(None);
             };

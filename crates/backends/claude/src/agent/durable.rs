@@ -17,6 +17,8 @@ impl ClaudeBuilder {
     ) -> Result<Self> {
         let crate::durability::Restored {
             mut messages,
+            mut words,
+            mut records,
             round,
             previous_message_id,
             container,
@@ -33,10 +35,15 @@ impl ClaudeBuilder {
         let summary = match summary {
             Some(summary) => {
                 messages.remove(0);
+                words.remove(0);
+                records.remove(0);
                 summary
             }
             None => String::new(),
         };
+        if crate::sim::mutated(crate::sim::Mutation::SnapshotRecordStale) {
+            records.rotate_left(1);
+        }
         let settled = settled && !crate::sim::mutated(crate::sim::Mutation::SettledRoundUnreplayed);
         let replayed = match (round.iter().any(|(_, result)| result.is_none()), settled) {
             (true, _) => messages.last(),
@@ -96,7 +103,18 @@ impl ClaudeBuilder {
         }
         let snapshot = Snapshot {
             conversation: Conversation {
-                messages: messages.into_iter().map(HistoryMessage::from).collect(),
+                messages: messages
+                    .into_iter()
+                    .zip(
+                        words
+                            .into_iter()
+                            .zip(records)
+                            .chain(std::iter::repeat((None, None))),
+                    )
+                    .map(|(message, (words, record))| {
+                        HistoryMessage::folded(message, record).with_words(words)
+                    })
+                    .collect(),
                 auto_compaction_suppressed: !summary.is_empty(),
                 summary,
                 previous_message_id,
@@ -276,7 +294,7 @@ impl Snapshot {
         AgentSessionContext::from_backend(workspace, history)
     }
 
-    pub(super) const fn has_conversation(&self) -> bool {
+    pub(super) fn has_conversation(&self) -> bool {
         !self.conversation.messages.is_empty() || !self.conversation.summary.is_empty()
     }
 }
@@ -324,7 +342,7 @@ pub(super) struct Cursor {
     pub(super) frozen_prompt: Option<Prompt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) pending_base: Option<u32>,
-    pub(super) pending: Vec<HistoryMessage>,
+    pub(super) pending: history::History,
     pub(super) usage: Usage,
     pub(super) index: u32,
     #[serde(default)]
@@ -726,7 +744,7 @@ impl State {
         let texts = match referenced {
             true => {
                 let indexed = self.indexed_messages(policy, payloads).await?;
-                restored.messages = indexed.messages;
+                restored.messages = indexed.messages.into();
                 if let Some(unadmitted) = admits {
                     restored.admitted_tool_ids.extend(
                         indexed
@@ -1011,7 +1029,7 @@ impl State {
                 .iter()
                 .cloned()
                 .chain(std::mem::take(&mut cursor.pending))
-                .collect();
+                .collect::<history::History>();
         }
         self.resume_cursor(policy, operation, cursor, restored)
             .await
@@ -1161,7 +1179,7 @@ impl State {
                 })
                 .cloned(),
             pending_base: None,
-            pending: Vec::new(),
+            pending: history::History::default(),
             usage: Usage::default(),
             index: 0,
             steers: 0,
@@ -1245,9 +1263,9 @@ impl State {
             .is_none_or(|policy| policy.journals_continuation())
     }
 
-    pub(super) fn retain_pending(&self, cursor: &mut Cursor, pending: &[HistoryMessage]) {
+    pub(super) fn retain_pending(&self, cursor: &mut Cursor, pending: &history::History) {
         if self.persists(cursor) {
-            pending.clone_into(&mut cursor.pending);
+            cursor.pending.refill(pending);
         }
     }
     pub(super) async fn defer_cursor(
@@ -1263,11 +1281,27 @@ impl State {
         }
 
         if self.persists(cursor) && !self.journals_continuation() {
-            let mut snapshot = self.snapshot(conversation).await?;
+            let committed = std::mem::take(&mut conversation.messages);
+            let snapshot = self.snapshot(conversation).await;
+            conversation.messages = committed;
+            let mut snapshot = snapshot?;
             snapshot.context = None;
-            let mut held = cursor.clone();
-            held.snapshot = snapshot;
             if !crate::sim::mutated(crate::sim::Mutation::RetryReadmits) {
+                let (mut messages, mut pending) = self.held.take().map_or_else(
+                    || self.held_lists.take().unwrap_or_default(),
+                    |held| (held.snapshot.conversation.messages, held.pending),
+                );
+                messages.refill(&conversation.messages);
+                snapshot.conversation.messages = messages;
+                let kept_snapshot = std::mem::take(&mut cursor.snapshot);
+                let kept_pending = std::mem::take(&mut cursor.pending);
+                let mut held = cursor.clone();
+                cursor.snapshot = kept_snapshot;
+                cursor.pending = kept_pending;
+                pending.refill(&cursor.pending);
+                held.pending = pending;
+                held.snapshot = snapshot;
+                assert_eq!(held.pending.len(), cursor.pending.len(), "a held cursor holds the pending history");
                 let round = held.index;
                 drop(self.held.put(held));
                 if let (Some(policy), Some(operation)) =
@@ -1441,7 +1475,10 @@ impl State {
         if !policy.journals_continuation() {
             let settlement = settlement_of(result, None)?;
             if !matches!(settlement, Settlement::FailAttempt(_)) {
-                drop(self.held.take());
+                if let Some(held) = self.held.take() {
+                    self.held_lists
+                        .put((held.snapshot.conversation.messages, held.pending));
+                }
                 drop(self.held_response.take());
             }
             let json = serde_json::value::to_raw_value(&Value::Null).map_err(provider_error)?;
@@ -1491,7 +1528,7 @@ impl State {
         #[derive(Serialize)]
         struct Call<'a> {
             id: &'a str,
-            input: &'a Value,
+            input: &'a crate::RawInput,
             name: &'a str,
         }
         #[derive(Serialize)]
@@ -1509,6 +1546,7 @@ impl State {
                 recorded: shared,
             },
         ) = call;
+        let input_value = input.to_value();
         let (writes, timing) = journal;
         let index = cursor.index;
         let step = format!("tool-{index}-{id}");
@@ -1587,12 +1625,12 @@ impl State {
             .and_then(|_| {
                 cursor.template.tools.iter().find_map(|tool| match tool {
                     ClaudeToolSpec::Client(tool) if tool.name == name => Some(
-                        crate::tools::input::validate(name, tool.input_schema.as_value(), &input),
+                        crate::tools::input::validate(name, tool.input_schema.as_value(), &input_value),
                     ),
                     _ => None,
                 })
             });
-        let unparsed = input
+        let unparsed = input_value
             .as_object()
             .filter(|input| input.len() == 1)
             .and_then(|input| input.get("__unparsedToolInput"))
@@ -1607,10 +1645,10 @@ impl State {
             });
         // A coerced input no longer matches the recorded bytes, so only an uncoerced one shares them.
         let (called, invalid) = match checked {
-            _ if recovered.is_some() => ((input, shared), None),
+            _ if recovered.is_some() => ((input_value, shared), None),
             Some(Ok(Some(coerced))) => ((coerced, None), None),
-            Some(Err(error)) => ((input, shared), Some(error)),
-            Some(Ok(None)) | None => ((input, shared), None),
+            Some(Err(error)) => ((input_value, shared), Some(error)),
+            Some(Ok(None)) | None => ((input_value, shared), None),
         };
         let mut emit_unknown = interrupted;
         let result = if let Some((reply, handler)) = recovered {
@@ -1780,7 +1818,7 @@ pub(super) fn decode_pages<T: serde::de::DeserializeOwned>(
 }
 
 fn apply_pages(conversation: &mut Conversation, pages: ContinuationPages) -> Result<()> {
-    conversation.messages = decode_stored(pages.messages)?;
+    conversation.messages = decode_stored(pages.messages)?.into();
     if let Some(code_calls) = pages.code_calls {
         conversation.code_calls = decode_pages(code_calls)?;
     }
@@ -2228,7 +2266,7 @@ impl Detached {
     }
 
     fn restore(self, conversation: &mut Conversation) {
-        conversation.messages = self.messages;
+        conversation.messages = self.messages.into();
         conversation.code_calls = self.code_calls;
         conversation.code_call_pages = self.code_call_pages;
         conversation.compacted = self.compacted;
@@ -3207,7 +3245,7 @@ fn encode_cursor(cursor: &mut Cursor, paged: bool, paging: &mut Paging) -> Resul
         return encoded;
     }
     let pending = std::mem::take(&mut cursor.pending);
-    cursor.pending = pending.get(skipped..).unwrap_or_default().to_vec();
+    cursor.pending = pending.get(skipped..).unwrap_or_default().to_vec().into();
     cursor.pending_base = base;
     let encoded = serde_json::value::to_raw_value(&*cursor);
     cursor.pending = pending;

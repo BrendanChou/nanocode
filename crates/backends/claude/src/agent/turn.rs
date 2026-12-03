@@ -520,7 +520,7 @@ pub(super) fn summarize_locked<'a>(
 
         state.kept.set(None);
         state.kept_changed.notify_waiters();
-        let replaced = std::mem::replace(&mut context.messages, kept);
+        let replaced = std::mem::replace(&mut context.messages, kept.into());
         if state.archives_compacted() {
             let dropped = replaced.len().saturating_sub(retained_count);
             context.compacted.extend(

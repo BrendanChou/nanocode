@@ -429,17 +429,15 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         sink: &mut dyn LiveSink,
     ) -> Result<Opened, StoreError> {
         if !self.checked.load(Ordering::Acquire) {
-            if let Err(_) = self.open_log_once(session, sink).await {
-                self.ensure_log().await?;
-            } else {
-                self.checked.store(true, Ordering::Release);
+            match self.open_log_once(session, sink).await {
+                Ok(opened) => {
+                    self.checked.store(true, Ordering::Release);
+                    return Ok(opened);
+                }
+                Err(_) => {
+                    self.ensure_log().await?;
+                }
             }
-        }
-        if self.checked.load(Ordering::Acquire) {
-            if self.tip_log(session).await?.is_none() {
-                let _ = self.migrate_session(session).await;
-            }
-            return self.open_log_once(session, sink).await;
         }
         if self.tip_log(session).await?.is_none() {
             let _ = self.migrate_session(session).await;

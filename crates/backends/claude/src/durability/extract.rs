@@ -173,9 +173,12 @@ impl Extract for ClaudeExtract {
     fn spliced(&self, decision: &serde_json::value::RawValue) -> Vec<serde_json::Value> {
         #[derive(Deserialize)]
         struct Splice {
+            from: u32,
+            to: u32,
             messages: Vec<serde_json::Value>,
         }
         #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
         enum Decision {
             Splice(Splice),
             #[serde(other)]
@@ -185,34 +188,89 @@ impl Extract for ClaudeExtract {
         else {
             return Vec::new();
         };
-        splice
-            .messages
-            .into_iter()
-            .filter_map(|message| {
-                let role = message.get("role")?.as_str()?;
-                let content = message.get("content")?;
-                let text = match content {
-                    serde_json::Value::String(s) => s.clone(),
-                    serde_json::Value::Array(blocks) => blocks
-                        .iter()
-                        .filter_map(|block| {
-                            if block.get("type")?.as_str()? == "text" {
-                                block.get("text")?.as_str().map(str::to_owned)
-                            } else {
-                                None
+        if splice.from != 0 || splice.to != 0 {
+            return Vec::new();
+        }
+        let mut items = Vec::new();
+        for message in &splice.messages {
+            let Some(role) = message.get("role").and_then(|r| r.as_str()) else {
+                continue;
+            };
+            let kind = match role {
+                "user" => "user",
+                "assistant" => "assistant",
+                _ => continue,
+            };
+            let Some(content) = message.get("content") else {
+                continue;
+            };
+            match content {
+                serde_json::Value::String(s) => {
+                    items.push(serde_json::json!({"kind": kind, "text": s}));
+                }
+                serde_json::Value::Array(blocks) => {
+                    for block in blocks {
+                        let block_type = block.get("type").and_then(|t| t.as_str());
+                        match block_type {
+                            Some("text") => {
+                                if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
+                                    items.push(serde_json::json!({"kind": kind, "text": text}));
+                                }
                             }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(""),
-                    _ => return None,
-                };
-                let kind = match role {
-                    "user" => "user",
-                    "assistant" => "assistant",
-                    _ => return None,
-                };
-                Some(serde_json::json!({"kind": kind, "text": text}))
-            })
-            .collect()
+                            Some("thinking") => {
+                                if let Some(text) =
+                                    block.get("thinking").and_then(|t| t.as_str())
+                                {
+                                    if !text.is_empty() {
+                                        items.push(
+                                            serde_json::json!({"kind": "reasoning", "text": text}),
+                                        );
+                                    }
+                                }
+                            }
+                            Some("tool_use") => {
+                                let id = block.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                                let name =
+                                    block.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                let input = block
+                                    .get("input")
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_default();
+                                items.push(serde_json::json!({
+                                    "kind": "tool",
+                                    "call_id": id,
+                                    "name": name,
+                                    "arguments": input,
+                                }));
+                            }
+                            Some("tool_result") => {
+                                let call_id = block
+                                    .get("tool_use_id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let output = match block.get("content") {
+                                    Some(serde_json::Value::String(s)) => s.clone(),
+                                    Some(other) => other.to_string(),
+                                    None => String::new(),
+                                };
+                                let is_error = block
+                                    .get("is_error")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                items.push(serde_json::json!({
+                                    "kind": "tool_result",
+                                    "call_id": call_id,
+                                    "output": output,
+                                    "outcome": if is_error { "failed" } else { "completed" },
+                                }));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        items
     }
 }

@@ -284,7 +284,7 @@ impl State {
                 .and_then(Option::as_ref)
                 .expect("every tool call has its input");
             let edited = outcomes.iter().any(|(_, outcome)| outcome.plan.is_some());
-            outcomes.push((position, edit(pending, &input.value, edited)));
+            outcomes.push((position, edit(pending, &input.value.to_value(), edited)));
         }
         assert!(!outcomes.is_empty(), "a context call has its outcome");
         Ok(outcomes)

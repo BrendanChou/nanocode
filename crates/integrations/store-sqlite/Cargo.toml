@@ -15,7 +15,7 @@ description = "Native SQLite `Sql` host on an owning worker thread, and the one-
 nanocode-durability-core.workspace = true
 nanocode-gatelog.workspace = true
 nanocode-sync.workspace = true
-rusqlite = { version = "0.38", features = ["bundled", "limits"] }
+rusqlite = { version = "0.38", features = ["bundled", "hooks", "limits"] }
 
 [lints]
 workspace = true
