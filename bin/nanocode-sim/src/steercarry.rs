@@ -122,10 +122,11 @@ pub enum CarryMutation {
     GatesNativeResultDropped,
     GatesNativeUsesUnreconciled,
     GatesToolTableDropped,
+    GatesTableBeforeRelease,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 54] = [
+    const ALL: [Self; 55] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -180,6 +181,7 @@ impl CarryMutation {
         Self::GatesNativeResultDropped,
         Self::GatesNativeUsesUnreconciled,
         Self::GatesToolTableDropped,
+        Self::GatesTableBeforeRelease,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -244,6 +246,7 @@ impl CarryMutation {
             Self::GatesNativeResultDropped => "gates_native_result_dropped",
             Self::GatesNativeUsesUnreconciled => "gates_native_uses_unreconciled",
             Self::GatesToolTableDropped => "gates_tool_table_dropped",
+            Self::GatesTableBeforeRelease => "gates_table_before_release",
         }
     }
 
@@ -319,6 +322,7 @@ impl CarryMutation {
             | Self::GatesNativeResultDropped
             | Self::GatesNativeUsesUnreconciled
             | Self::GatesToolTableDropped
+            | Self::GatesTableBeforeRelease
             | Self::ClaudeMaxTokensKeepsThinking => nanocode_durability::sim::Mutation::None,
         }
     }
@@ -334,6 +338,13 @@ impl CarryMutation {
             }
             Self::GatesToolTableDropped => nanocode_gates::sim::Mutation::ToolTableDropped,
             _ => nanocode_gates::sim::Mutation::None,
+        }
+    }
+
+    const fn gatelog(self) -> nanocode_gatelog::sim::Mutation {
+        match self {
+            Self::GatesTableBeforeRelease => nanocode_gatelog::sim::Mutation::TableBeforeRelease,
+            _ => nanocode_gatelog::sim::Mutation::None,
         }
     }
 
@@ -1225,6 +1236,7 @@ async fn carry_turn(
         | CarryMutation::GatesNativeResultDropped
         | CarryMutation::GatesNativeUsesUnreconciled
         | CarryMutation::GatesToolTableDropped
+        | CarryMutation::GatesTableBeforeRelease
         | CarryMutation::ClaudeMaxTokensKeepsThinking => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
         }
@@ -2238,6 +2250,7 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
     nanocode_backend_antigravity::sim::mutate(mutation.antigravity());
     nanocode::session_host::inbox_sim::mutate(mutation.inbox());
     nanocode_gates::sim::mutate(mutation.gates());
+    nanocode_gatelog::sim::mutate(mutation.gatelog());
     nanocode_agent::gate_log_sim::mutate(mutation.runtime_gates());
     nanocode_agent::backend::sim::mutate(mutation.agent_turns());
     let mut stats = CarryStats {

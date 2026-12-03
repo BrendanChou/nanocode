@@ -417,7 +417,11 @@ async fn migrated(bytes: &[u8]) -> Result<(), String> {
     listed.insert(0, "UnlistedByTheMigration".to_owned());
     let store: Arc<dyn nanocode_gatelog::GateStore + Send + Sync> =
         Arc::new(nanocode_gatelog::MemoryGates::new());
-    let gates = gate_records_in(Arc::clone(&store), facts, blobs).await?;
+    // The migration's tool table is gate record version 2: write it as a build that may.
+    nanocode_gatelog::sim::release_formats(true);
+    let gates = gate_records_in(Arc::clone(&store), facts, blobs).await;
+    nanocode_gatelog::sim::release_formats(false);
+    let gates = gates?;
     let named = migrated_tools(store, listed).await?;
     if named != intents {
         return Err(format!(

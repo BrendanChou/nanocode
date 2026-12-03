@@ -28,10 +28,11 @@ pub enum Mutation {
     SqlLogDeferredBaseDropped,
     FileRecordsShared,
     FileSnapshotRefused,
+    TableBeforeRelease,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -56,6 +57,7 @@ impl Mutation {
         Self::SqlLogDeferredBaseDropped,
         Self::FileRecordsShared,
         Self::FileSnapshotRefused,
+        Self::TableBeforeRelease,
     ];
 
     #[must_use]
@@ -86,6 +88,7 @@ impl Mutation {
             Self::SqlLogDeferredBaseDropped => "sql_log_deferred_base_dropped",
             Self::FileRecordsShared => "file_records_shared",
             Self::FileSnapshotRefused => "file_snapshot_refused",
+            Self::TableBeforeRelease => "table_before_release",
         }
     }
 
@@ -105,4 +108,23 @@ pub fn mutate(mutation: Mutation) {
 
 pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
+}
+
+std::thread_local! {
+    static FORMATS_RELEASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Lets this thread's writers write every registered gate record version, as a build would once
+/// the newest one is released and deployed; production threads never call it.
+pub fn release_formats(released: bool) {
+    FORMATS_RELEASED.set(released);
+    assert_eq!(
+        FORMATS_RELEASED.get(),
+        released,
+        "a seed's thread holds the gate log formats it released"
+    );
+}
+
+pub(crate) fn formats_released() -> bool {
+    FORMATS_RELEASED.get()
 }
