@@ -721,8 +721,6 @@ default_table='
 1 canary_one_log_facts_replay_counts_own canary:8 --scenario one_log_facts --mutation replay_counts_own
 1 canary_one_log_facts_blobs_rescanned canary:8 --scenario one_log_facts --mutation blobs_rescanned
 1 canary_one_log_facts_cache_rescanned canary:8 --scenario one_log_facts --mutation cache_rescanned
-1 canary_one_log_facts_fact_rows_ignored canary:8 --scenario one_log_facts --mutation fact_rows_ignored
-1 canary_one_log_facts_fact_rows_unlisted canary:8 --scenario one_log_facts --mutation fact_rows_unlisted
 1 retention_seed_0 pass --scenario retention --seed 0
 1 retention_seed_1 pass --scenario retention --seed 1
 1 retention_seed_2 pass --scenario retention --seed 2
@@ -731,9 +729,6 @@ default_table='
 1 retention_seed_27 pass --scenario retention --seed 27
 1 retention_seed_59 pass --scenario retention --seed 59
 1 retention_seed_235 pass --scenario retention --seed 235
-1 canary_retention_compaction_skips_drop canary:4 --scenario retention --mutation compaction_skips_drop
-1 canary_retention_compaction_drops_retired canary:4 --scenario retention --mutation compaction_drops_retired
-1 canary_retention_compacted_reads_empty canary:4 --scenario retention --mutation compacted_reads_empty
 1 canary_retention_paged_root_retired_inline canary:4 --scenario retention --mutation paged_root_retired_inline
 1 canary_retention_paged_root_runs_unmerged canary:4 --scenario retention --mutation paged_root_runs_unmerged
 1 canary_retention_paged_root_merge_drops canary:4 --scenario retention --mutation paged_root_merge_drops
@@ -1046,7 +1041,6 @@ default_table='
 1 canary_thread_scope_turn_rereads_session canary:16:1:2 --scenario thread_scope --mutation turn_rereads_session
 1 canary_thread_scope_stored_key_reads_old_sections canary:16:1:2 --scenario thread_scope --mutation stored_key_reads_old_sections
 1 canary_thread_scope_warm_owner_writes_delta canary:16:1:2 --scenario thread_scope --mutation warm_owner_writes_delta
-1 canary_thread_scope_segment_ends_ignored canary:16:1:2 --scenario thread_scope --mutation segment_ends_ignored
 1 canary_thread_scope_open_per_request canary:16:1:2 --scenario thread_scope --mutation open_per_request
 1 canary_thread_scope_probe_scans_history canary:16:1:2 --scenario thread_scope --mutation probe_scans_history
 1 canary_thread_scope_filter_fixed_size canary:16:1:2 --scenario thread_scope --mutation filter_fixed_size

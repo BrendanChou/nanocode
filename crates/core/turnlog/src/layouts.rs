@@ -6,26 +6,20 @@ use nanocode_sys::base64::{URL_SAFE_NO_PAD, encoded_length};
 use crate::formats::{Formats, Release};
 
 const CHILD_SCOPES_RELEASE: Release = Release::First("build-eebf5b4");
-const COMPACTED_HISTORY_RELEASE: Release = Release::First("build-eebf5b4");
-const SEGMENT_ENDS_RELEASE: Release = Release::First("build-eebf5b4");
 const PAGED_ROOT_RELEASE: Release = Release::First("build-eebf5b4");
 const FINISHED_INDEX_RELEASE: Release = Release::First("build-eebf5b4");
 const PAGED_BLOBS_RELEASE: Release = Release::First("build-1510879");
 const RESPONSE_PARTS_RELEASE: Release = Release::Unreleased;
 const MODEL_OUT_REFS_RELEASE: Release = Release::First("build-646164e");
 const INDEX_RUNS_RELEASE: Release = Release::First("build-2296406");
-const FACT_ROWS_RELEASE: Release = Release::First("build-35273e2");
 const BLOB_RUNS_RELEASE: Release = Release::First("build-4841d5d");
 const CHILD_SCOPES_DEFAULT: Written = Written::Unwritten;
-const COMPACTED_HISTORY_DEFAULT: Written = Written::Unwritten;
-const SEGMENT_ENDS_DEFAULT: Written = Written::Unwritten;
 const PAGED_ROOT_DEFAULT: Written = Written::Unwritten;
 const FINISHED_INDEX_DEFAULT: Written = Written::Unwritten;
 const PAGED_BLOBS_DEFAULT: Written = Written::Unwritten;
 const RESPONSE_PARTS_DEFAULT: Written = Written::Unwritten;
 const MODEL_OUT_REFS_DEFAULT: Written = Written::Unwritten;
 const INDEX_RUNS_DEFAULT: Written = Written::Unwritten;
-const FACT_ROWS_DEFAULT: Written = Written::Unwritten;
 const BLOB_RUNS_DEFAULT: Written = Written::Unwritten;
 const NONE_OPTED: u16 = 0;
 static OPTED: AtomicU16 = AtomicU16::new(NONE_OPTED);
@@ -45,30 +39,24 @@ pub enum Written {
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Layout {
     ChildScopes,
-    Compacted,
-    SegmentEnds,
     PagedRoot,
     FinishedIndex,
     PagedBlobs,
     ResponseParts,
     ModelOutRefs,
     IndexRuns,
-    FactRows,
     BlobRuns,
 }
 
 impl Layout {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 8] = [
         Self::ChildScopes,
-        Self::Compacted,
-        Self::SegmentEnds,
         Self::PagedRoot,
         Self::FinishedIndex,
         Self::PagedBlobs,
         Self::ResponseParts,
         Self::ModelOutRefs,
         Self::IndexRuns,
-        Self::FactRows,
         Self::BlobRuns,
     ];
 
@@ -76,15 +64,12 @@ impl Layout {
     pub const fn name(self) -> &'static str {
         match self {
             Self::ChildScopes => "child_scopes",
-            Self::Compacted => "compacted_history",
-            Self::SegmentEnds => "segment_ends",
             Self::PagedRoot => "paged_root",
             Self::FinishedIndex => "finished_index",
             Self::PagedBlobs => "paged_blobs",
             Self::ResponseParts => "response_parts",
             Self::ModelOutRefs => "model_out_refs",
             Self::IndexRuns => "index_runs",
-            Self::FactRows => "fact_rows",
             Self::BlobRuns => "blob_runs",
         }
     }
@@ -92,15 +77,12 @@ impl Layout {
     const fn release(self) -> Release {
         match self {
             Self::ChildScopes => CHILD_SCOPES_RELEASE,
-            Self::Compacted => COMPACTED_HISTORY_RELEASE,
-            Self::SegmentEnds => SEGMENT_ENDS_RELEASE,
             Self::PagedRoot => PAGED_ROOT_RELEASE,
             Self::FinishedIndex => FINISHED_INDEX_RELEASE,
             Self::PagedBlobs => PAGED_BLOBS_RELEASE,
             Self::ResponseParts => RESPONSE_PARTS_RELEASE,
             Self::ModelOutRefs => MODEL_OUT_REFS_RELEASE,
             Self::IndexRuns => INDEX_RUNS_RELEASE,
-            Self::FactRows => FACT_ROWS_RELEASE,
             Self::BlobRuns => BLOB_RUNS_RELEASE,
         }
     }
@@ -109,15 +91,12 @@ impl Layout {
     pub const fn default_written(self) -> Written {
         match self {
             Self::ChildScopes => CHILD_SCOPES_DEFAULT,
-            Self::Compacted => COMPACTED_HISTORY_DEFAULT,
-            Self::SegmentEnds => SEGMENT_ENDS_DEFAULT,
             Self::PagedRoot => PAGED_ROOT_DEFAULT,
             Self::FinishedIndex => FINISHED_INDEX_DEFAULT,
             Self::PagedBlobs => PAGED_BLOBS_DEFAULT,
             Self::ResponseParts => RESPONSE_PARTS_DEFAULT,
             Self::ModelOutRefs => MODEL_OUT_REFS_DEFAULT,
             Self::IndexRuns => INDEX_RUNS_DEFAULT,
-            Self::FactRows => FACT_ROWS_DEFAULT,
             Self::BlobRuns => BLOB_RUNS_DEFAULT,
         }
     }

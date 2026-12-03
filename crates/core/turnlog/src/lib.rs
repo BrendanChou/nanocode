@@ -25,8 +25,8 @@ mod writer;
 pub use codec::{extensible, standalone, standalone_plain, standalone_row};
 pub use effect::{EffectClass, Effects};
 pub use fold::{
-    BLOB_PAGE_PREFIX, BLOB_PAGE_ROWS, CachedAt, CachedFold, Checkpoint, Event, FLOOR_KEY,
-    FOLD_SNAPSHOT_KEY, Floor, Fold, OpenCall, Phase, Pinned, RESIDENT_RUN_ENTRIES, RETIRED_KEY,
+    BLOB_PAGE_PREFIX, BLOB_PAGE_ROWS, CachedAt, CachedFold, Checkpoint, Event,
+    FOLD_SNAPSHOT_KEY, Fold, OpenCall, Phase, RESIDENT_RUN_ENTRIES, RETIRED_KEY,
     RETIRED_PAGE_PREFIX, RETIRED_PAGES_KEY, RETIRED_RUN_KEY, Recovered, Response, Retired, Retry,
     SEGMENT_PAGE_PREFIX, SEGMENT_PAGES_KEY, Segment, Turn, cache_key, input_digest, internal_host,
     tag,

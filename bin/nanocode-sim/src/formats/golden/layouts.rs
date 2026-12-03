@@ -10,8 +10,8 @@ use nanocode_durability_core::{
     Fact, Input, InputKind, OwnerId, StateStore, StoreError, StoreRecord, VALUE_INLINE_BYTES,
 };
 use nanocode_turnlog::{
-    BLOB_PAGE_PREFIX, BLOB_PAGE_ROWS, FLOOR_KEY, Formats, Layout, LogHost, MemoryLog, Point,
-    Record, Release, SCAN_END, sim as log_sim,
+    BLOB_PAGE_PREFIX, BLOB_PAGE_ROWS, Formats, Layout, LogHost, MemoryLog, Point, Record, Release,
+    SCAN_END, sim as log_sim,
 };
 use serde_json::{Map, json, value::RawValue};
 
@@ -41,8 +41,6 @@ const SEALED_BLOBS: u64 = 8;
 const SEALED_ROWS: usize = 2;
 const NODE: &str = "golden0";
 const BLOB_FILL: &str = "y";
-const SEGMENT_ENDS_KEY: &str = "$turnlog_segment_ends";
-const FACT_ROWS_KEY: &str = "$turnlog_fact_rows";
 
 fn versions() -> Vec<String> {
     Formats::layouts()
@@ -62,8 +60,6 @@ fn failed(error: impl std::fmt::Display) -> String {
 fn release(layout: Layout, released: bool) {
     match layout {
         Layout::ChildScopes => log_sim::release_layouts(released),
-        Layout::Compacted => log_sim::release_compaction(released),
-        Layout::SegmentEnds => log_sim::release_segment_ends(released),
         Layout::PagedRoot => log_sim::release_paged_root(released),
         Layout::FinishedIndex => {
             log_sim::release_finished_index(released);
@@ -74,7 +70,6 @@ fn release(layout: Layout, released: bool) {
         Layout::ModelOutRefs => log_sim::release_model_out_refs(released),
         Layout::IndexRuns => log_sim::release_index_runs(released),
         Layout::BlobRuns => log_sim::release_blob_runs(released),
-        Layout::FactRows => log_sim::release_fact_rows(released),
     }
 }
 
@@ -313,8 +308,6 @@ fn shows(layout: Layout, scoped: &Scoped) -> Result<bool, String> {
         }
         Layout::FinishedIndex => keyed(&records, |key| key == FINISHED_KEY),
         Layout::PagedBlobs => keyed(&records, |key| key.starts_with(BLOB_PAGE_PREFIX)),
-        Layout::Compacted => keyed(&records, |key| key == FLOOR_KEY),
-        Layout::SegmentEnds => keyed(&records, |key| key == SEGMENT_ENDS_KEY),
         Layout::PagedRoot => records
             .iter()
             .any(|record| matches!(record, Record::Interior { .. })),
@@ -324,12 +317,6 @@ fn shows(layout: Layout, scoped: &Scoped) -> Result<bool, String> {
         Layout::BlobRuns => records
             .iter()
             .any(|record| matches!(record, Record::Run { blobs: true, .. })),
-        Layout::FactRows => {
-            keyed(&records, |key| key == FACT_ROWS_KEY)
-                && records
-                    .iter()
-                    .any(|record| matches!(record, Record::Standalone {}))
-        }
         Layout::ResponseParts | Layout::ModelOutRefs => false,
     })
 }
@@ -350,7 +337,6 @@ fn write(version: &str) -> Result<Vec<u8>, String> {
         release(layout, true);
         let laid = laid(layout, seed);
         release(layout, false);
-        log_sim::forget_fact_rows();
         let laid = laid?;
         if shows(layout, &laid)? {
             return Ok(text(&laid));

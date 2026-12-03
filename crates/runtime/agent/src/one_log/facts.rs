@@ -124,15 +124,6 @@ fn tail_unseen(fold: &Fold, scope: &Scope, after: u64) -> bool {
             .is_some_and(|last| last > after)
 }
 
-fn unseen(fold: &Fold, scope: &Scope) -> u64 {
-    if scope.turns || fold.logs_facts(&scope.state) {
-        return 0;
-    }
-    fold.floor().facts
-}
-
-
-
 fn wanted(fold: &Fold, facts: &[(u64, StoredFact)]) -> Vec<Digest> {
     let mut wanted = BTreeSet::new();
     for (_, fact) in facts {
@@ -442,10 +433,6 @@ impl OneLog {
         if snapshot.is_some() && sim::mutated(sim::Mutation::CacheGap) {
             after += 1;
         }
-        if snapshot.is_none() {
-            let held = scope.clone();
-            after = after.max(self.log.read(move |fold| unseen(fold, &held)).await);
-        }
         let held = scope.clone();
         let ((facts, stated), read) = self
             .log
@@ -497,7 +484,6 @@ impl OneLog {
                 let scope = &scope;
                 writing.secure().await?;
                 let mut facts = Vec::new();
-                let after = after.max(unseen(writing.fold(), scope));
                 let read = tail_unseen(writing.fold(), scope, after);
                 let scanned = if read && (after == 0 || !sim::mutated(sim::Mutation::UnseenSkipped))
                 {

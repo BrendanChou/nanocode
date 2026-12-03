@@ -6,7 +6,7 @@ Every byte nanocode writes for a later process to read back belongs to a format 
 
 - **Family**: one kind of persisted bytes with its own version marker, such as `durability_state` (the `format` byte of a session head) or `row_format` (the first character of a turn log row).
 - **Version**: one value of a family's marker.
-- **Layout**: an addition to the turn log, such as `paged_root` (an index of pages over a long log) or `fact_rows` (an index of each sealed segment's fact rows), that a writer adds on top of a row format. Each layout is a family with one version, written or not.
+- **Layout**: an addition to the turn log, such as `paged_root` (an index of pages over a long log), that a writer adds on top of a row format. Each layout is a family with one version, written or not.
 - **Registry**: [`bin/nanocode-sim/formats.txt`](../bin/nanocode-sim/formats.txt). `nanocode-sim --formats-corpus` writes it from the code (`bin/nanocode-sim/src/tidy_formats.rs`); each line is `<family> <version> <state>` (a row format line has no family and ends with a digest of its codec's source), and each `default <family> <version>` line names what the writer writes by default.
 - **Release**: a nanocode-ts build `build-<short commit>` (see [RELEASE-CHAIN.md](RELEASE-CHAIN.md)).
 - **Consumers**: the deployments that run nanocode in production, as the downstream list `NANOCODE_DOWNSTREAM` names them (`scripts/downstream.example` lists the public ones; AGENTS.md says how `scripts/check --downstream` reads it).
