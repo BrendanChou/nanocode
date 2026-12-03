@@ -41,7 +41,7 @@ use crate::{
     rng::Rng,
 };
 
-mod gemini;
+pub(super) mod gemini;
 
 pub const COVERAGE: &[&str] = &[
     "runtime_crash_before_gate",

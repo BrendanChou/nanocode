@@ -419,7 +419,12 @@ impl Inner {
         facts.commit(fact).await.map(drop)
     }
 
-    pub(crate) async fn fact_result(&self, call_id: &str, key: &str, body: &str) -> Result<()> {
+    pub(crate) async fn fact_result(
+        &self,
+        call_id: &str,
+        (key, body): (&str, &str),
+        wrapped: Option<&(String, crate::fold::Wrap)>,
+    ) -> Result<()> {
         let Some(facts) = &self.config.facts else {
             return Ok(());
         };
@@ -434,15 +439,22 @@ impl Inner {
         if !open {
             return Ok(());
         }
+        let wrapped = wrapped.filter(|_| {
+            only && !crate::sim::mutated(crate::sim::Mutation::FactsResultFormatted)
+        });
+        let text = wrapped.map_or(body, |(raw, _)| raw.as_str());
         let output = match key {
-            "error" => ToolOutput::error(body),
-            _ => ToolOutput::text(body),
+            "error" => ToolOutput::error(text),
+            _ => ToolOutput::text(text),
         };
         let mut wire = output.into_wire().map_err(policy)?;
-        if only {
-            wire.metadata =
-                Some(RawValue::from_string(crate::fold::FORMATTED.to_owned()).map_err(policy)?);
-        }
+        wire.metadata = match wrapped {
+            Some((_, wrap)) => Some(wrap.metadata().map_err(policy)?),
+            None if only => {
+                Some(RawValue::from_string(crate::fold::FORMATTED.to_owned()).map_err(policy)?)
+            }
+            None => None,
+        };
         let fact = Fact::EffectResult(EffectResult {
             call_id: call_id.to_owned(),
             output: raw(&wire)?,
@@ -487,7 +499,7 @@ impl Inner {
             if abandoned.is_some() || !crate::sim::mutated(crate::sim::Mutation::AbandonKeepsFold) {
                 facts.refresh().await?;
             }
-            self.fact_result(id, "error", answer).await?;
+            self.fact_result(id, ("error", answer), None).await?;
         }
         Ok(())
     }

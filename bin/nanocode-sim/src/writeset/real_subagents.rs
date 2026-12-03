@@ -35,6 +35,8 @@ use nanocode_tool_host::embedded::HostFuture;
 use serde_json::{json, value::RawValue};
 
 use super::{Invariant, Run, workload::Workload};
+
+mod gemini;
 use crate::{
     executor::{Clock, Ended, Executor, Task},
     rng::Rng,
@@ -61,9 +63,11 @@ pub enum Mutation {
     ForkSpawnUnlogged,
     BatchIdsRandom,
     SpawnsUnread,
+    GeminiForkIdMinted,
+    GeminiResultFormatted,
 }
 
-pub const ALL: [Mutation; 19] = [
+pub const ALL: [Mutation; 21] = [
     Mutation::MessageUnkeyed,
     Mutation::SpawnUnprobed,
     Mutation::TreeFromResults,
@@ -83,6 +87,8 @@ pub const ALL: [Mutation; 19] = [
     Mutation::ForkSpawnUnlogged,
     Mutation::BatchIdsRandom,
     Mutation::SpawnsUnread,
+    Mutation::GeminiForkIdMinted,
+    Mutation::GeminiResultFormatted,
 ];
 
 impl Mutation {
@@ -107,6 +113,8 @@ impl Mutation {
             Self::ForkSpawnUnlogged => "subagents_fork_spawn_unlogged",
             Self::BatchIdsRandom => "subagents_batch_ids_random",
             Self::SpawnsUnread => "subagents_spawns_unread",
+            Self::GeminiForkIdMinted => "subagents_gemini_fork_id_minted",
+            Self::GeminiResultFormatted => "subagents_gemini_result_formatted",
         }
     }
 
@@ -125,7 +133,9 @@ impl Mutation {
             Self::BatchSpawnUnlogged
             | Self::ForkSpawnUnlogged
             | Self::BatchIdsRandom
-            | Self::SpawnsUnread => Invariant::D1,
+            | Self::SpawnsUnread
+            | Self::GeminiForkIdMinted
+            | Self::GeminiResultFormatted => Invariant::D1,
             Self::ReopenPending
             | Self::MessageIdsReused
             | Self::ModelUnrestored
@@ -151,7 +161,21 @@ impl Mutation {
             Self::ForkSpawnUnlogged => Crate::FactsForkSpawnUnlogged,
             Self::BatchIdsRandom => Crate::FactsSpawnIdsRandom,
             Self::SpawnsUnread => Crate::FactsSpawnsUnread,
-            Self::ChildInMemory | Self::CodexChildInMemory | Self::ModelUnrestored => Crate::None,
+            Self::ChildInMemory
+            | Self::CodexChildInMemory
+            | Self::ModelUnrestored
+            | Self::GeminiForkIdMinted
+            | Self::GeminiResultFormatted => Crate::None,
+        }
+    }
+
+    const fn antigravity(self) -> nanocode_backend_antigravity::sim::Mutation {
+        match self {
+            Self::GeminiForkIdMinted => nanocode_backend_antigravity::sim::Mutation::ForkIdMinted,
+            Self::GeminiResultFormatted => {
+                nanocode_backend_antigravity::sim::Mutation::FactsResultFormatted
+            }
+            _ => nanocode_backend_antigravity::sim::Mutation::None,
         }
     }
 
@@ -199,6 +223,9 @@ pub const COVERAGE: &[&str] = &[
     "subagents_live_request_identical",
     "subagents_live_resumed_history_identical",
     "subagents_live_codex",
+    "subagents_live_gemini",
+    "subagents_live_gemini_request_identical",
+    "subagents_live_gemini_resumed_history_identical",
     "subagents_live_codex_request_identical",
     "subagents_live_resumed_regrouped",
     "subagents_live_resumed_renumbered",
@@ -1585,7 +1612,8 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     for agent in &mut live_plan.agents {
         agent.spawns.clear();
     }
-    live_scenario(run, &live_plan)?;
+    live_scenario(run, &live_plan, Family::of(run.seed))?;
+    live_scenario(run, &live_plan, Family::Gemini)?;
     run.count("subagents_children", plan.agents.len() as u64);
     run.count("subagents_sends", plan.sends.len() as u64);
     run.count("subagents_appends", total);
@@ -1604,12 +1632,17 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     nanocode_backend_codex::sim::mutate(
         mutation.map_or(nanocode_backend_codex::sim::Mutation::None, Mutation::codex),
     );
+    nanocode_backend_antigravity::sim::mutate(mutation.map_or(
+        nanocode_backend_antigravity::sim::Mutation::None,
+        Mutation::antigravity,
+    ));
     if let Err(error) = scenario(run) {
         run.fail(Invariant::D1, format!("subagents: {error}"));
     }
     nanocode_subagents::sim::mutate(Crate::None);
     nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
     nanocode_backend_codex::sim::mutate(nanocode_backend_codex::sim::Mutation::None);
+    nanocode_backend_antigravity::sim::mutate(nanocode_backend_antigravity::sim::Mutation::None);
 }
 
 const LIVE_HOST: &str = "0190f5a2-7c1e-7000-8000-0000000c1a0d";
@@ -1737,6 +1770,7 @@ fn live_table() -> Vec<String> {
 enum Family {
     Claude,
     Codex,
+    Gemini,
 }
 
 type Called<'a> = (String, &'a str, serde_json::Value);
@@ -1754,6 +1788,9 @@ impl Family {
         match self {
             Self::Claude => Arc::new(ClaudeExtract::new(live_table())),
             Self::Codex => Arc::new(CodexExtract::new(false, live_table())),
+            Self::Gemini => Arc::new(nanocode_backend_antigravity::AntigravityExtract::new(
+                live_table(),
+            )),
         }
     }
 
@@ -1777,6 +1814,7 @@ impl Family {
                     .map(|(id, tool, input)| json!({"type": "function_call", "id": format!("fc_{id}"), "call_id": id, "name": tool, "arguments": input.to_string()}))
                     .collect::<Vec<_>>(),
             }),
+            Self::Gemini => gemini::called(uses),
         }
     }
 
@@ -1789,6 +1827,7 @@ impl Family {
                 "id": format!("resp_{ROOT_TURN}"),
                 "output": [{"type": "message", "id": format!("msg_{ROOT_TURN}"), "role": "assistant", "content": [{"type": "output_text", "text": text}]}],
             }),
+            Self::Gemini => gemini::said(text),
         }
     }
 
@@ -1801,6 +1840,7 @@ impl Family {
                 .as_str()
                 .map(|arguments| arguments.as_bytes().to_vec())
                 .ok_or_else(|| "a Codex function call holds no arguments".to_owned()),
+            Self::Gemini => gemini::input(used),
         }
     }
 }
@@ -2210,6 +2250,7 @@ struct Live {
     control: nanocode_subagents::SubagentControl,
     updates: nanocode_sync::mpsc::UnboundedReceiver<nanocode_subagents::ScopedAgentUpdate>,
     _host: nanocode::Agent,
+    _runtime: Option<nanocode::Nanocode>,
     _session: nanocode_durability::DurableSession,
 }
 
@@ -2327,9 +2368,19 @@ async fn open_live(
             probe: Some(Arc::new(Tips(Arc::clone(memory)))),
         },
     );
-    let (host, handle) = match family {
-        Family::Claude => claude_host(&facts, answers, &registry, model).await?,
-        Family::Codex => codex_host(&facts, answers, &registry).await?,
+    let (host, handle, runtime) = match family {
+        Family::Claude => {
+            let (host, handle) = claude_host(&facts, answers, &registry, model).await?;
+            (host, handle, None)
+        }
+        Family::Codex => {
+            let (host, handle) = codex_host(&facts, answers, &registry).await?;
+            (host, handle, None)
+        }
+        Family::Gemini => {
+            let host = gemini::host(&facts, answers, &registry).await?;
+            (host.agent, host.handle, Some(host.runtime))
+        }
     };
     let root = nanocode_agent_core::AgentHandle::new(
         ROOT,
@@ -2344,6 +2395,7 @@ async fn open_live(
         control,
         updates,
         _host: host,
+        _runtime: runtime,
         _session: session,
     })
 }
@@ -3151,10 +3203,15 @@ fn judge_spoken(
 }
 
 fn delivers(plan: &Plan, item: &serde_json::Value) -> Option<Vec<String>> {
-    let content = &item["content"];
-    let answers = content
-        .as_array()
-        .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_result"));
+    let content = match item.get("parts") {
+        Some(parts) => parts,
+        None => &item["content"],
+    };
+    let answers = content.as_array().is_some_and(|blocks| {
+        blocks
+            .iter()
+            .any(|block| block["type"] == "tool_result" || block.get("functionResponse").is_some())
+    });
     if item["role"] != "user" || answers {
         return None;
     }
@@ -3276,6 +3333,12 @@ fn judge_bodies(
                     run.cover("subagents_live_codex_resumed_history_identical");
                 }
             }
+            Family::Gemini => {
+                run.cover("subagents_live_gemini_request_identical");
+                if body.items.iter().any(|item| item["role"] == "model") {
+                    run.cover("subagents_live_gemini_resumed_history_identical");
+                }
+            }
         }
         let durable: BTreeSet<(usize, &str)> = seen[0]
             .iter()
@@ -3368,13 +3431,14 @@ fn ledgered(run: &mut Run, plan: &Plan) -> Plan {
     plan
 }
 
-fn live_scenario(run: &mut Run, plan: &Plan) -> Result<(), String> {
+fn live_scenario(run: &mut Run, plan: &Plan, family: Family) -> Result<(), String> {
     let plan = &ledgered(run, plan);
     let clock = Clock::new();
     let seed = run.seed;
-    let family = Family::of(seed);
-    if family == Family::Codex {
-        run.cover("subagents_live_codex");
+    match family {
+        Family::Claude => {}
+        Family::Codex => run.cover("subagents_live_codex"),
+        Family::Gemini => run.cover("subagents_live_gemini"),
     }
     if plan.sends.iter().any(|send| send.after) {
         run.cover("subagents_live_later_sends");

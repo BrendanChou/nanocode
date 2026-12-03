@@ -138,6 +138,44 @@ enum Phase {
 
 pub(crate) const FORMATTED: &str = r#"{"antigravity":"formatted"}"#;
 
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct Wrap {
+    prefix: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cut: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Wrapped {
+    antigravity: Wrap,
+}
+
+impl Wrap {
+    pub(crate) const fn new(prefix: String, cut: bool) -> Self {
+        Self { prefix, cut }
+    }
+
+    pub(crate) fn render(&self, body: &str) -> String {
+        let joined = format!("{}{body}", self.prefix);
+        match self.cut {
+            true => nanocode_backend_antigravity_tools::truncate(&joined, None),
+            false => joined,
+        }
+    }
+
+    pub(crate) fn metadata(&self) -> Result<Box<RawValue>, serde_json::Error> {
+        serde_json::value::to_raw_value(&Wrapped {
+            antigravity: self.clone(),
+        })
+    }
+
+    fn of(metadata: Option<&RawValue>) -> Option<Self> {
+        serde_json::from_str::<Wrapped>(metadata?.get())
+            .ok()
+            .map(|wrapped| wrapped.antigravity)
+    }
+}
+
 pub(crate) fn appended_to(content: &mut Content, text: &str, reminder: bool) -> bool {
     if content.role != "user" {
         return false;
@@ -258,7 +296,7 @@ fn requested(contents: &[Content]) -> impl Iterator<Item = String> + '_ {
 
 impl DurableFold for AntigravityFold {
     const FAMILY: &'static str = crate::harness::FAMILY;
-    const FORMAT: u32 = 4;
+    const FORMAT: u32 = 5;
     type Decision = AntigravityDecision;
 
     fn apply(&mut self, seq: u64, fact: Seen<'_, AntigravityDecision>) -> Result<(), FoldError> {
@@ -704,10 +742,12 @@ impl AntigravityFold {
             return Ok(());
         }
         let wire: ToolOutputWire = decode(seq, "tool output", result.output)?;
-        let raw = wire
-            .metadata
-            .as_deref()
-            .is_none_or(|metadata| metadata.get() != FORMATTED);
+        let wrap = Wrap::of(wire.metadata.as_deref());
+        let raw = wrap.is_none()
+            && wire
+                .metadata
+                .as_deref()
+                .is_none_or(|metadata| metadata.get() != FORMATTED);
         let output =
             ToolOutput::from_wire(wire).map_err(|error| rejected(seq, error.to_string()))?;
         let (_, call) = self.call(seq, &result.call_id)?;
@@ -715,6 +755,7 @@ impl AntigravityFold {
             return Err(rejected(seq, "an antigravity tool result arrived twice"));
         }
         let (key, body) = answer(output);
+        let body = wrap.map_or(body.clone(), |wrap| wrap.render(&body));
         call.response = Some(crate::driver::response(&call.call, key, body));
         call.raw = raw;
         self.settle();

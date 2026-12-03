@@ -238,6 +238,7 @@ impl AgentFactory for AntigravityFactory {
         };
         Box::pin(async move {
             let inner = owner?;
+            let requested = request.requested_session_id().map(str::to_owned);
             let (point, origin) = request.into_parts();
             if !matches!(origin, Origin::Fork | Origin::SideConversation) {
                 return Err(NanocodeError::InvalidRequest(
@@ -249,7 +250,9 @@ impl AgentFactory for AntigravityFactory {
                 map.insert("operation".to_owned(), Value::Null);
                 map.insert("progress".to_owned(), Value::Null);
             }
-            let session = nanocode_platform::uuid_v7().to_string();
+            let session = requested
+                .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ForkIdMinted))
+                .unwrap_or_else(|| nanocode_platform::uuid_v7().to_string());
             let lineage =
                 Lineage::child_of(&inner.config.lineage, inner.config.session.clone(), origin);
             let thinking = inner.thinking();

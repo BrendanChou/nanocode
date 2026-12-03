@@ -194,7 +194,7 @@ pub(super) fn refolded(contents: &[u8]) -> Vec<u8> {
         .into_bytes()
 }
 
-pub(super) fn untimed(body: &str) -> String {
+pub(crate) fn untimed(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
     let mut rest = body;
     loop {

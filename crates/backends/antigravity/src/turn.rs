@@ -1,4 +1,5 @@
 use crate::driver::{Inner, Progress, State, Turn, emit, prompt_text, response};
+use crate::fold::Wrap;
 use crate::profile::{Profile, SKIP_SIGNATURE, Thinking as ProfileThinking};
 use crate::prompts;
 use crate::request::Request;
@@ -100,6 +101,8 @@ pub(crate) fn visible(parts: &[Part]) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+type Ran = (&'static str, String, Option<(String, Wrap)>);
 
 pub(crate) fn append(part: &mut Part, text: &str) {
     if let Some(response) = part.function_response.as_mut()
@@ -522,31 +525,35 @@ impl Inner {
         context: ToolContext<'_>,
         events: &AgentEventPublisher,
         model_call_index: u64,
-    ) -> (&'static str, String) {
+    ) -> Ran {
         let created = Self::now();
         let nano = &self.config.nano;
         if !nano.handles(name) {
             return (
                 "error",
                 format!("Encountered error in tool validation: tool {name:?} not found"),
+                None,
             );
         }
         let own_format = nano.is_code_mode(name) || nano.is_builtin(name);
-        match nano
+        let (key, body, wrap) = match nano
             .call(name, args, context, events, model_call_index)
             .await
         {
-            Ok(body) if own_format => ("output", body),
+            Ok(body) if own_format => return ("output", body, None),
+            Err(error) if own_format => return ("error", error, None),
             Ok(body) => (
                 "output",
-                truncate(&with_header(created, Self::now(), &body), None),
+                body,
+                Wrap::new(with_header(created, Self::now(), ""), true),
             ),
-            Err(error) if own_format => ("error", error),
             Err(error) => (
                 "error",
-                format!("Encountered error in tool execution: {error}"),
+                error,
+                Wrap::new("Encountered error in tool execution: ".to_owned(), false),
             ),
-        }
+        };
+        (key, wrap.render(&body), Some((body, wrap)))
     }
 
     pub(crate) fn formatted(
@@ -934,12 +941,16 @@ impl Inner {
             };
             let unstarted = recover && settled.is_none() && self.undispatched(&call_id).await?;
             let context = self.context(&call_id, turn, state.progress.instruction_revision);
-            let (key, body) = match settled {
+            let (key, body, wrapped) = match settled {
                 Some((key, body, true)) if self.facts_only() => {
-                    self.formatted(&call.name, key, body, Self::now())
+                    let (key, body) = self.formatted(&call.name, key, body, Self::now());
+                    (key, body, None)
                 }
-                Some((key, body, _)) => (key, body),
-                None if recover && !unstarted => self.recover(&call.name, context).await,
+                Some((key, body, _)) => (key, body, None),
+                None if recover && !unstarted => {
+                    let (key, body) = self.recover(&call.name, context).await;
+                    (key, body, None)
+                }
                 None => {
                     emit(
                         events,
@@ -951,7 +962,8 @@ impl Inner {
                         .await
                 }
             };
-            self.fact_result(&call_id, key, &body).await?;
+            self.fact_result(&call_id, (key, &body), wrapped.as_ref())
+                .await?;
             emit(
                 events,
                 AgentEventKind::ToolResult,
