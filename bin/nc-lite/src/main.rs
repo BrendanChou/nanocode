@@ -132,13 +132,11 @@ fn main() -> std::process::ExitCode {
             println!("{HELP}");
             Ok(())
         }
-        Command::Interactive if config.sessions == nanocode_agent_host::Sessions::Gates => {
-            Err(format!(
-                "the nc-lite terminal logs no turns to a gate log yet; run nc-lite exec with {}=gates",
-                nanocode_agent_host::SESSIONS
-            )
-            .into())
-        }
+        Command::Interactive if config.sessions.gates() => Err(format!(
+            "the nc-lite terminal logs no turns to a gate log yet; run nc-lite exec with {}=gates",
+            nanocode_agent_host::SESSIONS
+        )
+        .into()),
         Command::Interactive => tui::run(config),
         Command::Exec => nanocode_runtime()?.block_on(exec(config, prompt)),
         Command::Sessions => nanocode_runtime()?.block_on(sessions(&config)),
@@ -189,7 +187,10 @@ impl Lite {
         };
         let (store, kept) = match (config.ephemeral, config.sessions) {
             (true, _) => (None, Ok(None)),
-            (false, nanocode_agent_host::Sessions::Gates) => {
+            (
+                false,
+                nanocode_agent_host::Sessions::Gates | nanocode_agent_host::Sessions::GatesSqlite,
+            ) => {
                 let extract = std::sync::Arc::new(
                     nanocode_backend_codex::durability::CodexExtract::new(false, Vec::new()),
                 );
@@ -291,7 +292,7 @@ async fn workspace_sessions(store: &SessionStore) -> Result<Vec<SessionBrief>> {
 }
 
 async fn sessions(config: &Config) -> Result<()> {
-    if config.sessions == nanocode_agent_host::Sessions::Gates {
+    if config.sessions.gates() {
         return Err(nanocode_agent_host::unserved("nc-lite sessions").into());
     }
     let (store, archiver) = open_store(&config.home).await?;

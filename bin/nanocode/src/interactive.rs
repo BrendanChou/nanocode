@@ -133,7 +133,7 @@ pub(super) fn list_sessions(
     args: SessionsArgs,
 ) -> nanocode_sync::future::BoxFuture<'static, Result<()>> {
     Box::pin(async move {
-        if nanocode_agent_host::Sessions::from_env()? == nanocode_agent_host::Sessions::Gates {
+        if nanocode_agent_host::Sessions::from_env()?.gates() {
             return Err(nanocode_agent_host::unserved("nanocode sessions").into());
         }
         let home = host::home_dir(args.home.as_deref())?;

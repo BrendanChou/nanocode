@@ -396,7 +396,9 @@ impl ModelClients {
         let value = value.trim();
         if let Some(id) = value.strip_prefix(OpenCodeGo::PREFIX) {
             let go = self.opencode_go.as_ref().ok_or_else(|| {
-                format!("{value} runs on OpenCode Go; set OPENCODE_API_KEY to your OpenCode Go API key")
+                format!(
+                    "{value} runs on OpenCode Go; set OPENCODE_API_KEY to your OpenCode Go API key"
+                )
             })?;
             return Ok((Route::OpenCodeGo, go.model(id.trim())?));
         }
@@ -1178,10 +1180,17 @@ pub async fn open_headless_store(
     ))
 }
 
-pub fn open_gate_store(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateFile {
+    Local,
+    Sqlite,
+}
+
+pub async fn open_gate_store(
     home: &Path,
     model: &ModelSelection,
     headless: bool,
+    file: GateFile,
 ) -> Result<(SessionStore, nanocode_agent_host::GateLogs)> {
     let extract: std::sync::Arc<dyn nanocode::gates::Extract> = match model.family() {
         family if family == nanocode::HarnessFamily::Codex => {
@@ -1199,7 +1208,21 @@ pub fn open_gate_store(
             .into());
         }
     };
-    let gates = std::sync::Arc::new(nanocode_store_jsonl::LocalGates::open(&home.join(GATES))?);
+    let gates: nanocode::gates::SharedGates = match file {
+        GateFile::Local => {
+            std::sync::Arc::new(nanocode_store_jsonl::LocalGates::open(&home.join(GATES))?)
+        }
+        GateFile::Sqlite => {
+            std::fs::create_dir_all(home)?;
+            std::sync::Arc::new(
+                nanocode_store_sqlite::open(
+                    &home.join(GATES_SQLITE),
+                    nanocode_store_sqlite::Synchronous::Full,
+                )
+                .await?,
+            )
+        }
+    };
     let (store, gates) = nanocode_agent_host::gate_sessions(gates, extract);
     let store = nanocode::session_store(store)?;
     let store = if headless {
@@ -1219,6 +1242,7 @@ pub async fn archive(config: &HostConfig) -> Result<()> {
 }
 
 const GATES: &str = "gates";
+const GATES_SQLITE: &str = "gates.sqlite";
 const HAND_RELAY: &str = "wss://nanocode.xyz/api/hands";
 const HAND_PAGE: &str = "https://nanocode.xyz/hand";
 

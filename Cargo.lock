@@ -591,6 +591,7 @@ dependencies = [
  "nanocode-psh",
  "nanocode-psh-embedded",
  "nanocode-store-jsonl",
+ "nanocode-store-sqlite",
  "nanocode-sync",
  "nanocode-sys",
  "nanocode-tempo",

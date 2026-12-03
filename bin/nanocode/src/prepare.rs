@@ -142,7 +142,13 @@ pub(super) fn prepare<'a>(
         let (store, archiver, gates) = match (args.ephemeral, sessions) {
             (true, _) => (None, None, None),
             (false, nanocode_agent_host::Sessions::Gates) => {
-                let (store, gates) = host::open_gate_store(&home, &model, headless)?;
+                let gates = host::GateFile::Local;
+                let (store, gates) = host::open_gate_store(&home, &model, headless, gates).await?;
+                (Some(store), None, Some(gates))
+            }
+            (false, nanocode_agent_host::Sessions::GatesSqlite) => {
+                let gates = host::GateFile::Sqlite;
+                let (store, gates) = host::open_gate_store(&home, &model, headless, gates).await?;
                 (Some(store), None, Some(gates))
             }
             (false, nanocode_agent_host::Sessions::Journal) => {

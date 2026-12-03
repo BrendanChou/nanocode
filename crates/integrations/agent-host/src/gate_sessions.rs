@@ -21,9 +21,15 @@ pub enum Sessions {
     #[default]
     Journal,
     Gates,
+    GatesSqlite,
 }
 
 impl Sessions {
+    #[must_use]
+    pub const fn gates(self) -> bool {
+        matches!(self, Self::Gates | Self::GatesSqlite)
+    }
+
     pub fn from_env() -> Result<Self, String> {
         let Some(value) = std::env::var_os(SESSIONS) else {
             return Ok(Self::Journal);
@@ -31,7 +37,10 @@ impl Sessions {
         match value.to_str().map(str::trim) {
             Some("jsonl") => Ok(Self::Journal),
             Some("gates") => Ok(Self::Gates),
-            _ => Err(format!("{SESSIONS} must be jsonl or gates, not {value:?}")),
+            Some("gates-sqlite") => Ok(Self::GatesSqlite),
+            _ => Err(format!(
+                "{SESSIONS} must be jsonl, gates or gates-sqlite, not {value:?}"
+            )),
         }
     }
 }
