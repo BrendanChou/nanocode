@@ -1231,7 +1231,7 @@ mod store {
             };
             let turn = turn.to_owned();
             let input: Value = self.load_payload(id, &operation.input).await?.decode()?;
-            let Some(prompt) = prompt_input(&input).filter(|_| operation.steers.is_empty()) else {
+            let Some(prompt) = prompt_input(&input) else {
                 return Ok(Some(Unfinished::Kept(turn)));
             };
             let raw = |value: &Value| {
@@ -1291,16 +1291,15 @@ mod store {
                     &unfinished,
                 )
                 .await?;
-            Ok(Some(match backend {
-                Some(backend) => {
-                    facts.extend(backend.turn);
-                    Unfinished::Seeded {
-                        turn,
-                        settled: backend.settled,
-                        facts,
-                    }
-                }
-                None => Unfinished::Kept(turn),
+            let (turn_facts, settled) = match backend {
+                Some(backend) => (backend.turn, backend.settled),
+                None => (Vec::new(), Vec::new()),
+            };
+            facts.extend(turn_facts);
+            Ok(Some(Unfinished::Seeded {
+                turn,
+                settled,
+                facts,
             }))
         }
 
