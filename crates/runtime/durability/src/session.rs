@@ -3136,12 +3136,38 @@ pub(crate) fn retains_no_operation(payload: &str) -> bool {
 
 #[derive(Clone)]
 pub struct WeakDurableSession {
-    commands: mpsc::WeakSender<CommandRequest>,
+    channels: std::sync::Weak<nanocode_sync::OnceCell<DriverChannels>>,
+    birth: std::sync::Weak<SwapOption<DriverBirthState>>,
+    store: SharedStore,
+    state_id: Arc<str>,
+    terminal_receipt_limit: Option<usize>,
+    is_subagent: bool,
 }
 
 impl WeakDurableSession {
+    async fn commands(&self) -> Option<mpsc::Sender<CommandRequest>> {
+        let channels = self.channels.upgrade()?;
+        if let Some(ch) = channels.get() {
+            return Some(ch.commands.clone());
+        }
+        let birth = self.birth.upgrade()?;
+        channels
+            .get_or_try_init(|| async {
+                spawn_born(
+                    &birth,
+                    &self.store,
+                    &self.state_id,
+                    self.terminal_receipt_limit,
+                    self.is_subagent,
+                )
+            })
+            .await
+            .ok()
+            .map(|ch| ch.commands.clone())
+    }
+
     pub async fn is_current_owner(&self) -> Result<bool> {
-        let Some(commands) = self.commands.upgrade() else {
+        let Some(commands) = self.commands().await else {
             return Ok(false);
         };
         let (result, receiver) = oneshot::channel();
@@ -3156,7 +3182,7 @@ impl WeakDurableSession {
     }
 
     pub async fn record(&self) -> Result<Option<crate::catalog::SessionRecord>> {
-        let commands = self.commands.upgrade().ok_or(Error::DriverStopped)?;
+        let commands = self.commands().await.ok_or(Error::DriverStopped)?;
         let (result, receiver) = oneshot::channel();
         commands
             .send(Command::Record { result }.into())
@@ -3166,7 +3192,7 @@ impl WeakDurableSession {
     }
 
     pub async fn append(&self, write: SessionWrite) -> Result<SessionReceipt> {
-        let commands = self.commands.upgrade().ok_or(Error::DriverStopped)?;
+        let commands = self.commands().await.ok_or(Error::DriverStopped)?;
         let (result, receiver) = oneshot::channel();
         commands
             .send(Command::Append { write, result }.into())
@@ -3174,6 +3200,77 @@ impl WeakDurableSession {
             .map_err(|_| Error::DriverStopped)?;
         receive(receiver).await
     }
+}
+
+fn spawn_born(
+    birth: &SwapOption<DriverBirthState>,
+    store: &SharedStore,
+    state_id: &Arc<str>,
+    terminal_receipt_limit: Option<usize>,
+    is_subagent: bool,
+) -> Result<DriverChannels> {
+    let birth_opt = birth.swap(None);
+    let birth_arc = birth_opt.ok_or_else(|| {
+        Error::InvalidState(
+            "session birth consumed before driver spawn".to_owned(),
+        )
+    })?;
+    let bs = Arc::try_unwrap(birth_arc).map_err(|_| {
+        Error::InvalidState(
+            "session birth shared during driver spawn".to_owned(),
+        )
+    })?;
+    let DriverBirthState {
+        state,
+        checkpoints,
+        ownership,
+        committed_records,
+        next_agent_generation,
+        active_agent_generation,
+    } = bs;
+    let (commands_tx, commands_rx) = mpsc::channel(COMMAND_CAPACITY);
+    let (releases_tx, releases_rx) = mpsc::unbounded_channel();
+    if is_subagent {
+        store.sessions.insert(
+            Arc::clone(state_id),
+            Live {
+                state_id: Arc::clone(state_id),
+                commands: commands_tx.downgrade(),
+            },
+        );
+    }
+    spawn_driver(Driver {
+        store: Box::new(store.clone()),
+        state_id: Arc::clone(state_id),
+        state,
+        checkpoints,
+        terminal_receipt_limit,
+        logged_prompts: store.logged_prompts,
+        deferred_start: store.deferred_start,
+        ownership,
+        next_agent_generation,
+        active_agent_generation,
+        claimed: HashMap::new(),
+        running: HashSet::new(),
+        abandonable: HashSet::new(),
+        poisoned: false,
+        staged: Vec::new(),
+        preview: None,
+        batch: None,
+        rerun_steps: HashSet::new(),
+        unsaved_results: HashSet::new(),
+        deferred_writes: false,
+        committed_records,
+        committed: CommittedKeys::default(),
+        next_event: None,
+        sessions: Arc::clone(&store.sessions),
+        commands: commands_rx,
+        releases: releases_rx,
+    })?;
+    Ok(DriverChannels {
+        commands: commands_tx,
+        releases: releases_tx,
+    })
 }
 
 struct DriverBirthState {
@@ -3643,15 +3740,16 @@ impl DurableSession {
 
     #[must_use]
     pub fn downgrade(&self) -> WeakDurableSession {
-        let commands = self
-            .channels
-            .get()
-            .map(|ch| ch.commands.downgrade())
-            .unwrap_or_else(|| {
-                let (tx, _) = mpsc::channel(1);
-                tx.downgrade()
-            });
-        WeakDurableSession { commands }
+        WeakDurableSession {
+            channels: Arc::downgrade(&self.channels),
+            birth: Arc::downgrade(&self.birth),
+            store: self.store.clone(),
+            state_id: Arc::clone(&self.state_id),
+            terminal_receipt_limit: self.terminal_receipt_limit,
+            is_subagent: self.described.as_ref().is_some_and(|r| {
+                r.lineage.origin == nanocode_agent_core::Origin::Subagent
+            }),
+        }
     }
 
     #[must_use]
@@ -4297,73 +4395,18 @@ impl DurableSession {
     }
 
     async fn ensure_channels(&self) -> Result<&DriverChannels> {
+        let is_subagent = self.described.as_ref().is_some_and(|r| {
+            r.lineage.origin == nanocode_agent_core::Origin::Subagent
+        });
         self.channels
             .get_or_try_init(|| async {
-                let birth_opt = self.birth.swap(None);
-                let birth_arc = birth_opt.ok_or_else(|| {
-                    Error::InvalidState(
-                        "session birth consumed before driver spawn".to_owned(),
-                    )
-                })?;
-                let bs = Arc::try_unwrap(birth_arc).map_err(|_| {
-                    Error::InvalidState(
-                        "session birth shared during driver spawn".to_owned(),
-                    )
-                })?;
-                let DriverBirthState {
-                    state,
-                    checkpoints,
-                    ownership,
-                    committed_records,
-                    next_agent_generation,
-                    active_agent_generation,
-                } = bs;
-                let (commands_tx, commands_rx) = mpsc::channel(COMMAND_CAPACITY);
-                let (releases_tx, releases_rx) = mpsc::unbounded_channel();
-                let is_subagent = self.described.as_ref().is_some_and(|r| {
-                    r.lineage.origin == nanocode_agent_core::Origin::Subagent
-                });
-                if is_subagent {
-                    self.store.sessions.insert(
-                        Arc::clone(&self.state_id),
-                        Live {
-                            state_id: Arc::clone(&self.state_id),
-                            commands: commands_tx.downgrade(),
-                        },
-                    );
-                }
-                spawn_driver(Driver {
-                    store: Box::new(self.store.clone()),
-                    state_id: Arc::clone(&self.state_id),
-                    state,
-                    checkpoints,
-                    terminal_receipt_limit: self.terminal_receipt_limit,
-                    logged_prompts: self.store.logged_prompts,
-                    deferred_start: self.store.deferred_start,
-                    ownership,
-                    next_agent_generation,
-                    active_agent_generation,
-                    claimed: HashMap::new(),
-                    running: HashSet::new(),
-                    abandonable: HashSet::new(),
-                    poisoned: false,
-                    staged: Vec::new(),
-                    preview: None,
-                    batch: None,
-                    rerun_steps: HashSet::new(),
-                    unsaved_results: HashSet::new(),
-                    deferred_writes: false,
-                    committed_records,
-                    committed: CommittedKeys::default(),
-                    next_event: None,
-                    sessions: Arc::clone(&self.store.sessions),
-                    commands: commands_rx,
-                    releases: releases_rx,
-                })?;
-                Ok(DriverChannels {
-                    commands: commands_tx,
-                    releases: releases_tx,
-                })
+                spawn_born(
+                    &self.birth,
+                    &self.store,
+                    &self.state_id,
+                    self.terminal_receipt_limit,
+                    is_subagent,
+                )
             })
             .await
     }
