@@ -909,6 +909,10 @@ impl GateFactLog {
         .await
     }
 
+    pub async fn sync(&self) -> Result<(), GatesError> {
+        self.apply(None).await
+    }
+
     async fn replayed(&self, reader: &Frontier) -> Result<(Replay, u64), StoreError> {
         let task = self.task().await.map_err(stored)?;
         let (replay, last) = task
