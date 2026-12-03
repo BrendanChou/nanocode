@@ -14,7 +14,7 @@ use crate::{
             StoredFact, Value,
         },
     },
-    one_log::{FactScope, in_scope},
+    log_common::{FactScope, in_scope},
 };
 
 #[derive(Clone)]

@@ -5,6 +5,7 @@ pub use nanocode_durability as durability;
 mod delegates;
 mod gate_log;
 mod handoff;
+mod log_common;
 mod one_log;
 mod remote;
 mod router;
@@ -20,9 +21,10 @@ pub use gate_log::{GateLog, GateTurns, sim as gate_log_sim};
 pub use handoff::{
     Base, Missing, ResumeError, Settled, Unresumable, base_checkpoint, settle_pending,
 };
+pub use log_common::{Exported, Fire, Heard, Imported, WakeError};
 pub use one_log::{
-    ChildScope, Exported, Fire, Heard, Imported, OneLog, OneLogJournals, OneLogOver, OneLogStore,
-    Policy, ServedStore, WakeError, child_scope, facts_sim, import_sim,
+    ChildScope, OneLog, OneLogJournals, OneLogOver, OneLogStore,
+    Policy, ServedStore, child_scope, facts_sim, import_sim,
 };
 pub use remote::{ChildHost, ChildSpec, ChildToolCall, ChildTurn, RemoteChildren};
 pub use router::{

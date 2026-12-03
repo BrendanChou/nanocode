@@ -14,7 +14,7 @@ use serde_json::{Map, Value as Json, value::RawValue};
 use crate::{
     durability::StoreError,
     input::Prompt,
-    one_log::{encoded, logged, raw},
+    log_common::{encoded, logged, raw},
     session_log::{
         LoggedEvent, Started, Submission, Submitted, TurnRecord, TurnState, now, submission_digest,
     },

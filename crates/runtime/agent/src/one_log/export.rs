@@ -1,14 +1,7 @@
 use nanocode_turnlog::{Fold, Point};
 
-use super::{OneLog, STORED_MARK, import::sim, shared};
+use super::{Exported, OneLog, STORED_MARK, import::sim, shared};
 use crate::durability::{StoreError, StoreRecord};
-
-#[derive(Clone, Debug)]
-pub struct Exported {
-    pub revision: u64,
-    pub payload: String,
-    pub records: Vec<StoreRecord>,
-}
 
 impl OneLog {
     pub async fn export_state(&self, state_id: &str) -> Result<Option<Exported>, StoreError> {
