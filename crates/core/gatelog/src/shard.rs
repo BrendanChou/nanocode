@@ -3094,6 +3094,15 @@ impl<H: Sql + ?Sized> GateStore for ShardGates<H> {
         Box::pin(self.live_now(session, sink))
     }
 
+    fn live_after<'a>(
+        &'a self,
+        session: &'a Session,
+        after: u64,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Head, StoreError>> {
+        Box::pin(self.live_after(session, after, sink))
+    }
+
     fn chunks<'a>(
         &'a self,
         session: &'a Session,
