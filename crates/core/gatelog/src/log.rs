@@ -83,6 +83,8 @@ const VERIFY_LOG: &str = "SELECT (SELECT count(*) FROM mws_log WHERE session = $
 
 const HAS_LEGACY: &str = "SELECT (SELECT EXISTS (SELECT 1 FROM pg_class WHERE relname = 'nanocode_log' AND relkind = 'r')), (SELECT EXISTS (SELECT 1 FROM pg_class WHERE relname = 'nanocode_checkpoint' AND relkind = 'r')), (SELECT EXISTS (SELECT 1 FROM pg_class WHERE relname = 'state_rows' AND relkind = 'r'))";
 
+const HAS_LEGACY_SESSION: &str = "SELECT EXISTS (SELECT 1 FROM nanocode_log WHERE scope = $1::text LIMIT 1)";
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MigratedSession {
     pub gates: u64,
@@ -616,6 +618,12 @@ impl<H: Sql + ?Sized> SqlGates<H> {
     pub async fn migrate_session(&self, session: &Session) -> Result<Option<MigratedSession>, StoreError> {
         self.ensure_log().await?;
         if !self.has_partitioned().await? {
+            if self.has_legacy_session(session).await? {
+                return Err(invalid(format!(
+                    "session {} has turn log data (nanocode_log) but no gate records; it was created before the gate log and needs a turn-log-to-gatelog conversion before the old readers are removed",
+                    session.id()
+                )));
+            }
             return Ok(None);
         }
         let rows = self.log_rows()?;
@@ -799,6 +807,34 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             }
         }
         Ok(results)
+    }
+
+    pub async fn has_legacy_session(&self, session: &Session) -> Result<bool, StoreError> {
+        let legacy = self.has_legacy_tables().await?;
+        if !legacy.turn_log {
+            return Ok(false);
+        }
+        self.log_rows()?;
+        let mut found = false;
+        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
+            if let Some(col) = columns.first().copied().flatten() {
+                found = col == b"t" || col == b"\x01" || col == [1];
+            }
+            Ok(())
+        };
+        self.host
+            .stream(
+                SqlAccess::Read,
+                Settle::Durable,
+                "mws_has_legacy_session",
+                &[SqlQuery {
+                    sql: HAS_LEGACY_SESSION,
+                    params: vec![SqlParam::Text(session.id())],
+                }],
+                &mut sink,
+            )
+            .await?;
+        Ok(found)
     }
 
     pub async fn has_legacy_tables(&self) -> Result<LegacyTables, StoreError> {
