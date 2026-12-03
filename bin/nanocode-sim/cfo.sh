@@ -789,6 +789,7 @@ default_table='
 1 canary_write_set_file_ack_before_sync canary:16 --scenario write_set --subject file --mutation file_ack_before_sync
 1 canary_write_set_file_rotation_skipped canary:16 --scenario write_set --subject file --mutation file_rotation_skipped
 1 write_set_native pass --scenario write_set --subject native
+1 canary_write_set_native_ordered_acknowledged canary:64 --scenario write_set --subject native --mutation native_ordered_acknowledged
 1 canary_write_set_native_wal_discarded canary:16 --scenario write_set --subject native --mutation native_wal_discarded
 1 canary_write_set_native_reply_before_gate canary:16 --scenario write_set --subject native --mutation native_reply_before_gate
 1 canary_write_set_native_redispatch_on_resume canary:16 --scenario write_set --subject native --mutation native_redispatch_on_resume

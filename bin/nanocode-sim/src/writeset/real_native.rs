@@ -15,13 +15,15 @@ use host::Kill;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mutation {
+    OrderedAcknowledged,
     WalDiscarded,
     ReplyBeforeGate,
     RedispatchOnResume,
     EntryRewritten,
 }
 
-pub const ALL: [Mutation; 4] = [
+pub const ALL: [Mutation; 5] = [
+    Mutation::OrderedAcknowledged,
     Mutation::WalDiscarded,
     Mutation::ReplyBeforeGate,
     Mutation::RedispatchOnResume,
@@ -54,6 +56,7 @@ pub const COVERAGE: &[&str] = &[
 impl Mutation {
     pub const fn name(self) -> &'static str {
         match self {
+            Self::OrderedAcknowledged => "native_ordered_acknowledged",
             Self::WalDiscarded => "native_wal_discarded",
             Self::ReplyBeforeGate => "native_reply_before_gate",
             Self::RedispatchOnResume => "native_redispatch_on_resume",
@@ -67,7 +70,10 @@ impl Mutation {
 
     pub const fn target(self) -> Invariant {
         match self {
-            Self::WalDiscarded | Self::ReplyBeforeGate | Self::EntryRewritten => Invariant::D1,
+            Self::OrderedAcknowledged
+            | Self::WalDiscarded
+            | Self::ReplyBeforeGate
+            | Self::EntryRewritten => Invariant::D1,
             Self::RedispatchOnResume => Invariant::D3,
         }
     }

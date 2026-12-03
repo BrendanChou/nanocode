@@ -757,7 +757,8 @@ async fn child(
         Sync::Full => nanocode_store_sqlite::Synchronous::Full,
         Sync::Normal => nanocode_store_sqlite::Synchronous::Normal,
     };
-    let host = Killing::open(&db, synchronous, Arc::clone(&killer))
+    let ordered = mutation == Some(Mutation::OrderedAcknowledged);
+    let host = Killing::open(&db, synchronous, Arc::clone(&killer), ordered)
         .map_err(|error| format!("open {}: {error}", db.display()))?;
     let gates: SharedGates = Arc::new(
         SqlGates::sole(host)

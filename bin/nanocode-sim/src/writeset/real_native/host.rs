@@ -73,7 +73,7 @@ pub struct Killer {
     at: Option<(u64, Kill)>,
     reached: AtomicU64,
     db: PathBuf,
-    floor: Atom<Option<Mark>>,
+    durable: Atom<Option<Mark>>,
 }
 
 impl Killer {
@@ -82,7 +82,7 @@ impl Killer {
             at,
             reached: AtomicU64::new(0),
             db: db.to_owned(),
-            floor: Atom::new(None),
+            durable: Atom::new(None),
         })
     }
 
@@ -97,8 +97,10 @@ impl Killer {
     }
 
     pub fn point(&self, point: Point) {
-        if self.draw().is_some() {
-            die(point, None);
+        match self.draw() {
+            Some(Kill::Torn) => die(point, Some(self.torn(self.mark()))),
+            Some(_) => die(point, None),
+            None => {}
         }
     }
 
@@ -115,17 +117,24 @@ impl Killer {
         Mark { wal, salt, main }
     }
 
-    fn settled(&self) {
-        self.floor.set(Some(self.mark()));
+    fn settled(&self, ordered: bool) {
+        if !ordered {
+            self.durable.set(Some(self.mark()));
+        }
     }
 
     fn torn(&self, before: Mark) -> (u64, u64) {
         let after = self.mark();
-        let low = match *self.floor.get() {
-            Some(floor) if floor.salt == before.salt => before.wal.max(floor.wal),
+        if after.salt != before.salt || after.main != before.main {
+            return (0, 0);
+        }
+        let low = match *self.durable.get() {
+            Some(durable) if durable.salt == before.salt && durable.main == before.main => {
+                durable.wal
+            }
             _ => before.wal,
         };
-        if after.salt != before.salt || after.main != before.main || after.wal <= low {
+        if after.wal <= low {
             return (0, 0);
         }
         (low, after.wal)
@@ -158,6 +167,7 @@ fn die(point: Point, torn: Option<(u64, u64)>) -> ! {
 pub struct Killing {
     inner: Sqlite,
     killer: Arc<Killer>,
+    ordered_acknowledged: bool,
 }
 
 impl Killing {
@@ -165,21 +175,32 @@ impl Killing {
         path: &Path,
         synchronous: Synchronous,
         killer: Arc<Killer>,
+        ordered_acknowledged: bool,
     ) -> Result<Arc<Self>, StoreError> {
         Ok(Arc::new(Self {
             inner: Sqlite::open(path, synchronous)?,
             killer,
+            ordered_acknowledged,
         }))
+    }
+
+    fn settle(&self, access: SqlAccess, settle: Settle) -> Settle {
+        match access {
+            SqlAccess::Write if self.ordered_acknowledged => Settle::Ordered,
+            _ => settle,
+        }
     }
 
     async fn around<T>(
         &self,
-        write: bool,
+        access: SqlAccess,
+        settle: Settle,
         call: impl Future<Output = Result<T, StoreError>>,
     ) -> Result<T, StoreError> {
-        if !write {
+        if access == SqlAccess::Read {
             return call.await;
         }
+        let ordered = access == SqlAccess::Write && settle == Settle::Ordered;
         let mark = self.killer.mark();
         let kill = self.killer.draw();
         if kill == Some(Kill::Before) {
@@ -189,7 +210,7 @@ impl Killing {
         match kill {
             Some(Kill::After) => die(Point::Sql, None),
             Some(Kill::Torn) => die(Point::Sql, Some(self.killer.torn(mark))),
-            _ => self.killer.settled(),
+            _ => self.killer.settled(ordered),
         }
         answered
     }
@@ -201,7 +222,7 @@ impl Sql for Killing {
         operation: &'static str,
         statements: &'a [SqlStatement<'a>],
     ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
-        Box::pin(self.around(true, self.inner.transaction(operation, statements)))
+        self.write(Settle::Durable, operation, statements)
     }
 
     fn call_bound(&self) -> Option<Duration> {
@@ -218,9 +239,27 @@ impl Sql for Killing {
         operation: &'static str,
         statements: &'a [SqlStatement<'a>],
     ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
+        if access == SqlAccess::Write {
+            return self.write(Settle::Durable, operation, statements);
+        }
         Box::pin(self.around(
-            access != SqlAccess::Read,
+            access,
+            Settle::Durable,
             self.inner.run(access, operation, statements),
+        ))
+    }
+
+    fn write<'a>(
+        &'a self,
+        settle: Settle,
+        operation: &'static str,
+        statements: &'a [SqlStatement<'a>],
+    ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
+        let settle = self.settle(SqlAccess::Write, settle);
+        Box::pin(self.around(
+            SqlAccess::Write,
+            settle,
+            self.inner.write(settle, operation, statements),
         ))
     }
 
@@ -240,9 +279,11 @@ impl Sql for Killing {
         statements: &'a [SqlQuery<'a>],
         sink: &'a mut dyn SqlSink,
     ) -> StoreFuture<'a, Result<(), StoreError>> {
+        let settle = self.settle(access, settle);
         Box::pin(
             self.around(
-                access != SqlAccess::Read,
+                access,
+                settle,
                 self.inner
                     .stream(access, settle, operation, statements, sink),
             ),
