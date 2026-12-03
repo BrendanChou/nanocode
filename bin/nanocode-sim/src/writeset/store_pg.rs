@@ -185,6 +185,14 @@ fn head_of(bytes: &[u8]) -> Option<Head> {
     })
 }
 
+const fn moved(request: &Request, root: u64) -> u64 {
+    match request.base {
+        None if request.root => request.seq,
+        Some(base) if base > 0 => base,
+        None | Some(_) => root,
+    }
+}
+
 fn read_head(disk: &Disk) -> Option<Head> {
     head_of(disk.get(&HEAD_KEY)?)
 }
@@ -194,6 +202,7 @@ pub struct PgStore {
     ops: Ops,
     pages: u64,
     toasted: bool,
+    compacted: u64,
     mutation: WriteSetMutation,
 }
 
@@ -219,7 +228,7 @@ fn land(
     if mutation == WriteSetMutation::Disk(disk::Mutation::HeadBeforeRecords) {
         let early = Head {
             last: request.seq,
-            root: if request.root { request.seq } else { head.root },
+            root: moved(request, head.root),
             ..head
         };
         disk.put(HEAD_KEY, head_bytes(early));
@@ -253,9 +262,7 @@ fn land(
         toast |= big;
     }
     head.last = request.seq;
-    if request.root {
-        head.root = request.seq;
-    }
+    head.root = moved(request, head.root);
     disk.put(HEAD_KEY, scale::head_row(mutation, head_bytes(head), head));
     disk.sync();
     cost = cost.add(Cost::hot(HEAD_DATA));
@@ -279,8 +286,71 @@ impl PgStore {
             ops: Ops::new(),
             pages: 0,
             toasted: false,
+            compacted: 0,
             mutation,
         }
+    }
+
+    pub fn append_log(
+        &mut self,
+        epoch: u64,
+        seq: u64,
+        compaction: bool,
+        base: u64,
+        gate: &[u8],
+        chunks: &[Chunk],
+    ) -> Result<Appended, Crashed> {
+        self.put(Request {
+            epoch,
+            seq,
+            root: compaction,
+            base: Some(base),
+            gate: gate.to_vec(),
+            chunks: chunks.to_vec(),
+        })
+    }
+
+    fn put(&mut self, request: Request) -> Result<Appended, Crashed> {
+        let seq = request.seq;
+        let log = request.base.is_some();
+        let (disk, pages, toasted, compacted, mutation) = (
+            &mut self.disk,
+            &mut self.pages,
+            &mut self.toasted,
+            &mut self.compacted,
+            self.mutation,
+        );
+        let mut behind = None;
+        let appended = self.ops.append(request, &mut |request, meter| {
+            let landed = land(disk, pages, toasted, mutation, request, meter);
+            if landed == Appended::Durable && request.base.is_some() {
+                if request.root {
+                    *compacted = request.seq;
+                } else if let Some(head) = read_head(disk)
+                    && head.root < *compacted
+                {
+                    behind = Some(format!(
+                        "gate {} landed with the log rooted at {} behind compaction {}",
+                        request.seq, head.root, compacted
+                    ));
+                }
+            }
+            landed
+        });
+        if log {
+            self.ops.judge(Invariant::D8, behind);
+        }
+        if self.toasted {
+            self.ops.cover("pg_toasted");
+        }
+        let row = self.disk.get(&HEAD_KEY).map_or(0, <[u8]>::len);
+        self.ops.judge(
+            Invariant::D8,
+            (row > HEAD_ROW).then(|| {
+                format!("the head row holds {row} bytes after gate {seq}, over the {HEAD_ROW} bytes of its epoch, last and root")
+            }),
+        );
+        appended
     }
 }
 
@@ -315,33 +385,14 @@ impl Store for PgStore {
         gate: &[u8],
         chunks: &[Chunk],
     ) -> Result<Appended, Crashed> {
-        let request = Request {
+        self.put(Request {
             epoch,
             seq,
             root,
+            base: None,
             gate: gate.to_vec(),
             chunks: chunks.to_vec(),
-        };
-        let (disk, pages, toasted, mutation) = (
-            &mut self.disk,
-            &mut self.pages,
-            &mut self.toasted,
-            self.mutation,
-        );
-        let appended = self.ops.append(request, &mut |request, meter| {
-            land(disk, pages, toasted, mutation, request, meter)
-        });
-        if self.toasted {
-            self.ops.cover("pg_toasted");
-        }
-        let row = self.disk.get(&HEAD_KEY).map_or(0, <[u8]>::len);
-        self.ops.judge(
-            Invariant::D8,
-            (row > HEAD_ROW).then(|| {
-                format!("the head row holds {row} bytes after gate {seq}, over the {HEAD_ROW} bytes of its epoch, last and root")
-            }),
-        );
-        appended
+        })
     }
 
     fn head(&mut self) -> Result<Option<Head>, Crashed> {
@@ -412,6 +463,7 @@ impl Store for PgStore {
             ops: self.ops.fork(),
             pages: self.pages,
             toasted: self.toasted,
+            compacted: self.compacted,
             mutation: self.mutation,
         })
     }

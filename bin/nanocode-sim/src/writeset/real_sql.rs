@@ -299,6 +299,7 @@ impl SimPg {
                     epoch: params.int(1),
                     seq: params.int(2),
                     root: compaction,
+                    base: Some(deferred_base),
                     body,
                     hashes: params.bytes_array(5),
                     bodies: params.bytes_array(6),
@@ -343,6 +344,7 @@ impl SimPg {
                     epoch: params.int(1),
                     seq: params.int(2),
                     root: params.int(4) == 1,
+                    base: None,
                     body: params.bytes(5),
                     hashes: params.bytes_array(6),
                     bodies: params.bytes_array(7),
@@ -388,6 +390,7 @@ struct Gate {
     epoch: u64,
     seq: u64,
     root: bool,
+    base: Option<u64>,
     body: Vec<u8>,
     hashes: Vec<Vec<u8>>,
     bodies: Vec<Vec<u8>>,
@@ -405,7 +408,13 @@ impl SimPg {
             })
             .collect();
         let written = store.meter().written;
-        match store.append(gate.epoch, gate.seq, gate.root, &gate.body, &chunks) {
+        let appended = match gate.base {
+            None => store.append(gate.epoch, gate.seq, gate.root, &gate.body, &chunks),
+            Some(base) => {
+                store.append_log(gate.epoch, gate.seq, gate.root, base, &gate.body, &chunks)
+            }
+        };
+        match appended {
             Ok(Appended::Durable) => Ok(vec![[1, chunks.len() as u64]]),
             Ok(Appended::Fenced) => {
                 self.calls.fenced.fetch_add(1, Ordering::SeqCst);
@@ -513,6 +522,7 @@ struct RealSql {
     probes: u64,
     resolved: u64,
     deferred_base: u64,
+    uncertain: Option<(gatelog::Encoded, gatelog::Head)>,
     checked: Vec<Invariant>,
     wrong: Vec<(Invariant, String)>,
 }
@@ -548,6 +558,7 @@ impl RealSql {
             probes: 0,
             resolved: 0,
             deferred_base: 0,
+            uncertain: None,
             checked: Vec::new(),
             wrong: Vec::new(),
         }
@@ -613,12 +624,34 @@ impl RealSql {
     }
 }
 
+impl RealSql {
+    fn reread(&mut self, compaction: u64) -> Result<(), Crashed> {
+        let mut gates = Vec::new();
+        let head = self.lend(async |store, session| {
+            let mut collect = Collect(&mut gates);
+            store.live(session, &mut collect).await
+        })?;
+        self.checked.push(Invariant::D8);
+        match head {
+            Ok(head) if head.deferred_base == compaction => {}
+            other => self.wrong.push((
+                Invariant::D8,
+                format!(
+                    "a resume read after compaction {compaction} answered {other:?}, not its deferred base"
+                ),
+            )),
+        }
+        Ok(())
+    }
+}
+
 impl Store for RealSql {
     fn claim(&mut self) -> Result<Head, Crashed> {
         let head = self
             .lend(async |gates, session| gates.claim(session).await)?
             .expect("the sim Postgres claims");
         self.deferred_base = 0;
+        self.uncertain = None;
         Ok(Head {
             epoch: head.epoch,
             last: head.last,
@@ -671,6 +704,7 @@ impl Store for RealSql {
             root: 0,
             deferred_base: self.deferred_base,
         };
+        let attempted = encoded.clone();
         let calls = &self.host.calls;
         let before = [
             &calls.gates,
@@ -705,6 +739,9 @@ impl Store for RealSql {
         Ok(match &answer {
             Ok(after) => {
                 self.deferred_base = after.deferred_base;
+                if self.log && root {
+                    self.reread(seq)?;
+                }
                 Appended::Durable
             }
             Err(gatelog::GateError::Fenced { .. }) => {
@@ -712,7 +749,7 @@ impl Store for RealSql {
                 Appended::Fenced
             }
             Err(gatelog::GateError::Uncertain) => {
-                self.deferred_base = 0;
+                self.uncertain = Some((attempted, head));
                 self.resolved += 1;
                 Appended::Uncertain
             }
@@ -726,6 +763,15 @@ impl Store for RealSql {
         let tip = self
             .lend(async |gates, session| gates.tip(session).await)?
             .expect("the sim Postgres reads its head");
+        if let Some((sent, before)) = self.uncertain.take()
+            && let Some(tip) = tip
+        {
+            self.deferred_base = match gatelog::resolve(&sent, before, tip) {
+                gatelog::Resolution::Committed(after) => after.deferred_base,
+                gatelog::Resolution::Retry => before.deferred_base,
+                gatelog::Resolution::Fenced(_) => 0,
+            };
+        }
         Ok(tip.map(|tip| Head {
             epoch: tip.head.epoch,
             last: tip.head.last,
@@ -740,6 +786,7 @@ impl Store for RealSql {
             store.live(session, &mut collect).await
         })?;
         let head = head.expect("the sim Postgres reads the live gates");
+        self.deferred_base = head.deferred_base;
         for (seq, bytes) in &gates {
             sink(*seq, bytes);
         }
@@ -757,6 +804,7 @@ impl Store for RealSql {
     fn crash(&mut self) {
         self.store().crash();
         self.deferred_base = 0;
+        self.uncertain = None;
     }
 
     fn arm(&mut self, at: Option<u64>) {

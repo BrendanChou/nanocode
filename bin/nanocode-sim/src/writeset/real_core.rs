@@ -366,7 +366,11 @@ impl Core {
                 }
             }
         }
-        let after = head.after(kind, seq);
+        let after = if head.deferred_base > 0 {
+            head.after_log(kind, seq)
+        } else {
+            head.after(kind, seq)
+        };
         self.writer.committed(after)?;
         run.meter.stored(
             store.meter(),

@@ -2134,6 +2134,7 @@ impl Store for RealShard {
             epoch,
             seq,
             root,
+            base: None,
             gate: gate.to_vec(),
             chunks: chunks.to_vec(),
         };

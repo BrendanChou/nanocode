@@ -187,6 +187,7 @@ impl Store for DoStore {
             epoch,
             seq,
             root,
+            base: None,
             gate: gate.to_vec(),
             chunks: chunks.to_vec(),
         };
@@ -607,6 +608,7 @@ impl Store for DoShardStore {
             epoch,
             seq,
             root,
+            base: None,
             gate: gate.to_vec(),
             chunks: chunks.to_vec(),
         };

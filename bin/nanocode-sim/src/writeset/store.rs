@@ -103,6 +103,7 @@ pub struct Request {
     pub epoch: u64,
     pub seq: u64,
     pub root: bool,
+    pub base: Option<u64>,
     pub gate: Vec<u8>,
     pub chunks: Vec<Chunk>,
 }
