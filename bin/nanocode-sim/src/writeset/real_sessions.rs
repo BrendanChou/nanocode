@@ -272,6 +272,10 @@ impl Folder for MemFolder {
         })
     }
 
+    fn names(&mut self) -> io::Result<Vec<String>> {
+        Ok(self.disk.read(|disk| disk.names.keys().cloned().collect()))
+    }
+
     fn replace(&mut self, from: &str, to: &str) -> io::Result<()> {
         self.disk.modify(|disk| {
             let inode = disk.names.remove(from).ok_or_else(missing)?;

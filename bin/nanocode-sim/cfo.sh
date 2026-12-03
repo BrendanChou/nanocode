@@ -788,6 +788,7 @@ default_table='
 1 canary_write_set_file_torn_trusted canary:16 --scenario write_set --subject file --mutation file_torn_trusted
 1 canary_write_set_file_ack_before_sync canary:16 --scenario write_set --subject file --mutation file_ack_before_sync
 1 canary_write_set_file_rotation_skipped canary:16 --scenario write_set --subject file --mutation file_rotation_skipped
+1 canary_write_set_file_records_shared canary:16 --scenario write_set --subject file --mutation file_records_shared
 1 write_set_native pass --scenario write_set --subject native
 1 canary_write_set_native_ordered_acknowledged canary:64 --scenario write_set --subject native --mutation native_ordered_acknowledged
 1 canary_write_set_native_wal_discarded canary:16 --scenario write_set --subject native --mutation native_wal_discarded

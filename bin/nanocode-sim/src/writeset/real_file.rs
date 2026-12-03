@@ -21,12 +21,14 @@ pub enum Mutation {
     TornTrusted,
     AckBeforeSync,
     RotationSkipped,
+    RecordsShared,
 }
 
-pub const ALL: [Mutation; 3] = [
+pub const ALL: [Mutation; 4] = [
     Mutation::TornTrusted,
     Mutation::AckBeforeSync,
     Mutation::RotationSkipped,
+    Mutation::RecordsShared,
 ];
 
 pub const COVERAGE: &[&str] = &[
@@ -59,6 +61,7 @@ pub const COVERAGE: &[&str] = &[
     "file_fenced",
     "file_fenced_stopped",
     "file_rival_refused",
+    "file_rival_records",
     "file_reopened",
     "file_reconciled",
     "file_resumed_same",
@@ -74,6 +77,7 @@ impl Mutation {
         match self {
             Self::TornTrusted | Self::AckBeforeSync => Invariant::D10,
             Self::RotationSkipped => Invariant::D8,
+            Self::RecordsShared => Invariant::D4,
         }
     }
 
@@ -82,12 +86,14 @@ impl Mutation {
             Self::TornTrusted => gatelog::sim::Mutation::FileTornTrusted,
             Self::AckBeforeSync => gatelog::sim::Mutation::FileAckBeforeSync,
             Self::RotationSkipped => gatelog::sim::Mutation::FileRotationSkipped,
+            Self::RecordsShared => gatelog::sim::Mutation::FileRecordsShared,
         }
     }
 }
 
 const LABEL: &str = "write_set_file";
 const SESSION: &str = "write_set_file";
+const RIVAL_SESSION: &str = "write_set_file_rival";
 const DATA: &str = ".gates";
 const TAG_HEADER: u8 = 0;
 const TAG_TEMPLATE: u8 = 1;
@@ -794,6 +800,10 @@ impl Folder for SimFolder {
         self.disk.with(|disk| disk.replace(self.process, from, to))
     }
 
+    fn names(&mut self) -> io::Result<Vec<String>> {
+        Ok(self.disk.with(|disk| disk.names.keys().cloned().collect()))
+    }
+
     fn sync(&mut self) -> io::Result<()> {
         self.disk.with(|disk| disk.folder_sync(self.process))
     }
@@ -819,6 +829,22 @@ fn traced(disk: &Arc<SimDisk>, process: u64, name: &str) -> Arc<Traced> {
 }
 
 impl GateStore for Traced {
+    fn keeps_records(&self) -> bool {
+        self.files.keeps_records()
+    }
+
+    fn put_record<'a>(
+        &'a self,
+        session: &'a Session,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.files.put_record(session, body)
+    }
+
+    fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
+        self.files.records()
+    }
+
     fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
         self.files.claim(session)
     }
@@ -1650,16 +1676,63 @@ impl Sim<'_> {
         self.checkpoint(w);
     }
 
+    fn rival_records(&mut self, rival: &Arc<Traced>) {
+        if self.disk.with(|disk| !disk.armed.is_empty() || !disk.alive.contains(&self.store.process)) {
+            return;
+        }
+        let own = Session::new(RIVAL_SESSION);
+        let wrote = (
+            block_on(self.store.put_record(&self.session, b"held")),
+            block_on(rival.put_record(&own, b"rival")),
+            block_on(rival.put_record(&self.session, b"stolen")),
+        );
+        self.run.checked(Invariant::D4);
+        match wrote {
+            (Ok(()), Ok(()), Err(_)) => {}
+            (held, own, stolen) => {
+                self.run.fail(
+                    Invariant::D4,
+                    format!(
+                        "two processes on one folder wrote session records {held:?}, {own:?}, {stolen:?}: each must write its own session's record and only that"
+                    ),
+                );
+                return;
+            }
+        }
+        let mut listed = match block_on(rival.records()) {
+            Ok(listed) => listed,
+            Err(error) => {
+                self.run
+                    .fail(Invariant::D4, format!("a second process lists no records: {error}"));
+                return;
+            }
+        };
+        listed.sort();
+        let expected = vec![
+            (SESSION.to_owned(), b"held".to_vec()),
+            (RIVAL_SESSION.to_owned(), b"rival".to_vec()),
+        ];
+        if listed == expected {
+            self.run.cover("file_rival_records");
+        } else {
+            self.run.fail(
+                Invariant::D4,
+                format!("a second process lists records {listed:?}, not {expected:?}"),
+            );
+        }
+    }
+
     fn rival(&mut self) {
         let name = self.name.clone();
         let view = |disk: &Disk| (disk.current(&name), disk.durable(&name));
         let (process, before) = self.disk.with(|disk| (disk.spawn(), view(disk)));
         let store = traced(&self.disk, process, &self.name);
         let opened = block_on(GateSession::open(
-            store as Arc<dyn GateStore>,
+            Arc::clone(&store) as Arc<dyn GateStore>,
             self.session.clone(),
             POLICY,
         ));
+        self.rival_records(&store);
         let after = self.disk.with(|disk| {
             let after = view(disk);
             disk.retire(process);

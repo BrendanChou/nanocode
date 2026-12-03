@@ -87,6 +87,17 @@ impl Folder for LocalFolder {
         self.sync()
     }
 
+    fn names(&mut self) -> io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(&self.dir)? {
+            if let Ok(name) = entry?.file_name().into_string() {
+                names.push(name);
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
     #[cfg(unix)]
     fn sync(&mut self) -> io::Result<()> {
         File::open(&self.dir)?.sync_all()

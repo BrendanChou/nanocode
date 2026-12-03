@@ -26,10 +26,11 @@ pub enum Mutation {
     FileAckBeforeSync,
     FileRotationSkipped,
     SqlLogDeferredBaseDropped,
+    FileRecordsShared,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -52,6 +53,7 @@ impl Mutation {
         Self::FileAckBeforeSync,
         Self::FileRotationSkipped,
         Self::SqlLogDeferredBaseDropped,
+        Self::FileRecordsShared,
     ];
 
     #[must_use]
@@ -80,6 +82,7 @@ impl Mutation {
             Self::FileAckBeforeSync => "file_ack_before_sync",
             Self::FileRotationSkipped => "file_rotation_skipped",
             Self::SqlLogDeferredBaseDropped => "sql_log_deferred_base_dropped",
+            Self::FileRecordsShared => "file_records_shared",
         }
     }
 
