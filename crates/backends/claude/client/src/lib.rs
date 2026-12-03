@@ -3901,7 +3901,7 @@ fn api_body<M: WireMessage>(
     // A thread's continuation carries only the new messages, which no cache's layout describes.
     let cache =
         cache.filter(|_| streaming && !matches!(thread, Some(ThreadParam::Continue { .. })));
-    if let Some(cache) = cache.filter(|cache| cache.plans()) {
+    if let Some(cache) = cache {
         let head = [fields, system_raw.map_or("", |_| SYSTEM)].concat();
         let middle = ["],", &tail[..4].concat()].concat();
         let rest = tail[5..].concat();
@@ -4017,20 +4017,29 @@ fn planned_body<M: WireMessage>(
         messages[known..].iter().map(WireMessage::wire_id),
         fresh,
     );
+    let source = cache.record_source();
     parts.messages = messages
         .iter()
-        .map(|message| match message.planned() {
-            Some(planned) => Ok(wire_plan::Item::Planned(planned)),
-            None => message.encoded(false, encode).map(|json| {
-                wire_plan::Item::Bytes(match json {
-                    Encoded::Shared(json) => json,
-                    Encoded::Borrowed(json) => Arc::from(json),
-                    Encoded::Owned(json) => Arc::from(json),
+        .map(|message| {
+            let as_bytes = |message: &M| {
+                message.encoded(false, encode).map(|json| {
+                    wire_plan::Item::Bytes(match json {
+                        Encoded::Shared(json) => json,
+                        Encoded::Borrowed(json) => Arc::from(json),
+                        Encoded::Owned(json) => Arc::from(json),
+                    })
                 })
-            }),
+            };
+            if source.is_none() {
+                return as_bytes(message);
+            }
+            match message.planned() {
+                Some(planned) => Ok(wire_plan::Item::Planned(planned)),
+                None => as_bytes(message),
+            }
         })
         .collect::<Result<Vec<_>, _>>()?;
-    parts.source = cache.record_source();
+    parts.source = source;
     let system_digest = parts.system.as_ref().and_then(wire_plan::Raw::digest);
     let tools_digest = parts.tools.as_ref().and_then(wire_plan::Raw::digest);
     let plan = wire_plan::Plan::new(parts);
