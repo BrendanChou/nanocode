@@ -70,7 +70,7 @@ pub trait Medium {
 }
 
 #[derive(Default)]
-pub(crate) struct Counters {
+struct Counters {
     read_bytes: AtomicU64,
     reads: AtomicU64,
     writes: AtomicU64,
@@ -123,7 +123,7 @@ enum Record<'a> {
 }
 
 impl Counters {
-    pub(crate) fn snapshot(&self) -> FileIo {
+    fn snapshot(&self) -> FileIo {
         FileIo {
             read_bytes: self.read_bytes.load(Ordering::Relaxed),
             reads: self.reads.load(Ordering::Relaxed),
@@ -216,15 +216,7 @@ impl Header {
 
 impl<M: Medium> Image<M> {
     pub fn open(data: M, index: M, options: ImageOptions) -> Result<Self, StoreError> {
-        Self::counted(data, index, options, Arc::default())
-    }
-
-    pub(crate) fn counted(
-        data: M,
-        index: M,
-        options: ImageOptions,
-        counters: Arc<Counters>,
-    ) -> Result<Self, StoreError> {
+        let counters = Arc::<Counters>::default();
         let bytes = read(&counters, &data, 0, Header::BYTES)?;
         Ok(Self {
             header: Header::decode(&bytes)?,
@@ -948,6 +940,6 @@ fn corrupt(offset: u64) -> StoreError {
 }
 
 #[cold]
-pub(crate) fn failed(action: &str, error: impl std::fmt::Display) -> StoreError {
+fn failed(action: &str, error: impl std::fmt::Display) -> StoreError {
     StoreError::Backend(format!("turn log file {action} failed: {error}"))
 }

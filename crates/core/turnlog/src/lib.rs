@@ -22,8 +22,6 @@ mod writer;
 
 pub use codec::{extensible, standalone, standalone_plain, standalone_row};
 pub use effect::{EffectClass, Effects};
-#[cfg(not(target_family = "wasm"))]
-pub use file::{FileLog, FileOptions};
 pub use fold::{
     BLOB_PAGE_PREFIX, BLOB_PAGE_ROWS, CachedAt, CachedFold, Checkpoint, Event, FLOOR_KEY,
     FOLD_SNAPSHOT_KEY, Floor, Fold, OpenCall, Phase, Pinned, RETIRED_KEY, RETIRED_PAGE_PREFIX,
