@@ -401,7 +401,7 @@ fn finished_turns(turns: u64) -> Vec<(u64, nanocode_durability_core::StoredFact)
 /// reports as a failed migration.
 async fn migrated(bytes: &[u8]) -> Result<(), String> {
     let host: Arc<dyn LogHost> = Arc::new(imaged(bytes)?);
-    let (facts, blobs) = nanocode_turnlog::legacy::migration_facts(host, THREAD)
+    let (facts, blobs) = nanocode_turnlog::legacy_read::migration_facts(host, THREAD)
         .await
         .map_err(failed)?;
     let count = facts.len();
