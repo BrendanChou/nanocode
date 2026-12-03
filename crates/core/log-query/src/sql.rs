@@ -303,6 +303,11 @@ fn validate_setting_key(key: &str) -> Result<(), LogQueryError> {
     Ok(())
 }
 
+struct ScannedToken {
+    text: String,
+    quoted: bool,
+}
+
 pub fn validate_readonly_sql(sql: &str) -> Result<(), LogQueryError> {
     if sim::mutated(sim::Mutation::AllowWrite) {
         return Ok(());
@@ -314,23 +319,27 @@ pub fn validate_readonly_sql(sql: &str) -> Result<(), LogQueryError> {
     let Some(first) = tokens.first() else {
         return Err(LogQueryError::Rejected("empty sql statement".to_owned()));
     };
-    let lead = first.to_ascii_uppercase();
-    if !ALLOWED_LEADS.contains(&lead.as_str()) {
+    let lead = first.text.to_ascii_uppercase();
+    if first.quoted || !ALLOWED_LEADS.contains(&lead.as_str()) {
         return Err(LogQueryError::Rejected(format!(
             "statement must start with SELECT, WITH, VALUES, TABLE, or EXPLAIN, got {lead}"
         )));
     }
-    if lead == "EXPLAIN"
-        && tokens
-            .get(1)
-            .is_some_and(|tok| tok.eq_ignore_ascii_case("ANALYZE"))
-    {
+    if lead == "EXPLAIN" && explain_has_analyze(&tokens) {
         return Err(LogQueryError::Rejected(
             "EXPLAIN ANALYZE is not allowed in read-only query mode".to_owned(),
         ));
     }
     for token in &tokens {
-        let upper = token.to_ascii_uppercase();
+        if token.text.eq_ignore_ascii_case("set_config") {
+            return Err(LogQueryError::Rejected(
+                "set_config is not allowed in read-only queries".to_owned(),
+            ));
+        }
+        if token.quoted {
+            continue;
+        }
+        let upper = token.text.to_ascii_uppercase();
         if FORBIDDEN_KEYWORDS.contains(&upper.as_str()) {
             return Err(LogQueryError::Rejected(format!(
                 "keyword {upper} is not allowed in read-only queries"
@@ -340,7 +349,25 @@ pub fn validate_readonly_sql(sql: &str) -> Result<(), LogQueryError> {
     Ok(())
 }
 
-fn scan_tokens(sql: &str) -> Result<Vec<String>, LogQueryError> {
+fn explain_has_analyze(tokens: &[ScannedToken]) -> bool {
+    for token in tokens.iter().skip(1) {
+        if !token.quoted
+            && (token.text.eq_ignore_ascii_case("SELECT")
+                || token.text.eq_ignore_ascii_case("WITH")
+                || token.text.eq_ignore_ascii_case("VALUES")
+                || token.text.eq_ignore_ascii_case("TABLE"))
+        {
+            break;
+        }
+        if token.text.eq_ignore_ascii_case("ANALYZE") || token.text.eq_ignore_ascii_case("ANALYSE")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn scan_tokens(sql: &str) -> Result<Vec<ScannedToken>, LogQueryError> {
     let bytes = sql.as_bytes();
     let mut index = 0usize;
     let mut tokens = Vec::new();
@@ -368,8 +395,21 @@ fn scan_tokens(sql: &str) -> Result<Vec<String>, LogQueryError> {
             index += 1;
             continue;
         }
-        if byte == b'\'' || byte == b'"' {
-            index = skip_quoted(bytes, index, byte)?;
+        if (byte == b'e' || byte == b'E') && bytes.get(index + 1) == Some(&b'\'') {
+            index = skip_escape_string(bytes, index + 1)?;
+            continue;
+        }
+        if byte == b'\'' {
+            index = skip_quoted(bytes, index, b'\'')?;
+            continue;
+        }
+        if byte == b'"' {
+            let (ident, next) = read_quoted_ident(bytes, index)?;
+            tokens.push(ScannedToken {
+                text: ident,
+                quoted: true,
+            });
+            index = next;
             continue;
         }
         if byte == b'$'
@@ -379,22 +419,32 @@ fn scan_tokens(sql: &str) -> Result<Vec<String>, LogQueryError> {
             continue;
         }
         if byte.is_ascii_alphabetic() || byte == b'_' {
-            let start = index;
-            while let Some(&ch) = bytes.get(index) {
-                if ch.is_ascii_alphanumeric() || ch == b'_' {
-                    index += 1;
-                } else {
-                    break;
-                }
+            let (tok, next) = read_bare_ident(sql, bytes, index);
+            if let Some(tok) = tok {
+                tokens.push(tok);
             }
-            if let Some(word) = sql.get(start..index) {
-                tokens.push(word.to_owned());
-            }
+            index = next;
             continue;
         }
         index += 1;
     }
     Ok(tokens)
+}
+
+fn read_bare_ident(sql: &str, bytes: &[u8], start: usize) -> (Option<ScannedToken>, usize) {
+    let mut index = start;
+    while let Some(&ch) = bytes.get(index) {
+        if ch.is_ascii_alphanumeric() || ch == b'_' {
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    let tok = sql.get(start..index).map(|word| ScannedToken {
+        text: word.to_owned(),
+        quoted: false,
+    });
+    (tok, index)
 }
 
 fn skip_line_comment(bytes: &[u8], mut index: usize) -> usize {
@@ -438,6 +488,47 @@ fn skip_quoted(bytes: &[u8], start: usize, quote: u8) -> Result<usize, LogQueryE
             }
             return Ok(index + 1);
         }
+        index += 1;
+    }
+    Err(LogQueryError::Rejected(
+        "unterminated quoted literal".to_owned(),
+    ))
+}
+
+fn skip_escape_string(bytes: &[u8], start: usize) -> Result<usize, LogQueryError> {
+    let mut index = start + 1;
+    while let Some(&byte) = bytes.get(index) {
+        if byte == b'\\' && bytes.get(index + 1).is_some() {
+            index += 2;
+            continue;
+        }
+        if byte == b'\'' {
+            if bytes.get(index + 1) == Some(&b'\'') {
+                index += 2;
+                continue;
+            }
+            return Ok(index + 1);
+        }
+        index += 1;
+    }
+    Err(LogQueryError::Rejected(
+        "unterminated quoted literal".to_owned(),
+    ))
+}
+
+fn read_quoted_ident(bytes: &[u8], start: usize) -> Result<(String, usize), LogQueryError> {
+    let mut index = start + 1;
+    let mut ident = String::new();
+    while let Some(&byte) = bytes.get(index) {
+        if byte == b'"' {
+            if bytes.get(index + 1) == Some(&b'"') {
+                ident.push('"');
+                index += 2;
+                continue;
+            }
+            return Ok((ident, index + 1));
+        }
+        ident.push(char::from(byte));
         index += 1;
     }
     Err(LogQueryError::Rejected(
