@@ -35,10 +35,17 @@ use std::{
 
 use catalog::{ConnectedCatalog, ProviderState, ToolEntry};
 use nanocode_mcp::{
-    CallToolParams, CallToolResult, ContentBlock, ContentKind, Resumption,
+    CallToolOutcome, CallToolParams, CallToolResult, ContentBlock, ContentKind, DetailedTask,
+    Resumption, Session, TaskTracker,
     jsonrpc::{INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR},
-    protocol::JsonObject,
+    protocol::{JsonObject, TASKS_EXTENSION},
+    tasks::DEFAULT_POLL_INTERVAL_MS,
 };
+use nanocode_mcp_events::{
+    EventInsertOutcome, EventKind, IncomingEvent, McpDelivery, McpEventSink, McpStateStore,
+    MemoryMcpStore, TaskRecord,
+};
+use nanocode_platform::{sleep, unix_millis};
 use nanocode_tools::ToolDefinition;
 use nanocode_trace::{Instrument, info_span};
 use serde::Deserialize;
@@ -436,6 +443,29 @@ impl PreparedMcpTool {
                 .await
                 .map_err(|_| McpCallError::Timeout(self.timeout))?
         })
+    }
+
+    pub fn call_outcome(
+        &self,
+        arguments: JsonObject,
+    ) -> McpFuture<'_, Result<CallToolOutcome, McpCallError>> {
+        Box::pin(async move {
+            self.entry
+                .client
+                .refresh_oauth()
+                .await
+                .map_err(McpCallError::Auth)?;
+            let params =
+                CallToolParams::new(self.entry.remote_name.clone()).with_arguments(arguments);
+            nanocode_platform::timeout(self.timeout, self.entry.client.call_tool_outcome(params))
+                .await
+                .map_err(|_| McpCallError::Timeout(self.timeout))?
+        })
+    }
+
+    #[must_use]
+    pub fn session(&self) -> &Session {
+        self.entry.client.session()
     }
 
     pub fn provider(&self) -> &str {
@@ -1052,8 +1082,9 @@ async fn execute_mcp_entry(
     timeout: Duration,
     context: ToolContext<'_>,
 ) -> ToolOutput {
-    match call_mcp_entry(entry, input, timeout, context, false).await {
-        Ok(result) => result_output(entry, result),
+    match call_mcp_entry_outcome(entry, input, timeout, &context, false).await {
+        Ok(CallToolOutcome::Complete(result)) => result_output(entry, result),
+        Ok(CallToolOutcome::Task(task)) => handle_mcp_task(entry, task, timeout, &context).await,
         Err(output) => output,
     }
 }
@@ -1064,13 +1095,182 @@ async fn resume_mcp_entry(
     timeout: Duration,
     context: ToolContext<'_>,
 ) -> Option<ToolOutput> {
-    let result = call_mcp_entry(entry, input.clone(), timeout, context, true)
+    let outcome = call_mcp_entry_outcome(entry, input.clone(), timeout, &context, true)
         .await
         .ok()?;
-    match result.resumption() {
-        Resumption::Answered => Some(result_output(entry, result)),
-        Resumption::NotSeen => Some(execute_mcp_entry(entry, input, timeout, context).await),
-        Resumption::Unknown => None,
+    match outcome {
+        CallToolOutcome::Complete(result) => match result.resumption() {
+            Resumption::Answered => Some(result_output(entry, result)),
+            Resumption::NotSeen => Some(execute_mcp_entry(entry, input, timeout, context).await),
+            Resumption::Unknown => None,
+        },
+        CallToolOutcome::Task(task) => Some(handle_mcp_task(entry, task, timeout, &context).await),
+    }
+}
+
+async fn handle_mcp_task(
+    entry: &ToolEntry,
+    initial: DetailedTask,
+    timeout: Duration,
+    context: &ToolContext<'_>,
+) -> ToolOutput {
+    let started_ms = unix_millis();
+    let mut tracker = TaskTracker::new(initial, started_ms, DEFAULT_POLL_INTERVAL_MS);
+    let store: Arc<dyn McpStateStore> = entry
+        .client
+        .state_store()
+        .unwrap_or_else(|| Arc::new(MemoryMcpStore::new()));
+    let sink = entry.client.event_sink();
+    let mut record = TaskRecord {
+        task_id: tracker.task().task_id().to_owned(),
+        scope: context.session_id().to_owned(),
+        call_id: context.call_id().to_owned(),
+        server: entry.server_name.clone(),
+        tool_name: entry.remote_name.clone(),
+        task: tracker.task().clone(),
+        answered_keys: std::collections::BTreeSet::new(),
+        next_poll_ms: tracker.next_poll_at_ms(),
+        ttl_deadline_ms: tracker.ttl_deadline_ms(),
+        updated_at_ms: started_ms,
+    };
+    let _ = store.upsert_task(&record).await;
+    emit_task_event(&store, sink.as_deref(), &record, started_ms).await;
+    let wait_budget = entry
+        .client
+        .task_inline_wait()
+        .map(|wait| wait.min(timeout))
+        .unwrap_or(Duration::ZERO);
+    let deadline_ms =
+        started_ms.saturating_add(u64::try_from(wait_budget.as_millis()).unwrap_or(u64::MAX));
+    while matches!(tracker.task(), DetailedTask::Working { .. }) && wait_budget > Duration::ZERO {
+        let now_ms = unix_millis();
+        if now_ms >= deadline_ms {
+            break;
+        }
+        let wait_until = tracker
+            .next_poll_at_ms()
+            .unwrap_or(deadline_ms)
+            .min(deadline_ms);
+        if wait_until > now_ms {
+            sleep(Duration::from_millis(wait_until - now_ms)).await;
+        }
+        let poll_now = unix_millis();
+        if poll_now > deadline_ms {
+            break;
+        }
+        let Ok(updated) = entry.client.session().get_task(&record.task_id).await else {
+            break;
+        };
+        match tracker.observe(updated, poll_now) {
+            Ok(transition) => {
+                record.task = tracker.task().clone();
+                record.next_poll_ms = transition.next_poll_at_ms;
+                record.updated_at_ms = poll_now;
+                let _ = store.upsert_task(&record).await;
+                if transition.changed {
+                    emit_task_event(&store, sink.as_deref(), &record, poll_now).await;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    task_to_output(entry, &tracker)
+}
+
+async fn emit_task_event(
+    store: &Arc<dyn McpStateStore>,
+    sink: Option<&dyn McpEventSink>,
+    record: &TaskRecord,
+    now_ms: u64,
+) {
+    let payload = serde_json::to_value(&record.task).unwrap_or(Value::Null);
+    let incoming = IncomingEvent {
+        kind: EventKind::TaskUpdated,
+        subscription_key: format!("task:{}", record.task_id),
+        event_id: format!(
+            "task:{}:{}:{}",
+            record.task_id,
+            record.task.status().as_str(),
+            record.task.meta().last_updated_at
+        ),
+        server: record.server.clone(),
+        name: record.tool_name.clone(),
+        occurred_at_ms: now_ms,
+        received_at_ms: now_ms,
+        payload,
+        cursor: None,
+    };
+    let seq = match store.record_event_if_new(&incoming).await {
+        Ok(EventInsertOutcome::Inserted { seq }) => Some(seq),
+        Ok(EventInsertOutcome::Duplicate) | Err(_) => return,
+    };
+    if let Some(sink) = sink {
+        let _ = sink
+            .emit(McpDelivery::TaskUpdated {
+                seq,
+                scope: record.scope.clone(),
+                call_id: record.call_id.clone(),
+                server: record.server.clone(),
+                task: record.task.clone(),
+            })
+            .await;
+    }
+}
+
+fn task_to_output(entry: &ToolEntry, tracker: &TaskTracker) -> ToolOutput {
+    let task = tracker.task();
+    match task {
+        DetailedTask::Completed { .. } => match task.call_tool_result() {
+            Ok(Some(result)) => result_output(entry, result),
+            Ok(None) | Err(_) => {
+                let value = serde_json::to_value(task).unwrap_or(Value::Null);
+                ToolOutput::from_json(value.clone(), true)
+                    .with_structured_result(value)
+                    .with_metadata(json!({
+                        "mcp_server": entry.server_name,
+                        "mcp_tool": entry.remote_name,
+                        "mcp_task_id": task.task_id(),
+                        "mcp_task_status": task.status().as_str(),
+                    }))
+            }
+        },
+        DetailedTask::Failed { error, .. } => ToolOutput::error(format!(
+            "MCP task {} ({}/{}) failed: {error}",
+            task.task_id(),
+            entry.server_name,
+            entry.remote_name
+        ))
+        .with_metadata(json!({
+            "mcp_server": entry.server_name,
+            "mcp_tool": entry.remote_name,
+            "mcp_task_id": task.task_id(),
+            "mcp_task_status": task.status().as_str(),
+        })),
+        DetailedTask::Cancelled { .. } => ToolOutput::error(format!(
+            "MCP task {} ({}/{}) was cancelled",
+            task.task_id(),
+            entry.server_name,
+            entry.remote_name
+        ))
+        .with_metadata(json!({
+            "mcp_server": entry.server_name,
+            "mcp_tool": entry.remote_name,
+            "mcp_task_id": task.task_id(),
+            "mcp_task_status": task.status().as_str(),
+        })),
+        DetailedTask::Working { .. } | DetailedTask::InputRequired { .. } => {
+            let value = serde_json::to_value(task).unwrap_or(Value::Null);
+            let pending_inputs = tracker.pending_input_requests();
+            ToolOutput::from_json(value.clone(), true)
+                .with_structured_result(value)
+                .with_metadata(json!({
+                    "mcp_server": entry.server_name,
+                    "mcp_tool": entry.remote_name,
+                    "mcp_task_id": task.task_id(),
+                    "mcp_task_status": task.status().as_str(),
+                    "mcp_task_pending_inputs": pending_inputs,
+                }))
+        }
     }
 }
 
@@ -1080,13 +1280,13 @@ fn result_output(entry: &ToolEntry, result: CallToolResult) -> ToolOutput {
     })
 }
 
-async fn call_mcp_entry(
+async fn call_mcp_entry_outcome(
     entry: &ToolEntry,
     input: Value,
     timeout: Duration,
-    context: ToolContext<'_>,
+    context: &ToolContext<'_>,
     resume: bool,
-) -> Result<CallToolResult, ToolOutput> {
+) -> Result<CallToolOutcome, ToolOutput> {
     let Value::Object(arguments) = input else {
         return Err(ToolOutput::error(format!(
             "MCP tool {} requires an object argument",
@@ -1101,6 +1301,12 @@ async fn call_mcp_entry(
         .join(",");
     let argument_count = arguments.len();
     let mut params = CallToolParams::new(entry.remote_name.clone()).with_arguments(arguments);
+    if entry.client.session().supports_tasks() {
+        params.insert_meta(
+            nanocode_mcp::protocol::CLIENT_CAPABILITIES_META_KEY,
+            json!({ "extensions": { TASKS_EXTENSION: {} } }),
+        );
+    }
     if let Some(turn_id) = context.turn_id() {
         params.insert_meta(
             "x-codex-turn-metadata",
@@ -1132,7 +1338,10 @@ async fn call_mcp_entry(
     }
     let result = match nanocode_platform::timeout(
         timeout,
-        entry.client.call_tool(params).instrument(span.clone()),
+        entry
+            .client
+            .call_tool_outcome(params)
+            .instrument(span.clone()),
     )
     .await
     {
@@ -1156,7 +1365,10 @@ async fn call_mcp_entry(
             )));
         }
     };
-    let success = !result.is_error();
+    let success = match &result {
+        CallToolOutcome::Complete(complete) => !complete.is_error(),
+        CallToolOutcome::Task(task) => !matches!(task, DetailedTask::Failed { .. }),
+    };
     span.record("status", if success { "completed" } else { "failed" });
     span.record("otel.status_code", if success { "OK" } else { "ERROR" });
     Ok(result)

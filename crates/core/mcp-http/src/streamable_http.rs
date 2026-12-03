@@ -501,7 +501,7 @@ impl Reply {
         }
     }
 
-    async fn chunk(&mut self) -> Result<Option<Vec<u8>>, TransportError> {
+    pub(crate) async fn chunk(&mut self) -> Result<Option<Vec<u8>>, TransportError> {
         self.body
             .next()
             .await

@@ -6,6 +6,7 @@ use nanocode_durability_core::{
     RowStore, Schema, Sql, SqlDialect, SqlRow, SqlStatement, SqlStore, StoreError, StoreFuture,
     migrate_format,
 };
+use nanocode_mcp_events::SqlMcpStore;
 use nanocode_sync::block_on;
 use nanocode_tool_runtime::remote::accept::SqlRequests;
 use nanocode_turnlog::{SqlLog, WakeIndex, parted::SqlParts};
@@ -40,6 +41,7 @@ fn schemas() -> Vec<Schema> {
         nanocode_gatelog::SqlGates::<dyn Sql>::SCHEMA,
         nanocode_gatelog::SqlGates::<dyn Sql>::LOG_SCHEMA,
         nanocode_gatelog::ShardGates::<dyn Sql>::SCHEMA,
+        SqlMcpStore::<dyn Sql>::SCHEMA,
     ];
     schemas.extend(SessionLog::<dyn Sql>::SCHEMAS);
     schemas

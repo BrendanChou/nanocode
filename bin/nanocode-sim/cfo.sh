@@ -1249,6 +1249,13 @@ default_table='
 1 scale_skewed pass --scenario scale --load skewed
 1 scale_skewed_twice pass --scenario scale --load skewed --twice
 1 canary_scale_ignore_hot canary:16 --scenario scale --load skewed --mutation ignore_hot
+8 mcp_events pass --scenario mcp_events
+2 mcp_events_twice pass --scenario mcp_events --twice
+1 canary_mcp_events_skip_event_dedupe canary:16 --scenario mcp_events --mutation skip_event_dedupe
+1 canary_mcp_events_skip_cursor_advance_on_heartbeat canary:16 --scenario mcp_events --mutation skip_cursor_advance_on_heartbeat
+1 canary_mcp_events_skip_webhook_sig_check canary:16 --scenario mcp_events --mutation skip_webhook_sig_check
+1 canary_mcp_events_skip_task_input_dedupe canary:16 --scenario mcp_events --mutation skip_task_input_dedupe
+1 canary_mcp_events_terminal_task_overwritten canary:16 --scenario mcp_events --mutation terminal_task_overwritten
 '
 default_known='
 '

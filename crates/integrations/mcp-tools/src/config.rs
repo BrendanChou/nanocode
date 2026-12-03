@@ -5,6 +5,7 @@ use std::{
     time::Duration,
 };
 
+use nanocode_mcp_events::{McpEventSink, McpStateStore};
 use nanocode_mcp_http::{SecretSource, streamable_http::BearerSource};
 use serde_json::Value;
 
@@ -51,6 +52,9 @@ pub struct McpServer {
     pub(crate) payment: Option<Arc<dyn McpPaymentProvider>>,
     pub(crate) unsupported_option: Option<&'static str>,
     pub(crate) http: nanocode_mcp_http::streamable_http::HttpOptions,
+    pub(crate) task_inline_wait: Option<Duration>,
+    pub(crate) event_sink: Option<Arc<dyn McpEventSink>>,
+    pub(crate) state_store: Option<Arc<dyn McpStateStore>>,
 }
 
 pub trait McpPaymentProvider: Send + Sync {
@@ -156,6 +160,9 @@ impl McpServer {
             payment: None,
             unsupported_option: None,
             http: nanocode_mcp_http::streamable_http::HttpOptions::default(),
+            task_inline_wait: None,
+            event_sink: None,
+            state_store: None,
         }
     }
 
@@ -179,6 +186,9 @@ impl McpServer {
             payment: None,
             unsupported_option: None,
             http: nanocode_mcp_http::streamable_http::HttpOptions::default(),
+            task_inline_wait: None,
+            event_sink: None,
+            state_store: None,
         }
     }
 
@@ -251,6 +261,24 @@ impl McpServer {
     #[must_use]
     pub fn payment_provider(mut self, provider: Arc<dyn McpPaymentProvider>) -> Self {
         self.payment = Some(provider);
+        self
+    }
+
+    #[must_use]
+    pub const fn task_inline_wait(mut self, wait: Duration) -> Self {
+        self.task_inline_wait = Some(wait);
+        self
+    }
+
+    #[must_use]
+    pub fn event_sink(mut self, sink: Arc<dyn McpEventSink>) -> Self {
+        self.event_sink = Some(sink);
+        self
+    }
+
+    #[must_use]
+    pub fn state_store(mut self, store: Arc<dyn McpStateStore>) -> Self {
+        self.state_store = Some(store);
         self
     }
 

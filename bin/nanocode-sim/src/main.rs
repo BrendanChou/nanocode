@@ -24,9 +24,9 @@ mod controlplane;
 mod cost;
 mod disk;
 mod dispatcher;
+mod dlog;
 #[cfg(target_os = "linux")]
 mod dns;
-mod dlog;
 mod drive;
 mod durable;
 #[cfg(unix)]
@@ -38,8 +38,8 @@ mod factsreads;
 mod faults;
 mod flips;
 mod formats;
-mod gatetable;
 mod gatelog_sim;
+mod gatetable;
 mod gatetools;
 mod gcunwind;
 mod gitremote;
@@ -64,6 +64,7 @@ mod log_query;
 mod longthread;
 mod machines;
 mod maxtokens;
+mod mcp_events;
 mod memory;
 mod migrated;
 mod model;
@@ -160,6 +161,7 @@ use crate::{
     controlplane::{ControlplaneMutation, ControlplaneStats},
     cost::{CostMutation, CostStats},
     dispatcher::{DispatcherMutation, DispatcherStats},
+    dlog::{LiveSeqs, Protections},
     durable::{DurableMutation, DurableStats},
     facts::FactsMutation,
     flips::{FlipsMutation, FlipsStats},
@@ -182,12 +184,12 @@ use crate::{
     live::{LiveMutation, LiveStats},
     log_query::{LogQueryMutation, LogQueryStats},
     longthread::{LongThreadMutation, LongThreadStats},
+    mcp_events::{McpEventsSimMutation, McpEventsStats},
     memory::{MemoryMutation, MemoryStats},
     migrated::{MigratedMutation, MigratedStats},
     model::Stats,
     mpp::{MppMutation, MppStats},
     nestedmeta::{NestedMetaMutation, NestedMetaStats},
-    dlog::{LiveSeqs, Protections},
     onelogfacts::{OneLogFactsMutation, OneLogFactsStats},
     partitions::{PartitionsMutation, PartitionsStats},
     pgpool::{PgPoolMutation, PgPoolStats},
@@ -295,6 +297,7 @@ enum Scenario {
     Admission,
     Formats,
     Memory,
+    McpEvents,
 }
 
 struct Args {
@@ -338,6 +341,7 @@ struct Args {
     plog: PlogMutation,
     secrets: SecretsMutation,
     wakes: WakesMutation,
+    mcp_events: McpEventsSimMutation,
     imports: ImportsMutation,
     facts: FactsMutation,
     backend_facts: BackendFactsMutation,
@@ -395,7 +399,7 @@ type Caught = BTreeMap<Invariant, (u64, u64, (u64, u64))>;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario store|agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|executor|dns|board|board_shards|controlplane|cost|plog|secrets|wakes|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|held_await|holds|slog|append|spawn_burst|one_log_facts|migrated|kv_lease|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory] [--ops N] [--twice] [--seed-lines] [--jobs N] [--mutation {}] [--records content|slots] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy reference|turnlog|gatelog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|kv|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
+        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario store|agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|executor|dns|board|board_shards|controlplane|cost|plog|secrets|wakes|mcp_events|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|held_await|holds|slog|append|spawn_burst|one_log_facts|migrated|kv_lease|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory] [--ops N] [--twice] [--seed-lines] [--jobs N] [--mutation {}] [--records content|slots] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy reference|turnlog|gatelog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|kv|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
        websocket: [--mutation {}]
        http_server: [--mutation {}]
        alloc: [--mutation overstate_size|forget_free|scribble]
@@ -418,6 +422,7 @@ fn usage() -> ExitCode {
        plog: [--mutation {}]
        secrets: [--mutation {}]
        wakes: [--mutation {}]
+       mcp_events: [--mutation {}]
        imports: [--mutation {}]
        facts: [--mutation {}]
        backend_facts: [--mutation {}]
@@ -480,6 +485,7 @@ fn usage() -> ExitCode {
         plog::names(),
         secrets::names(),
         wakes::names(),
+        mcp_events::names(),
         imports::names(),
         facts::names(),
         backendfacts::names(),
@@ -591,6 +597,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut plog = PlogMutation::None;
     let mut secrets = SecretsMutation::None;
     let mut wakes = WakesMutation::None;
+    let mut mcp_events = McpEventsSimMutation::None;
     let mut imports = ImportsMutation::None;
     let mut facts = FactsMutation::None;
     let mut backend_facts = BackendFactsMutation::None;
@@ -743,6 +750,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "plog" => Scenario::Plog,
                     "secrets" => Scenario::Secrets,
                     "wakes" => Scenario::Wakes,
+                    "mcp_events" => Scenario::McpEvents,
                     "imports" => Scenario::Imports,
                     "facts" => Scenario::Facts,
                     "backend_facts" => Scenario::BackendFacts,
@@ -851,6 +859,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         (Scenario::Plog, Some(name)) => plog = PlogMutation::parse(name)?,
         (Scenario::Secrets, Some(name)) => secrets = SecretsMutation::parse(name)?,
         (Scenario::Wakes, Some(name)) => wakes = WakesMutation::parse(name)?,
+        (Scenario::McpEvents, Some(name)) => mcp_events = McpEventsSimMutation::parse(name)?,
         (Scenario::Imports, Some(name)) => imports = ImportsMutation::parse(name)?,
         (Scenario::Facts, Some(name)) => facts = FactsMutation::parse(name)?,
         (Scenario::BackendFacts, Some(name)) => {
@@ -968,6 +977,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         plog,
         secrets,
         wakes,
+        mcp_events,
         imports,
         facts,
         backend_facts,
@@ -1121,6 +1131,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::Wakes {
         return wakes::replay(seed, args.wakes);
+    }
+    if args.scenario == Scenario::McpEvents {
+        return mcp_events::replay(seed, args.mcp_events);
     }
     if args.scenario == Scenario::Imports {
         return imports::replay(seed, args.imports);
@@ -1589,6 +1602,7 @@ fn mutations() -> ExitCode {
     add("plog", plog::names());
     add("secrets", secrets::names());
     add("wakes", wakes::names());
+    add("mcp_events", mcp_events::names());
     add("imports", imports::names());
     add("facts", facts::names());
     add("backend_facts", backendfacts::names());
@@ -1695,6 +1709,7 @@ struct Totals {
     plog_totals: PlogStats,
     secrets_totals: SecretsStats,
     wakes_totals: WakesStats,
+    mcp_events_totals: McpEventsStats,
     imports_totals: ImportsStats,
     shards_totals: ShardsStats,
     hand_router_totals: HandRouterStats,
@@ -1773,6 +1788,7 @@ impl Totals {
         self.plog_totals.add(&other.plog_totals);
         self.secrets_totals.add(&other.secrets_totals);
         self.wakes_totals.add(&other.wakes_totals);
+        self.mcp_events_totals.add(&other.mcp_events_totals);
         self.imports_totals.add(&other.imports_totals);
         self.shards_totals.add(&other.shards_totals);
         self.hand_router_totals.add(&other.hand_router_totals);
@@ -2012,6 +2028,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.wakes_totals,
+        ),
+        Scenario::McpEvents => mcp_events::judge(
+            seed,
+            args.mcp_events,
+            args.twice,
+            args.options.verbose,
+            &mut totals.mcp_events_totals,
         ),
         Scenario::Facts => facts::judge(seed, args.facts, args.twice, args.options.verbose),
         Scenario::BackendFacts => backendfacts::judge(seed, args.backend_facts, args.twice),
@@ -2491,6 +2514,7 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::Plog && args.plog != PlogMutation::None)
         || (args.scenario == Scenario::Secrets && args.secrets != SecretsMutation::None)
         || (args.scenario == Scenario::Wakes && args.wakes != WakesMutation::None)
+        || (args.scenario == Scenario::McpEvents && args.mcp_events != McpEventsSimMutation::None)
         || (args.scenario == Scenario::Imports && args.imports != ImportsMutation::None)
         || (args.scenario == Scenario::Facts && args.facts != FactsMutation::None)
         || (args.scenario == Scenario::BackendFacts
@@ -2620,6 +2644,7 @@ fn main() -> ExitCode {
         plog_totals,
         secrets_totals,
         wakes_totals,
+        mcp_events_totals,
         imports_totals,
         shards_totals,
         hand_router_totals,
@@ -2831,6 +2856,16 @@ fn main() -> ExitCode {
             args.twice,
             args.wakes,
             &wakes_totals,
+        );
+    }
+    if args.scenario == Scenario::McpEvents {
+        return mcp_events::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.mcp_events,
+            &mcp_events_totals,
         );
     }
     if args.scenario == Scenario::Facts {

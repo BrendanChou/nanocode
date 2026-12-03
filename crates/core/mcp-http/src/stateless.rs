@@ -1,4 +1,9 @@
-use std::{fmt, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fmt,
+    sync::Arc,
+    time::Duration,
+};
 
 use nanocode_http::layer::Sender;
 use nanocode_http::types::{
@@ -7,16 +12,24 @@ use nanocode_http::types::{
 };
 use nanocode_mcp::{
     Implementation, Message, RequestId, RpcError,
+    events::{
+        ListEventsResult, PollEventsParams, PollEventsResult, StreamEventsParams,
+        SubscribeEventsParams, SubscribeEventsResult, UnsubscribeEventsParams,
+    },
     protocol::{
-        CLIENT_CAPABILITIES_META_KEY, CLIENT_INFO_META_KEY, INITIALIZE, InitializeParams,
-        JsonObject, PROMPTS_GET, PROTOCOL_VERSION_META_KEY, RESOURCES_READ, SERVER_DISCOVER,
-        STATELESS_PROTOCOL_VERSION, STATELESS_SUPPORTED_PROTOCOL_VERSIONS, TOOLS_CALL,
-        UNSUPPORTED_PROTOCOL_VERSION,
+        CLIENT_CAPABILITIES_META_KEY, CLIENT_INFO_META_KEY, CallToolParams, EVENTS_LIST,
+        EVENTS_POLL, EVENTS_STREAM, EVENTS_SUBSCRIBE, EVENTS_UNSUBSCRIBE, INITIALIZE,
+        InitializeParams, JsonObject, PROMPTS_GET, PROTOCOL_VERSION_META_KEY, RESOURCES_READ,
+        SERVER_DISCOVER, STATELESS_PROTOCOL_VERSION, STATELESS_SUPPORTED_PROTOCOL_VERSIONS,
+        SUBSCRIPTIONS_LISTEN, SubscriptionsListenParams, TASKS_CANCEL, TASKS_GET, TASKS_UPDATE,
+        TOOLS_CALL, UNSUPPORTED_PROTOCOL_VERSION,
     },
     sse,
+    tasks::{CallToolOutcome, CancelTaskParams, DetailedTask, GetTaskParams, UpdateTaskParams},
 };
 use nanocode_platform::timeout;
 use nanocode_sync::AtomMap;
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use crate::streamable_http::{
@@ -174,6 +187,204 @@ impl Stateless {
         read(endpoint, answer)
     }
 
+    pub async fn stream(
+        &self,
+        endpoint: &str,
+        method: &str,
+        params: JsonObject,
+        headers: &HeaderMap,
+    ) -> Result<StatelessStream, StatelessError> {
+        let mut params = self.with_meta(params);
+        let version = match self.versions.get(endpoint) {
+            Some(version) => version,
+            None => self.negotiate(endpoint, headers).await?.0,
+        };
+        let mut sent = version;
+        let mut reply = self
+            .post_reply(endpoint, method, &mut params, Some(version), headers)
+            .await?;
+        if reply.status == StatusCode::BAD_REQUEST {
+            let answer = self.answer(endpoint, reply).await?;
+            if let Some(spoken) = refusal(&answer).and_then(|supported| newer(&supported, version))
+            {
+                self.keep(endpoint, spoken);
+                sent = spoken;
+                reply = self
+                    .post_reply(endpoint, method, &mut params, Some(spoken), headers)
+                    .await?;
+            } else {
+                self.versions.remove_if(endpoint, |kept| *kept == sent);
+                return Err(read(endpoint, answer).err().unwrap_or_else(|| {
+                    StatelessError::Status {
+                        endpoint: endpoint.to_owned(),
+                        status: StatusCode::BAD_REQUEST.as_u16(),
+                    }
+                }));
+            }
+        }
+        if reply.status == StatusCode::BAD_REQUEST {
+            self.versions.remove_if(endpoint, |kept| *kept == sent);
+        }
+        let event_stream = is_mime(content_type(&reply).as_deref(), EVENT_STREAM_MIME_TYPE);
+        if !reply.status.is_success() || !event_stream {
+            let answer = self.answer(endpoint, reply).await?;
+            let value = read(endpoint, answer)?;
+            return Ok(StatelessStream::finished(
+                endpoint.to_owned(),
+                Message::Response {
+                    id: RequestId::Number(REQUEST_ID),
+                    result: value,
+                },
+            ));
+        }
+        Ok(StatelessStream::open(
+            endpoint.to_owned(),
+            reply,
+            self.options.max_response_bytes,
+        ))
+    }
+
+    pub async fn call_tool_outcome(
+        &self,
+        endpoint: &str,
+        params: &CallToolParams,
+        headers: &HeaderMap,
+    ) -> Result<CallToolOutcome, StatelessError> {
+        let object = to_object(TOOLS_CALL, params)?;
+        let value = self.request(endpoint, TOOLS_CALL, object, headers).await?;
+        CallToolOutcome::from_value(value).map_err(|error| {
+            StatelessError::Unanswered(format!(
+                "{endpoint}'s tools/call answer is unreadable: {error}"
+            ))
+        })
+    }
+
+    pub async fn get_task(
+        &self,
+        endpoint: &str,
+        task_id: &str,
+        headers: &HeaderMap,
+    ) -> Result<DetailedTask, StatelessError> {
+        let params = GetTaskParams {
+            task_id: task_id.to_owned(),
+        };
+        self.request_typed(endpoint, TASKS_GET, &params, headers)
+            .await
+    }
+
+    pub async fn update_task(
+        &self,
+        endpoint: &str,
+        params: &UpdateTaskParams,
+        headers: &HeaderMap,
+    ) -> Result<(), StatelessError> {
+        let object = to_object(TASKS_UPDATE, params)?;
+        let _ = self
+            .request(endpoint, TASKS_UPDATE, object, headers)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn cancel_task(
+        &self,
+        endpoint: &str,
+        task_id: &str,
+        headers: &HeaderMap,
+    ) -> Result<(), StatelessError> {
+        let params = CancelTaskParams {
+            task_id: task_id.to_owned(),
+        };
+        let object = to_object(TASKS_CANCEL, &params)?;
+        let _ = self
+            .request(endpoint, TASKS_CANCEL, object, headers)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_events(
+        &self,
+        endpoint: &str,
+        cursor: Option<String>,
+        headers: &HeaderMap,
+    ) -> Result<ListEventsResult, StatelessError> {
+        let mut params = JsonObject::new();
+        if let Some(cursor) = cursor {
+            params.insert("cursor".to_owned(), Value::String(cursor));
+        }
+        let value = self.request(endpoint, EVENTS_LIST, params, headers).await?;
+        from_value(endpoint, EVENTS_LIST, value)
+    }
+
+    pub async fn poll_events(
+        &self,
+        endpoint: &str,
+        params: &PollEventsParams,
+        headers: &HeaderMap,
+    ) -> Result<PollEventsResult, StatelessError> {
+        self.request_typed(endpoint, EVENTS_POLL, params, headers)
+            .await
+    }
+
+    pub async fn stream_events(
+        &self,
+        endpoint: &str,
+        params: &StreamEventsParams,
+        headers: &HeaderMap,
+    ) -> Result<StatelessStream, StatelessError> {
+        let object = to_object(EVENTS_STREAM, params)?;
+        self.stream(endpoint, EVENTS_STREAM, object, headers).await
+    }
+
+    pub async fn subscribe_events(
+        &self,
+        endpoint: &str,
+        params: &SubscribeEventsParams,
+        headers: &HeaderMap,
+    ) -> Result<SubscribeEventsResult, StatelessError> {
+        self.request_typed(endpoint, EVENTS_SUBSCRIBE, params, headers)
+            .await
+    }
+
+    pub async fn unsubscribe_events(
+        &self,
+        endpoint: &str,
+        params: &UnsubscribeEventsParams,
+        headers: &HeaderMap,
+    ) -> Result<(), StatelessError> {
+        let object = to_object(EVENTS_UNSUBSCRIBE, params)?;
+        let _ = self
+            .request(endpoint, EVENTS_UNSUBSCRIBE, object, headers)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn listen_subscriptions(
+        &self,
+        endpoint: &str,
+        params: &SubscriptionsListenParams,
+        headers: &HeaderMap,
+    ) -> Result<StatelessStream, StatelessError> {
+        let object = to_object(SUBSCRIPTIONS_LISTEN, params)?;
+        self.stream(endpoint, SUBSCRIPTIONS_LISTEN, object, headers)
+            .await
+    }
+
+    async fn request_typed<P, R>(
+        &self,
+        endpoint: &str,
+        method: &str,
+        params: &P,
+        headers: &HeaderMap,
+    ) -> Result<R, StatelessError>
+    where
+        P: Serialize + ?Sized,
+        R: DeserializeOwned,
+    {
+        let object = to_object(method, params)?;
+        let value = self.request(endpoint, method, object, headers).await?;
+        from_value(endpoint, method, value)
+    }
+
     async fn discover(
         &self,
         endpoint: &str,
@@ -288,6 +499,51 @@ impl Stateless {
         version: Option<&'static str>,
         headers: &HeaderMap,
     ) -> Result<Answer, StatelessError> {
+        let exchange = async {
+            let reply = self
+                .send_post(endpoint, method, params, version, headers)
+                .await?;
+            self.answer(endpoint, reply).await
+        };
+        timeout(self.options.request_timeout, exchange)
+            .await
+            .map_err(|_| {
+                StatelessError::Unanswered(format!(
+                    "{endpoint} didn't answer within {:?}",
+                    self.options.request_timeout
+                ))
+            })?
+    }
+
+    async fn post_reply(
+        &self,
+        endpoint: &str,
+        method: &str,
+        params: &mut JsonObject,
+        version: Option<&'static str>,
+        headers: &HeaderMap,
+    ) -> Result<Reply, StatelessError> {
+        timeout(
+            self.options.request_timeout,
+            self.send_post(endpoint, method, params, version, headers),
+        )
+        .await
+        .map_err(|_| {
+            StatelessError::Unanswered(format!(
+                "{endpoint} didn't answer within {:?}",
+                self.options.request_timeout
+            ))
+        })?
+    }
+
+    async fn send_post(
+        &self,
+        endpoint: &str,
+        method: &str,
+        params: &mut JsonObject,
+        version: Option<&'static str>,
+        headers: &HeaderMap,
+    ) -> Result<Reply, StatelessError> {
         if let Some(Value::Object(meta)) = params.get_mut("_meta") {
             match version.filter(|version| stateless(version)) {
                 Some(version) => {
@@ -306,28 +562,16 @@ impl Stateless {
         }
         .to_vec()
         .map_err(|error| StatelessError::Unsent(format!("encoding {method}: {error}")))?;
-        let exchange = async {
-            let reply = self
-                .client
-                .send(&Method::POST, endpoint, headers, &body)
-                .await
-                .map_err(|error| {
-                    if error.is_unsent() {
-                        StatelessError::Unsent(format!("reaching {endpoint}: {error}"))
-                    } else {
-                        StatelessError::Unanswered(format!("{endpoint} didn't answer: {error}"))
-                    }
-                })?;
-            self.answer(endpoint, reply).await
-        };
-        timeout(self.options.request_timeout, exchange)
+        self.client
+            .send(&Method::POST, endpoint, headers, &body)
             .await
-            .map_err(|_| {
-                StatelessError::Unanswered(format!(
-                    "{endpoint} didn't answer within {:?}",
-                    self.options.request_timeout
-                ))
-            })?
+            .map_err(|error| {
+                if error.is_unsent() {
+                    StatelessError::Unsent(format!("reaching {endpoint}: {error}"))
+                } else {
+                    StatelessError::Unanswered(format!("{endpoint} didn't answer: {error}"))
+                }
+            })
     }
 
     async fn answer(&self, endpoint: &str, reply: Reply) -> Result<Answer, StatelessError> {
@@ -375,14 +619,172 @@ fn newer(supported: &[String], refused: &str) -> Option<&'static str> {
 
 fn call_name<'a>(method: &str, params: &'a JsonObject) -> Option<&'a str> {
     let key = match method {
-        TOOLS_CALL | PROMPTS_GET => "name",
+        TOOLS_CALL | PROMPTS_GET | EVENTS_POLL | EVENTS_STREAM | EVENTS_SUBSCRIBE
+        | EVENTS_UNSUBSCRIBE => "name",
         RESOURCES_READ => "uri",
+        TASKS_GET | TASKS_UPDATE | TASKS_CANCEL => "taskId",
         _ => return None,
     };
     params
         .get(key)
         .and_then(Value::as_str)
         .filter(|name| name.bytes().all(|byte| HEADER_NAME_BYTES.contains(&byte)))
+}
+
+pub fn add_param_headers(
+    headers: &mut HeaderMap,
+    mapping: &BTreeMap<String, String>,
+    arguments: &JsonObject,
+) -> Result<(), StatelessError> {
+    for (property, header_name) in mapping {
+        let Some(value) = arguments.get(property) else {
+            continue;
+        };
+        let encoded = match value {
+            Value::Null => continue,
+            Value::String(text) => text.clone(),
+            Value::Bool(flag) => flag.to_string(),
+            Value::Number(number) => number.to_string(),
+            other => other.to_string(),
+        };
+        let name = HeaderName::from_bytes(header_name.as_bytes())
+            .map_err(|error| StatelessError::Unsent(format!("invalid param header: {error}")))?;
+        let value = HeaderValue::from_str(&encoded).map_err(|error| {
+            StatelessError::Unsent(format!("invalid param header value: {error}"))
+        })?;
+        headers.insert(name, value);
+    }
+    Ok(())
+}
+
+pub struct StatelessStream {
+    endpoint: String,
+    reply: Option<Reply>,
+    parser: sse::Parser,
+    queued: VecDeque<Message>,
+}
+
+impl StatelessStream {
+    const fn open(endpoint: String, reply: Reply, max_event_bytes: usize) -> Self {
+        Self {
+            endpoint,
+            reply: Some(reply),
+            parser: sse::Parser::new(max_event_bytes),
+            queued: VecDeque::new(),
+        }
+    }
+
+    fn finished(endpoint: String, message: Message) -> Self {
+        let mut queued = VecDeque::with_capacity(1);
+        queued.push_back(message);
+        Self {
+            endpoint,
+            reply: None,
+            parser: sse::Parser::new(1),
+            queued,
+        }
+    }
+
+    pub async fn next_message(
+        &mut self,
+        idle_timeout: Option<Duration>,
+    ) -> Result<Option<Message>, StatelessError> {
+        loop {
+            if let Some(message) = self.queued.pop_front() {
+                return Ok(Some(message));
+            }
+            let Some(reply) = self.reply.as_mut() else {
+                return Ok(None);
+            };
+            let chunk = match idle_timeout {
+                Some(limit) => timeout(limit, reply.chunk())
+                    .await
+                    .map_err(|_| {
+                        StatelessError::Unanswered(format!(
+                            "{}'s event stream was idle for {:?}",
+                            self.endpoint, limit
+                        ))
+                    })?
+                    .map_err(|error| {
+                        StatelessError::Unanswered(format!(
+                            "{}'s event stream broke off: {error}",
+                            self.endpoint
+                        ))
+                    })?,
+                None => reply.chunk().await.map_err(|error| {
+                    StatelessError::Unanswered(format!(
+                        "{}'s event stream broke off: {error}",
+                        self.endpoint
+                    ))
+                })?,
+            };
+            let mut events = Vec::new();
+            match chunk {
+                Some(bytes) => {
+                    self.parser.feed(&bytes, &mut events).map_err(|error| {
+                        StatelessError::Unanswered(format!(
+                            "{}'s SSE event failed: {error}",
+                            self.endpoint
+                        ))
+                    })?;
+                }
+                None => {
+                    self.reply = None;
+                    self.parser.finish(&mut events).map_err(|error| {
+                        StatelessError::Unanswered(format!(
+                            "{}'s SSE event failed: {error}",
+                            self.endpoint
+                        ))
+                    })?;
+                }
+            }
+            for event in events {
+                if !event.is_message() {
+                    continue;
+                }
+                let Some(data) = event.data.filter(|data| !data.trim().is_empty()) else {
+                    continue;
+                };
+                let message = Message::from_slice(data.as_bytes()).map_err(|error| {
+                    StatelessError::Unanswered(format!(
+                        "{}'s SSE frame is unreadable: {error}",
+                        self.endpoint
+                    ))
+                })?;
+                self.queued.push_back(message);
+            }
+            if self.reply.is_none() && self.queued.is_empty() {
+                return Ok(None);
+            }
+        }
+    }
+}
+
+fn to_object<P: Serialize + ?Sized>(
+    method: &str,
+    params: &P,
+) -> Result<JsonObject, StatelessError> {
+    match serde_json::to_value(params) {
+        Ok(Value::Object(object)) => Ok(object),
+        Ok(_) => Err(StatelessError::Unsent(format!(
+            "encoding {method}: params must serialize to a JSON object"
+        ))),
+        Err(error) => Err(StatelessError::Unsent(format!(
+            "encoding {method}: {error}"
+        ))),
+    }
+}
+
+fn from_value<R: DeserializeOwned>(
+    endpoint: &str,
+    method: &str,
+    value: Value,
+) -> Result<R, StatelessError> {
+    serde_json::from_value(value).map_err(|error| {
+        StatelessError::Unanswered(format!(
+            "{endpoint}'s {method} answer is unreadable: {error}"
+        ))
+    })
 }
 
 fn request_headers(
