@@ -981,6 +981,7 @@ default_table='
 1 canary_thread_scope_kept_tools_stay_static canary:16:1:2 --scenario thread_scope --mutation kept_tools_stay_static
 1 canary_thread_scope_turn_rereads_session canary:16:1:2 --scenario thread_scope --mutation turn_rereads_session
 1 canary_thread_scope_stored_key_reads_old_sections canary:16:1:2 --scenario thread_scope --mutation stored_key_reads_old_sections
+1 canary_thread_scope_warm_owner_writes_delta canary:16:1:2 --scenario thread_scope --mutation warm_owner_writes_delta
 1 canary_thread_scope_segment_ends_ignored canary:16:1:2 --scenario thread_scope --mutation segment_ends_ignored
 1 canary_thread_scope_open_per_request canary:16:1:2 --scenario thread_scope --mutation open_per_request
 1 canary_thread_scope_probe_scans_history canary:16:1:2 --scenario thread_scope --mutation probe_scans_history

@@ -235,7 +235,12 @@ async fn cell_turn(
     }
 }
 
-async fn written(host: &Host, rng: &mut Rng, shape: Shape, wire: &Arc<Wire>) -> Result<(), String> {
+async fn written(
+    host: &Host,
+    rng: &mut Rng,
+    shape: Shape,
+    wire: &Arc<Wire>,
+) -> Result<usize, String> {
     let log = opened(host, shape).await?;
     let runtime = runtime(wire, session_store(&log)?, journals(&log).await?).await?;
     let agent = memory::claude_spawn(&runtime, true).await?;
@@ -248,7 +253,8 @@ async fn written(host: &Host, rng: &mut Rng, shape: Shape, wire: &Arc<Wire>) -> 
     store
         .flush()
         .await
-        .map_err(|error| format!("the log does not flush: {error}"))
+        .map_err(|error| format!("the log does not flush: {error}"))?;
+    Ok(log.read(nanocode_turnlog::sim::owner_sections_max).await)
 }
 
 pub(super) struct Idle {
@@ -279,7 +285,13 @@ pub(super) async fn reopen_idle(seed: u64, shape: Shape) -> Result<(Reopen, u64,
         round: AtomicU64::new(0),
         calls: AtomicU64::new(0),
     });
-    written(&host, &mut rng, shape, &wire).await?;
+    let sections = written(&host, &mut rng, shape, &wire).await?;
+    if sections > 1 {
+        return Err(format!(
+            "a cell session written warm lists {sections} sections after {} turns, where each warm write snapshots it whole",
+            shape.turns
+        ));
+    }
     let baseline = memory::Heap::count().live;
     let before = host.meter.cost();
     let log = opened(&host, shape).await?;

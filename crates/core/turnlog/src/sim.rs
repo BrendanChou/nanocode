@@ -52,6 +52,7 @@ pub enum Mutation {
     StoredKeySectionsAccumulate,
     StoredKeyReadsOldSections,
     SessionReadsLastSection,
+    WarmOwnerWritesDelta,
     DeclinedTrialWarms,
     CompactionSkipsDrop,
     CompactionDropsRetired,
@@ -208,6 +209,11 @@ pub(crate) fn accumulated() -> bool {
 #[must_use]
 pub fn stored_key_sections_max(fold: &crate::Fold) -> usize {
     fold.stored_key_sections_max()
+}
+
+#[must_use]
+pub fn owner_sections_max(fold: &crate::Fold) -> usize {
+    fold.owner_sections_max()
 }
 
 pub fn release_layouts(released: bool) {

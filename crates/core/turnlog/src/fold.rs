@@ -2873,9 +2873,17 @@ impl Fold {
     }
 
     pub(crate) fn stored_key_sections_max(&self) -> usize {
+        self.sections_max(true)
+    }
+
+    pub(crate) fn owner_sections_max(&self) -> usize {
+        self.sections_max(false)
+    }
+
+    fn sections_max(&self, stored_keys: bool) -> usize {
         self.owners
             .iter()
-            .filter(|(owner, _)| owner.contains('\n'))
+            .filter(|(owner, _)| owner.contains('\n') == stored_keys)
             .filter_map(|(_, state)| match state {
                 Owner::Cold { entry, .. } | Owner::Warm { entry, .. } if !entry.legacy => {
                     Some(entry.sections.len())

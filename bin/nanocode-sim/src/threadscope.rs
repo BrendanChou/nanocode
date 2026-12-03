@@ -99,7 +99,7 @@ const SCOPE_MUTATIONS: [ScopeMutation; 3] = [
     ScopeMutation::AdoptInRequest,
 ];
 
-const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 25] = [
+const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 26] = [
     ("run_keeps_turns", TurnLogMutation::RunKeepsTurns),
     (
         "snapshot_resets_recovery",
@@ -115,6 +115,10 @@ const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 25] = [
     (
         "stored_key_reads_old_sections",
         TurnLogMutation::StoredKeyReadsOldSections,
+    ),
+    (
+        "warm_owner_writes_delta",
+        TurnLogMutation::WarmOwnerWritesDelta,
     ),
     ("segment_ends_ignored", TurnLogMutation::SegmentEndsIgnored),
     ("root_unpaged", TurnLogMutation::RootUnpaged),
