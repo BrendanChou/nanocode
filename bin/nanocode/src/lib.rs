@@ -545,13 +545,11 @@ async fn resumed_session(host: &Host, wanted: &str) -> Result<String> {
         .store
         .as_ref()
         .ok_or("--resume requires durability; remove --ephemeral")?;
-    if let Some(gates) = &host.config.gates {
-        return match gates.holds(wanted).await? {
-            true => Ok(wanted.to_owned()),
-            false => Err(format!("no gate log holds session {wanted:?}").into()),
-        };
-    }
-    if store.resumable(wanted).await?.is_some() {
+    let held = match &host.config.gates {
+        Some(gates) => gates.holds(wanted).await?,
+        None => store.resumable(wanted).await?.is_some(),
+    };
+    if held {
         return Ok(wanted.to_owned());
     }
     let name = wanted.trim().to_lowercase();
