@@ -1,8 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use nanocode_durability_core::{Digest, Fact, FactLog, Intent, StoreError, StoredFact};
-use nanocode_gatelog::{AtRisk, Codec, GateStore, Session, ThinkingRetention};
+use nanocode_durability_core::{
+    Digest, Fact, FactLog, Intent, Sql, StoreError, StoreFuture, StoredFact,
+};
+use nanocode_gatelog::{
+    AtRisk, Codec, GateStore, LegacyMigrator, Session, SqlGates, ThinkingRetention,
+};
+use nanocode_tool_host::effects::EffectClass;
+use nanocode_turnlog::SqlLog;
 use serde_json::value::RawValue;
 
 use crate::extract::Messages;
@@ -87,4 +93,62 @@ pub async fn migrate_facts(
         facts: fact_count,
         gates,
     })
+}
+
+struct MigrationTools;
+
+impl Tools for MigrationTools {
+    fn effect(&self, _tool: &str) -> EffectClass {
+        EffectClass::External
+    }
+}
+
+pub struct PgLegacyMigrator<H: Sql + Send + Sync + ?Sized> {
+    host: Arc<H>,
+}
+
+impl<H: Sql + Send + Sync + ?Sized> PgLegacyMigrator<H> {
+    pub fn new(host: Arc<H>) -> Self {
+        Self { host }
+    }
+}
+
+impl<H: Sql + Send + Sync + ?Sized + 'static> LegacyMigrator for PgLegacyMigrator<H> {
+    fn migrate_turn_log<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            let migrated = SqlLog::check(&*self.host).await?;
+            let log_host: Arc<dyn nanocode_turnlog::LogHost> =
+                Arc::new(SqlLog::new(Arc::clone(&self.host), &migrated));
+            let turn_log = nanocode_turnlog::legacy::open(log_host, session_id).await?;
+            let (facts, digests) = turn_log
+                .facts_from(
+                    0,
+                    (Vec::<(u64, StoredFact)>::new(), Vec::<Digest>::new()),
+                    |(facts, digests), seq, _state, fact| {
+                        facts.push((seq, fact.clone()));
+                        for d in nanocode_durability_core::referenced(std::iter::once(fact)) {
+                            digests.push(d);
+                        }
+                    },
+                )
+                .await?;
+            let blobs = if digests.is_empty() {
+                BTreeMap::new()
+            } else {
+                turn_log
+                    .write(move |writing| {
+                        Box::pin(async move { writing.blobs(&digests).await })
+                    })
+                    .await?
+            };
+            let store: Arc<dyn GateStore + Send + Sync> =
+                Arc::new(SqlGates::log(Arc::clone(&self.host)).await?);
+            let tools: Arc<dyn Tools> = Arc::new(MigrationTools);
+            migrate_facts(facts, blobs, store, session_id, tools).await?;
+            Ok(())
+        })
+    }
 }
