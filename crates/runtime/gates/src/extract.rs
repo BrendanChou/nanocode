@@ -148,40 +148,37 @@ impl Messages {
             .map(|index| index as u64)
     }
 
-    fn native(block: &Value) -> Result<Block, String> {
-        serde_json::to_vec(block)
-            .map(Block::Native)
-            .map_err(|error| error.to_string())
-    }
-
-    fn block(&self, block: &Value) -> Result<Block, String> {
-        let text = |field: &str| block.get(field).and_then(Value::as_str).map(str::to_owned);
-        let plain = block
-            .as_object()
-            .is_some_and(|object| object.len() == TEXT_FIELDS);
-        match block.get(KIND).and_then(Value::as_str) {
-            Some("text") if plain => text("text")
+    fn raw_block(&self, raw: &RawValue) -> Result<Block, String> {
+        let fields: Fields<'_> =
+            serde_json::from_str(raw.get()).map_err(|error| error.to_string())?;
+        match field_str(&fields, KIND).as_deref() {
+            Some("text") if fields.0.len() == TEXT_FIELDS => field_str(&fields, "text")
                 .map(Block::Text)
                 .ok_or_else(|| "a text block has no text".to_owned()),
             Some("tool_use") => {
-                match (text("id"), text("name").and_then(|name| self.tool(&name))) {
-                    (Some(id), Some(tool)) => Ok(Block::ToolUse {
-                        id,
-                        tool,
-                        input: serde_json::to_vec(block.get("input").unwrap_or(&Value::Null))
-                            .map_err(|error| error.to_string())?,
-                    }),
-                    _ => Self::native(block),
+                let id = field_str(&fields, "id");
+                let tool = field_str(&fields, "name").and_then(|name| self.tool(&name));
+                match (id, tool) {
+                    (Some(id), Some(tool)) => {
+                        let input = field_raw(&fields, "input").map_or_else(
+                            || b"null".to_vec(),
+                            |r| r.get().as_bytes().to_vec(),
+                        );
+                        Ok(Block::ToolUse { id, tool, input })
+                    }
+                    _ => Ok(Block::Native(raw.get().as_bytes().to_vec())),
                 }
             }
             Some("thinking") => Ok(Block::Thinking {
-                text: text("thinking").unwrap_or_default(),
-                signature: text("signature").unwrap_or_default().into_bytes(),
+                text: field_str(&fields, "thinking").unwrap_or_default(),
+                signature: field_str(&fields, "signature")
+                    .unwrap_or_default()
+                    .into_bytes(),
             }),
             Some("redacted_thinking") => Ok(Block::Redacted(
-                text("data").unwrap_or_default().into_bytes(),
+                field_str(&fields, "data").unwrap_or_default().into_bytes(),
             )),
-            _ => Self::native(block),
+            _ => Ok(Block::Native(raw.get().as_bytes().to_vec())),
         }
     }
 }
@@ -243,6 +240,64 @@ impl<'de> Deserialize<'de> for Fields<'de> {
             }
         }
         deserializer.deserialize_map(Visit)
+    }
+}
+
+fn field_str(fields: &Fields<'_>, name: &str) -> Option<String> {
+    fields
+        .0
+        .iter()
+        .find(|(k, _)| k == name)
+        .and_then(|(_, v)| serde_json::from_str(v.get()).ok())
+}
+
+fn field_raw<'a>(fields: &'a Fields<'a>, name: &str) -> Option<&'a RawValue> {
+    fields
+        .0
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| *v)
+}
+
+fn usage_tokens(raw: Option<&RawValue>) -> (u64, u64) {
+    let Some(raw) = raw else {
+        return (0, 0);
+    };
+    let Ok(fields) = serde_json::from_str::<Fields<'_>>(raw.get()) else {
+        return (0, 0);
+    };
+    let field = |name: &str| -> u64 {
+        fields
+            .0
+            .iter()
+            .find(|(k, _)| k == name)
+            .and_then(|(_, v)| serde_json::from_str(v.get()).ok())
+            .unwrap_or_default()
+    };
+    let cost = field(OUTPUT_TOKENS);
+    let context = CONTEXT_TOKENS
+        .iter()
+        .map(|name| field(name))
+        .fold(0_u64, u64::saturating_add);
+    (cost, context)
+}
+
+struct Envelope<'a> {
+    fields: &'a [(String, &'a RawValue)],
+    context: u64,
+}
+
+impl Serialize for Envelope<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let count = self.fields.len() + usize::from(self.context > 0);
+        let mut map = serializer.serialize_map(Some(count))?;
+        for (name, value) in self.fields {
+            map.serialize_entry(name, value)?;
+        }
+        if self.context > 0 {
+            map.serialize_entry(USAGE, &json!({ INPUT_TOKENS: self.context }))?;
+        }
+        map.end()
     }
 }
 
@@ -361,33 +416,33 @@ impl Serialize for RenderedBlock<'_> {
 
 impl Extract for Messages {
     fn blocks(&self, response: &RawValue) -> Result<Extracted, String> {
-        let Value::Object(mut envelope) =
-            serde_json::from_str(response.get()).map_err(|error| error.to_string())?
-        else {
-            return Err("a model response is not an object".to_owned());
-        };
-        let Some(Value::Array(content)) = envelope.remove(CONTENT) else {
-            return Err("a model response has no content array".to_owned());
-        };
-        let usage = envelope.remove(USAGE);
-        let field = |name: &str| {
-            usage
-                .as_ref()
-                .and_then(|usage| usage.get(name).and_then(Value::as_u64))
-                .unwrap_or_default()
-        };
-        let cost = field(OUTPUT_TOKENS);
-        let context = CONTEXT_TOKENS
-            .iter()
-            .map(|name| field(name))
-            .fold(0_u64, u64::saturating_add);
-        if context > 0 {
-            envelope.insert(USAGE.to_owned(), json!({INPUT_TOKENS: context}));
+        let envelope: Fields<'_> =
+            serde_json::from_str(response.get()).map_err(|error| error.to_string())?;
+        let mut content_raw: Option<&RawValue> = None;
+        let mut usage_raw: Option<&RawValue> = None;
+        let mut rest: Vec<(String, &RawValue)> = Vec::new();
+        for (name, value) in envelope.0 {
+            match name.as_ref() {
+                CONTENT => content_raw = Some(value),
+                USAGE => usage_raw = Some(value),
+                _ => rest.push((name.into_owned(), value)),
+            }
         }
-        let mut blocks = Vec::with_capacity(content.len() + 1);
-        blocks.push(Self::native(&Value::Object(envelope))?);
-        for block in &content {
-            blocks.push(self.block(block)?);
+        let content_raw =
+            content_raw.ok_or_else(|| "a model response has no content array".to_owned())?;
+        let (cost, context) = usage_tokens(usage_raw);
+        let content_blocks: Vec<&RawValue> =
+            serde_json::from_str(content_raw.get()).map_err(|error| error.to_string())?;
+        let mut blocks = Vec::with_capacity(content_blocks.len() + 1);
+        blocks.push(Block::Native(
+            serde_json::to_vec(&Envelope {
+                fields: &rest,
+                context,
+            })
+            .map_err(|error| error.to_string())?,
+        ));
+        for raw_block in content_blocks {
+            blocks.push(self.raw_block(raw_block)?);
         }
         Ok(Extracted {
             blocks,
