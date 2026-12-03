@@ -1490,7 +1490,7 @@ impl State {
         #[derive(Serialize)]
         struct Call<'a> {
             id: &'a str,
-            input: &'a Value,
+            input: &'a crate::RawInput,
             name: &'a str,
         }
         #[derive(Serialize)]
@@ -1508,6 +1508,7 @@ impl State {
                 recorded: shared,
             },
         ) = call;
+        let input_value = input.to_value();
         let (writes, timing) = journal;
         let index = cursor.index;
         let step = format!("tool-{index}-{id}");
@@ -1586,12 +1587,12 @@ impl State {
             .and_then(|_| {
                 cursor.template.tools.iter().find_map(|tool| match tool {
                     ClaudeToolSpec::Client(tool) if tool.name == name => Some(
-                        crate::tools::input::validate(name, tool.input_schema.as_value(), &input),
+                        crate::tools::input::validate(name, tool.input_schema.as_value(), &input_value),
                     ),
                     _ => None,
                 })
             });
-        let unparsed = input
+        let unparsed = input_value
             .as_object()
             .filter(|input| input.len() == 1)
             .and_then(|input| input.get("__unparsedToolInput"))
@@ -1606,10 +1607,10 @@ impl State {
             });
         // A coerced input no longer matches the recorded bytes, so only an uncoerced one shares them.
         let (called, invalid) = match checked {
-            _ if recovered.is_some() => ((input, shared), None),
+            _ if recovered.is_some() => ((input_value, shared), None),
             Some(Ok(Some(coerced))) => ((coerced, None), None),
-            Some(Err(error)) => ((input, shared), Some(error)),
-            Some(Ok(None)) | None => ((input, shared), None),
+            Some(Err(error)) => ((input_value, shared), Some(error)),
+            Some(Ok(None)) | None => ((input_value, shared), None),
         };
         let mut emit_unknown = interrupted;
         let result = if let Some((reply, handler)) = recovered {

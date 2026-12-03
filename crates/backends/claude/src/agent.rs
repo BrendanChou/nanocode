@@ -1,7 +1,7 @@
 use crate::{
     ClaudeClient, ClaudeError, ClaudeToolSpec, ContentBlock, ContentDelta, CreateReason, Message,
-    MessageAccumulator, MessagesRequest, Role, ServerToolDefinition, StopReason, StreamEvent,
-    ThreadMode, ThreadRecovery, ThreadTurn, ToolDefinition, ToolResultContent, Usage,
+    MessageAccumulator, MessagesRequest, RawInput, Role, ServerToolDefinition, StopReason,
+    StreamEvent, ThreadMode, ThreadRecovery, ThreadTurn, ToolDefinition, ToolResultContent, Usage,
     collect_stream,
 };
 use nanocode_agent_core::{
@@ -7545,13 +7545,17 @@ fn upstream_tool_defaults(content: &mut [ContentBlock]) {
     for block in content {
         if let ContentBlock::ToolUse { name, input, .. } = block
             && name == "Edit"
-            && let Value::Object(fields) = input
-            && !fields.contains_key("replace_all")
         {
-            let mut filled = serde_json::Map::new();
-            filled.insert("replace_all".to_owned(), Value::Bool(false));
-            filled.extend(std::mem::take(fields));
-            *fields = filled;
+            let mut value = input.to_value();
+            if let Value::Object(fields) = &mut value
+                && !fields.contains_key("replace_all")
+            {
+                let mut filled = serde_json::Map::new();
+                filled.insert("replace_all".to_owned(), Value::Bool(false));
+                filled.extend(std::mem::take(fields));
+                *fields = filled;
+                *input = RawInput::from_value(&value);
+            }
         }
     }
 }

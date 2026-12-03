@@ -6,7 +6,6 @@ use memchr::memmem::Finder;
 use nanocode_durability::EncodedPayload;
 use nanocode_sync::SwapOption;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::Value;
 use std::{
     collections::HashSet,
     ops::{Deref, DerefMut},
@@ -1158,7 +1157,7 @@ impl HistoryMessage {
 /// A tool call's input: its value, and its bytes within the response record when the response
 /// has one, which its event and handler share instead of a second encoding.
 pub(super) struct ToolInput {
-    pub(super) value: Value,
+    pub(super) value: crate::RawInput,
     pub(super) recorded: Option<nanocode_sync::SharedStr>,
 }
 
@@ -1211,7 +1210,7 @@ pub(super) fn restore_inputs(
     });
     for (index, (input, recorded)) in uses.zip(recorded).enumerate() {
         if let Some(recorded) = recorded {
-            *input = serde_json::from_str(&recorded)?;
+            *input = crate::RawInput::from_string(recorded.to_string())?;
             continue;
         }
         if whole.is_none() {
