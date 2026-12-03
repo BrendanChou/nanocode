@@ -20,7 +20,7 @@ pub(super) fn append_developer_notice<'a>(
             let shared = state.shared();
             let (text, prefix) = (text.clone(), prefix.clone());
             let noticed = state
-                .session
+                .session()
                 .admit(move || Box::pin(async move { append_admitted(shared, text, prefix).await }))
                 .await??;
             match noticed {
@@ -37,7 +37,7 @@ async fn append_admitted(
     prefix: Option<String>,
 ) -> Result<Noticed> {
     loop {
-        let seen = state.session.revision();
+        let seen = state.session.get().map_or(0, crate::session::Session::revision);
         if state.life.stopped() {
             return Err(NanocodeError::AgentStopped);
         }
@@ -60,7 +60,7 @@ async fn append_admitted(
         let owner = Arc::clone(&state);
         let superseded = prefix.clone();
         if let Some(noticed) = state
-            .session
+            .session()
             .persist_at(seen, move || {
                 Box::pin(persist_notice(owner, snapshot, superseded))
             })

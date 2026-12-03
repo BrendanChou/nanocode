@@ -3856,7 +3856,7 @@ struct State {
     boundary_stale: AtomicBool,
     summary_refused: AtomicBool,
     policy: Option<Arc<dyn ClaudeExecutionPolicy>>,
-    session: crate::session::Session,
+    session: std::sync::OnceLock<crate::session::Session>,
     idle: Notify,
 
     attempts: std::sync::atomic::AtomicUsize,
@@ -4079,6 +4079,12 @@ impl Drop for AttemptGuard {
     }
 }
 impl State {
+    fn session(&self) -> &crate::session::Session {
+        self.session.get_or_init(|| {
+            crate::session::Session::spawn().expect("a session lane starts on a Tokio runtime")
+        })
+    }
+
     fn local_blocker(&self, order: u64) -> bool {
         !self.life.stopped()
             && (self.attempts.load(Ordering::SeqCst) > 0
@@ -4319,7 +4325,7 @@ async fn defer_turn(
                     order,
                     cancellation: Arc::clone(&cancellation),
                 };
-                state.session.admit(move || {
+                state.session().admit(move || {
                     Box::pin(async move {
                         if claimed.swap(true, Ordering::SeqCst) {
                             return None;
@@ -7381,7 +7387,7 @@ impl State {
         F: FnOnce(&Self) -> R + Send + 'static,
     {
         let state = Arc::clone(self);
-        self.session
+        self.session()
             .admit(move || Box::pin(async move { work(&state) }))
     }
 

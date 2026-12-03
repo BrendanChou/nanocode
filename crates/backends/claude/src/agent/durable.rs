@@ -1066,7 +1066,7 @@ impl State {
             let state = self.shared();
             let operation = operation.to_owned();
             let loaded = self
-                .session
+                .session()
                 .persist(move || {
                     Box::pin(async move { state.load(operation, developer_notice_ids).await })
                 })
@@ -1391,7 +1391,7 @@ impl State {
         let (policy, operation, key) = (Arc::clone(policy), operation.clone(), request.key);
         if matches!(result, Err(NanocodeError::TurnCancelled)) && self.life.closing() {
             return self
-                .session
+                .session()
                 .persist(move || {
                     Box::pin(async move {
                         let released = policy.release(operation).await;
@@ -1403,12 +1403,12 @@ impl State {
                 .await?;
         }
         loop {
-            let seen = self.session.revision();
+            let seen = self.session.get().map_or(0, crate::session::Session::revision);
             let (checkpoint, settlement) = self.settlement(conversation, &policy, result).await?;
             let (state, policy, operation) =
                 (Arc::clone(&state), Arc::clone(&policy), operation.clone());
             let settled = self
-                .session
+                .session()
                 .persist_at(seen, move || {
                     Box::pin(async move {
                         let settled = policy

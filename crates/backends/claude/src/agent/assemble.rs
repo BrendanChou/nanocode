@@ -704,7 +704,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         boundary_stale: AtomicBool::new(false),
         summary_refused: AtomicBool::new(summary_refused),
         policy: builder.policy,
-        session: crate::session::Session::spawn()?,
+        session: std::sync::OnceLock::new(),
         idle: Notify::new(),
         attempts: std::sync::atomic::AtomicUsize::new(0),
         admission_order: AtomicU64::new(0),

@@ -11,7 +11,7 @@ pub(super) fn compact(this: &Driver) -> BackendFuture<Result<()>> {
             let cleanup_cancellation = cancellation.clone();
             let admitted = Arc::clone(&state);
             let result = admitted
-                .session
+                .session()
                 .admit(move || {
                     Box::pin(async move {
                         state.compaction_cancel.set(Some(cancellation.clone()));
@@ -84,7 +84,7 @@ pub(super) fn submit(
         let task = async move {
             let admitted = Arc::clone(&state);
             let result = state
-                .session
+                .session()
                 .admit(move || Box::pin(admit_prompt(admitted, request)))
                 .await
                 .and_then(std::convert::identity)
@@ -234,7 +234,7 @@ pub(super) fn shutdown(this: &Driver) -> BackendFuture<Result<()>> {
         }
         let admitted = Arc::clone(&state);
         state
-            .session
+            .session()
             .admit(move || {
                 Box::pin(async move {
                     let state = admitted;
