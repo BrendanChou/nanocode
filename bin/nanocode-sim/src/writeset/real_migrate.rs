@@ -312,7 +312,7 @@ impl Plan {
         } else {
             Old::Rows
         };
-        let sessions: Vec<SessionShape> = (0..=rng.below(SESSIONS_MAX))
+        let mut sessions: Vec<SessionShape> = (0..=rng.below(SESSIONS_MAX))
             .map(|_| {
                 let backend = BACKENDS[rng.below(BACKENDS.len() as u64) as usize];
                 let code = codes.below(3) == 0;
@@ -358,6 +358,24 @@ impl Plan {
                 }
             })
             .collect();
+        // Ensure at least one non-code session is interrupted with rounds and steers,
+        // so the migrate_steers_*, migrate_rounds_kept and migrate_partial_unresumed
+        // canaries catch on most seeds.
+        let has_steered_interrupt = sessions.iter().any(|s| {
+            !s.code
+                && s.interrupted
+                    .is_some_and(|i| i.rounds > 0 && i.steer.is_some())
+        });
+        if !has_steered_interrupt {
+            if let Some(target) = sessions.iter_mut().rev().find(|s| !s.code) {
+                target.interrupted = Some(Interrupted {
+                    kind: Interrupt::Dispatched,
+                    rounds: 1,
+                    steer: Some(Steered::Pending),
+                });
+            }
+        }
+
         let span = 2 * sessions.len() as u64;
         let crashes = (0..=rng.below(CRASHES_MAX))
             .map(|_| Crash {
