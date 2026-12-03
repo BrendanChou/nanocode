@@ -396,7 +396,27 @@ async fn gate_log(gates: &SharedGates, wire: &Arc<Wire>, host: &Arc<Host>) -> Re
     let log = GateLog::open(facts.log(SESSION), SESSION)
         .await
         .map_err(|error| format!("gate log: {error}"))?;
-    let runtime = runtime(wire, store.clone())?;
+    let client = ClaudeClient::messages_api(
+        BASE_URL,
+        "sk-sim",
+        Duration::from_secs(10),
+        Duration::from_secs(600),
+    )
+    .map_err(|error| format!("claude client: {error}"))?
+    .with_transport(ClaudeWire(Arc::clone(wire)));
+    let tools = Tools::builder()
+        .without_defaults()
+        .build()
+        .map_err(|error| format!("tools: {error}"))?;
+    let runtime = Nanocode::builder()
+        .claude(nanocode::ClaudeHarness::new(client))
+        .tools(tools)
+        .runner_management(false)
+        .thinking(Thinking::Low)
+        .workspace(std::env::temp_dir())
+        .gates(facts)
+        .build()
+        .map_err(|error| format!("runtime build: {error}"))?;
     turned(runtime, store, Arc::new(log), host).await
 }
 

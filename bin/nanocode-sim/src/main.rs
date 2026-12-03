@@ -684,6 +684,8 @@ fn parse_args(args: &[String]) -> Option<Args> {
                 let name = rest.next()?;
                 if scenario == Scenario::RequestClose && name == "gatelog" {
                     request_close_gatelog = true;
+                } else if scenario == Scenario::SteerCarry && name == "gatelog" {
+                    steer_carry_gatelog = true;
                 } else if scenario == Scenario::HostInterrupt && name == "gatelog" {
                     host_interrupt_gatelog = true;
                 } else {
