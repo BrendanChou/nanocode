@@ -69,6 +69,13 @@ impl<T> Guarded<T> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Dispatch {
+    Undispatched,
+    Dispatched,
+    Untracked,
+}
+
 pub trait TurnLog: EventLog {
     fn turn<'a>(&'a self, request_id: &'a str) -> Logged<'a, Option<TurnRecord>>;
 
@@ -110,5 +117,9 @@ pub trait TurnLog: EventLog {
                 "this log does not edit queued requests".into(),
             ))
         })
+    }
+
+    fn dispatch<'a>(&'a self, _request_id: &'a str) -> Logged<'a, Dispatch> {
+        Box::pin(async { Ok(Dispatch::Untracked) })
     }
 }

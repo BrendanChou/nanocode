@@ -48,4 +48,4 @@ pub use turn_inbox::{
     Attach, Delivery, Driven, Halt, InboxError, InboxHost, MovedQueued, Next, PassEnd, TurnInbox,
     Wake, sim as inbox_sim,
 };
-pub use turn_log::{EventLog, Guarded, Recording, TurnLog, Verdict};
+pub use turn_log::{Dispatch, EventLog, Guarded, Recording, TurnLog, Verdict};

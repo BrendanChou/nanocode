@@ -1,7 +1,7 @@
 use std::{borrow::Cow, collections::BTreeMap};
 
 use nanocode_subagents::{AgentId, AgentUpdate, ScopedAgentUpdate};
-use serde::{Serialize, Serializer, de::Error as _, ser::SerializeMap};
+use serde::{Deserialize, Serialize, Serializer, de::Error as _, ser::SerializeMap};
 use serde_json::{
     Value,
     value::{RawValue, to_raw_value},
@@ -69,6 +69,34 @@ impl Serialize for Stored<'_> {
             (event, _) => event.serialize(serializer),
         }
     }
+}
+
+#[derive(Deserialize)]
+struct Kinded {
+    #[serde(rename = "type")]
+    kind: AgentEventKind,
+}
+
+#[derive(Deserialize)]
+struct ChildBody {
+    #[serde(default)]
+    event: Option<Kinded>,
+}
+
+#[derive(Deserialize)]
+struct Body {
+    #[serde(default)]
+    event: Option<Kinded>,
+    #[serde(default)]
+    update: Option<ChildBody>,
+}
+
+pub(crate) fn calls_tool(body: &RawValue) -> bool {
+    serde_json::from_str::<Body>(body.get()).is_ok_and(|body| {
+        body.event
+            .or_else(|| body.update.and_then(|update| update.event))
+            .is_some_and(|event| event.kind == AgentEventKind::ToolCall)
+    })
 }
 
 struct ChildEvent<'a> {

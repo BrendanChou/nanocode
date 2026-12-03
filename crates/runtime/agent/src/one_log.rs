@@ -40,10 +40,10 @@ use crate::{
         ImportedTurn, LogEntry, LogPage, LoggedEvent, Replaced, Started, Submission, Submitted,
         TurnRecord, TurnRetry, TurnState, edited, now, submission_digest,
     },
-    stored_event::Stored,
+    stored_event::{Stored, calls_tool},
     thread_scope::sim as thread_scope_sim,
     turn_inbox::Envelope,
-    turn_log::{EventLog, Guarded, Logged, Recording, TurnLog},
+    turn_log::{Dispatch, EventLog, Guarded, Logged, Recording, TurnLog},
 };
 
 mod children;
@@ -1860,6 +1860,36 @@ let events = events.as_slice();
             .await
     }
 
+    async fn turn_start(&self, request_id: &str, after: u64) -> Result<u64, StoreError> {
+        let id = request_id.to_owned();
+        self.log
+            .read_retired(move |fold| {
+                fold.turn(&id)
+                    .map(|turn| turn.first)
+                    .or_else(|| fold.retired(&id).map(|retired| retired.first))
+                    .map_or(after, |first| after.max(first.saturating_sub(1)))
+            })
+            .await
+    }
+
+    pub async fn dispatch(&self, request_id: &str) -> Result<Dispatch, StoreError> {
+        let start = self.turn_start(request_id, 0).await?;
+        let wanted = request_id.to_owned();
+        let called = self
+            .log
+            .history(start, false, move |called: &mut bool, event| {
+                *called =
+                    event.turn.as_deref() == Some(wanted.as_str()) && calls_tool(&event.event);
+                !*called
+            })
+            .await?;
+        Ok(if called {
+            Dispatch::Dispatched
+        } else {
+            Dispatch::Undispatched
+        })
+    }
+
     async fn paged(
         &self,
         request_id: Option<&str>,
@@ -1868,17 +1898,7 @@ let events = events.as_slice();
         max_bytes: Option<usize>,
     ) -> Result<LogPage, StoreError> {
         let start = match request_id {
-            Some(id) => {
-                let id = id.to_owned();
-                self.log
-                    .read_retired(move |fold| {
-                        fold.turn(&id)
-                            .map(|turn| turn.first)
-                            .or_else(|| fold.retired(&id).map(|retired| retired.first))
-                            .map_or(after, |first| after.max(first.saturating_sub(1)))
-                    })
-                    .await?
-            }
+            Some(id) => self.turn_start(id, after).await?,
             None => after,
         };
         let wanted = request_id.map(str::to_owned);
@@ -2011,6 +2031,10 @@ impl TurnLog for OneLog {
         steering: bool,
     ) -> Logged<'a, Guarded<Replaced>> {
         Box::pin(self.edit_queued(request_id, edit_id, text, steering))
+    }
+
+    fn dispatch<'a>(&'a self, request_id: &'a str) -> Logged<'a, Dispatch> {
+        Box::pin(Self::dispatch(self, request_id))
     }
 }
 

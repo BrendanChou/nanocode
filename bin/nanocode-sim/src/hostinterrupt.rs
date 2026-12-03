@@ -34,6 +34,7 @@ use nanocode_sync::Atom;
 use serde_json::{Value, json};
 
 mod identified;
+mod lost;
 mod moved;
 mod persist;
 mod retry;
@@ -82,10 +83,11 @@ pub enum HostInterruptMutation {
     SessionReadsLastSection,
     AntigravityFactsJournalOnStore,
     AntigravityFactsResumeExecutes,
+    BlindRestart,
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
@@ -97,6 +99,7 @@ impl HostInterruptMutation {
         Self::SessionReadsLastSection,
         Self::AntigravityFactsJournalOnStore,
         Self::AntigravityFactsResumeExecutes,
+        Self::BlindRestart,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -113,6 +116,7 @@ impl HostInterruptMutation {
             Self::SessionReadsLastSection => "session_reads_last_section",
             Self::AntigravityFactsJournalOnStore => "antigravity_facts_journal_on_store",
             Self::AntigravityFactsResumeExecutes => "antigravity_facts_resume_executes",
+            Self::BlindRestart => "blind_restart",
         }
     }
 
@@ -159,6 +163,10 @@ impl HostInterruptMutation {
                 nanocode_turnlog::sim::Mutation::SessionReadsLastSection
             }
             _ => nanocode_turnlog::sim::Mutation::None,
+        });
+        nanocode::session_host::inbox_sim::mutate(match self {
+            Self::BlindRestart => nanocode::session_host::inbox_sim::Mutation::BlindRestart,
+            _ => nanocode::session_host::inbox_sim::Mutation::None,
         });
         nanocode_backend_antigravity::sim::mutate(self.antigravity());
     }
@@ -1086,6 +1094,14 @@ fn simulate(seed: u64) -> Outcome {
                     failed.join("; ")
                 ));
             }
+        }
+    }
+    for lost in lost::LOSSES {
+        let (failed, calls) = lost::simulate_case(seed, lost);
+        stats.model_calls += calls;
+        digest = fnv(digest, format!("lost {lost:?} {calls}").as_bytes());
+        if !failed.is_empty() {
+            wrong.push(format!("lost state {lost:?}: {}", failed.join("; ")));
         }
     }
     for follow_up in persist::FOLLOW_UPS {

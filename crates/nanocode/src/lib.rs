@@ -284,11 +284,11 @@ pub mod gates {
 pub mod session_host {
     pub use nanocode_agent::Guarded;
     pub use nanocode_agent::{
-        Attach, Base, Delivery, Driven, EventLog, Halt, ImportedTurn, InboxError, InboxHost,
-        LogEntry, LogPage, LoggedEvent, Missing, MovedQueued, Next, OneLog, PassEnd, Recording,
-        Replaced, ResumeError, SessionLog, Settled, Started, Submission, Submitted, TurnInbox,
-        TurnLog, TurnRecord, TurnRetry, TurnState, Unresumable, Verdict, Wake, base_checkpoint,
-        inbox_sim, settle_pending, submission_digest,
+        Attach, Base, Delivery, Dispatch, Driven, EventLog, Halt, ImportedTurn, InboxError,
+        InboxHost, LogEntry, LogPage, LoggedEvent, Missing, MovedQueued, Next, OneLog, PassEnd,
+        Recording, Replaced, ResumeError, SessionLog, Settled, Started, Submission, Submitted,
+        TurnInbox, TurnLog, TurnRecord, TurnRetry, TurnState, Unresumable, Verdict, Wake,
+        base_checkpoint, inbox_sim, settle_pending, submission_digest,
     };
 }
 

@@ -28,7 +28,7 @@ use crate::{
     input::{Prompt, PromptInput},
     session_log::{LoggedEvent, Replaced, Started, TurnRecord, TurnState, now},
     stored_event::Stored,
-    turn_log::{EventLog, Guarded, Recording, TurnLog},
+    turn_log::{Dispatch, EventLog, Guarded, Recording, TurnLog},
 };
 
 pub mod sim {
@@ -42,6 +42,7 @@ pub mod sim {
         OwnedCancelCloses,
         PassEndSkipsSteerRead,
         LatePassReplacesAnswer,
+        BlindRestart,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -1673,6 +1674,30 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
         } else {
             None
         };
+        if stored.is_none()
+            && previous == TurnState::Running
+            && self.runtime.durable_turns()
+            && !sim::mutated(sim::Mutation::BlindRestart)
+        {
+            let error = match self.shared.log.dispatch(id).await? {
+                Dispatch::Undispatched => None,
+                Dispatch::Dispatched => Some(
+                    "the turn's durable state is missing after it dispatched tool calls whose outcome is unknown",
+                ),
+                Dispatch::Untracked => Some(
+                    "the turn's durable state is missing and its log cannot tell whether it dispatched tool calls",
+                ),
+            };
+            if let Some(error) = error {
+                return self
+                    .finish(
+                        id,
+                        TurnState::Failed,
+                        fields(serde_json::json!({ "error": error })),
+                    )
+                    .await;
+            }
+        }
         let cancel = record.cancel_requested;
         let owned = self.shared.host.owns_completion_turns();
         let held = !owned || sim::mutated(sim::Mutation::OwnedRequestHeld);

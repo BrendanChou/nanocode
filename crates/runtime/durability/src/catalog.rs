@@ -736,6 +736,11 @@ mod store {
             self.store.same_store(&other.store)
         }
 
+        #[must_use]
+        pub fn facts_only(&self) -> bool {
+            StateStore::facts_only(&self.store)
+        }
+
         pub fn new<S: StateStore + 'static>(store: S) -> Result<Self> {
             Ok(Self {
                 reader: None,

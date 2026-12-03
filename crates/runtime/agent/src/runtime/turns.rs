@@ -130,6 +130,13 @@ impl AgentRuntime {
             .collect())
     }
 
+    pub(crate) fn durable_turns(&self) -> bool {
+        self.inner
+            .durability
+            .as_ref()
+            .is_some_and(|store| !store.facts_only())
+    }
+
     pub async fn durable_prompt(
         &self,
         agent: &Agent,
