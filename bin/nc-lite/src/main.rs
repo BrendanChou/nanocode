@@ -26,8 +26,8 @@ type Nanocode = nanocode_agent::Runtime<Defaults>;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const HELP: &str = "nc-lite: nanocode with one harness and plain tools
-usage: nc-lite [--continue] [--ephemeral] [--home DIR] [--base-url URL] [-m MODEL] [--workspace SQLITE|mem:]
-       nc-lite exec [--continue] [--ephemeral] [--home DIR] [--base-url URL] [-m MODEL] [--workspace SQLITE|mem:] PROMPT
+usage: nc-lite [--continue | --resume ID] [--ephemeral] [--home DIR] [--base-url URL] [-m MODEL] [--workspace SQLITE|mem:]
+       nc-lite exec [--continue | --resume ID] [--ephemeral] [--home DIR] [--base-url URL] [-m MODEL] [--workspace SQLITE|mem:] PROMPT
        nc-lite sessions [--home DIR]
        nc-lite --version";
 
@@ -39,13 +39,20 @@ enum Command {
     Help,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Opening {
+    Fresh,
+    Latest,
+    Session(String),
+}
+
 #[derive(Clone)]
 struct Config {
     home: PathBuf,
     base_url: Option<String>,
     model: String,
     ephemeral: bool,
-    continue_last: bool,
+    opening: Opening,
     workspace: Option<workspace::Backing>,
     sessions: nanocode_agent_host::Sessions,
 }
@@ -73,7 +80,7 @@ fn args() -> Result<(Command, Config, Option<String>)> {
         base_url: None,
         model: DEFAULT_MODEL.into(),
         ephemeral: false,
-        continue_last: false,
+        opening: Opening::Fresh,
         workspace: None,
         sessions: nanocode_agent_host::Sessions::Journal,
     };
@@ -88,7 +95,10 @@ fn args() -> Result<(Command, Config, Option<String>)> {
             "--base-url" => config.base_url = Some(it.next().ok_or("--base-url needs a value")?),
             "-m" | "--model" => config.model = it.next().ok_or("-m needs a value")?,
             "--ephemeral" => config.ephemeral = true,
-            "-c" | "--continue" => config.continue_last = true,
+            "-c" | "--continue" => config.opening = Opening::Latest,
+            "--resume" => {
+                config.opening = Opening::Session(it.next().ok_or("--resume needs a session id")?);
+            }
             "--workspace" => {
                 let value = it.next().ok_or("--workspace needs a SQLite path or mem:")?;
                 config.workspace = Some(workspace::Backing::parse(value));
@@ -132,11 +142,6 @@ fn main() -> std::process::ExitCode {
             println!("{HELP}");
             Ok(())
         }
-        Command::Interactive if config.sessions.gates() => Err(format!(
-            "the nc-lite terminal logs no turns to a gate log yet; run nc-lite exec with {}=gates",
-            nanocode_agent_host::SESSIONS
-        )
-        .into()),
         Command::Interactive => tui::run(config),
         Command::Exec => nanocode_runtime()?.block_on(exec(config, prompt)),
         Command::Sessions => nanocode_runtime()?.block_on(sessions(&config)),
@@ -160,7 +165,6 @@ struct Lite {
     runtime: Nanocode,
     store: Option<SessionStore>,
     archiver: Option<JsonlArchiver>,
-    gates: Option<nanocode_agent_host::GateLogs>,
     model: Model,
 }
 
@@ -191,21 +195,8 @@ impl Lite {
                 false,
                 nanocode_agent_host::Sessions::Gates | nanocode_agent_host::Sessions::GatesSqlite,
             ) => {
-                let extract = std::sync::Arc::new(
-                    nanocode_backend_codex::durability::CodexExtract::new(false, Vec::new()),
-                );
-                std::fs::create_dir_all(&config.home)?;
-                let gates = nanocode_store_sqlite::open(
-                    &config.home.join(GATES),
-                    nanocode_store_sqlite::Synchronous::Full,
-                )
-                .await?;
-                let (store, gates) =
-                    nanocode_agent_host::gate_sessions(std::sync::Arc::new(gates), extract);
-                (
-                    Some(nanocode_agent::session_store::<Defaults, _>(store)?),
-                    Err(gates),
-                )
+                let (store, gates) = open_gates(&config.home).await?;
+                (Some(store), Err(gates))
             }
             (false, nanocode_agent_host::Sessions::Journal) => {
                 let (store, archiver) = open_store(&config.home).await?;
@@ -227,25 +218,18 @@ impl Lite {
             Ok(_) => builder,
         };
         let runtime = builder.build_async().await?;
-        let (archiver, gates) = match kept {
-            Ok(archiver) => (archiver, None),
-            Err(gates) => (None, Some(gates)),
-        };
         Ok(Self {
             runtime,
             store,
-            archiver,
-            gates,
+            archiver: kept.unwrap_or_default(),
             model,
         })
     }
 
-    async fn session(&self, continue_last: bool) -> Result<(Agent, AgentEvents)> {
-        match (&self.store, continue_last) {
-            (Some(_), true) if self.gates.is_some() => {
-                Err(nanocode_agent_host::unserved("--continue").into())
-            }
-            (Some(store), true) => {
+    async fn session(&self, opening: &Opening) -> Result<(Agent, AgentEvents)> {
+        match (&self.store, opening) {
+            (Some(_), Opening::Session(id)) => Ok(self.runtime.open_session(id).await?),
+            (Some(store), Opening::Latest) => {
                 let latest = store
                     .brief_page(Some(&std::env::current_dir()?), 1, |_| true)
                     .await?
@@ -254,8 +238,10 @@ impl Lite {
                     .ok_or("no saved session for this workspace")?;
                 Ok(self.runtime.open_session(&latest.session_id).await?)
             }
-            (None, true) => Err("--continue needs a store; remove --ephemeral".into()),
-            _ => Ok(self
+            (None, Opening::Latest | Opening::Session(_)) => {
+                Err("--continue and --resume need a store; remove --ephemeral".into())
+            }
+            (_, Opening::Fresh) => Ok(self
                 .runtime
                 .spawn()
                 .backend::<Codex>()
@@ -284,6 +270,21 @@ async fn open_store(home: &std::path::Path) -> Result<(SessionStore, JsonlArchiv
     ))
 }
 
+async fn open_gates(
+    home: &std::path::Path,
+) -> Result<(SessionStore, nanocode_agent_host::GateLogs)> {
+    let extract = std::sync::Arc::new(nanocode_backend_codex::durability::CodexExtract::new(
+        false,
+        Vec::new(),
+    ));
+    std::fs::create_dir_all(home)?;
+    let gates =
+        nanocode_store_sqlite::open(&home.join(GATES), nanocode_store_sqlite::Synchronous::Full)
+            .await?;
+    let (store, gates) = nanocode_agent_host::gate_sessions(std::sync::Arc::new(gates), extract);
+    Ok((nanocode_agent::session_store::<Defaults, _>(store)?, gates))
+}
+
 async fn workspace_sessions(store: &SessionStore) -> Result<Vec<SessionBrief>> {
     let workspace = std::env::current_dir()?;
     Ok(store
@@ -292,10 +293,13 @@ async fn workspace_sessions(store: &SessionStore) -> Result<Vec<SessionBrief>> {
 }
 
 async fn sessions(config: &Config) -> Result<()> {
-    if config.sessions.gates() {
-        return Err(nanocode_agent_host::unserved("nc-lite sessions").into());
-    }
-    let (store, archiver) = open_store(&config.home).await?;
+    let (store, archiver) = match config.sessions.gates() {
+        true => (open_gates(&config.home).await?.0, None),
+        false => {
+            let (store, archiver) = open_store(&config.home).await?;
+            (store, Some(archiver))
+        }
+    };
     let listed = workspace_sessions(&store).await?;
     let mut out = std::io::stdout().lock();
     for session in listed {
@@ -307,7 +311,9 @@ async fn sessions(config: &Config) -> Result<()> {
         )?;
     }
     drop(out);
-    archiver.archive().await?;
+    if let Some(archiver) = archiver {
+        archiver.archive().await?;
+    }
     Ok(())
 }
 
@@ -315,10 +321,10 @@ async fn exec(config: Config, prompt: Option<String>) -> Result<()> {
     let prompt = prompt
         .filter(|p| !p.trim().is_empty())
         .ok_or("exec needs a prompt")?;
-    let continue_last = config.continue_last;
+    let opening = config.opening.clone();
     let lite = Lite::start(config).await?;
     let outcome: Result<()> = async {
-        let (agent, mut events) = lite.session(continue_last).await?;
+        let (agent, mut events) = lite.session(&opening).await?;
         let request = nanocode_agent::PromptRequest::new(prompt.as_str());
         let mut result = std::pin::pin!(agent.prompt(request).await?.result());
         let mut out = std::io::BufWriter::new(std::io::stdout().lock());

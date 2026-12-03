@@ -11,7 +11,7 @@ use nanocode_tui::terminal::{self, ansi};
 use nanocode_tui::unicode;
 
 use crate::markdown::{BOLD, DIM, Markdown, RED, RESET};
-use crate::{Config, Lite, Result, Shown, shown, workspace_sessions};
+use crate::{Config, Lite, Opening, Result, Shown, shown, workspace_sessions};
 
 const PROMPT_MARK: &str = "›";
 const PROMPT_GAP: &str = " ";
@@ -49,7 +49,7 @@ pub fn run(config: Config) -> Result<()> {
             keys: keys(),
             cols: cols.into(),
             rows: rows.into(),
-            continue_last: config.continue_last,
+            opening: config.opening.clone(),
             start,
             editor: Editor::default(),
             reply: Reply::default(),
@@ -197,7 +197,7 @@ struct Tui {
     keys: Keys,
     cols: usize,
     rows: usize,
-    continue_last: bool,
+    opening: Opening,
     start: Start,
     editor: Editor,
     reply: Reply,
@@ -383,9 +383,8 @@ impl Tui {
 
     async fn start_turn(&mut self, text: &str) -> Result<()> {
         if self.session.is_none() {
-            let continue_last = self.continue_last;
-            let (agent, events) = self.lite().await?.session(continue_last).await?;
-            self.continue_last = false;
+            let opening = std::mem::replace(&mut self.opening, Opening::Fresh);
+            let (agent, events) = self.lite().await?.session(&opening).await?;
             self.session = Some(Session { agent, events });
         }
         let Some(session) = &self.session else {
@@ -402,7 +401,7 @@ impl Tui {
     }
 
     async fn new_session(&mut self) -> Result<()> {
-        self.continue_last = false;
+        self.opening = Opening::Fresh;
         if let Some(session) = self.session.take() {
             let id = session.agent.session_id().to_owned();
             session.agent.flush().await?;
