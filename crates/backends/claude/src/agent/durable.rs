@@ -1569,6 +1569,7 @@ impl State {
             }
             _ => Recovered::Unknown,
         };
+        let was_interrupted = interrupted;
         let undispatched = matches!(recovered, Recovered::NotDispatched);
         let recovered = match (recovered, handler) {
             (Recovered::Reply(reply), Some(handler)) => Some((reply, handler)),
@@ -1605,6 +1606,7 @@ impl State {
             Some(Err(error)) => ((input, shared), Some(error)),
             Some(Ok(None)) | None => ((input, shared), None),
         };
+        let mut emit_unknown = interrupted;
         let result = if let Some((reply, handler)) = recovered {
             self.call_tool(
                 id,
@@ -1615,13 +1617,8 @@ impl State {
                 (cursor, cancel, Some(reply)),
             )
             .await?
-        } else if (interrupted
-            || cursor
-                .unresolved
-                .as_ref()
-                .is_some_and(|(at, _)| *at == index))
-            && let Some(settled) = self.settled_fact(id).await?
-        {
+        } else if let Some(settled) = self.settled_fact(id).await? {
+            emit_unknown = emit_unknown || was_interrupted;
             settled
         } else if interrupted {
             let content = ToolResultContent::Text(HOST_CRASHED.into());
@@ -1734,7 +1731,7 @@ impl State {
                 }
             }
         }
-        if interrupted {
+        if emit_unknown {
             self.emit(
                 events,
                 AgentEventKind::ToolResult,
