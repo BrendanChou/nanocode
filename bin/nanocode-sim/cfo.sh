@@ -363,6 +363,9 @@ default_table='
 4 request_close_gatelog pass --scenario request_close --policy gatelog
 2 request_close_gatelog_twice pass --scenario request_close --policy gatelog --twice
 1 canary_request_close_gatelog_owned_request_held canary:8 --scenario request_close --policy gatelog --mutation owned_request_held
+1 canary_request_close_gatelog_owned_cancel_closes canary:8 --scenario request_close --policy gatelog --mutation owned_cancel_closes
+1 canary_request_close_gatelog_late_pass_replaces_answer canary:100 --scenario request_close --policy gatelog --mutation late_pass_replaces_answer
+1 canary_request_close_gatelog_hold_subscribes_first canary:100 --scenario request_close --policy gatelog --mutation hold_subscribes_first
 4 host_interrupt pass --scenario host_interrupt
 2 host_interrupt_twice pass --scenario host_interrupt --twice
 1 canary_host_interrupt_ignored canary:8 --scenario host_interrupt --mutation interrupt_ignored
