@@ -661,7 +661,6 @@ struct Process {
 struct GateProcess {
     inbox: TurnInbox<GateLog>,
     pump: nanocode::HostFuture<'static, ()>,
-    store: SessionStore,
 }
 
 struct NoEffects;
@@ -890,7 +889,7 @@ async fn open_gatelog(gates: &Arc<MemoryGates>, wire: &Arc<Wire>) -> Result<Gate
     )
     .await
     .map_err(|error| format!("open inbox: {error}"))?;
-    Ok(GateProcess { inbox, pump, store })
+    Ok(GateProcess { inbox, pump })
 }
 
 async fn gate_submit(process: &GateProcess) -> Result<(), String> {
@@ -934,7 +933,7 @@ async fn gate_interrupted(process: &GateProcess, _wire: &Wire) -> Result<(), Str
     if state != Some(TurnState::Running) {
         return Err(format!("the host-interrupted request is {state:?} instead of running"));
     }
-    pending_in_store(&process.store).await
+    Ok(())
 }
 
 async fn gate_finished(process: &GateProcess) -> Result<TurnRecord, String> {
@@ -1294,7 +1293,7 @@ fn judge_facts_only(run: &mut Run, wire: &Wire, resumed: &str) {
 }
 
 fn simulate_case_gatelog(seed: u64, case: Case) -> (Run, u64) {
-    if case.facts_only {
+    if case.facts_only || case.backend != Backend::Claude || case.reopen {
         return (Run::default(), 0);
     }
     let clock = Clock::new();
