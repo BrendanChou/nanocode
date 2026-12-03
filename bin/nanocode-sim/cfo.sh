@@ -781,6 +781,10 @@ default_table='
 1 canary_write_set_sqlite_fence_unchecked canary:16 --scenario write_set --subject sqlite --mutation sqlite_fence_unchecked
 1 canary_write_set_sqlite_uncertain_retried canary:16 --scenario write_set --subject sqlite --mutation sqlite_uncertain_retried
 1 canary_write_set_sqlite_live_error_masked canary:16 --scenario write_set --subject sqlite --mutation gates_live_error_masked
+1 write_set_file pass --scenario write_set --subject file
+1 canary_write_set_file_torn_trusted canary:16 --scenario write_set --subject file --mutation file_torn_trusted
+1 canary_write_set_file_ack_before_sync canary:16 --scenario write_set --subject file --mutation file_ack_before_sync
+1 canary_write_set_file_rotation_skipped canary:16 --scenario write_set --subject file --mutation file_rotation_skipped
 1 write_set_shard pass --scenario write_set --subject shard
 1 canary_write_set_shard_acks_before_flush canary:16 --scenario write_set --subject shard --mutation shard_acks_before_flush
 1 canary_write_set_shard_row_per_frame canary:16 --scenario write_set --subject shard --mutation shard_row_per_frame

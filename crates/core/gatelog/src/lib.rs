@@ -3,6 +3,7 @@ pub mod sim;
 
 mod content;
 mod dictionary;
+mod file;
 mod gate;
 mod live;
 mod log;
@@ -19,6 +20,9 @@ pub use content::{
 };
 pub use dictionary::{
     Codec, Dictionary, LEVEL_MAX, LEVEL_MIN, Level, NONE as NO_DICTIONARY, shipped,
+};
+pub use file::{
+    Answer, Chunks, FileGates, FileMeter, Folder, GateFiles, Loaded, Medium, answered, file_name,
 };
 pub use gate::{
     Accepted, AtRisk, Call, Committed, Effect, Key, ThinkingRetention, Turn, TurnGate, Writer,

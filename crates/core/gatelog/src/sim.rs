@@ -22,10 +22,13 @@ pub enum Mutation {
     CompactionValuesDropped,
     CompactionCloseDropped,
     GateVersionForgotten,
+    FileTornTrusted,
+    FileAckBeforeSync,
+    FileRotationSkipped,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 21] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -44,6 +47,9 @@ impl Mutation {
         Self::CompactionValuesDropped,
         Self::CompactionCloseDropped,
         Self::GateVersionForgotten,
+        Self::FileTornTrusted,
+        Self::FileAckBeforeSync,
+        Self::FileRotationSkipped,
     ];
 
     #[must_use]
@@ -68,6 +74,9 @@ impl Mutation {
             Self::CompactionValuesDropped => "compaction_values_dropped",
             Self::CompactionCloseDropped => "compaction_close_dropped",
             Self::GateVersionForgotten => "gate_version_forgotten",
+            Self::FileTornTrusted => "file_torn_trusted",
+            Self::FileAckBeforeSync => "file_ack_before_sync",
+            Self::FileRotationSkipped => "file_rotation_skipped",
         }
     }
 

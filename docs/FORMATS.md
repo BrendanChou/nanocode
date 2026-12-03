@@ -57,5 +57,6 @@ To freeze a new version: record its first release where the family declares its 
 ## Not frozen
 
 - Local stores: the JSONL session store (`crates/integrations/store-jsonl`: journal lines, `jsonl_archive`, indexes, summaries) and the local file turn log image (`nctlog01`). They keep their own readers but carry no 1.0 promise.
+- The local gate file (`gatelog_file`, `crates/core/gatelog/src/file.rs`): one append-only file of checksummed frames per session, written by `nanocode_store_jsonl::LocalGates`. Its registry line gates its default like any other family, but it carries no 1.0 promise.
 - Caches a reader drops and rebuilds: fold snapshots (`DurableFold::FORMAT`), stored fold checkpoints (`nanocode_checkpoint`, board-fold checkpoints keyed by a source digest), the Claude root region (`NCROOT01`).
 - Wire protocols between processes, which version themselves (`AgentEvent.protocol_version`).

@@ -40,6 +40,7 @@ claude_state 3 read build-432b8bf deployed 2026-12-02
 claude_state 4 unreleased
 gatelog 1 read build-8afb98b
 gatelog_log 1 read build-8afb98b
+gatelog_file 1 unreleased
 gatelog_shard 2 read build-8afb98b
 session_checkpoint nanocode-session-checkpoint/1 read build-de300ce deployed 2026-11-28
 jsonl_archive 2 read build-d5b21f1 deployed 2026-11-28

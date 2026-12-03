@@ -14,6 +14,7 @@ description = "Append-only JSONL state store, one file per session: the CLI's de
 [dependencies]
 nanocode-sync.workspace = true
 nanocode-durability-core.workspace = true
+nanocode-gatelog.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 nanocode-trace.workspace = true

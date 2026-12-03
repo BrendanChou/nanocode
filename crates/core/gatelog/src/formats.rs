@@ -6,9 +6,17 @@ pub const SHARD_FAMILY: &str = "gatelog_shard";
 
 pub const SHARD_VERSION: u8 = 2;
 
+pub const FILE_FAMILY: &str = "gatelog_file";
+
+pub const FILE_VERSION: u8 = 1;
+
+pub const FILE_MAGIC: [u8; 7] = *b"ncgates";
+
 pub const LOG_FAMILY: &str = "gatelog_log";
 
 pub const LOG_VERSION: u8 = 1;
+
+const FILE_RELEASES: [(u8, Option<&str>); 1] = [(FILE_VERSION, None)];
 
 const LOG_RELEASES: [(u8, Option<&str>); 1] = [(LOG_VERSION, Some("build-8afb98b"))];
 
@@ -45,6 +53,17 @@ pub fn log_releases() -> Vec<(u8, Option<&'static str>)> {
         formats.last().map(|(format, _)| *format),
         Some(LOG_VERSION),
         "the newest append-only gate log format is registered last"
+    );
+    formats
+}
+
+#[must_use]
+pub fn file_releases() -> Vec<(u8, Option<&'static str>)> {
+    let formats = FILE_RELEASES.to_vec();
+    assert_eq!(
+        formats.last().map(|(format, _)| *format),
+        Some(FILE_VERSION),
+        "the newest local gate file format is registered last"
     );
     formats
 }
