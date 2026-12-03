@@ -88,10 +88,13 @@ pub enum BackendFactsMutation {
     SplicedPromptDropped,
     AntigravityAbandonedCommitPoisons,
     SplicedHarnessDeclined,
+    SnapshotUnvalidated,
+    SnapshotUnchecked,
+    ScratchOpenedEagerly,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 34] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -123,6 +126,9 @@ impl BackendFactsMutation {
         Self::SplicedPromptDropped,
         Self::AntigravityAbandonedCommitPoisons,
         Self::SplicedHarnessDeclined,
+        Self::SnapshotUnvalidated,
+        Self::SnapshotUnchecked,
+        Self::ScratchOpenedEagerly,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -159,6 +165,9 @@ impl BackendFactsMutation {
             Self::SplicedPromptDropped => "spliced_prompt_dropped",
             Self::AntigravityAbandonedCommitPoisons => "antigravity_abandoned_commit_poisons",
             Self::SplicedHarnessDeclined => "spliced_harness_declined",
+            Self::SnapshotUnvalidated => "snapshot_unvalidated",
+            Self::SnapshotUnchecked => "snapshot_unchecked",
+            Self::ScratchOpenedEagerly => "scratch_opened_eagerly",
         }
     }
 
@@ -1090,6 +1099,10 @@ fn owned_mutation(mutation: BackendFactsMutation) {
             nanocode::claude::sim::Mutation::SplicedHarnessDeclined,
             nanocode_backend_codex::sim::Mutation::None,
         ),
+        BackendFactsMutation::ScratchOpenedEagerly => (
+            nanocode::claude::sim::Mutation::ScratchOpenedEagerly,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
         _ => (
             nanocode::claude::sim::Mutation::None,
             nanocode_backend_codex::sim::Mutation::None,
@@ -1116,6 +1129,10 @@ fn owned_mutation(mutation: BackendFactsMutation) {
         BackendFactsMutation::CompactionRouteDropped => {
             nanocode_gates::sim::Mutation::CompactionRouteDropped
         }
+        BackendFactsMutation::SnapshotUnvalidated => {
+            nanocode_gates::sim::Mutation::SnapshotUnvalidated
+        }
+        BackendFactsMutation::SnapshotUnchecked => nanocode_gates::sim::Mutation::SnapshotUnchecked,
         _ => nanocode_gates::sim::Mutation::None,
     });
 }

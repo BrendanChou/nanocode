@@ -530,7 +530,7 @@ impl GateLog {
                 } else {
                     let window = self.facts.resend_turns();
                     self.facts
-                        .visit(move |facts| rebuilt(facts, window))
+                        .visit_turns(move |facts| rebuilt(facts, window))
                         .await??
                 };
                 let state = State {

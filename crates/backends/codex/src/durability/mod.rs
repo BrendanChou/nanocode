@@ -420,7 +420,12 @@ impl ExecutionPolicy for DurableExecution {
     }
 
     fn shutdown<'a>(&'a self) -> ExecutionFuture<'a, AgentResult<()>> {
-        Box::pin(async move { self.owner.shutdown().await.map_err(agent_error) })
+        Box::pin(async move {
+            if let Some(facts) = &self.facts {
+                facts.close().await?;
+            }
+            self.owner.shutdown().await.map_err(agent_error)
+        })
     }
 
     fn commit_checkpoint<'a>(

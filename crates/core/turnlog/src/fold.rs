@@ -1037,7 +1037,7 @@ pub(crate) fn legacy_name(key: &str) -> Option<String> {
 
 const SEALED_RUN_ENTRIES: u64 = 8192;
 const SEALED_FAN: usize = 4;
-const SEALED_TIER_ENTRIES: u64 = 64;
+const SEALED_TIER_ENTRIES: u64 = 256;
 const SOUGHT_KEPT: usize = 256;
 
 fn sealed_tier(entries: u64) -> u32 {
@@ -1816,6 +1816,15 @@ impl Fold {
         let runs = self.runs.iter().rev().collect::<Vec<_>>();
         let mut newer = fresh;
         let mut merged = Vec::new();
+        for (slot, run) in &runs {
+            if crate::sim::mutated(crate::sim::Mutation::SealedTierKept)
+                || sealed_tier(run.entries) > 0
+            {
+                break;
+            }
+            newer += run.entries;
+            merged.push(**slot);
+        }
         loop {
             let tier = sealed_tier(newer);
             let tiered = runs[merged.len()..]

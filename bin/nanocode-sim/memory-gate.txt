@@ -56,8 +56,8 @@ claude/log=measure profile=agent turns=3200 rounds=2 compact=32 formats=released
 claude/log=report profile=thinking turns=6 rounds=6 rule=index budget=16777216 threads=on peak_bytes=25165824 margin_bytes=0
 claude/log=report profile=response turns=1 rounds=1 budget=8388608 formats=released peak_bytes=10554509 margin_bytes=6518
 claude/log=report profile=record turns=1 rounds=1 budget=8388608 formats=released peak_bytes=21424031 margin_bytes=6518
-claude/log=report profile=input turns=1 rounds=1 budget=8388608 formats=released peak_bytes=17593928 margin_bytes=6518
-# The input line as consumers run it: a budget, and only the default formats (claude_state 3, model_out_refs unwritten). Report only until both flip, then gated near 2x the 6 MB input.
+claude/log=report profile=input turns=1 rounds=1 budget=8388608 formats=released peak_bytes=24330094 margin_bytes=6518
+# The input line as consumers run it: a budget, and only the default formats (model_out_refs unwritten). Report only until it flips, then gated near 2x the 6 MB input.
 claude/log=report profile=input turns=1 rounds=1 budget=8388608 formats=default
 claude/log=report profile=thinking turns=3 rounds=3 budget=1048576 formats=released
 claude/log=limits turns=32 rounds=8 profile=agent rule=index budget=8388608 formats=released reads_per_turn=64

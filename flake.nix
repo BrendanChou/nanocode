@@ -36,6 +36,7 @@
               ];
               nativeBuildInputs = [ pkgs.makeWrapper ];
               RUSTC_WRAPPER = "";
+              dontCargoUseSystemLibs = true;
               doCheck = false;
               postInstall = ''
                 mkdir -p $out/libexec/nanocode

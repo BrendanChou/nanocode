@@ -61,7 +61,6 @@ pub enum FormatsMutation {
     RespondedUnsnapshotted,
     SealUnverified,
     PartsSnapshotted,
-    ClaudeFormatUnreleasedDefault,
     LinkerFlushesLines,
     EmptyChainResumed,
     StateFormatForgotten,
@@ -70,10 +69,14 @@ pub enum FormatsMutation {
     GateVersionForgotten,
     MigrateGatesFromAck,
     MigrateToolTableDropped,
+    MigrateToolTableUngated,
+    MigrateRecordFirst,
+    MigrateReseeded,
+    MigrateToolsIndexed,
 }
 
 impl FormatsMutation {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 20] = [
         Self::None,
         Self::WritesUnreleasedFormat,
         Self::DefaultReadOnlyFormat,
@@ -82,7 +85,6 @@ impl FormatsMutation {
         Self::RespondedUnsnapshotted,
         Self::SealUnverified,
         Self::PartsSnapshotted,
-        Self::ClaudeFormatUnreleasedDefault,
         Self::LinkerFlushesLines,
         Self::EmptyChainResumed,
         Self::StateFormatForgotten,
@@ -91,6 +93,10 @@ impl FormatsMutation {
         Self::GateVersionForgotten,
         Self::MigrateGatesFromAck,
         Self::MigrateToolTableDropped,
+        Self::MigrateToolTableUngated,
+        Self::MigrateRecordFirst,
+        Self::MigrateReseeded,
+        Self::MigrateToolsIndexed,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -109,7 +115,6 @@ impl FormatsMutation {
             Self::RespondedUnsnapshotted => "responded_unsnapshotted",
             Self::SealUnverified => "seal_unverified",
             Self::PartsSnapshotted => "parts_snapshotted",
-            Self::ClaudeFormatUnreleasedDefault => "claude_format_unreleased_default",
             Self::LinkerFlushesLines => "linker_flushes_lines",
             Self::EmptyChainResumed => "empty_chain_resumed",
             Self::StateFormatForgotten => "state_format_forgotten",
@@ -118,6 +123,10 @@ impl FormatsMutation {
             Self::GateVersionForgotten => "gate_version_forgotten",
             Self::MigrateGatesFromAck => "migrate_gates_from_ack",
             Self::MigrateToolTableDropped => "migrate_tool_table_dropped",
+            Self::MigrateToolTableUngated => "migrate_tool_table_ungated",
+            Self::MigrateRecordFirst => "migrate_record_first",
+            Self::MigrateReseeded => "migrate_reseeded",
+            Self::MigrateToolsIndexed => "migrate_tools_indexed",
         }
     }
 
@@ -133,13 +142,16 @@ impl FormatsMutation {
         match self {
             Self::None
             | Self::DefaultReadOnlyFormat
-            | Self::ClaudeFormatUnreleasedDefault
             | Self::StateFormatForgotten
             | Self::MigrationReordered
             | Self::CodeCallsDropped
             | Self::GateVersionForgotten
             | Self::MigrateGatesFromAck
-            | Self::MigrateToolTableDropped => Rule::None,
+            | Self::MigrateToolTableDropped
+            | Self::MigrateToolTableUngated
+            | Self::MigrateRecordFirst
+            | Self::MigrateReseeded
+            | Self::MigrateToolsIndexed => Rule::None,
             Self::WritesUnreleasedFormat => Rule::WritesUnreleasedFormat,
             Self::OptInIgnored => Rule::OptInIgnored,
             Self::UnwrittenLayoutAccepted => Rule::UnwrittenLayoutAccepted,
@@ -161,7 +173,6 @@ impl FormatsMutation {
             | Self::RespondedUnsnapshotted
             | Self::SealUnverified
             | Self::PartsSnapshotted
-            | Self::ClaudeFormatUnreleasedDefault
             | Self::LinkerFlushesLines
             | Self::EmptyChainResumed
             | Self::StateFormatForgotten
@@ -169,7 +180,11 @@ impl FormatsMutation {
             | Self::CodeCallsDropped
             | Self::GateVersionForgotten
             | Self::MigrateGatesFromAck
-            | Self::MigrateToolTableDropped => Gate::Deployed,
+            | Self::MigrateToolTableDropped
+            | Self::MigrateToolTableUngated
+            | Self::MigrateRecordFirst
+            | Self::MigrateReseeded
+            | Self::MigrateToolsIndexed => Gate::Deployed,
         }
     }
 
@@ -183,13 +198,16 @@ impl FormatsMutation {
             | Self::RespondedUnsnapshotted
             | Self::SealUnverified
             | Self::PartsSnapshotted
-            | Self::ClaudeFormatUnreleasedDefault
             | Self::LinkerFlushesLines
             | Self::EmptyChainResumed
             | Self::CodeCallsDropped
             | Self::GateVersionForgotten
             | Self::MigrateGatesFromAck
-            | Self::MigrateToolTableDropped => durability_sim::Mutation::None,
+            | Self::MigrateToolTableDropped
+            | Self::MigrateToolTableUngated
+            | Self::MigrateRecordFirst
+            | Self::MigrateReseeded
+            | Self::MigrateToolsIndexed => durability_sim::Mutation::None,
             Self::StateFormatForgotten => durability_sim::Mutation::StateFormatForgotten,
             Self::MigrationReordered => durability_sim::Mutation::MigrationReordered,
         }
@@ -197,7 +215,6 @@ impl FormatsMutation {
 
     const fn claude(self) -> claude_sim::Mutation {
         match self {
-            Self::ClaudeFormatUnreleasedDefault => claude_sim::Mutation::FormatUnreleasedDefault,
             Self::CodeCallsDropped => claude_sim::Mutation::CodeCallsDropped,
             _ => claude_sim::Mutation::None,
         }
@@ -205,6 +222,7 @@ impl FormatsMutation {
     const fn gatelog(self) -> nanocode_gatelog::sim::Mutation {
         match self {
             Self::GateVersionForgotten => nanocode_gatelog::sim::Mutation::GateVersionForgotten,
+            Self::MigrateToolTableUngated => nanocode_gatelog::sim::Mutation::TableBeforeRelease,
             _ => nanocode_gatelog::sim::Mutation::None,
         }
     }
@@ -212,6 +230,9 @@ impl FormatsMutation {
         match self {
             Self::MigrateGatesFromAck => nanocode_gates::sim::Mutation::MigrateGatesFromAck,
             Self::MigrateToolTableDropped => nanocode_gates::sim::Mutation::ToolTableDropped,
+            Self::MigrateRecordFirst => nanocode_gates::sim::Mutation::MigrateRecordFirst,
+            Self::MigrateReseeded => nanocode_gates::sim::Mutation::MigrateReseeded,
+            Self::MigrateToolsIndexed => nanocode_gates::sim::Mutation::MigrateToolsIndexed,
             _ => nanocode_gates::sim::Mutation::None,
         }
     }

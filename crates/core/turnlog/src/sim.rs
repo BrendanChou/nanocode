@@ -122,6 +122,7 @@ pub enum Mutation {
     BlobRunsSkipped,
     RecordOwnersSought,
     SealedFactsHeld,
+    SealedTierKept,
 }
 
 #[derive(Clone, Copy)]

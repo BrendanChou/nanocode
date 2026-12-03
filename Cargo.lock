@@ -1367,6 +1367,7 @@ dependencies = [
  "nanocode-websocket",
  "nanocode-workspace",
  "nanocode-workspace-fs",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",

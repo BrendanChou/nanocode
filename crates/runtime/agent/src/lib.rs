@@ -2,11 +2,13 @@ pub use nanocode_agent_config::configuration;
 pub use nanocode_agent_core::Agent;
 pub use nanocode_agent_core::*;
 pub use nanocode_durability as durability;
+#[cfg(feature = "full")]
 mod delegates;
 mod gate_log;
 mod handoff;
 mod log_common;
 mod one_log;
+#[cfg(feature = "full")]
 mod remote;
 mod router;
 pub use router::sim as router_sim;
@@ -26,14 +28,17 @@ pub use one_log::{
     ChildScope, OneLog, OneLogJournals, OneLogOver, OneLogStore,
     Policy, ServedStore, child_scope, facts_sim, import_sim,
 };
+#[cfg(feature = "full")]
 pub use remote::{ChildHost, ChildSpec, ChildToolCall, ChildTurn, RemoteChildren};
 pub use router::{
     CheckpointFormats, Harness, HarnessBuilder, HarnessRequest, NoFormats, session_store,
 };
 pub use runtime::{
     AgentRuntime, DurableOutcome, PromptRejection, Runtime, RuntimeBuilder, SpawnBuilder,
-    SubagentUpdates, Unselected, admit_prompt,
+    Unselected, admit_prompt,
 };
+#[cfg(feature = "full")]
+pub use runtime::SubagentUpdates;
 pub use session_events::{EventSink, SessionEvent, SessionEvents};
 pub use session_log::{
     ImportedTurn, LogEntry, LogPage, LoggedEvent, Replaced, SessionLog, Started, Submission,

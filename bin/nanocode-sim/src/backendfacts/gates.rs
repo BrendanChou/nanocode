@@ -41,6 +41,8 @@ use crate::{
     rng::{FNV_OFFSET, Rng, fnv},
 };
 
+mod kept;
+
 const SCOPE: &str = "backend-facts-gates";
 const TASKS_SCOPE: &str = "backend-facts-gates-tasks";
 const UPSTREAM_SCOPE: &str = "backend-facts-gates-upstream";
@@ -88,6 +90,7 @@ struct Shared {
     at_risk: bool,
     between: bool,
     close_compact: bool,
+    shutdown: bool,
     tasks: bool,
     upstream: bool,
     turns: AtomicU64,
@@ -120,6 +123,7 @@ impl Shared {
             at_risk,
             between,
             close_compact: false,
+            shutdown: false,
             tasks,
             upstream,
             turns: AtomicU64::new(0),
@@ -549,6 +553,7 @@ async fn turn(gates: Arc<MemoryGates>, wire: Wire) -> Result<String, String> {
         true => builder.upstream_context(),
         false => builder,
     };
+    let scratches = nanocode::claude::sim::scratch_opened();
     let (agent, _): (Agent, _) = builder
         .tools_factory(move |_| Ok(catalog(Arc::clone(&tooled), boarded.clone())))
         .durability(state)
@@ -556,6 +561,12 @@ async fn turn(gates: Arc<MemoryGates>, wire: Wire) -> Result<String, String> {
         .map_err(|error| error.to_string())?
         .build()
         .map_err(|error| error.to_string())?;
+    if nanocode::claude::sim::scratch_opened() != scratches {
+        return Err(
+            "claude_gates_scratch_eager: a facts-only session opened its scratch journal before its first turn"
+                .to_owned(),
+        );
+    }
     let turns: &[(&str, &str)] = match shared.between {
         true => &[(OPERATION, PROMPT), (NEXT_OPERATION, NEXT_PROMPT)],
         false => &[(OPERATION, PROMPT)],
@@ -609,6 +620,9 @@ async fn turn(gates: Arc<MemoryGates>, wire: Wire) -> Result<String, String> {
                 .await
                 .map_err(|error| error.to_string())?;
         }
+    }
+    if shared.shutdown {
+        agent.shutdown().await.map_err(|error| error.to_string())?;
     }
     if let Some(board) = &board {
         let snapshot = board.snapshot()?;
@@ -1003,6 +1017,7 @@ pub(super) fn run(seed: u64) -> Result<u64, String> {
         if compact {
             close_carried(seed, &clock, draws)?;
         }
+        kept::check(seed, &clock, draws)?;
         Ok(swept)
     })
 }

@@ -20,7 +20,7 @@ mod real_codex_children;
 mod real_core;
 mod real_deferred;
 mod real_file;
-mod real_migrate;
+pub(crate) mod real_migrate;
 mod real_native;
 mod real_runtime;
 mod real_sessions;

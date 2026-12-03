@@ -13,7 +13,7 @@ use nanocode_turnlog::legacy_read::SqlLog;
 use serde_json::value::RawValue;
 
 use crate::extract::Messages;
-use crate::{Extract, Extracted, GateConfig, GateFactLog, Intended, Policy, Tools, Window};
+use crate::{Extract, Extracted, GateConfig, GateFactLog, Intended, Policy, Tools, Used, Window};
 
 struct MigrationExtract(Messages);
 
@@ -28,6 +28,10 @@ impl Extract for MigrationExtract {
 
     fn intended(&self, blocks: &[nanocode_gatelog::Block], block: usize) -> Option<Intended> {
         self.0.intended(blocks, block)
+    }
+
+    fn native(&self, blocks: &[nanocode_gatelog::Block], block: usize) -> Option<Used> {
+        self.0.native(blocks, block)
     }
 
     fn tools(&self) -> Option<&[String]> {
@@ -66,7 +70,13 @@ pub async fn migrate_facts(
     session_id: &str,
     tools: Arc<dyn Tools>,
 ) -> Result<Migrated, StoreError> {
-    let tools_list = tool_names(&facts);
+    let tabled = nanocode_gatelog::formats::writable() >= nanocode_gatelog::formats::VERSION
+        || crate::sim::mutated(crate::sim::Mutation::MigrateToolsIndexed);
+    let tools_list = if tabled {
+        tool_names(&facts)
+    } else {
+        Vec::new()
+    };
     let extract: Arc<dyn Extract> = Arc::new(MigrationExtract(Messages::new(tools_list)));
 
     let config = GateConfig {
@@ -327,6 +337,11 @@ async fn resumed(config: &Arc<GateConfig>, seed: &Seed) -> Result<bool, StoreErr
     if kept == written.len() {
         return Ok(false);
     }
+    let mut next = last + 1;
+    for (written_at, _) in &written[kept..] {
+        seqs.insert(*written_at, next);
+        next += 1;
+    }
     let rest = written[kept..]
         .iter()
         .map(|(_, fact)| remapped(fact, &seqs))
@@ -457,11 +472,26 @@ pub async fn seed_session(config: Arc<GateConfig>, seed: Seed) -> Result<Seeded,
     if written {
         let mut turns = settled_turn(&seed)?;
         let offset = turns.len() as u64;
-        turns.extend(unfinished_turn(&seed, offset)?);
+        let unfinished = unfinished_turn(&seed, offset)?;
+        let opening = unfinished
+            .iter()
+            .take_while(|fact| {
+                matches!(
+                    fact,
+                    Fact::Marker(Marker::Status { .. })
+                        | Fact::Input(Input {
+                            kind: InputKind::Prompt,
+                            ..
+                        })
+                )
+            })
+            .count();
+        turns.extend_from_slice(&unfinished[..opening]);
         let log = GateFactLog::new(Arc::clone(&config), session.clone());
         appended(&log, &session, 0, turns, BTreeMap::new()).await?;
     }
-    let written = written || resumed(&config, &seed).await?;
+    let resumed = resumed(&config, &seed).await?;
+    let written = written || resumed;
     let seeded = seed
         .facts
         .iter()
