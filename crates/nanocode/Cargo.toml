@@ -20,7 +20,7 @@ rustdoc-args = ["-D", "warnings"]
 nanocode-tool-runtime.workspace = true
 nanocode-platform.workspace = true
 nanocode-process-contracts.workspace = true
-nanocode-agent.workspace = true
+nanocode-agent = { workspace = true, default-features = false }
 nanocode-scope.workspace = true
 nanocode-agent-host.workspace = true
 nanocode-backend-codex-client.workspace = true
@@ -58,7 +58,7 @@ nanocode-backend-codex.workspace = true
 nanocode-backend-antigravity.workspace = true
 
 [features]
-default = ["code-mode", "local-cells", "cua"]
+default = ["code-mode", "local-cells", "cua", "nanocode-agent/full"]
 code-mode = ["dep:nanocode-code-mode"]
 # Computer use: re-exports nanocode-computer and lets agents use it.
 cua = ["dep:nanocode-computer", "nanocode-agent-host/cua"]
