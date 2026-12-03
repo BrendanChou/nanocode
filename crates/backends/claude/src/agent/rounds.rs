@@ -382,7 +382,7 @@ pub(super) fn run_rounds<'a>(
             {
                 round_effort(state, &mut pending, &cursor.template);
             }
-            let discovered = client_discovered_tools(&pending);
+            let discovered = state.discovered_tools(&pending);
             state.discovered.set(discovered.clone());
             let model_call_index = index.saturating_add(cursor.model_step_offset).max(1);
             let watches = state.steer_preempts_model && !replaying_boundary;
@@ -853,14 +853,19 @@ pub(super) fn run_rounds<'a>(
                 )
             });
 
-            let searched = pending
-                .iter()
-                .filter(|message| {
-                    message.mentions("server_tool_use")
-                        || message.mentions("tool_search_tool_result")
-                })
-                .map(HistoryMessage::view)
-                .collect::<Vec<_>>();
+            let searched =
+                if state.mentions_any(&pending, &["server_tool_use", "tool_search_tool_result"]) {
+                    pending
+                        .iter()
+                        .filter(|message| {
+                            message.mentions("server_tool_use")
+                                || message.mentions("tool_search_tool_result")
+                        })
+                        .map(HistoryMessage::view)
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
             let server_discovered = server_discovered_tools(
                 searched
                     .iter()
@@ -1016,7 +1021,7 @@ pub(super) fn run_rounds<'a>(
                     validated
                 }
                 Err(error) => {
-                    if has_server_effects || unfinished_server_turn_start(&pending).is_some() {
+                    if has_server_effects || state.server_turn_start(&pending).is_some() {
                         const EVIDENCE_LIMIT: usize = 64 * 1024;
                         const TRUNCATED: &str =
                             "\n[provider content truncated; omitted effects remain unknown]";
@@ -1397,7 +1402,7 @@ pub(super) fn run_rounds<'a>(
                     .saturating_add(response.usage.cache_creation_input_tokens)
                     .saturating_add(response.usage.output_tokens);
             }
-            if unfinished_server_turn_start(&pending).is_some() {
+            if state.server_turn_start(&pending).is_some() {
                 conversation.messages = pending;
                 conversation.summary.clear();
                 return Err(provider_error(
@@ -1571,7 +1576,7 @@ pub(super) fn run_rounds<'a>(
                 pending.extend(brief.into_iter().map(HistoryMessage::from));
                 pending.extend(state.tool_changes(&pending));
                 if cursor.tool_search {
-                    let references = client_discovered_tools(&pending);
+                    let references = state.discovered_tools(&pending);
                     state.discovered.update(|discovered| {
                         discovered.retain(|name| references.contains(name.as_str()));
                     });

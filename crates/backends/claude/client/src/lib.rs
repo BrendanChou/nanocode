@@ -2881,7 +2881,11 @@ impl ClaudeClient {
                     }
                 }
             }
-            let body = wire.request_body();
+            let body = if self.root.is_some() || self.gzip_request_body(wire.sent_len()) {
+                wire.contiguous_request_body()
+            } else {
+                wire.request_body()
+            };
             let adopted = if hedge || retried || !wire.streaming {
                 None
             } else {
@@ -3405,21 +3409,105 @@ pub struct PreparedWire {
 #[derive(Clone, Debug)]
 enum WireBytes {
     Whole(Arc<String>),
+    Joined(Arc<Joined>),
     Plan(Arc<wire_plan::Plan>),
+}
+
+#[derive(Debug)]
+struct Joined {
+    head: String,
+    messages: Arc<String>,
+    tail: String,
+    whole: std::sync::OnceLock<String>,
+}
+
+impl Joined {
+    fn len(&self) -> usize {
+        self.head.len() + self.messages.len() + self.tail.len()
+    }
+
+    fn slice(&self, range: std::ops::Range<usize>) -> &str {
+        let messages = self.head.len();
+        let tail = messages + self.messages.len();
+        if range.end <= messages {
+            return &self.head[range];
+        }
+        if range.start >= messages && range.end <= tail {
+            return &self.messages[range.start - messages..range.end - messages];
+        }
+        assert!(
+            range.start >= tail,
+            "a joined body's spans stay inside its parts"
+        );
+        &self.tail[range.start - tail..range.end - tail]
+    }
+}
+
+struct JoinedPart(Arc<Joined>, usize);
+
+impl AsRef<[u8]> for JoinedPart {
+    fn as_ref(&self) -> &[u8] {
+        match self.1 {
+            0 => self.0.head.as_bytes(),
+            1 => self.0.messages.as_bytes(),
+            _ => self.0.tail.as_bytes(),
+        }
+    }
+}
+
+struct JoinedWhole(Arc<Joined>);
+
+impl AsRef<[u8]> for JoinedWhole {
+    fn as_ref(&self) -> &[u8] {
+        WireBytes::joined_whole(&self.0).as_bytes()
+    }
+}
+
+struct JoinedSource(Arc<Joined>);
+
+impl transport::layer::BodySource for JoinedSource {
+    fn length(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn open(&self) -> transport::layer::BodyChunks {
+        let parts = (0..3)
+            .map(|part| nanocode_bytes::Bytes::from_owner(JoinedPart(Arc::clone(&self.0), part)))
+            .filter(|part| !part.is_empty())
+            .map(Ok)
+            .collect::<Vec<_>>();
+        Box::pin(stream::iter(parts))
+    }
 }
 
 impl WireBytes {
     fn len(&self) -> usize {
         match self {
             Self::Whole(body) => body.len(),
+            Self::Joined(joined) => joined.len(),
             Self::Plan(plan) => plan.length(),
         }
+    }
+
+    fn joined_whole(joined: &Joined) -> &str {
+        joined
+            .whole
+            .get_or_init(|| [joined.head.as_str(), &joined.messages, &joined.tail].concat())
     }
 
     fn whole(&self) -> &str {
         match self {
             Self::Whole(body) => body,
+            Self::Joined(joined) => Self::joined_whole(joined),
             Self::Plan(plan) => plan.whole(),
+        }
+    }
+
+    fn slice(&self, range: std::ops::Range<usize>) -> &str {
+        match self {
+            Self::Whole(body) => &body[range],
+            Self::Joined(joined) => joined.slice(range),
+            Self::Plan(plan) => &plan.whole()[range],
         }
     }
 }
@@ -3489,10 +3577,19 @@ impl PreparedWire {
         self.thread.as_ref().unwrap_or(&self.body).whole()
     }
 
+    fn sent_len(&self) -> usize {
+        self.thread.as_ref().unwrap_or(&self.body).len()
+    }
+
     #[must_use]
     pub fn request_body(&self) -> transport::layer::RequestBody {
         let body = match self.thread.as_ref().unwrap_or(&self.body) {
             WireBytes::Whole(body) => Arc::clone(body),
+            WireBytes::Joined(joined) => {
+                return transport::layer::RequestBody::shared(Arc::new(JoinedSource(Arc::clone(
+                    joined,
+                ))));
+            }
             WireBytes::Plan(plan) => {
                 return transport::layer::RequestBody::shared(Arc::new(wire_plan::Source::from(
                     Arc::clone(plan),
@@ -3502,10 +3599,19 @@ impl PreparedWire {
         nanocode_bytes::Bytes::from_owner(SharedBody(body)).into()
     }
 
+    fn contiguous_request_body(&self) -> transport::layer::RequestBody {
+        match self.thread.as_ref().unwrap_or(&self.body) {
+            WireBytes::Joined(joined) => {
+                nanocode_bytes::Bytes::from_owner(JoinedWhole(Arc::clone(joined))).into()
+            }
+            _ => self.request_body(),
+        }
+    }
+
     fn pieces(&self) -> Box<dyn Iterator<Item = (&str, wire_plan::Kind)> + '_> {
         let body = match &self.body {
             WireBytes::Plan(plan) => return Box::new(plan.pieces()),
-            WireBytes::Whole(body) => body.as_str(),
+            body => body,
         };
         let mut cuts = vec![(self.messages.clone(), wire_plan::Kind::Message)];
         cuts.extend(
@@ -3523,11 +3629,11 @@ impl PreparedWire {
         let mut from = 0;
         for (range, kind) in cuts {
             assert!(from <= range.start, "a body's spans do not overlap");
-            pieces.push((&body[from..range.start], wire_plan::Kind::Literal));
+            pieces.push((body.slice(from..range.start), wire_plan::Kind::Literal));
             from = range.end;
-            pieces.push((&body[range], kind));
+            pieces.push((body.slice(range), kind));
         }
-        pieces.push((&body[from..], wire_plan::Kind::Literal));
+        pieces.push((body.slice(from..body.len()), wire_plan::Kind::Literal));
         assert_eq!(
             pieces.iter().map(|(piece, _)| piece.len()).sum::<usize>(),
             body.len(),
@@ -3945,14 +4051,14 @@ fn api_body<M: WireMessage>(
         cached.append(&json, message.wire_id());
     }
     let tail_len = tail.iter().map(|part| part.len()).sum::<usize>() + "],".len();
-    let mut body = String::with_capacity(start + cached.buffer().len() + tail_len);
-    opening.iter().for_each(|part| body.push_str(part));
-    body.push_str(OPEN);
-    body.push_str(cached.buffer());
-    let end = body.len();
-    body.push_str("],");
-    let at = body.len() + tail[..4].iter().map(|part| part.len()).sum::<usize>();
-    tail.iter().for_each(|part| body.push_str(part));
+    let mut head = String::with_capacity(start);
+    opening.iter().for_each(|part| head.push_str(part));
+    head.push_str(OPEN);
+    let end = start + cached.buffer().len();
+    let mut closing = String::with_capacity(tail_len);
+    closing.push_str("],");
+    let at = end + closing.len() + tail[..4].iter().map(|part| part.len()).sum::<usize>();
+    tail.iter().for_each(|part| closing.push_str(part));
     let system = system_raw.map(|raw| {
         let at = fields.len() + SYSTEM.len();
         Encoding {
@@ -3965,13 +4071,25 @@ fn api_body<M: WireMessage>(
         digest: cached_tools.as_ref().map(|encoded| encoded.digest),
     });
     let conversation = (hashed.read.finalize(), hashed.sent.finalize());
-    let body = Arc::new(body);
-    if let Some(cache) = cache {
-        cache.keep_hashed(hashed);
-        cache.keep_body(cached);
-    }
+    let body = match cache {
+        Some(cache) => {
+            let body = WireBytes::Joined(Arc::new(Joined {
+                head,
+                messages: Arc::clone(cached.buffer()),
+                tail: closing,
+                whole: std::sync::OnceLock::new(),
+            }));
+            cache.keep_hashed(hashed);
+            cache.keep_body(cached);
+            body
+        }
+        None => WireBytes::Whole(Arc::new(
+            [head.as_str(), cached.buffer(), &closing].concat(),
+        )),
+    };
+    assert_eq!(body.len(), end + tail_len, "a body has its parts' length");
     Ok(WireBody {
-        body: WireBytes::Whole(body),
+        body,
         messages: start..end,
         system,
         tools,

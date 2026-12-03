@@ -679,6 +679,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         developer_notices: Atom::new(restored.developer_notices),
         persistence_ready: Notify::new(),
         paging: Slot::default(),
+        words: Slot::default(),
         held: Slot::default(),
         held_response: Slot::default(),
         memory_budget,

@@ -3241,13 +3241,13 @@ impl Conversation {
     }
 }
 
+const SERVER_TURN_WORDS: [&str; 3] = ["server_tool_use", "mcp_tool_", "_tool_result"];
+const DISCOVERY_WORDS: [&str; 2] = ["ToolSearch", "tool_reference"];
+
 fn unfinished_server_turn_start(messages: &[HistoryMessage]) -> Option<usize> {
     let mut unresolved = HashMap::new();
     for (index, message) in messages.iter().enumerate() {
-        if !message.mentions("server_tool_use")
-            && !message.mentions("mcp_tool_")
-            && !message.mentions("_tool_result")
-        {
+        if !SERVER_TURN_WORDS.iter().any(|word| message.mentions(word)) {
             continue;
         }
         for block in &message.view().content {
@@ -3411,7 +3411,7 @@ fn separate_result_companions(messages: &mut [Message]) {
 fn client_discovered_tools(messages: &[HistoryMessage]) -> HashSet<String> {
     let views = messages
         .iter()
-        .filter(|message| message.mentions("ToolSearch") || message.mentions("tool_reference"))
+        .filter(|message| DISCOVERY_WORDS.iter().any(|word| message.mentions(word)))
         .map(HistoryMessage::view)
         .collect::<Vec<_>>();
     let search_ids = views
@@ -3821,6 +3821,7 @@ struct State {
     developer_notices: Atom<Vec<(String, String)>>,
     persistence_ready: Notify,
     paging: Slot<durable::Paging>,
+    words: Slot<history::Words>,
     held: Slot<durable::Cursor>,
     held_response: Slot<durable::HeldResponse>,
     memory_budget: Option<nanocode_sync::Budget>,
@@ -5228,12 +5229,18 @@ impl State {
     }
     fn context_notices(&self, conversation: &Conversation) -> Vec<String> {
         let context = self.context.get_or_init(|| self.resolve_context());
+        let noticed = self.mentions_any(&conversation.messages, &[DEVELOPER_NOTICE_OPEN]);
+        let delivered = |prefix: &str| {
+            noticed
+                .then(|| delivered_notice(conversation, prefix))
+                .flatten()
+        };
         let mut notices = Vec::new();
         let shown = context.date.as_str();
         if !self.fixed_date && !shown.is_empty() {
             let today = crate::environment::current_date();
-            let delivered = delivered_notice(conversation, DATE_CHANGED);
-            let told = delivered
+            let sent = delivered(DATE_CHANGED);
+            let told = sent
                 .as_deref()
                 .and_then(|rest| rest.strip_suffix(DATE_CHANGED_END))
                 .unwrap_or(shown);
@@ -5256,7 +5263,7 @@ impl State {
                     .filter(|text| !sent.iter().any(|sent| sent["text"].as_str() == Some(*text))),
             );
         }
-        let told = delivered_notice(conversation, INSTRUCTIONS_CHANGED);
+        let told = delivered(INSTRUCTIONS_CHANGED);
         if told.is_some() && sections.is_empty() {
             sections.push(context.fresh.as_deref().unwrap_or_default());
         }
@@ -5835,7 +5842,8 @@ impl State {
         Ok((sent, floors))
     }
     fn cleared(&self, messages: Vec<HistoryMessage>) -> (Vec<HistoryMessage>, [Option<usize>; 2]) {
-        self.render_policy().cleared(messages, Some(&self.wire_cache))
+        self.render_policy()
+            .cleared(messages, Some(&self.wire_cache))
     }
     fn render_policy(&self) -> request::RenderPolicy {
         request::RenderPolicy {
@@ -6443,8 +6451,37 @@ impl State {
         true
     }
 
+    fn mentions_any(&self, messages: &[HistoryMessage], words: &[&str]) -> bool {
+        let bits = history::word_bits(words);
+        let mut seen = self.words.take().unwrap_or_default();
+        let mentioned = seen.mentioned(messages) & bits != 0;
+        self.words.put(seen);
+        debug_assert!(
+            mentioned
+                || !messages
+                    .iter()
+                    .any(|message| words.iter().any(|word| message.mentions(word))),
+            "the history's word summary misses a mention"
+        );
+        mentioned
+    }
+
+    fn server_turn_start(&self, messages: &[HistoryMessage]) -> Option<usize> {
+        if !self.mentions_any(messages, &SERVER_TURN_WORDS) {
+            return None;
+        }
+        unfinished_server_turn_start(messages)
+    }
+
+    fn discovered_tools(&self, messages: &[HistoryMessage]) -> HashSet<String> {
+        if !self.mentions_any(messages, &DISCOVERY_WORDS) {
+            return HashSet::new();
+        }
+        client_discovered_tools(messages)
+    }
+
     async fn finalize_server_turn(&self, conversation: &mut Conversation) {
-        if unfinished_server_turn_start(&conversation.messages).is_none() {
+        if self.server_turn_start(&conversation.messages).is_none() {
             return;
         }
         if self.load_all(&[&conversation.messages]).await.is_err() {

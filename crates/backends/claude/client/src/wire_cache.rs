@@ -126,7 +126,7 @@ struct Layouts {
 
 #[derive(Default)]
 pub(crate) struct CachedBody {
-    buffer: String,
+    buffer: Arc<String>,
     ids: Vec<Option<u64>>,
     offsets: Vec<usize>,
 }
@@ -136,26 +136,38 @@ impl CachedBody {
         known(&self.ids, messages)
     }
 
+    fn owned(&mut self, keep: usize) -> &mut String {
+        if Arc::get_mut(&mut self.buffer).is_none() {
+            self.buffer = Arc::new(self.buffer[..keep].to_owned());
+        }
+        Arc::get_mut(&mut self.buffer).expect("a cached body owns its buffer once copied")
+    }
+
     pub(crate) fn truncate(&mut self, at: usize) {
-        if at == 0 {
-            self.buffer.clear();
-        } else if at < self.ids.len() {
-            self.buffer.truncate(self.offsets[at - 1]);
+        let keep = match at {
+            0 => 0,
+            at if at < self.ids.len() => self.offsets[at - 1],
+            _ => self.buffer.len(),
+        };
+        if keep < self.buffer.len() {
+            self.owned(keep).truncate(keep);
         }
         self.ids.truncate(at);
         self.offsets.truncate(at);
     }
 
     pub(crate) fn append(&mut self, json: &str, id: Option<u64>) {
-        if !self.buffer.is_empty() {
-            self.buffer.push(',');
+        let length = self.buffer.len();
+        let buffer = self.owned(length);
+        if !buffer.is_empty() {
+            buffer.push(',');
         }
-        self.buffer.push_str(json);
+        buffer.push_str(json);
         self.offsets.push(self.buffer.len());
         self.ids.push(id);
     }
 
-    pub(crate) fn buffer(&self) -> &str {
+    pub(crate) const fn buffer(&self) -> &Arc<String> {
         &self.buffer
     }
 }
@@ -174,8 +186,12 @@ impl ClearingCache {
 
     pub fn truncate(&mut self, at: usize) {
         self.ids.truncate(at);
-        self.entries.retain(|&(msg, _, _)| msg < at);
-        self.tokens.truncate(self.entries.len());
+        let kept = self
+            .entries
+            .partition_point(|&(message, _, _)| message < at);
+        self.entries.truncate(kept);
+        self.tokens.truncate(kept);
+        assert_eq!(self.entries.len(), self.tokens.len());
     }
 
     pub fn push(&mut self, id: Option<u64>, new_entries: &[(usize, usize, u64)]) {

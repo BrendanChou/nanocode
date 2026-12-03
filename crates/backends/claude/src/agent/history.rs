@@ -122,6 +122,45 @@ fn escaped_words(json: &str) -> u32 {
     found(&ESCAPED_FINDERS, json)
 }
 
+const ALL_WORDS: u32 = (1 << WORDS.len()) - 1;
+
+pub(super) fn word_bits(words: &[&str]) -> u32 {
+    let bits = words.iter().fold(0, |bits, word| {
+        let at = word_at(word).expect("a summarized word is one of the indexed words");
+        bits | 1 << at
+    });
+    assert_ne!(bits, 0, "a summary query names a word");
+    bits
+}
+
+#[derive(Default)]
+pub(super) struct Words {
+    ids: Vec<u64>,
+    seen: Vec<u32>,
+}
+
+impl Words {
+    pub(super) fn mentioned(&mut self, messages: &[HistoryMessage]) -> u32 {
+        let known = self
+            .ids
+            .iter()
+            .zip(messages)
+            .take_while(|(id, message)| **id == message.1)
+            .count();
+        self.ids.truncate(known);
+        self.seen.truncate(known);
+        let mut seen = self.seen.last().copied().unwrap_or(0);
+        for message in &messages[known..] {
+            seen |= message.word_mask();
+            self.ids.push(message.1);
+            self.seen.push(seen);
+        }
+        assert_eq!(self.ids.len(), messages.len());
+        assert_eq!(self.seen.len(), self.ids.len());
+        seen
+    }
+}
+
 fn words(json: &str) -> u16 {
     u16::try_from(found(&FINDERS, json)).expect("the words fit a u16 mask")
 }
@@ -632,6 +671,15 @@ impl HistoryMessage {
         self.0.output.as_ref()
     }
 
+    fn word_mask(&self) -> u32 {
+        let words = self.0.words().map_or(ALL_WORDS, |words| words & ALL_WORDS);
+        if self.has_cleared_bit() {
+            words | 1 << NOTICE_AT
+        } else {
+            words
+        }
+    }
+
     pub(super) fn mentions(&self, text: &str) -> bool {
         if let Some(at) = word_at(text) {
             if at == NOTICE_AT {
@@ -714,6 +762,10 @@ impl HistoryMessage {
 
     pub(super) fn cleared(&self) -> Self {
         Self(Arc::clone(&self.0), self.1 | CLEARED_WIRE)
+    }
+
+    pub(super) const fn clear_wire(&mut self) {
+        self.1 |= CLEARED_WIRE;
     }
 
     fn cleared_form(&self) -> Option<Arc<ClearedForm>> {
