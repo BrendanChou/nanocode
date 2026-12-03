@@ -82,6 +82,11 @@ pub trait Extract: Send + Sync {
         Decided::Template
     }
 
+    /// Transcript items from a spliced harness decision (migration seed).
+    fn spliced(&self, _decision: &RawValue) -> Vec<serde_json::Value> {
+        Vec::new()
+    }
+
     fn compaction(&self, _decision: &RawValue, _response: &RawValue) -> Result<Vec<u8>, String> {
         Err("this backend writes no compaction summary to a gate log".to_owned())
     }

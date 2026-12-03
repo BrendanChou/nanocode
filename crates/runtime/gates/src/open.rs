@@ -578,7 +578,15 @@ pub(crate) async fn history(
                         let text = text_of(&value, input.value.get().as_bytes());
                         transcript.push(serde_json::json!({"kind": "user", "text": text}));
                     }
-                    InputKind::Harness => {}
+                    InputKind::Harness => {
+                        let raw = serde_json::value::RawValue::from_string(
+                            input.value.get().to_owned(),
+                        )
+                        .ok();
+                        if let Some(decision) = &raw {
+                            transcript.extend(extract.spliced(decision));
+                        }
+                    }
                 }
             }
             Entry::Output { call, blocks } => {
