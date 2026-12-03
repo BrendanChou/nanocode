@@ -20,7 +20,7 @@ use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
 use nanocode_sync::Atom;
 use serde_json::{Value, json};
 
-use super::host::{Kill, Killer, NativeSqlite, Point, shm_path, wal_path};
+use super::host::{Kill, Killer, Killing, Point, shm_path, wal_path};
 use super::{Backend, Mutation, Plan, Sync, prompt_text, reply_text, steer_text};
 
 pub const DB: &str = "native.sqlite";
@@ -887,16 +887,11 @@ async fn child(
     }
     let killer = Killer::new(&db, at);
     let synchronous = match plan.sync {
-        Sync::Full => "FULL",
-        Sync::Normal => "NORMAL",
+        Sync::Full => nanocode_store_sqlite::Synchronous::Full,
+        Sync::Normal => nanocode_store_sqlite::Synchronous::Normal,
     };
-    let host = NativeSqlite::open(
-        &db,
-        synchronous,
-        Arc::clone(&killer),
-        mutation == Some(Mutation::AckBeforeCommit),
-    )
-    .map_err(|error| format!("open {}: {error}", db.display()))?;
+    let host = Killing::open(&db, synchronous, Arc::clone(&killer))
+        .map_err(|error| format!("open {}: {error}", db.display()))?;
     let gates: SharedGates = Arc::new(
         SqlGates::sole(host)
             .await

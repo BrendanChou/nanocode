@@ -35,6 +35,7 @@ nanocode-partitions.workspace = true
 nanocode-scope.workspace = true
 nanocode-durability.workspace = true
 nanocode-store-sql = { path = "../../crates/integrations/store-sql" }
+nanocode-store-sqlite.workspace = true
 nanocode-executor.workspace = true
 graviola.workspace = true
 nanocode-home.workspace = true
@@ -46,7 +47,6 @@ nanocode-process-contracts.workspace = true
 nanocode-sandbox = { path = "../../crates/integrations/sandbox" }
 nanocode-subagents.workspace = true
 rustls.workspace = true
-rusqlite = { version = "0.38", features = ["bundled", "limits"] }
 nanocode-sync.workspace = true
 nanocode-repo-cache.workspace = true
 nanocode-shell.workspace = true
