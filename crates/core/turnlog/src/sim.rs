@@ -116,6 +116,7 @@ pub enum Mutation {
     FactRowsUnlisted,
     ReleasedBlobsEmpty,
     LinkerFlushesLines,
+    EmptyChainResumed,
     ShelvedKeysWhole,
     UnindexedInteriorsUnloaded,
     EstimatePerCommitPages,

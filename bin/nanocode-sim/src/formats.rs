@@ -75,13 +75,14 @@ pub enum FormatsMutation {
     ProbeReadsPartitions,
     PartitionsInline,
     LinkerFlushesLines,
+    EmptyChainResumed,
     StateFormatForgotten,
     MigrationReordered,
     CodeCallsDropped,
 }
 
 impl FormatsMutation {
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 25] = [
         Self::None,
         Self::WritesUnreleasedFormat,
         Self::StateFormatUnreleasedDefault,
@@ -103,6 +104,7 @@ impl FormatsMutation {
         Self::ProbeReadsPartitions,
         Self::PartitionsInline,
         Self::LinkerFlushesLines,
+        Self::EmptyChainResumed,
         Self::StateFormatForgotten,
         Self::MigrationReordered,
         Self::CodeCallsDropped,
@@ -137,6 +139,7 @@ impl FormatsMutation {
             Self::ProbeReadsPartitions => "probe_reads_partitions",
             Self::PartitionsInline => "partitions_inline",
             Self::LinkerFlushesLines => "linker_flushes_lines",
+            Self::EmptyChainResumed => "empty_chain_resumed",
             Self::StateFormatForgotten => "state_format_forgotten",
             Self::MigrationReordered => "migration_reordered",
             Self::CodeCallsDropped => "code_calls_dropped",
@@ -177,6 +180,7 @@ impl FormatsMutation {
             Self::SealUnverified => Rule::SealUnverified,
             Self::PartsSnapshotted => Rule::PartsSnapshotted,
             Self::LinkerFlushesLines => Rule::LinkerFlushesLines,
+            Self::EmptyChainResumed => Rule::EmptyChainResumed,
         }
     }
 
@@ -203,6 +207,7 @@ impl FormatsMutation {
             | Self::ProbeReadsPartitions
             | Self::PartitionsInline
             | Self::LinkerFlushesLines
+            | Self::EmptyChainResumed
             | Self::StateFormatForgotten
             | Self::MigrationReordered
             | Self::CodeCallsDropped => Gate::Deployed,
@@ -221,6 +226,7 @@ impl FormatsMutation {
             | Self::PartsSnapshotted
             | Self::ClaudeFormatUnreleasedDefault
             | Self::LinkerFlushesLines
+            | Self::EmptyChainResumed
             | Self::CodeCallsDropped => durability_sim::Mutation::None,
             Self::StateFormatUnreleasedDefault => {
                 durability_sim::Mutation::StateFormatUnreleasedDefault
@@ -914,6 +920,14 @@ fn linked_line(rng: &mut Rng) -> Vec<u8> {
 }
 
 fn linking(rng: &mut Rng) -> Result<(), String> {
+    let empty = |restart| log_sim::Placement {
+        restart,
+        lines: vec![Vec::new()],
+    };
+    let empties = [empty(false), empty(false), empty(true)];
+    let compared = std::panic::catch_unwind(|| log_sim::linked_matches(&empties))
+        .map_err(|_| "linking a chain of empty placements panicked".to_owned())??;
+    assert_eq!(compared, 3, "every empty placement is linked both ways");
     let placements = (0..rng.range(1, LINK_PLACEMENTS))
         .map(|_| log_sim::Placement {
             restart: rng.chance(LINK_RESTART_PPM),

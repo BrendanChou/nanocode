@@ -106,11 +106,19 @@ fn lzma_failed(action: &str, error: xz::Error) -> StoreError {
     failed(action, &error.to_string())
 }
 
+fn resumable<'a>(window: &[u8], state: Option<&'a LzmaState>) -> Option<&'a LzmaState> {
+    if crate::sim::mutated(crate::sim::Mutation::EmptyChainResumed) {
+        return state;
+    }
+    state.filter(|_| !window.is_empty())
+}
+
 fn lzma_encode(
     window: &[u8],
     state: Option<&LzmaState>,
     plain: &[u8],
 ) -> Result<(Vec<u8>, LzmaState), StoreError> {
+    let state = resumable(window, state);
     let position = state.map_or(window.len() as u64, LzmaState::position);
     let mut encoder = xz::Stream::lzma2_resumed(&lzma_options(), window, position, state)
         .map_err(|error| lzma_failed("compression", error))?;
@@ -654,6 +662,7 @@ impl Linker {
             }
             _ => (&[][..], None),
         };
+        let state = resumable(window, state);
         let mut compressed = Vec::with_capacity(LZMA2_CHUNK_BYTES_MAX);
         let mut rest = back;
         loop {

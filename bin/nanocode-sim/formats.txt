@@ -10,8 +10,8 @@
 # record it on its default line, then cut a release. --tidy refuses a default whose line is not
 # deployed. nanocode-sim --formats-corpus rewrites this file and keeps each deployed date; add the
 # date by hand once scripts/check --downstream shows every consumer on a reader build.
-1 read build-db12e71 deployed 2026-11-28 3b1a4445ba5f55fc4bccf6422cf9c95d1d224a39c8ecbd93780e99dcdc75cd37
-2 unreleased 6af85c6cb81662237430d7a238dd12d700ca9e40d65897ffed4b00ad8deeb9e6
+1 read build-db12e71 deployed 2026-11-28 2a96738121acb59d20c0326cf2869ac5794e4bd712dc8dd73faeafca9135eb0b
+2 unreleased a9dcd69efc5dac25cf09cec56f823d9dc2419ba000ff7b7e32f110d50d2c96c0
 child_scopes read build-eebf5b4 0040991de3babc90f80b253a977b7de25c335ef69feef1707f1712f928cbcd10
 compacted_history read build-eebf5b4 0040991de3babc90f80b253a977b7de25c335ef69feef1707f1712f928cbcd10
 segment_ends read build-eebf5b4 0040991de3babc90f80b253a977b7de25c335ef69feef1707f1712f928cbcd10
