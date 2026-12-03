@@ -1,4 +1,4 @@
-use crate::{ContentBlock, ToolResultContent};
+use crate::{ContentBlock, ToolResultContent, WireMessage};
 
 use super::history::HistoryMessage;
 
@@ -49,11 +49,8 @@ pub(crate) fn text_result_tokens(text: &str) -> Option<u64> {
     (text.chars().count() >= MIN_CLEARABLE_CHARS).then(|| super::estimate_text_tokens(text))
 }
 
-pub(super) fn clear_tool_results(
-    messages: &mut [HistoryMessage],
-    policy: Option<(usize, u64)>,
-) -> [Option<usize>; 2] {
-    let results: Vec<(usize, usize, u64)> = messages
+fn scan_results(messages: &[HistoryMessage]) -> Vec<(usize, usize, u64)> {
+    messages
         .iter()
         .enumerate()
         .flat_map(|(message, entry)| {
@@ -63,9 +60,41 @@ pub(super) fn clear_tool_results(
                 .map(move |&(block, tokens)| (message, block, tokens))
                 .collect::<Vec<_>>()
         })
-        .collect();
-    let tokens = results.iter().map(|result| result.2).collect::<Vec<_>>();
+        .collect()
+}
+
+pub(super) fn clear_tool_results_cached(
+    messages: &mut [HistoryMessage],
+    policy: Option<(usize, u64)>,
+    cache: Option<&crate::WireCache>,
+) -> [Option<usize>; 2] {
+    let mut cached = cache.and_then(crate::WireCache::clearing);
+    let known = cached.as_ref().map_or(0, |c| c.known(messages));
+
+    let mut results: Vec<(usize, usize, u64)> = if let Some(ref mut c) = cached {
+        c.truncate(known);
+        c.entries().to_vec()
+    } else {
+        Vec::new()
+    };
+
+    for (message, entry) in messages.iter().enumerate().skip(if cached.is_some() { known } else { 0 }) {
+        let new_entries: Vec<(usize, usize, u64)> = entry
+            .result_tokens(result_tokens)
+            .iter()
+            .map(|&(block, tokens)| (message, block, tokens))
+            .collect();
+        if let Some(ref mut c) = cached {
+            c.push(entry.wire_id(), &new_entries);
+        }
+        results.extend(new_entries);
+    }
+
+    debug_assert_eq!(results, scan_results(messages), "clearing cache diverged");
+
+    let tokens: Vec<u64> = results.iter().map(|r| r.2).collect();
     let (previous, cleared) = cleared_through(&tokens, policy);
+
     let mut at = 0;
     while at < cleared {
         let message = results[at].0;
@@ -82,6 +111,13 @@ pub(super) fn clear_tool_results(
         }
         at = end;
     }
+
+    if let Some(c) = cached {
+        if let Some(w) = cache {
+            w.keep_clearing(c);
+        }
+    }
+
     [
         previous.map(|at| results[at].0),
         results.get(cleared).map(|result| result.0),
