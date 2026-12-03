@@ -51,6 +51,7 @@ pub const COVERAGE: &[&str] = &[
     "migrate_interrupted_steer_pending",
     "migrate_interrupted_compacted",
     "migrate_code",
+    "migrate_interrupted_code",
     "migrate_crash_before",
     "migrate_crash_after",
     "migrate_resumed_seeded",
@@ -77,9 +78,12 @@ pub enum Mutation {
     SteersDropped,
     PartialUnresumed,
     ContextUnreinjected,
+    CellsUnreplayed,
+    CellsRedispatched,
+    CellsDropped,
 }
 
-pub const ALL: [Mutation; 12] = [
+pub const ALL: [Mutation; 15] = [
     Mutation::RecordFirst,
     Mutation::Reseeded,
     Mutation::CacheKeyUnrestored,
@@ -92,6 +96,9 @@ pub const ALL: [Mutation; 12] = [
     Mutation::SteersDropped,
     Mutation::PartialUnresumed,
     Mutation::ContextUnreinjected,
+    Mutation::CellsUnreplayed,
+    Mutation::CellsRedispatched,
+    Mutation::CellsDropped,
 ];
 
 impl Mutation {
@@ -113,6 +120,9 @@ impl Mutation {
             Self::SteersDropped => "migrate_steers_dropped",
             Self::PartialUnresumed => nanocode_gates::sim::Mutation::MigratePartialUnresumed.name(),
             Self::ContextUnreinjected => "migrate_context_unreinjected",
+            Self::CellsUnreplayed => nanocode_gates::sim::Mutation::CellsUnreplayed.name(),
+            Self::CellsRedispatched => nanocode_gates::sim::Mutation::CellsRedispatched.name(),
+            Self::CellsDropped => nanocode_gates::sim::Mutation::MigrateCellsDropped.name(),
         }
     }
 
@@ -129,7 +139,10 @@ impl Mutation {
             | Self::SteersKept
             | Self::SteersDropped
             | Self::PartialUnresumed
-            | Self::ContextUnreinjected => Invariant::D1,
+            | Self::ContextUnreinjected
+            | Self::CellsUnreplayed
+            | Self::CellsRedispatched
+            | Self::CellsDropped => Invariant::D1,
         }
     }
 
@@ -181,6 +194,15 @@ impl Mutation {
             Self::ContextUnreinjected => nanocode_backend_codex::sim::mutate(
                 nanocode_backend_codex::sim::Mutation::FactsContextUnreinjected,
             ),
+            Self::CellsUnreplayed => {
+                nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::CellsUnreplayed);
+            }
+            Self::CellsRedispatched => {
+                nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::CellsRedispatched);
+            }
+            Self::CellsDropped => {
+                nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::MigrateCellsDropped);
+            }
         }
     }
 }
@@ -193,6 +215,8 @@ const GEMINI_COMPACTION: &str = "Write a continuation summary";
 const TIME: &str = "The current local time is: ";
 const EXECUTION: &str = "\"last_execution_id\":\"";
 const GENERATED: &str = "This summary was generated at ";
+const WALL: &str = "Wall time ";
+const SECONDS: &str = " seconds";
 const BASE_URL: &str = "http://model.sim/v1";
 const POLL: Duration = Duration::from_millis(1);
 const JOURNAL: &str = "journal";
@@ -326,30 +350,28 @@ impl Plan {
                         })
                         .collect(),
                     code,
-                    interrupted: (rng.below(4) == 0)
-                        .then(|| {
-                            let kind = if kinds.below(2) == 0 {
-                                Interrupt::Dispatched
-                            } else {
-                                Interrupt::Undispatched
-                            };
-                            let rounds = kinds.below(ROUNDS_MAX + 1);
-                            let steer = match kinds.below(3) {
-                                0 if rounds > 0 => Some(Steered::Consumed),
-                                1 if backend != Backend::Antigravity
-                                    || kind == Interrupt::Dispatched =>
-                                {
-                                    Some(Steered::Pending)
-                                }
-                                _ => None,
-                            };
-                            Interrupted {
-                                kind,
-                                rounds,
-                                steer,
+                    interrupted: (rng.below(4) == 0).then(|| {
+                        let kind = if kinds.below(2) == 0 {
+                            Interrupt::Dispatched
+                        } else {
+                            Interrupt::Undispatched
+                        };
+                        let rounds = kinds.below(ROUNDS_MAX + 1);
+                        let steer = match kinds.below(3) {
+                            0 if rounds > 0 => Some(Steered::Consumed),
+                            1 if backend != Backend::Antigravity
+                                || kind == Interrupt::Dispatched =>
+                            {
+                                Some(Steered::Pending)
                             }
-                        })
-                        .filter(|_| !code),
+                            _ => None,
+                        };
+                        Interrupted {
+                            kind,
+                            rounds,
+                            steer,
+                        }
+                    }),
                     resent: kinds.below(2) == 0,
                 }
             })
@@ -370,6 +392,19 @@ impl Plan {
                     steer: Some(Steered::Pending),
                 });
             }
+        }
+
+        let code_crashed = sessions.iter().any(|s| {
+            s.code
+                && s.interrupted
+                    .is_some_and(|i| i.kind == Interrupt::Dispatched)
+        });
+        if !code_crashed && let Some(target) = sessions.iter_mut().find(|s| s.code) {
+            target.interrupted = Some(Interrupted {
+                kind: Interrupt::Dispatched,
+                rounds: 0,
+                steer: None,
+            });
         }
 
         let span = 2 * sessions.len() as u64;
@@ -642,7 +677,28 @@ impl nanocode::http::Sender for GeminiWire {
     }
 }
 
+fn unwalled(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(WALL) {
+        let start = at + WALL.len();
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let timed = rest
+            .find(SECONDS)
+            .filter(|end| rest[..*end].chars().all(|c| c.is_ascii_digit() || c == '.'));
+        if let Some(end) = timed {
+            out.push('T');
+            rest = &rest[end..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn untimed(body: &str) -> String {
+    let body = unwalled(body);
+    let body = body.as_str();
     let mut out = String::with_capacity(body.len());
     let mut rest = body;
     loop {
@@ -1020,6 +1076,9 @@ pub(crate) async fn generated(store: SessionStore, dir: &Path, plan: &Plan) -> R
         if let Some(interrupted) = shape.interrupted {
             interrupt(&agent, &wire, session, interrupted).await?;
             say("cover migrate_interrupted");
+            if shape.code {
+                say("cover migrate_interrupted_code");
+            }
             say(match interrupted.kind {
                 Interrupt::Dispatched => "cover migrate_interrupted_dispatched",
                 Interrupt::Undispatched => "cover migrate_interrupted_undispatched",
@@ -1152,7 +1211,7 @@ pub(crate) async fn observe(
             .await
             .map_err(|error| format!("session {id} transcript: {error}"))?
             .into_iter()
-            .map(|message| format!("{:?} {}", message.role(), message.content()))
+            .map(|message| unwalled(&format!("{:?} {}", message.role(), message.content())))
             .collect();
         transcripts.insert(id.clone(), transcript);
         let prompt = prompt_text(observed.number, usize::MAX);
@@ -1241,6 +1300,25 @@ impl GateStore for CrashGates {
 
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
         self.inner.records()
+    }
+
+    fn keeps_cells(&self) -> bool {
+        self.inner.keeps_cells()
+    }
+
+    fn put_cells<'a>(
+        &'a self,
+        session: &'a Session,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(self.write(self.inner.put_cells(session, body), stored_crash))
+    }
+
+    fn cells<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        self.inner.cells(session)
     }
 
     fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {

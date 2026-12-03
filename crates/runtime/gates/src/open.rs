@@ -243,7 +243,13 @@ impl GateSession {
         tools: &dyn Tools,
         keys: &AtomMap<String, Key>,
     ) -> Result<(), GatesError> {
-        for open in self.unresolved()? {
+        let unresolved = self.unresolved()?;
+        let replayable = if unresolved.is_empty() {
+            std::collections::HashSet::new()
+        } else {
+            self.replayable().await?
+        };
+        for open in unresolved {
             let unknown = extract
                 .failed(UNKNOWN_OUTCOME)
                 .and_then(|json| extract.result(&json))
@@ -258,6 +264,11 @@ impl GateSession {
             };
             let recovery = if crate::sim::mutated(crate::sim::Mutation::RecoverSkipped) {
                 unknown
+            } else if crate::cells::CELL_TOOLS.contains(&tool.as_str())
+                && replayable.contains(&id)
+                && !crate::sim::mutated(crate::sim::Mutation::CellsUnreplayed)
+            {
+                Recovery::NotDispatched
             } else if tools.effect(&tool).needs_row() {
                 match tools.recover(&tool, &open.key).await {
                     Ok(Recovered::Output(output)) => extract

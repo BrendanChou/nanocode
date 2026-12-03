@@ -38,6 +38,12 @@ pub const SNAPSHOT_VERSION: u8 = 2;
 
 const SNAPSHOT_RELEASES: [(u8, Option<&str>); 2] = [(1, None), (SNAPSHOT_VERSION, None)];
 
+pub const CELLS_FAMILY: &str = "gatelog_cells";
+
+pub const CELLS_VERSION: u8 = 1;
+
+const CELLS_RELEASES: [(u8, Option<&str>); 1] = [(CELLS_VERSION, None)];
+
 const LOG_RELEASES: [(u8, Option<&str>); 1] = [(LOG_VERSION, Some("build-8afb98b"))];
 
 const SHARD_RELEASES: [(u8, Option<&str>); 1] = [(SHARD_VERSION, Some("build-8afb98b"))];
@@ -101,6 +107,17 @@ pub fn snapshot_releases() -> Vec<(u8, Option<&'static str>)> {
         formats.last().map(|(format, _)| *format),
         Some(SNAPSHOT_VERSION),
         "the newest gate log fold snapshot format is registered last"
+    );
+    formats
+}
+
+#[must_use]
+pub fn cells_releases() -> Vec<(u8, Option<&'static str>)> {
+    let formats = CELLS_RELEASES.to_vec();
+    assert_eq!(
+        formats.last().map(|(format, _)| *format),
+        Some(CELLS_VERSION),
+        "the newest Code Mode cell journal format is registered last"
     );
     formats
 }

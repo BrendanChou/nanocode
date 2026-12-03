@@ -186,6 +186,13 @@ pub(crate) const RECORD_END: &[u8] = b"\0nanocode-session\x01";
 
 pub const SNAPSHOT_PREFIX: &[u8] = b"\0nanocode-snapshot\0";
 
+pub const CELLS_PREFIX: &[u8] = b"\0nanocode-cells\0";
+
+#[must_use]
+pub fn cells_key(session: &Session) -> Vec<u8> {
+    [CELLS_PREFIX, session.id().as_bytes()].concat()
+}
+
 #[must_use]
 pub fn snapshot_key(session: &Session) -> Vec<u8> {
     [SNAPSHOT_PREFIX, session.id().as_bytes()].concat()
@@ -237,6 +244,29 @@ pub trait GateStore: MaybeSend + MaybeSync {
     }
 
     fn snapshot<'a>(
+        &'a self,
+        _session: &'a Session,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn keeps_cells(&self) -> bool {
+        false
+    }
+
+    fn put_cells<'a>(
+        &'a self,
+        _session: &'a Session,
+        _body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async {
+            Err(StoreError::Backend(
+                "this gate store keeps no Code Mode cell journals".to_owned(),
+            ))
+        })
+    }
+
+    fn cells<'a>(
         &'a self,
         _session: &'a Session,
     ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {

@@ -334,6 +334,8 @@ default_table='
 1 canary_steer_carry_gates_native_uses_unreconciled canary:16 --scenario steer_carry --mutation gates_native_uses_unreconciled
 1 canary_steer_carry_gates_tool_table_dropped canary:8 --scenario steer_carry --mutation gates_tool_table_dropped
 1 canary_steer_carry_gates_table_before_release canary:8 --scenario steer_carry --mutation gates_table_before_release
+1 canary_steer_carry_gates_cells_unreplayed canary:4 --scenario steer_carry --mutation gates_cells_unreplayed
+1 canary_steer_carry_gates_cells_redispatched canary:4 --scenario steer_carry --mutation gates_cells_redispatched
 1 canary_claude_facts_stale_fold_kept canary:16 --scenario steer_carry --mutation claude_facts_stale_fold_kept
 1 canary_claude_max_tokens_keeps_thinking canary:8 --scenario steer_carry --mutation claude_max_tokens_keeps_thinking
 1 canary_codex_facts_stale_fold_kept canary:16 --scenario steer_carry --mutation codex_facts_stale_fold_kept
@@ -838,6 +840,9 @@ default_table='
 1 canary_write_set_migrate_steers_dropped canary:16 --scenario write_set --subject migrate_native --mutation migrate_steers_dropped
 1 canary_write_set_migrate_partial_unresumed canary:32 --scenario write_set --subject migrate_native --mutation migrate_partial_unresumed
 1 canary_write_set_migrate_context_unreinjected canary:400 --scenario write_set --subject migrate_native --mutation migrate_context_unreinjected
+1 canary_write_set_migrate_cells_unreplayed canary:64 --scenario write_set --subject migrate_native --mutation gates_cells_unreplayed
+1 canary_write_set_migrate_cells_redispatched canary:64 --scenario write_set --subject migrate_native --mutation gates_cells_redispatched
+1 canary_write_set_migrate_cells_dropped canary:64 --scenario write_set --subject migrate_native --mutation migrate_cells_dropped
 1 write_set_shard pass --scenario write_set --subject shard
 1 canary_write_set_shard_acks_before_flush canary:16 --scenario write_set --subject shard --mutation shard_acks_before_flush
 1 canary_write_set_shard_row_per_frame canary:16 --scenario write_set --subject shard --mutation shard_row_per_frame

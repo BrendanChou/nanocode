@@ -123,10 +123,12 @@ pub enum CarryMutation {
     GatesNativeUsesUnreconciled,
     GatesToolTableDropped,
     GatesTableBeforeRelease,
+    GatesCellsUnreplayed,
+    GatesCellsRedispatched,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 55] = [
+    const ALL: [Self; 57] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -182,6 +184,8 @@ impl CarryMutation {
         Self::GatesNativeUsesUnreconciled,
         Self::GatesToolTableDropped,
         Self::GatesTableBeforeRelease,
+        Self::GatesCellsUnreplayed,
+        Self::GatesCellsRedispatched,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -247,6 +251,8 @@ impl CarryMutation {
             Self::GatesNativeUsesUnreconciled => "gates_native_uses_unreconciled",
             Self::GatesToolTableDropped => "gates_tool_table_dropped",
             Self::GatesTableBeforeRelease => "gates_table_before_release",
+            Self::GatesCellsUnreplayed => "gates_cells_unreplayed",
+            Self::GatesCellsRedispatched => "gates_cells_redispatched",
         }
     }
 
@@ -323,6 +329,8 @@ impl CarryMutation {
             | Self::GatesNativeUsesUnreconciled
             | Self::GatesToolTableDropped
             | Self::GatesTableBeforeRelease
+            | Self::GatesCellsUnreplayed
+            | Self::GatesCellsRedispatched
             | Self::ClaudeMaxTokensKeepsThinking => nanocode_durability::sim::Mutation::None,
         }
     }
@@ -337,6 +345,8 @@ impl CarryMutation {
                 nanocode_gates::sim::Mutation::NativeUsesUnreconciled
             }
             Self::GatesToolTableDropped => nanocode_gates::sim::Mutation::ToolTableDropped,
+            Self::GatesCellsUnreplayed => nanocode_gates::sim::Mutation::CellsUnreplayed,
+            Self::GatesCellsRedispatched => nanocode_gates::sim::Mutation::CellsRedispatched,
             _ => nanocode_gates::sim::Mutation::None,
         }
     }
@@ -1237,6 +1247,8 @@ async fn carry_turn(
         | CarryMutation::GatesNativeUsesUnreconciled
         | CarryMutation::GatesToolTableDropped
         | CarryMutation::GatesTableBeforeRelease
+        | CarryMutation::GatesCellsUnreplayed
+        | CarryMutation::GatesCellsRedispatched
         | CarryMutation::ClaudeMaxTokensKeepsThinking => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
         }

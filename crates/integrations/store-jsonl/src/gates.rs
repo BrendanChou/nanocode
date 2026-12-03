@@ -200,6 +200,8 @@ enum Job {
     Close(Session, Reply<()>),
     PutRecord(Session, Vec<u8>, Reply<Result<(), StoreError>>),
     Records(Reply<Result<Vec<(String, Vec<u8>)>, StoreError>>),
+    PutCells(Session, Vec<u8>, Reply<Result<(), StoreError>>),
+    Cells(Session, Reply<Result<Option<Vec<u8>>, StoreError>>),
 }
 
 struct Append {
@@ -338,6 +340,8 @@ fn answer(files: &mut GateFiles<LocalFolder>, job: Job) {
         }
         Job::PutRecord(session, body, reply) => drop(reply.send(files.put_record(&session, &body))),
         Job::Records(reply) => drop(reply.send(files.records())),
+        Job::PutCells(session, body, reply) => drop(reply.send(files.put_cells(&session, &body))),
+        Job::Cells(session, reply) => drop(reply.send(files.cells(&session))),
         Job::Append(append) => drop(append.reply.send(Err(GateError::Uncertain))),
     }
 }
@@ -362,6 +366,31 @@ impl GateStore for LocalGates {
 
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
         Box::pin(async move { self.ask(Job::Records).await? })
+    }
+
+    fn keeps_cells(&self) -> bool {
+        true
+    }
+
+    fn put_cells<'a>(
+        &'a self,
+        session: &'a Session,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        let session = session.clone();
+        let body = body.to_vec();
+        Box::pin(async move {
+            self.ask(|reply| Job::PutCells(session, body, reply))
+                .await?
+        })
+    }
+
+    fn cells<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        let session = session.clone();
+        Box::pin(async move { self.ask(|reply| Job::Cells(session, reply)).await? })
     }
 
     fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {

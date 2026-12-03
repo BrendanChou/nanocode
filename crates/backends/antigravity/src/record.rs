@@ -390,7 +390,7 @@ impl Inner {
         facts.commit(fact).await.map(drop)
     }
 
-    pub(crate) async fn undispatched(&self, call_id: &str) -> Result<bool> {
+    pub(crate) async fn undispatched(&self, call_id: &str, replayed: bool) -> Result<bool> {
         let Some(facts) = &self.config.facts else {
             return Ok(false);
         };
@@ -399,7 +399,7 @@ impl Inner {
             && crate::sim::mutated(crate::sim::Mutation::FactsRedispatches);
         Ok(match intended {
             Some(false) => true,
-            Some(true) => facts.proves_undispatched() || redispatches,
+            Some(true) => (facts.proves_undispatched() && !replayed) || redispatches,
             None => false,
         })
     }

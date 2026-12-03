@@ -34,8 +34,8 @@ pub use memory::{Fault, MemoryGates, Meter, Reads};
 pub use shard::{Flushed, PackStore, ShardGates, ShardPolicy, Spilled};
 pub use sql::{Retire, SqlGates};
 pub use store::{
-    ChunkKey, ChunkSink, GateError, GateStore, Head, LegacyMigrator, LiveSink, Opened,
-    RECORD_PREFIX, Resolution, Session, Tip, check, record_key, resolve,
+    CELLS_PREFIX, ChunkKey, ChunkSink, GateError, GateStore, Head, LegacyMigrator, LiveSink,
+    Opened, RECORD_PREFIX, Resolution, Session, Tip, cells_key, check, record_key, resolve,
 };
 pub use wire::{
     Block, CHECK_BYTES, CHUNK_ENVELOPE, ChunkRef, ChunkRow, ClientId, Content, Decoded,

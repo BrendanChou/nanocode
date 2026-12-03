@@ -1,3 +1,4 @@
+pub mod cells;
 mod compact;
 mod effects;
 mod extract;
