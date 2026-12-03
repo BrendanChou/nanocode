@@ -2310,6 +2310,14 @@ fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>, twice: bo
             flag(&world.wrong, wrong);
         }
     }
+    if world.wrong.read(Option::is_none) {
+        let mut sealed = Rng::derive(seed, "thread_scope-blob-runs-flip");
+        let flip = self::world(&mut sealed, time);
+        crate::threadtail::flipped_blob_runs(&mut sealed, &flip);
+        if let Some(wrong) = flip.wrong.read(Clone::clone) {
+            flag(&world.wrong, format!("onto blob runs: {wrong}"));
+        }
+    }
     if !twice && world.wrong.read(Option::is_none) {
         let warm = self::world(&mut rng, time);
         crate::threadwarm::run(&mut rng, &warm);

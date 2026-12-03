@@ -710,10 +710,23 @@ fn runs_policy(rows: Option<usize>) -> Policy {
     }
 }
 
+thread_local! {
+    static ONTO_BLOB_RUNS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn on<T>(world: &World, what: &str, future: impl Future<Output = T>) -> Option<T> {
-    released();
+    let blobs = ONTO_BLOB_RUNS.get();
+    if blobs {
+        blob_runs(true);
+    } else {
+        released();
+    }
     let driven = driven(world, what, future);
-    unreleased();
+    if blobs {
+        blob_runs(false);
+    } else {
+        unreleased();
+    }
     driven
 }
 
@@ -921,6 +934,12 @@ pub(crate) fn runs(rng: &mut Rng, world: &World) {
     }
 }
 
+pub(crate) fn flipped_blob_runs(rng: &mut Rng, world: &World) {
+    ONTO_BLOB_RUNS.set(true);
+    flipped(rng, world);
+    ONTO_BLOB_RUNS.set(false);
+}
+
 pub(crate) fn flipped(rng: &mut Rng, world: &World) {
     nanocode_turnlog::sim::split_interiors(Some(FLIP_INTERIOR_PAGES));
     flip(rng, world);
@@ -1036,7 +1055,9 @@ fn flip(rng: &mut Rng, world: &World) {
             return;
         }
     }
-    base_below_run(world);
+    if !ONTO_BLOB_RUNS.get() {
+        base_below_run(world);
+    }
 }
 
 fn base_below_run(world: &World) {

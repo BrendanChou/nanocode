@@ -7,7 +7,7 @@ use nanocode::{
 };
 use nanocode_digest::blake3;
 use nanocode_durability_core::{
-    Fact, Input, InputKind, OwnerId, StateStore, StoreError, VALUE_INLINE_BYTES,
+    Fact, Input, InputKind, OwnerId, StateStore, StoreError, StoreRecord, VALUE_INLINE_BYTES,
 };
 use nanocode_turnlog::{
     BLOB_PAGE_PREFIX, BLOB_PAGE_ROWS, FLOOR_KEY, Formats, Layout, LogHost, MemoryLog, Point,
@@ -35,6 +35,10 @@ const CHILD_KEY: &str = "$nanocode_child
 ";
 const FINISHED_KEY: &str = "$thread_finished";
 const FINISHED_TURNS: u64 = 32;
+const SEALED_STATE: &str = "golden-sealed";
+const SEALED_TURNS: u64 = 16;
+const SEALED_BLOBS: u64 = 8;
+const SEALED_ROWS: usize = 2;
 const NODE: &str = "golden0";
 const BLOB_FILL: &str = "y";
 const SEGMENT_ENDS_KEY: &str = "$turnlog_segment_ends";
@@ -176,6 +180,41 @@ async fn blobs() -> Result<Scoped, String> {
     )])
 }
 
+async fn sealed() -> Result<Scoped, String> {
+    let host: Arc<dyn LogHost> = Arc::new(MemoryLog::new());
+    let policy = Policy {
+        snapshot_rows: Some(SEALED_ROWS),
+        ..Policy::unbounded()
+    };
+    let log = thread_scope_sim::open(Arc::clone(&host), THREAD, policy)
+        .await
+        .map_err(failed)?;
+    let mut store = log.store();
+    let owner = store
+        .acquire(SEALED_STATE, OwnerId::from(SEALED_STATE.to_owned()))
+        .await
+        .map_err(failed)?
+        .owner;
+    for at in 0..SEALED_TURNS {
+        let written = (0..SEALED_BLOBS)
+            .map(|blob| StoreRecord {
+                key: format!("b3:{:064x}", at * SEALED_BLOBS + blob),
+                value: format!("={}", json!(format!("blob {at} {blob}"))).into(),
+            })
+            .collect::<Vec<_>>();
+        let payload = json!({ "turn": at }).to_string();
+        store
+            .replace(SEALED_STATE, &owner, at, &payload, &written)
+            .await
+            .map_err(failed)?;
+        store.flush().await.map_err(failed)?;
+    }
+    Ok(vec![(
+        THREAD.to_owned(),
+        host.scan(THREAD, 0, SCAN_END).await.map_err(failed)?,
+    )])
+}
+
 async fn children() -> Result<Scoped, String> {
     let host: Arc<dyn LogHost> = Arc::new(MemoryLog::new());
     let log = thread_scope_sim::open(Arc::clone(&host), THREAD, Policy::default())
@@ -297,6 +336,7 @@ fn laid(layout: Layout, seed: u64) -> Result<Scoped, String> {
         Layout::ChildScopes => run("golden layout children", children()),
         Layout::FinishedIndex => finished(),
         Layout::PagedBlobs => run("golden layout blobs", blobs()),
+        Layout::BlobRuns => run("golden layout sealed", sealed()),
         _ => run("golden layout write", rows(seed)).map(|rows| vec![(THREAD.to_owned(), rows)]),
     }
 }
