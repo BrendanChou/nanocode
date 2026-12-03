@@ -917,10 +917,13 @@ impl HistoryMessage {
     }
 
     pub(super) fn committed(&self) {
-        if self.has_cleared_bit() || self.0.content().is_none() {
+        if self.0.content().is_none() {
             return;
         }
         self.0.typed.store(None);
+        if self.has_cleared_bit() {
+            return;
+        }
         let flags = self.0.flags.fetch_or(STORED, Ordering::AcqRel);
         if flags & WIRE_CLEARED != 0 {
             self.0.page();
