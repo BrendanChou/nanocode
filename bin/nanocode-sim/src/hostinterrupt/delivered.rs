@@ -32,19 +32,19 @@ use crate::{
 
 pub(super) const BACKENDS: [Backend; 2] = [Backend::Claude, Backend::Gemini];
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000000057a4";
-const EARLIER: &str = "EARLIER say hello";
+pub(super) const EARLIER: &str = "EARLIER say hello";
 const EARLIER_ANSWER: &str = "hello";
-const MAIN: &str = "DELIVERED look the value up until done";
-const MAIN_ID: &str = "delivered-main";
+pub(super) const MAIN: &str = "DELIVERED look the value up until done";
+pub(super) const MAIN_ID: &str = "delivered-main";
 const ANSWER: &str = "done after the delivered response";
-const NEXT: &str = "AFTERWARDS say what the lookups found";
-const NEXT_ID: &str = "delivered-next";
+pub(super) const NEXT: &str = "AFTERWARDS say what the lookups found";
+pub(super) const NEXT_ID: &str = "delivered-next";
 const NEXT_ANSWER: &str = "the lookups found the value";
 const FOUND: &str = "delivered-found";
 const EARLIER_MAX: u64 = 2;
 const ROUNDS_MAX: u64 = 3;
 const HOLDS_MAX: u64 = 2;
-const LIVES_MAX: u64 = HOLDS_MAX + 1;
+pub(super) const LIVES_MAX: u64 = HOLDS_MAX + 1;
 const EARLIER_NUMBER: usize = 50;
 const NEXT_NUMBER: usize = 90;
 const CONTEXT_BYTES: usize = 120;
@@ -52,10 +52,10 @@ const REFRESH: &str = "\"max_tokens\":0,";
 
 #[derive(Clone, Debug)]
 pub(super) struct Plan {
-    backend: Backend,
-    earlier: u64,
-    rounds: u64,
-    holds: BTreeSet<u64>,
+    pub(super) backend: Backend,
+    pub(super) earlier: u64,
+    pub(super) rounds: u64,
+    pub(super) holds: BTreeSet<u64>,
 }
 
 impl Plan {
@@ -86,22 +86,24 @@ impl Plan {
 }
 
 #[derive(Clone)]
-struct Held {
+pub(super) struct Held {
     digest: u64,
     bytes: Vec<u8>,
+    pub(super) body: String,
+    pub(super) round: u64,
     events: String,
 }
 
 #[derive(Clone, Default)]
-struct Ledger {
-    holds: BTreeSet<u64>,
-    delivered: Vec<Held>,
-    held: u64,
-    claimed: u64,
-    provided: Vec<(u64, String)>,
-    differs: Vec<String>,
-    refreshes: u64,
-    runs: BTreeMap<String, u64>,
+pub(super) struct Ledger {
+    pub(super) holds: BTreeSet<u64>,
+    pub(super) delivered: Vec<Held>,
+    pub(super) held: u64,
+    pub(super) claimed: u64,
+    pub(super) provided: Vec<(u64, String)>,
+    pub(super) differs: Vec<String>,
+    pub(super) refreshes: u64,
+    pub(super) runs: BTreeMap<String, u64>,
 }
 
 enum Served {
@@ -110,11 +112,11 @@ enum Served {
     Provided(String),
 }
 
-struct Model {
-    backend: Backend,
-    rounds: u64,
-    ledger: Atom<Ledger>,
-    store: Atom<Option<SessionStore>>,
+pub(super) struct Model {
+    pub(super) backend: Backend,
+    pub(super) rounds: u64,
+    pub(super) ledger: Atom<Ledger>,
+    pub(super) store: Atom<Option<SessionStore>>,
 }
 
 impl Model {
@@ -162,6 +164,7 @@ impl Model {
         events: String,
         answered: Option<u64>,
         conversation: &str,
+        body: &str,
     ) -> Served {
         self.ledger.update(|ledger| {
             if let Some(at) = ledger
@@ -183,6 +186,8 @@ impl Model {
                 ledger.delivered.push(Held {
                     digest,
                     bytes: bytes.clone(),
+                    body: body.to_owned(),
+                    round: answered.unwrap_or_default(),
                     events: events.clone(),
                 });
                 return Served::Held;
@@ -196,7 +201,7 @@ fn round_number(results: u64) -> usize {
     usize::try_from(results + 1).expect("a round number fits in usize")
 }
 
-fn difference(held: &[u8], sent: &[u8]) -> String {
+pub(super) fn difference(held: &[u8], sent: &[u8]) -> String {
     let at = held
         .iter()
         .zip(sent)
@@ -228,7 +233,7 @@ fn streamed(events: String) -> Response {
 }
 
 #[derive(Clone)]
-struct Wire(Arc<Model>);
+pub(super) struct Wire(pub(super) Arc<Model>);
 
 impl Sender for Wire {
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, Error>> {
@@ -255,7 +260,7 @@ impl Sender for Wire {
             let conversation = Value::Array(self.0.backend.conversation(&text)).to_string();
             match self
                 .0
-                .served(digest, bytes, events, answered, &conversation)
+                .served(digest, bytes, events, answered, &conversation, &text)
             {
                 Served::Claimed(events) | Served::Provided(events) => Ok(streamed(events)),
                 Served::Held => {
@@ -294,7 +299,7 @@ impl HostTransport for Wire {
     }
 }
 
-struct Lookup(Arc<Model>);
+pub(super) struct Lookup(pub(super) Arc<Model>);
 
 impl nanocode::FunctionHandler for Lookup {
     fn call<'a>(
@@ -395,10 +400,10 @@ async fn life(process: &Process, plan: &Plan, number: u64) -> Result<Vec<TurnRec
     Ok(records)
 }
 
-struct Lived {
-    ledger: Ledger,
-    records: Vec<TurnRecord>,
-    lives: u64,
+pub(super) struct Lived {
+    pub(super) ledger: Ledger,
+    pub(super) answers: Vec<(TurnState, String)>,
+    pub(super) lives: u64,
 }
 
 fn lived(seed: u64, plan: &Plan, holds: BTreeSet<u64>) -> Result<Lived, String> {
@@ -430,7 +435,10 @@ fn lived(seed: u64, plan: &Plan, holds: BTreeSet<u64>) -> Result<Lived, String> 
             (Ended::Finished, Some(Ok(records))) => {
                 return Ok(Lived {
                     ledger: model.ledger.read(Clone::clone),
-                    records,
+                    answers: records
+                        .iter()
+                        .map(|record| (record.state, final_message(record).unwrap_or_default()))
+                        .collect(),
                     lives: number + 1,
                 });
             }
@@ -453,17 +461,13 @@ fn lived(seed: u64, plan: &Plan, holds: BTreeSet<u64>) -> Result<Lived, String> 
     ))
 }
 
-fn answers(plan: &Plan, records: &[TurnRecord]) -> Vec<String> {
-    let got: Vec<(TurnState, String)> = records
-        .iter()
-        .map(|record| (record.state, final_message(record).unwrap_or_default()))
-        .collect();
+fn answers(plan: &Plan, got: &[(TurnState, String)]) -> Vec<String> {
     let wanted: Vec<(TurnState, String)> = (0..plan.earlier)
         .map(|_| EARLIER_ANSWER)
         .chain([ANSWER, NEXT_ANSWER])
         .map(|answer| (TurnState::Completed, answer.to_owned()))
         .collect();
-    if got == wanted {
+    if got == wanted.as_slice() {
         return Vec::new();
     }
     vec![format!("the turns ended {got:?} instead of {wanted:?}")]
@@ -484,6 +488,10 @@ pub(super) fn simulate_case(seed: u64, plan: &Plan) -> (Vec<String>, u64, u64) {
         Ok(delivered) => delivered,
         Err(error) => return (vec![format!("the delivered run: {error}")], 0, FNV_OFFSET),
     };
+    judged(plan, &reference, &delivered)
+}
+
+pub(super) fn judged(plan: &Plan, reference: &Lived, delivered: &Lived) -> (Vec<String>, u64, u64) {
     let calls = delivered.ledger.provided.len() as u64;
     let digest =
         delivered
@@ -493,8 +501,8 @@ pub(super) fn simulate_case(seed: u64, plan: &Plan) -> (Vec<String>, u64, u64) {
             .fold(FNV_OFFSET, |digest, (sent, conversation)| {
                 fnv(fnv(digest, &sent.to_le_bytes()), conversation.as_bytes())
             });
-    let mut wrong = answers(plan, &reference.records);
-    wrong.extend(answers(plan, &delivered.records));
+    let mut wrong = answers(plan, &reference.answers);
+    wrong.extend(answers(plan, &delivered.answers));
     wrong.extend(delivered.ledger.differs.iter().cloned());
     let holds = plan.holds.len() as u64;
     if delivered.lives != holds + 1 {

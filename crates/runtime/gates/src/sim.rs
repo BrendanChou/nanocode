@@ -33,10 +33,11 @@ pub enum Mutation {
     MigrateTurnsDropped,
     NativeResultDropped,
     NativeUsesUnreconciled,
+    BoundaryUnpinned,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -63,6 +64,7 @@ impl Mutation {
         Self::MigrateTurnsDropped,
         Self::NativeResultDropped,
         Self::NativeUsesUnreconciled,
+        Self::BoundaryUnpinned,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -93,6 +95,7 @@ impl Mutation {
             Self::MigrateTurnsDropped => "migrate_turns_dropped",
             Self::NativeResultDropped => "gates_native_result_dropped",
             Self::NativeUsesUnreconciled => "gates_native_uses_unreconciled",
+            Self::BoundaryUnpinned => "gates_boundary_unpinned",
         }
     }
 }

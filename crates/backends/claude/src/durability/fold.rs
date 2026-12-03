@@ -452,6 +452,25 @@ impl ClaudeFold {
         .map_err(|error| FoldError::Encode(error.to_string()))
     }
 
+    pub(crate) fn suspended(&self) -> bool {
+        matches!(self.phase, Phase::Ready)
+            && !self.indexed
+            && self
+                .messages
+                .iter()
+                .filter_map(Kept::message)
+                .next_back()
+                .is_some_and(|message| message.role != Role::Assistant)
+    }
+
+    pub(crate) fn forget_last_message(&mut self) {
+        assert!(
+            crate::sim::mutated(crate::sim::Mutation::PendingWireDrops),
+            "only the pending_wire_drops mutation forgets a folded message"
+        );
+        self.messages.pop();
+    }
+
     pub(crate) fn resumed_wire(&self) -> Result<Option<crate::PreparedWire>, FoldError> {
         let Some(Template {
             request,

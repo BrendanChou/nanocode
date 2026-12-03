@@ -38,6 +38,7 @@ mod identified;
 mod lost;
 mod moved;
 mod persist;
+mod pinned;
 mod retry;
 
 use crate::{
@@ -86,10 +87,12 @@ pub enum HostInterruptMutation {
     AntigravityFactsResumeExecutes,
     BlindRestart,
     HandoffFlushSkipped,
+    PendingWireDrops,
+    BoundaryUnpinned,
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 15] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
@@ -103,6 +106,8 @@ impl HostInterruptMutation {
         Self::AntigravityFactsResumeExecutes,
         Self::BlindRestart,
         Self::HandoffFlushSkipped,
+        Self::PendingWireDrops,
+        Self::BoundaryUnpinned,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -121,6 +126,8 @@ impl HostInterruptMutation {
             Self::AntigravityFactsResumeExecutes => "antigravity_facts_resume_executes",
             Self::BlindRestart => "blind_restart",
             Self::HandoffFlushSkipped => "handoff_flush_skipped",
+            Self::PendingWireDrops => "pending_wire_drops",
+            Self::BoundaryUnpinned => "boundary_unpinned",
         }
     }
 
@@ -155,11 +162,16 @@ impl HostInterruptMutation {
         nanocode::claude::sim::mutate(match self {
             Self::ClaudeIdentifiedRefused => ClaudeMutation::IdentifiedRefused,
             Self::ClaudeToolInputEarlierIgnored => ClaudeMutation::ToolInputEarlierIgnored,
+            Self::PendingWireDrops => ClaudeMutation::PendingWireDrops,
             _ => ClaudeMutation::None,
         });
         nanocode::turnlog::thread_scope_sim::mutate(match self {
             Self::HandoffFlushSkipped => nanocode::turnlog::thread_scope_sim::Mutation::FlushSkipped,
             _ => nanocode::turnlog::thread_scope_sim::Mutation::None,
+        });
+        nanocode_gates::sim::mutate(match self {
+            Self::BoundaryUnpinned => nanocode_gates::sim::Mutation::BoundaryUnpinned,
+            _ => nanocode_gates::sim::Mutation::None,
         });
         nanocode_subagents::sim::mutate(match self {
             Self::ReadyStopsRoot => SubagentsMutation::ReadyStopsRoot,
@@ -199,6 +211,13 @@ pub struct HostInterruptStats {
     pub identified: u64,
     pub moved: u64,
     pub delivered: u64,
+    pub pinned: u64,
+    pub pinned_gates: u64,
+    pub pinned_at_risk_gates: u64,
+    pub pinned_turns: u64,
+    pub pinned_rounds: u64,
+    pub pinned_render_reads: u64,
+    pub pinned_renders: u64,
     pub model_calls: u64,
     pub facts_only: u64,
     pub facts_only_epochs: u64,
@@ -214,6 +233,13 @@ impl HostInterruptStats {
         self.identified += other.identified;
         self.moved += other.moved;
         self.delivered += other.delivered;
+        self.pinned += other.pinned;
+        self.pinned_gates += other.pinned_gates;
+        self.pinned_at_risk_gates += other.pinned_at_risk_gates;
+        self.pinned_turns += other.pinned_turns;
+        self.pinned_rounds += other.pinned_rounds;
+        self.pinned_render_reads += other.pinned_render_reads;
+        self.pinned_renders += other.pinned_renders;
         self.model_calls += other.model_calls;
         self.facts_only += other.facts_only;
         self.facts_only_epochs += other.facts_only_epochs;
@@ -1142,6 +1168,30 @@ fn simulate(seed: u64) -> Outcome {
         );
         if !failed.is_empty() {
             wrong.push(format!("delivered {plan:?}: {}", failed.join("; ")));
+        }
+    }
+    let plan = delivered::Plan::of(seed, Backend::Claude);
+    for pinning in pinned::PINNINGS {
+        let case = pinned::Case::of(seed, pinning);
+        let (failed, calls, pinned, meters) = pinned::simulate_case(seed, &plan, case);
+        stats.pinned += 1;
+        match pinning {
+            pinned::Pinning::Pinned => {
+                stats.pinned_gates += meters.gates;
+                stats.pinned_turns += meters.turns;
+                stats.pinned_rounds += meters.rounds;
+            }
+            pinned::Pinning::PinnedAtRisk => stats.pinned_at_risk_gates += meters.gates,
+        }
+        stats.pinned_render_reads += meters.render_reads;
+        stats.pinned_renders += meters.renders;
+        stats.model_calls += calls;
+        digest = fnv(
+            digest,
+            format!("pinned {case:?} {plan:?} {calls} {pinned:016x}").as_bytes(),
+        );
+        if !failed.is_empty() {
+            wrong.push(format!("pinned {case:?} {plan:?}: {}", failed.join("; ")));
         }
     }
     for follow_up in persist::FOLLOW_UPS {

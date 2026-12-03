@@ -52,6 +52,24 @@ fn decoded(
     )
 }
 
+pub fn pending_wire(
+    facts: Vec<OwnedFact<Box<RawValue>>>,
+) -> Result<Option<PreparedWire>, FoldError> {
+    let mut fold = ClaudeFold::default();
+    let mut seq = 0;
+    for fact in &facts {
+        seq += 1;
+        fold.apply(seq, decoded(seq, fact)?.seen())?;
+    }
+    if !fold.suspended() {
+        return Ok(None);
+    }
+    if crate::sim::mutated(crate::sim::Mutation::PendingWireDrops) {
+        fold.forget_last_message();
+    }
+    fold.resumed_wire()
+}
+
 pub fn resumed_wire(
     facts: Vec<OwnedFact<Box<RawValue>>>,
     turn: &str,
@@ -131,9 +149,7 @@ pub async fn resumed(
         .map_err(|error| format!("{error:?}"))?
         .with_workspace(workspace);
     let live = gates.live().map_err(|error| format!("{error:?}"))?;
-    if live.seen(&prompt_id(turn)) {
-        return Ok(Resumed::Declined("the log already holds this prompt"));
-    }
+    let pending = live.seen(&prompt_id(turn));
     let Some(digest) = live.template() else {
         return Ok(Resumed::Declined("the live context holds no template"));
     };
@@ -155,8 +171,15 @@ pub async fn resumed(
     else {
         return Ok(Resumed::Declined("the live context holds open effects"));
     };
-    let Some(wire) = resumed_wire(facts, turn, prompt).map_err(|error| error.to_string())? else {
-        return Ok(Resumed::Declined("the session is inside a turn"));
+    let wire = match pending {
+        true => pending_wire(facts).map_err(|error| error.to_string())?,
+        false => resumed_wire(facts, turn, prompt).map_err(|error| error.to_string())?,
+    };
+    let Some(wire) = wire else {
+        return Ok(Resumed::Declined(match pending {
+            true => "the turn is not suspended at a model request",
+            false => "the session is inside a turn",
+        }));
     };
     let mut headers = messages_headers(HeaderMap::new(), &wire, None, &session_id, false)
         .map_err(|error| error.to_string())?;

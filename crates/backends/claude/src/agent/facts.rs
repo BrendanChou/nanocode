@@ -216,6 +216,13 @@ impl State {
         Ok(())
     }
 
+    pub(super) async fn pin_facts(&self) -> Result<()> {
+        let Some(facts) = self.facts().filter(|facts| facts.facts_only()) else {
+            return Ok(());
+        };
+        facts.pin().await
+    }
+
     async fn render_facts(
         &self,
         turn: &str,

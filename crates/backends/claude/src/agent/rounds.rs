@@ -437,6 +437,7 @@ pub(super) fn run_rounds<'a>(
                         conversation,
                     )
                     .await?;
+                state.pin_facts().await?;
                 let effect = cursor.effect(state, &step);
                 let scope = [
                     (stripped_thinking, "unsigned-thinking"),

@@ -434,6 +434,34 @@ impl GateSession {
         Ok(())
     }
 
+    pub(crate) async fn pinned(
+        &mut self,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+        keys: &AtomMap<String, Key>,
+    ) -> Result<Option<Committed>, GatesError> {
+        let buffered: Vec<&StoredFact> = self
+            .log
+            .buffered
+            .iter()
+            .flat_map(|appended| &appended.facts)
+            .collect();
+        let round = !self.facts.resulted.is_empty()
+            || buffered
+                .iter()
+                .any(|fact| matches!(fact, Fact::EffectResult(_)));
+        if buffered.is_empty() || !round {
+            return Ok(None);
+        }
+        self.drain(extract, tools, keys).await?;
+        let committed = self.ack().await?;
+        assert!(
+            self.log.buffered.is_empty(),
+            "a pinned model boundary leaves no fact buffered"
+        );
+        Ok(committed)
+    }
+
     pub(crate) async fn drain(
         &mut self,
         extract: &dyn Extract,
@@ -745,6 +773,7 @@ pub struct GateFactLog {
     pub(crate) keys: Arc<AtomMap<String, Key>>,
     index: Option<Arc<SessionIndex>>,
     bound: std::sync::OnceLock<Arc<dyn Extract>>,
+    pins: bool,
 }
 
 impl GateFactLog {
@@ -759,6 +788,7 @@ impl GateFactLog {
             keys: Arc::new(AtomMap::new()),
             index: None,
             bound: std::sync::OnceLock::new(),
+            pins: false,
         }
     }
 
@@ -778,6 +808,21 @@ impl GateFactLog {
             "session {} already reads its gate log with another backend's extractor",
             self.session.id()
         )))
+    }
+
+    async fn pinned(&self) -> Result<(), StoreError> {
+        if !self.pins || crate::sim::mutated(crate::sim::Mutation::BoundaryUnpinned) {
+            return Ok(());
+        }
+        let task = self.task().await.map_err(stored)?;
+        task.pin(
+            self.extract(),
+            Arc::clone(&self.config.tools),
+            Arc::clone(&self.keys),
+        )
+        .await
+        .map(drop)
+        .map_err(stored)
     }
 
     #[must_use]
@@ -919,6 +964,10 @@ impl GateFactLog {
 }
 
 impl FactLog for GateFactLog {
+    fn pin(&self) -> StoreFuture<'_, Result<(), StoreError>> {
+        Box::pin(self.pinned())
+    }
+
     fn replay(&self) -> StoreFuture<'_, Result<Replay, StoreError>> {
         Box::pin(async move {
             self.replayed(&self.frontier)
@@ -964,6 +1013,10 @@ struct GateReader {
 }
 
 impl FactLog for GateReader {
+    fn pin(&self) -> StoreFuture<'_, Result<(), StoreError>> {
+        Box::pin(self.log.pinned())
+    }
+
     fn replay(&self) -> StoreFuture<'_, Result<Replay, StoreError>> {
         Box::pin(async move {
             self.log
@@ -1007,6 +1060,7 @@ pub struct GateFacts {
     logs: AtomMap<String, Arc<GateFactLog>>,
     index: Arc<SessionIndex>,
     pub(crate) calls: AtomMap<String, String>,
+    pins: bool,
 }
 
 impl GateFacts {
@@ -1021,6 +1075,7 @@ impl GateFacts {
             logs: AtomMap::new(),
             index,
             calls: AtomMap::new(),
+            pins: false,
         }
     }
 
@@ -1033,12 +1088,19 @@ impl GateFacts {
     }
 
     #[must_use]
+    pub const fn pin_model_boundaries(mut self) -> Self {
+        self.pins = true;
+        self
+    }
+
+    #[must_use]
     pub fn log(&self, state: &str) -> Arc<GateFactLog> {
         if let Some(log) = self.logs.get(state) {
             return log;
         }
         let mut made = GateFactLog::new(Arc::clone(&self.config), Session::new(state));
         made.index = Some(Arc::clone(&self.index));
+        made.pins = self.pins;
         let made = Arc::new(made);
         self.logs.update(|logs| {
             if let Some(log) = logs.get(state) {

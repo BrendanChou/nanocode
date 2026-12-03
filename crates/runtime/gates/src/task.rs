@@ -178,6 +178,15 @@ impl GateTask {
         })
     }
 
+    pub(crate) async fn pin(
+        &self,
+        extract: Arc<dyn Extract>,
+        tools: Arc<dyn Tools>,
+        keys: Arc<AtomMap<String, Key>>,
+    ) -> Result<Option<Committed>, GatesError> {
+        owned!(self, |session| session.pinned(&*extract, &*tools, &keys).await)
+    }
+
     pub(crate) async fn replay(
         &self,
         reader: Frontier,
