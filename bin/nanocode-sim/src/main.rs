@@ -330,6 +330,7 @@ struct Args {
     antigravity_durable_gatelog: bool,
     inbox_stress_gatelog: bool,
     host_interrupt: HostInterruptMutation,
+    host_interrupt_gatelog: bool,
     tasks: TasksMutation,
     board: BoardMutation,
     controlplane: ControlplaneMutation,
@@ -582,6 +583,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut antigravity_durable_gatelog = false;
     let mut inbox_stress_gatelog = false;
     let mut host_interrupt = HostInterruptMutation::None;
+    let mut host_interrupt_gatelog = false;
     let mut tasks = TasksMutation::None;
     let mut board = BoardMutation::None;
     let mut controlplane = ControlplaneMutation::None;
@@ -682,6 +684,8 @@ fn parse_args(args: &[String]) -> Option<Args> {
                 let name = rest.next()?;
                 if scenario == Scenario::RequestClose && name == "gatelog" {
                     request_close_gatelog = true;
+                } else if scenario == Scenario::HostInterrupt && name == "gatelog" {
+                    host_interrupt_gatelog = true;
                 } else {
                     turns.policy = PolicyKind::parse(name)?;
                 }
@@ -956,6 +960,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         antigravity_durable_gatelog,
         inbox_stress_gatelog,
         host_interrupt,
+        host_interrupt_gatelog,
         tasks,
         board,
         controlplane,
@@ -1906,6 +1911,7 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.host_interrupt_totals,
+            args.host_interrupt_gatelog,
         ),
         Scenario::SteerCarry => steercarry::judge(
             seed,
