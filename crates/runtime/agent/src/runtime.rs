@@ -832,27 +832,52 @@ impl DelegationTools for Delegation {
 
 struct Registered(Arc<dyn RegisteredBackend>);
 
-struct Durability(crate::durability::WeakDurableSession);
+struct Durability {
+    weak: crate::durability::WeakDurableSession,
+    state_id: String,
+    store: crate::durability::SharedStore,
+}
+
+impl Durability {
+    fn new(session: &crate::durability::DurableSession) -> Self {
+        Self {
+            weak: session.downgrade(),
+            state_id: session.state_id().to_owned(),
+            store: session.shared_store(),
+        }
+    }
+}
 
 impl nanocode_agent_core::backend::SessionDurability for Durability {
     fn owns_session(&self) -> BackendFuture<Result<bool>> {
-        let durable = self.0.clone();
+        let durable = self.weak.clone();
         Box::pin(async move {
-            durable
-                .is_current_owner()
-                .await
-                .map_err(crate::durability::agent_error)
+            match durable.is_current_owner().await {
+                Ok(owned) => Ok(owned),
+                Err(crate::durability::Error::DriverStopped) => Ok(false),
+                Err(error) => Err(crate::durability::agent_error(error)),
+            }
         })
     }
 
     fn title(&self) -> BackendFuture<Result<Option<String>>> {
-        let durable = self.0.clone();
+        let durable = self.weak.clone();
+        let state_id = self.state_id.clone();
+        let mut store = self.store.clone();
         Box::pin(async move {
-            Ok(durable
-                .record()
-                .await
-                .map_err(crate::durability::agent_error)?
-                .and_then(|record| record.title))
+            match durable.record().await {
+                Ok(record) => Ok(record.and_then(|r| r.title)),
+                Err(crate::durability::Error::DriverStopped) => {
+                    let summary = crate::durability::StateStore::read_summary(
+                        &mut store,
+                        &state_id,
+                    )
+                    .await
+                    .map_err(crate::durability::agent_store_error)?;
+                    Ok(summary.and_then(|s| s.title))
+                }
+                Err(error) => Err(crate::durability::agent_error(error)),
+            }
         })
     }
 
@@ -860,7 +885,9 @@ impl nanocode_agent_core::backend::SessionDurability for Durability {
         &self,
         title: nanocode_agent_core::SessionTitle,
     ) -> BackendFuture<Result<Option<String>>> {
-        let durable = self.0.clone();
+        let durable = self.weak.clone();
+        let state_id = self.state_id.clone();
+        let mut store = self.store.clone();
         Box::pin(async move {
             let (expect, text) = match title {
                 nanocode_agent_core::SessionTitle::Generated(text) => (
@@ -872,18 +899,43 @@ impl nanocode_agent_core::backend::SessionDurability for Durability {
                 ),
                 nanocode_agent_core::SessionTitle::Chosen(text) => (None, text),
             };
-            let receipt = durable
+            match durable
                 .append(crate::durability::SessionWrite {
                     metadata: Some(crate::durability::MetadataWrite {
                         expect,
-                        title: crate::durability::TitleChange::Set(text),
+                        title: crate::durability::TitleChange::Set(text.clone()),
                         ..Default::default()
                     }),
                     ..Default::default()
                 })
                 .await
-                .map_err(crate::durability::agent_error)?;
-            Ok(receipt.record.and_then(|record| record.title))
+            {
+                Ok(receipt) => Ok(receipt.record.and_then(|record| record.title)),
+                Err(crate::durability::Error::DriverStopped) => {
+                    if let Some(mut summary) = crate::durability::StateStore::read_summary(
+                        &mut store,
+                        &state_id,
+                    )
+                    .await
+                    .map_err(crate::durability::agent_store_error)?
+                    {
+                        summary.title = Some(text.clone());
+                        summary.updated_at_ms = nanocode_platform::unix_millis();
+                        crate::durability::StateStore::remember_summaries(
+                            &mut store,
+                            vec![crate::durability::KnownSummary {
+                                state_id: state_id.clone(),
+                                revision: 0,
+                                summary: Some(summary),
+                            }],
+                        )
+                        .await
+                        .map_err(crate::durability::agent_store_error)?;
+                    }
+                    Ok(Some(text))
+                }
+                Err(error) => Err(crate::durability::agent_error(error)),
+            }
         })
     }
 }
@@ -1056,7 +1108,7 @@ fn persistent_recipe(
             let durable = spec
                 .durable_state
                 .as_ref()
-                .map(crate::durability::DurableSession::downgrade);
+                .map(Durability::new);
             if let (Some(gated), Some(state)) = (&gated, &spec.durable_state) {
                 gated.bind(state.state_id(), &spec.model.family())?;
             }
@@ -1067,7 +1119,7 @@ fn persistent_recipe(
                 .map(|state| state.state_id().to_owned());
             let (agent, events) = recipe(spec).await?;
             let agent = match durable {
-                Some(durable) => agent.with_durability(Durability(durable)),
+                Some(durable) => agent.with_durability(durable),
                 None => agent,
             };
             let gated_session = gated_session.filter(|_| {
