@@ -1291,14 +1291,20 @@ mod store {
                     &unfinished,
                 )
                 .await?;
-            let (turn_facts, settled) = match backend {
-                Some(backend) => (backend.turn, backend.settled),
-                None => (Vec::new(), Vec::new()),
+            let backend = match backend {
+                Some(backend) => backend,
+                None if unfinished.continuation.is_some() || !unfinished.steps.is_empty() => {
+                    return Ok(Some(Unfinished::Kept(turn)));
+                }
+                None => crate::UnfinishedFacts {
+                    turn: Vec::new(),
+                    settled: Vec::new(),
+                },
             };
-            facts.extend(turn_facts);
+            facts.extend(backend.turn);
             Ok(Some(Unfinished::Seeded {
                 turn,
-                settled,
+                settled: backend.settled,
                 facts,
             }))
         }
