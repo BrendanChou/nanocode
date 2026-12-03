@@ -26,6 +26,7 @@ mod disk;
 mod dispatcher;
 #[cfg(target_os = "linux")]
 mod dns;
+mod dlog;
 mod drive;
 mod durable;
 #[cfg(unix)]
@@ -185,7 +186,7 @@ use crate::{
     model::Stats,
     mpp::{MppMutation, MppStats},
     nestedmeta::{NestedMetaMutation, NestedMetaStats},
-    onelog::{LiveSeqs, Protections},
+    dlog::{LiveSeqs, Protections},
     onelogfacts::{OneLogFactsMutation, OneLogFactsStats},
     partitions::{PartitionsMutation, PartitionsStats},
     pgpool::{PgPoolMutation, PgPoolStats},
@@ -451,7 +452,7 @@ fn usage() -> ExitCode {
        --formats-corpus: write the format corpus and formats.txt",
         Mutation::names(),
         TurnMutation::names(),
-        onelog::PROTECTIONS.join("|"),
+        dlog::PROTECTIONS.join("|"),
         WireMutation::NAMES,
         ChildMutation::NAMES,
         AgentsMutation::names(),

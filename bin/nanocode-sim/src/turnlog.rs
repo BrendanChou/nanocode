@@ -16,7 +16,7 @@ use serde_json::value::{RawValue, to_raw_value};
 
 use crate::{
     disk::Disk,
-    onelog::{
+    dlog::{
         Appended, Class, Decision, EventId, Kind, Log, Outcome, Point, Protections, RESTART_CAP,
         Record, Reply, ScopeState, Status, TurnDurability, encode,
     },
