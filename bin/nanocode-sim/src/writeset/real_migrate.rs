@@ -46,7 +46,6 @@ pub const COVERAGE: &[&str] = &[
     "migrate_interrupted_undispatched",
     "migrate_interrupted_resumed",
     "migrate_interrupted_resent",
-    "migrate_interrupted_kept",
     "migrate_interrupted_rounds",
     "migrate_interrupted_steer_consumed",
     "migrate_interrupted_steer_pending",
@@ -77,9 +76,10 @@ pub enum Mutation {
     SteersKept,
     SteersDropped,
     PartialUnresumed,
+    ContextUnreinjected,
 }
 
-pub const ALL: [Mutation; 11] = [
+pub const ALL: [Mutation; 12] = [
     Mutation::RecordFirst,
     Mutation::Reseeded,
     Mutation::CacheKeyUnrestored,
@@ -91,6 +91,7 @@ pub const ALL: [Mutation; 11] = [
     Mutation::SteersKept,
     Mutation::SteersDropped,
     Mutation::PartialUnresumed,
+    Mutation::ContextUnreinjected,
 ];
 
 impl Mutation {
@@ -111,6 +112,7 @@ impl Mutation {
             Self::SteersKept => "migrate_steers_kept",
             Self::SteersDropped => "migrate_steers_dropped",
             Self::PartialUnresumed => nanocode_gates::sim::Mutation::MigratePartialUnresumed.name(),
+            Self::ContextUnreinjected => "migrate_context_unreinjected",
         }
     }
 
@@ -126,7 +128,8 @@ impl Mutation {
             | Self::RoundsKept
             | Self::SteersKept
             | Self::SteersDropped
-            | Self::PartialUnresumed => Invariant::D1,
+            | Self::PartialUnresumed
+            | Self::ContextUnreinjected => Invariant::D1,
         }
     }
 
@@ -175,6 +178,9 @@ impl Mutation {
             Self::PartialUnresumed => {
                 nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::MigratePartialUnresumed);
             }
+            Self::ContextUnreinjected => nanocode_backend_codex::sim::mutate(
+                nanocode_backend_codex::sim::Mutation::FactsContextUnreinjected,
+            ),
         }
     }
 }
@@ -278,16 +284,6 @@ struct SessionShape {
     code: bool,
     interrupted: Option<Interrupted>,
     resent: bool,
-}
-
-impl SessionShape {
-    fn kept(&self) -> bool {
-        self.backend == Backend::Codex
-            && self.interrupted.is_some_and(|interrupted| {
-                interrupted.kind == Interrupt::Undispatched && interrupted.rounds == 0
-            })
-            && self.turns.last().is_some_and(|turn| turn.compact)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1327,7 +1323,6 @@ enum Outcome {
     Seeded,
     Recorded,
     Done,
-    Unfinished,
     Unsupported,
 }
 
@@ -1337,7 +1332,6 @@ impl From<&Migrated> for Outcome {
             Migrated::Seeded => Self::Seeded,
             Migrated::Recorded => Self::Recorded,
             Migrated::Done => Self::Done,
-            Migrated::Unfinished(_) => Self::Unfinished,
             Migrated::Unsupported(_) => Self::Unsupported,
         }
     }
@@ -1470,20 +1464,18 @@ impl Observed {
         let mut moved = Vec::new();
         for (number, shape) in plan.sessions.iter().enumerate() {
             let last = shape.turns.len() - 1;
-            if !shape.kept() {
-                moved.push(Self {
-                    id: session_id(number),
-                    number,
-                    backend: shape.backend,
-                    code: shape.code,
-                    resend: match shape.interrupted {
-                        Some(_) => shape
-                            .resent
-                            .then(|| (interrupted_id(number), prompt_text(number, usize::MAX))),
-                        None => Some((format!("s{number}-t{last}"), prompt_text(number, last))),
-                    },
-                });
-            }
+            moved.push(Self {
+                id: session_id(number),
+                number,
+                backend: shape.backend,
+                code: shape.code,
+                resend: match shape.interrupted {
+                    Some(_) => shape
+                        .resent
+                        .then(|| (interrupted_id(number), prompt_text(number, usize::MAX))),
+                    None => Some((format!("s{number}-t{last}"), prompt_text(number, last))),
+                },
+            });
             if shape.forked {
                 moved.push(Self {
                     id: fork_id(number),
@@ -1665,17 +1657,10 @@ fn scenario(run: &mut Run, root: &Path, mutation: Option<Mutation>) -> Result<()
     child(run, root, "generate", Fault::Never, mutation)?;
     copy_dir(&old, &baseline)?;
     let sessions = Observed::of(&plan);
-    let kept: Vec<String> = (0..plan.sessions.len())
-        .filter(|&number| plan.sessions[number].kept())
-        .map(session_id)
-        .collect();
-    let mut expected: Seen = answer(
+    let expected: Seen = answer(
         child(run, root, "observe-old", Fault::Never, mutation)?,
         "seen",
     )?;
-    expected
-        .briefs
-        .retain(|(listed, _, _)| !kept.contains(listed));
     let mut faults: VecDeque<Crash> = plan.crashes.iter().copied().collect();
     let mut epochs = 0;
     let first: Migration = loop {
@@ -1698,8 +1683,7 @@ fn scenario(run: &mut Run, root: &Path, mutation: Option<Mutation>) -> Result<()
     let mut wrong = Vec::new();
     for (session, outcome) in &first.sessions {
         match outcome {
-            Outcome::Unfinished if kept.contains(session) => run.cover("migrate_interrupted_kept"),
-            Outcome::Unfinished | Outcome::Unsupported => {
+            Outcome::Unsupported => {
                 wrong.push(format!("session {session} was kept: {outcome:?}"));
             }
             Outcome::Seeded => {}
@@ -1718,9 +1702,10 @@ fn scenario(run: &mut Run, root: &Path, mutation: Option<Mutation>) -> Result<()
         child(run, root, "migrate", Fault::Never, mutation)?,
         "migrated",
     )?;
-    let settled = again.sessions.iter().all(|(session, outcome)| {
-        *outcome == Outcome::Done || (kept.contains(session) && *outcome == Outcome::Unfinished)
-    });
+    let settled = again
+        .sessions
+        .iter()
+        .all(|(_, outcome)| *outcome == Outcome::Done);
     if again.writes == 0 && settled {
         run.cover("migrate_idempotent");
     } else {
@@ -1738,11 +1723,10 @@ fn scenario(run: &mut Run, root: &Path, mutation: Option<Mutation>) -> Result<()
     } else {
         wrong.push("the migration removed the old files".to_owned());
     }
-    let mut seen: Seen = answer(
+    let seen: Seen = answer(
         child(run, root, "observe-new", Fault::Never, mutation)?,
         "seen",
     )?;
-    seen.briefs.retain(|(listed, _, _)| !kept.contains(listed));
     if seen.briefs == expected.briefs {
         run.cover("migrate_listed");
     } else {

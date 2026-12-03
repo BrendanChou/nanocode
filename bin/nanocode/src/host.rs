@@ -1297,13 +1297,8 @@ async fn migrate_journal(
         nanocode::JsonlStore::open_home_in_background_with(home, nanocode::JsonlSync::Flush)?;
     let old = nanocode::session_store(journal)?;
     let migrated = nanocode_agent_host::migrate_sessions(&old, gates, &family_extract).await?;
-    let mut unfinished = 0_usize;
     for (session, outcome) in &migrated {
         match outcome {
-            nanocode_agent_host::Migrated::Unfinished(turn) => {
-                unfinished += 1;
-                nanocode_trace::warn!(target: "nanocode", %session, %turn, "kept a session with an unfinished turn on the JSONL journal; open it once without {}=gates-sqlite to settle it", nanocode_agent_host::SESSIONS);
-            }
             nanocode_agent_host::Migrated::Unsupported(family) => {
                 nanocode_trace::warn!(target: "nanocode", %session, %family, "kept a session whose backend keeps no gate log on the JSONL journal");
             }
@@ -1313,9 +1308,7 @@ async fn migrate_journal(
         }
     }
     old.flush().await?;
-    if unfinished == 0 {
-        std::fs::write(&marker, b"")?;
-    }
+    std::fs::write(&marker, b"")?;
     Ok(())
 }
 

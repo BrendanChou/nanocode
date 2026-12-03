@@ -834,6 +834,7 @@ default_table='
 1 canary_write_set_migrate_steers_kept canary:16 --scenario write_set --subject migrate_native --mutation migrate_steers_kept
 1 canary_write_set_migrate_steers_dropped canary:16 --scenario write_set --subject migrate_native --mutation migrate_steers_dropped
 1 canary_write_set_migrate_partial_unresumed canary:32 --scenario write_set --subject migrate_native --mutation migrate_partial_unresumed
+1 canary_write_set_migrate_context_unreinjected canary:400 --scenario write_set --subject migrate_native --mutation migrate_context_unreinjected
 1 write_set_shard pass --scenario write_set --subject shard
 1 canary_write_set_shard_acks_before_flush canary:16 --scenario write_set --subject shard --mutation shard_acks_before_flush
 1 canary_write_set_shard_row_per_frame canary:16 --scenario write_set --subject shard --mutation shard_row_per_frame

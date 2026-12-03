@@ -419,6 +419,18 @@ impl CodexFold {
         }
     }
 
+    pub(crate) fn unprepared(&self) -> bool {
+        !crate::sim::mutated(crate::sim::Mutation::FactsContextUnreinjected)
+            && self.open_turn().is_some()
+            && matches!(self.phase, Phase::Ready)
+            && self.history.last().is_some_and(|item| {
+                matches!(
+                    item,
+                    ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
+                )
+            })
+    }
+
     pub(crate) fn pending_steers(&self) -> Vec<(String, String, u32)> {
         let Some(open) = self.open_turn() else {
             return Vec::new();
