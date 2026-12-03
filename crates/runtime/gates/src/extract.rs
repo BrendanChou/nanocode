@@ -422,10 +422,10 @@ impl Extract for Messages {
         let mut usage_raw: Option<&RawValue> = None;
         let mut rest: Vec<(String, &RawValue)> = Vec::new();
         for (name, value) in envelope.0 {
-            match name.as_str() {
+            match name.as_ref() {
                 CONTENT => content_raw = Some(value),
                 USAGE => usage_raw = Some(value),
-                _ => rest.push((name, value)),
+                _ => rest.push((name.into_owned(), value)),
             }
         }
         let content_raw =
