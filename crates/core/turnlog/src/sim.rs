@@ -144,7 +144,7 @@ thread_local! {
     static LARGE_SEAL: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static LARGE_SEALS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static LARGE_SEALS_REPORTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static LINKED_DECODES: std::cell::RefCell<BTreeMap<u64, u64>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+    static LINKED_DECODES: std::cell::RefCell<Option<BTreeMap<u64, u64>>> = const { std::cell::RefCell::new(None) };
 }
 
 pub fn mutate(mutation: Mutation) {
@@ -254,16 +254,24 @@ pub(crate) fn chains_held(bytes: u64) {
     HELD_CHAINS.set(HELD_CHAINS.get().max(bytes));
 }
 
+pub fn count_linked_decodes() {
+    LINKED_DECODES.with_borrow_mut(|decodes| *decodes = Some(BTreeMap::new()));
+}
+
 pub fn linked_decodes() -> (u64, u64) {
     LINKED_DECODES.with_borrow_mut(|decodes| {
-        let counted = (decodes.values().sum(), decodes.len() as u64);
-        decodes.clear();
-        counted
+        decodes.take().map_or((0, 0), |decodes| {
+            (decodes.values().sum(), decodes.len() as u64)
+        })
     })
 }
 
 pub(crate) fn decoded_linked(seq: u64) {
-    LINKED_DECODES.with_borrow_mut(|decodes| *decodes.entry(seq).or_default() += 1);
+    LINKED_DECODES.with_borrow_mut(|decodes| {
+        if let Some(decodes) = decodes {
+            *decodes.entry(seq).or_default() += 1;
+        }
+    });
 }
 
 pub(crate) fn archived(suffix_bytes: usize, bound_bytes: usize) {
