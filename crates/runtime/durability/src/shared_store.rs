@@ -199,7 +199,6 @@ pub struct SharedStore {
     pub(crate) terminal_receipt_limit: Option<usize>,
     pub(crate) logged_prompts: bool,
     pub(crate) deferred_start: bool,
-    pub(crate) state_format: Option<u8>,
     pub(crate) payload_memo: Option<std::sync::Arc<crate::payload_memo::PayloadMemo>>,
     pub(crate) kept_checkpoints: Option<std::sync::Arc<crate::kept_checkpoints::KeptCheckpoints>>,
     pools: std::sync::Arc<crate::pool::Pools>,
@@ -221,13 +220,6 @@ impl WeakSharedStore {
 }
 
 impl SharedStore {
-    #[must_use]
-    pub fn holds_back_formats(&self) -> bool {
-        self.state_format.is_some_and(|format| {
-            format < nanocode_durability_core::JournalState::writable_format()
-        })
-    }
-
     pub(crate) fn same_store(&self, other: &Self) -> bool {
         self.commands.same_channel(&other.commands)
     }
@@ -284,7 +276,6 @@ impl SharedStore {
             terminal_receipt_limit: None,
             logged_prompts: false,
             deferred_start: false,
-            state_format: None,
             payload_memo: None,
             kept_checkpoints: None,
             pools: std::sync::Arc::default(),

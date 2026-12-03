@@ -780,7 +780,6 @@ pub enum MemoryMutation {
     ToolInputCopied,
     RecordsUnkept,
     BatchReadsDropped,
-    MergedResident,
     RestoredOwnersHeld,
     AdmittedBaseKept,
     CommittedKeysUnbounded,
@@ -798,7 +797,7 @@ pub enum MemoryMutation {
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 39] = [
+    const ALL: [Self; 38] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -823,7 +822,6 @@ impl MemoryMutation {
         Self::ToolInputCopied,
         Self::RecordsUnkept,
         Self::BatchReadsDropped,
-        Self::MergedResident,
         Self::RestoredOwnersHeld,
         Self::AdmittedBaseKept,
         Self::CommittedKeysUnbounded,
@@ -872,7 +870,6 @@ impl MemoryMutation {
             Self::ToolInputCopied => "tool_input_copied",
             Self::RecordsUnkept => "records_unkept",
             Self::BatchReadsDropped => "batch_reads_dropped",
-            Self::MergedResident => "merged_resident",
             Self::RestoredOwnersHeld => "restored_owners_held",
             Self::AdmittedBaseKept => "admitted_base_kept",
             Self::CommittedKeysUnbounded => "committed_keys_unbounded",
@@ -965,12 +962,6 @@ impl MemoryMutation {
             Self::BatchReadsDropped => {
                 entry.case.reads_per_turn.is_some() && entry.gated() && entry.thinking()
             }
-            Self::MergedResident => {
-                entry.verdict == Verdict::Measure
-                    && entry.case.released
-                    && entry.case.budget.is_none()
-                    && entry.peak.is_some()
-            }
             Self::HeldChainsUncounted => {
                 entry.verdict == Verdict::Measure
                     && entry.combo == "claude/warm"
@@ -1028,7 +1019,6 @@ impl MemoryMutation {
             | Self::EventPayloadCopied
             | Self::ToolInputKept
             | Self::ToolInputCopied
-            | Self::MergedResident
             | Self::AdmittedBaseKept
             | Self::CommittedKeysUnbounded
             | Self::HeldChainsUncounted
@@ -1054,7 +1044,6 @@ impl MemoryMutation {
             | Self::BuildFromExecutable
             | Self::ResumableReadsHistory
             | Self::BatchReadsDropped
-            | Self::MergedResident
             | Self::CommittedKeysOwned
             | Self::CommittedKeysUnbounded
             | Self::ShelvedKeysWhole
@@ -1114,7 +1103,6 @@ impl MemoryMutation {
             | Self::ToolInputKept
             | Self::ToolInputCopied
             | Self::RecordsUnkept
-            | Self::MergedResident
             | Self::RestoredOwnersHeld
             | Self::AdmittedBaseKept
             | Self::CommittedKeysOwned
@@ -1132,7 +1120,6 @@ impl MemoryMutation {
     const fn durability_core(self) -> nanocode_durability_core::sim::Mutation {
         match self {
             Self::ChunksCopied => nanocode_durability_core::sim::Mutation::ChunksCopied,
-            Self::MergedResident => nanocode_durability_core::sim::Mutation::MergedResident,
             _ => nanocode_durability_core::sim::Mutation::None,
         }
     }
@@ -1653,7 +1640,6 @@ async fn session(
 }
 
 fn release_formats(released: bool, budgeted: bool) {
-    nanocode_durability_core::sim::release_state_formats(released);
     nanocode::claude::sim::release_formats(released || budgeted);
     nanocode_turnlog::sim::release_model_out_refs(released || budgeted);
     nanocode_turnlog::sim::release_segment_ends(released);

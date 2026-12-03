@@ -635,7 +635,6 @@ struct Driver {
     terminal_receipt_limit: Option<usize>,
     logged_prompts: bool,
     deferred_start: bool,
-    state_format: Option<u8>,
     ownership: Ownership,
     next_agent_generation: u64,
     active_agent_generation: Option<u64>,
@@ -844,23 +843,6 @@ impl Driver {
             )
             && let Err(error) = self.acquire(None, None, None).await
         {
-            command.reject(error);
-            return;
-        }
-        if self.state.receipts_paged()
-            && self.needs_receipts(&command)
-            && let Some(id) = Self::receipt_id(&command)
-            && let Err(error) = self
-                .state
-                .probe(
-                    &mut *self.store,
-                    &self.state_id,
-                    &mut self.committed_records,
-                    id,
-                )
-                .await
-        {
-            self.poisoned = true;
             command.reject(error);
             return;
         }
@@ -1762,9 +1744,6 @@ impl Driver {
         self.committed_records.clear();
         self.committed = CommittedKeys::default();
         self.preview = None;
-        if let Some(format) = self.state_format {
-            state.write_format(format)?;
-        }
         let receipts = !state.receipts_indexed() || self.terminal_receipt_limit.is_some();
         if let Err(error) = state
             .hydrate(
@@ -2789,15 +2768,6 @@ impl Driver {
                 next.revision()
             )));
         }
-        if let Some(format) = self.state_format {
-            next.write_format(format)?;
-        }
-        next.prepare_seal(
-            &mut *self.store,
-            &self.state_id,
-            &mut self.committed_records,
-        )
-        .await?;
         let summaries = self.store.supports_summaries();
         let preview = if summaries && next.session().is_some() {
             self.preview(&next).await.map_err(|error| {
@@ -3261,11 +3231,6 @@ impl Drop for DurableSession {
 }
 
 impl DurableSession {
-    #[must_use]
-    pub fn holds_back_formats(&self) -> bool {
-        self.store.holds_back_formats()
-    }
-
     pub async fn open<S>(store: S, state_id: impl Into<String>) -> Result<Self>
     where
         S: StateStore + 'static,
@@ -3422,7 +3387,6 @@ impl DurableSession {
             terminal_receipt_limit,
             logged_prompts: store.logged_prompts,
             deferred_start: store.deferred_start,
-            state_format: store.state_format,
             ownership: Ownership::Unacquired(seed),
             next_agent_generation: 0,
             active_agent_generation: None,

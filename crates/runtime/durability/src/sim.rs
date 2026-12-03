@@ -39,16 +39,6 @@ pub fn mutated(mutation: Mutation) -> bool {
 
 std::thread_local! {
     static HYDRATED_RECEIPT_PAGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static PROBED_RECEIPT_PAGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-#[must_use]
-pub fn probed_receipt_pages() -> u64 {
-    PROBED_RECEIPT_PAGES.with(std::cell::Cell::get)
-}
-
-pub(crate) fn probed(pages: u64) {
-    PROBED_RECEIPT_PAGES.with(|probed| probed.set(probed.get() + pages));
 }
 
 #[must_use]

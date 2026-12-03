@@ -616,7 +616,6 @@ default_table='
 4 formats pass:8:1 --scenario formats
 1 formats_twice pass:8:1 --scenario formats --twice
 1 canary_formats_writes_unreleased_format canary:8 --scenario formats --mutation writes_unreleased_format
-1 canary_formats_state_format_unreleased_default canary:8 --scenario formats --mutation state_format_unreleased_default
 1 canary_formats_claude_format_unreleased_default canary:8 --scenario formats --mutation claude_format_unreleased_default
 1 canary_formats_default_read_only_format canary:8 --scenario formats --mutation default_read_only_format
 1 canary_formats_opt_in_ignored canary:8 --scenario formats --mutation opt_in_ignored
@@ -624,15 +623,6 @@ default_table='
 1 canary_formats_responded_unsnapshotted canary:32 --scenario formats --mutation responded_unsnapshotted
 1 canary_formats_seal_unverified canary:16 --scenario formats --mutation seal_unverified
 1 canary_formats_parts_snapshotted canary:32 --scenario formats --mutation parts_snapshotted
-1 canary_formats_sealed_inline canary:8 --scenario formats --mutation sealed_inline
-1 canary_formats_probe_skips_node canary:8 --scenario formats --mutation probe_skips_node
-1 canary_formats_spine_one_by_one canary:8 --scenario formats --mutation spine_one_by_one
-1 canary_formats_conversion_drops_id canary:8 --scenario formats --mutation conversion_drops_id
-1 canary_formats_conversion_repeats canary:8 --scenario formats --mutation conversion_repeats
-1 canary_formats_conversion_one_write canary:8 --scenario formats --mutation conversion_one_write
-1 canary_formats_node_lists_leaves canary:8 --scenario formats --mutation node_lists_leaves
-1 canary_formats_probe_reads_partitions canary:8 --scenario formats --mutation probe_reads_partitions
-1 canary_formats_partitions_inline canary:8 --scenario formats --mutation partitions_inline
 1 canary_formats_linker_flushes_lines canary:8 --scenario formats --mutation linker_flushes_lines
 1 canary_formats_empty_chain_resumed canary:8 --scenario formats --mutation empty_chain_resumed
 1 canary_formats_state_format_forgotten canary:8 --scenario formats --mutation state_format_forgotten
@@ -664,7 +654,6 @@ default_table='
 1 canary_memory_batch_reads_dropped canary:1:1 --scenario memory --mutation batch_reads_dropped
 1 canary_memory_resumable_reads_history canary:1:1 --scenario memory --mutation resumable_reads_history
 1 canary_memory_record_read_uncapped canary:1:1 --scenario memory --mutation record_read_uncapped
-1 canary_memory_merged_resident canary:1:1 --scenario memory --mutation merged_resident
 1 canary_memory_held_chains_uncounted canary:1:1 --scenario memory --mutation held_chains_uncounted
 1 canary_memory_leaves_resident canary:1:1 --scenario memory --mutation leaves_resident
 1 canary_memory_restored_owners_held canary:1:1 --scenario memory --mutation restored_owners_held

@@ -334,11 +334,6 @@ pub(super) fn turn<'a>(
 ) -> FormatFuture<'a, Result<Option<StoredTurn>>> {
     Box::pin(async move {
         let mut state = this.require_head(id).await?;
-        if state.operation(request_id).is_none() {
-            state
-                .probe(&mut this.store.clone(), id, &mut HashSet::new(), request_id)
-                .await?;
-        }
         if state.operation(request_id).is_none() && !state.receipts_exclude(request_id) {
             state
                 .hydrate(&mut this.store.clone(), id, &mut HashSet::new(), true)

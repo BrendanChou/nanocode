@@ -991,10 +991,6 @@ impl ClaudeExecutionPolicy for LazyClaudeExecution {
         Box::pin(async move { self.get().await?.load_records(records).await })
     }
 
-    fn holds_back_formats(&self) -> bool {
-        self.store.holds_back_formats()
-    }
-
     fn pool(&self, payload: EncodedPayload) -> PolicyFuture<'_, bool> {
         Box::pin(async move { self.get().await?.pool(payload).await })
     }
@@ -1943,10 +1939,6 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                 .await
                 .map_err(agent_error)
         })
-    }
-
-    fn holds_back_formats(&self) -> bool {
-        self.session.holds_back_formats()
     }
 
     fn memory_budget(&self) -> Option<nanocode_sync::Budget> {

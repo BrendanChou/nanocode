@@ -43,7 +43,7 @@ To freeze a new version: record its first release where the family declares its 
 | --- | --- | --- |
 | `row_format` 1, 2 | first character of a turn log row (`a b P r p s`, or `w` for stamped) | `crates/core/turnlog/src/codec.rs`, `formats.rs` |
 | turn log layouts | records and reserved host keys a layout adds; one opt-in bit each | `crates/core/turnlog/src/layouts.rs` |
-| `durability_state` 4, 6 to 12 | `nanocode_durable_state.format` in a session head | `crates/core/durability/src/state.rs` |
+| `durability_state` 4, 6 to 11 | `nanocode_durable_state.format` in a session head | `crates/core/durability/src/state.rs` |
 | `row_tail` 1 | where the SQL row store (`RowStore`) keeps a session's newest records before it seals them into pages: a `tail` column | `crates/core/durability/src/row.rs` |
 | payload records | record key prefix (`b3:`, `c:`) and value prefix (`=`, `%`, `^`, `&`) | `crates/core/durability/src/payload.rs` |
 | SQL schemas | `nanocode_formats` row per component: its migration count | each component's `Schema` (`SCHEMA` or `SCHEMAS` on its store type), run by `migrate_format` in `crates/core/durability/src/sql.rs` |

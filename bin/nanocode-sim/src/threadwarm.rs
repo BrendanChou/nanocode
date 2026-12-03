@@ -938,7 +938,6 @@ pub(crate) fn run(rng: &mut Rng, world: &World) {
     if world.wrong.read(Option::is_none) {
         agent_fetched(rng, world, shape);
     }
-    nanocode_durability_core::sim::release_state_formats(true);
     nanocode::claude::sim::release_formats(true);
     nanocode_turnlog::sim::release_segment_ends(true);
     nanocode_turnlog::sim::release_paged_root(true);
@@ -951,7 +950,6 @@ pub(crate) fn run(rng: &mut Rng, world: &World) {
     nanocode_turnlog::sim::release_segment_ends(false);
     nanocode_turnlog::sim::release_paged_root(false);
     nanocode::claude::sim::release_formats(false);
-    nanocode_durability_core::sim::release_state_formats(false);
 }
 
 fn live_flat(rng: &mut Rng, world: &World, shape: Shape) {
@@ -1425,7 +1423,6 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
     };
     memory::Heap::start();
     let released = args.iter().any(|arg| arg == "--released");
-    nanocode_durability_core::sim::release_state_formats(released);
     nanocode::claude::sim::release_formats(released);
     nanocode_turnlog::sim::release_segment_ends(released);
     nanocode_turnlog::sim::release_paged_root(released);

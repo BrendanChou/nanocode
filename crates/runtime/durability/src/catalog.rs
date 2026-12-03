@@ -940,17 +940,6 @@ mod store {
             self.store.terminal_receipt_limit
         }
 
-        pub fn with_state_format(mut self, format: u8) -> Result<Self> {
-            nanocode_durability_core::JournalState::default().write_format(format)?;
-            self.store.state_format = Some(format);
-            Ok(self)
-        }
-
-        #[must_use]
-        pub const fn state_format(&self) -> Option<u8> {
-            self.store.state_format
-        }
-
         #[must_use]
         pub const fn with_logged_prompts(mut self) -> Self {
             self.store.logged_prompts = true;
@@ -1279,13 +1268,6 @@ mod store {
                 Some(request_id) => state.operation(request_id).is_some(),
                 None => state.first_pending_operation().is_some(),
             };
-            if !found(&state)
-                && let Some(request_id) = request_id
-            {
-                state
-                    .probe(&mut self.store.clone(), id, &mut HashSet::new(), request_id)
-                    .await?;
-            }
             let excluded = request_id.is_some_and(|request_id| state.receipts_exclude(request_id));
             if !found(&state) && !excluded {
                 state

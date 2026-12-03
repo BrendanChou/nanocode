@@ -30,7 +30,6 @@ durability_state 8 read build-de300ce
 durability_state 9 read build-a0221eb
 durability_state 10 read build-b9cf33f deployed 2026-11-28
 durability_state 11 read build-4de86a6 deployed 2026-12-02
-durability_state 12 unreleased
 row_tail 1 read build-b9cf33f deployed 2026-11-28
 claude_state 1 read build-db12e71 deployed 2026-11-28
 claude_state 2 read build-eebf5b4

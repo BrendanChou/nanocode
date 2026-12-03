@@ -1,7 +1,6 @@
 mod durable;
 mod golden;
 mod previous;
-mod sealhead;
 
 use std::{collections::BTreeSet, ops::Range, path::Path, process::ExitCode, sync::Arc};
 
@@ -56,7 +55,6 @@ const LINE_VOCABULARY: u64 = 64;
 pub enum FormatsMutation {
     None,
     WritesUnreleasedFormat,
-    StateFormatUnreleasedDefault,
     DefaultReadOnlyFormat,
     OptInIgnored,
     UnwrittenLayoutAccepted,
@@ -64,15 +62,6 @@ pub enum FormatsMutation {
     SealUnverified,
     PartsSnapshotted,
     ClaudeFormatUnreleasedDefault,
-    SealedInline,
-    ProbeSkipsNode,
-    SpineOneByOne,
-    ConversionDropsId,
-    ConversionRepeats,
-    ConversionOneWrite,
-    NodeListsLeaves,
-    ProbeReadsPartitions,
-    PartitionsInline,
     LinkerFlushesLines,
     EmptyChainResumed,
     StateFormatForgotten,
@@ -82,10 +71,9 @@ pub enum FormatsMutation {
 }
 
 impl FormatsMutation {
-    const ALL: [Self; 25] = [
+    const ALL: [Self; 15] = [
         Self::None,
         Self::WritesUnreleasedFormat,
-        Self::StateFormatUnreleasedDefault,
         Self::DefaultReadOnlyFormat,
         Self::OptInIgnored,
         Self::UnwrittenLayoutAccepted,
@@ -93,15 +81,6 @@ impl FormatsMutation {
         Self::SealUnverified,
         Self::PartsSnapshotted,
         Self::ClaudeFormatUnreleasedDefault,
-        Self::SealedInline,
-        Self::ProbeSkipsNode,
-        Self::SpineOneByOne,
-        Self::ConversionDropsId,
-        Self::ConversionRepeats,
-        Self::ConversionOneWrite,
-        Self::NodeListsLeaves,
-        Self::ProbeReadsPartitions,
-        Self::PartitionsInline,
         Self::LinkerFlushesLines,
         Self::EmptyChainResumed,
         Self::StateFormatForgotten,
@@ -120,7 +99,6 @@ impl FormatsMutation {
         match self {
             Self::None => "none",
             Self::WritesUnreleasedFormat => "writes_unreleased_format",
-            Self::StateFormatUnreleasedDefault => "state_format_unreleased_default",
             Self::DefaultReadOnlyFormat => "default_read_only_format",
             Self::OptInIgnored => "opt_in_ignored",
             Self::UnwrittenLayoutAccepted => "unwritten_layout_accepted",
@@ -128,15 +106,6 @@ impl FormatsMutation {
             Self::SealUnverified => "seal_unverified",
             Self::PartsSnapshotted => "parts_snapshotted",
             Self::ClaudeFormatUnreleasedDefault => "claude_format_unreleased_default",
-            Self::SealedInline => "sealed_inline",
-            Self::ProbeSkipsNode => "probe_skips_node",
-            Self::SpineOneByOne => "spine_one_by_one",
-            Self::ConversionDropsId => "conversion_drops_id",
-            Self::ConversionRepeats => "conversion_repeats",
-            Self::ConversionOneWrite => "conversion_one_write",
-            Self::NodeListsLeaves => "node_lists_leaves",
-            Self::ProbeReadsPartitions => "probe_reads_partitions",
-            Self::PartitionsInline => "partitions_inline",
             Self::LinkerFlushesLines => "linker_flushes_lines",
             Self::EmptyChainResumed => "empty_chain_resumed",
             Self::StateFormatForgotten => "state_format_forgotten",
@@ -157,18 +126,8 @@ impl FormatsMutation {
     const fn rule(self) -> Rule {
         match self {
             Self::None
-            | Self::StateFormatUnreleasedDefault
             | Self::DefaultReadOnlyFormat
             | Self::ClaudeFormatUnreleasedDefault
-            | Self::SealedInline
-            | Self::ProbeSkipsNode
-            | Self::SpineOneByOne
-            | Self::ConversionDropsId
-            | Self::ConversionRepeats
-            | Self::ConversionOneWrite
-            | Self::NodeListsLeaves
-            | Self::ProbeReadsPartitions
-            | Self::PartitionsInline
             | Self::StateFormatForgotten
             | Self::MigrationReordered
             | Self::CodeCallsDropped
@@ -189,22 +148,12 @@ impl FormatsMutation {
             Self::DefaultReadOnlyFormat => Gate::Read,
             Self::None
             | Self::WritesUnreleasedFormat
-            | Self::StateFormatUnreleasedDefault
             | Self::OptInIgnored
             | Self::UnwrittenLayoutAccepted
             | Self::RespondedUnsnapshotted
             | Self::SealUnverified
             | Self::PartsSnapshotted
             | Self::ClaudeFormatUnreleasedDefault
-            | Self::SealedInline
-            | Self::ProbeSkipsNode
-            | Self::SpineOneByOne
-            | Self::ConversionDropsId
-            | Self::ConversionRepeats
-            | Self::ConversionOneWrite
-            | Self::NodeListsLeaves
-            | Self::ProbeReadsPartitions
-            | Self::PartitionsInline
             | Self::LinkerFlushesLines
             | Self::EmptyChainResumed
             | Self::StateFormatForgotten
@@ -229,18 +178,6 @@ impl FormatsMutation {
             | Self::EmptyChainResumed
             | Self::CodeCallsDropped
             | Self::GateVersionForgotten => durability_sim::Mutation::None,
-            Self::StateFormatUnreleasedDefault => {
-                durability_sim::Mutation::StateFormatUnreleasedDefault
-            }
-            Self::SealedInline => durability_sim::Mutation::SealedInline,
-            Self::ProbeSkipsNode => durability_sim::Mutation::ProbeSkipsNode,
-            Self::SpineOneByOne => durability_sim::Mutation::SpineOneByOne,
-            Self::ConversionDropsId => durability_sim::Mutation::ConversionDropsId,
-            Self::ConversionRepeats => durability_sim::Mutation::ConversionRepeats,
-            Self::ConversionOneWrite => durability_sim::Mutation::ConversionOneWrite,
-            Self::NodeListsLeaves => durability_sim::Mutation::NodeListsLeaves,
-            Self::ProbeReadsPartitions => durability_sim::Mutation::ProbeReadsPartitions,
-            Self::PartitionsInline => durability_sim::Mutation::PartitionsInline,
             Self::StateFormatForgotten => durability_sim::Mutation::StateFormatForgotten,
             Self::MigrationReordered => durability_sim::Mutation::MigrationReordered,
         }
@@ -270,14 +207,6 @@ pub struct FormatsStats {
     pub refusals: u64,
     pub durable_operations: u64,
     pub durable_pages: u64,
-    pub paged_head_bytes: u64,
-    pub paged_probe_pages: u64,
-    pub paged_round_trips: u64,
-    pub paged_probe_bytes: u64,
-    pub converted_bytes: u64,
-    pub paced_write_bytes: u64,
-    pub paced_converted_bytes: u64,
-    pub paced_round_trips: u64,
     pub golden_fixtures: u64,
     pub golden_bytes: u64,
 }
@@ -293,30 +222,6 @@ impl FormatsStats {
         self.golden_bytes += other.golden_bytes;
         self.durable_operations += other.durable_operations;
         self.durable_pages += other.durable_pages;
-        if other.paged_head_bytes > self.paged_head_bytes {
-            self.paged_head_bytes = other.paged_head_bytes;
-        }
-        if other.paged_probe_pages > self.paged_probe_pages {
-            self.paged_probe_pages = other.paged_probe_pages;
-        }
-        if other.paged_round_trips > self.paged_round_trips {
-            self.paged_round_trips = other.paged_round_trips;
-        }
-        if other.paged_probe_bytes > self.paged_probe_bytes {
-            self.paged_probe_bytes = other.paged_probe_bytes;
-        }
-        if other.converted_bytes > self.converted_bytes {
-            self.converted_bytes = other.converted_bytes;
-        }
-        if other.paced_write_bytes > self.paced_write_bytes {
-            self.paced_write_bytes = other.paced_write_bytes;
-        }
-        if other.paced_converted_bytes > self.paced_converted_bytes {
-            self.paced_converted_bytes = other.paced_converted_bytes;
-        }
-        if other.paced_round_trips > self.paced_round_trips {
-            self.paced_round_trips = other.paced_round_trips;
-        }
     }
 }
 
@@ -963,8 +868,7 @@ fn outcome(seed: u64, mutation: FormatsMutation) -> Outcome {
         .and_then(|()| block_on(seeded(&mut rng, &mut stats)))
         .and_then(|digest| durable_state(&mut rng, &mut stats).map(|()| digest))
         .and_then(|digest| block_on(response_parts(&mut rng, &mut stats)).map(|()| digest))
-        .and_then(|digest| linking(&mut rng).map(|()| digest))
-        .and_then(|digest| sealhead::sealed_head(seed, &mut rng, &mut stats).map(|()| digest));
+        .and_then(|digest| linking(&mut rng).map(|()| digest));
     log_sim::mutate(Rule::None);
     durability_sim::mutate(durability_sim::Mutation::None);
     claude_sim::mutate(claude_sim::Mutation::None);

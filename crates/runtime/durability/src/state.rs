@@ -87,10 +87,6 @@ impl DurableState {
         self.journal.stage_records_unless(known)
     }
 
-    pub(crate) fn write_format(&mut self, format: u8) -> Result<()> {
-        self.journal.write_format(format)
-    }
-
     pub(crate) fn checkpoint_payload(&self) -> Result<String> {
         self.journal.checkpoint_payload(self.session.as_ref())
     }
@@ -114,46 +110,6 @@ impl DurableState {
 
     pub(crate) fn receipts_exclude(&self, operation_id: &str) -> bool {
         self.journal.receipts_exclude(operation_id)
-    }
-
-    pub(crate) const fn receipts_paged(&self) -> bool {
-        self.journal.receipts_paged()
-    }
-
-    pub(crate) async fn read_spine(
-        &mut self,
-        store: &mut dyn StateStore,
-        state_id: &str,
-        read: &mut HashSet<String>,
-    ) -> Result<()> {
-        self.journal
-            .read_receipt_spine(store, state_id, read)
-            .await
-            .map(|_| ())
-    }
-
-    pub(crate) async fn prepare_seal(
-        &mut self,
-        store: &mut dyn StateStore,
-        state_id: &str,
-        read: &mut HashSet<String>,
-    ) -> Result<()> {
-        self.journal.prepare_seal(store, state_id, read).await
-    }
-
-    pub(crate) async fn probe(
-        &mut self,
-        store: &mut dyn StateStore,
-        state_id: &str,
-        read: &mut HashSet<String>,
-        id: &str,
-    ) -> Result<()> {
-        let probed = self
-            .journal
-            .probe_receipts(store, state_id, read, id)
-            .await?;
-        crate::sim::probed(probed);
-        Ok(())
     }
 
     pub(crate) fn receipts_exclude_steer(&self, message_id: &str) -> bool {
@@ -191,8 +147,6 @@ impl DurableState {
         state_id: &str,
         operation_id: &str,
     ) -> Result<BTreeMap<String, OperationState>> {
-        self.read_spine(store, state_id, &mut HashSet::new())
-            .await?;
         let mut sealed = BTreeMap::new();
         if self.operation(operation_id).is_some() || self.receipts_exclude(operation_id) {
             return Ok(sealed);
@@ -286,9 +240,6 @@ impl DurableState {
         read: &mut HashSet<String>,
         receipts: bool,
     ) -> Result<()> {
-        if receipts {
-            self.read_spine(store, state_id, read).await?;
-        }
         let mut pages = if receipts {
             self.journal.receipt_pages()
         } else {
@@ -318,10 +269,6 @@ impl DurableState {
         reader: &mut dyn StateReader,
         state_id: &str,
     ) -> Result<()> {
-        if let Some(spine) = self.journal.unread_receipt_spine() {
-            let loaded = EncodedPayload::read_many(&spine, reader, state_id).await?;
-            self.journal.absorb_receipt_reads(loaded)?;
-        }
         let mut pages = self.journal.receipt_pages();
         while !pages.is_empty() {
             let loaded = EncodedPayload::read_many(&pages, reader, state_id).await?;

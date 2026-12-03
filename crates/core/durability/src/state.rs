@@ -23,8 +23,6 @@ const INDEX_STATE_FORMAT: u8 = 10;
 
 const STEER_INDEX_STATE_FORMAT: u8 = 11;
 
-const PAGED_STATE_FORMAT: u8 = 12;
-
 const RECEIPT_FIRST_RELEASE: &str = "build-de300ce";
 
 const STEER_FIRST_RELEASE: &str = "build-a0221eb";
@@ -35,7 +33,7 @@ const STEER_INDEX_FIRST_RELEASE: &str = "build-4de86a6";
 
 const DEFAULT_STATE_FORMAT: u8 = STEER_INDEX_STATE_FORMAT;
 
-const STATE_RELEASES: [(u8, Option<&str>); 8] = [
+const STATE_RELEASES: [(u8, Option<&str>); 7] = [
     (STATE_FORMAT, Some(RECEIPT_FIRST_RELEASE)),
     (INLINE_STATE_FORMAT, Some(RECEIPT_FIRST_RELEASE)),
     (HEAD_STATE_FORMAT, Some(RECEIPT_FIRST_RELEASE)),
@@ -43,7 +41,6 @@ const STATE_RELEASES: [(u8, Option<&str>); 8] = [
     (STEER_STATE_FORMAT, Some(STEER_FIRST_RELEASE)),
     (INDEX_STATE_FORMAT, Some(INDEX_FIRST_RELEASE)),
     (STEER_INDEX_STATE_FORMAT, Some(STEER_INDEX_FIRST_RELEASE)),
-    (PAGED_STATE_FORMAT, None),
 ];
 
 const RECEIPT_PAGE: usize = 16;
@@ -513,8 +510,6 @@ struct SealedReceipts {
     levels: Vec<Vec<EncodedPayload>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     index: Option<SealedIndex>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    spine: Vec<EncodedPayload>,
 }
 
 impl SealedReceipts {
@@ -686,758 +681,6 @@ impl<'de> serde::Deserialize<'de> for SealedIndex {
     }
 }
 
-fn mark_of(id: &str) -> u64 {
-    let hash = nanocode_digest::blake3(id.as_bytes());
-    u64::from_le_bytes(
-        hash.as_bytes()[..8]
-            .try_into()
-            .expect("a hash holds 8 bytes"),
-    )
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct Marks(Arc<[u64]>);
-
-impl Marks {
-    fn sorted(mut marks: Vec<u64>) -> Self {
-        marks.sort_unstable();
-        marks.dedup();
-        Self(marks.into())
-    }
-
-    fn operation(operation_id: &str, operation: &OperationState) -> Self {
-        Self::sorted(
-            std::iter::once(operation_id)
-                .chain(operation.steer_receipts.keys().map(String::as_str))
-                .map(mark_of)
-                .collect(),
-        )
-    }
-
-    fn union<'a>(parts: impl IntoIterator<Item = &'a Self>) -> Self {
-        Self::sorted(
-            parts
-                .into_iter()
-                .flat_map(|part| part.0.iter().copied())
-                .collect(),
-        )
-    }
-
-    fn holds(&self, mark: u64) -> bool {
-        self.0.binary_search(&mark).is_ok()
-    }
-}
-
-impl serde::Serialize for Marks {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        let bytes: Vec<u8> = self.0.iter().flat_map(|mark| mark.to_le_bytes()).collect();
-        serializer.serialize_str(&STANDARD.encode(&bytes))
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for Marks {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        let text = std::borrow::Cow::<'_, str>::deserialize(deserializer)?;
-        let bytes = STANDARD.decode(&*text).map_err(serde::de::Error::custom)?;
-        let (marks, rest) = bytes.as_chunks::<8>();
-        if !rest.is_empty() {
-            return Err(serde::de::Error::custom(
-                "receipt marks hold a partial mark",
-            ));
-        }
-        let marks: Vec<u64> = marks.iter().map(|mark| u64::from_le_bytes(*mark)).collect();
-        if !marks.is_sorted_by(|left, right| left < right) {
-            return Err(serde::de::Error::custom(
-                "receipt marks are not strictly ascending",
-            ));
-        }
-        Ok(Self(marks.into()))
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct Entry {
-    print: u32,
-    node: u32,
-}
-
-const ENTRY_BYTES: usize = 2 * size_of::<u32>();
-
-const fn print_of(mark: u64) -> u32 {
-    (mark >> u32::BITS) as u32
-}
-
-fn range_of(print: u32, partitions: usize) -> usize {
-    usize::try_from((u64::from(print) * partitions as u64) >> u32::BITS)
-        .expect("a partition index is below the partition count")
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct Entries(Arc<[Entry]>);
-
-impl Entries {
-    fn holding(&self, print: u32) -> &[Entry] {
-        let start = self.0.partition_point(|entry| entry.print < print);
-        let end = self.0.partition_point(|entry| entry.print <= print);
-        &self.0[start..end]
-    }
-}
-
-impl serde::Serialize for Entries {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        let bytes: Vec<u8> = self
-            .0
-            .iter()
-            .flat_map(|entry| {
-                entry
-                    .print
-                    .to_le_bytes()
-                    .into_iter()
-                    .chain(entry.node.to_le_bytes())
-            })
-            .collect();
-        serializer.serialize_str(&STANDARD.encode(&bytes))
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for Entries {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        let text = std::borrow::Cow::<'_, str>::deserialize(deserializer)?;
-        let bytes = STANDARD.decode(&*text).map_err(serde::de::Error::custom)?;
-        let (entries, rest) = bytes.as_chunks::<ENTRY_BYTES>();
-        if !rest.is_empty() {
-            return Err(serde::de::Error::custom(
-                "receipt partition entries hold a partial entry",
-            ));
-        }
-        let entries: Vec<Entry> = entries
-            .iter()
-            .map(|entry| {
-                let (print, node) = entry.split_at(size_of::<u32>());
-                Entry {
-                    print: u32::from_le_bytes(print.try_into().expect("an entry holds a print")),
-                    node: u32::from_le_bytes(node.try_into().expect("an entry holds a node")),
-                }
-            })
-            .collect();
-        if !entries.is_sorted() {
-            return Err(serde::de::Error::custom(
-                "receipt partition entries are not ascending",
-            ));
-        }
-        Ok(Self(entries.into()))
-    }
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct Prints(Arc<[u32]>);
-
-impl serde::Serialize for Prints {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        let bytes: Vec<u8> = self
-            .0
-            .iter()
-            .flat_map(|print| print.to_le_bytes())
-            .collect();
-        serializer.serialize_str(&STANDARD.encode(&bytes))
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for Prints {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        let text = std::borrow::Cow::<'_, str>::deserialize(deserializer)?;
-        let bytes = STANDARD.decode(&*text).map_err(serde::de::Error::custom)?;
-        let (prints, rest) = bytes.as_chunks::<{ size_of::<u32>() }>();
-        if !rest.is_empty() {
-            return Err(serde::de::Error::custom(
-                "receipt node prints hold a partial print",
-            ));
-        }
-        let prints: Vec<u32> = prints
-            .iter()
-            .map(|print| u32::from_le_bytes(*print))
-            .collect();
-        if !prints.is_sorted_by(|left, right| left < right) {
-            return Err(serde::de::Error::custom(
-                "receipt node prints are not strictly ascending",
-            ));
-        }
-        Ok(Self(prints.into()))
-    }
-}
-
-#[derive(Clone, Debug)]
-enum Known {
-    Marked(Marks),
-    Read(Marks, Arc<[String]>),
-}
-
-impl Known {
-    const fn marks(&self) -> &Marks {
-        match self {
-            Self::Marked(marks) | Self::Read(marks, _) => marks,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-enum Part<T> {
-    Unread(EncodedPayload),
-    Read(EncodedPayload, T),
-}
-
-impl<T> Part<T> {
-    const fn page(&self) -> &EncodedPayload {
-        match self {
-            Self::Unread(page) | Self::Read(page, _) => page,
-        }
-    }
-
-    const fn unread(&self) -> Option<&EncodedPayload> {
-        match self {
-            Self::Unread(page) => Some(page),
-            Self::Read(..) => None,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct Stored {
-    directory: EncodedPayload,
-    nodes: u64,
-    width: u64,
-    partitions: Vec<Part<Entries>>,
-    lists: Vec<Part<Arc<[EncodedPayload]>>>,
-}
-
-impl Stored {
-    fn node(&self, entry: Entry) -> std::result::Result<&EncodedPayload, &EncodedPayload> {
-        let node = u64::from(entry.node);
-        let index = |value: u64| usize::try_from(value).expect("a node index fits in memory");
-        match &self.lists[index(node / self.width)] {
-            Part::Unread(list) => Err(list),
-            Part::Read(_, nodes) => Ok(&nodes[index(node % self.width)]),
-        }
-    }
-
-    fn absorb(&mut self, level: usize, page: &EncodedPayload) -> Result<bool> {
-        let mut matched = false;
-        let count = self.partitions.len();
-        for (index, part) in self.partitions.iter_mut().enumerate() {
-            let Part::Unread(unread) = part else {
-                continue;
-            };
-            if unread.key() != page.key() {
-                continue;
-            }
-            let PartitionPage { entries } = page.decode()?;
-            if entries.0.iter().any(|entry| {
-                range_of(entry.print, count) != index || u64::from(entry.node) >= self.nodes
-            }) {
-                return Err(Error::InvalidState(format!(
-                    "receipt partition {} of level {level} holds an entry outside its range or nodes",
-                    page.key()
-                )));
-            }
-            *part = Part::Read(unread.clone(), entries);
-            matched = true;
-        }
-        for (index, part) in (0u64..).zip(self.lists.iter_mut()) {
-            let Part::Unread(unread) = part else {
-                continue;
-            };
-            if unread.key() != page.key() {
-                continue;
-            }
-            let ListPage { pages } = page.decode()?;
-            if pages.len() as u64 != self.width.min(self.nodes - index * self.width) {
-                return Err(Error::InvalidState(format!(
-                    "receipt node list {} of level {level} holds {} nodes where its directory records {}",
-                    page.key(),
-                    pages.len(),
-                    self.nodes
-                )));
-            }
-            *part = Part::Read(unread.clone(), pages.into());
-            matched = true;
-        }
-        Ok(matched)
-    }
-}
-
-#[derive(Clone, Debug)]
-enum NodeLevel {
-    Inline {
-        directory: EncodedPayload,
-        nodes: Vec<EncodedPayload>,
-        entries: Vec<Entry>,
-    },
-    Stored(Stored),
-    Merged {
-        nodes: Vec<EncodedPayload>,
-        entries: Vec<Entry>,
-    },
-}
-
-impl Default for NodeLevel {
-    fn default() -> Self {
-        Self::Merged {
-            nodes: Vec::new(),
-            entries: Vec::new(),
-        }
-    }
-}
-
-impl NodeLevel {
-    fn nodes(&self) -> u64 {
-        match self {
-            Self::Stored(stored) => stored.nodes,
-            Self::Merged { nodes, .. } | Self::Inline { nodes, .. } => nodes.len() as u64,
-        }
-    }
-
-    fn pages(&self) -> Vec<EncodedPayload> {
-        match self {
-            Self::Stored(stored) => stored
-                .lists
-                .iter()
-                .map(|list| list.page().clone())
-                .collect(),
-            Self::Merged { nodes, .. } | Self::Inline { nodes, .. } => nodes.clone(),
-        }
-    }
-
-    const fn directory(&self) -> Option<&EncodedPayload> {
-        match self {
-            Self::Inline { directory, .. } => Some(directory),
-            Self::Stored(stored) => Some(&stored.directory),
-            Self::Merged { .. } => None,
-        }
-    }
-
-    fn unread(&self) -> Vec<EncodedPayload> {
-        let Self::Stored(stored) = self else {
-            return Vec::new();
-        };
-        stored
-            .partitions
-            .iter()
-            .filter_map(Part::unread)
-            .chain(stored.lists.iter().filter_map(Part::unread))
-            .cloned()
-            .collect()
-    }
-
-    fn lists_node(&self, key: &str) -> bool {
-        match self {
-            Self::Stored(stored) => stored.lists.iter().any(|list| {
-                matches!(list, Part::Read(_, nodes) if nodes.iter().any(|node| node.key() == key))
-            }),
-            Self::Merged { nodes, .. } | Self::Inline { nodes, .. } => {
-                nodes.iter().any(|node| node.key() == key)
-            }
-        }
-    }
-
-    fn reads(&self, print: u32, reads: &mut Vec<EncodedPayload>, held: &mut Vec<EncodedPayload>) {
-        let stored = match self {
-            Self::Stored(stored) => stored,
-            Self::Merged { nodes, entries } | Self::Inline { nodes, entries, .. } => {
-                held.extend(
-                    entries
-                        .iter()
-                        .filter(|entry| entry.print == print)
-                        .filter_map(|entry| nodes.get(entry.node as usize).cloned()),
-                );
-                return;
-            }
-        };
-        if stored.partitions.is_empty() {
-            return;
-        }
-        let every = crate::sim::mutated(crate::sim::Mutation::ProbeReadsPartitions);
-        let wanted = range_of(print, stored.partitions.len());
-        for (index, part) in stored.partitions.iter().enumerate() {
-            match part {
-                Part::Unread(page) if every || index == wanted => reads.push(page.clone()),
-                Part::Read(_, entries) if index == wanted => {
-                    for entry in entries.holding(print) {
-                        match stored.node(*entry) {
-                            Ok(node) => held.push(node.clone()),
-                            Err(list) => reads.push(list.clone()),
-                        }
-                    }
-                }
-                Part::Unread(_) | Part::Read(..) => {}
-            }
-        }
-    }
-
-    fn merged(self, level: usize) -> Result<(Vec<EncodedPayload>, Vec<Entry>)> {
-        let stored = match self {
-            Self::Merged { nodes, entries } | Self::Inline { nodes, entries, .. } => {
-                return Ok((nodes, entries));
-            }
-            Self::Stored(stored) => stored,
-        };
-        let unread = || {
-            Error::InvalidState(format!(
-                "sealed receipt level {level} is merged before its pages are read"
-            ))
-        };
-        let mut nodes = Vec::new();
-        for list in &stored.lists {
-            let Part::Read(_, listed) = list else {
-                return Err(unread());
-            };
-            nodes.extend(listed.iter().cloned());
-        }
-        let mut entries = Vec::new();
-        for partition in &stored.partitions {
-            let Part::Read(_, held) = partition else {
-                return Err(unread());
-            };
-            entries.extend(held.0.iter().copied());
-        }
-        Ok((nodes, entries))
-    }
-}
-
-fn reference_bytes(page: &EncodedPayload) -> Result<usize> {
-    Ok(serde_json::to_string(page)
-        .map_err(Error::InvalidPayload)?
-        .len()
-        + 1)
-}
-
-fn partition_count(
-    entries: &[Entry],
-    step: usize,
-    lists: usize,
-    directory: usize,
-) -> Result<usize> {
-    let inline = crate::payload::INLINE_BYTES;
-    let empty = EncodedPayload::encode(&PartitionPage {
-        entries: Entries::default(),
-    })?
-    .json()?
-    .len();
-    let chars = |count: usize| {
-        nanocode_sys::base64::encoded_length(count * ENTRY_BYTES, true)
-            .expect("receipt partition entries fit in memory")
-    };
-    let fits = |count: &usize| {
-        let mut held = vec![0; *count];
-        for entry in entries {
-            held[range_of(entry.print, *count)] += 1;
-        }
-        held.into_iter().all(|held| empty + chars(held) < inline)
-    };
-    let total = chars(entries.len());
-    let fewest = ((total / inline).max(1)..=entries.len().max(1))
-        .find(fits)
-        .ok_or_else(|| {
-            Error::InvalidState(format!(
-                "{} receipt partition entries share prints past an inline page",
-                entries.len()
-            ))
-        })?;
-    let balanced = (total / step).isqrt().max(1);
-    let widest = ((inline + 1).saturating_sub(directory) / step).saturating_sub(lists);
-    Ok(balanced.min(widest).max(fewest))
-}
-
-fn inline_level(
-    nodes: &[EncodedPayload],
-    entries: &[Entry],
-    staged: &mut Vec<StoreRecord>,
-) -> Result<Option<EncodedPayload>> {
-    let mut held = vec![Vec::new(); nodes.len()];
-    for entry in entries {
-        held.get_mut(entry.node as usize)
-            .ok_or_else(|| {
-                Error::InvalidState(format!(
-                    "a sealed receipt entry names node {} of {}",
-                    entry.node,
-                    nodes.len()
-                ))
-            })?
-            .push(entry.print);
-    }
-    let prints: Vec<Prints> = held
-        .into_iter()
-        .map(|mut held| {
-            held.sort_unstable();
-            held.dedup();
-            Prints(held.into())
-        })
-        .collect();
-    let printed = prints.iter().map(|prints| prints.0.len()).sum::<usize>() * size_of::<u32>();
-    let inline = crate::payload::INLINE_BYTES;
-    if crate::sim::mutated(crate::sim::Mutation::PartitionsInline)
-        || nanocode_sys::base64::encoded_length(printed, true).is_none_or(|length| length >= inline)
-    {
-        return Ok(None);
-    }
-    let mut page = EncodedPayload::encode(&InlineLevelRef {
-        pages: nodes,
-        prints: &prints,
-    })?;
-    if page.json()?.len() >= inline {
-        return Ok(None);
-    }
-    page.stage(staged);
-    Ok(Some(page.reference()))
-}
-
-fn store_level(
-    nodes: Vec<EncodedPayload>,
-    mut entries: Vec<Entry>,
-    staged: &mut Vec<StoreRecord>,
-) -> Result<NodeLevel> {
-    if let Some(directory) = inline_level(&nodes, &entries, staged)? {
-        return Ok(NodeLevel::Inline {
-            directory,
-            nodes,
-            entries,
-        });
-    }
-    let count = nodes.len() as u64;
-    let Some(first) = nodes.first() else {
-        let mut directory = EncodedPayload::encode(&DirectoryRef {
-            nodes: 0,
-            width: 0,
-            partitions: &[],
-            lists: &[],
-        })?;
-        directory.stage(staged);
-        return Ok(NodeLevel::Stored(Stored {
-            directory: directory.reference(),
-            nodes: 0,
-            width: 0,
-            partitions: Vec::new(),
-            lists: Vec::new(),
-        }));
-    };
-    let step = reference_bytes(first)?;
-    let empty = EncodedPayload::encode(&NodePage {
-        pages: &[],
-        marks: &[],
-    })?
-    .json()?
-    .len();
-    let width = (crate::payload::INLINE_BYTES - empty) / step;
-    let mut lists = Vec::with_capacity(nodes.len().div_ceil(width));
-    for chunk in nodes.chunks(width) {
-        let mut list = EncodedPayload::encode(&NodePage {
-            pages: chunk,
-            marks: &[],
-        })?;
-        list.stage(staged);
-        lists.push(Part::Read(list.reference(), Arc::from(chunk)));
-    }
-    let directory = EncodedPayload::encode(&DirectoryRef {
-        nodes: count,
-        width: width as u64,
-        partitions: &[],
-        lists: &[],
-    })?
-    .json()?
-    .len();
-    entries.sort_unstable();
-    let partitions = partition_count(&entries, step, lists.len(), directory)?;
-    let mut held = vec![Vec::new(); partitions];
-    for entry in entries {
-        held[range_of(entry.print, partitions)].push(entry);
-    }
-    let mut parts = Vec::with_capacity(partitions);
-    for held in held {
-        let entries = Entries(held.into());
-        let mut partition = EncodedPayload::encode(&PartitionPage {
-            entries: entries.clone(),
-        })?;
-        partition.stage(staged);
-        parts.push(Part::Read(partition.reference(), entries));
-    }
-    let partition_refs: Vec<_> = parts.iter().map(|part| part.page().clone()).collect();
-    let list_refs: Vec<_> = lists.iter().map(|list| list.page().clone()).collect();
-    let mut directory = EncodedPayload::encode(&DirectoryRef {
-        nodes: count,
-        width: width as u64,
-        partitions: &partition_refs,
-        lists: &list_refs,
-    })?;
-    directory.stage(staged);
-    Ok(NodeLevel::Stored(Stored {
-        directory: directory.reference(),
-        nodes: count,
-        width: width as u64,
-        partitions: parts,
-        lists,
-    }))
-}
-
-fn merge_reach(levels: &[NodeLevel], made: usize) -> Result<usize> {
-    let mut counts: Vec<u64> = levels.iter().map(NodeLevel::nodes).collect();
-    let mut reach = 0;
-    for _ in 0..made {
-        let mut moved = 1;
-        let mut level = 1;
-        loop {
-            if counts.len() < level {
-                counts.push(0);
-            }
-            counts[level - 1] += moved;
-            reach = reach.max(level);
-            if counts[level - 1] < level_width(level)? as u64 {
-                break;
-            }
-            moved = std::mem::take(&mut counts[level - 1]);
-            level += 1;
-        }
-    }
-    Ok(reach)
-}
-
-#[derive(Clone, Debug)]
-enum Spine {
-    Unread(Vec<EncodedPayload>),
-    Read(Vec<EncodedPayload>),
-}
-
-impl Default for Spine {
-    fn default() -> Self {
-        Self::Read(Vec::new())
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-struct Paged {
-    spine: Spine,
-    known: nanocode_sync::OrdMap<String, Known>,
-    levels: Vec<NodeLevel>,
-}
-
-impl Paged {
-    fn head(&self) -> &[EncodedPayload] {
-        match &self.spine {
-            Spine::Unread(pages) | Spine::Read(pages) => pages,
-        }
-    }
-
-    fn marks(&self, page: &EncodedPayload) -> Result<Marks> {
-        self.known
-            .get(page.key())
-            .map(|known| known.marks().clone())
-            .ok_or_else(|| {
-                Error::InvalidState(format!(
-                    "sealed receipt page {} has no marks in memory",
-                    page.key()
-                ))
-            })
-    }
-}
-
-#[derive(Clone, Debug)]
-enum Layout {
-    Levels { converts: bool },
-    Paged(Paged),
-}
-
-impl Layout {
-    fn of(paged: bool) -> Self {
-        if paged {
-            Self::Paged(Paged::default())
-        } else {
-            Self::Levels { converts: false }
-        }
-    }
-
-    const fn paged(&self) -> Option<&Paged> {
-        match self {
-            Self::Paged(paged) => Some(paged),
-            Self::Levels { .. } => None,
-        }
-    }
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SpinePage {
-    pages: Vec<EncodedPayload>,
-    marks: Vec<Marks>,
-}
-
-#[derive(serde::Serialize)]
-struct SpinePageRef<'a> {
-    pages: &'a [EncodedPayload],
-    marks: &'a [Marks],
-}
-
-#[derive(serde::Deserialize)]
-#[serde(untagged)]
-enum LevelPage {
-    Inline(InlineLevel),
-    Partitioned(Directory),
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct InlineLevel {
-    pages: Vec<EncodedPayload>,
-    prints: Vec<Prints>,
-}
-
-#[derive(serde::Serialize)]
-struct InlineLevelRef<'a> {
-    pages: &'a [EncodedPayload],
-    prints: &'a [Prints],
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Directory {
-    nodes: u64,
-    width: u64,
-    partitions: Vec<EncodedPayload>,
-    lists: Vec<EncodedPayload>,
-}
-
-#[derive(serde::Serialize)]
-struct DirectoryRef<'a> {
-    nodes: u64,
-    width: u64,
-    partitions: &'a [EncodedPayload],
-    lists: &'a [EncodedPayload],
-}
-
-#[derive(serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-struct PartitionPage {
-    entries: Entries,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ListPage {
-    pages: Vec<EncodedPayload>,
-}
-
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReceiptPage {
@@ -1445,8 +688,6 @@ struct ReceiptPage {
     operations: BTreeMap<String, OperationState>,
     #[serde(default)]
     pages: Vec<EncodedPayload>,
-    #[serde(default)]
-    marks: Vec<Marks>,
 }
 
 #[derive(serde::Serialize)]
@@ -1457,48 +698,6 @@ struct LeafPage<'a> {
 #[derive(serde::Serialize)]
 struct NodePage<'a> {
     pages: &'a [EncodedPayload],
-    #[serde(skip_serializing_if = "<[Marks]>::is_empty")]
-    marks: &'a [Marks],
-}
-
-#[derive(serde::Serialize)]
-struct HeldPage<'a> {
-    operations: &'a BTreeMap<&'a str, &'a OperationState>,
-}
-
-fn held_page(
-    staged: &mut Vec<StoreRecord>,
-    paged: &mut Paged,
-    leaves: &[EncodedPayload],
-    operations: &BTreeMap<&str, &OperationState>,
-    marks: &[Marks],
-) -> Result<(EncodedPayload, Vec<Entry>)> {
-    let mut node = if crate::sim::mutated(crate::sim::Mutation::NodeListsLeaves) {
-        EncodedPayload::encode(&NodePage {
-            pages: leaves,
-            marks,
-        })?
-    } else {
-        EncodedPayload::encode(&HeldPage { operations })?
-    };
-    node.stage(staged);
-    let union = Marks::union(marks);
-    let entries = union
-        .0
-        .iter()
-        .map(|mark| Entry {
-            print: print_of(*mark),
-            node: 0,
-        })
-        .collect();
-    paged.known.insert(
-        node.key().to_owned(),
-        Known::Read(
-            union,
-            operations.keys().map(|id| (*id).to_owned()).collect(),
-        ),
-    );
-    Ok((node.reference(), entries))
 }
 
 struct PageOperations<'a> {
@@ -1659,7 +858,6 @@ pub struct JournalState {
     unindexed: bool,
     steers_indexed: bool,
     steers_unlabeled: bool,
-    layout: Layout,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -1693,6 +891,17 @@ impl serde::Serialize for WireOperations<'_> {
     }
 }
 
+fn level_width(level: usize) -> Result<usize> {
+    u32::try_from(level)
+        .ok()
+        .and_then(|level| RECEIPT_PAGE.checked_pow(level))
+        .ok_or_else(|| {
+            Error::InvalidState(format!(
+                "sealed receipt level {level} is deeper than a count reaches"
+            ))
+        })
+}
+
 fn seal_page(
     levels: &mut Vec<Vec<EncodedPayload>>,
     staged: &mut Vec<StoreRecord>,
@@ -1710,122 +919,9 @@ fn seal_page(
             return Ok(());
         }
         let pages = std::mem::take(entries);
-        page = EncodedPayload::encode(&NodePage {
-            pages: &pages,
-            marks: &[],
-        })?;
+        page = EncodedPayload::encode(&NodePage { pages: &pages })?;
         level += 1;
     }
-}
-
-fn level_width(level: usize) -> Result<usize> {
-    u32::try_from(level)
-        .ok()
-        .and_then(|level| RECEIPT_PAGE.checked_pow(level))
-        .ok_or_else(|| {
-            Error::InvalidState(format!(
-                "sealed receipt level {level} is deeper than a count reaches"
-            ))
-        })
-}
-
-fn seal_marked_page(
-    levels: &mut Vec<Vec<EncodedPayload>>,
-    staged: &mut Vec<StoreRecord>,
-    paged: &mut Paged,
-    operations: Operations<'_>,
-    mut page: EncodedPayload,
-    leaf: (Marks, Arc<[String]>),
-) -> Result<usize> {
-    page.stage(staged);
-    paged
-        .known
-        .insert(page.key().to_owned(), Known::Read(leaf.0, leaf.1));
-    if levels.is_empty() {
-        levels.push(Vec::new());
-    }
-    levels[0].push(page.reference());
-    if levels[0].len() < RECEIPT_PAGE {
-        return Ok(0);
-    }
-    let leaves = std::mem::take(&mut levels[0]);
-    let mut marks = Vec::with_capacity(leaves.len());
-    let mut held_ids = Vec::with_capacity(leaves.len());
-    for leaf in &leaves {
-        let Some(Known::Read(leaf_marks, ids)) = paged.known.get(leaf.key()) else {
-            return Err(Error::InvalidState(format!(
-                "sealed receipt page {} is merged before it is read",
-                leaf.key()
-            )));
-        };
-        marks.push(leaf_marks.clone());
-        held_ids.push(Arc::clone(ids));
-    }
-    let mut held = BTreeMap::new();
-    for (leaf, ids) in leaves.iter().zip(&held_ids) {
-        for id in ids.iter() {
-            let operation = operations.get(id).ok_or_else(|| {
-                Error::InvalidState(format!(
-                    "sealed operation `{id}` of receipt page {} is not in memory",
-                    leaf.key()
-                ))
-            })?;
-            held.insert(id.as_str(), operation);
-        }
-    }
-    let (node, mut entries) = held_page(staged, paged, &leaves, &held, &marks)?;
-    let mut nodes = vec![node];
-    let mut level = 1;
-    loop {
-        if paged.levels.len() < level {
-            paged.levels.push(NodeLevel::default());
-        }
-        let slot = &mut paged.levels[level - 1];
-        let (mut held_nodes, mut held_entries) = std::mem::take(slot).merged(level)?;
-        let offset = u32::try_from(held_nodes.len()).map_err(|_| {
-            Error::InvalidState(format!(
-                "sealed receipt level {level} holds more nodes than an entry indexes"
-            ))
-        })?;
-        for entry in entries {
-            let node = entry.node.checked_add(offset).ok_or_else(|| {
-                Error::InvalidState(format!(
-                    "sealed receipt level {level} holds more nodes than an entry indexes"
-                ))
-            })?;
-            held_entries.push(Entry {
-                print: entry.print,
-                node,
-            });
-        }
-        held_nodes.append(&mut nodes);
-        if held_nodes.len() < level_width(level)? {
-            *slot = NodeLevel::Merged {
-                nodes: held_nodes,
-                entries: held_entries,
-            };
-            return Ok(level);
-        }
-        nodes = held_nodes;
-        entries = held_entries;
-        level += 1;
-    }
-}
-
-#[derive(serde::Serialize)]
-struct PagedReceiptsRef<'a> {
-    count: u64,
-    through: u64,
-    #[serde(skip_serializing_if = "<[Vec<EncodedPayload>]>::is_empty")]
-    levels: &'a [Vec<EncodedPayload>],
-    spine: &'a [EncodedPayload],
-}
-
-#[derive(serde::Serialize)]
-#[serde(untagged)]
-enum SealedRef<'a> {
-    Levels(&'a SealedReceipts),
-    Paged(PagedReceiptsRef<'a>),
 }
 
 #[derive(serde::Serialize)]
@@ -1834,7 +930,7 @@ struct DurableCheckpointRef<'a> {
     operations: WireOperations<'a>,
     latest_checkpoint: Option<&'a EncodedPayload>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    sealed: Option<SealedRef<'a>>,
+    sealed: Option<&'a SealedReceipts>,
 }
 
 #[derive(serde::Serialize)]
@@ -1861,14 +957,12 @@ impl Default for JournalState {
             unindexed: false,
             steers_indexed: false,
             steers_unlabeled: Self::writable_format() < STEER_INDEX_STATE_FORMAT,
-            layout: Layout::of(Self::writable_format() >= PAGED_STATE_FORMAT),
         }
     }
 }
 
 impl JournalState {
-    pub const NEWEST_FORMAT: u8 = PAGED_STATE_FORMAT;
-    pub const CONVERSION_WRITE_BYTES: usize = RECEIPT_PAGE * crate::payload::INLINE_BYTES;
+    pub const NEWEST_FORMAT: u8 = STEER_INDEX_STATE_FORMAT;
 
     #[must_use]
     pub fn state_formats() -> Vec<(u8, Option<&'static str>)> {
@@ -1883,11 +977,6 @@ impl JournalState {
 
     #[must_use]
     pub fn writable_format() -> u8 {
-        if crate::sim::mutated(crate::sim::Mutation::StateFormatUnreleasedDefault)
-            || crate::sim::state_formats_released()
-        {
-            return Self::NEWEST_FORMAT;
-        }
         let released = STATE_RELEASES
             .iter()
             .any(|(format, release)| *format == DEFAULT_STATE_FORMAT && release.is_some());
@@ -1900,9 +989,10 @@ impl JournalState {
     }
 
     pub fn write_format(&mut self, format: u8) -> Result<()> {
-        if !(RECEIPT_STATE_FORMAT..=PAGED_STATE_FORMAT).contains(&format) {
+        if !(RECEIPT_STATE_FORMAT..=Self::NEWEST_FORMAT).contains(&format) {
             return Err(Error::InvalidState(format!(
-                "state format {format} is not one this build writes ({RECEIPT_STATE_FORMAT} to {PAGED_STATE_FORMAT})"
+                "state format {format} is not one this build writes ({RECEIPT_STATE_FORMAT} to {})",
+                Self::NEWEST_FORMAT
             )));
         }
         let writable = Self::writable_format();
@@ -1910,17 +1000,6 @@ impl JournalState {
             return Err(Error::InvalidState(format!(
                 "state format {format} is newer than the default state format {writable}, which formats.txt records as deployed"
             )));
-        }
-        let paged = format >= PAGED_STATE_FORMAT;
-        if matches!(self.layout, Layout::Paged(_)) && !paged && !self.sealed.is_empty() {
-            return Err(Error::InvalidState(format!(
-                "state format {format} cannot hold the receipt spine this state was written with"
-            )));
-        }
-        if self.sealed.is_empty() {
-            self.layout = Layout::of(paged);
-        } else if let Layout::Levels { converts } = &mut self.layout {
-            *converts = paged;
         }
         self.inline_steers = format < STEER_STATE_FORMAT;
         self.unindexed = format < INDEX_STATE_FORMAT;
@@ -1978,395 +1057,21 @@ impl JournalState {
 
     #[must_use]
     pub const fn receipts_indexed(&self) -> bool {
-        self.unloaded == 0 || matches!(self.layout, Layout::Paged(_)) || self.sealed.index.is_some()
-    }
-
-    #[must_use]
-    pub const fn receipts_paged(&self) -> bool {
-        matches!(self.layout, Layout::Paged(_))
+        self.unloaded == 0 || self.sealed.index.is_some()
     }
 
     #[must_use]
     pub fn receipts_exclude(&self, operation_id: &str) -> bool {
         self.unloaded == 0
-            || match self.layout {
-                Layout::Paged(_) => self.receipt_reads(operation_id).is_empty(),
-                Layout::Levels { .. } => {
-                    self.sealed.excludes(operation_id)
-                        || self.sealed.index.as_ref().is_some_and(|index| {
-                            index.claimed_by_unloaded(operation_id, self.claimed_filters)
-                                == Some(false)
-                        })
-                }
-            }
+            || self.sealed.excludes(operation_id)
+            || self.sealed.index.as_ref().is_some_and(|index| {
+                index.claimed_by_unloaded(operation_id, self.claimed_filters) == Some(false)
+            })
     }
 
     #[must_use]
     pub fn receipts_exclude_steer(&self, message_id: &str) -> bool {
-        self.unloaded == 0
-            || match self.layout {
-                Layout::Paged(_) => self.receipt_reads(message_id).is_empty(),
-                Layout::Levels { .. } => self.steers_indexed && self.sealed.excludes(message_id),
-            }
-    }
-
-    #[must_use]
-    pub fn unread_receipt_spine(&self) -> Option<Vec<EncodedPayload>> {
-        match &self.layout.paged()?.spine {
-            Spine::Unread(pages) => Some(pages.clone()),
-            Spine::Read(_) => None,
-        }
-    }
-
-    #[must_use]
-    pub fn receipt_reads(&self, id: &str) -> Vec<EncodedPayload> {
-        let Some(paged) = self.layout.paged() else {
-            return Vec::new();
-        };
-        if self.unloaded == 0 {
-            return Vec::new();
-        }
-        if let Spine::Unread(pages) = &paged.spine {
-            return pages.clone();
-        }
-        let mark = mark_of(id);
-        let mut reads = Vec::new();
-        let mut held = Vec::new();
-        for level in &paged.levels {
-            level.reads(print_of(mark), &mut reads, &mut held);
-        }
-        held.retain(|node| !matches!(paged.known.get(node.key()), Some(Known::Read(..))));
-        let leaves = self.sealed.levels.first().map_or(&[][..], Vec::as_slice);
-        held.extend(
-            leaves
-                .iter()
-                .filter(|leaf| {
-                    matches!(paged.known.get(leaf.key()), Some(Known::Marked(marks)) if marks.holds(mark))
-                })
-                .cloned(),
-        );
-        let skipped = usize::from(crate::sim::mutated(crate::sim::Mutation::ProbeSkipsNode));
-        reads.extend(held.into_iter().skip(skipped));
-        let mut seen = BTreeSet::new();
-        reads.retain(|page| seen.insert(page.key().to_owned()));
-        reads
-    }
-
-    fn paged_mut(&mut self) -> Result<&mut Paged> {
-        match &mut self.layout {
-            Layout::Paged(paged) => Ok(paged),
-            Layout::Levels { .. } => Err(Error::InvalidState(
-                "receipt pages are read only for a paged state".to_owned(),
-            )),
-        }
-    }
-
-    pub fn absorb_receipt_reads(&mut self, pages: Vec<EncodedPayload>) -> Result<()> {
-        if self.unread_receipt_spine().is_some() {
-            return self.absorb_receipt_spine(pages);
-        }
-        for page in pages {
-            let paged = self.paged_mut()?;
-            let mut matched = false;
-            for (level, held) in (1..).zip(paged.levels.iter_mut()) {
-                if let NodeLevel::Stored(stored) = held {
-                    matched |= stored.absorb(level, &page)?;
-                }
-            }
-            if matched {
-                continue;
-            }
-            let expected = match paged.known.get(page.key()) {
-                Some(Known::Marked(marks)) => Some(marks.clone()),
-                Some(Known::Read(..)) => continue,
-                None if paged
-                    .levels
-                    .iter()
-                    .any(|level| level.lists_node(page.key())) =>
-                {
-                    None
-                }
-                None => {
-                    return Err(Error::InvalidState(format!(
-                        "sealed receipt page {} is not one the receipt spine reaches",
-                        page.key()
-                    )));
-                }
-            };
-            let width = if expected.is_some() { 1 } else { RECEIPT_PAGE };
-            let ReceiptPage {
-                operations,
-                pages,
-                marks,
-            } = page.decode()?;
-            if pages.is_empty() && marks.is_empty() && operations.len() == width * RECEIPT_LEAF {
-                let held = Marks::union(
-                    &operations
-                        .iter()
-                        .map(|(operation_id, operation)| Marks::operation(operation_id, operation))
-                        .collect::<Vec<_>>(),
-                );
-                if expected.is_some_and(|expected| expected != held) {
-                    return Err(Error::InvalidState(format!(
-                        "sealed receipt page {} holds operations its marks do not record",
-                        page.key()
-                    )));
-                }
-                let ids: Arc<[String]> = operations.keys().cloned().collect();
-                for (operation_id, operation) in operations {
-                    validate_operation(&operation_id, &operation, self.sealed.through)?;
-                    if !operation.status.is_terminal() {
-                        return Err(Error::InvalidState(format!(
-                            "sealed receipt page {} holds unfinished operation `{operation_id}`",
-                            page.key()
-                        )));
-                    }
-                    if self.archive.operations.contains_key(&operation_id) {
-                        continue;
-                    }
-                    if self.operations.contains_key(&operation_id) {
-                        return Err(Error::InvalidState(format!(
-                            "sealed operation `{operation_id}` appears more than once"
-                        )));
-                    }
-                    self.unloaded = self.unloaded.checked_sub(1).ok_or_else(|| {
-                        Error::InvalidState(format!(
-                            "sealed receipt page {} holds more operations than its head records",
-                            page.key()
-                        ))
-                    })?;
-                    self.resident += 1;
-                    Arc::make_mut(&mut self.archive).insert(operation_id, operation);
-                }
-                self.paged_mut()?
-                    .known
-                    .insert(page.key().to_owned(), Known::Read(held, ids));
-            } else if crate::sim::mutated(crate::sim::Mutation::NodeListsLeaves)
-                && expected.is_none()
-                && operations.is_empty()
-                && pages.len() == width
-                && marks.len() == pages.len()
-            {
-                let paged = self.paged_mut()?;
-                for (leaf, marks) in pages.iter().zip(&marks) {
-                    if !paged.known.contains_key(leaf.key()) {
-                        paged
-                            .known
-                            .insert(leaf.key().to_owned(), Known::Marked(marks.clone()));
-                    }
-                }
-                paged.known.insert(
-                    page.key().to_owned(),
-                    Known::Read(Marks::union(&marks), Arc::default()),
-                );
-            } else {
-                return Err(Error::InvalidState(format!(
-                    "sealed receipt page {} must hold the {} receipts its spine records",
-                    page.key(),
-                    width * RECEIPT_LEAF
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    fn absorb_receipt_spine(&mut self, pages: Vec<EncodedPayload>) -> Result<()> {
-        let Layout::Paged(paged) = &mut self.layout else {
-            return Err(Error::InvalidState(
-                "a receipt spine is read only for a paged state".to_owned(),
-            ));
-        };
-        let Spine::Unread(spine) = &paged.spine else {
-            return Err(Error::InvalidState(
-                "the receipt spine is already read".to_owned(),
-            ));
-        };
-        if pages.len() != spine.len()
-            || pages
-                .iter()
-                .zip(spine)
-                .any(|(page, expected)| page.key() != expected.key())
-        {
-            return Err(Error::InvalidState(
-                "the receipt spine read does not match its head".to_owned(),
-            ));
-        }
-        let spine = spine.clone();
-        let Some((first, directories)) = pages.split_first() else {
-            return Err(Error::InvalidState(
-                "the receipt spine has no level".to_owned(),
-            ));
-        };
-        let SpinePage {
-            pages: leaves,
-            marks,
-        } = first.decode()?;
-        if leaves.len() != marks.len() || leaves.len() >= RECEIPT_PAGE {
-            return Err(Error::InvalidState(format!(
-                "receipt spine page {} must mark fewer than {RECEIPT_PAGE} leaves",
-                first.key()
-            )));
-        }
-        let mut held = Some((leaves.len() * RECEIPT_LEAF) as u64);
-        for (leaf, marks) in leaves.iter().zip(marks) {
-            if !paged.known.contains_key(leaf.key()) {
-                paged
-                    .known
-                    .insert(leaf.key().to_owned(), Known::Marked(marks));
-            }
-        }
-        let mut levels = Vec::with_capacity(directories.len());
-        for (level, page) in (1..).zip(directories) {
-            let (shaped, read) = match page.decode()? {
-                LevelPage::Inline(InlineLevel { pages, prints }) => {
-                    let mut entries = Vec::new();
-                    for (node, prints) in prints.iter().enumerate() {
-                        let node = u32::try_from(node).map_err(|_| {
-                            Error::InvalidState(format!(
-                                "sealed receipt level {level} holds more nodes than an entry indexes"
-                            ))
-                        })?;
-                        entries.extend(prints.0.iter().map(|print| Entry {
-                            print: *print,
-                            node,
-                        }));
-                    }
-                    (
-                        pages.len() == prints.len(),
-                        NodeLevel::Inline {
-                            directory: page.reference(),
-                            nodes: pages,
-                            entries,
-                        },
-                    )
-                }
-                LevelPage::Partitioned(Directory {
-                    nodes,
-                    width,
-                    partitions,
-                    lists,
-                }) => (
-                    if nodes == 0 {
-                        width == 0 && partitions.is_empty() && lists.is_empty()
-                    } else {
-                        width != 0
-                            && !partitions.is_empty()
-                            && lists.len() as u64 == nodes.div_ceil(width)
-                    },
-                    NodeLevel::Stored(Stored {
-                        directory: page.reference(),
-                        nodes,
-                        width,
-                        partitions: partitions.into_iter().map(Part::Unread).collect(),
-                        lists: lists.into_iter().map(Part::Unread).collect(),
-                    }),
-                ),
-            };
-            let nodes = read.nodes();
-            let group = level_width(level - 1)? as u64;
-            if !shaped || !nodes.is_multiple_of(group) || nodes / group >= RECEIPT_PAGE as u64 {
-                return Err(Error::InvalidState(format!(
-                    "receipt directory {} must list fewer than {RECEIPT_PAGE} groups of {group} nodes in its partitions and lists",
-                    page.key()
-                )));
-            }
-            held = held.and_then(|held| {
-                held.checked_add(nodes.checked_mul((RECEIPT_PAGE * RECEIPT_LEAF) as u64)?)
-            });
-            levels.push(read);
-        }
-        let top = levels.last().map_or(leaves.len() as u64, NodeLevel::nodes);
-        if held != Some(self.sealed.count) || top == 0 {
-            return Err(Error::InvalidState(format!(
-                "the receipt spine holds {held:?} operations where its head records {}",
-                self.sealed.count
-            )));
-        }
-        paged.spine = Spine::Read(spine);
-        self.sealed.levels = std::iter::once(leaves)
-            .chain(levels.iter().map(NodeLevel::pages))
-            .collect();
-        paged.levels = levels;
-        Ok(())
-    }
-
-    pub async fn read_receipt_spine(
-        &mut self,
-        store: &mut dyn crate::StateStore,
-        state_id: &str,
-        read: &mut std::collections::HashSet<String>,
-    ) -> Result<u64> {
-        let Some(spine) = self.unread_receipt_spine() else {
-            return Ok(0);
-        };
-        let loaded = if crate::sim::mutated(crate::sim::Mutation::SpineOneByOne) {
-            let mut loaded = Vec::with_capacity(spine.len());
-            for page in &spine {
-                loaded.push(page.load_noting(store, state_id, read).await?);
-            }
-            loaded
-        } else {
-            EncodedPayload::load_many_noting(&spine, store, state_id, read).await?
-        };
-        self.absorb_receipt_spine(loaded)?;
-        Ok(spine.len() as u64)
-    }
-
-    pub async fn probe_receipts(
-        &mut self,
-        store: &mut dyn crate::StateStore,
-        state_id: &str,
-        read: &mut std::collections::HashSet<String>,
-        id: &str,
-    ) -> Result<u64> {
-        let mut probed = self.read_receipt_spine(store, state_id, read).await?;
-        loop {
-            let pages = self.receipt_reads(id);
-            if pages.is_empty() {
-                return Ok(probed);
-            }
-            probed += pages.len() as u64;
-            let loaded = EncodedPayload::load_many_noting(&pages, store, state_id, read).await?;
-            self.absorb_receipt_reads(loaded)?;
-        }
-    }
-
-    pub async fn prepare_seal(
-        &mut self,
-        store: &mut dyn crate::StateStore,
-        state_id: &str,
-        read: &mut std::collections::HashSet<String>,
-    ) -> Result<()> {
-        self.convert_receipts(store, state_id, read).await?;
-        self.read_receipt_spine(store, state_id, read).await?;
-        self.read_merged_leaves(store, state_id, read).await
-    }
-
-    async fn read_merged_leaves(
-        &mut self,
-        store: &mut dyn crate::StateStore,
-        state_id: &str,
-        read: &mut std::collections::HashSet<String>,
-    ) -> Result<()> {
-        let Some(paged) = self.layout.paged() else {
-            return Ok(());
-        };
-        let leaves = self.sealed.levels.first().map_or(&[][..], Vec::as_slice);
-        let made = (leaves.len() + self.sealable().len() / RECEIPT_LEAF) / RECEIPT_PAGE;
-        if made == 0 {
-            return Ok(());
-        }
-        let reach = merge_reach(&paged.levels, made)?;
-        let mut unread: Vec<_> = leaves
-            .iter()
-            .filter(|leaf| !matches!(paged.known.get(leaf.key()), Some(Known::Read(..))))
-            .cloned()
-            .collect();
-        for level in paged.levels.iter().take(reach) {
-            unread.extend(level.unread());
-        }
-        let loaded = EncodedPayload::load_many_noting(&unread, store, state_id, read).await?;
-        self.absorb_receipt_reads(loaded)
+        self.unloaded == 0 || self.steers_indexed && self.sealed.excludes(message_id)
     }
 
     fn sealable(&self) -> Vec<String> {
@@ -2384,204 +1089,6 @@ impl JournalState {
             .iter()
             .map(|(id, _)| (*id).to_owned())
             .collect()
-    }
-
-    pub async fn convert_receipts(
-        &mut self,
-        store: &mut dyn crate::StateStore,
-        state_id: &str,
-        read: &mut std::collections::HashSet<String>,
-    ) -> Result<bool> {
-        let repeats = crate::sim::mutated(crate::sim::Mutation::ConversionRepeats);
-        let converts = match &self.layout {
-            Layout::Levels { converts } => *converts,
-            Layout::Paged(paged) => repeats && matches!(paged.spine, Spine::Read(_)),
-        };
-        if !converts || self.sealed.is_empty() {
-            return Ok(false);
-        }
-        let from = self.staged.len();
-        let mut frontiers = self.sealed.levels.clone();
-        let mut leaves = std::collections::HashMap::new();
-        loop {
-            let mut pending = Vec::new();
-            let mut seen = BTreeSet::new();
-            for page in frontiers.iter().flatten() {
-                if !leaves.contains_key(page.key()) && seen.insert(page.key().to_owned()) {
-                    pending.push(page.clone());
-                }
-            }
-            if pending.is_empty() {
-                break;
-            }
-            let loaded = EncodedPayload::load_many_noting(&pending, store, state_id, read).await?;
-            let mut children = std::collections::HashMap::new();
-            for page in loaded {
-                let ReceiptPage {
-                    operations, pages, ..
-                } = page.decode()?;
-                if operations.is_empty() == pages.is_empty() {
-                    return Err(Error::InvalidState(format!(
-                        "sealed receipt page {} must hold either receipts or pages",
-                        page.key()
-                    )));
-                }
-                if pages.is_empty() {
-                    leaves.insert(page.key().to_owned(), (page, operations));
-                } else {
-                    children.insert(page.key().to_owned(), pages);
-                }
-            }
-            for frontier in &mut frontiers {
-                *frontier = frontier
-                    .drain(..)
-                    .flat_map(|page| {
-                        children
-                            .get(page.key())
-                            .cloned()
-                            .unwrap_or_else(|| vec![page])
-                    })
-                    .collect();
-            }
-        }
-        let mut dropped = crate::sim::mutated(crate::sim::Mutation::ConversionDropsId);
-        let mut paged = Paged::default();
-        let mut leaves_level = Vec::new();
-        let mut contents = Vec::new();
-        let mut held = 0u64;
-        for (level, frontier) in frontiers.into_iter().enumerate() {
-            let width = level_width(level)?;
-            if !frontier.len().is_multiple_of(width) || frontier.len() / width >= RECEIPT_PAGE {
-                return Err(Error::InvalidState(format!(
-                    "sealed receipt level {level} holds {} receipt pages, not fewer than {RECEIPT_PAGE} groups of {width}",
-                    frontier.len()
-                )));
-            }
-            let mut list = Vec::with_capacity(frontier.len());
-            for leaf in frontier {
-                let (content, operations) = leaves.get(leaf.key()).ok_or_else(|| {
-                    Error::InvalidState(format!("sealed receipt page {} was not read", leaf.key()))
-                })?;
-                held += operations.len() as u64;
-                let marks = if std::mem::take(&mut dropped) {
-                    Marks::default()
-                } else {
-                    Marks::union(
-                        &operations
-                            .iter()
-                            .map(|(operation_id, operation)| {
-                                Marks::operation(operation_id, operation)
-                            })
-                            .collect::<Vec<_>>(),
-                    )
-                };
-                if level == 0 {
-                    paged.known.insert(
-                        leaf.key().to_owned(),
-                        Known::Read(marks.clone(), operations.keys().cloned().collect()),
-                    );
-                }
-                list.push((leaf.reference(), marks, operations));
-                contents.push(content.clone());
-            }
-            if level == 0 {
-                leaves_level = list.into_iter().map(|(leaf, ..)| leaf).collect();
-                continue;
-            }
-            let mut nodes = Vec::with_capacity(list.len() / RECEIPT_PAGE);
-            let mut entries = Vec::new();
-            for group in list.chunks(RECEIPT_PAGE) {
-                let pages: Vec<_> = group.iter().map(|(leaf, ..)| leaf.clone()).collect();
-                let marks: Vec<_> = group.iter().map(|(_, marks, _)| marks.clone()).collect();
-                let held = group
-                    .iter()
-                    .flat_map(|(.., operations)| operations.iter())
-                    .map(|(operation_id, operation)| (operation_id.as_str(), operation))
-                    .collect();
-                let (node, held) = held_page(&mut self.staged, &mut paged, &pages, &held, &marks)?;
-                let index = u32::try_from(nodes.len()).map_err(|_| {
-                    Error::InvalidState(format!(
-                        "sealed receipt level {level} holds more nodes than an entry indexes"
-                    ))
-                })?;
-                entries.extend(held.into_iter().map(|entry| Entry {
-                    print: entry.print,
-                    node: index,
-                }));
-                nodes.push(node);
-            }
-            paged.levels.push(NodeLevel::Merged { nodes, entries });
-        }
-        if held != self.sealed.count {
-            return Err(Error::InvalidState(format!(
-                "sealed receipt pages hold {held} operations where the head records {}",
-                self.sealed.count
-            )));
-        }
-        if self.unloaded != 0 {
-            self.absorb_receipt_pages(contents)?;
-        }
-        self.sealed.levels = vec![leaves_level];
-        self.sealed.index = None;
-        self.steers_indexed = true;
-        self.layout = Layout::Paged(paged);
-        self.write_spine()?;
-        self.put_converted(store, state_id, read, from).await?;
-        Ok(true)
-    }
-
-    async fn put_converted(
-        &mut self,
-        store: &mut dyn crate::StateStore,
-        state_id: &str,
-        read: &mut std::collections::HashSet<String>,
-        from: usize,
-    ) -> Result<()> {
-        let pages = self.staged.split_off(from);
-        let size = |record: &StoreRecord| record.key.len() + record.value.len();
-        let bytes: usize = pages.iter().map(size).sum();
-        if bytes <= Self::CONVERSION_WRITE_BYTES
-            || crate::sim::mutated(crate::sim::Mutation::ConversionOneWrite)
-        {
-            self.staged.extend(pages);
-            return Ok(());
-        }
-        let mut batches: Vec<(usize, Vec<StoreRecord>)> = Vec::new();
-        for page in pages {
-            let page_bytes = size(&page);
-            if page_bytes > Self::CONVERSION_WRITE_BYTES {
-                return Err(Error::InvalidState(format!(
-                    "converted receipt page {} holds {page_bytes} bytes, over the {} byte conversion write",
-                    page.key,
-                    Self::CONVERSION_WRITE_BYTES
-                )));
-            }
-            match batches.last_mut() {
-                Some((held, batch)) if *held + page_bytes <= Self::CONVERSION_WRITE_BYTES => {
-                    *held += page_bytes;
-                    batch.push(page);
-                }
-                _ => batches.push((page_bytes, vec![page])),
-            }
-        }
-        let mut batches = batches.into_iter().map(|(_, batch)| batch);
-        let mut put = false;
-        while let Some(batch) = batches.next() {
-            if !store.put_records(state_id, &batch).await? {
-                if put {
-                    return Err(Error::InvalidState(
-                        "the store stopped taking records ahead of the head during a conversion"
-                            .to_owned(),
-                    ));
-                }
-                self.staged.extend(batch);
-                self.staged.extend(batches.flatten());
-                return Ok(());
-            }
-            put = true;
-            read.extend(batch.into_iter().map(|page| page.key));
-        }
-        Ok(())
     }
 
     fn archive_index(&self) -> SealedIndex {
@@ -2629,12 +1136,11 @@ impl JournalState {
         !self.operations.is_empty() || !self.sealed.is_empty()
     }
 
-    /// The sealed position ranges whose index filters claim this id, in a Levels layout whose
-    /// sealed receipts are not loaded. None when no index answers (a paged layout, or no index):
-    /// then only a whole hydrate can.
+    /// The sealed position ranges whose index filters claim this id, while the sealed receipts
+    /// are not loaded. None when no index answers: then only a whole hydrate can.
     #[must_use]
     pub fn claimed_receipts(&self, operation_id: &str) -> Option<Vec<std::ops::Range<u64>>> {
-        if self.unloaded == 0 || !matches!(self.layout, Layout::Levels { .. }) {
+        if self.unloaded == 0 {
             return None;
         }
         let index = self.sealed.index.as_ref()?;
@@ -2814,18 +1320,6 @@ impl JournalState {
                 )));
             }
             children.extend(pages);
-            if let Layout::Paged(paged) = &mut self.layout
-                && !operations.is_empty()
-            {
-                let marks = operations
-                    .iter()
-                    .map(|(operation_id, operation)| Marks::operation(operation_id, operation))
-                    .collect::<Vec<_>>();
-                paged.known.insert(
-                    page.key().to_owned(),
-                    Known::Read(Marks::union(&marks), operations.keys().cloned().collect()),
-                );
-            }
             for (operation_id, operation) in operations {
                 validate_operation(&operation_id, &operation, self.sealed.through)?;
                 if !operation.status.is_terminal() {
@@ -2870,11 +1364,7 @@ impl JournalState {
 
     #[must_use]
     pub fn steer_scan(&self) -> Option<SteerScan> {
-        if self.unloaded == 0
-            || self.steers_indexed
-            || self.unindexed
-            || !matches!(self.layout, Layout::Levels { .. })
-        {
+        if self.unloaded == 0 || self.steers_indexed || self.unindexed {
             return None;
         }
         let mut pending = self.receipt_pages_oldest_first();
@@ -2921,13 +1411,7 @@ impl JournalState {
                 "receipts cannot be sealed before the sealed pages are loaded".to_owned(),
             ));
         }
-        if self.unread_receipt_spine().is_some() {
-            return Err(Error::InvalidState(
-                "receipts cannot be sealed before the receipt spine is read".to_owned(),
-            ));
-        }
-        let rebuilt = matches!(self.layout, Layout::Levels { .. })
-            && (self.sealed.index.is_none() || (!self.steers_indexed && self.unloaded == 0));
+        let rebuilt = self.sealed.index.is_none() || (!self.steers_indexed && self.unloaded == 0);
         if rebuilt && !self.unindexed {
             assert_eq!(
                 self.archive.operations.len() as u64,
@@ -2938,7 +1422,6 @@ impl JournalState {
             self.steers_indexed = true;
         }
         let sealed = self.sealable();
-        let mut changed = None;
         for chunk in sealed.chunks(RECEIPT_LEAF) {
             for operation_id in chunk {
                 if let Some(operation) = self.operations.get_mut(operation_id) {
@@ -2952,26 +1435,7 @@ impl JournalState {
                     operations: &self.operations,
                 },
             })?;
-            if let Layout::Paged(paged) = &mut self.layout {
-                let marks = chunk
-                    .iter()
-                    .filter_map(|id| Some(Marks::operation(id, self.operations.get(id)?)))
-                    .collect::<Vec<_>>();
-                let level = seal_marked_page(
-                    &mut self.sealed.levels,
-                    &mut self.staged,
-                    paged,
-                    Operations {
-                        head: &self.operations,
-                        archive: &self.archive,
-                    },
-                    page,
-                    (Marks::union(&marks), chunk.into()),
-                )?;
-                changed = changed.max(Some(level));
-            } else {
-                self.push_receipt_page(page)?;
-            }
+            self.push_receipt_page(page)?;
             if let Some(operation) = chunk.last().and_then(|id| self.operations.get(id)) {
                 self.sealed.through = operation.accepted_order;
             }
@@ -2987,9 +1451,6 @@ impl JournalState {
             }
             self.sealed.count += chunk.len() as u64;
         }
-        if changed.is_some() {
-            self.write_spine()?;
-        }
         if !sealed.is_empty() {
             if self.unloaded != 0 {
                 self.resident += sealed.len() as u64;
@@ -3001,90 +1462,11 @@ impl JournalState {
                 }
             }
         }
-        self.release_merged();
         Ok(())
-    }
-
-    fn release_merged(&mut self) {
-        let Layout::Paged(paged) = &mut self.layout else {
-            return;
-        };
-        if matches!(paged.spine, Spine::Unread(_))
-            || crate::sim::mutated(crate::sim::Mutation::MergedResident)
-        {
-            return;
-        }
-        let leaves = self.sealed.levels.first().map_or(&[][..], Vec::as_slice);
-        let mut held = BTreeSet::new();
-        let mut known = nanocode_sync::OrdMap::new();
-        for leaf in leaves {
-            if let Some(entry) = paged.known.get(leaf.key()) {
-                if let Known::Read(_, ids) = entry {
-                    held.extend(ids.iter().map(String::as_str));
-                }
-                known.insert(leaf.key().to_owned(), entry.clone());
-            }
-        }
-        if known.len() == paged.known.len() && held.len() == self.archive.operations.len() {
-            return;
-        }
-        let operations: nanocode_sync::OrdMap<String, OperationState> = held
-            .into_iter()
-            .filter_map(|id| Some((id.to_owned(), self.archive.operations.get(id)?.clone())))
-            .collect();
-        let first = operations
-            .iter()
-            .min_by_key(|(_, operation)| operation.accepted_order)
-            .map(|(operation_id, operation)| (operation.accepted_order, operation_id.clone()));
-        paged.known = known;
-        self.resident = operations.len() as u64;
-        self.unloaded = self.sealed.count - self.resident;
-        self.archive = Arc::new(Archive { operations, first });
     }
 
     fn push_receipt_page(&mut self, page: EncodedPayload) -> Result<()> {
         seal_page(&mut self.sealed.levels, &mut self.staged, page)
-    }
-
-    fn write_spine(&mut self) -> Result<()> {
-        let Layout::Paged(paged) = &mut self.layout else {
-            return Ok(());
-        };
-        if matches!(paged.spine, Spine::Unread(_)) {
-            return Err(Error::InvalidState(
-                "the receipt spine is written before it is read".to_owned(),
-            ));
-        }
-        let leaves = self.sealed.levels.first().cloned().unwrap_or_default();
-        let marks = leaves
-            .iter()
-            .map(|page| paged.marks(page))
-            .collect::<Result<Vec<_>>>()?;
-        let mut page = EncodedPayload::encode(&SpinePageRef {
-            pages: &leaves,
-            marks: &marks,
-        })?;
-        page.stage(&mut self.staged);
-        let mut spine = Vec::with_capacity(1 + paged.levels.len());
-        spine.push(page.reference());
-        for level in &mut paged.levels {
-            if let NodeLevel::Merged { nodes, entries } = level {
-                *level = store_level(
-                    std::mem::take(nodes),
-                    std::mem::take(entries),
-                    &mut self.staged,
-                )?;
-            }
-            let directory = level.directory().ok_or_else(|| {
-                Error::InvalidState("a merged receipt level is not stored".to_owned())
-            })?;
-            spine.push(directory.clone());
-        }
-        paged.spine = Spine::Read(spine);
-        self.sealed.levels = std::iter::once(leaves)
-            .chain(paged.levels.iter().map(NodeLevel::pages))
-            .collect();
-        Ok(())
     }
 
     #[must_use]
@@ -3202,9 +1584,7 @@ impl JournalState {
 
     #[must_use]
     pub fn format(&self) -> u8 {
-        if matches!(self.layout, Layout::Paged(_)) && !self.sealed.is_empty() {
-            PAGED_STATE_FORMAT
-        } else if self.sealed.index.is_some()
+        if self.sealed.index.is_some()
             && !self.sealed.is_empty()
             && self.steers_indexed
             && !self.steers_unlabeled
@@ -3231,46 +1611,17 @@ impl JournalState {
                 format: self.format(),
                 operations: WireOperations(&self.operations),
                 latest_checkpoint: self.latest_checkpoint(),
-                sealed: self.sealed_ref()?,
+                sealed: (!self.sealed.is_empty()).then_some(&self.sealed),
             },
             nanocode_session: session,
         })
         .map_err(Error::InvalidPayload)
     }
 
-    fn sealed_ref(&self) -> Result<Option<SealedRef<'_>>> {
-        if self.sealed.is_empty() {
-            return Ok(None);
-        }
-        let Layout::Paged(paged) = &self.layout else {
-            return Ok(Some(SealedRef::Levels(&self.sealed)));
-        };
-        let spine = paged.head();
-        if spine.is_empty() {
-            return Err(Error::InvalidState(
-                "sealed receipts have no receipt spine".to_owned(),
-            ));
-        }
-        let levels = if crate::sim::mutated(crate::sim::Mutation::SealedInline) {
-            &self.sealed.levels[..]
-        } else {
-            &[]
-        };
-        Ok(Some(SealedRef::Paged(PagedReceiptsRef {
-            count: self.sealed.count,
-            through: self.sealed.through,
-            levels,
-            spine,
-        })))
-    }
-
     pub fn retain_terminal_receipts(&mut self, limit: usize) -> bool {
         let mut changed = false;
         if !self.sealed.is_empty() && self.unloaded == 0 {
             self.sealed = SealedReceipts::default();
-            if let Layout::Paged(paged) = &mut self.layout {
-                *paged = Paged::default();
-            }
             let archive = Arc::unwrap_or_clone(std::mem::take(&mut self.archive));
             self.operations.extend(
                 archive
@@ -3319,20 +1670,7 @@ impl JournalState {
                 "a compacted state checkpoint must have a positive revision".to_owned(),
             ));
         }
-        let mut sealed = checkpoint.sealed;
-        let spine = std::mem::take(&mut sealed.spine);
-        let paged = checkpoint.format == PAGED_STATE_FORMAT;
-        if paged
-            && (sealed.is_empty()
-                || spine.is_empty()
-                || !sealed.levels.is_empty()
-                || sealed.index.is_some())
-            || !paged && !spine.is_empty()
-        {
-            return Err(Error::InvalidState(
-                "sealed receipts do not match their receipt spine".to_owned(),
-            ));
-        }
+        let sealed = checkpoint.sealed;
         if !(checkpoint.format == STATE_FORMAT && sealed.is_empty()
             || checkpoint.format == SEALED_STATE_FORMAT
             || checkpoint.format == INLINE_STATE_FORMAT
@@ -3341,8 +1679,7 @@ impl JournalState {
                 && !crate::sim::mutated(crate::sim::Mutation::StateFormatForgotten)
             || checkpoint.format == STEER_STATE_FORMAT
             || checkpoint.format == INDEX_STATE_FORMAT
-            || checkpoint.format == STEER_INDEX_STATE_FORMAT
-            || paged)
+            || checkpoint.format == STEER_INDEX_STATE_FORMAT)
         {
             return Err(Error::InvalidState(format!(
                 "unsupported state format {}",
@@ -3351,7 +1688,7 @@ impl JournalState {
         }
         if sealed.through > revision
             || sealed.count > sealed.through
-            || !paged && sealed.is_empty() != sealed.levels.iter().all(Vec::is_empty)
+            || sealed.is_empty() != sealed.levels.iter().all(Vec::is_empty)
             || ((checkpoint.format == INDEX_STATE_FORMAT
                 || checkpoint.format == STEER_INDEX_STATE_FORMAT)
                 && !sealed.is_empty())
@@ -3399,21 +1736,7 @@ impl JournalState {
             unloaded: sealed.count,
             resident: 0,
             claimed_filters: 0,
-            steers_indexed: sealed.is_empty()
-                || checkpoint.format == STEER_INDEX_STATE_FORMAT
-                || paged,
-            layout: if paged {
-                Layout::Paged(Paged {
-                    spine: Spine::Unread(spine),
-                    ..Paged::default()
-                })
-            } else if sealed.is_empty() {
-                Layout::of(Self::writable_format() >= PAGED_STATE_FORMAT)
-            } else {
-                Layout::Levels {
-                    converts: Self::writable_format() >= PAGED_STATE_FORMAT,
-                }
-            },
+            steers_indexed: sealed.is_empty() || checkpoint.format == STEER_INDEX_STATE_FORMAT,
             sealed,
             staged: Vec::new(),
             sealing: Vec::new(),

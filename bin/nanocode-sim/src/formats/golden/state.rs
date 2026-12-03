@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use super::{Family, filler, run};
 use nanocode_digest::blake3;
@@ -6,7 +6,7 @@ use nanocode_durability::MemoryStore;
 use nanocode_durability_core::{
     EncodedPayload, JournalState, OperationState, OperationStatus, OwnedState, OwnerId, OwnerToken,
     RetainedCheckpoint, StateStore, StepStatus, StoreError, StoreFuture, StoreRecord, StoredState,
-    Transition, VALUE_INLINE_BYTES, sim as durability_sim,
+    Transition, VALUE_INLINE_BYTES,
 };
 
 pub(super) const FAMILY: Family = Family {
@@ -221,23 +221,8 @@ struct Writer {
 impl Writer {
     async fn write(&mut self, transition: Transition) -> Result<(), String> {
         let held = self.journal.revision();
-        let admitted = match &transition {
-            Transition::OperationAccepted { operation_id, .. } => Some(operation_id.clone()),
-            Transition::SteerAccepted { message_id, .. } => message_id.clone(),
-            _ => None,
-        };
-        if let Some(id) = admitted {
-            self.journal
-                .probe_receipts(&mut self.store, STATE, &mut HashSet::new(), &id)
-                .await
-                .map_err(failed)?;
-        }
         self.journal
             .apply_transition(held + 1, transition)
-            .map_err(failed)?;
-        self.journal
-            .prepare_seal(&mut self.store, STATE, &mut HashSet::new())
-            .await
             .map_err(failed)?;
         self.journal.seal_receipts().map_err(failed)?;
         let records = self.journal.stage_records();
@@ -390,10 +375,7 @@ async fn written(target: u8) -> Result<Vec<u8>, String> {
 
 fn write(version: &str) -> Result<Vec<u8>, String> {
     let target: u8 = version.parse().map_err(failed)?;
-    durability_sim::release_state_formats(target > JournalState::writable_format());
-    let fixture = run("golden durability_state write", written(target));
-    durability_sim::release_state_formats(false);
-    fixture
+    run("golden durability_state write", written(target))
 }
 
 fn payloads(operation: &OperationState) -> Vec<(String, EncodedPayload)> {
@@ -450,10 +432,6 @@ async fn seen(version: &str, bytes: &[u8]) -> Result<String, String> {
         format!("reencoded {}", digest(&again))
     });
     for id in &fixture.operations {
-        state
-            .probe_receipts(&mut store, STATE, &mut HashSet::new(), id)
-            .await
-            .map_err(failed)?;
         lines.push(format!(
             "receipt {id} resident {} excluded {}",
             u8::from(state.operation(id).is_some()),

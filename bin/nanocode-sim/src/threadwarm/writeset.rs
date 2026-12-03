@@ -417,7 +417,6 @@ impl Options {
 
 fn configure(options: &Options) {
     memory::Heap::start();
-    nanocode_durability_core::sim::release_state_formats(options.released);
     nanocode::claude::sim::release_formats(options.released);
     nanocode_turnlog::sim::release_segment_ends(options.released);
     nanocode_turnlog::sim::release_paged_root(options.released);
