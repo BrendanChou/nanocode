@@ -1378,7 +1378,19 @@ async fn migrated_seen(dir: &Path, sessions: &[Observed]) -> Result<Seen, String
             nanocode::session_store(store).map_err(|error| format!("gate store: {error}"))?;
         Ok((store, Some(logs)))
     };
-    observe(&stores, dir, sessions).await
+    let seen = observe(&stores, dir, sessions).await?;
+    for observed in sessions {
+        let (written, tabled) = crate::gatetable::tabled(gates.as_ref(), &observed.id).await?;
+        if tabled > 0 {
+            return Err(format!(
+                "session {} wrote {tabled} of its {written} gates at gate record version {} while gatelog {} is the default",
+                observed.id,
+                nanocode_gatelog::formats::VERSION,
+                nanocode_gatelog::formats::writable()
+            ));
+        }
+    }
+    Ok(seen)
 }
 
 fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {

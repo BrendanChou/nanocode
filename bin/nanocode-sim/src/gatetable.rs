@@ -403,6 +403,42 @@ async fn intended(
         .collect())
 }
 
+struct Versions(u64, Vec<u8>);
+
+impl nanocode_gatelog::LiveSink for Versions {
+    fn head(
+        &mut self,
+        _head: nanocode_gatelog::Head,
+    ) -> Result<(), nanocode_durability_core::StoreError> {
+        Ok(())
+    }
+
+    fn gate(
+        &mut self,
+        _seq: u64,
+        record: &[u8],
+    ) -> Result<(), nanocode_durability_core::StoreError> {
+        self.0 += 1;
+        self.1.extend(record.first());
+        Ok(())
+    }
+}
+
+pub(crate) async fn tabled(store: &dyn GateStore, session: &str) -> Result<(u64, u64), String> {
+    let session = Session::new(session);
+    let mut versions = Versions(0, Vec::new());
+    store
+        .live(&session, &mut versions)
+        .await
+        .map_err(|error| format!("gate log of {} unreadable: {error}", session.id()))?;
+    let tabled = versions
+        .1
+        .iter()
+        .filter(|version| **version == nanocode_gatelog::formats::VERSION)
+        .count() as u64;
+    Ok((versions.0, tabled))
+}
+
 async fn tables(store: &dyn GateStore, session: &str) -> Result<Vec<Vec<String>>, String> {
     let session = Session::new(session);
     let mut resume = Resume::new(session.key());
@@ -584,13 +620,13 @@ fn held(seed: u64) -> Result<u64, String> {
     let default = nanocode_gatelog::formats::DEFAULT_VERSION;
     let label = format!("gate_table held at gatelog {default}");
     let lanes = lanes(EffectClass::External);
-    let store: Store = Arc::new(MemoryGates::new());
-    match epoch(
-        seed,
-        clock,
-        &label,
-        first_run(&lanes, Arc::clone(&store)),
-    ) {
+    let media = match Rng::derive(seed, "gate_table held").pick(2) {
+        0 => Media::Memory(Arc::new(MemoryGates::new())),
+        _ => Media::files(),
+    };
+    let label = format!("{label} {}", media.name());
+    let store = block_on(media.store(1)).map_err(|error| format!("{label}: {error}"))?;
+    match epoch(seed, clock, &label, first_run(&lanes, Arc::clone(&store))) {
         (Ended::Finished, Some(Ok(()))) => {}
         (Ended::Finished, Some(Err(error))) => return Err(format!("{label}: {error}")),
         (ended, _) => return Err(format!("{label}: the runtime ended {ended:?}")),
@@ -606,7 +642,10 @@ fn held(seed: u64) -> Result<u64, String> {
             continue;
         }
         let recorded = block_on(tables(store.as_ref(), lane.session))?;
-        if default < nanocode_gatelog::formats::VERSION && !recorded.is_empty() {
+        let (written, versioned) = block_on(tabled(store.as_ref(), lane.session))?;
+        if default < nanocode_gatelog::formats::VERSION
+            && (!recorded.is_empty() || versioned > 0 || written == 0)
+        {
             wrong.push(format!(
                 "{:?} wrote gate record version {} (tool tables {recorded:?}) while the default is {default}, which every released reader refuses",
                 lane.backend,

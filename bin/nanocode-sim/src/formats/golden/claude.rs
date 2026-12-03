@@ -415,18 +415,34 @@ async fn migrated(bytes: &[u8]) -> Result<(), String> {
     let mut listed = nanocode_gates::migrate::tool_names(&facts);
     listed.reverse();
     listed.insert(0, "UnlistedByTheMigration".to_owned());
-    let store: Arc<dyn nanocode_gatelog::GateStore + Send + Sync> =
-        Arc::new(nanocode_gatelog::MemoryGates::new());
-    // The migration's tool table is gate record version 2: write it as a build that may.
-    nanocode_gatelog::sim::release_formats(true);
-    let gates = gate_records_in(Arc::clone(&store), facts, blobs).await;
-    nanocode_gatelog::sim::release_formats(false);
-    let gates = gates?;
-    let named = migrated_tools(store, listed).await?;
-    if named != intents {
-        return Err(format!(
-            "the migrated claude session reads its tool uses as {named:?} under a reordered tool list, not {intents:?}"
-        ));
+    let mut gates = 0;
+    for released in [false, true] {
+        nanocode_gatelog::sim::release_formats(released);
+        let store: Arc<dyn nanocode_gatelog::GateStore + Send + Sync> =
+            Arc::new(nanocode_gatelog::MemoryGates::new());
+        let written = gate_records_in(Arc::clone(&store), facts.clone(), blobs.clone()).await;
+        let read = crate::gatetable::tabled(store.as_ref(), THREAD).await;
+        let named = migrated_tools(store, listed.clone()).await;
+        nanocode_gatelog::sim::release_formats(false);
+        gates = written?;
+        let (_, tabled) = read?;
+        let named = named?;
+        if released && named != intents {
+            return Err(format!(
+                "the migrated claude session reads its tool uses as {named:?} under a reordered tool list, not {intents:?}"
+            ));
+        }
+        if released != (tabled > 0) {
+            return Err(format!(
+                "migrating the legacy claude session wrote {tabled} gates at gate record version {} with gatelog {} as the default",
+                nanocode_gatelog::formats::VERSION,
+                if released {
+                    nanocode_gatelog::formats::VERSION
+                } else {
+                    nanocode_gatelog::formats::DEFAULT_VERSION
+                }
+            ));
+        }
     }
     if gates == 0 {
         return Err(format!(
