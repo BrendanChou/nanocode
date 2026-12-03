@@ -61,7 +61,6 @@ pub enum FormatsMutation {
     RespondedUnsnapshotted,
     SealUnverified,
     PartsSnapshotted,
-    ClaudeFormatUnreleasedDefault,
     LinkerFlushesLines,
     EmptyChainResumed,
     StateFormatForgotten,
@@ -77,7 +76,7 @@ pub enum FormatsMutation {
 }
 
 impl FormatsMutation {
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 20] = [
         Self::None,
         Self::WritesUnreleasedFormat,
         Self::DefaultReadOnlyFormat,
@@ -86,7 +85,6 @@ impl FormatsMutation {
         Self::RespondedUnsnapshotted,
         Self::SealUnverified,
         Self::PartsSnapshotted,
-        Self::ClaudeFormatUnreleasedDefault,
         Self::LinkerFlushesLines,
         Self::EmptyChainResumed,
         Self::StateFormatForgotten,
@@ -117,7 +115,6 @@ impl FormatsMutation {
             Self::RespondedUnsnapshotted => "responded_unsnapshotted",
             Self::SealUnverified => "seal_unverified",
             Self::PartsSnapshotted => "parts_snapshotted",
-            Self::ClaudeFormatUnreleasedDefault => "claude_format_unreleased_default",
             Self::LinkerFlushesLines => "linker_flushes_lines",
             Self::EmptyChainResumed => "empty_chain_resumed",
             Self::StateFormatForgotten => "state_format_forgotten",
@@ -145,7 +142,6 @@ impl FormatsMutation {
         match self {
             Self::None
             | Self::DefaultReadOnlyFormat
-            | Self::ClaudeFormatUnreleasedDefault
             | Self::StateFormatForgotten
             | Self::MigrationReordered
             | Self::CodeCallsDropped
@@ -177,7 +173,6 @@ impl FormatsMutation {
             | Self::RespondedUnsnapshotted
             | Self::SealUnverified
             | Self::PartsSnapshotted
-            | Self::ClaudeFormatUnreleasedDefault
             | Self::LinkerFlushesLines
             | Self::EmptyChainResumed
             | Self::StateFormatForgotten
@@ -203,7 +198,6 @@ impl FormatsMutation {
             | Self::RespondedUnsnapshotted
             | Self::SealUnverified
             | Self::PartsSnapshotted
-            | Self::ClaudeFormatUnreleasedDefault
             | Self::LinkerFlushesLines
             | Self::EmptyChainResumed
             | Self::CodeCallsDropped
@@ -221,7 +215,6 @@ impl FormatsMutation {
 
     const fn claude(self) -> claude_sim::Mutation {
         match self {
-            Self::ClaudeFormatUnreleasedDefault => claude_sim::Mutation::FormatUnreleasedDefault,
             Self::CodeCallsDropped => claude_sim::Mutation::CodeCallsDropped,
             _ => claude_sim::Mutation::None,
         }

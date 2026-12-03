@@ -23,7 +23,7 @@ use crate::{
     Claude, ClaudeBuilder, PreparedWire,
     execution::{
         Admission as ClaudeAdmission, BeginRequest, ClaudeContinuation, ClaudeExecutionPolicy,
-        ClaudeSteer, EncodedState, JournalWrite, PolicyFuture, Settlement, Step, StepInput,
+        ClaudeSteer, EncodedState, JournalWrite, PolicyFuture, Settlement, Step,
     },
 };
 
@@ -1633,31 +1633,8 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                 wire,
                 recovery,
             } = begin;
-            let (payload, tool) = match input {
-                StepInput::Encoded(input) => {
-                    (EncodedPayload::from_json(Arc::from(input.get())), None)
-                }
-                tool @ StepInput::Tool { .. } => {
-                    let payload = if StepInput::tool_input_shared() {
-                        let input = tool
-                            .tool_input()
-                            .unwrap_or_else(|| unreachable!("a tool step has an input"))
-                            .map_err(crate::agent::provider_error)?;
-                        if crate::sim::mutated(crate::sim::Mutation::ToolInputCopied) {
-                            EncodedPayload::from_json(Arc::from(input.as_str()))
-                        } else {
-                            EncodedPayload::from_slice(input)
-                        }
-                    } else {
-                        let legacy = tool
-                            .legacy_tool()
-                            .unwrap_or_else(|| unreachable!("a tool step has a legacy encoding"))
-                            .map_err(crate::agent::provider_error)?;
-                        EncodedPayload::from_json(Arc::from(legacy.get()))
-                    };
-                    (payload, Some(tool))
-                }
-            };
+            let payload = EncodedPayload::from_json(Arc::from(input.get()));
+            drop(input);
             let committed = self
                 .owner
                 .admit_step(
@@ -1671,7 +1648,7 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                 .await;
             let begun = match committed {
                 Err(error @ nanocode_durability::Error::StepChanged { .. })
-                    if wire.is_some() || tool.is_some() =>
+                    if let Some(wire) = wire =>
                 {
                     if !writes.is_empty() {
                         self.owner
@@ -1687,12 +1664,7 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                     else {
                         return Err(agent_error(error));
                     };
-                    let earlier = match (wire, &tool) {
-                        (Some(wire), _) => self.earlier_input(wire, &step_id, step).await?,
-                        (None, Some(tool)) => earlier_tool_input(tool, step)?,
-                        (None, None) => None,
-                    };
-                    let Some(earlier) = earlier else {
+                    let Some(earlier) = self.earlier_input(wire, &step_id, step).await? else {
                         return Err(agent_error(error));
                     };
                     self.owner
@@ -2282,27 +2254,6 @@ impl ClaudeExecution {
             BeginStep::Replay(value) => Ok(Step::Replay(value.decode().map_err(agent_error)?)),
         }
     }
-}
-
-/// The encoding a tool step began with when another build began it: the input alone or the
-/// {id, input, name} wrapper, whichever this build did not write.
-fn earlier_tool_input(
-    tool: &StepInput<'_>,
-    step: &StepState,
-) -> AgentResult<Option<Box<RawValue>>> {
-    if crate::sim::mutated(crate::sim::Mutation::ToolInputEarlierIgnored) {
-        return Ok(None);
-    }
-    for encoding in tool.tool_encodings() {
-        let encoding = encoding.map_err(crate::agent::provider_error)?;
-        if EncodedPayload::encode(&*encoding)
-            .map_err(agent_error)?
-            .matches_key(step.input.key())
-        {
-            return Ok(Some(encoding));
-        }
-    }
-    Ok(None)
 }
 
 fn payload(value: &Value) -> AgentResult<EncodedPayload> {

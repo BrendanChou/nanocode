@@ -1071,8 +1071,8 @@ impl HistoryMessage {
     }
 }
 
-/// A tool call's input: its value for the handler, and its bytes within the response record
-/// when the response has one, which the tool step begins with instead of a second encoding.
+/// A tool call's input: its value, and its bytes within the response record when the response
+/// has one, which its event and handler share instead of a second encoding.
 pub(super) struct ToolInput {
     pub(super) value: Value,
     pub(super) recorded: Option<nanocode_sync::SharedStr>,
@@ -1091,7 +1091,7 @@ pub(super) fn tool_inputs(view: &MessageView<'_>) -> Vec<ToolInput> {
         .collect()
 }
 
-/// Below this many record bytes a tool step encodes its input again rather than scanning the
+/// Below this many record bytes a tool call encodes its input again rather than scanning the
 /// record for it: the copy is smaller than the scan is worth.
 const SHARED_INPUT_RECORD: usize = 64 * 1024;
 
@@ -1099,9 +1099,7 @@ const SHARED_INPUT_RECORD: usize = 64 * 1024;
 /// up their parsed inputs, which [`restore_inputs`] reads back from the record: the encoding, its
 /// owner and a large parsed input are never all held at once. Whether it shed them.
 pub(super) fn shed_inputs(json: &str, message: &mut Message) -> bool {
-    if json.len() < SHARED_INPUT_RECORD
-        || crate::sim::mutated(crate::sim::Mutation::ToolInputKept)
-        || crate::sim::mutated(crate::sim::Mutation::ToolInputCopied)
+    if json.len() < SHARED_INPUT_RECORD || crate::sim::mutated(crate::sim::Mutation::ToolInputKept)
     {
         return false;
     }
@@ -1160,7 +1158,7 @@ pub(super) fn restore_inputs(
 
 /// Where each tool use's input lies in its message's record, one entry per tool use in order.
 /// The record is the message's own encoding, so those bytes are the input's encoding, and a
-/// tool step that begins with them holds no second copy of a large input.
+/// tool call's event and handler that share them hold no second copy of a large input.
 fn recorded_inputs(
     record: &EncodedPayload,
     message: &Message,
@@ -1185,7 +1183,7 @@ fn recorded_inputs(
         .filter(|block| matches!(block, ContentBlock::ToolUse { .. }))
         .count();
     let none = || vec![None; uses];
-    if uses == 0 || crate::sim::mutated(crate::sim::Mutation::ToolInputCopied) {
+    if uses == 0 {
         return none();
     }
     let Ok(shared) = record.shared() else {

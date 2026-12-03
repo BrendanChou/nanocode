@@ -48,7 +48,7 @@ To freeze a new version: record its first release where the family declares its 
 | `row_tail` 1 | where the SQL row store (`RowStore`) keeps a session's newest records before it seals them into pages: a `tail` column | `crates/core/durability/src/row.rs` |
 | payload records | record key prefix (`b3:`, `c:`) and value prefix (`=`, `%`, `^`, `&`) | `crates/core/durability/src/payload.rs` |
 | SQL schemas | `nanocode_formats` row per component: its migration count | each component's `Schema` (`SCHEMA` or `SCHEMAS` on its store type), run by `migrate_format` in `crates/core/durability/src/sql.rs` |
-| `claude_state` 1 to 4 | what the Claude writer adds: code call pages (2), an indexed fold (3), tool steps begun with their input alone, shared with its response record (4) | `crates/backends/claude/src/formats.rs` |
+| `claude_state` 1 to 3 | what the Claude writer adds: code call pages (2), an indexed fold (3) | `crates/backends/claude/src/formats.rs` |
 | `gatelog` 1 | first byte of a gate record, and the `gatelog` component's migration count | `crates/core/gatelog/src/wire.rs`, `sql.rs`, `sqlite.rs`, `formats.rs` |
 | `gatelog_log` 1 | the `gatelog_log` component's migration count, which `mws_log_claim` checks | `crates/core/gatelog/src/log.rs` |
 | `gatelog_shard` 2 | the `gatelog_shard` component's migration count: segment tables and packs | `crates/core/gatelog/src/shard.rs` |
