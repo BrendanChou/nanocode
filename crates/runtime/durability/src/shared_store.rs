@@ -121,6 +121,10 @@ enum Command {
         summaries: Vec<KnownSummary>,
         result: oneshot::Sender<Result<(), StoreError>>,
     },
+    ReadSummary {
+        state_id: String,
+        result: oneshot::Sender<Result<Option<crate::StateSummary>, StoreError>>,
+    },
     Flush {
         result: oneshot::Sender<Result<(), StoreError>>,
     },
@@ -1443,6 +1447,9 @@ fn run<'a>(
                 Command::RememberSummaries { summaries, result } => {
                     drop(result.send(store.remember_summaries(summaries).await));
                 }
+                Command::ReadSummary { state_id, result } => {
+                    drop(result.send(store.read_summary(&state_id).await));
+                }
                 Command::Flush { result } => {
                     drop(result.send(store.flush().await));
                 }
@@ -2064,6 +2071,31 @@ impl StateStore for SharedStore {
             self.commands
                 .send(StoreRequest {
                     command: Command::RememberSummaries { summaries, result },
+                    span,
+                    queued: nanocode_platform::now(),
+                })
+                .map_err(|_| stopped())?;
+            receiver.await.map_err(|_| stopped())?
+        })
+    }
+
+    fn read_summary<'a>(
+        &'a mut self,
+        state_id: &'a str,
+    ) -> StoreFuture<'a, Result<Option<crate::StateSummary>, StoreError>> {
+        let span = nanocode_trace::info_span!(
+            "durability.store",
+            operation = "read_summary",
+            queue.duration_ms = nanocode_trace::field::Empty
+        );
+        Box::pin(async move {
+            let (result, receiver) = oneshot::channel();
+            self.commands
+                .send(StoreRequest {
+                    command: Command::ReadSummary {
+                        state_id: state_id.to_owned(),
+                        result,
+                    },
                     span,
                     queued: nanocode_platform::now(),
                 })
