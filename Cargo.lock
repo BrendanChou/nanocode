@@ -809,6 +809,7 @@ dependencies = [
  "nanocode-sync",
  "nanocode-tool-contracts",
  "nanocode-tool-host",
+ "nanocode-turnlog",
  "nanocode-workspace-fs",
  "serde",
  "serde_json",

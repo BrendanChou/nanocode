@@ -18,6 +18,7 @@ mod workspace;
 
 const PROMPT: &str = include_str!("../prompt.md");
 const DEFAULT_MODEL: &str = "luna";
+const GATES: &str = "gates.sqlite";
 
 type Defaults = nanocode_agent_host::Defaults<CodexHarness, CodexHarness>;
 type Nanocode = nanocode_agent::Runtime<Defaults>;
@@ -192,7 +193,14 @@ impl Lite {
                 let extract = std::sync::Arc::new(
                     nanocode_backend_codex::durability::CodexExtract::new(false, Vec::new()),
                 );
-                let (store, gates) = nanocode_agent_host::gate_sessions(&config.home, extract)?;
+                std::fs::create_dir_all(&config.home)?;
+                let gates = nanocode_store_sqlite::open(
+                    &config.home.join(GATES),
+                    nanocode_store_sqlite::Synchronous::Full,
+                )
+                .await?;
+                let (store, gates) =
+                    nanocode_agent_host::gate_sessions(std::sync::Arc::new(gates), extract);
                 (
                     Some(nanocode_agent::session_store::<Defaults, _>(store)?),
                     Err(gates),

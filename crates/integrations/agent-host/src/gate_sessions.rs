@@ -1,17 +1,13 @@
-use std::path::Path;
 use std::sync::Arc;
 
 use nanocode_agent::{GateLog, Submission, Submitted, TurnLog, TurnState};
 use nanocode_agent_core::input::Prompt;
 use nanocode_durability::StoreError;
-use nanocode_gatelog::{AtRisk, Codec, GateStore, Session, ThinkingRetention};
+use nanocode_gatelog::{AtRisk, Codec, Session, ThinkingRetention};
 use nanocode_gates::{Extract, GateConfig, GateFacts, GateStateStore, Policy, SharedGates, Window};
-use nanocode_store_jsonl::LocalGates;
 use nanocode_turnlog::{EffectClass, Effects};
 
 pub const SESSIONS: &str = "NANOCODE_SESSIONS";
-
-const GATES: &str = "gates";
 
 const RESENT_TURNS: u64 = 1;
 
@@ -58,7 +54,7 @@ impl nanocode_gates::Tools for Builtin {
 
 #[derive(Clone)]
 pub struct GateLogs {
-    gates: Arc<LocalGates>,
+    gates: SharedGates,
     facts: Arc<GateFacts>,
 }
 
@@ -106,20 +102,16 @@ pub async fn finish_turn(turns: &GateLog, id: &str, state: TurnState) -> Result<
     }
 }
 
-pub fn gate_sessions(
-    home: &Path,
-    extract: Arc<dyn Extract>,
-) -> Result<(GateStateStore, GateLogs), StoreError> {
-    let gates = Arc::new(LocalGates::open(&home.join(GATES))?);
+pub fn gate_sessions(gates: SharedGates, extract: Arc<dyn Extract>) -> (GateStateStore, GateLogs) {
     let facts = Arc::new(GateFacts::new(GateConfig {
-        store: Arc::clone(&gates) as SharedGates,
+        store: Arc::clone(&gates),
         policy: POLICY,
         extract,
         tools: Arc::new(Builtin(Effects::builtin())),
         workspace: None,
     }));
-    Ok((
+    (
         GateStateStore::new(Arc::clone(&facts)),
         GateLogs { gates, facts },
-    ))
+    )
 }

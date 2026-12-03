@@ -1196,7 +1196,8 @@ pub fn open_gate_store(
             .into());
         }
     };
-    let (store, gates) = nanocode_agent_host::gate_sessions(home, extract)?;
+    let gates = std::sync::Arc::new(nanocode_store_jsonl::LocalGates::open(&home.join(GATES))?);
+    let (store, gates) = nanocode_agent_host::gate_sessions(gates, extract);
     let store = nanocode::session_store(store)?;
     let store = if headless {
         store.with_deferred_start()
@@ -1214,6 +1215,7 @@ pub async fn archive(config: &HostConfig) -> Result<()> {
     Ok(())
 }
 
+const GATES: &str = "gates";
 const HAND_RELAY: &str = "wss://nanocode.xyz/api/hands";
 const HAND_PAGE: &str = "https://nanocode.xyz/hand";
 
