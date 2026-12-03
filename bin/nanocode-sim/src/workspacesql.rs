@@ -106,6 +106,9 @@ const GATED: [&str; 6] = [
 ];
 
 const DDL: [&str; 4] = ["CREATE ", "ALTER ", "DROP ", "DO "];
+/// A migration on a current SQLite store issues no DDL, only its format read: serving touches
+/// this table only by migrating.
+const FORMATS_TABLE: &str = "nanocode_formats";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceSqlMutation {
@@ -788,7 +791,9 @@ impl SimSql {
             if cut == Some(results.len()) {
                 break;
             }
-            if DDL.iter().any(|head| statement.sql.starts_with(head)) {
+            if DDL.iter().any(|head| statement.sql.starts_with(head))
+                || statement.sql.contains(FORMATS_TABLE)
+            {
                 self.ddl.fetch_add(1, Ordering::Relaxed);
             }
             results.push(scratch.execute(statement, self.now.load(Ordering::Relaxed))?);
@@ -1090,7 +1095,7 @@ impl World {
             return Ok(());
         }
         Err(format!(
-            "serving issued {} DDL statements after migrate",
+            "serving issued {} migration statements after migrate",
             issued - migrated
         ))
     }
