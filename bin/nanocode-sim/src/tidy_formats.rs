@@ -219,6 +219,13 @@ fn readers(root: &Path, text: &mut String) -> std::io::Result<()> {
             state(release)
         ));
     }
+    for (format, release) in nanocode_gatelog::formats::sessions_releases() {
+        text.push_str(&format!(
+            "{} {format} {}\n",
+            nanocode_gatelog::formats::SESSIONS_FAMILY,
+            state(release)
+        ));
+    }
     for format in &DECLARED {
         for (value, release) in format.released {
             text.push_str(&format!(

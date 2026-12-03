@@ -159,7 +159,43 @@ pub trait ChunkSink: MaybeSend {
     fn chunk(&mut self, key: ChunkKey, body: &[u8]) -> Result<(), StoreError>;
 }
 
+pub const RECORD_PREFIX: &[u8] = b"\0nanocode-session\0";
+
+pub(crate) const RECORD_END: &[u8] = b"\0nanocode-session\x01";
+
+#[must_use]
+pub fn record_key(session: &Session) -> Vec<u8> {
+    [RECORD_PREFIX, session.id().as_bytes()].concat()
+}
+
+pub(crate) fn record_id(key: &[u8]) -> Result<String, StoreError> {
+    key.strip_prefix(RECORD_PREFIX)
+        .and_then(|id| std::str::from_utf8(id).ok())
+        .map(str::to_owned)
+        .ok_or_else(|| StoreError::Backend("a session record key names no session".to_owned()))
+}
+
+fn unkept() -> StoreError {
+    StoreError::Backend("this gate store keeps no session records".to_owned())
+}
+
 pub trait GateStore: MaybeSend + MaybeSync {
+    fn keeps_records(&self) -> bool {
+        false
+    }
+
+    fn put_record<'a>(
+        &'a self,
+        _session: &'a Session,
+        _body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async { Err(unkept()) })
+    }
+
+    fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
+        Box::pin(async { Err(unkept()) })
+    }
+
     fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>>;
 
     fn tip<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Option<Tip>, StoreError>>;

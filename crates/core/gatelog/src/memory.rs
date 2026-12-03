@@ -47,6 +47,7 @@ struct Memory {
     gates: OrdMap<(u64, u64), Arc<[u8]>>,
     chunks: OrdMap<(u64, u64, u32), Stored>,
     templates: OrdMap<Hash, Arc<[u8]>>,
+    records: OrdMap<String, Arc<[u8]>>,
     meter: Meter,
 }
 
@@ -223,6 +224,37 @@ impl MemoryGates {
 }
 
 impl GateStore for MemoryGates {
+    fn keeps_records(&self) -> bool {
+        true
+    }
+
+    fn put_record<'a>(
+        &'a self,
+        session: &'a Session,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            self.memory.update(|memory| {
+                memory
+                    .records
+                    .insert(session.id().to_owned(), Arc::from(body));
+            });
+            Ok(())
+        })
+    }
+
+    fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
+        Box::pin(async move {
+            Ok(self.memory.read(|memory| {
+                memory
+                    .records
+                    .iter()
+                    .map(|(id, body)| (id.clone(), body.to_vec()))
+                    .collect()
+            }))
+        })
+    }
+
     fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
         Box::pin(async move { Ok(self.claim_now(session)) })
     }

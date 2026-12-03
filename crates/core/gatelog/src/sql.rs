@@ -701,6 +701,36 @@ impl<H: Sql + ?Sized> SqlGates<H> {
 }
 
 impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
+    fn keeps_records(&self) -> bool {
+        matches!(self.layout, Layout::Sole(_))
+    }
+
+    fn put_record<'a>(
+        &'a self,
+        session: &'a Session,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            match self.layout {
+                Layout::Sole(_) => self.put_record_sqlite(session, body).await,
+                Layout::Postgres(_) | Layout::Log(_) | Layout::Sqlite(_) => Err(invalid(
+                    "session records live only in the sole writer's gate layout",
+                )),
+            }
+        })
+    }
+
+    fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
+        Box::pin(async move {
+            match self.layout {
+                Layout::Sole(_) => self.records_sqlite().await,
+                Layout::Postgres(_) | Layout::Log(_) | Layout::Sqlite(_) => Err(invalid(
+                    "session records live only in the sole writer's gate layout",
+                )),
+            }
+        })
+    }
+
     fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
         Box::pin(async move {
             match self.layout {
