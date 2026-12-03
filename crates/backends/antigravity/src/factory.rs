@@ -24,6 +24,7 @@ pub(crate) struct Recipe {
     pub(crate) services: Arc<dyn HostServices>,
     pub(crate) routed: Arc<dyn AgentFactory>,
     pub(crate) branches: Option<(SharedStore, SessionRecord)>,
+    pub(crate) facts: Option<SharedStore>,
 }
 
 pub(crate) struct AntigravityFactory {
@@ -38,6 +39,7 @@ struct Child {
     lineage: Lineage,
     checkpoint: Option<SessionCheckpoint>,
     host_context: Option<Arc<str>>,
+    minted: bool,
 }
 
 impl AntigravityFactory {
@@ -63,6 +65,9 @@ impl AntigravityFactory {
     }
 
     async fn durable(&self, child: &Child) -> Result<Option<DurableSession>> {
+        if let Some(store) = &self.recipe.facts {
+            return self.facts_child(store, child).await;
+        }
         let Some((store, record)) = &self.recipe.branches else {
             return Ok(None);
         };
@@ -78,6 +83,30 @@ impl AntigravityFactory {
         .await
         .map(Some)
         .map_err(agent_error)
+    }
+
+    async fn facts_child(
+        &self,
+        store: &SharedStore,
+        child: &Child,
+    ) -> Result<Option<DurableSession>> {
+        use crate::sim::{Mutation, mutated};
+        let fork = matches!(
+            child.lineage.origin,
+            Origin::Fork | Origin::SideConversation
+        );
+        let in_memory = match (fork, child.minted) {
+            (true, _) => mutated(Mutation::FactsForkInMemory),
+            (false, true) => mutated(Mutation::FactsBatchInMemory),
+            (false, false) => mutated(Mutation::FactsChildInMemory),
+        };
+        if in_memory {
+            return Ok(None);
+        }
+        DurableSession::open_shared(store.clone(), child.session.clone(), None)
+            .await
+            .map(Some)
+            .map_err(agent_error)
     }
 
     async fn build(&self, parent: AgentHandle, child: Child) -> Result<(Agent, AgentEvents)> {
@@ -164,6 +193,7 @@ impl AgentFactory for AntigravityFactory {
         };
         Box::pin(async move {
             let inner = owner?;
+            let minted = options.session_id.is_none();
             let session = options
                 .session_id
                 .clone()
@@ -190,6 +220,7 @@ impl AgentFactory for AntigravityFactory {
                 session,
                 checkpoint: None,
                 host_context,
+                minted,
             };
             this.build(parent, child).await
         })
@@ -239,6 +270,7 @@ impl AgentFactory for AntigravityFactory {
                 lineage,
                 checkpoint: Some(checkpoint),
                 host_context: None,
+                minted: true,
             };
             this.build(parent, child).await
         })
@@ -266,6 +298,7 @@ impl AgentFactory for AntigravityFactory {
                 lineage: checkpoint.lineage().clone(),
                 checkpoint: Some(checkpoint),
                 host_context,
+                minted: false,
             };
             this.build(parent, child).await
         })

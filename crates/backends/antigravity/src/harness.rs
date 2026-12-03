@@ -315,7 +315,11 @@ impl AntigravityHarness {
         let facts = match durable.as_ref().and_then(|durable| durable.log.clone()) {
             Some(log) => {
                 let facts = crate::facts::AntigravityFacts::open(log, only).await?;
-                if let Some(payload) = stored.as_ref().or(imported.as_ref()) {
+                let forked = only
+                    && explicit.is_some()
+                    && stored.is_none()
+                    && !crate::sim::mutated(crate::sim::Mutation::FactsForkBased);
+                if let Some(payload) = stored.as_ref().or(imported.as_ref()).filter(|_| !forked) {
                     crate::record::import_base(&facts, &session, payload).await?;
                 }
                 Some(facts)
@@ -326,19 +330,23 @@ impl AntigravityHarness {
             Some(facts) => Some(facts.read(Folded::of).await?),
             None => None,
         };
+        let child = explicit.is_some()
+            && !crate::sim::mutated(crate::sim::Mutation::FactsChildModelUnrestored);
+        let folded_settings = folded.as_ref().filter(|_| explicit.is_none() || child);
         let model = stored
             .as_ref()
             .or(imported.as_ref())
             .and_then(crate::driver::payload_model)
-            .or_else(|| folded.as_ref().and_then(|folded| folded.model.clone()))
+            .or_else(|| folded_settings.and_then(|folded| folded.model.clone()))
             .filter(|stored| stored.family() == model.family())
             .unwrap_or(model);
         let thinking = durable
             .as_ref()
             .and_then(|durable| durable.initial)
             .or_else(|| {
-                let thinking = folded.as_ref()?.thinking?;
-                let explicit = spec.thinking != model.default_thinking()
+                let thinking = folded_settings?.thinking?;
+                let explicit = !child
+                    && spec.thinking != model.default_thinking()
                     && !crate::sim::mutated(crate::sim::Mutation::FoldedSettingsOverride);
                 (!explicit).then_some(thinking)
             })
@@ -392,6 +400,16 @@ impl AntigravityHarness {
                         .clone()
                         .map(|record| (durable.store.clone(), record))
                 }),
+                facts: durable
+                    .as_ref()
+                    .filter(|durable| durable.only)
+                    .map(|durable| durable.store.clone())
+                    .filter(|_| {
+                        initial_notice.is_none()
+                            || !crate::sim::mutated(
+                                crate::sim::Mutation::FactsDeferredChildInMemory,
+                            )
+                    }),
             },
         ));
         let handle = AgentHandle::new(

@@ -703,6 +703,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     }
     let clock = Clock::new();
     let reference = shared(&rounds, arm, deferred, reopened_model);
+    let unbroken = Arc::new(MemoryGates::new());
     finished(
         "the never-crashed child",
         epoch(
@@ -710,7 +711,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
             &clock,
             SCOPE,
             child(
-                Arc::new(MemoryGates::new()),
+                Arc::clone(&unbroken),
                 Arc::clone(&reference),
                 None,
                 0..turns,
@@ -719,6 +720,13 @@ fn scenario(run: &mut Run) -> Result<(), String> {
             ),
         ),
     )?;
+    if arm != Arm::Fork {
+        let meter = unbroken.meter();
+        run.count("codex_children_turns", turns);
+        run.count("codex_children_gate_bytes", meter.gate_bytes);
+        run.count("codex_children_chunk_bytes", meter.chunk_bytes);
+        run.count("codex_children_reference_appends", meter.appends);
+    }
     let expected = reference.bodies.read(Clone::clone);
     let first_turns = starts(&expected);
     if first_turns.len() as u64 != turns {

@@ -9,6 +9,7 @@ use crate::rng::{FNV_OFFSET, Rng, fnv};
 mod current;
 mod disk;
 mod meter;
+mod real_antigravity_children;
 mod real_claude_children;
 mod real_codex_children;
 mod real_core;
@@ -110,6 +111,7 @@ pub enum WriteSetMutation {
     Workspace(real_workspace::Mutation),
     CodexChildren(real_codex_children::Mutation),
     ClaudeChildren(real_claude_children::Mutation),
+    AntigravityChildren(real_antigravity_children::Mutation),
 }
 
 impl WriteSetMutation {
@@ -137,6 +139,7 @@ impl WriteSetMutation {
         all.extend(real_workspace::ALL.map(Self::Workspace));
         all.extend(real_codex_children::ALL.map(Self::CodexChildren));
         all.extend(real_claude_children::ALL.map(Self::ClaudeChildren));
+        all.extend(real_antigravity_children::ALL.map(Self::AntigravityChildren));
         all
     }
 
@@ -171,6 +174,7 @@ impl WriteSetMutation {
             Self::Workspace(mutation) => mutation.name(),
             Self::CodexChildren(mutation) => mutation.name(),
             Self::ClaudeChildren(mutation) => mutation.name(),
+            Self::AntigravityChildren(mutation) => mutation.name(),
         }
     }
 
@@ -199,6 +203,7 @@ impl WriteSetMutation {
             Self::Workspace(mutation) => mutation.target(),
             Self::CodexChildren(mutation) => mutation.target(),
             Self::ClaudeChildren(mutation) => mutation.target(),
+            Self::AntigravityChildren(mutation) => mutation.target(),
         })
     }
 
@@ -231,6 +236,7 @@ pub enum Subject {
     RuntimeWorkspace,
     CodexChildren,
     ClaudeChildren,
+    AntigravityChildren,
 }
 
 impl Subject {
@@ -281,6 +287,7 @@ impl Subject {
             ],
             Self::CodexChildren => &[real_codex_children::COVERAGE],
             Self::ClaudeChildren => &[real_claude_children::COVERAGE],
+            Self::AntigravityChildren => &[real_antigravity_children::COVERAGE],
             Self::Sql => &[
                 meter::COVERAGE,
                 store::COVERAGE,
@@ -344,6 +351,7 @@ impl WriteSetArgs {
                     "runtime_workspace" => Subject::RuntimeWorkspace,
                     "codex_children" => Subject::CodexChildren,
                     "claude_children" => Subject::ClaudeChildren,
+                    "antigravity_children" => Subject::AntigravityChildren,
                     _ => return None,
                 }
             }
@@ -434,7 +442,8 @@ impl Run {
             | Subject::RuntimeDeferred
             | Subject::RuntimeWorkspace
             | Subject::CodexChildren
-            | Subject::ClaudeChildren => store::Shape::Pg,
+            | Subject::ClaudeChildren
+            | Subject::AntigravityChildren => store::Shape::Pg,
             Subject::Shard => store::Shape::DoShard,
             Subject::Sqlite => store::Shape::Do,
             Subject::Model | Subject::Core => {
@@ -513,6 +522,9 @@ fn run_seed(seed: u64, args: WriteSetArgs) -> Run {
             Subject::RuntimeWorkspace => real_workspace::drive(&mut run, &turns),
             Subject::CodexChildren => real_codex_children::drive(&mut run, &turns),
             Subject::ClaudeChildren => real_claude_children::drive(&mut run, &turns),
+            Subject::AntigravityChildren => {
+                real_antigravity_children::drive(&mut run, &turns);
+            }
         },
         Layout::Current => current::drive(&mut run, &turns),
     }

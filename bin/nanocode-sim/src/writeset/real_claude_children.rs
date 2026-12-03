@@ -718,8 +718,9 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     let turns = plan.turns;
     let clock = Clock::new();
     let reference = plan.shared();
+    let unbroken = Arc::new(MemoryGates::new());
     let work = child(
-        Arc::new(MemoryGates::new()),
+        Arc::clone(&unbroken),
         Arc::clone(&reference),
         None,
         0..turns,
@@ -727,6 +728,13 @@ fn scenario(run: &mut Run) -> Result<(), String> {
         false,
     );
     finished("the never-crashed child", epoch(seed, &clock, SCOPE, work))?;
+    if plan.arm != Arm::Fork {
+        let meter = unbroken.meter();
+        run.count("claude_children_turns", turns);
+        run.count("claude_children_gate_bytes", meter.gate_bytes);
+        run.count("claude_children_chunk_bytes", meter.chunk_bytes);
+        run.count("claude_children_reference_appends", meter.appends);
+    }
     let expected = reference.bodies.read(Clone::clone);
     let first_turns = starts(&expected);
     if first_turns.len() as u64 != turns {

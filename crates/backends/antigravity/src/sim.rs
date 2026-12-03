@@ -40,6 +40,12 @@ pub enum Mutation {
     FactsPromptOpens,
     FactsPromptTwice,
     FactsUndispatchedUnknown,
+    FactsChildInMemory,
+    FactsChildModelUnrestored,
+    FactsForkInMemory,
+    FactsBatchInMemory,
+    FactsDeferredChildInMemory,
+    FactsForkBased,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
