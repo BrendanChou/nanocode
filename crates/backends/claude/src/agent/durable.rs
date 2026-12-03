@@ -3797,7 +3797,7 @@ mod scan_tests {
             let block: ContentBlock = serde_json::from_value(block.clone()).unwrap();
             let json = serde_json::to_string(&block).unwrap();
             assert_eq!(
-                serializes_str_containing(&block, needle),
+                serializes_str_containing(&block, &memchr::memmem::Finder::new(needle)),
                 json.contains(needle),
                 "{json}"
             );

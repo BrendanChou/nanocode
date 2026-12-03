@@ -2642,11 +2642,14 @@ const BACKGROUND_STARTED: [&str; 2] = [
 ];
 /// Whether any string `value` would serialize (values, map keys, field and
 /// variant names) contains `needle`, without serializing it.
-fn serializes_str_containing<T: Serialize + ?Sized>(value: &T, needle: &str) -> bool {
+fn serializes_str_containing<T: Serialize + ?Sized>(
+    value: &T,
+    needle: &memchr::memmem::Finder<'_>,
+) -> bool {
     use serde::ser;
 
-    struct Scan<'a> {
-        needle: &'a str,
+    struct Scan<'a, 'n> {
+        needle: &'a memchr::memmem::Finder<'n>,
     }
     #[derive(Debug)]
     struct Found;
@@ -2661,9 +2664,11 @@ fn serializes_str_containing<T: Serialize + ?Sized>(value: &T, needle: &str) -> 
             Self
         }
     }
-    impl Scan<'_> {
+    impl Scan<'_, '_> {
         fn text(&self, text: &str) -> std::result::Result<(), Found> {
-            if text.contains(self.needle) {
+            if text.len() >= self.needle.needle().len()
+                && self.needle.find(text.as_bytes()).is_some()
+            {
                 return Err(Found);
             }
             Ok(())
@@ -2674,7 +2679,7 @@ fn serializes_str_containing<T: Serialize + ?Sized>(value: &T, needle: &str) -> 
             $(fn $name(self, _: $type) -> std::result::Result<(), Found> { Ok(()) })*
         };
     }
-    impl ser::Serializer for &mut Scan<'_> {
+    impl ser::Serializer for &mut Scan<'_, '_> {
         type Ok = ();
         type Error = Found;
         type SerializeSeq = Self;
@@ -2779,7 +2784,7 @@ fn serializes_str_containing<T: Serialize + ?Sized>(value: &T, needle: &str) -> 
     }
     macro_rules! compound {
         ($($trait:ident: $method:ident),*) => {$(
-            impl ser::$trait for &mut Scan<'_> {
+            impl ser::$trait for &mut Scan<'_, '_> {
                 type Ok = ();
                 type Error = Found;
                 fn $method<T: Serialize + ?Sized>(&mut self, value: &T) -> std::result::Result<(), Found> {
@@ -2793,7 +2798,7 @@ fn serializes_str_containing<T: Serialize + ?Sized>(value: &T, needle: &str) -> 
     }
     compound!(SerializeSeq: serialize_element, SerializeTuple: serialize_element,
         SerializeTupleStruct: serialize_field, SerializeTupleVariant: serialize_field);
-    impl ser::SerializeMap for &mut Scan<'_> {
+    impl ser::SerializeMap for &mut Scan<'_, '_> {
         type Ok = ();
         type Error = Found;
         fn serialize_key<T: Serialize + ?Sized>(
@@ -2814,7 +2819,7 @@ fn serializes_str_containing<T: Serialize + ?Sized>(value: &T, needle: &str) -> 
     }
     macro_rules! fields {
         ($($trait:ident),*) => {$(
-            impl ser::$trait for &mut Scan<'_> {
+            impl ser::$trait for &mut Scan<'_, '_> {
                 type Ok = ();
                 type Error = Found;
                 fn serialize_field<T: Serialize + ?Sized>(
@@ -2852,6 +2857,7 @@ fn background_texts(session_id: &str, messages: &[HistoryMessage]) -> Vec<String
     // JSON holds it exactly when one of its strings does, so a block whose
     // strings don't is skipped without serializing it: on a session of
     // thousands of messages, serializing every block was most of an open.
+    let finder = memchr::memmem::Finder::new(&local);
     let plain = local
         .chars()
         .all(|character| character.is_ascii_alphanumeric() || character == '-' || character == '_');
@@ -2863,7 +2869,7 @@ fn background_texts(session_id: &str, messages: &[HistoryMessage]) -> Vec<String
                 .view()
                 .content
                 .iter()
-                .filter(|block| !plain || serializes_str_containing(block, &local))
+                .filter(|block| !plain || serializes_str_containing(block, &finder))
                 .filter_map(|block| serde_json::to_string(block).ok())
                 .collect::<Vec<_>>()
         })
