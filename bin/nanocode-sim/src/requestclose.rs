@@ -17,11 +17,14 @@ use nanocode::{
     claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     durability::SessionRecord,
     session_host::{
-        Delivery, Driven, InboxHost, LoggedEvent, Next, PassEnd, Submission, TurnInbox, TurnRecord,
+        Delivery, Driven, InboxHost, LoggedEvent, Next, PassEnd, Submission, TurnInbox, TurnLog, TurnRecord,
         TurnState, inbox_sim,
     },
     turnlog::OneLog,
 };
+use nanocode_agent::GateLog;
+use nanocode_gatelog::{Codec, MemoryGates};
+use nanocode_gates::{GateConfig, GateFacts, GateStateStore, Policy, SharedGates, Window};
 use nanocode_subagents::sim::Mutation as SubagentMutation;
 use nanocode_sync::Atom;
 use serde_json::{Value, json};
@@ -826,13 +829,382 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
     (run, calls)
 }
 
+
+struct NoEffects;
+
+impl nanocode_gates::Tools for NoEffects {
+    fn effect(&self, _tool: &str) -> nanocode_turnlog::EffectClass {
+        nanocode_turnlog::EffectClass::External
+    }
+}
+
+struct GateProcess {
+    inbox: TurnInbox<GateLog>,
+    pump: HostFuture<'static, ()>,
+    runtime: Nanocode,
+}
+
+async fn open_gatelog(
+    gates: &Arc<MemoryGates>,
+    wire: &Arc<Wire>,
+    inbox_host: &Arc<Inbox>,
+) -> Result<GateProcess, String> {
+    let facts = Arc::new(
+        GateFacts::new(GateConfig {
+            store: Arc::clone(gates) as SharedGates,
+            policy: Policy {
+                codec: Codec::Plain,
+                at_risk: Default::default(),
+                seen: Window::Turns(8),
+                thinking: nanocode_gatelog::ThinkingRetention::Session,
+            },
+            extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(vec![
+                "exec".to_owned(),
+                "wait".to_owned(),
+                "spawn_agent".to_owned(),
+                "wait_agent".to_owned(),
+                "submit_result".to_owned(),
+            ])),
+            tools: Arc::new(NoEffects),
+            workspace: None,
+        })
+        .pin_model_boundaries(),
+    );
+    let store = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
+        .map_err(|error| format!("session store: {error}"))?;
+    let gate_log = GateLog::open(facts.log(SESSION), SESSION)
+        .await
+        .map_err(|error| format!("gate log: {error}"))?;
+    let claude = ClaudeClient::messages_api(
+        "http://model.sim/v1",
+        "sk-sim",
+        Duration::from_secs(10),
+        Duration::from_secs(120),
+    )
+    .map_err(|error| format!("claude client: {error}"))?
+    .with_transport(WireTransport(Arc::clone(wire)));
+    let tools = Tools::builder()
+        .without_defaults()
+        .build()
+        .map_err(|error| format!("tools: {error}"))?;
+    let runtime = Nanocode::builder()
+        .claude(nanocode::ClaudeHarness::new(claude))
+        .tools(tools)
+        .runner_management(false)
+        .thinking(Thinking::Low)
+        .workspace(std::path::PathBuf::from("/nonexistent/nanocode-sim"))
+        .durability(store.clone())
+        .build()
+        .map_err(|error| format!("runtime build: {error}"))?;
+    let record = SessionRecord::root(
+        SESSION,
+        ModelSelection::new(HarnessFamily::Claude, MODEL),
+        None,
+    );
+    let host: Arc<dyn InboxHost> = Arc::clone(inbox_host) as Arc<dyn InboxHost>;
+    let gate_log = Arc::new(gate_log);
+    let (inbox, pump) = TurnInbox::open(
+        (*runtime).clone(),
+        &store,
+        record,
+        gate_log,
+        host,
+        Duration::from_millis(5),
+    )
+    .await
+    .map_err(|error| format!("open inbox: {error}"))?;
+    Ok(GateProcess {
+        inbox,
+        pump,
+        runtime,
+    })
+}
+
+async fn gate_submit(process: &GateProcess, request_id: &str, prompt: &str) -> Result<(), String> {
+    process
+        .inbox
+        .log()
+        .submit(&Submission {
+            request_id: request_id.to_owned(),
+            prompt: nanocode::backend::Prompt::new(prompt),
+            hand: None,
+            metadata: serde_json::value::to_raw_value(&json!({})).expect("an empty object encodes"),
+        })
+        .await
+        .map(drop)
+        .map_err(|error| format!("submit {request_id}: {error}"))
+}
+
+async fn gate_serve(process: &GateProcess, wire: &Wire, first: bool, case: Case) -> Result<(), String> {
+    if first {
+        gate_submit(process, REQUEST, PROMPT).await?;
+    }
+    let settling = pin!(gate_settle(process));
+    let watching = pin!(gate_watch(process, wire, case));
+    match nanocode_sync::future::select(settling, watching).await {
+        nanocode_sync::future::Either::Left((settled, _)) => settled?,
+        nanocode_sync::future::Either::Right((watched, settling)) => {
+            watched?;
+            settling.await?;
+        }
+    }
+    if first && case == Case::HostOwnedCancel {
+        gate_submit(process, NEXT_REQUEST, NEXT_PROMPT).await?;
+        gate_settle(process).await?;
+    }
+    Ok(())
+}
+
+async fn gate_watch(process: &GateProcess, wire: &Wire, case: Case) -> Result<(), String> {
+    let inbox = &process.inbox;
+    let cancels = matches!(
+        case,
+        Case::CancelWhileAwaitingChild | Case::HostOwnedCancel | Case::HostOwnedCancelLate
+    );
+    if !cancels && case != Case::HostOwned {
+        return Ok(());
+    }
+    loop {
+        nanocode_platform::sleep(Duration::from_millis(50)).await;
+        let state = inbox
+            .log()
+            .turn(REQUEST)
+            .await
+            .ok()
+            .flatten()
+            .map(|record| record.state);
+        let open = state == Some(TurnState::Running);
+        let ready = match case {
+            Case::CancelWhileAwaitingChild => open && inbox.agent().turn_controls().is_empty(),
+            Case::HostOwnedCancel | Case::HostOwnedCancelLate => {
+                open && wire.hang.read(Option::is_none)
+            }
+            _ => state.is_some_and(|state| state.is_terminal()),
+        };
+        if !ready {
+            continue;
+        }
+        if cancels {
+            drop(inbox.cancel(REQUEST, &serde_json::Map::new()).await);
+        }
+        if case == Case::HostOwnedCancelLate {
+            return gate_submit(process, NEXT_REQUEST, NEXT_PROMPT).await;
+        }
+        wire.released.store(true, Ordering::Release);
+        return Ok(());
+    }
+}
+
+async fn gate_settle(process: &GateProcess) -> Result<(), String> {
+    for _ in 0..DRIVES_MAX {
+        let driven = process
+            .inbox
+            .drive(None)
+            .await
+            .map_err(|error| format!("drive: {error}"))?;
+        if matches!(driven, Driven::Idle) {
+            let settled = process
+                .runtime
+                .settle(SESSION)
+                .await
+                .map_err(|error| format!("settle: {error}"))?;
+            if settled && process.inbox.agent().turn_controls().is_empty() {
+                return Ok(());
+            }
+        }
+        nanocode_platform::sleep(Duration::from_millis(250)).await;
+    }
+    Err(format!(
+        "the session did not settle after {DRIVES_MAX} drives"
+    ))
+}
+
+async fn gate_inspect(process: &GateProcess) -> Result<Option<TurnRecord>, String> {
+    process
+        .inbox
+        .log()
+        .turn(REQUEST)
+        .await
+        .map_err(|error| format!("turn: {error}"))
+}
+
+fn simulate_case_gatelog(seed: u64, case: Case) -> (Run, u64) {
+    if matches!(case, Case::HostOwnedCancel | Case::HostOwnedCancelLate) {
+        return (Run::default(), 0);
+    }
+    let clock = Clock::new();
+    crate::host::enter(seed, &clock);
+    let gates = Arc::new(MemoryGates::new());
+    let wire = Arc::new(Wire::default());
+    let inbox = Arc::new(Inbox::default());
+    match case {
+        Case::NoCrash => {}
+        Case::CrashWhileAwaitingChild => {
+            wire.hang
+                .set(Some((CHILD_B.to_owned(), CHILD_B.to_owned())));
+        }
+        Case::CrashInContinuation => {
+            wire.hang
+                .set(Some((PROMPT.to_owned(), RESULT_B.to_owned())));
+        }
+        Case::CrashWhileClosing => inbox.hang_result.store(true, Ordering::Release),
+        Case::CancelWhileAwaitingChild => wire.held.store(true, Ordering::Release),
+        Case::HostOwned => {
+            inbox.owns.store(true, Ordering::Release);
+            wire.held.store(true, Ordering::Release);
+        }
+        Case::HostOwnedCancel | Case::HostOwnedCancelLate => {
+            inbox.owns.store(true, Ordering::Release);
+            wire.held.store(true, Ordering::Release);
+            wire.late
+                .store(case == Case::HostOwnedCancelLate, Ordering::Release);
+            wire.hang
+                .set(Some((PROMPT.to_owned(), "spawned".to_owned())));
+        }
+        Case::WaitRead => wire.waits.store(true, Ordering::Release),
+    }
+    let mut run = Run::default();
+    let mut done = false;
+    for number in 0..EPOCHS_MAX {
+        run.epochs += 1;
+        let (ended, result) = epoch(
+            seed,
+            &clock,
+            &format!("request_close_gatelog {case:?} {number}"),
+            async {
+                let mut process = open_gatelog(&gates, &wire, &inbox).await?;
+                let mut pump = std::mem::replace(&mut process.pump, Box::pin(async {}));
+                pumped(&mut pump, gate_serve(&process, &wire, number == 0, case)).await
+            },
+        );
+        match (ended, result) {
+            (Ended::Finished, Some(Ok(()))) => {
+                done = true;
+                break;
+            }
+            (Ended::Finished, Some(Err(error))) => {
+                run.wrong.push(format!("epoch {number}: {error}"));
+                break;
+            }
+            (Ended::Crashed | Ended::Stuck, _) => run.crashes += 1,
+            (Ended::Finished, None) => {
+                run.wrong
+                    .push(format!("epoch {number} ended without a result"));
+                break;
+            }
+        }
+    }
+    if !done && run.wrong.is_empty() {
+        run.wrong
+            .push(format!("still open after {EPOCHS_MAX} epochs"));
+    }
+    if matches!(
+        case,
+        Case::CrashWhileAwaitingChild | Case::CrashInContinuation | Case::CrashWhileClosing
+    ) {
+        run.wrong
+            .extend((run.crashes == 0).then(|| "the crash never happened".to_owned()));
+    }
+    let calls = *wire.calls.get();
+    if !run.wrong.is_empty() {
+        return (run, calls);
+    }
+    let (_, seen) = epoch(
+        seed,
+        &clock,
+        &format!("request_close_gatelog verify {case:?}"),
+        async {
+            let process = open_gatelog(&gates, &wire, &inbox).await?;
+            gate_inspect(&process).await
+        },
+    );
+    let record = match seen {
+        Some(Ok(record)) => record,
+        Some(Err(error)) => {
+            run.wrong.push(format!("verify: {error}"));
+            return (run, calls);
+        }
+        None => {
+            run.wrong.push("verify did not finish".to_owned());
+            return (run, calls);
+        }
+    };
+    let state = record.as_ref().map(|record| record.state);
+    let root_calls = wire.root_calls.get();
+    let root_calls: &Vec<String> = &root_calls;
+    let delivered = |result: &str| {
+        root_calls
+            .iter()
+            .filter(|last| last.contains(result))
+            .count()
+    };
+    match case {
+        Case::CancelWhileAwaitingChild => {
+            if state != Some(TurnState::Cancelled) {
+                run.wrong.push(format!(
+                    "a request cancelled while waiting for a child ended {state:?}"
+                ));
+            }
+            let woke = delivered(RESULT_B);
+            if woke > 0 {
+                run.wrong.push(format!(
+                    "after the request was cancelled, child B still woke the root agent in {woke} model calls"
+                ));
+            }
+        }
+        Case::HostOwned | Case::HostOwnedCancel | Case::HostOwnedCancelLate => {
+            let expected = if case == Case::HostOwned {
+                TurnState::Completed
+            } else {
+                TurnState::Cancelled
+            };
+            if state != Some(expected) {
+                run.wrong.push(format!(
+                    "a request whose host owns completion turns ended {state:?}"
+                ));
+            }
+            let woke = delivered(RESULT_B);
+            if woke != 1 {
+                run.wrong.push(format!(
+                    "child B result reached the root {woke} times after the request closed instead of once"
+                ));
+            }
+        }
+        Case::WaitRead => {
+            if state != Some(TurnState::Completed) {
+                run.wrong.push(format!(
+                    "a request whose root answered after reading both results ended {state:?}"
+                ));
+            }
+        }
+        _ => {
+            if state != Some(TurnState::Completed) {
+                run.wrong.push(format!("the request ended {state:?}"));
+            }
+            for result in [RESULT_A, RESULT_B] {
+                let count = delivered(result);
+                let ok = if case == Case::NoCrash {
+                    count == 1
+                } else {
+                    count >= 1
+                };
+                if !ok {
+                    run.wrong
+                        .push(format!("the root read {result} in {count} new inputs"));
+                }
+            }
+        }
+    }
+    (run, calls)
+}
+
 struct Outcome {
     digest: u64,
     stats: RequestCloseStats,
     wrong: Option<String>,
 }
 
-fn simulate(seed: u64) -> Outcome {
+fn simulate(seed: u64, gatelog: bool) -> Outcome {
     let mut stats = RequestCloseStats {
         seeds: 1,
         ..RequestCloseStats::default()
@@ -840,7 +1212,11 @@ fn simulate(seed: u64) -> Outcome {
     let mut digest = FNV_OFFSET;
     let mut wrong = Vec::new();
     for case in CASES {
-        let (run, calls) = simulate_case(seed, case);
+        let (run, calls) = if gatelog {
+            simulate_case_gatelog(seed, case)
+        } else {
+            simulate_case(seed, case)
+        };
         stats.cases += 1;
         stats.epochs += run.epochs;
         stats.crashes += run.crashes;
@@ -866,9 +1242,10 @@ pub fn judge(
     twice: bool,
     verbose: bool,
     totals: &mut RequestCloseStats,
+    gatelog: bool,
 ) -> Option<String> {
     mutation.apply();
-    let first = simulate(seed);
+    let first = simulate(seed, gatelog);
     totals.add(&first.stats);
     if verbose {
         println!("seed {seed} digest {:016x} {:?}", first.digest, first.stats);
@@ -876,7 +1253,7 @@ pub fn judge(
     if first.wrong.is_some() || !twice {
         return first.wrong;
     }
-    let second = simulate(seed);
+    let second = simulate(seed, gatelog);
     (second.digest != first.digest || second.wrong.is_some()).then(|| {
         format!(
             "nondeterminism: digest {:016x} then {:016x}",

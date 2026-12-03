@@ -418,7 +418,6 @@ impl Options {
 fn configure(options: &Options) {
     memory::Heap::start();
     nanocode::claude::sim::release_formats(options.released);
-    nanocode_turnlog::sim::release_segment_ends(options.released);
     nanocode_turnlog::sim::release_paged_root(options.released);
     if options.opt_in {
         for layout in nanocode_turnlog::Layout::ALL {

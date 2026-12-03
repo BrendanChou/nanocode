@@ -22,15 +22,12 @@ pub enum Mutation {
     CodeOnlyToolsStayStatic,
     ThreadReadsHistory,
     IdentifiedRefused,
-    FormatUnreleasedDefault,
     RecordReadUnreserved,
     ResponseTypedKept,
     RecordReadUncapped,
     ResponseIndexParsed,
     EventPayloadCopied,
     ToolInputKept,
-    ToolInputCopied,
-    ToolInputEarlierIgnored,
     HoldSubscribesFirst,
     RecordsUnkept,
     FoldResumeReadmits,
@@ -77,6 +74,7 @@ pub enum Mutation {
     FactsChildUnrecorded,
     SplicedHarnessDeclined,
     PendingWireDrops,
+    ScratchOpenedEagerly,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -144,6 +142,19 @@ pub fn records_reparsed() -> u64 {
 
 pub(crate) fn reparsed() {
     RECORDS_REPARSED.with(|reparsed| reparsed.set(reparsed.get() + 1));
+}
+
+std::thread_local! {
+    static SCRATCH_OPENED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[must_use]
+pub fn scratch_opened() -> u64 {
+    SCRATCH_OPENED.with(std::cell::Cell::get)
+}
+
+pub(crate) fn opened_scratch() {
+    SCRATCH_OPENED.with(|opened| opened.set(opened.get() + 1));
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

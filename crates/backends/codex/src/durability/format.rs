@@ -165,12 +165,27 @@ impl CheckpointFormat for CodexCheckpointFormat {
                 .and_then(|checkpoint| checkpoint["history"].as_array())
                 .and_then(|history| history.last())
                 .is_some_and(|item| item["type"] == COMPACTION);
+            let mut turn = Vec::new();
             if unfinished.continuation.is_none() && compacted {
-                return Ok(None);
+                let from = checkpoint
+                    .and_then(|checkpoint| checkpoint["history"].as_array())
+                    .map_or(0, Vec::len);
+                let from = u32::try_from(from).map_err(|error| {
+                    Error::InvalidState(format!("a Codex unfinished turn: {error}"))
+                })?;
+                turn.push(seed(
+                    &unfinished.turn,
+                    crate::durability::CodexDecision::Splice {
+                        from,
+                        to: from + 1,
+                        items: Vec::new(),
+                    },
+                )?);
             }
+            turn.extend(unfinished_facts(reader, checkpoint, unfinished).await?);
             Ok(Some(UnfinishedFacts {
                 settled: Vec::new(),
-                turn: unfinished_facts(reader, checkpoint, unfinished).await?,
+                turn,
             }))
         })
     }

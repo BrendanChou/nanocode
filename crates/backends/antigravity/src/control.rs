@@ -1003,6 +1003,9 @@ impl Inner {
             let _ = receiver.await;
         }
         self.config.nano.shutdown().await;
+        if let Some(facts) = &self.config.facts {
+            facts.close().await?;
+        }
         match &self.config.durable {
             Some(owner) => owner.shutdown().await.map_err(agent_error),
             None => Ok(()),

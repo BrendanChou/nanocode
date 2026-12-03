@@ -471,7 +471,7 @@ mod store {
             settled: Vec<crate::SeedFact>,
             facts: Vec<crate::SeedFact>,
         },
-        Kept(String),
+        Unsupported,
     }
 
     fn prompt_input(input: &Value) -> Option<&Value> {
@@ -1241,11 +1241,13 @@ mod store {
                 || (!operation.steers.is_empty()
                     && crate::sim::mutated(crate::sim::Mutation::MigrateSteersKept))
             {
-                return Ok(Some(Unfinished::Kept(turn)));
+                return Ok(Some(Unfinished::Unsupported));
             }
             let input: Value = self.load_payload(id, &operation.input).await?.decode()?;
             let Some(prompt) = prompt_input(&input) else {
-                return Ok(Some(Unfinished::Kept(turn)));
+                return Err(Error::InvalidState(format!(
+                    "session `{id}` holds unfinished turn `{turn}` whose input is not a prompt"
+                )));
             };
             let raw = |value: &Value| {
                 serde_json::value::to_raw_value(value).map_err(Error::InvalidPayload)
@@ -1320,15 +1322,8 @@ mod store {
                     &unfinished,
                 )
                 .await?;
-            let backend = match backend {
-                Some(backend) => backend,
-                None if unfinished.continuation.is_some() || !unfinished.steps.is_empty() => {
-                    return Ok(Some(Unfinished::Kept(turn)));
-                }
-                None => crate::UnfinishedFacts {
-                    turn: Vec::new(),
-                    settled: Vec::new(),
-                },
+            let Some(backend) = backend else {
+                return Ok(Some(Unfinished::Unsupported));
             };
             facts.extend(backend.turn);
             Ok(Some(Unfinished::Seeded {

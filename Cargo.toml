@@ -146,7 +146,7 @@ nanocode-gatelog = { version = "0.7.0", path = "crates/core/gatelog" }
 nanocode-types-core = { version = "0.7.0", path = "crates/core/types-core" }
 nanocode-agent-config = { version = "0.7.0", path = "crates/runtime/agent-config" }
 nanocode-process-contracts = { version = "0.7.0", path = "crates/core/process" }
-nanocode-agent = { version = "0.7.0", path = "crates/runtime/agent" }
+nanocode-agent = { version = "0.7.0", path = "crates/runtime/agent", default-features = false }
 nanocode-agent-host = { version = "0.7.0", path = "crates/integrations/agent-host" }
 nanocode-backend-codex = { version = "0.7.0", path = "crates/backends/codex" }
 nanocode-backend-codex-client = { version = "0.7.0", path = "crates/backends/codex/client" }

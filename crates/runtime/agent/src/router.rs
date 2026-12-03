@@ -572,6 +572,7 @@ impl AgentFactory for RoutedFactory {
                 .tracked_one(async move {
                     parent.ensure_available().await?;
                     checkpoint.validate()?;
+                    #[cfg(feature = "full")]
                     if let Some(remote) = &inner.remote
                         && crate::RemoteChildren::is_remote(&checkpoint)
                     {

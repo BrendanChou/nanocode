@@ -57,16 +57,14 @@ fn failed(error: impl std::fmt::Display) -> String {
 }
 
 /// How the writer runs to write a version: 1 is the default writer; 2 releases the newer
-/// formats (code call pages); 3 adds a memory budget, under which the writer indexes its fold;
-/// 4 is 3 with tool steps begun from their recorded input bytes. Releasing writes the newest
-/// format, so 2 and 3 were written before 4 existed and are only ever read now: their fixtures
-/// are frozen. The mock model calls a direct tool, never Code Mode, so 2 writes no code call
-/// pages and its fixture holds the same bytes as 1.
+/// formats (code call pages); 3 adds a memory budget, under which the writer indexes its fold.
+/// The mock model calls a direct tool, never Code Mode, so 2 writes no code call pages and its
+/// fixture holds the same bytes as 1.
 pub(super) fn writer(version: &str) -> Result<(bool, bool), String> {
     match version {
         "1" => Ok((false, false)),
         "2" => Ok((true, false)),
-        "3" | "4" => Ok((true, true)),
+        "3" => Ok((true, true)),
         other => Err(format!("no writer writes claude_state {other}")),
     }
 }
@@ -401,7 +399,7 @@ fn finished_turns(turns: u64) -> Vec<(u64, nanocode_durability_core::StoredFact)
 /// reports as a failed migration.
 async fn migrated(bytes: &[u8]) -> Result<(), String> {
     let host: Arc<dyn LogHost> = Arc::new(imaged(bytes)?);
-    let (facts, blobs) = nanocode_turnlog::legacy::migration_facts(host, THREAD)
+    let (facts, blobs) = nanocode_turnlog::legacy_read::migration_facts(host, THREAD)
         .await
         .map_err(failed)?;
     let count = facts.len();
@@ -415,18 +413,39 @@ async fn migrated(bytes: &[u8]) -> Result<(), String> {
     let mut listed = nanocode_gates::migrate::tool_names(&facts);
     listed.reverse();
     listed.insert(0, "UnlistedByTheMigration".to_owned());
-    let store: Arc<dyn nanocode_gatelog::GateStore + Send + Sync> =
-        Arc::new(nanocode_gatelog::MemoryGates::new());
-    // The migration's tool table is gate record version 2: write it as a build that may.
-    nanocode_gatelog::sim::release_formats(true);
-    let gates = gate_records_in(Arc::clone(&store), facts, blobs).await;
-    nanocode_gatelog::sim::release_formats(false);
-    let gates = gates?;
-    let named = migrated_tools(store, listed).await?;
-    if named != intents {
-        return Err(format!(
-            "the migrated claude session reads its tool uses as {named:?} under a reordered tool list, not {intents:?}"
-        ));
+    let mut gates = 0;
+    for released in [false, true] {
+        nanocode_gatelog::sim::release_formats(released);
+        let store: Arc<dyn nanocode_gatelog::GateStore + Send + Sync> =
+            Arc::new(nanocode_gatelog::MemoryGates::new());
+        let written = gate_records_in(Arc::clone(&store), facts.clone(), blobs.clone()).await;
+        let read = crate::gatetable::tabled(store.as_ref(), THREAD).await;
+        let named = migrated_tools(store, listed.clone()).await;
+        nanocode_gatelog::sim::release_formats(false);
+        gates = written?;
+        let (_, tabled) = read?;
+        let named = named?;
+        if named != intents {
+            return Err(format!(
+                "the migrated claude session reads its tool uses as {named:?} under a reordered tool list, not {intents:?}, at gate record version {}",
+                if released {
+                    nanocode_gatelog::formats::VERSION
+                } else {
+                    nanocode_gatelog::formats::DEFAULT_VERSION
+                }
+            ));
+        }
+        if released != (tabled > 0) {
+            return Err(format!(
+                "migrating the legacy claude session wrote {tabled} gates at gate record version {} with gatelog {} as the default",
+                nanocode_gatelog::formats::VERSION,
+                if released {
+                    nanocode_gatelog::formats::VERSION
+                } else {
+                    nanocode_gatelog::formats::DEFAULT_VERSION
+                }
+            ));
+        }
     }
     if gates == 0 {
         return Err(format!(

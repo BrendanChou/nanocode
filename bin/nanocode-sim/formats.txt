@@ -12,17 +12,14 @@
 # date by hand once scripts/check --downstream shows every consumer on a reader build.
 1 read build-db12e71 deployed 2026-11-28 2a96738121acb59d20c0326cf2869ac5794e4bd712dc8dd73faeafca9135eb0b
 2 unreleased a9dcd69efc5dac25cf09cec56f823d9dc2419ba000ff7b7e32f110d50d2c96c0
-child_scopes read build-eebf5b4 bcfe4c43b0089758a976ec957090bb12b4d4dbca0cfec17b6955e6f18832d566
-compacted_history read build-eebf5b4 bcfe4c43b0089758a976ec957090bb12b4d4dbca0cfec17b6955e6f18832d566
-segment_ends read build-eebf5b4 bcfe4c43b0089758a976ec957090bb12b4d4dbca0cfec17b6955e6f18832d566
-paged_root read build-eebf5b4 bcfe4c43b0089758a976ec957090bb12b4d4dbca0cfec17b6955e6f18832d566
-finished_index read build-eebf5b4 bcfe4c43b0089758a976ec957090bb12b4d4dbca0cfec17b6955e6f18832d566
-paged_blobs read build-1510879 bcfe4c43b0089758a976ec957090bb12b4d4dbca0cfec17b6955e6f18832d566
-response_parts unreleased bcfe4c43b0089758a976ec957090bb12b4d4dbca0cfec17b6955e6f18832d566
-model_out_refs read build-646164e bcfe4c43b0089758a976ec957090bb12b4d4dbca0cfec17b6955e6f18832d566
-index_runs read build-2296406 deployed 2026-12-02 bcfe4c43b0089758a976ec957090bb12b4d4dbca0cfec17b6955e6f18832d566
-fact_rows read build-35273e2 bcfe4c43b0089758a976ec957090bb12b4d4dbca0cfec17b6955e6f18832d566
-blob_runs read build-4841d5d bcfe4c43b0089758a976ec957090bb12b4d4dbca0cfec17b6955e6f18832d566
+child_scopes read build-eebf5b4 650824a55ed407228a3c4f70871d6d476b835c13441a60f23b227fd6cb979f42
+paged_root read build-eebf5b4 650824a55ed407228a3c4f70871d6d476b835c13441a60f23b227fd6cb979f42
+finished_index read build-eebf5b4 650824a55ed407228a3c4f70871d6d476b835c13441a60f23b227fd6cb979f42
+paged_blobs read build-1510879 650824a55ed407228a3c4f70871d6d476b835c13441a60f23b227fd6cb979f42
+response_parts unreleased 650824a55ed407228a3c4f70871d6d476b835c13441a60f23b227fd6cb979f42
+model_out_refs read build-646164e 650824a55ed407228a3c4f70871d6d476b835c13441a60f23b227fd6cb979f42
+index_runs read build-2296406 deployed 2026-12-02 650824a55ed407228a3c4f70871d6d476b835c13441a60f23b227fd6cb979f42
+blob_runs read build-4841d5d 650824a55ed407228a3c4f70871d6d476b835c13441a60f23b227fd6cb979f42
 durability_state 4 read build-de300ce
 durability_state 6 read build-de300ce
 durability_state 7 read build-de300ce
@@ -34,28 +31,25 @@ row_tail 1 read build-b9cf33f deployed 2026-11-28
 claude_state 1 read build-db12e71 deployed 2026-11-28
 claude_state 2 read build-eebf5b4
 claude_state 3 read build-432b8bf deployed 2026-12-02
-claude_state 4 read build-17df3d7
 gatelog 1 read build-8afb98b
 gatelog 2 unreleased
 gatelog_log 1 read build-8afb98b
 gatelog_file 1 unreleased
 gatelog_shard 2 read build-8afb98b
 gatelog_sessions 1 unreleased
+gatelog_snapshot 1 unreleased
 session_checkpoint nanocode-session-checkpoint/1 read build-de300ce deployed 2026-11-28
 jsonl_archive 2 read build-d5b21f1 deployed 2026-11-28
 antigravity_state antigravity.v1 read build-3274348 deployed 2026-11-28
 antigravity_state antigravity.v2 read build-db12e71 deployed 2026-11-28
 default row_format 1
 default child_scopes unwritten
-default compacted_history unwritten
-default segment_ends unwritten
 default paged_root unwritten
 default finished_index unwritten
 default paged_blobs unwritten
 default response_parts unwritten
 default model_out_refs unwritten
 default index_runs unwritten
-default fact_rows unwritten
 default blob_runs unwritten
 default durability_state 11
 default row_tail 1

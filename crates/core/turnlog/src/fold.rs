@@ -1,7 +1,7 @@
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet, HashMap},
-    ops::{Bound, Range},
+    ops::Bound,
 };
 
 use nanocode_durability_core::{
@@ -40,29 +40,6 @@ pub struct Segment {
     pub first: u64,
     pub last: u64,
     pub row: u64,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
-pub struct Pinned {
-    pub end: u64,
-    pub segment: Segment,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Floor {
-    pub blobs: Vec<Pinned>,
-    pub events: u64,
-    pub facts: u64,
-    pub row: u64,
-}
-
-#[derive(Debug)]
-pub(crate) struct Compacted {
-    pub(crate) events: Vec<Segment>,
-    pub(crate) facts: Vec<Segment>,
-    pub(crate) floor: Floor,
-    pub(crate) pages: SegmentPages,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -137,23 +114,10 @@ impl SegmentPages {
             .flatten()
             .any(|held| held.holds(span))
     }
-
-    fn drop_through(&mut self, run: Run, floor: u64) {
-        for level in self.levels_mut(run) {
-            level.retain(|span| span.1 > floor);
-        }
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
-pub(crate) struct Paged(
-    u64,
-    u64,
-    u64,
-    u64,
-    Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] Option<Vec<FactRow>>,
-);
+pub(crate) struct Paged(u64, u64, u64, u64, ());
 
 impl Paged {
     pub(crate) const fn segment(&self) -> Segment {
@@ -167,52 +131,6 @@ impl Paged {
     pub(crate) const fn end(&self) -> u64 {
         self.3
     }
-
-    pub(crate) const fn recorded(&self) -> Option<u64> {
-        self.4
-    }
-
-    pub(crate) fn fact_rows(&self) -> Option<&[FactRow]> {
-        self.5.as_deref()
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
-pub(crate) struct FactRow(u64, u64, u64);
-
-impl FactRow {
-    pub(crate) const fn range(self) -> Range<u64> {
-        self.0..self.0 + self.1
-    }
-
-    pub(crate) const fn first(self) -> u64 {
-        self.2
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum Indexing {
-    Listed(Vec<FactRow>),
-    Unlisted,
-}
-
-impl Default for Indexing {
-    fn default() -> Self {
-        Self::Listed(Vec::new())
-    }
-}
-
-fn listed(rows: &[FactRow], segment: Segment, end: u64) -> bool {
-    let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
-        return false;
-    };
-    first.first() == segment.first
-        && last.first() <= segment.last
-        && first.0 >= segment.row
-        && last.range().end <= end
-        && rows
-            .windows(2)
-            .all(|pair| pair[0].range().end <= pair[1].0 && pair[0].first() < pair[1].first())
 }
 
 const fn digits(value: u64) -> usize {
@@ -577,9 +495,6 @@ pub struct Retired {
 
 pub const RETIRED_KEY: &str = "$turnlog_retired";
 pub const FOLD_SNAPSHOT_KEY: &str = "$fold_snapshot";
-pub const FLOOR_KEY: &str = "$turnlog_floor";
-pub const SEGMENT_ENDS_KEY: &str = "$turnlog_segment_ends";
-pub const FACT_ROWS_KEY: &str = "$turnlog_fact_rows";
 pub const RETIRED_PAGES_KEY: &str = "$turnlog_retired_pages";
 pub const RETIRED_PAGE_PREFIX: &str = "$turnlog_retired_page\n";
 pub const RETIRED_RUN_KEY: &str = "$turnlog_retired_run";
@@ -928,10 +843,6 @@ pub struct Fold {
     fact_base: u64,
     fact_row: u64,
     fact_segments: Vec<Segment>,
-    fact_rows: BTreeMap<u64, Vec<FactRow>>,
-    indexing: Indexing,
-    alone: Option<u64>,
-    floor: Floor,
     folded_through: u64,
     uncached: BTreeMap<String, u64>,
     warmed: Vec<String>,
@@ -971,9 +882,7 @@ pub struct Fold {
     read: BTreeSet<String>,
     root: Option<Page>,
     segment_row: u64,
-    segment_ends: BTreeMap<u64, u64>,
     segment_pages: SegmentPages,
-    ending: Option<u64>,
     segments: Vec<Segment>,
     shelved: BTreeMap<u64, Shelf>,
     seq: u64,
@@ -1037,7 +946,7 @@ pub(crate) fn legacy_name(key: &str) -> Option<String> {
 
 const SEALED_RUN_ENTRIES: u64 = 8192;
 const SEALED_FAN: usize = 4;
-const SEALED_TIER_ENTRIES: u64 = 64;
+const SEALED_TIER_ENTRIES: u64 = 256;
 const SOUGHT_KEPT: usize = 256;
 
 fn sealed_tier(entries: u64) -> u32 {
@@ -1356,32 +1265,6 @@ impl Fold {
                 })
                 .flat_map(|entry| entry.sections.iter().map(|section| section.row)),
         )
-    }
-
-    pub(crate) fn compacted_index(&self) -> (Vec<(String, Section)>, Vec<(u64, Section)>) {
-        let low = self
-            .floor
-            .blobs
-            .iter()
-            .map(|pinned| pinned.segment.row)
-            .fold(self.floor.row, u64::min);
-        let interiors = self
-            .interiors
-            .iter()
-            .filter_map(|(first, page)| match page {
-                Page::Cold(section) if section.row >= low => Some((first.clone(), *section)),
-                _ => None,
-            })
-            .collect();
-        let leaves = self
-            .leaves
-            .iter()
-            .filter_map(|(first, page)| match page {
-                Page::Cold(section) if section.row >= low => Some((*first, *section)),
-                _ => None,
-            })
-            .collect();
-        (interiors, leaves)
     }
 
     pub(crate) const fn leaves(&self) -> &BTreeMap<u64, Page> {
@@ -1712,7 +1595,6 @@ impl Fold {
     pub(crate) fn runs_writing(&self) -> bool {
         if self.runs.is_empty() {
             crate::Formats::writes(crate::Layout::IndexRuns)
-                && !crate::Formats::writes(crate::Layout::Compacted)
         } else {
             !self.blob_runs()
         }
@@ -1816,6 +1698,15 @@ impl Fold {
         let runs = self.runs.iter().rev().collect::<Vec<_>>();
         let mut newer = fresh;
         let mut merged = Vec::new();
+        for (slot, run) in &runs {
+            if crate::sim::mutated(crate::sim::Mutation::SealedTierKept)
+                || sealed_tier(run.entries) > 0
+            {
+                break;
+            }
+            newer += run.entries;
+            merged.push(**slot);
+        }
         loop {
             let tier = sealed_tier(newer);
             let tiered = runs[merged.len()..]
@@ -4366,13 +4257,6 @@ impl Fold {
         }
     }
 
-    const fn run_floor(&self, run: Run) -> u64 {
-        match run {
-            Run::Events => self.floor.events,
-            Run::Facts => self.floor.facts,
-        }
-    }
-
     const fn run_next_row(&self, run: Run) -> u64 {
         match run {
             Run::Events => self.segment_row,
@@ -4387,30 +4271,8 @@ impl Fold {
             .map(|segment| segment.row)
             .chain([self.run_next_row(run)])
             .zip(tail)
-            .map(|(next, segment)| {
-                Paged(
-                    segment.first,
-                    segment.last,
-                    segment.row,
-                    self.scan_end(segment.row, next),
-                    self.recorded_end(segment.row),
-                    match run {
-                        Run::Events => None,
-                        Run::Facts => self.fact_rows.get(&segment.row).cloned(),
-                    },
-                )
-            })
+            .map(|(next, segment)| Paged(segment.first, segment.last, segment.row, next, ()))
             .collect()
-    }
-
-    fn fact_rows_bytes(&self, row: u64) -> usize {
-        let Some(rows) = self.fact_rows.get(&row) else {
-            return 0;
-        };
-        if !crate::Formats::writes(crate::Layout::FactRows) {
-            return 0;
-        }
-        serde_json::to_string(&(row, rows)).map_or(0, |json| json.len())
     }
 
     fn tail_bytes(&self, run: Run) -> usize {
@@ -4428,23 +4290,10 @@ impl Fold {
         };
         let line = crate::encode(std::slice::from_ref(&zero)).map_or(0, |line| line.len());
         let fields = digits(0) * 3;
-        let pair = format!("[{},{}],", 0, 0).len() - digits(0) * 2;
         self.run_tail(run)
             .iter()
             .map(|segment| {
-                let end = self
-                    .recorded_end(segment.row)
-                    .map_or(0, |end| pair + digits(segment.row) + digits(end));
-                let index = match run {
-                    Run::Events => 0,
-                    Run::Facts => self.fact_rows_bytes(segment.row),
-                };
-                line - fields
-                    + digits(segment.first)
-                    + digits(segment.last)
-                    + digits(segment.row)
-                    + end
-                    + index
+                line - fields + digits(segment.first) + digits(segment.last) + digits(segment.row)
             })
             .sum()
     }
@@ -4460,12 +4309,7 @@ impl Fold {
             if due(tail)
                 && let Some(first) = self.run_tail(run).first()
             {
-                let mut paged = self.tail_paged(run);
-                if !crate::Formats::writes(crate::Layout::FactRows) {
-                    for entry in &mut paged {
-                        entry.5 = None;
-                    }
-                }
+                let paged = self.tail_paged(run);
                 return Ok(Some(Record::Stored {
                     key: segment_page_key(run, 0, first.first),
                     value: serde_json::to_string(&paged).map_err(invalid)?.into(),
@@ -4489,7 +4333,7 @@ impl Fold {
             return Ok(());
         };
         let span = segment_page_span(level, value)?;
-        if span.1 <= self.run_floor(run) || self.segment_pages.holds(run, span) {
+        if self.segment_pages.holds(run, span) {
             return Ok(());
         }
         if level == 0 {
@@ -4561,22 +4405,6 @@ impl Fold {
         if let Some(paged) = self.released_paged(digest, seq) {
             return Ok(Some(paged));
         }
-        if let Some(pinned) = self
-            .floor
-            .blobs
-            .iter()
-            .find(|pinned| pinned.segment.first <= seq && seq <= pinned.segment.last)
-        {
-            let segment = pinned.segment;
-            return Ok(Some(Paged(
-                segment.first,
-                segment.last,
-                segment.row,
-                pinned.end,
-                self.recorded_end(segment.row),
-                None,
-            )));
-        }
         Ok(self.runs(Run::Facts, seq, seq)?.into_iter().next())
     }
 
@@ -4612,11 +4440,7 @@ impl Fold {
     }
 
     pub(crate) fn seal_facts(&mut self, row: u64, keep: u64) {
-        let indexing = std::mem::take(&mut self.indexing);
         if let Some(segment) = self.sealed_fact_segment(keep) {
-            if let Some(rows) = self.listed_rows(&indexing, segment, row) {
-                self.fact_rows.insert(segment.row, rows.to_vec());
-            }
             let sealed = usize::try_from(segment.last - self.fact_base)
                 .expect("a sealed fact count fits in usize");
             self.facts.drain(..sealed);
@@ -4638,61 +4462,6 @@ impl Fold {
         );
         self.fact_row = row;
         self.folded_through = self.next_fact() - 1;
-    }
-
-    fn listed_rows<'a>(
-        &self,
-        indexing: &'a Indexing,
-        segment: Segment,
-        head: u64,
-    ) -> Option<&'a [FactRow]> {
-        if !crate::Formats::writes(crate::Layout::FactRows) {
-            return None;
-        }
-        let Indexing::Listed(rows) = indexing else {
-            return None;
-        };
-        let end = self.recorded_end(segment.row).unwrap_or(head);
-        assert!(
-            listed(rows, segment, end),
-            "a fact row index lists each row of its sealed facts in order"
-        );
-        Some(rows)
-    }
-
-    pub(crate) fn fact_row_landed(&mut self, row: u64, rows: u64, first: u64, alone: bool) {
-        assert!(rows > 0, "a fact row spans a row");
-        assert!(
-            first > self.fact_base,
-            "a landed fact row holds unsealed facts"
-        );
-        let alone = alone || crate::sim::mutated(crate::sim::Mutation::FactRowsUnlisted);
-        match &mut self.indexing {
-            Indexing::Listed(listed) if alone => {
-                assert!(
-                    listed
-                        .last()
-                        .is_none_or(|last| last.range().end <= row && last.first() < first),
-                    "fact rows land in order"
-                );
-                listed.push(FactRow(row, rows, first));
-            }
-            indexing => *indexing = Indexing::Unlisted,
-        }
-    }
-
-    pub(crate) fn resident_first(&self) -> Option<u64> {
-        (!self.facts.is_empty()).then_some(self.fact_base + 1)
-    }
-
-    pub(crate) fn alone(&mut self, row: u64) -> bool {
-        self.alone.take() == Some(row)
-    }
-
-    fn pending_fact_rows(&self, keep: u64) -> Option<(u64, &[FactRow])> {
-        let segment = self.sealed_fact_segment(keep)?;
-        self.listed_rows(&self.indexing, segment, self.seq + 1)
-            .map(|rows| (segment.row, rows))
     }
 
     fn blob_keys(&self, sealed: impl Fn(u64) -> bool) -> Vec<String> {
@@ -4718,7 +4487,6 @@ impl Fold {
         self.fact_segments
             .iter()
             .copied()
-            .chain(self.floor.blobs.iter().map(|pinned| pinned.segment))
             .find(|segment| segment.first <= seq && seq <= segment.last)
     }
 
@@ -4734,172 +4502,10 @@ impl Fold {
 
     #[must_use]
     pub fn segment_end(&self, segment: Segment) -> u64 {
-        if let Some(pinned) = self
-            .floor
-            .blobs
-            .iter()
-            .find(|pinned| pinned.segment == segment)
-        {
-            return pinned.end;
-        }
-        let end = self
-            .fact_segments
+        self.fact_segments
             .iter()
             .find(|later| later.row > segment.row)
-            .map_or(self.fact_row, |later| later.row);
-        self.scan_end(segment.row, end)
-    }
-
-    #[must_use]
-    pub fn scan_end(&self, row: u64, end: u64) -> u64 {
-        if crate::sim::mutated(crate::sim::Mutation::SegmentEndsIgnored) {
-            return end;
-        }
-        self.segment_ends.get(&row).map_or(end, |recorded| {
-            assert!(
-                row < *recorded,
-                "a recorded segment end follows its first row"
-            );
-            (*recorded).min(end)
-        })
-    }
-
-    pub(crate) fn recorded_end(&self, row: u64) -> Option<u64> {
-        self.segment_ends.get(&row).copied()
-    }
-
-    pub(crate) const fn ending(&mut self, end: Option<u64>) {
-        self.ending = end;
-    }
-
-    fn recorded_ends(&self) -> Vec<(u64, u64)> {
-        let pending = self.ending.map(|end| (self.segment_row, end));
-        self.segment_ends
-            .range(self.first_segment_row()..)
-            .map(|(row, end)| (*row, *end))
-            .filter(|(row, _)| pending.is_none_or(|(sealing, _)| *row != sealing))
-            .chain(pending)
-            .collect()
-    }
-
-    fn first_segment_row(&self) -> u64 {
-        self.segments
-            .first()
-            .into_iter()
-            .chain(self.fact_segments.first())
-            .map(|segment| segment.row)
-            .min()
-            .unwrap_or(self.segment_row)
-    }
-
-    pub(crate) fn prune_ends(&mut self) {
-        let first = self.first_segment_row();
-        self.segment_ends = self.segment_ends.split_off(&first);
-        self.fact_rows = self.fact_rows.split_off(&self.first_fact_row());
-    }
-
-    fn first_fact_row(&self) -> u64 {
-        self.fact_segments
-            .first()
-            .map_or(self.fact_row, |segment| segment.row)
-    }
-
-    #[must_use]
-    pub const fn floor(&self) -> &Floor {
-        &self.floor
-    }
-
-    pub fn compacted_states(&self) -> Vec<String> {
-        let mut states = self
-            .state_names
-            .iter()
-            .map(String::as_str)
-            .chain(self.hosts.keys().filter_map(|key| cached_state_of(key)))
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        states.sort_unstable();
-        states.dedup();
-        states
-    }
-
-    pub(crate) fn pinned_rows(&self) -> Vec<std::ops::Range<u64>> {
-        let mut rows = self
-            .groups
-            .iter()
-            .map(|(row, (rows, _))| *row..*row + *rows)
-            .chain(
-                self.placed
-                    .iter()
-                    .map(|(row, (rows, _))| *row..*row + *rows),
-            )
-            .chain(
-                self.pages
-                    .values()
-                    .chain(self.interiors.values())
-                    .chain(self.leaves.values())
-                    .chain(self.root.iter())
-                    .chain(
-                        self.runs
-                            .values()
-                            .flat_map(|run| run.chunks.values().chain(run.pages.values())),
-                    )
-                    .map(|page| page.section())
-                    .map(|section| section.row..section.row + section.rows),
-            )
-            .chain(
-                self.chains
-                    .values()
-                    .map(|keyframe| *keyframe..*keyframe + 1),
-            )
-            .chain(
-                self.responses
-                    .values()
-                    .flatten()
-                    .map(|response| response.first..response.last + 1),
-            )
-            .collect::<Vec<_>>();
-        rows.sort_by_key(|range| range.start);
-        rows
-    }
-
-    pub(crate) fn compact(&mut self, floor: Floor) -> Compacted {
-        if crate::sim::mutated(crate::sim::Mutation::CompactionDropsRetired) {
-            self.retired.clear();
-        }
-        let events = self
-            .segments
-            .iter()
-            .take_while(|segment| segment.last <= floor.events)
-            .count();
-        let facts = self
-            .fact_segments
-            .iter()
-            .take_while(|segment| segment.last <= floor.facts)
-            .count();
-        let pages = self.segment_pages.clone();
-        self.segment_pages.drop_through(Run::Events, floor.events);
-        self.segment_pages.drop_through(Run::Facts, floor.facts);
-        Compacted {
-            events: self.segments.drain(..events).collect(),
-            facts: self.fact_segments.drain(..facts).collect(),
-            floor: std::mem::replace(&mut self.floor, floor),
-            pages,
-        }
-    }
-
-    pub(crate) fn uncompact(&mut self, compacted: Compacted) {
-        let Compacted {
-            mut events,
-            mut facts,
-            floor,
-            pages,
-        } = compacted;
-        self.segment_pages = pages;
-        events.append(&mut self.segments);
-        self.segments = events;
-        facts.append(&mut self.fact_segments);
-        self.fact_segments = facts;
-        self.floor = floor;
+            .map_or(self.fact_row, |later| later.row)
     }
 
     #[must_use]
@@ -4929,8 +4535,7 @@ impl Fold {
             self.next_fact() - 1,
             self.fact_row,
             self.released_end,
-            None,
-            None,
+            (),
         ))
     }
 
@@ -5338,13 +4943,6 @@ impl Fold {
     }
 
     pub(crate) fn seal(&mut self, row: u64, keep: u64) {
-        if let Some(end) = self.ending.take() {
-            assert!(
-                self.segment_row < end && end <= row,
-                "a sealed segment ends between its first row and the next snapshot"
-            );
-            self.segment_ends.insert(self.segment_row, end);
-        }
         if let Some(segment) = self.sealed(keep) {
             self.segments.push(segment);
             self.kept = None;
@@ -5580,12 +5178,6 @@ impl Fold {
             return Err(invalid(format!(
                 "response {} names rows {} after {}",
                 response.attempt, response.first, response.last
-            )));
-        }
-        if response.first < self.floor.row {
-            return Err(invalid(format!(
-                "response {} names row {} below the floor row {}",
-                response.attempt, response.first, self.floor.row
             )));
         }
         self.verify_seal(turn, &response)?;
@@ -6295,23 +5887,6 @@ impl Fold {
                     self.holds.insert(key.clone(), hold.clone());
                 }
             }
-            Record::Host { key, value } if key == FLOOR_KEY => {
-                let floor: Floor = serde_json::from_str(value.get())
-                    .map_err(|error| invalid(format!("turn log floor does not decode: {error}")))?;
-                if !self.facts.is_empty()
-                    || !self.fact_segments.is_empty()
-                    || !self.segments.is_empty()
-                    || floor.facts < self.fact_base
-                {
-                    return Err(invalid(format!(
-                        "turn log floor at fact {} follows sealed fact {}",
-                        floor.facts, self.fact_base
-                    )));
-                }
-                self.fact_base = floor.facts;
-                self.folded_through = self.folded_through.max(floor.facts);
-                self.floor = floor;
-            }
             Record::Host { key, value } if key == RETIRED_PAGES_KEY => {
                 if self.retired_runs != RetiredRuns::default() {
                     return Err(invalid("turn log retired runs are listed twice"));
@@ -6342,31 +5917,6 @@ impl Fold {
                     self.folded_through = self.folded_through.max(last);
                 }
                 self.segment_pages = pages;
-            }
-            Record::Host { key, value } if key == FACT_ROWS_KEY => {
-                let listed: Vec<(u64, Vec<FactRow>)> =
-                    serde_json::from_str(value.get()).map_err(|error| {
-                        invalid(format!("turn log fact rows do not decode: {error}"))
-                    })?;
-                for (row, rows) in listed {
-                    if rows.is_empty() || self.fact_rows.insert(row, rows).is_some() {
-                        return Err(invalid(format!(
-                            "turn log fact rows of the segment at row {row} are listed twice or empty"
-                        )));
-                    }
-                }
-            }
-            Record::Host { key, value } if key == SEGMENT_ENDS_KEY => {
-                let ends: Vec<(u64, u64)> = serde_json::from_str(value.get()).map_err(|error| {
-                    invalid(format!("turn log segment ends do not decode: {error}"))
-                })?;
-                for (row, end) in ends {
-                    if end <= row || self.segment_ends.insert(row, end).is_some() {
-                        return Err(invalid(format!(
-                            "turn log segment at row {row} ends at row {end}"
-                        )));
-                    }
-                }
             }
             Record::Host { key, value } if key == RETIRED_KEY => {
                 self.retired_from(value)?;
@@ -6533,7 +6083,6 @@ impl Fold {
                     }
                 }
             }
-            Record::Standalone {} => self.alone = row,
             Record::Segment { first, last, row } => {
                 self.ends = self.ends.max(*last);
                 self.segments.push(Segment {
@@ -6680,13 +6229,6 @@ impl Fold {
         owned: bool,
         mut take: impl FnMut(Record) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
-        if self.floor != Floor::default() {
-            take(Record::Host {
-                key: FLOOR_KEY.to_owned(),
-                value: serde_json::value::to_raw_value(&self.floor)
-                    .map_err(|error| invalid(format!("turn log floor does not encode: {error}")))?,
-            })?;
-        }
         if !self.segment_pages.is_empty() {
             take(Record::Host {
                 key: SEGMENT_PAGES_KEY.to_owned(),
@@ -6736,31 +6278,6 @@ impl Fold {
                 first: segment.first,
                 last: segment.last,
                 row: segment.row,
-            })?;
-        }
-        if crate::Formats::writes(crate::Layout::FactRows) {
-            let rows = self
-                .fact_rows
-                .range(self.first_fact_row()..)
-                .map(|(row, rows)| (*row, rows.as_slice()))
-                .chain(self.pending_fact_rows(keep_fact))
-                .collect::<Vec<_>>();
-            if !rows.is_empty() {
-                take(Record::Host {
-                    key: FACT_ROWS_KEY.to_owned(),
-                    value: serde_json::value::to_raw_value(&rows).map_err(|error| {
-                        invalid(format!("turn log fact rows do not encode: {error}"))
-                    })?,
-                })?;
-            }
-        }
-        let ends = self.recorded_ends();
-        if !ends.is_empty() {
-            take(Record::Host {
-                key: SEGMENT_ENDS_KEY.to_owned(),
-                value: serde_json::value::to_raw_value(&ends).map_err(|error| {
-                    invalid(format!("turn log segment ends do not encode: {error}"))
-                })?,
             })?;
         }
         assert!(
@@ -6973,9 +6490,6 @@ pub fn internal_host(key: &str) -> bool {
     key == RETIRED_KEY
         || key == RETIRED_RUN_KEY
         || key == SEGMENT_PAGES_KEY
-        || key == FLOOR_KEY
-        || key == SEGMENT_ENDS_KEY
-        || key == FACT_ROWS_KEY
         || key == RETIRED_PAGES_KEY
         || key == FOLD_SNAPSHOT_KEY
         || cached_state_of(key).is_some()

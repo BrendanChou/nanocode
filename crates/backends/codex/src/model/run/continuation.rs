@@ -116,6 +116,10 @@ impl ModelRun {
             if !steps.resumes_from_facts().await? {
                 return Ok(None);
             }
+            let unprepared = match steps.facts() {
+                Some(facts) => facts.read(crate::durability::CodexFold::unprepared).await?,
+                None => false,
+            };
             let mut session = self.session.take().ok_or_else(|| {
                 NanocodeError::InvalidExecutionPolicy(
                     "a facts-only Codex turn resumed without the session its facts rebuilt".into(),
@@ -126,6 +130,10 @@ impl ModelRun {
             session
                 .conversation
                 .prepare_request_policy(self.continuation_policy());
+            if unprepared {
+                session.context.require_full_reinjection();
+                return Ok(Some((session, ExecutionPhase::PrepareTurn)));
+            }
             return Ok(Some((session, ExecutionPhase::Generate)));
         }
         let Some((mut saved, history, prefix)) = steps.continuation::<CurrentExecution>().await?

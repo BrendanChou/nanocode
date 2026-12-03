@@ -32,8 +32,10 @@ use crate::durability::DurableBackendRegistration as RegisteredBackend;
 
 type Recipe = Arc<dyn Fn(AgentSpec) -> BackendFuture<AgentResult> + Send + Sync>;
 
+#[cfg(feature = "full")]
 pub type SubagentUpdates =
     nanocode_sync::mpsc::UnboundedReceiver<nanocode_subagents::ScopedAgentUpdate>;
+#[cfg(feature = "full")]
 type UpdateSlot = Arc<SwapOption<SubagentUpdates>>;
 #[cfg(not(target_family = "wasm"))]
 type RunnerFuture<'a, H, T> = nanocode_tool_host::embedded::HostFuture<
@@ -41,6 +43,7 @@ type RunnerFuture<'a, H, T> = nanocode_tool_host::embedded::HostFuture<
     std::result::Result<T, <H as RunnerServices>::Error>,
 >;
 
+#[cfg(feature = "full")]
 fn take_updates(slot: &UpdateSlot) -> Option<SubagentUpdates> {
     slot.swap(None)
         .and_then(|updates| Arc::try_unwrap(updates).ok())
@@ -95,6 +98,7 @@ pub struct RuntimeBuilder<B, D> {
 #[derive(Clone, Default)]
 struct Assembly {
     backends: Vec<Arc<dyn RuntimeBackend>>,
+    #[cfg(feature = "full")]
     child_host: Option<Arc<dyn crate::ChildHost>>,
     durability:
         Option<std::result::Result<crate::durability::SessionStore, Arc<crate::durability::Error>>>,
@@ -105,9 +109,13 @@ struct Assembly {
     workspace: Option<PathBuf>,
     working_directory: Option<crate::router::WorkingDirectoryResolver>,
     memory_budget: Option<nanocode_sync::Budget>,
+    #[cfg(feature = "full")]
     max_subagents: Option<usize>,
+    #[cfg(feature = "full")]
     subagents_disabled: bool,
+    #[cfg(feature = "full")]
     subagent_continuation_disabled: bool,
+    #[cfg(feature = "full")]
     subagent_coordination: Option<Arc<dyn nanocode_subagents::Coordination>>,
     gates: Option<Arc<nanocode_gates::GateFacts>>,
 }
@@ -220,12 +228,14 @@ impl<B, D: RuntimeDefaults> RuntimeBuilder<B, D> {
     }
 
     #[must_use]
+    #[cfg(feature = "full")]
     pub const fn max_subagents(mut self, limit: usize) -> Self {
         self.data.max_subagents = Some(limit);
         self.data.subagents_disabled = false;
         self
     }
 
+    #[cfg(feature = "full")]
     #[must_use]
     pub fn child_host(mut self, host: impl crate::ChildHost) -> Self {
         self.data.child_host = Some(Arc::new(host));
@@ -233,17 +243,20 @@ impl<B, D: RuntimeDefaults> RuntimeBuilder<B, D> {
     }
 
     #[must_use]
+    #[cfg(feature = "full")]
     pub const fn without_subagents(mut self) -> Self {
         self.data.subagents_disabled = true;
         self
     }
 
+    #[cfg(feature = "full")]
     #[must_use]
     pub const fn without_subagent_continuation(mut self) -> Self {
         self.data.subagent_continuation_disabled = true;
         self
     }
 
+    #[cfg(feature = "full")]
     #[must_use]
     pub fn subagent_coordination(
         mut self,
@@ -349,8 +362,11 @@ impl<B, D: RuntimeDefaults> RuntimeBuilder<B, D> {
         }
         let host = self.defaults.build()?;
         let services: Arc<dyn HostServices> = host.clone();
-        let delegates = D::SUBAGENTS.then_some(crate::delegates::open as crate::delegates::Open);
-        let inner = assemble(self.data, preferred, services, delegates)?;
+        #[cfg(feature = "full")]
+        let use_subagents = D::SUBAGENTS;
+        #[cfg(not(feature = "full"))]
+        let use_subagents = false;
+        let inner = assemble(self.data, preferred, services, use_subagents)?;
         Ok(Runtime { inner, host })
     }
 
@@ -381,7 +397,7 @@ fn assemble(
     data: Assembly,
     preferred: Option<HarnessFamily>,
     services: Arc<dyn HostServices>,
-    delegates: Option<crate::delegates::Open>,
+    use_subagents: bool,
 ) -> Result<AgentRuntime> {
     let mut configured = Vec::new();
 
@@ -488,9 +504,11 @@ fn assemble(
             }
         }
     }
-    let (subagents, subagent_updates) = match delegates.filter(|_| !data.subagents_disabled) {
-        Some(open) => {
-            let (delegates, updates) = open(crate::delegates::Wiring {
+    #[cfg(feature = "full")]
+    let (subagents, subagent_updates) = {
+        let enabled = use_subagents && !data.subagents_disabled;
+        if enabled {
+            let (delegates, updates) = crate::delegates::open(crate::delegates::Wiring {
                 continuation: !data.subagent_continuation_disabled,
                 limit: data
                     .max_subagents
@@ -500,9 +518,13 @@ fn assemble(
                 coordination: data.subagent_coordination.clone(),
             });
             (Some(delegates), Some(updates))
+        } else {
+            (None, None)
         }
-        None => (None, None),
     };
+    #[cfg(not(feature = "full"))]
+    let _ = use_subagents;
+    #[cfg(feature = "full")]
     let subagent_updates: UpdateSlot = Arc::new(SwapOption::from(subagent_updates.map(Arc::new)));
     let mut recipes: Vec<(HarnessFamily, Recipe)> = Vec::new();
     let gated = match data.gates {
@@ -551,6 +573,10 @@ fn assemble(
         let family = backend.id().as_str().parse().map_err(|error| {
             NanocodeError::InvalidRequest(format!("invalid backend identity: {error}"))
         })?;
+        #[cfg(feature = "full")]
+        let delegation_tools = subagents.as_ref().map(|delegates| delegates.tools());
+        #[cfg(not(feature = "full"))]
+        let delegation_tools = None;
         recipes.push((
             family,
             backend_recipe(
@@ -558,7 +584,7 @@ fn assemble(
                 &data.settings,
                 &workspace,
                 recipe_services.clone(),
-                subagents.as_ref().map(|delegates| delegates.tools()),
+                delegation_tools,
             ),
         ));
     }
@@ -576,6 +602,7 @@ fn assemble(
             );
         }
     }
+    #[cfg(feature = "full")]
     if subagents.is_some() {
         for (_, recipe) in &mut recipes {
             *recipe = unclaimed_updates_recipe(recipe.clone(), subagent_updates.clone());
@@ -585,6 +612,7 @@ fn assemble(
         *recipe = host_recipe(recipe.clone(), services.clone());
     }
     let mut router = Harness::builder().working_directory_resolver(data.working_directory);
+    #[cfg(feature = "full")]
     let remote = match (data.child_host, &subagents) {
         (None, _) => None,
         (Some(host), Some(delegates)) => Some(delegates.remote(host)),
@@ -594,6 +622,9 @@ fn assemble(
             ));
         }
     };
+    #[cfg(not(feature = "full"))]
+    let remote: Option<((), ())> = None;
+    #[cfg(feature = "full")]
     if let Some((_, factory)) = &remote {
         router = router.remote_children(Arc::clone(factory));
     }
@@ -612,12 +643,15 @@ fn assemble(
     }
     services.activate();
     let harness = router.build_tracked(Arc::downgrade(&ownership));
+    #[cfg(feature = "full")]
     let remote = remote.map(|(remote, _)| remote);
+    #[cfg(feature = "full")]
     if let Some(remote) = &remote {
         remote.set_spawn_factory(harness.spawn_factory());
     }
     let inner = Arc::new(RuntimeState {
         harness,
+        #[cfg(feature = "full")]
         remote,
         recipes,
         model,
@@ -627,7 +661,9 @@ fn assemble(
 
         durability,
         gated,
+        #[cfg(feature = "full")]
         subagents,
+        #[cfg(feature = "full")]
         subagent_updates,
     });
     if inner.durability.is_some() {
@@ -775,8 +811,10 @@ fn backend_recipe(
     })
 }
 
+#[cfg(feature = "full")]
 pub(crate) struct Delegation(pub(crate) Arc<nanocode_subagents::Registry>);
 
+#[cfg(feature = "full")]
 impl DelegationTools for Delegation {
     fn tools(
         &self,
@@ -1019,6 +1057,7 @@ impl RuntimeBackend for Registered {
         })
     }
 }
+#[cfg(feature = "full")]
 fn unclaimed_updates_recipe(recipe: Recipe, updates: UpdateSlot) -> Recipe {
     Arc::new(move |spec| {
         let recipe = recipe.clone();
@@ -1171,12 +1210,15 @@ struct RuntimeState {
     model: ModelSelection,
     thinking: Thinking,
     ownership: Arc<Ownership>,
+    #[cfg(feature = "full")]
     remote: Option<Arc<crate::RemoteChildren>>,
     services: Arc<dyn HostServices>,
 
     durability: Option<crate::durability::SessionStore>,
     gated: Option<Arc<Gated>>,
+    #[cfg(feature = "full")]
     subagents: Option<Arc<dyn crate::delegates::Delegates>>,
+    #[cfg(feature = "full")]
     subagent_updates: UpdateSlot,
 }
 
@@ -1221,11 +1263,13 @@ impl AgentRuntime {
         self.inner.harness.spawn_factory()
     }
 
+    #[cfg(feature = "full")]
     #[must_use]
     pub fn remote_children(&self) -> Option<&Arc<crate::RemoteChildren>> {
         self.inner.remote.as_ref()
     }
 
+    #[cfg(feature = "full")]
     #[must_use]
     pub fn subagents(&self) -> Option<&nanocode_subagents::SubagentControl> {
         self.inner
@@ -1234,10 +1278,17 @@ impl AgentRuntime {
             .map(crate::delegates::Delegates::control)
     }
 
+    #[cfg(feature = "full")]
     pub(crate) fn delegates(&self) -> Option<&dyn crate::delegates::Delegates> {
         self.inner.subagents.as_deref()
     }
 
+    #[cfg(not(feature = "full"))]
+    pub(crate) fn delegates(&self) -> Option<&()> {
+        None
+    }
+
+    #[cfg(feature = "full")]
     #[must_use]
     pub fn take_subagent_updates(&self) -> Option<SubagentUpdates> {
         take_updates(&self.inner.subagent_updates)
@@ -1491,6 +1542,7 @@ impl AgentRuntime {
             .then(|| record.inherited_transcript.clone())
             .filter(|transcript| !transcript.is_empty());
         let _preload = CheckpointPreload(durable_state.clone());
+        #[cfg(feature = "full")]
         let _journal = match &self.inner.subagents {
             Some(delegates) => {
                 JournalReservation::new(delegates, &durable_state).map_err(catalog_error)?
@@ -1637,6 +1689,7 @@ impl AgentRuntime {
     }
 
     pub async fn shutdown(&self) -> Result<()> {
+        #[cfg(feature = "full")]
         if let Some(delegates) = &self.inner.subagents {
             delegates.shutdown().await;
         }
@@ -1778,6 +1831,7 @@ struct Prepared<'a> {
     thinking: Option<nanocode_agent_core::Thinking>,
 }
 
+#[cfg(feature = "full")]
 struct JournalReservation {
     delegates: Arc<dyn crate::delegates::Delegates>,
     root: String,
@@ -1785,6 +1839,7 @@ struct JournalReservation {
     _seed: crate::durability::JournalSeed,
 }
 
+#[cfg(feature = "full")]
 impl JournalReservation {
     fn new(
         delegates: &Arc<dyn crate::delegates::Delegates>,
@@ -1810,6 +1865,7 @@ impl JournalReservation {
     }
 }
 
+#[cfg(feature = "full")]
 impl Drop for JournalReservation {
     fn drop(&mut self) {
         self.delegates.release_journal(&self.root, &self.journal);
@@ -2387,12 +2443,15 @@ impl<D: RuntimeDefaults> Runtime<D> {
     pub fn spawn_factory(&self) -> Arc<dyn AgentFactory> {
         self.inner.spawn_factory()
     }
+    #[cfg(feature = "full")]
     pub fn remote_children(&self) -> Option<&Arc<crate::RemoteChildren>> {
         self.inner.remote_children()
     }
+    #[cfg(feature = "full")]
     pub fn subagents(&self) -> Option<&nanocode_subagents::SubagentControl> {
         self.inner.subagents()
     }
+    #[cfg(feature = "full")]
     pub fn take_subagent_updates(&self) -> Option<SubagentUpdates> {
         self.inner.take_subagent_updates()
     }

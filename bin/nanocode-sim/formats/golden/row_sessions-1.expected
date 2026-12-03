@@ -1,0 +1,80 @@
+row_sessions 1
+table nanocode_formats 1
+table state_pages 1
+table state_rows 7
+migrated 0190f5a2-7c1e-7000-8000-000000000000 Seeded
+migrated 0190f5a2-7c1e-7000-8000-000000000001 Seeded
+migrated 0190f5a2-7c1e-7000-8000-000000000002 Seeded
+migrated 0190f5a2-7c1e-7000-9000-000000000001 Seeded
+writes 10
+crashed and resumed at 20 points
+record 0190f5a2-7c1e-7000-8000-000000000000 13955077f11c6c7f1401dddc488184b063b90b1919d9c5ca6f18697d486275aa
+record 0190f5a2-7c1e-7000-8000-000000000001 cd5377ce006ba074f3cb0e4fec147eb84d8df960aa7f00165bebd2353556032d
+record 0190f5a2-7c1e-7000-8000-000000000002 ee4cd76823c9060d9dbdf8870085f1a2c1625b61873aeda93d902eddd912d3ad
+record 0190f5a2-7c1e-7000-9000-000000000001 847383c2666ec312132f75f8c3c0b0720265f01feb36828e67b93e18c50654ad
+log 0190f5a2-7c1e-7000-8000-000000000000 last Some(1) facts 4 4971b344727ac537c158994ca70f7c9779030911536c2ef03c699c34014fde32
+log 0190f5a2-7c1e-7000-8000-000000000001 last Some(2) facts 13 1db99658f3c1286c6ca62e604f007319c4e504ef97f21b71b99b03b3b9af54ad
+log 0190f5a2-7c1e-7000-9000-000000000001 last Some(1) facts 8 ae42d55f94b1292b89948e0afe9bcbe8008e45d41b9674e3fb037705db52ead2
+log 0190f5a2-7c1e-7000-8000-000000000002 last Some(2) facts 10 4b11ff9f0e7eb2a7c18420a58c3650a40ac8780aa958b2f5e0c3118aece6d947
+brief 0190f5a2-7c1e-7000-8000-000000000002 Some("MIGRATEPROMPT-s2-t0-END") 1794441600005
+brief 0190f5a2-7c1e-7000-8000-000000000000 Some("MIGRATEPROMPT-s0-t0-END") 1794441600002
+brief 0190f5a2-7c1e-7000-8000-000000000001 Some("MIGRATEPROMPT-s1-t0-END") 1794441600002
+brief 0190f5a2-7c1e-7000-9000-000000000001 Some("MIGRATEPROMPT-s1-t1-END") 1794441600002
+lineage 0190f5a2-7c1e-7000-8000-000000000000 root 0190f5a2-7c1e-7000-8000-000000000000 parent None origin Root depth 0
+lineage 0190f5a2-7c1e-7000-8000-000000000001 root 0190f5a2-7c1e-7000-8000-000000000001 parent None origin Root depth 0
+lineage 0190f5a2-7c1e-7000-8000-000000000002 root 0190f5a2-7c1e-7000-8000-000000000002 parent None origin Root depth 0
+lineage 0190f5a2-7c1e-7000-9000-000000000001 root 0190f5a2-7c1e-7000-8000-000000000001 parent Some("0190f5a2-7c1e-7000-8000-000000000001") origin Fork depth 1
+resend Claude 0190f5a2-7c1e-7000-8000-000000000000 kept
+resend Codex 0190f5a2-7c1e-7000-8000-000000000001 finished "MIGRATEANSWER-s1n0-END" after 1 model calls
+resend Codex 0190f5a2-7c1e-7000-9000-000000000001 kept
+transcript 0190f5a2-7c1e-7000-8000-000000000000 2
+  User This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.
+
+<tools-used-before-summary>effect</tools-used-before-summary>
+MIGRATEANSWER-s0n5-END
+
+MIGRATENEXT-s0-END
+  Assistant MIGRATEANSWER-s0n0-END
+transcript 0190f5a2-7c1e-7000-8000-000000000001 12
+  User MIGRATEPROMPT-s1-t0-END
+  Assistant [Tool call: effect]
+{}
+  User [Tool result: effect]
+MIGRATEEFFECT-call_migrate_s1n0-END
+  Assistant MIGRATEANSWER-s1n1-END
+  User MIGRATEPROMPT-s1-t18446744073709551615-END
+  Assistant [Tool call: effect]
+{}
+  User [Tool result: effect]
+MIGRATEEFFECT-call_migrate_s1n4-END
+  Assistant [Tool call: effect]
+{}
+  User [Tool result: effect]
+Tool execution interrupted by a host crash; outcome unknown. Do not assume it did not run or automatically repeat it.
+  Assistant MIGRATEANSWER-s1n0-END
+  User MIGRATENEXT-s1-END
+  Assistant MIGRATEANSWER-s1n1-END
+transcript 0190f5a2-7c1e-7000-8000-000000000002 4
+  User MIGRATEPROMPT-s2-t18446744073709551615-END
+  Assistant MIGRATEANSWER-s2n0-END
+  User MIGRATENEXT-s2-END
+  Assistant MIGRATEANSWER-s2n1-END
+transcript 0190f5a2-7c1e-7000-9000-000000000001 10
+  User MIGRATEPROMPT-s1-t0-END
+  Assistant [Tool call: effect]
+{}
+  User [Tool result: effect]
+MIGRATEEFFECT-call_migrate_s1n0-END
+  Assistant MIGRATEANSWER-s1n1-END
+  User MIGRATEPROMPT-s1-t1-END
+  Assistant [Tool call: effect]
+{}
+  User [Tool result: effect]
+MIGRATEEFFECT-call_migrate_s1n2-END
+  Assistant MIGRATEANSWER-s1n3-END
+  User MIGRATENEXT-s1-END
+  Assistant MIGRATEANSWER-s1n0-END
+requests 0190f5a2-7c1e-7000-8000-000000000000 1
+requests 0190f5a2-7c1e-7000-8000-000000000001 2
+requests 0190f5a2-7c1e-7000-8000-000000000002 2
+requests 0190f5a2-7c1e-7000-9000-000000000001 1

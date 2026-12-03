@@ -731,6 +731,35 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         })
     }
 
+    fn keeps_snapshots(&self) -> bool {
+        matches!(self.layout, Layout::Sole(_))
+    }
+
+    fn put_snapshot<'a>(
+        &'a self,
+        session: &'a Session,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            match self.layout {
+                Layout::Sole(_) => self.put_snapshot_sqlite(session, body).await,
+                Layout::Postgres(_) | Layout::Log(_) | Layout::Sqlite(_) => Ok(()),
+            }
+        })
+    }
+
+    fn snapshot<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        Box::pin(async move {
+            match self.layout {
+                Layout::Sole(_) => self.snapshot_sqlite(session).await,
+                Layout::Postgres(_) | Layout::Log(_) | Layout::Sqlite(_) => Ok(None),
+            }
+        })
+    }
+
     fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
         Box::pin(async move {
             match self.layout {
@@ -760,9 +789,8 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
             if let Layout::Log(_) = self.layout {
                 return self.open_log(session, sink).await;
             }
-            let warm = self.sole_writer() && self.slots.get(&session.key()).is_some();
             let claimed = self.claim(session).await?;
-            let stored = if warm {
+            let stored = if self.sole_writer() {
                 self.live_tip_sqlite(session, sink).await
             } else {
                 self.live(session, sink).await

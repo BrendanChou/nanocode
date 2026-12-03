@@ -18,7 +18,6 @@ pub enum Migrated {
     Seeded,
     Recorded,
     Done,
-    Unfinished(String),
     Unsupported(HarnessFamily),
 }
 
@@ -57,8 +56,8 @@ pub async fn migrate_sessions(
         let (settled, unfinished) = match old.unfinished(&stored).await? {
             None => (Vec::new(), Vec::new()),
             Some(Unfinished::Seeded { settled, facts, .. }) => (settled, facts),
-            Some(Unfinished::Kept(turn)) => {
-                migrated.push((id, Migrated::Unfinished(turn)));
+            Some(Unfinished::Unsupported) => {
+                migrated.push((id, Migrated::Unsupported(family)));
                 continue;
             }
         };

@@ -417,10 +417,10 @@ impl Effect<'_> {
                 "model"
             }
             .to_owned(),
-            input: crate::execution::StepInput::Encoded(match self.held {
+            input: match self.held {
                 Some(_) => serde_json::value::to_raw_value(&Value::Null).map_err(provider_error)?,
                 None => wire.durable_input().map_err(provider_error)?,
-            }),
+            },
             wire: self.held.is_none().then_some(wire),
             recovery: nanocode_durability::StepRecovery::Rerun,
         };
@@ -446,7 +446,7 @@ impl Effect<'_> {
     }
     pub(super) async fn begin_tool(
         &self,
-        input: crate::execution::StepInput<'_>,
+        input: Box<RawValue>,
         writes: Vec<JournalWrite>,
     ) -> Result<Step> {
         let request = BeginRequest {
@@ -1488,6 +1488,12 @@ impl State {
         journal: (Vec<JournalWrite>, nanocode_durability::ResultTiming),
     ) -> Result<(ContentBlock, Option<JournalWrite>)> {
         #[derive(Serialize)]
+        struct Call<'a> {
+            id: &'a str,
+            input: &'a Value,
+            name: &'a str,
+        }
+        #[derive(Serialize)]
         struct Completed<'a> {
             result: &'a ContentBlock,
             tasks: Option<Value>,
@@ -1499,10 +1505,9 @@ impl State {
             name,
             super::history::ToolInput {
                 value: input,
-                recorded,
+                recorded: shared,
             },
         ) = call;
-        let shared = recorded.clone();
         let (writes, timing) = journal;
         let index = cursor.index;
         let step = format!("tool-{index}-{id}");
@@ -1510,12 +1515,12 @@ impl State {
         let admitted = if let Some(effect) = &effect {
             effect
                 .begin_tool(
-                    crate::execution::StepInput::Tool {
+                    serde_json::value::to_raw_value(&Call {
                         id,
+                        input: &input,
                         name,
-                        value: &input,
-                        recorded,
-                    },
+                    })
+                    .map_err(provider_error)?,
                     writes,
                 )
                 .await?

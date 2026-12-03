@@ -5,7 +5,10 @@ use crate::{
     Agent, ExecutionPolicyDisposition, HarnessFamily, NanocodeError, PromptRequest,
     durability::TurnStatus, input::Prompt,
 };
+#[cfg(feature = "full")]
 use nanocode_subagents::COMPLETION_REQUEST_PREFIX;
+#[cfg(not(feature = "full"))]
+const COMPLETION_REQUEST_PREFIX: &str = "subagent-completion:";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DurableOutcome {
@@ -198,23 +201,30 @@ impl AgentRuntime {
     }
 
     pub async fn settle(&self, session_id: &str) -> Result<bool, NanocodeError> {
-        let Some(control) = self.delegates() else {
-            return Ok(self.pending_turns(session_id).await?.is_empty());
-        };
-        let before = control.activity(session_id).await;
-        if !before.is_quiescent() || !self.pending_turns(session_id).await?.is_empty() {
-            return Ok(false);
+        #[cfg(feature = "full")]
+        {
+            let Some(control) = self.delegates() else {
+                return Ok(self.pending_turns(session_id).await?.is_empty());
+            };
+            let before = control.activity(session_id).await;
+            if !before.is_quiescent() || !self.pending_turns(session_id).await?.is_empty() {
+                return Ok(false);
+            }
+            control
+                .persist(session_id)
+                .await
+                .map_err(|error| NanocodeError::Backend {
+                    backend: "subagents",
+                    source: std::sync::Arc::new(error),
+                })?;
+            let after = control.activity(session_id).await;
+            Ok(after.revision == before.revision
+                && after.is_quiescent()
+                && self.pending_turns(session_id).await?.is_empty())
         }
-        control
-            .persist(session_id)
-            .await
-            .map_err(|error| NanocodeError::Backend {
-                backend: "subagents",
-                source: std::sync::Arc::new(error),
-            })?;
-        let after = control.activity(session_id).await;
-        Ok(after.revision == before.revision
-            && after.is_quiescent()
-            && self.pending_turns(session_id).await?.is_empty())
+        #[cfg(not(feature = "full"))]
+        {
+            Ok(self.pending_turns(session_id).await?.is_empty())
+        }
     }
 }

@@ -1,0 +1,293 @@
+use std::{cell::RefCell, sync::Arc};
+
+use nanocode_agent::{GateLog, TurnLog};
+use nanocode_gatelog::{GateStore, MemoryGates, Session};
+use nanocode_gates::GateFacts;
+use serde_json::Value;
+
+use super::{
+    Draws, NEXT_OPERATION, OPERATION, RESPONSE_TIMEOUT, SCOPE, SESSION, Shared, Wire, config,
+    epoch, first_difference, refolded,
+};
+use crate::executor::{Clock, Ended, Executor, Task};
+use crate::rng::Rng;
+
+const TEXT: &str = "\"text\":\"";
+
+struct Read {
+    request: Option<Vec<u8>>,
+    history: Option<Value>,
+    turns: Vec<String>,
+}
+
+async fn read(gates: &MemoryGates, shared: Arc<Shared>) -> Result<Read, String> {
+    let request = refolded(gates, Arc::clone(&shared)).await?.request;
+    let copy = Arc::new(gates.copied());
+    let facts = GateFacts::new(config(Arc::clone(&copy), shared));
+    let log = facts.log(SESSION);
+    nanocode_durability_core::fold_facts::<nanocode::claude::durability::ClaudeFold>(&*log)
+        .await
+        .map_err(|error| format!("fold the gate log: {error}"))?;
+
+    let listed = GateLog::open(Arc::clone(&log), SESSION)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut turns = Vec::new();
+    for id in [OPERATION, NEXT_OPERATION] {
+        let record = listed.turn(id).await.map_err(|error| error.to_string())?;
+        turns.push(format!("{record:?}"));
+    }
+    let history = nanocode_durability_core::FactLogs::history(&facts, SESSION.to_owned())
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(Read {
+        request,
+        history,
+        turns,
+    })
+}
+
+fn run_in<T>(
+    seed: u64,
+    clock: &Arc<Clock>,
+    work: impl std::future::Future<Output = T>,
+) -> Result<T, String> {
+    let mut executor = Executor::new(Arc::clone(clock), Rng::derive(seed, SCOPE));
+    let out = RefCell::new(None);
+    let task: Task<'_> = Box::pin(async {
+        out.replace(Some(work.await));
+    });
+    executor.run(vec![task], None);
+    out.into_inner()
+        .ok_or_else(|| "the snapshot check never finished".to_owned())
+}
+
+fn stored(seed: u64, clock: &Arc<Clock>, gates: &MemoryGates) -> Result<Option<Vec<u8>>, String> {
+    run_in(seed, clock, async {
+        gates
+            .snapshot(&Session::new(SESSION))
+            .await
+            .map_err(|error| error.to_string())
+    })?
+}
+
+fn replaced(
+    seed: u64,
+    clock: &Arc<Clock>,
+    gates: &MemoryGates,
+    body: Vec<u8>,
+) -> Result<MemoryGates, String> {
+    let copy = gates.copied();
+    run_in(seed, clock, async {
+        copy.put_snapshot(&Session::new(SESSION), &body)
+            .await
+            .map_err(|error| error.to_string())
+    })??;
+    Ok(copy)
+}
+
+fn same(
+    seed: u64,
+    clock: &Arc<Clock>,
+    shared: &Arc<Shared>,
+    (kept, plain): (&MemoryGates, &MemoryGates),
+    shape: &str,
+) -> Result<(), String> {
+    let kept = run_in(seed, clock, read(kept, Arc::clone(shared)))??;
+    let plain = run_in(seed, clock, read(plain, Arc::clone(shared)))??;
+    if kept.request != plain.request {
+        let (kept, plain) = (
+            kept.request.unwrap_or_default(),
+            plain.request.unwrap_or_default(),
+        );
+        let at = first_difference(&kept, &plain);
+        return Err(format!(
+            "claude_gates_snapshot_fold: a session resumed from its fold snapshot ({shape}) renders a request that differs from the full fold's at byte {at}: snapshot {:?} fold {:?}",
+            String::from_utf8_lossy(&kept[at.saturating_sub(120)..(at + 120).min(kept.len())]),
+            String::from_utf8_lossy(&plain[at.saturating_sub(120)..(at + 120).min(plain.len())])
+        ));
+    }
+    if kept.turns != plain.turns {
+        return Err(format!(
+            "claude_gates_snapshot_turns: a session resumed from its fold snapshot ({shape}) lists turns {:?} where the full fold lists {:?}",
+            kept.turns, plain.turns
+        ));
+    }
+    if kept.history != plain.history {
+        return Err(format!(
+            "claude_gates_snapshot_history: a session resumed from its fold snapshot ({shape}) has a transcript that differs from the full fold's"
+        ));
+    }
+    Ok(())
+}
+
+fn closed(draws: Draws, turns: u64) -> Arc<Shared> {
+    let mut shared = Shared::new(Draws {
+        between: turns > 0,
+        ..draws
+    });
+    let held = Arc::get_mut(&mut shared).expect("one reference to the shared state");
+    held.shutdown = true;
+    held.turns
+        .store(turns, std::sync::atomic::Ordering::Release);
+    shared
+}
+
+fn finished(
+    seed: u64,
+    clock: &Arc<Clock>,
+    gates: &Arc<MemoryGates>,
+    shared: &Arc<Shared>,
+    what: &str,
+) -> Result<(), String> {
+    let wire = Wire {
+        shared: Arc::clone(shared),
+        epoch: 0,
+        hold: None,
+    };
+    match epoch(seed, clock, gates, wire, RESPONSE_TIMEOUT) {
+        (Ended::Finished, Some(Ok(_))) => Ok(()),
+        outcome => Err(format!("claude_gates_snapshot: {what}: {outcome:?}")),
+    }
+}
+
+pub(super) fn check(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
+    let shape = format!(
+        "rounds {}, reads {}, compact {}, escalate {}, at risk {}, tasks {}, upstream {}",
+        draws.rounds,
+        draws.reads,
+        draws.compact,
+        draws.escalate,
+        draws.at_risk,
+        draws.tasks,
+        draws.upstream
+    );
+    let gates = Arc::new(MemoryGates::new());
+    let first = closed(draws, 0);
+    finished(
+        seed,
+        clock,
+        &gates,
+        &first,
+        "the first turn closed with a shutdown",
+    )?;
+    let compacted = run_in(seed, clock, refolded(&gates, Arc::clone(&first)))??
+        .request
+        .as_deref()
+        .is_some_and(super::compacted);
+    let Some(body) = stored(seed, clock, &gates)? else {
+        if compacted {
+            return Ok(());
+        }
+        return Err(format!(
+            "claude_gates_snapshot_written: a session shut down between turns ({shape}) kept no fold snapshot"
+        ));
+    };
+    let plain = replaced(seed, clock, &gates, Vec::new())?;
+    same(
+        seed,
+        clock,
+        &first,
+        (&gates, &plain),
+        &format!("{shape}, closed"),
+    )?;
+    let Some(at) = body
+        .windows(TEXT.len())
+        .position(|window| window == TEXT.as_bytes())
+        .and_then(|text| (text + TEXT.len()..body.len()).find(|at| body[*at].is_ascii_lowercase()))
+    else {
+        return Err(format!(
+            "claude_gates_snapshot_written: the fold snapshot of a closed session ({shape}) holds no text"
+        ));
+    };
+    let mut torn = body.clone();
+    torn[at] = if torn[at] == b'x' { b'y' } else { b'x' };
+    let torn = replaced(seed, clock, &gates, torn)?;
+    same(
+        seed,
+        clock,
+        &first,
+        (&torn, &plain),
+        &format!("{shape}, torn snapshot"),
+    )?;
+    let cut = replaced(seed, clock, &gates, body[..body.len() / 2].to_vec())?;
+    same(
+        seed,
+        clock,
+        &first,
+        (&cut, &plain),
+        &format!("{shape}, half-written snapshot"),
+    )?;
+    let next = closed(draws, 1);
+    let kept = Arc::new(gates.copied());
+    let plain = Arc::new(plain);
+    let sent = next.bodies.read(Vec::len);
+    finished(
+        seed,
+        clock,
+        &kept,
+        &next,
+        "the next turn resumed from the snapshot",
+    )?;
+    let resumed = next.bodies.read(|bodies| bodies[sent..].to_vec());
+    let again = closed(draws, 1);
+    finished(
+        seed,
+        clock,
+        &plain,
+        &again,
+        "the next turn resumed from the full fold",
+    )?;
+    let folded = again.bodies.read(Clone::clone);
+    if let Some((index, (kept, plain))) = resumed
+        .iter()
+        .zip(&folded)
+        .enumerate()
+        .find(|(_, (kept, plain))| kept != plain)
+        .or_else(|| (resumed.len() != folded.len()).then_some((0, (&resumed[0], &folded[0]))))
+    {
+        let at = first_difference(kept.as_bytes(), plain.as_bytes());
+        return Err(format!(
+            "claude_gates_snapshot_requests: request {index} after resuming from the fold snapshot ({shape}) differs from the full fold's at byte {at} ({} and {} requests): snapshot {:?} fold {:?}",
+            resumed.len(),
+            folded.len(),
+            &kept[at.saturating_sub(120)..(at + 120).min(kept.len())],
+            &plain[at.saturating_sub(120)..(at + 120).min(plain.len())]
+        ));
+    }
+    let stripped = replaced(seed, clock, &kept, Vec::new())?;
+    same(
+        seed,
+        clock,
+        &again,
+        (&kept, &stripped),
+        &format!("{shape}, next turn"),
+    )?;
+    let stale = Shared::new(Draws {
+        between: true,
+        ..draws
+    });
+    stale.turns.store(1, std::sync::atomic::Ordering::Release);
+    let crashed = Arc::new(gates.copied());
+    finished(
+        seed,
+        clock,
+        &crashed,
+        &stale,
+        "the next turn closed without a shutdown",
+    )?;
+    let stale_body = stored(seed, clock, &crashed)?;
+    if stale_body.as_deref() != Some(body.as_slice()) {
+        return Err(format!(
+            "claude_gates_snapshot_stale: a turn that ended without a shutdown ({shape}) rewrote the fold snapshot"
+        ));
+    }
+    let plain = replaced(seed, clock, &crashed, Vec::new())?;
+    same(
+        seed,
+        clock,
+        &stale,
+        (&crashed, &plain),
+        &format!("{shape}, snapshot older than the log"),
+    )
+}

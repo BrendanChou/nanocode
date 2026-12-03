@@ -46,7 +46,6 @@ pub const COVERAGE: &[&str] = &[
     "migrate_interrupted_undispatched",
     "migrate_interrupted_resumed",
     "migrate_interrupted_resent",
-    "migrate_interrupted_kept",
     "migrate_interrupted_rounds",
     "migrate_interrupted_steer_consumed",
     "migrate_interrupted_steer_pending",
@@ -77,9 +76,10 @@ pub enum Mutation {
     SteersKept,
     SteersDropped,
     PartialUnresumed,
+    ContextUnreinjected,
 }
 
-pub const ALL: [Mutation; 11] = [
+pub const ALL: [Mutation; 12] = [
     Mutation::RecordFirst,
     Mutation::Reseeded,
     Mutation::CacheKeyUnrestored,
@@ -91,6 +91,7 @@ pub const ALL: [Mutation; 11] = [
     Mutation::SteersKept,
     Mutation::SteersDropped,
     Mutation::PartialUnresumed,
+    Mutation::ContextUnreinjected,
 ];
 
 impl Mutation {
@@ -111,6 +112,7 @@ impl Mutation {
             Self::SteersKept => "migrate_steers_kept",
             Self::SteersDropped => "migrate_steers_dropped",
             Self::PartialUnresumed => nanocode_gates::sim::Mutation::MigratePartialUnresumed.name(),
+            Self::ContextUnreinjected => "migrate_context_unreinjected",
         }
     }
 
@@ -126,7 +128,8 @@ impl Mutation {
             | Self::RoundsKept
             | Self::SteersKept
             | Self::SteersDropped
-            | Self::PartialUnresumed => Invariant::D1,
+            | Self::PartialUnresumed
+            | Self::ContextUnreinjected => Invariant::D1,
         }
     }
 
@@ -175,6 +178,9 @@ impl Mutation {
             Self::PartialUnresumed => {
                 nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::MigratePartialUnresumed);
             }
+            Self::ContextUnreinjected => nanocode_backend_codex::sim::mutate(
+                nanocode_backend_codex::sim::Mutation::FactsContextUnreinjected,
+            ),
         }
     }
 }
@@ -209,7 +215,7 @@ const BUSY: Duration = Duration::from_secs(10);
 const LISTED: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Backend {
+pub(crate) enum Backend {
     Claude,
     Codex,
     Antigravity,
@@ -226,7 +232,7 @@ impl Backend {
         }
     }
 
-    fn extract(self) -> Arc<dyn nanocode_gates::Extract> {
+    pub(crate) fn extract(self) -> Arc<dyn nanocode_gates::Extract> {
         match self {
             Self::Claude => Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new())),
             Self::Codex => Arc::new(nanocode_backend_codex::durability::CodexExtract::new(
@@ -241,65 +247,55 @@ impl Backend {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Old {
+pub(crate) enum Old {
     Jsonl,
     Rows,
 }
 
-struct TurnShape {
-    rounds: u64,
-    steer: bool,
-    compact: bool,
+pub(crate) struct TurnShape {
+    pub(crate) rounds: u64,
+    pub(crate) steer: bool,
+    pub(crate) compact: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Interrupt {
+pub(crate) enum Interrupt {
     Dispatched,
     Undispatched,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Steered {
+pub(crate) enum Steered {
     Consumed,
     Pending,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Interrupted {
-    kind: Interrupt,
-    rounds: u64,
-    steer: Option<Steered>,
+pub(crate) struct Interrupted {
+    pub(crate) kind: Interrupt,
+    pub(crate) rounds: u64,
+    pub(crate) steer: Option<Steered>,
 }
 
-struct SessionShape {
-    backend: Backend,
-    turns: Vec<TurnShape>,
-    forked: bool,
-    code: bool,
-    interrupted: Option<Interrupted>,
-    resent: bool,
-}
-
-impl SessionShape {
-    fn kept(&self) -> bool {
-        self.backend == Backend::Codex
-            && self.interrupted.is_some_and(|interrupted| {
-                interrupted.kind == Interrupt::Undispatched && interrupted.rounds == 0
-            })
-            && self.turns.last().is_some_and(|turn| turn.compact)
-    }
+pub(crate) struct SessionShape {
+    pub(crate) backend: Backend,
+    pub(crate) turns: Vec<TurnShape>,
+    pub(crate) forked: bool,
+    pub(crate) code: bool,
+    pub(crate) interrupted: Option<Interrupted>,
+    pub(crate) resent: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Crash {
-    op: u64,
-    after: bool,
+pub(crate) struct Crash {
+    pub(crate) op: u64,
+    pub(crate) after: bool,
 }
 
-struct Plan {
-    old: Old,
-    sessions: Vec<SessionShape>,
-    crashes: Vec<Crash>,
+pub(crate) struct Plan {
+    pub(crate) old: Old,
+    pub(crate) sessions: Vec<SessionShape>,
+    pub(crate) crashes: Vec<Crash>,
 }
 
 impl Plan {
@@ -312,7 +308,7 @@ impl Plan {
         } else {
             Old::Rows
         };
-        let sessions: Vec<SessionShape> = (0..=rng.below(SESSIONS_MAX))
+        let mut sessions: Vec<SessionShape> = (0..=rng.below(SESSIONS_MAX))
             .map(|_| {
                 let backend = BACKENDS[rng.below(BACKENDS.len() as u64) as usize];
                 let code = codes.below(3) == 0;
@@ -358,6 +354,24 @@ impl Plan {
                 }
             })
             .collect();
+        // Ensure at least one non-code session is interrupted with rounds and steers,
+        // so the migrate_steers_*, migrate_rounds_kept and migrate_partial_unresumed
+        // canaries catch on most seeds.
+        let has_steered_interrupt = sessions.iter().any(|s| {
+            !s.code
+                && s.interrupted
+                    .is_some_and(|i| i.rounds > 0 && i.steer.is_some())
+        });
+        if !has_steered_interrupt {
+            if let Some(target) = sessions.iter_mut().rev().find(|s| !s.code) {
+                target.interrupted = Some(Interrupted {
+                    kind: Interrupt::Dispatched,
+                    rounds: 1,
+                    steer: Some(Steered::Pending),
+                });
+            }
+        }
+
         let span = 2 * sessions.len() as u64;
         let crashes = (0..=rng.below(CRASHES_MAX))
             .map(|_| Crash {
@@ -377,7 +391,7 @@ impl Plan {
     }
 }
 
-fn session_id(session: usize) -> String {
+pub(crate) fn session_id(session: usize) -> String {
     format!("0190f5a2-7c1e-7000-8000-00{session:010x}")
 }
 
@@ -955,7 +969,10 @@ async fn interrupt(
 }
 
 async fn generate(dir: &Path, plan: &Plan) -> Result<(), String> {
-    let store = old_store(dir, plan.old).await?;
+    generated(old_store(dir, plan.old).await?, dir, plan).await
+}
+
+pub(crate) async fn generated(store: SessionStore, dir: &Path, plan: &Plan) -> Result<(), String> {
     let mut held = Vec::new();
     for (session, shape) in plan.sessions.iter().enumerate() {
         let wire = Wire::new(session, shape.code);
@@ -1030,23 +1047,23 @@ async fn generate(dir: &Path, plan: &Plan) -> Result<(), String> {
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct Seen {
-    briefs: Vec<(String, Option<String>, u64)>,
-    lineage: BTreeMap<String, String>,
-    resends: BTreeMap<String, String>,
-    transcripts: BTreeMap<String, Vec<String>>,
-    requests: BTreeMap<String, Vec<String>>,
+pub(crate) struct Seen {
+    pub(crate) briefs: Vec<(String, Option<String>, u64)>,
+    pub(crate) lineage: BTreeMap<String, String>,
+    pub(crate) resends: BTreeMap<String, String>,
+    pub(crate) transcripts: BTreeMap<String, Vec<String>>,
+    pub(crate) requests: BTreeMap<String, Vec<String>>,
 }
 
-struct Observed {
-    id: String,
+pub(crate) struct Observed {
+    pub(crate) id: String,
     number: usize,
-    backend: Backend,
+    pub(crate) backend: Backend,
     code: bool,
     resend: Option<(String, String)>,
 }
 
-async fn observe(
+pub(crate) async fn observe(
     stores: &dyn Fn(
         Backend,
     ) -> Result<(SessionStore, Option<nanocode_agent_host::GateLogs>), String>,
@@ -1159,15 +1176,25 @@ async fn observe(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Fault {
+pub(crate) enum Fault {
     Never,
     At(Crash),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Crashes {
+    Exit,
+    Fail,
+}
+
+const CRASHED_WRITE: &str = "the migration crashed at this write";
+
 struct CrashGates {
     inner: SharedGates,
     fault: Fault,
+    crashes: Crashes,
     writes: Arc<AtomicU64>,
+    dead: AtomicBool,
 }
 
 fn crash() -> ! {
@@ -1176,13 +1203,23 @@ fn crash() -> ! {
 }
 
 impl CrashGates {
-    async fn write<T>(&self, write: impl Future<Output = T>) -> T {
+    async fn write<T>(&self, write: impl Future<Output = T>, crashed: impl FnOnce() -> T) -> T {
+        if self.dead.load(Ordering::Acquire) {
+            return crashed();
+        }
         let op = self.writes.fetch_add(1, Ordering::AcqRel);
         match self.fault {
-            Fault::At(crash) if crash.op == op && !crash.after => self::crash(),
             Fault::At(crash) if crash.op == op => {
-                drop(write.await);
-                self::crash()
+                if crash.after {
+                    drop(write.await);
+                }
+                match self.crashes {
+                    Crashes::Exit => self::crash(),
+                    Crashes::Fail => {
+                        self.dead.store(true, Ordering::Release);
+                        crashed()
+                    }
+                }
             }
             Fault::Never | Fault::At(_) => write.await,
         }
@@ -1199,7 +1236,7 @@ impl GateStore for CrashGates {
         session: &'a Session,
         body: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(self.write(self.inner.put_record(session, body)))
+        Box::pin(self.write(self.inner.put_record(session, body), stored_crash))
     }
 
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
@@ -1220,7 +1257,7 @@ impl GateStore for CrashGates {
         head: Head,
         gate: &'a Encoded,
     ) -> StoreFuture<'a, Result<Head, GateError>> {
-        Box::pin(self.write(self.inner.append(session, head, gate)))
+        Box::pin(self.write(self.inner.append(session, head, gate), gate_crash))
     }
 
     fn append_templated<'a>(
@@ -1235,6 +1272,7 @@ impl GateStore for CrashGates {
             self.write(
                 self.inner
                     .append_templated(session, head, gate, templates, uploads),
+                gate_crash,
             ),
         )
     }
@@ -1276,8 +1314,18 @@ impl GateStore for CrashGates {
         digest: &'a Hash,
         body: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(self.write(self.inner.put_template(digest, body)))
+        Box::pin(self.write(self.inner.put_template(digest, body), stored_crash))
     }
+}
+
+fn stored_crash() -> Result<(), StoreError> {
+    Err(StoreError::Backend(CRASHED_WRITE.to_owned()))
+}
+
+fn gate_crash() -> Result<Head, GateError> {
+    Err(GateError::Backend(StoreError::Backend(
+        CRASHED_WRITE.to_owned(),
+    )))
 }
 
 fn sqlite(path: &Path) -> Result<nanocode_store_sqlite::Sqlite, String> {
@@ -1305,11 +1353,10 @@ fn extract(family: &nanocode::HarnessFamily) -> Option<Arc<dyn nanocode_gates::E
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-enum Outcome {
+pub(crate) enum Outcome {
     Seeded,
     Recorded,
     Done,
-    Unfinished,
     Unsupported,
 }
 
@@ -1319,27 +1366,37 @@ impl From<&Migrated> for Outcome {
             Migrated::Seeded => Self::Seeded,
             Migrated::Recorded => Self::Recorded,
             Migrated::Done => Self::Done,
-            Migrated::Unfinished(_) => Self::Unfinished,
             Migrated::Unsupported(_) => Self::Unsupported,
         }
     }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
-struct Migration {
-    sessions: Vec<(String, Outcome)>,
-    writes: u64,
+pub(crate) struct Migration {
+    pub(crate) sessions: Vec<(String, Outcome)>,
+    pub(crate) writes: u64,
 }
 
 async fn migrate(dir: &Path, old: Old, fault: Fault) -> Result<Migration, String> {
     let store = old_store(dir, old).await?;
+    migrated_into(&store, gates(dir).await?, fault, Crashes::Exit).await
+}
+
+pub(crate) async fn migrated_into(
+    store: &SessionStore,
+    inner: SharedGates,
+    fault: Fault,
+    crashes: Crashes,
+) -> Result<Migration, String> {
     let writes = Arc::new(AtomicU64::new(0));
     let gates: SharedGates = Arc::new(CrashGates {
-        inner: gates(dir).await?,
+        inner,
         fault,
+        crashes,
         writes: Arc::clone(&writes),
+        dead: AtomicBool::new(false),
     });
-    let migrated = nanocode_agent_host::migrate_sessions(&store, &gates, &extract)
+    let migrated = nanocode_agent_host::migrate_sessions(store, &gates, &extract)
         .await
         .map_err(|error| format!("migrate: {error}"))?;
     Ok(Migration {
@@ -1360,7 +1417,19 @@ async fn migrated_seen(dir: &Path, sessions: &[Observed]) -> Result<Seen, String
             nanocode::session_store(store).map_err(|error| format!("gate store: {error}"))?;
         Ok((store, Some(logs)))
     };
-    observe(&stores, dir, sessions).await
+    let seen = observe(&stores, dir, sessions).await?;
+    for observed in sessions {
+        let (written, tabled) = crate::gatetable::tabled(gates.as_ref(), &observed.id).await?;
+        if tabled > 0 {
+            return Err(format!(
+                "session {} wrote {tabled} of its {written} gates at gate record version {} while gatelog {} is the default",
+                observed.id,
+                nanocode_gatelog::formats::VERSION,
+                nanocode_gatelog::formats::writable()
+            ));
+        }
+    }
+    Ok(seen)
 }
 
 fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
@@ -1436,24 +1505,22 @@ fn say(line: &str) {
 }
 
 impl Observed {
-    fn of(plan: &Plan) -> Vec<Self> {
+    pub(crate) fn of(plan: &Plan) -> Vec<Self> {
         let mut moved = Vec::new();
         for (number, shape) in plan.sessions.iter().enumerate() {
             let last = shape.turns.len() - 1;
-            if !shape.kept() {
-                moved.push(Self {
-                    id: session_id(number),
-                    number,
-                    backend: shape.backend,
-                    code: shape.code,
-                    resend: match shape.interrupted {
-                        Some(_) => shape
-                            .resent
-                            .then(|| (interrupted_id(number), prompt_text(number, usize::MAX))),
-                        None => Some((format!("s{number}-t{last}"), prompt_text(number, last))),
-                    },
-                });
-            }
+            moved.push(Self {
+                id: session_id(number),
+                number,
+                backend: shape.backend,
+                code: shape.code,
+                resend: match shape.interrupted {
+                    Some(_) => shape
+                        .resent
+                        .then(|| (interrupted_id(number), prompt_text(number, usize::MAX))),
+                    None => Some((format!("s{number}-t{last}"), prompt_text(number, last))),
+                },
+            });
             if shape.forked {
                 moved.push(Self {
                     id: fork_id(number),
@@ -1635,17 +1702,10 @@ fn scenario(run: &mut Run, root: &Path, mutation: Option<Mutation>) -> Result<()
     child(run, root, "generate", Fault::Never, mutation)?;
     copy_dir(&old, &baseline)?;
     let sessions = Observed::of(&plan);
-    let kept: Vec<String> = (0..plan.sessions.len())
-        .filter(|&number| plan.sessions[number].kept())
-        .map(session_id)
-        .collect();
-    let mut expected: Seen = answer(
+    let expected: Seen = answer(
         child(run, root, "observe-old", Fault::Never, mutation)?,
         "seen",
     )?;
-    expected
-        .briefs
-        .retain(|(listed, _, _)| !kept.contains(listed));
     let mut faults: VecDeque<Crash> = plan.crashes.iter().copied().collect();
     let mut epochs = 0;
     let first: Migration = loop {
@@ -1668,8 +1728,7 @@ fn scenario(run: &mut Run, root: &Path, mutation: Option<Mutation>) -> Result<()
     let mut wrong = Vec::new();
     for (session, outcome) in &first.sessions {
         match outcome {
-            Outcome::Unfinished if kept.contains(session) => run.cover("migrate_interrupted_kept"),
-            Outcome::Unfinished | Outcome::Unsupported => {
+            Outcome::Unsupported => {
                 wrong.push(format!("session {session} was kept: {outcome:?}"));
             }
             Outcome::Seeded => {}
@@ -1688,9 +1747,10 @@ fn scenario(run: &mut Run, root: &Path, mutation: Option<Mutation>) -> Result<()
         child(run, root, "migrate", Fault::Never, mutation)?,
         "migrated",
     )?;
-    let settled = again.sessions.iter().all(|(session, outcome)| {
-        *outcome == Outcome::Done || (kept.contains(session) && *outcome == Outcome::Unfinished)
-    });
+    let settled = again
+        .sessions
+        .iter()
+        .all(|(_, outcome)| *outcome == Outcome::Done);
     if again.writes == 0 && settled {
         run.cover("migrate_idempotent");
     } else {
@@ -1708,11 +1768,10 @@ fn scenario(run: &mut Run, root: &Path, mutation: Option<Mutation>) -> Result<()
     } else {
         wrong.push("the migration removed the old files".to_owned());
     }
-    let mut seen: Seen = answer(
+    let seen: Seen = answer(
         child(run, root, "observe-new", Fault::Never, mutation)?,
         "seen",
     )?;
-    seen.briefs.retain(|(listed, _, _)| !kept.contains(listed));
     if seen.briefs == expected.briefs {
         run.cover("migrate_listed");
     } else {

@@ -121,7 +121,6 @@ const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 29] = [
         "warm_owner_writes_delta",
         TurnLogMutation::WarmOwnerWritesDelta,
     ),
-    ("segment_ends_ignored", TurnLogMutation::SegmentEndsIgnored),
     ("root_unpaged", TurnLogMutation::RootUnpaged),
     ("interior_unshared", TurnLogMutation::InteriorUnshared),
     ("groups_unpaged", TurnLogMutation::GroupsUnpaged),
@@ -156,6 +155,7 @@ const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 29] = [
     ),
     ("evict_omits_base_held", TurnLogMutation::EvictOmitsBaseHeld),
     ("blob_runs_skipped", TurnLogMutation::BlobRunsSkipped),
+    ("sealed_tier_kept", TurnLogMutation::SealedTierKept),
 ];
 
 const CLAUDE_MUTATIONS: [(&str, ClaudeMutation); 4] = [
@@ -2324,6 +2324,14 @@ fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>, twice: bo
         crate::threadwarm::run(&mut rng, &warm);
         if let Some(wrong) = warm.wrong.read(Clone::clone) {
             flag(&world.wrong, wrong);
+        }
+    }
+    if !twice && world.wrong.read(Option::is_none) {
+        let mut sealed = Rng::derive(seed, "thread_scope-blob-runs-warm");
+        let warm = self::world(&mut sealed, time);
+        crate::threadwarm::run_blob_runs(&mut sealed, &warm);
+        if let Some(wrong) = warm.wrong.read(Clone::clone) {
+            flag(&world.wrong, format!("with blob runs: {wrong}"));
         }
     }
     if world.wrong.read(Option::is_none) {

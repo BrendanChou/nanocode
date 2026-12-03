@@ -48,6 +48,7 @@ struct Memory {
     chunks: OrdMap<(u64, u64, u32), Stored>,
     templates: OrdMap<Hash, Arc<[u8]>>,
     records: OrdMap<String, Arc<[u8]>>,
+    snapshots: OrdMap<String, Arc<[u8]>>,
     meter: Meter,
 }
 
@@ -252,6 +253,36 @@ impl GateStore for MemoryGates {
                     .map(|(id, body)| (id.clone(), body.to_vec()))
                     .collect()
             }))
+        })
+    }
+
+    fn keeps_snapshots(&self) -> bool {
+        true
+    }
+
+    fn put_snapshot<'a>(
+        &'a self,
+        session: &'a Session,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            self.memory.update(|memory| {
+                memory
+                    .snapshots
+                    .insert(session.id().to_owned(), Arc::from(body));
+            });
+            Ok(())
+        })
+    }
+
+    fn snapshot<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        Box::pin(async move {
+            Ok(self
+                .memory
+                .read(|memory| memory.snapshots.get(session.id()).map(|body| body.to_vec())))
         })
     }
 

@@ -12,9 +12,9 @@ use nanocode::{
     durability::{OwnedState, OwnerId, OwnerToken, StateStore, StoreRecord, StoredState},
 };
 use nanocode_agent_core::{AgentHandle, SpawnOptions};
-use nanocode_backend_antigravity::AntigravityExtract;
+use nanocode_backend_antigravity::{AntigravityExtract, AntigravityFold};
 use nanocode_durability_core::{FactLogs as _, Outcome, StoreError, StoreFuture};
-use nanocode_gatelog::{AtRisk, Codec, MemoryGates, ThinkingRetention};
+use nanocode_gatelog::{AtRisk, Codec, GateStore, MemoryGates, Session, ThinkingRetention};
 use nanocode_gates::{GateConfig, GateFacts, GateStateStore, Policy, Tools as GateTools, Window};
 use nanocode_subagents::facts;
 use nanocode_sync::Atom;
@@ -600,6 +600,46 @@ async fn opened(
     Ok(child)
 }
 
+async fn refolded(memory: MemoryGates, session: &str) -> Result<Vec<u8>, String> {
+    let facts = GateFacts::new(config(Arc::new(memory)));
+    nanocode_durability_core::fold_facts::<AntigravityFold>(&*facts.log(session))
+        .await
+        .map_err(|error| format!("fold the child's gate log: {error}"))?
+        .request()
+        .map_err(|error| format!("render the child's gate log: {error}"))
+}
+
+async fn kept_matches(memory: &MemoryGates, session: &str) -> Result<(), String> {
+    let gated = Session::new(session);
+    if memory
+        .snapshot(&gated)
+        .await
+        .map_err(|error| error.to_string())?
+        .is_none()
+    {
+        return Ok(());
+    }
+    let kept = refolded(memory.copied(), session).await?;
+    let plain = memory.copied();
+    plain
+        .put_snapshot(&gated, &[])
+        .await
+        .map_err(|error| error.to_string())?;
+    let plain = refolded(plain, session).await?;
+    if kept != plain {
+        let at = first_difference(
+            &String::from_utf8_lossy(&kept),
+            &String::from_utf8_lossy(&plain),
+        );
+        return Err(format!(
+            "antigravity_children_snapshot: the child resumed from its fold snapshot renders a request that differs from the full fold's at byte {at} of {} and {}",
+            kept.len(),
+            plain.len()
+        ));
+    }
+    Ok(())
+}
+
 async fn child(
     memory: Arc<MemoryGates>,
     shared: Arc<Shared>,
@@ -608,6 +648,7 @@ async fn child(
     prompted: Option<u64>,
     reopened: bool,
 ) -> Result<(), String> {
+    let store = Arc::clone(&memory);
     let gates = Arc::new(GateFacts::new(config(memory)));
     let parent = parent(&gates, &shared, hold).await?;
     let child = opened(&gates, &shared, &parent, reopened).await?;
@@ -646,6 +687,13 @@ async fn child(
                 shared.unclosed.fetch_add(1, Ordering::AcqRel);
             }
         }
+    }
+    if !reopened {
+        child
+            .shutdown()
+            .await
+            .map_err(|error| format!("shut the child down: {error}"))?;
+        kept_matches(&store, &session).await?;
     }
     if reopened && shared.arm == Arm::Fork {
         let request = nanocode::ForkRequest::latest().session_id(session);
