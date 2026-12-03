@@ -2,6 +2,7 @@ mod compact;
 mod effects;
 mod extract;
 mod facts;
+pub mod migrate;
 mod input;
 mod open;
 mod roots;
