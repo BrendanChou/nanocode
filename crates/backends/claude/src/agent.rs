@@ -5007,7 +5007,7 @@ fn push_user_continuation(pending: &mut Vec<HistoryMessage>, text: &str) {
     }
 }
 
-fn drop_cut_thinking(pending: &mut Vec<HistoryMessage>) {
+fn drop_cut_thinking(pending: &mut history::History) {
     let mut end = pending.len();
     while end >= 2
         && pending[end - 2].role() == Role::Assistant
@@ -6765,7 +6765,7 @@ impl State {
         &self,
         request: &BackendPrompt,
         cursor: &mut Cursor,
-        pending: &mut Vec<HistoryMessage>,
+        pending: &mut history::History,
         replaying_boundary: bool,
     ) -> Result<bool> {
         let boundary = cursor.index.saturating_add(cursor.model_step_offset);
@@ -6812,7 +6812,7 @@ impl State {
         Ok(())
     }
 
-    fn read_steers(cursor: &mut Cursor, pending: &mut Vec<HistoryMessage>, steered: Steered) {
+    fn read_steers(cursor: &mut Cursor, pending: &mut history::History, steered: Steered) {
         cursor.instruction_revision = steered.revision;
         cursor.steers = cursor.steers.max(steered.through);
         pending.extend(steered.messages);
