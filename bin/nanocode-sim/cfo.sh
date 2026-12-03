@@ -1734,5 +1734,226 @@ END {
     shown++
     print "### [" substr(commit, 1, 9) "](https://github.com/nanocodexyz/nanocode/commit/" commit ") (first fuzzed " day(seen[commit]) " UTC)"
     print ""
-    if (build[commit] == "failed") print "Build failed: `" cell(build_message[commit])
-[stdout cut after its first 131072 bytes: the command printed 140226 bytes in all, stdout and stderr together, and /tmp/nanocode/01a23a6f-195e-7000-be16-b1aace3c440b/tasks/bnpm2z5w6.output holds them]
+    if (build[commit] == "failed") print "Build failed: `" cell(build_message[commit]) "`\n"
+    print "| fuzzer | seed | failure | replay | log | triage |"
+    print "|---|---|---|---|---|---|"
+    for (j = 0; j < nfail[commit]; j++) {
+      more = fl_more[commit, j] + 0 > 0 ? " (+" fl_more[commit, j] " more)" : ""
+      log_cell = fl_log[commit, j] == "" ? "" : "[log](fuzzing/logs/" fl_log[commit, j] ")"
+      print "| " fl_fuzzer[commit, j] more " | " fl_seed[commit, j] " | " cell(fl_message[commit, j]) " | `" command(fl_replay[commit, j]) "` | " log_cell " | " fl_triage[commit, j] " |"
+    }
+    print ""
+  }
+  if (shown == 0) print "None of the newest " n " commits has an unknown failure.\n"
+  newest = ""
+  for (i = 1; i <= n; i++) {
+    split(order[i], parts, "\t")
+    if (c_canaries[parts[2]] > 0) { newest = parts[2]; break }
+  }
+  print "## Canaries"
+  print ""
+  if (newest != "") {
+    print "On " substr(newest, 1, 9) ". A canary runs a mutation the simulator must catch. A canary that caught nothing means its check stopped working."
+    print ""
+    print "| canary | runs | seeds | caught seeds | catch rate | missed runs |"
+    print "|---|---|---|---|---|---|"
+    m = 0
+    for (key in kinds) {
+      split(key, parts, SUBSEP)
+      if (parts[1] != newest || kinds[key] != "canary") continue
+      rows[++m] = parts[2]
+    }
+    asort(rows)
+    for (j = 1; j <= m; j++) {
+      key = newest SUBSEP rows[j]
+      printf "| %s | %d | %d | %d | %.1f%% | %d |\n", rows[j], runs[key], seeds[key], failed[key], (seeds[key] > 0 ? 100 * failed[key] / seeds[key] : 0), bad[key]
+    }
+    print ""
+  }
+  print "## Seeds per commit"
+  print ""
+  print "| commit | first fuzzed (UTC) | build | runs | seeds | failed seeds | failing fuzzers | missed canaries |"
+  print "|---|---|---|---|---|---|---|---|"
+  for (i = 1; i <= n; i++) {
+    split(order[i], parts, "\t")
+    commit = parts[2]
+    print "| " substr(commit, 1, 9) " | " day(seen[commit]) " | " build[commit] " | " c_runs[commit] + 0 " | " c_seeds[commit] + 0 " | " c_failed[commit] + 0 " | " c_failing[commit] " | " c_missed[commit] " |"
+  }
+}'
+
+upload() {
+  local db=$root/db offset size lines consumed try name file
+  mkdir -p "$root/state" "$root/tmp"
+  if [ ! -d "$db/.git" ]; then
+    rm -rf "$db"
+    git clone -q "$db_remote" "$db" || return 1
+  fi
+  size=$(stat -c %s "$results" 2>/dev/null || echo 0)
+  offset=$(cat "$root/state/uploaded" 2>/dev/null || echo $(( size > upload_first_bytes ? size - upload_first_bytes : 0 )))
+  [ "$size" -lt "$offset" ] && offset=0
+  tail -c +$(( offset + 1 )) "$results" | head -c $(( size - offset )) >"$root/tmp/upload.raw"
+  lines=$(wc -l <"$root/tmp/upload.raw")
+  head -n "$lines" "$root/tmp/upload.raw" >"$root/tmp/upload.jsonl"
+  consumed=$(wc -c <"$root/tmp/upload.jsonl")
+  if [ "$offset" -gt 0 ] && [ "$(tail -c +"$offset" "$results" | head -c 1)" != $'\n' ]; then
+    sed -i 1d "$root/tmp/upload.jsonl"
+  fi
+  rm -f "$root/tmp/upload.raw"
+  for ((try = 0; try < upload_tries; try++)); do
+    git -C "$db" fetch -q origin 2>/dev/null
+    if git -C "$db" rev-parse -q --verify origin/data >/dev/null; then
+      git -C "$db" checkout -q -B data origin/data || return 1
+      git -C "$db" reset -q --hard origin/data || return 1
+    else
+      git -C "$db" checkout -q --orphan data 2>/dev/null
+      git -C "$db" rm -rfq . 2>/dev/null
+    fi
+    git -C "$db" clean -fdxq
+    mkdir -p "$db/fuzzing/logs"
+    touch "$db/fuzzing/data.jsonl"
+    : >"$root/tmp/keep_logs"
+    cat "$db/fuzzing/data.jsonl" "$root/tmp/upload.jsonl" | gawk -v host="$host" -v now="$(now)" \
+      -v commits_kept="$commits_kept" -v failures_kept="$failures_kept" -v keep_logs="$root/tmp/keep_logs" \
+      "$field_awk$merge_awk" >"$root/tmp/data.jsonl" || return 1
+    mv "$root/tmp/data.jsonl" "$db/fuzzing/data.jsonl"
+    while read -r name; do
+      file=$db/fuzzing/logs/$name
+      [ -f "$file" ] || [ ! -f "$logs/$name" ] || tail -c "$log_bytes_max" "$logs/$name" >"$file"
+    done <"$root/tmp/keep_logs"
+    for file in "$db"/fuzzing/logs/*; do
+      [ -f "$file" ] || continue
+      grep -qxF "$(basename "$file")" "$root/tmp/keep_logs" || rm -f "$file"
+    done
+    gawk -v now="$(now)" -v failing_shown="$failing_shown" -v message_chars="$message_chars" \
+      "$field_awk$readme_awk" "$db/fuzzing/data.jsonl" >"$db/README.md" || return 1
+    git -C "$db" add -A
+    if git -C "$db" diff --cached --quiet; then
+      echo $(( offset + consumed )) >"$root/state/uploaded"
+      return 0
+    fi
+    git -C "$db" -c user.name="cfo-$host" -c user.email="cfo-$host@users.noreply.github.com" commit -q -m "🌱 $host" || return 1
+    if git -C "$db" push -q origin data; then
+      echo $(( offset + consumed )) >"$root/state/uploaded"
+      return 0
+    fi
+  done
+  return 1
+}
+
+fails() {
+  local sha=$1 status
+  shift
+  timeout --signal=KILL "$triage_secs" taskset -c "$build_cpus" "$root/bins/$sha/nanocode-sim" "$@" >/dev/null 2>&1
+  status=$?
+  [ "$status" -ne 0 ] && [ "$status" -ne 2 ]
+}
+
+triage() {
+  local picked commit scenario seed rest started reproduced=false first_bad="" last_good="" list bad good mid args
+  mkdir -p "$root/state"
+  touch "$root/state/triaged"
+  picked=$(tail -c "$triage_window_bytes" "$results" | grep '"kind":"seed"' | grep '"known":false' |
+    awk "$field_awk"'{ print field("commit"), field("scenario"), field("seed"), field("replay") }' |
+    while read -r commit scenario seed bin rest; do
+      grep -qxF "$commit $scenario" "$root/state/triaged" || echo "$commit $scenario $seed $rest"
+    done | tail -1)
+  [ -z "$picked" ] && return 0
+  read -r commit scenario seed rest <<<"$picked"
+  echo "$commit $scenario" >>"$root/state/triaged"
+  [ -x "$root/bins/$commit/nanocode-sim" ] || return 0
+  started=$(now)
+  read -r -a args <<<"$rest"
+  if fails "$commit" "${args[@]}"; then
+    reproduced=true
+    mapfile -t list < <(git -C "$root/nanocode" rev-list --first-parent "$commit" 2>/dev/null | while read -r sha; do
+      [ -x "$root/bins/$sha/nanocode-sim" ] && echo "$sha"
+    done)
+    bad=0
+    good=${#list[@]}
+    if [ "$good" -gt 1 ] && ! fails "${list[good - 1]}" "${args[@]}"; then
+      good=$(( good - 1 ))
+      while [ $(( good - bad )) -gt 1 ]; do
+        mid=$(( (bad + good) / 2 ))
+        if fails "${list[mid]}" "${args[@]}"; then bad=$mid; else good=$mid; fi
+      done
+      last_good=${list[good]}
+    else
+      bad=$(( good - 1 ))
+    fi
+    first_bad=${list[bad]:-$commit}
+  fi
+  record "{\"time\":$started,\"commit\":\"$commit\",\"scenario\":\"$scenario\",\"kind\":\"triage\",\"seed\":$seed,\"reproduced\":$reproduced,\"first_bad\":\"$first_bad\",\"last_good\":\"$last_good\",\"wall_secs\":$(( $(now) - started )),\"replay\":\"$(json_text "$rest")\"}"
+}
+
+housekeep() {
+  local size uploaded
+  ls -t "$root/bins" 2>/dev/null | tail -n +$(( commits_kept + 1 )) | while read -r old; do
+    rm -rf "${root:?}/bins/$old"
+  done
+  find "$logs" -name '*.log' -mtime +"$log_days" -delete 2>/dev/null
+  size=$(stat -c %s "$results" 2>/dev/null || echo 0)
+  uploaded=$(cat "$root/state/uploaded" 2>/dev/null || echo 0)
+  if [ "$size" -gt "$results_bytes_max" ] && [ "$uploaded" -ge "$size" ]; then
+    mv "$results" "$results.1"
+    echo 0 >"$root/state/uploaded"
+  fi
+}
+
+summary() {
+  local since=$(( $(now) - ${1:-24} * 3600 ))
+  awk -v since="$since" "$field_awk"'
+    {
+      time = field("time") + 0
+      if (time < since) next
+      kind = field("kind")
+      scenario = field("scenario")
+      if (kind == "seed" || scenario == "build") next
+      runs[scenario]++
+      seeds[scenario] += field("count")
+      if (field("ok") != "true" && field("known") == "true") known[scenario]++
+      else if (field("ok") != "true") bad[scenario]++
+      total += field("count")
+      if (time < first || first == 0) first = time
+      if (time > last) last = time
+      commits[field("commit")] = 1
+    }
+    END {
+      span = last - first
+      if (span <= 0) span = 1
+      printf "%-36s %8s %12s %8s %8s %10s\n", "scenario", "runs", "seeds", "failed", "known", "seeds/h"
+      for (s in runs) printf "%-36s %8d %12d %8d %8d %10d\n", s, runs[s], seeds[s], bad[s], known[s], seeds[s] * 3600 / span
+      n = 0
+      for (c in commits) n++
+      printf "total %d seeds over %.2f h, %d per hour, %d commits\n", total, span / 3600, total * 3600 / span, n
+    }' "$results"
+}
+
+failures() {
+  local since=$(( $(now) - ${1:-24} * 3600 ))
+  awk -v since="$since" "$field_awk"'
+    {
+      if (field("time") + 0 < since || field("ok") == "true" || field("scenario") == "build") next
+      if (field("kind") == "pass" && field("failed") + 0 > 0) next
+      group = field("message")
+      sub(/ :: replay:.*/, "", group)
+      gsub(/[0-9]+/, "N", group)
+      if (field("known") == "true") group = "[known] " group
+      key = field("scenario") " | " group
+      count[key]++
+      if (!(key in example)) example[key] = field("commit") " " field("replay")
+    }
+    END {
+      for (key in count) printf "%6d  %s\n        %s\n", count[key], key, example[key]
+    }' "$results"
+}
+
+case ${1:-} in
+  run) run ;;
+  supervise) supervise ;;
+  install) install ;;
+  upload) upload ;;
+  triage) triage ;;
+  summary) summary "${2:-24}" ;;
+  failures) failures "${2:-24}" ;;
+  *) usage ;;
+esac
