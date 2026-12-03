@@ -12,7 +12,7 @@ use std::{
 };
 
 use nanocode::{
-    Nanocode, Origin, PromptRequest, Thinking,
+    Nanocode, Origin, PromptRequest, SessionTitle, Thinking,
     claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     durability::SessionStore,
     session_host::{Submission, Submitted, TurnLog, TurnState},
@@ -44,6 +44,7 @@ pub const COVERAGE: &[&str] = &[
     "sessions_memory_gates",
     "sessions_file_gates",
     "sessions_printed",
+    "sessions_title_survives",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +90,7 @@ const TURNS: (u64, u64) = (3, 8);
 const SEEN_TURNS: u64 = 8;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 const EPOCH_LIMIT: Duration = Duration::from_secs(600);
+const TITLE: &str = "session under test";
 
 fn session_id(index: u64) -> String {
     format!("0190f5a2-7c1e-7000-8000-{:012x}", 0x5e55_0000 + index)
@@ -562,6 +564,13 @@ async fn first_run(
         turn(&process, &agent, session, at).await?;
         turns.borrow_mut().insert(session, at + 1);
     }
+    for (&session, agent) in &agents {
+        let title = format!("{TITLE} {session}");
+        agent
+            .set_title(SessionTitle::Chosen(title))
+            .await
+            .map_err(|error| format!("set_title on session {session}: {error}"))?;
+    }
     let agent = agents
         .get(&plan.crash)
         .cloned()
@@ -586,6 +595,7 @@ fn spoken(content: &str) -> String {
 struct Restarted {
     briefs: Briefs,
     newest: Option<String>,
+    titles: BTreeMap<u64, Option<String>>,
     transcripts: BTreeMap<u64, Vec<String>>,
     printed: BTreeMap<u64, (Spoken, Spoken, Vec<String>)>,
 }
@@ -616,6 +626,7 @@ async fn restarted(
         .map(|brief| brief.session_id);
     let mut transcripts = BTreeMap::new();
     let mut printed = BTreeMap::new();
+    let mut titles = BTreeMap::new();
     for session in 0..plan.sessions {
         let stored = process
             .store
@@ -645,6 +656,11 @@ async fn restarted(
             .await
             .map_err(|error| format!("open session {session}: {error}"))?;
         drop(events);
+        let title = agent
+            .title()
+            .await
+            .map_err(|error| format!("session {session} title: {error}"))?;
+        titles.insert(session, title);
         let users = agent
             .transcript()
             .await
@@ -683,6 +699,7 @@ async fn restarted(
     Ok(Restarted {
         briefs,
         newest,
+        titles,
         transcripts,
         printed,
     })
@@ -865,6 +882,22 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     }
     if !printed_wrong(&second, &mut wrong) {
         run.cover("sessions_printed");
+    }
+    let mut titles_ok = true;
+    for session in 0..plan.sessions {
+        let expected = format!("{TITLE} {session}");
+        match second.titles.get(&session) {
+            Some(Some(title)) if title == &expected => {}
+            other => {
+                titles_ok = false;
+                wrong.push(format!(
+                    "session {session} title is {other:?}, expected Some({expected:?})"
+                ));
+            }
+        }
+    }
+    if titles_ok {
+        run.cover("sessions_title_survives");
     }
     let third = finished(
         "the second restart",
