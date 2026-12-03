@@ -2,6 +2,7 @@ use crate::{
     ClaudeError, ContentBlock, Encoded, Message, MessageDigests, MessageLayout, MessageView,
     OutputConfig, PlannedMessage, Role, Splice, ToolResultContent, WireMessage,
 };
+use memchr::memmem::Finder;
 use nanocode_durability::EncodedPayload;
 use nanocode_sync::SwapOption;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -102,20 +103,27 @@ static ESCAPED_WORDS: LazyLock<[String; WORDS.len()]> = LazyLock::new(|| {
     })
 });
 
-fn escaped_words(json: &str) -> u32 {
-    ESCAPED_WORDS
+static ESCAPED_FINDERS: LazyLock<[Finder<'static>; WORDS.len()]> =
+    LazyLock::new(|| ESCAPED_WORDS.each_ref().map(Finder::new));
+
+static FINDERS: LazyLock<[Finder<'static>; WORDS.len()]> = LazyLock::new(|| WORDS.map(Finder::new));
+
+fn found(finders: &[Finder<'static>; WORDS.len()], json: &str) -> u32 {
+    let words = finders
         .iter()
         .enumerate()
-        .filter(|(_, word)| json.contains(word.as_str()))
-        .fold(0, |words, (at, _)| words | 1 << at)
+        .filter(|(_, finder)| finder.find(json.as_bytes()).is_some())
+        .fold(0, |words, (at, _)| words | 1 << at);
+    assert!(words < 1 << WORDS.len(), "a word mask names only words");
+    words
+}
+
+fn escaped_words(json: &str) -> u32 {
+    found(&ESCAPED_FINDERS, json)
 }
 
 fn words(json: &str) -> u16 {
-    WORDS
-        .iter()
-        .enumerate()
-        .filter(|(_, word)| json.contains(*word))
-        .fold(0, |words, (at, _)| words | 1 << at)
+    u16::try_from(found(&FINDERS, json)).expect("the words fit a u16 mask")
 }
 
 #[derive(Clone)]
@@ -145,6 +153,15 @@ const RESIDENT: [&str; 9] = [
     super::COMPACT_CONTINUED,
     "\"document\"",
 ];
+
+static RESIDENT_FINDERS: LazyLock<[Finder<'static>; RESIDENT.len()]> =
+    LazyLock::new(|| RESIDENT.map(Finder::new));
+
+fn resident(json: &str) -> bool {
+    RESIDENT_FINDERS
+        .iter()
+        .any(|finder| finder.find(json.as_bytes()).is_some())
+}
 
 static UNLOADED: LazyLock<Weak<str>> = LazyLock::new(|| Arc::downgrade(&Arc::from("")));
 
@@ -859,7 +876,7 @@ impl HistoryMessage {
         let Ok(owner) = record.shared_json() else {
             return;
         };
-        if RESIDENT.iter().any(|word| owner.contains(word)) {
+        if resident(&owner) {
             return;
         }
         let precomputed = index.as_deref().cloned();
@@ -903,7 +920,7 @@ impl HistoryMessage {
         let Ok(owner) = record.shared_json() else {
             return;
         };
-        if RESIDENT.iter().any(|word| owner.contains(word)) {
+        if resident(&owner) {
             settled();
             return;
         }

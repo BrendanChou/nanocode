@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::OnceLock;
 
 use nanocode_agent_core::input::Prompt;
 use nanocode_durability_core::{
@@ -71,27 +72,93 @@ pub enum ClaudeDecision {
     },
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(untagged)]
+#[derive(Clone, Debug)]
 enum Kept {
-    Message(Message),
+    Message(Message, Memo),
     Indexed { digest: Option<Digest> },
 }
 
+#[derive(Clone, Debug, Default)]
+struct Memo {
+    units: OnceLock<u64>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct IndexedKept {
+    digest: Option<Digest>,
+}
+
+impl Serialize for Kept {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Message(message, _) => message.serialize(serializer),
+            Self::Indexed { digest } => IndexedKept { digest: *digest }.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Kept {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = <&RawValue>::deserialize(deserializer)?;
+        let json = raw.get();
+        if let Ok(message) = serde_json::from_str::<Message>(json) {
+            let memo = Memo {
+                units: OnceLock::from(units(json.as_bytes())),
+            };
+            return Ok(Self::Message(message, memo));
+        }
+        let indexed =
+            serde_json::from_str::<IndexedKept>(json).map_err(serde::de::Error::custom)?;
+        Ok(Self::Indexed {
+            digest: indexed.digest,
+        })
+    }
+}
+
 impl Kept {
+    fn of(message: Message) -> Self {
+        Self::Message(message, Memo::default())
+    }
+
     const fn message(&self) -> Option<&Message> {
         match self {
-            Self::Message(message) => Some(message),
+            Self::Message(message, _) => Some(message),
             Self::Indexed { .. } => None,
         }
     }
 
     fn digest(&self) -> Option<Digest> {
         match self {
-            Self::Message(message) => Some(message_digest(message)),
+            Self::Message(message, _) => Some(message_digest(message)),
             Self::Indexed { digest } => *digest,
         }
     }
+
+    fn units(&self) -> Option<u64> {
+        let Self::Message(message, memo) = self else {
+            return None;
+        };
+        Some(*memo.units.get_or_init(|| {
+            let mut counted = Units(0);
+            serde_json::to_writer(&mut counted, message).expect("a Claude message serializes");
+            counted.0
+        }))
+    }
+}
+
+fn units(bytes: &[u8]) -> u64 {
+    if bytes.is_ascii() {
+        return bytes.len() as u64;
+    }
+    let units = bytes
+        .iter()
+        .map(|byte| u64::from(byte & 0xC0 != 0x80) + u64::from(*byte >= 0xF0))
+        .sum::<u64>();
+    assert!(
+        units <= 2 * bytes.len() as u64,
+        "a byte is at most two UTF-16 units"
+    );
+    units
 }
 
 pub(crate) fn message_digest(message: &Message) -> Digest {
@@ -100,6 +167,19 @@ pub(crate) fn message_digest(message: &Message) -> Digest {
     assert_ne!(json.len(), 0, "a serialized message has bytes");
     assert!(json.starts_with('{'), "a serialized message is an object");
     digest
+}
+
+struct Units(u64);
+
+impl std::io::Write for Units {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += units(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 pub(crate) const PENDING_AFTER: &str = "accepted_after_model_call_index";
@@ -562,14 +642,14 @@ impl ClaudeFold {
             true => Kept::Indexed {
                 digest: Some(message_digest(&message)),
             },
-            false => Kept::Message(message),
+            false => Kept::of(message),
         }
     }
 
     fn index(&mut self) {
         self.indexed = true;
         for kept in &mut self.messages {
-            if let Kept::Message(message) = kept {
+            if let Kept::Message(message, _) = kept {
                 *kept = Kept::Indexed {
                     digest: Some(message_digest(message)),
                 };
@@ -765,11 +845,14 @@ impl ClaudeFold {
         if !self.continuing {
             return None;
         }
-        let Some(Kept::Message(Message {
-            role: Role::User,
-            content,
-            output_config: None,
-        })) = self.messages.first()
+        let Some(Kept::Message(
+            Message {
+                role: Role::User,
+                content,
+                output_config: None,
+            },
+            _,
+        )) = self.messages.first()
         else {
             return None;
         };
@@ -834,12 +917,17 @@ impl ClaudeFold {
         self.answered = None;
     }
 
-    fn estimate(&self, messages: &[&Message]) -> u64 {
+    fn estimate(&self, kept: &[Kept]) -> u64 {
         self.template.as_ref().map_or(0, |template| {
-            crate::agent::estimate_text_tokens(
-                &serde_json::json!({"system": template.request.system, "tools": template.request.tools, "messages": messages})
-                    .to_string(),
-            )
+            let messages = kept.iter().filter_map(Kept::units).collect::<Vec<_>>();
+            let mut counted = Units(units(br#"{"messages":[],"system":,"tools":}"#));
+            counted.0 += messages.iter().sum::<u64>();
+            counted.0 += messages.len().saturating_sub(1) as u64;
+            serde_json::to_writer(&mut counted, &template.request.system)
+                .expect("a fold's system prompt serializes");
+            serde_json::to_writer(&mut counted, &template.request.tools)
+                .expect("a fold's tools serialize");
+            counted.0.div_ceil(4)
         })
     }
 
@@ -859,8 +947,7 @@ impl ClaudeFold {
     }
 
     fn context_tokens(&self, kept: &[Kept]) -> u64 {
-        let messages = kept.iter().filter_map(Kept::message).collect::<Vec<_>>();
-        self.estimate(&messages)
+        self.estimate(kept)
     }
 
     pub(crate) fn queued(&self) -> impl Iterator<Item = &Message> {
@@ -1269,13 +1356,13 @@ impl ClaudeFold {
                 &summary,
                 kept.into_iter()
                     .filter_map(|kept| match kept {
-                        Kept::Message(message) => Some(message),
+                        Kept::Message(message, _) => Some(message),
                         Kept::Indexed { .. } => None,
                     })
                     .collect(),
             )
             .into_iter()
-            .map(Kept::Message)
+            .map(Kept::of)
             .collect();
             return Ok(());
         }

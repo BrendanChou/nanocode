@@ -363,6 +363,7 @@ dependencies = [
 name = "nanocode-backend-claude"
 version = "0.7.0"
 dependencies = [
+ "memchr",
  "nanocode-agent-config",
  "nanocode-agent-core",
  "nanocode-backend-claude-client",
