@@ -27,7 +27,11 @@ pub enum Mutation {
     DeferredBaseDropped,
 }
 
-pub const ALL: [Mutation; 3] = [Mutation::FenceUnchecked, Mutation::GateSplit, Mutation::DeferredBaseDropped];
+pub const ALL: [Mutation; 3] = [
+    Mutation::FenceUnchecked,
+    Mutation::GateSplit,
+    Mutation::DeferredBaseDropped,
+];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {

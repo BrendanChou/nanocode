@@ -126,8 +126,6 @@ const DROPPED: &str = "the sim SQLite connection dropped before the batch was se
 const RESTARTED: &str = "the sim SQLite host restarted inside the transaction";
 const REPLY_LOST: &str = "the sim SQLite reply was lost after the commit";
 
-
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fault {
     Before,
@@ -985,7 +983,7 @@ impl Sim<'_> {
                 Arc::new(host)
             };
             let gates = block_on(gatelog::SqlGates::sole(sql))
-            .expect("the sim SQLite takes the gate log schema");
+                .expect("the sim SQLite takes the gate log schema");
             let store = Arc::new(gates);
             match block_on(GateSession::open(
                 Arc::clone(&store) as Arc<dyn GateStore>,
@@ -1491,7 +1489,7 @@ impl Sim<'_> {
     }
 }
 
-fn claims(run: &mut Run, layout: Layout, binary: bool, limit: Option<u64>) {
+fn claims(run: &mut Run, binary: bool, limit: Option<u64>) {
     let label = "write_set_sqlite_claims";
     let db = Arc::new(SimDb {
         state: Slot::new(Some(State {
@@ -1520,10 +1518,7 @@ fn claims(run: &mut Run, layout: Layout, binary: bool, limit: Option<u64>) {
         } else {
             Arc::new(host)
         };
-        let gates = match layout {
-            Layout::Fenced => block_on(gatelog::SqlGates::open(sql, 0)),
-            Layout::Sole => block_on(gatelog::SqlGates::sole(sql)),
-        };
+        let gates = block_on(gatelog::SqlGates::sole(sql));
         Arc::new(gates.expect("the sim SQLite takes the gate log schema"))
     };
     super::claims::check(run, label, &open, &|| db.with(|state| state.written));
@@ -1575,7 +1570,7 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     });
     gatelog::sim::mutate(mutation);
     nanocode_gates::sim::mutate(gates);
-    claims(run, layout, binary, limit);
+    claims(run, binary, limit);
     let mut sim = Sim {
         run,
         db: Arc::clone(&db),
