@@ -1316,11 +1316,27 @@ impl TurnDurability for TurnLogPolicy {
             fold.checkpoint(&held)
                 .map(|checkpoint| checkpoint.payload.clone())
         };
+        let reads = self.disk.with(|rows| rows.reads);
+        let fresh = refused(ready(nanocode_turnlog::sim::open(
+            Arc::clone(&self.host),
+            scope,
+        )));
         let written = if self.read_unloaded {
-            ready(log.read(read))
+            ready(fresh.read(read))
         } else {
-            refused(ready(log.read_owner(&part, read)))
+            refused(ready(fresh.read_owner(&part, read)))
         };
+        drop(fresh);
+        self.disk.with(|rows| rows.reads = reads);
+        let held = part.clone();
+        let kept = refused(ready(log.read_owner(&part, move |fold: &Fold| {
+            fold.checkpoint(&held)
+                .map(|checkpoint| checkpoint.payload.clone())
+        })));
+        assert!(
+            kept == written,
+            "{part} reads {kept:?} in its writer after commit {seq}, but {written:?} on a fresh open"
+        );
         let expected = part_revision(revision + 1);
         assert!(
             written == expected.map(|expected| part_value(scope, expected)),

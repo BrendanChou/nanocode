@@ -2497,6 +2497,14 @@ impl Fold {
             .iter()
             .filter(|(owner, state)| {
                 matches!(state, Owner::Warm { delta, entry } if delta.is_empty() && !entry.legacy && !entry.sections.is_empty())
+                    // A state owner holding a checkpoint stays warm: every commit reads its
+                    // revision, and cooling it would reload the checkpoint on the next one.
+                    // Warm, it is always written as a full snapshot, so the
+                    // session_reads_last_section canary cools it to reach the cold delta
+                    // write that reading only the last section would lose.
+                    && (owner.contains('\n')
+                        || !self.checkpoints.contains_key(owner.as_str())
+                        || crate::sim::mutated(crate::sim::Mutation::SessionReadsLastSection))
                     && !read.contains(owner.as_str())
                     && !owner
                         .find('\n')
