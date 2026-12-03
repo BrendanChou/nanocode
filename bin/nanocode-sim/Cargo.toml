@@ -46,6 +46,7 @@ nanocode-process-contracts.workspace = true
 nanocode-sandbox = { path = "../../crates/integrations/sandbox" }
 nanocode-subagents.workspace = true
 rustls.workspace = true
+rusqlite = { version = "0.38", features = ["bundled", "limits"] }
 nanocode-sync.workspace = true
 nanocode-repo-cache.workspace = true
 nanocode-shell.workspace = true

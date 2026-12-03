@@ -2399,6 +2399,12 @@ fn main() -> ExitCode {
     if args.first().is_some_and(|flag| flag == "--machines") {
         return machines::main(&args);
     }
+    if args
+        .first()
+        .is_some_and(|flag| flag == "--write-set-native-child")
+    {
+        return writeset::native_child(&args[1..]);
+    }
     log::install();
     if let Err(error) = host::install() {
         eprintln!("could not install the simulated platform host: {error}");

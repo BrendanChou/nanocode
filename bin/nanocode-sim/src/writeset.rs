@@ -6,6 +6,8 @@ use std::{
 
 use crate::rng::{FNV_OFFSET, Rng, fnv};
 
+pub use real_native::child_main as native_child;
+
 mod current;
 mod disk;
 mod meter;
@@ -15,6 +17,7 @@ mod real_codex_children;
 mod real_core;
 mod real_deferred;
 mod real_file;
+mod real_native;
 mod real_runtime;
 pub(crate) mod real_shard;
 mod real_sql;
@@ -114,6 +117,7 @@ pub enum WriteSetMutation {
     CodexChildren(real_codex_children::Mutation),
     ClaudeChildren(real_claude_children::Mutation),
     AntigravityChildren(real_antigravity_children::Mutation),
+    Native(real_native::Mutation),
 }
 
 impl WriteSetMutation {
@@ -143,6 +147,7 @@ impl WriteSetMutation {
         all.extend(real_codex_children::ALL.map(Self::CodexChildren));
         all.extend(real_claude_children::ALL.map(Self::ClaudeChildren));
         all.extend(real_antigravity_children::ALL.map(Self::AntigravityChildren));
+        all.extend(real_native::ALL.map(Self::Native));
         all
     }
 
@@ -179,6 +184,7 @@ impl WriteSetMutation {
             Self::CodexChildren(mutation) => mutation.name(),
             Self::ClaudeChildren(mutation) => mutation.name(),
             Self::AntigravityChildren(mutation) => mutation.name(),
+            Self::Native(mutation) => mutation.name(),
         }
     }
 
@@ -209,6 +215,7 @@ impl WriteSetMutation {
             Self::CodexChildren(mutation) => mutation.target(),
             Self::ClaudeChildren(mutation) => mutation.target(),
             Self::AntigravityChildren(mutation) => mutation.target(),
+            Self::Native(mutation) => mutation.target(),
         })
     }
 
@@ -243,6 +250,7 @@ pub enum Subject {
     CodexChildren,
     ClaudeChildren,
     AntigravityChildren,
+    Native,
 }
 
 impl Subject {
@@ -295,6 +303,7 @@ impl Subject {
             Self::CodexChildren => &[real_codex_children::COVERAGE],
             Self::ClaudeChildren => &[real_claude_children::COVERAGE],
             Self::AntigravityChildren => &[real_antigravity_children::COVERAGE],
+            Self::Native => &[real_native::COVERAGE],
             Self::Sql => &[
                 meter::COVERAGE,
                 store::COVERAGE,
@@ -360,6 +369,7 @@ impl WriteSetArgs {
                     "codex_children" => Subject::CodexChildren,
                     "claude_children" => Subject::ClaudeChildren,
                     "antigravity_children" => Subject::AntigravityChildren,
+                    "native" => Subject::Native,
                     _ => return None,
                 }
             }
@@ -453,7 +463,7 @@ impl Run {
             | Subject::ClaudeChildren
             | Subject::AntigravityChildren => store::Shape::Pg,
             Subject::Shard => store::Shape::DoShard,
-            Subject::Sqlite | Subject::File => store::Shape::Do,
+            Subject::Sqlite | Subject::File | Subject::Native => store::Shape::Do,
             Subject::Model | Subject::Core => {
                 args.store.unwrap_or_else(|| store::Shape::pick(&mut rng))
             }
@@ -534,6 +544,7 @@ fn run_seed(seed: u64, args: WriteSetArgs) -> Run {
             Subject::AntigravityChildren => {
                 real_antigravity_children::drive(&mut run, &turns);
             }
+            Subject::Native => real_native::drive(&mut run, &turns),
         },
         Layout::Current => current::drive(&mut run, &turns),
     }
@@ -607,6 +618,9 @@ pub fn replay(seed: u64, args: WriteSetArgs) -> String {
     }
     if args.subject == Subject::RuntimeWorkspace {
         command.push_str(" --subject runtime_workspace");
+    }
+    if args.subject == Subject::Native {
+        command.push_str(" --subject native");
     }
     if let Some(turns) = args.scale {
         command.push_str(&format!(" --scale {turns}"));
