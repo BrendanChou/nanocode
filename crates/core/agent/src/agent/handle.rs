@@ -223,16 +223,43 @@ impl Drop for SeedClaim {
     }
 }
 
-async fn begun(
+pub(super) async fn begun(
     turns: &Arc<dyn super::backend::DurableTurns>,
     id: &str,
     prompt: &Prompt,
+    queue: bool,
+) -> Result<Option<(Arc<dyn super::backend::DurableTurns>, String)>> {
+    let admission = match queue {
+        true => turns.queue(id.to_owned(), prompt.clone()).await?,
+        false => turns.begin(id.to_owned(), prompt.clone()).await?,
+    };
+    Ok(match admission {
+        super::backend::TurnAdmission::Run => Some((Arc::clone(turns), id.to_owned())),
+        super::backend::TurnAdmission::Finished => None,
+    })
+}
+
+async fn running(
+    turns: &Arc<dyn super::backend::DurableTurns>,
+    id: &str,
+    prompt: &Prompt,
+    queue: bool,
 ) -> Result<(Arc<dyn super::backend::DurableTurns>, String)> {
-    match turns.begin(id.to_owned(), prompt.clone()).await? {
-        super::backend::TurnAdmission::Run => Ok((Arc::clone(turns), id.to_owned())),
-        super::backend::TurnAdmission::Finished => Err(NanocodeError::InvalidRequest(format!(
-            "request ID `{id}` already finished"
-        ))),
+    begun(turns, id, prompt, queue)
+        .await?
+        .ok_or_else(|| NanocodeError::InvalidRequest(format!("request ID `{id}` already finished")))
+}
+
+async fn refused(
+    durable: Option<&(Arc<dyn super::backend::DurableTurns>, String)>,
+    error: NanocodeError,
+) -> NanocodeError {
+    let (Some((turns, id)), Some(ending)) = (durable, failure(&error)) else {
+        return error;
+    };
+    match turns.end(id.clone(), ending).await {
+        Ok(()) => error,
+        Err(ended) => ended,
     }
 }
 
@@ -253,7 +280,7 @@ fn failure(error: &NanocodeError) -> Option<super::backend::TurnEnding> {
     }
 }
 
-async fn ended(
+pub(super) async fn ended(
     turns: Arc<dyn super::backend::DurableTurns>,
     id: String,
     result: super::backend::BackendFuture<Result<TurnResult>>,
@@ -900,6 +927,10 @@ impl Agent {
         self.backend.decode_durable_prompt(input)
     }
 
+    pub fn encode_durable_prompt(&self, prompt: &Prompt) -> Result<serde_json::Value> {
+        self.backend.encode_durable_prompt(prompt)
+    }
+
     pub async fn prompt(&self, request: impl Into<PromptRequest>) -> Result<Turn> {
         let PromptRequest {
             prompt,
@@ -911,13 +942,10 @@ impl Agent {
             .validate()
             .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
         validate_carried_steers(&carried_steers)?;
-        let request_id = match &self.turns {
-            Some(_) => Some(request_id.unwrap_or_else(|| nanocode_platform::uuid_v7().to_string())),
-            None => request_id,
-        };
+        let request_id = self.durable_request_id(request_id);
         let (request, key, _) = self.admit(request_id.as_deref()).await?;
         let durable = match (&self.turns, &request_id) {
-            (Some(turns), Some(id)) => Some(begun(turns, id, &prompt).await?),
+            (Some(turns), Some(id)) => Some(running(turns, id, &prompt, false).await?),
             _ => None,
         };
         let (events, event_stream) = self.events.mirrored_channel();
@@ -935,21 +963,11 @@ impl Agent {
                 events,
             })
             .await;
-        let BackendTurn { request_id, result } = match (submitted, &durable) {
-            (Ok(turn), _) => turn,
-            (Err(error), Some((turns, id))) => {
-                if let Some(ending) = failure(&error) {
-                    turns.end(id.clone(), ending).await?;
-                }
-                return Err(error);
-            }
-            (Err(error), None) => return Err(error),
+        let BackendTurn { request_id, result } = match submitted {
+            Ok(turn) => turn,
+            Err(error) => return Err(refused(durable.as_ref(), error).await),
         };
-        let result = match durable {
-            Some((turns, id)) => Box::pin(ended(turns, id, result)),
-            None => result,
-        };
-        let result = self.settle_seed(claimed, tracked(request, result));
+        let result = self.finishing(durable, claimed, request, result);
         let turn_id = self.canonical_turn_id(turn_id, request_id.as_deref());
         Ok(Turn {
             result: Self::turn_result(&turn_id, result),
@@ -961,6 +979,40 @@ impl Agent {
             request_id,
             events: event_stream,
         })
+    }
+
+    fn durable_request_id(&self, request_id: Option<String>) -> Option<String> {
+        match &self.turns {
+            Some(_) => Some(request_id.unwrap_or_else(|| nanocode_platform::uuid_v7().to_string())),
+            None => request_id,
+        }
+    }
+
+    fn finishing(
+        &self,
+        durable: Option<(Arc<dyn super::backend::DurableTurns>, String)>,
+        claimed: Option<SeedClaim>,
+        request: Option<RequestClaim>,
+        result: super::backend::BackendFuture<Result<TurnResult>>,
+    ) -> super::backend::BackendFuture<Result<TurnResult>> {
+        match durable {
+            Some((turns, id))
+                if super::backend::sim::mutated(
+                    super::backend::sim::Mutation::DroppedUnfinished,
+                ) =>
+            {
+                Box::pin(ended(
+                    turns,
+                    id,
+                    self.settle_seed(claimed, tracked(request, result)),
+                ))
+            }
+            Some((turns, id)) => self.settle_seed(
+                claimed,
+                tracked(request, Box::pin(ended(turns, id, result))),
+            ),
+            None => self.settle_seed(claimed, tracked(request, result)),
+        }
     }
 
     fn turn_result(
@@ -1001,7 +1053,23 @@ impl Agent {
                 "carried steers start a new turn: submit them with prompt, not route_prompt".into(),
             ));
         }
+        let request_id = self.durable_request_id(request_id);
         let (request, key, interrupted) = self.admit(request_id.as_deref()).await?;
+        let durable = match (&self.turns, &request_id) {
+            (Some(_), Some(_))
+                if !interrupted
+                    && super::backend::sim::mutated(
+                        super::backend::sim::Mutation::RoutedUnhooked,
+                    ) =>
+            {
+                None
+            }
+            (Some(turns), Some(id)) => Some((
+                running(turns, id, &prompt, !interrupted).await?,
+                !interrupted,
+            )),
+            _ => None,
+        };
         let (events, event_stream) = self.events.mirrored_channel();
         let turn_id = nanocode_platform::uuid_v7().to_string();
         let events = events.with_turn_id(turn_id.clone());
@@ -1024,7 +1092,15 @@ impl Agent {
         };
         match routed {
             Ok(BackendPromptRoute::Started(BackendTurn { request_id, result })) => {
-                let result = self.settle_seed(claimed, tracked(request, result));
+                if let Some(((turns, id), true)) = &durable {
+                    turns.routed(id.clone(), true).await?;
+                }
+                let result = self.finishing(
+                    durable.map(|(durable, _)| durable),
+                    claimed,
+                    request,
+                    result,
+                );
                 let turn_id = self.canonical_turn_id(turn_id, request_id.as_deref());
                 Ok(PromptRoute::Started(Turn {
                     result: Self::turn_result(&turn_id, result),
@@ -1037,8 +1113,20 @@ impl Agent {
                     events: event_stream,
                 }))
             }
-            Ok(BackendPromptRoute::Steered) => Ok(PromptRoute::Steered),
-            Err(error) => Err(error),
+            Ok(BackendPromptRoute::Steered) => {
+                if let Some(((turns, id), true)) = &durable {
+                    turns.routed(id.clone(), false).await?;
+                }
+                Ok(PromptRoute::Steered)
+            }
+            Err(error) => match durable {
+                Some(((turns, id), true)) => {
+                    turns.routed(id, false).await?;
+                    Err(error)
+                }
+                Some((durable, false)) => Err(refused(Some(&durable), error).await),
+                None => Err(error),
+            },
         }
     }
 

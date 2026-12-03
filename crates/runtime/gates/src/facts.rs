@@ -734,6 +734,7 @@ pub struct GateFactLog {
     frontier: Frontier,
     pub(crate) keys: Arc<AtomMap<String, Key>>,
     index: Option<Arc<SessionIndex>>,
+    bound: std::sync::OnceLock<Arc<dyn Extract>>,
 }
 
 impl GateFactLog {
@@ -747,7 +748,26 @@ impl GateFactLog {
             frontier: frontier(),
             keys: Arc::new(AtomMap::new()),
             index: None,
+            bound: std::sync::OnceLock::new(),
         }
+    }
+
+    fn extract(&self) -> Arc<dyn Extract> {
+        Arc::clone(self.bound.get().unwrap_or(&self.config.extract))
+    }
+
+    pub fn bind(&self, extract: &Arc<dyn Extract>) -> Result<(), GatesError> {
+        let current = self.bound.get_or_init(|| match self.task.get() {
+            Some(_) => self.extract(),
+            None => Arc::clone(extract),
+        });
+        if std::ptr::addr_eq(Arc::as_ptr(current), Arc::as_ptr(extract)) {
+            return Ok(());
+        }
+        Err(GatesError::Facts(format!(
+            "session {} already reads its gate log with another backend's extractor",
+            self.session.id()
+        )))
     }
 
     #[must_use]
@@ -804,7 +824,7 @@ impl GateFactLog {
     pub(crate) async fn apply(&self, call: Option<String>) -> Result<(), GatesError> {
         let task = self.task().await?;
         task.apply(
-            Arc::clone(&self.config.extract),
+            self.extract(),
             Arc::clone(&self.config.tools),
             Arc::clone(&self.keys),
             call,
@@ -817,7 +837,7 @@ impl GateFactLog {
         let (replay, last) = task
             .replay(
                 Arc::clone(reader),
-                Arc::clone(&self.config.extract),
+                self.extract(),
                 Arc::clone(&self.config.tools),
                 Arc::clone(&self.keys),
             )
@@ -835,7 +855,7 @@ impl GateFactLog {
         let (visited, last) = task
             .visit(
                 Arc::clone(&self.frontier),
-                Arc::clone(&self.config.extract),
+                self.extract(),
                 Arc::clone(&self.config.tools),
                 Arc::clone(&self.keys),
                 visit,
@@ -868,7 +888,7 @@ impl GateFactLog {
                 Arc::clone(reader),
                 after,
                 write,
-                Arc::clone(&self.config.extract),
+                self.extract(),
                 Arc::clone(&self.config.tools),
                 Arc::clone(&self.keys),
             )
@@ -970,6 +990,7 @@ pub struct GateFacts {
     config: Arc<GateConfig>,
     logs: AtomMap<String, Arc<GateFactLog>>,
     index: Arc<SessionIndex>,
+    pub(crate) calls: AtomMap<String, String>,
 }
 
 impl GateFacts {
@@ -983,7 +1004,16 @@ impl GateFacts {
             config: Arc::new(config),
             logs: AtomMap::new(),
             index,
+            calls: AtomMap::new(),
         }
+    }
+
+    pub(crate) fn config(&self) -> &GateConfig {
+        &self.config
+    }
+
+    pub fn bind(&self, state: &str, extract: &Arc<dyn Extract>) -> Result<(), GatesError> {
+        self.log(state).bind(extract)
     }
 
     #[must_use]

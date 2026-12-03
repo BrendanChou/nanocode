@@ -602,6 +602,12 @@ impl Tools {
         self
     }
 
+    #[must_use]
+    pub fn with_default_effect_gate(mut self, gate: Arc<dyn crate::effects::EffectGate>) -> Self {
+        self.effect_gate.get_or_insert(gate);
+        self
+    }
+
     #[cfg(not(target_family = "wasm"))]
     pub fn attach<T: AttachTarget>(self, target: T) -> T::Connector {
         target.connect_tools(self)

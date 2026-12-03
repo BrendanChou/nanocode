@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
+use nanocode_agent_core::NanocodeError;
+use nanocode_agent_core::backend::{BackendFuture, DurableTurns, TurnAdmission, TurnEnding};
 use nanocode_durability::facts::{
     Fact, FactLog, Input, InputKind, Marker, Outcome as FactOutcome, StoredFact, TurnStatus, Value,
 };
-use nanocode_agent_core::NanocodeError;
-use nanocode_agent_core::backend::{BackendFuture, DurableTurns, TurnAdmission, TurnEnding};
 use nanocode_gates::{GateFactLog, GatesError, prompt_id};
 use nanocode_sync::{Actor, Stopped};
 use nanocode_tool_host::embedded::HostFuture;
@@ -29,6 +29,8 @@ pub mod sim {
     pub enum Mutation {
         None,
         TurnsUnhooked,
+        EffectsUngated,
+        ExtractUnbound,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -325,6 +327,14 @@ impl State {
         Ok(Submitted::Accepted { record, event })
     }
 
+    fn adopted(&mut self, request_id: &str) {
+        if let Some(index) = self.position(request_id)
+            && self.turns[index].state == TurnState::Queued
+        {
+            self.turns[index].state = TurnState::Running;
+        }
+    }
+
     async fn started(&mut self, request_id: &str) -> Result<Option<Started>, StoreError> {
         let Some(index) = self.position(request_id) else {
             return Ok(None);
@@ -435,11 +445,7 @@ impl State {
         }
     }
 
-    async fn interrupted(
-        &mut self,
-        request_id: &str,
-        note: &str,
-    ) -> Result<(), StoreError> {
+    async fn interrupted(&mut self, request_id: &str, note: &str) -> Result<(), StoreError> {
         let Some(index) = self.position(request_id) else {
             return Ok(());
         };
@@ -528,6 +534,14 @@ impl GateLog {
             .run(move |state| Box::pin(async move { state.submitted(&submission).await }))
             .await
             .map_err(stopped)?
+    }
+
+    pub async fn adopt(&self, request_id: &str) -> Result<(), StoreError> {
+        let id = request_id.to_owned();
+        self.state
+            .run(move |state| Box::pin(async move { state.adopted(&id) }))
+            .await
+            .map_err(stopped)
     }
 
     pub async fn interrupted(&self, request_id: &str, note: &str) -> Result<(), StoreError> {
@@ -687,6 +701,53 @@ impl GateTurns {
     pub fn log(&self) -> &GateLog {
         &self.log
     }
+
+    pub async fn interrupted(&self) -> Result<Vec<(String, Prompt)>, StoreError> {
+        Ok(TurnLog::pending(&*self.log)
+            .await?
+            .into_iter()
+            .filter(|record| record.state == TurnState::Running)
+            .filter_map(|record| record.prompt.map(|prompt| (record.request_id, prompt)))
+            .collect())
+    }
+}
+
+async fn admitted(
+    log: &GateLog,
+    request_id: String,
+    prompt: Prompt,
+    start: bool,
+) -> nanocode_agent_core::Result<TurnAdmission> {
+    let submission = Submission {
+        request_id,
+        prompt,
+        hand: None,
+        metadata: raw(&Map::new()).map_err(turn_error)?,
+    };
+    match log.submit(&submission).await.map_err(turn_error)? {
+        Submitted::Accepted { .. } => {}
+        Submitted::Existing(record) if record.state.is_terminal() => {
+            return Ok(TurnAdmission::Finished);
+        }
+        Submitted::Existing(_) => {}
+        Submitted::Conflict(_) => {
+            return Err(NanocodeError::InvalidRequest(format!(
+                "request ID `{}` was submitted before with a different prompt",
+                submission.request_id
+            )));
+        }
+        Submitted::TooLarge { bytes, limit } => {
+            return Err(NanocodeError::InvalidRequest(format!(
+                "the prompt takes {bytes} bytes, over the session log's {limit}"
+            )));
+        }
+    }
+    if start {
+        TurnLog::start(log, &submission.request_id)
+            .await
+            .map_err(turn_error)?;
+    }
+    Ok(TurnAdmission::Run)
 }
 
 impl DurableTurns for GateTurns {
@@ -696,35 +757,33 @@ impl DurableTurns for GateTurns {
         prompt: Prompt,
     ) -> BackendFuture<nanocode_agent_core::Result<TurnAdmission>> {
         let log = Arc::clone(&self.log);
+        Box::pin(async move { admitted(&log, request_id, prompt, true).await })
+    }
+
+    fn queue(
+        &self,
+        request_id: String,
+        prompt: Prompt,
+    ) -> BackendFuture<nanocode_agent_core::Result<TurnAdmission>> {
+        let log = Arc::clone(&self.log);
+        Box::pin(async move { admitted(&log, request_id, prompt, false).await })
+    }
+
+    fn routed(
+        &self,
+        request_id: String,
+        started: bool,
+    ) -> BackendFuture<nanocode_agent_core::Result<()>> {
+        let log = Arc::clone(&self.log);
         Box::pin(async move {
-            let submission = Submission {
-                request_id,
-                prompt,
-                hand: None,
-                metadata: raw(&Map::new()).map_err(turn_error)?,
-            };
-            match log.submit(&submission).await.map_err(turn_error)? {
-                Submitted::Accepted { .. } => {}
-                Submitted::Existing(record) if record.state.is_terminal() => {
-                    return Ok(TurnAdmission::Finished);
-                }
-                Submitted::Existing(_) => {}
-                Submitted::Conflict(_) => {
-                    return Err(NanocodeError::InvalidRequest(format!(
-                        "request ID `{}` was submitted before with a different prompt",
-                        submission.request_id
-                    )));
-                }
-                Submitted::TooLarge { bytes, limit } => {
-                    return Err(NanocodeError::InvalidRequest(format!(
-                        "the prompt takes {bytes} bytes, over the session log's {limit}"
-                    )));
-                }
+            if started {
+                return log.adopt(&request_id).await.map_err(turn_error);
             }
-            TurnLog::start(&*log, &submission.request_id)
+            let fields = Map::from_iter([("steered".to_owned(), Json::Bool(true))]);
+            TurnLog::cancel(&*log, &request_id, &fields)
                 .await
-                .map_err(turn_error)?;
-            Ok(TurnAdmission::Run)
+                .map(drop)
+                .map_err(turn_error)
         })
     }
 

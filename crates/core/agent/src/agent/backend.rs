@@ -424,7 +424,35 @@ pub enum TurnEnding {
 pub trait DurableTurns: Send + Sync {
     fn begin(&self, request_id: String, prompt: Prompt) -> BackendFuture<Result<TurnAdmission>>;
 
+    fn queue(&self, request_id: String, prompt: Prompt) -> BackendFuture<Result<TurnAdmission>>;
+
+    fn routed(&self, request_id: String, started: bool) -> BackendFuture<Result<()>>;
+
     fn end(&self, request_id: String, ending: TurnEnding) -> BackendFuture<Result<()>>;
+}
+
+pub mod sim {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u8)]
+    pub enum Mutation {
+        None,
+        RoutedUnhooked,
+        ResumedUnhooked,
+        DroppedUnfinished,
+    }
+
+    static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
+
+    pub fn mutate(mutation: Mutation) {
+        MUTATION.store(mutation as u8, Ordering::SeqCst);
+    }
+
+    #[must_use]
+    pub fn mutated(mutation: Mutation) -> bool {
+        MUTATION.load(Ordering::Relaxed) == mutation as u8
+    }
 }
 
 fn unsupported<T: 'static>(capability: &'static str) -> BackendFuture<Result<T>> {
@@ -444,6 +472,11 @@ pub enum SteerReceiptStatus {
 pub trait LifecycleBackend: Send + Sync + 'static {
     fn decode_durable_prompt(&self, input: serde_json::Value) -> Result<Prompt> {
         serde_json::from_value(input)
+            .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))
+    }
+
+    fn encode_durable_prompt(&self, prompt: &Prompt) -> Result<serde_json::Value> {
+        serde_json::to_value(prompt)
             .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))
     }
 

@@ -100,6 +100,9 @@ pub trait RuntimeBackend: Send + Sync + 'static {
     }
     fn validate_model(&self, model: &str) -> Result<()>;
     fn checkpoint_format(&self) -> Option<Arc<dyn CheckpointFormat>>;
+    fn gate_extract(&self, _tools: Vec<String>) -> Option<Arc<dyn nanocode_gates::Extract>> {
+        None
+    }
     fn build(&self, request: RuntimeRequest) -> BackendFuture<AgentResult>;
 }
 

@@ -293,6 +293,11 @@ default_table='
 1 canary_steer_carry_codex_extract_unshifted canary:20 --scenario steer_carry --mutation codex_extract_unshifted
 1 canary_steer_carry_gate_dropped canary:8 --scenario steer_carry --mutation carry_gate_dropped
 1 canary_runtime_gates_unhooked canary:4 --scenario steer_carry --mutation runtime_gates_unhooked
+1 canary_runtime_effects_ungated canary:4 --scenario steer_carry --mutation runtime_effects_ungated
+1 canary_runtime_extract_unbound canary:4 --scenario steer_carry --mutation runtime_extract_unbound
+1 canary_runtime_routed_unhooked canary:4 --scenario steer_carry --mutation runtime_routed_unhooked
+1 canary_runtime_resumed_unhooked canary:4 --scenario steer_carry --mutation runtime_resumed_unhooked
+1 canary_runtime_dropped_unfinished canary:4 --scenario steer_carry --mutation runtime_dropped_unfinished
 1 canary_steer_waits_round canary:8 --scenario steer_carry --mutation steer_waits_round
 1 canary_steer_carry_pass_end_skips_steer_read canary:8 --scenario steer_carry --mutation pass_end_skips_steer_read
 1 canary_codex_sampling_steer_preempts_cell canary:8 --scenario steer_carry --mutation codex_sampling_steer_preempts_cell

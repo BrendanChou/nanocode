@@ -183,6 +183,10 @@ impl RuntimeBackend for AntigravityHarness {
         Some(Arc::new(crate::durability::AntigravityCheckpointFormat))
     }
 
+    fn gate_extract(&self, tools: Vec<String>) -> Option<Arc<dyn nanocode_gates::Extract>> {
+        Some(Arc::new(crate::AntigravityExtract::new(tools)))
+    }
+
     fn build(&self, request: RuntimeRequest) -> BackendFuture<AgentResult> {
         let harness = self.clone();
         Box::pin(async move { harness.assemble(request).await })

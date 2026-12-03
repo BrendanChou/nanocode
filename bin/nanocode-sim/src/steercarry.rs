@@ -52,6 +52,8 @@ const FIRST_REQUEST: &str = "turn-first";
 const NEXT_REQUEST: &str = "turn-next";
 const AGAIN_REQUEST: &str = "turn-again";
 const OTHER_REQUEST: &str = "turn-other";
+const ROUTED_REQUEST: &str = "turn-routed";
+const DROPPED_REQUEST: &str = "turn-dropped";
 const FACTS_TURN: &str = "NEXTTURN facts-only";
 const TURN_ID_KEY: &str = "turn_id";
 const CRASH_AFTER: Duration = Duration::from_secs(600);
@@ -99,6 +101,11 @@ pub enum CarryMutation {
     ClaudeFactsRedispatches,
     GatesSeenIgnored,
     RuntimeGatesUnhooked,
+    RuntimeEffectsUngated,
+    RuntimeExtractUnbound,
+    RuntimeRoutedUnhooked,
+    RuntimeResumedUnhooked,
+    RuntimeDroppedUnfinished,
     GatesRebuildUnbased,
     GatesCompactionBuffered,
     ClaudeFactsStaleFoldKept,
@@ -115,7 +122,7 @@ pub enum CarryMutation {
 }
 
 impl CarryMutation {
-    const ALL: [Self; 46] = [
+    const ALL: [Self; 51] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -149,6 +156,11 @@ impl CarryMutation {
         Self::ClaudeFactsRedispatches,
         Self::GatesSeenIgnored,
         Self::RuntimeGatesUnhooked,
+        Self::RuntimeEffectsUngated,
+        Self::RuntimeExtractUnbound,
+        Self::RuntimeRoutedUnhooked,
+        Self::RuntimeResumedUnhooked,
+        Self::RuntimeDroppedUnfinished,
         Self::GatesRebuildUnbased,
         Self::GatesCompactionBuffered,
         Self::ClaudeFactsStaleFoldKept,
@@ -205,6 +217,11 @@ impl CarryMutation {
             Self::ClaudeFactsRedispatches => "claude_facts_redispatches",
             Self::GatesSeenIgnored => "gates_seen_ignored",
             Self::RuntimeGatesUnhooked => "runtime_gates_unhooked",
+            Self::RuntimeEffectsUngated => "runtime_effects_ungated",
+            Self::RuntimeExtractUnbound => "runtime_extract_unbound",
+            Self::RuntimeRoutedUnhooked => "runtime_routed_unhooked",
+            Self::RuntimeResumedUnhooked => "runtime_resumed_unhooked",
+            Self::RuntimeDroppedUnfinished => "runtime_dropped_unfinished",
             Self::GatesRebuildUnbased => "gates_rebuild_unbased",
             Self::GatesCompactionBuffered => "gates_compaction_buffered",
             Self::ClaudeFactsStaleFoldKept => "claude_facts_stale_fold_kept",
@@ -273,6 +290,11 @@ impl CarryMutation {
             | Self::ClaudeFactsRedispatches
             | Self::GatesSeenIgnored
             | Self::RuntimeGatesUnhooked
+            | Self::RuntimeEffectsUngated
+            | Self::RuntimeExtractUnbound
+            | Self::RuntimeRoutedUnhooked
+            | Self::RuntimeResumedUnhooked
+            | Self::RuntimeDroppedUnfinished
             | Self::GatesRebuildUnbased
             | Self::GatesCompactionBuffered
             | Self::ClaudeFactsStaleFoldKept
@@ -301,7 +323,20 @@ impl CarryMutation {
     const fn runtime_gates(self) -> nanocode_agent::gate_log_sim::Mutation {
         match self {
             Self::RuntimeGatesUnhooked => nanocode_agent::gate_log_sim::Mutation::TurnsUnhooked,
+            Self::RuntimeEffectsUngated => nanocode_agent::gate_log_sim::Mutation::EffectsUngated,
+            Self::RuntimeExtractUnbound => nanocode_agent::gate_log_sim::Mutation::ExtractUnbound,
             _ => nanocode_agent::gate_log_sim::Mutation::None,
+        }
+    }
+
+    const fn agent_turns(self) -> nanocode_agent::backend::sim::Mutation {
+        match self {
+            Self::RuntimeRoutedUnhooked => nanocode_agent::backend::sim::Mutation::RoutedUnhooked,
+            Self::RuntimeResumedUnhooked => nanocode_agent::backend::sim::Mutation::ResumedUnhooked,
+            Self::RuntimeDroppedUnfinished => {
+                nanocode_agent::backend::sim::Mutation::DroppedUnfinished
+            }
+            _ => nanocode_agent::backend::sim::Mutation::None,
         }
     }
 
@@ -509,6 +544,7 @@ struct Wire {
     calls: AtomicU64,
     long: AtomicBool,
     image: AtomicBool,
+    unkeyed: AtomicU64,
 }
 
 impl Wire {
@@ -539,8 +575,11 @@ impl nanocode::FunctionHandler for Hold {
         &'a self,
         _name: &'a str,
         _input: Value,
-        _context: nanocode::tools::ToolContext<'a>,
+        context: nanocode::tools::ToolContext<'a>,
     ) -> nanocode::HostFuture<'a, Result<Value, String>> {
+        if context.effect_key().is_none() {
+            self.0.unkeyed.fetch_add(1, Ordering::AcqRel);
+        }
         Box::pin(async move {
             self.0.entered.store(true, Ordering::Release);
             while !self.0.released.load(Ordering::Acquire) {
@@ -894,11 +933,7 @@ fn already_finished(error: &nanocode::NanocodeError) -> bool {
     matches!(error, nanocode::NanocodeError::InvalidRequest(detail) if detail.ends_with("already finished"))
 }
 
-async fn first_turn(
-    agent: &nanocode::Agent,
-    wire: &Wire,
-    first: First,
-) -> Result<(), String> {
+async fn first_turn(agent: &nanocode::Agent, wire: &Wire, first: First) -> Result<(), String> {
     wire.plan(match first {
         First::Read => &[true, false],
         First::Unread | First::Rejected => &[true],
@@ -979,6 +1014,91 @@ async fn settled_gated(facts: &Arc<nanocode_gates::GateFacts>, what: &str) -> Re
     Err(format!(
         "{what} ended with intents {open:?} and no result for them"
     ))
+}
+
+async fn closed(
+    facts: &Arc<nanocode_gates::GateFacts>,
+    request_id: &str,
+) -> Result<(usize, usize), String> {
+    let store = nanocode_gates::GateStateStore::new(Arc::clone(facts));
+    let logs = nanocode_durability_core::StateStore::facts(&store)
+        .ok_or("a gate log store serves no fact logs")?;
+    let replay = logs
+        .scoped(SESSION, true)
+        .replay()
+        .await
+        .map_err(|error| format!("gate log facts unreadable: {error}"))?;
+    let prompts = replay
+        .facts
+        .iter()
+        .filter(|(_, fact)| {
+            matches!(fact, nanocode_durability_core::Fact::Input(input)
+                if input.turn == request_id
+                    && input.kind == nanocode_durability_core::InputKind::Prompt)
+        })
+        .count();
+    let finished = replay
+        .facts
+        .iter()
+        .filter(|(_, fact)| {
+            matches!(fact, nanocode_durability_core::Fact::Marker(
+                nanocode_durability_core::Marker::Status {
+                    turn,
+                    status: nanocode_durability_core::TurnStatus::Finished { .. },
+                }) if turn == request_id)
+        })
+        .count();
+    Ok((prompts, finished))
+}
+
+async fn lifecycle(case: &Case, wire: &Arc<Wire>, media: &Media) -> Result<(), String> {
+    let (store, _, gated) = media.open(case.store).await?;
+    let facts = gated.ok_or("a gated store opened without its gate facts")?;
+    let runtime = runtime(
+        case.backend,
+        wire,
+        store,
+        None,
+        false,
+        false,
+        None,
+        Some(Arc::clone(&facts)),
+    )?;
+    let agent = open(&runtime, case.backend, true, false, None).await?;
+    wire.plan(&[false]);
+    match agent
+        .route_prompt_request(PromptRequest::new("OTHERTURN routed").request_id(ROUTED_REQUEST))
+        .await
+        .map_err(|error| format!("route: {error}"))?
+    {
+        nanocode::PromptRoute::Started(turn) => {
+            turn.result()
+                .await
+                .map_err(|error| format!("routed turn: {error}"))?;
+        }
+        nanocode::PromptRoute::Steered => {
+            return Err("a prompt routed to an idle session was steered".to_owned());
+        }
+    }
+    wire.plan(&[false]);
+    let dropped = agent
+        .prompt(PromptRequest::new("OTHERTURN dropped").request_id(DROPPED_REQUEST))
+        .await
+        .map_err(|error| format!("dropped turn: {error}"))?;
+    drop(dropped);
+    agent.requests_settled().await;
+    drop(agent);
+    drop(runtime.shutdown().await);
+    for (request_id, expected) in [(ROUTED_REQUEST, (0, 1)), (DROPPED_REQUEST, (1, 1))] {
+        let held = closed(&facts, request_id).await?;
+        if held != expected {
+            return Err(format!(
+                "the runtime-driven gate log holds {request_id}'s prompt {} times and its finish {} times, not {} and {}",
+                held.0, held.1, expected.0, expected.1
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn turns_closed(facts: &Arc<nanocode_gates::GateFacts>) -> Result<(), String> {
@@ -1062,6 +1182,11 @@ async fn carry_turn(
         | CarryMutation::ClaudeFactsRedispatches
         | CarryMutation::GatesSeenIgnored
         | CarryMutation::RuntimeGatesUnhooked
+        | CarryMutation::RuntimeEffectsUngated
+        | CarryMutation::RuntimeExtractUnbound
+        | CarryMutation::RuntimeRoutedUnhooked
+        | CarryMutation::RuntimeResumedUnhooked
+        | CarryMutation::RuntimeDroppedUnfinished
         | CarryMutation::GatesRebuildUnbased
         | CarryMutation::GatesCompactionBuffered
         | CarryMutation::ClaudeFactsStaleFoldKept
@@ -1355,6 +1480,29 @@ struct Media {
 }
 
 impl Media {
+    fn extract(&self) -> Arc<dyn nanocode_gates::Extract> {
+        let tools = vec!["exec".to_owned(), "wait".to_owned(), TOOL.to_owned()];
+        match self.backend {
+            Backend::Claude => Arc::new(nanocode::claude::durability::ClaudeExtract::new(tools)),
+            Backend::Codex => Arc::new(nanocode_backend_codex::durability::CodexExtract::new(
+                false, tools,
+            )),
+            Backend::Gemini => {
+                Arc::new(nanocode_backend_antigravity::AntigravityExtract::new(tools))
+            }
+        }
+    }
+
+    async fn checked(&self, store: Store) -> Result<Opened, String> {
+        let opened = self.open(store).await?;
+        if let Some(facts) = &opened.2 {
+            facts
+                .bind(SESSION, &self.extract())
+                .map_err(|error| format!("bind the session's extractor: {error}"))?;
+        }
+        Ok(opened)
+    }
+
     async fn open(&self, store: Store) -> Result<Opened, String> {
         match store {
             Store::FactsGated => {
@@ -1366,24 +1514,7 @@ impl Media {
                         seen: nanocode_gates::Window::Turns(GATED_TURNS.len() as u64),
                         thinking: nanocode_gatelog::ThinkingRetention::Session,
                     },
-                    extract: match self.backend {
-                        Backend::Claude => {
-                            Arc::new(nanocode::claude::durability::ClaudeExtract::new(vec![
-                                TOOL.to_owned(),
-                            ]))
-                        }
-                        Backend::Codex => {
-                            Arc::new(nanocode_backend_codex::durability::CodexExtract::new(
-                                false,
-                                vec![TOOL.to_owned()],
-                            ))
-                        }
-                        Backend::Gemini => {
-                            Arc::new(nanocode_backend_antigravity::AntigravityExtract::new(vec![
-                                TOOL.to_owned(),
-                            ]))
-                        }
-                    },
+                    extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new())),
                     tools: Arc::new(HoldEffects),
                     workspace: None,
                 }));
@@ -1468,12 +1599,6 @@ async fn epoch_work(
     let gate = parts
         .as_ref()
         .map(|parts| Arc::clone(&parts.gate))
-        .or_else(|| {
-            gated.as_ref().map(|facts| {
-                Arc::new(nanocode_gates::GateEffects::new(facts.log(SESSION)))
-                    as Arc<dyn nanocode::turnlog::EffectGate>
-            })
-        })
         .filter(|_| mutation != CarryMutation::GateDropped);
     let runtime = runtime(
         case.backend,
@@ -1574,43 +1699,45 @@ async fn epoch_work(
     }
     if case.store == Store::PrunedKv {
         plain_turn(&agent, wire).await?;
-        if let Err(error) = carry_turn(
-            &agent,
-            wire,
-            mutation,
-            NEXT_REQUEST,
-            (false, false, false),
-        )
-        .await
+        if let Err(error) =
+            carry_turn(&agent, wire, mutation, NEXT_REQUEST, (false, false, false)).await
         {
             seen.refused.set(Some(error));
         }
         seen.stage.set(Stage::Done);
         return Ok(());
     }
+    if let Some(facts) = gated
+        .as_ref()
+        .filter(|_| *seen.stage.get() == Stage::Carrying)
+        && agent
+            .interrupted_requests()
+            .iter()
+            .any(|id| id == NEXT_REQUEST)
+    {
+        wire.plan(&[false]);
+        wire.hang.store(false, Ordering::Release);
+        agent
+            .resume_interrupted_turns()
+            .await
+            .map_err(|error| format!("resume the interrupted turn: {error}"))?;
+        agent.requests_settled().await;
+        let (prompts, finished) = closed(facts, NEXT_REQUEST).await?;
+        if finished != 1 {
+            return Err(format!(
+                "the runtime resumed {NEXT_REQUEST} with its prompt held {prompts} times and finished it {finished} times, not once"
+            ));
+        }
+    }
     if *seen.stage.get() != Stage::Again {
         let before = matches!(*seen.stage.get(), Stage::BetweenTurns | Stage::Compacted);
         let hang = case.crash == Crash::WhileCarrying && before;
         let hold = case.crash == Crash::WhileHolding && before;
         seen.stage.set(Stage::Carrying);
-        carry_turn(
-            &agent,
-            wire,
-            mutation,
-            NEXT_REQUEST,
-            (hang, hold, facts),
-        )
-        .await?;
+        carry_turn(&agent, wire, mutation, NEXT_REQUEST, (hang, hold, facts)).await?;
         seen.stage.set(Stage::Again);
     }
-    carry_turn(
-        &agent,
-        wire,
-        mutation,
-        AGAIN_REQUEST,
-        (false, false, facts),
-    )
-    .await?;
+    carry_turn(&agent, wire, mutation, AGAIN_REQUEST, (false, false, facts)).await?;
     seen.stage.set(Stage::Done);
     Ok(())
 }
@@ -1705,13 +1832,20 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
     if !run.wrong.is_empty() {
         return (run, calls);
     }
+    let unkeyed = wire.unkeyed.load(Ordering::Acquire);
+    if case.store == Store::FactsGated && unkeyed > 0 {
+        run.wrong.push(format!(
+            "the held tool ran {unkeyed} times without the gate log's effect key"
+        ));
+        return (run, calls);
+    }
     if (case.store == Store::Log || case.store.facts_only())
         && case.store != Store::FactsGated
         && case.backend == Backend::Codex
     {
         let bodies = wire.bodies.get();
         let checked = epoch(seed, &clock, &format!("{label} facts"), async {
-            let (_, parts, _) = media.open(case.store).await?;
+            let (_, parts, _) = media.checked(case.store).await?;
             let parts = parts.ok_or("a log store opened without its turn log")?;
             let checked = crate::codexfacts::check(
                 &parts.log,
@@ -1758,10 +1892,19 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
     }
     if case.store == Store::FactsGated {
         let checked = epoch(seed, &clock, &format!("{label} gated turns"), async {
-            let (_, _, gated) = media.open(case.store).await?;
+            let (_, _, gated) = media.checked(case.store).await?;
             let facts = gated.ok_or("a gated store opened without its gate facts")?;
             turns_closed(&facts).await
         });
+        let checked = match checked {
+            (Ended::Finished, Some(Ok(()))) => epoch(
+                seed,
+                &clock,
+                &format!("{label} gated lifecycle"),
+                lifecycle(case, &wire, &media),
+            ),
+            other => other,
+        };
         match checked {
             (Ended::Finished, Some(Ok(()))) => {}
             (Ended::Finished, Some(Err(error))) => {
@@ -1769,15 +1912,16 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
                 return (run, calls);
             }
             (ended, _) => {
-                run.wrong
-                    .push(format!("the gated turn check ended {ended:?} without a result"));
+                run.wrong.push(format!(
+                    "the gated turn check ended {ended:?} without a result"
+                ));
                 return (run, calls);
             }
         }
     }
     if case.store.facts_only() && case.backend == Backend::Gemini {
         let checked = epoch(seed, &clock, &format!("{label} gemini facts"), async {
-            let (_, parts, gated) = media.open(case.store).await?;
+            let (_, parts, gated) = media.checked(case.store).await?;
             if let Some(facts) = gated {
                 return settled_gated(&facts, "a gated Antigravity session").await;
             }
@@ -1802,7 +1946,7 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
             || case.store == Store::FactsGated)
     {
         let held = epoch(seed, &clock, &format!("{label} steers"), async {
-            let (_, parts, gated) = media.open(case.store).await?;
+            let (_, parts, gated) = media.checked(case.store).await?;
             if let Some(facts) = gated {
                 let held = nanocode_durability_core::FactLog::holds(
                     &*facts.log(SESSION),
@@ -2069,6 +2213,7 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
     nanocode::session_host::inbox_sim::mutate(mutation.inbox());
     nanocode_gates::sim::mutate(mutation.gates());
     nanocode_agent::gate_log_sim::mutate(mutation.runtime_gates());
+    nanocode_agent::backend::sim::mutate(mutation.agent_turns());
     let mut stats = CarryStats {
         seeds: 1,
         ..CarryStats::default()

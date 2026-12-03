@@ -10,9 +10,23 @@ pub(super) fn resume_turn<'a>(
         let prompt = this.backend.decode_durable_prompt(input)?;
         let claim = this.claim_request(&id).await;
         let key = claim.admitted.key;
+        let durable = match &this.turns {
+            Some(_)
+                if super::super::backend::sim::mutated(
+                    super::super::backend::sim::Mutation::ResumedUnhooked,
+                ) =>
+            {
+                None
+            }
+            Some(turns) => match super::begun(turns, &id, &prompt, false).await? {
+                Some(durable) => Some(durable),
+                None => return Ok(()),
+            },
+            None => None,
+        };
         let (events, _turn_events) = this.events.mirrored_channel();
         let events = events.with_turn_id(id.clone());
-        let turn = this
+        let submitted = this
             .backend
             .submit(BackendPrompt {
                 key,
@@ -22,8 +36,12 @@ pub(super) fn resume_turn<'a>(
                 cancel_on_admission: false,
                 events,
             })
-            .await?;
-        drop(tracked(Some(claim), turn.result));
+            .await;
+        let turn = match submitted {
+            Ok(turn) => turn,
+            Err(error) => return Err(super::refused(durable.as_ref(), error).await),
+        };
+        drop(this.finishing(durable, None, Some(claim), turn.result));
         Ok(())
     })
 }

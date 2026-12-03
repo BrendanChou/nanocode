@@ -316,6 +316,9 @@ impl LifecycleBackend for Owned {
     fn decode_durable_prompt(&self, input: serde_json::Value) -> Result<Prompt> {
         self.0.backend().decode_durable_prompt(input)
     }
+    fn encode_durable_prompt(&self, prompt: &Prompt) -> Result<serde_json::Value> {
+        self.0.backend().encode_durable_prompt(prompt)
+    }
     fn harness_family(&self) -> crate::HarnessFamily {
         self.0.backend().harness_family()
     }

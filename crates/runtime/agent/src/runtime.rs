@@ -112,12 +112,30 @@ struct Assembly {
     gates: Option<Arc<nanocode_gates::GateFacts>>,
 }
 
+const CODE_MODE_TOOLS: [&str; 2] = ["exec", "wait"];
+
 struct Gated {
     facts: Arc<nanocode_gates::GateFacts>,
     turns: nanocode_sync::AtomMap<String, crate::GateTurns>,
+    extracts: Vec<(HarnessFamily, Arc<dyn nanocode_gates::Extract>)>,
 }
 
 impl Gated {
+    fn bind(&self, session_id: &str, family: &HarnessFamily) -> Result<()> {
+        if crate::gate_log::sim::mutated(crate::gate_log::sim::Mutation::ExtractUnbound) {
+            return Ok(());
+        }
+        let Some((_, extract)) = self.extracts.iter().find(|(known, _)| known == family) else {
+            return Ok(());
+        };
+        self.facts
+            .bind(session_id, extract)
+            .map_err(|error| NanocodeError::Backend {
+                backend: "gate log",
+                source: Arc::new(error),
+            })
+    }
+
     async fn turns(&self, session_id: &str) -> Result<crate::GateTurns> {
         if let Some(turns) = self.turns.get(session_id) {
             return Ok(turns);
@@ -184,9 +202,8 @@ impl<B, D: RuntimeDefaults> RuntimeBuilder<B, D> {
     #[must_use]
     pub fn gates(mut self, facts: Arc<nanocode_gates::GateFacts>) -> Self {
         let store = nanocode_gates::GateStateStore::new(Arc::clone(&facts));
-        self.data.durability = Some(
-            crate::durability::IntoSessionStore::into_session_store(store).map_err(Arc::new),
-        );
+        self.data.durability =
+            Some(crate::durability::IntoSessionStore::into_session_store(store).map_err(Arc::new));
         self.gate_turns(facts)
     }
 
@@ -502,6 +519,47 @@ fn assemble(
     };
     let subagent_updates: UpdateSlot = Arc::new(SwapOption::from(subagent_updates.map(Arc::new)));
     let mut recipes: Vec<(HarnessFamily, Recipe)> = Vec::new();
+    let gated = match data.gates {
+        Some(facts) => {
+            let names: Vec<String> = CODE_MODE_TOOLS
+                .iter()
+                .map(|name| (*name).to_owned())
+                .chain(match &data.settings.tools {
+                    Some(AgentTools::Shared(tools)) => tools
+                        .registered_tools()
+                        .map(|tool| tool.definition().name().to_owned())
+                        .collect(),
+                    Some(AgentTools::PerAgent(_)) | None => Vec::new(),
+                })
+                .collect();
+            let mut extracts = Vec::new();
+            for backend in &data.backends {
+                let family: HarnessFamily = backend.id().as_str().parse().map_err(|error| {
+                    NanocodeError::InvalidRequest(format!("invalid backend identity: {error}"))
+                })?;
+                if let Some(extract) = backend.gate_extract(names.clone()) {
+                    extracts.push((family, extract));
+                }
+            }
+            Some(Arc::new(Gated {
+                facts,
+                turns: nanocode_sync::AtomMap::new(),
+                extracts,
+            }))
+        }
+        None => None,
+    };
+    let recipe_services: Arc<dyn HostServices> = match &gated {
+        Some(gated)
+            if !crate::gate_log::sim::mutated(crate::gate_log::sim::Mutation::EffectsUngated) =>
+        {
+            Arc::new(GatedServices {
+                inner: services.clone(),
+                gated: Arc::clone(gated),
+            })
+        }
+        _ => services.clone(),
+    };
 
     for backend in data.backends {
         let family = backend.id().as_str().parse().map_err(|error| {
@@ -513,18 +571,12 @@ fn assemble(
                 backend,
                 &data.settings,
                 &workspace,
-                services.clone(),
+                recipe_services.clone(),
                 subagents.as_ref().map(|delegates| delegates.tools()),
             ),
         ));
     }
 
-    let gated = data.gates.map(|facts| {
-        Arc::new(Gated {
-            facts,
-            turns: nanocode_sync::AtomMap::new(),
-        })
-    });
     if let Some(store) = &durability {
         for (family, recipe) in &mut recipes {
             if ephemeral.iter().any(|id| id.as_str() == family.as_str()) {
@@ -1005,6 +1057,9 @@ fn persistent_recipe(
                 .durable_state
                 .as_ref()
                 .map(crate::durability::DurableSession::downgrade);
+            if let (Some(gated), Some(state)) = (&gated, &spec.durable_state) {
+                gated.bind(state.state_id(), &spec.model.family())?;
+            }
             let gated_session = spec
                 .durable_state
                 .as_ref()
@@ -1020,7 +1075,19 @@ fn persistent_recipe(
             });
             let agent = match (&gated, gated_session) {
                 (Some(gated), Some(session_id)) => {
-                    agent.with_durable_turns(Arc::new(gated.turns(&session_id).await?))
+                    let turns = gated.turns(&session_id).await?;
+                    let pending =
+                        turns
+                            .interrupted()
+                            .await
+                            .map_err(|error| NanocodeError::Backend {
+                                backend: "gate log",
+                                source: Arc::new(error),
+                            })?;
+                    for (request_id, prompt) in pending {
+                        interrupted.push((request_id, agent.encode_durable_prompt(&prompt)?));
+                    }
+                    agent.with_durable_turns(Arc::new(turns))
                 }
                 _ => agent,
             };
@@ -1352,12 +1419,15 @@ impl AgentRuntime {
             Some(_) => self.construct(spec).await?,
             None => self.inner.recipe(spec.model.family())?(spec).await?,
         };
-        let agent = agent.with_interrupted_turns(
-            pending
-                .iter()
-                .map(|turn| (turn.id.clone(), turn.input.clone()))
-                .collect(),
-        );
+        let agent = match pending.is_empty() {
+            true => agent,
+            false => agent.with_interrupted_turns(
+                pending
+                    .iter()
+                    .map(|turn| (turn.id.clone(), turn.input.clone()))
+                    .collect(),
+            ),
+        };
         match inherited {
             Some(transcript) => Ok((agent.with_transcript(transcript)?, events)),
             None => Ok((agent, events)),
@@ -2075,6 +2145,90 @@ impl std::fmt::Display for ShutdownError {
 }
 
 impl std::error::Error for ShutdownError {}
+
+struct GatedServices {
+    inner: Arc<dyn HostServices>,
+    gated: Arc<Gated>,
+}
+
+impl HostServices for GatedServices {
+    fn activate(&self) {
+        self.inner.activate();
+    }
+
+    fn shared_tools(
+        &self,
+        remote: bool,
+    ) -> BackendFuture<Result<Vec<Arc<dyn nanocode_tool_contracts::Tool>>>> {
+        self.inner.shared_tools(remote)
+    }
+
+    fn direct_code_tools(&self) -> Arc<[String]> {
+        self.inner.direct_code_tools()
+    }
+
+    fn prepare_tools(
+        &self,
+        handle: &AgentHandle,
+        tools: nanocode_tool_host::Tools,
+        store: Option<crate::durability::SharedStore>,
+    ) -> std::result::Result<nanocode_tool_host::Tools, nanocode_tool_host::ToolsBuildError> {
+        let tools = self.inner.prepare_tools(handle, tools, store)?;
+        let gate =
+            Arc::clone(&self.gated.facts) as Arc<dyn nanocode_tool_host::effects::EffectGate>;
+        Ok(tools.with_default_effect_gate(gate))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn process_executors(&self) -> Arc<dyn nanocode_process_contracts::ProcessExecutors> {
+        self.inner.process_executors()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn runner_routing(&self) -> Option<nanocode_tool_host::attachment::RunnerRouting> {
+        self.inner.runner_routing()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn process_routes(
+        &self,
+        store: crate::durability::SharedStore,
+    ) -> Arc<dyn nanocode_tool_host::attachment::ProcessRouteStore> {
+        self.inner.process_routes(store)
+    }
+
+    fn register<'a>(
+        &'a self,
+        agent: &'a Agent,
+        initial: bool,
+    ) -> nanocode_tool_host::embedded::HostFuture<'a, Result<()>> {
+        self.inner.register(agent, initial)
+    }
+
+    fn unregister(&self, session_id: &str) {
+        self.inner.unregister(session_id);
+    }
+
+    fn initial_notice(&self, session_id: &str, parent_session_id: Option<&str>) -> Option<String> {
+        self.inner.initial_notice(session_id, parent_session_id)
+    }
+
+    fn initial_notice_committed(&self, agent: &Agent, text: String) {
+        self.inner.initial_notice_committed(agent, text);
+    }
+
+    fn unavailable(&self) -> Option<String> {
+        self.inner.unavailable()
+    }
+
+    fn close(&self) {
+        self.inner.close();
+    }
+
+    fn shutdown(&self) -> BackendFuture<Result<()>> {
+        self.inner.shutdown()
+    }
+}
 
 fn host_recipe(recipe: Recipe, runners: Arc<dyn HostServices>) -> Recipe {
     Arc::new(move |spec| {

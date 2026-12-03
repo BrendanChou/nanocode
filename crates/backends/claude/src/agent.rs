@@ -6910,6 +6910,10 @@ impl LifecycleBackend for Driver {
         .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))
     }
 
+    fn encode_durable_prompt(&self, prompt: &Prompt) -> Result<Value> {
+        Ok(serde_json::json!({ "prompt": prompt }))
+    }
+
     fn harness_family(&self) -> HarnessFamily {
         HarnessFamily::Claude
     }

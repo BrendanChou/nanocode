@@ -164,6 +164,9 @@ impl RuntimeBackend for ClaudeHarness {
     fn checkpoint_format(&self) -> Option<Arc<dyn nanocode_durability::CheckpointFormat>> {
         Some(Arc::new(crate::durability::ClaudeCheckpointFormat))
     }
+    fn gate_extract(&self, tools: Vec<String>) -> Option<Arc<dyn nanocode_gates::Extract>> {
+        Some(Arc::new(crate::durability::ClaudeExtract::new(tools)))
+    }
     fn build(&self, request: RuntimeRequest) -> BackendFuture<AgentResult> {
         let RuntimeRequest {
             request: spec,

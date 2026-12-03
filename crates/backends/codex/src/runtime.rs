@@ -148,6 +148,12 @@ impl RuntimeBackend for CodexHarness {
     fn checkpoint_format(&self) -> Option<Arc<dyn nanocode_durability::CheckpointFormat>> {
         Some(Arc::new(crate::durability::CodexCheckpointFormat))
     }
+    fn gate_extract(&self, tools: Vec<String>) -> Option<Arc<dyn nanocode_gates::Extract>> {
+        Some(Arc::new(crate::durability::CodexExtract::new(
+            self.client.stores_responses(),
+            tools,
+        )))
+    }
     fn build(&self, request: RuntimeRequest) -> BackendFuture<AgentResult> {
         let RuntimeRequest {
             request: spec,

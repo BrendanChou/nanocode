@@ -27,6 +27,12 @@ pub struct OpenAi<F = StandardServiceFactory> {
     factory: F,
 }
 
+impl<F> OpenAi<F> {
+    pub(crate) const fn stores_responses(&self) -> bool {
+        self.config.store_responses
+    }
+}
+
 impl OpenAi<StandardServiceFactory> {
     pub fn new(auth: impl Into<OpenAiAuth>) -> Result<Self, OpenAiError> {
         Self::builder(auth).build()
