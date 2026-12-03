@@ -705,7 +705,6 @@ impl<F: Folder> GateFiles<F> {
         self.meter.syncs += 1;
         self.folder
             .replace(&next, &file_name(key, RECORD))
-            .and_then(|()| self.folder.sync())
             .map_err(|error| failed("replace the session record", &error))?;
         self.meter.folder_syncs += 1;
         Ok(())
