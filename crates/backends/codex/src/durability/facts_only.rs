@@ -184,8 +184,9 @@ async fn opened(state: &DurableSession, log: Arc<dyn FactLog>) -> AgentResult<Fa
 pub(crate) async fn open_child(
     store: SharedStore,
     child: String,
+    record: Option<nanocode_durability::SessionRecord>,
 ) -> AgentResult<(FactsOpened, ChildJournal)> {
-    let state = DurableSession::open_shared(store, child, None)
+    let state = DurableSession::open_shared_described(store, child, None, record)
         .await
         .map_err(agent_error)?;
     let log = state

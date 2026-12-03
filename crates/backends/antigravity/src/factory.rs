@@ -103,7 +103,15 @@ impl AntigravityFactory {
         if in_memory {
             return Ok(None);
         }
-        DurableSession::open_shared(store.clone(), child.session.clone(), None)
+        let record = (!mutated(Mutation::FactsChildUnrecorded)).then(|| {
+            SessionRecord::root(
+                child.session.clone(),
+                child.model.clone(),
+                Some(self.recipe.workspace.to_path_buf()),
+            )
+            .with_lineage(child.lineage.clone())
+        });
+        DurableSession::open_shared_described(store.clone(), child.session.clone(), None, record)
             .await
             .map(Some)
             .map_err(agent_error)

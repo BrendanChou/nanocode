@@ -159,6 +159,26 @@ impl BranchSpawner {
         )
     }
 
+    fn facts_record(
+        &self,
+        session_id: &SessionId,
+        workspace: Option<&str>,
+    ) -> Option<nanocode_durability::SessionRecord> {
+        if crate::sim::mutated(crate::sim::Mutation::FactsChildUnrecorded) {
+            return None;
+        }
+        Some(
+            nanocode_durability::SessionRecord::root(
+                session_id.to_string(),
+                crate::ModelSelection::Codex(self.config.model),
+                workspace
+                    .filter(|workspace| !workspace.is_empty())
+                    .map(std::path::PathBuf::from),
+            )
+            .with_lineage(self.lineage.clone()),
+        )
+    }
+
     pub(super) async fn spawn_facts_fork(
         mut self,
         store: nanocode_durability::SharedStore,
@@ -168,8 +188,9 @@ impl BranchSpawner {
         origin: crate::Origin,
     ) -> Result<(Agent, AgentEvents)> {
         if !crate::sim::mutated(crate::sim::Mutation::FactsForkInMemory) {
+            let record = self.facts_record(&session_id, Some(&workspace));
             let (opened, journal) =
-                crate::durability::open_child(store, session_id.to_string()).await?;
+                crate::durability::open_child(store, session_id.to_string(), record).await?;
             if opened.snapshot.is_some()
                 && !crate::sim::mutated(crate::sim::Mutation::FactsForkOverHistory)
             {
@@ -288,8 +309,9 @@ impl BranchSpawner {
         session_id: SessionId,
         workspace: Option<Arc<str>>,
     ) -> Result<(Agent, AgentEvents)> {
+        let record = self.facts_record(&session_id, workspace.as_deref());
         let (opened, journal) =
-            crate::durability::open_child(store, session_id.to_string()).await?;
+            crate::durability::open_child(store, session_id.to_string(), record).await?;
         self.child_journal = Some(journal);
         self.execution.set_policy(opened.policy);
         let Some(snapshot) = opened.snapshot else {

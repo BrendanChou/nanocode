@@ -34,6 +34,7 @@ pub const COVERAGE: &[&str] = &[
     "antigravity_children_reopened_other_model",
     "antigravity_children_fork",
     "antigravity_children_deferred_parent",
+    "antigravity_children_recorded",
     "antigravity_children_fork_refused",
     "antigravity_children_compacting_parent",
 ];
@@ -48,9 +49,10 @@ pub enum Mutation {
     ForkBased,
     ForkOverHistory,
     ForkRequestsDropped,
+    ChildUnrecorded,
 }
 
-pub const ALL: [Mutation; 8] = [
+pub const ALL: [Mutation; 9] = [
     Mutation::ChildInMemory,
     Mutation::ModelUnrestored,
     Mutation::ForkInMemory,
@@ -59,6 +61,7 @@ pub const ALL: [Mutation; 8] = [
     Mutation::ForkBased,
     Mutation::ForkOverHistory,
     Mutation::ForkRequestsDropped,
+    Mutation::ChildUnrecorded,
 ];
 
 impl Mutation {
@@ -66,6 +69,7 @@ impl Mutation {
         match self {
             Self::ForkOverHistory => "antigravity_children_fork_over_history",
             Self::ForkRequestsDropped => "antigravity_children_fork_requests_dropped",
+            Self::ChildUnrecorded => "antigravity_children_unrecorded",
             Self::ChildInMemory => "antigravity_children_in_memory",
             Self::ModelUnrestored => "antigravity_children_model_unrestored",
             Self::ForkInMemory => "antigravity_children_fork_in_memory",
@@ -77,7 +81,7 @@ impl Mutation {
 
     pub const fn target(self) -> Invariant {
         match self {
-            Self::ForkOverHistory => Invariant::D1,
+            Self::ForkOverHistory | Self::ChildUnrecorded => Invariant::D1,
             Self::ChildInMemory
             | Self::ModelUnrestored
             | Self::ForkInMemory
@@ -99,11 +103,13 @@ impl Mutation {
             Self::ForkBased => M::FactsForkBased,
             Self::ForkOverHistory => M::FactsForkOverHistory,
             Self::ForkRequestsDropped => M::FactsForkRequestsDropped,
+            Self::ChildUnrecorded => M::FactsChildUnrecorded,
         }
     }
 }
 
 const SCOPE: &str = "write-set-antigravity-children";
+const RESTARTED: &str = "write-set-antigravity-children-restarted";
 const REOPENED: &str = "write-set-antigravity-children-reopened";
 const ROOT: &str = "0190f5a2-7c1e-7000-8000-0000005a6c1d";
 const SPAWN_CALL: &str = "call_spawn_antigravity_child";
@@ -987,6 +993,18 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     judge_prompts(run, turns, &expected, &bodies);
     judge_refork(run, plan.arm, &live);
     judge_runs(run, &reference, &live);
+    if plan.deferred {
+        let work = super::real_claude_children::recorded(
+            config(Arc::clone(&memory)),
+            (ROOT, MARK),
+            live.spawned.read(Clone::clone),
+            (plan.arm == Arm::Fork, plan.compact),
+        );
+        match finished("the restarted session store", epoch(seed, &clock, RESTARTED, work)) {
+            Ok(()) => run.cover("antigravity_children_recorded"),
+            Err(error) => run.fail(Invariant::D1, error),
+        }
+    }
     run.count("antigravity_children_requests", bodies.len() as u64);
     run.count("antigravity_children_appends", memory.meter().appends);
     for body in &bodies {

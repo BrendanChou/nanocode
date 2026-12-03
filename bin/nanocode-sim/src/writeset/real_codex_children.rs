@@ -41,6 +41,7 @@ pub const COVERAGE: &[&str] = &[
     "codex_children_reopened_other_model",
     "codex_children_fork",
     "codex_children_deferred_parent",
+    "codex_children_recorded",
     "codex_children_fork_refused",
 ];
 
@@ -53,9 +54,10 @@ pub enum Mutation {
     ForkInMemory,
     DeferredInMemory,
     ForkOverHistory,
+    ChildUnrecorded,
 }
 
-pub const ALL: [Mutation; 7] = [
+pub const ALL: [Mutation; 8] = [
     Mutation::ChildInMemory,
     Mutation::PromptTwice,
     Mutation::BatchInMemory,
@@ -63,12 +65,14 @@ pub const ALL: [Mutation; 7] = [
     Mutation::ForkInMemory,
     Mutation::DeferredInMemory,
     Mutation::ForkOverHistory,
+    Mutation::ChildUnrecorded,
 ];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
         match self {
             Self::ForkOverHistory => "codex_children_fork_over_history",
+            Self::ChildUnrecorded => "codex_children_unrecorded",
             Self::ChildInMemory => "codex_children_in_memory",
             Self::PromptTwice => "codex_children_prompt_twice",
             Self::BatchInMemory => "codex_children_batch_in_memory",
@@ -80,7 +84,7 @@ impl Mutation {
 
     pub const fn target(self) -> Invariant {
         match self {
-            Self::ForkOverHistory => Invariant::D1,
+            Self::ForkOverHistory | Self::ChildUnrecorded => Invariant::D1,
             Self::ChildInMemory => Invariant::D5,
             Self::PromptTwice => Invariant::D2,
             Self::BatchInMemory => Invariant::D1,
@@ -100,12 +104,14 @@ impl Mutation {
                 nanocode_backend_codex::sim::Mutation::FactsDeferredChildInMemory
             }
             Self::ForkOverHistory => nanocode_backend_codex::sim::Mutation::FactsForkOverHistory,
+            Self::ChildUnrecorded => nanocode_backend_codex::sim::Mutation::FactsChildUnrecorded,
         }
     }
 }
 
 const SCOPE: &str = "write-set-codex-children";
 const REOPENED: &str = "write-set-codex-children-reopened";
+const RESTARTED: &str = "write-set-codex-children-restarted";
 const ROOT: &str = "0190f5a2-7c1e-7000-8000-0000005c0de1";
 const SPAWN_CALL: &str = "call_spawn_codex_child";
 const BASE_URL: &str = "http://model.sim/v1";
@@ -939,6 +945,22 @@ fn scenario(run: &mut Run) -> Result<(), String> {
         );
     }
     judge_refork(run, arm, &live);
+    if deferred {
+        let work = super::real_claude_children::recorded(
+            config(Arc::clone(&memory)),
+            (ROOT, MARK),
+            Some(
+                live.spawned
+                    .read(Clone::clone)
+                    .unwrap_or_else(|| facts::child_state(ROOT, SPAWN_CALL)),
+            ),
+            (arm == Arm::Fork, false),
+        );
+        match finished("the restarted session store", epoch(seed, &clock, RESTARTED, work)) {
+            Ok(()) => run.cover("codex_children_recorded"),
+            Err(error) => run.fail(Invariant::D1, error),
+        }
+    }
     run.count("codex_children_requests", bodies.len() as u64);
     run.count("codex_children_appends", memory.meter().appends);
     for body in &bodies {

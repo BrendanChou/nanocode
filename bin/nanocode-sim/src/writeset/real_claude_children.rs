@@ -750,13 +750,14 @@ fn judge_refork(run: &mut Run, arm: Arm, live: &Shared) {
     }
 }
 
-async fn recorded(
-    memory: Arc<MemoryGates>,
+pub(super) async fn recorded(
+    config: GateConfig,
+    (root, mark): (&str, &str),
     spawned: Option<String>,
-    arm: Arm,
+    (fork, compacted): (bool, bool),
 ) -> Result<(), String> {
     let child = spawned.ok_or("the reopened run spawned no child")?;
-    let gates = Arc::new(GateFacts::new(config(memory)));
+    let gates = Arc::new(GateFacts::new(config));
     let sessions = nanocode::session_store(GateStateStore::new(gates))
         .map_err(|error| format!("session store: {error}"))?;
     let stored = sessions
@@ -764,33 +765,31 @@ async fn recorded(
         .await
         .map_err(|error| format!("a restarted store cannot load child {child}: {error}"))?;
     let lineage = &stored.summary.record.lineage;
-    if lineage.root_session_id != ROOT {
+    if lineage.root_session_id != root {
         return Err(format!(
-            "child {child} is recorded under {}, not under its root {ROOT}",
+            "child {child} is recorded under {}, not under its root {root}",
             lineage.root_session_id
         ));
     }
-    let prompts = stored
+    let transcript = stored
         .into_transcript()
-        .map_err(|error| format!("child {child}'s transcript: {error}"))?
-        .into_iter()
-        .filter(|item| {
-            matches!(item, nanocode::durability::TranscriptItem::User(text) if text.contains(MARK))
-        })
-        .count();
-    if prompts == 0 {
-        return Err(format!("child {child} reloads with no prompts after a restart"));
+        .map_err(|error| format!("child {child}'s transcript: {error}"))?;
+    let prompted = transcript.iter().any(|item| {
+        matches!(item, nanocode::durability::TranscriptItem::User(text) if text.contains(mark))
+    });
+    if transcript.is_empty() || (!prompted && !compacted) {
+        return Err(format!(
+            "child {child} reloads with {transcript:?} after a restart, without its prompts"
+        ));
     }
     let listed = sessions
         .brief_page(None, usize::MAX, |_| true)
         .await
         .map_err(|error| format!("list sessions: {error}"))?;
     let shown = listed.iter().any(|brief| brief.session_id == child);
-    match (arm, shown) {
-        (Arm::Fork, false) => Err(format!("fork {child} is missing from the user's sessions")),
-        (Arm::Spawn | Arm::Batch, true) => {
-            Err(format!("subagent {child} is listed among the user's sessions"))
-        }
+    match (fork, shown) {
+        (true, false) => Err(format!("fork {child} is missing from the user's sessions")),
+        (false, true) => Err(format!("subagent {child} is listed among the user's sessions")),
         _ => Ok(()),
     }
 }
@@ -854,7 +853,12 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     judge_refork(run, plan.arm, &live);
     judge_runs(run, &reference, &live);
     if plan.deferred {
-        let work = recorded(Arc::clone(&memory), live.spawned.read(Clone::clone), plan.arm);
+        let work = recorded(
+            config(Arc::clone(&memory)),
+            (ROOT, MARK),
+            live.spawned.read(Clone::clone),
+            (plan.arm == Arm::Fork, false),
+        );
         match finished("the restarted session store", epoch(seed, &clock, RESTARTED, work)) {
             Ok(()) => run.cover("claude_children_recorded"),
             Err(error) => run.fail(Invariant::D1, error),
