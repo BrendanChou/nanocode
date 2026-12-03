@@ -78,10 +78,11 @@ pub enum HostInterruptMutation {
     SubmitKeepsTurn,
     TurnRateLimitUnclassified,
     ClaudeToolInputEarlierIgnored,
+    SessionReadsLastSection,
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
@@ -90,6 +91,7 @@ impl HostInterruptMutation {
         Self::SubmitKeepsTurn,
         Self::TurnRateLimitUnclassified,
         Self::ClaudeToolInputEarlierIgnored,
+        Self::SessionReadsLastSection,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -103,6 +105,7 @@ impl HostInterruptMutation {
             Self::SubmitKeepsTurn => "submit_keeps_turn",
             Self::TurnRateLimitUnclassified => "turn_rate_limit_unclassified",
             Self::ClaudeToolInputEarlierIgnored => "claude_tool_input_earlier_ignored",
+            Self::SessionReadsLastSection => "session_reads_last_section",
         }
     }
 
@@ -143,6 +146,12 @@ impl HostInterruptMutation {
             Self::ReadyStopsRoot => SubagentsMutation::ReadyStopsRoot,
             Self::SubmitKeepsTurn => SubagentsMutation::SubmitKeepsTurn,
             _ => SubagentsMutation::None,
+        });
+        nanocode_turnlog::sim::mutate(match self {
+            Self::SessionReadsLastSection => {
+                nanocode_turnlog::sim::Mutation::SessionReadsLastSection
+            }
+            _ => nanocode_turnlog::sim::Mutation::None,
         });
     }
 }

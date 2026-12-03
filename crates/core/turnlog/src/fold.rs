@@ -2847,9 +2847,12 @@ impl Fold {
 
     pub(crate) fn newest(&self, owner: &str) -> Option<Vec<Section>> {
         let sections = self.cold(owner)?;
-        let whole = owner.contains('\n')
-            && !self.is_legacy(owner)
-            && !crate::sim::mutated(crate::sim::Mutation::StoredKeyReadsOldSections);
+        let whole = !self.is_legacy(owner)
+            && if owner.contains('\n') {
+                !crate::sim::mutated(crate::sim::Mutation::StoredKeyReadsOldSections)
+            } else {
+                crate::sim::mutated(crate::sim::Mutation::SessionReadsLastSection)
+            };
         let needed = match (whole, sections.last()) {
             (true, Some(last)) => vec![*last],
             _ => sections.to_vec(),

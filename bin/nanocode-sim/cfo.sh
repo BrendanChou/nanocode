@@ -347,6 +347,7 @@ default_table='
 1 canary_host_interrupt_submit_keeps_turn canary:8 --scenario host_interrupt --mutation submit_keeps_turn
 1 canary_codex_turn_rate_limit_unclassified canary --scenario host_interrupt --mutation turn_rate_limit_unclassified
 1 canary_claude_tool_input_earlier_ignored canary:8 --scenario host_interrupt --mutation claude_tool_input_earlier_ignored
+1 canary_host_interrupt_session_reads_last_section canary:16 --scenario host_interrupt --mutation session_reads_last_section
 4 antigravity_durable pass --scenario antigravity_durable
 2 antigravity_durable_twice pass --scenario antigravity_durable --twice
 1 canary_antigravity_moved_forgets_results canary:8 --scenario antigravity_durable --mutation antigravity_moved_forgets_results

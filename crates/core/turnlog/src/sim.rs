@@ -51,6 +51,7 @@ pub enum Mutation {
     ReadKeepsWarm,
     StoredKeySectionsAccumulate,
     StoredKeyReadsOldSections,
+    SessionReadsLastSection,
     DeclinedTrialWarms,
     CompactionSkipsDrop,
     CompactionDropsRetired,

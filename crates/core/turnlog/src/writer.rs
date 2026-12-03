@@ -672,7 +672,8 @@ fn sections(
         let full = whole
             || (fold.loaded(owner)
                 && (base.sections.is_empty()
-                    || base.written + lines.len() as u64 >= ratio as u64 * base.full));
+                    || base.written + lines.len() as u64 >= ratio as u64 * base.full
+                    || (!owner.contains('\n') && !base.legacy)));
         let checkpoint = if whole {
             assert!(!changed, "a stored key's delta holds no checkpoint");
             false
