@@ -153,6 +153,57 @@ struct Staged {
     compaction: bool,
 }
 
+type Placement<'a> = (
+    &'a [Placed],
+    &'a BTreeMap<(u64, u32), Stored>,
+    &'a BTreeMap<Hash, Vec<u8>>,
+);
+
+fn loaded_from(
+    key: u64,
+    (placed, stored, templates): Placement<'_>,
+    head: Head,
+    buffer: Vec<u8>,
+    base: u64,
+) -> Result<Loaded, StoreError> {
+    let offset = |at: u64| -> Result<usize, StoreError> {
+        at.checked_sub(base)
+            .ok_or_else(|| invalid("a gate file offset is before its read"))
+            .and_then(usize_of)
+    };
+    let mut gates = Vec::with_capacity(placed.len());
+    for placed in placed {
+        let frame = next_frame(&buffer, offset(placed.frame.start)?, key)
+            .ok_or_else(|| invalid(format!("gate {} no longer reads back", placed.seq)))?;
+        let gate = parse_gate(&frame).ok_or_else(|| invalid("a gate frame is malformed"))?;
+        gates.push((placed.seq, gate.gate));
+    }
+    let mut chunks = Vec::with_capacity(stored.len());
+    for (&(seq, ord), stored) in stored {
+        let start = offset(stored.at)?;
+        chunks.push((
+            ChunkKey {
+                seq,
+                ord,
+                hash: stored.hash,
+            },
+            start..start + usize_of(u64::from(stored.len))?,
+        ));
+    }
+    let templates = templates
+        .iter()
+        .map(|(digest, body)| (*digest, body.clone()))
+        .collect();
+    assert_eq!(gates.len(), placed.len());
+    Ok(Loaded {
+        head,
+        buffer,
+        templates,
+        chunks,
+        gates,
+    })
+}
+
 pub struct GateFiles<F: Folder> {
     folder: F,
     sessions: BTreeMap<u64, Open<F::File>>,
@@ -849,10 +900,22 @@ impl<F: Folder> GateFiles<F> {
     }
 
     pub fn live(&mut self, session: &Session) -> Result<Loaded, StoreError> {
-        if !self.sessions.contains_key(&session.key())
-            && let Some(buffer) = self.load(session)?
-        {
-            return self.loaded(session, buffer, 0);
+        let key = session.key();
+        if !self.sessions.contains_key(&key) {
+            let lock = file_name(key, LOCK);
+            match self.folder.lock(&lock) {
+                Ok(()) => self.folder.unlock(&lock),
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && !sim::mutated(Mutation::FileSnapshotRefused) =>
+                {
+                    return self.snapshot(session);
+                }
+                Err(error) => return Err(failed("lock", &error)),
+            }
+            if let Some(buffer) = self.load(session)? {
+                return self.loaded(session, buffer, 0);
+            }
         }
         let open = self.open_mut(session)?;
         let Some(from) = open.gates.first().map(|first| first.frame.start) else {
@@ -883,43 +946,49 @@ impl<F: Folder> GateFiles<F> {
     ) -> Result<Loaded, StoreError> {
         let key = session.key();
         let open = self.open_mut(session)?;
-        let offset = |at: u64| -> Result<usize, StoreError> {
-            at.checked_sub(base)
-                .ok_or_else(|| invalid("a gate file offset is before its read"))
-                .and_then(usize_of)
-        };
-        let mut gates = Vec::with_capacity(open.gates.len());
-        for placed in &open.gates {
-            let frame = next_frame(&buffer, offset(placed.frame.start)?, key)
-                .ok_or_else(|| invalid(format!("gate {} no longer reads back", placed.seq)))?;
-            let gate = parse_gate(&frame).ok_or_else(|| invalid("a gate frame is malformed"))?;
-            gates.push((placed.seq, gate.gate));
-        }
-        let mut chunks = Vec::with_capacity(open.chunks.len());
-        for (&(seq, ord), stored) in &open.chunks {
-            let start = offset(stored.at)?;
-            chunks.push((
-                ChunkKey {
-                    seq,
-                    ord,
-                    hash: stored.hash,
-                },
-                start..start + usize_of(u64::from(stored.len))?,
-            ));
-        }
-        let templates = open
-            .templates
-            .iter()
-            .map(|(digest, body)| (*digest, body.clone()))
-            .collect();
-        assert_eq!(gates.len(), open.gates.len());
-        Ok(Loaded {
-            head: open.tip.head,
+        loaded_from(
+            key,
+            (&open.gates, &open.chunks, &open.templates),
+            open.tip.head,
             buffer,
-            templates,
-            chunks,
-            gates,
-        })
+            base,
+        )
+    }
+
+    fn snapshot(&mut self, session: &Session) -> Result<Loaded, StoreError> {
+        let key = session.key();
+        let file = self
+            .folder
+            .open(&file_name(key, DATA))
+            .map_err(|error| failed("open a held session read-only", &error))?;
+        let Some(file) = file else {
+            return Ok(Loaded {
+                head: Head::default(),
+                buffer: Vec::new(),
+                templates: Vec::new(),
+                chunks: Vec::new(),
+                gates: Vec::new(),
+            });
+        };
+        let len = file
+            .size()
+            .map_err(|error| failed("length of a held session", &error))?;
+        let mut buffer = vec![0; usize_of(len)?];
+        file.read_at(0, &mut buffer)
+            .map_err(|error| failed("read a held session", &error))?;
+        self.meter.read += len;
+        let scanned = scan(&buffer, session)?;
+        buffer.truncate(usize_of(scanned.valid)?);
+        loaded_from(
+            key,
+            (&scanned.gates, &scanned.chunks, &scanned.templates),
+            Head {
+                epoch: scanned.epoch,
+                ..scanned.tip.head
+            },
+            buffer,
+            0,
+        )
     }
 
     pub fn chunks(&mut self, session: &Session, keys: &[ChunkKey]) -> Result<Chunks, StoreError> {

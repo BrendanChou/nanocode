@@ -22,13 +22,15 @@ pub enum Mutation {
     AckBeforeSync,
     RotationSkipped,
     RecordsShared,
+    SnapshotRefused,
 }
 
-pub const ALL: [Mutation; 4] = [
+pub const ALL: [Mutation; 5] = [
     Mutation::TornTrusted,
     Mutation::AckBeforeSync,
     Mutation::RotationSkipped,
     Mutation::RecordsShared,
+    Mutation::SnapshotRefused,
 ];
 
 pub const COVERAGE: &[&str] = &[
@@ -62,6 +64,7 @@ pub const COVERAGE: &[&str] = &[
     "file_fenced_stopped",
     "file_rival_refused",
     "file_rival_records",
+    "file_rival_snapshot",
     "file_reopened",
     "file_reconciled",
     "file_resumed_same",
@@ -77,7 +80,7 @@ impl Mutation {
         match self {
             Self::TornTrusted | Self::AckBeforeSync => Invariant::D10,
             Self::RotationSkipped => Invariant::D8,
-            Self::RecordsShared => Invariant::D4,
+            Self::RecordsShared | Self::SnapshotRefused => Invariant::D4,
         }
     }
 
@@ -87,6 +90,7 @@ impl Mutation {
             Self::AckBeforeSync => gatelog::sim::Mutation::FileAckBeforeSync,
             Self::RotationSkipped => gatelog::sim::Mutation::FileRotationSkipped,
             Self::RecordsShared => gatelog::sim::Mutation::FileRecordsShared,
+            Self::SnapshotRefused => gatelog::sim::Mutation::FileSnapshotRefused,
         }
     }
 }
@@ -806,6 +810,22 @@ impl Folder for SimFolder {
 
     fn sync(&mut self) -> io::Result<()> {
         self.disk.with(|disk| disk.folder_sync(self.process))
+    }
+}
+
+#[derive(Default)]
+struct Counted {
+    gates: u64,
+}
+
+impl LiveSink for Counted {
+    fn head(&mut self, _head: Head) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    fn gate(&mut self, _seq: u64, _record: &[u8]) -> Result<(), StoreError> {
+        self.gates += 1;
+        Ok(())
     }
 }
 
@@ -1676,6 +1696,52 @@ impl Sim<'_> {
         self.checkpoint(w);
     }
 
+    fn rival_snapshot(&mut self, rival: &Arc<Traced>) {
+        if self.disk.with(|disk| !disk.armed.is_empty() || !disk.alive.contains(&self.store.process)) {
+            return;
+        }
+        let Ok(Some(tip)) = block_on(self.store.tip(&self.session)) else {
+            return;
+        };
+        let mut counted = Counted::default();
+        let read = block_on(rival.live(&self.session, &mut counted));
+        self.run.checked(Invariant::D4);
+        let head = match read {
+            Ok(head) => head,
+            Err(error) => {
+                self.run.fail(
+                    Invariant::D4,
+                    format!("a second process cannot read a held session read-only: {error}"),
+                );
+                return;
+            }
+        };
+        let live = if head.last == 0 {
+            0
+        } else {
+            head.last - head.first() + 1
+        };
+        let reopened = block_on(GateSession::open(
+            Arc::clone(rival) as Arc<dyn GateStore>,
+            self.session.clone(),
+            POLICY,
+        ));
+        if head.last != tip.head.last || counted.gates != live || reopened.is_ok() {
+            self.run.fail(
+                Invariant::D4,
+                format!(
+                    "a second process read gates through {} ({} of {live}) of a session held at {}, and its open afterwards answered {}",
+                    head.last,
+                    counted.gates,
+                    tip.head.last,
+                    if reopened.is_ok() { "ok" } else { "refused" }
+                ),
+            );
+            return;
+        }
+        self.run.cover("file_rival_snapshot");
+    }
+
     fn rival_records(&mut self, rival: &Arc<Traced>) {
         if self.disk.with(|disk| !disk.armed.is_empty() || !disk.alive.contains(&self.store.process)) {
             return;
@@ -1733,6 +1799,7 @@ impl Sim<'_> {
             POLICY,
         ));
         self.rival_records(&store);
+        self.rival_snapshot(&store);
         let after = self.disk.with(|disk| {
             let after = view(disk);
             disk.retire(process);

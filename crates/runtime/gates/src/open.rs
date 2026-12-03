@@ -504,6 +504,7 @@ pub(crate) async fn history(
         Err(StoreError::NotCommitted(_)) => return Ok(None),
         Err(error) => return Err(GatesError::Store(error)),
     };
+    let prefetched = resume.take_chunks();
     let live = resume
         .finish(head)
         .map_err(|error| GatesError::Facts(error.to_string()))?;
@@ -514,13 +515,13 @@ pub(crate) async fn history(
                 let key = live.chunk(&chunk.hash).ok_or_else(|| {
                     GatesError::Facts("a chunk is outside the live context".to_owned())
                 })?;
-                if !keys.contains(&key) {
+                if !keys.contains(&key) && !prefetched.iter().any(|(known, _)| *known == key) {
                     keys.push(key);
                 }
             }
         }
     }
-    let mut bodies = Bodies { rows: Vec::new() };
+    let mut bodies = Bodies { rows: prefetched };
     if !keys.is_empty() {
         store.chunks(session, &keys, &mut bodies).await?;
     }
