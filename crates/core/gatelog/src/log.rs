@@ -61,6 +61,42 @@ const RECLAIM: &str = "WITH r AS (SELECT coalesce(max(b.seq), 0) AS root FROM mw
 
 const FORGET: &str = "WITH o AS (DELETE FROM mws_log_owner WHERE session = $1::bigint AND id = $2::text RETURNING session), g AS (DELETE FROM mws_log x USING o WHERE x.session = o.session RETURNING 1), c AS (DELETE FROM mws_log_chunk x USING o WHERE x.session = o.session RETURNING 1), b AS (DELETE FROM mws_log_base x USING o WHERE x.session = o.session RETURNING 1) SELECT (SELECT count(*) FROM o), (SELECT count(*) FROM g), (SELECT count(*) FROM c), (SELECT count(*) FROM b)";
 
+const PARTITIONED_HEAD: &str = "SELECT epoch, last, root, id FROM mws_head WHERE session = $1::bigint";
+
+const PARTITIONED_SESSIONS: &str = "SELECT session, epoch, id FROM mws_head";
+
+const HAS_PARTITIONED: &str = "SELECT EXISTS (SELECT 1 FROM pg_class WHERE relname = 'mws_head' AND relkind = 'r')";
+
+const MIGRATE_OWNER: &str = "INSERT INTO mws_log_owner (session, epoch, id) SELECT session, epoch, id FROM mws_head WHERE session = $1::bigint ON CONFLICT (session) DO NOTHING RETURNING epoch";
+
+const MIGRATE_GATES: &str = "WITH g AS (INSERT INTO mws_log (session, seq, body) SELECT session, seq, body FROM mws_gate WHERE session = $1::bigint ORDER BY seq ON CONFLICT (session, seq) DO NOTHING RETURNING 1) SELECT count(*) FROM g";
+
+const MIGRATE_BASE: &str = "INSERT INTO mws_log_base (session, seq) SELECT session, root FROM mws_head WHERE session = $1::bigint AND root > 0 ON CONFLICT (session, seq) DO NOTHING";
+
+const MIGRATE_CHUNKS: &str = "WITH c AS (INSERT INTO mws_log_chunk (session, seq, ord, hash, body) SELECT session, seq, ord, hash, body FROM mws_chunk WHERE session = $1::bigint ON CONFLICT (session, seq, ord) DO NOTHING RETURNING 1) SELECT count(*) FROM c";
+
+const MIGRATE_TEMPLATES: &str = "WITH t AS (INSERT INTO mws_log_template (digest, body) SELECT digest, body FROM mws_template ON CONFLICT (digest) DO NOTHING RETURNING 1) SELECT count(*) FROM t";
+
+const VERIFY_PARTITION: &str = "SELECT (SELECT count(*) FROM mws_gate WHERE session = $1::bigint AND seq >= $2::bigint), (SELECT count(*) FROM mws_chunk WHERE session = $1::bigint AND seq >= $2::bigint), (SELECT substring(g.body FROM octet_length(g.body) - 7) FROM mws_gate g WHERE g.session = $1::bigint ORDER BY g.seq DESC LIMIT 1)";
+
+const VERIFY_LOG: &str = "SELECT (SELECT count(*) FROM mws_log WHERE session = $1::bigint AND seq >= $2::bigint), (SELECT count(*) FROM mws_log_chunk WHERE session = $1::bigint AND seq >= $2::bigint), (SELECT substring(g.body FROM octet_length(g.body) - 7) FROM mws_log g WHERE g.session = $1::bigint ORDER BY g.seq DESC LIMIT 1)";
+
+const HAS_LEGACY: &str = "SELECT (SELECT EXISTS (SELECT 1 FROM pg_class WHERE relname = 'nanocode_log' AND relkind = 'r')), (SELECT EXISTS (SELECT 1 FROM pg_class WHERE relname = 'nanocode_checkpoint' AND relkind = 'r')), (SELECT EXISTS (SELECT 1 FROM pg_class WHERE relname = 'state_rows' AND relkind = 'r'))";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MigratedSession {
+    pub gates: u64,
+    pub chunks: u64,
+    pub verified: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LegacyTables {
+    pub turn_log: bool,
+    pub checkpoint: bool,
+    pub row_store: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Retention {
     History,
@@ -375,19 +411,23 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         session: &Session,
         sink: &mut dyn LiveSink,
     ) -> Result<Opened, StoreError> {
+        if !self.checked.load(Ordering::Acquire) {
+            if let Err(_) = self.open_log_once(session, sink).await {
+                self.ensure_log().await?;
+            } else {
+                self.checked.store(true, Ordering::Release);
+            }
+        }
         if self.checked.load(Ordering::Acquire) {
+            if self.tip_log(session).await?.is_none() {
+                let _ = self.migrate_session(session).await;
+            }
             return self.open_log_once(session, sink).await;
         }
-        match self.open_log_once(session, sink).await {
-            Ok(opened) => {
-                self.checked.store(true, Ordering::Release);
-                Ok(opened)
-            }
-            Err(_) => {
-                self.ensure_log().await?;
-                self.open_log_once(session, sink).await
-            }
+        if self.tip_log(session).await?.is_none() {
+            let _ = self.migrate_session(session).await;
         }
+        self.open_log_once(session, sink).await
     }
 
     async fn open_log_once(
@@ -547,6 +587,243 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             &mut sink,
         )
         .await
+    }
+
+    pub async fn has_partitioned(&self) -> Result<bool, StoreError> {
+        self.log_rows()?;
+        let mut found = false;
+        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
+            if let Some(col) = columns.first().copied().flatten() {
+                found = col == b"t" || col == b"\x01" || col == [1];
+            }
+            Ok(())
+        };
+        self.host
+            .stream(
+                SqlAccess::Read,
+                Settle::Durable,
+                "mws_has_partitioned",
+                &[SqlQuery {
+                    sql: HAS_PARTITIONED,
+                    params: Vec::new(),
+                }],
+                &mut sink,
+            )
+            .await?;
+        Ok(found)
+    }
+
+    pub async fn migrate_session(&self, session: &Session) -> Result<Option<MigratedSession>, StoreError> {
+        self.ensure_log().await?;
+        if !self.has_partitioned().await? {
+            return Ok(None);
+        }
+        let rows = self.log_rows()?;
+        let mut head: Option<(u64, u64, u64, String)> = None;
+        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
+            let epoch = unsigned(rows.int(columns, 0)?);
+            let last = unsigned(rows.int(columns, 1)?);
+            let root = unsigned(rows.int(columns, 2)?);
+            let id = std::str::from_utf8(crate::sql::present(columns, 3)?)
+                .map_err(|_| invalid("a session id is not UTF-8"))?
+                .to_owned();
+            head = Some((epoch, last, root, id));
+            Ok(())
+        };
+        self.host
+            .stream(
+                SqlAccess::Read,
+                Settle::Durable,
+                "mws_partitioned_head",
+                &[SqlQuery {
+                    sql: PARTITIONED_HEAD,
+                    params: vec![SqlParam::Int(signed(session.key()))],
+                }],
+                &mut sink,
+            )
+            .await?;
+        let Some((_epoch, _last, root, _id)) = head else {
+            return Ok(None);
+        };
+        let key = SqlParam::Int(signed(session.key()));
+        let root_param = SqlParam::Int(signed(root));
+        let mut gates = 0_u64;
+        let mut chunks = 0_u64;
+        let mut owner_inserted = false;
+        let mut step = 0;
+        let mut answer = |statement: usize, columns: &[Option<&[u8]>]| {
+            match statement {
+                0 => {
+                    owner_inserted = true;
+                }
+                1 => {
+                    gates = unsigned(rows.int(columns, 0)?);
+                }
+                2 => {}
+                3 => {
+                    chunks = unsigned(rows.int(columns, 0)?);
+                }
+                4 => {}
+                _ => {}
+            }
+            step = statement;
+            Ok(())
+        };
+        let statements = [
+            SqlQuery {
+                sql: MIGRATE_OWNER,
+                params: vec![key],
+            },
+            SqlQuery {
+                sql: MIGRATE_GATES,
+                params: vec![key],
+            },
+            SqlQuery {
+                sql: MIGRATE_BASE,
+                params: vec![key, root_param],
+            },
+            SqlQuery {
+                sql: MIGRATE_CHUNKS,
+                params: vec![key],
+            },
+            SqlQuery {
+                sql: MIGRATE_TEMPLATES,
+                params: Vec::new(),
+            },
+        ];
+        self.host
+            .stream(
+                SqlAccess::Write,
+                Settle::Durable,
+                "mws_migrate_session",
+                &statements,
+                &mut answer,
+            )
+            .await?;
+        if !owner_inserted && gates == 0 {
+            return Ok(None);
+        }
+        let mut part_gates = 0_u64;
+        let mut part_chunks = 0_u64;
+        let mut part_tail: Option<Vec<u8>> = None;
+        let mut log_gates = 0_u64;
+        let mut log_chunks = 0_u64;
+        let mut log_tail: Option<Vec<u8>> = None;
+        let verify_root = SqlParam::Int(signed(if root > 0 { root } else { 1 }));
+        let mut verify = |statement: usize, columns: &[Option<&[u8]>]| {
+            let g = unsigned(rows.int(columns, 0)?);
+            let c = unsigned(rows.int(columns, 1)?);
+            let tail = if columns.get(2).copied().flatten().is_some() {
+                rows.bytes(columns, 2).map(|b| b.into_owned()).ok()
+            } else {
+                None
+            };
+            match statement {
+                0 => { part_gates = g; part_chunks = c; part_tail = tail; }
+                1 => { log_gates = g; log_chunks = c; log_tail = tail; }
+                _ => {}
+            }
+            Ok(())
+        };
+        self.host
+            .stream(
+                SqlAccess::Read,
+                Settle::Durable,
+                "mws_migrate_verify",
+                &[
+                    SqlQuery {
+                        sql: VERIFY_PARTITION,
+                        params: vec![key, verify_root],
+                    },
+                    SqlQuery {
+                        sql: VERIFY_LOG,
+                        params: vec![key, verify_root],
+                    },
+                ],
+                &mut verify,
+            )
+            .await?;
+        let verified = part_gates == log_gates
+            && part_chunks == log_chunks
+            && part_tail == log_tail;
+        if part_gates != log_gates {
+            return Err(invalid(format!(
+                "migration verification failed: partition has {part_gates} gates but log has {log_gates}"
+            )));
+        }
+        if part_chunks != log_chunks {
+            return Err(invalid(format!(
+                "migration verification failed: partition has {part_chunks} chunks but log has {log_chunks}"
+            )));
+        }
+        if part_tail != log_tail {
+            return Err(invalid(
+                "migration verification failed: the last gate's tail differs between partition and log"
+            ));
+        }
+        Ok(Some(MigratedSession { gates, chunks, verified }))
+    }
+
+    pub async fn migrate_all(&self) -> Result<Vec<(u64, MigratedSession)>, StoreError> {
+        self.ensure_log().await?;
+        if !self.has_partitioned().await? {
+            return Ok(Vec::new());
+        }
+        let rows = self.log_rows()?;
+        let mut sessions: Vec<(u64, String)> = Vec::new();
+        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
+            let key = unsigned(rows.int(columns, 0)?);
+            let id = std::str::from_utf8(crate::sql::present(columns, 2)?)
+                .map_err(|_| invalid("a session id is not UTF-8"))?
+                .to_owned();
+            sessions.push((key, id));
+            Ok(())
+        };
+        self.host
+            .stream(
+                SqlAccess::Read,
+                Settle::Durable,
+                "mws_partitioned_sessions",
+                &[SqlQuery {
+                    sql: PARTITIONED_SESSIONS,
+                    params: Vec::new(),
+                }],
+                &mut sink,
+            )
+            .await?;
+        let mut results = Vec::new();
+        for (key, id) in &sessions {
+            let session = Session::new(id.clone());
+            if let Some(migrated) = self.migrate_session(&session).await? {
+                results.push((*key, migrated));
+            }
+        }
+        Ok(results)
+    }
+
+    pub async fn has_legacy_tables(&self) -> Result<LegacyTables, StoreError> {
+        self.log_rows()?;
+        let mut result = LegacyTables::default();
+        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
+            let is_true = |col: Option<&[u8]>| matches!(col, Some(b"t") | Some(&[1]));
+            result.turn_log = is_true(columns.first().copied().flatten());
+            result.checkpoint = is_true(columns.get(1).copied().flatten());
+            result.row_store = is_true(columns.get(2).copied().flatten());
+            Ok(())
+        };
+        self.host
+            .stream(
+                SqlAccess::Read,
+                Settle::Durable,
+                "mws_has_legacy",
+                &[SqlQuery {
+                    sql: HAS_LEGACY,
+                    params: Vec::new(),
+                }],
+                &mut sink,
+            )
+            .await?;
+        Ok(result)
     }
 }
 
