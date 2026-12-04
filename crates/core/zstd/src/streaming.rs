@@ -330,17 +330,16 @@ impl StreamingDecoder {
         }
         let checksum = header.checksum;
         let window_size = usize::try_from(header.window_size).unwrap_or(usize::MAX);
-        if !header.single_segment {
-            let bounded = window_size
-                .saturating_mul(2)
-                .saturating_add(2 * BLOCK_SIZE_MAX)
-                .min(header.content_size.map_or(usize::MAX, |size| {
-                    usize::try_from(size).unwrap_or(usize::MAX)
-                }));
-            if bounded < usize::MAX {
-                self.output
-                    .reserve_exact(bounded.saturating_sub(self.output.len()));
-            }
+        let bounded = window_size
+            .saturating_mul(2)
+            .saturating_add(2 * BLOCK_SIZE_MAX)
+            .min(header.content_size.map_or(usize::MAX, |size| {
+                usize::try_from(size).unwrap_or(usize::MAX)
+            }));
+        if bounded < usize::MAX {
+            let _ = self
+                .output
+                .try_reserve_exact(bounded.saturating_sub(self.output.len()));
         }
         let frame = FrameDecodeState {
             literals_state: LiteralsState::default(),
