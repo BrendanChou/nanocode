@@ -9,7 +9,6 @@ use nanocode_log_query::{
     TurnDelta,
 };
 use nanocode_partitions::Partition;
-use nanocode_platform::{MaybeSend, MaybeSync};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -18,11 +17,11 @@ const DEFAULT_MAX_SEARCH_TEXT_BYTES: usize = 8_192;
 const DEFAULT_READER_PREFIX: &str = "gate:";
 
 /// In-memory source of sessions with newly appended gates (e.g. `NotifyingGates`).
-pub trait DirtySessions: MaybeSend + MaybeSync {
+pub trait DirtySessions: Send + Sync {
     fn take_dirty(&self) -> Vec<String>;
 }
 
-impl<S: MaybeSend + MaybeSync> DirtySessions for NotifyingGates<S> {
+impl<S: Send + Sync> DirtySessions for NotifyingGates<S> {
     fn take_dirty(&self) -> Vec<String> {
         Self::take_dirty(self)
     }
@@ -317,9 +316,9 @@ where
 
 impl<S, K, C> LogCatchUp for GateLogProjector<S, K, C>
 where
-    S: GateStore + 'static,
-    K: LogSink + 'static,
-    C: ScopeClassifier + 'static,
+    S: GateStore + Send + Sync + 'static,
+    K: LogSink + Send + Sync + 'static,
+    C: ScopeClassifier + Send + Sync + 'static,
 {
     fn catch_up<'a>(
         &'a self,
