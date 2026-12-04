@@ -17,6 +17,7 @@ mod disk;
 mod lite;
 mod meter;
 mod real_antigravity_children;
+mod real_block;
 mod real_claude_children;
 mod real_codex_children;
 mod real_core;
@@ -125,6 +126,7 @@ pub enum WriteSetMutation {
     AntigravityChildren(real_antigravity_children::Mutation),
     Native(real_native::Mutation),
     Migrate(real_migrate::Mutation),
+    Block(real_block::Mutation),
 }
 
 impl WriteSetMutation {
@@ -156,6 +158,7 @@ impl WriteSetMutation {
         all.extend(real_antigravity_children::ALL.map(Self::AntigravityChildren));
         all.extend(real_native::ALL.map(Self::Native));
         all.extend(real_migrate::ALL.map(Self::Migrate));
+        all.extend(real_block::ALL.map(Self::Block));
         all
     }
 
@@ -194,6 +197,7 @@ impl WriteSetMutation {
             Self::AntigravityChildren(mutation) => mutation.name(),
             Self::Native(mutation) => mutation.name(),
             Self::Migrate(mutation) => mutation.name(),
+            Self::Block(mutation) => mutation.name(),
         }
     }
 
@@ -226,6 +230,7 @@ impl WriteSetMutation {
             Self::AntigravityChildren(mutation) => mutation.target(),
             Self::Native(mutation) => mutation.target(),
             Self::Migrate(mutation) => mutation.target(),
+            Self::Block(mutation) => mutation.target(),
         })
     }
 
@@ -262,6 +267,7 @@ pub enum Subject {
     AntigravityChildren,
     Native,
     MigrateNative,
+    Block,
 }
 
 impl Subject {
@@ -316,6 +322,7 @@ impl Subject {
             Self::AntigravityChildren => &[real_antigravity_children::COVERAGE],
             Self::Native => &[real_native::COVERAGE],
             Self::MigrateNative => &[real_migrate::COVERAGE],
+            Self::Block => &[real_block::COVERAGE, claims::COVERAGE],
             Self::Sql => &[
                 meter::COVERAGE,
                 store::COVERAGE,
@@ -383,6 +390,7 @@ impl WriteSetArgs {
                     "antigravity_children" => Subject::AntigravityChildren,
                     "native" => Subject::Native,
                     "migrate_native" => Subject::MigrateNative,
+                    "block" => Subject::Block,
                     _ => return None,
                 }
             }
@@ -477,7 +485,7 @@ impl Run {
             | Subject::ClaudeChildren
             | Subject::AntigravityChildren => store::Shape::Pg,
             Subject::Shard => store::Shape::DoShard,
-            Subject::Sqlite | Subject::Native | Subject::MigrateNative => {
+            Subject::Sqlite | Subject::Native | Subject::MigrateNative | Subject::Block => {
                 store::Shape::Do
             }
             Subject::Model | Subject::Core => {
@@ -562,6 +570,7 @@ fn run_seed(seed: u64, args: WriteSetArgs) -> Run {
             }
             Subject::Native => real_native::drive(&mut run, &turns),
             Subject::MigrateNative => real_migrate::drive(&mut run, &turns),
+            Subject::Block => real_block::drive(&mut run, &turns),
         },
         Layout::Current => current::drive(&mut run, &turns),
     }
@@ -641,6 +650,9 @@ pub fn replay(seed: u64, args: WriteSetArgs) -> String {
     }
     if args.subject == Subject::MigrateNative {
         command.push_str(" --subject migrate_native");
+    }
+    if args.subject == Subject::Block {
+        command.push_str(" --subject block");
     }
     if let Some(turns) = args.scale {
         command.push_str(&format!(" --scale {turns}"));

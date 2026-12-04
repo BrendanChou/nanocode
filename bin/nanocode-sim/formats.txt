@@ -39,6 +39,7 @@ gatelog_snapshot 3 unreleased
 gatelog_snapshot 4 read build-6207f41
 gatelog_template 1 unreleased
 gatelog_cells 1 unreleased
+gatelog_block 1 unreleased
 session_checkpoint nanocode-session-checkpoint/1 read build-de300ce deployed 2026-11-28
 jsonl_archive 2 read build-d5b21f1 deployed 2026-11-28
 antigravity_state antigravity.v1 read build-3274348 deployed 2026-11-28
