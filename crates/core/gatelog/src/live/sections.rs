@@ -13,12 +13,12 @@ use crate::wire::{
 
 const STATE_VERSION: u8 = 2;
 const COLD_VERSION: u8 = 2;
-const INDEX_VERSION: u8 = 1;
+const INDEX_VERSION: u8 = 2;
 const COLD_HEAD: usize = 32;
 const SEGMENT_RECORD: usize = 24;
 const INDEX_HEAD: usize = 24;
-const WHOLE_RECORD: usize = HASH_BYTES + 16;
-const KEY_RECORD: usize = HASH_BYTES + 16;
+const WHOLE_RECORD: usize = HASH_BYTES + 2;
+const KEY_RECORD: usize = HASH_BYTES + 2;
 
 #[derive(Default)]
 pub(super) struct RawKinds([AtomicU64; 3]);
@@ -426,18 +426,31 @@ impl LiveContext {
             index: self.index_section(&held),
         };
         if crate::sim::sections_verified() {
-            self.restores_seen(&sections);
+            self.restores_lookups(&sections);
         }
         Some(sections)
     }
 
-    fn restores_seen(&self, sections: &LiveSections) {
+    fn restores_lookups(&self, sections: &LiveSections) {
+        let mut probe = Self::new(self.head);
+        if probe.restore_index(&sections.index).is_ok() {
+            assert!(
+                probe.chunks.keys().all(|hash| probe.index.has_chunk(hash)),
+                "gates_snapshot_chunk_keys_unindexed: a sectioned snapshot's index restores a placed chunk it does not index"
+            );
+        }
         if let Ok(restored) =
             Self::from_sections(self.head, &sections.state, &sections.cold, &sections.index)
         {
             assert!(
                 restored.seen == self.seen,
                 "gates_snapshot_lifted_ids_unseen: a sectioned snapshot restores other seen client ids than it wrote"
+            );
+            assert!(
+                restored.chunks == self.chunks
+                    && restored.index.chunks_sorted(|_| true) == self.index.chunks_sorted(|_| true)
+                    && restored.index.whole_sorted() == self.index.whole_sorted(),
+                "gates_snapshot_chunk_keys_unindexed: a sectioned snapshot restores another content index than it wrote"
             );
         }
     }
@@ -451,7 +464,9 @@ impl LiveContext {
             .collect();
         seen.sort_unstable_by_key(|id| u128::from_be_bytes(*id));
         let whole = self.index.whole_sorted();
-        let chunks = self.index.chunks_sorted();
+        let chunks = self
+            .index
+            .chunks_sorted(|hash| !self.chunks.contains_key(hash));
         let mut keys: Vec<ChunkKey> = self.chunks.values().copied().collect();
         keys.sort_unstable_by_key(|key| crate::content::hash_order(&key.hash));
         let mut out = Vec::with_capacity(
@@ -470,19 +485,22 @@ impl LiveContext {
         for id in &seen {
             out.extend_from_slice(id);
         }
-        for (hash, at) in &whole {
+        for (hash, _) in &whole {
             out.extend_from_slice(hash);
-            put_u64(&mut out, at.seq);
-            put_u64(&mut out, at.entry);
+        }
+        for (_, at) in &whole {
+            put_var(&mut out, at.seq);
+            put_var(&mut out, at.entry);
         }
         for hash in &chunks {
             out.extend_from_slice(hash);
         }
         for key in &keys {
             out.extend_from_slice(&key.hash);
-            put_u64(&mut out, key.seq);
-            out.extend_from_slice(&key.ord.to_le_bytes());
-            put_u32(&mut out, 0);
+        }
+        for key in &keys {
+            put_var(&mut out, key.seq);
+            put_var(&mut out, u64::from(key.ord));
         }
         out
     }
@@ -630,7 +648,7 @@ impl LiveContext {
             .saturating_add(whole.saturating_mul(WHOLE_RECORD))
             .saturating_add(chunks.saturating_mul(HASH_BYTES))
             .saturating_add(keys.saturating_mul(KEY_RECORD));
-        if wanted != fixed.rest() {
+        if wanted > fixed.rest() {
             return Err(WireError::Length {
                 declared: wanted as u64,
                 actual: fixed.rest() as u64,
@@ -650,39 +668,24 @@ impl LiveContext {
             last = Some(id);
             ids.insert(id);
         }
+        let whole_hashes = sorted_hashes(&mut fixed, whole, "live whole contents in order")?;
         let mut wholes = HashMap::with_capacity(whole);
-        let mut last: Option<Hash> = None;
-        for _ in 0..whole {
-            let hash = fixed.array::<HASH_BYTES>()?;
-            let seq = fixed.u64()?;
-            let entry = fixed.u64()?;
-            if last.is_some_and(|last| last >= hash) {
-                return Err(unsorted("live whole contents in order"));
-            }
-            last = Some(hash);
+        for hash in whole_hashes {
+            let seq = fixed.var()?;
+            let entry = fixed.var()?;
             wholes.insert(hash, At { seq, entry });
         }
-        let mut hashes = HashSet::with_capacity(chunks);
-        let mut last: Option<Hash> = None;
-        for _ in 0..chunks {
-            let hash = fixed.array::<HASH_BYTES>()?;
-            if last.is_some_and(|last| last >= hash) {
-                return Err(unsorted("live chunk hashes in order"));
-            }
-            last = Some(hash);
-            hashes.insert(hash);
-        }
+        let unplaced = sorted_hashes(&mut fixed, chunks, "live chunk hashes in order")?;
+        let key_hashes = sorted_hashes(&mut fixed, keys, "live chunk keys in order")?;
+        let mut hashes: HashSet<Hash> = HashSet::with_capacity(chunks + keys);
+        hashes.extend(unplaced);
         let mut placed = HashMap::with_capacity(keys);
-        let mut last: Option<Hash> = None;
-        for _ in 0..keys {
-            let hash = fixed.array::<HASH_BYTES>()?;
-            let seq = fixed.u64()?;
-            let ord = fixed.u32()?;
-            let _reserved = fixed.u32()?;
-            if last.is_some_and(|last| last >= hash) {
-                return Err(unsorted("live chunk keys in order"));
+        for hash in key_hashes {
+            let seq = fixed.var()?;
+            let ord = u32::try_from(fixed.var()?).map_err(|_| unsorted("live chunk key ord"))?;
+            if !crate::sim::mutated(crate::sim::Mutation::SnapshotChunkKeysUnindexed) {
+                hashes.insert(hash);
             }
-            last = Some(hash);
             placed.insert(hash, ChunkKey { seq, ord, hash });
         }
         fixed.end()?;
@@ -691,6 +694,22 @@ impl LiveContext {
         self.chunks = placed;
         Ok(())
     }
+}
+
+fn sorted_hashes(
+    fixed: &mut Fixed<'_>,
+    count: usize,
+    what: &'static str,
+) -> Result<Vec<Hash>, WireError> {
+    let mut hashes: Vec<Hash> = Vec::with_capacity(count.min(fixed.rest() / HASH_BYTES));
+    for _ in 0..count {
+        let hash = fixed.array::<HASH_BYTES>()?;
+        if hashes.last().is_some_and(|last| *last >= hash) {
+            return Err(WireError::Tag { what, byte: 0 });
+        }
+        hashes.push(hash);
+    }
+    Ok(hashes)
 }
 
 fn gate_table(gates: &[ColdGate]) -> Vec<u8> {

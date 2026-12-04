@@ -167,8 +167,13 @@ impl ContentIndex {
         whole
     }
 
-    pub(crate) fn chunks_sorted(&self) -> Vec<Hash> {
-        let mut chunks: Vec<Hash> = self.chunks.iter().copied().collect();
+    pub(crate) fn chunks_sorted(&self, keep: impl Fn(&Hash) -> bool) -> Vec<Hash> {
+        let mut chunks: Vec<Hash> = self
+            .chunks
+            .iter()
+            .filter(|hash| keep(hash))
+            .copied()
+            .collect();
         chunks.sort_unstable_by_key(hash_order);
         chunks
     }

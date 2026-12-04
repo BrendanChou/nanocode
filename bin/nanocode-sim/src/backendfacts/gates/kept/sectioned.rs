@@ -136,11 +136,28 @@ fn with_packed(
     damage: impl FnOnce(&mut Section) -> Option<()>,
 ) -> Option<Vec<u8>> {
     let mut all = stored_sections(body).ok()?;
-    let section = all.iter_mut().find(|section| {
-        section.kind <= sections::FOLD_COLD
-            && section.kind >= sections::GATELOG_COLD
-            && section.codec == sections::ZSTD
-    })?;
+    let live = |section: &Section| {
+        section.kind <= sections::FOLD_COLD && section.kind >= sections::GATELOG_COLD
+    };
+    if !all
+        .iter()
+        .any(|section| live(section) && section.codec == sections::ZSTD)
+    {
+        let section = all.iter_mut().find(|section| {
+            live(section) && section.codec == sections::RAW && !section.bytes.is_empty()
+        })?;
+        let frame = deflate(&section.bytes)?;
+        let mut bytes = Vec::with_capacity(16 + frame.len());
+        bytes.extend_from_slice(&(section.bytes.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&xxh64(&section.bytes, key).to_le_bytes());
+        bytes.extend_from_slice(&frame);
+        section.codec = sections::ZSTD;
+        section.dictionary = 0;
+        section.bytes = bytes;
+    }
+    let section = all
+        .iter_mut()
+        .find(|section| live(section) && section.codec == sections::ZSTD)?;
     damage(section)?;
     seal_sections(key, all).ok()
 }
