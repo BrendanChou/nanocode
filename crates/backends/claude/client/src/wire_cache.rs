@@ -39,8 +39,10 @@ struct Chain {
 
 #[derive(Default)]
 pub(crate) struct Hashed {
+    hashes_from: usize,
     sent_hashes: Vec<[u8; 32]>,
     read_overrides: Vec<(usize, [u8; 32])>,
+    checks: Vec<u64>,
     ids: Vec<u64>,
     stamp: Option<WireStamp>,
     pub(crate) read: nanocode_digest::Blake3,
@@ -49,6 +51,10 @@ pub(crate) struct Hashed {
 }
 
 const NO_WIRE_ID: u64 = u64::MAX;
+
+const SEED_TAG: u8 = 1;
+
+const CHAIN_MARK_EVERY: usize = 256;
 
 const fn pack_id(id: Option<u64>) -> u64 {
     match id {
@@ -64,7 +70,44 @@ fn known_packed<M: WireMessage>(ids: &[u64], messages: &[M]) -> usize {
         .count()
 }
 
+fn fingerprint(checks: &[u64]) -> u64 {
+    let bytes = checks
+        .iter()
+        .flat_map(|check| check.to_le_bytes())
+        .collect::<Vec<u8>>();
+    nanocode_digest::xxh64(&bytes, 0)
+}
+
+struct SeedReader<'a>(&'a [u8]);
+
+impl<'a> SeedReader<'a> {
+    fn take(&mut self, count: usize) -> Option<&'a [u8]> {
+        let (taken, rest) = self.0.split_at_checked(count)?;
+        self.0 = rest;
+        Some(taken)
+    }
+
+    fn word(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+
+    fn hasher(&mut self) -> Option<nanocode_digest::Blake3> {
+        let length = usize::try_from(self.word()?).ok()?;
+        nanocode_digest::Blake3::from_state(self.take(length)?)
+    }
+}
+
+fn put_hasher(seed: &mut Vec<u8>, hasher: &nanocode_digest::Blake3) {
+    let state = hasher.state();
+    seed.extend_from_slice(&(state.len() as u64).to_le_bytes());
+    seed.extend_from_slice(&state);
+}
+
 impl Hashed {
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
     pub(crate) fn known_stamped<M: WireMessage>(
         &self,
         messages: &[M],
@@ -77,12 +120,32 @@ impl Hashed {
     }
 
     pub(crate) fn shared(&self, known: usize, fresh: &[MessageDigests]) -> usize {
+        if known < self.hashes_from {
+            return known;
+        }
         known
-            + self.sent_hashes[known..]
+            + self.sent_hashes[known - self.hashes_from..]
                 .iter()
                 .zip(fresh)
                 .take_while(|(kept, message)| *kept == message.sent.as_bytes())
                 .count()
+    }
+
+    fn start(&self, shared: usize) -> usize {
+        if self.ids.len() <= shared {
+            return self.ids.len();
+        }
+        self.marks
+            .iter()
+            .rev()
+            .find(|mark| mark.at <= shared)
+            .map_or(0, |mark| mark.at)
+    }
+
+    pub(crate) fn missing(&self, shared: usize, known: usize) -> std::ops::Range<usize> {
+        let start = self.start(shared);
+        let end = self.hashes_from.min(known);
+        start.min(end)..end
     }
 
     pub(crate) fn resume(
@@ -90,44 +153,85 @@ impl Hashed {
         shared: usize,
         known: usize,
         ids: impl Iterator<Item = Option<u64>>,
+        filled: Vec<MessageDigests>,
         fresh: Vec<MessageDigests>,
         stamp: Option<WireStamp>,
     ) -> Self {
-        let Self {
-            mut sent_hashes,
-            mut read_overrides,
-            ids: mut kept,
-            read,
-            sent,
-            marks,
-            stamp: _,
-        } = self;
-        let start = if sent_hashes.len() <= shared {
+        let missing = self.missing(shared, known);
+        assert_eq!(
+            filled.len(),
+            missing.len(),
+            "a resumed chain is given every digest it lacks"
+        );
+        let start = if self.ids.len() <= shared {
             Chain {
-                at: sent_hashes.len(),
-                read,
-                sent,
+                at: self.ids.len(),
+                read: self.read.clone(),
+                sent: self.sent.clone(),
             }
         } else {
-            marks
+            self.marks
                 .iter()
                 .rev()
                 .find(|mark| mark.at <= shared)
                 .cloned()
                 .unwrap_or_default()
         };
-        sent_hashes.truncate(known);
+        let Self {
+            hashes_from,
+            mut sent_hashes,
+            mut read_overrides,
+            mut checks,
+            ids: mut kept,
+            marks,
+            ..
+        } = self;
+        let mut hashes_from = hashes_from;
+        if hashes_from >= known {
+            sent_hashes.clear();
+            hashes_from = known;
+        } else {
+            sent_hashes.truncate(known - hashes_from);
+        }
+        if !missing.is_empty() {
+            assert_eq!(
+                missing.end, hashes_from,
+                "filled digests end where held ones start"
+            );
+            let mut prefix = Vec::with_capacity(filled.len() + sent_hashes.len());
+            for (offset, digest) in filled.iter().enumerate() {
+                prefix.push(*digest.sent.as_bytes());
+                if digest.marked() {
+                    read_overrides.push((missing.start + offset, *digest.read.as_bytes()));
+                }
+                assert_eq!(
+                    checks.get(missing.start + offset),
+                    Some(&digest.check),
+                    "a filled digest is the message its check names"
+                );
+            }
+            prefix.extend(sent_hashes);
+            sent_hashes = prefix;
+            hashes_from = missing.start;
+            read_overrides.sort_by_key(|&(index, _)| index);
+        }
         let override_cut = read_overrides.partition_point(|&(index, _)| index < known);
         read_overrides.truncate(override_cut);
+        checks.truncate(known);
         for (offset, digest) in fresh.into_iter().enumerate() {
             let index = known + offset;
             sent_hashes.push(*digest.sent.as_bytes());
+            checks.push(digest.check);
             if digest.marked() {
                 read_overrides.push((index, *digest.read.as_bytes()));
             }
         }
         kept.truncate(known);
         kept.extend(ids.map(pack_id));
+        assert!(
+            start.at >= hashes_from,
+            "a chain resumes from a point whose later digests it holds"
+        );
         let mut marks = marks
             .into_iter()
             .filter(|mark| mark.at < start.at)
@@ -138,7 +242,11 @@ impl Hashed {
             mut sent,
         } = start;
         let mut ov = read_overrides.partition_point(|&(index, _)| index < at);
-        for (index, sent_hash) in sent_hashes.iter().enumerate().skip(at) {
+        for (index, sent_hash) in sent_hashes[at - hashes_from..]
+            .iter()
+            .enumerate()
+            .map(|(offset, hash)| (at + offset, hash))
+        {
             let mut marked = false;
             let read_hash = if read_overrides.get(ov).is_some_and(|&(idx, _)| idx == index) {
                 let hash = &read_overrides[ov].1;
@@ -148,7 +256,7 @@ impl Hashed {
             } else {
                 sent_hash
             };
-            if marked || (index > 0 && index % 256 == 0) {
+            if marked || (index > 0 && index % CHAIN_MARK_EVERY == 0) {
                 marks.push(Chain {
                     at: index,
                     read: read.clone(),
@@ -158,15 +266,122 @@ impl Hashed {
             read.update(read_hash);
             sent.update(sent_hash);
         }
+        assert_eq!(
+            kept.len(),
+            checks.len(),
+            "a chain checks every message it hashes"
+        );
         Self {
+            hashes_from,
             sent_hashes,
             read_overrides,
+            checks,
             ids: kept,
             stamp,
             read,
             sent,
             marks,
         }
+    }
+
+    pub(crate) fn seed(&self, claims_short: bool) -> Option<Vec<u8>> {
+        let count = self.ids.len();
+        if count == 0 || self.checks.len() != count {
+            return None;
+        }
+        let latest = self
+            .marks
+            .iter()
+            .rev()
+            .find(|mark| mark.at % CHAIN_MARK_EVERY == 0);
+        let kept = self
+            .marks
+            .iter()
+            .filter(|mark| {
+                self.read_overrides
+                    .binary_search_by_key(&mark.at, |&(index, _)| index)
+                    .is_ok()
+                    || latest.is_some_and(|latest| latest.at == mark.at)
+            })
+            .collect::<Vec<_>>();
+        let mut seed = vec![SEED_TAG];
+        let claimed = if claims_short { count - 1 } else { count };
+        seed.extend_from_slice(&(claimed as u64).to_le_bytes());
+        seed.extend_from_slice(&fingerprint(&self.checks).to_le_bytes());
+        put_hasher(&mut seed, &self.read);
+        put_hasher(&mut seed, &self.sent);
+        seed.extend_from_slice(&(kept.len() as u64).to_le_bytes());
+        for mark in kept {
+            seed.extend_from_slice(&(mark.at as u64).to_le_bytes());
+            put_hasher(&mut seed, &mark.read);
+            put_hasher(&mut seed, &mark.sent);
+        }
+        Some(seed)
+    }
+
+    pub(crate) fn seeded<M: WireMessage>(
+        seed: &[u8],
+        verify: bool,
+        messages: &[M],
+        encode: &dyn Fn(&crate::Message) -> Result<String, ClaudeError>,
+    ) -> Result<Option<Self>, ClaudeError> {
+        let mut reader = SeedReader(seed);
+        let parsed = (|| {
+            let [tag] = <[u8; 1]>::try_from(reader.take(1)?).ok()?;
+            if tag != SEED_TAG {
+                return None;
+            }
+            let count = usize::try_from(reader.word()?).ok()?;
+            let print = reader.word()?;
+            let read = reader.hasher()?;
+            let sent = reader.hasher()?;
+            let marks_len = usize::try_from(reader.word()?).ok()?;
+            let mut marks = Vec::new();
+            for _ in 0..marks_len {
+                let at = usize::try_from(reader.word()?).ok()?;
+                let read = reader.hasher()?;
+                let sent = reader.hasher()?;
+                if at >= count || marks.last().is_some_and(|last: &Chain| last.at >= at) {
+                    return None;
+                }
+                marks.push(Chain { at, read, sent });
+            }
+            reader
+                .0
+                .is_empty()
+                .then_some((count, print, read, sent, marks))
+        })();
+        let Some((count, print, read, sent, marks)) = parsed else {
+            return Ok(None);
+        };
+        if count == 0 || count > messages.len() {
+            return Ok(None);
+        }
+        let checks = messages[..count]
+            .iter()
+            .map(|message| {
+                message
+                    .encoded(false, encode)
+                    .map(|json| crate::message_check(&json))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if verify && fingerprint(&checks) != print {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            hashes_from: count,
+            sent_hashes: Vec::new(),
+            read_overrides: Vec::new(),
+            checks,
+            ids: messages[..count]
+                .iter()
+                .map(|message| pack_id(message.wire_id()))
+                .collect(),
+            stamp: None,
+            read,
+            sent,
+            marks,
+        }))
     }
 }
 
@@ -549,6 +764,7 @@ pub struct WireCache {
     tools: Atom<Option<Arc<Encoded<Vec<ClaudeToolSpec>>>>>,
     system: Atom<Option<Arc<Encoded<Arc<Value>>>>>,
     hashed: Slot<Hashed>,
+    seed: Slot<(Arc<[u8]>, bool)>,
     layouts: Slot<Layouts>,
     planning: std::sync::OnceLock<Option<Arc<dyn RecordSource>>>,
     body: Slot<CachedBody>,
@@ -615,8 +831,32 @@ impl WireCache {
         layout
     }
 
-    pub(crate) fn hashed(&self) -> Option<Hashed> {
-        self.hashed.take()
+    /// A digest chain a restored session's last request left, which the first request adopts
+    /// once the messages it covers fingerprint the same.
+    pub fn plant_seed(&self, seed: Arc<[u8]>, verify: bool) {
+        self.seed.put((seed, verify));
+    }
+
+    pub fn harvest_seed(&self, claims_short: bool) -> Option<Vec<u8>> {
+        let hashed = self.hashed.take()?;
+        let seed = hashed.seed(claims_short);
+        self.hashed.put(hashed);
+        seed
+    }
+
+    pub(crate) fn seeded_hashed<M: WireMessage>(
+        &self,
+        messages: &[M],
+        encode: &dyn Fn(&crate::Message) -> Result<String, ClaudeError>,
+    ) -> Result<Hashed, ClaudeError> {
+        let previous = self.hashed.take().unwrap_or_default();
+        let Some((seed, verify)) = self.seed.take() else {
+            return Ok(previous);
+        };
+        if !previous.is_empty() {
+            return Ok(previous);
+        }
+        Ok(Hashed::seeded(&seed, verify, messages, encode)?.unwrap_or(previous))
     }
 
     pub(crate) fn keep_hashed(&self, hashed: Hashed) {

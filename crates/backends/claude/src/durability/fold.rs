@@ -315,6 +315,8 @@ const PACKED_INDEXED: u8 = 1;
 
 const PACKED_DIGEST: u8 = 2;
 
+const PACKED_WIRE_SEED: u8 = 3;
+
 struct Unpacking<'a> {
     seq: u64,
     bytes: &'a [u8],
@@ -693,6 +695,8 @@ pub struct ClaudeFold {
     result_hashes: HashSet<u64>,
     #[serde(skip)]
     all_results_known: bool,
+    #[serde(skip)]
+    wire_seed: Option<Arc<[u8]>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -763,6 +767,7 @@ pub(crate) struct Restored {
     pub(crate) tokens: u64,
     pub(crate) settled: bool,
     pub(crate) answer: Option<(StopReason, Option<Value>)>,
+    pub(crate) wire_seed: Option<Arc<[u8]>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -994,6 +999,10 @@ impl DurableFold for ClaudeFold {
         for kept in &self.messages {
             kept.pack(&mut packed, &mut cache)?;
         }
+        if let Some(seed) = &self.wire_seed {
+            packed.push(PACKED_WIRE_SEED);
+            put_bytes(&mut packed, seed);
+        }
         assert!(
             packed.len() > skeleton.len() + self.messages.len(),
             "a packed fold holds its skeleton and a tag per message"
@@ -1018,6 +1027,11 @@ impl DurableFold for ClaudeFold {
         let mut messages = Vec::with_capacity(count);
         for _ in 0..count {
             messages.push(reader.kept()?);
+        }
+        if let Some((&PACKED_WIRE_SEED, rest)) = reader.bytes.split_first() {
+            reader.bytes = rest;
+            let length = reader.length("wire seed")?;
+            fold.wire_seed = Some(Arc::from(reader.take(length, "wire seed")?));
         }
         if !reader.bytes.is_empty() {
             return Err(reader.malformed("end after its messages"));
@@ -1060,6 +1074,7 @@ impl ClaudeFold {
             cold_pending: 0,
             result_hashes: HashSet::new(),
             all_results_known: false,
+            wire_seed: None,
         }
     }
 
@@ -1282,6 +1297,10 @@ impl ClaudeFold {
         }
     }
 
+    pub(crate) fn seed_wire(&mut self, seed: Option<Arc<[u8]>>) {
+        self.wire_seed = seed;
+    }
+
     pub(crate) fn index(&mut self) {
         self.indexed = true;
         let mut cache = None;
@@ -1429,6 +1448,7 @@ impl ClaudeFold {
             "every restored message has its record slot"
         );
         Restored {
+            wire_seed: self.wire_seed.clone(),
             messages,
             words,
             records,

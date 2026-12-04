@@ -999,7 +999,7 @@ pub fn open_snapshot(session_key: u64, body: &[u8], verify: bool) -> Result<Vec<
     }
     let mut reader = Reader::new(sealed);
     let version = reader.u8()?;
-    if version != crate::formats::SNAPSHOT_VERSION {
+    if !crate::formats::SNAPSHOT_READS.contains(&version) {
         return Err(WireError::Version(version));
     }
     let flags = reader.u8()?;

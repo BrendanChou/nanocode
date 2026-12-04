@@ -552,15 +552,15 @@ fn words(json: &str) -> u16 {
 
 #[derive(Clone)]
 struct Stored {
-    key: Arc<str>,
+    key: OnceLock<Arc<str>>,
     length: u32,
-    digests: MessageDigests,
+    digests: OnceLock<MessageDigests>,
     layout: MessageLayout,
     words: u16,
     turn_start: bool,
     compacted: bool,
     splices: Arc<[Splice]>,
-    cleared: Option<MessageDigests>,
+    cleared: OnceLock<Option<MessageDigests>>,
     paged: Option<Arc<str>>,
     tool_uses: Arc<[String]>,
     loaded: Option<Arc<str>>,
@@ -590,6 +590,32 @@ fn resident(json: &str) -> bool {
 static UNLOADED: LazyLock<Weak<str>> = LazyLock::new(|| Arc::downgrade(&Arc::from("")));
 
 impl Stored {
+    fn digests(&self) -> MessageDigests {
+        *self
+            .digests
+            .get_or_init(|| MessageDigests::of(&self.owner()))
+    }
+
+    fn cleared(&self) -> Option<MessageDigests> {
+        *self.cleared.get_or_init(|| {
+            (!self.splices.is_empty())
+                .then(|| MessageDigests::of(&crate::spliced(&self.owner(), &self.splices)))
+        })
+    }
+
+    fn key(&self) -> Arc<str> {
+        Arc::clone(
+            self.key
+                .get_or_init(|| Arc::from(derived_key(&self.digests()))),
+        )
+    }
+
+    fn settle(&self) {
+        self.digests();
+        self.cleared();
+        self.key();
+    }
+
     fn mentions(&self, text: &str) -> bool {
         if let Some(at) = WORDS.iter().position(|word| *word == text) {
             return self.words & 1 << at != 0;
@@ -847,15 +873,15 @@ impl Entry {
             }
         };
         Some(Stored {
-            key: Arc::from(record.key()),
+            key: OnceLock::from(Arc::from(record.key())),
             length,
-            digests: MessageDigests::of(&owner),
+            digests: OnceLock::from(MessageDigests::of(&owner)),
             layout: <Message as WireMessage>::layout(typed),
             words: words(&owner),
             turn_start: crate::is_user_turn_start(typed),
             compacted: <Message as WireMessage>::compacted(typed),
             splices,
-            cleared,
+            cleared: OnceLock::from(cleared),
             paged,
             tool_uses: typed
                 .content
@@ -968,7 +994,7 @@ impl Entry {
         if let Some(stored) = content.stored() {
             if let Some(cleared) = &stored.paged {
                 let paged = Content::Paged(Box::new((
-                    Arc::clone(&stored.key),
+                    stored.key(),
                     EncodedPayload::from_json(Arc::clone(cleared)),
                 )));
                 self.paged(&content, paged);
@@ -1415,7 +1441,7 @@ impl HistoryMessage {
             }
             Some(Content::Full(full)) => return Ok(full.0.clone()),
             Some(Content::Paged(paged)) => return Ok(EncodedPayload::from_key(&paged.0)),
-            Some(Content::Stored(stored)) => return Ok(EncodedPayload::from_key(&stored.key)),
+            Some(Content::Stored(stored)) => return Ok(EncodedPayload::from_key(&stored.key())),
             None => {}
         }
         let json: Arc<str> = serde_json::to_string(&*self.0.typed())?.into();
@@ -1528,7 +1554,7 @@ impl HistoryMessage {
             "an index has its record's length"
         );
         assert!(
-            EncodedPayload::is_key(&stored.key),
+            EncodedPayload::is_key(&stored.key()),
             "an index names its record by key"
         );
         self.0.cleared.store(None);
@@ -1605,7 +1631,7 @@ impl HistoryMessage {
 
     pub(super) fn unloaded(&self) -> Option<Arc<str>> {
         self.0
-            .stored(|stored| stored.loaded.is_none().then(|| Arc::clone(&stored.key)))
+            .stored(|stored| stored.loaded.is_none().then(|| stored.key()))
             .flatten()
     }
 
@@ -1625,6 +1651,9 @@ impl HistoryMessage {
                 stored.length as usize,
                 "a loaded record has its indexed length"
             );
+        }
+        if owner.is_none() {
+            stored.settle();
         }
         let loaded = Stored {
             loaded: owner,
@@ -2132,9 +2161,9 @@ impl WireMessage for HistoryMessage {
         let cleared = self.is_cleared();
         if let Some(digests) = self.0.stored(|stored| match cleared {
             true => stored
-                .cleared
+                .cleared()
                 .expect("a cleared stored message indexes its cleared digests"),
-            false => stored.digests,
+            false => stored.digests(),
         }) {
             return Ok(digests);
         }
@@ -2158,7 +2187,7 @@ impl WireMessage for HistoryMessage {
     fn planned(&self) -> Option<PlannedMessage> {
         let cleared = self.is_cleared();
         if let Some(planned) = self.0.stored(|stored| {
-            let key = Arc::clone(&stored.key);
+            let key = stored.key();
             let splices = match cleared {
                 true => Arc::clone(&stored.splices),
                 false => Arc::from([]),
@@ -2779,10 +2808,10 @@ impl<'a> IndexReader<'a> {
         Some(tool_uses)
     }
 
-    fn key(&mut self, digests: &MessageDigests) -> Option<Arc<str>> {
+    fn key(&mut self) -> Option<Option<Arc<str>>> {
         match self.flag()? {
-            false => Some(Arc::from(derived_key(digests))),
-            true => self.text().map(Arc::from),
+            false => Some(None),
+            true => self.text().map(|key| Some(Arc::from(key))),
         }
     }
 }
@@ -2820,10 +2849,10 @@ pub(crate) fn packed_index(json: &Arc<str>, message: &Message) -> Option<Vec<u8>
         "an index knows its companions"
     );
     let mut index = vec![role];
-    let derived = *stored.key == *derived_key(&stored.digests);
+    let derived = *stored.key() == *derived_key(&stored.digests());
     index.push(u8::from(!derived));
     if !derived {
-        put_index_text(&mut index, &stored.key)?;
+        put_index_text(&mut index, &stored.key())?;
     }
     index.extend_from_slice(&layout);
     index.extend_from_slice(&stored.words.to_le_bytes());
@@ -2834,7 +2863,7 @@ pub(crate) fn packed_index(json: &Arc<str>, message: &Message) -> Option<Vec<u8>
     ));
     index.push(u8::from(stored.paged.is_some()));
     assert_eq!(
-        stored.cleared.is_some(),
+        stored.cleared().is_some(),
         !results.is_empty(),
         "an index clears exactly the messages with results"
     );
@@ -2867,9 +2896,12 @@ impl HistoryMessage {
             [1] => Role::Assistant,
             _ => return None,
         };
-        let digests = MessageDigests::of(&json);
-        let key = reader.key(&digests)?;
-        if !EncodedPayload::is_key(&key) || words & WORDS_KNOWN == 0 {
+        let key = reader.key()?;
+        if key
+            .as_deref()
+            .is_some_and(|key| !EncodedPayload::is_key(key))
+            || words & WORDS_KNOWN == 0
+        {
             return None;
         }
         let layout = MessageLayout::unpacked(reader.array()?)?;
@@ -2886,24 +2918,22 @@ impl HistoryMessage {
             return None;
         }
         let splices: Arc<[Splice]> = splices.into();
-        let written = (!results.is_empty()).then(|| crate::spliced(&json, &splices));
-        let cleared = written.as_deref().map(MessageDigests::of);
-        let paged = match (paged, written) {
-            (true, Some(written)) => Some(Arc::from(written)),
-            (true, None) => return None,
+        let paged = match (paged, results.is_empty()) {
+            (true, false) => Some(Arc::from(crate::spliced(&json, &splices))),
+            (true, true) => return None,
             (false, _) => None,
         };
         let stored = Stored {
-            key,
+            key: key.map_or_else(OnceLock::new, OnceLock::from),
             length,
-            digests,
+            digests: OnceLock::new(),
             layout,
             words: stored_words,
             turn_start,
             compacted,
             paged,
             splices,
-            cleared,
+            cleared: OnceLock::new(),
             tool_uses: tool_uses.into(),
             loaded: Some(json),
         };

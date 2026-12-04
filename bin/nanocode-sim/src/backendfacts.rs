@@ -100,10 +100,11 @@ pub enum BackendFactsMutation {
     HistoryMirrorShared,
     WaypointSkipped,
     PendingTemplateUnread,
+    WireSeedUnverified,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 43] = [
+    pub const ALL: [Self; 44] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -147,6 +148,7 @@ impl BackendFactsMutation {
         Self::HistoryMirrorShared,
         Self::WaypointSkipped,
         Self::PendingTemplateUnread,
+        Self::WireSeedUnverified,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -193,6 +195,7 @@ impl BackendFactsMutation {
             Self::HistoryMirrorStale => "history_mirror_stale",
             Self::SnapshotIndexStale => "snapshot_index_stale",
             Self::HistoryMirrorShared => "history_mirror_shared",
+            Self::WireSeedUnverified => "wire_seed_unverified",
             Self::WaypointSkipped => "waypoint_skipped",
             Self::PendingTemplateUnread => "pending_template_unread",
         }
@@ -1167,12 +1170,17 @@ fn owned_mutation(mutation: BackendFactsMutation) {
             nanocode::claude::sim::Mutation::HistoryMirrorShared,
             nanocode_backend_codex::sim::Mutation::None,
         ),
+        BackendFactsMutation::WireSeedUnverified => (
+            nanocode::claude::sim::Mutation::WireSeedUnverified,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
         _ => (
             nanocode::claude::sim::Mutation::None,
             nanocode_backend_codex::sim::Mutation::None,
         ),
     };
     nanocode::claude::sim::mutate(claude);
+    nanocode::claude::sim::verify_request_bodies(true);
     nanocode_backend_codex::sim::mutate(codex);
     nanocode_backend_antigravity::sim::mutate(match mutation {
         BackendFactsMutation::AntigravityAbandonedCommitPoisons => {

@@ -974,6 +974,7 @@ pub struct ClaudeBuilder {
     policy: Option<Arc<dyn ClaudeExecutionPolicy>>,
     restored: Option<Box<Snapshot>>,
     folded_route: Option<(String, Option<crate::Effort>)>,
+    folded_wire_seed: Option<Arc<[u8]>>,
     lineage: Option<Lineage>,
     conversation_id: Option<String>,
     system_context: Option<(String, Option<String>)>,
@@ -1088,6 +1089,7 @@ impl ClaudeBuilder {
             policy: None,
             restored: None,
             folded_route: None,
+            folded_wire_seed: None,
             lineage: None,
             conversation_id: None,
             system_context: None,
@@ -7932,6 +7934,11 @@ impl State {
     async fn release_local(&self) -> Result<()> {
         for shutdown in &self.adapter_shutdown {
             shutdown().await;
+        }
+        let unverified = crate::sim::mutated(crate::sim::Mutation::WireSeedUnverified);
+        if let (Some(facts), Some(seed)) = (self.facts(), self.wire_cache.harvest_seed(unverified))
+        {
+            facts.seed_wire(seed);
         }
         if let Some(policy) = &self.policy {
             policy.shutdown().await?;

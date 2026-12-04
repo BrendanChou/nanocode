@@ -1506,6 +1506,7 @@ pub trait WireMessage {
 pub struct MessageDigests {
     sent: nanocode_digest::Hash,
     read: nanocode_digest::Hash,
+    check: u64,
 }
 
 impl MessageDigests {
@@ -1535,7 +1536,11 @@ impl MessageDigests {
         } else {
             sent
         };
-        Self { sent, read }
+        Self {
+            sent,
+            read,
+            check: message_check(json),
+        }
     }
 }
 
@@ -4521,20 +4526,11 @@ fn api_body<M: WireMessage>(
         };
         return planned_body(parts, messages, cache, stamp, &encode);
     }
-    let previous = cache.and_then(WireCache::hashed).unwrap_or_default();
-    let known = previous.known_stamped(messages, stamp);
-    let fresh = messages[known..]
-        .iter()
-        .map(|message| message.digests(&encode))
-        .collect::<Result<Vec<_>, _>>()?;
-    let shared = previous.shared(known, &fresh);
-    let hashed = previous.resume(
-        shared,
-        known,
-        messages[known..].iter().map(WireMessage::wire_id),
-        fresh,
-        stamp,
-    );
+    let previous = match cache {
+        Some(cache) => cache.seeded_hashed(messages, &encode)?,
+        None => wire_cache::Hashed::default(),
+    };
+    let hashed = resumed_hashed(previous, messages, stamp, &encode)?;
     let mut cached = cache.and_then(WireCache::body).unwrap_or_default();
     let body_known = cached.known_stamped(messages, stamp);
     let mut at = cached.truncate(body_known);
@@ -4604,6 +4600,32 @@ fn api_body<M: WireMessage>(
     })
 }
 
+fn resumed_hashed<M: WireMessage>(
+    previous: wire_cache::Hashed,
+    messages: &[M],
+    stamp: Option<WireStamp>,
+    encode: &dyn Fn(&Message) -> Result<String, ClaudeError>,
+) -> Result<wire_cache::Hashed, ClaudeError> {
+    let known = previous.known_stamped(messages, stamp);
+    let fresh = messages[known..]
+        .iter()
+        .map(|message| message.digests(encode))
+        .collect::<Result<Vec<_>, _>>()?;
+    let shared = previous.shared(known, &fresh);
+    let filled = messages[previous.missing(shared, known)]
+        .iter()
+        .map(|message| message.digests(encode))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(previous.resume(
+        shared,
+        known,
+        messages[known..].iter().map(WireMessage::wire_id),
+        filled,
+        fresh,
+        stamp,
+    ))
+}
+
 fn planned_body<M: WireMessage>(
     mut parts: wire_plan::Parts,
     messages: &[M],
@@ -4615,20 +4637,8 @@ fn planned_body<M: WireMessage>(
         parts.messages.is_empty(),
         "a plan's parts start without messages"
     );
-    let previous = cache.hashed().unwrap_or_default();
-    let known = previous.known_stamped(messages, stamp);
-    let fresh = messages[known..]
-        .iter()
-        .map(|message| message.digests(encode))
-        .collect::<Result<Vec<_>, _>>()?;
-    let shared = previous.shared(known, &fresh);
-    let hashed = previous.resume(
-        shared,
-        known,
-        messages[known..].iter().map(WireMessage::wire_id),
-        fresh,
-        stamp,
-    );
+    let previous = cache.seeded_hashed(messages, encode)?;
+    let hashed = resumed_hashed(previous, messages, stamp, encode)?;
     parts.messages = messages
         .iter()
         .map(|message| match message.planned() {
@@ -4667,6 +4677,10 @@ fn planned_body<M: WireMessage>(
         tools,
         digests: Some(conversation),
     })
+}
+
+pub(crate) fn message_check(json: &str) -> u64 {
+    nanocode_digest::xxh64(json.as_bytes(), 0)
 }
 
 fn cache_marker(json: &str) -> Option<(&str, &str)> {

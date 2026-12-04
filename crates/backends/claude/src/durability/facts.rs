@@ -30,6 +30,7 @@ struct Owner {
     index_live: bool,
     inline_outputs: bool,
     synced_stamp: Option<crate::WireStamp>,
+    wire_seed: Option<Arc<[u8]>>,
 }
 
 fn store_error(error: nanocode_durability::StoreError) -> NanocodeError {
@@ -202,6 +203,8 @@ impl Owner {
             }
             Err(error) => return Err(store_error(error)),
         };
+        let mut folded = folded;
+        folded.state_mut().seed_wire(self.wire_seed.take());
         let snapshot = folded
             .packed()
             .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
@@ -250,6 +253,7 @@ impl ClaudeFacts {
             index_live: false,
             inline_outputs: false,
             synced_stamp: None,
+            wire_seed: None,
         })?;
         Ok(Self {
             jobs,
@@ -423,6 +427,12 @@ impl ClaudeFacts {
             })
         })
         .await
+    }
+
+    pub(crate) fn seed_wire(&self, seed: Vec<u8>) {
+        let seed: Arc<[u8]> = seed.into();
+        let job: Job = Box::new(move |owner| Box::pin(async move { owner.wire_seed = Some(seed) }));
+        drop(self.jobs.send(job));
     }
 
     pub(crate) async fn put_synced(
