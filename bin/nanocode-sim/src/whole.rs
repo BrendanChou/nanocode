@@ -1357,6 +1357,9 @@ fn drop_spawned() {
 const JOURNAL_LOST_PPM_MAX: u64 = 1_000_000;
 
 pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
+    if options.mutation == WireMutation::CloseByPrompt {
+        nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::CloseByPrompt);
+    }
     if options.mutation == WireMutation::ResumedOrderLost {
         nanocode_agent::backend::sim::mutate(nanocode_agent::backend::sim::Mutation::ResumedOrderLost);
     }

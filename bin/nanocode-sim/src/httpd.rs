@@ -88,6 +88,7 @@ pub enum WireMutation {
     ReopenForgetsAgents,
     PromptUnacked,
     ResumedOrderLost,
+    CloseByPrompt,
 }
 
 impl WireMutation {
@@ -107,6 +108,7 @@ impl WireMutation {
             "reopen-forgets-agents" => Some(Self::ReopenForgetsAgents),
             "prompt-unacked" => Some(Self::PromptUnacked),
             "resumed-order-lost" => Some(Self::ResumedOrderLost),
+            "close-by-prompt" => Some(Self::CloseByPrompt),
             _ => None,
         }
     }
@@ -128,10 +130,11 @@ impl WireMutation {
             Self::ReopenForgetsAgents => "reopen-forgets-agents",
             Self::PromptUnacked => "prompt-unacked",
             Self::ResumedOrderLost => "resumed-order-lost",
+            Self::CloseByPrompt => "close-by-prompt",
         }
     }
 
-    pub const NAMES: &'static str = "http-reuse-dirty|http-no-read-timeout|tool-result-twice|drop-cancelled-prompt|hedge-unmarked|http-real-elapsed|drop-acked-answer|drop-tool-result|rewrite-assistant|acks-unflushed|http-coding-passthrough|reopen-forgets-agents|prompt-unacked|resumed-order-lost";
+    pub const NAMES: &'static str = "http-reuse-dirty|http-no-read-timeout|tool-result-twice|drop-cancelled-prompt|hedge-unmarked|http-real-elapsed|drop-acked-answer|drop-tool-result|rewrite-assistant|acks-unflushed|http-coding-passthrough|reopen-forgets-agents|prompt-unacked|resumed-order-lost|close-by-prompt";
 }
 
 #[derive(Clone, Copy, Debug)]

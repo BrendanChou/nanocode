@@ -54,11 +54,12 @@ pub enum Mutation {
     WaypointSkipped,
     PendingTemplateUnread,
     TurnStartPast,
+    CloseByPrompt,
     TurnIndexStale,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 48] = [
+    pub const ALL: [Self; 49] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -106,6 +107,7 @@ impl Mutation {
         Self::WaypointSkipped,
         Self::PendingTemplateUnread,
         Self::TurnStartPast,
+        Self::CloseByPrompt,
         Self::TurnIndexStale,
     ];
 
@@ -158,6 +160,7 @@ impl Mutation {
             Self::WaypointSkipped => "gates_waypoint_skipped",
             Self::PendingTemplateUnread => "gates_pending_template_unread",
             Self::TurnStartPast => "gates_turn_start_past",
+            Self::CloseByPrompt => "gates_close_by_prompt",
             Self::TurnIndexStale => "gates_turn_index_stale",
         }
     }
