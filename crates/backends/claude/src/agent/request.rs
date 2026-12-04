@@ -198,6 +198,10 @@ pub(super) fn request_response<'a>(
                     record: None,
                     upgrade: None,
                     replayed: true,
+                    duration_ns: None,
+                    attempt: None,
+                    time_to_first_event_ns: None,
+                    time_to_first_output_ns: None,
                 });
             }
             Step::Execute if needs_upgrade => {
@@ -263,6 +267,10 @@ pub(super) fn request_response<'a>(
                     record: None,
                     upgrade: Some(upgrade.clone()),
                     replayed: true,
+                    duration_ns: None,
+                    attempt: None,
+                    time_to_first_event_ns: None,
+                    time_to_first_output_ns: None,
                 });
             }
         }
@@ -727,12 +735,17 @@ pub(super) fn request_response<'a>(
                         hedge,
                         request.speed,
                     );
+                    let response_duration_ns = elapsed_ns();
                     return Ok(ResponseOutcome {
                         hedge,
                         message: response,
                         record,
                         upgrade,
                         replayed: false,
+                        duration_ns: Some(response_duration_ns),
+                        attempt: Some(attempt),
+                        time_to_first_event_ns: first_event.map(|ns| ns),
+                        time_to_first_output_ns: first_output,
                     });
                 }
                 Err(error) => error,

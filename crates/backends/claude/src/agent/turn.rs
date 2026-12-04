@@ -173,8 +173,17 @@ pub(super) fn call_tool<'a>(
             content = settled;
             is_error = settled_error.unwrap_or(false);
         }
+        let tool_duration_ns = u64::try_from(nanocode_platform::elapsed(began).as_nanos()).ok();
         state
-            .fact_result(id, &content, is_error, metadata.as_ref())
+            .fact_result(
+                id,
+                &content,
+                is_error,
+                metadata.as_ref(),
+                Some(name),
+                tool_duration_ns,
+                structured_result.as_ref(),
+            )
             .await?;
 
         started.open = false;

@@ -5064,6 +5064,10 @@ struct ResponseOutcome {
     upgrade: Option<durable::CodeOnlyUpgrade>,
 
     replayed: bool,
+    duration_ns: Option<u64>,
+    attempt: Option<u32>,
+    time_to_first_event_ns: Option<u64>,
+    time_to_first_output_ns: Option<u64>,
 }
 struct ResponseContext<'a> {
     origin: Option<Arc<str>>,

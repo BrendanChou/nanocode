@@ -377,6 +377,9 @@ impl Inner {
         parts: &[Part],
         ids: &[String],
         (counters, output_tokens): (Counters, u64),
+        model_duration_ns: Option<u64>,
+        model_time_to_first_event_ns: Option<u64>,
+        model_time_to_first_output_ns: Option<u64>,
     ) -> Result<()> {
         let Some(facts) = &self.config.facts else {
             return Ok(());
@@ -395,10 +398,10 @@ impl Inner {
             turn: turn.to_owned(),
             response: raw(&reply)?,
             content: None,
-            duration_ns: None,
-            attempt: None,
-            time_to_first_event_ns: None,
-            time_to_first_output_ns: None,
+            duration_ns: model_duration_ns,
+            attempt: Some("1".to_owned()),
+            time_to_first_event_ns: model_time_to_first_event_ns,
+            time_to_first_output_ns: model_time_to_first_output_ns,
             replayed: false,
         });
         facts.commit(fact).await.map(drop)
@@ -459,6 +462,8 @@ impl Inner {
         call_id: &str,
         (key, body): (&str, &str),
         wrapped: Option<&(String, crate::fold::Wrap)>,
+        tool_name: Option<&str>,
+        tool_duration_ns: Option<u64>,
     ) -> Result<()> {
         let Some(facts) = &self.config.facts else {
             return Ok(());
@@ -490,12 +495,16 @@ impl Inner {
             }
             None => None,
         };
+        let status_str = match key {
+            "error" => "failed",
+            _ => "completed",
+        };
         let fact = Fact::EffectResult(EffectResult {
             call_id: call_id.to_owned(),
             output: raw(&wire)?,
-            duration_ns: None,
-            status: None,
-            tool: None,
+            duration_ns: tool_duration_ns,
+            status: Some(status_str.to_owned()),
+            tool: tool_name.map(str::to_owned),
             structured_result: None,
         });
         facts.commit(fact).await.map(drop)
@@ -538,7 +547,7 @@ impl Inner {
             if abandoned.is_some() || !crate::sim::mutated(crate::sim::Mutation::AbandonKeepsFold) {
                 facts.refresh().await?;
             }
-            self.fact_result(id, ("error", answer), None).await?;
+            self.fact_result(id, ("error", answer), None, None, None).await?;
         }
         Ok(())
     }

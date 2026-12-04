@@ -1732,7 +1732,7 @@ impl State {
         } else if interrupted {
             let content = ToolResultContent::Text(HOST_CRASHED.into());
             if self.facts().is_some_and(|facts| facts.facts_only()) {
-                self.fact_result(id, &content, true, None).await?;
+                self.fact_result(id, &content, true, None, None, None, None).await?;
             }
             ContentBlock::tool_result_content(id, content, true)
         } else if cancel.is_cancelled() {

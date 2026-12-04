@@ -310,6 +310,10 @@ impl ModelRun {
                 &response.id,
                 &response.output_items,
                 replayed,
+                Some(duration_ns),
+                Some(attempt),
+                None,
+                None,
             )
             .await?;
         }

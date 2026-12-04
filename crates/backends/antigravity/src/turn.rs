@@ -984,7 +984,7 @@ impl Inner {
                 usage: state.progress.usage,
                 instruction_revision: state.progress.instruction_revision,
             };
-            self.fact_model(&turn.id, index, &parts, &ids, (counters, output_tokens))
+            self.fact_model(&turn.id, index, &parts, &ids, (counters, output_tokens), None, None, None)
                 .await?;
         }
         let output = json!({"parts": parts, "usage": reply.usage});
@@ -1064,7 +1064,7 @@ impl Inner {
                     }
                 }
             };
-            self.fact_result(&call_id, (key, &body), wrapped.as_ref())
+            self.fact_result(&call_id, (key, &body), wrapped.as_ref(), Some(&call.name), None)
                 .await?;
             emit(
                 events,
