@@ -192,7 +192,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             checked: AtomicBool::new(false),
             retention,
             legacy: None,
-            snapshots: false,
+            snapshots: true,
         })
     }
 
@@ -461,7 +461,9 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         Box::pin(async move {
             match self.layout {
                 Layout::Log(_) => self.live_after_log(session, after, sink).await,
-                Layout::Sole(_) | Layout::Sqlite(_) => self.live_after_sqlite(session, after, sink).await,
+                Layout::Sole(_) | Layout::Sqlite(_) => {
+                    self.live_after_sqlite(session, after, sink).await
+                }
             }
         })
     }

@@ -2492,6 +2492,7 @@ impl<S: StateStore> StateStore for FactsOnly<S> {
         owner_id: OwnerId,
     ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
         Box::pin(async move {
+            self.facts.flush().await?;
             self.restored(state_id).await?;
             self.payloads.acquire(state_id, owner_id).await
         })
@@ -2505,6 +2506,10 @@ impl<S: StateStore> StateStore for FactsOnly<S> {
         self.payloads.release(state_id, owner)
     }
 
+    fn flush(&mut self) -> StoreFuture<'_, Result<(), StoreError>> {
+        self.facts.flush()
+    }
+
     fn acquire_with<'a>(
         &'a mut self,
         state_id: &'a str,
@@ -2512,6 +2517,7 @@ impl<S: StateStore> StateStore for FactsOnly<S> {
         update: crate::StoreUpdate,
     ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
         Box::pin(async move {
+            self.facts.flush().await?;
             self.restored(state_id).await?;
             self.payloads.acquire_with(state_id, owner_id, update).await
         })
@@ -2525,6 +2531,7 @@ impl<S: StateStore> StateStore for FactsOnly<S> {
         settle: Settle,
     ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
         Box::pin(async move {
+            self.facts.flush().await?;
             self.restored(state_id).await?;
             self.payloads
                 .acquire_with_settle(state_id, owner_id, update, settle)
@@ -2541,6 +2548,7 @@ impl<S: StateStore> StateStore for FactsOnly<S> {
         companion_owner: OwnerId,
     ) -> StoreFuture<'a, Result<(OwnedState, OwnedState), StoreError>> {
         Box::pin(async move {
+            self.facts.flush().await?;
             self.restored(state_id).await?;
             self.restored(companion_id).await?;
             self.payloads

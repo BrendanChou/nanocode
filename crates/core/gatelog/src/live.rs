@@ -6,8 +6,8 @@ use nanocode_durability_core::StoreError;
 use crate::content::{At, ContentIndex};
 use crate::store::{ChunkKey, Head, LiveSink};
 use crate::wire::{
-    Block, ClientId, Content, Decoded, Entry, Hash, Header, Kind, WireError, decode, kept_gates,
-    put_kept,
+    Block, ClientId, Content, Decoded, Entry, Hash, Header, Kind, WireError, decode,
+    kept_gates_each, put_kept_gate, put_kept_header,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,19 +113,61 @@ impl LiveContext {
         self.head
     }
 
+    #[must_use]
+    pub fn kept_reserve(&self) -> usize {
+        let table = self.indexed.as_deref().map_or(1, |names| {
+            16 + names.iter().map(|name| name.len() + 8).sum::<usize>()
+        });
+        let mut total = table.saturating_add(self.gates.len().saturating_mul(48));
+        for live in &self.entries {
+            let entry_bytes = match &live.entry {
+                Entry::Input { content, .. } => 32 + content_reserve(content),
+                Entry::Output { blocks, .. } => {
+                    24 + blocks
+                        .iter()
+                        .map(|block| match block {
+                            Block::Text(text) => 12 + text.len(),
+                            Block::ToolUse { id, input, .. } => 32 + id.len() + input.len(),
+                            Block::Thinking { text, signature } => {
+                                24 + text.len() + signature.len()
+                            }
+                            Block::Redacted(bytes)
+                            | Block::Native(bytes)
+                            | Block::Retrieve(bytes) => 12 + bytes.len(),
+                        })
+                        .sum::<usize>()
+                }
+                Entry::Result { content, .. } => 36 + content_reserve(content),
+                Entry::Template(_) => 40,
+                Entry::Value { bytes, .. } => 20 + bytes.len(),
+                Entry::Summary(content) => 16 + content_reserve(content),
+                Entry::Seen(ids) => 16 + ids.len().saturating_mul(28),
+                Entry::Close(_) => 4,
+                Entry::Tools(names) => 16 + names.iter().map(|name| name.len() + 10).sum::<usize>(),
+            };
+            total = total.saturating_add(entry_bytes);
+        }
+        total
+    }
+
     pub fn kept_into(&self, out: &mut Vec<u8>) -> bool {
         if let Some(names) = self.indexed.as_deref()
-            && self
-                .entries
-                .iter()
-                .any(|live| matches!(&live.entry, Entry::Tools(logged) if logged.as_slice() != names))
+            && self.entries.iter().any(
+                |live| matches!(&live.entry, Entry::Tools(logged) if logged.as_slice() != names),
+            )
         {
             return false;
         }
-        let mut gates = Vec::with_capacity(self.gates.len());
+        let start = out.len();
+        put_kept_header(out, self.indexed.as_deref());
+        let mut body = Vec::new();
+        let mut scratch = Vec::new();
         let mut rest = self.entries.as_slice();
         for gate in &self.gates {
-            let count = rest.iter().take_while(|live| live.at.seq == gate.seq).count();
+            let count = rest
+                .iter()
+                .take_while(|live| live.at.seq == gate.seq)
+                .count();
             let (entries, after) = rest.split_at(count);
             rest = after;
             let header = Header {
@@ -134,22 +176,25 @@ impl LiveContext {
                 seq: gate.seq,
                 turn: gate.turn,
             };
-            gates.push((header, gate.compressed, entries.iter().map(|live| &live.entry).collect()));
+            put_kept_gate(
+                out,
+                &mut body,
+                &mut scratch,
+                &header,
+                gate.compressed,
+                entries.iter().map(|live| &live.entry),
+            );
         }
         if !rest.is_empty() {
+            out.truncate(start);
             return false;
         }
-        assert_eq!(gates.len(), self.gates.len(), "every live gate is kept");
-        put_kept(out, self.indexed.as_deref(), &gates);
         true
     }
 
     pub fn from_kept(head: Head, bytes: &[u8]) -> Result<Self, LiveError> {
-        let (indexed, gates) = kept_gates(bytes)?;
         let mut live = Self::new(head);
-        for decoded in gates {
-            live.apply(decoded)?;
-        }
+        let indexed = kept_gates_each(bytes, |decoded| live.apply(decoded))?;
         live.stored = bytes.len() as u64;
         let last = live.gates.last().map_or(0, |gate| gate.seq);
         if last != head.last {
@@ -157,11 +202,41 @@ impl LiveContext {
         }
         live.head = head.deferring(live.compacted());
         if let Some(names) = indexed {
-            live.retable(&names, |_, name, _| {
-                Err(format!("a kept live context's table lists no tool {name}"))
-            })?;
+            let matches_logged = live.entries.iter().all(|entry| {
+                !matches!(&entry.entry, Entry::Tools(logged) if logged.as_slice() != names.as_slice())
+            });
+            if matches_logged {
+                for entry in &live.entries {
+                    if let Entry::Output { blocks, .. } = &entry.entry {
+                        for block in blocks {
+                            if let Block::ToolUse { tool, .. } = block
+                                && usize::try_from(*tool)
+                                    .ok()
+                                    .is_none_or(|at| at >= names.len())
+                            {
+                                return Err(LiveError::Untabled {
+                                    seq: entry.at.seq,
+                                    tool: *tool,
+                                });
+                            }
+                        }
+                    }
+                }
+                live.indexed = Some(names);
+            } else {
+                live.retable(&names, |_, name, _| {
+                    Err(format!("a kept live context's table lists no tool {name}"))
+                })?;
+            }
         }
-        assert_eq!(live.head.last, head.last, "a kept live context ends at its head");
+        assert_eq!(
+            live.head.last, head.last,
+            "a kept live context ends at its head"
+        );
+        live.gates.shrink_to(live.gates.len().saturating_add(64));
+        live.entries
+            .shrink_to(live.entries.len().saturating_add(256));
+        live.seen.shrink_to(live.seen.len().saturating_add(64));
         Ok(live)
     }
 
@@ -289,9 +364,9 @@ impl LiveContext {
     #[must_use]
     pub fn compressed(&self, seq: u64) -> Option<u64> {
         self.gates
-            .iter()
-            .find(|gate| gate.seq == seq)
-            .and_then(|gate| gate.compressed)
+            .binary_search_by_key(&seq, |gate| gate.seq)
+            .ok()
+            .and_then(|at| self.gates[at].compressed)
     }
 
     pub const fn index(&mut self) -> &mut ContentIndex {
@@ -319,8 +394,9 @@ impl LiveContext {
     #[must_use]
     pub fn entry(&self, seq: u64, entry: u64) -> Option<&LiveEntry> {
         self.entries
-            .iter()
-            .find(|live| live.at.seq == seq && live.at.entry == entry)
+            .binary_search_by_key(&(seq, entry), |live| (live.at.seq, live.at.entry))
+            .ok()
+            .map(|at| &self.entries[at])
     }
 
     #[must_use]
@@ -345,18 +421,24 @@ impl LiveContext {
             return Vec::new();
         };
         let turn = open.turn;
-        let mut calls = Vec::new();
-        let mut done = HashSet::new();
         let mut effect = None;
-        for gate in self.gates.iter().filter(|gate| gate.turn == turn) {
-            if gate.kind == Kind::Effect {
+        let mut first_seq = open.seq;
+        for gate in self.gates.iter().rev().take_while(|gate| gate.turn == turn) {
+            first_seq = gate.seq;
+            if effect.is_none() && gate.kind == Kind::Effect {
                 effect = Some(gate.seq);
             }
         }
         let Some(effect) = effect else {
             return Vec::new();
         };
-        for live in self.entries.iter().filter(|live| live.turn == turn) {
+        let mut calls = Vec::new();
+        let mut done = HashSet::new();
+        let start = self.entries.partition_point(|live| live.at.seq < first_seq);
+        for live in &self.entries[start..] {
+            if live.turn != turn {
+                continue;
+            }
             match &live.entry {
                 Entry::Output { call, blocks } if live.at.seq <= effect => {
                     for block in 0..blocks.len() {
@@ -497,6 +579,15 @@ impl LiveContext {
             Content::Inline(_) | Content::Workspace { .. } => {}
         }
         Ok(())
+    }
+}
+
+fn content_reserve(content: &Content) -> usize {
+    match content {
+        Content::Inline(bytes) => 12 + bytes.len(),
+        Content::Chunks { chunks, .. } => 24 + chunks.len().saturating_mul(44),
+        Content::Same { .. } => 24,
+        Content::Workspace { path, .. } => 80 + path.len(),
     }
 }
 

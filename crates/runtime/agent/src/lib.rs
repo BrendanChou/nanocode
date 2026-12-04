@@ -9,6 +9,7 @@ mod gate_children;
 mod gate_log;
 mod handoff;
 mod log_common;
+#[cfg(not(nanocode_gates_only))]
 mod one_log;
 #[cfg(feature = "full")]
 mod remote;
@@ -18,6 +19,7 @@ mod runtime;
 mod session_events;
 mod session_log;
 mod stored_event;
+#[cfg(not(nanocode_gates_only))]
 mod thread_scope;
 mod turn_inbox;
 mod turn_log;
@@ -28,6 +30,7 @@ pub use handoff::{
     Base, Missing, ResumeError, Settled, Unresumable, base_checkpoint, settle_pending,
 };
 pub use log_common::{Exported, Fire, Heard, Imported, WakeError};
+#[cfg(not(nanocode_gates_only))]
 pub use one_log::{
     ChildScope, OneLog, OneLogJournals, OneLogOver, OneLogStore,
     Policy, ServedStore, child_scope, facts_sim, import_sim,
@@ -48,6 +51,7 @@ pub use session_log::{
     ImportedTurn, LogEntry, LogPage, LoggedEvent, Replaced, SessionLog, Started, Submission,
     Submitted, TurnRecord, TurnRetry, TurnState, sim as session_log_sim, submission_digest,
 };
+#[cfg(not(nanocode_gates_only))]
 pub use thread_scope::{
     Done, FinishedFilter, Found, Job, KeptEvent, KeptFact, Lease, Legacy, Moved, Probe,
     Probes, Probing, Reserved, Staged, ThreadCommand, ThreadFacts, ThreadFold, ThreadHolds,

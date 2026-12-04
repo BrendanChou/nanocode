@@ -293,8 +293,18 @@ impl SimPg {
                 Ok(vec![row])
             }
             "mws_log_gate" => {
-                let deferred_base = params.int(3);
-                let body = params.bytes(4);
+                let simple = matches!(params, Params::Typed(typed) if typed.len() == 4)
+                    || matches!(params, Params::Text(text) if text.len() == 4);
+                let (deferred_base, body, hashes, bodies) = if simple {
+                    (0, params.bytes(3), Vec::new(), Vec::new())
+                } else {
+                    (
+                        params.int(3),
+                        params.bytes(4),
+                        params.bytes_array(5),
+                        params.bytes_array(6),
+                    )
+                };
                 let compaction = body
                     .get(1)
                     .is_some_and(|b| b & 0b11 == gatelog::Kind::Compaction.byte());
@@ -304,8 +314,8 @@ impl SimPg {
                     root: compaction,
                     base: Some(deferred_base),
                     body,
-                    hashes: params.bytes_array(5),
-                    bodies: params.bytes_array(6),
+                    hashes,
+                    bodies,
                 };
                 Ok(self
                     .gate(store, gate)?
@@ -316,7 +326,11 @@ impl SimPg {
                         } else {
                             0
                         };
-                        vec![Cell::Int(gates), Cell::Int(bases), Cell::Int(chunks)]
+                        if simple {
+                            vec![Cell::Int(gates)]
+                        } else {
+                            vec![Cell::Int(gates), Cell::Int(bases), Cell::Int(chunks)]
+                        }
                     })
                     .collect())
             }

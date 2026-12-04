@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use nanocode_durability_core::{
@@ -102,29 +103,21 @@ fn gated(live: &LiveContext) -> HashSet<(u64, u64)> {
     gated
 }
 
-fn closed(
-    turn: String,
-    outcome: Outcome,
-    last: u64,
-) -> Result<OwnedFact<Box<RawValue>>, GatesError> {
-    let finished = |outcome| {
-        serde_json::value::to_raw_value(&serde_json::Value::Null)
-            .map(|result| TurnStatus::Finished {
-                last,
-                outcome,
-                result,
-            })
-            .map_err(|error| GatesError::Facts(error.to_string()))
+fn closed(turn: String, outcome: Outcome, last: u64) -> OwnedFact<Box<RawValue>> {
+    let finished = |outcome| TurnStatus::Finished {
+        last,
+        outcome,
+        result: RawValue::NULL.to_owned(),
     };
     let status = match outcome {
-        Outcome::Completed => finished(FactOutcome::Completed)?,
-        Outcome::Failed => finished(FactOutcome::Failed)?,
-        Outcome::Cancelled => finished(FactOutcome::Cancelled)?,
+        Outcome::Completed => finished(FactOutcome::Completed),
+        Outcome::Failed => finished(FactOutcome::Failed),
+        Outcome::Cancelled => finished(FactOutcome::Cancelled),
         Outcome::Interrupted => TurnStatus::Interrupted {
             note: INTERRUPTED.to_owned(),
         },
     };
-    Ok(Fact::Marker(Marker::Status { turn, status }))
+    Fact::Marker(Marker::Status { turn, status })
 }
 
 fn summarize(facts: &mut Vec<OwnedFact<Box<RawValue>>>, turn: &str, summary: Summarized) {
@@ -143,34 +136,48 @@ fn json(bytes: &[u8]) -> Result<Box<RawValue>, GatesError> {
 
 impl GateSession {
     pub(crate) async fn plain_chunks(&self, hashes: &[Hash]) -> Result<Vec<ChunkRow>, GatesError> {
-        let live = self.live()?;
-        let keys = hashes
-            .iter()
-            .map(|hash| {
-                live.chunk(hash).ok_or_else(|| {
-                    GatesError::Facts("a chunk is outside the live context".to_owned())
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut bodies = Bodies { rows: Vec::new() };
-        self.chunks(&keys, &mut bodies).await?;
-        let live = self.live()?;
-        bodies
-            .rows
-            .into_iter()
-            .map(|(key, body)| {
+        let writer = self.writer()?;
+        let live = writer.live();
+        let pending = writer.pending_chunks();
+        let mut out = Vec::with_capacity(hashes.len());
+        let mut keys = Vec::new();
+        for hash in hashes {
+            if let Some(row) = pending.iter().find(|row| row.hash == *hash) {
+                out.push(row.clone());
+            } else if let Some(key) = live.chunk(hash) {
+                keys.push(key);
+            } else {
+                return Err(GatesError::Facts(
+                    "a chunk is outside the live context".to_owned(),
+                ));
+            }
+        }
+        if !keys.is_empty() {
+            let mut bodies = Bodies { rows: Vec::new() };
+            self.chunks(&keys, &mut bodies).await?;
+            let live = self.live()?;
+            for (key, body) in bodies.rows {
                 let row = ChunkRow {
                     hash: key.hash,
                     body,
                 };
-                chunk_body(&row, live.compressed(key.seq))
-                    .map(|body| ChunkRow {
-                        hash: key.hash,
-                        body,
-                    })
-                    .map_err(|error| GatesError::Facts(error.to_string()))
-            })
-            .collect()
+                let body = chunk_body(&row, live.compressed(key.seq))
+                    .map_err(|error| GatesError::Facts(error.to_string()))?;
+                out.push(ChunkRow {
+                    hash: key.hash,
+                    body,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    fn inline_bytes<'a>(&'a self, content: &'a Content) -> Result<Option<&'a [u8]>, GatesError> {
+        let live = self.live()?;
+        match live.resolve(content) {
+            Content::Inline(bytes) => Ok(Some(bytes.as_slice())),
+            _ => Ok(None),
+        }
     }
 
     pub async fn bytes(&self, content: &Content) -> Result<Vec<u8>, GatesError> {
@@ -342,7 +349,10 @@ impl GateSession {
             }
             match entry {
                 Entry::Input { class, content, .. } => {
-                    let bytes = self.bytes(content).await?;
+                    let bytes = match self.inline_bytes(content)? {
+                        Some(bytes) => Cow::Borrowed(bytes),
+                        None => Cow::Owned(self.bytes(content).await?),
+                    };
                     let (input, _) = unframed(*class, &bytes).map_err(GatesError::Facts)?;
                     turn.clone_from(&input.turn);
                     if input.kind == InputKind::Prompt {
@@ -351,13 +361,16 @@ impl GateSession {
                     facts.push(Fact::Input(input));
                 }
                 Entry::Summary(content) => {
-                    let bytes = self.bytes(content).await?;
+                    let bytes = match self.inline_bytes(content)? {
+                        Some(bytes) => Cow::Borrowed(bytes),
+                        None => Cow::Owned(self.bytes(content).await?),
+                    };
                     extract.summary(&bytes).map_err(GatesError::Facts)?;
                     summarized = true;
                 }
                 Entry::Close(outcome) => {
                     let closing = started.take().unwrap_or_else(|| std::mem::take(&mut turn));
-                    facts.push(closed(closing, *outcome, 0)?);
+                    facts.push(closed(closing, *outcome, 0));
                     turn.clear();
                 }
                 Entry::Seen(_) => summarized = false,
@@ -380,9 +393,41 @@ impl GateSession {
     ) -> Result<Vec<OwnedFact<Box<RawValue>>>, GatesError> {
         self.reconcile(extract, tools, keys).await?;
         let writer = self.writer()?;
+        let count = writer.live().entries().len() + writer.pending().len();
+        let (facts, state) = self.rebuild_entries(base, count, extract, tools).await?;
+        self.facts = state;
+        Ok(facts)
+    }
+
+    pub(crate) async fn rebuild_prefix(
+        &mut self,
+        base: u64,
+        entries: usize,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+    ) -> Result<Vec<OwnedFact<Box<RawValue>>>, GatesError> {
+        let (facts, _) = self.rebuild_entries(base, entries, extract, tools).await?;
+        Ok(facts)
+    }
+
+    async fn rebuild_entries(
+        &mut self,
+        base: u64,
+        count: usize,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+    ) -> Result<(Vec<OwnedFact<Box<RawValue>>>, FactState), GatesError> {
+        let writer = self.writer()?;
         let gated = gated(writer.live());
         let held = writer.live().entries().len();
-        let count = held + writer.pending().len();
+        let last_close = (0..count).rev().find(|&index| {
+            let entry = match writer.live().entries().get(index) {
+                Some(live) => &live.entry,
+                None => &writer.pending()[index - held],
+            };
+            matches!(entry, Entry::Close(_))
+        });
+        let track_outputs = self.workspace.is_some();
         let mut state = FactState::default();
         let mut started: Option<String> = None;
         let mut ungated: HashMap<(u64, u64), Intent<Box<RawValue>>> = HashMap::new();
@@ -405,7 +450,10 @@ impl GateSession {
             }
             match entry {
                 Entry::Input { class, content, .. } => {
-                    let bytes = self.bytes(content).await?;
+                    let bytes = match self.inline_bytes(content)? {
+                        Some(bytes) => Cow::Borrowed(bytes),
+                        None => Cow::Owned(self.bytes(content).await?),
+                    };
                     let (input, keyed) = unframed(*class, &bytes).map_err(GatesError::Facts)?;
                     state.turn.clone_from(&input.turn);
                     if !keyed {
@@ -429,7 +477,8 @@ impl GateSession {
                     } else {
                         base + facts.len() as u64
                     };
-                    state.output(call, blocks, extract);
+                    let keep_reads = track_outputs && last_close.is_none_or(|close| index > close);
+                    state.output(call, blocks, extract, tools, keep_reads);
                     let effect = at.is_some_and(|at| gated.contains(&at));
                     for index in 0..blocks.len() {
                         let Some(used) = used(extract, blocks, index) else {
@@ -463,7 +512,10 @@ impl GateSession {
                             "a result names call {call} block {block} without a tool use"
                         )));
                     };
-                    let bytes = self.bytes(content).await?;
+                    let bytes = match self.inline_bytes(content)? {
+                        Some(bytes) => Cow::Borrowed(bytes),
+                        None => Cow::Owned(self.bytes(content).await?),
+                    };
                     let output = match content {
                         Content::Workspace { .. } => extract.contained(status, &bytes),
                         _ => extract.output(status, &bytes),
@@ -512,12 +564,15 @@ impl GateSession {
                     facts.push(Fact::Decision(decision));
                 }
                 Entry::Summary(content) => {
-                    let bytes = self.bytes(content).await?;
+                    let bytes = match self.inline_bytes(content)? {
+                        Some(bytes) => Cow::Borrowed(bytes),
+                        None => Cow::Owned(self.bytes(content).await?),
+                    };
                     summarized = Some(extract.summary(&bytes).map_err(GatesError::Facts)?);
                 }
                 Entry::Close(outcome) => {
                     let turn = started.take().unwrap_or_else(|| state.turn.clone());
-                    facts.push(closed(turn, *outcome, base + facts.len() as u64)?);
+                    facts.push(closed(turn, *outcome, base + facts.len() as u64));
                     state.closed();
                 }
                 Entry::Seen(_) => {
@@ -531,8 +586,7 @@ impl GateSession {
         if let Some(summary) = summarized.take() {
             summarize(&mut facts, &state.turn, summary);
         }
-        self.facts = state;
-        Ok(facts)
+        Ok((facts, state))
     }
 }
 

@@ -329,7 +329,6 @@ struct Args {
     long_thread: LongThreadMutation,
     retention: RetentionMutation,
     request_close: RequestCloseMutation,
-    request_close_gatelog: bool,
     steer_carry_gatelog: bool,
 
     host_interrupt: HostInterruptMutation,
@@ -584,7 +583,6 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut long_thread = LongThreadMutation::None;
     let mut retention = RetentionMutation::None;
     let mut request_close = RequestCloseMutation::None;
-    let mut request_close_gatelog = false;
     let mut steer_carry_gatelog = false;
 
     let mut host_interrupt = HostInterruptMutation::None;
@@ -688,9 +686,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
             "--child-cancel-unsent-once" => whole.child_cancel_unsent_once = true,
             "--policy" => {
                 let name = rest.next()?;
-                if scenario == Scenario::RequestClose && name == "gatelog" {
-                    request_close_gatelog = true;
-                } else if scenario == Scenario::HostInterrupt && name == "gatelog" {
+                if scenario == Scenario::HostInterrupt && name == "gatelog" {
                     host_interrupt_gatelog = true;
                 } else {
                     turns.policy = PolicyKind::parse(name)?;
@@ -961,7 +957,6 @@ fn parse_args(args: &[String]) -> Option<Args> {
         long_thread,
         retention,
         request_close,
-        request_close_gatelog,
         steer_carry_gatelog,
         host_interrupt,
         host_interrupt_gatelog,
@@ -1914,7 +1909,6 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.request_close_totals,
-            args.request_close_gatelog,
         ),
         Scenario::HostInterrupt => hostinterrupt::judge(
             seed,

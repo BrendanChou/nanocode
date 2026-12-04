@@ -27,6 +27,9 @@ struct Owner {
     log: Arc<dyn FactLog>,
     folded: Option<Folded<ClaudeFold>>,
     synced: Vec<u64>,
+    index_live: bool,
+    inline_outputs: bool,
+    synced_stamp: Option<crate::WireStamp>,
 }
 
 fn store_error(error: nanocode_durability::StoreError) -> NanocodeError {
@@ -114,9 +117,14 @@ impl Owner {
             ));
         }
         self.synced.clear();
-        fold_facts::<ClaudeFold>(&*self.log)
+        self.synced_stamp = None;
+        let mut folded = fold_facts::<ClaudeFold>(&*self.log)
             .await
-            .map_err(store_error)
+            .map_err(store_error)?;
+        if self.index_live {
+            folded.state_mut().index();
+        }
+        Ok(folded)
     }
 
     async fn read<R>(&mut self, read: impl FnOnce(&ClaudeFold) -> R) -> Result<R> {
@@ -153,14 +161,18 @@ impl Owner {
             Err(error) => error,
         };
         self.synced.clear();
+        self.synced_stamp = None;
         if !matches!(refused, nanocode_durability::StoreError::NotCommitted(_))
             || crate::sim::mutated(crate::sim::Mutation::FactsStaleFoldKept)
         {
             return Err(store_error(refused));
         }
-        let folded = fold_facts::<ClaudeFold>(&*self.log)
+        let mut folded = fold_facts::<ClaudeFold>(&*self.log)
             .await
             .map_err(store_error)?;
+        if self.index_live {
+            folded.state_mut().index();
+        }
         if folded.seq() == at {
             self.folded = Some(folded);
             return Err(store_error(refused));
@@ -196,11 +208,27 @@ impl Owner {
     }
 
     async fn refresh(&mut self) -> Result<()> {
-        let folded = fold_facts::<ClaudeFold>(&*self.log)
+        let mut folded = fold_facts::<ClaudeFold>(&*self.log)
             .await
             .map_err(store_error)?;
+        if self.index_live {
+            folded.state_mut().index();
+        }
         self.synced.clear();
+        self.synced_stamp = None;
         self.folded = Some(folded);
+        Ok(())
+    }
+
+    async fn index_live(&mut self, refers: bool) -> Result<()> {
+        if self.log.persists() || self.log.remembers() {
+            return Ok(());
+        }
+        self.index_live = true;
+        self.inline_outputs = !refers;
+        if let Some(folded) = self.folded.as_mut() {
+            folded.state_mut().index();
+        }
         Ok(())
     }
 }
@@ -217,6 +245,9 @@ impl ClaudeFacts {
             log,
             folded: None,
             synced: Vec::new(),
+            index_live: false,
+            inline_outputs: false,
+            synced_stamp: None,
         })?;
         Ok(Self {
             jobs,
@@ -231,6 +262,10 @@ impl ClaudeFacts {
 
     pub(crate) const fn reconciles(&self) -> bool {
         self.reconciles
+    }
+
+    pub(crate) async fn index_live(&self, refers: bool) -> Result<()> {
+        self.run(move |owner| Box::pin(owner.index_live(refers))).await?
     }
 
     pub(crate) async fn decide(&self, turn: &str, decision: super::ClaudeDecision) -> Result<u64> {
@@ -305,7 +340,7 @@ impl ClaudeFacts {
     pub(crate) async fn refers(&self) -> Result<bool> {
         self.run(|owner| {
             Box::pin(async move {
-                let refers = owner.log.content_refs();
+                let refers = owner.log.content_refs() && !owner.inline_outputs;
                 let indexed = owner.read(ClaudeFold::indexed).await?;
                 Ok(refers && indexed)
             })
@@ -343,6 +378,7 @@ impl ClaudeFacts {
         self.run(|owner| {
             Box::pin(async move {
                 let synced = std::mem::take(&mut owner.synced);
+                owner.synced_stamp = None;
                 if owner.folded.is_some() {
                     synced
                 } else {
@@ -353,19 +389,63 @@ impl ClaudeFacts {
         .await
     }
 
-    pub(crate) fn seed_synced(&self, synced: Vec<u64>) {
+    pub(crate) async fn synced_known(
+        &self,
+        stamp: crate::WireStamp,
+        len: usize,
+    ) -> Result<Option<usize>> {
+        self.run(move |owner| {
+            Box::pin(async move {
+                if owner.folded.is_some()
+                    && owner.synced_stamp == Some(stamp)
+                    && owner.synced.len() <= len
+                {
+                    Some(owner.synced.len())
+                } else {
+                    None
+                }
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn extend_synced(
+        &self,
+        stamp: crate::WireStamp,
+        added: Vec<u64>,
+    ) -> Result<()> {
+        self.run(move |owner| {
+            Box::pin(async move {
+                owner.synced.extend(added);
+                owner.synced_stamp = Some(stamp);
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn put_synced(
+        &self,
+        stamp: Option<crate::WireStamp>,
+        synced: Vec<u64>,
+    ) -> Result<()> {
+        self.run(move |owner| {
+            Box::pin(async move {
+                owner.synced = synced;
+                owner.synced_stamp = stamp;
+            })
+        })
+        .await
+    }
+
+    pub(crate) fn seed_synced(&self, stamp: Option<crate::WireStamp>, synced: Vec<u64>) {
         let job: Job = Box::new(move |owner| {
             Box::pin(async move {
                 if owner.synced.is_empty() {
                     owner.synced = synced;
+                    owner.synced_stamp = stamp;
                 }
             })
         });
         drop(self.jobs.send(job));
-    }
-
-    pub(crate) async fn put_synced(&self, synced: Vec<u64>) -> Result<()> {
-        self.run(move |owner| Box::pin(async move { owner.synced = synced }))
-            .await
     }
 }

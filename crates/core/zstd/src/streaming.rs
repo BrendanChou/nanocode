@@ -68,6 +68,38 @@ impl StreamingDecoder {
         self.reset_state();
         Ok(())
     }
+    pub fn decompress_reuse(
+        &mut self,
+        frame: &[u8],
+        options: DecoderOptions,
+        dictionary: Option<Cow<'static, [u8]>>,
+    ) -> Result<Vec<u8>> {
+        self.reset_state();
+        self.output.clear();
+        self.output_pos = 0;
+        self.options = options;
+        self.dictionary = dictionary;
+        if let Some(capacity) = options.max_output_size
+            && self.output.capacity() < capacity
+        {
+            self.output.reserve_exact(capacity);
+        }
+        let outcome = self
+            .push(frame)
+            .and_then(|()| self.finish())
+            .map(|()| self.take_output());
+        self.reset_state();
+        if self.input.capacity() > 65_536 {
+            self.input = Vec::new();
+        }
+        if self.literals_scratch.capacity() > 65_536 {
+            self.literals_scratch = Vec::new();
+        }
+        if self.output.capacity() > 65_536 {
+            self.output = Vec::new();
+        }
+        outcome
+    }
     pub fn read(&mut self, dst: &mut [u8]) -> usize {
         let count = dst.len().min(self.pending_output_len());
         if count == 0 {

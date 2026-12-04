@@ -99,12 +99,16 @@ pub async fn timeout<F: std::future::Future>(
     future: F,
 ) -> Result<F::Output, Elapsed> {
     let mut future = std::pin::pin!(future);
-    let mut delay = sleep(duration);
+    let mut delay = None;
     std::future::poll_fn(|context| {
         if let std::task::Poll::Ready(output) = future.as_mut().poll(context) {
             return std::task::Poll::Ready(Ok(output));
         }
-        delay.as_mut().poll(context).map(|()| Err(Elapsed))
+        delay
+            .get_or_insert_with(|| sleep(duration))
+            .as_mut()
+            .poll(context)
+            .map(|()| Err(Elapsed))
     })
     .await
 }

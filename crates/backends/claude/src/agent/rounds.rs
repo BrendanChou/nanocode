@@ -236,7 +236,7 @@ pub(super) fn run_rounds<'a>(
                 };
                 conversation.effort_pin = EffortPin::Pinned(pinned);
                 let in_effect = state
-                    .output_config_in_effect(&pending)
+                    .output_config_in_effect_history(&pending)
                     .and_then(|config| config.effort)
                     .or(pinned);
                 if let Some(effort) = state.effort()
@@ -472,6 +472,7 @@ pub(super) fn run_rounds<'a>(
                             journal: Some(&mut *journal),
                             threaded: true,
                             preempt: preempt.as_mut(),
+                            stamp: Some(pending.wire_stamp()),
                         },
                     )
                     .await;
@@ -702,21 +703,15 @@ pub(super) fn run_rounds<'a>(
                 }
                 None => {
                     let mut assistant = assistant;
-                    let json =
-                        nanocode_agent_core::events::exact_json(&assistant)
-                            .map_err(provider_error)?;
+                    let json = nanocode_agent_core::events::exact_json(&assistant)
+                        .map_err(provider_error)?;
                     let shed = super::history::shed_inputs(&json, &mut assistant);
-                    let record =
-                        nanocode_durability::EncodedPayload::from_json(Arc::from(json));
+                    let record = nanocode_durability::EncodedPayload::from_json(Arc::from(json));
                     if shed {
                         super::history::restore_inputs(&record, &mut assistant)
                             .map_err(provider_error)?;
                     }
-                    HistoryMessage::recorded_view(
-                        assistant,
-                        record,
-                        state.memory_budget.is_some(),
-                    )
+                    HistoryMessage::recorded_view(assistant, record, state.memory_budget.is_some())
                 }
             };
             let mut call_inputs = inputs.into_iter().map(Some).collect::<Vec<_>>();
@@ -1389,9 +1384,7 @@ pub(super) fn run_rounds<'a>(
                 && cut.role() == Role::Assistant
                 && (cut.view().content.is_empty() || cut.view().content.iter().any(is_thinking))
             {
-                cut.make_mut()
-                    .content
-                    .retain(|block| !is_thinking(block));
+                cut.make_mut().content.retain(|block| !is_thinking(block));
                 if cut.view().content.is_empty() {
                     pending.pop();
                     previous_message_id = prior_message_id;

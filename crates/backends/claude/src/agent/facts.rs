@@ -118,7 +118,7 @@ impl State {
         turn: &str,
         (template, wire_profile): (&MessagesRequest, Option<&crate::FrozenWireProfile>),
         carried: (Option<&str>, Option<&str>),
-        messages: &[HistoryMessage],
+        messages: &history::History,
     ) -> Result<()> {
         let Some(facts) = self.facts() else {
             return Ok(());
@@ -184,20 +184,34 @@ impl State {
             facts.decide(turn, decision).await?;
         }
         self.render_facts(turn, facts, messages).await?;
-        let wires = messages
-            .iter()
-            .map(HistoryMessage::wire)
-            .collect::<Vec<_>>();
-        let synced = facts.take_synced().await?;
-        let known = synced
-            .iter()
-            .zip(&wires)
-            .take_while(|(synced, wire)| synced == wire)
-            .count();
+        let stamp = messages.wire_stamp();
+        let stamped = facts.synced_known(stamp, messages.len()).await?;
+        let (known, wires) = match stamped {
+            Some(known) => (known, None),
+            None => {
+                let wires = messages
+                    .iter()
+                    .map(HistoryMessage::wire)
+                    .collect::<Vec<_>>();
+                let synced = facts.take_synced().await?;
+                let known = synced
+                    .iter()
+                    .zip(&wires)
+                    .take_while(|(synced, wire)| synced == wire)
+                    .count();
+                (known, Some(wires))
+            }
+        };
         if indexes || indexed {
             self.splice_indexed(turn, facts, known, &messages[known..])
                 .await?;
-            return facts.put_synced(wires).await;
+            return match wires {
+                Some(wires) => facts.put_synced(Some(stamp), wires).await,
+                None => {
+                    let added = messages[known..].iter().map(HistoryMessage::wire).collect();
+                    facts.extend_synced(stamp, added).await
+                }
+            };
         }
         let loaded = match messages[known..].iter().any(HistoryMessage::is_unloaded) {
             true => self.load_stored(&messages[known..]).await?,
@@ -209,8 +223,14 @@ impl State {
             .collect::<Vec<_>>();
         Self::unload_stored(loaded);
         self.splice_facts(turn, facts, known, live).await?;
-        facts.put_synced(wires).await?;
-        if facts.facts_only() {
+        match wires {
+            Some(wires) => facts.put_synced(Some(stamp), wires).await?,
+            None => {
+                let added = messages[known..].iter().map(HistoryMessage::wire).collect();
+                facts.extend_synced(stamp, added).await?;
+            }
+        }
+        if facts.facts_only() && self.memory_budget.is_some() {
             let start = known.min(self.facts_held.load(Ordering::Acquire));
             let held = messages[start..]
                 .iter()
@@ -220,8 +240,14 @@ impl State {
                     unsettled.or((!held).then_some(start + at))
                 })
                 .unwrap_or(messages.len());
-            assert!(held >= start, "settled holds only grow past the synced prefix");
-            assert!(held <= messages.len(), "settled holds lie within the history");
+            assert!(
+                held >= start,
+                "settled holds only grow past the synced prefix"
+            );
+            assert!(
+                held <= messages.len(),
+                "settled holds lie within the history"
+            );
             self.facts_held.store(held, Ordering::Release);
         }
         Ok(())
@@ -425,7 +451,16 @@ impl State {
             .take_while(|(folded, live)| same(folded, live))
             .count();
         if prefix == folded.len() && !open {
+            let admits = facts.facts_only();
             for message in self.typed_messages(&messages[prefix..]).await? {
+                if admits && !crate::sim::mutated(crate::sim::Mutation::FactsAdmittedStale) {
+                    facts
+                        .decide_with(turn, move |fold| {
+                            admission(fold.admits(&message), message).map(Some)
+                        })
+                        .await?;
+                    continue;
+                }
                 let (queued, message) = facts
                     .read(move |fold| {
                         let queued = fold.queued().position(|queued| *queued == message);
@@ -563,7 +598,7 @@ impl State {
         });
         facts.commit(fact).await?;
         facts
-            .put_synced(replacement.iter().map(HistoryMessage::wire).collect())
+            .put_synced(None, replacement.iter().map(HistoryMessage::wire).collect())
             .await
     }
 

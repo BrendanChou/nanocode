@@ -469,6 +469,18 @@ fn save(entry: &Path, out: &Path, cxx_runtime: bool) {
     }
 }
 
+fn claim(entry: &Path) -> Option<fs::File> {
+    fs::create_dir_all(entry.parent()?).ok()?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(entry.with_extension("lock"))
+        .ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
 /// Tells cargo to link the archive in out, and the C++ and Windows libraries it needs.
 fn link(out: &Path, cxx_runtime: bool, wasm: bool, windows: bool) {
     println!("cargo:rustc-link-search=native={}", out.display());
@@ -532,6 +544,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NANOCODE_CAPI_CACHE");
     let cache = cache_entry(&root, &compiler, &target, &host, &families, apple.as_ref());
     let entry = cache.as_ref().map(|(entry, _, _)| entry.clone());
+    let _claim = entry.as_deref().and_then(claim);
     if let Some(cxx_runtime) = entry.as_deref().and_then(|entry| restore(entry, &out)) {
         link(&out, cxx_runtime, wasm, windows);
         return;

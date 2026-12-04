@@ -100,7 +100,9 @@ pub fn compress_with_dictionary(content: &[u8], dictionary: &[u8], level: i32) -
     let chosen = choose(level, content.len(), dictionary.len())?;
     let window = 1_usize << chosen.window_log;
     let single_segment = content.len() <= window;
-    let mut out = Vec::with_capacity(content.len() / 2 + BLOCK_HEADER_SIZE + FRAME_HEADER_MAX);
+    let mut out = Vec::with_capacity(
+        content.len().min(BLOCK_SIZE_MAX) + BLOCK_HEADER_SIZE + FRAME_HEADER_MAX,
+    );
     write_frame_header(
         &mut out,
         content.len() as u64,

@@ -80,6 +80,7 @@ default_table='
 1 canary_log_query_drop_event canary --scenario log_query --mutation drop_event
 1 canary_log_query_allow_write canary --scenario log_query --mutation allow_write
 1 canary_log_query_deferred_dropped canary --scenario log_query --mutation deferred_dropped
+1 canary_log_query_ambiguous_named canary --scenario log_query --mutation ambiguous_named
 2 sync_twice pass --scenario sync --twice
 8 streams pass --scenario streams
 2 streams_twice pass --scenario streams --twice
@@ -355,14 +356,21 @@ default_table='
 1 request_close_pinned_wait_read_bravo pass --scenario request_close --seed 3
 1 request_close_pinned_wait_read_alpha pass --scenario request_close --seed 8
 1 canary_request_close_hold_subscribes_first canary:100 --scenario request_close --mutation hold_subscribes_first
-1 canary_host_interrupt_blind_restart canary:8 --scenario host_interrupt --mutation blind_restart
-1 canary_host_interrupt_handoff_flush_skipped canary:8 --scenario host_interrupt --mutation handoff_flush_skipped
+# blind_restart: gatelog unifies turn log and durable state; the split this mutation tests cannot occur.
+# handoff_flush_skipped: turnlog::thread_scope_sim removed; no gatelog equivalent exists.
+# session_reads_last_section: turnlog-only fold logic; gatelog does not use turnlog.
 1 canary_host_interrupt_pending_wire_drops canary:8 --scenario host_interrupt --mutation pending_wire_drops
 1 canary_host_interrupt_boundary_unpinned canary:8 --scenario host_interrupt --mutation boundary_unpinned
 1 canary_host_interrupt_resumable_reread canary:8 --scenario host_interrupt --mutation resumable_reread
 1 canary_host_interrupt_recovered_turns_dropped canary:8 --scenario host_interrupt --mutation recovered_turns_dropped
 4 host_interrupt pass --scenario host_interrupt
 2 host_interrupt_twice pass --scenario host_interrupt --twice
+1 canary_host_interrupt_codex_identified_refused canary:8 --scenario host_interrupt --mutation codex_identified_refused
+1 canary_host_interrupt_claude_identified_refused canary:8 --scenario host_interrupt --mutation claude_identified_refused
+1 canary_host_interrupt_codex_nudge_reply_replaces canary:8 --scenario host_interrupt --mutation codex_nudge_reply_replaces
+1 canary_host_interrupt_turn_rate_limit_unclassified canary --scenario host_interrupt --mutation turn_rate_limit_unclassified
+1 canary_host_interrupt_antigravity_facts_journal_on_store canary:16 --scenario host_interrupt --mutation antigravity_facts_journal_on_store
+1 canary_host_interrupt_antigravity_facts_resume_executes canary:16 --scenario host_interrupt --mutation antigravity_facts_resume_executes
 1 canary_host_interrupt_gatelog_interrupt_ignored canary:8 --scenario host_interrupt --policy gatelog --mutation interrupt_ignored
 1 canary_host_interrupt_gatelog_boundary_unpinned canary:8 --scenario host_interrupt --policy gatelog --mutation boundary_unpinned
 1 canary_host_interrupt_gatelog_resumable_reread canary:8 --scenario host_interrupt --policy gatelog --mutation resumable_reread
@@ -409,6 +417,10 @@ default_table='
 1 canary_antigravity_cost_dropped canary:8 --scenario antigravity_durable --mutation antigravity_cost_dropped
 1 canary_antigravity_tool_steer_waits canary:8 --scenario antigravity_durable --mutation antigravity_tool_steer_waits
 1 canary_antigravity_model_steer_waits canary:8 --scenario antigravity_durable --mutation antigravity_model_steer_waits
+1 canary_antigravity_redispatch_on_resume canary:8 --scenario antigravity_durable --mutation antigravity_redispatch_on_resume
+1 canary_antigravity_recover_skipped canary:8 --scenario antigravity_durable --mutation antigravity_recover_skipped
+1 canary_antigravity_redispatch_on_resume canary:8 --scenario antigravity_durable --mutation antigravity_redispatch_on_resume
+1 canary_antigravity_recover_skipped canary:8 --scenario antigravity_durable --mutation antigravity_recover_skipped
 1 canary_antigravity_code_mode_reminded canary:8 --scenario antigravity_durable --mutation antigravity_code_mode_reminded
 4 antigravity_durable_gatelog pass --scenario antigravity_durable --policy gatelog
 2 antigravity_durable_gatelog_twice pass --scenario antigravity_durable --policy gatelog --twice

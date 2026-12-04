@@ -921,11 +921,10 @@ fn derive_events(seq: u64, fact: &StoredFact) -> Vec<Result<LoggedEvent, StoreEr
         Fact::Input(Input {
             turn,
             kind: InputKind::Prompt,
-            first,
             ..
         }) => {
-            let event_seq = first.unwrap_or(seq);
-            let cursor0 = event_seq.saturating_mul(SUB);
+            let cursor0 = seq.saturating_mul(SUB);
+
             let cursor1 = cursor0.saturating_add(1);
             let mut events = Vec::with_capacity(2);
             let body = event_body(
@@ -1021,7 +1020,7 @@ fn derive_events(seq: u64, fact: &StoredFact) -> Vec<Result<LoggedEvent, StoreEr
                 FactOutcome::Failed => "failed",
                 FactOutcome::Cancelled => "cancelled",
             };
-            let event_cursor = last.saturating_mul(SUB);
+            let event_cursor = last.saturating_mul(SUB).saturating_add(SUB - 1);
             let body = event_body(
                 "run.completed",
                 &RunCompletedPayload {

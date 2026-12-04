@@ -218,13 +218,28 @@ impl SimLogPg {
                 let session = p_int(params, 0)?;
                 let epoch = p_int(params, 1)?;
                 let seq = p_int(params, 2)?;
-                let deferred = p_int(params, 3)?;
-                let body = p_bytes(params, 4)?;
-                let hashes = p_array(params, 5)?;
-                let bodies = p_array(params, 6)?;
-                let named = p_array(params, 7)?;
-                let digests = p_array(params, 8)?;
-                let texts = p_array(params, 9)?;
+                let simple = params.len() == 4;
+                let (deferred, body, hashes, bodies, named, digests, texts) = if simple {
+                    (
+                        0,
+                        p_bytes(params, 3)?,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                } else {
+                    (
+                        p_int(params, 3)?,
+                        p_bytes(params, 4)?,
+                        p_array(params, 5)?,
+                        p_array(params, 6)?,
+                        p_array(params, 7)?,
+                        p_array(params, 8)?,
+                        p_array(params, 9)?,
+                    )
+                };
                 let held = if self.defect == SnapDefect::StaleSnapshotFence
                     && tables.stale_owner_snapshot == Some((session, epoch))
                 {
@@ -239,7 +254,11 @@ impl SimLogPg {
                     && !tables.log.contains_key(&(session, seq))
                     && (seq == 1 || tables.log.contains_key(&(session, seq - 1)));
                 if !landed {
-                    return Ok(vec![vec![Cell::Int(0), Cell::Int(0), Cell::Int(0)]]);
+                    return Ok(vec![if simple {
+                        vec![Cell::Int(0)]
+                    } else {
+                        vec![Cell::Int(0), Cell::Int(0), Cell::Int(0)]
+                    }]);
                 }
                 tables
                     .log
@@ -254,11 +273,11 @@ impl SimLogPg {
                 for (digest, text) in digests.into_iter().zip(texts) {
                     tables.templates.entry(digest).or_insert(text);
                 }
-                Ok(vec![vec![
-                    Cell::Int(1),
-                    Cell::Int(bases),
-                    Cell::Int(chunks),
-                ]])
+                Ok(vec![if simple {
+                    vec![Cell::Int(1)]
+                } else {
+                    vec![Cell::Int(1), Cell::Int(bases), Cell::Int(chunks)]
+                }])
             }
             ("mws_log_live", 0) | ("mws_log_open", 1) | ("mws_log_live_after", 0) => {
                 let session = p_int(params, 0)?;
@@ -791,7 +810,6 @@ async fn run_async(seed: u64, defect: SnapDefect) -> Result<String, String> {
     let store_raw = Arc::new(
         SqlGates::log(Arc::clone(&host) as Arc<dyn Sql>)
             .await
-            .map(SqlGates::with_snapshots)
             .map_err(|e| e.to_string())?,
     );
     assert!(store_raw.keeps_snapshots(), "SqlGates::log keeps snapshots");

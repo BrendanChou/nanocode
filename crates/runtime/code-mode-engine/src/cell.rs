@@ -85,7 +85,11 @@ impl RuntimeEvent {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 static PER_CELL_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/code-mode.snap.deflate"));
+
+#[cfg(target_arch = "wasm32")]
+static BASE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/djs-base.deflate"));
 
 const PRELUDE_SCRIPT: &str = "nanocode:prelude";
 
@@ -131,14 +135,16 @@ fn build(
             })
             .map_err(|error| bootstrap_error(error.to_string()));
     };
-    let definitions = Definitions::AtSetup(&tools.definitions);
-    let builder = crate::setup::builder(&definitions, runs == PreludeRuns::AtSetup)
-        .source(Source::script(
-            PRELUDE_SCRIPT,
-            format!("globalThis.__nanocodePrelude = function (tools, call, callSync) {{\n{source}\n}};\n"),
-        ))
-        .source(crate::setup::bootstrap(&definitions).map_err(bootstrap_error)?);
-    stored(crate::setup::node(builder))
+    stored(|| {
+        let definitions = Definitions::AtSetup(&tools.definitions);
+        let builder = crate::setup::builder(&definitions, runs == PreludeRuns::AtSetup)
+            .source(Source::script(
+                PRELUDE_SCRIPT,
+                format!("globalThis.__nanocodePrelude = function (tools, call, callSync) {{\n{source}\n}};\n"),
+            ))
+            .source(crate::setup::bootstrap(&definitions).map_err(bootstrap_error)?);
+        Ok(crate::setup::node(builder))
+    })
 }
 
 fn per_cell_snapshot() -> Result<Snapshot, Unprepared> {
@@ -147,16 +153,17 @@ fn per_cell_snapshot() -> Result<Snapshot, Unprepared> {
         return Ok(snapshot.clone());
     }
     let builder = crate::setup::per_cell().map_err(bootstrap_error)?;
-    let snapshot = match embedded(builder.clone()) {
+    let snapshot = match embedded(builder) {
         Ok(snapshot) => snapshot,
         Err(error) => {
             nanocode_trace::warn!(%error, "the build-time Code Mode snapshot did not load; building it");
-            stored(builder)?
+            stored(|| crate::setup::per_cell().map_err(bootstrap_error))?
         }
     };
     Ok(SHARED.get_or_init(|| snapshot).clone())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn per_cell_image() -> Result<&'static [u8], String> {
     static IMAGE: OnceLock<Box<[u8]>> = OnceLock::new();
     if crate::sim::mutated(crate::sim::Mutation::ImageNotInflated) {
@@ -169,8 +176,14 @@ fn per_cell_image() -> Result<&'static [u8], String> {
     Ok(IMAGE.get_or_init(|| image.into_boxed_slice()))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn embedded(builder: Builder) -> Result<Snapshot, String> {
     Snapshot::from_static(builder, per_cell_image()?).map_err(|error| error.to_string())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn embedded(_builder: Builder) -> Result<Snapshot, String> {
+    Err("embedded snapshot disabled on wasm32".to_owned())
 }
 
 pub fn embedded_snapshot_loads() -> Result<(), String> {
@@ -183,7 +196,8 @@ fn bootstrap_error(message: String) -> Unprepared {
     ))
 }
 
-fn stored(builder: Builder) -> Result<Snapshot, Unprepared> {
+fn stored(make: impl Fn() -> Result<Builder, Unprepared>) -> Result<Snapshot, Unprepared> {
+    let builder = make()?;
     let Some(store) = SNAPSHOT_STORE.read(Clone::clone) else {
         return compile(builder);
     };
@@ -193,12 +207,15 @@ fn stored(builder: Builder) -> Result<Snapshot, Unprepared> {
         Arc::new(move || store.load(setup))
     };
     if let Some(bytes) = store.load(setup) {
-        match Snapshot::from_store(builder.clone(), bytes, Arc::clone(&load)) {
+        match Snapshot::from_store(builder, bytes, Arc::clone(&load)) {
             Ok(snapshot) => return Ok(snapshot),
             Err(error) => {
                 nanocode_trace::warn!(%error, setup, "a stored Code Mode snapshot did not load; building it");
             }
         }
+        let snapshot = compile(make()?)?;
+        store.save(setup, snapshot.to_bytes());
+        return Ok(snapshot.stored(load));
     }
     let snapshot = compile(builder)?;
     store.save(setup, snapshot.to_bytes());
@@ -206,7 +223,14 @@ fn stored(builder: Builder) -> Result<Snapshot, Unprepared> {
 }
 
 fn compile(builder: Builder) -> Result<Snapshot, Unprepared> {
-    builder.build().map_err(|error| match error {
+    #[cfg(target_arch = "wasm32")]
+    let built = {
+        let base = crate::image::unpack(BASE_IMAGE).map_err(bootstrap_error)?;
+        builder.build_with_base(base)
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let built = builder.build();
+    built.map_err(|error| match error {
         djs_embed::Error::Syntax { source, message } if source == PRELUDE_SCRIPT => {
             Unprepared::Prelude(format!(
                 "failed to compile the Code Mode prelude: {message}"
@@ -267,7 +291,7 @@ impl Prepared {
     }
 
     pub(crate) fn recycle(&self, mut instance: Instance) {
-        if matches!(instance.reset_written(), Ok(true)) {
+        if !self.spares.is_empty() && matches!(instance.reset_written(), Ok(true)) {
             self.keep(instance);
         }
     }
@@ -341,12 +365,17 @@ pub(crate) fn prepared(
         }
         None => {}
     }
-    let spares = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let snapshot = with_prelude(tools, prelude)?;
+    let spares = if snapshot.is_stored() {
+        0
+    } else {
+        std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+    };
     let prepared = Arc::new(Prepared {
         tools: Arc::downgrade(tools),
         definitions: tools.definitions.clone().into_boxed_str(),
         prelude: prelude.cloned(),
-        snapshot: with_prelude(tools, prelude)?,
+        snapshot,
         spares: (0..spares).map(|_| Slot::default()).collect(),
     });
     Ok(snapshots.update(|list| match find(list) {

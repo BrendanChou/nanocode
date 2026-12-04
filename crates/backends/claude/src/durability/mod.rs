@@ -46,7 +46,7 @@ pub(crate) use format::{Prefix, keep_prefix, prefix};
 pub use prefetch::{Prefetch, Prefetches};
 pub(crate) use referenced::{Referenced, content_ref};
 pub use resume::{Resumed, pending_wire, recovered, recovered_session, resumed, resumed_wire};
-pub use spliced::{spliced, spliced_session};
+pub use spliced::{spliced, spliced_resumable, spliced_session};
 
 pub use format::{ClaudeCheckpointFormat, forget_templates};
 
@@ -328,6 +328,7 @@ async fn import_payload(
 
 impl ClaudeBuilder {
     async fn folded(self, state: DurableSession) -> AgentResult<Self> {
+        let bounded = state.memory_budget().is_bounded();
         let log = state.facts().ok_or_else(|| {
             agent_error(nanocode_durability::Error::InvalidState(
                 "a facts-only durable session keeps a fact log".to_owned(),
@@ -340,8 +341,13 @@ impl ClaudeBuilder {
             opened: nanocode_sync::OnceCell::new(),
         });
         let facts = ClaudeFacts::opened(log, true)?;
-        let restored = facts.read(ClaudeFold::restored).await?;
+        let restored = if bounded {
+            facts.read(ClaudeFold::restored_packed).await?
+        } else {
+            facts.read(ClaudeFold::restored).await?
+        };
         let standing = facts.read(ClaudeFold::standing).await?;
+        facts.index_live(bounded).await?;
         let journal = nanocode_agent_core::backend::ChildJournal::new(Arc::new(ScratchJournal(
             Arc::clone(&scratch),
         )));
@@ -366,12 +372,17 @@ impl ClaudeBuilder {
             kept: nanocode_sync::AtomMap::default(),
         });
         let execution = Arc::clone(&policy);
-        let (builder, synced) = self
+        let (builder, synced, synced_stamp) = self
             .child_journal(journal)
             .folded_execution_policy(policy, restored)?;
         if let Some(facts) = &execution.facts {
-            facts.seed_synced(synced);
+            facts.seed_synced(synced_stamp, synced);
         }
+        let builder = if bounded {
+            builder.plan_request_bodies(true)
+        } else {
+            builder
+        };
         Ok(builder.folded_standing(standing))
     }
 
@@ -1368,7 +1379,8 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     ) -> PolicyFuture<'_, (String, ClaudeAdmission)> {
         Box::pin(async move {
             let (id, admission) = if automatic {
-                self.owner().await?
+                self.owner()
+                    .await?
                     .admit_automatic_typed::<_, Value, Value>(id, &input)
                     .await
                     .map_err(agent_error)?
@@ -1411,7 +1423,13 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     }
 
     fn begin_attempt(&self, id: String) -> PolicyFuture<'_, ()> {
-        Box::pin(async move { self.owner().await?.begin_attempt(id).await.map_err(agent_error) })
+        Box::pin(async move {
+            self.owner()
+                .await?
+                .begin_attempt(id)
+                .await
+                .map_err(agent_error)
+        })
     }
 
     fn supports_steering(&self) -> bool {
@@ -1428,7 +1446,8 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                 .map_err(|error| {
                     nanocode_agent_core::NanocodeError::InvalidRequest(error.to_string())
                 })?;
-            self.owner().await?
+            self.owner()
+                .await?
                 .identified_steer_accepted(message_id, &input)
                 .await
                 .map_err(agent_error)
@@ -1437,7 +1456,8 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
 
     fn unfinished_operation(&self, id: String) -> PolicyFuture<'_, bool> {
         Box::pin(async move {
-            self.owner().await?
+            self.owner()
+                .await?
                 .unfinished_operation(id)
                 .await
                 .map_err(agent_error)
@@ -1458,7 +1478,8 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
             let input: Box<RawValue> = serde_json::from_str(&input_json).map_err(|error| {
                 nanocode_agent_core::NanocodeError::InvalidRequest(error.to_string())
             })?;
-            self.owner().await?
+            self.owner()
+                .await?
                 .steer_receipt(message_id, &input)
                 .await
                 .map_err(agent_error)
@@ -1482,7 +1503,8 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
             let input = raw(&input_json)?;
             match message_id {
                 Some(message_id) => {
-                    self.owner().await?
+                    self.owner()
+                        .await?
                         .accept_identified_steer(
                             id,
                             message_id,
@@ -1492,7 +1514,12 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                         )
                         .await
                 }
-                None => self.owner().await?.accept_steer(id, after, &input, None).await,
+                None => {
+                    self.owner()
+                        .await?
+                        .accept_steer(id, after, &input, None)
+                        .await
+                }
             }
             .map_err(agent_error)
         })
@@ -1503,7 +1530,9 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         steers: Vec<(String, String, String)>,
     ) -> PolicyFuture<'_, Vec<Option<(u32, u32)>>> {
         if let Some(facts) = self.kept_facts() {
-            return Box::pin(async move { steers::carry(self.owner().await?, facts, id, steers).await });
+            return Box::pin(
+                async move { steers::carry(self.owner().await?, facts, id, steers).await },
+            );
         }
         Box::pin(async move {
             let raw = |json: &str| {
@@ -1517,7 +1546,8 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                     Ok((message_id.clone(), raw(identity_json)?, raw(input_json)?))
                 })
                 .collect::<nanocode_agent_core::Result<Vec<_>>>()?;
-            self.owner().await?
+            self.owner()
+                .await?
                 .carry_steers(id, &steers)
                 .await
                 .map_err(agent_error)
@@ -1565,7 +1595,8 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     }
     fn withdraw_steer(&self, id: String, index: u32) -> PolicyFuture<'_, ()> {
         Box::pin(async move {
-            self.owner().await?
+            self.owner()
+                .await?
                 .withdraw_steer(id, index)
                 .await
                 .map_err(agent_error)
@@ -1578,7 +1609,8 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
             });
         }
         Box::pin(async move {
-            self.owner().await?
+            self.owner()
+                .await?
                 .bind_steer(id, index, boundary)
                 .await
                 .map_err(agent_error)
@@ -1596,7 +1628,8 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
             });
         }
         Box::pin(async move {
-            self.owner().await?
+            self.owner()
+                .await?
                 .bind_steers(id, steers, boundary)
                 .await
                 .map_err(agent_error)
@@ -1768,7 +1801,11 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     fn advance_encoded(&self, id: String, state: Box<RawValue>) -> PolicyFuture<'_, ()> {
         Box::pin(async move {
             let state = EncodedPayload::from_json(Arc::from(state.get()));
-            self.owner().await?.advance(id, state).await.map_err(agent_error)
+            self.owner()
+                .await?
+                .advance(id, state)
+                .await
+                .map_err(agent_error)
         })
     }
 
@@ -1810,7 +1847,8 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
             let fused = writes.iter().map(owner_write).collect::<Vec<_>>();
             let Some(begin) = begin else {
                 if !fused.is_empty() {
-                    self.owner().await?
+                    self.owner()
+                        .await?
                         .commit_writes(id, fused)
                         .await
                         .map_err(agent_error)?;
@@ -1843,7 +1881,8 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                     if let Some(wire) = wire =>
                 {
                     if !writes.is_empty() {
-                        self.owner().await?
+                        self.owner()
+                            .await?
                             .commit_writes(id.clone(), writes.iter().map(owner_write).collect())
                             .await
                             .map_err(agent_error)?;
@@ -1859,7 +1898,8 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                     let Some(earlier) = self.earlier_input(wire, &step_id, step).await? else {
                         return Err(agent_error(error));
                     };
-                    self.owner().await?
+                    self.owner()
+                        .await?
                         .begin_step(id, step_id, kind.clone(), &*earlier)
                         .await
                 }
@@ -1880,10 +1920,14 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
             for write in &writes {
                 match owner_write(write) {
                     OwnerWrite::Advance { continuation } => {
-                        self.owner().await?.advance_deferred(id.clone(), continuation).await
+                        self.owner()
+                            .await?
+                            .advance_deferred(id.clone(), continuation)
+                            .await
                     }
                     OwnerWrite::CompleteStep { step_id, output } => {
-                        self.owner().await?
+                        self.owner()
+                            .await?
                             .complete_step_deferred_encoded(id.clone(), step_id, output)
                             .await
                     }
@@ -1899,7 +1943,8 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
 
     fn advance(&self, id: String, state: Value) -> PolicyFuture<'_, ()> {
         Box::pin(async move {
-            self.owner().await?
+            self.owner()
+                .await?
                 .advance(id, payload(&state)?)
                 .await
                 .map_err(agent_error)
@@ -1935,7 +1980,8 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                 self.complete_kept(&id, step_id, Arc::from(output));
                 return Ok(());
             }
-            self.owner().await?
+            self.owner()
+                .await?
                 .complete_step(id, step_id, &output)
                 .await
                 .map_err(agent_error)
@@ -1948,7 +1994,8 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
             if self.kept_facts().is_some() {
                 steers::consume(self.owner().await?, &id).await?;
             }
-            self.owner().await?
+            self.owner()
+                .await?
                 .complete(id, payload(&checkpoint)?, &output)
                 .await
                 .map_err(agent_error)
@@ -1958,7 +2005,8 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     fn fail(&self, id: String, checkpoint: Value, error: String) -> PolicyFuture<'_, ()> {
         Box::pin(async move {
             self.forget_kept(&id);
-            self.owner().await?
+            self.owner()
+                .await?
                 .fail(id, payload(&checkpoint)?, error)
                 .await
                 .map_err(agent_error)
@@ -1967,7 +2015,8 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
 
     fn fail_attempt(&self, id: String, _checkpoint: Value, error: String) -> PolicyFuture<'_, ()> {
         Box::pin(async move {
-            self.owner().await?
+            self.owner()
+                .await?
                 .fail_attempt(id, error)
                 .await
                 .map_err(agent_error)
@@ -1977,7 +2026,8 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     fn cancel(&self, id: String, checkpoint: Value) -> PolicyFuture<'_, ()> {
         Box::pin(async move {
             self.forget_kept(&id);
-            self.owner().await?
+            self.owner()
+                .await?
                 .cancel(id, Some(payload(&checkpoint)?))
                 .await
                 .map_err(agent_error)
@@ -2130,7 +2180,11 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
 
     fn pool(&self, payload: EncodedPayload) -> PolicyFuture<'_, bool> {
         Box::pin(async move {
-            self.session().await?.pool(payload).await.map_err(agent_error)?;
+            self.session()
+                .await?
+                .pool(payload)
+                .await
+                .map_err(agent_error)?;
             Ok(true)
         })
     }
@@ -2151,7 +2205,9 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                 steers::consume(self.owner().await?, &id).await?;
             }
             match settlement {
-                Settlement::Complete(output) => self.owner().await?.complete(id, checkpoint, &*output).await,
+                Settlement::Complete(output) => {
+                    self.owner().await?.complete(id, checkpoint, &*output).await
+                }
                 Settlement::Fail(error) => self.owner().await?.fail(id, checkpoint, error).await,
                 Settlement::FailAttempt(error) => self.owner().await?.fail_attempt(id, error).await,
                 Settlement::Cancel => self.owner().await?.cancel(id, Some(checkpoint)).await,
@@ -2203,7 +2259,8 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                 let state = self.session().await?.state().await.map_err(agent_error)?;
                 state.operation(&id).cloned()
             } else {
-                self.session().await?
+                self.session()
+                    .await?
                     .operation(id.clone())
                     .await
                     .map_err(agent_error)?
@@ -2227,7 +2284,8 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                     .decode()
                     .map_err(agent_error)?;
                 if matches!(step.status, nanocode_durability::StepStatus::EffectPending) {
-                    self.owner().await?
+                    self.owner()
+                        .await?
                         .complete_step(id.clone(), step_id.clone(), &Value::Null)
                         .await
                         .map_err(agent_error)?;
@@ -2240,7 +2298,8 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
 
     fn checkpoint(&self, state: Value) -> PolicyFuture<'_, ()> {
         Box::pin(async move {
-            self.owner().await?
+            self.owner()
+                .await?
                 .commit_checkpoint(payload(&state)?)
                 .await
                 .map_err(agent_error)

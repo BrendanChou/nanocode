@@ -68,7 +68,9 @@ const HOST_LIMITS: [&str; 13] = [
     "PREFIX", "REPLAY", "BUDGET", "WRITE", "REOPEN", "FLAT", "BUILD", "READS", "SLOPE", "TAIL",
     "REPARSE", "REREAD", "LEAK",
 ];
-const READ_LIMITS: [&str; 7] = ["PREFIX", "REPLAY", "WRITE", "REOPEN", "READS", "REREAD", "TAIL"];
+const READ_LIMITS: [&str; 7] = [
+    "PREFIX", "REPLAY", "WRITE", "REOPEN", "READS", "REREAD", "TAIL",
+];
 const COLD_LIMITS: [&str; 3] = ["PREFIX", "REPLAY", "COLD"];
 const REREAD_ROWS_PER_MESSAGE: u64 = 2;
 const REBUILT_FIELD: &str = "rebuilt=on";
@@ -861,10 +863,12 @@ pub enum MemoryMutation {
     FactsUnsealed,
     HeldChainsUnbounded,
     GatesInputCopied,
+    WireStampStale,
+    WireTypedKept,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 47] = [
+    const ALL: [Self; 49] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -912,6 +916,8 @@ impl MemoryMutation {
         Self::FactsUnsealed,
         Self::HeldChainsUnbounded,
         Self::GatesInputCopied,
+        Self::WireStampStale,
+        Self::WireTypedKept,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -969,6 +975,8 @@ impl MemoryMutation {
             Self::SealedFactsHeld => "sealed_facts_held",
             Self::SealedFactsLate => "sealed_facts_late",
             Self::GatesInputCopied => "gates_input_copied",
+            Self::WireStampStale => "wire_stamp_stale",
+            Self::WireTypedKept => "wire_typed_kept",
         }
     }
 
@@ -1095,6 +1103,15 @@ impl MemoryMutation {
                     && entry.case.compact.is_some()
                     && entry.case.budget.is_none()
             }
+            Self::WireStampStale => {
+                peaked && entry.combo == "claude/paged" && entry.case.budget.is_none()
+            }
+            Self::WireTypedKept => {
+                (peaked && entry.combo.starts_with("claude/"))
+                    || (entry.combo == "claude/cold"
+                        && entry.verdict == Verdict::Limits
+                        && entry.case.reopen == Some(6_205_000))
+            }
         }
     }
 
@@ -1121,11 +1138,13 @@ impl MemoryMutation {
             | Self::ContentsCopied
             | Self::ThreadReadsHistory => &[],
             Self::RecordReadUncapped => &["ERROR"],
+            Self::WireStampStale => &["PEAK", "RETAINED"],
+            Self::WireTypedKept => &["PEAK", "REOPEN", "RETAINED"],
             Self::BudgetOverrun => &["BUDGET"],
             Self::RowsUnsplit => &["WRITE"],
-            Self::FactsResident
-            | Self::FirstTurnRehydrates
-            | Self::RestoredOwnersHeld => &["REOPEN", "FLAT", "BUDGET"],
+            Self::FactsResident | Self::FirstTurnRehydrates | Self::RestoredOwnersHeld => {
+                &["REOPEN", "FLAT", "BUDGET"]
+            }
             Self::LoadsDecodedWhole | Self::HeldChainsUnbounded => &["REOPEN"],
             Self::KeepTaskOutlivesState => &["LEAK"],
             Self::ReceiptHitHydratesAll => &["READS"],
@@ -1207,6 +1226,8 @@ impl MemoryMutation {
             Self::AdmittedBaseKept => ClaudeMutation::AdmittedBaseKept,
             Self::AdmittedRunsUnjoined => ClaudeMutation::AdmittedRunsUnjoined,
             Self::KeepTaskOutlivesState => ClaudeMutation::KeepTaskOutlivesState,
+            Self::WireStampStale => ClaudeMutation::WireStampStale,
+            Self::WireTypedKept => ClaudeMutation::WireTypedKept,
             Self::ReadRowsHeld | Self::PlainsUnshared | Self::ChunksCopied => ClaudeMutation::None,
         }
     }
@@ -1219,9 +1240,7 @@ impl MemoryMutation {
             Self::BatchReadsDropped => TurnLogMutation::BatchReadsDropped,
             Self::EstimatePerCommitPages => TurnLogMutation::EstimatePerCommitPages,
             Self::EstimatedDeclinesUnmeasured => TurnLogMutation::EstimatedDeclinesUnmeasured,
-            Self::EstimatedDeclineMeasuredOnce => {
-                TurnLogMutation::EstimatedDeclineMeasuredOnce
-            }
+            Self::EstimatedDeclineMeasuredOnce => TurnLogMutation::EstimatedDeclineMeasuredOnce,
             Self::ReopenScansHistory => TurnLogMutation::ReopenScansHistory,
             Self::DeclineKeepsCommitSize => TurnLogMutation::DeclineKeepsCommitSize,
             Self::BlobOwnersSought => TurnLogMutation::RecordOwnersSought,
@@ -1262,6 +1281,7 @@ impl MemoryMutation {
             Self::HeldChainsUnbounded => TurnLogMutation::HeldChainsUnbounded,
             Self::LeavesResident => TurnLogMutation::LeavesResident,
             Self::FactsUnsealed => TurnLogMutation::FactsUnsealed,
+            Self::WireStampStale | Self::WireTypedKept => TurnLogMutation::None,
         }
     }
 
@@ -1673,9 +1693,9 @@ impl Report {
             breaches.push("READS");
         }
         if (self.reread && self.rereads.iter().any(|reread| reread.over()))
-            || self.reread_bytes.is_some_and(|limit| {
-                self.rereads.iter().any(|reread| reread.over_bytes(limit))
-            })
+            || self
+                .reread_bytes
+                .is_some_and(|limit| self.rereads.iter().any(|reread| reread.over_bytes(limit)))
         {
             breaches.push("REREAD");
         }
@@ -1797,6 +1817,14 @@ async fn session(
     STEP_TRANSIENT_BYTES.store(transient, Ordering::Release);
     THREADS.store(options.threads, Ordering::Release);
     nanocode::claude::sim::mutate(options.claude);
+    nanocode::claude::sim::verify_request_bodies(
+        options.mutation == MemoryMutation::None
+            && backend.name == "claude"
+            && mode.name == "cold"
+            && options.turns == 450
+            && options.reopen == Some(33_554_432)
+            && !options.released,
+    );
     nanocode_turnlog::sim::mutate(options.turnlog);
     nanocode_durability::sim::mutate(options.mutation.durability());
     nanocode_durability_core::sim::mutate(options.mutation.durability_core());
@@ -1818,6 +1846,7 @@ async fn session(
     release_formats(false, false);
     nanocode_turnlog::sim::release_blob_runs(false);
     nanocode::claude::sim::mutate(ClaudeMutation::None);
+    nanocode::claude::sim::verify_request_bodies(false);
     nanocode_turnlog::sim::mutate(TurnLogMutation::None);
     nanocode_durability::sim::mutate(DurabilityMutation::None);
     nanocode_durability_core::sim::mutate(nanocode_durability_core::sim::Mutation::None);

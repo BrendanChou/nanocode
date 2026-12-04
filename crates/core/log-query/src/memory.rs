@@ -2,7 +2,7 @@ use crate::{
     EventRow, LogQueryError, LogSource, LogTable, ProjectedBatch, QueryBounds, QueryResult,
     ReadOnlySql, RowSink, Scan, ScopeMeta, ScopeRow, SessionDelta, SessionSetup, TurnDelta,
     Visibility,
-    select::{parse_websearch_query, score_weighted},
+    select::{parse_websearch_query, score_weighted_parts},
 };
 use nanocode_durability_core::{SqlDialect, StoreFuture};
 use nanocode_sync::Atom;
@@ -115,9 +115,12 @@ impl MemoryLogIndex {
             {
                 continue;
             }
-            let primary = format!("{} {}", event.tool, event.kind).to_ascii_lowercase();
-            let secondary = event.text.to_ascii_lowercase();
-            let score = score_weighted(&parsed, &primary, &secondary, "");
+            let score = score_weighted_parts(
+                &parsed,
+                &[event.tool.as_str(), event.kind.as_str()],
+                &[event.text.as_str()],
+                &[],
+            );
             if score <= 0.0 {
                 continue;
             }
@@ -186,17 +189,21 @@ impl LogSource for MemoryLogIndex {
         Box::pin(async move {
             let snapshot = self.state.get();
             let allowed = visible_scopes(&snapshot, setup);
-            scanned(&snapshot, &allowed, scan.table, sink);
+            scanned(&snapshot, &allowed, &scan, sink);
             Ok(())
         })
     }
 }
 
-fn scanned(snapshot: &Snapshot, allowed: &BTreeSet<String>, table: LogTable, sink: &mut dyn RowSink) {
+fn scanned(snapshot: &Snapshot, allowed: &BTreeSet<String>, scan: &Scan, sink: &mut dyn RowSink) {
+    let table = scan.table;
+    let scope_ok = |scope: &str| {
+        allowed.contains(scope) && scan.scope.as_deref().is_none_or(|wanted| wanted == scope)
+    };
     let meta = |scope: &str| snapshot.scopes.get(scope);
     match table {
         LogTable::Scopes => {
-            for row in snapshot.scopes.values().filter(|row| allowed.contains(&row.scope)) {
+            for row in snapshot.scopes.values().filter(|row| scope_ok(&row.scope)) {
                 let excluded = row.excluded.to_string();
                 let updated = row.updated_at_ms.to_string();
                 let cells = [
@@ -212,7 +219,7 @@ fn scanned(snapshot: &Snapshot, allowed: &BTreeSet<String>, table: LogTable, sin
             }
         }
         LogTable::Sessions => {
-            for row in snapshot.sessions().filter(|row| allowed.contains(&row.scope)) {
+            for row in snapshot.sessions().filter(|row| scope_ok(&row.scope)) {
                 let scoped = meta(&row.scope);
                 let tenant = scoped.map_or(row.tenant.as_str(), |s| s.tenant.as_str());
                 let kind = scoped.map_or(row.kind.as_str(), |s| s.kind.as_str());
@@ -243,7 +250,7 @@ fn scanned(snapshot: &Snapshot, allowed: &BTreeSet<String>, table: LogTable, sin
             }
         }
         LogTable::Turns => {
-            for row in snapshot.turns().filter(|row| allowed.contains(&row.scope)) {
+            for row in snapshot.turns().filter(|row| scope_ok(&row.scope)) {
                 let tenant = meta(&row.scope).map_or(row.tenant.as_str(), |s| s.tenant.as_str());
                 let seq = row.seq.to_string();
                 let (started, ended) = (row.started_at_ms.to_string(), row.ended_at_ms.to_string());
@@ -266,7 +273,7 @@ fn scanned(snapshot: &Snapshot, allowed: &BTreeSet<String>, table: LogTable, sin
             }
         }
         LogTable::Events => {
-            for row in snapshot.events().filter(|row| allowed.contains(&row.scope)) {
+            for row in snapshot.events().filter(|row| scope_ok(&row.scope)) {
                 let tenant = meta(&row.scope).map_or(row.tenant.as_str(), |s| s.tenant.as_str());
                 let (seq, ordinal, at) = (row.seq.to_string(), row.ordinal.to_string(), row.at_ms.to_string());
                 let cells = [

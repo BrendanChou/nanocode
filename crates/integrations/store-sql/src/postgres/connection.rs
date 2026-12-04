@@ -60,10 +60,42 @@ pub struct PgCancel {
     secret: Vec<u8>,
 }
 
+const INLINE_OIDS: usize = 12;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Oids {
+    Inline { len: u8, oids: [u32; INLINE_OIDS] },
+    Heap(Box<[u32]>),
+}
+
+impl Oids {
+    fn of(params: &[SqlParam<'_>]) -> Self {
+        if params.len() <= INLINE_OIDS {
+            let mut oids = [0_u32; INLINE_OIDS];
+            for (slot, param) in oids.iter_mut().zip(params) {
+                *slot = wire::oid(param);
+            }
+            Self::Inline {
+                len: params.len() as u8,
+                oids,
+            }
+        } else {
+            Self::Heap(params.iter().map(wire::oid).collect())
+        }
+    }
+
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline { len, oids } => &oids[..usize::from(*len)],
+            Self::Heap(oids) => oids,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Signature {
     Text(usize),
-    Typed(Box<[u32]>),
+    Typed(Oids),
 }
 
 type StatementKey = (&'static str, Signature);
@@ -358,23 +390,29 @@ impl PgConnection {
             .then(|| bounds.map(PgBounds::settings))
             .flatten();
         let implicit = matches!(settle, Settle::Durable) && work.len() == 1 && bounds.is_some();
-        let mut begin = Vec::with_capacity(3);
+        let mut begin_storage = [bare(""), bare(""), bare("")];
+        let mut begin_len = 0;
         if let Some(settings) = &settings {
-            begin.push(SqlStatement {
+            begin_storage[begin_len] = SqlStatement {
                 sql: BOUND_SESSION,
                 params: settings.iter().map(String::as_str).collect(),
-            });
+            };
+            begin_len += 1;
         }
         let after: &[&'static str] = if implicit {
             &[]
         } else {
-            begin.push(bare(BEGIN));
+            begin_storage[begin_len] = bare(BEGIN);
+            begin_len += 1;
             if matches!(settle, Settle::Ordered) {
-                begin.push(bare(UNSYNCED));
+                begin_storage[begin_len] = bare(UNSYNCED);
+                begin_len += 1;
             }
             &[COMMIT]
         };
-        let answer = self.pipeline(&begin, work, after).await?;
+        let answer = self
+            .pipeline(&begin_storage[..begin_len], work, after)
+            .await?;
         if let Some(error) = answer.error {
             if need_bounds {
                 self.bounds = None;
@@ -486,7 +524,7 @@ impl PgConnection {
     ) -> Result<(), PgError> {
         let signature = match bound {
             Bound::Text(params) => Signature::Text(params.len()),
-            Bound::Typed(params) => Signature::Typed(params.iter().map(wire::oid).collect()),
+            Bound::Typed(params) => Signature::Typed(Oids::of(params)),
         };
         self.prepare((sql, signature), parsed, parses)?;
         match bound {
@@ -526,7 +564,12 @@ impl PgConnection {
                 std::iter::repeat_n(wire::TEXT_OID, *parameters),
             )?,
             Signature::Typed(types) => {
-                wire::parse(&mut self.out, &self.name, key.0, types.iter().copied())?;
+                wire::parse(
+                    &mut self.out,
+                    &self.name,
+                    key.0,
+                    types.as_slice().iter().copied(),
+                )?;
             }
         }
         if cached {
@@ -575,15 +618,25 @@ impl PgConnection {
                             first,
                             statements,
                         } => {
-                            let columns = columns.iter().map(Option::as_deref).collect::<Vec<_>>();
                             let Some(at) = answer.completed.checked_sub(*first) else {
                                 continue;
                             };
-                            if at < *statements
-                                && answer.refused.is_none()
-                                && let Err(error) = sink.row(at, &columns)
-                            {
-                                answer.refused = Some(error);
+                            if at < *statements && answer.refused.is_none() {
+                                let outcome = if columns.len() <= wire::STACK_COLUMNS {
+                                    let mut inline: [Option<&[u8]>; wire::STACK_COLUMNS] =
+                                        [None; wire::STACK_COLUMNS];
+                                    for (slot, column) in inline.iter_mut().zip(&columns) {
+                                        *slot = column.as_deref();
+                                    }
+                                    sink.row(at, &inline[..columns.len()])
+                                } else {
+                                    let slice =
+                                        columns.iter().map(Option::as_deref).collect::<Vec<_>>();
+                                    sink.row(at, &slice)
+                                };
+                                if let Err(error) = outcome {
+                                    answer.refused = Some(error);
+                                }
                             }
                         }
                     }
@@ -611,18 +664,16 @@ impl PgConnection {
                         first,
                         statements,
                     } => {
-                        let columns = match body.columns() {
-                            Ok(columns) => columns,
-                            Err(error) => return Err(self.broken(error)),
-                        };
                         let Some(at) = answer.completed.checked_sub(*first) else {
                             continue;
                         };
-                        if at < *statements
-                            && answer.refused.is_none()
-                            && let Err(error) = sink.row(at, &columns)
-                        {
-                            answer.refused = Some(error);
+                        if at < *statements && answer.refused.is_none() {
+                            let outcome = body
+                                .visit_columns(|columns| sink.row(at, columns))
+                                .map_err(|error| self.broken(error))?;
+                            if let Err(error) = outcome {
+                                answer.refused = Some(error);
+                            }
                         }
                     }
                 },
@@ -639,6 +690,10 @@ impl PgConnection {
                 tag::READY => {
                     answer.status = body.rest().first().copied().unwrap_or_default();
                     self.phase = Phase::Ready;
+                    self.inbox.shrink_if_idle();
+                    if self.out.is_empty() && self.out.capacity() > wire::READ_BUFFER_BYTES {
+                        self.out = Vec::with_capacity(wire::READ_BUFFER_BYTES);
+                    }
                     return Ok(answer);
                 }
                 tag::NOTIFICATION => {

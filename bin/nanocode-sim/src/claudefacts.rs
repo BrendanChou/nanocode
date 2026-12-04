@@ -180,10 +180,39 @@ async fn check_state(
                 continue;
             }
         };
-        let request = folded
-            .request()
+        let raw_request = match folded.request() {
+            Ok(request) => request,
+            Err(_) => {
+                world.wrong(format!(
+                    "claude_facts_request_unencodable before fact {}",
+                    facts[at].0
+                ));
+                continue;
+            }
+        };
+        match folded
+            .snapshot()
+            .and_then(|snapshot| Folded::<ClaudeFold>::open(Some(snapshot), Vec::new(), lookup))
+            .and_then(|(reopened, _)| reopened.request())
+        {
+            Ok(snap_request) if snap_request == raw_request => {}
+            Ok(_) => {
+                world.wrong(format!(
+                    "claude_facts_snapshot_request_differs before fact {}",
+                    facts[at].0
+                ));
+                continue;
+            }
+            Err(error) => {
+                world.wrong(format!(
+                    "claude_facts_snapshot_reopen_failed before fact {}: {error}",
+                    facts[at].0
+                ));
+                continue;
+            }
+        }
+        let request = serde_json::from_slice::<Value>(&raw_request)
             .ok()
-            .and_then(|request| serde_json::from_slice::<Value>(&request).ok())
             .map(normalized);
         let Some(request) = request else {
             world.wrong(format!(

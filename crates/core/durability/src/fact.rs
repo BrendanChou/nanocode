@@ -611,6 +611,10 @@ impl<F: DurableFold> Folded<F> {
         &self.state
     }
 
+    pub const fn state_mut(&mut self) -> &mut F {
+        &mut self.state
+    }
+
     #[must_use]
     pub const fn seq(&self) -> u64 {
         self.seq

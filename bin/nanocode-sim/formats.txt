@@ -30,7 +30,7 @@ claude_state 1 read build-db12e71 deployed 2026-11-28
 claude_state 2 read build-eebf5b4
 claude_state 3 read build-432b8bf deployed 2026-12-02
 gatelog 1 read build-8afb98b
-gatelog 2 unreleased
+gatelog 2 read build-a648294
 gatelog_log 1 read build-8afb98b
 gatelog_shard 2 read build-8afb98b
 gatelog_snapshot 1 unreleased
