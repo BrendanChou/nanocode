@@ -273,6 +273,8 @@ fn paid(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
     for (what, damaged) in sectioned::damaged(&body, Session::new(SESSION).key(), codec(draws.bulk))
     {
         let damaged = replaced(seed, clock, &gates, damaged)?;
+        let refused = nanocode_durability_core::sim::snapshots_refused()
+            + nanocode_gates::sim::sections_refused();
         same(
             seed,
             clock,
@@ -280,6 +282,14 @@ fn paid(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
             (&damaged, &plain),
             &format!("{shape}, {what}"),
         )?;
+        if nanocode_durability_core::sim::snapshots_refused()
+            + nanocode_gates::sim::sections_refused()
+            == refused
+        {
+            return Err(format!(
+                "claude_gates_snapshot_refused: a session resumed from a {what} ({shape}) read it instead of folding its gate log"
+            ));
+        }
         finished(
             seed,
             clock,

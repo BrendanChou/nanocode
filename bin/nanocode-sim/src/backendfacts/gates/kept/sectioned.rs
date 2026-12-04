@@ -113,8 +113,59 @@ fn with_section(
 ) -> Option<Vec<u8>> {
     let mut all = stored_sections(body).ok()?;
     let section = all.iter_mut().find(|section| section.kind == kind)?;
-    section.bytes = rewrite(&section.bytes)?;
+    if section.codec == sections::RAW {
+        section.bytes = rewrite(&section.bytes)?;
+        return seal_sections(key, all).ok();
+    }
+    if section.dictionary != 0 {
+        return None;
+    }
+    let plain = rewrite(&inflate(section.bytes.get(16..)?)?)?;
+    let frame = deflate(&plain)?;
+    let mut bytes = Vec::with_capacity(16 + frame.len());
+    bytes.extend_from_slice(&(plain.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(&xxh64(&plain, key).to_le_bytes());
+    bytes.extend_from_slice(&frame);
+    section.bytes = bytes;
     seal_sections(key, all).ok()
+}
+
+fn with_packed(
+    body: &[u8],
+    key: u64,
+    damage: impl FnOnce(&mut Section) -> Option<()>,
+) -> Option<Vec<u8>> {
+    let mut all = stored_sections(body).ok()?;
+    let section = all.iter_mut().find(|section| {
+        section.kind <= sections::FOLD_COLD
+            && section.kind >= sections::GATELOG_COLD
+            && section.codec == sections::ZSTD
+    })?;
+    damage(section)?;
+    seal_sections(key, all).ok()
+}
+
+fn packed_frame_cut(body: &[u8], key: u64) -> Option<Vec<u8>> {
+    with_packed(body, key, |section| {
+        let short = section.bytes.len().checked_sub(4)?;
+        section.bytes.truncate(short);
+        Some(())
+    })
+}
+
+fn packed_plain_len(body: &[u8], key: u64) -> Option<Vec<u8>> {
+    with_packed(body, key, |section| {
+        let plain = u64::from_le_bytes(section.bytes.get(..8)?.try_into().ok()?);
+        section.bytes[..8].copy_from_slice(&(plain + 1).to_le_bytes());
+        Some(())
+    })
+}
+
+fn packed_dictionary(body: &[u8], key: u64) -> Option<Vec<u8>> {
+    with_packed(body, key, |section| {
+        section.dictionary = u32::from(section.dictionary == 0);
+        Some(())
+    })
 }
 
 fn stale_frame(body: &[u8], key: u64) -> Option<Vec<u8>> {
@@ -285,6 +336,9 @@ pub(super) fn damaged(
     }
     [
         ("torn head section", torn_head(body, key, codec)),
+        ("compressed live section frame cut short", packed_frame_cut(body, key)),
+        ("compressed live section plain length off by one", packed_plain_len(body, key)),
+        ("compressed live section under another dictionary", packed_dictionary(body, key)),
         ("stale fold block frame", stale_frame(body, key)),
         (
             "fold record past its block's slots",

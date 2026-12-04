@@ -237,6 +237,7 @@ fn caught_up<F: DurableFold>(
 pub async fn fold_facts<F: DurableFold>(log: &dyn FactLog) -> Result<Folded<F>, StoreError> {
     let (folded, head) = match opened::<F>(log).await? {
         (Err(FoldError::Decode { .. }), _, true) => {
+            crate::sim::refused_snapshot();
             let (folded, head, _) = opened::<F>(log).await?;
             (folded.map_err(StoreError::from)?, head)
         }

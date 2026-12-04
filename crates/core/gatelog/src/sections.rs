@@ -21,6 +21,11 @@ pub const RAW: u8 = 0;
 pub const ZSTD: u8 = 1;
 
 const ENTRY_BYTES: usize = 24;
+const PACKED_HEAD: usize = 16;
+
+const fn packed_seed(session_key: u64, dictionary: u32) -> u64 {
+    session_key ^ (dictionary as u64).rotate_left(32)
+}
 const SECTIONS_MAX: usize = 16;
 
 #[derive(Clone)]
@@ -68,6 +73,36 @@ impl Section {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    pub fn packed(
+        kind: u8,
+        codec: Codec,
+        session_key: u64,
+        plain: Vec<u8>,
+    ) -> Result<Self, WireError> {
+        let Codec::Zstd { dictionary, .. } = codec else {
+            return Ok(Self::raw(kind, plain));
+        };
+        let level = crate::dictionary::Level::new(crate::dictionary::LEVEL_MAX)
+            .expect("the highest gate codec level is a level");
+        let frame = dictionary::compress(&plain, dictionary, level)?;
+        if frame.len() + PACKED_HEAD >= plain.len() - plain.len() / 8 {
+            return Ok(Self::raw(kind, plain));
+        }
+        let id = u32::try_from(dictionary.id()).map_err(|_| WireError::Dictionary(dictionary.id()))?;
+        let mut bytes = Vec::with_capacity(PACKED_HEAD + frame.len());
+        bytes.extend_from_slice(&(plain.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&xxh64(&plain, packed_seed(session_key, id)).to_le_bytes());
+        bytes.extend_from_slice(&frame);
+        Ok(Self {
+            kind,
+            flags: 0,
+            codec: ZSTD,
+            dictionary: id,
+            bytes,
+            source: None,
+        })
     }
 
     #[must_use]
@@ -314,6 +349,32 @@ impl<'a> Sections<'a> {
             });
         }
         Ok(Some(&self.body[entry.at..entry.at + entry.len]))
+    }
+
+    pub fn unpacked(
+        &self,
+        kind: u8,
+        session_key: u64,
+    ) -> Result<Option<std::borrow::Cow<'a, [u8]>>, WireError> {
+        let Some(entry) = self.entry(kind) else {
+            return Ok(None);
+        };
+        let bytes = &self.body[entry.at..entry.at + entry.len];
+        if entry.codec == RAW {
+            return Ok(Some(std::borrow::Cow::Borrowed(bytes)));
+        }
+        let plain_len = u64::from_le_bytes(word::<8>(bytes, 0)?);
+        let stored = u64::from_le_bytes(word::<8>(bytes, 8)?);
+        let frame = bytes.get(PACKED_HEAD..).ok_or(WireError::Truncated)?;
+        let dictionary = dictionary::shipped(u64::from(entry.dictionary))
+            .ok_or(WireError::Dictionary(u64::from(entry.dictionary)))?;
+        let checked = !crate::sim::mutated(crate::sim::Mutation::SnapshotPlainUnchecked);
+        let plain = dictionary::decompress(frame, dictionary, checked.then_some(plain_len))?;
+        let computed = xxh64(&plain, packed_seed(session_key, entry.dictionary));
+        if checked && (plain.len() as u64 != plain_len || computed != stored) {
+            return Err(WireError::Checksum { stored, computed });
+        }
+        Ok(Some(std::borrow::Cow::Owned(plain)))
     }
 
     pub fn reader(&self, kind: u8) -> Result<Option<SnapshotReader<'a>>, WireError> {

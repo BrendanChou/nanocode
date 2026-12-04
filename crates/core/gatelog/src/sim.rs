@@ -28,10 +28,11 @@ pub enum Mutation {
     TemplateMarkIgnored,
     SnapshotBeforeRelease,
     SnapshotColdUnchecked,
+    SnapshotPlainUnchecked,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -56,6 +57,7 @@ impl Mutation {
         Self::TemplateMarkIgnored,
         Self::SnapshotBeforeRelease,
         Self::SnapshotColdUnchecked,
+        Self::SnapshotPlainUnchecked,
     ];
 
     #[must_use]
@@ -86,6 +88,7 @@ impl Mutation {
             Self::TemplateMarkIgnored => "template_mark_ignored",
             Self::SnapshotBeforeRelease => "snapshot_before_release",
             Self::SnapshotColdUnchecked => "snapshot_cold_unchecked",
+            Self::SnapshotPlainUnchecked => "snapshot_plain_unchecked",
         }
     }
 

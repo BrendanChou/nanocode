@@ -110,10 +110,11 @@ pub enum BackendFactsMutation {
     SnapshotIndexUnchecked,
     SnapshotColdUnchecked,
     SnapshotColumnsUnchecked,
+    SnapshotPlainUnchecked,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 52] = [
+    pub const ALL: [Self; 53] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -166,6 +167,7 @@ impl BackendFactsMutation {
         Self::SnapshotIndexUnchecked,
         Self::SnapshotColdUnchecked,
         Self::SnapshotColumnsUnchecked,
+        Self::SnapshotPlainUnchecked,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -223,6 +225,7 @@ impl BackendFactsMutation {
             Self::SnapshotIndexUnchecked => "snapshot_index_unchecked",
             Self::SnapshotColdUnchecked => "snapshot_cold_unchecked",
             Self::SnapshotColumnsUnchecked => "snapshot_columns_unchecked",
+            Self::SnapshotPlainUnchecked => "snapshot_plain_unchecked",
         }
     }
 
@@ -1242,6 +1245,9 @@ fn owned_mutation(mutation: BackendFactsMutation) {
         }
         BackendFactsMutation::SnapshotColdUnchecked => {
             nanocode_gatelog::sim::Mutation::SnapshotColdUnchecked
+        }
+        BackendFactsMutation::SnapshotPlainUnchecked => {
+            nanocode_gatelog::sim::Mutation::SnapshotPlainUnchecked
         }
         _ => nanocode_gatelog::sim::Mutation::None,
     });

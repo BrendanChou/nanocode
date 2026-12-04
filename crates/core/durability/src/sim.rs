@@ -1,4 +1,14 @@
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+
+static SNAPSHOTS_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+pub fn snapshots_refused() -> u64 {
+    SNAPSHOTS_REFUSED.load(Ordering::Acquire)
+}
+
+pub fn refused_snapshot() {
+    SNAPSHOTS_REFUSED.fetch_add(1, Ordering::AcqRel);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

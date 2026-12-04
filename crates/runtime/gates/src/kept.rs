@@ -227,7 +227,11 @@ impl Kept {
     ) -> Option<(Option<Self>, u64, u64, LiveContext)> {
         let verify = !crate::sim::mutated(crate::sim::Mutation::SnapshotUnchecked);
         if sections::sectioned(body) {
-            return Self::decode_sectioned_live(session_key, body, tip, unvalidated, verify);
+            let decoded = Self::decode_sectioned_live(session_key, body, tip, unvalidated, verify);
+            if decoded.is_none() {
+                crate::sim::refused_sections();
+            }
+            return decoded;
         }
         let mut reader = SnapshotReader::open(session_key, body, verify).ok()?;
         let (head, kind, state_len) = read_head(&mut reader)?;
@@ -304,8 +308,8 @@ impl Kept {
             return None;
         }
         let state = reader.read_vec(live_len).ok()?;
-        let cold = opened.raw(sections::GATELOG_COLD).ok()??;
-        let index = opened.raw(sections::GATELOG_INDEX).ok()??;
+        let cold = opened.unpacked(sections::GATELOG_COLD, session_key).ok()??;
+        let index = opened.unpacked(sections::GATELOG_INDEX, session_key).ok()??;
         let live_head = match restored {
             Some(_) => tip.head,
             None => GateHead {
@@ -315,7 +319,7 @@ impl Kept {
                 deferred_base: 0,
             },
         };
-        let live = LiveContext::from_sections(live_head, &state, cold, index).ok()?;
+        let live = LiveContext::from_sections(live_head, &state, &cold, &index).ok()?;
         let (snap_seq, snap_root) = (head.last, head.root);
         let kept = restored.map(|(state, packed)| Self::of(head, state, packed));
         Some((kept, snap_seq, snap_root, live))
@@ -374,8 +378,10 @@ fn seal_sectioned(
     .map_err(|error: WireError| error.to_string())?;
     let mut all = vec![
         first,
-        Section::raw(sections::GATELOG_COLD, live.cold),
-        Section::raw(sections::GATELOG_INDEX, live.index),
+        Section::packed(sections::GATELOG_COLD, codec, session_key, live.cold)
+            .map_err(|error| error.to_string())?,
+        Section::packed(sections::GATELOG_INDEX, codec, session_key, live.index)
+            .map_err(|error| error.to_string())?,
     ];
     for (kind, source) in fold {
         if kind < sections::FOLD_COLD || all.iter().any(|section| section.kind == kind) {
@@ -383,7 +389,18 @@ fn seal_sectioned(
                 "a fold keeps section kind {kind}, which it can't own"
             ));
         }
-        let mut section = Section::sourced(kind, source);
+        let mut section = if kind == sections::FOLD_COLD {
+            let mut plain = Vec::with_capacity(usize::try_from(source.section_len()).unwrap_or(0));
+            source
+                .write_section(&mut |chunk| {
+                    plain.extend_from_slice(chunk);
+                    Ok(())
+                })
+                .map_err(|error| error.to_string())?;
+            Section::packed(kind, codec, session_key, plain).map_err(|error| error.to_string())?
+        } else {
+            Section::sourced(kind, source)
+        };
         if !sections::REQUIRED.contains(&kind) {
             section.flags = sections::OPTIONAL;
         }
@@ -417,8 +434,8 @@ fn read_sectioned_state(
             let mut kept = Vec::new();
             for entry in opened.entries() {
                 if entry.kind >= sections::FOLD_COLD {
-                    let bytes = opened.raw(entry.kind).ok()??;
-                    kept.push((entry.kind, Arc::<[u8]>::from(bytes)));
+                    let bytes = opened.unpacked(entry.kind, session_key).ok()??;
+                    kept.push((entry.kind, Arc::<[u8]>::from(bytes.as_ref())));
                 }
             }
             let sealed = SealedState {

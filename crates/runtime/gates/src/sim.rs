@@ -202,6 +202,16 @@ pub(crate) fn turn_index_used() {
 
 static WAYPOINT_CAP: AtomicU64 = AtomicU64::new(WAYPOINTS);
 static RELEASED_WALKS: AtomicU64 = AtomicU64::new(0);
+static SECTIONS_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+pub fn sections_refused() -> u64 {
+    SECTIONS_REFUSED.load(Ordering::Acquire)
+}
+
+pub(crate) fn refused_sections() {
+    SECTIONS_REFUSED.fetch_add(1, Ordering::AcqRel);
+}
+
 
 pub fn cap_waypoints(count: u64) {
     assert!(count > 0, "a session keeps at least one waypoint");
