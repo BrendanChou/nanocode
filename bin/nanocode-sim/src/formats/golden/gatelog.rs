@@ -143,10 +143,17 @@ async fn session_written(
     store: Arc<dyn GateStore>,
     name: &str,
     coding: Coding,
+    tabled: bool,
 ) -> Result<(), String> {
     let mut session = GateSession::open(store, Session::new(name), policy(coding)?)
         .await
         .map_err(failed)?;
+    if tabled {
+        let names = TOOL_TABLE.map(str::to_owned).to_vec();
+        session
+            .tool_table(&nanocode_gates::Messages::new(names))
+            .map_err(failed)?;
+    }
     let template = gatelog::hash(TEMPLATE_BODY);
     for turn in 0..TURNS {
         let prompt = if turn == WIDE_PROMPT_TURN {
@@ -236,9 +243,20 @@ async fn session_written(
 
 fn sessions_written(store: &Arc<dyn GateStore>) -> Result<(), String> {
     for (name, coding) in SESSIONS {
-        block_on(session_written(Arc::clone(store), name, coding))?;
+        block_on(session_written(Arc::clone(store), name, coding, false))?;
     }
     Ok(())
+}
+
+const TOOL_TABLE: [&str; 2] = ["golden_read", "golden_write"];
+
+fn sessions_tabled(store: &Arc<dyn GateStore>) -> Result<(), String> {
+    gatelog::sim::release_formats(true);
+    let written = SESSIONS.iter().try_for_each(|(name, coding)| {
+        block_on(session_written(Arc::clone(store), name, *coding, true))
+    });
+    gatelog::sim::release_formats(false);
+    written
 }
 
 struct Chunks(Vec<(ChunkKey, Vec<u8>)>);
@@ -712,7 +730,12 @@ fn write(version: &str) -> Result<Vec<u8>, String> {
         inner: MemoryGates::new(),
         image: Atom::new(Image::default()),
     });
-    sessions_written(&(Arc::clone(&capture) as Arc<dyn GateStore>))?;
+    let store = Arc::clone(&capture) as Arc<dyn GateStore>;
+    if version == gatelog::formats::BASE_VERSION.to_string() {
+        sessions_written(&store)?;
+    } else {
+        sessions_tabled(&store)?;
+    }
     json(&*capture.image.get())
 }
 
@@ -1358,9 +1381,9 @@ fn shard_write(version: &str) -> Result<Vec<u8>, String> {
         shard: Arc::clone(&shard),
     });
     let [(first, first_coding), (second, second_coding)] = SESSIONS;
-    block_on(session_written(Arc::clone(&store), first, first_coding))?;
+    block_on(session_written(Arc::clone(&store), first, first_coding, false))?;
     block_on(shard.roll(ROLLED_AT)).map_err(failed)?;
-    block_on(session_written(Arc::clone(&store), second, second_coding))?;
+    block_on(session_written(Arc::clone(&store), second, second_coding, false))?;
     block_on(shard.spill(
         SPILLED_SEGMENT,
         NonZeroU64::new(PACK_BYTES).ok_or("a pack holds 4 KiB")?,

@@ -43,7 +43,10 @@ const LOG_RELEASES: [(u8, Option<&str>); 1] = [(LOG_VERSION, Some("build-8afb98b
 
 const SHARD_RELEASES: [(u8, Option<&str>); 1] = [(SHARD_VERSION, Some("build-8afb98b"))];
 
-const RELEASES: [(u8, Option<&str>); 2] = [(BASE_VERSION, Some("build-8afb98b")), (VERSION, None)];
+const RELEASES: [(u8, Option<&str>); 2] = [
+    (BASE_VERSION, Some("build-8afb98b")),
+    (VERSION, Some("build-a648294")),
+];
 
 #[must_use]
 pub fn releases() -> Vec<(u8, Option<&'static str>)> {
