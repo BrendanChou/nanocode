@@ -32,7 +32,7 @@ const SNAPSHOT_RELEASES: [(u8, Option<&str>); 6] = [
     (3, None),
     (4, Some("build-6207f41")),
     (5, Some("build-5716e5d")),
-    (SNAPSHOT_VERSION, None),
+    (SNAPSHOT_VERSION, Some("build-0fff251")),
 ];
 
 pub const DEFAULT_SNAPSHOT: Option<u8> = None;
@@ -46,7 +46,8 @@ pub const SNAPSHOT_TURNS_FAMILY: &str = "gatelog_snapshot_turns";
 
 pub const SNAPSHOT_TURNS_VERSION: u8 = 1;
 
-const SNAPSHOT_TURNS_RELEASES: [(u8, Option<&str>); 1] = [(SNAPSHOT_TURNS_VERSION, None)];
+const SNAPSHOT_TURNS_RELEASES: [(u8, Option<&str>); 1] =
+    [(SNAPSHOT_TURNS_VERSION, Some("build-0fff251"))];
 
 /// Whether sessions write the turn index by default: not until a release reads it.
 pub const DEFAULT_SNAPSHOT_TURNS: Option<u8> = None;
