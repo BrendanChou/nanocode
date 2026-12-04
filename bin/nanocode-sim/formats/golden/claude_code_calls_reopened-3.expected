@@ -1,5 +1,5 @@
-facts 25
-decisions message
+facts 29
+decisions indexed message template
 code round toolu_golden0r0 calls 3 2ef697f2ac24f47a926036d0ba635b21a59d24de7a1267e2b1fc4ab44ff57b8c
 code round toolu_golden1r0 calls 3 8ef626a71f3bd09e651dc33156757a1b8d1ea557e774e6f205c81fd631b217e5
 code round toolu_golden2r0 calls 3 f6f06abf42646be9ebad6ba960900f79a315f2882fe4294df65834ccf37b5566
