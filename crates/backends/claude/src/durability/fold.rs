@@ -534,6 +534,7 @@ fn json_results(json: &str) -> Results {
 
 pub(crate) enum RestoredMessage {
     Typed(Message),
+    Recorded(Arc<str>),
     Packed {
         json: Arc<str>,
         index: Arc<[u8]>,
@@ -549,7 +550,7 @@ impl RestoredMessage {
     pub(crate) fn message(&self) -> Message {
         match self {
             Self::Typed(message) => message.clone(),
-            Self::Packed { json, .. } => {
+            Self::Recorded(json) | Self::Packed { json, .. } => {
                 serde_json::from_str(json).expect("a packed Claude message parses")
             }
             Self::Cold { block, slot, .. } => {
@@ -1030,7 +1031,9 @@ impl Kept {
             }
             Self::Raw(raw) => {
                 let message = match &raw.index {
-                    Some(index) if index.is_empty() => RestoredMessage::Typed(raw.parsed()),
+                    Some(index) if index.is_empty() => {
+                        RestoredMessage::Recorded(Arc::clone(&raw.json))
+                    }
                     Some(index) => RestoredMessage::Packed {
                         json: Arc::clone(&raw.json),
                         index: Arc::clone(index),
@@ -1052,9 +1055,7 @@ impl Kept {
                 let (message, record) = match cold.block.known_index(cold.slot) {
                     Some([]) => {
                         let json = cold.block.json_at(cold.slot);
-                        let parsed =
-                            serde_json::from_str(&json).expect("a cold Claude message parses");
-                        (RestoredMessage::Typed(parsed), Some(json))
+                        (RestoredMessage::Recorded(Arc::clone(&json)), Some(json))
                     }
                     _ => (
                         RestoredMessage::Cold {
