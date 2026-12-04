@@ -7,8 +7,6 @@ import time
 import _frozen_importlib
 import _frozen_importlib_external
 
-# The path-based machinery is not installed (_Finder imports), so its module has no
-# _bootstrap until set here; importlib.util.spec_from_file_location needs it.
 if getattr(_frozen_importlib_external, '_bootstrap', None) is None:
     _frozen_importlib_external._set_bootstrap_module(_frozen_importlib)
 if getattr(_frozen_importlib, '_bootstrap_external', None) is None:
@@ -75,7 +73,12 @@ class FileIO(_io._RawIOBase):
         return self._writable
 
     def seekable(self):
-        return self._open() > 2
+        fd = self._open()
+        if fd < 3:
+            entry = posix._fd_redirect.get(fd)
+            return entry is not None and isinstance(entry, posix._File)
+        entry = posix._files.get(fd)
+        return entry is not None and isinstance(entry, posix._File)
 
     def fileno(self):
         return self._open()
@@ -215,7 +218,6 @@ class _Loader:
     def get_code(self, name=None):
         with open(self.path, 'rb') as file:
             source = file.read()
-        # As importlib does, so a SyntaxError's traceback drops the import machinery.
         return _frozen_importlib._call_with_frames_removed(compile, source, self.path, 'exec')
 
     def get_data(self, path):
@@ -232,8 +234,6 @@ class _Loader:
 
 
 class _Sourceless(_Loader):
-    # A legacy m.pyc beside where m.py would be, as CPython's SourcelessFileLoader
-    # imports it: its code after the 16-byte header, once the magic number matches.
     def get_source(self, name=None):
         return None
 
@@ -248,6 +248,7 @@ class _Sourceless(_Loader):
 
 
 _loaded = []
+_synthetic = []
 _unfinished = False
 
 
@@ -266,9 +267,6 @@ _stdlib.update(('_ast_unparse', '_hmac', '_py_warnings', '_remote_debugging', '_
 
 
 def _archive(base):
-    # The zip archive that holds base: the archive itself (an app.pyz on sys.path)
-    # or a directory inside one (a zipped package's __path__, lib.zip/pkg), as
-    # zipimport finds it. None for a directory, or a path that is in no archive.
     while base:
         try:
             kind = posix.stat(base).st_mode & 0o170000
@@ -292,13 +290,8 @@ class _Finder:
         for base in sys.path if path is None else path:
             if not isinstance(base, str):
                 continue
-            # As CPython's FileFinder does, a relative entry is searched from the working
-            # directory, so modules found there name absolute files.
             if not base.startswith('/'):
                 base = posix.getcwd() if base in ('', '.') else posix.getcwd() + '/' + base
-            # A zip archive on the path, or a package inside one, imports through zipimport.
-            # As with CPython's path hook, an archive zipimport can't open is skipped, while
-            # errors from finding the module (a SyntaxError in its source) propagate.
             if _archive(base) is not None:
                 import zipimport
                 try:
@@ -324,8 +317,6 @@ class _Finder:
                     continue
                 loader = (_Sourceless if file.endswith('.pyc') else _Loader)(name, file, package)
                 spec = _frozen_importlib.ModuleSpec(name, loader, origin=file, is_package=package)
-                # As FileFinder's specs do: __file__ from the origin, and __cached__ the
-                # .pyc a source would compile to (a sourceless .pyc is its own).
                 spec.has_location = True
                 if file.endswith('.pyc'):
                     spec.cached = file
@@ -394,8 +385,6 @@ sys.path_hooks.append(_Entry)
 
 
 def _zipped(path):
-    # The path hook for an archive or a directory inside one, so pkgutil and
-    # importlib.resources reach a zipped package as CPython's zipimporter hook does.
     if _archive(path) is None:
         raise ImportError('not a zip archive', path=path)
     import zipimport
@@ -405,13 +394,27 @@ def _zipped(path):
 sys.path_hooks.append(_zipped)
 
 
+def _patch_sysconfig(module):
+    schemes = getattr(module, '_INSTALL_SCHEMES', None)
+    if not isinstance(schemes, dict):
+        return
+    for name in ('posix_prefix', 'posix_venv'):
+        scheme = schemes.get(name)
+        if isinstance(scheme, dict):
+            scheme['purelib'] = '{base}/lib/python{py_version_short}/site-packages'
+            scheme['platlib'] = '{platbase}/{platlibdir}/python{py_version_short}/site-packages'
+
+
 def _load_unlocked(spec, load=_frozen_importlib._load_unlocked):
     if isinstance(spec.loader, _Loader):
         return load(spec)
     was = _host.region(False)
     _host.importing(True)
     try:
-        return load(spec)
+        module = load(spec)
+        if spec.name == 'sysconfig':
+            _patch_sysconfig(module)
+        return module
     finally:
         _host.importing(False)
         _host.region(was)
@@ -444,7 +447,6 @@ sys.meta_path.insert(0, _Shim)
 
 
 class _FrozenFiles(_frozen_importlib.FrozenImporter):
-    # A frozen site package's data files sit beside its file name, as an installed one's do.
     @staticmethod
     def get_resource_reader(name=None):
         spec = sys.modules[name].__spec__
@@ -522,8 +524,6 @@ def _stdio(fd, name, unbuffered=False):
     raw = FileIO(fd, 'r' if fd == 0 else 'w', False)
     raw.name = name
     if fd == 1:
-        # As CPython: stdout is line-buffered on a terminal and otherwise held until it
-        # fills, is flushed or the program ends (so os._exit drops it); -u writes through.
         try:
             tty = raw.isatty()
         except Exception:
@@ -560,14 +560,20 @@ def _signals():
             raise KeyboardInterrupt
 
     module.SIG_DFL, module.SIG_IGN = 0, 1
-    module.SIGINT, module.SIGILL, module.SIGABRT, module.SIGFPE, module.SIGSEGV, module.SIGTERM = 2, 4, 6, 8, 11, 15
+    module.SIGHUP = 1
+    module.SIGINT, module.SIGQUIT, module.SIGILL = 2, 3, 4
+    module.SIGABRT, module.SIGFPE = 6, 8
+    module.SIGSEGV, module.SIGPIPE, module.SIGALRM, module.SIGTERM = 11, 13, 14, 15
+    module.SIGUSR1, module.SIGUSR2 = 10, 12
+    module.SIGCHLD, module.SIGCONT, module.SIGSTOP, module.SIGTSTP = 17, 18, 19, 20
     module.NSIG = 65
     module.signal = signal
     module.getsignal = getsignal
+    module.alarm = lambda seconds=0: 0
     module.default_int_handler = default_int_handler
     module.raise_signal = raise_signal
     module.set_wakeup_fd = lambda fd, **options: -1
-    module.valid_signals = lambda: set((2, 4, 6, 8, 11, 15))
+    module.valid_signals = lambda: set((1, 2, 3, 4, 6, 8, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20))
     module.strsignal = lambda number: None
     return module
 
@@ -680,10 +686,100 @@ def _bounded():
 _bounded()
 
 
+def _site_dir():
+    return sys.prefix + '/lib/python%d.%d/site-packages' % sys.version_info[:2]
+
+
+def _is_core(name, module):
+    if name in ('__main__', 'sitecustomize', 'usercustomize'):
+        return False
+    spec = getattr(module, '__spec__', None)
+    if spec is None:
+        return name in sys.builtin_module_names or name in ('posix', '_signal', '_host')
+    loader = spec.loader
+    if isinstance(loader, (_Loader, _Namespace)):
+        return False
+    origin = spec.origin
+    if origin in ('built-in', 'frozen'):
+        return True
+    if loader in (_frozen_importlib.BuiltinImporter, _frozen_importlib.FrozenImporter, _FrozenFiles, _Shim):
+        return True
+    return False
+
+
+def _run_pth(directory):
+    try:
+        names = sorted(name for name in posix.listdir(directory) if name.endswith('.pth'))
+    except OSError:
+        return
+    for name in names:
+        path = directory.rstrip('/') + '/' + name
+        try:
+            with open(path, 'rb') as file:
+                raw = file.read()
+        except OSError:
+            continue
+        text = raw.decode('utf-8', 'surrogateescape')
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith('#'):
+                continue
+            if stripped.startswith(('import ', 'import\t')):
+                try:
+                    exec(stripped, {})
+                except BaseException as error:
+                    if _host.halted():
+                        raise
+                    import traceback
+                    traceback.print_exception(error)
+                continue
+            target = stripped if stripped.startswith('/') else directory.rstrip('/') + '/' + stripped
+            try:
+                resolved = posix._abs(target).decode('utf-8', 'surrogateescape')
+                if posix.stat(resolved).st_mode & 0o170000 == 0o040000 and resolved not in sys.path:
+                    sys.path.append(resolved)
+            except OSError:
+                continue
+
+
+def _run_sitecustomize():
+    spec = _Finder.find_spec('sitecustomize')
+    if spec is None:
+        return
+    sys.modules.pop('sitecustomize', None)
+    before = set(sys.modules)
+    try:
+        _frozen_importlib._load_unlocked(spec)
+    except BaseException as error:
+        if _host.halted():
+            raise
+        import traceback
+        traceback.print_exception(error)
+    for name in list(sys.modules):
+        if name not in before and not _is_core(name, sys.modules[name]):
+            _synthetic.append(name)
+
+
+def _init_site(site_dir):
+    _run_pth(site_dir)
+    _run_sitecustomize()
+
+
+posix._boot_site = _init_site
+posix._site_dir = _site_dir
+posix._loaded = _loaded
+posix._is_core = _is_core
+posix._stdio = _stdio
+
 _warnings_base = None
 
 
-def _start(argv, first, unbuffered=False):
+def _start(argv, first, flags=0):
+    unbuffered = bool(flags & 1)
+    isolated = bool(flags & 2)
+    no_site = bool(flags & 4)
+    no_env = bool(flags & 8)
+    safe_path = bool(flags & 16)
     global _unfinished, _warnings_base
     posix._reset()
     if 'matplotlib' in sys.modules:
@@ -719,6 +815,8 @@ def _start(argv, first, unbuffered=False):
     _unfinished = True
     while _loaded:
         sys.modules.pop(_loaded.pop(), None)
+    while _synthetic:
+        sys.modules.pop(_synthetic.pop(), None)
     if 'os' in sys.modules:
         fresh = dict(posix.environ)
         environ = sys.modules['os'].environ
@@ -743,16 +841,28 @@ def _start(argv, first, unbuffered=False):
         decimal.setcontext(decimal.Context())
     sys.argv = argv
     sys.executable = sys._base_executable = '/usr/bin/python3'
+    ignore_env = no_env or isolated
+    omit_first = safe_path or isolated
     extra = []
-    for entry in posix.environ.get(b'PYTHONPATH', b'').split(b':') if posix.environ.get(b'PYTHONPATH') else ():
-        entry = posix._abs(entry or b'.').decode('utf-8', 'surrogateescape')
-        if entry not in extra:
-            extra.append(entry)
-    sys.path[:] = [posix._abs(first).decode('utf-8', 'surrogateescape') if first else '', *extra, sys.prefix + '/lib/python%d.%d/site-packages' % sys.version_info[:2]]
+    if not ignore_env and posix.environ.get(b'PYTHONPATH'):
+        for entry in posix.environ.get(b'PYTHONPATH', b'').split(b':'):
+            entry = posix._abs(entry or b'.').decode('utf-8', 'surrogateescape')
+            if entry not in extra:
+                extra.append(entry)
+    site_dir = _site_dir()
+    path = []
+    if not omit_first:
+        path.append(posix._abs(first).decode('utf-8', 'surrogateescape') if first else '')
+    path.extend(extra)
+    if not no_site:
+        path.append(site_dir)
+    sys.path[:] = path
     sys.stdin = sys.__stdin__ = _stdio(0, '<stdin>')
-    unbuffered = unbuffered or bool(posix.environ.get(b'PYTHONUNBUFFERED'))
+    unbuffered = unbuffered or (not ignore_env and bool(posix.environ.get(b'PYTHONUNBUFFERED')))
     sys.stdout = sys.__stdout__ = _stdio(1, '<stdout>', unbuffered)
     sys.stderr = sys.__stderr__ = _stdio(2, '<stderr>')
+    if not no_site:
+        _init_site(site_dir)
 
 
 def _standard(top):

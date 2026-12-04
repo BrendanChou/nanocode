@@ -29,6 +29,11 @@ _KINDS = {
 }
 
 
+class _InlineExit(BaseException):
+    def __init__(self, code):
+        self.code = int(code)
+
+
 def strerror(code):
     return _TEXT.get(code, 'Unknown error %d' % code)
 
@@ -48,8 +53,6 @@ def _rename_function(call, fn):
 
 
 def _named(fn):
-    # The host reports the absolute path it resolved; CPython's errors name
-    # the path as the caller gave it.
     def call(*args, **kwargs):
         try:
             return fn(*args, **kwargs)
@@ -57,16 +60,16 @@ def _named(fn):
             path = args[0] if args else kwargs.get('path')
             if error.errno is None or error.filename is None or path is None or isinstance(path, int):
                 raise
-            if error.errno == _errno.ENOENT and _under_file(path):
+            dir_fd = kwargs.get('dir_fd')
+            if error.errno == _errno.ENOENT and _under_file(path, dir_fd):
                 raise _fail(_errno.ENOTDIR, fspath(path)) from None
             raise type(error)(error.errno, error.strerror, fspath(path)) from None
     return _rename_function(call, fn)
 
 
-def _under_file(path):
-    # Whether a directory the path passes through is a file, as ENOTDIR reports.
+def _under_file(path, dir_fd=None):
     try:
-        target = _abs(path)
+        target = _abs(path, dir_fd)
     except (OSError, TypeError, ValueError):
         return False
     parent = target.rsplit(b'/', 1)[0]
@@ -81,7 +84,6 @@ def _under_file(path):
 
 
 def _named2(fn):
-    # Two-path calls name both paths, as CPython's "src -> dst" errors do.
     def call(*args, **kwargs):
         try:
             return fn(*args, **kwargs)
@@ -129,7 +131,6 @@ def _stat_result(mode, path, size, mtime_ns, follow=True):
     seconds = mtime_ns // 1000000000
     ino, nlink = (hash(path) & 0x7FFFFFFFFFFFFFFF) or 1, 1
     if mode & 0o170000 == 0o100000 and isinstance(path, bytes):
-        # Hard-linked names share one inode and count each other.
         found = _host.links(path, follow)
         if found is not None:
             ino, nlink = (hash((b'link', found[0])) & 0x7FFFFFFFFFFFFFFF) or 1, found[1]
@@ -154,6 +155,13 @@ class uname_result(tuple):
 _cwd = _host.cwd()
 _uid = 1000
 _umask = 0o022
+_inline_depth = 0
+_fd_redirect = {}
+_boot_site = None
+_site_dir = None
+_loaded = None
+_is_core = None
+_stdio = None
 
 
 def fspath(path):
@@ -168,7 +176,7 @@ def fspath(path):
     raise TypeError('expected __fspath__() to return str or bytes, not ' + type(path).__name__)
 
 
-def _abs(path):
+def _abs(path, dir_fd=None):
     path = fspath(path)
     if isinstance(path, str):
         path = path.encode('utf-8', 'surrogateescape')
@@ -177,7 +185,15 @@ def _abs(path):
     if not path:
         raise _fail(_errno.ENOENT, '')
     if path[0] != 47:
-        path = _cwd + b'/' + path
+        if dir_fd is not None:
+            base = _file(dir_fd)
+            if isinstance(base, _StdioSlot) or base.path is None:
+                raise _fail(_errno.EBADF)
+            if not base.dir:
+                raise _fail(_errno.ENOTDIR, path)
+            path = base.path + b'/' + path
+        else:
+            path = _cwd + b'/' + path
     parts = []
     for part in path.split(b'/'):
         if part == b'..':
@@ -202,9 +218,6 @@ _programs = {}
 
 
 def _program(path):
-    # The workspace has no /usr/bin: a program the shell runs stands at each
-    # directory of PATH, as an executable file, for code that looks for it
-    # there (shutil.which, os.access) before running it.
     head, _, name = path.rpartition(b'/')
     if not name or name in _BUILTINS or not _host.spawns():
         return False
@@ -235,8 +248,8 @@ def stat(path, *, dir_fd=None, follow_symlinks=True):
     if isinstance(path, int):
         return fstat(path)
     if not follow_symlinks:
-        return lstat(path)
-    path = _abs(path)
+        return lstat(path, dir_fd=dir_fd)
+    path = _abs(path, dir_fd)
     kind, size, mode, mtime_ns = _stat(path)
     return _stat_result(_mode(kind, mode), path, size, mtime_ns)
 
@@ -245,7 +258,7 @@ def stat(path, *, dir_fd=None, follow_symlinks=True):
 def lstat(path, *, dir_fd=None):
     if isinstance(path, int):
         return fstat(path)
-    path = _abs(path)
+    path = _abs(path, dir_fd)
     try:
         kind, size, mode, mtime_ns = _host.lstat(path)
     except FileNotFoundError:
@@ -255,7 +268,7 @@ def lstat(path, *, dir_fd=None):
 
 def access(path, mode, *, dir_fd=None, effective_ids=False, follow_symlinks=True):
     try:
-        _stat(_abs(path))
+        _stat(_abs(path, dir_fd))
     except OSError:
         return False
     return True
@@ -263,6 +276,12 @@ def access(path, mode, *, dir_fd=None, effective_ids=False, follow_symlinks=True
 
 @_named
 def listdir(path='.'):
+    if isinstance(path, int):
+        file = _file(path)
+        if isinstance(file, _StdioSlot) or file.path is None or not file.dir:
+            raise _fail(_errno.ENOTDIR)
+        names = _host.list(file.path)
+        return [name.decode('utf-8', 'surrogateescape') for name in names]
     names = _host.list(_abs(path))
     if isinstance(fspath(path), bytes):
         return names
@@ -339,6 +358,13 @@ class _Scan:
 
 @_named
 def scandir(path='.'):
+    if isinstance(path, int):
+        file = _file(path)
+        if isinstance(file, _StdioSlot) or file.path is None or not file.dir:
+            raise _fail(_errno.ENOTDIR)
+        base = file.path
+        names = _host.list(base)
+        return _Scan([DirEntry(name.decode('utf-8', 'surrogateescape'), name.decode('utf-8', 'surrogateescape'), base + b'/' + name) for name in names])
     given = fspath(path)
     base = _abs(given)
     names = _host.list(base)
@@ -351,7 +377,7 @@ def scandir(path='.'):
 
 @_named
 def mkdir(path, mode=0o777, *, dir_fd=None):
-    _host.mkdir(_abs(path), mode & ~_umask & 0o777)
+    _host.mkdir(_abs(path, dir_fd), mode & ~_umask & 0o777)
 
 
 @_named
@@ -360,21 +386,19 @@ def rmdir(path, *, dir_fd=None):
     tail = name.rstrip(b'/' if isinstance(name, bytes) else '/').rsplit(b'/' if isinstance(name, bytes) else '/', 1)[-1]
     if tail in ('.', b'.'):
         raise _fail(_errno.EINVAL, path)
-    _host.remove(_abs(path), True)
+    _host.remove(_abs(path, dir_fd), True)
 
 
 @_named
 def unlink(path, *, dir_fd=None):
-    target = _abs(path)
+    target = _abs(path, dir_fd)
     _host.remove(target, False)
     for file in _files.values():
-        if file.path == target and not file.gone:
+        if isinstance(file, _File) and file.path == target and not file.gone:
             _forget(file)
 
 
 def _forget(file):
-    # An open file outlives its name, as on POSIX: it keeps its bytes in
-    # memory from here on and never writes them back.
     if file.data is None:
         file.data = bytearray()
     elif not isinstance(file.data, bytearray):
@@ -392,21 +416,26 @@ def remove(path, *, dir_fd=None):
 
 @_named2
 def rename(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
-    source, target = _abs(src), _abs(dst)
+    source, target = _abs(src, src_dir_fd), _abs(dst, dst_dir_fd)
     if target.startswith(source + b'/'):
-        # A directory cannot move into itself.
         raise _fail(_errno.EINVAL, src)
     _host.rename(source, target)
 
 
 @_named2
 def replace(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
-    return rename(src, dst)
+    return rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
 
 @_named
 def chmod(path, mode, *, dir_fd=None, follow_symlinks=True):
-    _host.chmod(_abs(path), mode)
+    _host.chmod(_abs(path, dir_fd), mode)
+
+
+def fchmod(fd, mode):
+    file = _file(fd)
+    if isinstance(file, _File) and file.path is not None and not file.gone:
+        _host.chmod(file.path, mode)
 
 
 def _utime_ns(value):
@@ -434,18 +463,22 @@ def utime(path, times=None, *, ns=None, dir_fd=None, follow_symlinks=True):
     else:
         import time
         mtime_ns = time.time_ns()
-    _host.utime(_abs(path), mtime_ns)
+    _host.utime(_abs(path, dir_fd), mtime_ns)
 
 
 @_named
 def chown(path, uid, gid, *, dir_fd=None, follow_symlinks=True):
-    _host.stat(_abs(path))
+    _host.stat(_abs(path, dir_fd))
+
+
+def fchown(fd, uid, gid):
+    _file(fd)
 
 
 @_named
 def readlink(path, *, dir_fd=None):
     given = fspath(path)
-    target = _abs(path)
+    target = _abs(path, dir_fd)
     if _host.lstat(target)[0] != 2:
         raise _fail(_errno.EINVAL, path)
     found = _host.readlink(target)
@@ -460,7 +493,7 @@ def symlink(src, dst, target_is_directory=False, *, dir_fd=None):
     if isinstance(src, str):
         src = src.encode('utf-8', 'surrogateescape')
     try:
-        _host.symlink(src, _abs(dst))
+        _host.symlink(src, _abs(dst, dir_fd))
     except OSError as error:
         if error.errno == _errno.ENOTSUP:
             raise _fail(_errno.EPERM, dst) from None
@@ -469,16 +502,15 @@ def symlink(src, dst, target_is_directory=False, *, dir_fd=None):
 
 @_named2
 def link(src, dst, *, src_dir_fd=None, dst_dir_fd=None, follow_symlinks=True):
-    # Like CPython on Linux, which calls link(2): a symlink source is linked itself.
-    source = _abs(src)
+    source = _abs(src, src_dir_fd)
     kind = _host.lstat(source)[0]
     if kind == 1:
         raise _fail(_errno.EPERM, dst)
     try:
         if kind == 2:
-            _host.symlink(_host.readlink(source), _abs(dst))
+            _host.symlink(_host.readlink(source), _abs(dst, dst_dir_fd))
         else:
-            _host.link(source, _abs(dst))
+            _host.link(source, _abs(dst, dst_dir_fd))
     except OSError as error:
         if error.errno == _errno.ENOTSUP:
             raise _fail(_errno.EPERM, dst) from None
@@ -506,12 +538,29 @@ class _File:
     __slots__ = ('path', 'flags', 'data', 'pos', 'base', 'dir', 'size', 'gone')
 
 
+class _StdioSlot:
+    __slots__ = ('which', 'buf')
+
+    def __init__(self, which, buf=None):
+        self.which = which
+        self.buf = buf
+
+
 _RANGED = 1 << 20
 
 
 _files = {}
 _next = 3
 _run = 0
+
+
+def _resolve_fd(fd):
+    if fd < 3:
+        return _fd_redirect.get(fd)
+    try:
+        return _files[fd]
+    except KeyError:
+        raise _fail(_errno.EBADF) from None
 
 
 def _file(fd):
@@ -524,7 +573,7 @@ def _file(fd):
 @_named
 def open(path, flags, mode=0o777, *, dir_fd=None):
     global _next
-    target = _abs(path)
+    target = _abs(path, dir_fd)
     access = flags & O_ACCMODE
     file = _File()
     file.path = target
@@ -538,13 +587,15 @@ def open(path, flags, mode=0o777, *, dir_fd=None):
         file.data = bytearray()
     else:
         try:
-            kind, size, _, _ = _host.stat(target)
+            kind, size, _, _ = _host.lstat(target) if flags & O_NOFOLLOW else _host.stat(target)
         except FileNotFoundError:
             if not flags & O_CREAT:
-                raise _fail(_errno.ENOTDIR if _under_file(path) else _errno.ENOENT, path) from None
+                raise _fail(_errno.ENOTDIR if _under_file(path, dir_fd) else _errno.ENOENT, path) from None
             _host.write(target, b'', 2)
             file.data = bytearray()
         else:
+            if flags & O_NOFOLLOW and kind == 2:
+                raise _fail(_errno.ELOOP, path)
             if flags & O_CREAT and flags & O_EXCL:
                 raise _fail(_errno.EEXIST, path)
             if kind == 1:
@@ -582,9 +633,11 @@ def _store(file):
 
 
 def _reset():
-    global _cwd, _umask, _run
+    global _cwd, _umask, _run, _inline_depth
     _files.clear()
+    _fd_redirect.clear()
     _programs.clear()
+    _inline_depth = 0
     _run += 1
     _cwd = _host.cwd()
     _umask = 0o022
@@ -593,19 +646,44 @@ def _reset():
 
 
 def close(fd):
+    if fd < 3:
+        _fd_redirect.pop(fd, None)
+        return
     _file(fd)
     del _files[fd]
 
 
 def dup(fd):
     global _next
+    if fd < 0:
+        raise _fail(_errno.EBADF)
     if fd < 3:
-        return fd
-    file = _file(fd)
+        target = _fd_redirect.get(fd, _StdioSlot(fd))
+    else:
+        target = _file(fd)
     copy = _next
     _next += 1
-    _files[copy] = file
+    _files[copy] = target
     return copy
+
+
+def dup2(fd, fd2, inheritable=True):
+    global _next
+    if fd < 0 or fd2 < 0:
+        raise _fail(_errno.EBADF)
+    if fd < 3:
+        target = _fd_redirect.get(fd, _StdioSlot(fd))
+    else:
+        target = _file(fd)
+    if fd == fd2:
+        return fd2
+    if fd2 < 3:
+        _fd_redirect[fd2] = target
+    else:
+        _files[fd2] = target
+        if fd2 >= _next:
+            _next = fd2 + 1
+    return fd2
 
 
 def fsync(fd):
@@ -616,10 +694,33 @@ def fsync(fd):
 fdatasync = fsync
 
 
-def read(fd, size):
-    if fd == 0:
+def _read_slot(slot, size):
+    if slot.which != 0:
+        raise _fail(_errno.EBADF)
+    if slot.buf is None:
         return _host.input(size)
-    file = _file(fd)
+    return slot.buf.read() if size < 0 else slot.buf.read(size)
+
+
+def _write_slot(slot, data):
+    if slot.which not in (1, 2):
+        raise _fail(_errno.EBADF)
+    if slot.buf is None:
+        return _host.output(slot.which, data)
+    raw = bytes(data) if not isinstance(data, (bytes, bytearray, memoryview)) else data
+    slot.buf.write(raw)
+    return len(raw)
+
+
+def read(fd, size):
+    entry = _resolve_fd(fd)
+    if entry is None:
+        if fd == 0:
+            return _host.input(size)
+        raise _fail(_errno.EBADF)
+    if isinstance(entry, _StdioSlot):
+        return _read_slot(entry, size)
+    file = entry
     if file.flags & O_ACCMODE == O_WRONLY:
         raise _fail(_errno.EBADF)
     if file.data is None:
@@ -631,9 +732,14 @@ def read(fd, size):
 
 
 def _readall(fd):
-    if fd == 0:
-        return _host.input(-1)
-    file = _file(fd)
+    entry = _resolve_fd(fd)
+    if entry is None:
+        if fd == 0:
+            return _host.input(-1)
+        raise _fail(_errno.EBADF)
+    if isinstance(entry, _StdioSlot):
+        return _read_slot(entry, -1)
+    file = entry
     if file.data is None:
         data = _host.read_at(file.path, file.pos, max(file.size - file.pos, 0))
     else:
@@ -643,9 +749,14 @@ def _readall(fd):
 
 
 def write(fd, data):
-    if fd == 1 or fd == 2:
-        return _host.output(fd, data)
-    file = _file(fd)
+    entry = _resolve_fd(fd)
+    if entry is None:
+        if fd == 1 or fd == 2:
+            return _host.output(fd, data)
+        raise _fail(_errno.EBADF)
+    if isinstance(entry, _StdioSlot):
+        return _write_slot(entry, data)
+    file = entry
     if file.flags & O_ACCMODE == O_RDONLY:
         raise _fail(_errno.EBADF)
     size = len(data)
@@ -674,7 +785,10 @@ def write(fd, data):
 
 
 def lseek(fd, pos, how):
-    file = _file(fd)
+    entry = _resolve_fd(fd)
+    if entry is None or isinstance(entry, _StdioSlot):
+        raise _fail(_errno.ESPIPE)
+    file = entry
     if file.base >= 0:
         return file.base
     if how == 1:
@@ -690,7 +804,10 @@ def lseek(fd, pos, how):
 
 
 def ftruncate(fd, length):
-    file = _file(fd)
+    entry = _resolve_fd(fd)
+    if entry is None or isinstance(entry, _StdioSlot):
+        raise _fail(_errno.EINVAL)
+    file = entry
     if file.base >= 0 or file.flags & O_ACCMODE == O_RDONLY:
         raise _fail(_errno.EINVAL)
     if length < len(file.data):
@@ -711,9 +828,10 @@ def truncate(path, length):
 
 
 def fstat(fd):
-    if fd < 3:
+    entry = _resolve_fd(fd)
+    if entry is None or isinstance(entry, _StdioSlot):
         return _stat_result(0o020620, b'', 0, 0)
-    file = _file(fd)
+    file = entry
     if file.path is None:
         return _stat_result(0o020666, b'', 0, 0)
     if file.gone:
@@ -805,9 +923,9 @@ def waitstatus_to_exitcode(status):
 
 
 def _exit(status):
-    # Ends without flushing stdio or running atexit, as CPython does: what sys.stdout
-    # still holds is dropped.
     import sys
+    if _inline_depth > 0:
+        raise _InlineExit(status)
     for stream in (sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__):
         raw = getattr(getattr(stream, 'buffer', None), 'raw', None)
         if raw is not None and hasattr(raw, '_run'):
@@ -815,7 +933,6 @@ def _exit(status):
     atexit = sys.modules.get('atexit')
     if atexit is not None:
         atexit._clear()
-    # Nothing catches it: no except, finally or __exit__ runs after it, as in CPython.
     _host.exit(status)
 
 

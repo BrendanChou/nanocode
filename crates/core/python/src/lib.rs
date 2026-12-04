@@ -281,44 +281,100 @@ enum Program {
     Version,
 }
 
+#[derive(Default)]
+struct Flags {
+    unbuffered: bool,
+    isolated: bool,
+    no_site: bool,
+    no_env: bool,
+    safe_path: bool,
+}
+
 struct Invocation {
     program: Program,
     argv: Vec<String>,
-    /// -u: stdout written through, not held until it fills or the program ends.
-    unbuffered: bool,
+    flags: Flags,
+}
+
+fn parse_short_flags(
+    option: &str,
+    rest: &mut std::slice::Iter<'_, String>,
+    flags: &mut Flags,
+) -> Result<Option<Program>, String> {
+    let chars = option[1..].char_indices();
+    for (offset, flag) in chars {
+        let tail = &option[1 + offset + flag.len_utf8()..];
+        match flag {
+            'c' => {
+                let code = if !tail.is_empty() {
+                    tail.to_owned()
+                } else {
+                    rest.next()
+                        .ok_or("Argument expected for the -c option")?
+                        .clone()
+                };
+                return Ok(Some(Program::Command(code)));
+            }
+            'm' => {
+                let module = if !tail.is_empty() {
+                    tail.to_owned()
+                } else {
+                    rest.next()
+                        .ok_or("Argument expected for the -m option")?
+                        .clone()
+                };
+                return Ok(Some(Program::Module(module)));
+            }
+            'W' | 'X' => {
+                if tail.is_empty() {
+                    rest.next();
+                }
+                return Ok(None);
+            }
+            'u' => flags.unbuffered = true,
+            'I' => {
+                flags.isolated = true;
+                flags.no_env = true;
+                flags.safe_path = true;
+            }
+            'S' => flags.no_site = true,
+            'E' => flags.no_env = true,
+            'P' => flags.safe_path = true,
+            'B' | 's' | 'O' | 'q' | 'b' | 'd' | 'R' => {}
+            'V' => return Ok(Some(Program::Version)),
+            _ => return Err(format!("Unknown option: {option}")),
+        }
+    }
+    Ok(None)
 }
 
 fn invocation(args: &[String]) -> Result<Invocation, String> {
     let mut rest = args.iter();
-    let mut unbuffered = false;
+    let mut flags = Flags::default();
     while let Some(arg) = rest.next() {
         let program = match arg.as_str() {
-            "-c" => {
-                let code = rest.next().ok_or("Argument expected for the -c option")?;
-                Program::Command(code.clone())
-            }
-            "-m" => {
-                let module = rest.next().ok_or("Argument expected for the -m option")?;
-                Program::Module(module.clone())
-            }
+            "--" => match rest.next() {
+                Some(path) if path == "-" => Program::Stdin,
+                Some(path) => Program::File(path.clone()),
+                None => break,
+            },
             "-" => Program::Stdin,
             "-V" | "--version" => Program::Version,
-            "-W" | "-X" => {
-                rest.next();
-                continue;
+            option if option.starts_with("--") => return Err(format!("Unknown option: {option}")),
+            option if option.starts_with('-') => {
+                let Some(program) = parse_short_flags(option, &mut rest, &mut flags)? else {
+                    continue;
+                };
+                program
             }
-            "-u" => {
-                unbuffered = true;
-                continue;
-            }
-            "-B" | "-E" | "-s" | "-S" | "-I" | "-O" | "-OO" | "-q" | "-b" | "-P" => continue,
-            option if option.starts_with('-') => return Err(format!("Unknown option: {option}")),
             path => Program::File(path.to_owned()),
         };
         let first = match &program {
             Program::Command(_) => "-c",
-            Program::Module(module) => module,
-            Program::Stdin | Program::File(_) | Program::Version => arg,
+            Program::Module(module) => module.as_str(),
+            Program::File(path) => path.as_str(),
+            Program::Stdin => "-",
+            Program::Version => arg.as_str(),
         };
         let argv = std::iter::once(first.to_owned())
             .chain(rest.cloned())
@@ -326,13 +382,13 @@ fn invocation(args: &[String]) -> Result<Invocation, String> {
         return Ok(Invocation {
             program,
             argv,
-            unbuffered,
+            flags,
         });
     }
     Ok(Invocation {
         program: Program::Stdin,
         argv: vec![String::new()],
-        unbuffered,
+        flags,
     })
 }
 
@@ -624,11 +680,12 @@ impl Python {
             .map(|arg| vm.ctx.new_str(arg.as_str()).into())
             .collect();
         let first = vm.ctx.new_str(first);
-        self.call(
-            vm,
-            "_start",
-            (vm.ctx.new_list(argv), first, invocation.unbuffered),
-        )?;
+        let flags = u8::from(invocation.flags.unbuffered)
+            | (u8::from(invocation.flags.isolated) << 1)
+            | (u8::from(invocation.flags.no_site) << 2)
+            | (u8::from(invocation.flags.no_env) << 3)
+            | (u8::from(invocation.flags.safe_path) << 4);
+        self.call(vm, "_start", (vm.ctx.new_list(argv), first, flags))?;
         let decoded = |source: Vec<u8>, name: &str| match String::from_utf8(source) {
             Ok(source) => Prepared::Source(source, name.to_owned()),
             Err(_) => {
