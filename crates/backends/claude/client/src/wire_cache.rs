@@ -443,6 +443,18 @@ impl WireBodySection {
     }
 }
 
+fn inflate(frame: &[u8], size: usize) -> Option<Vec<u8>> {
+    let mut decoder = nanocode_zstd::StreamingDecoder::new(nanocode_zstd::DecoderOptions {
+        max_output_size: Some(size),
+        single_frame: true,
+        ..nanocode_zstd::DecoderOptions::default()
+    });
+    decoder.push(frame).ok()?;
+    decoder.finish().ok()?;
+    let plain = decoder.take_output();
+    (plain.len() == size).then_some(plain)
+}
+
 fn next_sealed_id() -> u64 {
     NEXT_SEALED_ID.fetch_add(1, Ordering::Relaxed)
 }
@@ -527,6 +539,81 @@ impl CachedBody {
         }
         self.ids.truncate(self.sealed_messages);
         self.sealed_messages
+    }
+
+    fn planted<M: WireMessage>(bytes: &[u8], seed: &[u8], messages: &[M]) -> Option<Self> {
+        let word = |at: usize| -> Option<usize> {
+            usize::try_from(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?)).ok()
+        };
+        let wide = |at: usize| -> Option<usize> {
+            usize::try_from(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?)).ok()
+        };
+        if bytes.first() != Some(&WIRE_BODY_VERSION) {
+            return None;
+        }
+        let chunks = word(4)?;
+        let total = word(8)?;
+        let lengths_at = WIRE_BODY_HEAD.checked_add(chunks.checked_mul(WIRE_BODY_CHUNK)?)?;
+        let seed_at = lengths_at.checked_add(word(12)?)?;
+        let frames_at = seed_at.checked_add(word(16)?)?;
+        if frames_at.checked_add(wide(20)?)? != bytes.len()
+            || bytes.get(seed_at..frames_at)? != seed
+        {
+            return None;
+        }
+        let lengths = inflate(&bytes[lengths_at..seed_at], total.checked_mul(4)?)?;
+        let mut body = Self::default();
+        for chunk in 0..chunks {
+            let entry = WIRE_BODY_HEAD + chunk * WIRE_BODY_CHUNK;
+            let first = word(entry + 16)?;
+            let count = word(entry + 20)?;
+            if first != body.sealed_messages || count == 0 {
+                return None;
+            }
+            if first + count > messages.len() {
+                break;
+            }
+            let frame_at = frames_at.checked_add(wide(entry)?)?;
+            let frame = bytes.get(frame_at..frame_at.checked_add(word(entry + 8)?)?)?;
+            let plain: Arc<str> =
+                Arc::from(String::from_utf8(inflate(frame, word(entry + 12)?)?).ok()?);
+            let mut ranges = Vec::with_capacity(count);
+            let mut end = 0;
+            for length in lengths.get(first * 4..(first + count) * 4)?.as_chunks::<4>().0 {
+                let start = match ranges.is_empty() {
+                    true => 0,
+                    false if plain.as_bytes().get(end) == Some(&b',') => end + 1,
+                    false => return None,
+                };
+                end = start.checked_add(usize::try_from(u32::from_le_bytes(*length)).ok()?)?;
+                ranges.push(start..end);
+            }
+            if end != plain.len() {
+                return None;
+            }
+            for range in &ranges {
+                body.sealed_ends.push(u32::try_from(range.end).ok()?);
+            }
+            for (offset, range) in ranges.into_iter().enumerate() {
+                if let Some(slice) = SharedStr::slice(Arc::clone(&plain), range) {
+                    messages[first + offset].adopt_wire(slice);
+                }
+            }
+            if !body.sealed.is_empty() {
+                body.sealed_bytes += 1;
+            }
+            body.sealed_bytes += plain.len();
+            body.sealed_messages += count;
+            body.sealed_counts.push(count);
+            body.frames.push(Some(Arc::from(frame)));
+            body.ids.extend(
+                messages[first..first + count]
+                    .iter()
+                    .map(|message| pack_id(message.wire_id())),
+            );
+            body.sealed.push((next_sealed_id(), plain));
+        }
+        (!body.sealed.is_empty()).then_some(body)
     }
 
     pub(crate) fn try_adopt_chunk<M: WireMessage>(&mut self, messages: &[M], at: usize) -> usize {
@@ -893,6 +980,8 @@ pub struct WireCache {
     system: Atom<Option<Arc<Encoded<Arc<Value>>>>>,
     hashed: Slot<Hashed>,
     seed: Slot<(Arc<[u8]>, bool)>,
+    planted: Slot<Arc<[u8]>>,
+    seeded: Slot<(Arc<[u8]>, usize)>,
     layouts: Slot<Layouts>,
     planning: std::sync::OnceLock<Option<Arc<dyn RecordSource>>>,
     body: Slot<CachedBody>,
@@ -965,6 +1054,16 @@ impl WireCache {
         self.seed.put((seed, verify));
     }
 
+    pub fn plant_wire_body(&self, body: Arc<[u8]>) {
+        self.planted.put(body);
+    }
+
+    pub(crate) fn planted_body<M: WireMessage>(&self, messages: &[M]) -> Option<CachedBody> {
+        let body = self.planted.take()?;
+        let (seed, count) = self.seeded.take()?;
+        CachedBody::planted(&body, &seed, messages.get(..count)?)
+    }
+
     pub fn harvest_wire_body(&self, claims_short: bool) -> Option<WireBodySection> {
         let seed = self.harvest_seed(claims_short)?;
         let mut body = self.body.take()?;
@@ -992,7 +1091,13 @@ impl WireCache {
         if !previous.is_empty() {
             return Ok(previous);
         }
-        Ok(Hashed::seeded(&seed, verify, messages, encode)?.unwrap_or(previous))
+        let Some(seeded) = Hashed::seeded(&seed, verify, messages, encode)? else {
+            return Ok(previous);
+        };
+        if verify {
+            self.seeded.put((seed, seeded.ids.len()));
+        }
+        Ok(seeded)
     }
 
     pub(crate) fn keep_hashed(&self, hashed: Hashed) {

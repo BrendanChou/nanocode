@@ -29,11 +29,13 @@ impl ClaudeBuilder {
             settled,
             answer,
             wire_seed,
+            wire_body,
             ..
         } = restored;
         let mut this = self;
         this.folded_route = model.clone().map(|model| (model, effort));
         this.folded_wire_seed = wire_seed;
+        this.folded_wire_body = wire_body;
         let summary = match summary {
             Some(summary) => {
                 messages.remove(0);

@@ -4545,7 +4545,9 @@ fn api_body<M: WireMessage>(
         None => wire_cache::Hashed::default(),
     };
     let hashed = resumed_hashed(previous, messages, stamp, &encode)?;
-    let mut cached = cache.and_then(WireCache::body).unwrap_or_default();
+    let mut cached = cache
+        .and_then(|cache| cache.body().or_else(|| cache.planted_body(messages)))
+        .unwrap_or_default();
     let body_known = cached.known_stamped(messages, stamp);
     let mut at = cached.truncate(body_known);
     while at < messages.len() {

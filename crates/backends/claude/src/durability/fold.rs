@@ -1440,6 +1440,8 @@ pub struct ClaudeFold {
     #[serde(skip)]
     wire_seed: Option<Arc<[u8]>>,
     #[serde(skip)]
+    wire_body: Option<Arc<[u8]>>,
+    #[serde(skip)]
     digests_from: usize,
 }
 
@@ -1512,6 +1514,7 @@ pub(crate) struct Restored {
     pub(crate) settled: bool,
     pub(crate) answer: Option<(StopReason, Option<Value>)>,
     pub(crate) wire_seed: Option<Arc<[u8]>>,
+    pub(crate) wire_body: Option<Arc<[u8]>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1777,6 +1780,7 @@ impl DurableFold for ClaudeFold {
         if !fold.messages.is_empty() {
             return Err(reader.malformed("skeleton without messages"));
         }
+        fold.wire_body = reader.reader.section(crate::durability::v7::WIRE_BODY_KIND);
         let count = reader.length("message count")?;
         if count > 0
             && reader.buffered(1, "message tag")?
@@ -1862,6 +1866,7 @@ impl ClaudeFold {
             result_hashes: HashSet::new(),
             all_results_known: false,
             wire_seed: None,
+            wire_body: None,
             digests_from: 0,
         }
     }
@@ -2418,6 +2423,7 @@ impl ClaudeFold {
         );
         Restored {
             wire_seed: self.wire_seed.clone(),
+            wire_body: self.wire_body.clone(),
             messages,
             words,
             records,
