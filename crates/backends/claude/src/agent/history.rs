@@ -3000,12 +3000,6 @@ struct IndexHead {
     splices: Vec<Splice>,
 }
 
-pub(crate) fn unpacked_paged(json: &str, index: &[u8]) -> Option<Arc<str>> {
-    let head = IndexReader(index).head(u32::try_from(json.len()).ok()?)?;
-    head.paged
-        .then(|| Arc::from(crate::spliced(json, &head.splices)))
-}
-
 impl<'a> IndexReader<'a> {
     fn head(&mut self, length: u32) -> Option<IndexHead> {
         let role = match self.array::<1>()? {

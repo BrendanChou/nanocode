@@ -201,16 +201,9 @@ pub(crate) struct ColdBlock {
     indexes: Box<[u8]>,
     index_ends: Box<[u32]>,
     known: bool,
-    derived: OnceLock<Derived>,
     bash: OnceLock<bool>,
     dictionary: &'static [u8],
     shared: Option<(Arc<sections::FoldIndex>, Box<[u32]>)>,
-}
-
-struct Derived {
-    checks: Box<[Option<u64>]>,
-    pageds: Box<[Option<Arc<str>>]>,
-    bash: bool,
 }
 
 thread_local! {
@@ -238,7 +231,6 @@ impl ColdBlock {
             indexes: Box::default(),
             index_ends: Box::default(),
             known: true,
-            derived: OnceLock::new(),
             bash: OnceLock::new(),
             dictionary,
             shared: Some(shared),
@@ -291,18 +283,10 @@ struct ColdBuilder {
     indexes: Vec<u8>,
     index_ends: Vec<u32>,
     known: bool,
-    checks: Vec<Option<u64>>,
-    pageds: Vec<Option<Arc<str>>>,
     places: Vec<usize>,
 }
 
 impl ColdBuilder {
-    fn derive_slot(&mut self, json: &str, results: &Results, index: usize) {
-        self.checks.push(unclearable_check(results, json));
-        self.pageds
-            .push(crate::agent::unpacked_paged(json, &self.indexes[index..]));
-    }
-
     fn close_slot(&mut self, words: u32, has_output_config: bool, results: Results) {
         let start = self.ends.last().map_or(0, |&end| end as usize);
         let units = units(&self.plain[start..]);
@@ -319,11 +303,9 @@ impl ColdBuilder {
 
     fn push(&mut self, raw: Raw) {
         self.known &= raw.index.is_some();
-        let index = self.indexes.len();
         self.plain.extend_from_slice(raw.json.as_bytes());
         self.indexes
             .extend_from_slice(raw.index.as_deref().unwrap_or_default());
-        self.derive_slot(&raw.json, &raw.results, index);
         self.close_slot(raw.words, raw.has_output_config, raw.results);
     }
 
@@ -349,16 +331,10 @@ impl ColdBuilder {
             indexes: self.indexes.as_slice().into(),
             index_ends: self.index_ends.as_slice().into(),
             known: std::mem::replace(&mut self.known, true),
-            derived: OnceLock::new(),
-            bash: OnceLock::new(),
+            bash: OnceLock::from(memchr::memmem::find(&self.plain, BASH.as_bytes()).is_some()),
             dictionary: &[],
             shared: None,
         };
-        let _ = block.derived.set(Derived {
-            checks: std::mem::take(&mut self.checks).into_boxed_slice(),
-            pageds: std::mem::take(&mut self.pageds).into_boxed_slice(),
-            bash: memchr::memmem::find(&self.plain, BASH.as_bytes()).is_some(),
-        });
         let block = Arc::new(block);
         self.plain.clear();
         self.ends.clear();
@@ -499,53 +475,15 @@ impl ColdBlock {
         (self.known || !index.is_empty()).then_some(index)
     }
 
-    fn derive(&self, plain: &[u8]) -> Derived {
-        let text = std::str::from_utf8(plain).expect("cold block entries are UTF-8");
-        let slots = 0..u16::try_from(self.ends.len()).expect("a cold block's slots fit u16");
-        let (checks, pageds): (Vec<_>, Vec<_>) = slots
-            .map(|slot| {
-                let idx = usize::from(slot);
-                let start = idx
-                    .checked_sub(1)
-                    .map_or(0, |prev| self.ends[prev] as usize);
-                let json = &text[start..self.ends[idx] as usize];
-                (
-                    unclearable_check(&self.results[usize::from(slot)], json),
-                    self.index(slot)
-                        .and_then(|index| crate::agent::unpacked_paged(json, index)),
-                )
-            })
-            .unzip();
-        Derived {
-            checks: checks.into_boxed_slice(),
-            pageds: pageds.into_boxed_slice(),
-            bash: memchr::memmem::find(plain, BASH.as_bytes()).is_some(),
-        }
-    }
-
-    fn derived(&self) -> &Derived {
-        self.derived.get_or_init(|| self.derive(&self.decompress()))
-    }
-
     fn derived_from(&self, plain: &[u8]) {
-        let _ = self.derived.get_or_init(|| self.derive(plain));
-    }
-
-    pub(crate) fn unpacked(&self, slot: u16) -> Option<(Option<u64>, Option<Arc<str>>)> {
-        let derived = self.derived();
-        let slot = usize::from(slot);
-        Some((
-            *derived.checks.get(slot)?,
-            derived.pageds.get(slot)?.clone(),
-        ))
+        let _ = self
+            .bash
+            .get_or_init(|| memchr::memmem::find(plain, BASH.as_bytes()).is_some());
     }
 
     pub(crate) fn may_hold_bash(self: &Arc<Self>) -> bool {
         if let Some(kept) = &self.body {
             return kept.bash;
-        }
-        if let Some(derived) = self.derived.get() {
-            return derived.bash;
         }
         *self.bash.get_or_init(|| {
             self.with_plain(|plain| memchr::memmem::find(plain, BASH.as_bytes()).is_some())
@@ -694,10 +632,6 @@ fn typed_results(message: &Message) -> Results {
         ContentBlock::ToolResult { tool_use_id, .. } => Some(id_hash(tool_use_id)),
         _ => None,
     }))
-}
-
-fn unclearable_check(results: &Results, json: &str) -> Option<u64> {
-    matches!(results, Results::None).then(|| nanocode_backend_claude_client::message_check(json))
 }
 
 fn json_results(json: &str) -> Results {
@@ -948,13 +882,7 @@ impl Unpacking<'_> {
                 results,
             }));
         }
-        let index_start = cold.indexes.len();
         self.take_into(length, "message index", &mut cold.indexes)?;
-        cold.checks.push(unclearable_check(&results, json));
-        cold.pageds.push(crate::agent::unpacked_paged(
-            json,
-            &cold.indexes[index_start..],
-        ));
         cold.close_slot(words, has_output_config, results);
         Ok(None)
     }
@@ -1017,7 +945,6 @@ impl Unpacking<'_> {
             indexes: Box::default(),
             index_ends: Box::default(),
             known: true,
-            derived: OnceLock::new(),
             bash: OnceLock::new(),
             dictionary: &[],
             shared: None,
@@ -2169,12 +2096,18 @@ impl ClaudeFold {
         let mut cache = None;
         let cold = nanocode_gatelog::formats::snapshot_writable() >= COLD_SNAPSHOT;
         let mut blocks = HashMap::new();
+        let mut last = None;
         for kept in &self.messages {
             let before = indexes.len();
             len += match (cold, kept) {
                 (true, Kept::Cold(slot)) => {
+                    let at = Arc::as_ptr(&slot.block);
                     let fresh = blocks.len();
-                    let ordinal = *blocks.entry(Arc::as_ptr(&slot.block)).or_insert(fresh);
+                    let ordinal = match last {
+                        Some((block, ordinal)) if block == at => ordinal,
+                        _ => *blocks.entry(at).or_insert(fresh),
+                    };
+                    last = Some((at, ordinal));
                     slot.index_into(&mut cache, &mut indexes);
                     let head = match ordinal == fresh {
                         true => 1 + slot.block.body_len(),
@@ -2225,6 +2158,7 @@ impl ClaudeFold {
         let mut cache = None;
         let mut start = 0;
         let mut blocks = HashMap::new();
+        let mut last = None;
         for ((kept, &end), &borrowed) in self
             .messages
             .iter()
@@ -2239,8 +2173,13 @@ impl ClaudeFold {
             };
             match (packing.cold, kept) {
                 (true, Kept::Cold(slot)) => {
+                    let at = Arc::as_ptr(&slot.block);
                     let fresh = blocks.len();
-                    let ordinal = *blocks.entry(Arc::as_ptr(&slot.block)).or_insert(fresh);
+                    let ordinal = match last {
+                        Some((block, ordinal)) if block == at => ordinal,
+                        _ => *blocks.entry(at).or_insert(fresh),
+                    };
+                    last = Some((at, ordinal));
                     match ordinal == fresh {
                         true => {
                             write(&[PACKED_COLD_BLOCK])?;

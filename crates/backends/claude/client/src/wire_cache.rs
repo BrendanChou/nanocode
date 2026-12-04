@@ -358,16 +358,19 @@ impl Hashed {
         if count == 0 || count > messages.len() {
             return Ok(None);
         }
-        let checks = messages[..count]
-            .iter()
-            .enumerate()
-            .map(
-                |(idx, message)| match body.and_then(|cached| cached.message_slice(idx)) {
-                    Some(slice) => Ok(crate::message_check(slice)),
-                    None => message.wire_check(encode),
+        let known = body.map_or(&[][..], |cached| cached.checks.as_slice());
+        let known = &known[..known.len().min(count)];
+        let mut slices = body.map(|cached| cached.message_slices().skip(known.len()));
+        let mut checks = Vec::with_capacity(count);
+        checks.extend_from_slice(known);
+        for message in &messages[known.len()..count] {
+            checks.push(
+                match slices.as_mut().and_then(|slices| slices.next().flatten()) {
+                    Some(slice) => crate::message_check(slice),
+                    None => message.wire_check(encode)?,
                 },
-            )
-            .collect::<Result<Vec<_>, _>>()?;
+            );
+        }
         if verify && fingerprint(&checks) != print {
             return Ok(None);
         }
@@ -479,6 +482,7 @@ pub(crate) struct CachedBody {
     tail: Arc<String>,
     tail_ranges: Vec<Range<usize>>,
     ids: Vec<u64>,
+    checks: Vec<u64>,
     stamp: Option<WireStamp>,
 }
 
@@ -506,6 +510,7 @@ impl CachedBody {
     }
 
     pub(crate) fn truncate(&mut self, at: usize) -> usize {
+        self.checks.truncate(at);
         if at >= self.ids.len() {
             return self.ids.len();
         }
@@ -545,6 +550,7 @@ impl CachedBody {
             self.frozen = None;
         }
         self.ids.truncate(self.sealed_messages);
+        self.checks.truncate(self.sealed_messages);
         self.sealed_messages
     }
 
@@ -604,6 +610,8 @@ impl CachedBody {
             }
             for range in &ranges {
                 body.sealed_ends.push(u32::try_from(range.end).ok()?);
+                body.checks
+                    .push(crate::message_check(plain.get(range.clone())?));
             }
             for (offset, range) in ranges.into_iter().enumerate() {
                 if let Some(slice) = SharedStr::slice(Arc::clone(&plain), range) {
@@ -679,27 +687,27 @@ impl CachedBody {
         count
     }
 
-    pub(crate) fn message_slice(&self, index: usize) -> Option<&str> {
-        if index < self.sealed_messages {
-            let mut offset = index;
-            let mut ends_base = 0;
-            for ((_, chunk), &count) in self.sealed.iter().zip(&self.sealed_counts) {
-                if offset < count {
-                    let start = if offset == 0 {
-                        0
-                    } else {
-                        self.sealed_ends[ends_base + offset - 1] as usize + 1
-                    };
-                    let end = self.sealed_ends[ends_base + offset] as usize;
-                    return chunk.get(start..end);
-                }
-                offset -= count;
-                ends_base += count;
-            }
-            return None;
-        }
-        let range = self.tail_ranges.get(index - self.sealed_messages)?;
-        self.tail.get(range.clone())
+    fn message_slices(&self) -> impl Iterator<Item = Option<&str>> + '_ {
+        let mut base = 0;
+        self.sealed
+            .iter()
+            .zip(&self.sealed_counts)
+            .flat_map(move |((_, chunk), &count)| {
+                let ends = self.sealed_ends.get(base..base + count).unwrap_or_default();
+                base += count;
+                let mut start = 0;
+                ends.iter().map(move |&end| {
+                    let end = end as usize;
+                    let slice = chunk.get(start..end);
+                    start = end + 1;
+                    slice
+                })
+            })
+            .chain(
+                self.tail_ranges
+                    .iter()
+                    .map(|range| self.tail.get(range.clone())),
+            )
     }
 
     pub(crate) fn try_adopt_cold_run<M: WireMessage>(
@@ -715,6 +723,13 @@ impl CachedBody {
         };
         if added == 0 {
             return 0;
+        }
+        if self.checks.len() == self.ids.len() {
+            self.checks.extend(
+                ranges
+                    .iter()
+                    .map(|range| crate::message_check(&self.tail[range.clone()])),
+            );
         }
         self.tail_ranges.extend(ranges);
         self.ids.extend(

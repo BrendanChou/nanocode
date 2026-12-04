@@ -17,6 +17,7 @@ pub(crate) struct FoldCold {
 struct Writing {
     blocks: Vec<Option<Arc<ColdBlock>>>,
     ordinals: HashMap<*const ColdBlock, u32>,
+    last: Option<(*const ColdBlock, u32)>,
     records: [Vec<u8>; 5],
     index: Vec<u8>,
     loose: Vec<Raw>,
@@ -44,8 +45,13 @@ impl Writing {
     }
 
     fn cold(&mut self, block: &Arc<ColdBlock>, slot: u16, entry: &[u8]) -> Result<(), FoldError> {
+        let at = Arc::as_ptr(block);
         let fresh = len32(self.blocks.len())?;
-        let ordinal = *self.ordinals.entry(Arc::as_ptr(block)).or_insert(fresh);
+        let ordinal = match self.last {
+            Some((last, ordinal)) if last == at => ordinal,
+            _ => *self.ordinals.entry(at).or_insert(fresh),
+        };
+        self.last = Some((at, ordinal));
         if ordinal == fresh {
             self.blocks.push(Some(Arc::clone(block)));
         }
