@@ -105,10 +105,15 @@ pub enum BackendFactsMutation {
     FoldIndexedMidTurn,
     TurnStartPast,
     TurnIndexStale,
+    SnapshotFrameUnchecked,
+    SnapshotSlotsUnchecked,
+    SnapshotIndexUnchecked,
+    SnapshotColdUnchecked,
+    SnapshotColumnsUnchecked,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 47] = [
+    pub const ALL: [Self; 52] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -156,6 +161,11 @@ impl BackendFactsMutation {
         Self::FoldIndexedMidTurn,
         Self::TurnStartPast,
         Self::TurnIndexStale,
+        Self::SnapshotFrameUnchecked,
+        Self::SnapshotSlotsUnchecked,
+        Self::SnapshotIndexUnchecked,
+        Self::SnapshotColdUnchecked,
+        Self::SnapshotColumnsUnchecked,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -208,6 +218,11 @@ impl BackendFactsMutation {
             Self::PendingTemplateUnread => "pending_template_unread",
             Self::TurnStartPast => "turn_start_past",
             Self::TurnIndexStale => "turn_index_stale",
+            Self::SnapshotFrameUnchecked => "snapshot_frame_unchecked",
+            Self::SnapshotSlotsUnchecked => "snapshot_slots_unchecked",
+            Self::SnapshotIndexUnchecked => "snapshot_index_unchecked",
+            Self::SnapshotColdUnchecked => "snapshot_cold_unchecked",
+            Self::SnapshotColumnsUnchecked => "snapshot_columns_unchecked",
         }
     }
 
@@ -1184,6 +1199,22 @@ fn owned_mutation(mutation: BackendFactsMutation) {
             nanocode::claude::sim::Mutation::WireSeedUnverified,
             nanocode_backend_codex::sim::Mutation::None,
         ),
+        BackendFactsMutation::SnapshotFrameUnchecked => (
+            nanocode::claude::sim::Mutation::SnapshotFrameUnchecked,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::SnapshotSlotsUnchecked => (
+            nanocode::claude::sim::Mutation::SnapshotSlotsUnchecked,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::SnapshotIndexUnchecked => (
+            nanocode::claude::sim::Mutation::SnapshotIndexUnchecked,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::SnapshotColumnsUnchecked => (
+            nanocode::claude::sim::Mutation::SnapshotColumnsUnchecked,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
         BackendFactsMutation::FoldIndexedMidTurn => (
             nanocode::claude::sim::Mutation::FoldIndexedMidTurn,
             nanocode_backend_codex::sim::Mutation::None,
@@ -1208,6 +1239,9 @@ fn owned_mutation(mutation: BackendFactsMutation) {
         }
         BackendFactsMutation::CompactionCloseDropped => {
             nanocode_gatelog::sim::Mutation::CompactionCloseDropped
+        }
+        BackendFactsMutation::SnapshotColdUnchecked => {
+            nanocode_gatelog::sim::Mutation::SnapshotColdUnchecked
         }
         _ => nanocode_gatelog::sim::Mutation::None,
     });

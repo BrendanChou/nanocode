@@ -161,6 +161,24 @@ impl ContentIndex {
         }
     }
 
+    /// The whole-content entries, sorted by hash, for a sectioned snapshot to keep.
+    pub(crate) fn whole_sorted(&self) -> Vec<(Hash, At)> {
+        let mut whole: Vec<(Hash, At)> = self.whole.iter().map(|(hash, at)| (*hash, *at)).collect();
+        whole.sort_unstable_by_key(|(hash, _)| *hash);
+        whole
+    }
+
+    /// The chunk hashes, sorted, for a sectioned snapshot to keep.
+    pub(crate) fn chunks_sorted(&self) -> Vec<Hash> {
+        let mut chunks: Vec<Hash> = self.chunks.iter().copied().collect();
+        chunks.sort_unstable();
+        chunks
+    }
+
+    pub(crate) const fn restored(whole: HashMap<Hash, At>, chunks: HashSet<Hash>) -> Self {
+        Self { whole, chunks }
+    }
+
     #[must_use]
     pub fn has_chunk(&self, digest: &Hash) -> bool {
         self.chunks.contains(digest)

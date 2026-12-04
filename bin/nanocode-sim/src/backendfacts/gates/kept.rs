@@ -14,6 +14,8 @@ use super::{
 use crate::executor::{Clock, Ended, Executor, Task};
 use crate::rng::Rng;
 
+mod sectioned;
+
 const TEXT: &str = "\"text\":\"";
 
 struct Read {
@@ -268,9 +270,29 @@ fn paid(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
         (&gates, &plain),
         &format!("{shape}, closed"),
     )?;
+    for (what, damaged) in sectioned::damaged(&body, Session::new(SESSION).key(), codec(draws.bulk))
+    {
+        let damaged = replaced(seed, clock, &gates, damaged)?;
+        same(
+            seed,
+            clock,
+            &first,
+            (&damaged, &plain),
+            &format!("{shape}, {what}"),
+        )?;
+        // The next close reads every message's index back to seal its own snapshot.
+        finished(
+            seed,
+            clock,
+            &Arc::new(damaged),
+            &closed(draws, 1),
+            &format!("the next turn resumed from a {what}"),
+        )?;
+    }
     if body
         .first()
         .is_some_and(|&version| nanocode_gatelog::formats::snapshot_reads(version))
+        && !nanocode_gatelog::sections::sectioned(&body)
     {
         let torn = torn(&body, draws, &shape)?;
         let torn = replaced(seed, clock, &gates, torn)?;
@@ -335,6 +357,20 @@ fn paid(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
         (&kept, &stripped),
         &format!("{shape}, next turn"),
     )?;
+    if let Some(next_body) = stored(seed, clock, &kept)? {
+        for (what, damaged) in
+            sectioned::damaged(&next_body, Session::new(SESSION).key(), codec(draws.bulk))
+        {
+            let damaged = replaced(seed, clock, &kept, damaged)?;
+            same(
+                seed,
+                clock,
+                &again,
+                (&damaged, &stripped),
+                &format!("{shape}, next turn, {what}"),
+            )?;
+        }
+    }
     let stale = Shared::new(Draws {
         between: true,
         ..draws

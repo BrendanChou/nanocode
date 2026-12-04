@@ -235,18 +235,39 @@ fn caught_up<F: DurableFold>(
 }
 
 pub async fn fold_facts<F: DurableFold>(log: &dyn FactLog) -> Result<Folded<F>, StoreError> {
-    let (folded, head) = match log.opening(F::FAMILY, F::FORMAT).await? {
-        Opening::Replayed { replay, head } => (folded(replay).map_err(StoreError::from)?, head),
-        Opening::Indexed {
-            replay,
-            values,
-            head,
-        } => (indexed(replay, values).map_err(StoreError::from)?, head),
+    let (folded, head) = match opened::<F>(log).await? {
+        (Err(FoldError::Decode { .. }), _, true) => {
+            // A snapshot whose packed state does not decode (such as a sectioned snapshot whose
+            // fold section fails its checks) is dropped: the log hands it out once, so opening
+            // again folds its facts instead.
+            let (folded, head, _) = opened::<F>(log).await?;
+            (folded.map_err(StoreError::from)?, head)
+        }
+        (folded, head, _) => (folded.map_err(StoreError::from)?, head),
     };
     if crate::sim::mutated(crate::sim::Mutation::FoldStopsAtOwnFact) {
         return Ok(folded);
     }
     Ok(folded.seen_through(head))
+}
+
+async fn opened<F: DurableFold>(
+    log: &dyn FactLog,
+) -> Result<(Result<Folded<F>, FoldError>, u64, bool), StoreError> {
+    Ok(match log.opening(F::FAMILY, F::FORMAT).await? {
+        Opening::Replayed { replay, head } => {
+            let snapshot = replay.snapshot.is_some();
+            (folded(replay), head, snapshot)
+        }
+        Opening::Indexed {
+            replay,
+            values,
+            head,
+        } => {
+            let snapshot = replay.snapshot.is_some();
+            (indexed(replay, values), head, snapshot)
+        }
+    })
 }
 
 pub async fn commit_fact<F>(

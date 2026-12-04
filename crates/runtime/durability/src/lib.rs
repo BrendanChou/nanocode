@@ -22,7 +22,7 @@ pub mod facts {
         Append, Base, BlobRef, BlockRef, ContentRef, DIGEST_BYTES, Decision, Digest, Divergence,
         DurableFold, EffectResult, Fact, FactLog, FactLogs, FactSink, FoldError, Folded, Input,
         InputKind, Intent, IntentTarget, Marker, ModelOut, Opening, Outcome, OwnedFact, PackRead,
-        PackSource, Packed, Replay, Seen, Snapshot, Start, StoredFact, TurnStatus,
+        PackSource, Packed, Replay, Seen, Snapshot, Split, Start, StoredFact, TurnStatus,
         VALUE_INLINE_BYTES, Value, Values, commit_fact, commit_fact_with, fold_facts, referenced,
     };
 }

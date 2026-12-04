@@ -87,6 +87,10 @@ pub enum Mutation {
     WireSeedUnverified,
     FoldIndexedMidTurn,
     HistoryMirrorShared,
+    SnapshotFrameUnchecked,
+    SnapshotSlotsUnchecked,
+    SnapshotIndexUnchecked,
+    SnapshotColumnsUnchecked,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

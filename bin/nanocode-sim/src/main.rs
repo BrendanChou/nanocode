@@ -652,6 +652,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut alloc = alloc::AllocMutation::None;
     #[cfg(unix)]
     let mut egress = egress::EgressMutation::None;
+    nanocode_gatelog::sim::verify_sections(true);
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
         match flag.as_str() {

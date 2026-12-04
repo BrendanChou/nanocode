@@ -645,12 +645,33 @@ pub trait PackSource: Send + Sync {
         })?;
         Ok(Box::new(OwnedRead { bytes, at: 0 }))
     }
+
+    /// The packed state split for a snapshot format with sections: the state the snapshot head
+    /// holds, and the sections the fold keeps on its own by kind (such as its cold blocks, copied
+    /// as they sit in memory). None when the fold keeps everything in its packed state.
+    fn split(&self) -> Result<Option<Split>, FoldError> {
+        Ok(None)
+    }
+}
+
+/// A packed fold state split into the part a snapshot head holds and the raw sections the fold
+/// keeps beside it, by kind.
+#[derive(Clone, Debug, Default)]
+pub struct Split {
+    pub head: Vec<u8>,
+    pub sections: Vec<(u8, Vec<u8>)>,
 }
 
 pub trait PackRead {
     fn remaining(&self) -> u64;
 
     fn read_exact(&mut self, out: &mut [u8]) -> Result<(), FoldError>;
+
+    /// A raw section a sectioned snapshot kept beside this packed state, shared, by kind; None
+    /// when the snapshot holds no such section (or has no sections).
+    fn section(&self, _kind: u8) -> Option<std::sync::Arc<[u8]>> {
+        None
+    }
 
     fn read_vec(&mut self, len: u64) -> Result<Vec<u8>, FoldError> {
         if len > self.remaining() {

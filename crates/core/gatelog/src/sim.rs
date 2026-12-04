@@ -27,10 +27,11 @@ pub enum Mutation {
     SoleLiveTip,
     TemplateMarkIgnored,
     SnapshotBeforeRelease,
+    SnapshotColdUnchecked,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -54,6 +55,7 @@ impl Mutation {
         Self::SoleLiveTip,
         Self::TemplateMarkIgnored,
         Self::SnapshotBeforeRelease,
+        Self::SnapshotColdUnchecked,
     ];
 
     #[must_use]
@@ -83,6 +85,7 @@ impl Mutation {
             Self::SoleLiveTip => "sole_live_tip",
             Self::TemplateMarkIgnored => "template_mark_ignored",
             Self::SnapshotBeforeRelease => "snapshot_before_release",
+            Self::SnapshotColdUnchecked => "snapshot_cold_unchecked",
         }
     }
 
@@ -102,6 +105,18 @@ pub fn mutate(mutation: Mutation) {
 
 pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
+}
+
+static SECTIONS_VERIFIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Has every sectioned snapshot this process writes check that its reader refuses a damaged copy
+/// of its cold gates, for simulators; production processes never call it.
+pub fn verify_sections(verified: bool) {
+    SECTIONS_VERIFIED.store(verified, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn sections_verified() -> bool {
+    SECTIONS_VERIFIED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static SNAPSHOT_TURNS_RELEASED: std::sync::atomic::AtomicBool =

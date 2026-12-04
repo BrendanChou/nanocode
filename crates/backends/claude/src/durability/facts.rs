@@ -125,6 +125,25 @@ impl PackSource for Deferred {
     ) -> std::result::Result<(), FoldError> {
         self.folded.state().pack_with(&self.packing, write)
     }
+
+    fn split(&self) -> std::result::Result<Option<nanocode_durability::facts::Split>, FoldError> {
+        let held = self.sections.as_ref();
+        let mut split = self
+            .folded
+            .state()
+            .pack_split(held.map(|held| &held.fold_cold))?;
+        if let Some(wire) = held.and_then(|held| held.wire_body.as_ref()) {
+            let mut bytes = Vec::with_capacity(usize::try_from(wire.len()).unwrap_or(0));
+            wire.write_into(&mut |chunk| {
+                bytes.extend_from_slice(chunk);
+                Ok::<(), FoldError>(())
+            })?;
+            split
+                .sections
+                .push((crate::durability::v7::WIRE_BODY_KIND, bytes));
+        }
+        Ok(Some(split))
+    }
 }
 
 fn serve(mut owner: Owner, mut jobs: mpsc::UnboundedReceiver<Job>) -> impl Future<Output = ()> {
