@@ -2,8 +2,8 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 use nanocode_agent_core::{NanocodeError, Result};
 use nanocode_durability::facts::{
-    Decision, Fact, FactLog, FoldError, Folded, Input, InputKind, OwnedFact, commit_fact_with,
-    fold_facts,
+    Decision, Fact, FactLog, FoldError, Folded, Input, InputKind, OwnedFact, PackSource,
+    commit_fact_with, fold_facts,
 };
 use nanocode_sync::{future, mpsc, oneshot};
 
@@ -30,6 +30,8 @@ struct Owner {
     index_live: bool,
     inline_outputs: bool,
     synced_stamp: Option<crate::WireStamp>,
+    wire_seed: Option<Arc<[u8]>>,
+    wire_body: Option<nanocode_backend_claude_client::WireBodySection>,
 }
 
 fn store_error(error: nanocode_durability::StoreError) -> NanocodeError {
@@ -78,6 +80,73 @@ pub(crate) fn decided(
     Ok(fact)
 }
 
+struct Deferred {
+    folded: Folded<ClaudeFold>,
+    packing: super::fold::Packing,
+    sections: Option<Sections>,
+}
+
+struct Sections {
+    fold_cold: super::fold::FoldCold,
+    wire_body: Option<nanocode_backend_claude_client::WireBodySection>,
+}
+
+impl Sections {
+    fn of(
+        fold: &ClaudeFold,
+        packing: &super::fold::Packing,
+        wire_body: Option<nanocode_backend_claude_client::WireBodySection>,
+    ) -> Result<Self> {
+        let fold_cold = fold
+            .fold_cold(packing)
+            .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
+        let [table, records, index, frames] = fold_cold.parts();
+        let wire = wire_body.as_ref().map_or(
+            [0; 4],
+            nanocode_backend_claude_client::WireBodySection::parts,
+        );
+        crate::sim::record_sections([
+            table, records, index, frames, wire[0], wire[1], wire[2], wire[3],
+        ]);
+        Ok(Self {
+            fold_cold,
+            wire_body,
+        })
+    }
+}
+
+impl PackSource for Deferred {
+    fn packed_len(&self) -> u64 {
+        self.packing.len
+    }
+
+    fn pack_into(
+        &self,
+        write: &mut dyn FnMut(&[u8]) -> std::result::Result<(), FoldError>,
+    ) -> std::result::Result<(), FoldError> {
+        self.folded.state().pack_with(&self.packing, write)
+    }
+
+    fn split(&self) -> std::result::Result<Option<nanocode_durability::facts::Split>, FoldError> {
+        let held = self.sections.as_ref();
+        let mut split = self
+            .folded
+            .state()
+            .pack_split(held.map(|held| &held.fold_cold))?;
+        if let Some(wire) = held.and_then(|held| held.wire_body.as_ref()) {
+            let mut bytes = Vec::with_capacity(usize::try_from(wire.len()).unwrap_or(0));
+            wire.write_into(&mut |chunk| {
+                bytes.extend_from_slice(chunk);
+                Ok::<(), FoldError>(())
+            })?;
+            split
+                .sections
+                .push((crate::durability::v7::WIRE_BODY_KIND, bytes));
+        }
+        Ok(Some(split))
+    }
+}
+
 fn serve(mut owner: Owner, mut jobs: mpsc::UnboundedReceiver<Job>) -> impl Future<Output = ()> {
     async move {
         while let Some(job) = jobs.recv().await {
@@ -123,9 +192,7 @@ impl Owner {
         let mut folded = fold_facts::<ClaudeFold>(&*self.log)
             .await
             .map_err(store_error)?;
-        if self.index_live {
-            folded.state_mut().index();
-        }
+        self.index_idle(&mut folded);
         Ok(folded)
     }
 
@@ -156,7 +223,8 @@ impl Owner {
         let folded = self.taken().await?;
         let at = folded.seq();
         let refused = match commit_fact_with(&*self.log, folded, decide.clone()).await {
-            Ok((folded, seq)) => {
+            Ok((mut folded, seq)) => {
+                self.index_idle(&mut folded);
                 self.folded = Some(folded);
                 return Ok(seq);
             }
@@ -172,16 +240,15 @@ impl Owner {
         let mut folded = fold_facts::<ClaudeFold>(&*self.log)
             .await
             .map_err(store_error)?;
-        if self.index_live {
-            folded.state_mut().index();
-        }
+        self.index_idle(&mut folded);
         if folded.seq() == at {
             self.folded = Some(folded);
             return Err(store_error(refused));
         }
-        let (folded, seq) = commit_fact_with(&*self.log, folded, decide)
+        let (mut folded, seq) = commit_fact_with(&*self.log, folded, decide)
             .await
             .map_err(store_error)?;
+        self.index_idle(&mut folded);
         self.folded = Some(folded);
         Ok(seq)
     }
@@ -202,20 +269,40 @@ impl Owner {
             }
             Err(error) => return Err(store_error(error)),
         };
-        let snapshot = folded
-            .packed()
+        let mut folded = folded;
+        folded.state_mut().seed_wire(self.wire_seed.take());
+        let packing = folded
+            .state()
+            .measure()
             .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
-        self.folded = Some(folded);
-        self.log.persist(snapshot).await.map_err(store_error)
+        let sections = match crate::durability::v7::writes_sections() {
+            true => Some(Sections::of(
+                folded.state(),
+                &packing,
+                self.wire_body.take(),
+            )?),
+            false => None,
+        };
+        let deferred = Arc::new(Deferred {
+            folded,
+            packing,
+            sections,
+        });
+        let snapshot = deferred
+            .folded
+            .packed_by(Arc::clone(&deferred) as Arc<dyn PackSource>);
+        let persisted = self.log.persist(snapshot).await;
+        self.folded = Arc::try_unwrap(deferred)
+            .ok()
+            .map(|deferred| deferred.folded);
+        persisted.map_err(store_error)
     }
 
     async fn refresh(&mut self) -> Result<()> {
         let mut folded = fold_facts::<ClaudeFold>(&*self.log)
             .await
             .map_err(store_error)?;
-        if self.index_live {
-            folded.state_mut().index();
-        }
+        self.index_idle(&mut folded);
         self.synced.clear();
         self.synced_stamp = None;
         self.folded = Some(folded);
@@ -228,10 +315,22 @@ impl Owner {
         }
         self.index_live = true;
         self.inline_outputs = !refers;
-        if let Some(folded) = self.folded.as_mut() {
-            folded.state_mut().index();
+        if let Some(mut folded) = self.folded.take() {
+            self.index_idle(&mut folded);
+            self.folded = Some(folded);
         }
         Ok(())
+    }
+
+    fn index_idle(&self, folded: &mut Folded<ClaudeFold>) {
+        let idle = folded.state().idle()
+            || crate::sim::mutated(crate::sim::Mutation::FoldIndexedMidTurn);
+        if self.index_live && idle && !folded.state().indexed() {
+            if !folded.state().idle() {
+                crate::sim::indexed_open_turn();
+            }
+            folded.state_mut().index();
+        }
     }
 }
 
@@ -250,6 +349,8 @@ impl ClaudeFacts {
             index_live: false,
             inline_outputs: false,
             synced_stamp: None,
+            wire_seed: None,
+            wire_body: None,
         })?;
         Ok(Self {
             jobs,
@@ -420,9 +521,24 @@ impl ClaudeFacts {
             Box::pin(async move {
                 owner.synced.extend(added);
                 owner.synced_stamp = Some(stamp);
+                if let Some(folded) = owner.folded.as_mut() {
+                    folded.state_mut().settle_digests();
+                }
             })
         })
         .await
+    }
+
+    pub(crate) fn keep_wire_body(&self, section: nanocode_backend_claude_client::WireBodySection) {
+        let job: Job =
+            Box::new(move |owner| Box::pin(async move { owner.wire_body = Some(section) }));
+        drop(self.jobs.send(job));
+    }
+
+    pub(crate) fn seed_wire(&self, seed: Vec<u8>) {
+        let seed: Arc<[u8]> = seed.into();
+        let job: Job = Box::new(move |owner| Box::pin(async move { owner.wire_seed = Some(seed) }));
+        drop(self.jobs.send(job));
     }
 
     pub(crate) async fn put_synced(
@@ -434,6 +550,9 @@ impl ClaudeFacts {
             Box::pin(async move {
                 owner.synced = synced;
                 owner.synced_stamp = stamp;
+                if let Some(folded) = owner.folded.as_mut() {
+                    folded.state_mut().settle_digests();
+                }
             })
         })
         .await

@@ -229,8 +229,8 @@ fn unfinished_turn(seed: &Seed, offset: u64) -> Result<Vec<StoredFact>, StoreErr
             status: TurnStatus::Finished {
                 last: offset + turn.len() as u64,
                 outcome: Outcome::Completed,
-                result,
                 cost_usd: None,
+                result,
             },
         }));
     }
@@ -400,8 +400,8 @@ fn settled_turn(seed: &Seed) -> Result<Vec<StoredFact>, StoreError> {
         status: TurnStatus::Finished {
             last,
             outcome: Outcome::Completed,
-            result,
             cost_usd: None,
+            result,
         },
     }));
     assert!(turn.len() >= 2, "a seeded turn opens and closes");

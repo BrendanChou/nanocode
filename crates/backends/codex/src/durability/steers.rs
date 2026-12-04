@@ -117,15 +117,11 @@ pub(super) async fn carry(
             carried.push(known.pop().flatten());
             continue;
         }
-        let boundary = owner
-            .model_calls_started(operation_id.clone())
+        let accepted = owner
+            .accept_steer_at(operation_id.clone(), 0, &input, Some(message_id))
             .await
             .map_err(agent_error)?;
-        let index = owner
-            .accept_steer(operation_id.clone(), boundary, &input, Some(message_id))
-            .await
-            .map_err(agent_error)?;
-        carried.push(index.map(|index| (index, boundary)));
+        carried.push(accepted);
     }
     Ok(carried)
 }

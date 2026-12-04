@@ -1592,6 +1592,7 @@ fn moved(turn: &mut Turn, status: &Status) {
             last,
             outcome,
             result,
+            ..
         } => {
             turn.phase = Phase::Finished {
                 last: *last,

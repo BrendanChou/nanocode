@@ -3876,4 +3876,2850 @@ impl Fold {
             .runs
             .iter()
             .filter_map(|run| self.run_lookup(*run, tag).err())
-   
+            .collect()
+    }
+
+    pub(crate) fn learn_retired(&mut self, keys: &[String]) {
+        for key in keys {
+            let Some(rest) = key.strip_prefix(RETIRED_PAGE_PREFIX) else {
+                continue;
+            };
+            let Some(slot) = rest
+                .get(..4)
+                .and_then(|slot| usize::from_str_radix(slot, 16).ok())
+            else {
+                continue;
+            };
+            let (Some(run), Some(value)) =
+                (self.retired_runs.runs.get(slot).copied(), self.stored(key))
+            else {
+                continue;
+            };
+            let learned = match rest.get(4..5) {
+                Some("f") => serde_json::from_str::<Vec<String>>(value)
+                    .ok()
+                    .and_then(|fences| {
+                        fences
+                            .iter()
+                            .map(|first| u128::from_str_radix(first, 16).ok())
+                            .collect::<Option<Vec<_>>>()
+                    })
+                    .filter(|fences| fences.len() as u64 == run.2)
+                    .map(|fences| (None, Some(std::sync::Arc::from(fences)))),
+                Some("l") => rest
+                    .get(5..)
+                    .and_then(|leaf| u64::from_str_radix(leaf, 16).ok())
+                    .filter(|leaf| *leaf < run.2)
+                    .zip(retired_entries(value).ok())
+                    .map(|(leaf, entries)| {
+                        let mut prints = entries
+                            .iter()
+                            .map(|(tag, _)| print_of(*tag))
+                            .collect::<Vec<_>>();
+                        prints.sort_unstable();
+                        (Some((leaf, std::sync::Arc::from(prints))), None)
+                    }),
+                _ => None,
+            };
+            let Some((leaf, fences)) = learned else {
+                continue;
+            };
+            let prints = &mut self.retired_prints[slot];
+            if prints.whole.is_some() {
+                continue;
+            }
+            let leaves = usize::try_from(run.2).expect("a run's leaf count fits");
+            prints.leaves.resize(leaves, None);
+            if let Some(fences) = fences {
+                prints.fences = Some(fences);
+            }
+            if let Some((leaf, held)) = leaf {
+                prints.leaves[usize::try_from(leaf).expect("a leaf index fits")] = Some(held);
+            }
+            prints.learned(run);
+        }
+    }
+
+    #[must_use]
+    pub fn retired_pages_cold(&self) -> Vec<String> {
+        self.retired_runs
+            .runs
+            .iter()
+            .flat_map(|run| run.keys())
+            .filter(|key| self.stored(key).is_none())
+            .collect()
+    }
+
+    #[must_use]
+    pub fn retired_leaves(&self) -> u64 {
+        self.retired_runs.runs.iter().map(|run| run.2).sum()
+    }
+
+    #[must_use]
+    pub fn retired_pages(&self) -> usize {
+        self.retired_runs.runs.len()
+    }
+
+    pub(crate) fn paging_due(&self, head: usize) -> bool {
+        let resident = self.retired.len() * RETIRED_ROW;
+        resident > 0 && resident >= head.saturating_sub(self.pageable())
+    }
+
+    fn pageable(&self) -> usize {
+        self.pageable_of(&self.tails())
+    }
+
+    fn tails(&self) -> [usize; 2] {
+        [self.tail_bytes(Run::Events), self.tail_bytes(Run::Facts)]
+    }
+
+    fn pageable_of(&self, tails: &[usize; 2]) -> usize {
+        let lists = [Run::Events, Run::Facts]
+            .into_iter()
+            .zip(tails)
+            .map(|(run, tail)| {
+                let spans = self
+                    .segment_pages
+                    .levels(run)
+                    .iter()
+                    .map(|spans| spans_bytes(spans))
+                    .sum::<usize>();
+                tail + spans
+            })
+            .sum::<usize>();
+        self.retired.len() * RETIRED_ROW + lists
+    }
+
+    fn run_records(
+        &self,
+        entries: &[(u128, Retired)],
+        merged: bool,
+    ) -> Result<Vec<Record>, StoreError> {
+        let slot = self.retired_runs.runs.len() - usize::from(merged) * 2;
+        let run = RetiredRun(
+            slot as u64,
+            entries.len() as u64,
+            entries.chunks(RETIRED_LEAF).len() as u64,
+        );
+        let mut records = Vec::new();
+        let mut fences = Vec::new();
+        for (leaf, chunk) in (0..).zip(entries.chunks(RETIRED_LEAF)) {
+            fences.push(format!("{:032x}", chunk[0].0));
+            records.push(Record::Stored {
+                key: run.leaf_key(leaf),
+                value: nanocode_durability_core::Text::from(
+                    retired_value_of(chunk.iter().map(|(id, retired)| (id, retired)))?.get(),
+                ),
+            });
+        }
+        if run.2 > 1 {
+            records.push(Record::Stored {
+                key: run.fence_key(),
+                value: serde_json::to_string(&fences).map_err(invalid)?.into(),
+            });
+        }
+        records.push(Record::Host {
+            key: RETIRED_RUN_KEY.to_owned(),
+            value: serde_json::value::to_raw_value(&RetiredChange {
+                change: self.retired_runs.next,
+                merged,
+                run,
+            })
+            .map_err(invalid)?,
+        });
+        Ok(records)
+    }
+
+    fn page_blobs(&mut self, key: &str, value: &str) -> Result<(), StoreError> {
+        let Some(page) = blob_page_of(key)? else {
+            return Ok(());
+        };
+        if self.blob_cold.is_some() || page < self.blob_pages {
+            return Ok(());
+        }
+        if page != self.blob_pages || self.unsequenced_blobs > 0 {
+            return Err(invalid(format!(
+                "blob page {page} does not follow the {} sealed pages",
+                self.blob_pages
+            )));
+        }
+        let (digests, seqs) = blob_entries(page, value)?;
+        let first = page as usize * BLOB_PAGE_ROWS;
+        let held = self.values.digests().get(first..first + BLOB_PAGE_ROWS);
+        let placed = self.blob_seqs.get(first..first + BLOB_PAGE_ROWS);
+        if held != Some(digests.as_slice()) || placed != Some(seqs.as_slice()) {
+            return Err(invalid(format!(
+                "blob page {page} differs from the blobs the log interned"
+            )));
+        }
+        self.blob_pages += 1;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn blob_pages_cold(&self) -> Vec<String> {
+        if self.blob_cold.is_none() {
+            return Vec::new();
+        }
+        (0..self.blob_pages)
+            .map(blob_page_key)
+            .filter(|key| self.stored(key).is_none())
+            .collect()
+    }
+
+    pub fn assemble_blobs(&mut self) -> Result<(), StoreError> {
+        let Some(cold) = self.blob_cold.take() else {
+            return Ok(());
+        };
+        let mut digests =
+            Vec::with_capacity(self.blob_pages as usize * BLOB_PAGE_ROWS + cold.tail.len());
+        let mut seqs = Vec::with_capacity(digests.capacity());
+        for page in 0..self.blob_pages {
+            let key = blob_page_key(page);
+            let value = self
+                .stored(&key)
+                .ok_or_else(|| invalid(format!("blob page {page} is cold")))?;
+            let (paged, placed) = blob_entries(page, value)?;
+            digests.extend(paged);
+            seqs.extend(placed);
+        }
+        digests.extend(cold.tail);
+        seqs.extend(cold.seqs);
+        self.values = Values::of(digests);
+        self.blob_seqs = seqs;
+        self.unsequenced_blobs = 0;
+        for (seq, fact) in &cold.pending {
+            self.values
+                .observe(*seq, fact)
+                .map_err(|error| invalid(error.to_string()))?;
+            self.blob_seqs.push(*seq);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn blob_page(&self) -> Option<Record> {
+        if self.blob_cold.is_some()
+            || self.unsequenced_blobs > 0
+            || crate::sim::mutated(crate::sim::Mutation::BlobsUnpaged)
+        {
+            return None;
+        }
+        let first = self.blob_pages as usize * BLOB_PAGE_ROWS;
+        let end = first + BLOB_PAGE_ROWS;
+        if self.values.len() < end {
+            return None;
+        }
+        Some(Record::Stored {
+            key: blob_page_key(self.blob_pages),
+            value: blob_rows(
+                &self.values.digests()[first..end],
+                &self.blob_seqs[first..end],
+            )
+            .into(),
+        })
+    }
+
+    pub(crate) fn retired_page(&self) -> Result<Option<Vec<Record>>, StoreError> {
+        if self.retired.is_empty() {
+            return Ok(None);
+        }
+        let entries = self
+            .retired
+            .iter()
+            .map(|(id, retired)| (*id, retired.clone()))
+            .collect::<Vec<_>>();
+        let mut records = Vec::new();
+        if !crate::sim::mutated(crate::sim::Mutation::RunKeepsTurns) {
+            records.push(Record::Host {
+                key: RETIRED_KEY.to_owned(),
+                value: self.retired_value()?,
+            });
+        }
+        records.extend(self.run_records(&entries, false)?);
+        Ok(Some(records))
+    }
+
+    pub(crate) fn retired_merge(&self) -> Option<Vec<String>> {
+        if crate::sim::mutated(crate::sim::Mutation::RetiredRunsUnmerged) {
+            return None;
+        }
+        let [.., older, newer] = self.retired_runs.runs.as_slice() else {
+            return None;
+        };
+        (older.1 <= 2 * newer.1).then(|| {
+            older
+                .keys()
+                .chain(newer.keys())
+                .filter(|key| key.contains('l') && self.stored(key).is_none())
+                .collect()
+        })
+    }
+
+    pub(crate) fn retired_merged(&self) -> Result<Vec<Record>, StoreError> {
+        let [.., older, newer] = self.retired_runs.runs.as_slice() else {
+            return Err(invalid("a retired merge needs two runs"));
+        };
+        let mut merged = self
+            .run_entries(*older)?
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        merged.extend(self.run_entries(*newer)?);
+        if crate::sim::mutated(crate::sim::Mutation::RetiredMergeDrops) {
+            merged.pop_last();
+        }
+        let entries = merged.into_iter().collect::<Vec<_>>();
+        self.run_records(&entries, true)
+    }
+
+    fn change_runs(&mut self, value: &RawValue) -> Result<(), StoreError> {
+        let change: RetiredChange = serde_json::from_str(value.get())
+            .map_err(|error| invalid(format!("turn log retired run does not decode: {error}")))?;
+        if change.change < self.retired_runs.next {
+            return Ok(());
+        }
+        let runs = &mut self.retired_runs.runs;
+        let slot = runs.len() - usize::from(change.merged) * 2;
+        if change.change != self.retired_runs.next || change.run.0 != slot as u64 {
+            return Err(invalid(format!(
+                "retired run change {} at slot {} does not follow change {} over {} runs",
+                change.change,
+                change.run.0,
+                self.retired_runs.next,
+                runs.len()
+            )));
+        }
+        assert_eq!(
+            self.retired_prints.len(),
+            runs.len(),
+            "a fold holds one print set per retired run"
+        );
+        let prints = if change.merged {
+            let newer = self.retired_prints.pop().and_then(|prints| prints.whole);
+            let older = self.retired_prints.pop().and_then(|prints| prints.whole);
+            older.zip(newer).map(|(older, newer)| {
+                older
+                    .iter()
+                    .chain(newer.iter())
+                    .copied()
+                    .collect::<Vec<_>>()
+            })
+        } else {
+            Some(
+                self.retired
+                    .keys()
+                    .map(|tag| print_of(*tag))
+                    .collect::<Vec<_>>(),
+            )
+        }
+        .map(RunPrints::whole)
+        .filter(|prints| {
+            prints
+                .whole
+                .as_ref()
+                .is_some_and(|whole| whole.len() as u64 == change.run.1)
+        })
+        .unwrap_or_default();
+        if change.merged {
+            runs.truncate(slot);
+        } else {
+            self.retired.clear();
+        }
+        runs.push(change.run);
+        self.retired_prints.push(prints);
+        self.retired_runs.next = change.change + 1;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn loaded_pages(&self) -> usize {
+        self.pages
+            .values()
+            .filter(|page| matches!(page, Page::Loaded(_)))
+            .count()
+    }
+
+    #[must_use]
+    pub fn retired_turns(&self) -> usize {
+        let paged = self
+            .retired_runs
+            .runs
+            .iter()
+            .map(|run| usize::try_from(run.1).expect("a run count fits in usize"))
+            .sum::<usize>();
+        self.retired.len() + paged
+    }
+
+    pub fn retired_tags(&self) -> impl Iterator<Item = u128> + '_ {
+        let paged = self.retired_runs.runs.iter().flat_map(|run| {
+            self.run_entries(*run)
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "retired run {} is cold: warm Fold::retired_pages_cold first ({error})",
+                        run.0
+                    )
+                })
+                .into_iter()
+                .map(|(id, _)| id)
+        });
+        self.retired.keys().copied().chain(paged)
+    }
+
+    pub fn fact_states(&self) -> impl Iterator<Item = &str> {
+        self.state_index.keys().map(String::as_str)
+    }
+
+    fn retired_value(&self) -> Result<Box<RawValue>, StoreError> {
+        retired_value_of(self.retired.iter())
+    }
+
+    fn retired_from(&mut self, value: &RawValue) -> Result<(), StoreError> {
+        let entries = retired_entries(value.get())?;
+        if self.retired.is_empty() {
+            self.retired = entries.into_iter().collect();
+        } else {
+            self.retired.extend(entries);
+        }
+        Ok(())
+    }
+
+    fn turn_mut(&mut self, id: &str) -> Option<&mut Turn> {
+        self.index
+            .get(id)
+            .copied()
+            .map(|position| &mut self.turns[position])
+    }
+
+    #[must_use]
+    pub fn turns(&self) -> &[Turn] {
+        &self.turns
+    }
+
+    #[must_use]
+    pub fn events(&self) -> &[Event] {
+        &self.events
+    }
+
+    #[must_use]
+    pub fn segments(&self) -> &[Segment] {
+        &self.segments
+    }
+
+    #[must_use]
+    pub const fn ends(&self) -> u64 {
+        self.ends
+    }
+
+    #[must_use]
+    pub const fn hot_bytes(&self) -> usize {
+        self.hot_bytes
+    }
+
+    #[must_use]
+    pub const fn hot_fact_bytes(&self) -> usize {
+        self.hot_fact_bytes
+    }
+
+    fn recount_facts(&mut self) {
+        let bytes = self
+            .facts
+            .iter()
+            .map(|fact| self.fact_bytes(fact))
+            .sum::<u64>();
+        self.hot_fact_bytes = usize::try_from(bytes).expect("resident fact bytes fit in usize");
+        assert!(
+            !self.facts.is_empty() || self.hot_fact_bytes == 0,
+            "no resident fact holds no fact bytes"
+        );
+    }
+
+    pub(crate) fn seal_boundary(&mut self, row: u64, keep: u64, keep_fact: u64) {
+        self.seal(row, keep);
+        if crate::sim::mutated(crate::sim::Mutation::FactsUnsealed) {
+            return;
+        }
+        self.seal_facts(row, keep_fact);
+        assert!(
+            self.facts.is_empty() || self.fact_base + 1 >= keep_fact.min(self.next_fact()),
+            "a boundary keeps only the facts of its own row"
+        );
+    }
+
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        let owners = self
+            .owners
+            .iter()
+            .map(|(key, owner)| key.len() + size_of::<Owner>() + owner.held_bytes())
+            .sum::<usize>();
+        let pages = self
+            .pages
+            .keys()
+            .map(|key| key.len() + size_of::<Page>())
+            .sum::<usize>();
+        let chains = self.chains.len() * size_of::<(u64, u64)>();
+        let groups = self.groups.len() * size_of::<(u64, u32, u32)>();
+        let retired = self.retired.len() * size_of::<(u128, Retired)>();
+        let facts = self.facts.capacity() * size_of::<StoredFact>();
+        let shelved = self
+            .shelved
+            .values()
+            .map(|shelf| size_of::<u64>() + shelf.held_bytes())
+            .sum::<usize>();
+        self.resident_bytes() + owners + pages + chains + groups + retired + facts + shelved
+    }
+
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        let stored = self
+            .stored
+            .iter()
+            .map(|(key, value)| key.len() + value.len())
+            .sum::<usize>();
+        let hosts = self
+            .hosts
+            .iter()
+            .map(|(key, value)| key.len() + value.get().len())
+            .sum::<usize>();
+        let checkpoints = self
+            .checkpoints
+            .values()
+            .map(|checkpoint| checkpoint.payload.len())
+            .sum::<usize>();
+        let updates = self
+            .cells
+            .values()
+            .chain(self.models.values())
+            .flatten()
+            .map(|update| update.get().len())
+            .sum::<usize>();
+        stored + hosts + checkpoints + updates + self.hot_bytes
+    }
+
+    #[must_use]
+    pub const fn segment_row(&self) -> u64 {
+        self.segment_row
+    }
+
+    pub(crate) const fn start_segment(&mut self, row: u64) {
+        self.segment_row = row;
+        self.fact_row = row;
+    }
+
+    const fn run_tail(&self, run: Run) -> &Vec<Segment> {
+        match run {
+            Run::Events => &self.segments,
+            Run::Facts => &self.fact_segments,
+        }
+    }
+
+    const fn run_next_row(&self, run: Run) -> u64 {
+        match run {
+            Run::Events => self.segment_row,
+            Run::Facts => self.fact_row,
+        }
+    }
+
+    fn tail_paged(&self, run: Run) -> Vec<Paged> {
+        let tail = self.run_tail(run);
+        tail.iter()
+            .skip(1)
+            .map(|segment| segment.row)
+            .chain([self.run_next_row(run)])
+            .zip(tail)
+            .map(|(next, segment)| Paged(segment.first, segment.last, segment.row, next, ()))
+            .collect()
+    }
+
+    fn tail_bytes(&self, run: Run) -> usize {
+        let zero = match run {
+            Run::Events => Record::Segment {
+                first: 0,
+                last: 0,
+                row: 0,
+            },
+            Run::Facts => Record::Facts {
+                first: 0,
+                last: 0,
+                row: 0,
+            },
+        };
+        let line = crate::encode(std::slice::from_ref(&zero)).map_or(0, |line| line.len());
+        let fields = digits(0) * 3;
+        self.run_tail(run)
+            .iter()
+            .map(|segment| {
+                line - fields + digits(segment.first) + digits(segment.last) + digits(segment.row)
+            })
+            .sum()
+    }
+
+    pub(crate) fn segment_page(&self, head: usize) -> Result<Option<Record>, StoreError> {
+        if head == 0 {
+            return Ok(None);
+        }
+        let tails = self.tails();
+        let rest = head.saturating_sub(self.pageable_of(&tails));
+        let due = |bytes: usize| bytes >= rest;
+        for (run, tail) in [Run::Events, Run::Facts].into_iter().zip(tails) {
+            if due(tail)
+                && let Some(first) = self.run_tail(run).first()
+            {
+                let paged = self.tail_paged(run);
+                return Ok(Some(Record::Stored {
+                    key: segment_page_key(run, 0, first.first),
+                    value: serde_json::to_string(&paged).map_err(invalid)?.into(),
+                }));
+            }
+            for (level, spans) in self.segment_pages.levels(run).iter().enumerate() {
+                if spans.len() < 2 || !due(spans_bytes(spans)) {
+                    continue;
+                }
+                return Ok(Some(Record::Stored {
+                    key: segment_page_key(run, level + 1, spans[0].0),
+                    value: serde_json::to_string(spans).map_err(invalid)?.into(),
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    fn page_segments(&mut self, key: &str, value: &str) -> Result<(), StoreError> {
+        let Some((run, level)) = segment_page_of(key)? else {
+            return Ok(());
+        };
+        let span = segment_page_span(level, value)?;
+        if self.segment_pages.holds(run, span) {
+            return Ok(());
+        }
+        if level == 0 {
+            let tail = match run {
+                Run::Events => &mut self.segments,
+                Run::Facts => &mut self.fact_segments,
+            };
+            tail.retain(|segment| !span.holds(Span(segment.first, segment.last)));
+        }
+        let levels = self.segment_pages.levels_mut(run);
+        if levels.len() <= level {
+            levels.resize_with(level + 1, Vec::new);
+        }
+        if let Some(below) = level.checked_sub(1) {
+            levels[below].retain(|held| !span.holds(*held));
+        }
+        let at = levels[level].partition_point(|held| held.0 < span.0);
+        levels[level].insert(at, span);
+        Ok(())
+    }
+
+    pub(crate) fn runs(&self, run: Run, from: u64, to: u64) -> Result<Vec<Paged>, Vec<String>> {
+        let mut queue = BTreeMap::new();
+        for (level, spans) in self.segment_pages.levels(run).iter().enumerate() {
+            for span in spans.iter().filter(|span| span.meets(from, to)) {
+                queue.insert((span.0, level), *span);
+            }
+        }
+        let mut found = Vec::new();
+        let mut cold = Vec::new();
+        while let Some(((first, level), _)) = queue.pop_first() {
+            let key = segment_page_key(run, level, first);
+            let Some(value) = self.stored(&key) else {
+                cold.push(key);
+                continue;
+            };
+            if let Some(below) = level.checked_sub(1) {
+                let spans: Vec<Span> =
+                    serde_json::from_str(value).expect("a stored segment page decodes");
+                for span in spans.into_iter().filter(|span| span.meets(from, to)) {
+                    queue.insert((span.0, below), span);
+                }
+            } else {
+                let entries: Vec<Paged> =
+                    serde_json::from_str(value).expect("a stored segment page decodes");
+                found.extend(
+                    entries
+                        .into_iter()
+                        .filter(|entry| Span(entry.0, entry.1).meets(from, to)),
+                );
+            }
+        }
+        if !cold.is_empty() {
+            return Err(cold);
+        }
+        found.extend(
+            self.tail_paged(run)
+                .into_iter()
+                .filter(|entry| Span(entry.0, entry.1).meets(from, to)),
+        );
+        found.sort_by_key(|entry| entry.0);
+        Ok(found)
+    }
+
+    pub(crate) fn blob_paged(&self, digest: &Digest) -> Result<Option<Paged>, Vec<String>> {
+        let Some(seq) = self.blob_seq(digest) else {
+            return Ok(None);
+        };
+        if let Some(paged) = self.released_paged(digest, seq) {
+            return Ok(Some(paged));
+        }
+        Ok(self.runs(Run::Facts, seq, seq)?.into_iter().next())
+    }
+
+    fn fact_cut(&self, keep: u64) -> u64 {
+        if crate::sim::mutated(crate::sim::Mutation::FactsResident) {
+            return self.fact_base + 1;
+        }
+        keep.min(self.next_fact())
+    }
+
+    fn sealed_fact_segment(&self, keep: u64) -> Option<Segment> {
+        let last = self.fact_cut(keep).checked_sub(1)?;
+        (last > self.fact_base).then_some(Segment {
+            first: self.fact_base + 1,
+            last,
+            row: self.fact_row,
+        })
+    }
+
+    pub(crate) fn seal_facts(&mut self, row: u64, keep: u64) {
+        if let Some(segment) = self.sealed_fact_segment(keep) {
+            let sealed = usize::try_from(segment.last - self.fact_base)
+                .expect("a sealed fact count fits in usize");
+            self.facts.drain(..sealed);
+            self.fact_states.drain(..sealed);
+            self.fact_base = segment.last;
+            self.fact_segments.push(segment);
+            self.recount_facts();
+        }
+        if !crate::sim::mutated(crate::sim::Mutation::BlobsResident) {
+            let cut = self.fact_cut(keep);
+            for key in self.blob_keys(|seq| seq < cut) {
+                self.stored.remove(&key);
+                self.released.remove(&key);
+            }
+        }
+        assert!(
+            self.released.is_empty(),
+            "a snapshot seals every released blob"
+        );
+        self.fact_row = row;
+        self.folded_through = self.next_fact() - 1;
+    }
+
+    fn blob_keys(&self, sealed: impl Fn(u64) -> bool) -> Vec<String> {
+        self.blob_seqs
+            .iter()
+            .zip(self.unsequenced_blobs..)
+            .filter(|(seq, _)| sealed(**seq))
+            .filter_map(|(_, index)| {
+                let digest = self.values.digest(BlobRef::from_index(index))?;
+                Some(digest.key().as_str().to_owned())
+            })
+            .collect()
+    }
+
+    #[must_use]
+    fn blob_seq(&self, digest: &Digest) -> Option<u64> {
+        let index = self
+            .values
+            .blob(digest)?
+            .index()
+            .checked_sub(self.unsequenced_blobs)?;
+        self.blob_seqs.get(index as usize).copied()
+    }
+
+    #[must_use]
+    pub fn blob_resident(&self, digest: &Digest) -> bool {
+        self.stored.contains_key(digest.key().as_str())
+    }
+
+    #[must_use]
+    pub fn blob_released(&self, digest: &Digest) -> bool {
+        self.released.contains_key(digest.key().as_str())
+    }
+
+    fn released_paged(&self, digest: &Digest, seq: u64) -> Option<Paged> {
+        if !self.blob_released(digest) {
+            return None;
+        }
+        assert!(
+            seq > self.fact_base,
+            "a released blob is folded from the open fact segment"
+        );
+        assert!(
+            self.released_end > self.fact_row,
+            "a released blob's rows landed in the open fact segment"
+        );
+        Some(Paged(
+            self.fact_base + 1,
+            self.next_fact() - 1,
+            self.fact_row,
+            self.released_end,
+            (),
+        ))
+    }
+
+    pub(crate) fn release_blobs(&mut self, end: u64) {
+        if crate::sim::mutated(crate::sim::Mutation::BlobsResident)
+            || crate::sim::mutated(crate::sim::Mutation::FactsResident)
+        {
+            return;
+        }
+        let from = self.released_through.max(self.fact_base);
+        let skip = usize::try_from(from - self.fact_base).expect("a fact offset fits in usize");
+        let digests = self
+            .facts
+            .get(skip..)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|fact| match fact {
+                Fact::Marker(Marker::Blob { digest, .. }) => Some(*digest),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for digest in digests {
+            let key = digest.key();
+            if let Some(value) = self.stored.remove(key.as_str()) {
+                self.released
+                    .insert(key.as_str().to_owned(), value.len() as u64);
+            }
+        }
+        assert!(end >= self.released_end, "landed rows only grow");
+        self.released_through = self.next_fact() - 1;
+        self.released_end = end;
+    }
+
+    pub(crate) fn keep_opened_blobs(&mut self) {
+        assert!(
+            self.released.is_empty(),
+            "an opened fold has released no blob"
+        );
+        self.released_through = self.next_fact() - 1;
+    }
+
+    pub(crate) fn lend(&mut self, digest: Digest, json: Box<RawValue>) {
+        assert!(self.blob_released(&digest), "a lent blob was released");
+        assert_eq!(
+            Digest::of(json.get().as_bytes()),
+            digest,
+            "a lent blob is the body its pointer names"
+        );
+        self.lent.insert(digest, json);
+    }
+
+    pub(crate) fn unlend(&mut self) {
+        self.lent.clear();
+        assert!(
+            self.lent.is_empty(),
+            "a fact lends its blobs only while it folds"
+        );
+    }
+
+    #[must_use]
+    pub fn unowned_stored(&self) -> usize {
+        self.stored.keys().filter(|key| !key.contains('\n')).count()
+    }
+
+    pub(crate) fn archived_blobs(&self, keep_fact: u64) -> BTreeSet<String> {
+        if self.blob_cold.is_some()
+            && !crate::sim::mutated(crate::sim::Mutation::ColdArchiveIndexed)
+        {
+            return self
+                .stored
+                .keys()
+                .filter(|key| !key.contains('\n'))
+                .cloned()
+                .collect();
+        }
+        let cut = self.fact_cut(keep_fact);
+        self.blob_keys(|seq| seq >= cut)
+            .into_iter()
+            .filter(|key| self.stored.contains_key(key))
+            .collect()
+    }
+
+    pub(crate) const fn resident_fact_floor(&self) -> u64 {
+        self.fact_base + 1
+    }
+
+    #[must_use]
+    pub fn unsealed(&self) -> Option<Segment> {
+        self.kept.map(|(first, last)| Segment {
+            first,
+            last,
+            row: self.segment_row,
+        })
+    }
+
+    pub(crate) fn release(&mut self) {
+        let events = std::mem::take(&mut self.events);
+        if let (Some(first), Some(last)) = (events.first(), events.last()) {
+            self.kept = Some((self.kept.map_or(first.seq, |(first, _)| first), last.seq));
+        }
+    }
+
+    fn sealed(&self, keep: u64) -> Option<Segment> {
+        let first = self
+            .kept
+            .map(|(first, _)| first)
+            .or_else(|| self.events.first().map(|event| event.seq))?;
+        let last = self
+            .events
+            .iter()
+            .take_while(|event| event.seq < keep)
+            .last()
+            .map(|event| event.seq)
+            .or_else(|| self.kept.map(|(_, last)| last))?;
+        Some(Segment {
+            first,
+            last,
+            row: self.segment_row,
+        })
+    }
+
+    fn garbage(
+        &self,
+        links: &mut HashMap<String, Links>,
+        marks: &mut BTreeMap<String, Vec<String>>,
+        collectable: impl Fn(&str) -> bool,
+    ) -> Option<Vec<bool>> {
+        let mut firsts: HashMap<&str, usize> = HashMap::new();
+        let mut holders = Vec::new();
+        for (position, (key, value)) in self.stored.iter().enumerate() {
+            if let Some((state, content)) = key.split_once('\n')
+                && content.starts_with("b3:")
+                && collectable(state)
+            {
+                let first = *firsts.entry(content).or_insert(holders.len());
+                holders.push((first, position, state, &**value));
+            }
+        }
+        marks.retain(|state, _| self.checkpoints.contains_key(state));
+        let mut queue = Vec::new();
+        for (state, checkpoint) in self
+            .checkpoints
+            .iter()
+            .filter(|(state, _)| collectable(state))
+        {
+            let references = marks.entry(state.clone()).or_insert_with(|| {
+                EncodedPayload::references(&checkpoint.payload)
+                    .map(str::to_owned)
+                    .collect()
+            });
+            queue.extend(
+                references
+                    .iter()
+                    .filter_map(|content| firsts.get_key_value(content.as_str()))
+                    .map(|(content, _)| *content),
+            );
+        }
+        if !crate::sim::mutated(crate::sim::Mutation::CellRootsSkipped) {
+            let live = self
+                .cells
+                .iter()
+                .filter(|((session, _), _)| collectable(session))
+                .flat_map(|(_, updates)| updates);
+            for update in live {
+                queue.extend(
+                    EncodedPayload::references(update.get())
+                        .filter_map(|content| firsts.get_key_value(content))
+                        .map(|(content, _)| *content),
+                );
+            }
+        }
+        let mut visited = vec![false; holders.len()];
+        while let Some(content) = queue.pop() {
+            let Some(&first) = firsts.get(content) else {
+                continue;
+            };
+            if std::mem::replace(&mut visited[first], true) {
+                continue;
+            }
+            let (_, _, state, value) = holders[first];
+            let chunk_key = |chunk: &str| format!("{state}\n{chunk}");
+            let known = match links.get(content) {
+                Some(known) => {
+                    if !known
+                        .chunks
+                        .iter()
+                        .all(|chunk| self.stored.contains_key(&chunk_key(chunk)))
+                    {
+                        return None;
+                    }
+                    known
+                }
+                None => {
+                    let requested = Cell::new(Vec::new());
+                    let chunk = |chunk: &str| {
+                        let mut seen = requested.take();
+                        seen.push(chunk.to_owned());
+                        requested.set(seen);
+                        self.stored.get(&chunk_key(chunk)).map(|value| &**value)
+                    };
+                    let mut references = Vec::new();
+                    EncodedPayload::assembled_references(value, &chunk, &mut |content| {
+                        references.push(content.to_owned());
+                    })?;
+                    links.entry(content.to_owned()).or_insert(Links {
+                        chunks: requested.take(),
+                        references,
+                    })
+                }
+            };
+            queue.extend(
+                known
+                    .references
+                    .iter()
+                    .filter_map(|content| firsts.get_key_value(content.as_str()))
+                    .map(|(content, _)| *content),
+            );
+        }
+        links.retain(|content, _| firsts.contains_key(content.as_str()));
+        let mut garbage = vec![false; self.stored.len()];
+        for &(first, position, _, _) in &holders {
+            garbage[position] = !visited[first];
+        }
+        Some(garbage)
+    }
+
+    pub(crate) fn collect(&mut self, collectable: &BTreeSet<String>) -> usize {
+        let in_collectable = |key: &str| {
+            key.split_once('\n')
+                .is_some_and(|(state, _)| collectable.contains(state))
+        };
+        let before = self.dead.len();
+        self.dead.retain(|key, _| !in_collectable(key));
+        let mut collected = before - self.dead.len();
+        let states = self
+            .stored
+            .keys()
+            .filter_map(|key| key.split_once('\n').map(|(state, _)| state))
+            .collect::<BTreeSet<_>>();
+        let complete = states
+            .into_iter()
+            .filter(|state| self.complete(state))
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        let mut links = std::mem::take(&mut self.links);
+        let mut marks = std::mem::take(&mut self.marks);
+        let garbage = self.garbage(&mut links, &mut marks, |state| complete.contains(state));
+        self.links = links;
+        self.marks = marks;
+        let Some(garbage) = garbage else {
+            return collected;
+        };
+        let mut garbage = garbage.into_iter();
+        let unreached = self
+            .stored
+            .extract_if(.., |_, _| garbage.next() == Some(true))
+            .collect::<Vec<_>>();
+        collected += unreached.len();
+        self.dead.extend(
+            unreached
+                .into_iter()
+                .filter(|(key, _)| !in_collectable(key)),
+        );
+        collected
+    }
+
+    fn references_of(&self, state: &str, value: &str) -> Option<Vec<String>> {
+        let chunk = |chunk: &str| {
+            self.stored
+                .get(&format!("{state}\n{chunk}"))
+                .map(|value| &**value)
+        };
+        let mut references = Vec::new();
+        EncodedPayload::assembled_references(value, &chunk, &mut |content| {
+            references.push(format!("{state}\n{content}"));
+        })?;
+        Some(references)
+    }
+
+    fn holds_dead(&self, state: &str) -> bool {
+        let prefix = format!("{state}\n");
+        self.dead
+            .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
+            .next()
+            .is_some_and(|(key, _)| key.starts_with(&prefix))
+    }
+
+    pub(crate) fn revive(&mut self, pushed: &[Record]) -> Vec<Record> {
+        if self.dead.is_empty() {
+            return Vec::new();
+        }
+        let mut queue = Vec::new();
+        for record in pushed {
+            match record {
+                Record::Checkpoint { payload, state, .. } if self.holds_dead(state) => queue
+                    .extend(
+                        EncodedPayload::references(payload)
+                            .map(|content| format!("{state}\n{content}")),
+                    ),
+                Record::Stored { key, value } => {
+                    if let Some((state, content)) = key.split_once('\n')
+                        && content.starts_with("b3:")
+                        && self.holds_dead(state)
+                    {
+                        queue.extend(self.references_of(state, value).into_iter().flatten());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut revived = Vec::new();
+        while let Some(key) = queue.pop() {
+            let Some((key, value)) = self.dead.remove_entry(&key) else {
+                continue;
+            };
+            if let Some((state, _)) = key.split_once('\n') {
+                queue.extend(self.references_of(state, &value).into_iter().flatten());
+            }
+            let record = Record::Stored {
+                key: key.clone(),
+                value: value.clone(),
+            };
+            match self.defer(&record) {
+                Some(pending) => pending.push(record.clone()),
+                None => {
+                    self.stored.insert(key, value);
+                }
+            }
+            revived.push(record);
+        }
+        revived
+    }
+
+    fn drop_turns(&mut self, drop: impl Fn(&Turn) -> bool) {
+        let models = &mut self.models;
+        let responses = &mut self.responses;
+        let streaming = &mut self.streaming;
+        self.turns.retain(|turn| {
+            let gone = drop(turn);
+            if gone {
+                models.remove(&turn.id);
+                responses.remove(&turn.id);
+                streaming.retain(|_, open| open.turn != turn.id);
+            }
+            !gone
+        });
+        self.index = self
+            .turns
+            .iter()
+            .enumerate()
+            .map(|(position, turn)| (turn.id.clone(), position))
+            .collect();
+    }
+
+    pub(crate) fn unadmit(&mut self, id: &str, seq: u64) {
+        self.drop_turns(|turn| turn.id == id);
+        if let Some(position) = self.events.iter().rposition(|event| event.seq == seq) {
+            self.hot_bytes -= self.events.remove(position).event.get().len();
+        }
+    }
+
+    pub(crate) fn retire(&mut self, keep: usize) -> usize {
+        let excess = self.retire_turns(keep);
+        let index = &self.index;
+        self.holds
+            .retain(|_, hold| !hold.prunable(|turn| index.contains_key(turn)));
+        excess
+    }
+
+    fn retire_turns(&mut self, keep: usize) -> usize {
+        let mut finished = self
+            .turns
+            .iter()
+            .filter_map(|turn| match turn.phase {
+                Phase::Finished { last, .. } => Some(last),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let excess = finished.len().saturating_sub(keep);
+        if excess == 0 {
+            return 0;
+        }
+        finished.sort_unstable();
+        let cutoff = finished[excess - 1];
+        for turn in &self.turns {
+            if let Phase::Finished { last, outcome, .. } = turn.phase
+                && last <= cutoff
+            {
+                self.retired.insert(
+                    tag(&turn.id),
+                    Retired {
+                        digest: tag(&turn.digest),
+                        first: turn.first,
+                        hand: turn.hand.as_deref().map(Box::from),
+                        last,
+                        outcome,
+                    },
+                );
+            }
+        }
+        self.drop_turns(
+            |turn| matches!(turn.phase, Phase::Finished { last, .. } if last <= cutoff),
+        );
+        excess
+    }
+
+    pub(crate) fn seal(&mut self, row: u64, keep: u64) {
+        if let Some(segment) = self.sealed(keep) {
+            self.segments.push(segment);
+            self.kept = None;
+            self.events.retain(|event| event.seq >= keep);
+            self.hot_bytes = self
+                .events
+                .iter()
+                .map(|event| event.event.get().len())
+                .sum();
+        }
+        self.segment_row = row;
+    }
+
+    #[must_use]
+    pub fn checkpoint(&self, state: &str) -> Option<&Checkpoint> {
+        self.checkpoints.get(state)
+    }
+
+    pub fn checkpoints(&self) -> impl Iterator<Item = (&str, &Checkpoint)> {
+        self.checkpoints
+            .iter()
+            .map(|(state, checkpoint)| (state.as_str(), checkpoint))
+    }
+
+    pub fn stored_of<'a>(&'a self, state: &str) -> impl Iterator<Item = (&'a str, &'a str)> {
+        let prefix = format!("{state}\n");
+        let start = prefix.len();
+        self.stored
+            .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
+            .take_while(move |(key, _)| key.starts_with(&prefix))
+            .map(move |(key, value)| (&key[start..], &**value))
+    }
+
+    #[must_use]
+    pub fn stored_bytes(&self) -> usize {
+        self.stored
+            .iter()
+            .chain(&self.dead)
+            .map(|(key, value)| key.len() + value.len())
+            .sum()
+    }
+
+    #[must_use]
+    pub fn contains(&self, key: &str) -> bool {
+        self.stored(key).is_some()
+            || self.released.contains_key(key)
+            || self.shelf_of(key).is_some()
+            || matches!(
+                self.owners.get(key),
+                Some(Owner::Cold { entry, .. }) if !entry.legacy && !entry.sections.is_empty()
+            )
+    }
+
+    #[must_use]
+    pub fn stored(&self, key: &str) -> Option<&str> {
+        self.stored_shared(key).map(|value| &**value)
+    }
+
+    pub(crate) fn stored_shared(&self, key: &str) -> Option<&nanocode_durability_core::Text> {
+        self.stored.get(key).or_else(|| self.dead.get(key))
+    }
+
+    #[must_use]
+    pub const fn wakes(&self) -> &Wakes {
+        &self.wakes
+    }
+
+    pub(crate) fn restore_wake(&mut self, key: &str, held: Option<ArmedWake>) {
+        self.wakes.restore(key, held);
+    }
+
+    #[must_use]
+    pub fn host(&self, key: &str) -> Option<&RawValue> {
+        self.hosts.get(key).map(AsRef::as_ref)
+    }
+
+    pub fn hosts(&self) -> impl Iterator<Item = (&str, &RawValue)> {
+        self.hosts
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_ref()))
+    }
+
+    pub fn stored_all(&self) -> impl Iterator<Item = (&str, &str)> {
+        let dead = self
+            .dead
+            .iter()
+            .filter(|(key, _)| !self.stored.contains_key(*key));
+        self.stored
+            .iter()
+            .chain(dead)
+            .map(|(key, value)| (key.as_str(), &**value))
+    }
+
+    pub fn models_all(&self) -> impl Iterator<Item = (&str, &[Box<RawValue>])> {
+        self.models
+            .iter()
+            .map(|(turn, responses)| (turn.as_str(), responses.as_slice()))
+    }
+
+    pub fn cells(&self) -> impl Iterator<Item = (&str, u64, &[Box<RawValue>])> {
+        self.cells
+            .iter()
+            .map(|((session, cell), updates)| (session.as_str(), *cell, updates.as_slice()))
+    }
+
+    pub fn cells_of(
+        &self,
+        session: Option<&str>,
+    ) -> impl Iterator<Item = (&str, u64, &[Box<RawValue>])> {
+        let range = match session {
+            Some(session) => (
+                Bound::Included((session.to_owned(), 0)),
+                Bound::Included((session.to_owned(), u64::MAX)),
+            ),
+            None => (Bound::Unbounded, Bound::Unbounded),
+        };
+        self.cells
+            .range(range)
+            .map(|((session, cell), updates)| (session.as_str(), *cell, updates.as_slice()))
+    }
+
+    #[must_use]
+    pub fn models(&self, turn: &str) -> &[Box<RawValue>] {
+        self.models.get(turn).map_or(&[], Vec::as_slice)
+    }
+
+    #[must_use]
+    pub fn responses(&self, turn: &str) -> &[Response] {
+        self.responses.get(turn).map_or(&[], Vec::as_slice)
+    }
+
+    fn part(&mut self, part: &PartRef<'_>) -> Result<(), StoreError> {
+        if part.attempt.is_empty() {
+            return Err(invalid("a response part names no attempt"));
+        }
+        let Some(next) = part.seq.checked_add(1) else {
+            return Err(invalid(format!(
+                "response {} streams part {} past the last part a u32 counts",
+                part.attempt, part.seq
+            )));
+        };
+        if part.turn.is_empty() {
+            return Err(invalid(format!(
+                "response part {} names no turn",
+                part.attempt
+            )));
+        }
+        let open = self
+            .streaming
+            .entry(part.attempt.to_owned())
+            .or_insert_with(|| Streaming {
+                turn: part.turn.to_owned(),
+                blocks: Vec::new(),
+            });
+        if open.turn != part.turn {
+            return Err(invalid(format!(
+                "response {} streams into turns {} and {}",
+                part.attempt, open.turn, part.turn
+            )));
+        }
+        let known = open
+            .blocks
+            .iter_mut()
+            .find(|known| (known.block, known.kind) == (part.block, part.kind));
+        let Some(known) = known else {
+            open.blocks.push(Streamed {
+                block: part.block,
+                kind: part.kind,
+                bytes: part.bytes,
+                parts: 1,
+                next,
+                whole: part.seq == 0,
+            });
+            return Ok(());
+        };
+        if part.seq != known.next {
+            return Err(invalid(format!(
+                "response {} block {} {:?} streams part {} where part {} is next",
+                part.attempt, part.block, part.kind, part.seq, known.next
+            )));
+        }
+        known.bytes += part.bytes;
+        known.parts += 1;
+        known.next = next;
+        Ok(())
+    }
+
+    fn verify_seal(&mut self, turn: &str, response: &Response) -> Result<(), StoreError> {
+        let Some(open) = self.streaming.remove(&response.attempt) else {
+            return Ok(());
+        };
+        if open.turn != turn {
+            return Err(invalid(format!(
+                "response {} streamed into turn {} and was sealed in turn {turn}",
+                response.attempt, open.turn
+            )));
+        }
+        if crate::sim::mutated(crate::sim::Mutation::SealUnverified) {
+            return Ok(());
+        }
+        for streamed in open.blocks.iter().filter(|streamed| streamed.whole) {
+            let sealed = response
+                .blocks
+                .iter()
+                .find(|block| (block.block, block.kind) == (streamed.block, streamed.kind));
+            let Some(sealed) = sealed else {
+                return Err(invalid(format!(
+                    "response {} streamed block {} {:?} that its seal leaves out",
+                    response.attempt, streamed.block, streamed.kind
+                )));
+            };
+            if (sealed.bytes, sealed.parts) != (streamed.bytes, streamed.parts) {
+                return Err(invalid(format!(
+                    "response {} seals block {} {:?} as {} bytes in {} parts, not the {} bytes in {} parts it streamed",
+                    response.attempt,
+                    streamed.block,
+                    streamed.kind,
+                    sealed.bytes,
+                    sealed.parts,
+                    streamed.bytes,
+                    streamed.parts
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn responded(&mut self, turn: &str, response: Response) -> Result<(), StoreError> {
+        if response.attempt.is_empty() {
+            return Err(invalid(format!("turn {turn} responded without an attempt")));
+        }
+        if response.first > response.last {
+            return Err(invalid(format!(
+                "response {} names rows {} after {}",
+                response.attempt, response.first, response.last
+            )));
+        }
+        self.verify_seal(turn, &response)?;
+        let ordered = response
+            .blocks
+            .windows(2)
+            .all(|pair| (pair[0].block, pair[0].kind) < (pair[1].block, pair[1].kind));
+        if !ordered {
+            return Err(invalid(format!(
+                "response {} lists its blocks out of order",
+                response.attempt
+            )));
+        }
+        let held = self.responses.entry(turn.to_owned()).or_default();
+        if held.iter().any(|known| known.attempt == response.attempt) {
+            return Err(invalid(format!(
+                "response {} was sealed twice",
+                response.attempt
+            )));
+        }
+        held.push(response);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn hold(&self, key: &str) -> Option<&Hold> {
+        self.holds.get(key)
+    }
+
+    pub fn holds(&self) -> impl Iterator<Item = (&str, &Hold)> {
+        self.holds.iter().map(|(key, hold)| (key.as_str(), hold))
+    }
+
+    #[must_use]
+    pub fn running_hold(&self, call_id: &str) -> Option<(&str, &Hold)> {
+        self.holds()
+            .find(|(_, hold)| matches!(hold, Hold::Running { .. }) && hold.call_id() == call_id)
+    }
+
+    pub fn open_calls(&self) -> impl Iterator<Item = (&str, &OpenCall)> {
+        self.calls.iter().map(|(id, call)| (id.as_str(), call))
+    }
+
+    #[must_use]
+    pub fn unknown(&self) -> Vec<String> {
+        self.calls
+            .iter()
+            .filter(|(_, call)| call.effect.needs_row())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    #[must_use]
+    pub fn recovering(&self) -> bool {
+        self.turns.iter().any(|turn| {
+            turn.recovered
+                .is_some_and(|recovered| recovered.at == Some(self.seq))
+        })
+    }
+
+    #[must_use]
+    pub fn next_attempt(&self, turn: &str) -> u64 {
+        match self.turn(turn).and_then(|turn| turn.recovered) {
+            Some(Recovered {
+                at: Some(at),
+                attempt,
+            }) if self.seq <= at => attempt + 1,
+            Some(Recovered { at: None, attempt }) => attempt + 1,
+            _ => 1,
+        }
+    }
+
+    #[must_use]
+    pub fn next_fact(&self) -> u64 {
+        self.fact_base + self.facts.len() as u64 + 1
+    }
+
+    pub fn facts(&self) -> impl Iterator<Item = (u64, &StoredFact)> {
+        (self.fact_base + 1..).zip(&self.facts)
+    }
+
+    fn resident_from(&self, after: u64) -> usize {
+        assert!(
+            after >= self.fact_base,
+            "a reader of resident facts starts at or after the sealed ones"
+        );
+        usize::try_from(after - self.fact_base)
+            .map_or(self.facts.len(), |skipped| skipped.min(self.facts.len()))
+    }
+
+    #[must_use]
+    pub const fn values(&self) -> &Values {
+        &self.values
+    }
+
+    fn state_id(&mut self, state: &str) -> u32 {
+        if let Some(id) = self.state_index.get(state) {
+            return *id;
+        }
+        let id = u32::try_from(self.state_names.len())
+            .expect("a log holds fewer states than u32 counts");
+        self.state_names.push(state.to_owned());
+        self.state_last.push(0);
+        self.state_index.insert(state.to_owned(), id);
+        id
+    }
+
+    pub(crate) fn withdraw_facts(&mut self, from: u64) {
+        assert!(
+            from > self.fact_base,
+            "a withdrawn admission was never sealed"
+        );
+        let kept =
+            usize::try_from(from - 1 - self.fact_base).expect("a fact position fits in usize");
+        assert!(
+            self.facts[kept..]
+                .iter()
+                .all(|fact| !matches!(fact, Fact::Marker(Marker::Blob { .. }) | Fact::Intent(_))),
+            "a withdrawn admission takes back no blob or intent"
+        );
+        self.facts.truncate(kept);
+        self.fact_states.truncate(kept);
+        self.recount_facts();
+    }
+
+    pub fn resident_facts(
+        &self,
+        after: u64,
+    ) -> impl Iterator<Item = (u64, Option<&str>, &StoredFact)> {
+        let skipped = self.resident_from(after.max(self.fact_base));
+        (self.fact_base + skipped as u64 + 1..)
+            .zip(
+                self.facts[skipped..]
+                    .iter()
+                    .zip(&self.fact_states[skipped..]),
+            )
+            .map(|(seq, (fact, state))| {
+                let state = state.map(|state| self.state_names[state as usize].as_str());
+                (seq, state, fact)
+            })
+    }
+
+    pub fn facts_after(&self, after: u64) -> impl Iterator<Item = (u64, &StoredFact)> {
+        let skipped = self.resident_from(after);
+        (self.fact_base + skipped as u64 + 1..).zip(&self.facts[skipped..])
+    }
+
+    pub fn facts_of<'a>(
+        &'a self,
+        state: &str,
+        turns: bool,
+        after: u64,
+    ) -> impl Iterator<Item = (u64, &'a StoredFact)> + 'a {
+        let own = self.state_index.get(state).copied();
+        let skipped = self.resident_from(after);
+        (self.fact_base + skipped as u64 + 1..)
+            .zip(
+                self.facts[skipped..]
+                    .iter()
+                    .zip(&self.fact_states[skipped..]),
+            )
+            .filter(move |(_, (fact, held))| match held {
+                Some(_) => own.is_some() && **held == own,
+                None => turns || matches!(fact, Fact::Marker(Marker::Blob { .. })),
+            })
+            .map(|(seq, (fact, _))| (seq, fact))
+    }
+
+    pub fn intents(&self) -> impl Iterator<Item = (&str, Option<&str>, &OpenCall)> {
+        self.derived_calls.iter().filter_map(|(call_id, state)| {
+            let state = state.map(|state| self.state_names[state as usize].as_str());
+            Some((call_id.as_str(), state, self.calls.get(call_id)?))
+        })
+    }
+
+    #[must_use]
+    pub fn intent(&self, call_id: &str) -> Option<&OpenCall> {
+        self.derived_calls
+            .contains_key(call_id)
+            .then(|| self.calls.get(call_id))
+            .flatten()
+    }
+
+    fn value<'a>(&'a self, value: &'a Value) -> Result<&'a RawValue, StoreError> {
+        match value {
+            Value::Inline(json) => Ok(json),
+            Value::Blob(blob) => {
+                let digest = self
+                    .values
+                    .digest(*blob)
+                    .ok_or_else(|| invalid(format!("blob {} was never interned", blob.index())))?;
+                match self.blob(digest) {
+                    Err(FoldError::MissingBlob { .. })
+                        if let Some(json) = self.lent.get(digest) =>
+                    {
+                        Ok(&**json)
+                    }
+                    found => found.map_err(StoreError::from),
+                }
+            }
+        }
+    }
+
+    fn lower(&mut self, seq: u64, state: Option<u32>, fact: &StoredFact) -> Result<(), StoreError> {
+        let runtime =
+            state.is_none() || crate::sim::mutated(crate::sim::Mutation::ScopedInputLowered);
+        match fact {
+            Fact::Input(_) | Fact::Marker(Marker::Status { .. } | Marker::Recovery { .. })
+                if !runtime =>
+            {
+                Ok(())
+            }
+            Fact::Input(input) => self.lower_input(seq, input),
+            Fact::Marker(Marker::Status { turn, status }) => {
+                if self.turn(turn).is_none()
+                    && (self.retired.contains_key(&tag(turn))
+                        || self.retired_runs.runs.iter().any(|run| {
+                            self.run_lookup(*run, tag(turn))
+                                .map_or(true, |found| found.is_some())
+                        }))
+                {
+                    return Ok(());
+                }
+                self.status(turn, &lowered(status))
+            }
+            Fact::Marker(Marker::Recovery { turn, attempt, at }) => self.fold_in(
+                &Record::Recovery {
+                    at: *at,
+                    attempt: *attempt,
+                    turn: turn.clone(),
+                    unknown: Vec::new(),
+                },
+                None,
+            ),
+            Fact::Intent(intent) => {
+                let input = serde_json::value::to_raw_value(&intent.target).map_err(invalid)?;
+                self.derived_calls.insert(intent.call_id.clone(), state);
+                self.calls.insert(
+                    intent.call_id.clone(),
+                    OpenCall {
+                        effect: EffectClass::External,
+                        input,
+                        tool: intent.tool.clone(),
+                        turn: intent.turn.clone(),
+                    },
+                );
+                Ok(())
+            }
+            Fact::EffectResult(result) => {
+                self.derived_calls.remove(&result.call_id);
+                self.calls.remove(&result.call_id);
+                Ok(())
+            }
+            Fact::Decision(Decision::Host { key, value }) => {
+                if internal_host(key) {
+                    return Err(invalid(format!("host field {key} names a turn log key")));
+                }
+                self.hosts.insert(key.clone(), value.clone());
+                Ok(())
+            }
+            Fact::ModelOut(_) if !crate::sim::mutated(crate::sim::Mutation::ModelOutUncounted) => {
+                for turn in &mut self.turns {
+                    if matches!(turn.phase, Phase::Running { .. })
+                        && turn.recovered.is_some_and(Recovered::unpinned)
+                    {
+                        turn.recovered = None;
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn admit(&mut self, admitted: Turn) -> Result<(), StoreError> {
+        let turn = admitted.id.clone();
+        if let Some(existing) = self.turn(&turn) {
+            if !matches!(existing.phase, Phase::Finished { .. }) {
+                return Err(invalid(format!("turn {turn} was admitted twice")));
+            }
+            self.drop_turns(|old| old.id == turn);
+        }
+        self.retired.remove(&tag(&turn));
+        self.index.insert(turn, self.turns.len());
+        self.turns.push(admitted);
+        Ok(())
+    }
+
+    fn lower_input(&mut self, seq: u64, input: &Input<Value>) -> Result<(), StoreError> {
+        let prompt = self.value(&input.value)?.to_owned();
+        let metadata = self.value(&input.metadata)?.to_owned();
+        let record = match &input.kind {
+            InputKind::Prompt => Record::Admitted {
+                digest: input_digest(&prompt, input.hand.as_deref()),
+                first: input.first.unwrap_or(seq),
+                hand: input.hand.clone(),
+                metadata,
+                prompt,
+                turn: input.turn.clone(),
+            },
+            InputKind::Edit { edit_id } => {
+                let hand = self.turn(&input.turn).and_then(|turn| turn.hand.as_deref());
+                Record::Status {
+                    status: Status::Replaced {
+                        digest: input_digest(&prompt, hand),
+                        edit: input_digest(&metadata, None),
+                        edit_id: edit_id.clone(),
+                        prompt,
+                    },
+                    turn: input.turn.clone(),
+                }
+            }
+            InputKind::Steer { .. } | InputKind::Harness | InputKind::AgentMessage(_) => {
+                return Ok(());
+            }
+        };
+        self.fold_in(&record, None)
+    }
+
+    #[must_use]
+    pub fn logs_facts(&self, state: &str) -> bool {
+        self.state_index.contains_key(state)
+    }
+
+    #[must_use]
+    pub fn last_fact(&self, state: &str) -> Option<u64> {
+        let id = *self.state_index.get(state)?;
+        self.state_last.get(id as usize).copied()
+    }
+
+    #[must_use]
+    pub fn cache_due(&self, state: &str) -> bool {
+        if crate::sim::mutated(crate::sim::Mutation::CacheNeverDue) {
+            return false;
+        }
+        let cached = self.hosts.get(&cache_key(state)).map_or(0, |value| {
+            cached_at(value).map_or(value.get().len() as u64, |at| at.bytes)
+        });
+        let ratio = crate::SNAPSHOT_RATIO as u64;
+        self.uncached
+            .get(state)
+            .is_some_and(|bytes| *bytes > ratio * cached)
+    }
+
+    pub(crate) fn replayed_uncached(&mut self, state: &str, bytes: u64) {
+        let counted = self.uncached.entry(state.to_owned()).or_default();
+        let before = *counted;
+        *counted = before.max(bytes);
+        assert!(
+            *counted >= before,
+            "a replay never lowers the bytes a state holds past its cached fold"
+        );
+        assert!(
+            *counted >= bytes,
+            "a replay counts every byte it read past the cached fold"
+        );
+    }
+
+    pub(crate) fn cached_state(&self, state: &str) -> Result<Option<CachedFold>, StoreError> {
+        let Some(value) = self.hosts.get(&cache_key(state)) else {
+            return Ok(None);
+        };
+        if let Some(at) = cached_at(value) {
+            return Ok(Some(CachedFold::At(at)));
+        }
+        serde_json::from_str(value.get())
+            .map(|snapshot| Some(CachedFold::Inline(snapshot)))
+            .map_err(|error| invalid(format!("cached fold of {state} does not decode: {error}")))
+    }
+
+    fn fact_bytes(&self, fact: &StoredFact) -> u64 {
+        let bytes = std::cell::Cell::new(0);
+        let measured: Result<_, std::convert::Infallible> = fact.try_map(
+            |value| {
+                bytes.set(
+                    bytes.get()
+                        + match value {
+                            Value::Inline(json) => json.get().len() as u64,
+                            Value::Blob(blob) => self.values.digest(*blob).map_or(0, |digest| {
+                                let key = digest.key();
+                                self.stored.get(key.as_str()).map_or_else(
+                                    || self.released.get(key.as_str()).copied().unwrap_or(0),
+                                    |json| json.len() as u64,
+                                )
+                            }),
+                        },
+                );
+                Ok(())
+            },
+            |decision| {
+                bytes.set(bytes.get() + decision.get().len() as u64);
+                Ok(())
+            },
+        );
+        let Ok(_) = measured;
+        bytes.get()
+    }
+
+    pub fn cached(&self) -> Result<Option<Snapshot>, StoreError> {
+        self.hosts
+            .get(FOLD_SNAPSHOT_KEY)
+            .map(|value| {
+                serde_json::from_str(value.get())
+                    .map_err(|error| invalid(format!("cached fold does not decode: {error}")))
+            })
+            .transpose()
+    }
+
+    pub fn blob(&self, digest: &Digest) -> Result<&RawValue, FoldError> {
+        let value = self
+            .stored
+            .get(digest.key().as_str())
+            .ok_or(FoldError::MissingBlob { digest: *digest })?;
+        if Digest::of(value.as_bytes()) != *digest {
+            return Err(FoldError::CorruptBlob { digest: *digest });
+        }
+        serde_json::from_str(value).map_err(|_| FoldError::CorruptBlob { digest: *digest })
+    }
+
+    pub fn apply(&mut self, record: &Record, row: Option<u64>) -> Result<(), StoreError> {
+        if let Record::Stored { key, value } = record {
+            self.page_segments(key, value)?;
+            self.page_blobs(key, value)?;
+        }
+        if let Some(pending) = self.defer(record) {
+            return wait(pending, record.clone());
+        }
+        self.fold_in(record, row)
+    }
+
+    fn fold_in(&mut self, record: &Record, row: Option<u64>) -> Result<(), StoreError> {
+        match record {
+            Record::Admitted {
+                digest,
+                first,
+                hand,
+                metadata,
+                prompt,
+                turn,
+            } => self.admit(Turn {
+                digest: digest.clone(),
+                edits: BTreeMap::new(),
+                first: *first,
+                hand: hand.clone(),
+                id: turn.clone(),
+                metadata: metadata.clone(),
+                phase: Phase::Queued { retry: None },
+                prompt: prompt.clone(),
+                recovered: None,
+            })?,
+            Record::Fact { fact, seq, state } => {
+                let next = self.next_fact();
+                if *seq != next {
+                    return Err(invalid(format!(
+                        "fact {seq} does not follow fact {}",
+                        next - 1
+                    )));
+                }
+                let bytes = self.fact_bytes(fact);
+                if let Some(state) = state.as_deref() {
+                    *self.uncached.entry(state.to_owned()).or_default() += bytes;
+                }
+                self.hot_fact_bytes += usize::try_from(bytes).expect("a fact's bytes fit in usize");
+                let state = state.as_deref().map(|state| self.state_id(state));
+                if let Some(id) = state {
+                    self.state_last[id as usize] = *seq;
+                }
+                if *seq > self.folded_through
+                    || crate::sim::mutated(crate::sim::Mutation::SealedRelowered)
+                {
+                    if let Some(cold) = &mut self.blob_cold {
+                        if matches!(fact, Fact::Marker(Marker::Blob { .. })) {
+                            cold.pending.push((*seq, fact.clone()));
+                        }
+                    } else {
+                        self.values
+                            .observe(*seq, fact)
+                            .map_err(|error| invalid(error.to_string()))?;
+                        if matches!(fact, Fact::Marker(Marker::Blob { .. })) {
+                            self.blob_seqs.push(*seq);
+                        }
+                    }
+                    self.lower(*seq, state, fact)?;
+                }
+                self.facts.push(fact.clone());
+                self.fact_states.push(state);
+            }
+            Record::Facts { first, last, row } => {
+                if !self.facts.is_empty() || *first != self.fact_base + 1 || last < first {
+                    return Err(invalid(format!(
+                        "sealed facts {first}..={last} do not follow fact {}",
+                        self.next_fact() - 1
+                    )));
+                }
+                self.fact_base = *last;
+                self.fact_segments.push(Segment {
+                    first: *first,
+                    last: *last,
+                    row: *row,
+                });
+            }
+            Record::Folded {
+                through,
+                values,
+                states,
+                blob_seqs,
+                pages,
+            } => {
+                if *pages > 0 && values.len() != blob_seqs.len() {
+                    return Err(invalid(format!(
+                        "a fold over {pages} blob pages places {} blob facts but holds {} blobs",
+                        blob_seqs.len(),
+                        values.len()
+                    )));
+                }
+                self.blob_pages = *pages;
+                self.blob_cold = (*pages > 0).then(|| ColdBlobs {
+                    tail: values.digests().to_vec(),
+                    seqs: blob_seqs.clone(),
+                    pending: Vec::new(),
+                });
+                let unsequenced = values.len().checked_sub(blob_seqs.len()).ok_or_else(|| {
+                    invalid(format!(
+                        "a fold places {} blob facts but holds {} blobs",
+                        blob_seqs.len(),
+                        values.len()
+                    ))
+                })?;
+                self.unsequenced_blobs = u32::try_from(unsequenced).map_err(|_| {
+                    invalid(format!(
+                        "a fold holds {unsequenced} blobs placed by no fact"
+                    ))
+                })?;
+                self.blob_seqs.clone_from(blob_seqs);
+                for state in states {
+                    let id = self.state_id(state) as usize;
+                    self.state_last[id] = self.state_last[id].max(*through);
+                }
+                if *through < self.fact_base {
+                    return Err(invalid(format!(
+                        "a fold through fact {through} precedes sealed fact {}",
+                        self.fact_base
+                    )));
+                }
+                self.folded_through = *through;
+                self.values = values.clone();
+                self.values.reindex();
+                if self.blob_cold.is_some() {
+                    self.values = Values::default();
+                    self.blob_seqs.clear();
+                }
+            }
+            Record::Intended {
+                call_id,
+                input,
+                state,
+                tool,
+                turn,
+            } => {
+                let state = state.as_deref().map(|state| self.state_id(state));
+                self.derived_calls.insert(call_id.clone(), state);
+                self.calls.insert(
+                    call_id.clone(),
+                    OpenCall {
+                        effect: EffectClass::External,
+                        input: input.clone(),
+                        tool: tool.clone(),
+                        turn: turn.clone(),
+                    },
+                );
+            }
+            Record::Call {
+                call_id,
+                effect,
+                input,
+                tool,
+                turn,
+            } => {
+                self.calls.insert(
+                    call_id.clone(),
+                    OpenCall {
+                        effect: *effect,
+                        input: input.clone(),
+                        tool: tool.clone(),
+                        turn: turn.clone(),
+                    },
+                );
+            }
+            Record::Cell {
+                cell,
+                fresh,
+                session,
+                update,
+            } => {
+                let updates = self.cells.entry((session.clone(), *cell)).or_default();
+                if *fresh {
+                    updates.clear();
+                }
+                updates.push(update.clone());
+            }
+            Record::Patched {
+                base,
+                edits,
+                revision,
+                state,
+            } => {
+                let payload = self
+                    .checkpoints
+                    .get(state)
+                    .filter(|held| held.revision == *base)
+                    .map(|held| crate::patch::apply(&held.payload, edits))
+                    .ok_or_else(|| unheld(state, *base))??;
+                return self.fold_in(
+                    &Record::Checkpoint {
+                        payload,
+                        revision: *revision,
+                        state: state.clone(),
+                    },
+                    row,
+                );
+            }
+            Record::Checkpoint {
+                payload,
+                revision,
+                state,
+            } => {
+                self.marks.remove(state);
+                self.checkpoints.insert(
+                    state.clone(),
+                    Checkpoint {
+                        payload: payload.clone(),
+                        revision: *revision,
+                    },
+                );
+            }
+            Record::Event {
+                at,
+                event,
+                seq,
+                turn,
+            } => {
+                if let Some(last) = self
+                    .events
+                    .last()
+                    .map(|event| event.seq)
+                    .or_else(|| self.kept.map(|(_, last)| last))
+                    && *seq <= last
+                {
+                    return Err(invalid(format!("event {seq} does not follow event {last}")));
+                }
+                self.last_event = self.last_event.max(*seq);
+                self.ends = self.ends.max(*seq);
+                self.hot_bytes += event.get().len();
+                self.events.push(Event {
+                    at: *at,
+                    event: event.clone(),
+                    seq: *seq,
+                    turn: turn.clone(),
+                });
+            }
+            Record::Floor { seq } => {
+                self.last_event = self.last_event.max(*seq);
+            }
+            Record::Forget { cell, session } => {
+                let origin = self
+                    .cells
+                    .remove(&(session.clone(), *cell))
+                    .and_then(|updates| updates.into_iter().next())
+                    .and_then(|first| {
+                        serde_json::from_str::<CellOrigin>(first.get())
+                            .ok()
+                            .and_then(|update| update.header)
+                            .map(|header| format!("{}/", header.origin_call_id))
+                    });
+                if let Some(origin) = origin {
+                    let forgotten = self
+                        .calls
+                        .range(origin.clone()..)
+                        .map(|(id, _)| id)
+                        .take_while(|id| id.starts_with(&origin))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    for id in forgotten {
+                        self.calls.remove(&id);
+                    }
+                }
+            }
+            Record::Hold { hold, key } => {
+                let previous = self.holds.get(key);
+                if !hold.follows(previous) {
+                    return Err(invalid(format!(
+                        "hold {key} moves from {} to {}",
+                        previous.map_or("nothing", Hold::phase),
+                        hold.phase()
+                    )));
+                }
+                let forgets = crate::sim::mutated(crate::sim::Mutation::HoldForgetsAnswer)
+                    && matches!(hold, Hold::Running { .. });
+                if !forgets {
+                    self.holds.insert(key.clone(), hold.clone());
+                }
+            }
+            Record::Host { key, value } if key == RETIRED_PAGES_KEY => {
+                if self.retired_runs != RetiredRuns::default() {
+                    return Err(invalid("turn log retired runs are listed twice"));
+                }
+                self.retired_runs = serde_json::from_str(value.get()).map_err(|error| {
+                    invalid(format!("turn log retired runs do not decode: {error}"))
+                })?;
+                self.retired_prints = self
+                    .retired_runs
+                    .runs
+                    .iter()
+                    .map(|_| RunPrints::default())
+                    .collect();
+            }
+            Record::Host { key, value } if key == RETIRED_RUN_KEY => self.change_runs(value)?,
+            Record::Host { key, value } if key == SEGMENT_PAGES_KEY => {
+                if !self.segment_pages.is_empty() {
+                    return Err(invalid("turn log segment pages are listed twice"));
+                }
+                let pages: SegmentPages = serde_json::from_str(value.get()).map_err(|error| {
+                    invalid(format!("turn log segment pages do not decode: {error}"))
+                })?;
+                if let Some(last) = pages.last(Run::Events) {
+                    self.ends = self.ends.max(last);
+                }
+                if let Some(last) = pages.last(Run::Facts) {
+                    self.fact_base = self.fact_base.max(last);
+                    self.folded_through = self.folded_through.max(last);
+                }
+                self.segment_pages = pages;
+            }
+            Record::Host { key, value } if key == RETIRED_KEY => {
+                self.retired_from(value)?;
+                let gone: BTreeSet<String> = self
+                    .turns
+                    .iter()
+                    .filter(|turn| self.retired.contains_key(&tag(&turn.id)))
+                    .map(|turn| turn.id.clone())
+                    .collect();
+                self.drop_turns(|turn| gone.contains(&turn.id));
+            }
+            Record::Host { key, value } => {
+                if let Some(state) = cached_state_of(key) {
+                    self.uncached.remove(state);
+                }
+                self.hosts.insert(key.clone(), value.clone());
+            }
+            Record::Model { response, turn } => {
+                self.models
+                    .entry(turn.clone())
+                    .or_default()
+                    .push(response.clone());
+            }
+            Record::Part {
+                attempt,
+                block,
+                kind,
+                seq,
+                text,
+                turn,
+            } => self.part(&PartRef {
+                attempt,
+                block: *block,
+                kind: *kind,
+                seq: *seq,
+                bytes: text.len() as u64,
+                turn,
+            })?,
+            Record::Responded {
+                attempt,
+                blocks,
+                first,
+                last,
+                turn,
+            } => self.responded(
+                turn,
+                Response {
+                    attempt: attempt.clone(),
+                    blocks: blocks.clone(),
+                    first: *first,
+                    last: *last,
+                },
+            )?,
+            Record::Recovery {
+                at,
+                attempt,
+                turn,
+                unknown,
+            } => {
+                for call_id in unknown {
+                    self.calls.remove(call_id);
+                }
+                let Some(found) = self.turn_mut(turn) else {
+                    return Err(invalid(format!("recovery of unknown turn {turn}")));
+                };
+                found.recovered = Some(Recovered {
+                    at: at.or(row),
+                    attempt: *attempt,
+                });
+            }
+            Record::Result { call_id, .. } => {
+                self.calls.remove(call_id);
+            }
+            Record::Groups { groups, chains } => {
+                self.groups = groups
+                    .iter()
+                    .map(|&(row, rows, count)| (row, (rows, count)))
+                    .collect();
+                self.chains.extend(chains.iter().copied());
+            }
+            Record::Leaf { first, row, rows } => {
+                self.leaves.insert(
+                    *first,
+                    Page::Cold(Section {
+                        row: *row,
+                        rows: *rows,
+                    }),
+                );
+            }
+            Record::Interior { first, row, rows } => {
+                self.interiors.insert(
+                    first.clone(),
+                    Page::Cold(Section {
+                        row: *row,
+                        rows: *rows,
+                    }),
+                );
+            }
+            Record::Index {
+                first, row, rows, ..
+            } => {
+                self.pages.insert(
+                    first.clone(),
+                    Page::Cold(Section {
+                        row: *row,
+                        rows: *rows,
+                    }),
+                );
+            }
+            Record::Root { row, rows } => {
+                self.root = Some(Page::Cold(Section {
+                    row: *row,
+                    rows: *rows,
+                }));
+            }
+            Record::Owner { owner, .. } | Record::Gone { owner, .. } => {
+                return Err(invalid(format!(
+                    "owner {owner} is listed outside an index page"
+                )));
+            }
+            Record::Run { slot, .. } => {
+                return Err(invalid(format!(
+                    "run {slot} is listed outside an index root"
+                )));
+            }
+            Record::RunChunk { first, .. } | Record::RunPage { first, .. } => {
+                return Err(invalid(format!(
+                    "run chunk {first} is listed outside an index root"
+                )));
+            }
+            Record::Placed {
+                chain,
+                owners,
+                row,
+                rows,
+            } => self.placed_in_tail(
+                owners,
+                Section {
+                    row: *row,
+                    rows: *rows,
+                },
+                *chain,
+            )?,
+            Record::Section { owners, row, rows } => {
+                let section = Section {
+                    row: *row,
+                    rows: *rows,
+                };
+                self.groups.counted(*row, *rows, owners.len() as u64);
+                for (owner, checkpoint) in owners {
+                    if let Owner::Cold { entry, .. } = self
+                        .owners
+                        .entry(owner.clone())
+                        .or_insert_with(|| Owner::Cold {
+                            entry: Entry {
+                                legacy: true,
+                                ..Entry::default()
+                            },
+                            pending: Vec::new(),
+                        })
+                    {
+                        entry.checkpoint |= *checkpoint;
+                        entry.sections.push(section);
+                    }
+                }
+            }
+            Record::Segment { first, last, row } => {
+                self.ends = self.ends.max(*last);
+                self.segments.push(Segment {
+                    first: *first,
+                    last: *last,
+                    row: *row,
+                });
+            }
+            Record::Status { status, turn } => self.status(turn, status)?,
+            Record::Fired { key, turn, .. } => {
+                if self.turn(turn).is_none() {
+                    return Err(invalid(format!(
+                        "wake {key} fired turn {turn}, which the log did not admit"
+                    )));
+                }
+                self.wakes.apply(record).map_err(invalid)?;
+            }
+            Record::Armed { .. }
+            | Record::Disarmed { .. }
+            | Record::Heard { .. }
+            | Record::Woken { .. } => self.wakes.apply(record).map_err(invalid)?,
+            Record::Stored { key, value } => {
+                self.dead.remove(key);
+                self.stored.insert(key.clone(), value.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn status(&mut self, id: &str, status: &Status) -> Result<(), StoreError> {
+        let Some(turn) = self.turn_mut(id) else {
+            return Err(invalid(format!("status of unknown turn {id}")));
+        };
+        if let Phase::Finished { .. } = turn.phase {
+            return Err(invalid(format!("status of finished turn {id}")));
+        }
+        match status {
+            Status::Cancelling => {
+                if let Phase::Running { cancelling, .. } = &mut turn.phase {
+                    *cancelling = true;
+                }
+            }
+            Status::Finished {
+                last,
+                outcome,
+                result,
+                ..
+            } => {
+                turn.phase = Phase::Finished {
+                    last: *last,
+                    outcome: *outcome,
+                    result: result.clone(),
+                };
+                if !crate::sim::mutated(crate::sim::Mutation::FinishedKeepsPrompt) {
+                    turn.prompt = RawValue::NULL.to_owned();
+                }
+                self.calls
+                    .retain(|_, call| call.turn.as_deref() != Some(id));
+                self.streaming.retain(|_, open| open.turn != id);
+            }
+            Status::Interrupted { note: text } => {
+                if let Phase::Running { note, .. } = &mut turn.phase {
+                    *note = Some(text.clone());
+                }
+            }
+            Status::Replaced {
+                digest,
+                edit,
+                edit_id,
+                prompt,
+            } => {
+                turn.digest.clone_from(digest);
+                turn.prompt = prompt.clone();
+                turn.edits.insert(edit_id.clone(), edit.clone());
+            }
+            Status::Retrying {
+                attempts,
+                error,
+                kind,
+                retry_at,
+            } => {
+                let next = Some(Retry {
+                    attempts: *attempts,
+                    error: error.clone(),
+                    kind: kind.clone(),
+                    retry_at: *retry_at,
+                });
+                match &mut turn.phase {
+                    Phase::Queued { retry } | Phase::Running { retry, .. } => *retry = next,
+                    Phase::Finished { .. } => {}
+                }
+            }
+            Status::Running => {
+                turn.phase = Phase::Running {
+                    cancelling: false,
+                    note: None,
+                    retry: None,
+                };
+            }
+        }
+        Ok(())
+    }
+
+    pub fn snapshot(&self, keep: u64) -> Result<String, StoreError> {
+        let mut body = String::new();
+        self.snapshot_records(keep, self.fact_base + 1, |record| {
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            body.push_str(&crate::encode(std::slice::from_ref(&record))?);
+            Ok(())
+        })?;
+        Ok(body)
+    }
+
+    pub(crate) fn snapshot_records(
+        &self,
+        keep: u64,
+        keep_fact: u64,
+        take: impl FnMut(Record) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        self.records(keep, keep_fact, true, take)
+    }
+
+    pub(crate) fn head_records(
+        &self,
+        keep: u64,
+        keep_fact: u64,
+        index: Option<Section>,
+        mut take: impl FnMut(Record) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        if let Some(section) = index {
+            take(Record::Root {
+                row: section.row,
+                rows: section.rows,
+            })?;
+        }
+        self.records(keep, keep_fact, false, take)
+    }
+
+    fn records(
+        &self,
+        keep: u64,
+        keep_fact: u64,
+        owned: bool,
+        mut take: impl FnMut(Record) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        if !self.segment_pages.is_empty() {
+            take(Record::Host {
+                key: SEGMENT_PAGES_KEY.to_owned(),
+                value: serde_json::value::to_raw_value(&self.segment_pages).map_err(|error| {
+                    invalid(format!("turn log segment pages do not encode: {error}"))
+                })?,
+            })?;
+        }
+        for segment in self.segments.iter().copied().chain(self.sealed(keep)) {
+            take(Record::Segment {
+                first: segment.first,
+                last: segment.last,
+                row: segment.row,
+            })?;
+        }
+        let cut = self.fact_cut(keep_fact);
+        let resident_blobs = self
+            .blob_keys(|seq| seq >= cut)
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        let sealed_blobs = if crate::sim::mutated(crate::sim::Mutation::BlobsResident) {
+            BTreeSet::new()
+        } else {
+            self.blob_keys(|seq| seq < cut)
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+        };
+        for (key, value) in &self.stored {
+            if (!owned && key.contains('\n'))
+                || resident_blobs.contains(key)
+                || sealed_blobs.contains(key)
+            {
+                continue;
+            }
+            take(Record::Stored {
+                key: key.clone(),
+                value: value.clone(),
+            })?;
+        }
+        for segment in self
+            .fact_segments
+            .iter()
+            .copied()
+            .chain(self.sealed_fact_segment(keep_fact))
+        {
+            take(Record::Facts {
+                first: segment.first,
+                last: segment.last,
+                row: segment.row,
+            })?;
+        }
+        assert!(
+            self.blob_cold.is_none(),
+            "a head is written from a fold whose blob pages are loaded"
+        );
+        let paged = crate::Formats::writes(crate::Layout::PagedBlobs)
+            && self.blob_pages > 0
+            && self.unsequenced_blobs == 0;
+        let first = if paged {
+            self.blob_pages as usize * BLOB_PAGE_ROWS
+        } else {
+            0
+        };
+        take(Record::Folded {
+            through: self.next_fact() - 1,
+            values: if paged {
+                Values::of(self.values.digests()[first..].to_vec())
+            } else {
+                self.values.clone()
+            },
+            states: self.state_names.clone(),
+            blob_seqs: self.blob_seqs[first..].to_vec(),
+            pages: if paged { self.blob_pages } else { 0 },
+        })?;
+        for (state, checkpoint) in self.checkpoints.iter().filter(|_| owned) {
+            take(Record::Checkpoint {
+                payload: checkpoint.payload.clone(),
+                revision: checkpoint.revision,
+                state: state.clone(),
+            })?;
+        }
+        if self.retired_runs != RetiredRuns::default() {
+            take(Record::Host {
+                key: RETIRED_PAGES_KEY.to_owned(),
+                value: serde_json::value::to_raw_value(&self.retired_runs).map_err(|error| {
+                    invalid(format!("turn log retired runs do not encode: {error}"))
+                })?,
+            })?;
+        }
+        if !self.retired.is_empty() {
+            take(Record::Host {
+                key: RETIRED_KEY.to_owned(),
+                value: self.retired_value()?,
+            })?;
+        }
+        for turn in &self.turns {
+            take(Record::Admitted {
+                digest: turn.digest.clone(),
+                first: turn.first,
+                hand: turn.hand.clone(),
+                metadata: turn.metadata.clone(),
+                prompt: turn.prompt.clone(),
+                turn: turn.id.clone(),
+            })?;
+            let status = |status| Record::Status {
+                status,
+                turn: turn.id.clone(),
+            };
+            for (edit_id, edit) in &turn.edits {
+                take(status(Status::Replaced {
+                    digest: turn.digest.clone(),
+                    edit: edit.clone(),
+                    edit_id: edit_id.clone(),
+                    prompt: turn.prompt.clone(),
+                }))?;
+            }
+            match &turn.phase {
+                Phase::Queued { retry } => {
+                    if let Some(retry) = retry {
+                        take(status(retrying(retry)))?;
+                    }
+                }
+                Phase::Running {
+                    cancelling,
+                    note,
+                    retry,
+                } => {
+                    take(status(Status::Running))?;
+                    if *cancelling {
+                        take(status(Status::Cancelling))?;
+                    }
+                    if let Some(note) = note {
+                        take(status(Status::Interrupted { note: note.clone() }))?;
+                    }
+                    if let Some(retry) = retry {
+                        take(status(retrying(retry)))?;
+                    }
+                }
+                Phase::Finished {
+                    last,
+                    outcome,
+                    result,
+                } => take(status(Status::Finished {
+                    last: *last,
+                    outcome: *outcome,
+                    result: result.clone(),
+                }))?,
+            }
+            if let Some(recovered) = turn.recovered {
+                let at = match recovered.at {
+                    None if !crate::sim::mutated(crate::sim::Mutation::SnapshotResetsRecovery) => {
+                        Some(UNPINNED_RECOVERY_ROW)
+                    }
+                    at => at,
+                };
+                take(Record::Recovery {
+                    at,
+                    attempt: recovered.attempt,
+                    turn: turn.id.clone(),
+                    unknown: Vec::new(),
+                })?;
+            }
+            for response in self.models(&turn.id) {
+                take(Record::Model {
+                    response: response.clone(),
+                    turn: turn.id.clone(),
+                })?;
+            }
+            if crate::sim::mutated(crate::sim::Mutation::RespondedUnsnapshotted) {
+                continue;
+            }
+            for response in self.responses(&turn.id) {
+                take(Record::Responded {
+                    attempt: response.attempt.clone(),
+                    blocks: response.blocks.clone(),
+                    first: response.first,
+                    last: response.last,
+                    turn: turn.id.clone(),
+                })?;
+            }
+        }
+        for (call_id, call) in &self.calls {
+            if let Some(state) = self.derived_calls.get(call_id) {
+                take(Record::Intended {
+                    call_id: call_id.clone(),
+                    input: call.input.clone(),
+                    state: state.map(|state| self.state_names[state as usize].clone()),
+                    tool: call.tool.clone(),
+                    turn: call.turn.clone(),
+                })?;
+                continue;
+            }
+            take(Record::Call {
+                call_id: call_id.clone(),
+                effect: call.effect,
+                input: call.input.clone(),
+                tool: call.tool.clone(),
+                turn: call.turn.clone(),
+            })?;
+        }
+        for (key, hold) in &self.holds {
+            take(Record::Hold {
+                hold: hold.clone(),
+                key: key.clone(),
+            })?;
+        }
+        for ((session, cell), updates) in self.cells.iter().filter(|_| owned) {
+            for (position, update) in updates.iter().enumerate() {
+                take(Record::Cell {
+                    cell: *cell,
+                    fresh: position == 0,
+                    session: session.clone(),
+                    update: update.clone(),
+                })?;
+            }
+        }
+        for (key, value) in &self.hosts {
+            take(Record::Host {
+                key: key.clone(),
+                value: value.clone(),
+            })?;
+        }
+        self.wakes.records(&mut take)?;
+        for key in &resident_blobs {
+            if let Some(value) = self.stored.get(key) {
+                take(Record::Stored {
+                    key: key.clone(),
+                    value: value.clone(),
+                })?;
+            }
+        }
+        for ((seq, fact), state) in self.facts().zip(&self.fact_states) {
+            if seq < cut {
+                continue;
+            }
+            take(Record::Fact {
+                fact: fact.clone(),
+                seq,
+                state: state.map(|state| self.state_names[state as usize].clone()),
+            })?;
+        }
+        for event in self.events.iter().filter(|event| event.seq >= keep) {
+            take(Record::Event {
+                at: event.at,
+                event: event.event.clone(),
+                seq: event.seq,
+                turn: event.turn.clone(),
+            })?;
+        }
+        take(Record::Floor {
+            seq: self.last_event,
+        })?;
+        Ok(())
+    }
+}
+
+#[must_use]
+pub fn internal_host(key: &str) -> bool {
+    key == RETIRED_KEY
+        || key == RETIRED_RUN_KEY
+        || key == SEGMENT_PAGES_KEY
+        || key == RETIRED_PAGES_KEY
+        || key == FOLD_SNAPSHOT_KEY
+        || cached_state_of(key).is_some()
+}
+
+#[must_use]
+pub fn cache_key(state: &str) -> String {
+    format!("{FOLD_SNAPSHOT_KEY}\n{state}")
+}
+
+fn cached_state_of(key: &str) -> Option<&str> {
+    key.strip_prefix(FOLD_SNAPSHOT_KEY)?.strip_prefix('\n')
+}
+
+#[must_use]
+pub fn input_digest(value: &RawValue, hand: Option<&str>) -> String {
+    let mut bytes = value.get().as_bytes().to_vec();
+    if let Some(hand) = hand {
+        bytes.push(0);
+        bytes.extend_from_slice(hand.as_bytes());
+    }
+    Digest::of(&bytes).key().as_str().to_owned()
+}
+
+fn lowered(status: &TurnStatus) -> Status {
+    match status {
+        TurnStatus::Running => Status::Running,
+        TurnStatus::Cancelling => Status::Cancelling,
+        TurnStatus::Interrupted { note } => Status::Interrupted { note: note.clone() },
+        TurnStatus::Retrying {
+            attempts,
+            error,
+            kind,
+            retry_at,
+        } => Status::Retrying {
+            attempts: *attempts,
+            error: error.clone(),
+            kind: kind.clone(),
+            retry_at: *retry_at,
+        },
+        TurnStatus::Finished {
+            last,
+            outcome,
+            result,
+            ..
+        } => Status::Finished {
+            last: *last,
+            outcome: match outcome {
+                FactOutcome::Cancelled => Outcome::Cancelled,
+                FactOutcome::Completed => Outcome::Completed,
+                FactOutcome::Failed => Outcome::Failed,
+            },
+            result: result.clone(),
+        },
+    }
+}
+
+fn retrying(retry: &Retry) -> Status {
+    Status::Retrying {
+        attempts: retry.attempts,
+        error: retry.error.clone(),
+        kind: retry.kind.clone(),
+        retry_at: retry.retry_at,
+    }
+}
+
+#[cfg(test)]
+mod stored_bytes_tests {
+    use super::*;
+
+    #[test]
+    fn stored_bytes_counts_every_stored_record_once() {
+        let mut fold = Fold::default();
+        assert_eq!(fold.stored_bytes(), 0);
+        let stored = |key: &str, value: &str| Record::Stored {
+            key: key.to_owned(),
+            value: value.to_owned(),
+        };
+        fold.apply(
+            &stored(
+                "state
+b3:a",
+                "1234",
+            ),
+            None,
+        )
+        .unwrap();
+        fold.apply(
+            &stored(
+                "state
+b3:b",
+                "12",
+            ),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            fold.stored_bytes(),
+            2 * "state
+b3:a"
+                .len()
+                + 6
+        );
+        fold.apply(
+            &stored(
+                "state
+b3:a",
+                "1",
+            ),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            fold.stored_bytes(),
+            2 * "state
+b3:a"
+                .len()
+                + 3
+        );
+    }
+}
