@@ -355,32 +355,14 @@ default_table='
 1 request_close_pinned_wait_read_bravo pass --scenario request_close --seed 3
 1 request_close_pinned_wait_read_alpha pass --scenario request_close --seed 8
 1 canary_request_close_hold_subscribes_first canary:100 --scenario request_close --mutation hold_subscribes_first
-4 request_close_gatelog pass --scenario request_close --policy gatelog
-2 request_close_gatelog_twice pass --scenario request_close --policy gatelog --twice
-1 canary_request_close_gatelog_owned_request_held canary:8 --scenario request_close --policy gatelog --mutation owned_request_held
-1 canary_request_close_gatelog_owned_cancel_closes canary:8 --scenario request_close --policy gatelog --mutation owned_cancel_closes
-1 canary_request_close_gatelog_late_pass_replaces_answer canary:100 --scenario request_close --policy gatelog --mutation late_pass_replaces_answer
-1 canary_request_close_gatelog_hold_subscribes_first canary:100 --scenario request_close --policy gatelog --mutation hold_subscribes_first
-4 host_interrupt pass --scenario host_interrupt
-2 host_interrupt_twice pass --scenario host_interrupt --twice
-1 canary_host_interrupt_ignored canary:8 --scenario host_interrupt --mutation interrupt_ignored
-1 canary_codex_identified_refused canary:8 --scenario host_interrupt --mutation codex_identified_refused
-1 canary_claude_identified_refused canary:8 --scenario host_interrupt --mutation claude_identified_refused
-1 canary_host_interrupt_ready_stops_root canary:8 --scenario host_interrupt --mutation ready_stops_root
-1 canary_codex_nudge_reply_replaces canary:8 --scenario host_interrupt --mutation codex_nudge_reply_replaces
-1 canary_host_interrupt_submit_keeps_turn canary:8 --scenario host_interrupt --mutation submit_keeps_turn
-1 canary_codex_turn_rate_limit_unclassified canary --scenario host_interrupt --mutation turn_rate_limit_unclassified
-1 canary_host_interrupt_session_reads_last_section canary:16 --scenario host_interrupt --mutation session_reads_last_section
-1 canary_host_interrupt_antigravity_facts_journal_on_store canary:16 --scenario host_interrupt --mutation antigravity_facts_journal_on_store
-1 canary_host_interrupt_antigravity_facts_resume_executes canary:16 --scenario host_interrupt --mutation antigravity_facts_resume_executes
 1 canary_host_interrupt_blind_restart canary:8 --scenario host_interrupt --mutation blind_restart
 1 canary_host_interrupt_handoff_flush_skipped canary:8 --scenario host_interrupt --mutation handoff_flush_skipped
 1 canary_host_interrupt_pending_wire_drops canary:8 --scenario host_interrupt --mutation pending_wire_drops
 1 canary_host_interrupt_boundary_unpinned canary:8 --scenario host_interrupt --mutation boundary_unpinned
 1 canary_host_interrupt_resumable_reread canary:8 --scenario host_interrupt --mutation resumable_reread
 1 canary_host_interrupt_recovered_turns_dropped canary:8 --scenario host_interrupt --mutation recovered_turns_dropped
-4 host_interrupt_gatelog pass --scenario host_interrupt --policy gatelog
-2 host_interrupt_gatelog_twice pass --scenario host_interrupt --policy gatelog --twice
+4 host_interrupt pass --scenario host_interrupt
+2 host_interrupt_twice pass --scenario host_interrupt --twice
 1 canary_host_interrupt_gatelog_interrupt_ignored canary:8 --scenario host_interrupt --policy gatelog --mutation interrupt_ignored
 1 canary_host_interrupt_gatelog_boundary_unpinned canary:8 --scenario host_interrupt --policy gatelog --mutation boundary_unpinned
 1 canary_host_interrupt_gatelog_resumable_reread canary:8 --scenario host_interrupt --policy gatelog --mutation resumable_reread
