@@ -79,6 +79,15 @@ enum Work<'s, 'k> {
     Stream(&'s [SqlQuery<'s>], &'k mut dyn SqlSink),
 }
 
+impl Work<'_, '_> {
+    const fn len(&self) -> usize {
+        match self {
+            Self::Collect(statements) => statements.len(),
+            Self::Stream(statements, _) => statements.len(),
+        }
+    }
+}
+
 enum Received {
     Message(u8, std::ops::Range<usize>),
     Row(Vec<Option<Vec<u8>>>),
@@ -103,6 +112,7 @@ pub struct PgConnection {
     process_id: u32,
     secret: Vec<u8>,
     phase: Phase,
+    bounds: Option<PgBounds>,
 }
 
 struct Answer {
@@ -133,6 +143,7 @@ impl PgConnection {
             process_id: 0,
             secret: Vec::new(),
             phase: Phase::Busy,
+            bounds: None,
         };
         connection.start(options, reuse).await?;
         connection.phase = Phase::Ready;
@@ -155,6 +166,10 @@ impl PgConnection {
     #[must_use]
     pub fn is_ready(&self) -> bool {
         self.phase == Phase::Ready
+    }
+
+    pub(super) const fn clear_bounds(&mut self) {
+        self.bounds = None;
     }
 
     async fn start(&mut self, options: &PgOptions, reuse: &Reuse) -> Result<(), PgError> {
@@ -338,19 +353,32 @@ impl PgConnection {
         bounds: Option<PgBounds>,
         work: Work<'_, '_>,
     ) -> Result<Answer, PgError> {
-        let settings = bounds.map(PgBounds::settings);
-        let mut begin = vec![bare(BEGIN)];
-        if matches!(settle, Settle::Ordered) {
-            begin.push(bare(UNSYNCED));
-        }
+        let need_bounds = bounds.is_some() && self.bounds != bounds;
+        let settings = need_bounds
+            .then(|| bounds.map(PgBounds::settings))
+            .flatten();
+        let implicit = matches!(settle, Settle::Durable) && work.len() == 1 && bounds.is_some();
+        let mut begin = Vec::with_capacity(3);
         if let Some(settings) = &settings {
             begin.push(SqlStatement {
-                sql: BOUND_LOCAL,
+                sql: BOUND_SESSION,
                 params: settings.iter().map(String::as_str).collect(),
             });
         }
-        let answer = self.pipeline(&begin, work, &[COMMIT]).await?;
+        let after: &[&'static str] = if implicit {
+            &[]
+        } else {
+            begin.push(bare(BEGIN));
+            if matches!(settle, Settle::Ordered) {
+                begin.push(bare(UNSYNCED));
+            }
+            &[COMMIT]
+        };
+        let answer = self.pipeline(&begin, work, after).await?;
         if let Some(error) = answer.error {
+            if need_bounds {
+                self.bounds = None;
+            }
             if answer.status != IDLE {
                 self.simple(ROLLBACK).await?;
             }
@@ -361,6 +389,9 @@ impl PgConnection {
                 "a committed transaction left the session in state {}",
                 answer.status as char
             ))));
+        }
+        if need_bounds {
+            self.bounds = bounds;
         }
         Ok(answer)
     }

@@ -1,12 +1,4 @@
-use std::{
-    collections::BTreeMap,
-    io,
-    ops::Range,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+use std::{collections::BTreeMap, io, ops::Range};
 
 use nanocode_compression::checksum::crc32;
 use nanocode_durability_core::StoreError;
@@ -28,14 +20,6 @@ const ROW_HEAD: usize = 1 + 2 * WORD;
 const MOVE_HEAD: usize = 1 + 6 * WORD;
 const DROP_HEAD: usize = 1 + 2 * WORD;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct FileIo {
-    pub read_bytes: u64,
-    pub reads: u64,
-    pub writes: u64,
-    pub written_bytes: u64,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Header {
     pub end: u64,
@@ -47,7 +31,6 @@ pub struct Header {
 }
 
 pub struct Image<M> {
-    counters: Arc<Counters>,
     data: M,
     failed: Option<StoreError>,
     header: Header,
@@ -67,14 +50,6 @@ pub trait Medium {
     fn sync(&mut self) -> io::Result<()>;
 
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()>;
-}
-
-#[derive(Default)]
-struct Counters {
-    read_bytes: AtomicU64,
-    reads: AtomicU64,
-    writes: AtomicU64,
-    written_bytes: AtomicU64,
 }
 
 #[derive(Clone, Copy)]
@@ -122,20 +97,8 @@ enum Record<'a> {
     },
 }
 
-impl Counters {
-    fn snapshot(&self) -> FileIo {
-        FileIo {
-            read_bytes: self.read_bytes.load(Ordering::Relaxed),
-            reads: self.reads.load(Ordering::Relaxed),
-            writes: self.writes.load(Ordering::Relaxed),
-            written_bytes: self.written_bytes.load(Ordering::Relaxed),
-        }
-    }
-}
-
 impl Header {
     pub const BYTES: usize = 2 * SLOT;
-    pub const SLOT: usize = SLOT;
 
     pub const fn empty() -> Self {
         let start = Self::BYTES as u64;
@@ -169,7 +132,7 @@ impl Header {
         }
     }
 
-    pub fn decode_slot(slot: &[u8]) -> Option<Self> {
+    fn decode_slot(slot: &[u8]) -> Option<Self> {
         let body = slot.get(..SLOT - WORD)?;
         if body.get(..WORD)? != MAGIC || u64::from(crc32(0, body)) != word(slot, SLOT - WORD) {
             return None;
@@ -216,11 +179,9 @@ impl Header {
 
 impl<M: Medium> Image<M> {
     pub fn open(data: M, index: M, options: ImageOptions) -> Result<Self, StoreError> {
-        let counters = Arc::<Counters>::default();
-        let bytes = read(&counters, &data, 0, Header::BYTES)?;
+        let bytes = read(&data, 0, Header::BYTES)?;
         Ok(Self {
             header: Header::decode(&bytes)?,
-            counters,
             data,
             failed: None,
             index,
@@ -239,10 +200,6 @@ impl<M: Medium> Image<M> {
 
     pub const fn index(&self) -> &M {
         &self.index
-    }
-
-    pub fn io(&self) -> FileIo {
-        self.counters.snapshot()
     }
 
     pub fn load(&mut self) -> Result<Vec<(u64, String)>, StoreError> {
@@ -435,7 +392,7 @@ impl<M: Medium> Image<M> {
     }
 
     fn read_data(&self, offset: u64, len: usize) -> Result<Vec<u8>, StoreError> {
-        let bytes = read(&self.counters, &self.data, offset, len)?;
+        let bytes = read(&self.data, offset, len)?;
         if bytes.len() == len {
             Ok(bytes)
         } else {
@@ -463,7 +420,7 @@ impl<M: Medium> Image<M> {
         let count =
             usize::try_from(seqs.end - seqs.start).map_err(|error| failed("index", error))?;
         let start = to_offset(seqs.start)?;
-        let bytes = read(&self.counters, &self.index, start, count * ENTRY)?;
+        let bytes = read(&self.index, start, count * ENTRY)?;
         let mut entries: Vec<(u64, u64)> = (0..count)
             .map(|at| (word(&bytes, at * ENTRY), word(&bytes, at * ENTRY + WORD)))
             .collect();
@@ -613,9 +570,9 @@ impl<M: Medium> Image<M> {
             None => header.tail,
         };
         self.overlaid()?;
-        write(&self.counters, &mut self.data, header.end, &buffer)?;
+        write(&mut self.data, header.end, &buffer)?;
         if let Some(overlay) = &self.overlay {
-            write_entries(&self.counters, &mut self.index, &overlay.entries)?;
+            write_entries(&mut self.index, &overlay.entries)?;
         }
         if self.sync {
             self.data.sync().map_err(|error| failed("sync", error))?;
@@ -629,17 +586,12 @@ impl<M: Medium> Image<M> {
             snapshot,
             tail,
         };
-        write(
-            &self.counters,
-            &mut self.data,
-            committed.offset(),
-            &committed.encode(),
-        )?;
+        write(&mut self.data, committed.offset(), &committed.encode())?;
         if self.sync {
             self.data.sync().map_err(|error| failed("sync", error))?;
         }
         self.header = committed;
-        write_entries(&self.counters, &mut self.index, &entries)?;
+        write_entries(&mut self.index, &entries)?;
         self.overlay = Some(Overlay { entries });
         if self.sync {
             self.index.sync().map_err(|error| failed("sync", error))?;
@@ -649,12 +601,7 @@ impl<M: Medium> Image<M> {
             indexed: committed.end,
             ..committed
         };
-        write(
-            &self.counters,
-            &mut self.data,
-            indexed.offset(),
-            &indexed.encode(),
-        )?;
+        write(&mut self.data, indexed.offset(), &indexed.encode())?;
         self.header = indexed;
         self.overlay = Some(Overlay {
             entries: BTreeMap::new(),
@@ -687,42 +634,23 @@ impl Medium for Vec<u8> {
     }
 }
 
-fn read<M: Medium>(
-    counters: &Counters,
-    medium: &M,
-    offset: u64,
-    len: usize,
-) -> Result<Vec<u8>, StoreError> {
+fn read<M: Medium>(medium: &M, offset: u64, len: usize) -> Result<Vec<u8>, StoreError> {
     let mut buffer = vec![0; len];
     let read = medium
         .read_at(offset, &mut buffer)
         .map_err(|error| failed("read", error))?;
-    counters.reads.fetch_add(1, Ordering::Relaxed);
-    counters
-        .read_bytes
-        .fetch_add(read as u64, Ordering::Relaxed);
     buffer.truncate(read);
     Ok(buffer)
 }
 
-fn write<M: Medium>(
-    counters: &Counters,
-    medium: &mut M,
-    offset: u64,
-    bytes: &[u8],
-) -> Result<(), StoreError> {
+fn write<M: Medium>(medium: &mut M, offset: u64, bytes: &[u8]) -> Result<(), StoreError> {
     medium
         .write_at(offset, bytes)
         .map_err(|error| failed("write", error))?;
-    counters.writes.fetch_add(1, Ordering::Relaxed);
-    counters
-        .written_bytes
-        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
     Ok(())
 }
 
 fn write_entries<M: Medium>(
-    counters: &Counters,
     medium: &mut M,
     entries: &BTreeMap<u64, (u64, u64)>,
 ) -> Result<(), StoreError> {
@@ -731,7 +659,7 @@ fn write_entries<M: Medium>(
         if let Some((start, bytes)) = &run
             && *start + (bytes.len() / ENTRY) as u64 != *seq
         {
-            write(counters, medium, to_offset(*start)?, bytes)?;
+            write(medium, to_offset(*start)?, bytes)?;
             run = None;
         }
         let (_, bytes) = run.get_or_insert_with(|| (*seq, Vec::new()));
@@ -739,7 +667,7 @@ fn write_entries<M: Medium>(
         bytes.extend_from_slice(&len.to_le_bytes());
     }
     match run {
-        Some((start, bytes)) => write(counters, medium, to_offset(start)?, &bytes),
+        Some((start, bytes)) => write(medium, to_offset(start)?, &bytes),
         None => Ok(()),
     }
 }

@@ -2,7 +2,17 @@ use std::{
     io::{BufRead as _, BufReader},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Arc,
 };
+
+use nanocode_durability_core::{Sql, SqlAccess, SqlStatement};
+use nanocode_gatelog::{
+    AtRisk, Block, Codec, GateStore, InputClass, Outcome, Session as GateKey, SqlGates,
+    ThinkingRetention, hash,
+};
+use nanocode_gates::{GateSession, Policy, Window};
+use nanocode_store_sqlite::{Sqlite, Synchronous, sim as sqlite_sim};
+use nanocode_sync::block_on;
 
 use super::{Invariant, Run, workload::Workload};
 use crate::rng::Rng;
@@ -20,14 +30,20 @@ pub enum Mutation {
     ReplyBeforeGate,
     RedispatchOnResume,
     EntryRewritten,
+    LargePages,
+    OrderedSynced,
+    CacheUnbounded,
 }
 
-pub const ALL: [Mutation; 5] = [
+pub const ALL: [Mutation; 8] = [
     Mutation::OrderedAcknowledged,
     Mutation::WalDiscarded,
     Mutation::ReplyBeforeGate,
     Mutation::RedispatchOnResume,
     Mutation::EntryRewritten,
+    Mutation::LargePages,
+    Mutation::OrderedSynced,
+    Mutation::CacheUnbounded,
 ];
 
 pub const COVERAGE: &[&str] = &[
@@ -51,6 +67,7 @@ pub const COVERAGE: &[&str] = &[
     "native_steered",
     "native_terminal_resubmitted",
     "native_probed",
+    "native_n1_budget",
 ];
 
 impl Mutation {
@@ -61,6 +78,9 @@ impl Mutation {
             Self::ReplyBeforeGate => "native_reply_before_gate",
             Self::RedispatchOnResume => "native_redispatch_on_resume",
             Self::EntryRewritten => "native_entry_rewritten",
+            Self::LargePages => "native_large_pages",
+            Self::OrderedSynced => "native_ordered_synced",
+            Self::CacheUnbounded => "native_cache_unbounded",
         }
     }
 
@@ -75,6 +95,7 @@ impl Mutation {
             | Self::ReplyBeforeGate
             | Self::EntryRewritten => Invariant::D1,
             Self::RedispatchOnResume => Invariant::D3,
+            Self::LargePages | Self::OrderedSynced | Self::CacheUnbounded => Invariant::D6,
         }
     }
 
@@ -315,6 +336,160 @@ fn workdir(seed: u64) -> PathBuf {
     std::env::temp_dir().join(format!("nanocode-sim-native-{}-{seed}", std::process::id()))
 }
 
+const N1_PAGE_SIZE: i64 = 512;
+const N1_CACHE_SIZE: i64 = -256;
+const N1_MMAP_SIZE: i64 = 0;
+const N1_DISK_MAX: u64 = 5632;
+const N1_SYNCED_WRITES_MAX: u64 = 1;
+const N1_GATE_ROWS_MAX: i64 = 1;
+
+fn pragma_int(sqlite: &Sqlite, sql: &'static str) -> Result<i64, String> {
+    let query = [SqlStatement {
+        sql,
+        params: Vec::new(),
+    }];
+    let rows = block_on(sqlite.run(SqlAccess::Read, "n1_pragma", &query))
+        .map_err(|error| format!("{sql}: {error}"))?;
+    let cell = rows
+        .first()
+        .and_then(|rows| rows.first())
+        .and_then(|row| row.first())
+        .and_then(Option::as_deref)
+        .ok_or_else(|| format!("{sql}: no value"))?;
+    cell.parse::<i64>()
+        .map_err(|error| format!("{sql} ({cell}): {error}"))
+}
+
+fn check_n1_budget(run: &mut Run, dir: &Path, mutation: Option<Mutation>) {
+    let n1_dir = dir.join("n1-budget");
+    let _ = std::fs::remove_dir_all(&n1_dir);
+    if let Err(error) = std::fs::create_dir_all(&n1_dir) {
+        run.fail(Invariant::D6, format!("create {}: {error}", n1_dir.display()));
+        return;
+    }
+    let sim_mutation = match mutation {
+        Some(Mutation::LargePages) => sqlite_sim::Mutation::LargePages,
+        Some(Mutation::OrderedSynced) => sqlite_sim::Mutation::OrderedSynced,
+        Some(Mutation::CacheUnbounded) => sqlite_sim::Mutation::CacheUnbounded,
+        _ => sqlite_sim::Mutation::None,
+    };
+    sqlite_sim::mutate(sim_mutation);
+    sqlite_sim::reset_synced_writes();
+    let db = n1_dir.join("n1.sqlite");
+    let outcome: Result<(), String> = (|| {
+        let host = Arc::new(
+            Sqlite::open(&db, Synchronous::Full).map_err(|error| format!("open n1: {error}"))?,
+        );
+        let gates = Arc::new(
+            block_on(SqlGates::sole(Arc::clone(&host)))
+                .map_err(|error| format!("sole n1: {error}"))?,
+        );
+        let key = GateKey::new("n1-budget-session");
+        let policy = Policy {
+            codec: Codec::Plain,
+            at_risk: AtRisk { max: None },
+            seen: Window::Turns(4),
+            thinking: ThinkingRetention::Session,
+        };
+        let mut session = block_on(GateSession::open(
+            Arc::clone(&gates) as Arc<dyn GateStore>,
+            key.clone(),
+            policy,
+        ))
+        .map_err(|error| format!("open session: {error}"))?;
+        let template = b"n1 template";
+        let mut id = [0u8; nanocode_gatelog::ID_BYTES];
+        id[0] = 1;
+        session
+            .input(InputClass::Prompt, id, b"n1 prompt")
+            .map_err(|error| format!("input: {error}"))?;
+        block_on(session.template(hash(template), template))
+            .map_err(|error| format!("template: {error}"))?;
+        block_on(session.output(0, vec![Block::Text("n1 answer".to_owned())], 0, true))
+            .map_err(|error| format!("output: {error}"))?;
+        block_on(session.reply(Outcome::Completed)).map_err(|error| format!("reply: {error}"))?;
+        session
+            .published()
+            .map_err(|error| format!("published: {error}"))?;
+        block_on(gates.put_snapshot(&key, b"n1-snap"))
+            .map_err(|error| format!("snapshot: {error}"))?;
+        let synced = sqlite_sim::synced_writes();
+        let mut id2 = [0u8; nanocode_gatelog::ID_BYTES];
+        id2[0] = 2;
+        session
+            .input(InputClass::Prompt, id2, b"n2 prompt")
+            .map_err(|error| format!("input 2: {error}"))?;
+        block_on(session.output(0, vec![Block::Text("n2 answer".to_owned())], 0, true))
+            .map_err(|error| format!("output 2: {error}"))?;
+        let before_gate = pragma_int(&host, "SELECT total_changes()")?;
+        block_on(session.reply(Outcome::Completed)).map_err(|error| format!("reply 2: {error}"))?;
+        let after_gate = pragma_int(&host, "SELECT total_changes()")?;
+        session
+            .published()
+            .map_err(|error| format!("published 2: {error}"))?;
+        let page_size = pragma_int(&host, "PRAGMA page_size")?;
+        let cache_size = pragma_int(&host, "PRAGMA cache_size")?;
+        let mmap_size = pragma_int(&host, "PRAGMA mmap_size")?;
+        block_on(host.close()).map_err(|error| format!("close n1: {error}"))?;
+        run.checked(Invariant::D6);
+        if page_size != N1_PAGE_SIZE {
+            run.fail(
+                Invariant::D6,
+                format!("N=1 SQLite page_size is {page_size}, expected {N1_PAGE_SIZE}"),
+            );
+        }
+        if cache_size != N1_CACHE_SIZE {
+            run.fail(
+                Invariant::D6,
+                format!("N=1 SQLite cache_size is {cache_size}, expected {N1_CACHE_SIZE}"),
+            );
+        }
+        if mmap_size != N1_MMAP_SIZE {
+            run.fail(
+                Invariant::D6,
+                format!("N=1 SQLite mmap_size is {mmap_size}, expected {N1_MMAP_SIZE}"),
+            );
+        }
+        let gate_rows = after_gate - before_gate;
+        if gate_rows != N1_GATE_ROWS_MAX {
+            run.fail(
+                Invariant::D6,
+                format!("N=1 sole gate append wrote {gate_rows} rows, expected {N1_GATE_ROWS_MAX}"),
+            );
+        }
+        if synced > N1_SYNCED_WRITES_MAX {
+            run.fail(
+                Invariant::D6,
+                format!(
+                    "N=1 strict session issued {synced} durable-synced writes, expected <= {N1_SYNCED_WRITES_MAX}"
+                ),
+            );
+        }
+        if host::wal_path(&db).exists() || host::shm_path(&db).exists() {
+            run.fail(
+                Invariant::D6,
+                "N=1 SQLite left -wal or -shm files on disk after close".to_owned(),
+            );
+        }
+        let disk = std::fs::metadata(&db)
+            .map(|meta| meta.len())
+            .map_err(|error| format!("stat n1: {error}"))?;
+        if disk > N1_DISK_MAX {
+            run.fail(
+                Invariant::D6,
+                format!("N=1 SQLite disk size is {disk} bytes, exceeding {N1_DISK_MAX}"),
+            );
+        }
+        run.cover("native_n1_budget");
+        Ok(())
+    })();
+    sqlite_sim::mutate(sqlite_sim::Mutation::None);
+    if let Err(error) = outcome {
+        run.fail(Invariant::D6, error);
+    }
+    let _ = std::fs::remove_dir_all(&n1_dir);
+}
+
 pub fn drive(run: &mut Run, _workload: &Workload) {
     let mutation = ALL
         .into_iter()
@@ -345,6 +520,14 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     let _ = std::fs::remove_dir_all(&dir);
     if let Err(error) = std::fs::create_dir_all(&dir) {
         run.fail(Invariant::D1, format!("create {}: {error}", dir.display()));
+        return;
+    }
+    check_n1_budget(run, &dir, mutation);
+    if matches!(
+        mutation,
+        Some(Mutation::LargePages | Mutation::OrderedSynced | Mutation::CacheUnbounded)
+    ) {
+        let _ = std::fs::remove_dir_all(&dir);
         return;
     }
     let db = dir.join(child::DB);

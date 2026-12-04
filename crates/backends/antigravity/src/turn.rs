@@ -1008,6 +1008,7 @@ impl Inner {
         if !recorded {
             self.sync_inherited(&turn.id, state).await?;
             self.sync_facts(&turn.id, &state.contents).await?;
+            self.pin_facts().await?;
         }
         let reply = match replayed {
             Replayed::Preempted => {
@@ -1085,6 +1086,7 @@ impl Inner {
                 prompt_tokens: state.prompt_tokens,
                 settings_sent: state.settings_sent,
                 usage: state.progress.usage,
+                instruction_revision: state.progress.instruction_revision,
             };
             self.fact_model(&turn.id, index, &parts, &ids, (counters, output_tokens))
                 .await?;
@@ -1118,7 +1120,7 @@ impl Inner {
         for (index, call) in calls.iter().enumerate().skip(start) {
             state.step += 1;
             let call_id = ids[index].clone();
-            let recover = recovering && index == start;
+            let recover = recovering && (index == start || self.facts_only());
             let settled = match recover {
                 true => self.settled_result(&call_id).await?,
                 false => None,
@@ -1145,6 +1147,7 @@ impl Inner {
                         json!({"call_id": call_id, "tool": call.name, "arguments": call.args, "model_call_index": call_index}),
                     );
                     self.fact_intent(id, &call_id, &call.name).await?;
+                    self.pin_facts().await?;
                     let execution =
                         self.execute(&call.name, &call.args, context, events, call_index);
                     let mut execution = std::pin::pin!(execution);

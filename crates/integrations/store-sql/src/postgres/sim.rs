@@ -8,14 +8,20 @@ pub enum Mutation {
     CallBoundSkipsCancel,
     UnacquiredReadBusy,
     StartupDropsSettings,
+    PartialTipSkipsGate,
+    StaleRootSnapshotTrusted,
+    StaleSnapshotFence,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 7] = [
         Self::WaitsUnbounded,
         Self::CallBoundSkipsCancel,
         Self::UnacquiredReadBusy,
         Self::StartupDropsSettings,
+        Self::PartialTipSkipsGate,
+        Self::StaleRootSnapshotTrusted,
+        Self::StaleSnapshotFence,
     ];
 
     #[must_use]
@@ -26,6 +32,9 @@ impl Mutation {
             Self::CallBoundSkipsCancel => "call_bound_skips_cancel",
             Self::UnacquiredReadBusy => "unacquired_read_busy",
             Self::StartupDropsSettings => "startup_drops_settings",
+            Self::PartialTipSkipsGate => "partial_tip_skips_gate",
+            Self::StaleRootSnapshotTrusted => "stale_root_snapshot_trusted",
+            Self::StaleSnapshotFence => "stale_snapshot_fence",
         }
     }
 

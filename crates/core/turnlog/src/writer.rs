@@ -3504,7 +3504,6 @@ impl Follower {
             kept_plain_bytes,
             letters,
             loads,
-            memory_budget: nanocode_sync::Atom::new(None),
             queued,
             queue_depth_max,
             finished,
@@ -3935,7 +3934,6 @@ pub struct TurnLog {
     kept_plain_bytes: Arc<AtomicU64>,
     letters: mpsc::UnboundedSender<Job>,
     loads: Arc<AtomicU32>,
-    memory_budget: nanocode_sync::Atom<Option<Budget>>,
     queued: Arc<AtomicU32>,
     queue_depth_max: Arc<AtomicU32>,
     finished: Arc<AtomicU64>,
@@ -4152,13 +4150,7 @@ impl TurnLog {
     }
 
     pub fn set_memory_budget(&self, budget: Budget) {
-        self.memory_budget.set(Some(budget.clone()));
         self.configure(move |writing| writing.writer.chains.budgeted(budget));
-    }
-
-    #[must_use]
-    pub fn memory_budget(&self) -> Option<Budget> {
-        self.memory_budget.get().as_ref().clone()
     }
 
     pub async fn release_reads(&self) {
@@ -4228,11 +4220,6 @@ impl TurnLog {
             let _ = error.0.rode.send(false);
         }
         receiver
-    }
-
-    #[must_use]
-    pub const fn host_call_bound(&self) -> Option<Duration> {
-        self.within
     }
 
     pub async fn answered_within<T>(
@@ -4662,23 +4649,9 @@ impl TurnLog {
         .await?
     }
 
-    pub async fn cached_state(&self, state: &str) -> Result<Option<FoldSnapshot>, StoreError> {
-        self.cached_of(state, Keep::Blob)
-            .await
-            .map(|(snapshot, _)| snapshot)
-    }
-
     pub async fn cached_state_read(
         &self,
         state: &str,
-    ) -> Result<(Option<FoldSnapshot>, CacheRead), StoreError> {
-        self.cached_of(state, Keep::Rows).await
-    }
-
-    async fn cached_of(
-        &self,
-        state: &str,
-        keep: Keep,
     ) -> Result<(Option<FoldSnapshot>, CacheRead), StoreError> {
         let wanted = state.to_owned();
         let at = match self.read(move |fold| fold.cached_state(&wanted)).await? {
@@ -4693,13 +4666,12 @@ impl TurnLog {
                 Box::pin(async move {
                     writing.writer.live()?;
                     let mut cache = CacheRead::default();
-                    let kept = matches!(keep, Keep::Rows).then_some(&mut cache);
                     let writer = &mut writing.writer;
                     let blobs = blobs(
                         &*writing.host,
                         &writing.scope,
                         (&mut writer.fold, &mut writer.stats, &mut writer.chains),
-                        (&[at.blob], FactBlobs::default(), kept),
+                        (&[at.blob], FactBlobs::default(), Some(&mut cache)),
                     )
                     .await?;
                     Ok::<_, StoreError>((blobs, cache))
@@ -4724,23 +4696,9 @@ impl TurnLog {
     where
         S: Send + 'static,
     {
-        self.facts_through(after, kept, take)
-            .await
-            .map(|(kept, _)| kept)
-    }
-
-    pub async fn facts_through<S>(
-        &self,
-        after: u64,
-        kept: S,
-        take: impl FnMut(&mut S, u64, Option<&str>, &StoredFact) + Send + 'static,
-    ) -> Result<(S, u64), StoreError>
-    where
-        S: Send + 'static,
-    {
         self.facts_read(after, kept, take)
             .await
-            .map(|(kept, read)| (kept, read.head))
+            .map(|(kept, _)| kept)
     }
 
     pub async fn facts_read<S>(
@@ -4854,12 +4812,6 @@ impl FactsRead {
     pub fn into_blobs(self) -> FactBlobs {
         self.blobs
     }
-}
-
-#[derive(Clone, Copy)]
-enum Keep {
-    Blob,
-    Rows,
 }
 
 #[derive(Default)]

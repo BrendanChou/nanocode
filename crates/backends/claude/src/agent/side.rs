@@ -151,9 +151,10 @@ impl State {
         pending: &super::history::History,
         assistant: Option<&HistoryMessage>,
     ) {
-        let mut view = self
-            .side_spare
-            .take()
+        let mut spares = self.side_spares.take().unwrap_or_default();
+        let spare = spares.pop();
+        self.side_spares.put(spares);
+        let mut view = spare
             .and_then(|spare| Arc::try_unwrap(spare).ok())
             .unwrap_or_default();
         view.refill(pending);
@@ -168,7 +169,9 @@ impl State {
 
     fn keep_side_spare(&self, previous: Arc<Option<Arc<super::history::History>>>) {
         if let Some(view) = Arc::try_unwrap(previous).ok().flatten() {
-            drop(self.side_spare.put(view));
+            let mut spares = self.side_spares.take().unwrap_or_default();
+            spares.push(view);
+            self.side_spares.put(spares);
         }
     }
 

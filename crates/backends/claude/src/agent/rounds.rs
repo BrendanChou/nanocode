@@ -235,10 +235,8 @@ pub(super) fn run_rounds<'a>(
                         .and_then(|config| config.effort),
                 };
                 conversation.effort_pin = EffortPin::Pinned(pinned);
-                let in_effect = pending
-                    .iter()
-                    .rev()
-                    .find_map(|message| message.output_config())
+                let in_effect = state
+                    .output_config_in_effect(&pending)
                     .and_then(|config| config.effort)
                     .or(pinned);
                 if let Some(effort) = state.effort()
@@ -1850,10 +1848,8 @@ fn round_effort(state: &State, pending: &mut Vec<HistoryMessage>, template: &Mes
     } else {
         configured
     };
-    let in_effect = pending
-        .iter()
-        .rev()
-        .find_map(|message| message.output_config())
+    let in_effect = state
+        .output_config_in_effect(pending)
         .or(template.output_config.as_ref())
         .and_then(|config| config.effort);
     if in_effect != Some(wanted) {

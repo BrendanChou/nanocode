@@ -30,6 +30,7 @@ use nanocode_turnlog::{
 use crate::rng::{FNV_OFFSET, Rng, fnv};
 
 mod bounds;
+pub(crate) mod gatelog_snap;
 
 pub use parted_sim::Mutation as PlogMutation;
 
@@ -582,6 +583,13 @@ fn record(after: &mut u64, index: usize, entries: &[Entry], ledger: &RefCell<Led
 
 fn run(seed: u64, mutation: PlogMutation, stats: &mut PlogStats) -> Result<u64, String> {
     bounds::check(seed, mutation)?;
+    let snap_defect = match mutation {
+        PlogMutation::Unfenced => gatelog_snap::SnapDefect::StaleSnapshotFence,
+        PlogMutation::SnapshotSkipped => gatelog_snap::SnapDefect::SnapshotSkipped,
+        PlogMutation::LoadFromStart => gatelog_snap::SnapDefect::LoadFromStart,
+        _ => gatelog_snap::SnapDefect::None,
+    };
+    let _ = gatelog_snap::check(seed, snap_defect)?;
     let mut rng = Rng::derive(seed, "plog");
     let shape = Shape::of(&mut rng);
     let count = NonZeroU32::new(shape.parts).ok_or("no partitions")?;

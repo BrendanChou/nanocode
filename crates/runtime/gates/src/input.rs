@@ -198,6 +198,10 @@ fn json(bytes: &[u8]) -> Result<Box<RawValue>, String> {
     RawValue::from_string(text.to_owned()).map_err(|error| error.to_string())
 }
 
+pub fn framed_turn(bytes: &[u8]) -> Result<String, String> {
+    Reader { bytes, at: 0 }.text()
+}
+
 pub fn unframed(
     class: InputClass,
     bytes: &[u8],

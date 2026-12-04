@@ -323,6 +323,48 @@ pub trait GateStore: MaybeSend + MaybeSync {
         sink: &'a mut dyn LiveSink,
     ) -> StoreFuture<'a, Result<Head, StoreError>>;
 
+    fn live_after<'a>(
+        &'a self,
+        session: &'a Session,
+        after: u64,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Head, StoreError>> {
+        Box::pin(async move {
+            if after == 0 {
+                return self.live(session, sink).await;
+            }
+            struct After<'s> {
+                after: u64,
+                sink: &'s mut dyn LiveSink,
+            }
+            impl LiveSink for After<'_> {
+                fn head(&mut self, head: Head) -> Result<(), StoreError> {
+                    self.sink.head(head)
+                }
+
+                fn gate(&mut self, seq: u64, record: &[u8]) -> Result<(), StoreError> {
+                    if seq > self.after {
+                        self.sink.gate(seq, record)?;
+                    }
+                    Ok(())
+                }
+
+                fn template(&mut self, digest: Hash, body: &[u8]) -> Result<(), StoreError> {
+                    self.sink.template(digest, body)
+                }
+
+                fn chunk(&mut self, key: ChunkKey, body: &[u8]) -> Result<(), StoreError> {
+                    if key.seq > self.after {
+                        self.sink.chunk(key, body)?;
+                    }
+                    Ok(())
+                }
+            }
+            let mut filtered = After { after, sink };
+            self.live(session, &mut filtered).await
+        })
+    }
+
     fn chunks<'a>(
         &'a self,
         session: &'a Session,

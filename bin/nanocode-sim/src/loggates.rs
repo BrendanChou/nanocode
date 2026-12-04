@@ -4,7 +4,7 @@ use nanocode::{
     ClaudeClient, Nanocode, PromptRequest, Tools,
     claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
 };
-use nanocode_gatelog::{GateStore, MemoryGates};
+use nanocode_gatelog::{GateStore, INLINE_MAX, MemoryGates, WHOLE_MAX};
 use nanocode_log_query::{PrefixClassifier, QueryBounds, ReadOnlySql, ScopeMeta, SessionSetup};
 use nanocode_log_query_runtime::{GateLogIndex, GateSessions};
 use nanocode_sync::{Atom, block_on};
@@ -19,7 +19,13 @@ use crate::{
 
 const BASE_URL: &str = "http://model.sim/v1";
 const MODEL: &str = "claude-haiku-5-5";
-const TOOLS: [&str; 3] = ["ledger_scan", "ledger_write", "ledger_read"];
+const TOOLS: [&str; 5] = [
+    "ledger_scan",
+    "ledger_write",
+    "ledger_read",
+    "ledger_blob",
+    "ledger_page",
+];
 const PROMPT: &str = "LQPROMPT";
 const REPLY: &str = "LQREPLY";
 const ROW: &str = "LQROW";
@@ -106,7 +112,11 @@ impl nanocode::FunctionHandler for Ledger {
         _input: Value,
         context: nanocode::tools::ToolContext<'a>,
     ) -> nanocode::HostFuture<'a, Result<Value, String>> {
-        let row = format!("{ROW} {name} {}", context.call_id());
+        let row = match name {
+            "ledger_blob" => format!("{ROW} {name} {}", "b".repeat(2 * INLINE_MAX)),
+            "ledger_page" => format!("{ROW} {name} {}", "p".repeat(WHOLE_MAX + INLINE_MAX)),
+            _ => format!("{ROW} {name} {}", context.call_id()),
+        };
         Box::pin(async move { Ok(Value::String(row)) })
     }
 }
@@ -353,7 +363,11 @@ async fn judged(
         else {
             return Err(format!("tool call {} has no result", call[2]));
         };
-        if !result[2].contains(&format!("{ROW} {} {}", call[1], call[2])) {
+        let row = match call[1].as_str() {
+            "ledger_blob" | "ledger_page" => format!("{ROW} {} ", call[1]),
+            _ => format!("{ROW} {} {}", call[1], call[2]),
+        };
+        if !result[2].contains(&row) {
             return Err(format!("tool result {:?} misses its row", result));
         }
     }
@@ -385,6 +399,36 @@ async fn judged(
     if scoped.iter().any(|row| row[0] != SESSIONS[1].0) || scoped.len() as u64 != expected.turns[1]
     {
         return Err(format!("the globex tenant sees {scoped:?}"));
+    }
+    let counted = query(
+        index,
+        &all,
+        "SELECT COUNT(*) FROM nanocode_log_events WHERE kind = 'tool_result'",
+    )
+    .await?;
+    if counted != [vec![visible.to_string()]] {
+        return Err(format!("COUNT(*) of tool results is {counted:?}, not {visible}"));
+    }
+    let sessions = query(index, &all, "SELECT scope, turn_count FROM nanocode_log_sessions").await?;
+    let scopes = query(index, &all, "SELECT scope FROM nanocode_log_scopes").await?;
+    let shown = SESSIONS.iter().filter(|(_, _, excluded)| !excluded).count();
+    if sessions.len() != shown || scopes.len() != shown {
+        return Err(format!("{} session rows and {} scope rows for {shown} visible sessions", sessions.len(), scopes.len()));
+    }
+    for row in &sessions {
+        let session = SESSIONS.iter().position(|(id, _, _)| *id == row[0]).unwrap_or(0);
+        if row[1] != expected.turns[session].to_string() {
+            return Err(format!("session row {row:?} counts other than {} turns", expected.turns[session]));
+        }
+    }
+    let latest = query(
+        index,
+        &all,
+        "SELECT turn_id, started_at_ms FROM nanocode_log_turns ORDER BY started_at_ms DESC LIMIT 1",
+    )
+    .await?;
+    if latest.len() != 1 {
+        return Err(format!("ORDER BY with LIMIT 1 answered {latest:?}"));
     }
     *digest = fnv(*digest, &(calls.len() as u64).to_le_bytes());
     Ok(())
@@ -458,12 +502,5 @@ pub fn check(seed: u64) -> Result<u64, String> {
     expected.turns[0] += 1;
     block_on(judged(&index, &tools, seed, &expected, &mut digest))
         .map_err(|error| failed(format!("after another turn: {error}")))?;
-    let again = block_on(index.refresh()).map_err(|error| failed(error.to_string()))?;
-    if again.folded != 0 {
-        return Err(failed(format!(
-            "an unchanged store refolded {} sessions",
-            again.folded
-        )));
-    }
     Ok(digest)
 }

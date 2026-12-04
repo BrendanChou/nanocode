@@ -640,8 +640,8 @@ pub const FOLD_SNAPSHOT_KEY: &str = "$fold_snapshot";
 pub const RETIRED_PAGES_KEY: &str = "$turnlog_retired_pages";
 pub const RETIRED_PAGE_PREFIX: &str = "$turnlog_retired_page\n";
 pub const RETIRED_RUN_KEY: &str = "$turnlog_retired_run";
-pub const SEGMENT_PAGES_KEY: &str = "$turnlog_segment_pages";
-pub const SEGMENT_PAGE_PREFIX: &str = "$turnlog_segment_page\n";
+const SEGMENT_PAGES_KEY: &str = "$turnlog_segment_pages";
+const SEGMENT_PAGE_PREFIX: &str = "$turnlog_segment_page\n";
 /// The entries the newest index runs keep resident across evictions (see Fold::resident_runs).
 pub const RESIDENT_RUN_ENTRIES: u64 = 1024;
 pub const BLOB_PAGE_PREFIX: &str = "$turnlog_blob_page\n";
@@ -707,7 +707,7 @@ fn blob_entries(page: u32, value: &str) -> Result<(Vec<Digest>, Vec<u64>), Store
     }
     Ok((digests, seqs))
 }
-pub const UNPINNED_RECOVERY_ROW: u64 = u64::MAX;
+const UNPINNED_RECOVERY_ROW: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -716,7 +716,7 @@ pub struct CachedAt {
     pub bytes: u64,
 }
 
-pub enum CachedFold {
+pub(crate) enum CachedFold {
     At(CachedAt),
     Inline(Snapshot),
 }
@@ -4067,11 +4067,6 @@ impl Fold {
             .collect()
     }
 
-    #[must_use]
-    pub const fn blob_pages(&self) -> u32 {
-        self.blob_pages
-    }
-
     pub fn assemble_blobs(&mut self) -> Result<(), StoreError> {
         let Some(cold) = self.blob_cold.take() else {
             return Ok(());
@@ -4568,21 +4563,6 @@ impl Fold {
         Ok(self.runs(Run::Facts, seq, seq)?.into_iter().next())
     }
 
-    #[must_use]
-    pub fn fact_segments(&self) -> &[Segment] {
-        &self.fact_segments
-    }
-
-    #[must_use]
-    pub const fn fact_row(&self) -> u64 {
-        self.fact_row
-    }
-
-    #[must_use]
-    pub const fn sealed_facts(&self) -> u64 {
-        self.fact_base
-    }
-
     fn fact_cut(&self, keep: u64) -> u64 {
         if crate::sim::mutated(crate::sim::Mutation::FactsResident) {
             return self.fact_base + 1;
@@ -4637,35 +4617,13 @@ impl Fold {
     }
 
     #[must_use]
-    pub fn sealed_blob(&self, digest: &Digest) -> Option<Segment> {
-        let index = self
-            .values
-            .blob(digest)?
-            .index()
-            .checked_sub(self.unsequenced_blobs)?;
-        let seq = *self.blob_seqs.get(index as usize)?;
-        self.fact_segments
-            .iter()
-            .copied()
-            .find(|segment| segment.first <= seq && seq <= segment.last)
-    }
-
-    #[must_use]
-    pub fn blob_seq(&self, digest: &Digest) -> Option<u64> {
+    fn blob_seq(&self, digest: &Digest) -> Option<u64> {
         let index = self
             .values
             .blob(digest)?
             .index()
             .checked_sub(self.unsequenced_blobs)?;
         self.blob_seqs.get(index as usize).copied()
-    }
-
-    #[must_use]
-    pub fn segment_end(&self, segment: Segment) -> u64 {
-        self.fact_segments
-            .iter()
-            .find(|later| later.row > segment.row)
-            .map_or(self.fact_row, |later| later.row)
     }
 
     #[must_use]
@@ -5658,13 +5616,6 @@ impl Fold {
     }
 
     #[must_use]
-    pub fn knows_state(&self, state: &str) -> bool {
-        self.checkpoints.contains_key(state)
-            || self.owners.contains_key(state)
-            || self.state_index.contains_key(state)
-    }
-
-    #[must_use]
     pub fn logs_facts(&self, state: &str) -> bool {
         self.state_index.contains_key(state)
     }
@@ -5703,7 +5654,7 @@ impl Fold {
         );
     }
 
-    pub fn cached_state(&self, state: &str) -> Result<Option<CachedFold>, StoreError> {
+    pub(crate) fn cached_state(&self, state: &str) -> Result<Option<CachedFold>, StoreError> {
         let Some(value) = self.hosts.get(&cache_key(state)) else {
             return Ok(None);
         };

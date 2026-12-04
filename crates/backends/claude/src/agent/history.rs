@@ -18,10 +18,12 @@ use std::{
 pub(super) struct HistoryMessage(Arc<Entry>, u64);
 
 impl Clone for HistoryMessage {
+    #[inline]
     fn clone(&self) -> Self {
         Self(Arc::clone(&self.0), self.1)
     }
 
+    #[inline]
     fn clone_from(&mut self, source: &Self) {
         if !Arc::ptr_eq(&self.0, &source.0) {
             self.0 = Arc::clone(&source.0);
@@ -212,6 +214,8 @@ impl<'de> Deserialize<'de> for History {
 
 static WIRE_IDS: AtomicU64 = AtomicU64::new(0);
 
+static PAGINGS: AtomicU64 = AtomicU64::new(0);
+
 const CLEARED_WIRE: u64 = 1 << 63;
 
 fn wire_id() -> u64 {
@@ -332,10 +336,11 @@ pub(super) fn word_bits(words: &[&str]) -> u32 {
 pub(super) struct Words {
     ids: Vec<u64>,
     seen: Vec<u32>,
+    configured: Vec<Option<usize>>,
 }
 
 impl Words {
-    pub(super) fn mentioned(&mut self, messages: &[HistoryMessage]) -> u32 {
+    fn read(&mut self, messages: &[HistoryMessage]) -> usize {
         let known = self
             .ids
             .iter()
@@ -344,18 +349,66 @@ impl Words {
             .count();
         self.ids.truncate(known);
         self.seen.truncate(known);
+        self.configured.truncate(known);
+        known
+    }
+
+    pub(super) fn mentioned(&mut self, messages: &[HistoryMessage]) -> u32 {
+        let known = self.read(messages);
         let mut seen = self.seen.last().copied().unwrap_or(0);
+        let mut configured = self.configured.last().copied().flatten();
         let unread = known > 0 && crate::sim::mutated(crate::sim::Mutation::WordSummaryTailUnread);
-        for message in &messages[known..] {
+        for (at, message) in messages.iter().enumerate().skip(known) {
             if !unread {
                 seen |= message.word_mask();
             }
+            if message.output_config().is_some() {
+                configured = Some(at);
+            }
             self.ids.push(message.1);
             self.seen.push(seen);
+            self.configured.push(configured);
         }
         assert_eq!(self.ids.len(), messages.len());
         assert_eq!(self.seen.len(), self.ids.len());
+        assert_eq!(self.configured.len(), self.ids.len());
         seen
+    }
+
+    pub(super) fn configured(&mut self, messages: &[HistoryMessage]) -> Option<usize> {
+        self.mentioned(messages);
+        self.configured.last().copied().flatten()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct WireChecks {
+    ids: Vec<u64>,
+    pagings: u64,
+}
+
+impl WireChecks {
+    pub(super) fn known(&mut self, sent: &[HistoryMessage]) -> usize {
+        let pagings = PAGINGS.load(Ordering::Acquire);
+        if pagings != self.pagings {
+            self.ids.clear();
+            self.pagings = pagings;
+        }
+        let known = self
+            .ids
+            .iter()
+            .zip(sent)
+            .take_while(|(id, message)| **id == message.1)
+            .count();
+        self.ids.truncate(known);
+        known
+    }
+
+    pub(super) fn checked(&mut self, sent: &[HistoryMessage]) {
+        let known = self.ids.len();
+        assert!(known <= sent.len(), "checked messages extend the known ones");
+        self.ids
+            .extend(sent[known..].iter().map(|message| message.1));
     }
 }
 
@@ -756,6 +809,7 @@ impl Entry {
             .is_some_and(|previous| Arc::ptr_eq(previous, content))
         {
             self.mark(PAGED_MARK);
+            PAGINGS.fetch_add(1, Ordering::AcqRel);
         }
     }
 }
@@ -902,6 +956,27 @@ impl HistoryMessage {
             words | 1 << NOTICE_AT
         } else {
             words
+        }
+    }
+
+    pub(super) fn holds(&self, finder: &Finder<'_>) -> bool {
+        if self.has_cleared_bit() {
+            return true;
+        }
+        let Some(content) = self.0.content() else {
+            return true;
+        };
+        match &*content {
+            Content::Stored(stored) => stored
+                .loaded
+                .as_deref()
+                .is_none_or(|owner| finder.find(owner.as_bytes()).is_some()),
+            Content::Full(..) | Content::Paged { .. } => {
+                self.0.typed.load().is_some()
+                    || content
+                        .json()
+                        .is_none_or(|json| finder.find(json.as_bytes()).is_some())
+            }
         }
     }
 
@@ -1438,7 +1513,11 @@ pub(super) fn restore_inputs(
     });
     for (index, (input, recorded)) in uses.zip(recorded).enumerate() {
         if let Some(recorded) = recorded {
-            *input = crate::RawInput::from_string(recorded.to_string())?;
+            *input = if crate::sim::mutated(crate::sim::Mutation::InputRestoredCopied) {
+                crate::RawInput::from_string(recorded.to_string())?
+            } else {
+                crate::RawInput::shared(recorded)?
+            };
             continue;
         }
         if whole.is_none() {
@@ -1640,6 +1719,7 @@ impl WireMessage for HistoryMessage {
         self.view()
     }
 
+    #[inline]
     fn wire_id(&self) -> Option<u64> {
         Some(self.1)
     }

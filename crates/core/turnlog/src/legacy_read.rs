@@ -26,14 +26,14 @@ pub async fn migration_facts(
     let stored = host.scan(session_id, 0, crate::SCAN_END).await?;
     let decoded = crate::reader::rows(&stored)?;
 
-    let mut facts: Vec<(u64, StoredFact)> = Vec::new();
+    let mut fact_map: BTreeMap<u64, StoredFact> = BTreeMap::new();
     let mut blob_map: BTreeMap<String, nanocode_durability_core::Text> = BTreeMap::new();
 
     for row in &decoded {
         for record in row.records()? {
             match record {
                 Record::Fact { fact, seq, .. } => {
-                    facts.push((seq, fact));
+                    fact_map.entry(seq).or_insert(fact);
                 }
                 Record::Stored { key, value } => {
                     blob_map.insert(key, value);
@@ -43,6 +43,7 @@ pub async fn migration_facts(
         }
     }
 
+    let facts: Vec<(u64, StoredFact)> = fact_map.into_iter().collect();
     if facts.is_empty() {
         return Ok((facts, BTreeMap::new()));
     }

@@ -354,6 +354,18 @@ impl Inner {
             .is_some_and(crate::facts::AntigravityFacts::keeps_only_facts)
     }
 
+    pub(crate) async fn pin_facts(&self) -> Result<()> {
+        let Some(facts) = self
+            .config
+            .facts
+            .as_ref()
+            .filter(|facts| facts.keeps_only_facts())
+        else {
+            return Ok(());
+        };
+        facts.pin().await
+    }
+
     pub(crate) async fn write<T, F, Fut>(
         &self,
         state: &State,

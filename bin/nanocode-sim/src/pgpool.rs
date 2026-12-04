@@ -33,15 +33,21 @@ pub enum PgPoolMutation {
     CallBoundSkipsCancel,
     UnacquiredReadBusy,
     StartupDropsSettings,
+    PartialTipSkipsGate,
+    StaleRootSnapshotTrusted,
+    StaleSnapshotFence,
 }
 
 impl PgPoolMutation {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 8] = [
         Self::None,
         Self::WaitsUnbounded,
         Self::CallBoundSkipsCancel,
         Self::UnacquiredReadBusy,
         Self::StartupDropsSettings,
+        Self::PartialTipSkipsGate,
+        Self::StaleRootSnapshotTrusted,
+        Self::StaleSnapshotFence,
     ];
 
     const fn rule(self) -> Rule {
@@ -51,6 +57,9 @@ impl PgPoolMutation {
             Self::CallBoundSkipsCancel => Rule::CallBoundSkipsCancel,
             Self::UnacquiredReadBusy => Rule::UnacquiredReadBusy,
             Self::StartupDropsSettings => Rule::StartupDropsSettings,
+            Self::PartialTipSkipsGate => Rule::PartialTipSkipsGate,
+            Self::StaleRootSnapshotTrusted => Rule::StaleRootSnapshotTrusted,
+            Self::StaleSnapshotFence => Rule::StaleSnapshotFence,
         }
     }
 
@@ -139,8 +148,34 @@ fn run_seed(seed: u64, mutation: PgPoolMutation) -> Outcome {
     let clock = Clock::new();
     let calls = crate::host::entered(seed, &clock, || bound_calls(seed, &clock));
     let startup = startup_settings(seed);
+    let snap_defect = match mutation {
+        PgPoolMutation::PartialTipSkipsGate => {
+            crate::plog::gatelog_snap::SnapDefect::PartialTipSkipsGate
+        }
+        PgPoolMutation::StaleRootSnapshotTrusted => {
+            crate::plog::gatelog_snap::SnapDefect::StaleRootSnapshotTrusted
+        }
+        PgPoolMutation::StaleSnapshotFence => {
+            crate::plog::gatelog_snap::SnapDefect::StaleSnapshotFence
+        }
+        _ => crate::plog::gatelog_snap::SnapDefect::None,
+    };
+    let snap = match crate::plog::gatelog_snap::check(seed, snap_defect) {
+        Ok(shape) => Outcome {
+            digest: fnv(FNV_OFFSET, shape.as_bytes()),
+            wrong: None,
+            stats: PgPoolStats::default(),
+            shape: format!(" {shape}"),
+        },
+        Err(wrong) => Outcome {
+            digest: 0,
+            wrong: Some(wrong),
+            stats: PgPoolStats::default(),
+            shape: String::new(),
+        },
+    };
     pool_sim::mutate(Rule::None);
-    for part in [calls, startup] {
+    for part in [calls, startup, snap] {
         outcome.digest = fnv(outcome.digest, part.shape.as_bytes());
         outcome.wrong = outcome.wrong.or(part.wrong);
         outcome.stats.add(&part.stats);

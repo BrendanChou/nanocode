@@ -147,8 +147,11 @@ impl Inner {
         let Some(resumed) = resumed else {
             return Ok(self.settled_state());
         };
+        let instruction_revision = resumed
+            .instruction_revision
+            .or_else(|| prompt.instruction_revision());
         let mut state = self.folded(resumed, Some(turn));
-        state.progress.instruction_revision = prompt.instruction_revision();
+        state.progress.instruction_revision = instruction_revision;
         Ok(state)
     }
 
@@ -186,6 +189,7 @@ impl Inner {
             prompt_tokens: state.prompt_tokens,
             settings_sent: state.settings_sent,
             usage: state.progress.usage,
+            instruction_revision: state.progress.instruction_revision,
         };
         self.fact_summary(turn, (summary, counters), kept.to_vec(), within)
             .await

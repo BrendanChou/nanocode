@@ -45,6 +45,42 @@ fn part(payload: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 impl Kept {
+    pub(crate) fn encode_live_only(
+        last: u64,
+        root: u64,
+        check: Option<u64>,
+        session_key: u64,
+        codec: Codec,
+        live: &LiveContext,
+    ) -> Result<Option<Vec<u8>>, String> {
+        assert!(last > 0, "a live checkpoint covers at least one gate");
+        let head = Head {
+            last,
+            root,
+            check,
+            template: None,
+            route: None,
+            family: String::new(),
+            format: 0,
+            seq: 0,
+            applied: 0,
+            values: Values::default(),
+        };
+        let head = serde_json::to_vec(&head).map_err(|error| error.to_string())?;
+        let state = b"null";
+        let mut payload = Vec::with_capacity(2 * LENGTH_BYTES + 1 + head.len() + state.len());
+        put_part(&mut payload, &head);
+        payload.push(JSON_STATE);
+        put_part(&mut payload, state);
+        let held = payload.len();
+        if !live.kept_into(&mut payload) || payload.len() == held {
+            return Ok(None);
+        }
+        seal_snapshot(session_key, codec, &payload)
+            .map(Some)
+            .map_err(|error| error.to_string())
+    }
+
     pub(crate) fn encode(
         self,
         session_key: u64,

@@ -11,7 +11,7 @@ mod steers;
 mod workspace;
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ops::Range,
     process::ExitCode,
     sync::{
@@ -31,9 +31,10 @@ use nanocode_agent_types::sim::Mutation as Types;
 use nanocode_backend_antigravity::{AntigravityExtract, AntigravityFold, sim::Mutation as Production};
 use nanocode_backend_antigravity_tools::sim::Mutation as ToolsMutation;
 use nanocode_durability_core::{Digest, Fact, FoldError, Folded, KeyValueStore};
-use nanocode_gatelog::{Codec, MemoryGates};
+use nanocode_gatelog::{Codec, Key, MemoryGates};
 use nanocode_gates::{GateConfig, GateFacts, GateStateStore, SharedGates, Window};
 use nanocode_sync::{Atom, Signal};
+use nanocode_tool_host::effects::Recovered;
 use serde_json::{Value, json};
 
 use crate::{
@@ -373,6 +374,8 @@ struct Wire {
     hang: AtomicBool,
     recovered: AtomicU64,
     runs: Atom<Vec<String>>,
+    started: Atom<BTreeSet<Key>>,
+    receipts: Atom<BTreeMap<Key, String>>,
 }
 
 impl Wire {
@@ -591,15 +594,27 @@ impl nanocode::FunctionHandler for Tool {
         _input: Value,
         context: nanocode::tools::ToolContext<'a>,
     ) -> nanocode::HostFuture<'a, Result<Value, String>> {
+        let key = context.effect_key();
         Box::pin(async move {
             self.0.check_tool_context(name, &context);
+            if let Some(key) = key {
+                self.0.started.update(|started| {
+                    started.insert(key);
+                });
+            }
             self.0.runs.update(|runs| runs.push(name.to_owned()));
             if name == HOLD && self.0.hang.swap(false, Ordering::AcqRel) {
                 loop {
                     nanocode_platform::sleep(POLL).await;
                 }
             }
-            Ok(Value::String(format!("{name} output")))
+            let output = format!("{name} output");
+            if let Some(key) = key {
+                self.0.receipts.update(|receipts| {
+                    receipts.insert(key, output.clone());
+                });
+            }
+            Ok(Value::String(output))
         })
     }
 }
@@ -860,13 +875,52 @@ impl nanocode_gates::Tools for NoEffects {
     }
 }
 
+struct WireEffects(Arc<Wire>);
+
+impl nanocode_gates::Tools for WireEffects {
+    fn effect(&self, _tool: &str) -> nanocode_turnlog::EffectClass {
+        nanocode_turnlog::EffectClass::External
+    }
+
+    fn recover<'a>(
+        &'a self,
+        _tool: &'a str,
+        key: &'a Key,
+    ) -> nanocode::HostFuture<'a, Result<Recovered, String>> {
+        let key = *key;
+        Box::pin(async move {
+            if let Some(output) = self.0.receipts.read(|receipts| receipts.get(&key).cloned()) {
+                return Ok(Recovered::Output(nanocode_tool_runtime::ToolOutput::text(
+                    output,
+                )));
+            }
+            if self.0.started.read(|started| started.contains(&key)) {
+                self.0.recovered.fetch_add(1, Ordering::AcqRel);
+                return Ok(Recovered::Unknown);
+            }
+            Ok(Recovered::NotDispatched)
+        })
+    }
+}
+
 struct Media {
     kv: SimKv,
     gates: Arc<MemoryGates>,
 }
 
 impl Media {
-    async fn open(&self, store: Store) -> Result<(SessionStore, Option<Arc<GateFacts>>), String> {
+    async fn open(
+        &self,
+        store: Store,
+    ) -> Result<(SessionStore, Option<Arc<GateFacts>>), String> {
+        self.open_with(store, Arc::new(NoEffects)).await
+    }
+
+    async fn open_with(
+        &self,
+        store: Store,
+        tools: Arc<dyn nanocode_gates::Tools>,
+    ) -> Result<(SessionStore, Option<Arc<GateFacts>>), String> {
         match store {
             Store::Kv => {
                 let store = nanocode::session_store(KeyValueStore::new(self.kv.clone()))
@@ -874,21 +928,18 @@ impl Media {
                 Ok((store, None))
             }
             Store::GateLog => {
-                let facts = Arc::new(
-                    GateFacts::new(GateConfig {
-                        store: Arc::clone(&self.gates) as SharedGates,
-                        policy: nanocode_gates::Policy {
-                            codec: Codec::Plain,
-                            at_risk: Default::default(),
-                            seen: Window::Turns(8),
-                            thinking: nanocode_gatelog::ThinkingRetention::Session,
-                        },
-                        extract: Arc::new(AntigravityExtract::new(Vec::new())),
-                        tools: Arc::new(NoEffects),
-                        workspace: None,
-                    })
-                    .pin_model_boundaries(),
-                );
+                let facts = Arc::new(GateFacts::new(GateConfig {
+                    store: Arc::clone(&self.gates) as SharedGates,
+                    policy: nanocode_gates::Policy {
+                        codec: Codec::Plain,
+                        at_risk: Default::default(),
+                        seen: Window::Turns(8),
+                        thinking: nanocode_gatelog::ThinkingRetention::Session,
+                    },
+                    extract: Arc::new(AntigravityExtract::new(Vec::new())),
+                    tools,
+                    workspace: None,
+                }).pin_model_boundaries());
                 let store = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
                     .map_err(|error| format!("session store: {error}"))?;
                 Ok((store, Some(facts)))
@@ -919,7 +970,9 @@ async fn epoch_work(
     media: &Media,
     stage: &Atom<Stage>,
 ) -> Result<(), String> {
-    let (store, facts) = media.open(case.store).await?;
+    let (store, facts) = media
+        .open_with(case.store, Arc::new(WireEffects(Arc::clone(wire))))
+        .await?;
     let runtime = runtime(
         Arc::new(Sender(Arc::clone(wire))),
         store,

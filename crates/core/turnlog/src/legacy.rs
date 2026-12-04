@@ -15,10 +15,6 @@ pub async fn claim(follower: Follower) -> Result<TurnLog, StoreError> {
     follower.claim().await
 }
 
-pub async fn claimed(log: &TurnLog) -> Result<(), StoreError> {
-    log.write(|writing| Box::pin(writing.claimed())).await
-}
-
 pub fn claimed_in(writing: &mut Writing) -> StoreFuture<'_, Result<(), StoreError>> {
     Box::pin(writing.claimed())
 }

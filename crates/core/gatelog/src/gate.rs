@@ -650,18 +650,16 @@ impl Writer {
             }
             entries.push(entry);
         }
-        if then == Turn::Open
-            && !sim::mutated(Mutation::CompactionCloseDropped)
-        {
-            if let Some(close) = self
-                .live
-                .entries()
-                .iter()
-                .rev()
-                .find_map(|live| match &live.entry {
-                    Entry::Close(outcome) => Some(Entry::Close(*outcome)),
-                    _ => None,
-                })
+        if then == Turn::Open && !sim::mutated(Mutation::CompactionCloseDropped) {
+            if let Some(close) =
+                self.live
+                    .entries()
+                    .iter()
+                    .rev()
+                    .find_map(|live| match &live.entry {
+                        Entry::Close(outcome) => Some(Entry::Close(*outcome)),
+                        _ => None,
+                    })
             {
                 entries.push(close);
             }
@@ -723,10 +721,7 @@ impl Writer {
                 ..sending.gate.header.clone()
             };
             if header != sending.gate.header {
-                let compressed = match self.codec {
-                    Codec::Plain => None,
-                    Codec::Zstd { dictionary, .. } => Some(dictionary.id()),
-                };
+                let compressed = sending.gate.compressed();
                 let chunks = sending
                     .gate
                     .chunks
@@ -779,10 +774,7 @@ impl Writer {
         let decoded = Decoded {
             header: gate.header.clone(),
             entries,
-            compressed: match self.codec {
-                Codec::Plain => None,
-                Codec::Zstd { dictionary, .. } => Some(dictionary.id()),
-            },
+            compressed: gate.compressed(),
             chunked: !gate.chunks.is_empty(),
         };
         let acked = decoded

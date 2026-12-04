@@ -5,29 +5,24 @@ use std::{
 };
 
 use nanocode::{
-    backend::Prompt,
-    codex::transport::host::{
+        codex::transport::host::{
         ConnectedHost, HostConnectRequest, HostError, HostFuture, HostHttpResponse, HostTransport,
         send_http,
     },
-    durability::{SessionRecord, SessionStore},
+    durability::SessionStore,
     http::{BoxFuture, Error, Request, Response, Sender},
-    session_host::{Submission, TurnInbox, TurnRecord, TurnState},
+    session_host::{TurnRecord, TurnState},
 };
 use nanocode_sync::Atom;
 use serde_json::{Value, json};
 
 use super::{
-    Backend, Inbox, Process, Reply, TOOL, assembled, claude_events, codex_events, final_message,
-    finished, gemini_events, log_policy,
+    Backend, Reply, TOOL, claude_events, codex_events, final_message,
+    gemini_events,
 };
 use crate::{
-    disk::Disk,
-    executor::{Clock, Ended},
-    requestclose::pumped,
     rng::{FNV_OFFSET, Rng, fnv},
-    steercarry::{epoch, event_stream},
-    turnlog::SimHost,
+    steercarry::event_stream,
 };
 
 pub(super) const BACKENDS: [Backend; 2] = [Backend::Claude, Backend::Gemini];
@@ -318,56 +313,6 @@ impl nanocode::FunctionHandler for Lookup {
     }
 }
 
-async fn open(disk: &Arc<Disk>, model: &Arc<Model>) -> Result<Process, String> {
-    let host: Arc<dyn nanocode::turnlog::LogHost> = Arc::new(SimHost::new(Arc::clone(disk)));
-    let parts = crate::onelog::parts(host, "sim", log_policy())
-        .await
-        .map_err(|error| format!("turn log: {error}"))?;
-    parts.log.settle_durably();
-    let runtime = assembled(
-        model.backend,
-        false,
-        Wire(Arc::clone(model)),
-        Arc::new(Lookup(Arc::clone(model))),
-        &parts,
-    )?;
-    model
-        .store
-        .update(|store| *store = Some(parts.store.clone()));
-    let record = SessionRecord::root(SESSION, model.backend.selection(), None);
-    let (inbox, pump) = TurnInbox::open(
-        (*runtime).clone(),
-        &parts.store,
-        record,
-        Arc::clone(&parts.log),
-        Arc::new(Inbox),
-        Duration::from_millis(5),
-    )
-    .await
-    .map_err(|error| format!("open inbox: {error}"))?;
-    Ok(Process {
-        inbox,
-        pump,
-        store: parts.store.clone(),
-        facts: None,
-    })
-}
-
-async fn submit(process: &Process, request_id: &str, prompt: &str) -> Result<(), String> {
-    process
-        .inbox
-        .log()
-        .submit(&Submission {
-            request_id: request_id.to_owned(),
-            prompt: Prompt::new(prompt),
-            hand: None,
-            metadata: serde_json::value::to_raw_value(&json!({})).expect("an empty object encodes"),
-        })
-        .await
-        .map(drop)
-        .map_err(|error| format!("submit {request_id}: {error}"))
-}
-
 fn request_ids(plan: &Plan) -> Vec<String> {
     (0..plan.earlier)
         .map(|turn| format!("delivered-earlier-{turn}"))
@@ -375,90 +320,10 @@ fn request_ids(plan: &Plan) -> Vec<String> {
         .collect()
 }
 
-async fn life(process: &Process, plan: &Plan, number: u64) -> Result<Vec<TurnRecord>, String> {
-    if number == 0 {
-        for turn in 0..plan.earlier {
-            submit(process, &format!("delivered-earlier-{turn}"), EARLIER).await?;
-            finished(process).await?;
-        }
-        submit(process, MAIN_ID, MAIN).await?;
-    }
-    finished(process).await?;
-    submit(process, NEXT_ID, NEXT).await?;
-    finished(process).await?;
-    let mut records = Vec::new();
-    for id in request_ids(plan) {
-        let record = process
-            .inbox
-            .log()
-            .turn(&id)
-            .await
-            .map_err(|error| format!("turn {id}: {error}"))?
-            .ok_or_else(|| format!("the log holds no turn {id}"))?;
-        records.push(record);
-    }
-    Ok(records)
-}
-
 pub(super) struct Lived {
     pub(super) ledger: Ledger,
     pub(super) answers: Vec<(TurnState, String)>,
     pub(super) lives: u64,
-}
-
-fn lived(seed: u64, plan: &Plan, holds: BTreeSet<u64>) -> Result<Lived, String> {
-    let clock = Clock::new();
-    crate::host::enter(seed, &clock);
-    let disk = Disk::new();
-    let model = Arc::new(Model {
-        backend: plan.backend,
-        rounds: plan.rounds,
-        ledger: Atom::new(Ledger {
-            holds,
-            ..Ledger::default()
-        }),
-        store: Atom::new(None),
-    });
-    for number in 0..LIVES_MAX {
-        let held = model.ledger.read(|ledger| ledger.held);
-        let (ended, result) = epoch(
-            seed,
-            &clock,
-            &format!("host_interrupt delivered {plan:?} {number}"),
-            async {
-                let mut process = open(&disk, &model).await?;
-                let mut pump = std::mem::replace(&mut process.pump, Box::pin(async {}));
-                pumped(&mut pump, life(&process, plan, number)).await
-            },
-        );
-        match (ended, result) {
-            (Ended::Finished, Some(Ok(records))) => {
-                return Ok(Lived {
-                    ledger: model.ledger.read(Clone::clone),
-                    answers: records
-                        .iter()
-                        .map(|record| (record.state, final_message(record).unwrap_or_default()))
-                        .collect(),
-                    lives: number + 1,
-                });
-            }
-            (_, Some(Err(error))) => return Err(format!("host life {number}: {error}")),
-            (ended, None) if model.ledger.read(|ledger| ledger.held) > held => {
-                assert!(
-                    ended != Ended::Finished,
-                    "a life with a held model call never finishes"
-                );
-            }
-            (ended, _) => {
-                return Err(format!(
-                    "host life {number} ended {ended:?} with no model call in flight"
-                ));
-            }
-        }
-    }
-    Err(format!(
-        "the turn was still open after {LIVES_MAX} host lives"
-    ))
 }
 
 fn answers(plan: &Plan, got: &[(TurnState, String)]) -> Vec<String> {
@@ -471,24 +336,6 @@ fn answers(plan: &Plan, got: &[(TurnState, String)]) -> Vec<String> {
         return Vec::new();
     }
     vec![format!("the turns ended {got:?} instead of {wanted:?}")]
-}
-
-pub(super) fn simulate_case(seed: u64, plan: &Plan) -> (Vec<String>, u64, u64) {
-    let reference = match lived(seed, plan, BTreeSet::new()) {
-        Ok(reference) => reference,
-        Err(error) => {
-            return (
-                vec![format!("the uninterrupted run: {error}")],
-                0,
-                FNV_OFFSET,
-            );
-        }
-    };
-    let delivered = match lived(seed, plan, plan.holds.clone()) {
-        Ok(delivered) => delivered,
-        Err(error) => return (vec![format!("the delivered run: {error}")], 0, FNV_OFFSET),
-    };
-    judged(plan, &reference, &delivered)
 }
 
 pub(super) fn judged(plan: &Plan, reference: &Lived, delivered: &Lived) -> (Vec<String>, u64, u64) {

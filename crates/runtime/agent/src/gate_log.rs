@@ -621,8 +621,15 @@ impl EventLog for GateLog {
 // ----- Event page derivation from gate entries -----
 // Produces the Stored<SessionEvent> wire shape:
 //   { source: "agent", event: { type: "...", payload: {...} } }
-// with model.call.completed usage parsed from the ModelOut response,
-// and assistant.message derived from ModelOut content blocks.
+// with model.call.completed usage parsed from each backend's ModelOut response
+// (Claude, Codex/OpenAI Responses, Gemini/Antigravity), and assistant.message
+// derived from ModelOut content blocks.
+//
+// Cursors: each gate fact at sequence `s` produces sub-cursors `s * SUB + i`
+// (i in 0..SUB-1). This gives every derived event its own stable cursor that
+// survives compaction and pagination at any page boundary.
+
+const SUB: u64 = 4;
 
 #[derive(Serialize)]
 struct StoredAgentEvent<'a> {
@@ -637,8 +644,6 @@ struct EventBody<'a> {
     payload: &'a RawValue,
 }
 
-/// Usage fields in the model.call.completed payload, matching the turn log's
-/// ModelCallCompleted shape that nanoeval's Atif.ts reads.
 #[derive(Serialize)]
 struct ModelCallPayload<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -667,6 +672,11 @@ struct InputTokensDetails {
 #[derive(Serialize)]
 struct InputAcceptedPayload<'a> {
     kind: &'static str,
+    request_id: &'a str,
+}
+
+#[derive(Serialize)]
+struct RunStartedPayload<'a> {
     request_id: &'a str,
 }
 
@@ -707,89 +717,206 @@ fn event_body(kind: &'static str, payload: &impl Serialize) -> Result<Box<RawVal
     })
 }
 
-/// Parse the Claude API response to extract usage tokens.
-fn parse_usage(response: &RawValue) -> (ModelCallUsage, Option<String>, Option<String>) {
-    let parsed: Result<Json, _> = serde_json::from_str(response.get());
-    let (input_tokens, output_tokens, cached_tokens, cache_write_tokens, model, stop_reason) =
-        match parsed {
-            Ok(Json::Object(ref obj)) => {
-                let usage = obj.get("usage");
-                let input = usage
-                    .and_then(|u| u.get("input_tokens"))
-                    .and_then(Json::as_u64)
-                    .unwrap_or(0);
-                let output = usage
-                    .and_then(|u| u.get("output_tokens"))
-                    .and_then(Json::as_u64)
-                    .unwrap_or(0);
-                let cached = usage
-                    .and_then(|u| u.get("cache_read_input_tokens"))
-                    .and_then(Json::as_u64)
-                    .unwrap_or(0);
-                let cache_write = usage
-                    .and_then(|u| u.get("cache_creation_input_tokens"))
-                    .and_then(Json::as_u64)
-                    .unwrap_or(0);
-                let model = obj
-                    .get("model")
-                    .and_then(Json::as_str)
-                    .map(str::to_owned);
-                let stop = obj
-                    .get("stop_reason")
-                    .and_then(Json::as_str)
-                    .map(str::to_owned);
-                (
-                    input.saturating_add(cached).saturating_add(cache_write),
-                    output,
-                    cached,
-                    cache_write,
-                    model,
-                    stop,
-                )
-            }
-            _ => (0, 0, 0, 0, None, None),
-        };
-    (
-        ModelCallUsage {
-            input_tokens,
-            input_tokens_details: InputTokensDetails {
-                cached_tokens,
-                cache_write_tokens,
-            },
-            output_tokens,
-            total_tokens: input_tokens.saturating_add(output_tokens),
-        },
-        model,
-        stop_reason,
-    )
+struct ParsedUsage {
+    usage: ModelCallUsage,
+    model: Option<String>,
+    stop_reason: Option<String>,
 }
 
-/// Extract text content from the ModelOut response for assistant.message events.
+fn parse_usage(response: &RawValue) -> ParsedUsage {
+    let parsed: Result<Json, _> = serde_json::from_str(response.get());
+    let obj = match &parsed {
+        Ok(Json::Object(obj)) => obj,
+        _ => {
+            return ParsedUsage {
+                usage: ModelCallUsage {
+                    input_tokens: 0,
+                    input_tokens_details: InputTokensDetails {
+                        cached_tokens: 0,
+                        cache_write_tokens: 0,
+                    },
+                    output_tokens: 0,
+                    total_tokens: 0,
+                },
+                model: None,
+                stop_reason: None,
+            };
+        }
+    };
+
+    // Claude: { usage: { input_tokens, output_tokens, cache_read_input_tokens, ... }, model, stop_reason }
+    // Codex/OpenAI Responses: the fact carries no top-level usage; check if the
+    // event-level shape carried usage inline (input_tokens in an inner object).
+    if let Some(usage) = obj.get("usage") {
+        let input = usage
+            .get("input_tokens")
+            .and_then(Json::as_u64)
+            .unwrap_or(0);
+        let output = usage
+            .get("output_tokens")
+            .and_then(Json::as_u64)
+            .unwrap_or(0);
+        let cached = usage
+            .get("cache_read_input_tokens")
+            .or_else(|| {
+                usage
+                    .get("input_tokens_details")
+                    .and_then(|d| d.get("cached_tokens"))
+            })
+            .and_then(Json::as_u64)
+            .unwrap_or(0);
+        let cache_write = usage
+            .get("cache_creation_input_tokens")
+            .or_else(|| {
+                usage
+                    .get("input_tokens_details")
+                    .and_then(|d| d.get("cache_write_tokens"))
+            })
+            .and_then(Json::as_u64)
+            .unwrap_or(0);
+        let total_input = input.saturating_add(cached).saturating_add(cache_write);
+        let model = obj
+            .get("model")
+            .and_then(Json::as_str)
+            .map(str::to_owned);
+        let stop = obj
+            .get("stop_reason")
+            .or_else(|| obj.get("status"))
+            .and_then(Json::as_str)
+            .map(str::to_owned);
+        return ParsedUsage {
+            usage: ModelCallUsage {
+                input_tokens: total_input,
+                input_tokens_details: InputTokensDetails {
+                    cached_tokens: cached,
+                    cache_write_tokens: cache_write,
+                },
+                output_tokens: output,
+                total_tokens: total_input.saturating_add(output),
+            },
+            model,
+            stop_reason: stop,
+        };
+    }
+
+    // Antigravity/Gemini: { counters: { usage: { input, cached, output, reasoning, total } } }
+    if let Some(counters) = obj.get("counters") {
+        let usage = counters.get("usage");
+        let input = usage
+            .and_then(|u| u.get("input"))
+            .and_then(Json::as_u64)
+            .unwrap_or(0);
+        let cached = usage
+            .and_then(|u| u.get("cached"))
+            .and_then(Json::as_u64)
+            .unwrap_or(0);
+        let output = usage
+            .and_then(|u| u.get("output"))
+            .and_then(Json::as_u64)
+            .unwrap_or(0);
+        let reasoning = usage
+            .and_then(|u| u.get("reasoning"))
+            .and_then(Json::as_u64)
+            .unwrap_or(0);
+        let total_output = output.saturating_add(reasoning);
+        return ParsedUsage {
+            usage: ModelCallUsage {
+                input_tokens: input,
+                input_tokens_details: InputTokensDetails {
+                    cached_tokens: cached,
+                    cache_write_tokens: 0,
+                },
+                output_tokens: total_output,
+                total_tokens: input.saturating_add(total_output),
+            },
+            model: None,
+            stop_reason: None,
+        };
+    }
+
+    ParsedUsage {
+        usage: ModelCallUsage {
+            input_tokens: 0,
+            input_tokens_details: InputTokensDetails {
+                cached_tokens: 0,
+                cache_write_tokens: 0,
+            },
+            output_tokens: 0,
+            total_tokens: 0,
+        },
+        model: obj.get("model").and_then(Json::as_str).map(str::to_owned),
+        stop_reason: obj.get("status").and_then(Json::as_str).map(str::to_owned),
+    }
+}
+
 fn extract_text(response: &RawValue) -> Option<String> {
     let parsed: Json = serde_json::from_str(response.get()).ok()?;
-    let content = parsed.get("content")?.as_array()?;
-    let mut text = String::new();
-    for block in content {
-        if block.get("type").and_then(Json::as_str) == Some("text") {
-            if let Some(t) = block.get("text").and_then(Json::as_str) {
+
+    // Claude: { content: [{ type: "text", text: "..." }, ...] }
+    if let Some(content) = parsed.get("content").and_then(Json::as_array) {
+        let mut text = String::new();
+        for block in content {
+            if block.get("type").and_then(Json::as_str) == Some("text") {
+                if let Some(t) = block.get("text").and_then(Json::as_str) {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(t);
+                }
+            }
+        }
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+
+    // Codex/OpenAI Responses: { output: [{ type: "message", content: [{ type: "output_text", text }] }] }
+    if let Some(output) = parsed.get("output").and_then(Json::as_array) {
+        let mut text = String::new();
+        for item in output {
+            let kind = item.get("type").and_then(Json::as_str);
+            if kind == Some("message") {
+                if let Some(content) = item.get("content").and_then(Json::as_array) {
+                    for block in content {
+                        if block.get("type").and_then(Json::as_str) == Some("output_text") {
+                            if let Some(t) = block.get("text").and_then(Json::as_str) {
+                                if !text.is_empty() {
+                                    text.push('\n');
+                                }
+                                text.push_str(t);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+
+    // Antigravity/Gemini: { parts: [{ text: "..." }, ...] }
+    if let Some(parts) = parsed.get("parts").and_then(Json::as_array) {
+        let mut text = String::new();
+        for part in parts {
+            if let Some(t) = part.get("text").and_then(Json::as_str) {
                 if !text.is_empty() {
                     text.push('\n');
                 }
                 text.push_str(t);
             }
         }
+        if !text.is_empty() {
+            return Some(text);
+        }
     }
-    if text.is_empty() { None } else { Some(text) }
+
+    None
 }
 
-/// Derive one or more events from a gate fact. Returns a Vec because ModelOut
-/// produces both model.call.completed and assistant.message.
-fn derive_events(
-    seq: u64,
-    fact: &StoredFact,
-    model_call_index: &mut u64,
-) -> Vec<Result<LoggedEvent, StoreError>> {
+fn derive_events(seq: u64, fact: &StoredFact) -> Vec<Result<LoggedEvent, StoreError>> {
     let at = now();
+    let base = seq.saturating_mul(SUB);
     match fact {
         Fact::Input(Input {
             turn,
@@ -798,6 +925,9 @@ fn derive_events(
             ..
         }) => {
             let event_seq = first.unwrap_or(seq);
+            let cursor0 = event_seq.saturating_mul(SUB);
+            let cursor1 = cursor0.saturating_add(1);
+            let mut events = Vec::with_capacity(2);
             let body = event_body(
                 "input.accepted",
                 &InputAcceptedPayload {
@@ -805,7 +935,13 @@ fn derive_events(
                     request_id: turn,
                 },
             );
-            vec![body.map(|body| logged(event_seq, Some(turn), at, body))]
+            events.push(body.map(|body| logged(cursor0, Some(turn), at, body)));
+            let started_body = event_body(
+                "run.started",
+                &RunStartedPayload { request_id: turn },
+            );
+            events.push(started_body.map(|body| logged(cursor1, Some(turn), at, body)));
+            events
         }
         Fact::ModelOut(ModelOut {
             turn, response, ..
@@ -814,28 +950,27 @@ fn derive_events(
                 Value::Inline(v) => v,
                 _ => return Vec::new(),
             };
-            *model_call_index += 1;
-            let (usage, model, stop_reason) = parse_usage(response_json);
+            let parsed = parse_usage(response_json);
             let mut events = Vec::new();
 
-            // model.call.completed with proper usage nesting
             let payload = ModelCallPayload {
-                call_index: Some(*model_call_index),
-                model: model.as_deref(),
-                status: stop_reason.as_deref(),
-                usage,
+                call_index: Some(seq),
+                model: parsed.model.as_deref(),
+                status: parsed.stop_reason.as_deref(),
+                usage: parsed.usage,
             };
             let body = event_body("model.call.completed", &payload);
-            events.push(body.map(|body| logged(seq, Some(turn), at, body)));
+            events.push(body.map(|body| logged(base, Some(turn), at, body)));
 
-            // assistant.message from content text blocks
             if let Some(text) = extract_text(response_json) {
                 let msg_payload = AssistantMessagePayload {
                     text: &text,
-                    model_call_index: *model_call_index,
+                    model_call_index: seq,
                 };
                 let msg_body = event_body("assistant.message", &msg_payload);
-                events.push(msg_body.map(|body| logged(seq, Some(turn), at, body)));
+                events.push(
+                    msg_body.map(|body| logged(base.saturating_add(1), Some(turn), at, body)),
+                );
             }
 
             events
@@ -861,7 +996,7 @@ fn derive_events(
                     arguments: input,
                 },
             );
-            vec![body.map(|body| logged(seq, turn.as_deref(), at, body))]
+            vec![body.map(|body| logged(base, turn.as_deref(), at, body))]
         }
         Fact::EffectResult(FactEffectResult { call_id, output }) => {
             let output_value = match output {
@@ -875,7 +1010,7 @@ fn derive_events(
                     result: output_value,
                 },
             );
-            vec![body.map(|body| logged(seq, None, at, body))]
+            vec![body.map(|body| logged(base, None, at, body))]
         }
         Fact::Marker(Marker::Status {
             turn,
@@ -886,7 +1021,7 @@ fn derive_events(
                 FactOutcome::Failed => "failed",
                 FactOutcome::Cancelled => "cancelled",
             };
-            let event_seq = *last;
+            let event_cursor = last.saturating_mul(SUB);
             let body = event_body(
                 "run.completed",
                 &RunCompletedPayload {
@@ -894,7 +1029,7 @@ fn derive_events(
                     status: status_str,
                 },
             );
-            vec![body.map(|body| logged(event_seq, Some(turn), at, body))]
+            vec![body.map(|body| logged(event_cursor, Some(turn), at, body))]
         }
         _ => Vec::new(),
     }
@@ -947,9 +1082,8 @@ impl GateLog {
                 let mut events = Vec::new();
                 let mut bytes = 0usize;
                 let mut has_more = false;
-                let mut model_call_index = 0u64;
                 for (seq, fact) in iter {
-                    let derived = derive_events(seq, fact, &mut model_call_index);
+                    let derived = derive_events(seq, fact);
                     if derived.is_empty() {
                         continue;
                     }
