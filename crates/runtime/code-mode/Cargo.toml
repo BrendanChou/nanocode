@@ -34,10 +34,11 @@ nanocode-trace.workspace = true
 nanocode-code-mode-engine.workspace = true
 
 [target.'cfg(target_family = "wasm")'.dependencies]
-nanocode-code-mode-engine = { workspace = true, optional = true }
+nanocode-code-mode-engine = { path = "../code-mode-engine", version = "0.7.0", default-features = false, optional = true }
 
 [features]
 local-cells = ["dep:nanocode-code-mode-engine"]
+local-cells-builtins = ["local-cells", "nanocode-code-mode-engine/builtins"]
 
 [lints]
 workspace = true

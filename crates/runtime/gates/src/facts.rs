@@ -151,6 +151,12 @@ enum Retained {
     Compacted,
 }
 
+#[derive(Clone, Copy)]
+struct Released {
+    base: u64,
+    entries: usize,
+}
+
 #[derive(Default)]
 pub(crate) struct FactSeq {
     last: u64,
@@ -163,6 +169,7 @@ pub(crate) struct FactSeq {
     buffered: Vec<Appended>,
     readers: Vec<Weak<AtomicU64>>,
     trimmed: Option<u64>,
+    released: Option<Released>,
     kept: Option<Snapshot>,
 }
 
@@ -177,6 +184,7 @@ impl FactSeq {
         self.blobs.retain(|digest, _| named.contains(digest));
         self.floor = through;
         self.retained = Retained::Compacted;
+        self.released = None;
     }
 
     fn read_by(&mut self, reader: &Frontier) {
@@ -187,6 +195,16 @@ impl FactSeq {
         if !known {
             self.readers.push(Arc::downgrade(reader));
         }
+    }
+
+    fn all_caught_up(&mut self, seq: u64) -> bool {
+        self.readers.retain(|reader| reader.strong_count() > 0);
+        self.readers
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|reader| reader.load(Ordering::Acquire))
+            .filter(|at| *at != UNREAD)
+            .all(|at| at >= seq)
     }
 
     fn trim(&mut self) {
@@ -201,10 +219,11 @@ impl FactSeq {
         else {
             return;
         };
+        let released = self.released.take_if(|_| through >= self.floor).is_some();
         let held = self.prefix.len() + self.tail.len();
         self.prefix.retain(|(seq, _)| *seq > through);
         self.tail.retain(|(seq, _)| *seq > through);
-        if self.prefix.len() + self.tail.len() == held {
+        if !released && self.prefix.len() + self.tail.len() == held {
             return;
         }
         self.trimmed = Some(self.trimmed.map_or(through, |trimmed| trimmed.max(through)));
@@ -643,6 +662,7 @@ impl GateSession {
         self.log.blobs.clear();
         self.log.retained = Retained::Held;
         self.log.trimmed = None;
+        self.log.released = None;
         Ok(())
     }
 
@@ -801,25 +821,65 @@ impl GateSession {
         if !matches!(self.log.retained, Retained::Held) || self.log.trimmed.is_some() {
             self.reopened(extract, tools, keys).await?;
         }
-        let facts = self
-            .log
-            .prefix
-            .iter()
-            .chain(&self.log.tail)
-            .cloned()
-            .collect();
-        let replay = Replay {
-            snapshot: None,
-            facts,
-            blobs: self
+        self.log.read_by(reader);
+        reader.store(self.log.last, Ordering::Release);
+        let (facts, blobs) = if let Some(released) = self.log.released {
+            let mut facts: Vec<(u64, StoredFact)> = (released.base + 1..)
+                .zip(
+                    self.rebuild_prefix(released.base, released.entries, extract, tools)
+                        .await?
+                        .into_iter()
+                        .map(inlined),
+                )
+                .collect();
+            facts.extend(self.log.tail.iter().cloned());
+            let blobs = self
                 .log
                 .blobs
                 .iter()
                 .map(|(digest, json)| (*digest, (**json).to_owned()))
-                .collect(),
+                .collect();
+            (facts, blobs)
+        } else {
+            let settled = self.log.all_caught_up(self.log.last)
+                && self.log.tail.is_empty()
+                && self.log.buffered.is_empty()
+                && self.facts.between_turns()
+                && self.writer().is_ok_and(|w| w.pending().is_empty())
+                && self.unresolved().is_ok_and(|u| u.is_empty())
+                && !self.log.prefix.is_empty();
+            if settled {
+                let base = self.log.prefix[0].0 - 1;
+                let entries = self.writer()?.live().entries().len();
+                let facts = std::mem::take(&mut self.log.prefix);
+                let blobs = std::mem::take(&mut self.log.blobs)
+                    .into_iter()
+                    .map(|(digest, json)| (digest, (*json).to_owned()))
+                    .collect();
+                self.log.released = Some(Released { base, entries });
+                (facts, blobs)
+            } else {
+                let facts = self
+                    .log
+                    .prefix
+                    .iter()
+                    .chain(&self.log.tail)
+                    .cloned()
+                    .collect();
+                let blobs = self
+                    .log
+                    .blobs
+                    .iter()
+                    .map(|(digest, json)| (*digest, (**json).to_owned()))
+                    .collect();
+                (facts, blobs)
+            }
         };
-        self.log.read_by(reader);
-        reader.store(self.log.last, Ordering::Release);
+        let replay = Replay {
+            snapshot: None,
+            facts,
+            blobs,
+        };
         Ok((replay, self.log.last))
     }
 
@@ -853,10 +913,16 @@ impl GateSession {
                 .map_or(self.log.last, |kept| kept.fold.seq);
             return Ok((visited, last));
         }
-        if turns
-            && let Retained::Kept { entries } = self.log.retained
-            && self.log.trimmed.is_none()
-        {
+        let turn_entries = if turns && self.log.trimmed.is_none() {
+            match self.log.retained {
+                Retained::Kept { entries } => Some(entries),
+                Retained::Held => self.log.released.map(|released| released.entries),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(entries) = turn_entries {
             let kept: Vec<StoredFact> = self
                 .turn_facts(entries, extract)
                 .await?
@@ -873,6 +939,21 @@ impl GateSession {
         }
         if !matches!(self.log.retained, Retained::Held) || self.log.trimmed.is_some() {
             self.reopened(extract, tools, keys).await?;
+        }
+        if let Some(released) = self.log.released {
+            let rebuilt: Vec<StoredFact> = self
+                .rebuild_prefix(released.base, released.entries, extract, tools)
+                .await?
+                .into_iter()
+                .map(inlined)
+                .collect();
+            let visited = visit(
+                &mut rebuilt
+                    .iter()
+                    .chain(self.log.tail.iter().map(|(_, fact)| fact))
+                    .filter(|fact| !turns || names_turn(fact)),
+            );
+            return Ok((visited, self.log.last));
         }
         let visited = visit(
             &mut self
@@ -896,6 +977,23 @@ impl GateSession {
     ) -> Result<(R, u64), GatesError> {
         if !matches!(self.log.retained, Retained::Held) || self.log.trimmed.is_some() {
             self.reopened(extract, tools, keys).await?;
+        }
+        if let Some(released) = self.log.released {
+            let rebuilt: Vec<(u64, StoredFact)> = (released.base + 1..)
+                .zip(
+                    self.rebuild_prefix(released.base, released.entries, extract, tools)
+                        .await?
+                        .into_iter()
+                        .map(inlined),
+                )
+                .collect();
+            let visited = visit(
+                &mut rebuilt
+                    .iter()
+                    .chain(&self.log.tail)
+                    .map(|(seq, fact)| (*seq, fact)),
+            );
+            return Ok((visited, self.log.last));
         }
         let visited = visit(
             &mut self

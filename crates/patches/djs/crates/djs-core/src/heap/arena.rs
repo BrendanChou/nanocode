@@ -68,8 +68,6 @@ struct Tracked {
     kept: u64,
 }
 
-
-
 /// The card table (D3200): a byte per 512-byte card of the old region `[0, end)`, set by
 /// every write below `end` through the arena's write methods or [`Arena::wrote`], so a
 /// minor collection traces only the dirty cards instead of the whole old region. `end` 0:
@@ -309,7 +307,9 @@ impl Arena {
         c.end = 0;
         c.dirty.clear();
         if c.dirty.try_reserve_exact(n).is_ok()
-            && c.starts.try_reserve_exact(n.saturating_sub(c.starts.len())).is_ok()
+            && c.starts
+                .try_reserve_exact(n.saturating_sub(c.starts.len()))
+                .is_ok()
         {
             c.dirty.resize(n, 0);
             c.starts.resize(n, 0);
@@ -578,22 +578,12 @@ impl Arena {
             };
             want = want.max(end);
             let want = want.min(self.limit as usize);
-            #[cfg(target_arch = "wasm32")]
-            self.make_room_after(want - cap);
             // Below the cap, so the host's refusal is not the program's (D1690).
             self.bytes
                 .try_reserve_exact(want - self.bytes.len())
                 .map_err(|_| HeapError::HostOutOfMemory)?;
         }
         Ok(())
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn make_room_after(&self, more: usize) {
-        let cap = self.bytes.capacity();
-        if cap > 0 {
-            hold_until_past(more, self.bytes.as_ptr() as usize + cap);
-        }
     }
 
     // Field accesses are checked against the Vec (the zeroed frontier), not `len`: one
@@ -816,16 +806,6 @@ impl Arena {
 fn zero_to(bytes: &mut Vec<u8>, len: usize) {
     if len > bytes.len() {
         bytes.resize(len, 0);
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-fn hold_until_past(more: usize, end: usize) {
-    let mut probe = Vec::<u8>::new();
-    if probe.try_reserve_exact(more).is_ok()
-        && (core::hint::black_box(probe.as_ptr()) as usize) < end
-    {
-        hold_until_past(more, end);
     }
 }
 

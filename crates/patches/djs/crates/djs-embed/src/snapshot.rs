@@ -223,9 +223,22 @@ impl Builder {
 
     /// Runs the setup and takes the snapshot. Setup sources must not call host functions:
     /// the snapshot has no host to answer them ([`Error::Usage`]).
+    #[cfg(feature = "raw-base")]
     pub fn build(self) -> Result<Snapshot, Error> {
         let opts = vm_options(self.memory, self.frozen_builtins);
-        let mut vm = guard_vm(|| djs_prelude::new_vm(opts))?.map_err(|_| Error::OutOfMemory)?;
+        let vm = guard_vm(|| djs_prelude::new_vm(opts))?.map_err(|_| Error::OutOfMemory)?;
+        self.finish(vm)
+    }
+
+    /// Runs the setup starting from this build's base image owned by the caller.
+    pub fn build_with_base(self, base: Vec<u8>) -> Result<Snapshot, Error> {
+        let opts = vm_options(self.memory, self.frozen_builtins);
+        let vm = guard_vm(|| djs_prelude::new_vm_owned(base, opts, 0))?
+            .map_err(|_| Error::OutOfMemory)?;
+        self.finish(vm)
+    }
+
+    fn finish(self, mut vm: Vm) -> Result<Snapshot, Error> {
         let image = guard_vm(|| self.setup(&mut vm))??;
         Ok(Snapshot(Arc::new(Inner {
             image: Image::Held(Cow::Owned(image)),
@@ -424,11 +437,12 @@ impl Builder {
         // Everything the setup left is old from now on: collections during calls leave it
         // alone.
         vm.seal().map_err(oom)?;
-        if cfg!(target_arch = "wasm32") {
-            return Ok(vm.image().to_vec());
-        }
         vm.image();
-        Ok(vm.take_heap())
+        let mut heap = vm.take_heap();
+        if cfg!(target_arch = "wasm32") {
+            heap.shrink_to_fit();
+        }
+        Ok(heap)
     }
 }
 
@@ -652,8 +666,16 @@ impl Snapshot {
     /// the fingerprint and drops it. For a host that keeps the bytes outside this heap (a
     /// WebAssembly host's JavaScript), so that the heap does not hold a second copy of the
     /// image beside every instance's own.
-    pub fn from_store(builder: Builder, mut bytes: Vec<u8>, load: StoreLoad) -> Result<Snapshot, Error> {
+    pub fn from_store(
+        mut builder: Builder,
+        mut bytes: Vec<u8>,
+        load: StoreLoad,
+    ) -> Result<Snapshot, Error> {
         let (setup, stored, image) = framed(&builder, &bytes)?;
+        builder.sources.clear();
+        builder.sources.shrink_to_fit();
+        builder.globals.clear();
+        builder.globals.shrink_to_fit();
         let fingerprint = crate::park::image_fingerprint(image);
         if stored != fingerprint {
             return Err(not_this_setup("the image is damaged"));
@@ -667,7 +689,11 @@ impl Snapshot {
             e => Error::Usage(format!("cannot load the snapshot: {e:?}")),
         })?;
         Ok(Snapshot(Arc::new(Inner {
-            image: Image::Stored { len, fingerprint, load },
+            image: Image::Stored {
+                len,
+                fingerprint,
+                load,
+            },
             setup,
             fingerprint: fingerprint.into(),
             frozen_builtins: builder.frozen_builtins,
@@ -685,7 +711,11 @@ impl Snapshot {
         let len = self.image_len();
         let fingerprint = self.fingerprint();
         Snapshot(Arc::new(Inner {
-            image: Image::Stored { len, fingerprint, load },
+            image: Image::Stored {
+                len,
+                fingerprint,
+                load,
+            },
             setup: self.0.setup,
             fingerprint: fingerprint.into(),
             frozen_builtins: self.0.frozen_builtins,
@@ -737,11 +767,12 @@ impl Snapshot {
         let image = instance.guard(|vm| -> Result<Vec<u8>, Error> {
             vm.move_interp_to_end().map_err(|_| Error::OutOfMemory)?;
             vm.seal().map_err(|_| Error::OutOfMemory)?;
-            if cfg!(target_arch = "wasm32") {
-                return Ok(vm.image().to_vec());
-            }
             vm.image();
-            Ok(vm.take_heap())
+            let mut heap = vm.take_heap();
+            if cfg!(target_arch = "wasm32") {
+                heap.shrink_to_fit();
+            }
+            Ok(heap)
         })??;
         let mut setup = SetupHash(self.0.setup);
         setup.bytes(key);
@@ -769,6 +800,10 @@ impl Snapshot {
         }
     }
 
+    pub fn is_stored(&self) -> bool {
+        matches!(self.0.image, Image::Stored { .. })
+    }
+
     /// The host functions, as declared.
     pub fn host_fns(&self) -> &[HostFn] {
         &self.0.host_fns
@@ -793,8 +828,13 @@ impl Snapshot {
     pub(crate) fn image(&self) -> Result<Loaded<'_>, Error> {
         match &self.0.image {
             Image::Held(image) => Ok(Loaded::Held(image)),
-            Image::Stored { len, fingerprint, load } => {
-                let bytes = load().ok_or_else(|| Error::Usage("the stored snapshot is gone".into()))?;
+            Image::Stored {
+                len,
+                fingerprint,
+                load,
+            } => {
+                let bytes =
+                    load().ok_or_else(|| Error::Usage("the stored snapshot is gone".into()))?;
                 let image = bytes
                     .get(..MAGIC.len())
                     .filter(|magic| *magic == MAGIC)
@@ -826,14 +866,29 @@ impl Snapshot {
     /// allocator moves a block that grows (a copy of the whole arena), so there the
     /// buffer has [`IMAGE_ROOM`] more than the image.
     pub(crate) fn image_buffer(&self, memory: usize) -> Result<Vec<u8>, Error> {
-        let image = self.image()?;
         let room = if cfg!(target_arch = "wasm32") {
-            0
+            256 << 10
         } else {
             IMAGE_ROOM
         };
-        let mut v = Vec::with_capacity(Heap::image_capacity(image.len() + room, memory));
-        v.extend_from_slice(&image);
-        Ok(v)
+        match self.image()? {
+            Loaded::Framed(mut bytes) => {
+                let len = bytes.len() - IMAGE_AT;
+                bytes.copy_within(IMAGE_AT.., 0);
+                bytes.truncate(len);
+                let cap = Heap::image_capacity(len + room, memory);
+                if cap > bytes.capacity() {
+                    bytes
+                        .try_reserve_exact(cap - bytes.len())
+                        .map_err(|_| Error::OutOfMemory)?;
+                }
+                Ok(bytes)
+            }
+            Loaded::Held(image) => {
+                let mut v = Vec::with_capacity(Heap::image_capacity(image.len() + room, memory));
+                v.extend_from_slice(image);
+                Ok(v)
+            }
+        }
     }
 }

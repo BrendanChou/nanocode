@@ -393,9 +393,33 @@ impl GateSession {
     ) -> Result<Vec<OwnedFact<Box<RawValue>>>, GatesError> {
         self.reconcile(extract, tools, keys).await?;
         let writer = self.writer()?;
+        let count = writer.live().entries().len() + writer.pending().len();
+        let (facts, state) = self.rebuild_entries(base, count, extract, tools).await?;
+        self.facts = state;
+        Ok(facts)
+    }
+
+    pub(crate) async fn rebuild_prefix(
+        &mut self,
+        base: u64,
+        entries: usize,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+    ) -> Result<Vec<OwnedFact<Box<RawValue>>>, GatesError> {
+        let (facts, _) = self.rebuild_entries(base, entries, extract, tools).await?;
+        Ok(facts)
+    }
+
+    async fn rebuild_entries(
+        &mut self,
+        base: u64,
+        count: usize,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+    ) -> Result<(Vec<OwnedFact<Box<RawValue>>>, FactState), GatesError> {
+        let writer = self.writer()?;
         let gated = gated(writer.live());
         let held = writer.live().entries().len();
-        let count = held + writer.pending().len();
         let last_close = (0..count).rev().find(|&index| {
             let entry = match writer.live().entries().get(index) {
                 Some(live) => &live.entry,
@@ -562,8 +586,7 @@ impl GateSession {
         if let Some(summary) = summarized.take() {
             summarize(&mut facts, &state.turn, summary);
         }
-        self.facts = state;
-        Ok(facts)
+        Ok((facts, state))
     }
 }
 

@@ -352,7 +352,7 @@ impl Kept {
         }
     }
 
-    fn restored(&self) -> Option<(RestoredMessage, Option<u32>, Option<Arc<str>>)> {
+    fn restored(&self, pack: bool) -> Option<(RestoredMessage, Option<u32>, Option<Arc<str>>)> {
         match self {
             Self::Message(message, memo) => {
                 Some((RestoredMessage::Typed(message.clone()), memo.words, None))
@@ -363,6 +363,16 @@ impl Kept {
                         json: Arc::clone(&raw.json),
                         index: Arc::clone(index),
                     },
+                    None if pack => {
+                        let parsed = raw.message();
+                        match crate::agent::packed_index(&raw.json, &parsed) {
+                            Some(index) => RestoredMessage::Packed {
+                                json: Arc::clone(&raw.json),
+                                index: index.into(),
+                            },
+                            None => RestoredMessage::Typed(parsed.into_owned()),
+                        }
+                    }
                     None => RestoredMessage::Typed(
                         raw.typed.get().cloned().unwrap_or_else(|| raw.parsed()),
                     ),
@@ -1109,6 +1119,14 @@ impl ClaudeFold {
     }
 
     pub(crate) fn restored(&self) -> Restored {
+        self.restored_with(false)
+    }
+
+    pub(crate) fn restored_packed(&self) -> Restored {
+        self.restored_with(true)
+    }
+
+    fn restored_with(&self, pack: bool) -> Restored {
         assert!(!self.indexed, "a facts-only Claude fold keeps its messages");
         let round = match &self.phase {
             Phase::Tools { calls, .. } => calls
@@ -1122,7 +1140,7 @@ impl ClaudeFold {
         let messages = self
             .messages
             .iter()
-            .filter_map(Kept::restored)
+            .filter_map(|kept| kept.restored(pack))
             .map(|(message, word, record)| {
                 words.push(word);
                 records.push(record);
