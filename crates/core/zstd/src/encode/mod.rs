@@ -138,7 +138,7 @@ const FRAME_HEADER_MAX: usize = 4 + 1 + 1 + 8;
 
 const STREAMED_SIZE_AT: usize = 4 + 1 + 1;
 
-const DRAIN_BYTES: usize = 1 << 20;
+const DRAIN_BYTES: usize = 1 << 18;
 
 pub struct StreamingEncoder {
     level: i32,
