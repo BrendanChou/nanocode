@@ -3,7 +3,7 @@ use std::sync::Arc;
 use nanocode_durability_core::{
     FoldError, PackRead, PackSource, Packed, SectionSource, Snapshot, Split, StoreError, Values,
 };
-use nanocode_gatelog::sections::{self, Assembled, Assembler, Section, Sections};
+use nanocode_gatelog::sections::{self, Assembled, Assembler, Chunks, Section, Sections};
 use nanocode_gatelog::{
     Codec, GateStore, Hash, Head as GateHead, LiveContext, LiveSections, Session, SnapshotReader,
     SnapshotWriter, Tip, WireError, seal_snapshot_with,
@@ -18,6 +18,20 @@ const LENGTH_BYTES: usize = std::mem::size_of::<u64>();
 const JSON_STATE: u8 = 0;
 
 const PACKED_STATE: u8 = 1;
+
+pub(crate) enum Sealed {
+    Body(Vec<u8>),
+    Chunked(sections::Sealed),
+}
+
+impl Sealed {
+    pub(crate) const fn len(&self) -> u64 {
+        match self {
+            Self::Body(body) => body.len() as u64,
+            Self::Chunked(sealed) => sealed.len,
+        }
+    }
+}
 
 pub(crate) async fn read_snapshot(
     store: &dyn GateStore,
@@ -92,7 +106,8 @@ impl Kept {
         session_key: u64,
         codec: Codec,
         live: &LiveContext,
-    ) -> Result<Option<Vec<u8>>, String> {
+        chunks: &Chunks,
+    ) -> Result<Option<Sealed>, String> {
         assert!(last > 0, "a live checkpoint covers at least one gate");
         let head = Head {
             last,
@@ -120,7 +135,7 @@ impl Kept {
                 &state,
                 Some(parts),
                 Vec::new(),
-                live,
+                (live, chunks),
             )
             .map(Some);
         }
@@ -134,7 +149,7 @@ impl Kept {
             live.kept_each(|bytes| writer.write(bytes))?;
             Ok::<(), Sealing>(())
         })
-        .map(Some)
+        .map(|body| Some(Sealed::Body(body)))
         .map_err(String::from)
     }
 
@@ -143,7 +158,8 @@ impl Kept {
         session_key: u64,
         codec: Codec,
         live: &LiveContext,
-    ) -> Result<Vec<u8>, String> {
+        chunks: &Chunks,
+    ) -> Result<Sealed, String> {
         let head = Head {
             last: self.last,
             root: self.root,
@@ -185,7 +201,7 @@ impl Kept {
                 &state,
                 live.sections(),
                 sections,
-                live,
+                (live, chunks),
             );
         }
         let fits = live.kept_fits();
@@ -223,6 +239,7 @@ impl Kept {
             }
             Ok::<(), Sealing>(())
         })
+        .map(Sealed::Body)
         .map_err(String::from)
     }
 
@@ -391,6 +408,10 @@ fn sectioned_written() -> bool {
     nanocode_gatelog::formats::snapshot_writable() >= nanocode_gatelog::formats::SECTIONED_SNAPSHOT
 }
 
+fn chunked_written() -> bool {
+    nanocode_gatelog::formats::snapshot_writable() >= nanocode_gatelog::formats::CHUNKED_SNAPSHOT
+}
+
 enum State {
     Json(Vec<u8>),
     Packed(Vec<u8>),
@@ -403,9 +424,11 @@ fn seal_sectioned(
     state: &State,
     live: Option<LiveSections>,
     fold: Vec<(u8, Arc<dyn SectionSource>)>,
-    context: &LiveContext,
-) -> Result<Vec<u8>, String> {
+    (context, chunks): (&LiveContext, &Chunks),
+) -> Result<Sealed, String> {
     let live = live.unwrap_or_default();
+    let chunked = chunked_written();
+    let cold_regions = live.cold_regions();
     let pack = |kind: u8, plain: Vec<u8>| {
         if context.stays_raw(kind, plain.len()) {
             return Ok(Section::raw(kind, plain));
@@ -423,18 +446,23 @@ fn seal_sectioned(
         write_part(writer, &live.state)
     })
     .map_err(|error: WireError| error.to_string())?;
-    let mut all = vec![
-        first,
-        pack(sections::GATELOG_COLD, live.cold)?,
-        pack(sections::GATELOG_INDEX, live.index)?,
-    ];
+    let cold = if chunked {
+        Section::raw(sections::GATELOG_COLD, live.cold).regions(cold_regions)
+    } else {
+        pack(sections::GATELOG_COLD, live.cold)?
+    };
+    let mut all = vec![first, cold, pack(sections::GATELOG_INDEX, live.index)?];
     for (kind, source) in fold {
         if kind < sections::FOLD_COLD || all.iter().any(|section| section.kind == kind) {
             return Err(format!(
                 "a fold keeps section kind {kind}, which it can't own"
             ));
         }
+        let appended = source
+            .appended_from()
+            .and_then(|front| usize::try_from(front).ok());
         let mut section = if kind == sections::FOLD_COLD
+            && !chunked
             && !context.stays_raw(
                 kind,
                 usize::try_from(source.section_len()).unwrap_or(usize::MAX),
@@ -448,7 +476,12 @@ fn seal_sectioned(
                 .map_err(|error| error.to_string())?;
             pack(kind, plain)?
         } else {
-            Section::sourced(kind, source)
+            Section::sourced(kind, source).regions(
+                appended
+                    .filter(|_| chunked)
+                    .map(|start| vec![sections::Region { start, cut: None }])
+                    .unwrap_or_default(),
+            )
         };
         if !sections::REQUIRED.contains(&kind) {
             section.flags = sections::OPTIONAL;
@@ -467,7 +500,14 @@ fn seal_sectioned(
             (section.codec == sections::RAW).then(|| section.len()),
         );
     }
-    sections::seal_sections(session_key, all).map_err(|error| error.to_string())
+    if chunked {
+        return sections::seal_chunked(session_key, all, chunks)
+            .map(Sealed::Chunked)
+            .map_err(|error| error.to_string());
+    }
+    sections::seal_sections(session_key, all)
+        .map(Sealed::Body)
+        .map_err(|error| error.to_string())
 }
 
 fn read_sectioned_state(

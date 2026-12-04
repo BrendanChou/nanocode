@@ -771,6 +771,7 @@ default_table='
 1 write_set_twice pass --scenario write_set --twice
 1 write_set_do pass --scenario write_set --store do
 1 write_set_do_snapshot_v6 pass --scenario write_set --store do --snapshot-write 6
+1 write_set_do_snapshot_v8 pass --scenario write_set --store do --snapshot-write 8 --sections
 1 write_set_scale pass:8:1:30 --scenario write_set --scale 1600
 1 write_set_core pass --scenario write_set --subject core
 1 write_set_core_do pass --scenario write_set --subject core --store do
@@ -1155,6 +1156,8 @@ default_table='
 1 canary_backend_facts_snapshot_columns_unchecked canary:20 --scenario backend_facts --sections --snapshot-write 7 --mutation snapshot_columns_unchecked
 1 canary_backend_facts_snapshot_plain_unchecked canary:20 --scenario backend_facts --sections --snapshot-write 7 --mutation snapshot_plain_unchecked
 1 canary_backend_facts_snapshot_lifted_ids_unseen canary:20 --scenario backend_facts --sections --snapshot-write 7 --mutation snapshot_lifted_ids_unseen
+2 backend_facts_snapshot_v8 pass --scenario backend_facts --snapshot-write 8 --sections
+2 backend_facts_snapshot_v8_unread pass --scenario backend_facts --snapshot-write 8 --sections --snapshot-unread 8
 1 canary_backend_facts_result_without_intent canary:20 --scenario backend_facts --mutation result_without_intent
 1 canary_backend_facts_media_unrendered canary:20 --scenario backend_facts --mutation media_unrendered
 1 canary_backend_facts_undecided_notice canary:20 --scenario backend_facts --mutation undecided_notice
@@ -1195,6 +1198,9 @@ default_table='
 1 canary_backend_facts_history_mirror_stale canary:8 --scenario backend_facts --mutation history_mirror_stale
 1 canary_backend_facts_history_mirror_shared canary:8 --scenario backend_facts --mutation history_mirror_shared
 1 canary_backend_facts_wire_seed_unverified canary:8 --scenario backend_facts --mutation wire_seed_unverified
+1 canary_backend_facts_snapshot_chunk_unchecked canary:8 --scenario backend_facts --mutation snapshot_chunk_unchecked --snapshot-write 8 --sections
+1 canary_backend_facts_snapshot_chunk_generation canary:8 --scenario backend_facts --mutation snapshot_chunk_generation --snapshot-write 8 --sections
+1 canary_backend_facts_snapshot_chunk_missing canary:8 --scenario backend_facts --mutation snapshot_chunk_missing --snapshot-write 8 --sections
 1 canary_backend_facts_fold_indexed_mid_turn canary:64 --scenario backend_facts --mutation fold_indexed_mid_turn
 1 canary_backend_facts_snapshot_index_stale canary:20 --scenario backend_facts --mutation snapshot_index_stale
 1 canary_backend_facts_waypoint_skipped canary:20 --scenario backend_facts --mutation waypoint_skipped

@@ -352,19 +352,20 @@ impl GateSession {
         else {
             return Ok(false);
         };
-        let Some(body) = crate::kept::Kept::encode_live_only(
+        let Some(sealed) = crate::kept::Kept::encode_live_only(
             tip.head.last,
             tip.head.root,
             tip.check,
             self.session.key(),
             self.policy.codec,
             self.writer()?.live(),
+            &self.chunks,
         )
         .map_err(GatesError::Facts)?
         else {
             return Ok(false);
         };
-        if !self.put_body(&body).await? {
+        if !self.put_sealed(sealed).await? {
             return Ok(false);
         }
         self.checkpoint_seq = head.last;
@@ -388,27 +389,52 @@ impl GateSession {
     }
 
     #[must_use]
-    pub(crate) async fn put_body(&mut self, body: &[u8]) -> Result<bool, StoreError> {
-        if !self.chunks.holds() {
-            self.store.put_snapshot(&self.session, body).await?;
-            return Ok(true);
+    pub(crate) async fn put_sealed(
+        &mut self,
+        sealed: crate::kept::Sealed,
+    ) -> Result<bool, StoreError> {
+        match sealed {
+            crate::kept::Sealed::Body(body) if !self.chunks.holds() => {
+                self.store.put_snapshot(&self.session, &body).await?;
+                Ok(true)
+            }
+            crate::kept::Sealed::Body(body) => {
+                let written = self
+                    .store
+                    .put_snapshot_rows(
+                        &self.session,
+                        nanocode_gatelog::SnapshotRows {
+                            head: &body,
+                            rows: &[],
+                            dropped: &[],
+                            cleared: true,
+                        },
+                    )
+                    .await?;
+                if written {
+                    self.chunks = nanocode_gatelog::sections::Chunks::default();
+                }
+                Ok(written)
+            }
+            crate::kept::Sealed::Chunked(sealed) => {
+                let written = self
+                    .store
+                    .put_snapshot_rows(
+                        &self.session,
+                        nanocode_gatelog::SnapshotRows {
+                            head: &sealed.head,
+                            rows: &sealed.rows,
+                            dropped: &sealed.dropped,
+                            cleared: sealed.cleared,
+                        },
+                    )
+                    .await?;
+                if written {
+                    self.chunks = sealed.chunks;
+                }
+                Ok(written)
+            }
         }
-        let written = self
-            .store
-            .put_snapshot_rows(
-                &self.session,
-                nanocode_gatelog::SnapshotRows {
-                    head: body,
-                    rows: &[],
-                    dropped: &[],
-                    cleared: true,
-                },
-            )
-            .await?;
-        if written {
-            self.chunks = nanocode_gatelog::sections::Chunks::default();
-        }
-        Ok(written)
     }
 
     pub const fn store(&self) -> &Arc<dyn GateStore> {
@@ -862,15 +888,16 @@ impl GateSession {
                     && (due_gates || due_bytes)
                     && let Some(gate_check) = gate_check
                     && let Ok(writer) = self.writer()
-                    && let Ok(Some(body)) = crate::kept::Kept::encode_live_only(
+                    && let Ok(Some(sealed)) = crate::kept::Kept::encode_live_only(
                         head.last,
                         head.root,
                         gate_check,
                         self.session.key(),
                         self.policy.codec,
                         writer.live(),
+                        &self.chunks,
                     )
-                    && self.put_body(&body).await.unwrap_or(false)
+                    && self.put_sealed(sealed).await.unwrap_or(false)
                 {
                     self.checkpoint_seq = head.last;
                     self.checkpoint_bytes = 0;
