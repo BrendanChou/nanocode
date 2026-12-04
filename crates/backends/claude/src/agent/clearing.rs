@@ -53,16 +53,11 @@ pub(crate) fn text_result_tokens(text: &str) -> Option<u64> {
 }
 
 fn scan_results(messages: &[HistoryMessage]) -> Vec<(usize, usize, u64)> {
-    messages
-        .iter()
-        .enumerate()
-        .flat_map(|(message, entry)| {
-            entry
-                .result_tokens(result_tokens)
-                .iter()
-                .map(move |&(block, tokens)| (message, block, tokens))
-        })
-        .collect()
+    let mut out = Vec::new();
+    for (message, entry) in messages.iter().enumerate() {
+        entry.push_result_tokens(message, result_tokens, &mut out);
+    }
+    out
 }
 
 pub(super) fn clear_tool_results_cached(
@@ -74,28 +69,25 @@ pub(super) fn clear_tool_results_cached(
     let mut cached = cache
         .and_then(crate::WireCache::clearing)
         .unwrap_or_default();
+    cached.ensure_policy(policy, KEEP_TOOL_RESULTS, CLEAR_AT_LEAST_TOKENS);
     let known = cached.known_stamped(messages, Some(messages.wire_stamp()));
     cached.truncate(known);
+    let known = cached.len();
     let mut fresh = Vec::new();
     for (message, entry) in messages.iter().enumerate().skip(known) {
         fresh.clear();
-        fresh.extend(
-            entry
-                .result_tokens(result_tokens)
-                .iter()
-                .map(|&(block, tokens)| (message, block, tokens)),
-        );
+        entry.push_result_tokens(message, result_tokens, &mut fresh);
         cached.push(entry.wire_id(), &fresh);
     }
     debug_assert_eq!(
         cached.entries(),
-        scan_results(messages),
+        &scan_results(messages)[cached.pruned()..],
         "clearing cache diverged"
     );
     let (previous, cleared) =
         cached.cleared_through(policy, KEEP_TOOL_RESULTS, CLEAR_AT_LEAST_TOKENS);
+    let base = cached.pruned();
     let results = cached.entries();
-    assert_eq!(results.len(), cached.tokens().len());
     let mut at = if crate::sim::mutated(crate::sim::Mutation::WireStampStale) {
         cleared
     } else {
@@ -103,9 +95,34 @@ pub(super) fn clear_tool_results_cached(
     };
     let mut settled = at;
     let mut updated_ids: Vec<(usize, Option<u64>)> = Vec::new();
+    if at < base {
+        let pruned = cached.pruned_entries();
+        let mut p = at;
+        while p < base.min(cleared) {
+            let message = pruned[p].0;
+            let whole = pruned[p..]
+                .iter()
+                .take_while(|result| result.0 == message)
+                .count();
+            let end = p + whole.min(base.min(cleared) - p);
+            if end - p == whole {
+                if messages.clear_wire_at(message) {
+                    updated_ids.push((message, messages[message].wire_id()));
+                }
+                settled = end;
+            } else {
+                let slice: Vec<(usize, usize, u64)> =
+                    pruned[p..end].iter().map(|&(m, b)| (m, b, 0)).collect();
+                clear(&mut messages[message].make_mut().content, &slice);
+                updated_ids.push((message, messages[message].wire_id()));
+            }
+            p = end;
+        }
+        at = base.min(cleared);
+    }
     while at < cleared {
-        let message = results[at].0;
-        let whole = results[at..]
+        let message = results[at - base].0;
+        let whole = results[at - base..]
             .iter()
             .take_while(|result| result.0 == message)
             .count();
@@ -116,15 +133,18 @@ pub(super) fn clear_tool_results_cached(
             }
             settled = end;
         } else {
-            clear(&mut messages[message].make_mut().content, &results[at..end]);
+            clear(&mut messages[message].make_mut().content, &results[at - base..end - base]);
             updated_ids.push((message, messages[message].wire_id()));
         }
         at = end;
     }
     let floors = [
-        previous.map(|at| results[at].0),
-        results.get(cleared).map(|result| result.0),
+        previous.map(|at| results[at - base].0),
+        results.get(cleared - base).map(|result| result.0),
     ];
+    if let Some(prev) = previous {
+        cached.prune_before(prev.min(settled));
+    }
     for (message, id) in updated_ids {
         cached.set_id(message, id);
     }

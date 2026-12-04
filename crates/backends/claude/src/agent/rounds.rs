@@ -1851,7 +1851,7 @@ fn round_effort(state: &State, pending: &mut history::History, template: &Messag
     };
     let in_effect = state
         .output_config_in_effect(pending)
-        .or(template.output_config.as_ref())
+        .or_else(|| template.output_config.clone())
         .and_then(|config| config.effort);
     if in_effect != Some(wanted) {
         pending.push(Message::effort(wanted).into());

@@ -2905,7 +2905,7 @@ impl Paged for PagedGroup {
         let json = serde_json::to_string(&PagedRecord {
             entries: parts
                 .iter()
-                .map(|(at, results, cleared)| (*at, *results, &**cleared))
+                .map(|(at, results, cleared)| (*at, &**results, &**cleared))
                 .collect(),
         })?;
         let record = EncodedPayload::from_json(json.into());

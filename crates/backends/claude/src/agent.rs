@@ -911,6 +911,7 @@ pub struct ClaudeBuilder {
     message_threads: bool,
     omit_custom_model_thinking: bool,
     plan_request_bodies: bool,
+    wire_chunk_store: Option<Arc<dyn crate::WireChunkStore>>,
     refusal_continuations: u32,
     output_continuations: u32,
     omit_media_on_empty_cut: bool,
@@ -1028,6 +1029,7 @@ impl ClaudeBuilder {
             message_threads: false,
             omit_custom_model_thinking: false,
             plan_request_bodies: false,
+            wire_chunk_store: None,
             refusal_continuations: DEFAULT_REFUSAL_CONTINUATIONS,
             output_continuations: DEFAULT_OUTPUT_CONTINUATIONS,
             omit_media_on_empty_cut: false,
@@ -1412,6 +1414,12 @@ impl ClaudeBuilder {
     #[must_use]
     pub const fn plan_request_bodies(mut self, enabled: bool) -> Self {
         self.plan_request_bodies = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn wire_chunk_store(mut self, store: Arc<dyn crate::WireChunkStore>) -> Self {
+        self.wire_chunk_store = Some(store);
         self
     }
 
@@ -3369,8 +3377,9 @@ fn wire_messages(
 
 #[derive(Default)]
 struct WireTraits {
-    ids: Vec<u64>,
-    traits: Vec<u8>,
+    ids: Vec<usize>,
+    len: usize,
+    non_zero: Vec<(usize, u8)>,
     stamp: Option<crate::WireStamp>,
 }
 
@@ -3394,59 +3403,82 @@ impl WireTraits {
         traits
     }
 
-    fn read<'a>(&mut self, messages: impl Iterator<Item = &'a HistoryMessage> + Clone) -> &[u8] {
+    fn at(&self, index: usize) -> u8 {
+        self.non_zero
+            .binary_search_by_key(&index, |&(at, _)| at)
+            .map_or(0, |pos| self.non_zero[pos].1)
+    }
+
+    fn read<'a>(&mut self, messages: impl Iterator<Item = &'a HistoryMessage> + Clone) -> usize {
         self.stamp = None;
         let known = self
             .ids
             .iter()
             .zip(messages.clone())
-            .take_while(|(id, message)| **id == message.wire())
+            .take_while(|(id, message)| **id as u64 == message.wire())
             .count();
         self.ids.truncate(known);
-        self.traits.truncate(known);
-        for message in messages.skip(known) {
-            self.ids.push(message.wire());
-            self.traits.push(Self::of(message));
+        let keep = self.non_zero.partition_point(|&(at, _)| at < known);
+        self.non_zero.truncate(keep);
+        self.len = known;
+        for (offset, message) in messages.skip(known).enumerate() {
+            self.ids.push(message.wire() as usize);
+            let t = Self::of(message);
+            if t != 0 {
+                self.non_zero.push((known + offset, t));
+            }
+            self.len += 1;
         }
         assert_eq!(
             self.ids.len(),
-            self.traits.len(),
+            self.len,
             "each read message has its traits"
         );
-        &self.traits
+        self.len
     }
 
     fn read_stamped(
         &mut self,
         messages: &[HistoryMessage],
         stamp: Option<crate::WireStamp>,
-    ) -> &[u8] {
-        let known = if stamp.is_some() && self.stamp == stamp && self.ids.len() <= messages.len() {
-            self.ids.len()
+    ) -> usize {
+        let known = if stamp.is_some()
+            && self.stamp == stamp
+            && self.len <= messages.len()
+        {
+            self.len
+        } else if self.ids.is_empty() {
+            0
         } else {
             self.ids
                 .iter()
                 .zip(messages)
-                .take_while(|(id, message)| **id == message.wire())
+                .take_while(|(id, message)| **id as u64 == message.wire())
                 .count()
         };
         self.ids.truncate(known);
-        self.traits.truncate(known);
-        for message in &messages[known..] {
-            self.ids.push(message.wire());
-            self.traits.push(Self::of(message));
+        let keep = self.non_zero.partition_point(|&(at, _)| at < known);
+        self.non_zero.truncate(keep);
+        self.len = known;
+        for (offset, message) in messages[known..].iter().enumerate() {
+            if stamp.is_none() {
+                self.ids.push(message.wire() as usize);
+            }
+            let t = Self::of(message);
+            if t != 0 {
+                self.non_zero.push((known + offset, t));
+            }
+            self.len += 1;
+        }
+        if stamp.is_some() && !self.ids.is_empty() {
+            self.ids = Vec::new();
         }
         self.stamp = stamp;
-        assert_eq!(
-            self.ids.len(),
-            self.traits.len(),
-            "each read message has its traits"
-        );
-        &self.traits
+        self.len
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct WireScratch {
     sent: history::History,
     source_stamp: Option<crate::WireStamp>,
@@ -3456,6 +3488,7 @@ struct WireScratch {
     cleared_entries: usize,
     cleared_floors: [Option<usize>; 2],
     floor_edited: bool,
+    floor_edit_at: Option<usize>,
     floor_control: Option<crate::CacheControl>,
     any_paged: bool,
     dirty: bool,
@@ -3484,8 +3517,14 @@ impl WireScratch {
         self.dirty = true;
     }
 
-    fn record_floor_edit(&mut self, control: Option<&crate::CacheControl>, dirty: bool) {
+    fn record_floor_edit(
+        &mut self,
+        control: Option<&crate::CacheControl>,
+        dirty: bool,
+        at: usize,
+    ) {
         self.floor_edited = true;
+        self.floor_edit_at = Some(self.floor_edit_at.map_or(at, |prev| prev.min(at)));
         self.floor_control = control.cloned();
         if dirty {
             self.dirty = true;
@@ -3508,21 +3547,26 @@ fn wire_messages_into(
     effort_updates: bool,
     traits: &mut WireTraits,
 ) {
-    let traits = traits.read(messages.iter().chain(suffix));
+    let count = traits.read(messages.iter().chain(suffix));
     assert_eq!(
-        traits.len(),
+        count,
         messages.len() + suffix.len(),
         "every message has its traits"
     );
     let mut placed = 0;
     let mut changes_any = false;
-    for (message, &traits) in messages.iter().chain(suffix).zip(traits) {
-        if !effort_updates && traits & WireTraits::EFFORT_UPDATE != 0 {
+    let total = messages.len() + suffix.len();
+    if sent.capacity() < total {
+        sent.reserve_exact(total - sent.len());
+    }
+    for (idx, message) in messages.iter().chain(suffix).enumerate() {
+        let kind = traits.at(idx);
+        if !effort_updates && kind & WireTraits::EFFORT_UPDATE != 0 {
             continue;
         }
-        changes_any |= traits & WireTraits::CHANGES != 0;
+        changes_any |= kind & WireTraits::CHANGES != 0;
         let separated =
-            (traits & WireTraits::COMPANIONS != 0).then(|| separated_result_companions(message));
+            (kind & WireTraits::COMPANIONS != 0).then(|| separated_result_companions(message));
         let message = separated.as_ref().unwrap_or(message);
         match sent.get_mut(placed) {
             Some(slot) => slot.clone_from(message),
@@ -4877,13 +4921,7 @@ impl State {
 
     fn publish_boundary(&self, snapshot: Snapshot) -> Arc<Snapshot> {
         let snapshot = Arc::new(snapshot);
-        if let Ok(previous) = Arc::try_unwrap(self.round_boundary.set(Arc::clone(&snapshot))) {
-            let mut spares = self.boundary_spare.take().unwrap_or_default();
-            if spares.len() < 2 {
-                spares.push(previous);
-            }
-            self.boundary_spare.put(spares);
-        }
+        let _ = self.round_boundary.set(Arc::clone(&snapshot));
         self.boundary_stale.store(false, Ordering::SeqCst);
         snapshot
     }
@@ -6153,10 +6191,11 @@ impl State {
         let mut scratch = self.wire_scratch();
         let policy = self.render_policy();
         let lineage = *self.wire_lineage.get();
-        let current_stamp = crate::WireStamp {
-            list: lineage.list,
-            edits: lineage.edits,
-        };
+        let current_stamp = crate::WireStamp::new(lineage.list, lineage.edits);
+        let prev_floors = scratch.cleared_floors;
+        let prev_floor_edit = scratch.floor_edit_at;
+        let prev_sent_len_before = scratch.sent.len();
+        let prev_stamp_matched = !scratch.dirty && scratch.sent.wire_stamp() == current_stamp;
         let incremental = !scratch.dirty
             && scratch.sent.wire_stamp() == current_stamp
             && source_stamp.is_some()
@@ -6172,16 +6211,18 @@ impl State {
                     .parse::<nanocode_agent_core::ClaudeModel>()
                     .is_err())
             && (!scratch.floor_edited || scratch.floor_control.as_ref() == cache_control);
+        let mut clearing_stamp = crate::WireStamp::new(lineage.list, lineage.edits);
         if incremental {
             let prev_sent_len = scratch.sent.len();
             let prev_source_len = scratch.source_len;
             let mut traits = self.wire_traits.take().unwrap_or_default();
-            let read = traits.read_stamped(messages, source_stamp);
+            let _ = traits.read_stamped(messages, source_stamp);
             let mut changes_any = false;
-            for (message, &kind) in messages[prev_source_len..]
+            for (offset, message) in messages[prev_source_len..]
                 .iter()
-                .zip(&read[prev_source_len..])
+                .enumerate()
             {
+                let kind = traits.at(prev_source_len + offset);
                 if !effort_updates && kind & WireTraits::EFFORT_UPDATE != 0 {
                     continue;
                 }
@@ -6198,9 +6239,11 @@ impl State {
             self.wire_traits.put(traits);
             if !changes_any {
                 let prev_cleared = scratch.cleared_entries;
+                scratch.sent.begin_edit_batch();
                 let (sent, floors, next_cleared) =
                     policy.cleared(scratch.sent, Some(&self.wire_cache), prev_cleared);
                 scratch.sent = sent;
+                clearing_stamp = scratch.sent.wire_stamp();
                 if !scratch.floor_edited
                     || floors == scratch.cleared_floors
                     || crate::sim::mutated(crate::sim::Mutation::WireStampStale)
@@ -6265,10 +6308,19 @@ impl State {
         let any_paged = sent
             .iter()
             .any(|message| message.paged_original().is_some());
+        let mut sent_history = history::History::from(sent);
+        if prev_stamp_matched
+            && !any_paged
+            && source_stamp == lineage.source_stamp
+            && messages.len() >= lineage.source_len
+            && effort_updates == lineage.effort_updates
+        {
+            sent_history.set_stamp(clearing_stamp);
+        }
         let (mut sent, floors, settled) =
-            policy.cleared(history::History::from(sent), Some(&self.wire_cache), 0);
+            policy.cleared(sent_history, Some(&self.wire_cache), 0);
         let mut checks = self.wire_checks.take().unwrap_or_default();
-        let known = checks.known(&sent);
+        let known = checks.known_stamped(&sent);
         let uncleared = sent
             .iter()
             .enumerate()
@@ -6292,7 +6344,7 @@ impl State {
         for message in &sent[known..] {
             message.mark_wire_cleared();
         }
-        checks.checked(&sent[..clean]);
+        checks.checked_stamped(&sent, clean);
         self.wire_checks.put(checks);
         let reusable = suffix.is_empty()
             && source_stamp.is_some()
@@ -6310,15 +6362,34 @@ impl State {
             && messages.len() >= lineage.source_len
             && effort_updates == lineage.effort_updates
             && settled == lineage.cleared_entries;
+        let can_share = !extends_lineage
+            && prev_stamp_matched
+            && reusable
+            && !any_paged
+            && source_stamp == lineage.source_stamp
+            && messages.len() >= lineage.source_len
+            && effort_updates == lineage.effort_updates;
         let next_edits = if extends_lineage {
             lineage.edits
+        } else if can_share {
+            sent.wire_stamp().edits.max(lineage.edits + 1)
         } else {
             lineage.edits + 1
         };
-        sent.set_stamp(crate::WireStamp {
-            list: lineage.list,
-            edits: next_edits,
-        });
+        let mut next_stamp = crate::WireStamp::new(lineage.list, next_edits);
+        if can_share {
+            let shared_floor = prev_floors
+                .into_iter()
+                .chain(floors)
+                .chain(std::iter::once(prev_floor_edit))
+                .flatten()
+                .min()
+                .unwrap_or(prev_sent_len_before)
+                .min(prev_sent_len_before);
+            next_stamp.prev_edits = lineage.edits;
+            next_stamp.edit_floor = shared_floor;
+        }
+        sent.set_stamp(next_stamp);
         self.wire_lineage.set(WireLineage {
             list: lineage.list,
             edits: next_edits,
@@ -6337,6 +6408,7 @@ impl State {
             cleared_entries: settled,
             cleared_floors: floors,
             floor_edited: false,
+            floor_edit_at: None,
             floor_control: None,
             any_paged,
             dirty: !reusable,
@@ -6350,13 +6422,20 @@ impl State {
             .position(|sent| Arc::strong_count(sent) == 1)
             .map(|at| kept.swap_remove(at))
             .and_then(|sent| Arc::try_unwrap(sent).ok())
+            .or_else(|| {
+                kept.last().map(|sent| {
+                    let mut cloned = WireScratch::clone(sent);
+                    cloned.sent.set_stamp(sent.sent.wire_stamp());
+                    cloned
+                })
+            })
             .unwrap_or_default();
         self.wire_sent.put(kept);
         scratch
     }
 
     fn recycle_wire(&self, sent: &Arc<WireScratch>) {
-        let cap = if self.automatic_cache {
+        let cap = if self.automatic_cache && nanocode_sync::external_store().is_none() {
             Self::WIRE_LISTS_KEPT
         } else {
             1
@@ -7030,41 +7109,31 @@ impl State {
         mentioned
     }
 
-    fn output_config_in_effect<'a>(
+    fn output_config_in_effect(
         &self,
-        messages: &'a [HistoryMessage],
-    ) -> Option<&'a crate::OutputConfig> {
+        messages: &[HistoryMessage],
+    ) -> Option<crate::OutputConfig> {
         let mut seen = self.words.take().unwrap_or_default();
         let configured = seen.configured(messages);
         self.words.put(seen);
         let found = configured.and_then(|at| messages[at].output_config());
         debug_assert!(
-            found.map(std::ptr::from_ref)
-                == messages
-                    .iter()
-                    .rev()
-                    .find_map(HistoryMessage::output_config)
-                    .map(std::ptr::from_ref),
+            found == messages.iter().rev().find_map(HistoryMessage::output_config),
             "the word summary finds the latest output config"
         );
         found
     }
 
-    fn output_config_in_effect_history<'a>(
+    fn output_config_in_effect_history(
         &self,
-        messages: &'a history::History,
-    ) -> Option<&'a crate::OutputConfig> {
+        messages: &history::History,
+    ) -> Option<crate::OutputConfig> {
         let mut seen = self.words.take().unwrap_or_default();
         let configured = seen.configured_history(messages);
         self.words.put(seen);
         let found = configured.and_then(|at| messages[at].output_config());
         debug_assert!(
-            found.map(std::ptr::from_ref)
-                == messages
-                    .iter()
-                    .rev()
-                    .find_map(HistoryMessage::output_config)
-                    .map(std::ptr::from_ref),
+            found == messages.iter().rev().find_map(HistoryMessage::output_config),
             "the word summary finds the latest output config"
         );
         found

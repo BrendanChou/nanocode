@@ -49,9 +49,80 @@ pub struct GateConfig {
     pub workspace: Option<Arc<dyn Workspace>>,
 }
 
+const DIGEST_PAGE: usize = 512;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DigestLog {
+    pages: Vec<Arc<nanocode_sync::ExternalBlob>>,
+    tail: Vec<Digest>,
+}
+
+impl DigestLog {
+    fn from_slice(digests: &[Digest]) -> Self {
+        let mut log = Self::default();
+        for &digest in digests {
+            log.push(digest);
+        }
+        log
+    }
+
+    fn push(&mut self, digest: Digest) {
+        self.tail.push(digest);
+        if self.tail.len() >= DIGEST_PAGE && nanocode_sync::external_store().is_some() {
+            let mut buf = Vec::with_capacity(self.tail.len() * 32);
+            for d in &self.tail {
+                buf.extend_from_slice(d.as_bytes());
+            }
+            if let Some(blob) = nanocode_sync::external_put(&buf) {
+                self.pages.push(blob);
+                self.tail.clear();
+            }
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<Digest> {
+        let sealed = self.pages.len() * DIGEST_PAGE;
+        if index >= sealed {
+            return self.tail.get(index - sealed).copied();
+        }
+        let page = index / DIGEST_PAGE;
+        let offset = (index % DIGEST_PAGE) * 32;
+        let bytes = self.pages[page].read()?;
+        let slice = bytes.get(offset..offset + 32)?;
+        let mut out = [0_u8; 32];
+        out.copy_from_slice(slice);
+        Some(Digest::from_bytes(out))
+    }
+
+    fn clear(&mut self) {
+        self.pages.clear();
+        self.tail.clear();
+    }
+
+    fn equals_slice(&self, other: &[Digest]) -> bool {
+        let sealed = self.pages.len() * DIGEST_PAGE;
+        if sealed + self.tail.len() != other.len() {
+            return false;
+        }
+        if self.tail.as_slice() != &other[sealed..] {
+            return false;
+        }
+        for (page, blob) in self.pages.iter().enumerate() {
+            let Some(bytes) = blob.read() else { return false; };
+            let base = page * DIGEST_PAGE;
+            for (slot, digest) in other[base..base + DIGEST_PAGE].iter().enumerate() {
+                if bytes.get(slot * 32..slot * 32 + 32) != Some(digest.as_bytes().as_slice()) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct FactState {
-    pub(crate) blobs: Vec<Digest>,
+    pub(crate) blobs: DigestLog,
     pub(crate) turn: String,
     pub(crate) calls: u64,
     pub(crate) unkeyed: u64,
@@ -169,7 +240,7 @@ pub(crate) struct FactSeq {
     retained: Retained,
     prefix: Vec<(u64, StoredFact)>,
     pub(crate) tail: Vec<(u64, StoredFact)>,
-    digests: Vec<Digest>,
+    digests: DigestLog,
     blobs: BTreeMap<Digest, Arc<RawValue>>,
     buffered: Vec<Appended>,
     readers: Vec<Weak<AtomicU64>>,
@@ -250,7 +321,7 @@ impl FactSeq {
                 if let Value::Blob(blob) = value
                     && let Some(digest) = self.digests.get(blob.index() as usize)
                 {
-                    named.insert(*digest);
+                    named.insert(digest);
                 }
                 Ok(())
             },
@@ -445,11 +516,12 @@ impl GateSession {
                             Some((status, view)) => self.reproduced(call, block, status, view)?,
                             None => {
                                 let (status, bytes) =
-                                    extract.result(output).map_err(GatesError::Facts)?;
+                                    extract.result_bytes(output).map_err(GatesError::Facts)?;
                                 self.result(call, block, status, &bytes)?;
                             }
                         }
                         self.facts.resulted.insert((call, block));
+                        keys.remove_if(&result.call_id, |_| true);
                     }
                     other => {
                         let owned = self.into_owned(other, &blobs)?;
@@ -472,7 +544,7 @@ impl GateSession {
                 .facts
                 .blobs
                 .get(blob.index() as usize)
-                .and_then(|digest| blobs.get(digest))
+                .and_then(|digest| blobs.get(&digest))
                 .map(|raw| &**raw)
                 .ok_or_else(|| {
                     GatesError::Facts(format!(
@@ -493,7 +565,7 @@ impl GateSession {
             Value::Inline(json) => Ok(json),
             Value::Blob(blob) => known
                 .get(blob.index() as usize)
-                .and_then(|digest| blobs.get(digest))
+                .and_then(|digest| blobs.get(&digest))
                 .map(|raw| (**raw).to_owned())
                 .ok_or_else(|| {
                     GatesError::Facts(format!(
@@ -615,11 +687,12 @@ impl GateSession {
                     Some((status, view)) => self.reproduced(call, block, status, view)?,
                     None => {
                         let (status, bytes) =
-                            extract.result(&result.output).map_err(GatesError::Facts)?;
+                            extract.result_bytes(&result.output).map_err(GatesError::Facts)?;
                         self.result(call, block, status, &bytes)?;
                     }
                 }
                 self.facts.resulted.insert((call, block));
+                keys.remove_if(&result.call_id, |_| true);
             }
             Fact::Decision(decision) => match decision {
                 Decision::Time { unix_millis } => {
@@ -783,7 +856,7 @@ impl GateSession {
             ..
         } = kept;
         self.turns = turns;
-        let digests = fold.values.digests().to_vec();
+        let digests = DigestLog::from_slice(fold.values.digests());
         self.facts = FactState {
             blobs: digests.clone(),
             template,
@@ -820,7 +893,7 @@ impl GateSession {
             && self.unresolved()?.is_empty()
             && self.facts.between_turns()
             && self.log.last == snapshot.seq
-            && self.facts.blobs.as_slice() == snapshot.values.digests();
+            && self.facts.blobs.equals_slice(snapshot.values.digests());
         if !settled {
             return Ok(false);
         }
@@ -1372,12 +1445,11 @@ impl GateSession {
         for (seq, fact) in (first..).zip(&facts) {
             self.log.waypoints.made(seq, fact);
         }
-        self.log
-            .digests
-            .extend(facts.iter().filter_map(|fact| match fact {
-                Fact::Marker(Marker::Blob { digest, .. }) => Some(*digest),
-                _ => None,
-            }));
+        for fact in &facts {
+            if let Fact::Marker(Marker::Blob { digest, .. }) = fact {
+                self.log.digests.push(*digest);
+            }
+        }
         self.log.blobs.extend(blobs.iter().cloned());
         self.log.last = next - 1;
         let at_risk = self.policy().at_risk.max.is_some();

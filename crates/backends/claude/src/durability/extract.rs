@@ -34,6 +34,11 @@ enum Tagged {
     Variant(BTreeMap<String, IgnoredAny>),
 }
 
+#[derive(Deserialize)]
+struct StatusOnly {
+    success: bool,
+}
+
 fn written(output: ToolOutput) -> Result<Box<RawValue>, String> {
     let reply = crate::claude_tools::tool_reply(output)?;
     let wire = super::tool_output(&reply.content, reply.is_error, reply.metadata.as_ref())
@@ -101,7 +106,7 @@ impl Extract for ClaudeExtract {
     }
 
     fn result(&self, output: &RawValue) -> Result<(Status, Vec<u8>), String> {
-        let wire: ToolOutputWire =
+        let wire: StatusOnly =
             serde_json::from_str(output.get()).map_err(|error| error.to_string())?;
         let status = if wire.success {
             Status::Ok
@@ -111,7 +116,24 @@ impl Extract for ClaudeExtract {
         Ok((status, output.get().as_bytes().to_vec()))
     }
 
+    fn result_bytes<'a>(
+        &self,
+        output: &'a RawValue,
+    ) -> Result<(Status, std::borrow::Cow<'a, [u8]>), String> {
+        let wire: StatusOnly =
+            serde_json::from_str(output.get()).map_err(|error| error.to_string())?;
+        let status = if wire.success {
+            Status::Ok
+        } else {
+            Status::Error
+        };
+        Ok((status, std::borrow::Cow::Borrowed(output.get().as_bytes())))
+    }
+
     fn content(&self, output: &RawValue) -> Option<(Status, Vec<u8>)> {
+        if !output.get().contains(r#""output":"1\t"#) {
+            return None;
+        }
         let wire: ToolOutputWire = serde_json::from_str(output.get()).ok()?;
         let status = if wire.success {
             Status::Ok

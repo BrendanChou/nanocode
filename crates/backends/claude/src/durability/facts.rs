@@ -23,10 +23,86 @@ pub struct ClaudeFacts {
     reconciles: bool,
 }
 
+const SYNCED_PAGE_LEN: usize = 4096;
+
+#[derive(Default)]
+struct SyncedLog {
+    pages: Vec<Arc<nanocode_sync::ExternalBlob>>,
+    tail: Vec<u64>,
+}
+
+impl SyncedLog {
+    fn len(&self) -> usize {
+        self.pages.len() * SYNCED_PAGE_LEN + self.tail.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pages.is_empty() && self.tail.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.pages.clear();
+        self.tail.clear();
+    }
+
+    fn flush_pages(&mut self) {
+        if nanocode_sync::external_store().is_none() || self.tail.len() < SYNCED_PAGE_LEN {
+            return;
+        }
+        let mut cursor = 0;
+        let mut raw = Vec::with_capacity(SYNCED_PAGE_LEN * 8);
+        while self.tail.len() - cursor >= SYNCED_PAGE_LEN {
+            raw.clear();
+            for &word in &self.tail[cursor..cursor + SYNCED_PAGE_LEN] {
+                raw.extend_from_slice(&word.to_le_bytes());
+            }
+            let Some(blob) = nanocode_sync::external_put(&raw) else {
+                break;
+            };
+            self.pages.push(blob);
+            cursor += SYNCED_PAGE_LEN;
+        }
+        if cursor > 0 {
+            self.tail.drain(..cursor);
+            if self.tail.capacity() > SYNCED_PAGE_LEN * 2 {
+                self.tail.shrink_to(SYNCED_PAGE_LEN);
+            }
+        }
+    }
+
+    fn extend(&mut self, added: Vec<u64>) {
+        self.tail.extend(added);
+        self.flush_pages();
+    }
+
+    fn replace(&mut self, synced: Vec<u64>) {
+        self.pages.clear();
+        self.tail = synced;
+        self.flush_pages();
+    }
+
+    fn take(&mut self) -> Vec<u64> {
+        let pages = std::mem::take(&mut self.pages);
+        let tail = std::mem::take(&mut self.tail);
+        if pages.is_empty() {
+            return tail;
+        }
+        let mut out = Vec::with_capacity(pages.len() * SYNCED_PAGE_LEN + tail.len());
+        for page in pages {
+            let raw = page.read().expect("an external synced page is readable");
+            for chunk in raw.chunks_exact(8) {
+                out.push(u64::from_le_bytes(chunk.try_into().expect("eight bytes")));
+            }
+        }
+        out.extend(tail);
+        out
+    }
+}
+
 struct Owner {
     log: Arc<dyn FactLog>,
     folded: Option<Folded<ClaudeFold>>,
-    synced: Vec<u64>,
+    synced: SyncedLog,
     index_live: bool,
     inline_outputs: bool,
     synced_stamp: Option<crate::WireStamp>,
@@ -369,7 +445,7 @@ impl ClaudeFacts {
         let jobs = spawn(Owner {
             log,
             folded: None,
-            synced: Vec::new(),
+            synced: SyncedLog::default(),
             index_live: false,
             inline_outputs: false,
             synced_stamp: None,
@@ -504,7 +580,7 @@ impl ClaudeFacts {
     pub(crate) async fn take_synced(&self) -> Result<Vec<u64>> {
         self.run(|owner| {
             Box::pin(async move {
-                let synced = std::mem::take(&mut owner.synced);
+                let synced = owner.synced.take();
                 owner.synced_stamp = None;
                 if owner.folded.is_some() {
                     synced
@@ -572,7 +648,7 @@ impl ClaudeFacts {
     ) -> Result<()> {
         self.run(move |owner| {
             Box::pin(async move {
-                owner.synced = synced;
+                owner.synced.replace(synced);
                 owner.synced_stamp = stamp;
                 if let Some(folded) = owner.folded.as_mut() {
                     folded.state_mut().settle_digests();
@@ -586,7 +662,7 @@ impl ClaudeFacts {
         let job: Job = Box::new(move |owner| {
             Box::pin(async move {
                 if owner.synced.is_empty() {
-                    owner.synced = synced;
+                    owner.synced.replace(synced);
                     owner.synced_stamp = stamp;
                 }
             })

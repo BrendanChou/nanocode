@@ -67,6 +67,14 @@ pub trait Extract: Send + Sync {
         Ok((Status::Ok, output.get().as_bytes().to_vec()))
     }
 
+    fn result_bytes<'a>(
+        &self,
+        output: &'a RawValue,
+    ) -> Result<(Status, std::borrow::Cow<'a, [u8]>), String> {
+        self.result(output)
+            .map(|(status, bytes)| (status, std::borrow::Cow::Owned(bytes)))
+    }
+
     fn output(&self, _status: Status, bytes: &[u8]) -> Result<Box<RawValue>, String> {
         let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
         RawValue::from_string(text.to_owned()).map_err(|error| error.to_string())

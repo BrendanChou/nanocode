@@ -1053,9 +1053,11 @@ impl Render<'_> {
             .layout_stamped(&cleared.sent, Some(cleared.sent.wire_stamp()));
         let system_before = request.system.as_ref().map(Arc::as_ptr);
         let floor_edited = std::cell::Cell::new(false);
+        let first_edited = std::cell::Cell::new(usize::MAX);
         cleared
             .sent
-            .edit_in_place(|messages, changed| {
+            .edit_in_place_tracked(|messages, changed| {
+                let base = messages.as_ptr() as usize;
                 let result = request.cache_floors_editing(
                     layout,
                     messages,
@@ -1063,11 +1065,14 @@ impl Render<'_> {
                     subscription,
                     |message: &mut HistoryMessage, edit| {
                         floor_edited.set(true);
+                        let idx = (std::ptr::from_ref(message) as usize - base)
+                            / std::mem::size_of::<HistoryMessage>();
+                        first_edited.set(first_edited.get().min(idx));
                         edit(&mut message.make_mut())
                     },
                 );
                 *changed = floor_edited.get();
-                result
+                (result, first_edited.get())
             })
             .map_err(provider_error)?;
         if floor_edited.get() {
@@ -1075,6 +1080,7 @@ impl Render<'_> {
             cleared.record_floor_edit(
                 request.cache_control.as_ref(),
                 released_system || kept != floors,
+                first_edited.get(),
             );
         }
         if prefix {

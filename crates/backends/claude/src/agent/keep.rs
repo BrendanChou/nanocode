@@ -34,6 +34,10 @@ impl State {
     }
 
     pub(super) fn keep(&self, kept: KeptRequest) {
+        if self.refresh_due(&kept).is_none() {
+            self.kept.set(None);
+            return;
+        }
         self.kept.set(Some(Arc::new(kept)));
         self.refreshes.store(0, Ordering::SeqCst);
         self.kept_changed.notify_waiters();

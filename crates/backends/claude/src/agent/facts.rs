@@ -744,15 +744,15 @@ impl State {
         if !open {
             return Ok(());
         }
-        let output =
-            crate::durability::tool_output(content, is_error, metadata).map_err(provider_error)?;
+        let output = crate::durability::tool_output_raw(content, is_error, metadata)
+            .map_err(provider_error)?;
         let status_str = if is_error { "failed" } else { "completed" };
         let structured_raw = tool_structured_result
             .map(|v| raw(v))
             .transpose()?;
         let fact = Fact::EffectResult(EffectResult {
             call_id: id.to_owned(),
-            output: raw(&output)?,
+            output,
             duration_ns: tool_duration_ns,
             status: Some(status_str.to_owned()),
             tool: tool_name.map(str::to_owned),

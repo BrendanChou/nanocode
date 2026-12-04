@@ -85,6 +85,13 @@ impl Waypoints {
             }
         }
         self.starts.push((turn, seq));
+        if self.starts.len() > 128 {
+            let drop = self.starts.len() - 64;
+            self.starts.drain(..drop);
+            if self.starts.capacity() > 256 {
+                self.starts.shrink_to(128);
+            }
+        }
     }
 
     pub(crate) fn before(&self, through: u64, entries: usize) -> Option<&Waypoint> {

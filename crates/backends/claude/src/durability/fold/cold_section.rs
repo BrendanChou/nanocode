@@ -149,7 +149,7 @@ impl nanocode_durability_core::SectionSource for FoldCold {
 }
 
 impl FoldCold {
-    pub(super) fn of(messages: &[Kept], packing: &Packing) -> Result<Self, FoldError> {
+    pub(super) fn of(messages: &super::FoldMessages, packing: &Packing) -> Result<Self, FoldError> {
         assert_eq!(
             packing.ends.len(),
             messages.len(),
@@ -169,9 +169,9 @@ impl FoldCold {
                 false => &packing.indexes[start..end],
             };
             start = end;
-            match kept {
+            match &kept {
                 Kept::Indexed(_) => writing.record(v7::RECORD_INDEXED, 0, 0, 0, &[])?,
-                Kept::Cold(cold) => writing.cold(&cold.block, cold.slot, entry)?,
+                Kept::Cold(block, slot) => writing.cold(block, *slot, entry)?,
                 Kept::Raw(raw) => writing.loose((**raw).clone(), entry)?,
                 Kept::Message(boxed) => writing.loose(Raw::of(&boxed.0), entry)?,
             }

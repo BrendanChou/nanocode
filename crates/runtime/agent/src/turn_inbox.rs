@@ -346,6 +346,7 @@ impl Requests {
 
     fn finished(&mut self, id: &str) {
         self.usage.remove(id);
+        self.turns.retain(|_, request| request != id);
         if let Some(request) = self.requests.get_mut(id) {
             request.cancelled = false;
         }

@@ -590,6 +590,9 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         steer_preempts_model: builder.steer_preempts_model,
         wire_cache: {
             let cache = crate::WireCache::default();
+            if let Some(store) = &builder.wire_chunk_store {
+                cache.set_chunk_store(Arc::clone(store));
+            }
             if let Some(seed) = builder.folded_wire_seed.clone() {
                 cache.plant_seed(
                     seed,

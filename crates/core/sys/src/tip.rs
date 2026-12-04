@@ -173,7 +173,15 @@ const fn grown(len: usize, more: usize) -> usize {
     let wanted = len + more;
     if wanted < 4 {
         4
-    } else {
+    } else if wanted <= 4096 {
         wanted.next_power_of_two()
+    } else if wanted <= 16384 {
+        let step = wanted >> 3;
+        let step = if step < 1024 { 1024 } else { step };
+        (wanted + step + 1023) & !1023
+    } else {
+        let step = wanted >> 4;
+        let step = if step < 1024 { 1024 } else { step };
+        (wanted + step + 1023) & !1023
     }
 }

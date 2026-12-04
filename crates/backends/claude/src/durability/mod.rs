@@ -39,7 +39,7 @@ mod steers;
 pub(crate) mod v7;
 pub use extract::ClaudeExtract;
 pub use facts::ClaudeFacts;
-pub(crate) use fold::tool_output;
+pub(crate) use fold::{tool_output, tool_output_raw};
 pub use fold::{ClaudeCourse, ClaudeDecision, ClaudeFold};
 pub(crate) use fold::{ColdBlock, Rendering, Restored, RestoredMessage, Standing};
 pub(crate) use format::{Prefix, keep_prefix, prefix};

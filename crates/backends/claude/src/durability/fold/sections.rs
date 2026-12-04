@@ -2,7 +2,7 @@ use std::sync::{Arc, OnceLock};
 
 use nanocode_durability_core::FoldError;
 
-use super::{ColdBlock, ColdRaw, Kept, KeptBody};
+use super::{ColdBlock, Kept, KeptBody, KeptSource};
 use crate::durability::v7;
 
 pub(super) const KIND: u8 = v7::FOLD_COLD_KIND;
@@ -301,8 +301,7 @@ pub(super) fn restore(seq: u64, section: &Arc<[u8]>, count: usize) -> Result<Vec
             let start = frames_at + entry.frame_at;
             Arc::new(ColdBlock::kept(
                 KeptBody {
-                    section: Arc::clone(section),
-                    at: start..start + entry.frame_len,
+                    source: KeptSource::Section(Arc::clone(section), start..start + entry.frame_len),
                     slots: entry.slots,
                     plain_len: entry.plain_len,
                     bash: entry.bash,
@@ -313,10 +312,7 @@ pub(super) fn restore(seq: u64, section: &Arc<[u8]>, count: usize) -> Result<Vec
         })
         .collect();
     for (message, block, slot) in places {
-        kept[message as usize] = Kept::Cold(ColdRaw {
-            block: Arc::clone(&blocks[block]),
-            slot,
-        });
+        kept[message as usize] = Kept::Cold(Arc::clone(&blocks[block]), slot);
     }
     Ok(kept)
 }
