@@ -81,6 +81,7 @@ default_table='
 1 canary_log_query_allow_write canary --scenario log_query --mutation allow_write
 1 canary_log_query_deferred_dropped canary --scenario log_query --mutation deferred_dropped
 1 canary_log_query_ambiguous_named canary --scenario log_query --mutation ambiguous_named
+1 canary_log_query_existing_refused canary --scenario log_query --mutation existing_refused
 2 sync_twice pass --scenario sync --twice
 8 streams pass --scenario streams
 2 streams_twice pass --scenario streams --twice

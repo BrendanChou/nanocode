@@ -3612,22 +3612,23 @@ impl DurableSession {
         if spawned(&record) {
             store.spawned(&record.session_id).await?;
         }
+        let state_id = record.session_id.clone();
         let seed = if store.facts_only() {
             let mut probe = store.clone();
             let peeked = probe.peek(&record.session_id).await?;
             if reduce(peeked)?.session().is_some() {
-                return Err(Error::SessionExists {
-                    session_id: record.session_id,
-                });
+                if crate::sim::mutated(crate::sim::Mutation::ExistingRefused) {
+                    return Err(Error::SessionExists {
+                        session_id: record.session_id,
+                    });
+                }
+                Seed::Existing
+            } else {
+                described_facts(&store, &record).await?;
+                Seed::Described(record)
             }
-            described_facts(&store, &record).await?;
-            Seed::Described(record)
         } else {
             Seed::New(record)
-        };
-        let state_id = match &seed {
-            Seed::New(record) | Seed::Described(record) => record.session_id.clone(),
-            Seed::Existing => String::new(),
         };
         Self::prepare(
             store,
