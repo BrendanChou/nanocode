@@ -814,7 +814,12 @@ impl GateSession {
                 }
                 Ok(committed)
             }
-            Resolution::Retry => Err(GatesError::Uncommitted),
+            Resolution::Retry => {
+                let _ = self.writing().and_then(|writer| {
+                    writer.cancel_sending().map_err(GatesError::Writer)
+                });
+                Err(GatesError::Uncommitted)
+            }
             Resolution::Fenced(head) => {
                 self.lane = Lane::Fenced(head);
                 Err(GatesError::Fenced(head))
