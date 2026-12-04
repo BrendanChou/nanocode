@@ -119,8 +119,59 @@ pub struct GateRefresh {
 #[derive(Clone, Debug)]
 struct TemplateTool {
     name: String,
+    schema: bool,
+    closed: bool,
     required: Vec<String>,
     properties: Vec<String>,
+}
+
+type Observed = BTreeSet<(u64, Option<Vec<String>>)>;
+
+const CODE_MODE_TOOLS: [&str; 2] = ["exec", "wait"];
+
+const OFFSETS: [usize; 2] = [0, CODE_MODE_TOOLS.len()];
+
+fn argument_keys(input: &[u8]) -> Option<Vec<String>> {
+    let value: serde_json::Value = serde_json::from_slice(input).ok()?;
+    let mut keys: Vec<String> = value.as_object()?.keys().cloned().collect();
+    keys.sort_unstable();
+    Some(keys)
+}
+
+fn admits(tool: &TemplateTool, keys: Option<&Vec<String>>) -> bool {
+    if !tool.schema {
+        return true;
+    }
+    let Some(keys) = keys else {
+        return false;
+    };
+    tool.required.iter().all(|key| keys.contains(key))
+        && (!tool.closed || keys.iter().all(|key| tool.properties.contains(key)))
+}
+
+fn mapped(template: &[TemplateTool], offset: usize, index: u64) -> Option<&TemplateTool> {
+    usize::try_from(index)
+        .ok()?
+        .checked_sub(offset)
+        .and_then(|at| template.get(at))
+}
+
+fn aligned(template: &[TemplateTool], observed: &Observed) -> Option<usize> {
+    let offered = |name: &str| template.iter().any(|tool| tool.name == name);
+    let consistent: Vec<usize> = OFFSETS
+        .into_iter()
+        .filter(|offset| *offset == 0 || !CODE_MODE_TOOLS.iter().any(|name| offered(name)))
+        .filter(|offset| {
+            observed.iter().all(|(index, keys)| {
+                mapped(template, *offset, *index).is_some_and(|tool| admits(tool, keys.as_ref()))
+            })
+        })
+        .collect();
+    match consistent.as_slice() {
+        [offset] => Some(*offset),
+        [first, ..] if sim::mutated(sim::Mutation::AmbiguousNamed) => Some(*first),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -143,7 +194,9 @@ struct SessionCache {
     tools: Option<Vec<String>>,
     template: Option<Hash>,
     template_tools: Option<Vec<TemplateTool>>,
-    resolved_offset: Option<usize>,
+    template_from: u64,
+    observed: Observed,
+    template_offset: Option<usize>,
     at_ms: i64,
     open_header_turn: Option<u64>,
     checkpoints: Vec<SeqCheckpoint>,
@@ -168,7 +221,9 @@ impl Default for SessionCache {
             tools: None,
             template: None,
             template_tools: None,
-            resolved_offset: None,
+            template_from: 0,
+            observed: BTreeSet::new(),
+            template_offset: None,
             at_ms: 0,
             open_header_turn: None,
             checkpoints: Vec::new(),
@@ -366,6 +421,10 @@ impl<C: ScopeClassifier + 'static> GateLogIndex<C> {
         {
             next.template_tools = parse_template_tools(&body);
         }
+        next.template_offset = next
+            .template_tools
+            .as_deref()
+            .and_then(|template| aligned(template, &next.observed));
         let arc = Arc::new(next);
         self.cache.update(|map| {
             map.insert(id.to_owned(), Arc::clone(&arc));
@@ -482,6 +541,12 @@ impl<'a> SummarySink<'a> {
                         if is_tool_call(blocks, at, self.extract) {
                             self.count_event(KIND_TOOL_CALL);
                         }
+                        if let Some(Block::ToolUse { tool, input, .. }) = blocks.get(at)
+                            && self.cache.tools.is_none()
+                            && self.extract.is_none()
+                        {
+                            self.cache.observed.insert((*tool, argument_keys(input)));
+                        }
                     }
                 }
                 Entry::Result { .. } => {
@@ -514,7 +579,9 @@ impl<'a> SummarySink<'a> {
                     if self.cache.template != Some(*digest) {
                         self.cache.template = Some(*digest);
                         self.cache.template_tools = None;
-                        self.cache.resolved_offset = None;
+                        self.cache.template_from = seq;
+                        self.cache.observed.clear();
+                        self.cache.template_offset = None;
                     }
                 }
                 Entry::Value { .. } | Entry::Seen(_) => {}
@@ -968,9 +1035,8 @@ struct Pass<'p> {
     scope: &'p str,
     meta: &'p ScopeMeta,
     extract: Option<&'p dyn Extract>,
-    template_tools: Option<&'p [TemplateTool]>,
+    template: Option<(&'p [TemplateTool], usize, u64)>,
     cached_tools: Option<&'p [String]>,
-    resolved_offset: Option<usize>,
     scan: &'p Scan,
     sink: &'p mut dyn RowSink,
     stopped: bool,
@@ -1070,6 +1136,11 @@ fn parse_template_tools(body: &[u8]) -> Option<Vec<TemplateTool>> {
             .unwrap_or_default();
         out.push(TemplateTool {
             name: name.to_owned(),
+            schema: schema.is_some(),
+            closed: schema
+                .and_then(|s| s.get("additionalProperties"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(false),
             required,
             properties,
         });
@@ -1098,101 +1169,6 @@ fn codex_tool_name(bytes: &[u8]) -> Option<String> {
         Some(ns) => Some(format!("{ns}__{name}")),
         None => Some(name.to_owned()),
     }
-}
-
-fn schema_score(tool: &TemplateTool, keys: &[String]) -> i32 {
-    if keys.is_empty() {
-        return if tool.required.is_empty() { 1 } else { -2 };
-    }
-    let mut score = 0;
-    for req in &tool.required {
-        if keys.iter().any(|k| k == req) {
-            score += 3;
-        } else {
-            score -= 3;
-        }
-    }
-    for k in keys {
-        if tool.properties.iter().any(|p| p == k) {
-            score += 2;
-        } else if !tool.properties.is_empty() {
-            score -= 2;
-        }
-    }
-    score
-}
-
-fn builtin_score(index: usize, keys: &[String]) -> i32 {
-    let wanted = match index {
-        0 => "code",
-        1 => "cell_id",
-        _ => return -10,
-    };
-    if keys.iter().any(|k| k == wanted) {
-        4
-    } else {
-        -3
-    }
-}
-
-fn resolve_template_tool(
-    template: &[TemplateTool],
-    index: usize,
-    input: &[u8],
-    resolved_offset: &mut Option<usize>,
-) -> Option<String> {
-    let starts_with_code_mode = template.len() >= 2
-        && template[0].name == "exec"
-        && template[1].name == "wait";
-    if starts_with_code_mode {
-        return template.get(index).map(|t| t.name.clone());
-    }
-    if index >= template.len() {
-        if let Some(shifted) = index.checked_sub(2).and_then(|i| template.get(i)) {
-            *resolved_offset = Some(2);
-            return Some(shifted.name.clone());
-        }
-        return None;
-    }
-    if let Some(offset) = *resolved_offset {
-        return if offset == 2 {
-            match index {
-                0 => Some("exec".to_owned()),
-                1 => Some("wait".to_owned()),
-                i => template.get(i - 2).map(|t| t.name.clone()),
-            }
-        } else {
-            template.get(index).map(|t| t.name.clone())
-        };
-    }
-    let keys: Vec<String> = serde_json::from_slice::<serde_json::Value>(input)
-        .ok()
-        .and_then(|v| v.as_object().map(|m| m.keys().cloned().collect()))
-        .unwrap_or_default();
-    if !keys.is_empty() {
-        let direct = &template[index];
-        let direct_score = schema_score(direct, &keys);
-        let shifted_score = if index < 2 {
-            builtin_score(index, &keys)
-        } else {
-            template
-                .get(index - 2)
-                .map_or(-10, |t| schema_score(t, &keys))
-        };
-        if shifted_score > direct_score {
-            *resolved_offset = Some(2);
-            return match index {
-                0 => Some("exec".to_owned()),
-                1 => Some("wait".to_owned()),
-                i => template.get(i - 2).map(|t| t.name.clone()),
-            };
-        }
-        if direct_score > shifted_score {
-            *resolved_offset = Some(0);
-            return Some(direct.name.clone());
-        }
-    }
-    template.get(index).map(|t| t.name.clone())
 }
 
 fn native_use(bytes: &[u8]) -> Option<(String, String, String)> {
@@ -1235,8 +1211,7 @@ fn used(
     at: usize,
     tools: Option<&[String]>,
     extract: Option<&dyn Extract>,
-    template_tools: Option<&[TemplateTool]>,
-    resolved_offset: &mut Option<usize>,
+    template: Option<(&[TemplateTool], usize)>,
 ) -> Option<(String, String, String)> {
     match blocks.get(at)? {
         Block::ToolUse { id, tool, input } => {
@@ -1250,10 +1225,8 @@ fn used(
                 })
                 .or_else(|| codex_tool_name(input))
                 .or_else(|| {
-                    usize::try_from(*tool).ok().and_then(|index| {
-                        template_tools
-                            .and_then(|tpl| resolve_template_tool(tpl, index, input, resolved_offset))
-                    })
+                    let (template, offset) = template?;
+                    mapped(template, offset, *tool).map(|found| found.name.clone())
                 })
                 .unwrap_or_else(|| format!("#{tool}"));
             Some((id.clone(), name, String::from_utf8_lossy(input).into_owned()))
@@ -1293,9 +1266,13 @@ impl<'p> Pass<'p> {
             scope: read.session.id(),
             meta: read.meta,
             extract: read.extract,
-            template_tools: read.cached.template_tools.as_deref(),
+            template: read
+                .cached
+                .template_tools
+                .as_deref()
+                .zip(read.cached.template_offset)
+                .map(|(template, offset)| (template, offset, read.cached.template_from)),
             cached_tools: read.cached.tools.as_deref(),
-            resolved_offset: read.cached.resolved_offset,
             scan: read.scan,
             sink,
             stopped: false,
@@ -1848,6 +1825,11 @@ impl<'p> Pass<'p> {
                     } else {
                         Vec::new()
                     };
+                    let seq = self.seq_u64();
+                    let template = self
+                        .template
+                        .filter(|(_, _, from)| seq >= *from)
+                        .map(|(template, offset, _)| (template, offset));
                     for at in 0..blocks.len() {
                         let tools = self
                             .tools
@@ -1859,8 +1841,7 @@ impl<'p> Pass<'p> {
                             at,
                             tools,
                             self.extract,
-                            self.template_tools,
-                            &mut self.resolved_offset,
+                            template,
                         );
                         if wants_tool_result {
                             ids.push(found.as_ref().map(|(id, _, _)| id.clone()));

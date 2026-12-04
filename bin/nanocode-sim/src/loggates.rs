@@ -132,7 +132,13 @@ async fn check_native_sqlite_worker(seed: u64) -> Result<u64, String> {
         .await
         .map_err(|error| format!("template: {error:?}"))?;
 
-    async fn write_turn(gs: &mut nanocode_gates::GateSession, seed: u64, idx: u64) -> Result<(), String> {
+    async fn write_turn(
+        gs: &mut nanocode_gates::GateSession,
+        seed: u64,
+        idx: u64,
+        tool: u64,
+        input: &[u8],
+    ) -> Result<(), String> {
         let turn_id = format!("native-turn-{seed}-{idx}");
         let mut id = [0u8; 16];
         id[..8].copy_from_slice(&seed.to_le_bytes());
@@ -161,8 +167,8 @@ async fn check_native_sqlite_worker(seed: u64) -> Result<u64, String> {
                 idx * 2 + 1,
                 vec![nanocode_gatelog::Block::ToolUse {
                     id: format!("toolu_nat_{idx}"),
-                    tool: 0,
-                    input: br#"{"ledger_scan_arg":"k"}"#.to_vec(),
+                    tool,
+                    input: input.to_vec(),
                 }],
                 10,
                 true,
@@ -194,7 +200,8 @@ async fn check_native_sqlite_worker(seed: u64) -> Result<u64, String> {
         Ok(())
     }
 
-    write_turn(&mut gate_session, seed, 0).await?;
+    let scan = br#"{"ledger_scan_arg":"k"}"#;
+    write_turn(&mut gate_session, seed, 0, 0, scan).await?;
     let sessions: Arc<dyn GateSessions> = Arc::new(vec![sid.to_owned()]);
     let cold = GateLogIndex::new(Arc::clone(&store), sessions);
     let r1 = cold.refresh().await.map_err(|error| format!("refresh 1: {error}"))?;
@@ -211,7 +218,7 @@ async fn check_native_sqlite_worker(seed: u64) -> Result<u64, String> {
     if calls != vec![vec!["ledger_scan".to_owned(), "toolu_nat_0".to_owned()]] {
         return Err(format!("native sqlite cold tool calls: {calls:?}"));
     }
-    write_turn(&mut gate_session, seed, 1).await?;
+    write_turn(&mut gate_session, seed, 1, 0, scan).await?;
     let r2 = cold.refresh().await.map_err(|error| format!("refresh 2: {error}"))?;
     if r2.folded != 1 {
         return Err(format!("native sqlite refresh 2 folded {}, not 1", r2.folded));
@@ -232,6 +239,64 @@ async fn check_native_sqlite_worker(seed: u64) -> Result<u64, String> {
     .await?;
     if grep.len() != 1 {
         return Err(format!("native sqlite grep: {grep:?}"));
+    }
+    let shared = "0190f5a2-7c1e-7000-8000-00000010b002";
+    let mut overlapping = nanocode_gates::GateSession::open(
+        Arc::clone(&store) as Arc<dyn GateStore>,
+        nanocode_gatelog::Session::new(shared),
+        policy,
+    )
+    .await
+    .map_err(|error| format!("open overlapping session: {error:?}"))?;
+    let keyed = |name: &str, key: &str| {
+        json!({"name": name, "input_schema": {"type": "object", "properties": {key: {"type": "string"}}, "required": [key]}})
+    };
+    let template = json!({
+        "rendering": {
+            "request": {
+                "model": MODEL,
+                "max_tokens": 1024,
+                "messages": [],
+                "tools": [keyed("alpha", "path"), keyed("beta", "query"), keyed("gamma", "path"), keyed("delta", "query")]
+            }
+        }
+    });
+    let template_bytes = template.to_string().into_bytes();
+    overlapping
+        .template(nanocode_gatelog::hash(&template_bytes), &template_bytes)
+        .await
+        .map_err(|error| format!("overlapping template: {error:?}"))?;
+    write_turn(&mut overlapping, seed, 0, 2, br#"{"path":"x"}"#).await?;
+    let pair: Arc<dyn GateSessions> = Arc::new(vec![shared.to_owned()]);
+    let tools_of = |index: GateLogIndex| async move {
+        query(
+            &index,
+            &SessionSetup::default(),
+            "SELECT tool FROM nanocode_log_events WHERE kind = 'tool_call'",
+        )
+        .await
+    };
+    let named = tools_of(GateLogIndex::new(Arc::clone(&store), Arc::clone(&pair))).await?;
+    if named != vec![vec!["#2".to_owned()]] {
+        return Err(format!(
+            "a tool use that alpha and gamma both admit folded as {named:?}, not #2"
+        ));
+    }
+    write_turn(&mut overlapping, seed, 1, 3, br#"{"query":"y"}"#).await?;
+    write_turn(&mut overlapping, seed, 2, 0, br#"{"path":"z"}"#).await?;
+    let named = tools_of(GateLogIndex::new(Arc::clone(&store), pair)).await?;
+    let expected: Vec<Vec<String>> = ["gamma", "delta", "alpha"]
+        .iter()
+        .map(|name| vec![(*name).to_owned()])
+        .collect();
+    let mut sorted = named.clone();
+    sorted.sort();
+    let mut wanted = expected;
+    wanted.sort();
+    if sorted != wanted {
+        return Err(format!(
+            "tool uses at writer indexes 2, 3 and 0 under a four-tool template folded as {named:?}"
+        ));
     }
     Ok(fnv(FNV_OFFSET, &2_u64.to_le_bytes()))
 }
@@ -388,14 +453,22 @@ async fn turns(
         bound
             .0
             .update(|bound| bound.insert(SESSIONS[session].0.to_owned(), Arc::clone(&facts)));
-        let (agent, events) = runtime
-            .spawn()
-            .session_id(SESSIONS[session].0)
-            .backend::<nanocode::Claude>()
-            .model(nanocode::ClaudeModel::Haiku55)
-            .build()
-            .await
-            .map_err(|error| format!("spawn: {error}"))?;
+        let opened = if *wires[session].calls.get() == 0 {
+            runtime
+                .spawn()
+                .session_id(SESSIONS[session].0)
+                .backend::<nanocode::Claude>()
+                .model(nanocode::ClaudeModel::Haiku55)
+                .build()
+                .await
+                .map_err(|error| format!("spawn: {error}"))
+        } else {
+            runtime
+                .open_session(SESSIONS[session].0)
+                .await
+                .map_err(|error| format!("reopen: {error}"))
+        };
+        let (agent, events) = opened?;
         drop(events);
         let done = *wires[session].calls.get() / 2;
         for turn in done..done + count {
@@ -706,9 +779,10 @@ pub fn check(seed: u64) -> Result<u64, String> {
             .iter()
             .position(|(id, _, _)| *id == row[0])
             .unwrap_or(0);
-        if row[1] != TOOLS[tools[session]] {
+        let unnamed = format!("#{}", tools[session] + 2);
+        if row[1] != TOOLS[tools[session]] && row[1] != unnamed {
             return Err(failed(format!(
-                "cold reader folded tool {:?}, expected {:?}",
+                "cold reader folded tool {:?}, expected {:?} or {unnamed}",
                 row[1], TOOLS[tools[session]]
             )));
         }
