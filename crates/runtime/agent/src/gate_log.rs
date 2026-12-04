@@ -38,6 +38,10 @@ pub trait TurnFacts: Send + Sync + 'static {
     fn put<'a>(&'a self, fact: StoredFact) -> HostFuture<'a, Result<u64, StoreError>>;
     fn seen(&self, id: [u8; 16]) -> HostFuture<'_, Result<bool, StoreError>>;
     fn resend_turns(&self) -> Option<u64>;
+    fn running<'a>(&'a self, _turn: &'a str) -> HostFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async { Ok(false) })
+    }
+    fn closed(&self, _turn: &str) {}
 }
 
 struct GateFactBridge(Arc<GateFactLog>);
@@ -59,6 +63,14 @@ impl TurnFacts for GateFactBridge {
 
     fn resend_turns(&self) -> Option<u64> {
         self.0.resend_turns()
+    }
+
+    fn running<'a>(&'a self, turn: &'a str) -> HostFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async move { Ok(self.0.acked_open(turn)) })
+    }
+
+    fn closed(&self, turn: &str) {
+        self.0.note_closed(turn);
     }
 }
 
@@ -351,10 +363,14 @@ impl State {
             submission.metadata.clone(),
             seq,
         )?;
-        if self.store.seen(prompt_id(&submission.request_id)).await?
-        {
-            record.state = TurnState::Completed;
-            record.prompt = None;
+        if self.store.seen(prompt_id(&submission.request_id)).await? {
+            if self.store.running(&submission.request_id).await? {
+                record.state = TurnState::Running;
+                self.turns.push(record.clone());
+            } else {
+                record.state = TurnState::Completed;
+                record.prompt = None;
+            }
             return Ok(Submitted::Existing(record));
         }
         let body = raw(&Lifecycle {
@@ -442,6 +458,7 @@ impl State {
             });
             self.store.put(fact).await?;
         }
+        self.store.closed(&self.turns[index].request_id);
         let record = &mut self.turns[index];
         let event = close(record, state, body, seq);
         let closed = record.clone();
@@ -659,11 +676,19 @@ impl GateLog {
         &self,
         started: &Result<Option<Started>, StoreError>,
     ) -> Result<(), StoreError> {
-        if !self.acknowledges || !started.as_ref().is_ok_and(Option::is_some) {
+        match started {
+            Ok(Some(started)) => self.acknowledged(&started.record.request_id).await,
+            _ => Ok(()),
+        }
+    }
+
+    async fn acknowledged(&self, request_id: &str) -> Result<(), StoreError> {
+        if !self.acknowledges {
             return Ok(());
         }
         if !sim::mutated(sim::Mutation::PromptUnacked) {
             self.facts.ack().await.map_err(refused)?;
+            self.facts.note_acked(request_id);
         }
         let window = sim::crash_window_ms();
         if window > 0 {
@@ -701,6 +726,22 @@ impl GateLog {
         let result = op(&mut state);
         slot.put(state);
         result
+    }
+
+    async fn started_unacked(&self, request_id: &str) -> Result<Option<Started>, StoreError> {
+        let id = request_id.to_owned();
+        if self.mode == LogMode::Sync {
+            let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
+            let mut sh = slot.take().expect("the sync state is available");
+            let result = sh.started(&id).await;
+            slot.put(sh);
+            return result;
+        }
+        self.state()
+            .await?
+            .run(move |state| Box::pin(async move { state.started(&id).await }))
+            .await
+            .map_err(stopped)?
     }
 
     pub async fn submit(&self, submission: &Submission) -> Result<Submitted, StoreError> {
@@ -1757,25 +1798,19 @@ impl TurnLog for GateLog {
     }
 
     fn start<'a>(&'a self, request_id: &'a str) -> Logged<'a, Option<Started>> {
-        let id = request_id.to_owned();
         Box::pin(async move {
-            if self.mode == LogMode::Sync {
-                let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
-                let mut sh = slot.take().expect("the sync state is available");
-                let result = sh.started(&id).await;
-                slot.put(sh);
-                self.acknowledge_started(&result).await?;
-                return result;
-            }
-            let result = self
-                .state()
-                .await?
-                .run(move |state| Box::pin(async move { state.started(&id).await }))
-                .await
-                .map_err(stopped)?;
+            let result = self.started_unacked(request_id).await;
             self.acknowledge_started(&result).await?;
             result
         })
+    }
+
+    fn start_unacked<'a>(&'a self, request_id: &'a str) -> Logged<'a, Option<Started>> {
+        Box::pin(self.started_unacked(request_id))
+    }
+
+    fn acknowledge_start<'a>(&'a self, request_id: &'a str) -> Logged<'a, ()> {
+        Box::pin(self.acknowledged(request_id))
     }
 
     fn finish<'a>(

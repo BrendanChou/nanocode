@@ -62,6 +62,7 @@ pub(crate) struct FactState {
     pub(crate) route: Option<Vec<u8>>,
     pub(crate) compacting: Option<Box<RawValue>>,
     pub(crate) compacted: Option<u64>,
+    pub(crate) replied: String,
 }
 
 impl FactState {
@@ -644,11 +645,15 @@ impl GateSession {
                 }
             },
             Fact::Marker(Marker::Status {
+                turn,
                 status: TurnStatus::Finished { outcome, .. },
-                ..
             }) => {
+                if self.facts.turn.is_empty() && self.facts.replied == turn {
+                    return Ok(());
+                }
                 self.reply(closing(&outcome)).await?;
                 self.published()?;
+                self.facts.replied = turn;
                 match self.facts.compacted {
                     Some(through) => self.log.compacted(through),
                     None => self.log.trim(),
@@ -1564,9 +1569,27 @@ pub struct GateFactLog {
     index: Option<Arc<SessionIndex>>,
     bound: std::sync::OnceLock<Arc<dyn Extract>>,
     pins: bool,
+    acked: Atom<HashSet<String>>,
 }
 
 impl GateFactLog {
+    pub fn note_acked(&self, turn: &str) {
+        if !self.acked.read(|acked| acked.contains(turn)) {
+            self.acked.update(|acked| acked.insert(turn.to_owned()));
+        }
+    }
+
+    pub fn note_closed(&self, turn: &str) {
+        if self.acked.read(|acked| acked.contains(turn)) {
+            self.acked.update(|acked| acked.remove(turn));
+        }
+    }
+
+    #[must_use]
+    pub fn acked_open(&self, turn: &str) -> bool {
+        self.acked.read(|acked| acked.contains(turn))
+    }
+
     #[must_use]
     pub fn new(config: Arc<GateConfig>, session: Session) -> Self {
         Self {
@@ -1579,6 +1602,7 @@ impl GateFactLog {
             index: None,
             bound: std::sync::OnceLock::new(),
             pins: false,
+            acked: Atom::new(HashSet::new()),
         }
     }
 
