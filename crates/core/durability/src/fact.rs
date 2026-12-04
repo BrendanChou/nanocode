@@ -180,8 +180,12 @@ pub struct ModelOut<V> {
     pub time_to_first_event_ns: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_to_first_output_ns: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub replayed: bool,
+}
+
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
