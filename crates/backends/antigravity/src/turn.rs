@@ -37,6 +37,7 @@ pub(crate) enum Output {
 
 struct ModelStream<'a> {
     call: u64,
+    model: &'a str,
     output: Output,
     events: &'a AgentEventPublisher,
     started: nanocode_platform::Instant,
@@ -82,6 +83,7 @@ impl ModelStream<'_> {
                         AgentEventKind::ModelAttemptRetrying,
                         json!({
                             "model_call_index": self.call,
+                            "model": self.model,
                             "error_class": error_class,
                             "attempt": attempt,
                             "next_attempt": next_attempt,
@@ -417,6 +419,7 @@ impl Inner {
         let started = nanocode_platform::now();
         let mut stream = ModelStream {
             call,
+            model: &profile.model,
             output,
             events,
             started,
