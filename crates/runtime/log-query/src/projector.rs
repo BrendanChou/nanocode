@@ -58,7 +58,7 @@ pub trait LogSink: MaybeSend + MaybeSync {
     }
 }
 
-pub trait LogCatchUp: MaybeSend + MaybeSync {
+pub trait LogCatchUp: Send + Sync {
     fn catch_up<'a>(
         &'a self,
         scope: Option<&'a str>,
@@ -405,9 +405,9 @@ where
 
 impl<S, K, C> LogCatchUp for LogProjector<S, K, C>
 where
-    S: PartStore + 'static,
-    K: LogSink + 'static,
-    C: ScopeClassifier + 'static,
+    S: PartStore + Send + Sync + 'static,
+    K: LogSink + Send + Sync + 'static,
+    C: ScopeClassifier + Send + Sync + 'static,
 {
     fn catch_up<'a>(
         &'a self,
