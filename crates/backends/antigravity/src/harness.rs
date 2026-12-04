@@ -492,17 +492,31 @@ impl AntigravityHarness {
         let runtime = ToolRuntime::new_with_tools(workspace.to_path_buf(), Vec::new(), &selected);
         let nano = NanoTools::new(runtime, &selected, &session, profile.claude_read_file);
         let skills = skills(&workspace);
-        let system = crate::prompts::system(&crate::prompts::Environment {
+        let mut system = crate::prompts::system(&crate::prompts::Environment {
             os: OS,
             workspace: &workspace,
-            app_data: &app_data,
-            conversation: &session,
             skills: &skills,
         });
-        let system = match settings.instructions.as_deref() {
-            Some(extra) if !extra.trim().is_empty() => format!("{system}\n{extra}"),
-            _ => system,
-        };
+        let local_paths = durable.is_none() || settings.tools.is_none();
+        let extra = settings
+            .instructions
+            .as_deref()
+            .filter(|extra| !extra.trim().is_empty());
+        let before_instructions = crate::sim::mutated(crate::sim::Mutation::SessionPrefixUnique)
+            || (local_paths
+                && crate::sim::mutated(crate::sim::Mutation::SessionPathsBeforeInstructions));
+        if before_instructions {
+            system.push('\n');
+            system.push_str(&crate::prompts::session_information(&app_data, &session));
+        }
+        if let Some(extra) = extra {
+            system.push('\n');
+            system.push_str(extra);
+        }
+        if local_paths && !before_instructions {
+            system.push('\n');
+            system.push_str(&crate::prompts::session_information(&app_data, &session));
+        }
         let prefix = Prefix::new(&system, &nano.declarations);
         let mut cache_config = self.cache;
         if std::env::var("NANOCODE_ANTIGRAVITY_EXPLICIT_CACHE").is_ok_and(|value| value == "1") {

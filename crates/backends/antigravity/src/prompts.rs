@@ -9,12 +9,12 @@ pub const COMPACTION: &str = include_str!("../prompts/compaction.md");
 pub struct Environment<'a> {
     pub os: &'a str,
     pub workspace: &'a Path,
-    pub app_data: &'a Path,
-    pub conversation: &'a str,
     pub skills: &'a [(String, String, String)],
 }
 
 pub fn system(environment: &Environment<'_>) -> String {
+    assert!(!environment.os.is_empty());
+    assert!(!environment.workspace.as_os_str().is_empty());
     let skills = match environment.skills.is_empty() {
         true => String::new(),
         false => SKILLS.replace(
@@ -27,10 +27,6 @@ pub fn system(environment: &Environment<'_>) -> String {
                 .join("\n"),
         ),
     };
-    let artifacts = environment
-        .app_data
-        .join("brain")
-        .join(environment.conversation);
     SYSTEM
         .replace("{{skills}}", &skills)
         .replace("{{os}}", environment.os)
@@ -39,9 +35,17 @@ pub fn system(environment: &Environment<'_>) -> String {
             &format!("- {}", environment.workspace.display()),
         )
         .replace("{{cwd}}", &environment.workspace.display().to_string())
-        .replace("{{app_data}}", &environment.app_data.display().to_string())
-        .replace("{{conversation_id}}", environment.conversation)
-        .replace("{{artifact_dir}}", &artifacts.display().to_string())
+}
+
+pub fn session_information(app_data: &Path, conversation: &str) -> String {
+    assert!(!app_data.as_os_str().is_empty());
+    assert!(!conversation.is_empty());
+    let artifacts = app_data.join("brain").join(conversation);
+    format!(
+        "<session_information>\nApp Data Directory: {}\nConversation ID: {conversation}\nArtifact Directory Path: {}\n</session_information>",
+        app_data.display(),
+        artifacts.display()
+    )
 }
 
 const REQUEST_HEAD: &str = "<USER_REQUEST>\n";
@@ -71,7 +75,10 @@ pub(crate) fn request_parts(text: &str, rendered: &str) -> Option<(String, Optio
     let tail = rest.get(end + REQUEST_TAIL.len()..)?;
     let settings = match tail.is_empty() {
         true => None,
-        false => Some(tail.strip_prefix(SETTINGS_HEAD)?.strip_suffix(SETTINGS_TAIL)?),
+        false => Some(
+            tail.strip_prefix(SETTINGS_HEAD)?
+                .strip_suffix(SETTINGS_TAIL)?,
+        ),
     };
     let parts = (time.to_owned(), settings.map(str::to_owned));
     (user_request(text, &parts.0, parts.1.as_deref()) == rendered).then_some(parts)

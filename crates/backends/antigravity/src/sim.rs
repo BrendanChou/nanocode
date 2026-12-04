@@ -65,6 +65,8 @@ pub enum Mutation {
     RetryEventMissing,
     RetryAttemptLost,
     TimingDropped,
+    SessionPrefixUnique,
+    SessionPathsBeforeInstructions,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
