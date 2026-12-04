@@ -19,6 +19,7 @@ pub struct Cli {
 pub enum Command {
     Hand(HandArgs),
     Sessions(SessionsArgs),
+    Log(LogArgs),
     Exec(SessionArgs),
     Models,
     Resume {
@@ -728,6 +729,31 @@ const SESSIONS: Group = Group::named(
     ],
 );
 
+const LOG_DUMP: Group = Group::named(
+    "LogDumpArgs",
+    &[
+        Argument::flag("jsonl")
+            .long("jsonl")
+            .help("Emit one decoded JSON object per line on stdout (default)"),
+        Argument::value("home", "HOME", Parser::Path)
+            .long("home")
+            .env("NANOCODE_HOME")
+            .help("Session store directory (defaults to ~/.nanocode)"),
+        Argument::value("session", "SESSION", Parser::Text)
+            .long("session")
+            .help("Dump only this session id or unique prefix"),
+        Argument::positional("target", "DB_OR_SESSION", Parser::Text)
+            .help("SQLite gate log file path, home directory, or session id"),
+    ],
+);
+
+const LOG: arguments::Command = arguments::Command::new("log")
+    .about("Inspect compressed session gate logs")
+    .subcommand_required()
+    .subcommands(&[arguments::Command::new("dump")
+        .about("Decode and stream compressed SQLite gate log entries as JSONL")
+        .groups(&[LOG_DUMP])]);
+
 #[cfg(unix)]
 const CUA: arguments::Command = arguments::Command::new("cua")
     .about("Set up computer use: cua-driver for native apps and the nanocode browser extension for background tab groups")
@@ -847,6 +873,7 @@ pub static COMMAND: arguments::Command = arguments::Command::new("nanocode")
         arguments::Command::new("sessions")
             .about("List saved sessions (current workspace unless --all)")
             .groups(&[SESSIONS]),
+        LOG,
         arguments::Command::new("exec")
             .about(
                 "Run one prompt without the terminal interface, streaming the reply to stdout and reasoning summaries and tool calls to stderr",
@@ -903,6 +930,7 @@ impl Command {
         match name {
             "hand" => Self::Hand(HandArgs::from_matches(matches)),
             "sessions" => Self::Sessions(SessionsArgs::from_matches(matches)),
+            "log" => Self::Log(LogArgs::from_matches(matches)),
             "exec" => Self::Exec(SessionArgs::from_matches(matches)),
             "models" => Self::Models,
             "resume" => Self::Resume {
@@ -1400,5 +1428,39 @@ impl SessionsArgs {
             limit: matches.u64("limit"),
             session: matches.text("session"),
         }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LogArgs {
+    pub command: LogCommand,
+}
+
+#[derive(Clone, Debug)]
+pub enum LogCommand {
+    Dump(LogDumpArgs),
+}
+
+#[derive(Clone, Debug)]
+pub struct LogDumpArgs {
+    pub jsonl: bool,
+    pub home: Option<PathBuf>,
+    pub session: Option<String>,
+    pub target: Option<String>,
+}
+
+impl LogArgs {
+    fn from_matches(matches: &Matches) -> Self {
+        let (name, matches) = matches.subcommand().expect("log requires a subcommand");
+        let command = match name {
+            "dump" => LogCommand::Dump(LogDumpArgs {
+                jsonl: matches.flag("jsonl"),
+                home: matches.path("home"),
+                session: matches.text("session"),
+                target: matches.text("target"),
+            }),
+            other => unreachable!("{other} is not a log subcommand"),
+        };
+        Self { command }
     }
 }

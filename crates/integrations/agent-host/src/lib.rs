@@ -40,6 +40,10 @@ mod gate_sessions;
 #[cfg(not(target_family = "wasm"))]
 pub use gate_sessions::{GATES, GateLogs, MIGRATED, gate_sessions, home_gates};
 #[cfg(not(target_family = "wasm"))]
+mod log_dump;
+#[cfg(not(target_family = "wasm"))]
+pub use log_dump::{DumpOptions, DumpStats, dump_jsonl, resolve_db_and_session};
+#[cfg(not(target_family = "wasm"))]
 mod process_routes;
 #[cfg(not(target_family = "wasm"))]
 mod runners;

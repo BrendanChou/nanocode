@@ -56,7 +56,10 @@ use nanocode::{
 use nanocode_sync::{FutureExt, StreamExt};
 
 use crate::{
-    cli::{Cli, Command, GatewayArgs, HandArgs, HarnessArg, SessionArgs, SessionsArgs},
+    cli::{
+        Cli, Command, GatewayArgs, HandArgs, HarnessArg, LogArgs, LogCommand, SessionArgs,
+        SessionsArgs,
+    },
     host::{Host, HostConfig, Result},
 };
 
@@ -96,6 +99,9 @@ fn cli_home(cli: &Cli) -> Result<PathBuf> {
     let explicit_home = match &cli.command {
         Some(Command::Exec(args)) => args.home.as_deref(),
         Some(Command::Sessions(args)) => args.home.as_deref(),
+        Some(Command::Log(LogArgs {
+            command: LogCommand::Dump(args),
+        })) => args.home.as_deref(),
         _ => None,
     }
     .or(cli.session.home.as_deref());
@@ -132,6 +138,7 @@ fn telemetry(
             Command::Exec(_)
                 | Command::Hand(_)
                 | Command::Sessions(_)
+                | Command::Log(_)
                 | Command::Models
                 | Command::Default { .. }
         )
@@ -148,7 +155,10 @@ fn telemetry(
             "nanocode",
             env!("CARGO_PKG_VERSION"),
             output,
-            if matches!(cli.command, Some(Command::Hand(_) | Command::Sessions(_))) {
+            if matches!(
+                cli.command,
+                Some(Command::Hand(_) | Command::Sessions(_) | Command::Log(_))
+            ) {
                 nanocode_observability::Telemetry::Off
             } else {
                 nanocode_observability::Telemetry::Agent
@@ -389,6 +399,9 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
             Some(Command::Sessions(mut args)) => {
                 args.home = args.home.or(cli.session.home);
                 on_worker(list_sessions(args)).await
+            }
+            Some(Command::Log(args)) => {
+                on_worker(run_log(args, cli.session.home)).await
             }
             Some(Command::Models) => print_models(&clients).await,
             Some(Command::Default { words }) => match host::home_dir(cli.session.home.as_deref()) {
@@ -832,6 +845,24 @@ async fn stream_turn(
 
 async fn list_sessions(args: SessionsArgs) -> Result<()> {
     interactive::list_sessions(args).await
+}
+
+async fn run_log(args: LogArgs, fallback_home: Option<PathBuf>) -> Result<()> {
+    match args.command {
+        LogCommand::Dump(mut dump) => {
+            let _ = dump.jsonl;
+            dump.home = dump.home.or(fallback_home);
+            let home = host::home_dir(dump.home.as_deref())?;
+            let options = nanocode_agent_host::resolve_db_and_session(
+                &home,
+                dump.target.as_deref(),
+                dump.session,
+            );
+            let mut out = std::io::BufWriter::new(std::io::stdout());
+            nanocode_agent_host::dump_jsonl(&options, &mut out).await?;
+            Ok(())
+        }
+    }
 }
 
 fn print_transcript(transcript: &[TranscriptItem]) -> std::io::Result<()> {

@@ -34,9 +34,10 @@ pub enum Mutation {
     LargePages,
     OrderedSynced,
     CacheUnbounded,
+    ExclusiveLocking,
 }
 
-pub const ALL: [Mutation; 9] = [
+pub const ALL: [Mutation; 10] = [
     Mutation::OrderedAcknowledged,
     Mutation::WalDiscarded,
     Mutation::ReplyBeforeGate,
@@ -46,6 +47,7 @@ pub const ALL: [Mutation; 9] = [
     Mutation::LargePages,
     Mutation::OrderedSynced,
     Mutation::CacheUnbounded,
+    Mutation::ExclusiveLocking,
 ];
 
 pub const COVERAGE: &[&str] = &[
@@ -70,6 +72,8 @@ pub const COVERAGE: &[&str] = &[
     "native_terminal_resubmitted",
     "native_probed",
     "native_n1_budget",
+    "native_concurrent_reader",
+    "native_at_risk_defaults",
 ];
 
 impl Mutation {
@@ -84,6 +88,7 @@ impl Mutation {
             Self::LargePages => "native_large_pages",
             Self::OrderedSynced => "native_ordered_synced",
             Self::CacheUnbounded => "native_cache_unbounded",
+            Self::ExclusiveLocking => "native_exclusive_locking",
         }
     }
 
@@ -99,7 +104,10 @@ impl Mutation {
             | Self::EntryRewritten => Invariant::D1,
             Self::RedispatchOnResume => Invariant::D3,
             Self::FinishedRerun => Invariant::D2,
-            Self::LargePages | Self::OrderedSynced | Self::CacheUnbounded => Invariant::D6,
+            Self::LargePages
+            | Self::OrderedSynced
+            | Self::CacheUnbounded
+            | Self::ExclusiveLocking => Invariant::D6,
         }
     }
 
@@ -368,6 +376,21 @@ fn pragma_int(sqlite: &Sqlite, sql: &'static str) -> Result<i64, String> {
         .map_err(|error| format!("{sql} ({cell}): {error}"))
 }
 
+fn pragma_text(sqlite: &Sqlite, sql: &'static str) -> Result<String, String> {
+    let query = [SqlStatement {
+        sql,
+        params: Vec::new(),
+    }];
+    let rows = block_on(sqlite.run(SqlAccess::Read, "n1_pragma_text", &query))
+        .map_err(|error| format!("{sql}: {error}"))?;
+    rows.first()
+        .and_then(|rows| rows.first())
+        .and_then(|row| row.first())
+        .and_then(Option::as_deref)
+        .map(str::to_owned)
+        .ok_or_else(|| format!("{sql}: no value"))
+}
+
 fn check_n1_budget(run: &mut Run, dir: &Path, mutation: Option<Mutation>) {
     let n1_dir = dir.join("n1-budget");
     let _ = std::fs::remove_dir_all(&n1_dir);
@@ -379,6 +402,7 @@ fn check_n1_budget(run: &mut Run, dir: &Path, mutation: Option<Mutation>) {
         Some(Mutation::LargePages) => sqlite_sim::Mutation::LargePages,
         Some(Mutation::OrderedSynced) => sqlite_sim::Mutation::OrderedSynced,
         Some(Mutation::CacheUnbounded) => sqlite_sim::Mutation::CacheUnbounded,
+        Some(Mutation::ExclusiveLocking) => sqlite_sim::Mutation::ExclusiveLocking,
         _ => sqlite_sim::Mutation::None,
     };
     sqlite_sim::mutate(sim_mutation);
@@ -438,8 +462,42 @@ fn check_n1_budget(run: &mut Run, dir: &Path, mutation: Option<Mutation>) {
         let page_size = pragma_int(&host, "PRAGMA page_size")?;
         let cache_size = pragma_int(&host, "PRAGMA cache_size")?;
         let mmap_size = pragma_int(&host, "PRAGMA mmap_size")?;
+        let locking_mode = pragma_text(&host, "PRAGMA locking_mode")?;
+        let mut dumped = Vec::new();
+        let stats = block_on(nanocode_agent_host::dump_jsonl(
+            &nanocode_agent_host::DumpOptions {
+                db: db.clone(),
+                session: Some("n1-budget-session".to_owned()),
+            },
+            &mut dumped,
+        ))
+        .map_err(|error| format!("concurrent reader dump_jsonl: {error}"))?;
         block_on(host.close()).map_err(|error| format!("close n1: {error}"))?;
         run.checked(Invariant::D6);
+        if !locking_mode.eq_ignore_ascii_case("normal") {
+            run.fail(
+                Invariant::D6,
+                format!("SQLite locking_mode is {locking_mode}, expected normal"),
+            );
+        }
+        if stats.gates < 2 || stats.entries < 4 {
+            run.fail(
+                Invariant::D6,
+                format!(
+                    "concurrent reader saw {} gates and {} entries, expected >=2 and >=4",
+                    stats.gates, stats.entries
+                ),
+            );
+        }
+        let dumped_text = String::from_utf8(dumped)
+            .map_err(|error| format!("dump_jsonl utf8: {error}"))?;
+        if !dumped_text.contains("n1 prompt") || !dumped_text.contains("n2 answer") {
+            run.fail(
+                Invariant::D6,
+                "concurrent reader dump_jsonl output missed committed turn content".to_owned(),
+            );
+        }
+        run.cover("native_concurrent_reader");
         if page_size != N1_PAGE_SIZE {
             run.fail(
                 Invariant::D6,
@@ -498,6 +556,140 @@ fn check_n1_budget(run: &mut Run, dir: &Path, mutation: Option<Mutation>) {
     let _ = std::fs::remove_dir_all(&n1_dir);
 }
 
+fn check_at_risk_defaults(run: &mut Run, dir: &Path) {
+    let ar_dir = dir.join("at-risk-defaults");
+    let _ = std::fs::remove_dir_all(&ar_dir);
+    if let Err(error) = std::fs::create_dir_all(&ar_dir) {
+        run.fail(Invariant::D6, format!("create {}: {error}", ar_dir.display()));
+        return;
+    }
+    let db = ar_dir.join("at-risk.sqlite");
+    let outcome: Result<(), String> = (|| {
+        let host = Arc::new(
+            Sqlite::open(&db, Synchronous::Full).map_err(|error| format!("open ar: {error}"))?,
+        );
+        let gates = Arc::new(
+            block_on(SqlGates::sole(Arc::clone(&host)))
+                .map_err(|error| format!("sole ar: {error}"))?,
+        );
+        let single_key = GateKey::new("ar-single");
+        let standard = Policy {
+            codec: Codec::Plain,
+            at_risk: AtRisk::default(),
+            seen: Window::Turns(4),
+            thinking: ThinkingRetention::Session,
+        };
+        let mut single = block_on(GateSession::open(
+            Arc::clone(&gates) as Arc<dyn GateStore>,
+            single_key,
+            standard,
+        ))
+        .map_err(|error| format!("open single: {error}"))?;
+        let mut id = [0u8; nanocode_gatelog::ID_BYTES];
+        id[0] = 1;
+        single
+            .input(InputClass::Prompt, id, b"single prompt")
+            .map_err(|error| format!("single input: {error}"))?;
+        let r1 = block_on(single.output(0, vec![Block::Text("r1".to_owned())], 100, false))
+            .map_err(|error| format!("single r1: {error}"))?;
+        let r2 = block_on(single.output(1, vec![Block::Text("r2".to_owned())], 100, false))
+            .map_err(|error| format!("single r2: {error}"))?;
+        if r1.is_some() || r2.is_some() {
+            return Err("single-round turn flushed an AtRisk gate prematurely".to_owned());
+        }
+        let head = block_on(single.reply(Outcome::Completed))
+            .map_err(|error| format!("single reply: {error}"))?;
+        single
+            .published()
+            .map_err(|error| format!("single published: {error}"))?;
+        if head.head.last != 1 {
+            return Err(format!(
+                "single-round turn wrote {} gates instead of 1",
+                head.head.last
+            ));
+        }
+        let loop_key = GateKey::new("ar-loop");
+        let mut looped = block_on(GateSession::open(
+            Arc::clone(&gates) as Arc<dyn GateStore>,
+            loop_key.clone(),
+            standard,
+        ))
+        .map_err(|error| format!("open loop: {error}"))?;
+        id[0] = 2;
+        looped
+            .input(InputClass::Prompt, id, b"read-only chain")
+            .map_err(|error| format!("loop input: {error}"))?;
+        let mut checkpoints = 0_u64;
+        for round in 0..5_u64 {
+            let committed = block_on(looped.output(
+                round,
+                vec![Block::Text(format!("round-{round}"))],
+                100,
+                false,
+            ))
+            .map_err(|error| format!("loop round {round}: {error}"))?;
+            if committed.is_some() {
+                checkpoints += 1;
+            }
+        }
+        if checkpoints != 1 {
+            return Err(format!(
+                "5-round read-only chain wrote {checkpoints} AtRisk checkpoints, expected 1"
+            ));
+        }
+        drop(looped);
+        let tip = block_on(gates.tip(&loop_key))
+            .map_err(|error| format!("tip loop: {error}"))?
+            .ok_or_else(|| "crashed read-only loop had no durable tip".to_owned())?;
+        if tip.head.last != 1 {
+            return Err(format!(
+                "crashed read-only loop recovered {} gates, expected 1 durable AtRisk checkpoint",
+                tip.head.last
+            ));
+        }
+        let reopened = block_on(GateSession::open(
+            Arc::clone(&gates) as Arc<dyn GateStore>,
+            loop_key,
+            standard,
+        ))
+        .map_err(|error| format!("reopen loop: {error}"))?;
+        drop(reopened);
+        let disabled_key = GateKey::new("ar-disabled");
+        let mut disabled = block_on(GateSession::open(
+            Arc::clone(&gates) as Arc<dyn GateStore>,
+            disabled_key,
+            Policy {
+                at_risk: AtRisk::DISABLED,
+                ..standard
+            },
+        ))
+        .map_err(|error| format!("open disabled: {error}"))?;
+        id[0] = 3;
+        disabled
+            .input(InputClass::Prompt, id, b"disabled prompt")
+            .map_err(|error| format!("disabled input: {error}"))?;
+        for round in 0..6_u64 {
+            let committed = block_on(disabled.output(
+                round,
+                vec![Block::Text(format!("d-{round}"))],
+                nanocode_gatelog::DEFAULT_AT_RISK_TOKENS + 1,
+                false,
+            ))
+            .map_err(|error| format!("disabled round {round}: {error}"))?;
+            if committed.is_some() {
+                return Err("AtRisk::DISABLED unexpectedly flushed an AtRisk gate".to_owned());
+            }
+        }
+        block_on(host.close()).map_err(|error| format!("close ar: {error}"))?;
+        run.cover("native_at_risk_defaults");
+        Ok(())
+    })();
+    if let Err(error) = outcome {
+        run.fail(Invariant::D6, error);
+    }
+    let _ = std::fs::remove_dir_all(&ar_dir);
+}
+
 pub fn drive(run: &mut Run, _workload: &Workload) {
     let mutation = ALL
         .into_iter()
@@ -533,11 +725,17 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     check_n1_budget(run, &dir, mutation);
     if matches!(
         mutation,
-        Some(Mutation::LargePages | Mutation::OrderedSynced | Mutation::CacheUnbounded)
+        Some(
+            Mutation::LargePages
+                | Mutation::OrderedSynced
+                | Mutation::CacheUnbounded
+                | Mutation::ExclusiveLocking
+        )
     ) {
         let _ = std::fs::remove_dir_all(&dir);
         return;
     }
+    check_at_risk_defaults(run, &dir);
     let db = dir.join(child::DB);
     let mut rng = Rng::derive(run.seed, "write_set_native_kills");
     let kills = 1 + rng.below(KILLS_MAX);
