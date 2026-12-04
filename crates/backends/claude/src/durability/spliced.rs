@@ -810,7 +810,7 @@ async fn walk(
     log: &mut Log<'_>,
 ) -> Result<Option<()>, String> {
     let live = gates.live().map_err(|error| format!("{error:?}"))?;
-    for live in live.entries() {
+    for live in live.iter() {
         let entry = &live.entry;
         if log.summary.is_some() {
             match entry {
@@ -973,7 +973,6 @@ async fn spliced_inner(
     let entries = gates
         .live()
         .map_err(|error| format!("{error:?}"))?
-        .entries()
         .len();
     let mut log = Log {
         arena: Vec::with_capacity(entries.saturating_mul(256)),

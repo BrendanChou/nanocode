@@ -1078,6 +1078,21 @@ pub fn put_kept_gate<'a>(
     compressed: Option<u64>,
     entries: impl IntoIterator<Item = &'a Entry>,
 ) {
+    body.clear();
+    for entry in entries {
+        put_entry(body, scratch, entry);
+    }
+    put_kept_gate_body(out, header, compressed, body);
+}
+
+/// Writes one kept gate whose entries are already encoded, as `put_entry`
+/// writes them one after another.
+pub fn put_kept_gate_body(
+    out: &mut Vec<u8>,
+    header: &Header,
+    compressed: Option<u64>,
+    body: &[u8],
+) {
     out.push(header.kind.byte());
     put_var(out, header.epoch);
     put_var(out, header.seq);
@@ -1088,10 +1103,6 @@ pub fn put_kept_gate<'a>(
             out.push(1);
             put_var(out, id);
         }
-    }
-    body.clear();
-    for entry in entries {
-        put_entry(body, scratch, entry);
     }
     put_bytes(out, body);
 }

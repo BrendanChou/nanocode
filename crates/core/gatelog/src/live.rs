@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -6,8 +7,8 @@ use nanocode_durability_core::StoreError;
 use crate::content::{At, ContentIndex};
 use crate::store::{ChunkKey, Head, LiveSink};
 use crate::wire::{
-    Block, ClientId, Content, Decoded, Entry, Hash, Header, Kind, WireError, decode,
-    kept_gates_each, put_kept_gate, put_kept_header,
+    Block, ClientId, Content, Decoded, Entry, Hash, Header, Kind, Outcome, WireError, decode,
+    decode_entries, kept_gates_each, put_entry, put_kept_gate, put_kept_gate_body, put_kept_header,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,7 +84,9 @@ impl From<WireError> for LiveError {
 pub struct LiveContext {
     head: Head,
     gates: Vec<GateMeta>,
+    cold: Cold,
     entries: Vec<LiveEntry>,
+    tally: Tally,
     index: ContentIndex,
     chunks: HashMap<Hash, ChunkKey>,
     seen: HashSet<ClientId>,
@@ -92,6 +95,123 @@ pub struct LiveContext {
     stored: u64,
     tools: Option<Vec<String>>,
     indexed: Option<Vec<String>>,
+}
+
+/// Entries of the gates before the latest turn, packed in their kept encoding:
+/// one body per gate, in segments that are filled and never grown, so a long
+/// session holds its history as bytes rather than as decoded entries.
+#[derive(Clone, Debug, Default)]
+struct Cold {
+    segments: Vec<Vec<u8>>,
+    gates: Vec<ColdGate>,
+    entries: usize,
+    bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ColdGate {
+    first: usize,
+    segment: u32,
+    start: u32,
+    end: u32,
+}
+
+const SEGMENT: usize = 64 * 1024;
+
+impl Cold {
+    fn push(&mut self, entries: &[LiveEntry], body: &mut Vec<u8>) {
+        body.clear();
+        let mut scratch = Vec::new();
+        for live in entries {
+            put_entry(body, &mut scratch, &live.entry);
+        }
+        let fits = self
+            .segments
+            .last()
+            .is_some_and(|segment| segment.capacity() - segment.len() >= body.len());
+        if !fits {
+            self.segments
+                .push(Vec::with_capacity(SEGMENT.max(body.len())));
+        }
+        let segment = self.segments.len() - 1;
+        let bytes = &mut self.segments[segment];
+        let start = bytes.len();
+        bytes.extend_from_slice(body);
+        self.gates.push(ColdGate {
+            first: self.entries,
+            segment: u32::try_from(segment).expect("a session holds fewer than 2^32 segments"),
+            start: u32::try_from(start).expect("a segment holds less than 4 GiB"),
+            end: u32::try_from(bytes.len()).expect("a segment holds less than 4 GiB"),
+        });
+        self.entries += entries.len();
+        self.bytes += body.len();
+    }
+
+    fn body(&self, gate: usize) -> &[u8] {
+        let ColdGate {
+            segment,
+            start,
+            end,
+            ..
+        } = self.gates[gate];
+        &self.segments[segment as usize][start as usize..end as usize]
+    }
+}
+
+/// What the live context answers about all of its entries without reading
+/// the packed ones back.
+#[derive(Clone, Debug, Default)]
+struct Tally {
+    turn_entries: usize,
+    summaries: usize,
+    last_close: Option<(usize, Outcome)>,
+    templates: Vec<Hash>,
+    logged: Vec<Vec<String>>,
+    unordered: bool,
+}
+
+/// Every entry of the live context in log order: packed gates decode one at
+/// a time, the latest turn's entries are borrowed.
+pub struct Entries<'a> {
+    live: &'a LiveContext,
+    gate: usize,
+    decoded: std::vec::IntoIter<LiveEntry>,
+    hot: std::slice::Iter<'a, LiveEntry>,
+}
+
+impl<'a> Iterator for Entries<'a> {
+    type Item = Cow<'a, LiveEntry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(live) = self.decoded.next() {
+                return Some(Cow::Owned(live));
+            }
+            if self.gate < self.live.cold.gates.len() {
+                self.decoded = self.live.cold_gate(self.gate).into_iter();
+                self.gate += 1;
+                continue;
+            }
+            return self.hot.next().map(Cow::Borrowed);
+        }
+    }
+}
+
+/// The packed gate `LiveContext::get` last decoded, so reading entries by
+/// index decodes each gate once. A cursor reads one unchanged live context.
+#[derive(Debug, Default)]
+pub struct Cursor {
+    gate: Option<usize>,
+    held: Vec<LiveEntry>,
+}
+
+fn into_content(entry: Entry) -> Option<Content> {
+    match entry {
+        Entry::Input { content, .. } | Entry::Result { content, .. } | Entry::Summary(content) => {
+            Some(content)
+        }
+        _ => None,
+    }
 }
 
 enum Retabled {
@@ -118,7 +238,9 @@ impl LiveContext {
         let table = self.indexed.as_deref().map_or(1, |names| {
             16 + names.iter().map(|name| name.len() + 8).sum::<usize>()
         });
-        let mut total = table.saturating_add(self.gates.len().saturating_mul(48));
+        let mut total = table
+            .saturating_add(self.gates.len().saturating_mul(48))
+            .saturating_add(self.cold.bytes);
         for live in &self.entries {
             let entry_bytes = match &live.entry {
                 Entry::Input { content, .. } => 32 + content_reserve(content),
@@ -152,9 +274,11 @@ impl LiveContext {
 
     pub fn kept_into(&self, out: &mut Vec<u8>) -> bool {
         if let Some(names) = self.indexed.as_deref()
-            && self.entries.iter().any(
-                |live| matches!(&live.entry, Entry::Tools(logged) if logged.as_slice() != names),
-            )
+            && self
+                .tally
+                .logged
+                .iter()
+                .any(|logged| logged.as_slice() != names)
         {
             return false;
         }
@@ -163,7 +287,17 @@ impl LiveContext {
         let mut body = Vec::new();
         let mut scratch = Vec::new();
         let mut rest = self.entries.as_slice();
-        for gate in &self.gates {
+        for (at, gate) in self.gates.iter().enumerate() {
+            if at < self.cold.gates.len() {
+                let header = Header {
+                    kind: gate.kind,
+                    epoch: gate.epoch,
+                    seq: gate.seq,
+                    turn: gate.turn,
+                };
+                put_kept_gate_body(out, &header, gate.compressed, self.cold.body(at));
+                continue;
+            }
             let count = rest
                 .iter()
                 .take_while(|live| live.at.seq == gate.seq)
@@ -202,11 +336,13 @@ impl LiveContext {
         }
         live.head = head.deferring(live.compacted());
         if let Some(names) = indexed {
-            let matches_logged = live.entries.iter().all(|entry| {
-                !matches!(&entry.entry, Entry::Tools(logged) if logged.as_slice() != names.as_slice())
-            });
+            let matches_logged = live
+                .tally
+                .logged
+                .iter()
+                .all(|logged| logged.as_slice() == names.as_slice());
             if matches_logged {
-                for entry in &live.entries {
+                for entry in live.iter() {
                     if let Entry::Output { blocks, .. } = &entry.entry {
                         for block in blocks {
                             if let Block::ToolUse { tool, .. } = block
@@ -252,9 +388,183 @@ impl LiveContext {
             .map_or(0, |gate| gate.seq)
     }
 
+    /// Every entry, in log order. Entries before the latest turn decode
+    /// from their packed bodies as the iterator reaches them.
     #[must_use]
-    pub fn entries(&self) -> &[LiveEntry] {
+    pub fn iter(&self) -> Entries<'_> {
+        Entries {
+            live: self,
+            gate: 0,
+            decoded: Vec::new().into_iter(),
+            hot: self.entries.iter(),
+        }
+    }
+
+    /// The entry at `index` in log order.
+    pub fn get<'a>(&'a self, index: usize, cursor: &mut Cursor) -> Option<Cow<'a, LiveEntry>> {
+        let Some(hot) = index.checked_sub(self.cold.entries) else {
+            let gate = self.cold.gates.partition_point(|gate| gate.first <= index) - 1;
+            if cursor.gate != Some(gate) {
+                cursor.held = self.cold_gate(gate);
+                cursor.gate = Some(gate);
+            }
+            return cursor
+                .held
+                .get(index - self.cold.gates[gate].first)
+                .cloned()
+                .map(Cow::Owned);
+        };
+        self.entries.get(hot).map(Cow::Borrowed)
+    }
+
+    /// The entries of one turn, in log order, skipping the packed gates when
+    /// they all come before it.
+    pub fn turn_entries(&self, turn: u64) -> impl Iterator<Item = Cow<'_, LiveEntry>> {
+        let packed = self.cold.gates.len();
+        let before = packed > 0 && self.gates[packed - 1].turn < turn;
+        Entries {
+            live: self,
+            gate: if before { packed } else { 0 },
+            decoded: Vec::new().into_iter(),
+            hot: self.entries.iter(),
+        }
+        .filter(move |live| live.turn == turn)
+    }
+
+    /// Every entry decoded into one vector: for checks and tools that
+    /// compare whole contexts, not for a session's own reads.
+    #[must_use]
+    pub fn entries(&self) -> Vec<LiveEntry> {
+        self.iter().map(Cow::into_owned).collect()
+    }
+
+    /// The number of entries, packed or not.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.cold.entries + self.entries.len()
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The entries still held decoded: every entry of the latest turn's gates,
+    /// and possibly earlier ones. A caller filters them by turn.
+    #[must_use]
+    pub fn recent(&self) -> &[LiveEntry] {
         &self.entries
+    }
+
+    #[must_use]
+    pub fn last(&self) -> Option<Cow<'_, LiveEntry>> {
+        if let Some(live) = self.entries.last() {
+            return Some(Cow::Borrowed(live));
+        }
+        let gate = self.cold.gates.len().checked_sub(1)?;
+        self.cold_gate(gate).pop().map(Cow::Owned)
+    }
+
+    /// Whether any entry carries a turn's content: an input, an output, a
+    /// result or a value.
+    #[must_use]
+    pub const fn holds_turn(&self) -> bool {
+        self.tally.turn_entries > 0
+    }
+
+    #[must_use]
+    pub const fn has_summary(&self) -> bool {
+        self.tally.summaries > 0
+    }
+
+    /// The index and outcome of the last close entry.
+    #[must_use]
+    pub const fn last_close(&self) -> Option<(usize, Outcome)> {
+        self.tally.last_close
+    }
+
+    /// Every template digest an entry names, each once.
+    #[must_use]
+    pub fn templates(&self) -> &[Hash] {
+        &self.tally.templates
+    }
+
+    /// The chunk rows the entries' contents name.
+    pub fn chunk_keys(&self) -> impl Iterator<Item = ChunkKey> + '_ {
+        self.chunks.values().copied()
+    }
+
+    fn cold_gate(&self, gate: usize) -> Vec<LiveEntry> {
+        let meta = self.gates[gate];
+        let entries = decode_entries(self.cold.body(gate))
+            .unwrap_or_else(|error| panic!("a packed gate decodes as it was encoded: {error}"));
+        entries
+            .into_iter()
+            .enumerate()
+            .map(|(index, entry)| LiveEntry {
+                at: At {
+                    seq: meta.seq,
+                    entry: index as u64,
+                },
+                turn: meta.turn,
+                entry,
+            })
+            .collect()
+    }
+
+    /// Packs the decoded entries of every gate before `end`.
+    fn freeze(&mut self, end: usize) {
+        let start = self.cold.gates.len();
+        if end <= start {
+            return;
+        }
+        let mut body = Vec::new();
+        let mut from = 0;
+        for gate in &self.gates[start..end] {
+            let count = self.entries[from..]
+                .iter()
+                .take_while(|live| live.at.seq == gate.seq)
+                .count();
+            self.cold.push(&self.entries[from..from + count], &mut body);
+            from += count;
+        }
+        self.entries.drain(..from);
+        if self.entries.capacity() > 4 * self.entries.len() + 256 {
+            self.entries.shrink_to(2 * self.entries.len() + 64);
+        }
+    }
+
+    /// Packs every gate before the latest turn's first gate.
+    fn settle(&mut self) {
+        if self.tally.unordered {
+            return;
+        }
+        let Some(last) = self.gates.last() else {
+            return;
+        };
+        let turn = last.turn;
+        let end = self.gates.len()
+            - self
+                .gates
+                .iter()
+                .rev()
+                .take_while(|gate| gate.turn == turn)
+                .count();
+        self.freeze(end);
+    }
+
+    /// Decodes every packed gate back into the held entries.
+    fn thaw(&mut self) {
+        if self.cold.gates.is_empty() {
+            return;
+        }
+        let mut all = Vec::with_capacity(self.len());
+        for gate in 0..self.cold.gates.len() {
+            all.extend(self.cold_gate(gate));
+        }
+        all.append(&mut self.entries);
+        self.entries = all;
+        self.cold = Cold::default();
     }
 
     #[must_use]
@@ -297,6 +607,7 @@ impl LiveContext {
         if self.indexed.as_deref() == Some(names) {
             return Ok(());
         }
+        self.thaw();
         let mut retabled = Vec::new();
         let mut table = self.indexed.as_deref();
         let fixed = table.is_some();
@@ -348,6 +659,7 @@ impl LiveContext {
             }
         }
         self.indexed = Some(names.to_vec());
+        self.settle();
         assert_eq!(
             self.indexed.as_deref(),
             Some(names),
@@ -392,21 +704,32 @@ impl LiveContext {
     }
 
     #[must_use]
-    pub fn entry(&self, seq: u64, entry: u64) -> Option<&LiveEntry> {
-        self.entries
+    pub fn entry(&self, seq: u64, entry: u64) -> Option<Cow<'_, LiveEntry>> {
+        if let Ok(at) = self
+            .entries
             .binary_search_by_key(&(seq, entry), |live| (live.at.seq, live.at.entry))
-            .ok()
-            .map(|at| &self.entries[at])
+        {
+            return Some(Cow::Borrowed(&self.entries[at]));
+        }
+        let gate = self.gates[..self.cold.gates.len()]
+            .binary_search_by_key(&seq, |gate| gate.seq)
+            .ok()?;
+        let index = usize::try_from(entry).ok()?;
+        let mut entries = self.cold_gate(gate);
+        (index < entries.len()).then(|| Cow::Owned(entries.swap_remove(index)))
     }
 
     #[must_use]
-    pub fn resolve<'a>(&'a self, content: &'a Content) -> &'a Content {
-        match content {
-            Content::Same { seq, entry } => self
-                .entry(*seq, *entry)
-                .and_then(|live| live.entry.content())
-                .unwrap_or(content),
-            _ => content,
+    pub fn resolve<'a>(&'a self, content: &'a Content) -> Cow<'a, Content> {
+        let Content::Same { seq, entry } = content else {
+            return Cow::Borrowed(content);
+        };
+        match self.entry(*seq, *entry) {
+            Some(Cow::Borrowed(live)) => Cow::Borrowed(live.entry.content().unwrap_or(content)),
+            Some(Cow::Owned(live)) => {
+                into_content(live.entry).map_or(Cow::Borrowed(content), Cow::Owned)
+            }
+            None => Cow::Borrowed(content),
         }
     }
 
@@ -434,6 +757,10 @@ impl LiveContext {
         };
         let mut calls = Vec::new();
         let mut done = HashSet::new();
+        debug_assert!(
+            self.cold.gates.len() <= self.gates.partition_point(|gate| gate.seq < first_seq),
+            "the open turn's entries are held decoded"
+        );
         let start = self.entries.partition_point(|live| live.at.seq < first_seq);
         for live in &self.entries[start..] {
             if live.turn != turn {
@@ -459,7 +786,9 @@ impl LiveContext {
 
     fn reset(&mut self) {
         self.gates.clear();
+        self.cold = Cold::default();
         self.entries.clear();
+        self.tally = Tally::default();
         self.index = ContentIndex::default();
         self.chunks.clear();
         self.seen.clear();
@@ -492,6 +821,13 @@ impl LiveContext {
         }
         if kind == Kind::Compaction {
             self.reset();
+        } else if let Some(last) = self.gates.last() {
+            if turn > last.turn {
+                self.settle();
+            } else if turn < last.turn && !self.tally.unordered {
+                self.thaw();
+                self.tally.unordered = true;
+            }
         }
         let mut ord = 0_u32;
         for (index, entry) in entries.into_iter().enumerate() {
@@ -511,9 +847,27 @@ impl LiveContext {
                     self.seen.insert(*id);
                 }
                 Entry::Seen(ids) => self.seen.extend(ids.iter().map(|(_, id)| *id)),
-                Entry::Template(digest) => self.template = Some(*digest),
-                Entry::Tools(names) => self.tools = Some(names.clone()),
-                _ => {}
+                Entry::Template(digest) => {
+                    self.template = Some(*digest);
+                    if !self.tally.templates.contains(digest) {
+                        self.tally.templates.push(*digest);
+                    }
+                }
+                Entry::Tools(names) => {
+                    self.tools = Some(names.clone());
+                    if !self.tally.logged.contains(names) {
+                        self.tally.logged.push(names.clone());
+                    }
+                }
+                Entry::Summary(_) => self.tally.summaries += 1,
+                Entry::Close(outcome) => self.tally.last_close = Some((self.len(), *outcome)),
+                Entry::Output { .. } | Entry::Result { .. } | Entry::Value { .. } => {}
+            }
+            if matches!(
+                entry,
+                Entry::Input { .. } | Entry::Output { .. } | Entry::Result { .. } | Entry::Value { .. }
+            ) {
+                self.tally.turn_entries += 1;
             }
             self.entries.push(LiveEntry { at, turn, entry });
         }

@@ -10,7 +10,7 @@ use nanocode_durability_core::{
     StoredFact, StoredState, SummaryFilter, TurnStatus, Value, Values, prompt_preview,
 };
 use nanocode_gatelog::{
-    Block, Call, Committed, Content, Effect, Entry, GateStore, Hash, Key, Outcome, Session, Status,
+    Block, Call, Committed, Content, Effect, GateStore, Hash, Key, Outcome, Session, Status,
     ValueKind, hash,
 };
 use nanocode_sync::{Atom, AtomMap, OnceCell, OrdMap, Slot};
@@ -688,7 +688,7 @@ impl GateSession {
         }
         let writer = self.writer()?;
         let head = writer.live().head();
-        let entries = writer.live().entries().len();
+        let entries = writer.live().len();
         if !writer.pending().is_empty() || !self.unresolved()?.is_empty() {
             return Ok(());
         }
@@ -746,11 +746,7 @@ impl GateSession {
         let writer = self.writer()?;
         let head = writer.live().head();
         let settled = writer.pending().is_empty()
-            && !writer
-                .live()
-                .entries()
-                .iter()
-                .any(|live| matches!(live.entry, Entry::Summary(_)))
+            && !writer.live().has_summary()
             && self.unresolved()?.is_empty()
             && self.facts.between_turns()
             && self.log.last == snapshot.seq
@@ -850,7 +846,7 @@ impl GateSession {
                 && !self.log.prefix.is_empty();
             if settled {
                 let base = self.log.prefix[0].0 - 1;
-                let entries = self.writer()?.live().entries().len();
+                let entries = self.writer()?.live().len();
                 let facts = std::mem::take(&mut self.log.prefix);
                 let blobs = std::mem::take(&mut self.log.blobs)
                     .into_iter()
@@ -899,7 +895,7 @@ impl GateSession {
             && self.writer()?.pending().is_empty()
             && self.log.tail.is_empty()
         {
-            let entries = self.writer()?.live().entries().len();
+            let entries = self.writer()?.live().len();
             let kept: Vec<StoredFact> = self
                 .turn_facts(entries, extract)
                 .await?

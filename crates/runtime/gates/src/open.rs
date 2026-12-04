@@ -85,7 +85,7 @@ impl ChunkSink for Bodies {
 
 fn gated(live: &LiveContext) -> HashSet<(u64, u64)> {
     let mut gated = HashSet::new();
-    let mut entries = live.entries().iter().peekable();
+    let mut entries = live.iter().peekable();
     let mut last: Option<(u64, u64, u64)> = None;
     for gate in live.gates() {
         while let Some(entry) = entries.next_if(|entry| entry.at.seq <= gate.seq) {
@@ -175,14 +175,14 @@ impl GateSession {
     fn inline_bytes<'a>(&'a self, content: &'a Content) -> Result<Option<&'a [u8]>, GatesError> {
         let live = self.live()?;
         match live.resolve(content) {
-            Content::Inline(bytes) => Ok(Some(bytes.as_slice())),
+            std::borrow::Cow::Borrowed(Content::Inline(bytes)) => Ok(Some(bytes.as_slice())),
             _ => Ok(None),
         }
     }
 
     pub async fn bytes(&self, content: &Content) -> Result<Vec<u8>, GatesError> {
         let live = self.live()?;
-        match live.resolve(content) {
+        match &*live.resolve(content) {
             Content::Inline(bytes) => Ok(bytes.clone()),
             Content::Chunks { chunks, .. } => {
                 let hashes: Vec<Hash> = chunks.iter().map(|chunk| chunk.hash).collect();
@@ -228,7 +228,7 @@ impl GateSession {
     fn tool_use(&self, call: u64, block: u64, extract: &dyn Extract) -> Option<(String, String)> {
         let live = self.live().ok()?;
         let turn = live.gates().last()?.turn;
-        live.entries()
+        live.recent()
             .iter()
             .rev()
             .filter(|live| live.turn == turn)
@@ -329,12 +329,18 @@ impl GateSession {
         let mut started: Option<String> = None;
         let mut summarized = false;
         let mut facts = Vec::new();
+        let held = self.writer()?.live().len();
+        if entries > held {
+            return Err(GatesError::Facts(format!(
+                "a fold snapshot covers {entries} live entries but the live context holds {held}"
+            )));
+        }
+        let mut cursor = nanocode_gatelog::Cursor::default();
         for index in 0..entries {
             let writer = self.writer()?;
-            let Some(live) = writer.live().entries().get(index) else {
+            let Some(live) = writer.live().get(index, &mut cursor) else {
                 return Err(GatesError::Facts(format!(
-                    "a fold snapshot covers {entries} live entries but the live context holds {}",
-                    writer.live().entries().len()
+                    "a fold snapshot covers {entries} live entries but the live context holds {held}"
                 )));
             };
             let entry = &live.entry;
@@ -393,7 +399,7 @@ impl GateSession {
     ) -> Result<Vec<OwnedFact<Box<RawValue>>>, GatesError> {
         self.reconcile(extract, tools, keys).await?;
         let writer = self.writer()?;
-        let count = writer.live().entries().len() + writer.pending().len();
+        let count = writer.live().len() + writer.pending().len();
         let (facts, state) = self.rebuild_entries(base, count, extract, tools).await?;
         self.facts = state;
         Ok(facts)
@@ -419,14 +425,23 @@ impl GateSession {
     ) -> Result<(Vec<OwnedFact<Box<RawValue>>>, FactState), GatesError> {
         let writer = self.writer()?;
         let gated = gated(writer.live());
-        let held = writer.live().entries().len();
-        let last_close = (0..count).rev().find(|&index| {
-            let entry = match writer.live().entries().get(index) {
-                Some(live) => &live.entry,
-                None => &writer.pending()[index - held],
-            };
-            matches!(entry, Entry::Close(_))
+        let held = writer.live().len();
+        let pending_close = (held..count)
+            .rev()
+            .find(|&index| matches!(writer.pending()[index - held], Entry::Close(_)));
+        let last_close = pending_close.or_else(|| match writer.live().last_close() {
+            Some((index, _)) if index < count => Some(index),
+            Some(_) => writer
+                .live()
+                .iter()
+                .take(count)
+                .enumerate()
+                .filter(|(_, live)| matches!(live.entry, Entry::Close(_)))
+                .map(|(index, _)| index)
+                .last(),
+            None => None,
         });
+        let mut cursor = nanocode_gatelog::Cursor::default();
         let track_outputs = self.workspace.is_some();
         let mut state = FactState::default();
         let mut started: Option<String> = None;
@@ -435,8 +450,15 @@ impl GateSession {
         let mut facts: Vec<OwnedFact<Box<RawValue>>> = Vec::with_capacity(count);
         for index in 0..count {
             let writer = self.writer()?;
-            let (at, entry) = match writer.live().entries().get(index) {
-                Some(live) => (Some((live.at.seq, live.at.entry)), &live.entry),
+            let held_entry;
+            let (at, entry) = match writer.live().get(index, &mut cursor) {
+                Some(live) => {
+                    held_entry = live;
+                    (
+                        Some((held_entry.at.seq, held_entry.at.entry)),
+                        &held_entry.entry,
+                    )
+                }
                 None => (None, &writer.pending()[index - held]),
             };
             if summarized.is_some()
@@ -628,7 +650,7 @@ pub(crate) async fn steer_read(
         .finish(head)
         .map_err(|error| GatesError::Facts(error.to_string()))?;
     let mut held = false;
-    for entry in live.entries() {
+    for entry in live.iter() {
         match &entry.entry {
             Entry::Input {
                 class: InputClass::Steer,
@@ -672,21 +694,10 @@ pub(crate) async fn history(
     {
         live.retable(names, |id, tool, input| extract.unlisted(id, tool, input))?;
     }
-    let mut keys = Vec::new();
-    for entry in live.entries() {
-        if let Some(Content::Chunks { chunks, .. }) =
-            entry.entry.content().map(|content| live.resolve(content))
-        {
-            for chunk in chunks {
-                let key = live.chunk(&chunk.hash).ok_or_else(|| {
-                    GatesError::Facts("a chunk is outside the live context".to_owned())
-                })?;
-                if !keys.contains(&key) && !prefetched.iter().any(|(known, _)| *known == key) {
-                    keys.push(key);
-                }
-            }
-        }
-    }
+    let keys: Vec<_> = live
+        .chunk_keys()
+        .filter(|key| !prefetched.iter().any(|(known, _)| known == key))
+        .collect();
     let mut bodies = Bodies { rows: prefetched };
     if !keys.is_empty() {
         store.chunks(session, &keys, &mut bodies).await?;
@@ -703,7 +714,7 @@ pub(crate) async fn history(
     }
     let bytes =
         |content: &Content| -> Result<Vec<u8>, GatesError> {
-            match live.resolve(content) {
+            match &*live.resolve(content) {
                 Content::Inline(bytes) => Ok(bytes.clone()),
                 Content::Chunks { chunks, .. } => {
                     let mut bytes = Vec::new();
@@ -724,7 +735,7 @@ pub(crate) async fn history(
     let mut prompted: Option<usize> = None;
     let mut turns: Vec<serde_json::Value> = Vec::new();
     let mut outputs: HashMap<u64, Vec<Block>> = HashMap::new();
-    for entry in live.entries() {
+    for entry in live.iter() {
         match &entry.entry {
             Entry::Input { class, content, .. } => {
                 let raw = bytes(content)?;

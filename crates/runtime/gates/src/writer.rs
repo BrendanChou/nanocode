@@ -360,13 +360,10 @@ impl GateSession {
         let Ok(writer) = self.writer() else {
             return Vec::new();
         };
-        writer
-            .live()
-            .entries()
-            .iter()
-            .map(|live| &live.entry)
-            .chain(writer.pending())
-            .filter_map(viewed)
+        let live = writer.live();
+        live.iter()
+            .filter_map(|live| viewed(&live.entry))
+            .chain(writer.pending().iter().filter_map(viewed))
             .collect()
     }
 
@@ -452,13 +449,11 @@ impl GateSession {
 
     pub async fn decision(&mut self, digest: Hash, body: &[u8]) -> Result<(), GatesError> {
         let writer = self.writer()?;
-        let known = writer
-            .live()
-            .entries()
-            .iter()
-            .map(|live| &live.entry)
-            .chain(writer.pending())
-            .any(|entry| *entry == Entry::Template(digest));
+        let known = writer.live().templates().contains(&digest)
+            || writer
+                .pending()
+                .iter()
+                .any(|entry| *entry == Entry::Template(digest));
         if !known {
             self.upload(digest, body);
         }
@@ -509,26 +504,13 @@ impl GateSession {
 
     pub async fn prefetch(&mut self) -> Result<(), GatesError> {
         let live = self.writer()?.live();
-        let mut keys = std::collections::BTreeSet::new();
-        let mut templates = std::collections::BTreeSet::new();
-        for entry in live.entries().iter().map(|live| &live.entry) {
-            if let Entry::Template(digest) = entry
-                && !self.prefetched.iter().any(|(known, _)| known == digest)
-            {
-                templates.insert(*digest);
-            }
-            let Some(Content::Chunks { chunks, .. }) =
-                entry.content().map(|content| live.resolve(content))
-            else {
-                continue;
-            };
-            for chunk in chunks {
-                let key = live.chunk(&chunk.hash).ok_or_else(|| {
-                    GatesError::Facts("a chunk is outside the live context".to_owned())
-                })?;
-                keys.insert(key);
-            }
-        }
+        let mut keys: std::collections::BTreeSet<_> = live.chunk_keys().collect();
+        let templates: std::collections::BTreeSet<_> = live
+            .templates()
+            .iter()
+            .filter(|digest| !self.prefetched.iter().any(|(known, _)| known == *digest))
+            .copied()
+            .collect();
         for (known, _) in &self.prefetched_chunks {
             keys.remove(known);
         }
