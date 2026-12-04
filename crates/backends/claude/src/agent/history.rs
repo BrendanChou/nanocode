@@ -66,6 +66,20 @@ impl History {
         self.mirrors
     }
 
+    pub(super) fn shares(&self, stamp: WireStamp, len: usize) -> Option<usize> {
+        let shared = match self.mirrors {
+            _ if stamp == self.stamp => len,
+            Some((mirrored, upto))
+                if mirrored == stamp
+                    || crate::sim::mutated(crate::sim::Mutation::HistoryMirrorShared) =>
+            {
+                upto.min(len)
+            }
+            _ => return None,
+        };
+        Some(shared.min(self.messages.len()))
+    }
+
     pub(super) fn set_stamp(&mut self, stamp: WireStamp) {
         self.stamp = stamp;
         self.mirrors = None;
@@ -76,7 +90,12 @@ impl History {
         let shared = match (self.mirrors, source.mirrors) {
             (Some((stamp, upto)), _) if stamp == source.stamp || stale => Some(upto),
             (_, Some((stamp, upto))) if stamp == self.stamp => Some(upto),
-            (Some((s1, u1)), Some((s2, u2))) if s1 == s2 => Some(u1.min(u2)),
+            (Some((mine, upto)), Some((theirs, through)))
+                if mine == theirs
+                    || crate::sim::mutated(crate::sim::Mutation::HistoryMirrorShared) =>
+            {
+                Some(upto.min(through))
+            }
             _ => None,
         }
         .filter(|upto| *upto <= self.messages.len() && *upto <= source.messages.len());
@@ -418,12 +437,25 @@ pub(super) struct Words {
 
 impl Words {
     pub(super) fn mentioned_history(&mut self, messages: &History) -> u32 {
-        self.mentioned_stamped(messages, Some(messages.wire_stamp()))
+        let shared = self
+            .stamp
+            .and_then(|stamp| messages.shares(stamp, self.ids.len()));
+        self.mentioned_shared(messages, Some(messages.wire_stamp()), shared)
     }
 
-    fn read_stamped(&mut self, messages: &[HistoryMessage], stamp: Option<WireStamp>) -> usize {
-        let known = if stamp.is_some() && self.stamp == stamp && self.ids.len() <= messages.len() {
-            self.ids.len()
+    fn mentioned_stamped(&mut self, messages: &[HistoryMessage], stamp: Option<WireStamp>) -> u32 {
+        let shared = (stamp.is_some() && self.stamp == stamp && self.ids.len() <= messages.len())
+            .then_some(self.ids.len());
+        self.mentioned_shared(messages, stamp, shared)
+    }
+
+    fn read_stamped(&mut self, messages: &[HistoryMessage], shared: Option<usize>) -> usize {
+        let known = if let Some(shared) = shared {
+            assert!(
+                shared <= self.ids.len() && shared <= messages.len(),
+                "a shared prefix lies inside both lists"
+            );
+            shared
         } else {
             self.ids
                 .iter()
@@ -437,8 +469,13 @@ impl Words {
         known
     }
 
-    fn mentioned_stamped(&mut self, messages: &[HistoryMessage], stamp: Option<WireStamp>) -> u32 {
-        let known = self.read_stamped(messages, stamp);
+    fn mentioned_shared(
+        &mut self,
+        messages: &[HistoryMessage],
+        stamp: Option<WireStamp>,
+        shared: Option<usize>,
+    ) -> u32 {
+        let known = self.read_stamped(messages, shared);
         let mut seen = self.seen.last().copied().unwrap_or(0);
         let mut configured = self.configured.last().copied().flatten();
         let unread = known > 0 && crate::sim::mutated(crate::sim::Mutation::WordSummaryTailUnread);

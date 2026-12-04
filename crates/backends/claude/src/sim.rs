@@ -84,6 +84,7 @@ pub enum Mutation {
     SnapshotIndexStale,
     WireStampStale,
     WireTypedKept,
+    HistoryMirrorShared,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
