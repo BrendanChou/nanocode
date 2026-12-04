@@ -641,18 +641,10 @@ impl OneLogOver {
         local(&self.logs.get(&self.thread).await.map_err(refused)?)
     }
 
-    pub async fn read<R>(&self, read: impl FnOnce(&ThreadState) -> R) -> Result<R, StoreError> {
+    async fn read<R>(&self, read: impl FnOnce(&ThreadState) -> R) -> Result<R, StoreError> {
         match self.fresh().await? {
             Serving::Resident(_) => Ok(read(&*self.published().await?)),
             Serving::Legacy(_) => Err(legacy_read(&self.thread)),
-        }
-    }
-
-    #[must_use]
-    pub fn remembered_bytes(&self) -> usize {
-        match self.current() {
-            Serving::Resident(bound) => bound.log.state().map_or(0, |state| state.weighed()),
-            Serving::Legacy(old) => old.log.remembered_bytes(),
         }
     }
 
@@ -841,7 +833,7 @@ impl OneLogOver {
 
     pub async fn held_bytes(&self) -> usize {
         match self.current() {
-            Serving::Resident(_) => self.remembered_bytes(),
+            Serving::Resident(bound) => bound.log.state().map_or(0, |state| state.weighed()),
             Serving::Legacy(old) => old.log.held_bytes().await,
         }
     }
@@ -903,7 +895,7 @@ impl OneLogOver {
     }
 
     #[must_use]
-    pub fn effect_of(&self, tool: &str) -> EffectClass {
+    fn effect_of(&self, tool: &str) -> EffectClass {
         match self.current() {
             Serving::Resident(bound) => bound.holds.effect_of(tool),
             Serving::Legacy(old) => old.log.effect_of(tool),

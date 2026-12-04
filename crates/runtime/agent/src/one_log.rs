@@ -514,7 +514,7 @@ impl OneLog {
     }
 
     #[must_use]
-    pub fn effect_of(&self, tool: &str) -> EffectClass {
+    pub(crate) fn effect_of(&self, tool: &str) -> EffectClass {
         self.effects.read(|effects| effects.of(tool))
     }
 
@@ -530,7 +530,7 @@ impl OneLog {
     }
 
     #[must_use]
-    pub fn remembered_bytes(&self) -> usize {
+    fn remembered_bytes(&self) -> usize {
         self.remembered.read(|remembered| {
             remembered
                 .values()
@@ -825,17 +825,6 @@ impl OneLog {
                     .collect()
             })
             .await?
-    }
-
-    pub async fn field(&self, key: &str, value: Box<RawValue>) -> Result<(), StoreError> {
-        let key = key.to_owned();
-        self.writes(move |writing| {
-            Box::pin(async move {
-                let key = key.as_str();
-                put_host(writing, key, value)
-            })
-        })
-        .await
     }
 
     pub async fn effect(&self, key: &str, value: Box<RawValue>) -> Result<u64, StoreError> {
