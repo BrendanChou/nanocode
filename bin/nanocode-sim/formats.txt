@@ -62,3 +62,7 @@ default jsonl_archive 2
 default antigravity_state antigravity.v2
 default context_notice unwritten
 default run_config unwritten
+gate_wakes 1 unreleased
+gate_holds 1 unreleased
+default gate_wakes unwritten
+default gate_holds unwritten

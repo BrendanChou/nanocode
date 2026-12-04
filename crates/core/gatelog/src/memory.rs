@@ -263,6 +263,28 @@ impl GateStore for MemoryGates {
         })
     }
 
+    fn put_record_fenced<'a>(
+        &'a self,
+        session: &'a Session,
+        epoch: u64,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            let current_epoch = self.memory.read(|memory| {
+                memory.heads.get(&session.key()).map(|h| h.head.epoch).unwrap_or(0)
+            });
+            if current_epoch != 0 && current_epoch != epoch {
+                return Err(StoreError::NotCommitted(format!(
+                    "record write fenced: epoch {epoch} != current {current_epoch}"
+                )));
+            }
+            self.memory.update(|memory| {
+                memory.records.insert(session.id().to_owned(), Arc::from(body));
+            });
+            Ok(())
+        })
+    }
+
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
         Box::pin(async move {
             Ok(self.memory.read(|memory| {

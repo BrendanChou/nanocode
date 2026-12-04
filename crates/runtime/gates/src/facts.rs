@@ -1499,6 +1499,12 @@ impl GateFactLog {
         self.task().await?.verify_fence().await
     }
 
+    /// Returns the epoch this session was claimed with.  Used by
+    /// GateWakes/GateHolds to pass the epoch to fenced record writes.
+    pub async fn head_epoch(&self) -> Result<u64, GatesError> {
+        Ok(self.task().await?.head().await?.epoch)
+    }
+
     /// Writes the facts this session has buffered as one gate, so they
     /// survive a crash, and returns `None` when nothing was buffered.
     ///

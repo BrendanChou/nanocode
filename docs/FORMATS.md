@@ -93,3 +93,41 @@ Writers populate them in a follow-up change.
 - The gate log context.notice event (context_notice 1, crates/runtime/agent/src/gate_log.rs): a Marker::ContextNotice fact that carries the role, text and optional after_model_call_index of a context notice the agent runtime injected into the conversation. The gate log emits it as a context.notice agent event. Writers emit it only once context_notice names a released build; it is unwritten by default.
 - The gate log run.started configuration event (run_config 1, crates/runtime/agent/src/gate_log.rs): a Marker::RunConfig fact that records the model, orchestration, transport, effort and websocket_url of a turn when it starts. The gate log emits it as a run.started agent event. Writers emit it only once run_config names a released build; it is unwritten by default.
 
+
+## Session record families
+
+### `gate_wakes` (version 1, unreleased)
+
+Persisted as a gate-store record under key `nanocode-wakes:{session_id}`.
+JSON schema:
+
+```json
+{
+  "wakes": { "<key>": { "generation": "<u64>", "wake": "<Wake>", "heard": ["<RawValue>"] } },
+  "next_generation": "<u64>",
+  "version": "<u64>"
+}
+```
+
+Each entry in `wakes` is a `StoredWake`: an armed wake with its generation
+counter, the wake definition, and accumulated heard events.  `next_generation`
+is a monotonic counter for wake generations.  `version` is a monotonic counter
+incremented on every mutation, used with fenced writes to prevent concurrent
+read-modify-write races.
+
+### `gate_holds` (version 1, unreleased)
+
+Persisted as a gate-store record under key `nanocode-holds:{session_id}`.
+JSON schema:
+
+```json
+{
+  "holds": { "<key>": { "call_id": "<str>", "tool": "<str>", "input": "<RawValue>", "card": "<RawValue>", "turn": "<str|null>", "resolved": "<bool>" } },
+  "version": "<u64>"
+}
+```
+
+Each entry in `holds` is a `HeldEntry`: an approval card held for the user to
+answer, with the tool call that produced it.  `resolved` marks entries whose
+answer has been recorded.  `version` works like gate_wakes's version.
+

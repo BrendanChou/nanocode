@@ -227,6 +227,21 @@ pub trait GateStore: MaybeSend + MaybeSync {
         Box::pin(async { Err(unkept()) })
     }
 
+    /// Write a session record, rejecting the write if the session's epoch
+    /// has advanced past .  Backends that fence gate writes (Postgres
+    /// via mws_log_fence, SQLite/DO via sole-writer) override this to verify
+    /// the epoch in the same transaction.  The default falls back to the
+    /// unfenced put_record for stores whose sole-writer discipline already
+    /// prevents cross-process races.
+    fn put_record_fenced<'a>(
+        &'a self,
+        session: &'a Session,
+        _epoch: u64,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.put_record(session, body)
+    }
+
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
         Box::pin(async { Err(unkept()) })
     }

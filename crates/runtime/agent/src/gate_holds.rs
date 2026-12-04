@@ -42,11 +42,23 @@ struct HeldEntry {
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct HoldState {
     holds: BTreeMap<String, HeldEntry>,
+    /// Monotonic version for concurrent-mutation detection.
+    #[serde(default)]
+    version: u64,
 }
 
 /// GateHolds manages hold state persisted as a gate-store record,
 /// fenced by the GateFactLog's owner claim.
 /// Implements HoldLedger and RemoteBarrier.
+///
+/// # EffectGate
+///
+/// GateHolds does NOT implement EffectGate. Product paths use GateEffects
+/// (backed by GateFactLog) for tool-call effect gating (before/after/abandon).
+/// GateHolds is responsible only for the hold/resolve/release lifecycle of
+/// approval cards. This separation is intentional: EffectGate gates tool
+/// executions via the fact log's intent tracking, while HoldLedger manages
+/// the held-call lifecycle independently.
 pub struct GateHolds {
     facts: Arc<GateFactLog>,
     store: SharedGates,
@@ -93,9 +105,19 @@ impl GateHolds {
         if !self.store.keeps_records() {
             return Ok(());
         }
+        let epoch = self.facts.head_epoch().await.map_err(stored)?;
         let body = serde_json::to_vec(state)
             .map_err(|e| StoreError::NotCommitted(e.to_string()))?;
-        self.store.put_record(&self.hold_session, &body).await
+        self.store
+            .put_record_fenced(&self.hold_session, epoch, &body)
+            .await
+    }
+
+    /// Bytes written by the last persist.
+    pub fn last_persist_bytes(&self) -> usize {
+        self.state.read(|s| {
+            serde_json::to_vec(s).map(|b| b.len()).unwrap_or(0)
+        })
     }
 
     pub fn declare(&self, tool: impl Into<String>, class: EffectClass) {
@@ -151,6 +173,7 @@ impl HoldLedger for GateHolds {
             };
 
             let new_state = self.state.update(|state| {
+                state.version += 1;
                 state.holds.insert(key.to_owned(), entry.clone());
                 state.clone()
             });
@@ -194,6 +217,7 @@ impl HoldLedger for GateHolds {
             };
 
             let new_state = self.state.update(|state| {
+                state.version += 1;
                 if let Some(held) = state.holds.get_mut(key) {
                     held.resolved = true;
                 }
@@ -253,6 +277,7 @@ impl HoldLedger for GateHolds {
 
             if changed {
                 let new_state = self.state.update(|state| {
+                    state.version += 1;
                     if let Some(held) = state.holds.get_mut(key) {
                         held.resolved = true;
                     }

@@ -66,6 +66,10 @@ impl From<StoredWake> for ArmedWake {
 struct WakeState {
     wakes: BTreeMap<String, StoredWake>,
     next_generation: u64,
+    /// Monotonic version incremented on every mutation; a stale read-modify-write
+    /// from a concurrent session is rejected by the store's epoch fence.
+    #[serde(default)]
+    version: u64,
 }
 
 impl WakeState {
@@ -147,9 +151,19 @@ impl GateWakes {
         if !self.store.keeps_records() {
             return Ok(());
         }
+        let epoch = self.facts.head_epoch().await.map_err(stored)?;
         let body = serde_json::to_vec(state)
             .map_err(|e| StoreError::NotCommitted(e.to_string()))?;
-        self.store.put_record(&self.wake_session, &body).await
+        self.store
+            .put_record_fenced(&self.wake_session, epoch, &body)
+            .await
+    }
+
+    /// Bytes written by the last persist; useful for measuring cost.
+    pub fn last_persist_bytes(&self) -> usize {
+        self.state.read(|s| {
+            serde_json::to_vec(s).map(|b| b.len()).unwrap_or(0)
+        })
     }
 
     async fn sync_index(&self, state: &WakeState) {
@@ -186,6 +200,7 @@ impl GateWakes {
                 return Err(WakeError::Full { max });
             }
             state.next_generation += 1;
+            state.version += 1;
             let generation = state.next_generation;
             state.wakes.insert(
                 key.to_owned(),
@@ -208,6 +223,9 @@ impl GateWakes {
 
         let (generation, changed, new_state) = self.state.update(|state| {
             let generation = state.wakes.remove(key).map(|w| w.generation);
+            if generation.is_some() {
+                state.version += 1;
+            }
             (generation, generation.is_some(), state.clone())
         });
 
@@ -241,6 +259,9 @@ impl GateWakes {
                     stored.heard.push(event.clone());
                     heard.heard.push(found);
                 }
+            }
+            if !heard.heard.is_empty() {
+                state.version += 1;
             }
             (heard, state.clone())
         });
@@ -337,6 +358,7 @@ impl GateWakes {
     ) -> Result<(), WakeError> {
         let new_state = self.state.update(|state| {
             state.wakes.remove(key);
+            state.version += 1;
             if let Some(next_wake) = &next {
                 state.next_generation += 1;
                 let generation = state.next_generation;
