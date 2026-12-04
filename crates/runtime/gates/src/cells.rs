@@ -143,38 +143,80 @@ enum Held {
 type Gates = Arc<dyn GateStore + Send + Sync>;
 
 #[cfg(not(nanocode_gates_only))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Async,
+    Sync,
+}
+
+#[cfg(not(nanocode_gates_only))]
 pub struct GateCells {
     store: Gates,
-    sessions: Arc<Atom<HashMap<String, Actor<Held>>>>,
+    async_sessions: Arc<Atom<HashMap<String, Actor<Held>>>>,
+    sync_sessions: Arc<Atom<HashMap<String, Arc<nanocode_sync::Slot<Held>>>>>,
+    mode: Mode,
 }
 
 #[cfg(not(nanocode_gates_only))]
 impl GateCells {
+    /// Create a GateCells that processes jobs on a tokio Actor task.
     #[must_use]
     pub fn new(store: Gates) -> Arc<Self> {
         Arc::new(Self {
             store,
-            sessions: Arc::default(),
+            async_sessions: Arc::default(),
+            sync_sessions: Arc::default(),
+            mode: Mode::Async,
         })
     }
 
-    fn session(&self, session_id: &str) -> Result<Actor<Held>, String> {
+    /// Create a GateCells that processes jobs synchronously in the calling
+    /// future, for sim executors whose drive() cannot pump Actor tasks.
+    #[must_use]
+    pub fn new_sync(store: Gates) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            async_sessions: Arc::default(),
+            sync_sessions: Arc::default(),
+            mode: Mode::Sync,
+        })
+    }
+
+    fn session_async(&self, session_id: &str) -> Result<Actor<Held>, String> {
         let running = |sessions: &HashMap<String, Actor<Held>>| {
             sessions
                 .get(session_id)
                 .filter(|session| !session.is_stopped())
                 .cloned()
         };
-        if let Some(session) = self.sessions.read(running) {
+        if let Some(session) = self.async_sessions.read(running) {
             return Ok(session);
         }
         let spawned = Actor::spawn(Held::Unread).map_err(|error| error.to_string())?;
-        Ok(self.sessions.update(|sessions| {
+        Ok(self.async_sessions.update(|sessions| {
             running(sessions).unwrap_or_else(|| {
+                let actor = spawned.clone();
                 sessions.insert(session_id.to_owned(), spawned.clone());
-                spawned.clone()
+                actor
             })
         }))
+    }
+
+    fn session_sync(&self, session_id: &str) -> Arc<nanocode_sync::Slot<Held>> {
+        let existing = |sessions: &HashMap<String, Arc<nanocode_sync::Slot<Held>>>| {
+            sessions.get(session_id).cloned()
+        };
+        if let Some(slot) = self.sync_sessions.read(existing) {
+            return slot;
+        }
+        let created = Arc::new(nanocode_sync::Slot::new(Some(Held::Unread)));
+        self.sync_sessions.update(|sessions| {
+            existing(sessions).unwrap_or_else(|| {
+                let slot = Arc::clone(&created);
+                sessions.insert(session_id.to_owned(), created.clone());
+                slot
+            })
+        })
     }
 
     fn with<R: Send + 'static>(
@@ -182,8 +224,19 @@ impl GateCells {
         session_id: &str,
         change: impl FnOnce(&mut Cells) -> Result<(R, bool), String> + Send + 'static,
     ) -> HostFuture<'static, Result<R, String>> {
+        match self.mode {
+            Mode::Async => self.with_async(session_id, change),
+            Mode::Sync => self.with_sync(session_id, change),
+        }
+    }
+
+    fn with_async<R: Send + 'static>(
+        &self,
+        session_id: &str,
+        change: impl FnOnce(&mut Cells) -> Result<(R, bool), String> + Send + 'static,
+    ) -> HostFuture<'static, Result<R, String>> {
         let store = Arc::clone(&self.store);
-        let session = self.session(session_id);
+        let session = self.session_async(session_id);
         let id = Session::new(session_id);
         Box::pin(async move {
             let ran = session?.run(move |held| {
@@ -210,6 +263,54 @@ impl GateCells {
                 })
             });
             ran.await.map_err(|stopped| stopped.to_string())?
+        })
+    }
+
+    fn with_sync<R: Send + 'static>(
+        &self,
+        session_id: &str,
+        change: impl FnOnce(&mut Cells) -> Result<(R, bool), String> + Send + 'static,
+    ) -> HostFuture<'static, Result<R, String>> {
+        let store = Arc::clone(&self.store);
+        let slot = self.session_sync(session_id);
+        let id = Session::new(session_id);
+        Box::pin(async move {
+            let mut held = slot.take().unwrap_or(Held::Unread);
+            if let Held::Unread = &held {
+                match store.cells(&id).await {
+                    Ok(read) => {
+                        held = Held::Read(match read {
+                            Some(body) => match Cells::decode(&body) {
+                                Ok(cells) => cells,
+                                Err(error) => { slot.put(Held::Unread); return Err(error); }
+                            },
+                            None => Cells::default(),
+                        });
+                    }
+                    Err(error) => { slot.put(Held::Unread); return Err(error.to_string()); }
+                }
+            }
+            let Held::Read(ref mut cells) = held else {
+                slot.put(held);
+                return Err("Code Mode cell journals were not read".to_owned());
+            };
+            let (answer, changed) = match change(cells) {
+                Ok(pair) => pair,
+                Err(error) => { slot.put(held); return Err(error); }
+            };
+            if changed {
+                match cells.encode() {
+                    Ok(body) => {
+                        if let Err(error) = store.put_cells(&id, &body).await {
+                            slot.put(Held::Unread);
+                            return Err(error.to_string());
+                        }
+                    }
+                    Err(error) => { slot.put(held); return Err(error); }
+                }
+            }
+            slot.put(held);
+            Ok(answer)
         })
     }
 }
