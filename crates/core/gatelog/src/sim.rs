@@ -158,3 +158,9 @@ pub(crate) fn snapshot_written() -> Option<u8> {
 pub(crate) fn snapshot_unread(version: u8) -> bool {
     SNAPSHOT_UNREAD.load(std::sync::atomic::Ordering::Acquire) == version
 }
+
+/// Whether this process's sessions write a fold snapshot version their readers skip, so a reopen
+/// replays its gates instead of folding from the snapshot.
+pub fn written_snapshot_unread() -> bool {
+    snapshot_written().is_some_and(snapshot_unread)
+}
