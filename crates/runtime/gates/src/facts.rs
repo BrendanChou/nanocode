@@ -3,16 +3,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use nanocode_durability_core::{
-    Append, Base, BriefFilter, BriefState, Decision, Digest, EffectResult, Fact, FactLog,
-    FactLogs, FactSink, FoldError, Input, InputKind, Intent, IntentTarget, KnownSummary,
-    ListedState, ListedSummary, Marker, ModelOut, Outcome as FactOutcome, OwnedFact, OwnedState,
-    OwnerId, OwnerToken, Replay, Snapshot, StateStore, StateSummary, StoreError, StoreFuture,
-    StoreRecord, StoredFact, StoredState, SummaryFilter, TurnStatus, Value, Values,
-    prompt_preview,
+    Append, Base, BriefFilter, BriefState, Decision, Digest, EffectResult, Fact, FactLog, FactLogs,
+    FactSink, FoldError, Input, InputKind, Intent, IntentTarget, KnownSummary, ListedState,
+    ListedSummary, Marker, ModelOut, Outcome as FactOutcome, OwnedFact, OwnedState, OwnerId,
+    OwnerToken, Replay, Snapshot, StateStore, StateSummary, StoreError, StoreFuture, StoreRecord,
+    StoredFact, StoredState, SummaryFilter, TurnStatus, Value, Values, prompt_preview,
 };
 use nanocode_gatelog::{
-    Block, Call, Committed, Content, Effect, Entry, GateStore, Hash, Key, Outcome, Session,
-    Status, ValueKind, hash,
+    Block, Call, Committed, Content, Effect, Entry, GateStore, Hash, Key, Outcome, Session, Status,
+    ValueKind, hash,
 };
 use nanocode_sync::{Atom, AtomMap, OnceCell, OrdMap, Slot};
 use nanocode_workspace_fs::{Digest as WorkspaceDigest, Manifest};
@@ -74,15 +73,14 @@ impl FactState {
     }
 
     pub(crate) fn closed(&mut self) {
-        let blobs = std::mem::take(&mut self.blobs);
-        let template = self.template.take();
-        let route = self.route.take();
-        *self = Self {
-            blobs,
-            template,
-            route,
-            ..Self::default()
-        };
+        self.turn.clear();
+        self.calls = 0;
+        self.unkeyed = 0;
+        self.uses.clear();
+        self.outputs.clear();
+        self.resulted.clear();
+        self.compacting = None;
+        self.compacted = None;
     }
 
     pub(crate) fn output(
@@ -468,10 +466,12 @@ impl GateSession {
                     },
                 },
             }),
-            Fact::EffectResult(result) => Fact::EffectResult(nanocode_durability_core::EffectResult {
-                call_id: result.call_id,
-                output: resolve(result.output)?,
-            }),
+            Fact::EffectResult(result) => {
+                Fact::EffectResult(nanocode_durability_core::EffectResult {
+                    call_id: result.call_id,
+                    output: resolve(result.output)?,
+                })
+            }
             Fact::Decision(decision) => Fact::Decision(decision),
             Fact::Marker(marker) => Fact::Marker(marker),
         })
@@ -650,16 +650,17 @@ impl GateSession {
         if !self.store().keeps_snapshots() {
             return Ok(());
         }
-        let kept = match self.held.take() {
-            Some(kept) => kept,
+        let (kept, verified) = match self.held.take() {
+            Some(kept) => (kept, std::mem::replace(&mut self.held_verified, false)),
             None => {
+                self.held_verified = false;
                 let Some(body) = self.store().snapshot(self.session()).await? else {
                     return Ok(());
                 };
                 let Some(kept) = Kept::decode(self.session().key(), &body) else {
                     return Ok(());
                 };
-                kept
+                (kept, false)
             }
         };
         if kept.fold.family != family || kept.fold.format != format {
@@ -671,7 +672,9 @@ impl GateSession {
         if !writer.pending().is_empty() || !self.unresolved()?.is_empty() {
             return Ok(());
         }
-        if !crate::sim::mutated(crate::sim::Mutation::SnapshotUnvalidated) {
+        if !crate::sim::mutated(crate::sim::Mutation::SnapshotUnvalidated)
+            && !(verified && head.last == kept.last && head.root == kept.root)
+        {
             let tip = self.store().tip(self.session()).await?;
             let current = tip.is_some_and(|tip| {
                 tip.head.last == kept.last
@@ -829,6 +832,27 @@ impl GateSession {
         keys: &AtomMap<String, Key>,
         visit: impl FnOnce(&mut dyn Iterator<Item = &StoredFact>) -> R,
     ) -> Result<(R, u64), GatesError> {
+        if turns
+            && matches!(self.log.retained, Retained::Unread)
+            && self.held.is_some()
+            && self.log.trimmed.is_none()
+            && self.writer()?.pending().is_empty()
+            && self.log.tail.is_empty()
+        {
+            let entries = self.writer()?.live().entries().len();
+            let kept: Vec<StoredFact> = self
+                .turn_facts(entries, extract)
+                .await?
+                .into_iter()
+                .map(inlined)
+                .collect();
+            let visited = visit(&mut kept.iter().filter(|fact| names_turn(fact)));
+            let last = self
+                .held
+                .as_ref()
+                .map_or(self.log.last, |kept| kept.fold.seq);
+            return Ok((visited, last));
+        }
         if turns
             && let Retained::Kept { entries } = self.log.retained
             && self.log.trimmed.is_none()
@@ -1061,14 +1085,13 @@ impl GateSession {
             })
             .collect();
         calls.sort_by_key(|call| call.block);
-        let copied = crate::sim::mutated(crate::sim::Mutation::BlobsCopied)
-            .then(|| {
-                self.log
-                    .blobs
-                    .iter()
-                    .map(|(digest, json)| (*digest, (**json).to_owned()))
-                    .collect::<BTreeMap<_, _>>()
-            });
+        let copied = crate::sim::mutated(crate::sim::Mutation::BlobsCopied).then(|| {
+            self.log
+                .blobs
+                .iter()
+                .map(|(digest, json)| (*digest, (**json).to_owned()))
+                .collect::<BTreeMap<_, _>>()
+        });
         if let Batch::Gated { keys: gated, .. } = self.batch(calls).await? {
             for (call, key) in gated {
                 if let Some(known) = self.facts.id_of(call.call, call.block) {
@@ -1185,10 +1208,17 @@ impl GateFactLog {
     }
 
     async fn held(&self, input: &InputKind) -> Result<bool, StoreError> {
-        let Some(id) = keyed_id(input).filter(|_| !crate::sim::mutated(crate::sim::Mutation::SeenIgnored)) else {
+        let Some(id) =
+            keyed_id(input).filter(|_| !crate::sim::mutated(crate::sim::Mutation::SeenIgnored))
+        else {
             return Ok(false);
         };
-        self.task().await.map_err(stored)?.seen(id).await.map_err(stored)
+        self.task()
+            .await
+            .map_err(stored)?
+            .seen(id)
+            .await
+            .map_err(stored)
     }
 
     pub async fn task(&self) -> Result<&GateTask, GatesError> {
@@ -1611,7 +1641,10 @@ impl FactLogs for GateFacts {
         Box::pin(async move { self.index.describe(&state, summary).await })
     }
 
-    fn history(&self, state: String) -> StoreFuture<'_, Result<Option<serde_json::Value>, StoreError>> {
+    fn history(
+        &self,
+        state: String,
+    ) -> StoreFuture<'_, Result<Option<serde_json::Value>, StoreError>> {
         Box::pin(async move {
             crate::open::history(
                 &*self.config.store,
@@ -1689,7 +1722,11 @@ fn stable(summary: Option<&StateSummary>) -> Result<String, StoreError> {
     serde_json::to_string(&stable).map_err(invalid)
 }
 
-fn touched(summary: &StateSummary, at: u64, prompt: Option<String>) -> Result<StateSummary, StoreError> {
+fn touched(
+    summary: &StateSummary,
+    at: u64,
+    prompt: Option<String>,
+) -> Result<StateSummary, StoreError> {
     let mut next = summary.clone();
     next.updated_at_ms = summary.updated_at_ms.max(at);
     let mut value: serde_json::Value = serde_json::from_str(&summary.value).map_err(invalid)?;
@@ -1783,10 +1820,13 @@ impl SessionIndex {
         let Some(known) = self.summary(state_id).await? else {
             return Ok(());
         };
-        let after = self.sessions().await?.read(|sessions| match &sessions.newest {
-            Some((at, newest)) if newest != state_id => at + 1,
-            Some(_) | None => 0,
-        });
+        let after = self
+            .sessions()
+            .await?
+            .read(|sessions| match &sessions.newest {
+                Some((at, newest)) if newest != state_id => at + 1,
+                Some(_) | None => 0,
+            });
         let next = touched(&known, nanocode_platform::unix_millis().max(after), prompt)?;
         self.settle(state_id, Some(next), true).await
     }
@@ -1806,7 +1846,10 @@ impl SessionIndex {
             .filter(|summary| facing(summary))
             .map(|summary| summary.updated_at_ms);
         let write = atom.update(|sessions| {
-            let previous = sessions.known.get(state_id).and_then(|known| known.kept.clone());
+            let previous = sessions
+                .known
+                .get(state_id)
+                .and_then(|known| known.kept.clone());
             let changed = previous.as_deref() != Some(kept.as_str());
             let behind = root.is_some()
                 && sessions
@@ -1983,7 +2026,10 @@ impl StateStore for GateStateStore {
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             for known in summaries {
-                self.facts.index.remember(&known.state_id, known.summary).await?;
+                self.facts
+                    .index
+                    .remember(&known.state_id, known.summary)
+                    .await?;
             }
             Ok(())
         })
@@ -1993,9 +2039,7 @@ impl StateStore for GateStateStore {
         &'a mut self,
         state_id: &'a str,
     ) -> StoreFuture<'a, Result<Option<StateSummary>, StoreError>> {
-        Box::pin(async move {
-            self.facts.index.summary(state_id).await
-        })
+        Box::pin(async move { self.facts.index.summary(state_id).await })
     }
 
     fn list_briefs<'a>(
@@ -2048,7 +2092,13 @@ impl StateStore for GateStateStore {
         keep: SummaryFilter,
     ) -> StoreFuture<'a, Result<Option<Vec<ListedState>>, StoreError>> {
         Box::pin(async move {
-            let listed = self.facts.index.listed(Some(&scope), limit, |state_id, summary| keep(state_id, summary)).await?;
+            let listed = self
+                .facts
+                .index
+                .listed(Some(&scope), limit, |state_id, summary| {
+                    keep(state_id, summary)
+                })
+                .await?;
             Ok(Some(
                 listed
                     .into_iter()

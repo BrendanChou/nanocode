@@ -239,10 +239,7 @@ pub fn unframed_slices(class: InputClass, bytes: &[u8]) -> Result<(&str, &[u8]),
     Ok((turn, reader.rest()))
 }
 
-pub fn unframed(
-    class: InputClass,
-    bytes: &[u8],
-) -> Result<(Input<Box<RawValue>>, bool), String> {
+pub fn unframed(class: InputClass, bytes: &[u8]) -> Result<(Input<Box<RawValue>>, bool), String> {
     let mut reader = Reader { bytes, at: 0 };
     let turn = reader.text()?;
     let hand = reader.maybe()?;
@@ -271,7 +268,8 @@ pub fn unframed(
             )
         }
     };
-    let metadata = json(reader.text()?.as_bytes())?;
+    let meta_len = reader.var()?;
+    let metadata = json(reader.take(meta_len)?)?;
     let value = json(reader.rest())?;
     Ok((
         Input {

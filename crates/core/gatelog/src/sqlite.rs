@@ -7,8 +7,8 @@ use crate::dictionary::Level;
 use crate::formats::template_writable;
 use crate::sql::{Rows, SqlGates, invalid, present, signed, unhex, unsigned};
 use crate::store::{
-    ChunkKey, ChunkSink, GateError, Head, LiveSink, RECORD_END, RECORD_PREFIX, Resolution,
-    Session, Tip, check, record_id, record_key, resolve, snapshot_key,
+    ChunkKey, ChunkSink, GateError, Head, LiveSink, RECORD_END, RECORD_PREFIX, Resolution, Session,
+    Tip, check, record_id, record_key, resolve, snapshot_key,
 };
 use crate::wire::{
     CHECK_BYTES, Encoded, Hash, Kind, open_template, pack_chunks, seal_template, unpack_chunks,
@@ -93,10 +93,38 @@ const HEX_DIGITS: u64 = 2;
 
 const TAIL: i64 = -(CHECK_BYTES as i64);
 
+fn parse_i64(bytes: &[u8]) -> Option<i64> {
+    let (negative, digits) = match bytes.split_first() {
+        Some((b'-', rest)) => (true, rest),
+        Some(_) => (false, bytes),
+        None => return None,
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut value = 0_i64;
+    if negative {
+        for &byte in digits {
+            if !byte.is_ascii_digit() {
+                return None;
+            }
+            let digit = i64::from(byte - b'0');
+            value = value.checked_mul(10)?.checked_sub(digit)?;
+        }
+    } else {
+        for &byte in digits {
+            if !byte.is_ascii_digit() {
+                return None;
+            }
+            let digit = i64::from(byte - b'0');
+            value = value.checked_mul(10)?.checked_add(digit)?;
+        }
+    }
+    Some(value)
+}
+
 pub(crate) fn int(columns: &[Option<&[u8]>], at: usize) -> Result<i64, StoreError> {
-    std::str::from_utf8(present(columns, at)?)
-        .ok()
-        .and_then(|text| text.parse().ok())
+    parse_i64(present(columns, at)?)
         .ok_or_else(|| invalid(format!("a mws row's column {at} is not an integer")))
 }
 
@@ -375,7 +403,10 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             },
         };
         let mut landed = 0_u64;
-        let outcome = if templates.is_empty() && pieces.is_empty() && gate.header.kind != Kind::Compaction {
+        let outcome = if templates.is_empty()
+            && pieces.is_empty()
+            && gate.header.kind != Kind::Compaction
+        {
             let statements = [gate_query];
             let mut sink = |statement: usize, _: &[Option<&[u8]>]| {
                 if statement == 0 {
@@ -439,8 +470,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             self.batch(SqlAccess::Write, "mws_gate", &statements, &mut sink)
                 .await
         };
-        match outcome
-        {
+        match outcome {
             Ok(()) => {}
             Err(StoreError::Unadmitted { .. } | StoreError::Queued { .. }) => {
                 return Err(GateError::Backend(StoreError::NotCommitted(
@@ -527,7 +557,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 let row = Self::owned(session, Row::read(rows, columns)?)?;
                 let head = row.head();
                 sink.head(head)?;
-                read = Some((head, head.first()));
+                read = Some((head, head.first().max(after.saturating_add(1))));
                 return Ok(());
             }
             let Some((_, expected)) = read.as_mut() else {
@@ -554,7 +584,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 "the session was never claimed".to_owned(),
             ));
         };
-        if expected != head.last + 1 && head.last > 0 {
+        if head.last > 0 && expected <= head.last {
             return Err(invalid(format!(
                 "the live gates end at {} below the head's {}",
                 expected - 1,

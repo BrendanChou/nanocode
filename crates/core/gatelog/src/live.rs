@@ -202,9 +202,32 @@ impl LiveContext {
         }
         live.head = head.deferring(live.compacted());
         if let Some(names) = indexed {
-            live.retable(&names, |_, name, _| {
-                Err(format!("a kept live context's table lists no tool {name}"))
-            })?;
+            let matches_logged = live.entries.iter().all(|entry| {
+                !matches!(&entry.entry, Entry::Tools(logged) if logged.as_slice() != names.as_slice())
+            });
+            if matches_logged {
+                for entry in &live.entries {
+                    if let Entry::Output { blocks, .. } = &entry.entry {
+                        for block in blocks {
+                            if let Block::ToolUse { tool, .. } = block
+                                && usize::try_from(*tool)
+                                    .ok()
+                                    .is_none_or(|at| at >= names.len())
+                            {
+                                return Err(LiveError::Untabled {
+                                    seq: entry.at.seq,
+                                    tool: *tool,
+                                });
+                            }
+                        }
+                    }
+                }
+                live.indexed = Some(names);
+            } else {
+                live.retable(&names, |_, name, _| {
+                    Err(format!("a kept live context's table lists no tool {name}"))
+                })?;
+            }
         }
         assert_eq!(
             live.head.last, head.last,
@@ -341,9 +364,9 @@ impl LiveContext {
     #[must_use]
     pub fn compressed(&self, seq: u64) -> Option<u64> {
         self.gates
-            .iter()
-            .find(|gate| gate.seq == seq)
-            .and_then(|gate| gate.compressed)
+            .binary_search_by_key(&seq, |gate| gate.seq)
+            .ok()
+            .and_then(|at| self.gates[at].compressed)
     }
 
     pub const fn index(&mut self) -> &mut ContentIndex {
@@ -371,8 +394,9 @@ impl LiveContext {
     #[must_use]
     pub fn entry(&self, seq: u64, entry: u64) -> Option<&LiveEntry> {
         self.entries
-            .iter()
-            .find(|live| live.at.seq == seq && live.at.entry == entry)
+            .binary_search_by_key(&(seq, entry), |live| (live.at.seq, live.at.entry))
+            .ok()
+            .map(|at| &self.entries[at])
     }
 
     #[must_use]
@@ -397,18 +421,24 @@ impl LiveContext {
             return Vec::new();
         };
         let turn = open.turn;
-        let mut calls = Vec::new();
-        let mut done = HashSet::new();
         let mut effect = None;
-        for gate in self.gates.iter().filter(|gate| gate.turn == turn) {
-            if gate.kind == Kind::Effect {
+        let mut first_seq = open.seq;
+        for gate in self.gates.iter().rev().take_while(|gate| gate.turn == turn) {
+            first_seq = gate.seq;
+            if effect.is_none() && gate.kind == Kind::Effect {
                 effect = Some(gate.seq);
             }
         }
         let Some(effect) = effect else {
             return Vec::new();
         };
-        for live in self.entries.iter().filter(|live| live.turn == turn) {
+        let mut calls = Vec::new();
+        let mut done = HashSet::new();
+        let start = self.entries.partition_point(|live| live.at.seq < first_seq);
+        for live in &self.entries[start..] {
+            if live.turn != turn {
+                continue;
+            }
             match &live.entry {
                 Entry::Output { call, blocks } if live.at.seq <= effect => {
                     for block in 0..blocks.len() {

@@ -3,10 +3,10 @@ use std::sync::Arc;
 
 use nanocode_durability_core::StoreError;
 use nanocode_gatelog::{
-    Accepted, Block, Call, ChunkKey, ChunkSink, ClientId, Codec, Committed, Content,
-    Entry, GateError, GateStore, Hash, Head, InputClass, Key, Kind, LiveContext, LiveError,
-    LiveSink, Outcome, Resolution, Resume, Session, Status, ValueKind, Writer, WriterError, check,
-    decode, resolve,
+    Accepted, Block, Call, ChunkKey, ChunkSink, ClientId, Codec, Committed, Content, Entry,
+    GateError, GateStore, Hash, Head, InputClass, Key, Kind, LiveContext, LiveError, LiveSink,
+    Outcome, Resolution, Resume, Session, Status, ValueKind, Writer, WriterError, check, decode,
+    resolve,
 };
 use nanocode_workspace_fs::Digest;
 
@@ -105,6 +105,7 @@ pub struct GateSession {
     prefetched: Vec<(Hash, Vec<u8>)>,
     prefetched_chunks: Vec<(ChunkKey, Vec<u8>)>,
     pub(crate) held: Option<crate::kept::Kept>,
+    pub(crate) held_verified: bool,
     checkpoint_every_gates: u64,
     checkpoint_every_bytes: u64,
     checkpoint_seq: u64,
@@ -146,7 +147,10 @@ impl GateSession {
         {
             let mut opened =
                 Self::over(store, session, policy, live, prefetched, prefetched_chunks);
+            let verified =
+                kept.is_some() && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnvalidated);
             opened.held = kept;
+            opened.held_verified = verified;
             opened.checkpoint_seq = snap_seq;
             return Ok(opened);
         }
@@ -241,6 +245,7 @@ impl GateSession {
             prefetched,
             prefetched_chunks,
             held: None,
+            held_verified: false,
             checkpoint_every_gates: 0,
             checkpoint_every_bytes: 0,
             checkpoint_seq: 0,
@@ -722,7 +727,6 @@ impl GateSession {
         Ok(())
     }
 
-
     /// Reads the current tip from SQL and returns a fencing error if the
     /// epoch has advanced past this session's known epoch.
     pub async fn verify_fence(&mut self) -> Result<(), GatesError> {
@@ -792,9 +796,7 @@ impl GateSession {
                 {
                     viewed.set(self.referenced().into_iter().collect());
                 }
-                self.checkpoint_bytes = self
-                    .checkpoint_bytes
-                    .saturating_add(gate_len);
+                self.checkpoint_bytes = self.checkpoint_bytes.saturating_add(gate_len);
                 let due_gates = self.checkpoint_every_gates > 0
                     && head.last.saturating_sub(self.checkpoint_seq) >= self.checkpoint_every_gates;
                 let due_bytes = self.checkpoint_every_bytes > 0
