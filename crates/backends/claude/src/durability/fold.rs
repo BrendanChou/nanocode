@@ -202,6 +202,7 @@ pub(crate) struct ColdBlock {
     index_ends: Box<[u32]>,
     known: bool,
     derived: OnceLock<Derived>,
+    bash: OnceLock<bool>,
     dictionary: &'static [u8],
     shared: Option<(Arc<sections::FoldIndex>, Box<[u32]>)>,
 }
@@ -238,6 +239,7 @@ impl ColdBlock {
             index_ends: Box::default(),
             known: true,
             derived: OnceLock::new(),
+            bash: OnceLock::new(),
             dictionary,
             shared: Some(shared),
         }
@@ -348,6 +350,7 @@ impl ColdBuilder {
             index_ends: self.index_ends.as_slice().into(),
             known: std::mem::replace(&mut self.known, true),
             derived: OnceLock::new(),
+            bash: OnceLock::new(),
             dictionary: &[],
             shared: None,
         };
@@ -537,14 +540,16 @@ impl ColdBlock {
         ))
     }
 
-    pub(crate) fn may_hold_bash(&self) -> bool {
+    pub(crate) fn may_hold_bash(self: &Arc<Self>) -> bool {
         if let Some(kept) = &self.body {
             return kept.bash;
         }
         if let Some(derived) = self.derived.get() {
             return derived.bash;
         }
-        memchr::memmem::find(&self.decompress(), BASH.as_bytes()).is_some()
+        *self.bash.get_or_init(|| {
+            self.with_plain(|plain| memchr::memmem::find(plain, BASH.as_bytes()).is_some())
+        })
     }
 
     pub(crate) fn append_slots_bytes(
@@ -588,16 +593,18 @@ impl ColdBlock {
         ranges: &mut Vec<std::ops::Range<usize>>,
     ) {
         self.with_plain(|plain| {
-            let text = std::str::from_utf8(plain).expect("cold block entries are UTF-8");
             let first = usize::from(start_slot);
-            let mut prev = first
+            let base = first
                 .checked_sub(1)
                 .map_or(0, |idx| self.ends[idx] as usize);
-            let total = self.ends[first + count - 1] as usize - prev + count;
-            out.reserve(total);
+            let end_all = self.ends[first + count - 1] as usize;
+            let text =
+                std::str::from_utf8(&plain[base..end_all]).expect("cold block entries are UTF-8");
+            let mut prev = 0;
+            out.reserve(end_all - base + count);
             ranges.reserve(count);
             for idx in first..first + count {
-                let end = self.ends[idx] as usize;
+                let end = self.ends[idx] as usize - base;
                 if !out.is_empty() {
                     out.push(',');
                 }
@@ -1011,6 +1018,7 @@ impl Unpacking<'_> {
             index_ends: Box::default(),
             known: true,
             derived: OnceLock::new(),
+            bash: OnceLock::new(),
             dictionary: &[],
             shared: None,
         })
