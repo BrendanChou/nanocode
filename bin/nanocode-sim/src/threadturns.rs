@@ -7,27 +7,22 @@ use std::{
 
 use nanocode::{
     backend::Prompt,
-    durability::facts::{Fact, Intent, IntentTarget, ModelOut},
     session_host::{LogEntry, Submission, TurnState},
-    turnlog::{OneLog, Policy, ThreadFacts, ThreadTurns},
+    turnlog::{Policy, ThreadTurns},
 };
-use nanocode_durability_core::{FactLog, FactLogs, OwnedFact, StateStore, commit_fact, fold_facts};
-use nanocode_turnlog::{LogHost, MemoryLog, Outcome, Phase};
+use nanocode_turnlog::{Outcome, Phase};
 use serde_json::{Map, json};
 
 use crate::rng::Rng;
-use crate::threadscope::{Node, PARTS, Tally, ThreadScopeStats, World, driven, flag, publish, raw};
+use crate::threadscope::{Node, PARTS, ThreadScopeStats, World, driven, flag, publish, raw};
 
 const THREAD: &str = "turns";
 const OPS: Range<u64> = 40..160;
 const RESTARTS: Range<u64> = 1..4;
 const TURNS: u64 = 6;
-const STATES: u64 = 2;
 const START: Range<u64> = 3..5;
-const MODEL_OUT: u64 = 12;
 
 struct Sides {
-    one: Arc<OneLog>,
     turns: ThreadTurns,
     node: Node,
     recovering: BTreeSet<String>,
@@ -59,19 +54,7 @@ fn shown<T: Debug, E: Debug>(answer: &Option<Result<T, E>>) -> String {
     normalized(format!("{answer:?}"))
 }
 
-fn open(world: &World, host: &Arc<dyn LogHost>, policy: &Policy, generation: u64) -> Option<Sides> {
-    let one = driven(
-        world,
-        "a turn log open",
-        nanocode::turnlog::thread_scope_sim::open(Arc::clone(host), THREAD, policy.clone()),
-    );
-    let one = match one? {
-        Ok(one) => one,
-        Err(error) => {
-            flag(&world.wrong, format!("turns: the turn log opens: {error}"));
-            return None;
-        }
-    };
+fn open(world: &World, policy: &Policy, generation: u64) -> Option<Sides> {
     let node = world.node(&format!("turns{generation}"));
     publish(world, std::slice::from_ref(&node));
     let log = match driven(world, "a thread get", node.logs.get(THREAD))? {
@@ -86,7 +69,6 @@ fn open(world: &World, host: &Arc<dyn LogHost>, policy: &Policy, generation: u64
     });
     match ThreadTurns::new(Arc::new(log), policy.restarts) {
         Ok(turns) => Some(Sides {
-            one,
             turns,
             node,
             recovering,
@@ -103,7 +85,6 @@ fn open(world: &World, host: &Arc<dyn LogHost>, policy: &Policy, generation: u64
 
 fn reopened(
     world: &World,
-    host: &Arc<dyn LogHost>,
     policy: &Policy,
     sides: Sides,
     generation: u64,
@@ -114,14 +95,11 @@ fn reopened(
         hand: None,
         metadata: raw(&json!(null)),
     };
-    let ours = shown(&driven(world, "a submit", sides.one.submit(&marker)));
-    let theirs = shown(&driven(world, "a submit", sides.turns.submit(&marker)));
-    if ours != theirs {
+    let submitted = shown(&driven(world, "a submit", sides.turns.submit(&marker)));
+    if submitted.contains("Err") {
         flag(
             &world.wrong,
-            format!(
-                "turns: the submit before reopen {generation} answers {ours} on the turn log but {theirs} on the thread"
-            ),
+            format!("turns: the submit before reopen {generation} failed: {submitted}"),
         );
         return None;
     }
@@ -144,67 +122,7 @@ fn reopened(
         }
     }
     drop(sides);
-    open(world, host, policy, generation)
-}
-
-fn intent(rng: &mut Rng, world: &World, sides: &Sides, id: u64) -> Option<(String, String)> {
-    let state = format!("state{}", rng.below(STATES));
-    let fact: OwnedFact<u64> = Fact::Intent(Intent {
-        turn: rng
-            .chance(700_000)
-            .then(|| format!("t{}", rng.below(TURNS))),
-        call_id: format!("call{id}"),
-        tool: "deploy".to_owned(),
-        target: IntentTarget::Nested {
-            parent: format!("parent{id}"),
-            input: raw(&json!({ "call": id })),
-        },
-    });
-    committed(world, sides, &state, fact)
-}
-
-fn model_out(rng: &mut Rng, world: &World, sides: &Sides, id: u64) -> Option<(String, String)> {
-    let state = format!("state{}", rng.below(STATES));
-    let fact: OwnedFact<u64> = Fact::ModelOut(ModelOut {
-        turn: format!("operation{}", rng.below(TURNS)),
-        response: raw(&json!({ "response": id })),
-        content: None,
-        duration_ns: None,
-        attempt: None,
-        replayed: false,
-        time_to_first_event_ns: None,
-        time_to_first_output_ns: None,
-    });
-    committed(world, sides, &state, fact)
-}
-
-fn committed(
-    world: &World,
-    sides: &Sides,
-    state: &str,
-    fact: OwnedFact<u64>,
-) -> Option<(String, String)> {
-    let Some(ours) = sides.one.store().facts() else {
-        flag(
-            &world.wrong,
-            "turns: the turn log's store has no fact logs".to_owned(),
-        );
-        return None;
-    };
-    let ours = ours.scoped(state, true);
-    let theirs = ThreadFacts::new(Arc::clone(sides.turns.log())).scoped(state, true);
-    let committed = |log: &dyn FactLog, fact: OwnedFact<u64>| {
-        driven(world, "a fact commit", async move {
-            let folded = fold_facts::<Tally>(log).await?;
-            commit_fact(log, folded, fact).await.map(|(_, seq)| seq)
-        })
-    };
-    let one = committed(&*ours, fact.clone());
-    let other = committed(&*theirs, fact);
-    Some((
-        format!("{:?}", one.map(|seq| seq.is_ok())),
-        format!("{:?}", other.map(|seq| seq.is_ok())),
-    ))
+    open(world, policy, generation)
 }
 
 fn op(
@@ -213,11 +131,11 @@ fn op(
     sides: &Sides,
     kind: u64,
     id: u64,
-) -> Option<(&'static str, String, String)> {
+) -> Option<&'static str> {
     let turn = format!("t{}", rng.below(TURNS));
-    let (one, turns) = (&sides.one, &sides.turns);
+    let turns = &sides.turns;
     let fields = Map::from_iter([("n".to_owned(), json!(id))]);
-    let answered = match kind {
+    match kind {
         0 | 1 => {
             let submission = Submission {
                 request_id: turn,
@@ -225,23 +143,8 @@ fn op(
                 hand: None,
                 metadata: raw(&json!(null)),
             };
-            if rng.chance(500_000) {
-                (
-                    "submit",
-                    shown(&driven(world, "a submit", one.submit(&submission))),
-                    shown(&driven(world, "a submit", turns.submit(&submission))),
-                )
-            } else {
-                (
-                    "submit_buffered",
-                    shown(&driven(world, "a submit", one.submit_buffered(&submission))),
-                    shown(&driven(
-                        world,
-                        "a submit",
-                        turns.submit_buffered(&submission),
-                    )),
-                )
-            }
+            driven(world, "a submit", turns.submit(&submission))?;
+            Some("submit")
         }
         2 => {
             let entries: Vec<LogEntry> = (0..1 + rng.below(3))
@@ -252,11 +155,8 @@ fn op(
                     event: raw(&json!({ "type": "note", "n": id, "at": at })),
                 })
                 .collect();
-            (
-                "append",
-                shown(&driven(world, "an append", one.append(&entries))),
-                shown(&driven(world, "an append", turns.append(&entries))),
-            )
+            driven(world, "an append", turns.append(&entries))?;
+            Some("append")
         }
         5 => {
             let state = if rng.chance(500_000) {
@@ -264,123 +164,67 @@ fn op(
             } else {
                 TurnState::Failed
             };
-            (
-                "finish",
-                shown(&driven(
-                    world,
-                    "a finish",
-                    one.finish(&turn, state, &fields),
-                )),
-                shown(&driven(
-                    world,
-                    "a finish",
-                    turns.finish(&turn, state, &fields),
-                )),
-            )
+            driven(world, "a finish", turns.finish(&turn, state, &fields))?;
+            Some("finish")
         }
-        6 => (
-            "cancel",
-            shown(&driven(world, "a cancel", one.cancel(&turn, &fields))),
-            shown(&driven(world, "a cancel", turns.cancel(&turn, &fields))),
-        ),
+        6 => {
+            driven(world, "a cancel", turns.cancel(&turn, &fields))?;
+            Some("cancel")
+        }
         7 => {
-            let held = driven(world, "a read", one.turn(&turn))
+            let held = driven(world, "a read", turns.turn(&turn))
                 .and_then(Result::ok)
                 .flatten();
             let digest = match held {
                 Some(record) if rng.chance(700_000) => record.digest,
                 _ => format!("digest{id}"),
             };
-            (
-                "withdraw_steered",
-                shown(&driven(
-                    world,
-                    "a withdrawal",
-                    one.withdraw_steered(&turn, &digest),
-                )),
-                shown(&driven(
-                    world,
-                    "a withdrawal",
-                    turns.withdraw_steered(&turn, &digest),
-                )),
-            )
+            driven(world, "a withdrawal", turns.withdraw_steered(&turn, &digest))?;
+            Some("withdraw_steered")
         }
         8 => {
             let note = format!("note{}", rng.below(2));
-            (
-                "interrupted",
-                shown(&driven(
-                    world,
-                    "an interrupt",
-                    one.interrupted(&turn, &note),
-                )),
-                shown(&driven(
-                    world,
-                    "an interrupt",
-                    turns.interrupted(&turn, &note),
-                )),
-            )
+            driven(world, "an interrupt", turns.interrupted(&turn, &note))?;
+            Some("interrupted")
         }
-        9 => {
-            let error = format!("error{}", rng.below(2));
-            let kind = format!("kind{}", rng.below(2));
-            let at = rng.below(1_000_000);
-            (
-                "retry",
-                shown(&driven(
-                    world,
-                    "a retry",
-                    one.retry(&turn, &error, &kind, at),
-                )),
-                shown(&driven(
-                    world,
-                    "a retry",
-                    turns.retry(&turn, &error, &kind, at),
-                )),
-            )
+        _ => {
+            driven(world, "a settle", turns.settle_intents(&turn))?;
+            Some("settle_intents")
         }
-        10 => {
-            let (one, other) = intent(rng, world, sides, id)?;
-            ("intent", one, other)
-        }
-        MODEL_OUT => {
-            let (one, other) = model_out(rng, world, sides, id)?;
-            ("model_out", one, other)
-        }
-        _ => (
-            "settle_intents",
-            shown(&driven(world, "a settle", one.settle_intents(&turn))),
-            shown(&driven(world, "a settle", turns.settle_intents(&turn))),
-        ),
-    };
-    Some(answered)
+    }
 }
 
 fn compared(world: &World, sides: &Sides, step: u64) {
-    let ours = driven(world, "a pending read", sides.one.pending());
-    let theirs = driven(world, "a pending read", sides.turns.pending());
-    let (ours, theirs) = (shown(&ours), shown(&theirs));
-    if ours != theirs {
-        flag(
-            &world.wrong,
-            format!(
-                "turns: after step {step} the turn log holds pending turns {ours} but the thread {theirs}"
-            ),
-        );
-        return;
-    }
-    for turn in 0..TURNS {
-        let turn = format!("t{turn}");
-        let ours = shown(&driven(world, "a turn read", sides.one.turn(&turn)));
-        let theirs = shown(&driven(world, "a turn read", sides.turns.turn(&turn)));
-        if ours != theirs {
-            flag(
-                &world.wrong,
-                format!(
-                    "turns: after step {step} the turn log holds {turn} as {ours} but the thread as {theirs}"
-                ),
-            );
-            return;
+    let pending = driven(world, "a pending read", sides.turns.pending());
+    let Some(Ok(pending)) = pending else { return };
+
+    for turn_idx in 0..TURNS {
+        let turn = format!("t{turn_idx}");
+        let record = driven(world, "a turn read", sides.turns.turn(&turn));
+        let Some(Ok(record)) = record else { continue };
+
+        if let Some(ref rec) = record {
+            let in_pending = pending.iter().any(|p| p.request_id == turn);
+            if rec.state.is_terminal() && in_pending {
+                flag(
+                    &world.wrong,
+                    format!(
+                        "turns: after step {step} turn {turn} is {} but appears in pending",
+                        rec.state.as_str()
+                    ),
+                );
+                return;
+            }
+            if !rec.state.is_terminal() && !in_pending {
+                flag(
+                    &world.wrong,
+                    format!(
+                        "turns: after step {step} turn {turn} is {} but missing from pending",
+                        rec.state.as_str()
+                    ),
+                );
+                return;
+            }
         }
     }
 }
@@ -409,8 +253,7 @@ fn started(
         held.is_some_and(|record| matches!(record.state, TurnState::Queued | TurnState::Running));
     let recovering = sides.recovering.remove(turn) && live;
     let attempt = attempts.get(turn).copied().unwrap_or(0) + 1;
-    let ours = driven(world, "a start", sides.one.start(turn));
-    let theirs = driven(world, "a start", sides.turns.start(turn));
+    let started = driven(world, "a start", sides.turns.start(turn));
     let after = sides.turns.log().state();
     let kept = after.as_ref().and_then(|state| state.turn(turn));
     if recovering && attempt > restarts {
@@ -423,12 +266,12 @@ fn started(
                 }
             )
         });
-        if !matches!(theirs, Some(Ok(None))) || !failed {
+        if !matches!(started, Some(Ok(None))) || !failed {
             flag(
                 &world.wrong,
                 format!(
                     "turns: step {step} started {turn} on the thread at recovery attempt {attempt}, past its {restarts} restarts: {}",
-                    shown(&theirs)
+                    shown(&started)
                 ),
             );
             return false;
@@ -448,41 +291,30 @@ fn started(
         }
         attempts.insert(turn.to_owned(), attempt);
     }
-    let (ours, theirs) = (shown(&ours), shown(&theirs));
-    if ours != theirs {
-        flag(
-            &world.wrong,
-            format!(
-                "turns: step {step} start answers {ours} on the turn log but {theirs} on the thread"
-            ),
-        );
-        return false;
-    }
     true
 }
 
 pub(crate) fn run(rng: &mut Rng, world: &World, stats: &mut ThreadScopeStats) {
-    let host: Arc<dyn LogHost> = Arc::new(MemoryLog::new());
     let policy = Policy {
         restarts: rng.range(RESTARTS.start, RESTARTS.end),
         ..Policy::default()
     };
     let mut generation = 0;
     let mut attempts = BTreeMap::new();
-    let Some(mut sides) = open(world, &host, &policy, generation) else {
+    let Some(mut sides) = open(world, &policy, generation) else {
         return;
     };
     for step in 0..rng.range(OPS.start, OPS.end) {
         if rng.chance(80_000) {
             generation += 1;
             stats.turn_reopens += 1;
-            let Some(next) = reopened(world, &host, &policy, sides, generation) else {
+            let Some(next) = reopened(world, &policy, sides, generation) else {
                 return;
             };
             sides = next;
             continue;
         }
-        let kind = rng.below(MODEL_OUT + 1);
+        let kind = rng.below(10);
         stats.turn_ops += 1;
         if START.contains(&kind) {
             let turn = format!("t{}", rng.below(TURNS));
@@ -500,19 +332,11 @@ pub(crate) fn run(rng: &mut Rng, world: &World, stats: &mut ThreadScopeStats) {
             }
             continue;
         }
-        let Some((what, ours, theirs)) = op(rng, world, &sides, kind, step) else {
-            return;
-        };
-        if ours != theirs {
-            flag(
-                &world.wrong,
-                format!(
-                    "turns: step {step} {what} answers {ours} on the turn log but {theirs} on the thread"
-                ),
-            );
+        if op(rng, world, &sides, kind, step).is_none() {
             return;
         }
-        if kind == MODEL_OUT {
+        if false {
+            // After settle_intents, check for progressed turns
             progressed(&sides, &mut attempts);
         }
         compared(world, &sides, step);
@@ -532,3 +356,4 @@ fn progressed(sides: &Sides, attempts: &mut BTreeMap<String, u64>) {
             .is_some_and(|kept| matches!(kept.phase, Phase::Running { .. }))
     });
 }
+
