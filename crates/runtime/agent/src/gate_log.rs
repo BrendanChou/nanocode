@@ -111,6 +111,7 @@ pub mod sim {
         TurnsUnread,
         ResultsUnattributed,
         ArchivedTurnUnread,
+        PromptUnacked,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -1712,12 +1713,21 @@ impl TurnLog for GateLog {
                 let mut sh = slot.take().expect("the sync state is available");
                 let result = sh.started(&id).await;
                 slot.put(sh);
+                if result.as_ref().is_ok_and(|r| r.is_some()) && !sim::mutated(sim::Mutation::PromptUnacked) {
+                    self.facts.ack().await.map_err(refused)?;
+                }
                 return result;
             }
-            self.state().await?
+            {
+                let result = self.state().await?
                 .run(move |state| Box::pin(async move { state.started(&id).await }))
                 .await
-                .map_err(stopped)?
+                    .map_err(stopped)?;
+                if result.as_ref().is_ok_and(|r| r.is_some()) && !sim::mutated(sim::Mutation::PromptUnacked) {
+                    self.facts.ack().await.map_err(refused)?;
+                }
+                result
+            }
         })
     }
 

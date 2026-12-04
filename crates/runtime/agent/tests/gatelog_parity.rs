@@ -388,9 +388,9 @@ fn sync_reopen_state_survives() {
     });
 }
 
-// 5. Trim check: release before ack, reopen.
+// 5. Started turn survives reopen: the prompt is acked in start().
 #[test]
-fn sync_trim_unacked_survives() {
+fn started_turn_survives_reopen() {
     let rt = nanocode_executor::Builder::new_multi_thread()
         .worker_threads(2)
         .build()
@@ -409,12 +409,10 @@ fn sync_trim_unacked_survives() {
         let reopened = open_sync_durable(&store).await;
         let t1 = reopened.turn("t1").await.expect("t1");
 
-        if t1.is_some() {
-            println!("sync_trim_unacked_survives: PASS - unacked turn survived");
-            assert_eq!(t1.unwrap().state, TurnState::Running);
-        } else {
-            println!("sync_trim_unacked_survives: unacked turn lost (matches production)");
-        }
+        assert!(t1.is_some(), "started turn must survive reopen (prompt acked in start)");
+        assert_eq!(t1.unwrap().state, TurnState::Running,
+            "started turn must still be Running after reopen");
+        println!("started_turn_survives_reopen: PASS");
     });
 }
 
