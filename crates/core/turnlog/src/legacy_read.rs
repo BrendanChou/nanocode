@@ -46,15 +46,15 @@ impl ReadOnlyLog {
         if let Some(&(row, _)) = stored.first() { self.fold.start_segment(row); }
         let headed = headed_at(&stored);
         let (head, tail) = stored.split_at(headed);
-        self.fold_rows(head.to_vec())?;
+        let mut history = History::default();
+        self.fold_rows(head.to_vec(), &mut history)?;
         self.warm_blob_pages().await?;
-        self.fold_rows(tail.to_vec())?;
+        self.fold_rows(tail.to_vec(), &mut history)?;
         Ok(())
     }
 
-    fn fold_rows(&mut self, stored: Vec<(u64, String)>) -> Result<(), StoreError> {
-        let mut history = History::default();
-        reader::each_row(stored, &mut history, |row| {
+    fn fold_rows(&mut self, stored: Vec<(u64, String)>, history: &mut History) -> Result<(), StoreError> {
+        reader::each_row(stored, history, |row| {
             if row.snapshot {
                 self.fold = Fold::default();
                 self.fold.start_segment(row.seq);
@@ -82,6 +82,7 @@ impl ReadOnlyLog {
     }
 
     pub async fn load_all(&mut self) -> Result<u64, StoreError> {
+        self.load_index().await?;
         let mut cold = self.fold.cold_owners();
         while !cold.is_empty() {
             self.warm_owners(&cold).await?;
@@ -94,6 +95,26 @@ impl ReadOnlyLog {
         Ok(self.next)
     }
 
+    async fn load_index(&mut self) -> Result<(), StoreError> {
+        if let Some(section) = self.fold.cold_root() {
+            self.fold.rooted(self.read_section("index root", section).await?)?;
+        }
+        for (first, section) in self.fold.all_cold_interiors() {
+            self.fold.interiored(&first, self.read_section(&first, section).await?)?;
+        }
+        for (first, section) in self.fold.cold_pages() {
+            self.fold.paged(&first, self.read_section(&first, section).await?)?;
+        }
+        for (slot, first, section) in self.fold.cold_run_chunks() {
+            self.fold.run_chunked(slot, &first, self.read_section(&format!("run {slot} chunk {first}"), section).await?)?;
+        }
+        for (slot, first, section) in self.fold.all_cold_run_pages() {
+            self.fold.run_paged(slot, &first, self.read_section(&format!("run {slot} page {first}"), section).await?)?;
+        }
+        self.fold.unshelve_all();
+        Ok(())
+    }
+
     pub(crate) async fn warm_owners(&mut self, owners: &[String]) -> Result<(), StoreError> {
         for owner in owners { self.fold.unshelve_owner(owner); }
         if let Some(section) = self.fold.cold_root() {
@@ -103,7 +124,7 @@ impl ReadOnlyLog {
         for (first, section) in &interiors {
             self.fold.interiored(first, self.read_section(first, *section).await?)?;
         }
-        let pages: Vec<_> = owners.iter().filter_map(|o| self.fold.unpaged(o)).collect();
+        let pages: BTreeMap<_, _> = owners.iter().filter_map(|o| self.fold.unpaged(o)).collect();
         for (first, section) in &pages {
             self.fold.paged(first, self.read_section(first, *section).await?)?;
         }
@@ -124,15 +145,11 @@ impl ReadOnlyLog {
 
     async fn warm_run_pages(&mut self, owners: &[&str]) -> Result<(), StoreError> {
         if self.fold.blob_runs() {
-            let mut warmed: Vec<String> = Vec::new();
             loop {
                 let sought = self.fold.cold_run_sought(owners.iter().copied());
-                if sought.is_empty() || sought.iter().all(|((_, first, _), _)| warmed.iter().any(|w| w == first)) { break; }
+                if sought.is_empty() { break; }
                 for ((slot, first, section), wanted) in &sought {
-                    if !warmed.iter().any(|w| w == first) {
-                        self.fold.run_sought(*slot, first, self.read_section(&format!("run {slot} page {first}"), *section).await?, wanted)?;
-                        warmed.push(first.clone());
-                    }
+                    self.fold.run_sought(*slot, first, self.read_section(&format!("run {slot} page {first}"), *section).await?, wanted)?;
                 }
             }
         } else {
@@ -173,6 +190,13 @@ impl ReadOnlyLog {
             let key_pages = self.fold.key_pages(key);
             for (first, section) in &key_pages {
                 self.fold.paged(first, self.read_section(first, *section).await?)?;
+            }
+            for (slot, first, section) in self.fold.cold_run_chunks() {
+                self.fold.run_chunked(slot, &first, self.read_section(&format!("run {slot} chunk {first}"), section).await?)?;
+            }
+            let (low, high) = (format!("{key}\n"), format!("{key}\u{b}"));
+            for (slot, first, section) in self.fold.cold_run_range(&low, &high) {
+                self.fold.run_paged(slot, &first, self.read_section(&format!("run {slot} page {first}"), section).await?)?;
             }
         }
         let Some(sections) = self.fold.cold(owner).map(<[Section]>::to_vec) else { return Ok(()) };
@@ -318,7 +342,7 @@ impl ReadOnlyLog {
             let (back, _) = codec::linked(&stored[0].1[LINKED.len_utf8()..])?;
             let first = section.row.checked_sub(back).ok_or_else(|| StoreError::Backend(format!("section of {label} at row {} links back past start", section.row)))?;
             if first < section.row {
-                let all = self.host.scan(&self.scope, first, end).await?;
+                let all = chain_rows(self.host.scan(&self.scope, first, end).await?);
                 let mut records = Vec::new();
                 reader::each_row(all, &mut History::default(), |row| {
                     if row.seq >= section.row { for record in row.records()? { records.push(record); } }
@@ -337,6 +361,19 @@ impl ReadOnlyLog {
 
     #[must_use]
     pub const fn next(&self) -> u64 { self.next }
+}
+
+fn chain_rows(stored: Vec<(u64, String)>) -> Vec<(u64, String)> {
+    let mut linked = false;
+    stored
+        .into_iter()
+        .filter(|(_, body)| {
+            if !body.starts_with(PART) {
+                linked = body.starts_with(LINKED);
+            }
+            linked
+        })
+        .collect()
 }
 
 fn unsectioned(stored: Vec<(u64, String)>) -> Vec<(u64, String)> {
