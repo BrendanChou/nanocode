@@ -379,6 +379,15 @@ enum Command {
         identity: Option<EncodedPayload>,
         result: oneshot::Sender<Result<Option<u32>>>,
     },
+    AcceptSteerAt {
+        message_id: Option<String>,
+        caller: Caller,
+        operation_id: String,
+        minimum_after_model_call_index: u32,
+        input: EncodedPayload,
+        identity: Option<EncodedPayload>,
+        result: oneshot::Sender<Result<Option<(u32, u32)>>>,
+    },
     CarrySteers {
         caller: Caller,
         operation_id: String,
@@ -541,6 +550,7 @@ impl Command {
             Self::Admit { result, .. } => drop(result.send(Err(error))),
             Self::AdmitAutomatic { result, .. } => drop(result.send(Err(error))),
             Self::AcceptSteer { result, .. } => drop(result.send(Err(error))),
+            Self::AcceptSteerAt { result, .. } => drop(result.send(Err(error))),
             Self::CarrySteers { result, .. } => drop(result.send(Err(error))),
             Self::IdentifiedSteerAccepted { result, .. } => drop(result.send(Err(error))),
             Self::OperationTerminal { result, .. } => drop(result.send(Err(error))),
@@ -1201,6 +1211,31 @@ impl Driver {
                 };
                 drop(result.send(outcome));
             }
+            Command::AcceptSteerAt {
+                message_id,
+                caller,
+                operation_id,
+                minimum_after_model_call_index,
+                input,
+                identity,
+                result,
+            } => {
+                let outcome = match self.authorize(&caller) {
+                    Ok(()) => {
+                        self.accept_steer_at(
+                            &caller,
+                            operation_id,
+                            minimum_after_model_call_index,
+                            input,
+                            message_id,
+                            identity,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
+                };
+                drop(result.send(outcome));
+            }
             Command::CarrySteers {
                 caller,
                 operation_id,
@@ -1616,6 +1651,7 @@ impl Driver {
             }
             | Command::Advance { operation_id, .. }
             | Command::AcceptSteer { operation_id, .. }
+            | Command::AcceptSteerAt { operation_id, .. }
             | Command::BeginAttempt { operation_id, .. }
             | Command::BeginStep { operation_id, .. }
             | Command::BindSteer { operation_id, .. }
@@ -2124,6 +2160,27 @@ impl Driver {
         })
         .await?;
         Ok(Some(steer_index))
+    }
+
+    async fn accept_steer_at(
+        &mut self,
+        caller: &Caller,
+        operation_id: String,
+        minimum_after_model_call_index: u32,
+        input: EncodedPayload,
+        message_id: Option<String>,
+        identity: Option<EncodedPayload>,
+    ) -> Result<Option<(u32, u32)>> {
+        self.require_claimed(caller, &operation_id)?;
+        self.require_running(&operation_id)?;
+        let operation = self.state.operation(&operation_id).ok_or_else(|| {
+            Error::InvalidState(format!("operation `{operation_id}` was not accepted"))
+        })?;
+        let boundary = minimum_after_model_call_index.max(operation.model_calls_started());
+        let index = self
+            .accept_steer(caller, operation_id, boundary, input, message_id, identity)
+            .await?;
+        Ok(index.map(|index| (index, boundary)))
     }
 
     fn carried(
@@ -4930,6 +4987,49 @@ impl DurableOwner {
             caller: self.caller()?,
             operation_id,
             accepted_after_model_call_index,
+            input: EncodedPayload::encode(input)?,
+            identity: Some(EncodedPayload::encode(identity)?),
+            result,
+        })
+        .await?;
+        receive(receiver).await
+    }
+
+    pub async fn accept_steer_at<I: Serialize + ?Sized>(
+        &self,
+        operation_id: String,
+        minimum_after_model_call_index: u32,
+        input: &I,
+        message_id: Option<String>,
+    ) -> Result<Option<(u32, u32)>> {
+        let (result, receiver) = oneshot::channel();
+        self.send(Command::AcceptSteerAt {
+            message_id,
+            caller: self.caller()?,
+            operation_id,
+            minimum_after_model_call_index,
+            input: EncodedPayload::encode(input)?,
+            identity: None,
+            result,
+        })
+        .await?;
+        receive(receiver).await
+    }
+
+    pub async fn accept_identified_steer_at<K: Serialize + ?Sized, I: Serialize + ?Sized>(
+        &self,
+        operation_id: String,
+        message_id: String,
+        minimum_after_model_call_index: u32,
+        identity: &K,
+        input: &I,
+    ) -> Result<Option<(u32, u32)>> {
+        let (result, receiver) = oneshot::channel();
+        self.send(Command::AcceptSteerAt {
+            message_id: Some(message_id),
+            caller: self.caller()?,
+            operation_id,
+            minimum_after_model_call_index,
             input: EncodedPayload::encode(input)?,
             identity: Some(EncodedPayload::encode(identity)?),
             result,

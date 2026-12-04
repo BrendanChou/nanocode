@@ -883,12 +883,11 @@ impl Inner {
                     self.fact_compacted(&turn.id, state, true).await?;
                     self.persist(state).await?;
                 }
-                let binds = self.inject_steers(state, turn);
-                let outcome = self.reply(state, turn, &binds, advance).await?;
+                let outcome = self.reply(state, turn, advance).await?;
                 if crate::sim::mutated(crate::sim::Mutation::SteerBoundaryPerProcess) {
                     turn.calls.store(state.progress.calls, Ordering::SeqCst);
                 }
-                assert_eq!(turn.calls.load(Ordering::SeqCst), state.progress.calls);
+                assert!(turn.calls.load(Ordering::SeqCst) >= state.progress.calls);
                 if matches!(outcome, ReplyOutcome::Called | ReplyOutcome::Preempted)
                     || !turn.steers.get().is_empty()
                 {
@@ -1003,18 +1002,31 @@ impl Inner {
         &self,
         state: &mut State,
         turn: &Turn,
-        binds: &[crate::driver::Steer],
         advance: bool,
     ) -> Result<ReplyOutcome> {
         let events = &turn.events;
         let index = state.progress.calls + 1;
-        assert!(turn.calls.load(Ordering::SeqCst) <= index);
-        if !crate::sim::mutated(crate::sim::Mutation::SteerBoundaryPerProcess) {
-            turn.calls.fetch_max(index, Ordering::SeqCst);
-        }
         let step = format!("model-{index}");
-        let replayed = self.begin_model(state, &step, index, advance).await?;
-        self.bind_steers(turn, binds, index).await?;
+        let started = turn.calls.load(Ordering::SeqCst);
+        let (replayed, binds) = if started >= index {
+            let replayed = self.begin_model(state, &step, index, advance).await?;
+            let only_bound = !matches!(replayed, Replayed::None);
+            let binds = self.inject_steers(state, turn, index, only_bound);
+            if !binds.is_empty() && !only_bound && !self.facts_only() {
+                self.persist(state).await?;
+            }
+            (replayed, binds)
+        } else {
+            let binds = self.inject_steers(state, turn, index, false);
+            if !crate::sim::mutated(crate::sim::Mutation::SteerBoundaryPerProcess) {
+                turn.calls.fetch_max(index, Ordering::SeqCst);
+            }
+            let replayed = self
+                .begin_model(state, &step, index, advance || !binds.is_empty())
+                .await?;
+            (replayed, binds)
+        };
+        self.bind_steers(turn, &binds, index).await?;
         let call_index = state.calls;
         let recorded =
             !matches!(replayed, Replayed::None) && self.recorded(&turn.id, index).await?;

@@ -101,6 +101,10 @@ pub enum AntigravityMutation {
     CostDropped,
     ToolSteerWaits,
     ModelSteerWaits,
+    SteerBoundaryRaces,
+    SteerRetainDuplicates,
+    SteerOrderBroken,
+    CarryBeforeAttempt,
     RedispatchOnResume,
     RecoverSkipped,
     RetryEventMissing,
@@ -109,7 +113,7 @@ pub enum AntigravityMutation {
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 44] = [
+    const ALL: [Self; 48] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -149,6 +153,10 @@ impl AntigravityMutation {
         Self::CostDropped,
         Self::ToolSteerWaits,
         Self::ModelSteerWaits,
+        Self::SteerBoundaryRaces,
+        Self::SteerRetainDuplicates,
+        Self::SteerOrderBroken,
+        Self::CarryBeforeAttempt,
         Self::RedispatchOnResume,
         Self::RecoverSkipped,
         Self::RetryEventMissing,
@@ -203,6 +211,10 @@ impl AntigravityMutation {
             Self::CostDropped => "antigravity_cost_dropped",
             Self::ToolSteerWaits => "antigravity_tool_steer_waits",
             Self::ModelSteerWaits => "antigravity_model_steer_waits",
+            Self::SteerBoundaryRaces => "antigravity_steer_boundary_races",
+            Self::SteerRetainDuplicates => "antigravity_steer_retain_duplicates",
+            Self::SteerOrderBroken => "antigravity_steer_order_broken",
+            Self::CarryBeforeAttempt => "antigravity_carry_before_attempt",
             Self::RedispatchOnResume => "antigravity_redispatch_on_resume",
             Self::RecoverSkipped => "antigravity_recover_skipped",
             Self::RetryEventMissing => "antigravity_retry_event_missing",
@@ -240,6 +252,10 @@ impl AntigravityMutation {
             Self::CostDropped => Production::CostDropped,
             Self::ToolSteerWaits => Production::ToolSteerWaits,
             Self::ModelSteerWaits => Production::ModelSteerWaits,
+            Self::SteerBoundaryRaces => Production::SteerBoundaryRaces,
+            Self::SteerRetainDuplicates => Production::SteerRetainDuplicates,
+            Self::SteerOrderBroken => Production::SteerOrderBroken,
+            Self::CarryBeforeAttempt => Production::CarryBeforeAttempt,
             Self::RetryEventMissing => Production::RetryEventMissing,
             Self::RetryAttemptLost => Production::RetryAttemptLost,
             Self::TimingDropped => Production::TimingDropped,
@@ -309,6 +325,10 @@ impl AntigravityMutation {
             | Self::CostDropped
             | Self::ToolSteerWaits
             | Self::ModelSteerWaits
+            | Self::SteerBoundaryRaces
+            | Self::SteerRetainDuplicates
+            | Self::SteerOrderBroken
+            | Self::CarryBeforeAttempt
             | Self::RedispatchOnResume
             | Self::RecoverSkipped
             | Self::RetryEventMissing
