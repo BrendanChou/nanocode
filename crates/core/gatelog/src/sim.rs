@@ -109,8 +109,6 @@ pub fn mutated(mutation: Mutation) -> bool {
 
 static SECTIONS_VERIFIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Has every sectioned snapshot this process writes check that its reader refuses a damaged copy
-/// of its cold gates, for simulators; production processes never call it.
 pub fn verify_sections(verified: bool) {
     SECTIONS_VERIFIED.store(verified, std::sync::atomic::Ordering::SeqCst);
 }

@@ -22,8 +22,6 @@ pub const SNAPSHOT_FAMILY: &str = "gatelog_snapshot";
 
 pub const SNAPSHOT_VERSION: u8 = 7;
 
-/// The first fold snapshot version laid out as a directory of sections
-/// (crate::sections): the single-stream readers of versions 4 to 6 leave it alone.
 pub const SECTIONED_SNAPSHOT: u8 = 7;
 
 pub const SNAPSHOT_READS: [u8; 4] = [4, 5, 6, SNAPSHOT_VERSION];

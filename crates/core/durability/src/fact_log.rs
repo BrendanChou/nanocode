@@ -237,9 +237,6 @@ fn caught_up<F: DurableFold>(
 pub async fn fold_facts<F: DurableFold>(log: &dyn FactLog) -> Result<Folded<F>, StoreError> {
     let (folded, head) = match opened::<F>(log).await? {
         (Err(FoldError::Decode { .. }), _, true) => {
-            // A snapshot whose packed state does not decode (such as a sectioned snapshot whose
-            // fold section fails its checks) is dropped: the log hands it out once, so opening
-            // again folds its facts instead.
             let (folded, head, _) = opened::<F>(log).await?;
             (folded.map_err(StoreError::from)?, head)
         }

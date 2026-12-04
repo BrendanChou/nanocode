@@ -1,26 +1,3 @@
-//! The Claude fold's cold section (kind 3) in a sectioned gate log snapshot (version 7). All
-//! numbers are little endian.
-//!
-//! head (32 bytes): version u8 = 1, flags u8 = 0, reserved u16 = 0, block_count u32,
-//! message_count u32, records_len u32, index_len u32, frames_len u64, dictionary_id u32 (0 for
-//! none; it compresses every frame of the section). Then block_count block entries of 24 bytes
-//! (frame_at u64 into the frames area, frame_len u32, plain_len u32, slots u16, flags u16 with bit
-//! 0 set when the block's JSON holds "-bash-", reserved u32 = 0), the records frame (one zstd
-//! frame of message_count records of 12 bytes stored column by column: every kind u8, then every
-//! flags u8, slot u16, block u32 and index_len u32), the index frame (one zstd frame of the messages' history indexes one after another;
-//! empty when index_len is 0) and the frames area (each block's version 6 body as it is: its zstd
-//! frame and its slot columns).
-//!
-//! A record's kind is 0 for a slot of a cold block (block indexes the block table, slot the slot
-//! inside it) and 1 for a message the fold keeps only as indexed (block, slot and index_len 0).
-//! Its flags: bit 0 when its index is known (an empty known index is a message with no index, such
-//! as a prompt), bit 1 when it holds tool results it can clear. A message's index starts where the
-//! record before it ends: the prefix sum of index_len. A block may hold slots no record names (a
-//! compaction dropped their messages). A reader checks the lengths, that the blocks tile the
-//! frames area, that each block body holds the slots its entry gives, that every record names a
-//! slot inside its block and no slot twice, and that the indexes fill the index area, and folds
-//! the gate log when any check fails. It decodes the records at restore and the index area when a
-//! message's index is first read.
 
 use std::sync::{Arc, OnceLock};
 
@@ -40,7 +17,6 @@ const INDEXED: u8 = v7::RECORD_INDEXED;
 const KNOWN: u8 = v7::RECORD_INDEX_KNOWN;
 const CLEARABLE: u8 = v7::RECORD_CLEARABLE;
 const BASH: u16 = v7::BLOCK_BASH;
-/// A slot no record names.
 const UNNAMED: u32 = u32::MAX;
 
 fn malformed(seq: u64, what: &str) -> FoldError {
@@ -63,7 +39,6 @@ fn content_size(frame: &[u8]) -> Option<u64> {
     }
 }
 
-/// Decompresses a frame of at most size bytes; exact asks for size bytes exactly.
 fn inflate_upto(
     frame: &[u8],
     dictionary: &'static [u8],
@@ -96,14 +71,12 @@ fn inflate_any(frame: &[u8], dictionary: &'static [u8], size: usize) -> Option<V
     Some(decoder.take_output())
 }
 
-/// A sectioned snapshot's index area, decoded on first use.
 pub(crate) struct FoldIndex {
     section: Arc<[u8]>,
     at: usize,
     len: usize,
     plain: usize,
     dictionary: &'static [u8],
-    /// Each message's flags and index length.
     records: Box<[(u8, u32)]>,
     decoded: OnceLock<Option<Decoded>>,
 }
@@ -114,8 +87,6 @@ struct Decoded {
 }
 
 impl FoldIndex {
-    /// The history index the message at this position holds: None when its record leaves it
-    /// unknown, or when the area does not decode (the fold then derives it from the message).
     pub(crate) fn get(&self, message: u32) -> Option<&[u8]> {
         if message == UNNAMED {
             return None;
@@ -160,8 +131,6 @@ struct Entry {
     slots: u16,
 }
 
-/// Restores the fold's messages from its cold section: one per record, each cold one the slot of
-/// the block it names.
 pub(super) fn restore(seq: u64, section: &Arc<[u8]>, count: usize) -> Result<Vec<Kept>, FoldError> {
     let bytes: &[u8] = section;
     if bytes.len() < HEAD {

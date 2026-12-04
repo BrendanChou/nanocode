@@ -1,9 +1,3 @@
-//! The live context in a sectioned fold snapshot (version 7): its state (tally, tool table,
-//! sizes, the cold gates' metadata and the gates after the last settle) inside the snapshot head,
-//! its cold gates as they sit in memory (the segment frames copied, not compressed again), and
-//! its indexes (seen client ids, whole-content entries, chunk hashes and keys) as sorted fixed
-//! records. A reopen restores all three without decoding a cold gate, and applies only the gates
-//! after the last settle.
 
 use std::collections::{HashMap, HashSet};
 
@@ -26,14 +20,10 @@ const INDEX_HEAD: usize = 24;
 const WHOLE_RECORD: usize = HASH_BYTES + 16;
 const KEY_RECORD: usize = HASH_BYTES + 16;
 
-/// The live context's three parts in a sectioned snapshot.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LiveSections {
-    /// Kept inside the snapshot head's stream, after the fold state.
     pub state: Vec<u8>,
-    /// The gate log cold section.
     pub cold: Vec<u8>,
-    /// The gate log index section.
     pub index: Vec<u8>,
 }
 
@@ -171,8 +161,6 @@ fn read_runs(fixed: &mut Fixed<'_>, below: usize) -> Result<Vec<(usize, u64)>, W
 }
 
 impl LiveContext {
-    /// The live context's parts for a sectioned snapshot, or None when it can't be kept (its
-    /// gates logged a tool table other than the one it indexes), as kept_fits decides.
     #[must_use]
     pub fn sections(&self) -> Option<LiveSections> {
         if !self.kept_fits() {
@@ -331,10 +319,6 @@ impl LiveContext {
         out
     }
 
-    /// Restores a live context from a sectioned snapshot's parts: the cold gates and indexes as
-    /// they were kept, then the gates after the last settle applied as a reopen applies them. The
-    /// head is the one the snapshot was sealed at (a reader replays the gates after it on its
-    /// own).
     pub fn from_sections(
         head: Head,
         state: &[u8],
@@ -538,8 +522,6 @@ impl LiveContext {
     }
 }
 
-/// A segment as a sectioned snapshot keeps it: its frame and plain length, or its bytes as they
-/// are (plain length 0). An open segment is compressed as sealing it would compress it.
 fn kept_segment(segment: &Segment) -> (std::borrow::Cow<'_, [u8]>, usize) {
     match segment {
         Segment::Sealed { frame, plain } => (std::borrow::Cow::Borrowed(&frame[..]), *plain),
@@ -599,8 +581,6 @@ impl Cold {
         out
     }
 
-    /// For simulators: a copy of the section whose first cold gate runs over the next one's bytes
-    /// in their segment must not restore.
     fn refuses_stale(section: &[u8], gates: usize, entries: usize, bytes: usize) {
         let mut stale = section.to_vec();
         let segments = u32::from_le_bytes(stale[8..12].try_into().expect("four bytes")) as usize;

@@ -1013,9 +1013,6 @@ impl SnapshotWriter {
 
 const SNAPSHOT_WINDOW_LOG: u32 = 20;
 
-/// The version a single-stream snapshot frame carries: the one sessions write, or the newest
-/// single-stream version (6) where they write sectioned snapshots, whose own sealing writes the
-/// directory. Other single-stream users (such as a compressed History message) open it either way.
 fn single_stream_version() -> u8 {
     crate::formats::snapshot_writable().min(crate::formats::SECTIONED_SNAPSHOT - 1)
 }
@@ -1072,10 +1069,6 @@ pub fn seal_snapshot_with<E: From<WireError>>(
     Ok(body)
 }
 
-/// Writes one stream of a sectioned snapshot (version 7) as seal_snapshot_with writes a
-/// snapshot's payload, without its version, codec byte or check: the zstd frame with the codec's
-/// dictionary, or the bytes as they are when compressing saves nothing. Returns the dictionary id
-/// it compressed with (None for plain) and the bytes.
 pub fn seal_stream_with<E: From<WireError>>(
     codec: Codec,
     mut produce: impl FnMut(&mut SnapshotWriter) -> Result<(), E>,
@@ -1194,8 +1187,6 @@ impl<'a> SnapshotReader<'a> {
         Self::frame(payload, dictionary)
     }
 
-    /// Reads one stream of a snapshot: the payload as it is (no dictionary), or the zstd frame
-    /// compressed with the shipped dictionary the id names.
     pub fn frame(payload: &'a [u8], dictionary: Option<u64>) -> Result<Self, WireError> {
         let Some(id) = dictionary else {
             return Ok(Self {

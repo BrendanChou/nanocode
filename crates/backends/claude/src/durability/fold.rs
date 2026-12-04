@@ -189,10 +189,7 @@ pub(crate) struct ColdBlock {
     index_ends: Box<[u32]>,
     known: bool,
     derived: OnceLock<Derived>,
-    /// The zstd dictionary its frame was compressed with (empty for none).
     dictionary: &'static [u8],
-    /// Where a block a sectioned snapshot kept finds its slots' history indexes: the snapshot's
-    /// index area and the message each slot holds.
     shared: Option<(Arc<sections::FoldIndex>, Box<[u32]>)>,
 }
 
@@ -688,8 +685,6 @@ const PACKED_COLD_SLOT: u8 = 5;
 
 const UNPACK_BUFFER: usize = 256 * 1024;
 
-/// Tag after a packed fold's message count when its messages sit in the cold section of a
-/// sectioned snapshot instead of following one by one.
 const PACKED_SECTIONED: u8 = 6;
 
 mod sections;
@@ -801,7 +796,6 @@ impl Unpacking<'_> {
         Ok(None)
     }
 
-    /// Reads what follows a packed fold's messages (its wire seed) and checks nothing else does.
     fn finish(&mut self, mut fold: ClaudeFold, count: usize) -> Result<ClaudeFold, FoldError> {
         if self.remaining() > 0 {
             let [tag] = self.array("wire seed tag")?;
@@ -2112,11 +2106,9 @@ impl ClaudeFold {
         Ok(())
     }
 
-    /// The fold packed for a sectioned snapshot: its skeleton, its message count, the sectioned
-    /// tag and its wire seed for the snapshot head, and every message in its cold section.
     pub(crate) fn pack_split(
         &self,
-        cold: Option<&FoldCold>,
+        cold: Option<Arc<FoldCold>>,
     ) -> Result<nanocode_durability_core::Split, FoldError> {
         let skeleton = serde_json::to_string(&self.skeleton())
             .map_err(|error| FoldError::Encode(error.to_string()))?;
@@ -2127,20 +2119,20 @@ impl ClaudeFold {
         let mut sections = Vec::new();
         if !self.messages.is_empty() {
             head.push(PACKED_SECTIONED);
-            let fresh;
             let cold = match cold {
                 Some(cold) => cold,
                 None => {
-                    fresh = FoldCold::of(&self.messages, &self.measure()?)?;
-                    &fresh
+                    assert!(
+                        !crate::durability::v7::writes_sections(),
+                        "a close that builds its fold cold section hands it to the snapshot"
+                    );
+                    Arc::new(FoldCold::of(&self.messages, &self.measure()?)?)
                 }
             };
-            let mut bytes = Vec::with_capacity(usize::try_from(cold.len()).unwrap_or(0));
-            cold.write_into(&mut |chunk| {
-                bytes.extend_from_slice(chunk);
-                Ok(())
-            })?;
-            sections.push((sections::KIND, bytes));
+            sections.push((
+                sections::KIND,
+                cold as Arc<dyn nanocode_durability_core::SectionSource>,
+            ));
         }
         if let Some(seed) = &self.wire_seed {
             head.push(PACKED_WIRE_SEED);

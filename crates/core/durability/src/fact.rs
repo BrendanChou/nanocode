@@ -646,20 +646,50 @@ pub trait PackSource: Send + Sync {
         Ok(Box::new(OwnedRead { bytes, at: 0 }))
     }
 
-    /// The packed state split for a snapshot format with sections: the state the snapshot head
-    /// holds, and the sections the fold keeps on its own by kind (such as its cold blocks, copied
-    /// as they sit in memory). None when the fold keeps everything in its packed state.
     fn split(&self) -> Result<Option<Split>, FoldError> {
         Ok(None)
     }
 }
 
-/// A packed fold state split into the part a snapshot head holds and the raw sections the fold
-/// keeps beside it, by kind.
-#[derive(Clone, Debug, Default)]
+pub trait SectionSource: Send + Sync {
+    fn section_len(&self) -> u64;
+
+    fn write_section(
+        &self,
+        write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,
+    ) -> Result<(), FoldError>;
+}
+
+impl SectionSource for Vec<u8> {
+    fn section_len(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn write_section(
+        &self,
+        write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,
+    ) -> Result<(), FoldError> {
+        write(self)
+    }
+}
+
+impl SectionSource for std::sync::Arc<[u8]> {
+    fn section_len(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn write_section(
+        &self,
+        write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,
+    ) -> Result<(), FoldError> {
+        write(self)
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct Split {
     pub head: Vec<u8>,
-    pub sections: Vec<(u8, Vec<u8>)>,
+    pub sections: Vec<(u8, std::sync::Arc<dyn SectionSource>)>,
 }
 
 pub trait PackRead {
@@ -667,8 +697,6 @@ pub trait PackRead {
 
     fn read_exact(&mut self, out: &mut [u8]) -> Result<(), FoldError>;
 
-    /// A raw section a sectioned snapshot kept beside this packed state, shared, by kind; None
-    /// when the snapshot holds no such section (or has no sections).
     fn section(&self, _kind: u8) -> Option<std::sync::Arc<[u8]>> {
         None
     }

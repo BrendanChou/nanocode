@@ -87,8 +87,23 @@ struct Deferred {
 }
 
 struct Sections {
-    fold_cold: super::fold::FoldCold,
-    wire_body: Option<nanocode_backend_claude_client::WireBodySection>,
+    fold_cold: Arc<super::fold::FoldCold>,
+    wire_body: Option<Arc<WireBody>>,
+}
+
+struct WireBody(nanocode_backend_claude_client::WireBodySection);
+
+impl nanocode_durability::facts::SectionSource for WireBody {
+    fn section_len(&self) -> u64 {
+        self.0.len()
+    }
+
+    fn write_section(
+        &self,
+        write: &mut dyn FnMut(&[u8]) -> std::result::Result<(), FoldError>,
+    ) -> std::result::Result<(), FoldError> {
+        self.0.write_into(write)
+    }
 }
 
 impl Sections {
@@ -109,8 +124,8 @@ impl Sections {
             table, records, index, frames, wire[0], wire[1], wire[2], wire[3],
         ]);
         Ok(Self {
-            fold_cold,
-            wire_body,
+            fold_cold: Arc::new(fold_cold),
+            wire_body: wire_body.map(|wire| Arc::new(WireBody(wire))),
         })
     }
 }
@@ -132,16 +147,12 @@ impl PackSource for Deferred {
         let mut split = self
             .folded
             .state()
-            .pack_split(held.map(|held| &held.fold_cold))?;
+            .pack_split(held.map(|held| Arc::clone(&held.fold_cold)))?;
         if let Some(wire) = held.and_then(|held| held.wire_body.as_ref()) {
-            let mut bytes = Vec::with_capacity(usize::try_from(wire.len()).unwrap_or(0));
-            wire.write_into(&mut |chunk| {
-                bytes.extend_from_slice(chunk);
-                Ok::<(), FoldError>(())
-            })?;
-            split
-                .sections
-                .push((crate::durability::v7::WIRE_BODY_KIND, bytes));
+            split.sections.push((
+                crate::durability::v7::WIRE_BODY_KIND,
+                Arc::clone(wire) as Arc<dyn nanocode_durability::facts::SectionSource>,
+            ));
         }
         Ok(Some(split))
     }

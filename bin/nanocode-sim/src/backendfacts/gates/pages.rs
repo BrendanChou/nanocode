@@ -342,7 +342,6 @@ async fn checked(gates: Arc<MemoryGates>, shared: Arc<Shared>, plan: Plan) -> Re
         .map_err(|error| format!("fold the gate log: {error}"))?;
     let before = nanocode_gates::sim::released_walks();
     paged(&log, plan.turns, "released").await?;
-    // A log folded from its fold snapshot holds no prefix to release.
     let snapshotted =
         nanocode_gatelog::GateStore::snapshot(&*gates, &nanocode_gatelog::Session::new(SESSION))
             .await

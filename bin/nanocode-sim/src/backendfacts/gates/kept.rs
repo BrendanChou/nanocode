@@ -280,7 +280,6 @@ fn paid(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
             (&damaged, &plain),
             &format!("{shape}, {what}"),
         )?;
-        // The next close reads every message's index back to seal its own snapshot.
         finished(
             seed,
             clock,

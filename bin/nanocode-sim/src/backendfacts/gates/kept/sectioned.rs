@@ -1,6 +1,3 @@
-//! Damaged sectioned (version 7) fold snapshots: each rewrites one section the way a writer bug
-//! would, seals the body again with fresh checks, and leaves exactly one of the reader's checks to
-//! refuse it. A session reopened from one must render what the full fold renders.
 
 use nanocode_digest::xxh64;
 use nanocode_gatelog::sections::{self, Section, seal_sections, stored_sections};
@@ -51,7 +48,6 @@ fn flip_text(plain: &mut [u8]) -> bool {
     true
 }
 
-/// The fold cold section split into its parts.
 struct Cold {
     head: Vec<u8>,
     table: Vec<u8>,
@@ -118,11 +114,9 @@ fn with_section(
     let mut all = stored_sections(body).ok()?;
     let section = all.iter_mut().find(|section| section.kind == kind)?;
     section.bytes = rewrite(&section.bytes)?;
-    Some(seal_sections(key, all))
+    seal_sections(key, all).ok()
 }
 
-/// A block whose table entry points at a stale copy of its body (one with a text byte changed)
-/// past the blocks the frames area tiles.
 fn stale_frame(body: &[u8], key: u64) -> Option<Vec<u8>> {
     with_section(body, key, sections::FOLD_COLD, |bytes| {
         let mut cold = Cold::parse(bytes)?;
@@ -155,8 +149,6 @@ fn stale_frame(body: &[u8], key: u64) -> Option<Vec<u8>> {
     })
 }
 
-/// The records of a fold cold section, stored column by column: every kind, flags, slot (u16),
-/// block (u32) and index length (u32).
 struct Columns {
     plain: Vec<u8>,
     count: usize,
@@ -194,7 +186,6 @@ impl Columns {
     }
 }
 
-/// A record that names the slot one past the last its block holds.
 fn record_past_slots(body: &[u8], key: u64) -> Option<Vec<u8>> {
     with_section(body, key, sections::FOLD_COLD, |bytes| {
         let mut cold = Cold::parse(bytes)?;
@@ -208,8 +199,6 @@ fn record_past_slots(body: &[u8], key: u64) -> Option<Vec<u8>> {
     })
 }
 
-/// A record whose index runs past the index area the head gives: the last record with tool
-/// results, whose index a request reads.
 fn index_past(body: &[u8], key: u64) -> Option<Vec<u8>> {
     with_section(body, key, sections::FOLD_COLD, |bytes| {
         let mut cold = Cold::parse(bytes)?;
@@ -228,7 +217,6 @@ fn index_past(body: &[u8], key: u64) -> Option<Vec<u8>> {
     })
 }
 
-/// Records whose last column (the index lengths) is one entry short.
 fn column_short(body: &[u8], key: u64) -> Option<Vec<u8>> {
     with_section(body, key, sections::FOLD_COLD, |bytes| {
         let mut cold = Cold::parse(bytes)?;
@@ -241,7 +229,6 @@ fn column_short(body: &[u8], key: u64) -> Option<Vec<u8>> {
     })
 }
 
-/// A cold gate whose range runs over the next gate's bytes in its segment.
 fn stale_cold(body: &[u8], key: u64) -> Option<Vec<u8>> {
     with_section(body, key, sections::GATELOG_COLD, |bytes| {
         let mut cold = bytes.to_vec();
@@ -262,8 +249,6 @@ fn stale_cold(body: &[u8], key: u64) -> Option<Vec<u8>> {
     })
 }
 
-/// A head section with a text byte changed whose stored check still covers the old bytes: only
-/// the section check refuses it.
 fn torn_head(body: &[u8], key: u64, codec: nanocode_gatelog::Codec) -> Option<Vec<u8>> {
     let mut all = stored_sections(body).ok()?;
     let at = all
@@ -281,7 +266,7 @@ fn torn_head(body: &[u8], key: u64, codec: nanocode_gatelog::Codec) -> Option<Ve
     }
     let stale = xxh64(&head.bytes, key);
     all[at] = Section::streamed(sections::HEAD, codec, |writer| writer.write(&plain)).ok()?;
-    let mut sealed = seal_sections(key, all);
+    let mut sealed = seal_sections(key, all).ok()?;
     let entry = 2 + at * ENTRY;
     sealed[entry + 16..entry + 24].copy_from_slice(&stale.to_le_bytes());
     let directory = 2 + usize::from(sealed[1]) * ENTRY;
@@ -290,7 +275,6 @@ fn torn_head(body: &[u8], key: u64, codec: nanocode_gatelog::Codec) -> Option<Ve
     Some(sealed)
 }
 
-/// Every damaged body this snapshot gives, by what damaged it.
 pub(super) fn damaged(
     body: &[u8],
     key: u64,

@@ -88,6 +88,19 @@ impl Writing {
     }
 }
 
+impl nanocode_durability_core::SectionSource for FoldCold {
+    fn section_len(&self) -> u64 {
+        self.len()
+    }
+
+    fn write_section(
+        &self,
+        write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,
+    ) -> Result<(), FoldError> {
+        self.write_into(write)
+    }
+}
+
 impl FoldCold {
     pub(super) fn of(messages: &[Kept], packing: &Packing) -> Result<Self, FoldError> {
         assert_eq!(
