@@ -588,8 +588,8 @@ impl ColdSlot {
         self.block.with_json_at(self.slot, read)
     }
 
-    fn may_hold(&self, needle: &[u8]) -> bool {
-        self.block.may_hold(needle)
+    fn may_hold(&self) -> bool {
+        self.block.may_hold_bash()
     }
 }
 
@@ -1754,44 +1754,38 @@ impl HistoryMessage {
         )
     }
 
-    pub(super) fn shared_chunk_ptr(&self) -> Option<(usize, SharedStr)> {
+    pub(super) fn plain_chunk(
+        &self,
+        finder: &Finder<'_>,
+        bash: bool,
+    ) -> std::result::Result<(usize, SharedStr), bool> {
         if self.is_cleared() || self.0.typed.load().is_some() {
-            return None;
-        }
-        let content = self.0.content()?;
-        match &*content {
-            Content::Wire(slice) => Some((
-                Arc::as_ptr(slice.owner()) as *const () as usize,
-                slice.clone(),
-            )),
-            _ => None,
-        }
-    }
-
-    pub(super) fn contains_plain(&self, finder: &Finder<'_>) -> bool {
-        if self.is_cleared() || self.0.typed.load().is_some() {
-            return true;
+            return Err(true);
         }
         let Some(content) = self.0.content() else {
-            return true;
+            return Err(true);
         };
-        if let Some(json) = content.json() {
-            return finder.find(json.as_bytes()).is_some();
+        if let Content::Wire(slice) = &*content {
+            return Ok((
+                Arc::as_ptr(slice.owner()) as *const () as usize,
+                slice.clone(),
+            ));
         }
-        match &*content {
+        if let Some(json) = content.json() {
+            return Err(finder.find(json.as_bytes()).is_some());
+        }
+        Err(match &*content {
             Content::Stored(stored) => {
                 (stored.loaded.is_some()
-                    || stored
-                        .cold
-                        .as_ref()
-                        .is_none_or(|cold| cold.may_hold(finder.needle())))
+                    || !bash
+                    || stored.cold.as_ref().is_none_or(ColdSlot::may_hold))
                     && stored
                         .resident()
                         .is_none_or(|owner| finder.find(owner.as_bytes()).is_some())
             }
             Content::Zstd(bytes) => finder.find(decompress_wire(bytes).as_bytes()).is_some(),
             _ => true,
-        }
+        })
     }
 
     pub(super) fn restored(
@@ -2828,6 +2822,10 @@ pub(super) fn strip_thinking(messages: &mut Vec<HistoryMessage>) {
 
 struct IndexReader<'a>(&'a [u8]);
 
+static NO_SPLICES: LazyLock<Arc<[Splice]>> = LazyLock::new(|| Arc::from([]));
+
+static NO_TOOL_USES: LazyLock<Arc<[String]>> = LazyLock::new(|| Arc::from([]));
+
 struct IndexHead {
     role: Role,
     key: Option<Arc<str>>,
@@ -2900,9 +2898,15 @@ impl<'a> IndexReader<'a> {
         std::str::from_utf8(self.take(length)?).ok()
     }
 
+    fn counted<T>(&mut self, width: usize) -> Option<(u32, Vec<T>)> {
+        let count = self.u32()?;
+        let capacity = usize::try_from(count).ok()?.min(self.0.len() / width);
+        Some((count, Vec::with_capacity(capacity)))
+    }
+
     fn splices(&mut self, length: u32) -> Option<Vec<Splice>> {
-        let mut splices = Vec::new();
-        for _ in 0..self.u32()? {
+        let (count, mut splices) = self.counted(8)?;
+        for _ in 0..count {
             let (start, end) = (self.u32()?, self.u32()?);
             if start > end
                 || end > length
@@ -2920,20 +2924,23 @@ impl<'a> IndexReader<'a> {
     }
 
     fn results(&mut self) -> Option<Vec<(usize, u64)>> {
-        let mut results = Vec::new();
-        for _ in 0..self.u32()? {
+        let (count, mut results) = self.counted(12)?;
+        for _ in 0..count {
             let block = usize::try_from(self.u32()?).ok()?;
             results.push((block, u64::from_le_bytes(self.array()?)));
         }
         Some(results)
     }
 
-    fn tool_uses(&mut self) -> Option<Vec<String>> {
-        let mut tool_uses = Vec::new();
-        for _ in 0..self.u32()? {
+    fn tool_uses(&mut self) -> Option<Arc<[String]>> {
+        let (count, mut tool_uses) = self.counted(4)?;
+        if count == 0 {
+            return Some(Arc::clone(&NO_TOOL_USES));
+        }
+        for _ in 0..count {
             tool_uses.push(self.text()?.to_owned());
         }
-        Some(tool_uses)
+        Some(tool_uses.into())
     }
 
     fn key(&mut self) -> Option<Option<Arc<str>>> {
@@ -3057,7 +3064,10 @@ impl HistoryMessage {
         if !reader.0.is_empty() || splices.len() != results.len() {
             return None;
         }
-        let splices: Arc<[Splice]> = splices.into();
+        let splices: Arc<[Splice]> = match splices.is_empty() {
+            true => Arc::clone(&NO_SPLICES),
+            false => splices.into(),
+        };
         if paged && results.is_empty() {
             return None;
         }
@@ -3066,7 +3076,7 @@ impl HistoryMessage {
         let (paged, check) = match (&json, &cold) {
             (Some(json), _) => (spliced(json), OnceLock::new()),
             (None, Some(cold)) => match cold.block.unpacked(cold.slot) {
-                Some((check, paged)) => (paged, OnceLock::from(check)),
+                Some((check, paged)) => (paged, check.map_or_else(OnceLock::new, OnceLock::from)),
                 None => cold.with_json(|owner| {
                     (
                         spliced(owner),
@@ -3087,7 +3097,7 @@ impl HistoryMessage {
             paged,
             splices,
             cleared: OnceLock::new(),
-            tool_uses: tool_uses.into(),
+            tool_uses,
             loaded: json,
             cold,
             check,

@@ -2864,24 +2864,27 @@ fn background_texts(session_id: &str, messages: &[HistoryMessage]) -> Vec<String
     let plain = local
         .chars()
         .all(|character| character.is_ascii_alphanumeric() || character == '-' || character == '_');
+    let bash = local.contains(crate::durability::ColdBlock::BASH);
     let mut last_chunk: Option<(usize, bool)> = None;
     let mut texts = Vec::new();
     for message in messages {
         if plain {
-            if let Some((ptr, slice)) = message.shared_chunk_ptr() {
-                let chunk_hit = match last_chunk {
-                    Some((prev, hit)) if prev == ptr => hit,
-                    _ => {
-                        let hit = finder.find(slice.owner().as_bytes()).is_some();
-                        last_chunk = Some((ptr, hit));
-                        hit
+            match message.plain_chunk(&finder, bash) {
+                Ok((ptr, slice)) => {
+                    let chunk_hit = match last_chunk {
+                        Some((prev, hit)) if prev == ptr => hit,
+                        _ => {
+                            let hit = finder.find(slice.owner().as_bytes()).is_some();
+                            last_chunk = Some((ptr, hit));
+                            hit
+                        }
+                    };
+                    if !chunk_hit || finder.find(slice.as_bytes()).is_none() {
+                        continue;
                     }
-                };
-                if !chunk_hit || finder.find(slice.as_bytes()).is_none() {
-                    continue;
                 }
-            } else if !message.contains_plain(&finder) {
-                continue;
+                Err(false) => continue,
+                Err(true) => {}
             }
         }
         for block in &message.view().content {
