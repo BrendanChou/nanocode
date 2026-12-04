@@ -46,3 +46,14 @@ workspace = true
 test = false
 doctest = false
 bench = false
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+nanocode-executor.workspace = true
+nanocode-gatelog.workspace = true
+nanocode-gates.workspace = true
+nanocode-turnlog.workspace = true
+nanocode-durability-core.workspace = true
+serde_json.workspace = true
+
+[[test]]
+name = "gatelog_parity"

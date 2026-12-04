@@ -6,7 +6,7 @@ pub use nanocode_durability as durability;
 mod delegates;
 #[cfg(feature = "full")]
 mod gate_children;
-mod gate_log;
+pub mod gate_log;
 mod gate_wakes;
 mod gate_holds;
 mod handoff;
@@ -20,12 +20,12 @@ mod router;
 pub use router::sim as router_sim;
 mod runtime;
 mod session_events;
-mod session_log;
+pub mod session_log;
 mod stored_event;
 #[cfg(not(nanocode_gates_only))]
 mod thread_scope;
 mod turn_inbox;
-mod turn_log;
+pub mod turn_log;
 #[cfg(feature = "full")]
 pub use gate_children::gate_children;
 pub use gate_log::{GateLog, GateTurns, sim as gate_log_sim};
