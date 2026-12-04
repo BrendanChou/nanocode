@@ -849,8 +849,11 @@ impl Read<'_> {
             got: HashMap::new(),
             failed: None,
         };
-        if !fetched.wanted.is_empty() {
-            let read = self.store.live(self.session, &mut fetched).await;
+        if let Some(first) = fetched.wanted.keys().next().copied() {
+            let read = self
+                .store
+                .live_after(self.session, first.saturating_sub(1), &mut fetched)
+                .await;
             if let Some(error) = fetched.failed.take() {
                 return Err(error);
             }

@@ -976,13 +976,21 @@ impl LogHost {
     }
 
     fn live(tables: &Tables, params: &[SqlParam<'_>]) -> Result<Vec<Vec<Cell>>, StoreError> {
+        Self::live_from(tables, params, 0)
+    }
+
+    fn live_from(
+        tables: &Tables,
+        params: &[SqlParam<'_>],
+        after: i64,
+    ) -> Result<Vec<Vec<Cell>>, StoreError> {
         let session = param_int(params, 0)?;
         let Some((epoch, _)) = tables.owners.get(&session) else {
             return Ok(Vec::new());
         };
         let last = tables.last(session);
         let root = tables.root(session);
-        let first = root.max(1);
+        let first = root.max(1).max(after + 1);
         let mut rows = vec![vec![
             int(*epoch),
             int(last),
@@ -1155,6 +1163,7 @@ impl LogHost {
         self.tables.modify(|tables| match (operation, statement) {
             ("mws_log_claim" | "mws_log_open", 0) => Self::claimed(tables, params),
             ("mws_log_live", 0) | ("mws_log_open", 1) => Self::live(tables, params),
+            ("mws_log_live_after", 0) => Self::live_from(tables, params, param_int(params, 1)?),
             ("mws_log_tip", 0) => Self::tip(tables, params),
             ("mws_log_gate", 0) => Self::gate(tables, params),
             ("mws_log_chunks", 0) => Self::chunks(tables, params),
