@@ -7,6 +7,8 @@ mod delegates;
 #[cfg(feature = "full")]
 mod gate_children;
 mod gate_log;
+mod gate_wakes;
+mod gate_holds;
 mod handoff;
 mod log_common;
 #[cfg(not(nanocode_gates_only))]
@@ -26,6 +28,8 @@ mod turn_log;
 #[cfg(feature = "full")]
 pub use gate_children::gate_children;
 pub use gate_log::{GateLog, GateTurns, sim as gate_log_sim};
+pub use gate_wakes::GateWakes;
+pub use gate_holds::GateHolds;
 pub use handoff::{
     Base, Missing, ResumeError, Settled, Unresumable, base_checkpoint, settle_pending,
 };
