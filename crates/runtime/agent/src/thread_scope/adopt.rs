@@ -353,7 +353,7 @@ fn cached_blobs(view: &View) -> BTreeSet<Digest> {
 }
 
 async fn bodies(
-    legacy: &Adoption,
+    legacy: &mut Adoption,
     state: &mut ThreadState,
     cached: &BTreeSet<Digest>,
 ) -> Result<(), StoreError> {
@@ -392,7 +392,7 @@ async fn bodies(
 }
 
 async fn values(
-    legacy: &Adoption,
+    legacy: &mut Adoption,
     digests: &[(BlobRef, Option<Digest>)],
 ) -> Result<BTreeMap<u32, Box<RawValue>>, StoreError> {
     let mut wanted = Vec::with_capacity(digests.len());
@@ -443,8 +443,8 @@ pub(super) async fn legacy_events(
     paging: Paging,
 ) -> Result<Paging, StoreError> {
     let last = legacy.last_event;
-    opened(log, scope, legacy)
-        .await?
+    let mut opened = opened(log, scope, legacy).await?;
+    opened
         .history(after, paging, move |paging: &mut Paging, event| {
             event.seq <= last && paging.take(event)
         })
@@ -457,7 +457,7 @@ pub(super) async fn legacy_facts(
     legacy: Legacy,
     after: u64,
 ) -> Result<Vec<HeldFact>, StoreError> {
-    let opened = opened(log, scope, legacy).await?;
+    let mut opened = opened(log, scope, legacy).await?;
     let last = legacy.last_fact;
     let read = opened
         .facts_from(
@@ -476,9 +476,8 @@ pub(super) async fn legacy_facts(
             refs.iter()
                 .map(|blob| (*blob, fold.values().digest(*blob).copied()))
                 .collect::<Vec<_>>()
-        })
-        .await;
-    let values = values(&opened, &digests).await?;
+        });
+    let values = values(&mut opened, &digests).await?;
     read.into_iter()
         .map(|(seq, owner, fact)| Ok((seq, owner, inlined(seq, &fact, &values)?)))
         .collect()
@@ -490,7 +489,7 @@ pub(super) async fn legacy_turn(
     legacy: Legacy,
     id: &str,
 ) -> Result<Option<Turn>, StoreError> {
-    let opened = opened(log, scope, legacy).await?;
+    let mut opened = opened(log, scope, legacy).await?;
     let wanted = id.to_owned();
     let (turn, retired) = opened
         .read_retired(move |fold| match fold.turn(&wanted) {
@@ -579,7 +578,7 @@ pub(super) async fn resume(
     checkpointed: ThreadState,
 ) -> Result<Option<Adopted<ThreadState>>, StoreError> {
     let loaded = log.load(scope).await?;
-    let legacy = adopt::read_all(log, scope, Reading::Loaded(loaded)).await?;
+    let mut legacy = adopt::read_all(log, scope, Reading::Loaded(loaded)).await?;
     let next = legacy.next();
     let after_event = checkpointed.last_event;
     let after_fact = checkpointed.next_fact() - 1;
@@ -626,7 +625,7 @@ pub(super) async fn resume(
     unheld(&state, &mut view, &cached);
     keep(&mut state, view);
     carried(&mut state, &checkpointed, &cached);
-    bodies(&legacy, &mut state, &cached).await?;
+    bodies(&mut legacy, &mut state, &cached).await?;
     state.cache_only = cached.iter().copied().collect();
     state.last_event = last_event;
     state.legacy = Some(Legacy {
@@ -652,7 +651,7 @@ pub(super) async fn adopt(
     if loaded.is_empty() || plain(&loaded) {
         return Ok(None);
     }
-    let legacy = adopt::read_all(log, scope, Reading::Loaded(loaded)).await?;
+    let mut legacy = adopt::read_all(log, scope, Reading::Loaded(loaded)).await?;
     let next = legacy.next();
     if sim::mutated(Mutation::AdoptionReadsHistory) {
         legacy.history(0, (), |(), _| true).await?;
@@ -670,7 +669,7 @@ pub(super) async fn adopt(
     let cached = cached_blobs(&view);
     unheld(&state, &mut view, &cached);
     keep(&mut state, view);
-    bodies(&legacy, &mut state, &cached).await?;
+    bodies(&mut legacy, &mut state, &cached).await?;
     state.cache_only = cached.iter().copied().collect();
     state.last_event = last_event;
     state.legacy = Some(Legacy {
