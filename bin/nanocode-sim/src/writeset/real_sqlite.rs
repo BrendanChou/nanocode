@@ -122,6 +122,7 @@ const SEEN_TURNS: u64 = 4;
 const TURNS_MIN: u64 = 8;
 const TURNS_MAX: u64 = 20;
 const WRITERS: usize = 2;
+const LAYOUT_ODDS: u64 = 2;
 const BINARY_ODDS: u64 = 2;
 const SPILL_ODDS: u64 = 2;
 const STAY_ODDS: u64 = 2;
@@ -147,6 +148,12 @@ const TOO_BIG: &str = "string or blob too big";
 const DROPPED: &str = "the sim SQLite connection dropped before the batch was sent";
 const RESTARTED: &str = "the sim SQLite host restarted inside the transaction";
 const REPLY_LOST: &str = "the sim SQLite reply was lost after the commit";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layout {
+    Fenced,
+    Sole,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fault {
@@ -629,6 +636,7 @@ struct State {
     tables: Tables,
     traces: Vec<Trace>,
     rng: Rng,
+    sole: bool,
     binary: bool,
     limit: Option<u64>,
     key: u64,
@@ -724,17 +732,22 @@ impl State {
             }
         }
         if let Some(settle) = settle {
+            let expected = if self.sole {
+                Settle::Ordered
+            } else {
+                Settle::Durable
+            };
             match operation {
                 "mws_gate" if settle != Settle::Durable => {
                     self.write_amp
-                        .push("sole mws_gate did not request Settle::Durable".to_owned());
+                        .push("mws_gate did not request Settle::Durable".to_owned());
                 }
                 "mws_claim" | "mws_put_template" | "mws_put_snapshot" => {
-                    if settle != Settle::Ordered {
+                    if settle != expected {
                         self.write_amp.push(format!(
-                            "sole {operation} requested {settle:?} instead of Settle::Ordered"
+                            "{operation} requested {settle:?} instead of {expected:?}"
                         ));
-                    } else {
+                    } else if self.sole {
                         self.points.insert("sqlite_sole_ordered_meta");
                     }
                 }
@@ -1020,6 +1033,7 @@ struct Writer {
 struct Sim<'r> {
     run: &'r mut Run,
     db: Arc<SimDb>,
+    layout: Layout,
     binary: bool,
     session: gatelog::Session,
     rng: Rng,
@@ -1067,8 +1081,11 @@ impl Sim<'_> {
             } else {
                 Arc::new(host)
             };
-            let gates = block_on(gatelog::SqlGates::sole(sql))
-                .expect("the sim SQLite takes the gate log schema");
+            let gates = match self.layout {
+                Layout::Fenced => gatelog::SqlGates::reader(sql),
+                Layout::Sole => block_on(gatelog::SqlGates::sole(sql)),
+            }
+            .expect("the sim SQLite takes the gate log schema");
             let store = Arc::new(gates);
             match block_on(GateSession::open(
                 Arc::clone(&store) as Arc<dyn GateStore>,
@@ -1574,7 +1591,7 @@ impl Sim<'_> {
     }
 }
 
-fn templated(run: &mut Run, db: &Arc<SimDb>, binary: bool, released: bool) {
+fn templated(run: &mut Run, db: &Arc<SimDb>, layout: Layout, binary: bool, released: bool) {
     let digest = gatelog::hash(TEMPLATE_BODY);
     let Some(stored) = db.with(|state| state.tables.templates.get(digest.as_slice()).cloned())
     else {
@@ -1611,9 +1628,12 @@ fn templated(run: &mut Run, db: &Arc<SimDb>, binary: bool, released: bool) {
     } else {
         Arc::new(host)
     };
-    let read = block_on(gatelog::SqlGates::sole(sql))
-        .map_err(|error| error.to_string())
-        .and_then(|gates| block_on(gates.template(&digest)).map_err(|error| error.to_string()));
+    let read = match layout {
+        Layout::Fenced => gatelog::SqlGates::reader(sql),
+        Layout::Sole => block_on(gatelog::SqlGates::sole(sql)),
+    }
+    .map_err(|error| error.to_string())
+    .and_then(|gates| block_on(gates.template(&digest)).map_err(|error| error.to_string()));
     match read {
         Ok(Some(body)) if body == TEMPLATE_BODY => {}
         other => run.fail(
@@ -1627,13 +1647,14 @@ fn templated(run: &mut Run, db: &Arc<SimDb>, binary: bool, released: bool) {
     }
 }
 
-fn claims(run: &mut Run, binary: bool, limit: Option<u64>) {
+fn claims(run: &mut Run, layout: Layout, binary: bool, limit: Option<u64>) {
     let label = "write_set_sqlite_claims";
     let db = Arc::new(SimDb {
         state: Slot::new(Some(State {
             tables: Tables::default(),
             traces: Vec::new(),
             rng: Rng::derive(run.seed, label),
+            sole: layout == Layout::Sole,
             binary,
             limit,
             key: gatelog::Session::new(label).key(),
@@ -1658,7 +1679,10 @@ fn claims(run: &mut Run, binary: bool, limit: Option<u64>) {
         } else {
             Arc::new(host)
         };
-        let gates = block_on(gatelog::SqlGates::sole(sql));
+        let gates = match layout {
+            Layout::Fenced => gatelog::SqlGates::reader(sql),
+            Layout::Sole => block_on(gatelog::SqlGates::sole(sql)),
+        };
         Arc::new(gates.expect("the sim SQLite takes the gate log schema"))
     };
     let default = open();
@@ -1695,7 +1719,11 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
         Mutation::gates_mutation,
     );
     let mut rng = Rng::derive(run.seed, "write_set_sqlite");
-
+    let layout = if rng.below(LAYOUT_ODDS) == 0 {
+        Layout::Fenced
+    } else {
+        Layout::Sole
+    };
     let binary = rng.below(BINARY_ODDS) == 0;
     let limit = (rng.below(SPILL_ODDS) == 0).then_some(ROW_LIMIT);
     let writers = WRITERS;
@@ -1706,6 +1734,7 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
             tables: Tables::default(),
             traces: Vec::new(),
             rng: Rng::derive(run.seed, "write_set_sqlite_host"),
+            sole: layout == Layout::Sole,
             binary,
             limit,
             key: session.key(),
@@ -1716,7 +1745,10 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
             written: 0,
         })),
     });
-    run.cover("sqlite_sole");
+    run.cover(match layout {
+        Layout::Fenced => "sqlite_fenced",
+        Layout::Sole => "sqlite_sole",
+    });
     run.cover(if binary {
         "sqlite_binary"
     } else {
@@ -1724,11 +1756,12 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     });
     gatelog::sim::mutate(mutation);
     nanocode_gates::sim::mutate(gates);
-    claims(run, binary, limit);
+    claims(run, layout, binary, limit);
     gatelog::sim::release_formats(released);
     let mut sim = Sim {
         run,
         db: Arc::clone(&db),
+        layout,
         binary,
         session,
         rng,
@@ -1741,7 +1774,7 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     sim.drive(writers);
     let (acked, fenced, restarts) = (sim.acked.len() as u64, sim.fenced, sim.restarts);
     drop(sim);
-    templated(run, &db, binary, released);
+    templated(run, &db, layout, binary, released);
     gatelog::sim::release_formats(false);
     gatelog::sim::mutate(gatelog::sim::Mutation::None);
     nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
