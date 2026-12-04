@@ -2477,7 +2477,6 @@ impl ClaudeFold {
             || !matches!(self.phase, Phase::Ready)
             || self.messages.is_empty()
             || !self.settled.is_empty()
-            || self.settled()
         {
             return false;
         }
