@@ -1791,7 +1791,7 @@ pub struct GateFacts {
     index: Arc<SessionIndex>,
     pub(crate) calls: AtomMap<String, String>,
     pins: bool,
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(nanocode_gates_only))]
     cells: Option<Arc<crate::cells::GateCells>>,
 }
 
@@ -1803,7 +1803,7 @@ impl GateFacts {
             sessions: OnceCell::new(),
         });
         Self {
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(not(nanocode_gates_only))]
             cells: config
                 .store
                 .keeps_cells()
@@ -1816,7 +1816,7 @@ impl GateFacts {
         }
     }
 
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(nanocode_gates_only))]
     #[must_use]
     pub fn cell_journals(&self) -> Option<Arc<crate::cells::GateCells>> {
         self.cells.clone()

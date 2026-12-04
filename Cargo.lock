@@ -807,6 +807,7 @@ name = "nanocode-gates"
 version = "0.7.0"
 dependencies = [
  "nanocode-bytes",
+ "nanocode-code-mode",
  "nanocode-durability-core",
  "nanocode-executor",
  "nanocode-gatelog",

@@ -113,7 +113,7 @@ pub struct GateSession {
 }
 
 impl GateSession {
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(nanocode_gates_only))]
     pub(crate) async fn replayable(&self) -> Result<std::collections::HashSet<String>, GatesError> {
         if !self.store.keeps_cells() {
             return Ok(std::collections::HashSet::new());
@@ -131,7 +131,7 @@ impl GateSession {
             .calls())
     }
 
-    #[cfg(target_family = "wasm")]
+    #[cfg(nanocode_gates_only)]
     pub(crate) async fn replayable(&self) -> Result<std::collections::HashSet<String>, GatesError> {
         Ok(std::collections::HashSet::new())
     }

@@ -23,6 +23,9 @@ nanocode-workspace-fs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(all(target_family = "wasm", not(nanocode_gates_only)))'.dependencies]
+nanocode-code-mode = { workspace = true, features = ["local-cells"] }
+
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 nanocode-bytes.workspace = true
 nanocode-executor.workspace = true

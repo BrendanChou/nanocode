@@ -1,21 +1,21 @@
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(nanocode_gates_only))]
 use std::collections::{BTreeMap, HashMap, HashSet};
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(nanocode_gates_only))]
 use std::sync::Arc;
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(nanocode_gates_only))]
 use nanocode_gatelog::formats::CELLS_VERSION;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(nanocode_gates_only))]
 use nanocode_gatelog::{GateStore, Session};
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(nanocode_gates_only))]
 use nanocode_sync::{Actor, Atom};
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(nanocode_gates_only))]
 use nanocode_tool_host::code_mode::{
     CellJournal, CellJournalHeader, CellJournalSink, CellJournalUpdate,
 };
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(nanocode_gates_only))]
 use nanocode_tool_host::embedded::HostFuture;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(nanocode_gates_only))]
 use serde::{Deserialize, Serialize};
 
 pub const CELL_TOOLS: [&str; 2] = ["exec", "wait"];
@@ -25,14 +25,14 @@ pub fn replayed(tool: &str) -> bool {
     CELL_TOOLS.contains(&tool) && !crate::sim::mutated(crate::sim::Mutation::CellsRedispatched)
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(nanocode_gates_only))]
 #[derive(Default, Deserialize, Serialize)]
 pub struct Cells {
     cells: BTreeMap<u64, Vec<CellJournalUpdate>>,
     stored: Option<String>,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(nanocode_gates_only))]
 impl Cells {
     #[must_use]
     pub fn of(journals: Vec<CellJournal>, stored: Option<String>) -> Self {
@@ -103,7 +103,7 @@ impl Cells {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(nanocode_gates_only))]
 fn whole(journal: CellJournal) -> CellJournalUpdate {
     CellJournalUpdate {
         session_id: journal.session_id,
@@ -131,7 +131,7 @@ fn whole(journal: CellJournal) -> CellJournalUpdate {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(nanocode_gates_only))]
 #[derive(Default)]
 enum Held {
     #[default]
@@ -139,16 +139,16 @@ enum Held {
     Read(Cells),
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(nanocode_gates_only))]
 type Gates = Arc<dyn GateStore + Send + Sync>;
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(nanocode_gates_only))]
 pub struct GateCells {
     store: Gates,
     sessions: Arc<Atom<HashMap<String, Actor<Held>>>>,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(nanocode_gates_only))]
 impl GateCells {
     #[must_use]
     pub fn new(store: Gates) -> Arc<Self> {
@@ -214,7 +214,7 @@ impl GateCells {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(nanocode_gates_only))]
 impl CellJournalSink for GateCells {
     fn save(&self, update: CellJournalUpdate) -> HostFuture<'static, Result<(), String>> {
         let session_id = update.session_id.clone();
