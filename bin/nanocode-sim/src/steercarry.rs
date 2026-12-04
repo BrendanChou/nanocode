@@ -1020,18 +1020,29 @@ async fn first_turn(agent: &nanocode::Agent, wire: &Wire, first: First) -> Resul
     }
 }
 
-async fn settled_first(log: &nanocode::turnlog::OneLog) -> Result<(), String> {
-    settled(log, "the first turn").await
-}
-
-async fn settled(log: &nanocode::turnlog::OneLog, what: &str) -> Result<(), String> {
-    let open = log
-        .read(|fold| {
-            fold.intents()
-                .map(|(call_id, _, _)| call_id.to_owned())
-                .collect::<Vec<_>>()
-        })
-        .await;
+async fn settled_from_store(
+    store: &dyn nanocode_durability_core::StateStore,
+    what: &str,
+) -> Result<(), String> {
+    let logs = match nanocode_durability_core::StateStore::facts(store) {
+        Some(logs) => logs,
+        None => return Ok(()),
+    };
+    let scoped = logs.scoped(SESSION, true);
+    let replay = scoped
+        .replay()
+        .await
+        .map_err(|error| format!("{what}: fact log unreadable: {error}"))?;
+    let mut open = Vec::new();
+    for (_, fact) in &replay.facts {
+        match fact {
+            nanocode_durability_core::Fact::Intent(intent) => open.push(intent.call_id.clone()),
+            nanocode_durability_core::Fact::EffectResult(result) => {
+                open.retain(|call_id| *call_id != result.call_id);
+            }
+            _ => {}
+        }
+    }
     if open.is_empty() {
         return Ok(());
     }
@@ -1717,7 +1728,7 @@ async fn epoch_work(
     if at == Stage::Fresh {
         first_turn(&agent, wire, case.first).await?;
         if let Some(parts) = &parts {
-            settled_first(&parts.log).await?;
+            settled_from_store(&parts.log.store(), "the first turn").await?;
         }
         if let Some(facts) = &gated {
             seen.written
@@ -1914,7 +1925,7 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
             )
             .await?;
             if case.store.facts_only() {
-                settled(&parts.log, "a facts-only session").await?;
+                settled_from_store(&parts.log.store(), "a facts-only session").await?;
                 let held = steer_inputs(&parts.log.store()).await?;
                 if held != 1 {
                     return Err(format!(
@@ -1980,7 +1991,7 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
                 return settled_gated(&facts, "a gated Antigravity session").await;
             }
             let parts = parts.ok_or("a log store opened without its turn log")?;
-            settled(&parts.log, "a facts-only Antigravity session").await
+            settled_from_store(&parts.log.store(), "a facts-only Antigravity session").await
         });
         match checked {
             (Ended::Finished, Some(Ok(()))) => {}
