@@ -216,6 +216,8 @@ pub(super) async fn bind(
                 metadata: raw("null")?,
                 hand: None,
                 first: None,
+                session_id: None,
+                item_id: None,
             }))
             .await?;
     }

@@ -479,6 +479,11 @@ fn inlined(
         turn,
         response: Value::Inline(response),
         content: None,
+        duration_ns: None,
+        attempt: None,
+        time_to_first_event_ns: None,
+        time_to_first_output_ns: None,
+        replayed: false,
     }))
 }
 

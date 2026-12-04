@@ -36,6 +36,8 @@ pub(crate) fn decided_by(
             metadata: raw(&())?,
             hand: None,
             first: None,
+            session_id: None,
+            item_id: None,
         }),
         decision => Fact::Decision(Decision::Backend(decision)),
     })
@@ -284,6 +286,11 @@ pub(super) async fn fact_compaction(
         turn,
         response: raw(&serde_json::json!({ "output": output }))?,
         content: None,
+        duration_ns: None,
+        attempt: None,
+        time_to_first_event_ns: None,
+        time_to_first_output_ns: None,
+        replayed: false,
     });
     facts.commit(fact).await.map(drop)
 }
@@ -309,6 +316,11 @@ pub(super) async fn fact_model(
         turn: turn.to_owned(),
         response: raw(&serde_json::json!({"id": id, "output": output}))?,
         content: None,
+        duration_ns: None,
+        attempt: None,
+        time_to_first_event_ns: None,
+        time_to_first_output_ns: None,
+        replayed: false,
     });
     facts.commit(fact).await.map(drop)
 }
@@ -393,6 +405,10 @@ pub(super) async fn fact_result(
     let fact = Fact::EffectResult(EffectResult {
         call_id: completed.call_id.clone(),
         output: raw(&wire)?,
+        duration_ns: None,
+        status: None,
+        tool: None,
+        structured_result: None,
     });
     facts.commit(fact).await.map(drop)
 }

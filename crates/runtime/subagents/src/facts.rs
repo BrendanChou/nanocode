@@ -290,6 +290,7 @@ fn recording(
                 last,
                 outcome: Outcome::Completed,
                 result: closed,
+                cost_usd: None,
             },
         }))
     }))
@@ -362,6 +363,7 @@ pub fn finished(turn: &str, last: u64, outcome: Outcome) -> Result<StoredFact, S
             last,
             outcome,
             result: raw(&())?,
+            cost_usd: None,
         },
     }))
 }
@@ -375,6 +377,8 @@ pub fn stored(input: Input<Box<RawValue>>) -> StoredFact {
         metadata: Value::Inline(input.metadata),
         hand: input.hand,
         first: input.first,
+        session_id: None,
+        item_id: None,
     })
 }
 

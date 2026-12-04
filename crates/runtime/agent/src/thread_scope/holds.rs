@@ -107,6 +107,10 @@ fn abandoned(staged: &mut Staged, call_id: &str) -> Result<Option<ToolOutput>, S
     let result: OwnedFact<Box<RawValue>> = Fact::EffectResult(EffectResult {
         call_id: call_id.to_owned(),
         output: unknown_outcome()?,
+        duration_ns: None,
+        status: None,
+        tool: None,
+        structured_result: None,
     });
     staged.fact(&result, state)?;
     Ok(Some(ToolOutput::error(UNKNOWN_OUTCOME)))

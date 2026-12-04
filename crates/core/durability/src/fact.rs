@@ -129,6 +129,8 @@ pub enum TurnStatus {
         last: u64,
         outcome: Outcome,
         result: Box<RawValue>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_usd: Option<f64>,
     },
 }
 
@@ -148,6 +150,10 @@ pub struct Input<V> {
     pub hand: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -166,6 +172,16 @@ pub struct ModelOut<V> {
     pub response: V,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<ContentRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_to_first_event_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_to_first_output_ns: Option<u64>,
+    #[serde(default)]
+    pub replayed: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -187,6 +203,14 @@ pub struct Intent<V> {
 pub struct EffectResult<V> {
     pub call_id: String,
     pub output: V,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_result: Option<Box<RawValue>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -225,6 +249,26 @@ pub enum Marker {
     Hold {
         key: String,
         held: bool,
+    },
+    ContextNotice {
+        turn: String,
+        role: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_model_call_index: Option<u64>,
+    },
+    RunConfig {
+        turn: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orchestration: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transport: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        websocket_url: Option<String>,
     },
     Blob {
         digest: Digest,
@@ -269,6 +313,8 @@ impl<V, D> Fact<V, D> {
                 metadata: value(&input.metadata)?,
                 hand: input.hand.clone(),
                 first: input.first,
+                session_id: input.session_id.clone(),
+                item_id: input.item_id.clone(),
             }),
             Self::ModelOut(out) => Fact::ModelOut(ModelOut {
                 turn: out.turn.clone(),
@@ -278,6 +324,11 @@ impl<V, D> Fact<V, D> {
                 } else {
                     out.content.clone()
                 },
+                duration_ns: out.duration_ns,
+                attempt: out.attempt.clone(),
+                time_to_first_event_ns: out.time_to_first_event_ns,
+                time_to_first_output_ns: out.time_to_first_output_ns,
+                replayed: out.replayed,
             }),
             Self::Intent(intent) => Fact::Intent(Intent {
                 turn: intent.turn.clone(),
@@ -294,6 +345,10 @@ impl<V, D> Fact<V, D> {
             Self::EffectResult(result) => Fact::EffectResult(EffectResult {
                 call_id: result.call_id.clone(),
                 output: value(&result.output)?,
+                duration_ns: result.duration_ns,
+                status: result.status.clone(),
+                tool: result.tool.clone(),
+                structured_result: result.structured_result.clone(),
             }),
             Self::Decision(chosen) => Fact::Decision(match chosen {
                 Decision::Time { unix_millis } => Decision::Time {

@@ -48,6 +48,8 @@ pub(crate) fn decided_by(
         metadata: raw(&())?,
         hand: None,
         first: None,
+        session_id: None,
+        item_id: None,
     }))
 }
 
@@ -271,6 +273,11 @@ impl Inner {
             turn: turn.to_owned(),
             response: raw(&summary)?,
             content: None,
+            duration_ns: None,
+            attempt: None,
+            time_to_first_event_ns: None,
+            time_to_first_output_ns: None,
+            replayed: false,
         });
         facts.commit(fact).await.map(drop)
     }
@@ -357,6 +364,8 @@ impl Inner {
             metadata: raw(&Value::Null)?,
             hand: None,
             first: None,
+            session_id: None,
+            item_id: None,
         });
         facts.commit(fact).await.map(drop)
     }
@@ -386,6 +395,11 @@ impl Inner {
             turn: turn.to_owned(),
             response: raw(&reply)?,
             content: None,
+            duration_ns: None,
+            attempt: None,
+            time_to_first_event_ns: None,
+            time_to_first_output_ns: None,
+            replayed: false,
         });
         facts.commit(fact).await.map(drop)
     }
@@ -479,6 +493,10 @@ impl Inner {
         let fact = Fact::EffectResult(EffectResult {
             call_id: call_id.to_owned(),
             output: raw(&wire)?,
+            duration_ns: None,
+            status: None,
+            tool: None,
+            structured_result: None,
         });
         facts.commit(fact).await.map(drop)
     }

@@ -90,6 +90,7 @@ async fn run() -> ExampleResult<()> {
                     last: seq,
                     outcome: Outcome::Completed,
                     result: raw(json!({ "text": answer }))?,
+                    cost_usd: None,
                 },
                 turn: (*turn).to_owned(),
             },

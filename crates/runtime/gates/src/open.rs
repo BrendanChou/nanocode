@@ -108,6 +108,7 @@ fn closed(turn: String, outcome: Outcome, last: u64) -> OwnedFact<Box<RawValue>>
         last,
         outcome,
         result: RawValue::NULL.to_owned(),
+        cost_usd: None,
     };
     let status = match outcome {
         Outcome::Completed => finished(FactOutcome::Completed),
@@ -126,6 +127,11 @@ fn summarize(facts: &mut Vec<OwnedFact<Box<RawValue>>>, turn: &str, summary: Sum
         turn: turn.to_owned(),
         response: summary.response,
         content: None,
+        duration_ns: None,
+        attempt: None,
+        time_to_first_event_ns: None,
+        time_to_first_output_ns: None,
+        replayed: false,
     }));
 }
 
@@ -493,6 +499,11 @@ impl GateSession {
                         turn: state.turn.clone(),
                         response,
                         content: None,
+                        duration_ns: None,
+                        attempt: None,
+                        time_to_first_event_ns: None,
+                        time_to_first_output_ns: None,
+                        replayed: false,
                     }));
                     let model_out = if crate::sim::mutated(crate::sim::Mutation::RebuildUnbased) {
                         facts.len() as u64

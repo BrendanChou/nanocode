@@ -88,6 +88,8 @@ pub fn resumed_wire(
         metadata: raw(&serde_json::Value::Null)?,
         hand: None,
         first: None,
+        session_id: None,
+        item_id: None,
     });
     seq += 1;
     fold.apply(seq, input.seen())?;

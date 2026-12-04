@@ -70,6 +70,8 @@ pub(crate) fn decided(
             metadata: raw(&())?,
             hand: None,
             first: None,
+            session_id: None,
+            item_id: None,
         }),
         _ => Fact::Decision(Decision::Backend(decision)),
     };

@@ -941,6 +941,8 @@ impl OneLog {
                 metadata: submission.metadata.clone(),
                 hand: submission.hand.clone(),
                 first: Some(first),
+                session_id: None,
+                item_id: None,
             }),
         )?;
         writing.push(Record::Event {
@@ -1077,6 +1079,7 @@ impl OneLog {
                     last,
                     outcome: fact_outcome(outcome),
                     result: body.clone(),
+                    cost_usd: None,
                 },
             ),
         )?;
@@ -1584,6 +1587,8 @@ let events = events.as_slice();
                         metadata: request,
                         hand: None,
                         first: None,
+                        session_id: None,
+                        item_id: None,
                     }),
                 )?;
                 writing.commit(Point::Admission).await?;

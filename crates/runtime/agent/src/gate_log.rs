@@ -401,6 +401,7 @@ impl State {
                     last: seq,
                     outcome,
                     result: body.clone(),
+                    cost_usd: None,
                 },
             });
             put(&self.facts, fact).await?;
@@ -653,6 +654,21 @@ struct ModelCallPayload<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<&'a str>,
     usage: ModelCallUsage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    time_to_first_event_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    time_to_first_output_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timing: Option<TimingPayload>,
+}
+
+#[derive(Serialize)]
+struct TimingPayload {
+    replayed: bool,
 }
 
 #[derive(Serialize)]
@@ -673,11 +689,27 @@ struct InputTokensDetails {
 struct InputAcceptedPayload<'a> {
     kind: &'static str,
     request_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    item_id: Option<&'a str>,
 }
 
 #[derive(Serialize)]
 struct RunStartedPayload<'a> {
     request_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    orchestration: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transport: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    websocket_url: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -686,18 +718,38 @@ struct ToolCallPayload<'a> {
     tool: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     arguments: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_call_id: Option<&'a str>,
 }
 
 #[derive(Serialize)]
 struct ToolResultPayload<'a> {
     call_id: &'a str,
     result: &'a RawValue,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    structured_result: Option<&'a RawValue>,
 }
 
 #[derive(Serialize)]
 struct RunCompletedPayload<'a> {
     request_id: &'a str,
     status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cost_usd: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct ContextNoticePayload<'a> {
+    role: &'a str,
+    text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    after_model_call_index: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -914,35 +966,67 @@ fn extract_text(response: &RawValue) -> Option<String> {
     None
 }
 
+fn extract_prompt_text(value: &RawValue) -> Option<String> {
+    let parsed: Result<Json, _> = serde_json::from_str(value.get());
+    let obj = match &parsed {
+        Ok(Json::Object(obj)) => obj,
+        _ => return None,
+    };
+    if let Some(Json::String(text)) = obj.get("prompt") {
+        return Some(text.clone());
+    }
+    if let Some(Json::Array(messages)) = obj.get("messages") {
+        if let Some(last) = messages.last() {
+            if let Some(Json::String(text)) = last.get("content") {
+                return Some(text.clone());
+            }
+        }
+    }
+    None
+}
+
 fn derive_events(seq: u64, fact: &StoredFact) -> Vec<Result<LoggedEvent, StoreError>> {
     let at = now();
     let base = seq.saturating_mul(SUB);
     match fact {
-        Fact::Input(Input {
+        Fact::Input(input @ Input {
             turn,
             kind: InputKind::Prompt,
             ..
         }) => {
             let cursor0 = seq.saturating_mul(SUB);
-
             let cursor1 = cursor0.saturating_add(1);
             let mut events = Vec::with_capacity(2);
+            let input_text = match &input.value {
+                Value::Inline(v) => extract_prompt_text(v),
+                _ => None,
+            };
             let body = event_body(
                 "input.accepted",
                 &InputAcceptedPayload {
                     kind: "prompt",
                     request_id: turn,
+                    session_id: input.session_id.as_deref(),
+                    input: input_text.as_deref(),
+                    item_id: input.item_id.as_deref(),
                 },
             );
             events.push(body.map(|body| logged(cursor0, Some(turn), at, body)));
             let started_body = event_body(
                 "run.started",
-                &RunStartedPayload { request_id: turn },
+                &RunStartedPayload {
+                    request_id: turn,
+                    model: None,
+                    orchestration: None,
+                    transport: None,
+                    effort: None,
+                    websocket_url: None,
+                },
             );
             events.push(started_body.map(|body| logged(cursor1, Some(turn), at, body)));
             events
         }
-        Fact::ModelOut(ModelOut {
+        Fact::ModelOut(model_out @ ModelOut {
             turn, response, ..
         }) => {
             let response_json = match response {
@@ -952,11 +1036,21 @@ fn derive_events(seq: u64, fact: &StoredFact) -> Vec<Result<LoggedEvent, StoreEr
             let parsed = parse_usage(response_json);
             let mut events = Vec::new();
 
+            let timing = if model_out.replayed {
+                Some(TimingPayload { replayed: true })
+            } else {
+                None
+            };
             let payload = ModelCallPayload {
                 call_index: Some(seq),
                 model: parsed.model.as_deref(),
                 status: parsed.stop_reason.as_deref(),
                 usage: parsed.usage,
+                duration_ns: model_out.duration_ns,
+                attempt: model_out.attempt.as_deref(),
+                time_to_first_event_ns: model_out.time_to_first_event_ns,
+                time_to_first_output_ns: model_out.time_to_first_output_ns,
+                timing,
             };
             let body = event_body("model.call.completed", &payload);
             events.push(body.map(|body| logged(base, Some(turn), at, body)));
@@ -980,12 +1074,15 @@ fn derive_events(seq: u64, fact: &StoredFact) -> Vec<Result<LoggedEvent, StoreEr
             tool,
             target,
         }) => {
-            let input = match target {
-                IntentTarget::Nested { input, .. } => match input {
-                    Value::Inline(v) => Some(v.as_ref()),
-                    _ => None,
-                },
-                IntentTarget::ToolUse(_) => None,
+            let (input, parent_call_id) = match target {
+                IntentTarget::Nested { parent, input } => {
+                    let v = match input {
+                        Value::Inline(v) => Some(v.as_ref()),
+                        _ => None,
+                    };
+                    (v, Some(parent.as_str()))
+                }
+                IntentTarget::ToolUse(_) => (None, None),
             };
             let body = event_body(
                 "tool.call",
@@ -993,11 +1090,14 @@ fn derive_events(seq: u64, fact: &StoredFact) -> Vec<Result<LoggedEvent, StoreEr
                     call_id,
                     tool,
                     arguments: input,
+                    parent_call_id,
                 },
             );
             vec![body.map(|body| logged(base, turn.as_deref(), at, body))]
         }
-        Fact::EffectResult(FactEffectResult { call_id, output }) => {
+        Fact::EffectResult(FactEffectResult {
+            call_id, output, duration_ns, status, tool, structured_result,
+        }) => {
             let output_value = match output {
                 Value::Inline(v) => v,
                 _ => return Vec::new(),
@@ -1007,28 +1107,65 @@ fn derive_events(seq: u64, fact: &StoredFact) -> Vec<Result<LoggedEvent, StoreEr
                 &ToolResultPayload {
                     call_id,
                     result: output_value,
+                    duration_ns: *duration_ns,
+                    status: status.as_deref(),
+                    tool: tool.as_deref(),
+                    structured_result: structured_result.as_deref(),
                 },
             );
             vec![body.map(|body| logged(base, None, at, body))]
         }
         Fact::Marker(Marker::Status {
             turn,
-            status: TurnStatus::Finished { last, outcome, .. },
+            status: TurnStatus::Finished { last, outcome, cost_usd, .. },
         }) => {
             let status_str = match outcome {
                 FactOutcome::Completed => "completed",
                 FactOutcome::Failed => "failed",
                 FactOutcome::Cancelled => "cancelled",
             };
+            let event_type = match outcome {
+                FactOutcome::Failed => "run.failed",
+                _ => "run.completed",
+            };
             let event_cursor = last.saturating_mul(SUB).saturating_add(SUB - 1);
             let body = event_body(
-                "run.completed",
+                event_type,
                 &RunCompletedPayload {
                     request_id: turn,
                     status: status_str,
+                    cost_usd: *cost_usd,
                 },
             );
             vec![body.map(|body| logged(event_cursor, Some(turn), at, body))]
+        }
+        Fact::Marker(Marker::ContextNotice {
+            turn, role, text, after_model_call_index,
+        }) => {
+            let body = event_body(
+                "context.notice",
+                &ContextNoticePayload {
+                    role, text,
+                    after_model_call_index: *after_model_call_index,
+                },
+            );
+            vec![body.map(|body| logged(base, Some(turn), at, body))]
+        }
+        Fact::Marker(Marker::RunConfig {
+            turn, model, orchestration, transport, effort, websocket_url,
+        }) => {
+            let body = event_body(
+                "run.started",
+                &RunStartedPayload {
+                    request_id: turn,
+                    model: model.as_deref(),
+                    orchestration: orchestration.as_deref(),
+                    transport: transport.as_deref(),
+                    effort: effort.as_deref(),
+                    websocket_url: websocket_url.as_deref(),
+                },
+            );
+            vec![body.map(|body| logged(base, Some(turn), at, body))]
         }
         _ => Vec::new(),
     }

@@ -1269,6 +1269,8 @@ mod store {
                     metadata: raw(&Value::Object(serde_json::Map::new()))?,
                     hand: None,
                     first: None,
+                    session_id: None,
+                    item_id: None,
                 }),
             ];
             let continuation = match &operation.continuation {
@@ -1377,11 +1379,14 @@ mod store {
                     metadata: raw(&Value::Object(serde_json::Map::new()))?,
                     hand: None,
                     first: None,
+                    session_id: None,
+                    item_id: None,
                 }),
                 Fact::Marker(Marker::Status {
                     turn: turn.id.clone(),
                     status: Status::Finished {
                         last: 2,
+                        cost_usd: None,
                         outcome,
                         result,
                     },

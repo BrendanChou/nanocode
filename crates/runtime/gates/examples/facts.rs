@@ -153,6 +153,8 @@ fn input(turn: &str, kind: InputKind, value: serde_json::Value) -> OwnedFact<ser
         metadata: raw(json!(null)),
         hand: None,
         first: None,
+        session_id: None,
+        item_id: None,
     })
 }
 
@@ -161,6 +163,11 @@ fn model_out(turn: &str, response: serde_json::Value) -> OwnedFact<serde_json::V
         turn: turn.to_owned(),
         response: raw(response),
         content: None,
+        duration_ns: None,
+        attempt: None,
+        time_to_first_event_ns: None,
+        time_to_first_output_ns: None,
+        replayed: false,
     })
 }
 
@@ -248,6 +255,10 @@ fn turn_facts(turn: u64, shape: &Shape, every: u64) -> Vec<(Writer, OwnedFact<se
         Fact::EffectResult(EffectResult {
             call_id: call,
             output: raw(json!({"content": file(turn, shape), "is_error": false})),
+            duration_ns: None,
+            status: None,
+            tool: None,
+            structured_result: None,
         }),
     ));
     facts.push((
@@ -265,6 +276,7 @@ fn turn_facts(turn: u64, shape: &Shape, every: u64) -> Vec<(Writer, OwnedFact<se
                 last: 0,
                 outcome: Outcome::Completed,
                 result: raw(json!({"text": "It looks fine."})),
+                cost_usd: None,
             },
         ),
     ));

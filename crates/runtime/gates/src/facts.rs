@@ -269,11 +269,18 @@ fn inlined(fact: OwnedFact<Box<RawValue>>) -> StoredFact {
             metadata: Value::Inline(input.metadata),
             hand: input.hand,
             first: input.first,
+            session_id: None,
+            item_id: None,
         }),
         Fact::ModelOut(out) => Fact::ModelOut(ModelOut {
             turn: out.turn,
             response: Value::Inline(out.response),
             content: out.content,
+            duration_ns: None,
+            attempt: None,
+            time_to_first_event_ns: None,
+            time_to_first_output_ns: None,
+            replayed: false,
         }),
         Fact::Intent(intent) => Fact::Intent(Intent {
             turn: intent.turn,
@@ -290,6 +297,10 @@ fn inlined(fact: OwnedFact<Box<RawValue>>) -> StoredFact {
         Fact::EffectResult(result) => Fact::EffectResult(EffectResult {
             call_id: result.call_id,
             output: Value::Inline(result.output),
+            duration_ns: None,
+            status: None,
+            tool: None,
+            structured_result: None,
         }),
         Fact::Decision(decision) => Fact::Decision(decision),
         Fact::Marker(marker) => Fact::Marker(marker),
@@ -472,6 +483,11 @@ impl GateSession {
                 turn: out.turn,
                 response: resolve(out.response)?,
                 content: out.content,
+                duration_ns: None,
+                attempt: None,
+                time_to_first_event_ns: None,
+                time_to_first_output_ns: None,
+                replayed: false,
             }),
             Fact::Intent(intent) => Fact::Intent(nanocode_durability_core::Intent {
                 turn: intent.turn,
@@ -489,6 +505,10 @@ impl GateSession {
                 Fact::EffectResult(nanocode_durability_core::EffectResult {
                     call_id: result.call_id,
                     output: resolve(result.output)?,
+                    duration_ns: None,
+                    status: None,
+                    tool: None,
+                    structured_result: None,
                 })
             }
             Fact::Decision(decision) => Fact::Decision(decision),

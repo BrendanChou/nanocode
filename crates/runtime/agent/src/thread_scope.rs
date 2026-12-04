@@ -569,6 +569,8 @@ fn admit(
         metadata: submission.metadata.clone(),
         hand: submission.hand.clone(),
         first: Some(first),
+        session_id: None,
+        item_id: None,
     });
     let records = vec![
         fact_at(state.next_fact(), &input, None),
@@ -639,6 +641,7 @@ fn close(
                 last,
                 outcome: fact_outcome(ended),
                 result: body.clone(),
+                cost_usd: None,
             },
         ),
     ];

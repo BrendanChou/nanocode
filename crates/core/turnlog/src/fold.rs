@@ -6240,6 +6240,7 @@ impl Fold {
                 last,
                 outcome,
                 result,
+                ..
             } => {
                 turn.phase = Phase::Finished {
                     last: *last,
@@ -6486,6 +6487,7 @@ impl Fold {
                     last: *last,
                     outcome: *outcome,
                     result: result.clone(),
+                    cost_usd: None,
                 }))?,
             }
             if let Some(recovered) = turn.recovered {
@@ -6645,6 +6647,7 @@ fn lowered(status: &TurnStatus) -> Status {
             last,
             outcome,
             result,
+            ..
         } => Status::Finished {
             last: *last,
             outcome: match outcome {
@@ -6653,6 +6656,7 @@ fn lowered(status: &TurnStatus) -> Status {
                 FactOutcome::Failed => Outcome::Failed,
             },
             result: result.clone(),
+            cost_usd: None,
         },
     }
 }
