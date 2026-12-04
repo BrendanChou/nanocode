@@ -98,10 +98,6 @@ pub struct LiveContext {
     indexed: Option<Vec<String>>,
 }
 
-/// Entries of the gates before the latest turn, packed in their kept encoding:
-/// one body per gate, in segments that are filled and never grown, so a long
-/// session holds its history as bytes rather than as decoded entries. A full
-/// segment is compressed once; reading it back decompresses it whole.
 #[derive(Clone, Debug, Default)]
 struct Cold {
     segments: Vec<Segment>,
@@ -111,8 +107,6 @@ struct Cold {
     last: LastRead,
 }
 
-/// The packed gate a lookup by place last decoded, so repeated contents
-/// naming entries of one gate decompress and decode it once.
 #[derive(Debug, Default)]
 struct LastRead(std::sync::Mutex<Cursor>);
 
@@ -134,12 +128,9 @@ struct ColdGate {
     segment: u32,
     start: u32,
     end: u32,
-    /// Which of the gate's first 64 entries hold inline content, so a
-    /// reference to one checks without decoding the gate.
     inline: u64,
 }
 
-/// The plain bytes of the sealed segment a reader last decompressed.
 #[derive(Debug, Default)]
 struct Plain {
     segment: Option<u32>,
@@ -190,8 +181,6 @@ impl Cold {
         self.bytes += body.len();
     }
 
-    /// Compresses the last segment when it shrinks by at least an eighth;
-    /// otherwise trims it to its length.
     fn seal_last(&mut self) {
         let Some(last) = self.segments.last_mut() else {
             return;
@@ -239,15 +228,11 @@ impl Cold {
         &bytes[start as usize..end as usize]
     }
 
-    /// Whether an entry of a packed gate holds inline content, when the
-    /// gate's bitmask covers it.
     fn inline(&self, gate: usize, entry: u64) -> Option<bool> {
         (entry < 64).then(|| self.gates[gate].inline >> entry & 1 == 1)
     }
 }
 
-/// What the live context answers about all of its entries without reading
-/// the packed ones back.
 #[derive(Clone, Debug, Default)]
 struct Tally {
     turn_entries: usize,
@@ -258,8 +243,6 @@ struct Tally {
     unordered: bool,
 }
 
-/// Every entry of the live context in log order: packed gates decode one at
-/// a time, the latest turn's entries are borrowed.
 pub struct Entries<'a> {
     live: &'a LiveContext,
     gate: usize,
@@ -286,8 +269,6 @@ impl<'a> Iterator for Entries<'a> {
     }
 }
 
-/// The packed gate `LiveContext::get` last decoded, so reading entries by
-/// index decodes each gate once. A cursor reads one unchanged live context.
 #[derive(Debug, Default)]
 pub struct Cursor {
     gate: Option<usize>,
@@ -484,8 +465,6 @@ impl LiveContext {
             .map_or(0, |gate| gate.seq)
     }
 
-    /// Every entry, in log order. Entries before the latest turn decode
-    /// from their packed bodies as the iterator reaches them.
     #[must_use]
     pub fn iter(&self) -> Entries<'_> {
         Entries {
@@ -497,7 +476,6 @@ impl LiveContext {
         }
     }
 
-    /// The entry at `index` in log order.
     pub fn get<'a>(&'a self, index: usize, cursor: &mut Cursor) -> Option<Cow<'a, LiveEntry>> {
         let Some(hot) = index.checked_sub(self.cold.entries) else {
             let gate = self.cold.gates.partition_point(|gate| gate.first <= index) - 1;
@@ -514,8 +492,6 @@ impl LiveContext {
         self.entries.get(hot).map(Cow::Borrowed)
     }
 
-    /// The entries of one turn, in log order, skipping the packed gates when
-    /// they all come before it.
     pub fn turn_entries(&self, turn: u64) -> impl Iterator<Item = Cow<'_, LiveEntry>> {
         let packed = self.cold.gates.len();
         let before = packed > 0 && self.gates[packed - 1].turn < turn;
@@ -529,14 +505,11 @@ impl LiveContext {
         .filter(move |live| live.turn == turn)
     }
 
-    /// Every entry decoded into one vector: for checks and tools that
-    /// compare whole contexts, not for a session's own reads.
     #[must_use]
     pub fn entries(&self) -> Vec<LiveEntry> {
         self.iter().map(Cow::into_owned).collect()
     }
 
-    /// The number of entries, packed or not.
     #[must_use]
     pub const fn len(&self) -> usize {
         self.cold.entries + self.entries.len()
@@ -547,8 +520,6 @@ impl LiveContext {
         self.len() == 0
     }
 
-    /// The entries still held decoded: every entry of the latest turn's gates,
-    /// and possibly earlier ones. A caller filters them by turn.
     #[must_use]
     pub fn recent(&self) -> &[LiveEntry] {
         &self.entries
@@ -565,8 +536,6 @@ impl LiveContext {
             .map(Cow::Owned)
     }
 
-    /// Whether any entry carries a turn's content: an input, an output, a
-    /// result or a value.
     #[must_use]
     pub const fn holds_turn(&self) -> bool {
         self.tally.turn_entries > 0
@@ -577,19 +546,16 @@ impl LiveContext {
         self.tally.summaries > 0
     }
 
-    /// The index and outcome of the last close entry.
     #[must_use]
     pub const fn last_close(&self) -> Option<(usize, Outcome)> {
         self.tally.last_close
     }
 
-    /// Every template digest an entry names, each once.
     #[must_use]
     pub fn templates(&self) -> &[Hash] {
         &self.tally.templates
     }
 
-    /// The chunk rows the entries' contents name.
     pub fn chunk_keys(&self) -> impl Iterator<Item = ChunkKey> + '_ {
         self.chunks.values().copied()
     }
@@ -612,7 +578,6 @@ impl LiveContext {
             .collect()
     }
 
-    /// Packs the decoded entries of every gate before `end`.
     fn freeze(&mut self, end: usize) {
         let start = self.cold.gates.len();
         if end <= start {
@@ -634,7 +599,6 @@ impl LiveContext {
         }
     }
 
-    /// Packs every gate before the latest turn's first gate.
     fn settle(&mut self) {
         if self.tally.unordered {
             return;
@@ -653,7 +617,6 @@ impl LiveContext {
         self.freeze(end);
     }
 
-    /// Decodes every packed gate back into the held entries.
     fn thaw(&mut self) {
         if self.cold.gates.is_empty() {
             return;
@@ -829,8 +792,6 @@ impl LiveContext {
         last.held.get(index).cloned().map(Cow::Owned)
     }
 
-    /// Whether the entry at this place exists and holds inline content,
-    /// reading packed gates only past their bitmask.
     fn names_inline(&self, seq: u64, entry: u64) -> bool {
         if let Ok(at) = self
             .entries
