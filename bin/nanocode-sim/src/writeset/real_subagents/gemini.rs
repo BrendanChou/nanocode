@@ -203,9 +203,3 @@ pub(super) fn called(uses: &[super::Called<'_>]) -> Value {
 pub(super) fn said(text: &str) -> Value {
     json!({"call": 0, "parts": [{"text": text}], "ids": []})
 }
-
-pub(super) fn input(used: &[u8]) -> Result<Vec<u8>, String> {
-    let part: Value = serde_json::from_slice(used)
-        .map_err(|error| format!("a Gemini function call does not decode: {error}"))?;
-    serde_json::to_vec(&part["functionCall"]["args"]).map_err(|error| error.to_string())
-}

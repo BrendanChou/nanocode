@@ -136,6 +136,7 @@ pub struct Tree {
     pub delivered: BTreeSet<(String, String, String)>,
     pub messages: u64,
     pub dispatched: BTreeMap<String, BTreeSet<u64>>,
+    pub remote: BTreeSet<String>,
 }
 
 impl Tree {
@@ -729,16 +730,26 @@ async fn session_of(
     state: &str,
     tree: &mut Tree,
 ) -> Result<Session, StoreError> {
-    let replay = logs.scoped(state, false).replay().await?;
-    let mut session = read(&replay, calls, state, &mut tree.delivered, &mut tree.messages)?;
+    let probe = probe.filter(|_| !mutated(Mutation::FactsProbeSkipped));
+    let own = match probe {
+        Some(probe) => probe.holds(state).await?,
+        None => true,
+    };
+    let mut session = if own {
+        let replay = logs.scoped(state, false).replay().await?;
+        read(&replay, calls, state, &mut tree.delivered, &mut tree.messages)?
+    } else {
+        Session::empty()
+    };
     let remote = remote_calls_state(state);
-    let held = match probe.filter(|_| !mutated(Mutation::FactsProbeSkipped)) {
+    let held = match probe {
         Some(probe) => probe.holds(&remote).await?,
         None => true,
     };
     if !held || mutated(Mutation::FactsRemoteCallsUnread) {
         return Ok(session);
     }
+    tree.remote.insert(state.to_owned());
     let replay = logs.scoped(&remote, false).replay().await?;
     let recorded = read(&replay, calls, &remote, &mut tree.delivered, &mut tree.messages)?;
     let mut answers = Vec::new();

@@ -66,9 +66,10 @@ pub enum Mutation {
     GeminiForkIdMinted,
     GeminiResultFormatted,
     ListingResumes,
+    UnlistedUsesDropped,
 }
 
-pub const ALL: [Mutation; 22] = [
+pub const ALL: [Mutation; 23] = [
     Mutation::MessageUnkeyed,
     Mutation::SpawnUnprobed,
     Mutation::TreeFromResults,
@@ -91,6 +92,7 @@ pub const ALL: [Mutation; 22] = [
     Mutation::GeminiForkIdMinted,
     Mutation::GeminiResultFormatted,
     Mutation::ListingResumes,
+    Mutation::UnlistedUsesDropped,
 ];
 
 impl Mutation {
@@ -118,6 +120,7 @@ impl Mutation {
             Self::GeminiForkIdMinted => "subagents_gemini_fork_id_minted",
             Self::GeminiResultFormatted => "subagents_gemini_result_formatted",
             Self::ListingResumes => "subagents_listing_resumes",
+            Self::UnlistedUsesDropped => "subagents_unlisted_uses_dropped",
         }
     }
 
@@ -125,7 +128,7 @@ impl Mutation {
         match self {
             Self::MessageUnkeyed => Invariant::D3,
             Self::SpawnUnprobed => Invariant::D3,
-            Self::TreeFromResults => Invariant::D1,
+            Self::TreeFromResults | Self::UnlistedUsesDropped => Invariant::D1,
             Self::TurnUnlogged => Invariant::D1,
             Self::ChildUnkeyed => Invariant::D1,
             Self::ReopenRestarts | Self::ListingResumes => Invariant::D3,
@@ -167,6 +170,7 @@ impl Mutation {
             Self::ListingResumes => Crate::FactsListingResumes,
             Self::ChildInMemory
             | Self::CodexChildInMemory
+            | Self::UnlistedUsesDropped
             | Self::ModelUnrestored
             | Self::GeminiForkIdMinted
             | Self::GeminiResultFormatted => Crate::None,
@@ -180,6 +184,13 @@ impl Mutation {
                 nanocode_backend_antigravity::sim::Mutation::FactsResultFormatted
             }
             _ => nanocode_backend_antigravity::sim::Mutation::None,
+        }
+    }
+
+    const fn gates(self) -> nanocode_agent::gate_log_sim::Mutation {
+        match self {
+            Self::UnlistedUsesDropped => nanocode_agent::gate_log_sim::Mutation::UnlistedUsesDropped,
+            _ => nanocode_agent::gate_log_sim::Mutation::None,
         }
     }
 
@@ -321,6 +332,7 @@ struct Plan {
     tells: Vec<Tell>,
     arm: Arm,
     fork: Option<Agent>,
+    listed: bool,
 }
 
 fn plan(rng: &mut Rng) -> Plan {
@@ -391,6 +403,7 @@ fn plan(rng: &mut Rng) -> Plan {
         tells,
         arm: Arm::Call,
         fork: None,
+        listed: true,
     }
 }
 
@@ -1654,6 +1667,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     for agent in &mut live_plan.agents {
         agent.spawns.clear();
     }
+    live_plan.listed = run.seed & 2 == 0;
     live_scenario(run, &live_plan, Family::of(run.seed))?;
     live_scenario(run, &live_plan, Family::Gemini)?;
     run.count("subagents_children", plan.agents.len() as u64);
@@ -1668,6 +1682,9 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
         .into_iter()
         .find(|mutation| run.is(super::WriteSetMutation::Subagents(*mutation)));
     nanocode_subagents::sim::mutate(mutation.map_or(Crate::None, Mutation::crate_mutation));
+    nanocode_agent::gate_log_sim::mutate(
+        mutation.map_or(nanocode_agent::gate_log_sim::Mutation::None, Mutation::gates),
+    );
     nanocode::claude::sim::mutate(
         mutation.map_or(nanocode::claude::sim::Mutation::None, Mutation::claude),
     );
@@ -1828,18 +1845,13 @@ impl Family {
         }
     }
 
-    fn extract(self) -> Arc<dyn Extract> {
+    fn extract(self, listed: bool) -> Arc<dyn Extract> {
+        let table = if listed { live_table() } else { Vec::new() };
         match self {
-            Self::Claude => Arc::new(ClaudeExtract::new(live_table())),
-            Self::Codex => Arc::new(CodexExtract::new(false, live_table())),
-            Self::Gemini => Arc::new(nanocode_backend_antigravity::AntigravityExtract::new(
-                live_table(),
-            )),
+            Self::Claude => Arc::new(ClaudeExtract::new(table)),
+            Self::Codex => Arc::new(CodexExtract::new(false, table)),
+            Self::Gemini => Arc::new(nanocode_backend_antigravity::AntigravityExtract::new(table)),
         }
-    }
-
-    fn wired(self) -> Wired {
-        Wired(self.extract(), self)
     }
 
     fn called(self, uses: &[Called<'_>]) -> serde_json::Value {
@@ -1874,19 +1886,6 @@ impl Family {
             Self::Gemini => gemini::said(text),
         }
     }
-
-    fn input(self, used: &[u8]) -> Result<Vec<u8>, String> {
-        match self {
-            Self::Claude => Ok(used.to_vec()),
-            Self::Codex => serde_json::from_slice::<serde_json::Value>(used)
-                .map_err(|error| format!("a Codex function call does not decode: {error}"))?
-                ["arguments"]
-                .as_str()
-                .map(|arguments| arguments.as_bytes().to_vec())
-                .ok_or_else(|| "a Codex function call holds no arguments".to_owned()),
-            Self::Gemini => gemini::input(used),
-        }
-    }
 }
 
 struct LiveEffects;
@@ -1906,41 +1905,6 @@ impl Tools for LiveEffects {
         _key: &'a nanocode_gatelog::Key,
     ) -> HostFuture<'a, Result<Recovery, String>> {
         Box::pin(async { Ok(Recovery::NotDispatched) })
-    }
-}
-
-struct Wired(Arc<dyn Extract>, Family);
-
-impl Calls for Wired {
-    fn uses(&self, response: &RawValue) -> Result<Vec<Use>, String> {
-        let blocks = self.0.blocks(response)?.blocks;
-        (0..blocks.len())
-            .filter_map(|at| {
-                let Block::ToolUse { id, input, .. } = &blocks[at] else {
-                    return None;
-                };
-                let intended = self.0.intended(&blocks, at)?;
-                Some(self.1.input(input).map(|input| Use {
-                    id: id.clone(),
-                    tool: intended.tool,
-                    input,
-                }))
-            })
-            .collect()
-    }
-
-    fn bytes(&self, output: &RawValue) -> Result<Vec<u8>, String> {
-        let wire: serde_json::Value =
-            serde_json::from_str(output.get()).map_err(|error| error.to_string())?;
-        match &wire["output"] {
-            serde_json::Value::String(text) => Ok(text.clone().into_bytes()),
-            serde_json::Value::Array(content) => Ok(content
-                .iter()
-                .filter_map(|item| item["text"].as_str())
-                .collect::<String>()
-                .into_bytes()),
-            other => Err(format!("a tool output holds no text: {other}")),
-        }
     }
 }
 
@@ -2237,7 +2201,7 @@ fn live_facts(
             seen: Window::Turns(SEEN_TURNS),
             thinking: ThinkingRetention::Session,
         },
-        extract: family.extract(),
+        extract: family.extract(plan.listed),
         tools: Arc::new(LiveEffects),
         workspace: None,
     });
@@ -2251,13 +2215,13 @@ async fn put_live(facts: &GateFacts, state: &str, fact: StoredFact) -> Result<u6
         .map_err(|error| format!("{state}: {error}"))
 }
 
-async fn done_of(facts: &GateFacts, state: &str, family: Family) -> Result<Done, String> {
+async fn done_of(facts: &Arc<GateFacts>, state: &str) -> Result<Done, String> {
     let replay = facts
         .log(state)
         .replay()
         .await
         .map_err(|error| format!("replay {state}: {error}"))?;
-    let uses = family.wired();
+    let uses = nanocode::gates::gate_children(facts).calls;
     let mut done = Done::default();
     for (_, fact) in &replay.facts {
         match fact {
@@ -2409,7 +2373,7 @@ async fn open_live(
         ROOT,
         facts::Host {
             logs: Arc::clone(&facts) as Arc<dyn nanocode_durability_core::FactLogs>,
-            calls: Arc::new(family.wired()),
+            calls: nanocode::gates::gate_children(&facts).calls,
             probe: Some(Arc::new(Tips(Arc::clone(memory)))),
         },
     );
@@ -2476,7 +2440,7 @@ async fn drive_live(
     family: Family,
 ) -> Result<AgentIds, String> {
     let facts = &*live.facts;
-    let done = done_of(facts, ROOT, family).await?;
+    let done = done_of(&live.facts, ROOT).await?;
     let mut ids: AgentIds = tree
         .map(|tree| {
             tree.children
@@ -2911,7 +2875,12 @@ struct Spoken {
     submitted: Option<serde_json::Value>,
 }
 
-async fn spoken(memory: &MemoryGates, state: &str, family: Family) -> Result<Spoken, String> {
+async fn spoken(
+    memory: &MemoryGates,
+    state: &str,
+    family: Family,
+    listed: bool,
+) -> Result<Spoken, String> {
     let session = Session::new(state);
     let mut spoken = Spoken::default();
     if memory
@@ -2922,10 +2891,7 @@ async fn spoken(memory: &MemoryGates, state: &str, family: Family) -> Result<Spo
     {
         return Ok(spoken);
     }
-    let submit = live_table()
-        .iter()
-        .position(|tool| tool == facts::SUBMIT)
-        .map(|at| at as u64);
+    let extract = family.extract(listed);
     let mut gated = Gated::default();
     memory
         .live(&session, &mut gated)
@@ -2938,15 +2904,24 @@ async fn spoken(memory: &MemoryGates, state: &str, family: Family) -> Result<Spo
             match entry {
                 Entry::Output { blocks, .. } => {
                     spoken.outputs += 1;
-                    for block in blocks {
-                        if let Block::ToolUse { tool, input, .. } = block
-                            && Some(tool) == submit
-                        {
-                            let input: serde_json::Value =
-                                serde_json::from_slice(&family.input(&input)?)
-                                    .map_err(|error| format!("{state} submitted {error}"))?;
-                            spoken.submitted = Some(input["output"].clone());
-                        }
+                    for at in 0..blocks.len() {
+                        let arguments =
+                            match (nanocode_gates::used(&*extract, &blocks, at), &blocks[at]) {
+                                (Some(used), Block::ToolUse { input, .. })
+                                    if used.tool == facts::SUBMIT =>
+                                {
+                                    extract.arguments(input)?
+                                }
+                                (Some(used), Block::Native(native))
+                                    if used.tool == facts::SUBMIT =>
+                                {
+                                    extract.unlisted_arguments(native)?
+                                }
+                                _ => continue,
+                            };
+                        let input: serde_json::Value = serde_json::from_slice(&arguments)
+                            .map_err(|error| format!("{state} submitted {error}"))?;
+                        spoken.submitted = Some(input["output"].clone());
                     }
                 }
                 Entry::Close(outcome) => {
@@ -3087,6 +3062,9 @@ async fn live_reopened(
                 nanocode_subagents::AgentStatus::Completed { output } => {
                     Some((child.state.clone(), output.clone()))
                 }
+                nanocode_subagents::AgentStatus::Failed { .. } => {
+                    Some((child.state.clone(), serde_json::Value::Null))
+                }
                 _ => None,
             }
         })
@@ -3110,9 +3088,14 @@ async fn live_reopened(
                 .is_some_and(|fork| entry.agent_id == nanocode_subagents::AgentId::new(fork.id))
                 && matches!(entry.status, nanocode_subagents::AgentStatus::Failed { .. })
         });
-    let tree = facts::rebuild(&*live.facts, &family.wired(), None, ROOT)
-        .await
-        .map_err(|error| format!("rebuild the live task tree: {error}"))?;
+    let tree = facts::rebuild(
+        &*live.facts,
+        &*nanocode::gates::gate_children(&live.facts).calls,
+        None,
+        ROOT,
+    )
+    .await
+    .map_err(|error| format!("rebuild the live task tree: {error}"))?;
     let mut ran = BTreeSet::new();
     while let Ok(update) = live.updates.try_recv() {
         if let nanocode_subagents::AgentUpdate::Status {
@@ -3527,7 +3510,7 @@ async fn live_logs(
     let mut said = Vec::new();
     for &at in &plan.roots {
         logs.push(durable(memory, &plan.agents[at].state).await?);
-        said.push(spoken(memory, &plan.agents[at].state, family).await?);
+        said.push(spoken(memory, &plan.agents[at].state, family, plan.listed).await?);
     }
     Ok((logs, said))
 }

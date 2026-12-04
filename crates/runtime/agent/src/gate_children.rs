@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use nanocode_durability::{StoreError, StoreFuture};
 use nanocode_gatelog::Block;
-use nanocode_gates::{Extract, GateFacts};
+use nanocode_gates::{Extract, GateFacts, used};
 use nanocode_subagents::facts::{Calls, Host, Probe, Use};
 use serde_json::{Value, value::RawValue};
 
@@ -13,13 +13,22 @@ impl Calls for Extracted {
         let blocks = self.0.blocks(response)?.blocks;
         (0..blocks.len())
             .filter_map(|at| {
-                let Block::ToolUse { id, input, .. } = &blocks[at] else {
+                if matches!(blocks[at], Block::Native(_))
+                    && crate::gate_log::sim::mutated(
+                        crate::gate_log::sim::Mutation::UnlistedUsesDropped,
+                    )
+                {
                     return None;
+                }
+                let used = used(&*self.0, &blocks, at)?;
+                let input = match &blocks[at] {
+                    Block::ToolUse { input, .. } => self.0.arguments(input),
+                    Block::Native(native) => self.0.unlisted_arguments(native),
+                    _ => return None,
                 };
-                let intended = self.0.intended(&blocks, at)?;
-                Some(self.0.arguments(input).map(|input| Use {
-                    id: id.clone(),
-                    tool: intended.tool,
+                Some(input.map(|input| Use {
+                    id: used.id,
+                    tool: used.tool,
                     input,
                 }))
             })

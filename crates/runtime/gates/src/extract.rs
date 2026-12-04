@@ -55,6 +55,10 @@ pub trait Extract: Send + Sync {
         Ok(input.to_vec())
     }
 
+    fn unlisted_arguments(&self, native: &[u8]) -> Result<Vec<u8>, String> {
+        self.arguments(native)
+    }
+
     fn unlisted(&self, _id: &str, _tool: &str, _input: &[u8]) -> Result<Block, String> {
         Err("this backend keeps no tool use outside its tool list".to_owned())
     }
@@ -185,6 +189,12 @@ impl Messages {
             _ => Ok(Block::Native(raw.get().as_bytes().to_vec())),
         }
     }
+}
+
+#[derive(serde::Deserialize)]
+struct UnlistedUse<'a> {
+    #[serde(borrow)]
+    input: &'a RawValue,
 }
 
 #[derive(serde::Deserialize)]
@@ -554,6 +564,12 @@ impl Extract for Messages {
 
     fn tools(&self) -> Option<&[String]> {
         Some(&self.tools)
+    }
+
+    fn unlisted_arguments(&self, native: &[u8]) -> Result<Vec<u8>, String> {
+        let used: UnlistedUse<'_> = serde_json::from_slice(native)
+            .map_err(|error| format!("an unlisted tool use holds no input: {error}"))?;
+        Ok(used.input.get().as_bytes().to_vec())
     }
 
     fn unlisted(&self, id: &str, tool: &str, input: &[u8]) -> Result<Block, String> {

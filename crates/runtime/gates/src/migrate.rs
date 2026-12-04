@@ -46,6 +46,10 @@ impl Extract for MigrationExtract {
     ) -> Result<nanocode_gatelog::Block, String> {
         self.0.unlisted(id, tool, input)
     }
+
+    fn unlisted_arguments(&self, native: &[u8]) -> Result<Vec<u8>, String> {
+        self.0.unlisted_arguments(native)
+    }
 }
 
 pub struct Migrated {

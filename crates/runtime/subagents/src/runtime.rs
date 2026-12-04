@@ -818,6 +818,7 @@ struct JournalClaims {
     restored: nanocode_sync::Map<String, RestorationOutcome>,
     reserved: nanocode_sync::Map<String, nanocode_agent_core::backend::ChildJournal>,
     facts: nanocode_sync::Map<String, ()>,
+    remote: nanocode_sync::Map<String, ()>,
     hosts: nanocode_sync::Map<String, Arc<crate::facts::Host>>,
     sends: nanocode_sync::Map<(String, MessageId), (String, String)>,
     open: nanocode_sync::Map<String, (String, serde_json::Value)>,
@@ -3857,6 +3858,7 @@ impl Registry {
         revision: Option<u64>,
     ) -> std::io::Result<()> {
         use crate::facts::{SEND, SPAWN, SUBMIT};
+        self.facts_remote(session_id);
         if !matches!(tool, SPAWN | SEND | SUBMIT)
             || crate::sim::mutated(crate::sim::Mutation::FactsRemoteCallsUnlogged)
             || (tool == SEND && crate::sim::mutated(crate::sim::Mutation::FactsRemoteSendsUnlogged))
@@ -3881,6 +3883,17 @@ impl Registry {
         )
         .await
             .map_err(std::io::Error::other)
+    }
+
+    fn facts_remote(&self, session_id: &str) {
+        self.claims.update(|claims| {
+            claims.remote.insert(session_id.to_owned(), ());
+        });
+    }
+
+    fn facts_is_remote(&self, session_id: &str) -> bool {
+        self.claims
+            .read(|claims| claims.remote.contains_key(session_id))
     }
 
     async fn facts_record_settled(&self, root_session_id: &str, id: AgentId) {
@@ -3919,6 +3932,9 @@ impl Registry {
         else {
             return;
         };
+        if !self.facts_is_remote(&session_id) {
+            return;
+        }
         if let Err(error) =
             crate::facts::record_settled(&*host.logs, &session_id, revision, &status).await
         {
@@ -3931,6 +3947,7 @@ impl Registry {
         session_id: &str,
         request_id: &str,
     ) -> std::io::Result<()> {
+        self.facts_remote(session_id);
         if crate::sim::mutated(crate::sim::Mutation::FactsDispatchUnlogged)
             || crate::harness::delivers(request_id, session_id).is_empty()
         {
@@ -4026,6 +4043,9 @@ impl Registry {
                 .insert(root_session_id.to_owned(), Arc::clone(&delivered));
             for (state, turn) in &open {
                 claims.open.insert(state.clone(), turn.clone());
+            }
+            for state in &tree.remote {
+                claims.remote.insert(state.clone(), ());
             }
         });
     }
@@ -8527,6 +8547,7 @@ impl Registry {
 
     pub(super) async fn facts_dropped(&self, root_session_id: &str, id: MessageId, to: &str) {
         if self.keeps_only_facts(root_session_id)
+            && self.facts_is_remote(to)
             && !crate::sim::mutated(crate::sim::Mutation::FactsDropUnlogged)
             && let Some(host) = self
                 .claims
