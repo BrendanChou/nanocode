@@ -513,6 +513,12 @@ default_table='
 1 canary_agents_wait_ignores_carrier_release canary:40 --scenario agents --mutation wait_ignores_carrier_release
 1 canary_agents_wait_keeps_origin_turn canary:40 --scenario agents --mutation wait_keeps_origin_turn
 1 canary_agents_wait_forgets_discard canary:40 --scenario agents --mutation wait_forgets_discard
+1 canary_agents_wait_needs_root_watch canary:40 --scenario agents --mutation wait_needs_root_watch
+1 canary_agents_wait_keeps_retired_claim canary:40 --scenario agents --mutation wait_keeps_retired_claim
+1 canary_agents_wait_ignores_returned_revision canary:40 --scenario agents --mutation wait_ignores_returned_revision
+1 canary_agents_wait_shares_admitted_claim canary:40 --scenario agents --mutation wait_shares_admitted_claim
+1 canary_agents_wait_reads_cut_carrier canary:40 --scenario agents --mutation wait_reads_cut_carrier
+1 canary_agents_wait_parks_any_cancel canary:40 --scenario agents --mutation wait_parks_any_cancel
 1 canary_agents_restore_remembers_waits canary:40 --scenario agents --mutation restore_remembers_waits
 1 canary_agents_route_skips_claim canary:40 --scenario agents --mutation route_skips_claim
 1 canary_agents_scope_jobs_overlap canary:40 --scenario agents --mutation scope_jobs_overlap

@@ -70,6 +70,7 @@ pub(super) fn observe_completions<'a>(
     reg: &'a Arc<Registry>,
     root_session_id: &'a str,
     ids: &'a [AgentId],
+    returned: &'a [(AgentId, u64)],
     call_id: &'a str,
     receipt: Option<Arc<ResultReceipt>>,
 ) -> RegistryFuture<'a, Option<Arc<dyn ToolReceipt>>> {
@@ -133,17 +134,29 @@ pub(super) fn observe_completions<'a>(
         let running = reg
             .running_roots
             .read(|running| running.contains(root_session_id));
+        let admitted = !running
+            && observing_wait
+            && !crate::sim::mutated(crate::sim::Mutation::WaitNeedsRootWatch)
+            && !parent.turn_controls().is_empty();
         for ((id, revision), events) in watched {
             let key = (root_session_id.to_owned(), id);
             let readers: Readers = Arc::new(Atom::new(vec![Arc::clone(&receipt.reader)]));
-            reg.result_readers.update(|all| {
-                all.insert(key.clone(), Arc::clone(&readers));
-            });
+            let held = admitted
+                && (returned.contains(&(id, revision))
+                    || crate::sim::mutated(crate::sim::Mutation::WaitIgnoresReturnedRevision));
+            if !held || crate::sim::mutated(crate::sim::Mutation::WaitSharesAdmittedClaim) {
+                reg.result_readers.update(|all| {
+                    all.insert(key.clone(), Arc::clone(&readers));
+                });
+            }
             let registry = Arc::downgrade(reg);
             let parent = parent.downgrade();
+            let origin = receipt.origin_turn.clone();
             drop(platform::spawn(async move {
                 let outcome = if running {
-                    NoticeOutcome::of_tool_output(events, &readers, false).await
+                    NoticeOutcome::of_tool_output(events, &readers, Carriage::Watched).await
+                } else if held {
+                    NoticeOutcome::of_admitted(events, &readers, &parent, origin).await
                 } else {
                     NoticeOutcome::Undelivered
                 };

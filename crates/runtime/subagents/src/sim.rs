@@ -42,10 +42,16 @@ pub enum Mutation {
     FactsForkSpawnUnlogged,
     FactsSpawnIdsRandom,
     FactsSpawnsUnread,
+    WaitNeedsRootWatch,
+    WaitKeepsRetiredClaim,
+    WaitIgnoresReturnedRevision,
+    WaitSharesAdmittedClaim,
+    WaitReadsCutCarrier,
+    WaitParksAnyCancel,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 45] = [
         Self::None,
         Self::WaitRepeatsIds,
         Self::WaitRepeatsUnread,
@@ -85,6 +91,12 @@ impl Mutation {
         Self::FactsForkSpawnUnlogged,
         Self::FactsSpawnIdsRandom,
         Self::FactsSpawnsUnread,
+        Self::WaitNeedsRootWatch,
+        Self::WaitKeepsRetiredClaim,
+        Self::WaitIgnoresReturnedRevision,
+        Self::WaitSharesAdmittedClaim,
+        Self::WaitReadsCutCarrier,
+        Self::WaitParksAnyCancel,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -128,6 +140,12 @@ impl Mutation {
             Self::FactsForkSpawnUnlogged => "subagents_facts_fork_spawn_unlogged",
             Self::FactsSpawnIdsRandom => "subagents_facts_spawn_ids_random",
             Self::FactsSpawnsUnread => "subagents_facts_spawns_unread",
+            Self::WaitNeedsRootWatch => "subagents_wait_needs_root_watch",
+            Self::WaitKeepsRetiredClaim => "subagents_wait_keeps_retired_claim",
+            Self::WaitIgnoresReturnedRevision => "subagents_wait_ignores_returned_revision",
+            Self::WaitSharesAdmittedClaim => "subagents_wait_shares_admitted_claim",
+            Self::WaitReadsCutCarrier => "subagents_wait_reads_cut_carrier",
+            Self::WaitParksAnyCancel => "subagents_wait_parks_any_cancel",
         }
     }
 }
