@@ -408,15 +408,20 @@ pub trait SessionDurability: Send + Sync {
     fn set_title(&self, title: SessionTitle) -> BackendFuture<Result<Option<String>>>;
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TurnAdmission {
     Run,
-    Finished,
+    Finished {
+        report: serde_json::Map<String, serde_json::Value>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TurnEnding {
-    Completed,
+    Completed {
+        final_message: String,
+        usage: Option<nanocode_agent_types::TurnUsage>,
+    },
     Failed(String),
     Cancelled,
 }

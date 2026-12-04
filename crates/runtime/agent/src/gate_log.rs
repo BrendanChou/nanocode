@@ -37,6 +37,7 @@ pub mod sim {
         RecoveredTurnsDropped,
         TitleValueStale,
         TurnsUnread,
+        PromptUnacked,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -367,6 +368,13 @@ impl State {
                 item_id: None,
             });
             put(&self.facts, fact).await?;
+            // Ensure the prompt Input is durable in the gate log before
+            // acknowledging the turn.  Without this, gates() returns false
+            // for Fact::Input so the prompt sits in the GateSession buffer;
+            // a crash before the next gate-triggering fact loses it.
+            if !sim::mutated(sim::Mutation::PromptUnacked) {
+                self.facts.ack().await.map_err(refused)?;
+            }
         }
         let seq = self.next();
         let record = &mut self.turns[index];
@@ -1421,7 +1429,9 @@ async fn admitted(
     match log.submit(&submission).await.map_err(turn_error)? {
         Submitted::Accepted { .. } => {}
         Submitted::Existing(record) if record.state.is_terminal() => {
-            return Ok(TurnAdmission::Finished);
+            return Ok(TurnAdmission::Finished {
+                report: record.report().unwrap_or_default(),
+            });
         }
         Submitted::Existing(_) => {}
         Submitted::Conflict(_) => {
@@ -1489,7 +1499,16 @@ impl DurableTurns for GateTurns {
         let log = Arc::clone(&self.log);
         Box::pin(async move {
             let (state, fields) = match ending {
-                TurnEnding::Completed => (TurnState::Completed, Map::new()),
+                TurnEnding::Completed { final_message, usage } => {
+                    let mut fields = Map::new();
+                    fields.insert("final_message".to_owned(), Json::String(final_message));
+                    if let Some(usage) = usage {
+                        if let Ok(v) = serde_json::to_value(&usage) {
+                            fields.insert("usage".to_owned(), v);
+                        }
+                    }
+                    (TurnState::Completed, fields)
+                }
                 TurnEnding::Cancelled => (
                     TurnState::Cancelled,
                     Map::from_iter([("cancelled".to_owned(), Json::Bool(true))]),

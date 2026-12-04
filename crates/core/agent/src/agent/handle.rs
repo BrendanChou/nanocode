@@ -223,19 +223,45 @@ impl Drop for SeedClaim {
     }
 }
 
+/// Whether the durable turn should run or was already finished.
+pub(super) enum Begun {
+    /// The turn should proceed: the durable layer accepted it.
+    Run(Arc<dyn super::backend::DurableTurns>, String),
+    /// The request ID already finished. Contains the stored report.
+    AlreadyFinished(TurnResult),
+}
+
 pub(super) async fn begun(
     turns: &Arc<dyn super::backend::DurableTurns>,
     id: &str,
     prompt: &Prompt,
     queue: bool,
-) -> Result<Option<(Arc<dyn super::backend::DurableTurns>, String)>> {
+) -> Result<Begun> {
     let admission = match queue {
         true => turns.queue(id.to_owned(), prompt.clone()).await?,
         false => turns.begin(id.to_owned(), prompt.clone()).await?,
     };
     Ok(match admission {
-        super::backend::TurnAdmission::Run => Some((Arc::clone(turns), id.to_owned())),
-        super::backend::TurnAdmission::Finished => None,
+        super::backend::TurnAdmission::Run => {
+            Begun::Run(Arc::clone(turns), id.to_owned())
+        }
+        super::backend::TurnAdmission::Finished { report } => {
+            let final_message = report
+                .get("final_message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let usage = report
+                .get("usage")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            Begun::AlreadyFinished(TurnResult {
+                request_id: Some(id.to_owned()),
+                turn_id: None,
+                final_message,
+                usage,
+                boundary: None,
+            })
+        }
     })
 }
 
@@ -245,9 +271,10 @@ async fn running(
     prompt: &Prompt,
     queue: bool,
 ) -> Result<(Arc<dyn super::backend::DurableTurns>, String)> {
-    begun(turns, id, prompt, queue)
-        .await?
-        .ok_or_else(|| finished(id))
+    match begun(turns, id, prompt, queue).await? {
+        Begun::Run(turns, id) => Ok((turns, id)),
+        Begun::AlreadyFinished(_) => Err(finished(id)),
+    }
 }
 
 fn finished(id: &str) -> NanocodeError {
@@ -291,7 +318,10 @@ pub(super) async fn ended(
 ) -> Result<TurnResult> {
     let result = result.await;
     let ending = match &result {
-        Ok(_) => Some(super::backend::TurnEnding::Completed),
+        Ok(turn) => Some(super::backend::TurnEnding::Completed {
+            final_message: turn.final_message.clone(),
+            usage: turn.usage.clone(),
+        }),
         Err(error) => failure(error),
     };
     if let Some(ending) = ending {
@@ -949,16 +979,35 @@ impl Agent {
         let request_id = self.durable_request_id(request_id);
         let (request, key, _) = self.admit(request_id.as_deref()).await?;
         let durable = match (&self.turns, &request_id) {
-            (Some(turns), Some(id)) => match begun(turns, id, &prompt, false).await? {
-                Some(durable) => Some(durable),
-                None if super::backend::sim::mutated(
-                    super::backend::sim::Mutation::FinishedRerun,
-                ) || self.backend.finished_request(id.clone()).await? =>
-                {
-                    None
-                }
-                None => return Err(finished(id)),
-            },
+            (Some(turns), Some(id)) => Some(begun(turns, id, &prompt, false).await?),
+            _ => None,
+        };
+        // If the request ID already finished, return its stored result
+        // without submitting to the backend or calling the model.
+        if let Some(Begun::AlreadyFinished(stored)) = &durable {
+            if !super::backend::sim::mutated(
+                super::backend::sim::Mutation::FinishedRerun,
+            ) {
+                let turn_id = nanocode_platform::uuid_v7().to_string();
+                let (events, event_stream) = self.events.mirrored_channel();
+                drop(events);
+                return Ok(Turn {
+                    result: Self::turn_result(
+                        &turn_id,
+                        Box::pin(async move { Ok(stored.clone()) }),
+                    ),
+                    turn_id,
+                    control: TurnControl {
+                        key,
+                        backend: Arc::clone(&self.backend),
+                    },
+                    request_id,
+                    events: event_stream,
+                });
+            }
+        }
+        let durable_pair = match durable {
+            Some(Begun::Run(turns, id)) => Some((turns, id)),
             _ => None,
         };
         let (events, event_stream) = self.events.mirrored_channel();
@@ -978,9 +1027,9 @@ impl Agent {
             .await;
         let BackendTurn { request_id, result } = match submitted {
             Ok(turn) => turn,
-            Err(error) => return Err(refused(durable.as_ref(), error).await),
+            Err(error) => return Err(refused(durable_pair.as_ref(), error).await),
         };
-        let result = self.finishing(durable, claimed, request, result);
+        let result = self.finishing(durable_pair, claimed, request, result);
         let turn_id = self.canonical_turn_id(turn_id, request_id.as_deref());
         Ok(Turn {
             result: Self::turn_result(&turn_id, result),
