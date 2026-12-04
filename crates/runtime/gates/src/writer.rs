@@ -577,8 +577,44 @@ impl GateSession {
         if (claimed.last != read.last || claimed.root != read.root)
             && !crate::sim::mutated(crate::sim::Mutation::ClaimUnchecked)
         {
-            self.lane = Lane::Fenced(claimed);
-            return Err(GatesError::Fenced(claimed));
+            // The head advanced between our open and this claim.  Since
+            // claim already bumped the epoch, the previous owner is now
+            // fenced.  Re-read the live context so our view includes the
+            // entries the previous owner committed, then continue as the
+            // new writer.  This is safe only when the Writer has no
+            // pending or sending entries that would be lost.
+            let idle = match &self.lane {
+                Lane::Reading(writer) => {
+                    writer.pending().is_empty() && writer.sending().is_none()
+                }
+                _ => false,
+            };
+            if !idle {
+                self.lane = Lane::Fenced(claimed);
+                return Err(GatesError::Fenced(claimed));
+            }
+            let mut resume = Resume::new(self.session.key());
+            let stored = self
+                .store
+                .live(&self.session, &mut resume)
+                .await
+                .map_err(GatesError::Store)?;
+            let prefetched = resume.take_templates();
+            let prefetched_chunks = resume.take_chunks();
+            let live = resume.finish(stored)?;
+            let mut writer = Writer::new(
+                self.session.clone(),
+                live,
+                self.policy.codec,
+                self.policy.at_risk,
+            )
+            .with_thinking(self.policy.thinking);
+            writer.claimed(claimed)?;
+            self.lane = Lane::Writing(writer);
+            self.prefetched.extend(prefetched);
+            self.prefetched_chunks.extend(prefetched_chunks);
+            assert!(matches!(self.lane, Lane::Writing(_)));
+            return Ok(());
         }
         let claimed = Head {
             deferred_base: read.deferred_base,
