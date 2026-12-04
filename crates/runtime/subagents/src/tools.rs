@@ -1913,7 +1913,7 @@ fn spawn_agent_parameters() -> Value {
             "thinking": {
                 "type": ["string", "null"],
                 "enum": ["none", "low", "medium", "high", "xhigh", "max", null],
-                "description": "Reasoning override; null inherits the parent's level."
+                "description": "Reasoning override; null inherits the parent's level for the same model and uses the child model's default otherwise."
             },
             "reasoning_mode": {
                 "type": ["string", "null"],
