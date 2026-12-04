@@ -35,6 +35,7 @@ pub struct Gates {
     epochs: Vec<(usize, u64)>,
     turns: Vec<(usize, u64)>,
     compressed: Vec<(usize, Option<u64>)>,
+    compaction: Option<u64>,
 }
 
 fn run_at<T: Copy>(runs: &[(usize, T)], at: usize) -> T {
@@ -114,6 +115,9 @@ impl Gates {
         extend_run(&mut self.epochs, at, gate.epoch);
         extend_run(&mut self.turns, at, gate.turn);
         extend_run(&mut self.compressed, at, gate.compressed);
+        if gate.kind == Kind::Compaction {
+            self.compaction = Some(gate.seq);
+        }
     }
 
     fn clear(&mut self) {
@@ -619,11 +623,7 @@ impl LiveContext {
     }
 
     fn compacted(&self) -> u64 {
-        self.gates
-            .iter()
-            .rev()
-            .find(|gate| gate.kind == Kind::Compaction)
-            .map_or(0, |gate| gate.seq)
+        self.gates.compaction.unwrap_or(0)
     }
 
     #[must_use]
