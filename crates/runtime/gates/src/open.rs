@@ -426,14 +426,8 @@ impl GateSession {
                 "a fold snapshot covers {entries} live entries but the live context holds {held}"
             )));
         }
-        let mut cursor = nanocode_gatelog::Cursor::default();
-        for index in 0..entries {
-            let writer = self.writer()?;
-            let Some(live) = writer.live().get(index, &mut cursor) else {
-                return Err(GatesError::Facts(format!(
-                    "a fold snapshot covers {entries} live entries but the live context holds {held}"
-                )));
-            };
+        let writer = self.writer()?;
+        for live in writer.live().iter().take(entries) {
             let entry = &live.entry;
             if summarized
                 && !matches!(
