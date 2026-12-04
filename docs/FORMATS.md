@@ -88,3 +88,9 @@ New optional fact fields added for derive_events consumer fields.
 See commit message for the full field list.
 All carry serde(default) so existing facts deserialise unchanged.
 Writers populate them in a follow-up change.
+
+## ContextNotice and RunConfig event formats (unreleased)
+
+- The gate log context.notice event (context_notice 1, crates/runtime/agent/src/gate_log.rs): a Marker::ContextNotice fact that carries the role, text and optional after_model_call_index of a context notice the agent runtime injected into the conversation. The gate log emits it as a context.notice agent event. Writers emit it only once context_notice names a released build; it is unwritten by default.
+- The gate log run.started configuration event (run_config 1, crates/runtime/agent/src/gate_log.rs): a Marker::RunConfig fact that records the model, orchestration, transport, effort and websocket_url of a turn when it starts. The gate log emits it as a run.started agent event. Writers emit it only once run_config names a released build; it is unwritten by default.
+
