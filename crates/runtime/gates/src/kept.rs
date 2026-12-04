@@ -99,8 +99,16 @@ impl Kept {
                 return Ok(None);
             };
             let state = State::Json(b"null".to_vec());
-            return seal_sectioned(session_key, codec, &head, &state, Some(parts), Vec::new())
-                .map(Some);
+            return seal_sectioned(
+                session_key,
+                codec,
+                &head,
+                &state,
+                Some(parts),
+                Vec::new(),
+                live,
+            )
+            .map(Some);
         }
         if !live.kept_fits() {
             return Ok(None);
@@ -156,7 +164,15 @@ impl Kept {
                 Some(Packed::Bytes(bytes)) => (State::Packed(bytes.clone()), Vec::new()),
                 None => (State::Json(state.get().as_bytes().to_vec()), Vec::new()),
             };
-            return seal_sectioned(session_key, codec, &head, &state, live.sections(), sections);
+            return seal_sectioned(
+                session_key,
+                codec,
+                &head,
+                &state,
+                live.sections(),
+                sections,
+                live,
+            );
         }
         let fits = live.kept_fits();
         seal_snapshot_with(session_key, codec, |writer| {
@@ -320,6 +336,15 @@ impl Kept {
             },
         };
         let live = LiveContext::from_sections(live_head, &state, &cold, &index).ok()?;
+        for kind in [
+            sections::GATELOG_COLD,
+            sections::GATELOG_INDEX,
+            sections::FOLD_COLD,
+        ] {
+            if let Some(entry) = opened.entry(kind) {
+                live.stored_section(kind, (entry.codec == sections::RAW).then_some(entry.len));
+            }
+        }
         let (snap_seq, snap_root) = (head.last, head.root);
         let kept = restored.map(|(state, packed)| Self::of(head, state, packed));
         Some((kept, snap_seq, snap_root, live))
@@ -363,8 +388,15 @@ fn seal_sectioned(
     state: &State,
     live: Option<LiveSections>,
     fold: Vec<(u8, Arc<dyn SectionSource>)>,
+    context: &LiveContext,
 ) -> Result<Vec<u8>, String> {
     let live = live.unwrap_or_default();
+    let pack = |kind: u8, plain: Vec<u8>| {
+        if context.stays_raw(kind, plain.len()) {
+            return Ok(Section::raw(kind, plain));
+        }
+        Section::packed(kind, codec, session_key, plain).map_err(|error| error.to_string())
+    };
     let (kind, state) = match state {
         State::Json(json) => (JSON_STATE, json.as_slice()),
         State::Packed(packed) => (PACKED_STATE, packed.as_slice()),
@@ -378,10 +410,8 @@ fn seal_sectioned(
     .map_err(|error: WireError| error.to_string())?;
     let mut all = vec![
         first,
-        Section::packed(sections::GATELOG_COLD, codec, session_key, live.cold)
-            .map_err(|error| error.to_string())?,
-        Section::packed(sections::GATELOG_INDEX, codec, session_key, live.index)
-            .map_err(|error| error.to_string())?,
+        pack(sections::GATELOG_COLD, live.cold)?,
+        pack(sections::GATELOG_INDEX, live.index)?,
     ];
     for (kind, source) in fold {
         if kind < sections::FOLD_COLD || all.iter().any(|section| section.kind == kind) {
@@ -389,7 +419,11 @@ fn seal_sectioned(
                 "a fold keeps section kind {kind}, which it can't own"
             ));
         }
-        let mut section = if kind == sections::FOLD_COLD {
+        let mut section = if kind == sections::FOLD_COLD
+            && !context.stays_raw(
+                kind,
+                usize::try_from(source.section_len()).unwrap_or(usize::MAX),
+            ) {
             let mut plain = Vec::with_capacity(usize::try_from(source.section_len()).unwrap_or(0));
             source
                 .write_section(&mut |chunk| {
@@ -397,7 +431,7 @@ fn seal_sectioned(
                     Ok(())
                 })
                 .map_err(|error| error.to_string())?;
-            Section::packed(kind, codec, session_key, plain).map_err(|error| error.to_string())?
+            pack(kind, plain)?
         } else {
             Section::sourced(kind, source)
         };
@@ -411,6 +445,12 @@ fn seal_sectioned(
         .any(|section| section.kind == sections::FOLD_COLD)
     {
         all.push(Section::raw(sections::FOLD_COLD, Vec::new()));
+    }
+    for section in &all {
+        context.stored_section(
+            section.kind,
+            (section.codec == sections::RAW).then(|| section.len()),
+        );
     }
     sections::seal_sections(session_key, all).map_err(|error| error.to_string())
 }

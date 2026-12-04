@@ -18,11 +18,51 @@ struct Writing {
     blocks: Vec<Option<Arc<ColdBlock>>>,
     ordinals: HashMap<*const ColdBlock, u32>,
     last: Option<(*const ColdBlock, u32)>,
-    records: [Vec<u8>; 5],
+    records: Records,
     index: Vec<u8>,
     loose: Vec<Raw>,
     loose_bytes: usize,
     loose_block: Option<u32>,
+}
+
+#[derive(Default)]
+struct Records {
+    bytes: Vec<u8>,
+    count: usize,
+    at: usize,
+}
+
+impl Records {
+    fn with_count(count: usize) -> Self {
+        Self {
+            bytes: vec![0; count * v7::FOLD_COLD_RECORD],
+            count,
+            at: 0,
+        }
+    }
+
+    fn push(&mut self, kind: u8, flags: u8, slot: u16, block: u32, len: u32) {
+        let (count, at) = (self.count, self.at);
+        assert!(
+            at < count,
+            "a fold cold section writes one record per message"
+        );
+        let bytes = &mut self.bytes;
+        bytes[at] = kind;
+        bytes[count + at] = flags;
+        bytes[2 * count + 2 * at..2 * count + 2 * at + 2].copy_from_slice(&slot.to_le_bytes());
+        bytes[4 * count + 4 * at..4 * count + 4 * at + 4].copy_from_slice(&block.to_le_bytes());
+        bytes[8 * count + 4 * at..8 * count + 4 * at + 4].copy_from_slice(&len.to_le_bytes());
+        self.at += 1;
+    }
+
+    fn finish(self) -> Vec<u8> {
+        assert_eq!(
+            self.at, self.count,
+            "a fold cold section writes one record per message"
+        );
+        self.bytes
+    }
 }
 
 impl Writing {
@@ -34,12 +74,8 @@ impl Writing {
         block: u32,
         entry: &[u8],
     ) -> Result<(), FoldError> {
-        let [kinds, flagged, slots, blocks, lens] = &mut self.records;
-        kinds.push(kind);
-        flagged.push(flags);
-        slots.extend_from_slice(&slot.to_le_bytes());
-        blocks.extend_from_slice(&block.to_le_bytes());
-        lens.extend_from_slice(&len32(entry.len())?.to_le_bytes());
+        self.records
+            .push(kind, flags, slot, block, len32(entry.len())?);
         self.index.extend_from_slice(entry);
         Ok(())
     }
@@ -114,7 +150,11 @@ impl FoldCold {
             messages.len(),
             "a fold cold section reads its fold's own measure"
         );
-        let mut writing = Writing::default();
+        let mut writing = Writing {
+            records: Records::with_count(messages.len()),
+            index: Vec::with_capacity(packing.indexes.len()),
+            ..Writing::default()
+        };
         let mut start = 0;
         for ((kept, &end), &borrowed) in messages.iter().zip(&packing.ends).zip(&packing.borrowed) {
             let entry = match borrowed {
@@ -137,7 +177,7 @@ impl FoldCold {
             .into_iter()
             .map(|block| block.expect("every writer block is sealed"))
             .collect::<Vec<_>>();
-        let records = frame(&writing.records.concat())?;
+        let records = frame(&writing.records.finish())?;
         let index = frame(&writing.index)?;
         let mut table = Vec::with_capacity(blocks.len() * v7::FOLD_COLD_BLOCK);
         let mut frames_len: u64 = 0;

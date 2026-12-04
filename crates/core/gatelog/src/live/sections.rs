@@ -1,5 +1,6 @@
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{Cold, ColdGate, Gates, LiveContext, LiveError, Segment, Tally};
 use crate::content::{At, ContentIndex};
@@ -19,6 +20,29 @@ const GATE_RECORD: usize = 24;
 const INDEX_HEAD: usize = 24;
 const WHOLE_RECORD: usize = HASH_BYTES + 16;
 const KEY_RECORD: usize = HASH_BYTES + 16;
+
+#[derive(Default)]
+pub(super) struct RawKinds([AtomicU64; 3]);
+
+impl Clone for RawKinds {
+    fn clone(&self) -> Self {
+        Self(std::array::from_fn(|kind| {
+            AtomicU64::new(self.0[kind].load(Ordering::Relaxed))
+        }))
+    }
+}
+
+impl std::fmt::Debug for RawKinds {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("RawKinds").finish_non_exhaustive()
+    }
+}
+
+fn raw_slot(kind: u8) -> Option<usize> {
+    (crate::sections::GATELOG_COLD..=crate::sections::FOLD_COLD)
+        .contains(&kind)
+        .then(|| usize::from(kind - crate::sections::GATELOG_COLD))
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LiveSections {
@@ -162,6 +186,27 @@ fn read_runs(fixed: &mut Fixed<'_>, below: usize) -> Result<Vec<(usize, u64)>, W
 
 impl LiveContext {
     #[must_use]
+    pub fn stays_raw(&self, kind: u8, len: usize) -> bool {
+        let Some(slot) = raw_slot(kind) else {
+            return false;
+        };
+        match self.raw.0[slot].load(Ordering::Relaxed) {
+            0 => false,
+            stored => {
+                let last = stored - 1;
+                len as u64 <= last + last / 16
+            }
+        }
+    }
+
+    pub fn stored_section(&self, kind: u8, raw: Option<usize>) {
+        if let Some(slot) = raw_slot(kind) {
+            let stored = raw.map_or(0, |len| len as u64 + 1);
+            self.raw.0[slot].store(stored, Ordering::Relaxed);
+        }
+    }
+
+    #[must_use]
     pub fn sections(&self) -> Option<LiveSections> {
         if !self.kept_fits() {
             return None;
@@ -281,11 +326,11 @@ impl LiveContext {
 
     fn index_section(&self) -> Vec<u8> {
         let mut seen: Vec<ClientId> = self.seen.iter().copied().collect();
-        seen.sort_unstable();
+        seen.sort_unstable_by_key(|id| u128::from_be_bytes(*id));
         let whole = self.index.whole_sorted();
         let chunks = self.index.chunks_sorted();
         let mut keys: Vec<ChunkKey> = self.chunks.values().copied().collect();
-        keys.sort_unstable_by_key(|key| key.hash);
+        keys.sort_unstable_by_key(|key| crate::content::hash_order(&key.hash));
         let mut out = Vec::with_capacity(
             INDEX_HEAD
                 + seen.len() * ID_BYTES

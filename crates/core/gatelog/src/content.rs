@@ -163,13 +163,13 @@ impl ContentIndex {
 
     pub(crate) fn whole_sorted(&self) -> Vec<(Hash, At)> {
         let mut whole: Vec<(Hash, At)> = self.whole.iter().map(|(hash, at)| (*hash, *at)).collect();
-        whole.sort_unstable_by_key(|(hash, _)| *hash);
+        whole.sort_unstable_by_key(|(hash, _)| hash_order(hash));
         whole
     }
 
     pub(crate) fn chunks_sorted(&self) -> Vec<Hash> {
         let mut chunks: Vec<Hash> = self.chunks.iter().copied().collect();
-        chunks.sort_unstable();
+        chunks.sort_unstable_by_key(hash_order);
         chunks
     }
 
@@ -187,4 +187,12 @@ impl ContentIndex {
         self.whole.len() * (size_of::<Hash>() + size_of::<At>())
             + self.chunks.len() * size_of::<Hash>()
     }
+}
+
+pub(crate) fn hash_order(hash: &Hash) -> (u128, u128) {
+    let (high, low) = hash.split_at(16);
+    (
+        u128::from_be_bytes(high.try_into().expect("a hash's first half is 16 bytes")),
+        u128::from_be_bytes(low.try_into().expect("a hash's second half is 16 bytes")),
+    )
 }

@@ -262,6 +262,7 @@ pub struct LiveContext {
     stored: u64,
     tools: Option<Vec<String>>,
     indexed: Option<Vec<String>>,
+    raw: sections::RawKinds,
 }
 
 #[derive(Clone, Debug, Default)]
