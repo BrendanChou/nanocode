@@ -84,7 +84,40 @@ struct Raw {
     json: Arc<str>,
     words: u32,
     index: Option<Arc<[u8]>>,
+    results: Option<Box<[u64]>>,
     typed: OnceLock<Message>,
+}
+
+const TOOL_USE_ID: &str = "\"tool_use_id\":\"";
+
+fn id_hash(id: &str) -> u64 {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(id)
+}
+
+fn typed_results(message: &Message) -> Box<[u64]> {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult { tool_use_id, .. } => Some(id_hash(tool_use_id)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn json_results(json: &str) -> Option<Box<[u64]>> {
+    let mut results = Vec::new();
+    for at in memchr::memmem::find_iter(json.as_bytes(), TOOL_USE_ID.as_bytes()) {
+        let id = &json[at + TOOL_USE_ID.len()..];
+        let end = id.find('"')?;
+        let id = &id[..end];
+        if id.contains('\\') {
+            return None;
+        }
+        results.push(id_hash(id));
+    }
+    Some(results.into_boxed_slice())
 }
 
 pub(crate) enum RestoredMessage {
@@ -104,8 +137,34 @@ impl RestoredMessage {
 }
 
 impl Raw {
+    fn of(message: &Message) -> Self {
+        let json: Arc<str> = serde_json::to_string(message)
+            .expect("a Claude message serializes")
+            .into();
+        Self {
+            words: crate::agent::json_words(&json),
+            index: crate::agent::packed_index(&json, message).map(Arc::from),
+            results: Some(typed_results(message)),
+            json,
+            typed: OnceLock::new(),
+        }
+    }
+
     fn typed(&self) -> &Message {
         self.typed.get_or_init(|| self.parsed())
+    }
+
+    fn message(&self) -> std::borrow::Cow<'_, Message> {
+        match self.typed.get() {
+            Some(message) => std::borrow::Cow::Borrowed(message),
+            None => std::borrow::Cow::Owned(self.parsed()),
+        }
+    }
+
+    fn answers(&self, hash: u64) -> bool {
+        self.results
+            .as_deref()
+            .is_none_or(|results| results.contains(&hash))
     }
 
     fn parsed(&self) -> Message {
@@ -177,6 +236,7 @@ impl<'a> Unpacking<'a> {
                     json: Arc::from(json),
                     words,
                     index: (!index.is_empty()).then(|| Arc::from(index)),
+                    results: json_results(json),
                     typed: OnceLock::new(),
                 }))
             }
@@ -242,15 +302,19 @@ impl<'de> Deserialize<'de> for Kept {
 
 impl Kept {
     fn of(message: Message) -> Self {
-        Self::Message(message, Memo::default())
+        Self::Raw(Raw::of(&message))
     }
 
-    fn message(&self) -> Option<&Message> {
+    fn message(&self) -> Option<std::borrow::Cow<'_, Message>> {
         match self {
-            Self::Message(message, _) => Some(message),
-            Self::Raw(raw) => Some(raw.typed()),
+            Self::Message(message, _) => Some(std::borrow::Cow::Borrowed(message)),
+            Self::Raw(raw) => Some(raw.message()),
             Self::Indexed { .. } => None,
         }
+    }
+
+    fn owned(&self) -> Option<Message> {
+        self.message().map(std::borrow::Cow::into_owned)
     }
 
     fn output_config(&self) -> Option<&crate::OutputConfig> {
@@ -707,8 +771,7 @@ impl DurableFold for ClaudeFold {
                         request.messages = self
                             .messages
                             .iter()
-                            .filter_map(Kept::message)
-                            .cloned()
+                            .filter_map(Kept::owned)
                             .collect();
                         serde_json::to_vec(&request)
                     }
@@ -814,8 +877,7 @@ impl ClaudeFold {
         let messages = self
             .messages
             .iter()
-            .filter_map(Kept::message)
-            .cloned()
+            .filter_map(Kept::owned)
             .collect();
         crate::agent::rendered_body(
             &rendering.policy,
@@ -867,8 +929,7 @@ impl ClaudeFold {
         let messages = self
             .messages
             .iter()
-            .filter_map(Kept::message)
-            .cloned()
+            .filter_map(Kept::owned)
             .collect();
         crate::agent::rendered_wire(
             &rendering.policy,
@@ -883,7 +944,7 @@ impl ClaudeFold {
     pub(crate) fn shared_ends(&self, at: usize, live: &[&Message]) -> (usize, usize, usize) {
         assert!(!self.indexed, "an indexed Claude fold holds no messages");
         let folded = self.messages.get(at..).unwrap_or_default();
-        let same = |(kept, live): (&Kept, &&Message)| kept.message() == Some(*live);
+        let same = |(kept, live): (&Kept, &&Message)| kept.message().as_deref() == Some(*live);
         let prefix = folded
             .iter()
             .zip(live)
@@ -962,23 +1023,29 @@ impl ClaudeFold {
         self.container.as_deref()
     }
 
-    pub(crate) fn result(&self, id: &str) -> Option<&ContentBlock> {
+    pub(crate) fn result(&self, id: &str) -> Option<ContentBlock> {
         let answered = |block: &&ContentBlock| matches!(block, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == id);
         if let Phase::Tools { calls, .. } = &self.phase {
             return calls
                 .iter()
                 .filter_map(|call| call.result.as_ref())
-                .find(answered);
+                .find(answered)
+                .cloned();
         }
         if let Some(result) = self.settled.iter().find(answered) {
-            return Some(result);
+            return Some(result.clone());
         }
+        let hash = id_hash(id);
         self.messages
             .iter()
             .rev()
+            .filter(|kept| match kept {
+                Kept::Raw(raw) => raw.answers(hash),
+                Kept::Message(..) | Kept::Indexed { .. } => true,
+            })
             .filter_map(Kept::message)
             .filter(|message| message.role == Role::User)
-            .find_map(|message| message.content.iter().find(answered))
+            .find_map(|message| message.content.iter().find(answered).cloned())
     }
 
     pub(crate) fn based(checkpoint: &RawValue) -> Result<Vec<Message>, FoldError> {
@@ -994,8 +1061,7 @@ impl ClaudeFold {
         Ok(fold
             .messages
             .iter()
-            .filter_map(Kept::message)
-            .cloned()
+            .filter_map(Kept::owned)
             .collect())
     }
 
@@ -1012,8 +1078,7 @@ impl ClaudeFold {
         let messages: Vec<Message> = fold
             .messages
             .iter()
-            .filter_map(Kept::message)
-            .cloned()
+            .filter_map(Kept::owned)
             .collect();
         assert_eq!(
             messages.len(),
@@ -1145,7 +1210,7 @@ impl ClaudeFold {
             role: Role::User,
             content,
             output_config: None,
-        }) = self.messages.first().and_then(Kept::message)
+        }) = self.messages.first().and_then(Kept::owned)
         else {
             return None;
         };
@@ -1227,11 +1292,13 @@ impl ClaudeFold {
     fn context(&self) -> u64 {
         match &self.answered {
             Some(answered) if answered.tools && self.messages.len() > answered.at + 1 => {
-                let last = self.messages.last().and_then(Kept::message);
-                answered.tokens.saturating_add(last.map_or(0, |last| {
-                    serde_json::to_string(last)
-                        .map_or(0, |json| crate::agent::estimate_text_tokens(&json))
-                }))
+                let tokens = match self.messages.last() {
+                    Some(Kept::Raw(raw)) => crate::agent::estimate_text_tokens(&raw.json),
+                    Some(Kept::Message(message, _)) => serde_json::to_string(message)
+                        .map_or(0, |json| crate::agent::estimate_text_tokens(&json)),
+                    Some(Kept::Indexed { .. }) | None => 0,
+                };
+                answered.tokens.saturating_add(tokens)
             }
             Some(answered) => answered.tokens,
             None if self.continuing => self.context_tokens(&self.messages),

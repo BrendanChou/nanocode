@@ -96,7 +96,7 @@ fn admission(
 
 fn result_of(id: &str) -> impl FnOnce(&ClaudeFold) -> Option<ContentBlock> + Send + 'static {
     let id = id.to_owned();
-    move |fold| fold.result(&id).cloned()
+    move |fold| fold.result(&id)
 }
 
 impl State {
