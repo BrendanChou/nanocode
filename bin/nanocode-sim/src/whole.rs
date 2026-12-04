@@ -290,7 +290,7 @@ impl Shape {
             match self.children {
                 ChildMode::Local => String::new(),
                 ChildMode::Remote => format!(
-                    " child_crashes_ms={:?} kill_after_ms={} calm_children={} queued_spawns={}",
+                    " child_crashes_ms={:?} kill_after_ms={} calm_children={} queued_spawns={} volatile_children={}",
                     self.child_faults
                         .crashes
                         .iter()
@@ -298,7 +298,8 @@ impl Shape {
                         .collect::<Vec<_>>(),
                     self.child_faults.kill_after.as_millis(),
                     self.child_faults.calm(),
-                    self.child_faults.queued_spawns
+                    self.child_faults.queued_spawns,
+                    self.child_faults.volatile
                 ),
             }
         )
@@ -1410,6 +1411,12 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
     }
     if options.child_mutation == ChildMutation::SettleUnlogged {
         nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsSettleUnlogged);
+    }
+    if options.child_mutation == ChildMutation::CutRerun {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsCutRerun);
+    }
+    if options.child_mutation == ChildMutation::CutUnlogged {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsCutUnlogged);
     }
     let shape = Shape::of(seed, options);
     if std::env::var_os("NANOCODE_SIM_POLLS").is_some() {

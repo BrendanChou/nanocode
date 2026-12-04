@@ -890,6 +890,7 @@ pub(crate) async fn reopened_facts(
         &*host.calls,
         host.probe.as_deref(),
         root_session_id,
+        registry.remote_reruns(),
     )
     .await?;
     registry.facts_reopened(root_session_id, &tree);
@@ -942,10 +943,12 @@ pub(crate) async fn reopened_facts(
             budget_usd: budget,
         };
         let mut unstarted = super::durable::Unstarted::of(&options);
+        unstarted.assign = child.started && child.assign;
         unstarted.reopened = child.started
-            && child.open.is_none()
+            && (child.open.is_none() || child.cut)
             && !crate::sim::mutated(crate::sim::Mutation::FactsReopenRestarts);
-        let settled = unstarted.reopened;
+        let cut = unstarted.reopened && child.cut && child.submitted.is_none();
+        let settled = unstarted.reopened && !cut;
         registry
             .insert_unstarted(
                 root_session_id.to_owned(),
@@ -977,6 +980,9 @@ pub(crate) async fn reopened_facts(
         if resume {
             let capacity = registry.reserve_turn().await?;
             start_unstarted(registry, root_session_id, child.of.agent_id, capacity).await;
+        }
+        if cut {
+            registry.facts_cut(root_session_id, child.of.agent_id).await;
         }
         if settled {
             registry

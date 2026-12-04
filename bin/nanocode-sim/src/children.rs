@@ -37,6 +37,7 @@ const CANCEL_HOLD: Duration = Duration::from_secs(30);
 const CANCEL_HOLD_POLL: Duration = Duration::from_millis(50);
 pub const KILL_AFTER_MS_MAX: u64 = 10_000;
 const QUEUED_SPAWNS_PPM: u64 = 500_000;
+const VOLATILE_PPM: u64 = 250_000;
 const SPAWN_PPM: u64 = 500_000;
 const MESSAGE_PPM: u64 = 500_000;
 const MESSAGE_PEERS: usize = 2;
@@ -70,6 +71,8 @@ pub enum ChildMutation {
     DropUnlogged,
     LastOutputDropped,
     RemoteCallsUnread,
+    CutRerun,
+    CutUnlogged,
 }
 
 impl ChildMutation {
@@ -97,6 +100,8 @@ impl ChildMutation {
             "child-drop-unlogged" => Some(Self::DropUnlogged),
             "child-last-output-dropped" => Some(Self::LastOutputDropped),
             "child-remote-calls-unread" => Some(Self::RemoteCallsUnread),
+            "child-cut-rerun" => Some(Self::CutRerun),
+            "child-cut-unlogged" => Some(Self::CutUnlogged),
             _ => None,
         }
     }
@@ -126,10 +131,12 @@ impl ChildMutation {
             Self::DropUnlogged => "child-drop-unlogged",
             Self::LastOutputDropped => "child-last-output-dropped",
             Self::RemoteCallsUnread => "child-remote-calls-unread",
+            Self::CutRerun => "child-cut-rerun",
+            Self::CutUnlogged => "child-cut-unlogged",
         }
     }
 
-    pub const NAMES: &'static str = "child-acks-early|child-adopts-turn|child-cancel-unretried|child-conversation-claimed|child-delivery-fresh|child-dispatch-unlogged|child-drop-unlogged|child-forgets-notice|child-last-output-dropped|child-queued-spawn-unlogged|child-remote-calls-unlogged|child-remote-calls-unread|child-remote-sends-unlogged|child-respawns-fresh|child-resume-messaged|child-settle-unlogged|child-settles-lazily|child-tree-unreopened|coordinator-forgets-spawns|cross-family-stays-native|region-keeps-stale|region-skips-clear";
+    pub const NAMES: &'static str = "child-acks-early|child-adopts-turn|child-cancel-unretried|child-conversation-claimed|child-cut-rerun|child-cut-unlogged|child-delivery-fresh|child-dispatch-unlogged|child-drop-unlogged|child-forgets-notice|child-last-output-dropped|child-queued-spawn-unlogged|child-remote-calls-unlogged|child-remote-calls-unread|child-remote-sends-unlogged|child-respawns-fresh|child-resume-messaged|child-settle-unlogged|child-settles-lazily|child-tree-unreopened|coordinator-forgets-spawns|cross-family-stays-native|region-keeps-stale|region-skips-clear";
 }
 
 #[derive(Clone, Debug)]
@@ -142,6 +149,7 @@ pub struct ChildFaults {
     pub kill_after: Duration,
     pub queued_spawns: bool,
     pub cancel_unsent_once: bool,
+    pub volatile: bool,
 }
 
 impl ChildFaults {
@@ -155,6 +163,7 @@ impl ChildFaults {
             .collect();
         crashes.sort_unstable();
         let queued_spawns = Rng::derive(seed, "child-queued-spawns").chance(QUEUED_SPAWNS_PPM);
+        let volatile = Rng::derive(seed, "child-volatile").chance(VOLATILE_PPM);
         if calm || rng.chance(CALM_PPM) {
             return Self {
                 unsent_ppm: 0,
@@ -165,6 +174,7 @@ impl ChildFaults {
                 kill_after,
                 queued_spawns,
                 cancel_unsent_once: false,
+                volatile,
             };
         }
         Self {
@@ -176,6 +186,7 @@ impl ChildFaults {
             kill_after,
             queued_spawns,
             cancel_unsent_once: false,
+            volatile,
         }
     }
 
@@ -183,6 +194,7 @@ impl ChildFaults {
         Self {
             crashes: Vec::new(),
             cancel_unsent_once: true,
+            volatile: false,
             ..Self::of(seed, true)
         }
     }
@@ -282,6 +294,7 @@ struct Disk {
     children: BTreeMap<Arc<str>, Child>,
     accepted: Vec<(String, String)>,
     forced: ForcedCancel,
+    cut: BTreeSet<(Arc<str>, String)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -337,6 +350,24 @@ impl ChildDisk {
         let result = change(&mut disk);
         assert!(self.0.put(disk).is_none(), "the child disk has one home");
         result
+    }
+
+    fn cut_running(&self, world: &World) {
+        self.with(|disk| {
+            for (session, child) in &mut disk.children {
+                let Some(running) = child.running.take() else {
+                    continue;
+                };
+                let request = child.aliases.remove(&running).unwrap_or_else(|| running.clone());
+                let mut cut = vec![running, request];
+                cut.extend(child.queued.drain(..));
+                child.inputs.retain(|input| !cut.contains(&input.request));
+                world.trace(&format!("child {session} loses turns {cut:?} with its parent"));
+                for request in cut {
+                    disk.cut.insert((Arc::clone(session), request));
+                }
+            }
+        });
     }
 
     pub fn lost(&self, completed: &BTreeSet<String>) -> Option<String> {
@@ -463,6 +494,9 @@ impl SimChildren {
             }
             _ => nanocode::router_sim::Mutation::None,
         });
+        if faults.volatile && epoch > 0 {
+            disk.cut_running(&world);
+        }
         Arc::new(Self {
             seed,
             clock,
@@ -1076,6 +1110,15 @@ impl SimChildren {
             });
             let known = child.input(request).is_some();
             let notice = child.notice(request);
+            let rerun = (!known
+                && notice.is_none()
+                && disk.cut.contains(&(Arc::clone(session), request.to_owned())))
+            .then(|| {
+                format!(
+                    "remote_cut_rerun: remote child {session} turn {request} was cut by a parent restart and ran again"
+                )
+            });
+            let respawned = respawned.or(rerun);
             if !known && notice.is_none() {
                 let delivered: Vec<String> = child
                     .notices
@@ -1192,6 +1235,10 @@ impl SimChildren {
 pub struct Host(pub Arc<SimChildren>);
 
 impl ChildHost for Host {
+    fn reruns_resent_turns(&self) -> bool {
+        self.0.faults.volatile
+    }
+
     fn cancel(
         &self,
         session_id: Arc<str>,

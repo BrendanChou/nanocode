@@ -782,6 +782,8 @@ pub struct Registry {
 
     gate_facts: Atom<Option<Arc<crate::facts::Host>>>,
 
+    remote_reruns: AtomicBool,
+
     pending_facts: Atom<HashMap<String, PendingFacts>>,
 
     journal_version: std::sync::atomic::AtomicU32,
@@ -3609,6 +3611,7 @@ impl Registry {
             deferred_restore: AtomicBool::new(false),
             pending_restores: Atom::default(),
             gate_facts: Atom::default(),
+            remote_reruns: AtomicBool::new(false),
             pending_facts: Atom::default(),
             journal_version: std::sync::atomic::AtomicU32::new(durable::JOURNAL_VERSION),
             deferred_resume: Atom::default(),
@@ -3834,6 +3837,14 @@ impl Registry {
             .read(|claims| claims.facts.contains_key(root_session_id))
     }
 
+    pub fn set_remote_reruns(&self, reruns: bool) {
+        self.remote_reruns.store(reruns, Ordering::Release);
+    }
+
+    pub(crate) fn remote_reruns(&self) -> bool {
+        self.remote_reruns.load(Ordering::Acquire)
+    }
+
     pub fn keep_gate_facts(&self, host: crate::facts::Host) {
         self.gate_facts.set(Some(Arc::new(host)));
     }
@@ -3965,6 +3976,30 @@ impl Registry {
             .map_err(std::io::Error::other)
     }
 
+    pub async fn facts_remote_dispatching(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> std::io::Result<()> {
+        self.facts_remote(session_id);
+        if crate::sim::mutated(crate::sim::Mutation::FactsCutUnlogged)
+            || request_id.starts_with("subagent-steer:")
+            || !crate::harness::delivers(request_id, session_id).is_empty()
+        {
+            return Ok(());
+        }
+        let root = self.root_of(session_id);
+        if !self.keeps_only_facts(&root) {
+            return Ok(());
+        }
+        let Some(host) = self.claims.read(|claims| claims.hosts.get(&root).cloned()) else {
+            return Ok(());
+        };
+        crate::facts::record_dispatched(&*host.logs, session_id, request_id)
+            .await
+            .map_err(std::io::Error::other)
+    }
+
     pub(crate) fn facts_host(&self, session_id: &str) -> Option<Arc<crate::facts::Host>> {
         let root = self.root_of(session_id);
         self.claims.read(|claims| claims.hosts.get(&root).cloned())
@@ -4030,7 +4065,7 @@ impl Registry {
         let open: Vec<(String, (String, serde_json::Value))> = tree
             .children
             .iter()
-            .filter(|child| child.started)
+            .filter(|child| child.started && !child.cut)
             .filter_map(|child| {
                 let (turn, value) = child.open.as_ref()?;
                 let value = serde_json::from_slice(value).ok()?;
@@ -4048,6 +4083,35 @@ impl Registry {
                 claims.remote.insert(state.clone(), ());
             }
         });
+    }
+
+    pub(crate) async fn facts_cut(&self, root_session_id: &str, id: AgentId) {
+        let root = root_session_id.to_owned();
+        let held = self
+            .state
+            .call(move |state| {
+                let session = state
+                    .scopes
+                    .get_mut(&root)
+                    .and_then(|scope| scope.sessions.get_mut(&id))
+                    .filter(|session| {
+                        !session.active() && matches!(session.status, AgentStatus::Pending)
+                    })?;
+                session.status = AgentStatus::Interrupted;
+                let settled = session.next_instruction_revision.saturating_add(1);
+                session.next_instruction_revision = settled;
+                session.settled_revision = Some(settled);
+                let completion = session.descriptor.parent.is_none().then_some(settled);
+                if let Some(revision) = completion {
+                    session.settle_completion(revision);
+                }
+                Some((id, completion, Arc::clone(&session.marks)))
+            })
+            .await;
+        if let Some(held) = held {
+            self.settle_held(root_session_id, vec![held]);
+        }
+        self.changed();
     }
 
     pub(crate) async fn facts_settled(
@@ -4096,7 +4160,7 @@ impl Registry {
                     };
                     if settled > 0 {
                         session.next_instruction_revision =
-                            session.next_instruction_revision.max(finished);
+                            session.next_instruction_revision.max(finished).max(settled);
                         session.settled_revision = Some(settled);
                     }
                 }

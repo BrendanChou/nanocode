@@ -137,14 +137,14 @@ struct Harness {
 }
 
 #[derive(Clone, Copy)]
-enum Delivery<'a> {
+pub(crate) enum Delivery<'a> {
     Task,
     Messages(&'a [AgentMessage]),
     Follow(&'a (String, serde_json::Value)),
 }
 
 impl Delivery<'_> {
-    fn request_id(self, session_id: &str) -> String {
+    pub(crate) fn request_id(self, session_id: &str) -> String {
         match self {
             Self::Task => format!("subagent-task:{session_id}"),
             Self::Messages(messages) => {

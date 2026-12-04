@@ -68,6 +68,10 @@ pub trait ChildHost: Send + Sync + 'static {
         id: Option<String>,
         prompt: Prompt,
     ) -> BackendFuture<Result<()>>;
+
+    fn reruns_resent_turns(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone)]
@@ -101,6 +105,7 @@ impl RemoteChildren {
             restored: AtomMap::new(),
             spawn_factory: Atom::new(None),
         });
+        registry.set_remote_reruns(children.host.reruns_resent_turns());
         let remote = Arc::downgrade(&children);
         registry.set_pending_turn_resolver(Arc::new(move |session_id: &str| {
             let remote = remote.upgrade()?;
@@ -470,6 +475,14 @@ impl RemoteBackend {
         let session_id = Arc::clone(&self.session_id);
         let conversation = Arc::clone(&self.conversation);
         Box::pin(async move {
+            if children.host.reruns_resent_turns()
+                && let Some(registry) = children.registry.upgrade()
+                && let Err(error) = registry
+                    .facts_remote_dispatching(&session_id, &request_id)
+                    .await
+            {
+                nanocode_trace::warn!(%error, session_id = &*session_id, request_id, "could not record that a remote child may take its turn");
+            }
             let mut attempt = 0_u32;
             let turn: ChildTurn = loop {
                 match children

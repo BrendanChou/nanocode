@@ -213,6 +213,8 @@ default_table='
 1 canary_child_settle_unlogged canary:100 --scenario runtime --store log --children remote --mutation child-settle-unlogged
 1 canary_child_dispatch_unlogged canary:400 --scenario runtime --store log --children remote --mutation child-dispatch-unlogged
 1 canary_child_drop_unlogged canary:400 --scenario runtime --store log --children remote --mutation child-drop-unlogged
+1 canary_child_cut_rerun canary:400 --scenario runtime --store log --children remote --mutation child-cut-rerun
+1 canary_child_cut_unlogged canary:400 --scenario runtime --store log --children remote --mutation child-cut-unlogged
 1 canary_child_last_output_dropped canary:1024 --scenario runtime --store log --children remote --mutation child-last-output-dropped
 1 canary_child_settles_lazily canary:100 --scenario runtime --children remote --mutation child-settles-lazily
 1 canary_hands_ack_before_store canary:100 --scenario hands --mutation ack_before_store

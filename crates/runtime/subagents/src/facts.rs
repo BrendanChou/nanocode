@@ -114,6 +114,8 @@ pub struct Child {
     pub turns: u64,
     pub finished: u64,
     pub open: Option<(String, Vec<u8>)>,
+    pub cut: bool,
+    pub assign: bool,
     pub output: serde_json::Value,
     pub nested: Option<String>,
     pub submitted: Option<u64>,
@@ -540,6 +542,7 @@ struct Session {
     sent: BTreeMap<String, Option<crate::MessageId>>,
     child: Option<ChildOf>,
     turns: BTreeSet<String>,
+    dispatched: BTreeSet<String>,
     finished: u64,
     inputs: Vec<(String, Vec<u8>)>,
     closed: BTreeSet<String>,
@@ -635,6 +638,7 @@ impl Session {
         sent: BTreeMap::new(),
         child: None,
         turns: BTreeSet::new(),
+        dispatched: BTreeSet::new(),
         finished: 0,
         inputs: Vec::new(),
         closed: BTreeSet::new(),
@@ -770,6 +774,7 @@ async fn session_of(
         if let Some(request_id) = turn.strip_prefix(&dispatched_prefix) {
             if !request_id.starts_with("subagent-steer:") {
                 session.turns.insert(request_id.to_owned());
+                session.dispatched.insert(request_id.to_owned());
             }
             let ids = crate::harness::delivers(request_id, state);
             tree.dispatched
@@ -812,6 +817,7 @@ pub async fn rebuild(
     calls: &dyn Calls,
     probe: Option<&dyn Probe>,
     root: &str,
+    cuts: bool,
 ) -> Result<Tree, StoreError> {
     let mut tree = Tree::default();
     let mut parents = vec![root.to_owned()];
@@ -844,12 +850,21 @@ pub async fn rebuild(
                 Some(probe) => probe.holds(&state).await?,
                 None => true,
             };
-            let child = if held {
-                session_of(logs, calls, probe, &state, &mut tree).await?
-            } else {
-                Session::empty()
-            };
-            let started = child.child.is_some();
+            let task = crate::harness::Delivery::Task.request_id(&state);
+            let mut child = Session::empty();
+            if held {
+                child = session_of(logs, calls, probe, &state, &mut tree).await?;
+            } else if cuts {
+                let mut read = tree.clone();
+                let session = session_of(logs, calls, probe, &state, &mut read).await?;
+                if session.dispatched.contains(&task) {
+                    tree = read;
+                    child = session;
+                }
+            }
+            let dispatched = cuts && child.dispatched.contains(&task);
+            let started =
+                child.child.is_some() || (dispatched && !mutated(Mutation::FactsCutRerun));
             let of = match (child.child, reported) {
                 (Some(of), Some(id)) if of.agent_id != id || of.parent != parent => {
                     return Err(invalid(
@@ -872,6 +887,14 @@ pub async fn rebuild(
                 .rev()
                 .find(|(turn, _)| !child.closed.contains(turn))
                 .cloned();
+            let cut = dispatched
+                && (child.settled.is_none()
+                    || open
+                        .as_ref()
+                        .is_some_and(|(turn, _)| child.dispatched.contains(turn)));
+            let assign = dispatched
+                && child.submitted.is_none()
+                && child.dispatched.iter().all(|turn| !child.closed.contains(turn));
             tree.children.push(Child {
                 state,
                 of,
@@ -882,6 +905,8 @@ pub async fn rebuild(
                 turns: child.turns.len() as u64,
                 finished: child.finished,
                 open,
+                cut,
+                assign,
                 output: child.output,
                 submitted: child.submitted,
                 settled: child.settled,

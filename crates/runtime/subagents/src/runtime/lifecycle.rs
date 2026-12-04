@@ -44,6 +44,15 @@ pub(super) fn attach_started<'a>(
                     return Err(agent);
                 };
                 let contract = match &session.stored_runtime {
+                    StoredRuntime::Unstarted(unstarted) if unstarted.assign => {
+                        harness::Contract::Pending {
+                            assignment: Some(crate::model::agent_prompt(
+                                id,
+                                &session.descriptor.task,
+                                session.descriptor.budget_usd,
+                            )),
+                        }
+                    }
                     StoredRuntime::Unstarted(unstarted)
                         if unstarted.reopened
                             && !crate::sim::mutated(crate::sim::Mutation::FactsReopenPending) =>

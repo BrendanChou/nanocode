@@ -1376,6 +1376,7 @@ async fn reopened<'a>(
         &Uses(Messages::new(table())),
         Some(&Tips(Arc::clone(memory))),
         ROOT,
+        false,
     )
     .await
     .map_err(|error| format!("rebuild the task tree: {error}"))?;
@@ -3093,6 +3094,7 @@ async fn live_reopened(
         &*nanocode::gates::gate_children(&live.facts).calls,
         None,
         ROOT,
+        false,
     )
     .await
     .map_err(|error| format!("rebuild the live task tree: {error}"))?;

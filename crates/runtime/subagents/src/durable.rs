@@ -2347,6 +2347,8 @@ pub(super) struct Unstarted {
     pub(super) restored: bool,
     #[serde(skip)]
     pub(super) reopened: bool,
+    #[serde(skip)]
+    pub(super) assign: bool,
 }
 
 impl Unstarted {
@@ -2360,6 +2362,7 @@ impl Unstarted {
             stateless_http: options.stateless_http,
             restored: false,
             reopened: false,
+            assign: false,
         }
     }
 

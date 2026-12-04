@@ -52,6 +52,8 @@ pub enum Mutation {
     FactsDispatchUnlogged,
     FactsDropUnlogged,
     FactsLastOutputDropped,
+    FactsCutRerun,
+    FactsCutUnlogged,
     DirectoryIgnoresIds,
     DirectoryIncludesOutput,
     DirectoryObservesStatus,
@@ -66,7 +68,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Self; 60] = [
+    pub const ALL: [Self; 62] = [
         Self::None,
         Self::WaitRepeatsIds,
         Self::WaitRepeatsUnread,
@@ -116,6 +118,8 @@ impl Mutation {
         Self::FactsDispatchUnlogged,
         Self::FactsDropUnlogged,
         Self::FactsLastOutputDropped,
+        Self::FactsCutRerun,
+        Self::FactsCutUnlogged,
         Self::DirectoryIgnoresIds,
         Self::DirectoryIncludesOutput,
         Self::DirectoryObservesStatus,
@@ -180,6 +184,8 @@ impl Mutation {
             Self::FactsDispatchUnlogged => "subagents_facts_dispatch_unlogged",
             Self::FactsDropUnlogged => "subagents_facts_drop_unlogged",
             Self::FactsLastOutputDropped => "subagents_facts_last_output_dropped",
+            Self::FactsCutRerun => "subagents_facts_cut_rerun",
+            Self::FactsCutUnlogged => "subagents_facts_cut_unlogged",
             Self::DirectoryIgnoresIds => "subagents_directory_ignores_ids",
             Self::DirectoryIncludesOutput => "subagents_directory_includes_output",
             Self::DirectoryObservesStatus => "subagents_directory_observes_status",
