@@ -424,6 +424,9 @@ default_table='
 1 canary_antigravity_recover_skipped canary:8 --scenario antigravity_durable --mutation antigravity_recover_skipped
 1 canary_antigravity_redispatch_on_resume canary:8 --scenario antigravity_durable --mutation antigravity_redispatch_on_resume
 1 canary_antigravity_recover_skipped canary:8 --scenario antigravity_durable --mutation antigravity_recover_skipped
+1 canary_antigravity_retry_event_missing canary:8 --scenario antigravity_durable --mutation antigravity_retry_event_missing
+1 canary_antigravity_retry_attempt_lost canary:8 --scenario antigravity_durable --mutation antigravity_retry_attempt_lost
+1 canary_antigravity_timing_dropped canary:8 --scenario antigravity_durable --mutation antigravity_timing_dropped
 4 antigravity_durable_gatelog pass --scenario antigravity_durable --policy gatelog
 2 antigravity_durable_gatelog_twice pass --scenario antigravity_durable --policy gatelog --twice
 4 inbox_stress pass --scenario inbox_stress

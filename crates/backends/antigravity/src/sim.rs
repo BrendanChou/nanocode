@@ -58,6 +58,9 @@ pub enum Mutation {
     MigrateCountersDropped,
     ToolSteerWaits,
     ModelSteerWaits,
+    RetryEventMissing,
+    RetryAttemptLost,
+    TimingDropped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -6,6 +6,7 @@ mod environment;
 mod notices;
 mod output;
 mod placement;
+mod retry;
 mod steers;
 mod workspace;
 
@@ -37,13 +38,11 @@ use nanocode_tool_host::effects::Recovered;
 use serde_json::{Value, json};
 
 use crate::{
-
     executor::{Clock, Ended},
     faults::{Durability, Profile},
     rng::{FNV_OFFSET, Rng, fnv},
     steercarry::{epoch, event_stream},
     store::{Mutation as StoreMutation, SimKv},
-
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000000a6d01";
@@ -104,10 +103,13 @@ pub enum AntigravityMutation {
     ModelSteerWaits,
     RedispatchOnResume,
     RecoverSkipped,
+    RetryEventMissing,
+    RetryAttemptLost,
+    TimingDropped,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 41] = [
+    const ALL: [Self; 44] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -149,6 +151,9 @@ impl AntigravityMutation {
         Self::ModelSteerWaits,
         Self::RedispatchOnResume,
         Self::RecoverSkipped,
+        Self::RetryEventMissing,
+        Self::RetryAttemptLost,
+        Self::TimingDropped,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -200,6 +205,9 @@ impl AntigravityMutation {
             Self::ModelSteerWaits => "antigravity_model_steer_waits",
             Self::RedispatchOnResume => "antigravity_redispatch_on_resume",
             Self::RecoverSkipped => "antigravity_recover_skipped",
+            Self::RetryEventMissing => "antigravity_retry_event_missing",
+            Self::RetryAttemptLost => "antigravity_retry_attempt_lost",
+            Self::TimingDropped => "antigravity_timing_dropped",
         }
     }
 
@@ -232,6 +240,9 @@ impl AntigravityMutation {
             Self::CostDropped => Production::CostDropped,
             Self::ToolSteerWaits => Production::ToolSteerWaits,
             Self::ModelSteerWaits => Production::ModelSteerWaits,
+            Self::RetryEventMissing => Production::RetryEventMissing,
+            Self::RetryAttemptLost => Production::RetryAttemptLost,
+            Self::TimingDropped => Production::TimingDropped,
             Self::Gemini4OffersNone
             | Self::Gemini4DefaultsHigh
             | Self::IgnorePlacementResolver
@@ -299,7 +310,10 @@ impl AntigravityMutation {
             | Self::ToolSteerWaits
             | Self::ModelSteerWaits
             | Self::RedispatchOnResume
-            | Self::RecoverSkipped => Types::None,
+            | Self::RecoverSkipped
+            | Self::RetryEventMissing
+            | Self::RetryAttemptLost
+            | Self::TimingDropped => Types::None,
         }
     }
 
@@ -1101,7 +1115,10 @@ fn check_pricing() -> Option<String> {
     None
 }
 
-async fn refolds(facts: &dyn nanocode_durability_core::FactLogs, bodies: &[String]) -> Result<u64, String> {
+async fn refolds(
+    facts: &dyn nanocode_durability_core::FactLogs,
+    bodies: &[String],
+) -> Result<u64, String> {
     let logs = facts;
     let replay = logs
         .scoped(SESSION, true)
@@ -1371,6 +1388,12 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     wrong.extend(errors);
     let (calls, errors) = steers::simulate(seed);
     stats.cases += 4;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
+    let (calls, errors) = retry::simulate(seed);
+    stats.cases += 1;
+    stats.epochs += 1;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
