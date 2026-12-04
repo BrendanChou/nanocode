@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use nanocode_workspace_fs::Digest;
 
@@ -51,10 +51,12 @@ pub enum Mutation {
     SteerReadFromOperations,
     TakeoverUnclaimed,
     BlobsCopied,
+    WaypointSkipped,
+    PendingTemplateUnread,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 44] = [
+    pub const ALL: [Self; 46] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -99,6 +101,8 @@ impl Mutation {
         Self::SteerReadFromOperations,
         Self::TakeoverUnclaimed,
         Self::BlobsCopied,
+        Self::WaypointSkipped,
+        Self::PendingTemplateUnread,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -147,6 +151,8 @@ impl Mutation {
             Self::SteerReadFromOperations => "gates_steer_read_from_operations",
             Self::TakeoverUnclaimed => "gates_takeover_unclaimed",
             Self::BlobsCopied => "gates_blobs_copied",
+            Self::WaypointSkipped => "gates_waypoint_skipped",
+            Self::PendingTemplateUnread => "gates_pending_template_unread",
         }
     }
 }
@@ -159,6 +165,28 @@ pub fn mutate(mutation: Mutation) {
 
 pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
+}
+
+pub use crate::waypoints::WAYPOINTS;
+
+static WAYPOINT_CAP: AtomicU64 = AtomicU64::new(WAYPOINTS);
+static RELEASED_WALKS: AtomicU64 = AtomicU64::new(0);
+
+pub fn cap_waypoints(count: u64) {
+    assert!(count > 0, "a session keeps at least one waypoint");
+    WAYPOINT_CAP.store(count, Ordering::SeqCst);
+}
+
+pub(crate) fn waypoints() -> u64 {
+    WAYPOINT_CAP.load(Ordering::Relaxed)
+}
+
+pub fn released_walks() -> u64 {
+    RELEASED_WALKS.load(Ordering::Acquire)
+}
+
+pub(crate) fn walked_released() {
+    RELEASED_WALKS.fetch_add(1, Ordering::AcqRel);
 }
 
 pub(crate) fn viewed(workspace: &dyn Workspace, path: &str, digest: Digest) -> Digest {

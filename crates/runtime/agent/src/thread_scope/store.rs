@@ -163,10 +163,6 @@ impl ThreadStore {
         });
     }
 
-    pub(super) fn owned(&self, state_id: &str) -> bool {
-        self.0.owners.read(|owners| owners.contains_key(state_id))
-    }
-
     pub fn settle_durably(&self) {
         self.0.durable.set(true);
     }

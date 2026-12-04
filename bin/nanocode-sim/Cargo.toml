@@ -38,6 +38,7 @@ nanocode-agent-host.workspace = true
 nanocode-store-sql = { path = "../../crates/integrations/store-sql" }
 nanocode-store-jsonl.workspace = true
 nanocode-store-sqlite.workspace = true
+nanocode-store-block.workspace = true
 rusqlite = { version = "0.38", features = ["bundled", "limits"] }
 nanocode-executor.workspace = true
 graviola.workspace = true

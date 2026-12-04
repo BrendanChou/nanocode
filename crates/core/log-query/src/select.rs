@@ -57,8 +57,15 @@ impl LogTable {
     const fn texts(self) -> &'static [&'static str] {
         match self {
             Self::Turns => &["prompt", "response"],
-            Self::Events => &["text", "payload"],
+            Self::Events => &["text"],
             Self::Scopes | Self::Sessions => &[],
+        }
+    }
+
+    const fn payloads(self) -> &'static [&'static str] {
+        match self {
+            Self::Events => &["payload"],
+            Self::Scopes | Self::Sessions | Self::Turns => &[],
         }
     }
 
@@ -73,14 +80,53 @@ impl LogTable {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Scan {
     pub table: LogTable,
     pub text: bool,
+    pub payload: bool,
+    pub scope: Option<String>,
+    pub kind: Option<String>,
+    pub tool: Option<String>,
+    pub seq_after: Option<u64>,
+    pub seq_max: Option<u64>,
+    pub needle: Option<String>,
+}
+
+impl Scan {
+    #[must_use]
+    pub const fn for_table(table: LogTable, text: bool, payload: bool) -> Self {
+        Self {
+            table,
+            text,
+            payload,
+            scope: None,
+            kind: None,
+            tool: None,
+            seq_after: None,
+            seq_max: None,
+            needle: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    Whole,
+    Leading,
+    Newest(usize),
 }
 
 pub trait RowSink: MaybeSend {
     fn row(&mut self, cells: &[Option<&str>]) -> bool;
+
+    fn reach(&self) -> Reach {
+        Reach::Whole
+    }
+
+    fn matched(&self) -> usize {
+        0
+    }
 }
 
 pub trait LogSource: MaybeSend + MaybeSync {
@@ -90,6 +136,14 @@ pub trait LogSource: MaybeSend + MaybeSync {
         scan: Scan,
         sink: &'a mut dyn RowSink,
     ) -> StoreFuture<'a, Result<(), LogQueryError>>;
+
+    fn count_hint<'a>(
+        &'a self,
+        _setup: &'a SessionSetup,
+        _scan: &'a Scan,
+    ) -> StoreFuture<'a, Result<Option<usize>, LogQueryError>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 pub struct Visibility<'a> {
@@ -127,6 +181,194 @@ pub(crate) fn setting_value<'a>(setup: &'a SessionSetup, key: &str) -> Option<&'
         .map(|(_, value)| value.as_str())
 }
 
+#[must_use]
+pub const fn contains_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
+    find_ignore_ascii_case(haystack, needle_lower).is_some()
+}
+
+pub(crate) const fn find_ignore_ascii_case(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return Some(0);
+    }
+    let h = haystack.as_bytes();
+    if n.len() > h.len() {
+        return None;
+    }
+    let first = n[0];
+    let first_upper = first.to_ascii_uppercase();
+    let end = h.len() - n.len();
+    let mut i = 0;
+    while i <= end {
+        let b = h[i];
+        if b == first || b == first_upper {
+            let mut matched = true;
+            let mut j = 1;
+            while j < n.len() {
+                if h[i + j].to_ascii_lowercase() != n[j] {
+                    matched = false;
+                    break;
+                }
+                j += 1;
+            }
+            if matched {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(crate) const fn count_ignore_ascii_case(haystack: &str, needle_lower: &str, max: usize) -> usize {
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || max == 0 {
+        return 0;
+    }
+    let h = haystack.as_bytes();
+    if n.len() > h.len() {
+        return 0;
+    }
+    let first = n[0];
+    let first_upper = first.to_ascii_uppercase();
+    let end = h.len() - n.len();
+    let mut count = 0;
+    let mut i = 0;
+    while i <= end {
+        let b = h[i];
+        if b == first || b == first_upper {
+            let mut matched = true;
+            let mut j = 1;
+            while j < n.len() {
+                if h[i + j].to_ascii_lowercase() != n[j] {
+                    matched = false;
+                    break;
+                }
+                j += 1;
+            }
+            if matched {
+                count += 1;
+                if count >= max {
+                    return count;
+                }
+                i += n.len();
+                continue;
+            }
+        }
+        i += 1;
+    }
+    count
+}
+
+fn pushdown_scan(table: LogTable, text: bool, payload: bool, predicates: &[Predicate]) -> (Scan, bool, bool) {
+    let mut scan = Scan::for_table(table, text, payload);
+    let mut count_covered = matches!(table, LogTable::Turns | LogTable::Events);
+    let mut impossible = false;
+    for pred in predicates {
+        if pred.column.eq_ignore_ascii_case("scope") && matches!(pred.op, PredicateOp::Eq) {
+            if let Some(existing) = &scan.scope {
+                if existing != &pred.value {
+                    impossible = true;
+                }
+            } else {
+                scan.scope = Some(pred.value.clone());
+            }
+            continue;
+        }
+        if table == LogTable::Events
+            && pred.column.eq_ignore_ascii_case("kind")
+            && matches!(pred.op, PredicateOp::Eq)
+        {
+            if let Some(existing) = &scan.kind {
+                if existing != &pred.value {
+                    impossible = true;
+                }
+            } else {
+                scan.kind = Some(pred.value.clone());
+            }
+            continue;
+        }
+        count_covered = false;
+        if table == LogTable::Events
+            && pred.column.eq_ignore_ascii_case("tool")
+            && matches!(pred.op, PredicateOp::Eq)
+        {
+            if let Some(existing) = &scan.tool {
+                if existing != &pred.value {
+                    impossible = true;
+                }
+            } else {
+                scan.tool = Some(pred.value.clone());
+            }
+            if !pred.value.is_empty() {
+                if let Some(existing) = &scan.kind {
+                    if existing != "tool_call" {
+                        impossible = true;
+                    }
+                } else {
+                    scan.kind = Some("tool_call".to_owned());
+                }
+            }
+            continue;
+        }
+        if matches!(table, LogTable::Events | LogTable::Turns)
+            && pred.column.eq_ignore_ascii_case("seq")
+            && let Ok(val) = pred.value.parse::<i64>()
+        {
+            match pred.op {
+                PredicateOp::Gt if val >= 0 => {
+                    let after = val as u64;
+                    scan.seq_after = Some(scan.seq_after.map_or(after, |prev| prev.max(after)));
+                }
+                PredicateOp::Ge if val > 0 => {
+                    let after = (val as u64).saturating_sub(1);
+                    scan.seq_after = Some(scan.seq_after.map_or(after, |prev| prev.max(after)));
+                }
+                PredicateOp::Eq if val > 0 => {
+                    let v = val as u64;
+                    let after = v.saturating_sub(1);
+                    scan.seq_after = Some(scan.seq_after.map_or(after, |prev| prev.max(after)));
+                    scan.seq_max = Some(scan.seq_max.map_or(v, |prev| prev.min(v)));
+                }
+                PredicateOp::Lt => {
+                    if val <= 0 {
+                        impossible = true;
+                    } else {
+                        let max = (val as u64).saturating_sub(1);
+                        scan.seq_max = Some(scan.seq_max.map_or(max, |prev| prev.min(max)));
+                    }
+                }
+                PredicateOp::Le => {
+                    if val < 0 {
+                        impossible = true;
+                    } else {
+                        let max = val as u64;
+                        scan.seq_max = Some(scan.seq_max.map_or(max, |prev| prev.min(max)));
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if table == LogTable::Events
+            && pred.column.eq_ignore_ascii_case("text")
+            && matches!(pred.op, PredicateOp::Like)
+            && scan.needle.is_none()
+        {
+            let inner = pred.value.trim_matches('%');
+            if !inner.is_empty() && !inner.contains('%') && !inner.contains('_') {
+                scan.needle = Some(inner.to_ascii_lowercase());
+            }
+        }
+    }
+    if let (Some(after), Some(max)) = (scan.seq_after, scan.seq_max)
+        && after >= max
+    {
+        impossible = true;
+    }
+    (scan, count_covered, impossible)
+}
+
 pub async fn select(
     source: &dyn LogSource,
     setup: &SessionSetup,
@@ -157,10 +399,23 @@ pub async fn select(
         LogQueryError::Rejected(format!("unknown table in memory engine: {}", parsed.table))
     })?;
     let text = parsed.mentions(table.texts(), &predicates);
+    let payload = parsed.mentions(table.payloads(), &predicates);
+    let (scan, count_covered, impossible) = pushdown_scan(table, text, payload, &predicates);
     let mut selecting = Selecting::new(table.columns(), &parsed, &predicates, bounds)?;
-    source
-        .scan(setup, Scan { table, text }, &mut selecting)
-        .await?;
+    if impossible {
+        return Ok(selecting.finish());
+    }
+    if parsed.count_only
+        && count_covered
+        && let Some(count) = source.count_hint(setup, &scan).await?
+    {
+        return Ok(QueryResult {
+            columns: vec!["count".to_owned()],
+            rows: vec![vec![Some(count.to_string())]],
+            truncated: false,
+        });
+    }
+    source.scan(setup, scan, &mut selecting).await?;
     Ok(selecting.finish())
 }
 
@@ -171,13 +426,14 @@ struct Selecting {
     names: Vec<String>,
     indices: Vec<usize>,
     order: Option<(usize, bool)>,
+    newest: bool,
     count_only: bool,
     cap: usize,
     max_bytes: usize,
     matched: usize,
     bytes: usize,
     full: bool,
-    rows: Vec<(Option<String>, Owned)>,
+    rows: Vec<(Option<String>, usize, Owned)>,
 }
 
 impl Selecting {
@@ -197,7 +453,14 @@ impl Selecting {
         Ok(Self {
             predicates: predicates
                 .iter()
-                .map(|pred| (position(&pred.column), pred.op, pred.value.clone()))
+                .map(|pred| {
+                    let val = if matches!(pred.op, PredicateOp::Like) {
+                        pred.value.to_ascii_lowercase()
+                    } else {
+                        pred.value.clone()
+                    };
+                    (position(&pred.column), pred.op, val)
+                })
                 .collect(),
             names,
             indices,
@@ -205,6 +468,11 @@ impl Selecting {
                 .order_by
                 .as_ref()
                 .and_then(|(col, desc)| Some((position(col)?, *desc))),
+            newest: parsed
+                .order_by
+                .as_ref()
+                .is_some_and(|(col, desc)| *desc && col.eq_ignore_ascii_case("seq"))
+                && position("seq").is_some(),
             count_only: parsed.count_only,
             cap: parsed.limit.map_or(max_rows, |limit| limit.min(max_rows)),
             max_bytes: usize::try_from(bounds.max_bytes).unwrap_or(usize::MAX),
@@ -221,7 +489,12 @@ impl Selecting {
                 let ordering = compare_values(
                     left.0.as_deref().unwrap_or_default(),
                     right.0.as_deref().unwrap_or_default(),
-                );
+                )
+                .then(if crate::sim::mutated(crate::sim::Mutation::TiesUnordered) {
+                    std::cmp::Ordering::Equal
+                } else {
+                    left.1.cmp(&right.1)
+                });
                 if desc { ordering.reverse() } else { ordering }
             });
         }
@@ -240,7 +513,7 @@ impl Selecting {
         let mut truncated = self.full || self.matched > self.rows.len();
         let mut rows = Vec::with_capacity(self.rows.len());
         let mut total = 0usize;
-        for (_, row) in self.rows {
+        for (_, _, row) in self.rows {
             let bytes: usize = row.iter().map(|cell| cell.as_ref().map_or(4, String::len)).sum();
             if !rows.is_empty() && total.saturating_add(bytes) > self.max_bytes {
                 truncated = true;
@@ -258,6 +531,19 @@ impl Selecting {
 }
 
 impl RowSink for Selecting {
+    fn reach(&self) -> Reach {
+        match self.order {
+            _ if self.count_only => Reach::Whole,
+            None => Reach::Leading,
+            Some(_) if self.newest => Reach::Newest(self.cap),
+            Some(_) => Reach::Whole,
+        }
+    }
+
+    fn matched(&self) -> usize {
+        self.matched
+    }
+
     fn row(&mut self, cells: &[Option<&str>]) -> bool {
         for (index, op, value) in &self.predicates {
             let Some(index) = index else {
@@ -272,16 +558,16 @@ impl RowSink for Selecting {
         if self.count_only {
             return true;
         }
-        let projected: Owned = self
-            .indices
-            .iter()
-            .map(|&index| cells.get(index).copied().flatten().map(str::to_owned))
-            .collect();
         match self.order {
             None => {
                 if self.rows.len() >= self.cap {
                     return false;
                 }
+                let projected: Owned = self
+                    .indices
+                    .iter()
+                    .map(|&index| cells.get(index).copied().flatten().map(str::to_owned))
+                    .collect();
                 let bytes: usize = projected
                     .iter()
                     .map(|cell| cell.as_ref().map_or(4, String::len))
@@ -291,14 +577,19 @@ impl RowSink for Selecting {
                     return false;
                 }
                 self.bytes = self.bytes.saturating_add(bytes);
-                self.rows.push((None, projected));
+                self.rows.push((None, self.matched, projected));
             }
             Some((index, _)) => {
                 if self.cap == 0 {
                     return true;
                 }
+                let projected: Owned = self
+                    .indices
+                    .iter()
+                    .map(|&index| cells.get(index).copied().flatten().map(str::to_owned))
+                    .collect();
                 let key = cells.get(index).copied().flatten().map(str::to_owned);
-                self.rows.push((key, projected));
+                self.rows.push((key, self.matched, projected));
                 if self.rows.len() > self.cap.saturating_mul(2) {
                     self.trim();
                 }
@@ -391,8 +682,7 @@ async fn function(
                 {
                     return None;
                 }
-                let primary = format!("{tool} {kind}").to_ascii_lowercase();
-                let score = score_weighted(&parsed, &primary, &text.to_ascii_lowercase(), "");
+                let score = score_weighted_parts(&parsed, &[tool, kind], &[text], &[]);
                 if score <= 0.0 {
                     return None;
                 }
@@ -413,10 +703,14 @@ async fn function(
                 ))
             },
         };
-        let scan = Scan {
-            table: LogTable::Events,
-            text: true,
-        };
+        let mut scan = Scan::for_table(LogTable::Events, true, false);
+        if !scope_filter.is_empty() {
+            scan.scope = Some(scope_filter.to_owned());
+        }
+        if !tool_filter.is_empty() {
+            scan.tool = Some(tool_filter.to_owned());
+            scan.kind = Some("tool_call".to_owned());
+        }
         source.scan(setup, scan, &mut ranked).await?;
         ranked.trim();
         return Ok((SEARCH_EVENTS, ranked.kept.into_iter().map(|entry| entry.2).collect()));
@@ -433,14 +727,9 @@ async fn function(
                     return None;
                 }
                 let (prompt, response) = (cell(cells, 7), cell(cells, 8));
-                let tertiary = format!("{} {} {}", cell(cells, 6), cell(cells, 4), cell(cells, 5))
-                    .to_ascii_lowercase();
-                let score = score_weighted(
-                    &parsed,
-                    &prompt.to_ascii_lowercase(),
-                    &response.to_ascii_lowercase(),
-                    &tertiary,
-                );
+                let (actor, status, outcome) = (cell(cells, 6), cell(cells, 4), cell(cells, 5));
+                let score =
+                    score_weighted_parts(&parsed, &[prompt], &[response], &[actor, status, outcome]);
                 if score <= 0.0 {
                     return None;
                 }
@@ -464,10 +753,10 @@ async fn function(
                 ))
             },
         };
-        let scan = Scan {
-            table: LogTable::Turns,
-            text: true,
-        };
+        let mut scan = Scan::for_table(LogTable::Turns, true, false);
+        if !scope_filter.is_empty() {
+            scan.scope = Some(scope_filter.to_owned());
+        }
         source.scan(setup, scan, &mut ranked).await?;
         ranked.trim();
         return Ok((SEARCH_TURNS, ranked.kept.into_iter().map(|entry| entry.2).collect()));
@@ -486,7 +775,7 @@ async fn function(
                 let (scope, tool, text) = (cell(cells, 0), cell(cells, 6), cell(cells, 9));
                 if (!scope_filter.is_empty() && scope != scope_filter)
                     || (!tool_filter.is_empty() && tool != tool_filter)
-                    || !text.to_ascii_lowercase().contains(needle.as_str())
+                    || !contains_ignore_ascii_case(text, needle.as_str())
                 {
                     return None;
                 }
@@ -506,10 +795,15 @@ async fn function(
                 ))
             },
         };
-        let scan = Scan {
-            table: LogTable::Events,
-            text: true,
-        };
+        let mut scan = Scan::for_table(LogTable::Events, true, false);
+        if !scope_filter.is_empty() {
+            scan.scope = Some(scope_filter.to_owned());
+        }
+        if !tool_filter.is_empty() {
+            scan.tool = Some(tool_filter.to_owned());
+            scan.kind = Some("tool_call".to_owned());
+        }
+        scan.needle = Some(needle.clone());
         source.scan(setup, scan, &mut ranked).await?;
         ranked.trim();
         return Ok((GREP_EVENTS, ranked.kept.into_iter().map(|entry| entry.2).collect()));
@@ -520,8 +814,11 @@ async fn function(
 }
 
 impl ParsedSelect {
-    fn mentions(&self, texts: &[&str], predicates: &[Predicate]) -> bool {
-        let named = |name: &str| texts.iter().any(|text| text.eq_ignore_ascii_case(name));
+    fn mentions(&self, cols: &[&str], predicates: &[Predicate]) -> bool {
+        if cols.is_empty() {
+            return false;
+        }
+        let named = |name: &str| cols.iter().any(|col| col.eq_ignore_ascii_case(name));
         let projected = !self.count_only
             && self.columns.iter().any(|item| {
                 let base = item.split_whitespace().next().unwrap_or_default();
@@ -541,7 +838,7 @@ fn matches_value(op: PredicateOp, cell: &str, value: &str) -> bool {
         PredicateOp::Ge => compare_values(cell, value).is_ge(),
         PredicateOp::Lt => compare_values(cell, value).is_lt(),
         PredicateOp::Le => compare_values(cell, value).is_le(),
-        PredicateOp::Like => like_match(&cell.to_ascii_lowercase(), &value.to_ascii_lowercase()),
+        PredicateOp::Like => like_match_ignore_ascii_case(cell, value),
     }
 }
 
@@ -550,6 +847,7 @@ pub(crate) struct ParsedQuery {
     groups: Vec<Vec<String>>,
     excludes: Vec<String>,
     highlights: Vec<String>,
+    has_space_term: bool,
 }
 
 pub(crate) fn parse_websearch_query(query: &str) -> ParsedQuery {
@@ -602,11 +900,17 @@ pub(crate) fn parse_websearch_query(query: &str) -> ParsedQuery {
             &mut highlights,
         );
     }
+    let has_space_term = phrases.iter().any(|s| s.contains(' '))
+        || excludes.iter().any(|s| s.contains(' '))
+        || groups
+            .iter()
+            .any(|g| g.iter().any(|s| s.contains(' ')));
     ParsedQuery {
         phrases,
         groups,
         excludes,
         highlights,
+        has_space_term,
     }
 }
 
@@ -673,21 +977,58 @@ pub(crate) fn push_query_piece(
     *pending_or = false;
 }
 
-pub(crate) fn score_weighted(parsed: &ParsedQuery, primary: &str, secondary: &str, tertiary: &str) -> f32 {
+fn parts_contain(parts: &[&str], needle_lower: &str, joined_needed: bool) -> bool {
+    if parts.len() == 1 {
+        return contains_ignore_ascii_case(parts[0], needle_lower);
+    }
+    if !joined_needed {
+        return parts
+            .iter()
+            .any(|part| contains_ignore_ascii_case(part, needle_lower));
+    }
+    let joined = parts.join(" ");
+    contains_ignore_ascii_case(&joined, needle_lower)
+}
+
+fn parts_count(parts: &[&str], needle_lower: &str, joined_needed: bool) -> usize {
+    if parts.len() == 1 {
+        return count_ignore_ascii_case(parts[0], needle_lower, 4);
+    }
+    if !joined_needed {
+        let mut total = 0;
+        for part in parts {
+            total += count_ignore_ascii_case(part, needle_lower, 4 - total);
+            if total >= 4 {
+                return 4;
+            }
+        }
+        return total;
+    }
+    let joined = parts.join(" ");
+    count_ignore_ascii_case(&joined, needle_lower, 4)
+}
+
+pub(crate) fn score_weighted_parts(
+    parsed: &ParsedQuery,
+    primary: &[&str],
+    secondary: &[&str],
+    tertiary: &[&str],
+) -> f32 {
     if parsed.phrases.is_empty() && parsed.groups.is_empty() {
         return 0.0;
     }
+    let join = parsed.has_space_term;
     for banned in &parsed.excludes {
-        if primary.contains(banned.as_str())
-            || secondary.contains(banned.as_str())
-            || tertiary.contains(banned.as_str())
+        if parts_contain(primary, banned.as_str(), join)
+            || parts_contain(secondary, banned.as_str(), join)
+            || parts_contain(tertiary, banned.as_str(), join)
         {
             return 0.0;
         }
     }
     let mut total = 0.0f32;
     for phrase in &parsed.phrases {
-        let hit = term_weight(phrase, primary, secondary, tertiary);
+        let hit = term_weight_parts(phrase, primary, secondary, tertiary, join);
         if hit <= 0.0 {
             return 0.0;
         }
@@ -696,7 +1037,7 @@ pub(crate) fn score_weighted(parsed: &ParsedQuery, primary: &str, secondary: &st
     for group in &parsed.groups {
         let mut best = 0.0f32;
         for term in group {
-            best = best.max(term_weight(term, primary, secondary, tertiary));
+            best = best.max(term_weight_parts(term, primary, secondary, tertiary, join));
         }
         if best <= 0.0 {
             return 0.0;
@@ -706,11 +1047,17 @@ pub(crate) fn score_weighted(parsed: &ParsedQuery, primary: &str, secondary: &st
     total
 }
 
-pub(crate) fn term_weight(term: &str, primary: &str, secondary: &str, tertiary: &str) -> f32 {
+fn term_weight_parts(
+    term: &str,
+    primary: &[&str],
+    secondary: &[&str],
+    tertiary: &[&str],
+    join: bool,
+) -> f32 {
     let mut score = 0.0f32;
-    let p_count = primary.matches(term).count().min(4);
-    let s_count = secondary.matches(term).count().min(4);
-    let t_count = tertiary.matches(term).count().min(4);
+    let p_count = parts_count(primary, term, join);
+    let s_count = parts_count(secondary, term, join);
+    let t_count = parts_count(tertiary, term, join);
     if p_count > 0 {
         score += 2.0 + 0.25 * (p_count.saturating_sub(1) as f32);
     }
@@ -729,11 +1076,10 @@ pub(crate) fn make_snippet(text: &str, needles: &[String]) -> String {
     if chars.len() <= WINDOW_CHARS {
         return text.to_owned();
     }
-    let lower = text.to_ascii_lowercase();
     let mut match_byte: Option<usize> = None;
     for needle in needles {
         if !needle.is_empty()
-            && let Some(pos) = lower.find(needle.as_str())
+            && let Some(pos) = find_ignore_ascii_case(text, needle.as_str())
         {
             match_byte = Some(match_byte.map_or(pos, |best| best.min(pos)));
         }
@@ -1069,16 +1415,22 @@ pub(crate) fn compare_values(left: &str, right: &str) -> std::cmp::Ordering {
     left.cmp(right)
 }
 
-pub(crate) fn like_match(text: &str, pattern: &str) -> bool {
-    let inner = pattern.trim_matches('%');
-    if pattern.starts_with('%') && pattern.ends_with('%') {
-        text.contains(inner)
-    } else if pattern.starts_with('%') {
-        text.ends_with(inner)
-    } else if pattern.ends_with('%') {
-        text.starts_with(inner)
+fn like_match_ignore_ascii_case(text: &str, pattern_lower: &str) -> bool {
+    let inner = pattern_lower.trim_matches('%');
+    if pattern_lower.starts_with('%') && pattern_lower.ends_with('%') {
+        contains_ignore_ascii_case(text, inner)
+    } else if pattern_lower.starts_with('%') {
+        text.len() >= inner.len()
+            && text
+                .get(text.len() - inner.len()..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(inner))
+    } else if pattern_lower.ends_with('%') {
+        text.len() >= inner.len()
+            && text
+                .get(..inner.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(inner))
     } else {
-        text == pattern
+        text.eq_ignore_ascii_case(pattern_lower)
     }
 }
 

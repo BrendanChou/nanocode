@@ -590,10 +590,19 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         steer_preempts_model: builder.steer_preempts_model,
         wire_cache: {
             let cache = crate::WireCache::default();
+            if let Some(seed) = builder.folded_wire_seed.clone() {
+                cache.plant_seed(
+                    seed,
+                    !crate::sim::mutated(crate::sim::Mutation::WireSeedUnverified),
+                );
+            }
             match (&builder.policy, &memory_budget) {
-                (Some(policy), Some(budget)) => cache.plan_bodies(Some(Arc::new(
-                    super::durable::StoredRecords::new(Arc::clone(policy), budget.clone()),
-                ))),
+                (Some(policy), Some(budget)) if policy.pages_messages() => cache.plan_bodies(Some(
+                    Arc::new(super::durable::StoredRecords::new(
+                        Arc::clone(policy),
+                        budget.clone(),
+                    )),
+                )),
                 _ if builder.plan_request_bodies => cache.plan_bodies(None),
                 _ => {}
             }
@@ -680,8 +689,24 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         persistence_ready: Notify::new(),
         paging: Slot::default(),
         words: Slot::default(),
-        facts_held: std::sync::atomic::AtomicUsize::new(0),
+        facts_held: std::sync::atomic::AtomicUsize::new(
+            if builder
+                .policy
+                .as_deref()
+                .and_then(|policy| policy.facts())
+                .is_some_and(crate::durability::ClaudeFacts::facts_only)
+            {
+                restored.conversation.messages.len()
+            } else {
+                0
+            },
+        ),
         wire_sent: Slot::default(),
+        wire_lineage: Atom::new(WireLineage {
+            list: history::fresh_list_id(),
+            edits: 1,
+            ..WireLineage::default()
+        }),
         wire_traits: Slot::default(),
         wire_checks: Slot::default(),
         held: Slot::default(),

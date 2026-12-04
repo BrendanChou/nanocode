@@ -4,7 +4,7 @@ use std::{
 };
 
 use nanocode_bytes::Bytes;
-use nanocode_sync::{Stream, stream};
+use nanocode_sync::{SharedStr, Stream, stream};
 use serde_json::{Value, value::RawValue};
 
 use crate::{ClaudeError, ClaudeToolSpec, transport::layer::BoxFuture, wire_cache::Encoded};
@@ -205,6 +205,7 @@ pub trait RecordSource: Send + Sync {
 
 pub(crate) enum Item {
     Bytes(Arc<str>),
+    Slice(SharedStr),
     Planned(PlannedMessage),
 }
 
@@ -212,6 +213,7 @@ impl Item {
     fn length(&self) -> usize {
         match self {
             Self::Bytes(json) => json.len(),
+            Self::Slice(json) => json.len(),
             Self::Planned(planned) => planned.length as usize,
         }
     }
@@ -233,9 +235,14 @@ const OPEN: &str = ",\"messages\":[";
 
 type Literals<'a> = [(&'a str, Kind); 3];
 
+enum SlotBytes {
+    Shared(Arc<str>),
+    Slice(SharedStr),
+}
+
 struct Run {
     end: usize,
-    slots: Vec<Option<Arc<str>>>,
+    slots: Vec<Option<SlotBytes>>,
     keys: Vec<Arc<str>>,
     bytes: u64,
 }
@@ -253,6 +260,7 @@ pub(crate) struct Parts {
 
 enum Held {
     Shared(Arc<str>),
+    Slice(SharedStr),
     Owned(String),
 }
 
@@ -265,6 +273,7 @@ impl AsRef<[u8]> for Holding {
     fn as_ref(&self) -> &[u8] {
         match &self.bytes {
             Held::Shared(json) => json.as_bytes(),
+            Held::Slice(json) => json.as_str().as_bytes(),
             Held::Owned(json) => json.as_bytes(),
         }
     }
@@ -354,7 +363,7 @@ impl Plan {
     pub(crate) fn resolved(&self) -> bool {
         self.messages
             .iter()
-            .all(|item| matches!(item, Item::Bytes(_)))
+            .all(|item| matches!(item, Item::Bytes(_) | Item::Slice(_)))
     }
 
     fn literals(&self) -> (Literals<'_>, Literals<'_>) {
@@ -372,12 +381,21 @@ impl Plan {
         )
     }
 
+    pub(crate) fn literal_pieces(&self) -> impl Iterator<Item = (&str, Kind)> {
+        let (opening, closing) = self.literals();
+        opening
+            .into_iter()
+            .chain(closing)
+            .filter(|(piece, _)| !piece.is_empty())
+    }
+
     pub(crate) fn pieces(&self) -> impl Iterator<Item = (&str, Kind)> {
         let (opening, closing) = self.literals();
         let messages = self.messages.iter().enumerate().flat_map(|(at, item)| {
             let separator = (at > 0).then_some((SEPARATOR, Kind::Message));
             let json = match item {
                 Item::Bytes(json) => &**json,
+                Item::Slice(json) => json.as_str(),
                 Item::Planned(_) => "",
             };
             separator
@@ -480,7 +498,7 @@ impl Plan {
         }
         let mut records = batch.records.into_iter();
         for slot in slots.iter_mut().filter(|slot| slot.is_none()) {
-            *slot = records.next();
+            *slot = records.next().map(SlotBytes::Shared);
         }
         assert!(records.next().is_none(), "a batch fills every stored slot");
         Ok(Batch {
@@ -500,8 +518,9 @@ impl Plan {
         let mut bytes = 0_u64;
         for item in &self.messages[at..] {
             let resident = match item {
-                Item::Bytes(json) => Some(Arc::clone(json)),
-                Item::Planned(planned) => planned.resident(),
+                Item::Bytes(json) => Some(SlotBytes::Shared(Arc::clone(json))),
+                Item::Slice(json) => Some(SlotBytes::Slice(json.clone())),
+                Item::Planned(planned) => planned.resident().map(SlotBytes::Shared),
             };
             if let (None, Item::Planned(planned)) = (&resident, item) {
                 let original = u64::from(planned.original);
@@ -525,7 +544,7 @@ impl Plan {
 
 struct Batch {
     end: usize,
-    slots: Vec<Option<Arc<str>>>,
+    slots: Vec<Option<SlotBytes>>,
     hold: Option<Arc<Hold>>,
 }
 
@@ -659,9 +678,13 @@ impl Opening {
                 self.ready
                     .push_back(Bytes::from_static(SEPARATOR.as_bytes()));
             }
-            let chunk = match item {
-                Item::Bytes(_) => held(Held::Shared(json), None),
-                Item::Planned(planned) => planned.written(json, hold.clone())?,
+            let chunk = match (item, json) {
+                (Item::Bytes(_), SlotBytes::Shared(json)) => held(Held::Shared(json), None),
+                (Item::Slice(_), SlotBytes::Slice(json)) => held(Held::Slice(json), None),
+                (Item::Planned(planned), SlotBytes::Shared(json)) => {
+                    planned.written(json, hold.clone())?
+                }
+                _ => unreachable!("a batch slot matches its item variant"),
             };
             self.ready.push_back(chunk);
         }

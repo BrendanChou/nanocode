@@ -1,3 +1,4 @@
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use nanocode_agent_core::NanocodeError;
@@ -36,6 +37,7 @@ pub mod sim {
         RecoveredTurnsDropped,
         TitleValueStale,
         TurnsUnread,
+        PromptUnacked,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -164,10 +166,7 @@ fn close(record: &mut TurnRecord, state: TurnState, body: Box<RawValue>, seq: u6
 
 async fn put(facts: &GateFactLog, fact: StoredFact) -> Result<u64, StoreError> {
     facts
-        .append(
-            facts.last(),
-            Box::new(move |_unseen, sink| sink.append(fact)),
-        )
+        .append_at_tip(Box::new(move |_unseen, sink| sink.append(fact)))
         .await
 }
 
@@ -210,6 +209,7 @@ fn rebuilt(
                 metadata: Value::Inline(metadata),
                 hand,
                 first,
+                ..
             }) => {
                 if seen.iter().any(|held| held.request_id == turn) {
                     continue;
@@ -361,8 +361,17 @@ impl State {
                 metadata: Value::Inline(record.metadata.clone()),
                 hand: record.hand.clone(),
                 first: Some(record.first_seq),
+                session_id: None,
+                item_id: None,
             });
             put(&self.facts, fact).await?;
+            // Ensure the prompt Input is durable in the gate log before
+            // acknowledging the turn.  Without this, gates() returns false
+            // for Fact::Input so the prompt sits in the GateSession buffer;
+            // a crash before the next gate-triggering fact loses it.
+            if !sim::mutated(sim::Mutation::PromptUnacked) {
+                self.facts.ack().await.map_err(refused)?;
+            }
         }
         let seq = self.next();
         let record = &mut self.turns[index];
@@ -395,12 +404,14 @@ impl State {
         let body = result_body(&self.turns[index], state, fields)?;
         let seq = self.next();
         if self.turns[index].state == TurnState::Running {
+            let cost_usd = fields.get("cost_usd").and_then(|v| v.as_f64());
             let fact = Fact::Marker(Marker::Status {
                 turn: self.turns[index].request_id.clone(),
                 status: TurnStatus::Finished {
                     last: seq,
                     outcome,
                     result: body.clone(),
+                    cost_usd,
                 },
             });
             put(&self.facts, fact).await?;
@@ -653,6 +664,21 @@ struct ModelCallPayload<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<&'a str>,
     usage: ModelCallUsage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    time_to_first_event_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    time_to_first_output_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timing: Option<TimingPayload>,
+}
+
+#[derive(Serialize)]
+struct TimingPayload {
+    replayed: bool,
 }
 
 #[derive(Serialize)]
@@ -673,11 +699,27 @@ struct InputTokensDetails {
 struct InputAcceptedPayload<'a> {
     kind: &'static str,
     request_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    item_id: Option<&'a str>,
 }
 
 #[derive(Serialize)]
 struct RunStartedPayload<'a> {
     request_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    orchestration: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transport: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    websocket_url: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -686,18 +728,38 @@ struct ToolCallPayload<'a> {
     tool: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     arguments: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_call_id: Option<&'a str>,
 }
 
 #[derive(Serialize)]
 struct ToolResultPayload<'a> {
     call_id: &'a str,
     result: &'a RawValue,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    structured_result: Option<&'a RawValue>,
 }
 
 #[derive(Serialize)]
 struct RunCompletedPayload<'a> {
     request_id: &'a str,
     status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cost_usd: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct ContextNoticePayload<'a> {
+    role: &'a str,
+    text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    after_model_call_index: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -914,36 +976,67 @@ fn extract_text(response: &RawValue) -> Option<String> {
     None
 }
 
+fn extract_prompt_text(value: &RawValue) -> Option<String> {
+    let parsed: Result<Json, _> = serde_json::from_str(value.get());
+    let obj = match &parsed {
+        Ok(Json::Object(obj)) => obj,
+        _ => return None,
+    };
+    if let Some(Json::String(text)) = obj.get("prompt") {
+        return Some(text.clone());
+    }
+    if let Some(Json::Array(messages)) = obj.get("messages") {
+        if let Some(last) = messages.last() {
+            if let Some(Json::String(text)) = last.get("content") {
+                return Some(text.clone());
+            }
+        }
+    }
+    None
+}
+
 fn derive_events(seq: u64, fact: &StoredFact) -> Vec<Result<LoggedEvent, StoreError>> {
     let at = now();
     let base = seq.saturating_mul(SUB);
     match fact {
-        Fact::Input(Input {
+        Fact::Input(input @ Input {
             turn,
             kind: InputKind::Prompt,
-            first,
             ..
         }) => {
-            let event_seq = first.unwrap_or(seq);
-            let cursor0 = event_seq.saturating_mul(SUB);
+            let cursor0 = seq.saturating_mul(SUB);
             let cursor1 = cursor0.saturating_add(1);
             let mut events = Vec::with_capacity(2);
+            let input_text = match &input.value {
+                Value::Inline(v) => extract_prompt_text(v),
+                _ => None,
+            };
             let body = event_body(
                 "input.accepted",
                 &InputAcceptedPayload {
                     kind: "prompt",
                     request_id: turn,
+                    session_id: input.session_id.as_deref(),
+                    input: input_text.as_deref(),
+                    item_id: input.item_id.as_deref(),
                 },
             );
             events.push(body.map(|body| logged(cursor0, Some(turn), at, body)));
             let started_body = event_body(
                 "run.started",
-                &RunStartedPayload { request_id: turn },
+                &RunStartedPayload {
+                    request_id: turn,
+                    model: None,
+                    orchestration: None,
+                    transport: None,
+                    effort: None,
+                    websocket_url: None,
+                },
             );
             events.push(started_body.map(|body| logged(cursor1, Some(turn), at, body)));
             events
         }
-        Fact::ModelOut(ModelOut {
+        Fact::ModelOut(model_out @ ModelOut {
             turn, response, ..
         }) => {
             let response_json = match response {
@@ -953,11 +1046,21 @@ fn derive_events(seq: u64, fact: &StoredFact) -> Vec<Result<LoggedEvent, StoreEr
             let parsed = parse_usage(response_json);
             let mut events = Vec::new();
 
+            let timing = if model_out.replayed {
+                Some(TimingPayload { replayed: true })
+            } else {
+                None
+            };
             let payload = ModelCallPayload {
                 call_index: Some(seq),
                 model: parsed.model.as_deref(),
                 status: parsed.stop_reason.as_deref(),
                 usage: parsed.usage,
+                duration_ns: model_out.duration_ns,
+                attempt: model_out.attempt.as_deref(),
+                time_to_first_event_ns: model_out.time_to_first_event_ns,
+                time_to_first_output_ns: model_out.time_to_first_output_ns,
+                timing,
             };
             let body = event_body("model.call.completed", &payload);
             events.push(body.map(|body| logged(base, Some(turn), at, body)));
@@ -981,12 +1084,15 @@ fn derive_events(seq: u64, fact: &StoredFact) -> Vec<Result<LoggedEvent, StoreEr
             tool,
             target,
         }) => {
-            let input = match target {
-                IntentTarget::Nested { input, .. } => match input {
-                    Value::Inline(v) => Some(v.as_ref()),
-                    _ => None,
-                },
-                IntentTarget::ToolUse(_) => None,
+            let (input, parent_call_id) = match target {
+                IntentTarget::Nested { parent, input } => {
+                    let v = match input {
+                        Value::Inline(v) => Some(v.as_ref()),
+                        _ => None,
+                    };
+                    (v, Some(parent.as_str()))
+                }
+                IntentTarget::ToolUse(_) => (None, None),
             };
             let body = event_body(
                 "tool.call",
@@ -994,11 +1100,14 @@ fn derive_events(seq: u64, fact: &StoredFact) -> Vec<Result<LoggedEvent, StoreEr
                     call_id,
                     tool,
                     arguments: input,
+                    parent_call_id,
                 },
             );
             vec![body.map(|body| logged(base, turn.as_deref(), at, body))]
         }
-        Fact::EffectResult(FactEffectResult { call_id, output }) => {
+        Fact::EffectResult(FactEffectResult {
+            call_id, output, duration_ns, status, tool, structured_result,
+        }) => {
             let output_value = match output {
                 Value::Inline(v) => v,
                 _ => return Vec::new(),
@@ -1008,28 +1117,65 @@ fn derive_events(seq: u64, fact: &StoredFact) -> Vec<Result<LoggedEvent, StoreEr
                 &ToolResultPayload {
                     call_id,
                     result: output_value,
+                    duration_ns: *duration_ns,
+                    status: status.as_deref(),
+                    tool: tool.as_deref(),
+                    structured_result: structured_result.as_deref(),
                 },
             );
             vec![body.map(|body| logged(base, None, at, body))]
         }
         Fact::Marker(Marker::Status {
             turn,
-            status: TurnStatus::Finished { last, outcome, .. },
+            status: TurnStatus::Finished { last, outcome, cost_usd, .. },
         }) => {
             let status_str = match outcome {
                 FactOutcome::Completed => "completed",
                 FactOutcome::Failed => "failed",
                 FactOutcome::Cancelled => "cancelled",
             };
-            let event_cursor = last.saturating_mul(SUB);
+            let event_type = match outcome {
+                FactOutcome::Failed => "run.failed",
+                _ => "run.completed",
+            };
+            let event_cursor = last.saturating_mul(SUB).saturating_add(SUB - 1);
             let body = event_body(
-                "run.completed",
+                event_type,
                 &RunCompletedPayload {
                     request_id: turn,
                     status: status_str,
+                    cost_usd: *cost_usd,
                 },
             );
             vec![body.map(|body| logged(event_cursor, Some(turn), at, body))]
+        }
+        Fact::Marker(Marker::ContextNotice {
+            turn, role, text, after_model_call_index,
+        }) => {
+            let body = event_body(
+                "context.notice",
+                &ContextNoticePayload {
+                    role, text,
+                    after_model_call_index: *after_model_call_index,
+                },
+            );
+            vec![body.map(|body| logged(base, Some(turn), at, body))]
+        }
+        Fact::Marker(Marker::RunConfig {
+            turn, model, orchestration, transport, effort, websocket_url,
+        }) => {
+            let body = event_body(
+                "run.started",
+                &RunStartedPayload {
+                    request_id: turn,
+                    model: model.as_deref(),
+                    orchestration: orchestration.as_deref(),
+                    transport: transport.as_deref(),
+                    effort: effort.as_deref(),
+                    websocket_url: websocket_url.as_deref(),
+                },
+            );
+            vec![body.map(|body| logged(base, Some(turn), at, body))]
         }
         _ => Vec::new(),
     }
@@ -1077,52 +1223,68 @@ impl GateLog {
         max_bytes: Option<usize>,
     ) -> Result<LogPage, StoreError> {
         let wanted = request_id.map(str::to_owned);
-        self.facts
-            .visit_sequenced(move |iter| {
-                let mut events = Vec::new();
-                let mut bytes = 0usize;
-                let mut has_more = false;
-                for (seq, fact) in iter {
-                    let derived = derive_events(seq, fact);
-                    if derived.is_empty() {
+        let through = (after.saturating_add(1) / SUB).saturating_sub(1);
+        let paging = self
+            .facts
+            .visit_from(through, Paging::default(), move |page, seq, fact| {
+                if let Some(wanted) = &wanted
+                    && turn_of(fact) != Some(wanted.as_str())
+                {
+                    return ControlFlow::Continue(());
+                }
+                for result in derive_events(seq, fact) {
+                    let Ok(event) = result else {
+                        continue;
+                    };
+                    if event.seq <= after {
                         continue;
                     }
-                    for result in derived {
-                        let event = match result {
-                            Ok(event) => event,
-                            Err(_) => continue,
-                        };
-                        if event.seq <= after {
-                            continue;
-                        }
-                        if let Some(ref wanted) = wanted {
-                            if event.request_id.as_deref() != Some(wanted.as_str()) {
-                                continue;
-                            }
-                        }
-                        let size = event.event.get().len();
-                        if events.len() == limit
-                            || max_bytes
-                                .is_some_and(|max| !events.is_empty() && bytes + size > max)
-                        {
-                            has_more = true;
-                            break;
-                        }
-                        bytes += size;
-                        events.push(event);
+                    if let Some(wanted) = &wanted
+                        && event.request_id.as_deref() != Some(wanted.as_str())
+                    {
+                        continue;
                     }
-                    if has_more {
-                        break;
+                    let size = event.event.get().len();
+                    if page.events.len() == limit
+                        || max_bytes
+                            .is_some_and(|max| !page.events.is_empty() && page.bytes + size > max)
+                    {
+                        page.has_more = true;
+                        return ControlFlow::Break(());
                     }
+                    page.bytes += size;
+                    page.events.push(event);
                 }
-                let next_cursor = events.last().map_or(after, |e| e.seq);
-                LogPage {
-                    events,
-                    next_cursor,
-                    has_more,
-                }
+                ControlFlow::Continue(())
             })
-            .await
+            .await?;
+        let next_cursor = paging.events.last().map_or(after, |event| event.seq);
+        Ok(LogPage {
+            events: paging.events,
+            next_cursor,
+            has_more: paging.has_more,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Paging {
+    events: Vec<LoggedEvent>,
+    bytes: usize,
+    has_more: bool,
+}
+
+fn turn_of(fact: &StoredFact) -> Option<&str> {
+    match fact {
+        Fact::Input(Input { turn, .. })
+        | Fact::ModelOut(ModelOut { turn, .. })
+        | Fact::Marker(
+            Marker::Status { turn, .. }
+            | Marker::ContextNotice { turn, .. }
+            | Marker::RunConfig { turn, .. },
+        ) => Some(turn),
+        Fact::Intent(FactIntent { turn, .. }) => turn.as_deref(),
+        Fact::EffectResult(_) | Fact::Decision(_) | Fact::Base(_) | Fact::Marker(_) => None,
     }
 }
 
@@ -1265,7 +1427,9 @@ async fn admitted(
     match log.submit(&submission).await.map_err(turn_error)? {
         Submitted::Accepted { .. } => {}
         Submitted::Existing(record) if record.state.is_terminal() => {
-            return Ok(TurnAdmission::Finished);
+            return Ok(TurnAdmission::Finished {
+                report: record.report().map_err(turn_error)?,
+            });
         }
         Submitted::Existing(_) => {}
         Submitted::Conflict(_) => {
@@ -1333,7 +1497,16 @@ impl DurableTurns for GateTurns {
         let log = Arc::clone(&self.log);
         Box::pin(async move {
             let (state, fields) = match ending {
-                TurnEnding::Completed => (TurnState::Completed, Map::new()),
+                TurnEnding::Completed { final_message, usage } => {
+                    let mut fields = Map::new();
+                    fields.insert("final_message".to_owned(), Json::String(final_message));
+                    if let Some(usage) = usage {
+                        if let Ok(v) = serde_json::to_value(&usage) {
+                            fields.insert("usage".to_owned(), v);
+                        }
+                    }
+                    (TurnState::Completed, fields)
+                }
                 TurnEnding::Cancelled => (
                     TurnState::Cancelled,
                     Map::from_iter([("cancelled".to_owned(), Json::Bool(true))]),

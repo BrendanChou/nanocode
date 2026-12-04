@@ -5,7 +5,9 @@
 #include <ctype.h>
 #include <time.h>
 
+#if !defined(__clang_major__) || __clang_major__ < 19
 __asm__(".globl __cpp_exception\n.tagtype __cpp_exception i32\n__cpp_exception:\n");
+#endif
 
 void *__dso_handle = &__dso_handle;
 

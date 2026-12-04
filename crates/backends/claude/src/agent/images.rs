@@ -9,7 +9,7 @@ use nanocode_durability::{BlobUrl, agent_store_error, base64_data_url};
 use nanocode_tool_host::image::{ImageHistory, ImageWindow};
 use serde_json::{Value, json};
 
-use super::history::HistoryMessage;
+use super::history::{History, HistoryMessage};
 
 pub(super) async fn prepare_tool_images(
     content: &mut ToolResultContent,
@@ -213,58 +213,54 @@ const DOCUMENT_OMITTED: &str = "[document omitted after the provider returned an
 
 pub(super) fn evict_images_cached(
     window: ImageWindow,
-    mut messages: Vec<HistoryMessage>,
+    mut messages: History,
     cache: Option<&crate::WireCache>,
-) -> (Vec<HistoryMessage>, [Option<usize>; 2], usize) {
+) -> (History, [Option<usize>; 2], usize) {
     let mut counted = cache
         .and_then(crate::WireCache::images_cache)
         .unwrap_or_default();
-    let known = counted.known(&messages);
+    let known = counted.known_stamped(&messages, Some(messages.wire_stamp()));
     counted.truncate(known);
     for message in &messages[known..] {
         counted.push(message.wire_id(), message.image_count(image_total));
     }
-    debug_assert_eq!(
-        counted.counts(),
+    debug_assert!(
         messages
             .iter()
-            .map(|message| message.image_count(image_total))
-            .collect::<Vec<_>>(),
+            .enumerate()
+            .all(|(index, message)| counted.count_at(index) == message.image_count(image_total)),
         "image cache diverged"
     );
-    let counts = counted.counts();
-    assert_eq!(counts.len(), messages.len());
     let total = counted.total();
-    let evicted = window.evicted(total);
-    let earlier = window.evicted(
-        total
-            - counts
-                .iter()
-                .rev()
-                .find(|count| **count > 0)
-                .copied()
-                .unwrap_or_default(),
-    );
-    let holder = |skipped: usize| {
-        let mut seen = 0;
-        counts.iter().position(|count| {
-            seen += count;
-            seen > skipped
-        })
-    };
-    let kept = [
-        (earlier < evicted).then(|| holder(earlier)).flatten(),
-        holder(evicted),
-    ];
-    let mut ordinal = 0;
-    for message in &mut messages {
-        if ordinal >= evicted {
-            break;
+    if total == 0 {
+        counted.set_stamp(Some(messages.wire_stamp()));
+        if let Some(cache) = cache {
+            cache.keep_images(counted);
         }
-        rewrite(message, |source| {
-            ordinal += 1;
-            (ordinal <= evicted).then(|| Rewrite::Omit(window.omitted(&reference(source))))
-        });
+        return (messages, [None, None], 0);
+    }
+    let evicted = window.evicted(total);
+    let earlier = window.evicted(total - counted.last_non_zero());
+    let kept = [
+        (earlier < evicted)
+            .then(|| counted.holder(earlier))
+            .flatten(),
+        counted.holder(evicted),
+    ];
+    if evicted > 0 {
+        let mut ordinal = 0;
+        for message in &mut *messages {
+            if ordinal >= evicted {
+                break;
+            }
+            rewrite(message, |source| {
+                ordinal += 1;
+                (ordinal <= evicted).then(|| Rewrite::Omit(window.omitted(&reference(source))))
+            });
+        }
+        counted.set_stamp(None);
+    } else {
+        counted.set_stamp(Some(messages.wire_stamp()));
     }
 
     if let Some(cache) = cache {

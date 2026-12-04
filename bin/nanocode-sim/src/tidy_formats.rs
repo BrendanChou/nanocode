@@ -236,6 +236,13 @@ fn readers(root: &Path, text: &mut String) -> std::io::Result<()> {
             state(release)
         ));
     }
+    for (format, release) in nanocode_store_block::releases() {
+        text.push_str(&format!(
+            "{} {format} {}\n",
+            nanocode_store_block::FAMILY,
+            state(release)
+        ));
+    }
     for format in &DECLARED {
         for (value, release) in format.released {
             text.push_str(&format!(
@@ -268,6 +275,12 @@ fn defaults(root: &Path, text: &mut String) -> std::io::Result<()> {
         "{DEFAULT} {} {}\n",
         nanocode::claude::formats::FAMILY,
         nanocode::claude::formats::writable()
+    ));
+    text.push_str(&format!(
+        "{DEFAULT} {} {}\n",
+        nanocode_gatelog::formats::SNAPSHOT_FAMILY,
+        nanocode_gatelog::formats::snapshot_default()
+            .map_or_else(|| UNWRITTEN.to_owned(), |format| format.to_string())
     ));
     for format in &DECLARED {
         text.push_str(&format!(
@@ -407,7 +420,7 @@ pub fn gate(lines: &str, gate: Gate) -> Vec<String> {
             !layout || value == WRITTEN || value == UNWRITTEN,
             "a layout is written or not"
         );
-        if layout && value == UNWRITTEN {
+        if value == UNWRITTEN {
             continue;
         }
         match (reader(lines, family, value), gate) {

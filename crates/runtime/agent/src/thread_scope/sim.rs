@@ -21,7 +21,6 @@ pub enum Mutation {
     LostUnretried,
     KeepAllEvents,
     ReservationSkipped,
-    ReimportAdvances,
     StoreSkipsFence,
     JournalLoadsFinished,
     KeepFinishedTurns,
@@ -60,7 +59,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 40] = [
         Self::PartDropped,
         Self::AdoptionSkipsRetired,
         Self::AdoptionSkipsBlobs,
@@ -76,7 +75,6 @@ impl Mutation {
         Self::LostUnretried,
         Self::KeepAllEvents,
         Self::ReservationSkipped,
-        Self::ReimportAdvances,
         Self::StoreSkipsFence,
         Self::JournalLoadsFinished,
         Self::KeepFinishedTurns,
@@ -123,7 +121,6 @@ impl Mutation {
             Self::LostUnretried => "lost_unretried",
             Self::KeepAllEvents => "keep_all_events",
             Self::ReservationSkipped => "reservation_skipped",
-            Self::ReimportAdvances => "reimport_advances",
             Self::StoreSkipsFence => "store_skips_fence",
             Self::JournalLoadsFinished => "journal_loads_finished",
             Self::KeepFinishedTurns => "keep_finished_turns",

@@ -13,15 +13,16 @@ description = "Embed djs in a Rust host: compiled snapshots, typed host function
 doctest = false
 
 [features]
-default = ["unicode"]
+default = ["unicode", "raw-base"]
 # djs-core's Unicode tables (`\p{..}` in regular expressions, `String.prototype.normalize`):
 # about 60 KB of native code.
 unicode = ["djs-core/unicode", "djs-prelude/unicode"]
+raw-base = ["djs-prelude/raw"]
 
 [dependencies]
 # `full`: every builtin; `embed`: the additions for Rust hosts (D3180).
 djs-core = { path = "../djs-core", default-features = false, features = ["full", "embed"] }
-djs-prelude = { path = "../djs-prelude", default-features = false, features = ["raw", "full", "embed"] }
+djs-prelude = { path = "../djs-prelude", default-features = false, features = ["full", "embed"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 djs-core = { path = "../djs-core", default-features = false, features = ["full", "embed", "intl"] }

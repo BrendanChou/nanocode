@@ -30,11 +30,11 @@ use crate::{
 
 mod adopt;
 mod binding;
+mod export;
 mod facts;
 mod finished;
 pub mod history;
 mod holds;
-mod import;
 mod journals;
 mod parts;
 mod path;
@@ -569,6 +569,8 @@ fn admit(
         metadata: submission.metadata.clone(),
         hand: submission.hand.clone(),
         first: Some(first),
+        session_id: None,
+        item_id: None,
     });
     let records = vec![
         fact_at(state.next_fact(), &input, None),
@@ -639,6 +641,7 @@ fn close(
                 last,
                 outcome: fact_outcome(ended),
                 result: body.clone(),
+                cost_usd: None,
             },
         ),
     ];

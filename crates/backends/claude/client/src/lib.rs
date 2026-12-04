@@ -49,7 +49,7 @@ pub use thread::{
     CreateReason, MESSAGE_THREADS_BETA, MessageThread, THREAD_IDLE_EXPIRY, ThreadErrorCode,
     ThreadMode, ThreadParam, ThreadRecovery, ThreadTurn,
 };
-pub use wire_cache::WireCache;
+pub use wire_cache::{WireCache, WireStamp};
 pub use wire_plan::{Hold, PlannedMessage, RecordBatch, RecordSource, Splice, spliced};
 
 pub const ANTHROPIC_MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
@@ -297,10 +297,14 @@ pub enum Role {
 /// Tool input JSON kept as raw bytes: serializes without a parsed-tree peak.
 /// Wire-identical to serde_json::Value for JSON objects. A restored input shares the bytes of the
 /// record it was read from rather than holding a copy.
+const RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
+
+#[derive(Clone)]
 pub struct RawInput(Repr);
 
+#[derive(Clone)]
 enum Repr {
-    Owned(Box<RawValue>),
+    Owned(Arc<Box<RawValue>>),
     Shared(nanocode_sync::SharedStr),
 }
 
@@ -335,13 +339,13 @@ impl RawInput {
         let mut bytes = Vec::with_capacity(counted.0);
         serde_json::to_writer(&mut bytes, v).expect("a Value serializes to JSON");
         let text = String::from_utf8(bytes).expect("JSON is UTF-8");
-        Self(Repr::Owned(
+        Self(Repr::Owned(Arc::new(
             RawValue::from_string(text).expect("a Value serializes to JSON"),
-        ))
+        )))
     }
 
     pub fn from_string(s: String) -> Result<Self, serde_json::Error> {
-        RawValue::from_string(s).map(|raw| Self(Repr::Owned(raw)))
+        RawValue::from_string(s).map(|raw| Self(Repr::Owned(Arc::new(raw))))
     }
 
     /// The input as bytes that another owner, such as a response record, already holds.
@@ -351,9 +355,9 @@ impl RawInput {
     }
 
     pub fn empty_object() -> Self {
-        Self(Repr::Owned(
+        Self(Repr::Owned(Arc::new(
             RawValue::from_string("{}".to_owned()).expect("valid JSON"),
-        ))
+        )))
     }
 
     pub fn is_object(&self) -> bool {
@@ -364,17 +368,6 @@ impl RawInput {
 impl std::fmt::Debug for RawInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("RawInput").field(&self.get()).finish()
-    }
-}
-
-impl Clone for RawInput {
-    fn clone(&self) -> Self {
-        match &self.0 {
-            Repr::Owned(raw) => Self(Repr::Owned(
-                RawValue::from_string(raw.get().to_owned()).expect("a RawInput holds valid JSON"),
-            )),
-            Repr::Shared(shared) => Self(Repr::Shared(shared.clone())),
-        }
     }
 }
 
@@ -398,20 +391,97 @@ impl std::fmt::Display for RawInput {
 
 impl Serialize for RawInput {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match &self.0 {
-            Repr::Owned(raw) => raw.serialize(serializer),
-            Repr::Shared(shared) => {
-                let raw: &RawValue =
-                    serde_json::from_str(shared.as_str()).map_err(serde::ser::Error::custom)?;
-                raw.serialize(serializer)
-            }
-        }
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct(RAW_VALUE_TOKEN, 1)?;
+        state.serialize_field(RAW_VALUE_TOKEN, self.get())?;
+        state.end()
     }
 }
 
 impl<'de> Deserialize<'de> for RawInput {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Value::deserialize(deserializer).map(|v| Self::from_value(&v))
+        struct RawInputVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for RawInputVisitor {
+            type Value = RawInput;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any valid JSON value")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(RawInput::from_value(&Value::Bool(value)))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(RawInput::from_value(&Value::Number(value.into())))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(RawInput::from_value(&Value::Number(value.into())))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                Ok(RawInput::from_value(
+                    &serde_json::Number::from_f64(value).map_or(Value::Null, Value::Number),
+                ))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(RawInput::from_value(&Value::String(value.to_owned())))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(RawInput::from_value(&Value::String(value)))
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawInput::from_value(&Value::Null))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawInput::from_value(&Value::Null))
+            }
+
+            fn visit_newtype_struct<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                Value::deserialize(deserializer).map(|v| RawInput::from_value(&v))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element::<Value>()? {
+                    items.push(item);
+                }
+                Ok(RawInput::from_value(&Value::Array(items)))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let Some(first_key) = map.next_key::<String>()? else {
+                    return Ok(RawInput::empty_object());
+                };
+                if first_key == RAW_VALUE_TOKEN {
+                    let raw: String = map.next_value()?;
+                    return RawInput::from_string(raw).map_err(serde::de::Error::custom);
+                }
+                let mut object = serde_json::Map::new();
+                object.insert(first_key, map.next_value::<Value>()?);
+                while let Some((key, value)) = map.next_entry::<String, Value>()? {
+                    object.insert(key, value);
+                }
+                Ok(RawInput::from_value(&Value::Object(object)))
+            }
+        }
+
+        deserializer.deserialize_newtype_struct(RAW_VALUE_TOKEN, RawInputVisitor)
     }
 }
 
@@ -423,7 +493,7 @@ impl From<Value> for RawInput {
 
 impl From<Box<RawValue>> for RawInput {
     fn from(raw: Box<RawValue>) -> Self {
-        Self(Repr::Owned(raw))
+        Self(Repr::Owned(Arc::new(raw)))
     }
 }
 
@@ -1069,24 +1139,63 @@ const CACHE_BREAKPOINTS: usize = 4;
 const INELIGIBLE_CACHE_TARGET: &str = "cache_control cannot target thinking or empty text blocks";
 const INVALID_CACHE_CONTROL: &str = "invalid cache_control type or TTL";
 
+const CACHE_SHORT_TTL: u8 = 1 << 0;
+const CACHE_LONG_TTL: u8 = 1 << 1;
+const CACHE_LONG_AFTER_SHORT: u8 = 1 << 2;
+const CACHE_LAST_SHIFT: u8 = 3;
+const CACHE_LAST_MASK: u8 = 0b11 << CACHE_LAST_SHIFT;
+const CACHE_LAST_NONE: u8 = 0 << CACHE_LAST_SHIFT;
+const CACHE_LAST_UNMARKED: u8 = 1 << CACHE_LAST_SHIFT;
+const CACHE_LAST_FIVE_MIN: u8 = 2 << CACHE_LAST_SHIFT;
+const CACHE_LAST_ONE_HOUR: u8 = 3 << CACHE_LAST_SHIFT;
+const CACHE_INVALID_SHIFT: u8 = 5;
+const CACHE_INVALID_MASK: u8 = 0b11 << CACHE_INVALID_SHIFT;
+const CACHE_INVALID_NONE: u8 = 0 << CACHE_INVALID_SHIFT;
+const CACHE_INVALID_INELIGIBLE: u8 = 1 << CACHE_INVALID_SHIFT;
+const CACHE_INVALID_CONTROL: u8 = 2 << CACHE_INVALID_SHIFT;
+const CACHE_TOOL_CHANGES: u8 = 1 << 7;
+
 #[derive(Clone, Copy, Default)]
 struct CacheLayout {
-    breakpoints: usize,
-    short_ttl: bool,
-    long_ttl: bool,
-    long_after_short: bool,
-    last_eligible: Option<Option<CacheTtl>>,
-    invalid: Option<&'static str>,
+    breakpoints: u16,
+    bits: u8,
 }
 
 impl CacheLayout {
-    const fn push(&mut self, ttl: CacheTtl) {
-        self.breakpoints += 1;
+    const fn encode_last(ttl: Option<CacheTtl>) -> u8 {
         match ttl {
-            CacheTtl::FiveMinutes => self.short_ttl = true,
+            None => CACHE_LAST_UNMARKED,
+            Some(CacheTtl::FiveMinutes) => CACHE_LAST_FIVE_MIN,
+            Some(CacheTtl::OneHour) => CACHE_LAST_ONE_HOUR,
+        }
+    }
+
+    const fn last_eligible(self) -> Option<Option<CacheTtl>> {
+        match self.bits & CACHE_LAST_MASK {
+            CACHE_LAST_UNMARKED => Some(None),
+            CACHE_LAST_FIVE_MIN => Some(Some(CacheTtl::FiveMinutes)),
+            CACHE_LAST_ONE_HOUR => Some(Some(CacheTtl::OneHour)),
+            _ => None,
+        }
+    }
+
+    const fn invalid_message(self) -> Option<&'static str> {
+        match self.bits & CACHE_INVALID_MASK {
+            CACHE_INVALID_INELIGIBLE => Some(INELIGIBLE_CACHE_TARGET),
+            CACHE_INVALID_CONTROL => Some(INVALID_CACHE_CONTROL),
+            _ => None,
+        }
+    }
+
+    const fn push(&mut self, ttl: CacheTtl) {
+        self.breakpoints = self.breakpoints.saturating_add(1);
+        match ttl {
+            CacheTtl::FiveMinutes => self.bits |= CACHE_SHORT_TTL,
             CacheTtl::OneHour => {
-                self.long_after_short |= self.short_ttl;
-                self.long_ttl = true;
+                if self.bits & CACHE_SHORT_TTL != 0 {
+                    self.bits |= CACHE_LONG_AFTER_SHORT;
+                }
+                self.bits |= CACHE_LONG_TTL;
             }
         }
     }
@@ -1095,23 +1204,23 @@ impl CacheLayout {
         if let Some(ttl) = ttl {
             self.push(ttl);
         }
-        self.last_eligible = Some(ttl);
+        self.bits = (self.bits & !CACHE_LAST_MASK) | Self::encode_last(ttl);
     }
 
     fn block(&mut self, control: Option<&Value>, eligible: bool) {
-        if self.invalid.is_some() {
+        if self.bits & CACHE_INVALID_MASK != CACHE_INVALID_NONE {
             return;
         }
         let ttl = match control {
             None => None,
             Some(_) if !eligible => {
-                self.invalid = Some(INELIGIBLE_CACHE_TARGET);
+                self.bits = (self.bits & !CACHE_INVALID_MASK) | CACHE_INVALID_INELIGIBLE;
                 return;
             }
             Some(value) => match CacheControl::deserialize(value) {
                 Ok(control) => Some(control.effective_ttl()),
                 Err(_) => {
-                    self.invalid = Some(INVALID_CACHE_CONTROL);
+                    self.bits = (self.bits & !CACHE_INVALID_MASK) | CACHE_INVALID_CONTROL;
                     return;
                 }
             },
@@ -1120,7 +1229,7 @@ impl CacheLayout {
             self.push(ttl);
         }
         if eligible {
-            self.last_eligible = Some(ttl);
+            self.bits = (self.bits & !CACHE_LAST_MASK) | Self::encode_last(ttl);
         }
     }
 
@@ -1134,29 +1243,31 @@ impl CacheLayout {
     }
 
     const fn then(self, next: Self) -> Self {
-        if self.invalid.is_some() {
+        if self.bits & CACHE_INVALID_MASK != CACHE_INVALID_NONE {
             return self;
         }
+        let mut bits =
+            (self.bits | next.bits) & (CACHE_SHORT_TTL | CACHE_LONG_TTL | CACHE_LONG_AFTER_SHORT);
+        if (self.bits & CACHE_SHORT_TTL != 0) && (next.bits & CACHE_LONG_TTL != 0) {
+            bits |= CACHE_LONG_AFTER_SHORT;
+        }
+        let last = if next.bits & CACHE_LAST_MASK != CACHE_LAST_NONE {
+            next.bits & CACHE_LAST_MASK
+        } else {
+            self.bits & CACHE_LAST_MASK
+        };
+        bits |= last | (next.bits & CACHE_INVALID_MASK);
         Self {
-            breakpoints: self.breakpoints + next.breakpoints,
-            short_ttl: self.short_ttl || next.short_ttl,
-            long_ttl: self.long_ttl || next.long_ttl,
-            long_after_short: self.long_after_short
-                || next.long_after_short
-                || (self.short_ttl && next.long_ttl),
-            last_eligible: match next.last_eligible {
-                Some(last) => Some(last),
-                None => self.last_eligible,
-            },
-            invalid: next.invalid,
+            breakpoints: self.breakpoints.saturating_add(next.breakpoints),
+            bits,
         }
     }
 
     fn validate(mut self, automatic: Option<&CacheControl>) -> Result<usize, ClaudeError> {
-        if let Some(invalid) = self.invalid {
+        if let Some(invalid) = self.invalid_message() {
             return Err(ClaudeError::Protocol(invalid.into()));
         }
-        if let (Some(automatic), Some(last)) = (automatic, self.last_eligible) {
+        if let (Some(automatic), Some(last)) = (automatic, self.last_eligible()) {
             let ttl = automatic.effective_ttl();
             if let Some(explicit) = last {
                 if explicit != ttl {
@@ -1168,17 +1279,17 @@ impl CacheLayout {
                 self.push(ttl);
             }
         }
-        if self.breakpoints > CACHE_BREAKPOINTS {
+        if usize::from(self.breakpoints) > CACHE_BREAKPOINTS {
             return Err(ClaudeError::Protocol(
                 "at most four cache breakpoints are allowed".into(),
             ));
         }
-        if self.long_after_short {
+        if self.bits & CACHE_LONG_AFTER_SHORT != 0 {
             return Err(ClaudeError::Protocol(
                 "1h cache breakpoints must precede 5m cache breakpoints".into(),
             ));
         }
-        Ok(self.breakpoints)
+        Ok(usize::from(self.breakpoints))
     }
 }
 
@@ -1188,46 +1299,79 @@ pub const LAYOUT_BYTES: usize = 6;
 #[derive(Clone, Copy, Default)]
 pub struct MessageLayout {
     cache: CacheLayout,
-    tool_changes: bool,
 }
 
 impl MessageLayout {
-    pub(crate) fn message(message: &Message) -> Self {
+    #[must_use]
+    pub const fn plain_eligible() -> Self {
         Self {
-            cache: CacheLayout::message(message),
-            tool_changes: message.role == Role::System
-                && message.content.iter().any(|block| {
-                    matches!(
-                        block,
-                        ContentBlock::ToolAddition { .. } | ContentBlock::ToolRemoval { .. }
-                    )
-                }),
+            cache: CacheLayout {
+                breakpoints: 0,
+                bits: CACHE_LAST_UNMARKED,
+            },
         }
     }
 
-    pub(crate) const fn then(self, next: Self) -> Self {
-        Self {
-            cache: self.cache.then(next.cache),
-            tool_changes: self.tool_changes || next.tool_changes,
+    const fn tool_changes(self) -> bool {
+        self.cache.bits & CACHE_TOOL_CHANGES != 0
+    }
+
+    #[must_use]
+    pub fn from_json(role: Role, json: &str) -> Option<Self> {
+        let prefix_ok = match role {
+            Role::User => json.starts_with("{\"role\":\"user\",\"content\":[{"),
+            Role::Assistant => json.starts_with("{\"role\":\"assistant\",\"content\":[{"),
+            Role::System => false,
+        };
+        if prefix_ok
+            && !json.contains("\"cache_control\"")
+            && !json.contains("\"thinking\"")
+            && !json.contains("\"redacted_thinking\"")
+            && !json.contains("\"text\":\"\"")
+            && !json.contains("\"text\": ")
+        {
+            return Some(Self::plain_eligible());
         }
+        None
+    }
+
+    pub(crate) fn message(message: &Message) -> Self {
+        let mut cache = CacheLayout::message(message);
+        if message.role == Role::System
+            && message.content.iter().any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::ToolAddition { .. } | ContentBlock::ToolRemoval { .. }
+                )
+            })
+        {
+            cache.bits |= CACHE_TOOL_CHANGES;
+        }
+        Self { cache }
+    }
+
+    pub(crate) const fn then(self, next: Self) -> Self {
+        let mut cache = self.cache.then(next.cache);
+        cache.bits |= (self.cache.bits | next.cache.bits) & CACHE_TOOL_CHANGES;
+        Self { cache }
     }
 
     #[must_use]
     pub fn packed(&self) -> Option<[u8; LAYOUT_BYTES]> {
-        if self.cache.invalid.is_some() {
+        if self.cache.invalid_message().is_some() {
             return None;
         }
         let breakpoints = u32::try_from(self.cache.breakpoints).ok()?;
-        let last = match self.cache.last_eligible {
+        let last = match self.cache.last_eligible() {
             None => 0,
             Some(None) => 1,
             Some(Some(CacheTtl::FiveMinutes)) => 2,
             Some(Some(CacheTtl::OneHour)) => 3,
         };
-        let flags = u8::from(self.cache.short_ttl)
-            | u8::from(self.cache.long_ttl) << 1
-            | u8::from(self.cache.long_after_short) << 2
-            | u8::from(self.tool_changes) << 3;
+        let flags = u8::from(self.cache.bits & CACHE_SHORT_TTL != 0)
+            | u8::from(self.cache.bits & CACHE_LONG_TTL != 0) << 1
+            | u8::from(self.cache.bits & CACHE_LONG_AFTER_SHORT != 0) << 2
+            | u8::from(self.tool_changes()) << 3;
         let mut packed = [0; LAYOUT_BYTES];
         packed[..4].copy_from_slice(&breakpoints.to_le_bytes());
         packed[4] = last;
@@ -1238,28 +1382,32 @@ impl MessageLayout {
     #[must_use]
     pub fn unpacked(packed: [u8; LAYOUT_BYTES]) -> Option<Self> {
         let [b0, b1, b2, b3, last, flags] = packed;
-        let last_eligible = match last {
-            0 => None,
-            1 => Some(None),
-            2 => Some(Some(CacheTtl::FiveMinutes)),
-            3 => Some(Some(CacheTtl::OneHour)),
+        let last_bits = match last {
+            0 => CACHE_LAST_NONE,
+            1 => CACHE_LAST_UNMARKED,
+            2 => CACHE_LAST_FIVE_MIN,
+            3 => CACHE_LAST_ONE_HOUR,
             _ => return None,
         };
         if flags >> 4 != 0 {
             return None;
         }
-        let cache = CacheLayout {
-            breakpoints: usize::try_from(u32::from_le_bytes([b0, b1, b2, b3])).ok()?,
-            short_ttl: flags & 1 != 0,
-            long_ttl: flags & 2 != 0,
-            long_after_short: flags & 4 != 0,
-            last_eligible,
-            invalid: None,
-        };
-        Some(Self {
-            cache,
-            tool_changes: flags & 8 != 0,
-        })
+        let breakpoints = u16::try_from(u32::from_le_bytes([b0, b1, b2, b3])).ok()?;
+        let mut bits = last_bits;
+        if flags & 1 != 0 {
+            bits |= CACHE_SHORT_TTL;
+        }
+        if flags & 2 != 0 {
+            bits |= CACHE_LONG_TTL;
+        }
+        if flags & 4 != 0 {
+            bits |= CACHE_LONG_AFTER_SHORT;
+        }
+        if flags & 8 != 0 {
+            bits |= CACHE_TOOL_CHANGES;
+        }
+        let cache = CacheLayout { breakpoints, bits };
+        Some(Self { cache })
     }
 
     #[must_use]
@@ -1274,6 +1422,7 @@ impl MessageLayout {
 pub enum Encoded<'a> {
     Borrowed(&'a str),
     Shared(Arc<str>),
+    Slice(nanocode_sync::SharedStr),
     Owned(String),
 }
 
@@ -1284,6 +1433,7 @@ impl std::ops::Deref for Encoded<'_> {
         match self {
             Self::Borrowed(json) => json,
             Self::Shared(json) => json,
+            Self::Slice(json) => json.as_str(),
             Self::Owned(json) => json,
         }
     }
@@ -1343,6 +1493,12 @@ pub trait WireMessage {
             .iter()
             .any(|block| matches!(block, ContentBlock::Compaction { .. }))
     }
+
+    fn shared_wire(&self) -> Option<nanocode_sync::SharedStr> {
+        None
+    }
+
+    fn adopt_wire(&self, _slice: nanocode_sync::SharedStr) {}
 }
 
 #[doc(hidden)]
@@ -1350,6 +1506,7 @@ pub trait WireMessage {
 pub struct MessageDigests {
     sent: nanocode_digest::Hash,
     read: nanocode_digest::Hash,
+    check: u64,
 }
 
 impl MessageDigests {
@@ -1379,7 +1536,11 @@ impl MessageDigests {
         } else {
             sent
         };
-        Self { sent, read }
+        Self {
+            sent,
+            read,
+            check: message_check(json),
+        }
     }
 }
 
@@ -2361,14 +2522,26 @@ impl WireProfile<'_> {
         streaming: bool,
         cache: Option<&WireCache>,
     ) -> Result<PreparedWire, ClaudeError> {
+        self.prepare_cached_wire_stamped(head, messages, streaming, cache, None)
+    }
+
+    #[doc(hidden)]
+    pub fn prepare_cached_wire_stamped<M: WireMessage>(
+        self,
+        head: &MessagesRequest,
+        messages: &[M],
+        streaming: bool,
+        cache: Option<&WireCache>,
+        stamp: Option<WireStamp>,
+    ) -> Result<PreparedWire, ClaudeError> {
         let layout = cache.map_or_else(
             || MessageLayout::of(messages),
-            |cache| cache.layout(messages),
+            |cache| cache.layout_stamped(messages, stamp),
         );
         if !self.subscription {
             head.validate_cache_with(layout)?;
         }
-        let wire = self.wire_body(head, messages, streaming, cache)?;
+        let wire = self.wire_body(head, messages, streaming, cache, stamp)?;
         Ok(PreparedWire {
             body: wire.body,
             messages: wire.messages,
@@ -2393,7 +2566,7 @@ impl WireProfile<'_> {
             context_management: head.context_management.is_some(),
             compaction: head.compaction.is_some()
                 || messages.first().is_some_and(WireMessage::compacted),
-            tool_changes: layout.tool_changes,
+            tool_changes: layout.tool_changes(),
             speed: head.speed.is_some(),
             effort_updates: head.effort_updates,
             structured_outputs: head
@@ -2409,6 +2582,7 @@ impl WireProfile<'_> {
         messages: &[M],
         streaming: bool,
         cache: Option<&WireCache>,
+        stamp: Option<WireStamp>,
     ) -> Result<WireBody, ClaudeError> {
         if self.subscription {
             let (body, messages) = subscription_wire::wire(
@@ -2428,7 +2602,7 @@ impl WireProfile<'_> {
             })
         } else {
             let metadata = self.identity.api_metadata(self.session)?;
-            api_body(head, messages, streaming, None, cache, &metadata)
+            api_body(head, messages, streaming, None, cache, stamp, &metadata)
         }
     }
 }
@@ -2822,7 +2996,7 @@ impl ClaudeClient {
         streaming: bool,
     ) -> Result<String, ClaudeError> {
         self.wire_profile()
-            .wire_body(request, &request.messages, streaming, None)
+            .wire_body(request, &request.messages, streaming, None, None)
             .map(|wire| wire.body.whole().to_owned())
     }
 
@@ -2884,7 +3058,7 @@ impl ClaudeClient {
     ) -> Result<Box<serde_json::value::RawValue>, ClaudeError> {
         let wire = self
             .wire_profile()
-            .wire_body(request, &request.messages, true, None)?;
+            .wire_body(request, &request.messages, true, None, None)?;
         PreparedWire {
             body: wire.body,
             messages: wire.messages,
@@ -2939,6 +3113,7 @@ impl ClaudeClient {
                 wire.streaming,
                 Some(param),
                 cache,
+                None,
                 &metadata,
             )?
             .body,
@@ -3608,24 +3783,68 @@ enum WireBytes {
 #[derive(Debug)]
 struct Joined {
     head: String,
-    messages: Arc<String>,
+    sealed: Arc<[(u64, Arc<str>)]>,
+    messages_tail: Arc<String>,
+    messages_len: usize,
     tail: String,
     whole: std::sync::OnceLock<String>,
 }
 
 impl Joined {
     fn len(&self) -> usize {
-        self.head.len() + self.messages.len() + self.tail.len()
+        self.head.len() + self.messages_len + self.tail.len()
+    }
+
+    fn concat(&self) -> String {
+        let mut out = String::with_capacity(self.len());
+        out.push_str(&self.head);
+        for (index, (_, chunk)) in self.sealed.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str(chunk);
+        }
+        if !self.messages_tail.is_empty() {
+            if !self.sealed.is_empty() {
+                out.push(',');
+            }
+            out.push_str(&self.messages_tail);
+        }
+        out.push_str(&self.tail);
+        assert_eq!(
+            out.len(),
+            self.len(),
+            "a joined body concatenates to its length"
+        );
+        out
+    }
+
+    fn push_message_pieces<'a>(&'a self, pieces: &mut Vec<(&'a str, wire_plan::Kind)>) {
+        for (index, (_, chunk)) in self.sealed.iter().enumerate() {
+            if index > 0 {
+                pieces.push((",", wire_plan::Kind::Message));
+            }
+            pieces.push((chunk, wire_plan::Kind::Message));
+        }
+        if !self.messages_tail.is_empty() {
+            if !self.sealed.is_empty() {
+                pieces.push((",", wire_plan::Kind::Message));
+            }
+            pieces.push((&self.messages_tail, wire_plan::Kind::Message));
+        }
     }
 
     fn slice(&self, range: std::ops::Range<usize>) -> &str {
         let messages = self.head.len();
-        let tail = messages + self.messages.len();
+        let tail = messages + self.messages_len;
         if range.end <= messages {
             return &self.head[range];
         }
         if range.start >= messages && range.end <= tail {
-            return &self.messages[range.start - messages..range.end - messages];
+            if self.sealed.is_empty() {
+                return &self.messages_tail[range.start - messages..range.end - messages];
+            }
+            return &WireBytes::joined_whole(self)[range];
         }
         assert!(
             range.start >= tail,
@@ -3635,14 +3854,20 @@ impl Joined {
     }
 }
 
-struct JoinedPart(Arc<Joined>, usize);
+enum JoinedChunk {
+    Head(Arc<Joined>),
+    Sealed(Arc<str>),
+    MessagesTail(Arc<String>),
+    Tail(Arc<Joined>),
+}
 
-impl AsRef<[u8]> for JoinedPart {
+impl AsRef<[u8]> for JoinedChunk {
     fn as_ref(&self) -> &[u8] {
-        match self.1 {
-            0 => self.0.head.as_bytes(),
-            1 => self.0.messages.as_bytes(),
-            _ => self.0.tail.as_bytes(),
+        match self {
+            Self::Head(joined) => joined.head.as_bytes(),
+            Self::Sealed(chunk) => chunk.as_bytes(),
+            Self::MessagesTail(tail) => tail.as_bytes(),
+            Self::Tail(joined) => joined.tail.as_bytes(),
         }
     }
 }
@@ -3663,11 +3888,76 @@ impl transport::layer::BodySource for JoinedSource {
     }
 
     fn open(&self) -> transport::layer::BodyChunks {
-        let parts = (0..3)
-            .map(|part| nanocode_bytes::Bytes::from_owner(JoinedPart(Arc::clone(&self.0), part)))
-            .filter(|part| !part.is_empty())
-            .map(Ok)
-            .collect::<Vec<_>>();
+        let mut parts = Vec::with_capacity(self.0.sealed.len() * 2 + 4);
+        if !self.0.head.is_empty() {
+            parts.push(Ok(nanocode_bytes::Bytes::from_owner(JoinedChunk::Head(
+                Arc::clone(&self.0),
+            ))));
+        }
+        for (index, (_, chunk)) in self.0.sealed.iter().enumerate() {
+            if index > 0 {
+                parts.push(Ok(nanocode_bytes::Bytes::from_static(b",")));
+            }
+            parts.push(Ok(nanocode_bytes::Bytes::from_owner(JoinedChunk::Sealed(
+                Arc::clone(chunk),
+            ))));
+        }
+        if !self.0.messages_tail.is_empty() {
+            if !self.0.sealed.is_empty() {
+                parts.push(Ok(nanocode_bytes::Bytes::from_static(b",")));
+            }
+            parts.push(Ok(nanocode_bytes::Bytes::from_owner(
+                JoinedChunk::MessagesTail(Arc::clone(&self.0.messages_tail)),
+            )));
+        }
+        if !self.0.tail.is_empty() {
+            parts.push(Ok(nanocode_bytes::Bytes::from_owner(JoinedChunk::Tail(
+                Arc::clone(&self.0),
+            ))));
+        }
+        Box::pin(stream::iter(parts))
+    }
+
+    fn open_parts(&self) -> transport::layer::BodyParts {
+        let mut parts = Vec::with_capacity(self.0.sealed.len() * 2 + 4);
+        if !self.0.head.is_empty() {
+            parts.push(Ok(transport::layer::BodyPart {
+                bytes: nanocode_bytes::Bytes::from_owner(JoinedChunk::Head(Arc::clone(&self.0))),
+                cache_id: None,
+            }));
+        }
+        for (index, (id, chunk)) in self.0.sealed.iter().enumerate() {
+            if index > 0 {
+                parts.push(Ok(transport::layer::BodyPart {
+                    bytes: nanocode_bytes::Bytes::from_static(b","),
+                    cache_id: None,
+                }));
+            }
+            parts.push(Ok(transport::layer::BodyPart {
+                bytes: nanocode_bytes::Bytes::from_owner(JoinedChunk::Sealed(Arc::clone(chunk))),
+                cache_id: Some(*id),
+            }));
+        }
+        if !self.0.messages_tail.is_empty() {
+            if !self.0.sealed.is_empty() {
+                parts.push(Ok(transport::layer::BodyPart {
+                    bytes: nanocode_bytes::Bytes::from_static(b","),
+                    cache_id: None,
+                }));
+            }
+            parts.push(Ok(transport::layer::BodyPart {
+                bytes: nanocode_bytes::Bytes::from_owner(JoinedChunk::MessagesTail(Arc::clone(
+                    &self.0.messages_tail,
+                ))),
+                cache_id: None,
+            }));
+        }
+        if !self.0.tail.is_empty() {
+            parts.push(Ok(transport::layer::BodyPart {
+                bytes: nanocode_bytes::Bytes::from_owner(JoinedChunk::Tail(Arc::clone(&self.0))),
+                cache_id: None,
+            }));
+        }
         Box::pin(stream::iter(parts))
     }
 }
@@ -3682,9 +3972,7 @@ impl WireBytes {
     }
 
     fn joined_whole(joined: &Joined) -> &str {
-        joined
-            .whole
-            .get_or_init(|| [joined.head.as_str(), &joined.messages, &joined.tail].concat())
+        joined.whole.get_or_init(|| joined.concat())
     }
 
     fn whole(&self) -> &str {
@@ -3765,6 +4053,10 @@ impl PreparedWire {
         self.body.whole()
     }
 
+    pub const fn wire_digests(&self) -> Option<(nanocode_digest::Hash, nanocode_digest::Hash)> {
+        self.digests
+    }
+
     pub fn sent_body(&self) -> &str {
         self.thread.as_ref().unwrap_or(&self.body).whole()
     }
@@ -3823,7 +4115,14 @@ impl PreparedWire {
             assert!(from <= range.start, "a body's spans do not overlap");
             pieces.push((body.slice(from..range.start), wire_plan::Kind::Literal));
             from = range.end;
-            pieces.push((body.slice(range), kind));
+            if kind == wire_plan::Kind::Message
+                && let WireBytes::Joined(joined) = body
+                && range == (joined.head.len()..joined.head.len() + joined.messages_len)
+            {
+                joined.push_message_pieces(&mut pieces);
+            } else {
+                pieces.push((body.slice(range), kind));
+            }
         }
         pieces.push((body.slice(from..body.len()), wire_plan::Kind::Literal));
         assert_eq!(
@@ -3863,7 +4162,11 @@ impl PreparedWire {
         let mut literal = nanocode_digest::Blake3::new();
         let mut parts = nanocode_digest::Blake3::new();
         let mut at = 0_u64;
-        for (piece, kind) in self.pieces() {
+        let items: Box<dyn Iterator<Item = (&str, wire_plan::Kind)> + '_> = match &self.body {
+            WireBytes::Plan(plan) => Box::new(plan.literal_pieces()),
+            _ => self.pieces(),
+        };
+        for (piece, kind) in items {
             let span = match kind {
                 wire_plan::Kind::Literal => {
                     literal.update(piece.as_bytes());
@@ -4080,6 +4383,7 @@ fn api_body<M: WireMessage>(
     streaming: bool,
     thread: Option<&ThreadParam>,
     cache: Option<&WireCache>,
+    stamp: Option<WireStamp>,
     metadata: &Value,
 ) -> Result<WireBody, ClaudeError> {
     let continuing = matches!(thread, Some(ThreadParam::Continue { .. }));
@@ -4220,33 +4524,33 @@ fn api_body<M: WireMessage>(
             tail: rest,
             source: None,
         };
-        return planned_body(parts, messages, cache, &encode);
+        return planned_body(parts, messages, cache, stamp, &encode);
     }
-    let previous = cache.and_then(WireCache::hashed).unwrap_or_default();
-    let known = previous.known(messages);
-    let fresh = messages[known..]
-        .iter()
-        .map(|message| message.digests(&encode))
-        .collect::<Result<Vec<_>, _>>()?;
-    let shared = previous.shared(known, &fresh);
-    let hashed = previous.resume(
-        shared,
-        known,
-        messages[known..].iter().map(WireMessage::wire_id),
-        fresh,
-    );
+    let previous = match cache {
+        Some(cache) => cache.seeded_hashed(messages, &encode)?,
+        None => wire_cache::Hashed::default(),
+    };
+    let hashed = resumed_hashed(previous, messages, stamp, &encode)?;
     let mut cached = cache.and_then(WireCache::body).unwrap_or_default();
-    let body_known = cached.known(messages);
-    cached.truncate(body_known);
-    for message in &messages[body_known..] {
+    let body_known = cached.known_stamped(messages, stamp);
+    let mut at = cached.truncate(body_known);
+    while at < messages.len() {
+        let adopted = cached.try_adopt_chunk(messages, at);
+        if adopted > 0 {
+            at += adopted;
+            continue;
+        }
+        let message = &messages[at];
         let json = message.encoded(false, &encode)?;
-        cached.append(&json, message.wire_id());
+        cached.append(&json, message.wire_id(), messages);
+        at += 1;
     }
+    cached.set_stamp(stamp);
     let tail_len = tail.iter().map(|part| part.len()).sum::<usize>() + "],".len();
     let mut head = String::with_capacity(start);
     opening.iter().for_each(|part| head.push_str(part));
     head.push_str(OPEN);
-    let end = start + cached.buffer().len();
+    let end = start + cached.len();
     let mut closing = String::with_capacity(tail_len);
     closing.push_str("],");
     let at = end + closing.len() + tail[..4].iter().map(|part| part.len()).sum::<usize>();
@@ -4265,9 +4569,12 @@ fn api_body<M: WireMessage>(
     let conversation = (hashed.read.finalize(), hashed.sent.finalize());
     let body = match cache {
         Some(cache) => {
+            let (sealed, messages_tail, messages_len) = cached.snapshot();
             let body = WireBytes::Joined(Arc::new(Joined {
                 head,
-                messages: Arc::clone(cached.buffer()),
+                sealed,
+                messages_tail,
+                messages_len,
                 tail: closing,
                 whole: std::sync::OnceLock::new(),
             }));
@@ -4275,9 +4582,13 @@ fn api_body<M: WireMessage>(
             cache.keep_body(cached);
             body
         }
-        None => WireBytes::Whole(Arc::new(
-            [head.as_str(), cached.buffer(), &closing].concat(),
-        )),
+        None => {
+            let mut whole = String::with_capacity(end + tail_len);
+            whole.push_str(&head);
+            cached.push_into(&mut whole);
+            whole.push_str(&closing);
+            WireBytes::Whole(Arc::new(whole))
+        }
     };
     assert_eq!(body.len(), end + tail_len, "a body has its parts' length");
     Ok(WireBody {
@@ -4289,39 +4600,54 @@ fn api_body<M: WireMessage>(
     })
 }
 
+fn resumed_hashed<M: WireMessage>(
+    previous: wire_cache::Hashed,
+    messages: &[M],
+    stamp: Option<WireStamp>,
+    encode: &dyn Fn(&Message) -> Result<String, ClaudeError>,
+) -> Result<wire_cache::Hashed, ClaudeError> {
+    let known = previous.known_stamped(messages, stamp);
+    let fresh = messages[known..]
+        .iter()
+        .map(|message| message.digests(encode))
+        .collect::<Result<Vec<_>, _>>()?;
+    let shared = previous.shared(known, &fresh);
+    let filled = messages[previous.missing(shared, known)]
+        .iter()
+        .map(|message| message.digests(encode))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(previous.resume(
+        shared,
+        known,
+        messages[known..].iter().map(WireMessage::wire_id),
+        filled,
+        fresh,
+        stamp,
+    ))
+}
+
 fn planned_body<M: WireMessage>(
     mut parts: wire_plan::Parts,
     messages: &[M],
     cache: &WireCache,
+    stamp: Option<WireStamp>,
     encode: &dyn Fn(&Message) -> Result<String, ClaudeError>,
 ) -> Result<WireBody, ClaudeError> {
     assert!(
         parts.messages.is_empty(),
         "a plan's parts start without messages"
     );
-    let previous = cache.hashed().unwrap_or_default();
-    let known = previous.known(messages);
-    let fresh = messages[known..]
-        .iter()
-        .map(|message| message.digests(encode))
-        .collect::<Result<Vec<_>, _>>()?;
-    let shared = previous.shared(known, &fresh);
-    let hashed = previous.resume(
-        shared,
-        known,
-        messages[known..].iter().map(WireMessage::wire_id),
-        fresh,
-    );
+    let previous = cache.seeded_hashed(messages, encode)?;
+    let hashed = resumed_hashed(previous, messages, stamp, encode)?;
     parts.messages = messages
         .iter()
         .map(|message| match message.planned() {
             Some(planned) => Ok(wire_plan::Item::Planned(planned)),
-            None => message.encoded(false, encode).map(|json| {
-                wire_plan::Item::Bytes(match json {
-                    Encoded::Shared(json) => json,
-                    Encoded::Borrowed(json) => Arc::from(json),
-                    Encoded::Owned(json) => Arc::from(json),
-                })
+            None => message.encoded(false, encode).map(|json| match json {
+                Encoded::Shared(json) => wire_plan::Item::Bytes(json),
+                Encoded::Slice(json) => wire_plan::Item::Slice(json),
+                Encoded::Borrowed(json) => wire_plan::Item::Bytes(Arc::from(json)),
+                Encoded::Owned(json) => wire_plan::Item::Bytes(Arc::from(json)),
             }),
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -4351,6 +4677,10 @@ fn planned_body<M: WireMessage>(
         tools,
         digests: Some(conversation),
     })
+}
+
+pub(crate) fn message_check(json: &str) -> u64 {
+    nanocode_digest::xxh64(json.as_bytes(), 0)
 }
 
 fn cache_marker(json: &str) -> Option<(&str, &str)> {
@@ -4718,6 +5048,13 @@ impl BlockAccumulator {
     fn canonical_object(
         fragments: String,
     ) -> Result<RawInput, (String, Option<serde_json::Error>)> {
+        if is_canonical_flat_object(fragments.as_bytes())
+            && serde_json::from_str::<&RawValue>(&fragments).is_ok()
+        {
+            let input = RawInput::from_string(fragments).expect("validated JSON object");
+            assert!(input.is_object(), "a canonical tool input is a JSON object");
+            return Ok(input);
+        }
         match serde_json::from_str::<Value>(&fragments) {
             Ok(value) if value.is_object() => {
                 drop(fragments);
@@ -5238,4 +5575,124 @@ pub fn is_user_turn_start(message: &Message) -> bool {
             .content
             .iter()
             .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
+}
+
+fn is_canonical_flat_object(bytes: &[u8]) -> bool {
+    if bytes.len() < 2 || bytes[0] != b'{' || bytes[bytes.len() - 1] != b'}' {
+        return false;
+    }
+    if bytes.len() == 2 {
+        return true;
+    }
+    let mut i = 1;
+    let end = bytes.len() - 1;
+    let mut prev_key: Option<&[u8]> = None;
+    loop {
+        if i >= end || bytes[i] != b'"' {
+            return false;
+        }
+        i += 1;
+        let key_start = i;
+        while i < end {
+            let b = bytes[i];
+            if b == b'"' {
+                break;
+            }
+            if b == b'\\' || b < 0x20 {
+                return false;
+            }
+            i += 1;
+        }
+        if i >= end || bytes[i] != b'"' {
+            return false;
+        }
+        let key = &bytes[key_start..i];
+        if let Some(prev) = prev_key
+            && prev >= key
+        {
+            return false;
+        }
+        prev_key = Some(key);
+        i += 1;
+        if i >= end || bytes[i] != b':' {
+            return false;
+        }
+        i += 1;
+        if i >= end {
+            return false;
+        }
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < end {
+                    let b = bytes[i];
+                    if b == b'"' {
+                        break;
+                    }
+                    if b < 0x20 {
+                        return false;
+                    }
+                    if b == b'\\' {
+                        i += 1;
+                        if i >= end {
+                            return false;
+                        }
+                        if !matches!(bytes[i], b'"' | b'\\' | b'b' | b'f' | b'n' | b'r' | b't') {
+                            return false;
+                        }
+                    }
+                    i += 1;
+                }
+                if i >= end || bytes[i] != b'"' {
+                    return false;
+                }
+                i += 1;
+            }
+            b't' => {
+                if bytes.get(i..i + 4) != Some(b"true") {
+                    return false;
+                }
+                i += 4;
+            }
+            b'f' => {
+                if bytes.get(i..i + 5) != Some(b"false") {
+                    return false;
+                }
+                i += 5;
+            }
+            b'n' => {
+                if bytes.get(i..i + 4) != Some(b"null") {
+                    return false;
+                }
+                i += 4;
+            }
+            b'0' => {
+                i += 1;
+            }
+            b'-' => {
+                i += 1;
+                if i >= end || !matches!(bytes[i], b'1'..=b'9') {
+                    return false;
+                }
+                i += 1;
+                while i < end && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            b'1'..=b'9' => {
+                i += 1;
+                while i < end && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            _ => return false,
+        }
+        if i == end {
+            return true;
+        }
+        if bytes[i] != b',' {
+            return false;
+        }
+        i += 1;
+    }
 }

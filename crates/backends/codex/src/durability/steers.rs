@@ -171,6 +171,8 @@ pub(super) async fn bind(
             metadata: raw(Value::Null.to_string())?,
             hand: None,
             first: None,
+            session_id: None,
+            item_id: None,
         }))
         .await
         .map(drop)

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 
 use nanocode_digest::Blake3;
@@ -197,13 +198,8 @@ pub struct Writer {
     previous: Option<Entry>,
 }
 
-fn retains_turn(live: &LiveContext) -> bool {
-    live.entries().iter().any(|live| {
-        matches!(
-            live.entry,
-            Entry::Input { .. } | Entry::Output { .. } | Entry::Result { .. } | Entry::Value { .. }
-        )
-    })
+const fn retains_turn(live: &LiveContext) -> bool {
+    live.holds_turn()
 }
 
 #[must_use]
@@ -220,7 +216,7 @@ pub fn key(session_key: u64, epoch: u64, turn: u64, seq: u64, call: u64, block: 
 impl Writer {
     #[must_use]
     pub fn new(session: Session, live: LiveContext, codec: Codec, at_risk: AtRisk) -> Self {
-        let last = live.gates().last().copied();
+        let last = live.gates().last();
         let ordinal = last.map_or(0, |gate| {
             if gate.kind == Kind::Reply {
                 gate.turn + 1
@@ -229,7 +225,7 @@ impl Writer {
             }
         });
         let turn = opened(&live, &live.open_calls());
-        let previous = live.entries().last().map(|live| live.entry.clone());
+        let previous = live.last().map(|live| live.into_owned().entry);
         Self {
             session,
             live,
@@ -319,6 +315,11 @@ impl Writer {
     #[must_use]
     pub fn pending(&self) -> &[Entry] {
         &self.pending.entries
+    }
+
+    #[must_use]
+    pub fn pending_chunks(&self) -> &[ChunkRow] {
+        &self.pending.rows
     }
 
     const fn idle(&self) -> Result<(), WriterError> {
@@ -538,10 +539,11 @@ impl Writer {
                         .ok()
                         .and_then(|entry| self.pending.entries.get(entry))
                         .and_then(Entry::content)
+                        .map(Cow::Borrowed)
                 } else {
                     Some(self.live.resolve(content))
                 };
-                match first {
+                match first.as_deref() {
                     Some(Content::Inline(bytes)) => Ok(Some(bytes.clone())),
                     _ => Err(unresolved()),
                 }
@@ -595,14 +597,12 @@ impl Writer {
             .collect::<Result<Vec<_>, WriterError>>()?;
         let values: Vec<Entry> = self
             .live
-            .entries()
-            .iter()
+            .turn_entries(self.ordinal)
             .filter(|live| {
-                live.turn == self.ordinal
-                    && matches!(live.entry, Entry::Value { .. })
+                matches!(live.entry, Entry::Value { .. })
                     && !sim::mutated(Mutation::CompactionValuesDropped)
             })
-            .map(|live| live.entry.clone())
+            .map(|live| live.into_owned().entry)
             .collect();
         let seq = self.next_seq();
         let mut index = ContentIndex::default();
@@ -650,19 +650,11 @@ impl Writer {
             }
             entries.push(entry);
         }
-        if then == Turn::Open && !sim::mutated(Mutation::CompactionCloseDropped) {
-            if let Some(close) =
-                self.live
-                    .entries()
-                    .iter()
-                    .rev()
-                    .find_map(|live| match &live.entry {
-                        Entry::Close(outcome) => Some(Entry::Close(*outcome)),
-                        _ => None,
-                    })
-            {
-                entries.push(close);
-            }
+        if then == Turn::Open
+            && !sim::mutated(Mutation::CompactionCloseDropped)
+            && let Some((_, outcome)) = self.live.last_close()
+        {
+            entries.push(Entry::Close(outcome));
         }
         entries.push(Entry::Seen(seen));
         self.pending = Pending {
@@ -809,8 +801,7 @@ impl Writer {
         let epoch = self
             .live
             .gates()
-            .iter()
-            .find(|gate| gate.seq == seq)
+            .find(seq)
             .map_or(self.live.head().epoch, |gate| gate.epoch);
         let keys = batch
             .iter()
@@ -840,7 +831,7 @@ impl Writer {
         let Turn::Reconciling { seq, .. } = &self.turn else {
             return None;
         };
-        let gate = self.live.gates().iter().find(|gate| gate.seq == *seq)?;
+        let gate = self.live.gates().find(*seq)?;
         Some(key(
             self.session.key(),
             gate.epoch,

@@ -45,15 +45,19 @@ const CLAIM: &str =
 
 const TIP: &str = "SELECT o.epoch, coalesce(l.seq, 0), (SELECT coalesce(max(b.seq), 0) FROM mws_log_base b WHERE b.session = o.session), l.tail FROM mws_log_owner o LEFT JOIN LATERAL (SELECT g.seq, substring(g.body FROM octet_length(g.body) - 7) AS tail FROM mws_log g WHERE g.session = o.session ORDER BY g.seq DESC LIMIT 1) l ON true WHERE o.session = $1::bigint";
 
-const GATE_SIMPLE: &str = "WITH f AS (SELECT mws_log_fence($1::bigint, $2::bigint) AS held), g AS (INSERT INTO mws_log (session, seq, body) SELECT $1::bigint, $3::bigint, $5::bytea FROM f WHERE f.held AND NOT EXISTS (SELECT 1 FROM mws_log p WHERE p.session = $1::bigint AND p.seq = $3::bigint) AND ($3::bigint = 1 OR EXISTS (SELECT 1 FROM mws_log p WHERE p.session = $1::bigint AND p.seq = $3::bigint - 1)) RETURNING 1) SELECT count(*), 0::bigint, 0::bigint FROM g";
+const GATE_SIMPLE: &str = "WITH f AS (SELECT mws_log_fence($1::bigint, $2::bigint) AS held), g AS (INSERT INTO mws_log (session, seq, body) SELECT $1::bigint, $3::bigint, $4::bytea FROM f WHERE f.held AND NOT EXISTS (SELECT 1 FROM mws_log p WHERE p.session = $1::bigint AND p.seq = $3::bigint) AND ($3::bigint = 1 OR EXISTS (SELECT 1 FROM mws_log p WHERE p.session = $1::bigint AND p.seq = $3::bigint - 1)) RETURNING 1) SELECT count(*) FROM g";
 
 const GATE: &str = "WITH f AS (SELECT mws_log_fence($1::bigint, $2::bigint) AS held), g AS (INSERT INTO mws_log (session, seq, body, templates) SELECT $1::bigint, $3::bigint, $5::bytea, CASE WHEN cardinality($8::bytea[]) = 0 THEN NULL ELSE $8::bytea[] END FROM f WHERE f.held AND NOT EXISTS (SELECT 1 FROM mws_log p WHERE p.session = $1::bigint AND p.seq = $3::bigint) AND ($3::bigint = 1 OR EXISTS (SELECT 1 FROM mws_log p WHERE p.session = $1::bigint AND p.seq = $3::bigint - 1)) RETURNING seq), b AS (INSERT INTO mws_log_base (session, seq) SELECT $1::bigint, $4::bigint FROM g WHERE $4::bigint > 0 RETURNING 1), c AS (INSERT INTO mws_log_chunk (session, seq, ord, hash, body) SELECT $1::bigint, g.seq, CAST(u.ord AS integer) - 1, u.hash, u.body FROM g, unnest($6::bytea[], $7::bytea[]) WITH ORDINALITY AS u(hash, body, ord) RETURNING 1), t AS (INSERT INTO mws_log_template (digest, body) SELECT u.digest, u.body FROM g, unnest($9::bytea[], $10::bytea[]) AS u(digest, body) ON CONFLICT (digest) DO NOTHING RETURNING 1) SELECT (SELECT count(*) FROM g), (SELECT count(*) FROM b), (SELECT count(*) FROM c)";
 
 const GATE_LIVE: &str = "WITH f AS (SELECT mws_log_fence($1::bigint, $2::bigint) AS held), g AS (INSERT INTO mws_log (session, seq, body, templates) SELECT $1::bigint, $3::bigint, $5::bytea, CASE WHEN cardinality($8::bytea[]) = 0 THEN NULL ELSE $8::bytea[] END FROM f WHERE f.held AND NOT EXISTS (SELECT 1 FROM mws_log p WHERE p.session = $1::bigint AND p.seq = $3::bigint) AND ($3::bigint = 1 OR EXISTS (SELECT 1 FROM mws_log p WHERE p.session = $1::bigint AND p.seq = $3::bigint - 1)) RETURNING seq), b AS (INSERT INTO mws_log_base (session, seq) SELECT $1::bigint, $4::bigint FROM g WHERE $4::bigint > 0 RETURNING 1), c AS (INSERT INTO mws_log_chunk (session, seq, ord, hash, body) SELECT $1::bigint, g.seq, CAST(u.ord AS integer) - 1, u.hash, u.body FROM g, unnest($6::bytea[], $7::bytea[]) WITH ORDINALITY AS u(hash, body, ord) RETURNING 1), t AS (INSERT INTO mws_log_template (digest, body) SELECT u.digest, u.body FROM g, unnest($9::bytea[], $10::bytea[]) AS u(digest, body) ON CONFLICT (digest) DO NOTHING RETURNING 1), x AS (DELETE FROM mws_log d USING g WHERE $4::bigint > 0 AND d.session = $1::bigint AND d.seq < $4::bigint RETURNING 1), y AS (DELETE FROM mws_log_chunk d USING g WHERE $4::bigint > 0 AND d.session = $1::bigint AND d.seq < $4::bigint RETURNING 1), z AS (DELETE FROM mws_log_base d USING g WHERE $4::bigint > 0 AND d.session = $1::bigint AND d.seq < $4::bigint RETURNING 1) SELECT (SELECT count(*) FROM g), (SELECT count(*) FROM b), (SELECT count(*) FROM c)";
 
-const LIVE: &str = "WITH h AS MATERIALIZED (SELECT o.epoch, (SELECT coalesce(max(g.seq), 0) FROM mws_log g WHERE g.session = o.session) AS last, (SELECT coalesce(max(b.seq), 0) FROM mws_log_base b WHERE b.session = o.session) AS root FROM mws_log_owner o WHERE o.session = $1::bigint) SELECT h.epoch, h.last, h.root, NULL::bigint AS seq, NULL::bytea AS body, NULL::bytea AS hash, 0::bigint AS part, NULL::bigint AS ord FROM h UNION ALL SELECT NULL, NULL, NULL, NULL, t.body, t.digest, 1, NULL FROM mws_log_template t WHERE t.digest IN (SELECT unnest(g.templates) FROM h CROSS JOIN mws_log g WHERE g.session = $1::bigint AND g.seq >= greatest(h.root, 1) AND g.seq <= h.last AND g.templates IS NOT NULL) UNION ALL SELECT NULL, NULL, NULL, c.seq, c.body, c.hash, 2, c.ord FROM h CROSS JOIN mws_log_chunk c WHERE c.session = $1::bigint AND c.seq >= greatest(h.root, 1) AND c.seq <= h.last UNION ALL SELECT NULL, NULL, NULL, g.seq, g.body, NULL, 3, NULL FROM h CROSS JOIN mws_log g WHERE g.session = $1::bigint AND g.seq >= greatest(h.root, 1) AND g.seq <= h.last ORDER BY part, seq, ord";
+const SEQ_MAX: u64 = i64::MAX.unsigned_abs();
 
-const LIVE_AFTER: &str = "WITH h AS MATERIALIZED (SELECT o.epoch, (SELECT coalesce(max(g.seq), 0) FROM mws_log g WHERE g.session = o.session) AS last, (SELECT coalesce(max(b.seq), 0) FROM mws_log_base b WHERE b.session = o.session) AS root FROM mws_log_owner o WHERE o.session = $1::bigint) SELECT h.epoch, h.last, h.root, NULL::bigint AS seq, NULL::bytea AS body, NULL::bytea AS hash, 0::bigint AS part, NULL::bigint AS ord FROM h UNION ALL SELECT NULL, NULL, NULL, NULL, t.body, t.digest, 1, NULL FROM mws_log_template t WHERE t.digest IN (SELECT unnest(g.templates) FROM h CROSS JOIN mws_log g WHERE g.session = $1::bigint AND g.seq >= greatest(h.root, $2::bigint + 1, 1) AND g.seq <= h.last AND g.templates IS NOT NULL) UNION ALL SELECT NULL, NULL, NULL, c.seq, c.body, c.hash, 2, c.ord FROM h CROSS JOIN mws_log_chunk c WHERE c.session = $1::bigint AND c.seq >= greatest(h.root, $2::bigint + 1, 1) AND c.seq <= h.last UNION ALL SELECT NULL, NULL, NULL, g.seq, g.body, NULL, 3, NULL FROM h CROSS JOIN mws_log g WHERE g.session = $1::bigint AND g.seq >= greatest(h.root, $2::bigint + 1, 1) AND g.seq <= h.last ORDER BY part, seq, ord";
+const LIVE: &str = "WITH h AS MATERIALIZED (SELECT o.epoch, (SELECT coalesce(max(g.seq), 0) FROM mws_log g WHERE g.session = o.session) AS last, (SELECT coalesce(max(b.seq), 0) FROM mws_log_base b WHERE b.session = o.session) AS root FROM mws_log_owner o WHERE o.session = $1::bigint) SELECT h.epoch, h.last, h.root, NULL::bigint AS seq, NULL::bytea AS body, NULL::bytea AS hash, 0::bigint AS part, NULL::bigint AS ord FROM h UNION ALL SELECT NULL, NULL, NULL, NULL, t.body, t.digest, 1, NULL FROM mws_log_template t WHERE t.digest IN (SELECT unnest(g.templates) FROM h CROSS JOIN mws_log g WHERE g.session = $1::bigint AND g.seq >= greatest(h.root, 1) AND g.seq <= h.last AND g.templates IS NOT NULL) UNION ALL SELECT NULL, NULL, NULL, c.seq, c.body, c.hash, 2, c.ord FROM h CROSS JOIN mws_log_chunk c WHERE c.session = $1::bigint AND c.seq >= greatest(h.root, 1) AND c.seq <= h.last UNION ALL SELECT NULL, NULL, NULL, g.seq, g.body, NULL, NULL, NULL FROM h CROSS JOIN mws_log g WHERE g.session = $1::bigint AND g.seq >= greatest(h.root, 1) AND g.seq <= h.last ORDER BY part, seq, ord";
+
+const LIVE_AFTER: &str = "WITH h AS MATERIALIZED (SELECT o.epoch, (SELECT coalesce(max(g.seq), 0) FROM mws_log g WHERE g.session = o.session) AS last, (SELECT coalesce(max(b.seq), 0) FROM mws_log_base b WHERE b.session = o.session) AS root FROM mws_log_owner o WHERE o.session = $1::bigint) SELECT h.epoch, h.last, h.root, NULL::bigint AS seq, NULL::bytea AS body, NULL::bytea AS hash, 0::bigint AS part, NULL::bigint AS ord FROM h UNION ALL SELECT NULL, NULL, NULL, NULL, t.body, t.digest, 1, NULL FROM mws_log_template t WHERE t.digest IN (SELECT unnest(g.templates) FROM h CROSS JOIN mws_log g WHERE g.session = $1::bigint AND g.seq >= greatest(h.root, $2::bigint + 1, 1) AND g.seq <= h.last AND g.templates IS NOT NULL) UNION ALL SELECT NULL, NULL, NULL, c.seq, c.body, c.hash, 2, c.ord FROM h CROSS JOIN mws_log_chunk c WHERE c.session = $1::bigint AND c.seq >= greatest(h.root, $2::bigint + 1, 1) AND c.seq <= h.last UNION ALL SELECT NULL, NULL, NULL, g.seq, g.body, NULL, NULL, NULL FROM h CROSS JOIN mws_log g WHERE g.session = $1::bigint AND g.seq >= greatest(h.root, $2::bigint + 1, 1) AND g.seq <= h.last ORDER BY part, seq, ord";
+
+const LIVE_RANGE: &str = "WITH h AS MATERIALIZED (SELECT o.epoch, (SELECT coalesce(max(g.seq), 0) FROM mws_log g WHERE g.session = o.session) AS last, (SELECT coalesce(max(b.seq), 0) FROM mws_log_base b WHERE b.session = o.session) AS root FROM mws_log_owner o WHERE o.session = $1::bigint) SELECT h.epoch, h.last, h.root, NULL::bigint AS seq, NULL::bytea AS body, NULL::bytea AS hash, 0::bigint AS part, NULL::bigint AS ord FROM h UNION ALL SELECT NULL, NULL, NULL, NULL, t.body, t.digest, 1, NULL FROM mws_log_template t WHERE t.digest IN (SELECT unnest(g.templates) FROM h CROSS JOIN mws_log g WHERE g.session = $1::bigint AND g.seq >= greatest(h.root, $2::bigint + 1, 1) AND g.seq <= least(h.last, $3::bigint) AND g.templates IS NOT NULL) UNION ALL SELECT NULL, NULL, NULL, c.seq, c.body, c.hash, 2, c.ord FROM h CROSS JOIN mws_log_chunk c WHERE c.session = $1::bigint AND c.seq >= greatest(h.root, $2::bigint + 1, 1) AND c.seq <= least(h.last, $3::bigint) UNION ALL SELECT NULL, NULL, NULL, g.seq, g.body, NULL, NULL, NULL FROM h CROSS JOIN mws_log g WHERE g.session = $1::bigint AND g.seq >= greatest(h.root, $2::bigint + 1, 1) AND g.seq <= least(h.last, $3::bigint) ORDER BY part, seq, ord";
 
 const CHUNKS: &str = "SELECT k.at, c.hash, c.body FROM unnest(CAST(string_to_array($2::text, ',') AS BIGINT[]), CAST(string_to_array($3::text, ',') AS INTEGER[])) WITH ORDINALITY AS k(seq, ord, at) JOIN mws_log_chunk c ON c.session = $1::bigint AND c.seq = k.seq AND c.ord = k.ord ORDER BY k.at";
 
@@ -296,50 +300,69 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         if gate.header.epoch != head.epoch || seq != head.next() {
             return Err(self.fenced_log(session).await);
         }
-        let hashes: Vec<&[u8]> = gate.chunks.iter().map(|row| row.hash.as_slice()).collect();
-        let bodies: Vec<&[u8]> = gate.chunks.iter().map(|row| row.body.as_slice()).collect();
-        let named: Vec<&[u8]> = templates.iter().map(<[u8; HASH_BYTES]>::as_slice).collect();
-        let digests: Vec<&[u8]> = uploads
-            .iter()
-            .map(|(digest, _)| digest.as_slice())
-            .collect();
-        let texts: Vec<&[u8]> = uploads.iter().map(|(_, body)| *body).collect();
         let deferred = if gate.header.kind == Kind::Compaction {
             0_i64
         } else {
             signed(head.deferred_base)
         };
-        let params = vec![
-            SqlParam::Int(signed(session.key())),
-            SqlParam::Int(signed(head.epoch)),
-            SqlParam::Int(signed(seq)),
-            SqlParam::Int(deferred),
-            SqlParam::Bytes(&gate.bytes),
-            SqlParam::BytesArray(&hashes),
-            SqlParam::BytesArray(&bodies),
-            SqlParam::BytesArray(&named),
-            SqlParam::BytesArray(&digests),
-            SqlParam::BytesArray(&texts),
-        ];
         let rows = self.log_rows().map_err(GateError::Backend)?;
         let mut answer = None;
-        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
-            let mut counts = [0; 3];
-            for (at, count) in counts.iter_mut().enumerate() {
-                *count = unsigned(rows.int(columns, at)?);
-            }
-            answer = Some(counts);
-            Ok(())
-        };
         let simple =
             gate.chunks.is_empty() && templates.is_empty() && uploads.is_empty() && deferred == 0;
-        let statement = match self.retention {
-            _ if simple => GATE_SIMPLE,
-            Retention::History => GATE,
-            Retention::Live => GATE_LIVE,
-        };
-        match self
-            .log_query(
+        let ran = if simple {
+            let params = vec![
+                SqlParam::Int(signed(session.key())),
+                SqlParam::Int(signed(head.epoch)),
+                SqlParam::Int(signed(seq)),
+                SqlParam::Bytes(&gate.bytes),
+            ];
+            let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
+                answer = Some([unsigned(rows.int(columns, 0)?), 0, 0]);
+                Ok(())
+            };
+            self.log_query(
+                SqlAccess::Write,
+                Settle::Durable,
+                "mws_log_gate",
+                GATE_SIMPLE,
+                params,
+                &mut sink,
+            )
+            .await
+        } else {
+            let hashes: Vec<&[u8]> = gate.chunks.iter().map(|row| row.hash.as_slice()).collect();
+            let bodies: Vec<&[u8]> = gate.chunks.iter().map(|row| row.body.as_slice()).collect();
+            let named: Vec<&[u8]> = templates.iter().map(<[u8; HASH_BYTES]>::as_slice).collect();
+            let digests: Vec<&[u8]> = uploads
+                .iter()
+                .map(|(digest, _)| digest.as_slice())
+                .collect();
+            let texts: Vec<&[u8]> = uploads.iter().map(|(_, body)| *body).collect();
+            let params = vec![
+                SqlParam::Int(signed(session.key())),
+                SqlParam::Int(signed(head.epoch)),
+                SqlParam::Int(signed(seq)),
+                SqlParam::Int(deferred),
+                SqlParam::Bytes(&gate.bytes),
+                SqlParam::BytesArray(&hashes),
+                SqlParam::BytesArray(&bodies),
+                SqlParam::BytesArray(&named),
+                SqlParam::BytesArray(&digests),
+                SqlParam::BytesArray(&texts),
+            ];
+            let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
+                let mut counts = [0; 3];
+                for (at, count) in counts.iter_mut().enumerate() {
+                    *count = unsigned(rows.int(columns, at)?);
+                }
+                answer = Some(counts);
+                Ok(())
+            };
+            let statement = match self.retention {
+                Retention::History => GATE,
+                Retention::Live => GATE_LIVE,
+            };
+            self.log_query(
                 SqlAccess::Write,
                 Settle::Durable,
                 "mws_log_gate",
@@ -348,7 +371,8 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 &mut sink,
             )
             .await
-        {
+        };
+        match ran {
             Ok(()) => {}
             Err(StoreError::Unadmitted { .. } | StoreError::Queued { .. }) => {
                 return Err(GateError::Backend(StoreError::NotCommitted(
@@ -473,6 +497,49 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             vec![
                 SqlParam::Int(signed(session.key())),
                 SqlParam::Int(signed(after)),
+            ],
+            &mut gates,
+        )
+        .await?;
+        live.finish()
+    }
+
+    pub(crate) async fn live_range_log(
+        &self,
+        session: &Session,
+        after: u64,
+        until: u64,
+        sink: &mut dyn LiveSink,
+    ) -> Result<Head, StoreError> {
+        let read = self.live_range_log_once(session, after, until, sink).await;
+        if !matches!(read, Err(StoreError::NotCommitted(_))) {
+            return read;
+        }
+        match self.migrate_session(session).await {
+            Ok(Some(_)) => self.live_range_log_once(session, after, until, sink).await,
+            Ok(None) | Err(_) => read,
+        }
+    }
+
+    async fn live_range_log_once(
+        &self,
+        session: &Session,
+        after: u64,
+        until: u64,
+        sink: &mut dyn LiveSink,
+    ) -> Result<Head, StoreError> {
+        let until = until.min(SEQ_MAX);
+        let mut live = LiveRows::new_range(self.log_rows()?, after, until, sink);
+        let mut gates = |_: usize, columns: &[Option<&[u8]>]| live.row(columns);
+        self.log_query(
+            SqlAccess::Read,
+            Settle::Durable,
+            "mws_log_live_range",
+            LIVE_RANGE,
+            vec![
+                SqlParam::Int(signed(session.key())),
+                SqlParam::Int(signed(after)),
+                SqlParam::Int(signed(until)),
             ],
             &mut gates,
         )
@@ -1070,6 +1137,7 @@ struct LiveRows<'s> {
     rows: Rows,
     sink: &'s mut dyn LiveSink,
     after: u64,
+    until: u64,
     start: u64,
     read: Option<(Head, u64)>,
     last_compaction: u64,
@@ -1081,10 +1149,15 @@ impl<'s> LiveRows<'s> {
     }
 
     fn new_after(rows: Rows, after: u64, sink: &'s mut dyn LiveSink) -> Self {
+        Self::new_range(rows, after, u64::MAX, sink)
+    }
+
+    fn new_range(rows: Rows, after: u64, until: u64, sink: &'s mut dyn LiveSink) -> Self {
         Self {
             rows,
             sink,
             after,
+            until,
             start: 0,
             read: None,
             last_compaction: 0,
@@ -1163,11 +1236,11 @@ impl<'s> LiveRows<'s> {
                 "the session was never claimed".to_owned(),
             ));
         };
-        if head.last >= self.start && expected != head.last + 1 && head.last > 0 {
+        let end = head.last.min(self.until);
+        if end >= self.start && expected != end + 1 && head.last > 0 {
             return Err(invalid(format!(
-                "the live gates end at {} below the head's {}",
-                expected - 1,
-                head.last
+                "the live gates end at {} below {end}",
+                expected - 1
             )));
         }
         Ok(head.deferring(self.last_compaction))

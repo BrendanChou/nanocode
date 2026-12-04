@@ -26,13 +26,6 @@ use rusqlite::{
 
 pub mod sim;
 
-const fn wal_checkpoint(synchronous: Synchronous) -> &'static str {
-    match synchronous {
-        Synchronous::Full => "PRAGMA wal_autocheckpoint = 512",
-        Synchronous::Normal => "PRAGMA wal_autocheckpoint = 0",
-    }
-}
-
 const PAGE_SIZE: &str = "PRAGMA page_size = 512";
 
 const LARGE_PAGE_SIZE: &str = "PRAGMA page_size = 4096";
@@ -41,7 +34,13 @@ const CACHE_LIMIT: &str = "PRAGMA cache_size = -256; PRAGMA mmap_size = 0;";
 
 const EXCLUSIVE_LOCKING: &str = "PRAGMA locking_mode = EXCLUSIVE";
 
+const MEMORY_JOURNAL: &str = "PRAGMA journal_mode = MEMORY";
+
 const WAL: &str = "PRAGMA journal_mode = WAL";
+
+const WAL_AUTOCHECKPOINT_OFF: &str = "PRAGMA wal_autocheckpoint = 0";
+
+const CHECKPOINT_PASSIVE: &str = "PRAGMA wal_checkpoint(PASSIVE)";
 
 const UNSYNCED: &str = "PRAGMA synchronous = OFF";
 
@@ -55,6 +54,7 @@ const WAL_INDEX_FIRST_BLOCK_FRAMES: c_int = WAL_INDEX_BLOCK_FRAMES - WAL_INDEX_H
 
 thread_local! {
     static WAL_FRAMES: Cell<c_int> = const { Cell::new(0) };
+    static WAL_COMMITS: Cell<u64> = const { Cell::new(0) };
 }
 
 const BEGIN_READ: &str = "BEGIN DEFERRED";
@@ -99,6 +99,7 @@ impl Synchronous {
 
 fn wal_frames(_wal: &Wal, frames: c_int) -> rusqlite::Result<()> {
     WAL_FRAMES.set(frames);
+    WAL_COMMITS.set(WAL_COMMITS.get().wrapping_add(1));
     Ok(())
 }
 
@@ -108,46 +109,65 @@ pub async fn open(path: &Path, synchronous: Synchronous) -> Result<SqlGates<Sqli
         .map(SqlGates::with_snapshots)
 }
 
-struct Row {
-    statement: usize,
-    data: Vec<u8>,
-    cells: Vec<Option<Range<usize>>>,
-}
+const READ_BATCH_BYTES: usize = 64 * 1024;
+
+const READ_BATCH_ROWS: usize = 256;
 
 const STACK_COLUMNS: usize = 8;
 
-impl Row {
-    fn visit<T>(&self, call: impl FnOnce(&[Option<&[u8]>]) -> T) -> T {
-        if self.cells.len() <= STACK_COLUMNS {
-            let mut stack = [None; STACK_COLUMNS];
-            for (slot, cell) in stack.iter_mut().zip(&self.cells) {
-                *slot = cell.as_ref().map(|range| &self.data[range.clone()]);
+#[derive(Default)]
+struct RowBatch {
+    data: Vec<u8>,
+    cells: Vec<Option<Range<usize>>>,
+    rows: Vec<(usize, Range<usize>)>,
+}
+
+impl RowBatch {
+    const fn should_flush(&self) -> bool {
+        self.data.len() >= READ_BATCH_BYTES || self.rows.len() >= READ_BATCH_ROWS
+    }
+
+    fn visit_all(
+        &self,
+        each: &mut impl FnMut(usize, &[Option<&[u8]>]) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let mut columns = Vec::new();
+        for &(statement, ref cell_range) in &self.rows {
+            let cells = &self.cells[cell_range.clone()];
+            if cells.len() <= STACK_COLUMNS {
+                let mut stack = [None; STACK_COLUMNS];
+                for (slot, cell) in stack.iter_mut().zip(cells) {
+                    *slot = cell.as_ref().map(|range| &self.data[range.clone()]);
+                }
+                each(statement, &stack[..cells.len()])?;
+            } else {
+                columns.clear();
+                columns.extend(
+                    cells
+                        .iter()
+                        .map(|cell| cell.as_ref().map(|range| &self.data[range.clone()])),
+                );
+                each(statement, &columns)?;
             }
-            return call(&stack[..self.cells.len()]);
         }
-        let columns: Vec<Option<&[u8]>> = self
-            .cells
-            .iter()
-            .map(|cell| cell.as_ref().map(|range| &self.data[range.clone()]))
-            .collect();
-        call(&columns)
+        Ok(())
     }
 }
 
 enum Answer {
-    Row(Row),
-    Done(Vec<Row>),
+    Rows(RowBatch),
+    Done(RowBatch),
     Failed(StoreError),
 }
 
 enum Reply {
     Stream(unbounded::Sender<Answer>),
-    Once(oneshot::Sender<Result<Vec<Row>, StoreError>>),
+    Once(oneshot::Sender<Result<RowBatch, StoreError>>),
 }
 
 enum Receiver {
     Stream(unbounded::Receiver<Answer>),
-    Once(oneshot::Receiver<Result<Vec<Row>, StoreError>>),
+    Once(oneshot::Receiver<Result<RowBatch, StoreError>>),
 }
 
 type Statements = Vec<(&'static str, Vec<Value>)>;
@@ -198,6 +218,11 @@ impl Sqlite {
                 .query_row(EXCLUSIVE_LOCKING, [], |_| Ok(()))
                 .map_err(backend)?;
         }
+        if fresh {
+            connection
+                .query_row(MEMORY_JOURNAL, [], |_| Ok(()))
+                .map_err(backend)?;
+        }
         let page_size = if sim::mutated(sim::Mutation::LargePages) {
             LARGE_PAGE_SIZE
         } else {
@@ -206,21 +231,20 @@ impl Sqlite {
         connection.execute_batch(page_size).map_err(backend)?;
         connection.query_row(WAL, [], |_| Ok(())).map_err(backend)?;
         connection
-            .execute_batch(wal_checkpoint(synchronous))
+            .execute_batch(WAL_AUTOCHECKPOINT_OFF)
             .map_err(backend)?;
         let mut current = initial;
-        if synchronous == Synchronous::Full {
-            if !fresh || sim::mutated(sim::Mutation::OrderedSynced) {
-                let steady = if sim::mutated(sim::Mutation::OrderedSynced) {
-                    Level::Full
-                } else {
-                    Level::Normal
-                };
-                settled(&connection, &mut current, steady)?;
-            }
-        } else {
-            connection.wal_hook(Some(wal_frames));
+        if synchronous == Synchronous::Full
+            && (!fresh || sim::mutated(sim::Mutation::OrderedSynced))
+        {
+            let steady = if sim::mutated(sim::Mutation::OrderedSynced) {
+                Level::Full
+            } else {
+                Level::Normal
+            };
+            settled(&connection, &mut current, steady)?;
         }
+        connection.wal_hook(Some(wal_frames));
         let length = connection
             .limit(Limit::SQLITE_LIMIT_LENGTH)
             .map_err(backend)?;
@@ -233,7 +257,16 @@ impl Sqlite {
         let unsynced_header = fresh && synchronous == Synchronous::Full;
         std::thread::Builder::new()
             .name("nanocode-sqlite".to_owned())
-            .spawn(move || serve(connection, db_path, synchronous, current, unsynced_header, receiver))
+            .spawn(move || {
+                serve(
+                    connection,
+                    db_path,
+                    synchronous,
+                    current,
+                    unsynced_header,
+                    receiver,
+                )
+            })
             .map_err(|error| StoreError::Backend(error.to_string()))?;
         Ok(Self {
             jobs,
@@ -285,14 +318,12 @@ impl Sqlite {
         let count = statements.len();
         Box::pin(async move {
             let mut results: Vec<Vec<SqlRow>> = vec![Vec::new(); count];
-            drain(answers?, |row| {
-                let values = row.visit(|columns| {
-                    columns
-                        .iter()
-                        .map(|column| column.map(text).transpose())
-                        .collect::<Result<SqlRow, _>>()
-                })?;
-                results[row.statement].push(values);
+            drain(answers?, |statement, columns| {
+                let values = columns
+                    .iter()
+                    .map(|column| column.map(text).transpose())
+                    .collect::<Result<SqlRow, _>>()?;
+                results[statement].push(values);
                 Ok(())
             })
             .await?;
@@ -312,17 +343,17 @@ impl Sqlite {
 
 async fn drain(
     answers: Receiver,
-    mut each: impl FnMut(&Row) -> Result<(), StoreError> + Send,
+    mut each: impl FnMut(usize, &[Option<&[u8]>]) -> Result<(), StoreError> + Send,
 ) -> Result<(), StoreError> {
     match answers {
         Receiver::Once(answer) => {
             let held = answer.await.map_err(|_| stopped())??;
-            held.iter().try_for_each(&mut each)
+            held.visit_all(&mut each)
         }
         Receiver::Stream(mut answers) => loop {
             match answers.next().await {
-                Some(Answer::Row(row)) => each(&row)?,
-                Some(Answer::Done(held)) => return held.iter().try_for_each(&mut each),
+                Some(Answer::Rows(batch)) => batch.visit_all(&mut each)?,
+                Some(Answer::Done(held)) => return held.visit_all(&mut each),
                 Some(Answer::Failed(error)) => return Err(error),
                 None => return Err(stopped()),
             }
@@ -338,23 +369,86 @@ fn settled(connection: &Connection, current: &mut Level, wanted: Level) -> Resul
     Ok(())
 }
 
+fn checkpoint_passive(connection: &Connection) -> Result<(i64, i64, i64), StoreError> {
+    connection
+        .query_row(CHECKPOINT_PASSIVE, [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(backend)
+}
+
+fn sync_data(path: &Path) -> Result<(), StoreError> {
+    File::open(path)
+        .and_then(|file| file.sync_data())
+        .map_err(io)
+}
+
 fn passive_checkpoint(
     connection: &Connection,
+    path: &Path,
     current: &mut Level,
     synchronous: Synchronous,
-) -> Result<(), StoreError> {
+    wal_unsynced: bool,
+) -> Result<bool, StoreError> {
+    if synchronous == Synchronous::Full && !wal_unsynced {
+        settled(connection, current, Level::Off)?;
+        let (busy, log, checkpointed) = checkpoint_passive(connection)?;
+        if checkpointed > 0 {
+            sync_data(path)?;
+        }
+        let _ = connection.execute_batch(SHRINK_MEMORY);
+        return Ok(busy == 0 && log == checkpointed);
+    }
     settled(connection, current, synchronous.committed())?;
     connection
-        .execute_batch("PRAGMA wal_checkpoint(PASSIVE)")
+        .execute_batch(CHECKPOINT_PASSIVE)
         .map_err(backend)?;
     let _ = connection.execute_batch(SHRINK_MEMORY);
-    Ok(())
+    Ok(true)
 }
 
 fn sync_header(path: &Path) -> Result<(), StoreError> {
     File::open(path)
         .and_then(|file| file.sync_all())
         .map_err(io)
+}
+
+fn close(
+    connection: Connection,
+    path: &Path,
+    synchronous: Synchronous,
+    mut current: Level,
+    wal_unsynced: bool,
+    unsynced_header: bool,
+) -> Result<(), StoreError> {
+    if synchronous == Synchronous::Full && !wal_unsynced && !unsynced_header {
+        settled(&connection, &mut current, Level::Off)?;
+        match checkpoint_passive(&connection) {
+            Ok((0, log, checkpointed)) if log == checkpointed => {
+                if checkpointed > 0
+                    && let Err(error) = sync_data(path)
+                {
+                    let _ = settled(&connection, &mut current, Level::Normal);
+                    return Err(error);
+                }
+                return connection.close().map_err(|(_, error)| backend(error));
+            }
+            Ok(_) => {
+                settled(&connection, &mut current, Level::Normal)?;
+                return connection.close().map_err(|(_, error)| backend(error));
+            }
+            Err(error) => {
+                let _ = settled(&connection, &mut current, Level::Normal);
+                return Err(error);
+            }
+        }
+    }
+    let closing = match (synchronous, current) {
+        (Synchronous::Full, Level::Off) => Level::Normal,
+        (_, level) => level,
+    };
+    settled(&connection, &mut current, closing)?;
+    connection.close().map_err(|(_, error)| backend(error))
 }
 
 fn serve(
@@ -365,6 +459,9 @@ fn serve(
     mut unsynced_header: bool,
     mut requests: unbounded::Receiver<Request>,
 ) {
+    WAL_FRAMES.set(0);
+    WAL_COMMITS.set(0);
+    let mut wal_unsynced = false;
     while let Some(request) = block_on(requests.next()) {
         match request {
             Request::Run(job) => {
@@ -388,9 +485,19 @@ fn serve(
                 if durable_write {
                     sim::record_synced_write();
                 }
+                let commits = WAL_COMMITS.get();
                 let outcome = pre
                     .and_then(|()| settled(&connection, &mut current, wanted))
                     .and_then(|()| run(&connection, &job));
+                if job.access != SqlAccess::Read {
+                    if durable_write {
+                        if outcome.is_ok() && WAL_COMMITS.get() != commits {
+                            wal_unsynced = false;
+                        }
+                    } else {
+                        wal_unsynced = true;
+                    }
+                }
                 match job.reply {
                     Reply::Once(reply) => {
                         let _ = reply.send(outcome);
@@ -404,18 +511,29 @@ fn serve(
                     }
                 }
                 if WAL_FRAMES.get() >= WAL_INDEX_FIRST_BLOCK_FRAMES
-                    && passive_checkpoint(&connection, &mut current, synchronous).is_ok()
+                    && matches!(
+                        passive_checkpoint(
+                            &connection,
+                            &path,
+                            &mut current,
+                            synchronous,
+                            wal_unsynced
+                        ),
+                        Ok(true)
+                    )
                 {
                     WAL_FRAMES.set(0);
                 }
             }
             Request::Close(reply) => {
-                let closing = match (synchronous, current) {
-                    (Synchronous::Full, Level::Off) => Level::Normal,
-                    (_, level) => level,
-                };
-                let closed = settled(&connection, &mut current, closing)
-                    .and_then(|()| connection.close().map_err(|(_, error)| backend(error)));
+                let closed = close(
+                    connection,
+                    &path,
+                    synchronous,
+                    current,
+                    wal_unsynced,
+                    unsynced_header,
+                );
                 let _ = reply.send(closed);
                 return;
             }
@@ -427,10 +545,10 @@ fn io(error: std::io::Error) -> StoreError {
     StoreError::Backend(error.to_string())
 }
 
-fn deliver(reply: &Reply, row: Row) -> Result<(), StoreError> {
+fn deliver(reply: &Reply, batch: RowBatch) -> Result<(), StoreError> {
     match reply {
         Reply::Stream(sender) => sender
-            .send(Answer::Row(row))
+            .send(Answer::Rows(batch))
             .map_err(|_| StoreError::Backend("the SQLite caller stopped reading".to_owned())),
         Reply::Once(_) => Err(StoreError::Backend(
             "cannot stream a row on a oneshot SQLite job".to_owned(),
@@ -438,8 +556,8 @@ fn deliver(reply: &Reply, row: Row) -> Result<(), StoreError> {
     }
 }
 
-fn run(connection: &Connection, job: &Job) -> Result<Vec<Row>, StoreError> {
-    let mut held = Vec::new();
+fn run(connection: &Connection, job: &Job) -> Result<RowBatch, StoreError> {
+    let mut batch = RowBatch::default();
     let streamed = job.access == SqlAccess::Read;
     let begin = match job.access {
         SqlAccess::Read if job.statements.len() == 1 => None,
@@ -448,25 +566,24 @@ fn run(connection: &Connection, job: &Job) -> Result<Vec<Row>, StoreError> {
         SqlAccess::Write | SqlAccess::Schema => Some(BEGIN_WRITE),
         SqlAccess::Autocommit => None,
     };
-    let mut each = |row| match streamed {
-        true => deliver(&job.reply, row),
-        false => {
-            held.push(row);
-            Ok(())
-        }
-    };
     let Some(begin) = begin else {
         for (at, (sql, params)) in job.statements.iter().enumerate() {
-            step(connection, at, sql, params, &mut each)?;
+            step(
+                connection, at, sql, params, streamed, &job.reply, &mut batch,
+            )?;
         }
-        return Ok(held);
+        return Ok(batch);
     };
     execute(connection, begin)?;
     let ran = job
         .statements
         .iter()
         .enumerate()
-        .try_for_each(|(at, (sql, params))| step(connection, at, sql, params, &mut each))
+        .try_for_each(|(at, (sql, params))| {
+            step(
+                connection, at, sql, params, streamed, &job.reply, &mut batch,
+            )
+        })
         .and_then(|()| execute(connection, COMMIT));
     if let Err(error) = ran {
         if !connection.is_autocommit() {
@@ -474,8 +591,11 @@ fn run(connection: &Connection, job: &Job) -> Result<Vec<Row>, StoreError> {
         }
         return Err(error);
     }
-    assert!(connection.is_autocommit(), "a job's transaction ends with it");
-    Ok(held)
+    assert!(
+        connection.is_autocommit(),
+        "a job's transaction ends with it"
+    );
+    Ok(batch)
 }
 
 fn execute(connection: &Connection, sql: &str) -> Result<(), StoreError> {
@@ -511,7 +631,9 @@ fn step(
     at: usize,
     sql: &str,
     params: &[Value],
-    each: &mut dyn FnMut(Row) -> Result<(), StoreError>,
+    streamed: bool,
+    reply: &Reply,
+    batch: &mut RowBatch,
 ) -> Result<(), StoreError> {
     let mut statement = connection.prepare_cached(sql).map_err(backend)?;
     let columns = statement.column_count();
@@ -525,26 +647,29 @@ fn step(
         .query(params_from_iter(params.iter()))
         .map_err(backend)?;
     while let Some(row) = rows.next().map_err(backend)? {
-        let mut data = Vec::new();
-        let mut cells = Vec::with_capacity(columns);
+        let cell_start = batch.cells.len();
+        batch.cells.reserve(columns);
         for column in 0..columns {
-            let start = data.len();
+            let start = batch.data.len();
             match row.get_ref(column).map_err(backend)? {
                 ValueRef::Null => {
-                    cells.push(None);
+                    batch.cells.push(None);
                     continue;
                 }
-                ValueRef::Integer(number) => push_int(&mut data, number),
-                ValueRef::Real(number) => data.extend_from_slice(number.to_string().as_bytes()),
-                ValueRef::Text(bytes) | ValueRef::Blob(bytes) => data.extend_from_slice(bytes),
+                ValueRef::Integer(number) => push_int(&mut batch.data, number),
+                ValueRef::Real(number) => {
+                    batch.data.extend_from_slice(number.to_string().as_bytes());
+                }
+                ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
+                    batch.data.extend_from_slice(bytes)
+                }
             }
-            cells.push(Some(start..data.len()));
+            batch.cells.push(Some(start..batch.data.len()));
         }
-        each(Row {
-            statement: at,
-            data,
-            cells,
-        })?;
+        batch.rows.push((at, cell_start..batch.cells.len()));
+        if streamed && batch.should_flush() {
+            deliver(reply, std::mem::take(batch))?;
+        }
     }
     Ok(())
 }
@@ -647,11 +772,8 @@ impl Sql for Sqlite {
             .map(|statement| (statement.sql, statement.params.iter().map(bound).collect()))
             .collect();
         let answers = self.submit(access, settle, owned);
-        Box::pin(async move {
-            drain(answers?, |row| {
-                row.visit(|columns| sink.row(row.statement, columns))
-            })
-            .await
-        })
+        Box::pin(
+            async move { drain(answers?, |statement, columns| sink.row(statement, columns)).await },
+        )
     }
 }

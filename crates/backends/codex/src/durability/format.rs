@@ -307,6 +307,8 @@ fn steer_input(turn: &str, steer: &nanocode_durability::UnfinishedSteer) -> Resu
         metadata: raw(&Value::Null)?,
         hand: None,
         first: None,
+        session_id: None,
+        item_id: None,
     }))
 }
 
@@ -367,6 +369,8 @@ fn pending(
         metadata: raw(&serde_json::json!({ crate::durability::fold::PENDING_AFTER: after }))?,
         hand: None,
         first: None,
+        session_id: None,
+        item_id: None,
     }))
 }
 
@@ -510,6 +514,11 @@ async fn unfinished_facts(
             turn: turn.clone(),
             response: raw(&serde_json::json!({"id": response["id"], "output": output}))?,
             content: None,
+            duration_ns: None,
+            attempt: None,
+            time_to_first_event_ns: None,
+            time_to_first_output_ns: None,
+            replayed: false,
         }));
         let mut results = Vec::new();
         for (block, item) in output.iter().enumerate() {
@@ -560,6 +569,10 @@ async fn unfinished_facts(
             results.push(Fact::EffectResult(EffectResult {
                 call_id: call_id.to_owned(),
                 output: serde_json::value::to_raw_value(&wire).map_err(Error::InvalidPayload)?,
+                duration_ns: None,
+                status: None,
+                tool: None,
+                structured_result: None,
             }));
         }
         facts.extend(results);
@@ -586,6 +599,10 @@ async fn unfinished_facts(
             facts.push(Fact::EffectResult(EffectResult {
                 call_id,
                 output: unknown.clone(),
+                duration_ns: None,
+                status: None,
+                tool: None,
+                structured_result: None,
             }));
         }
     }

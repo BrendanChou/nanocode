@@ -31,7 +31,6 @@ impl GateSession {
         let window = self.policy().seen;
         let mut ids: Vec<(u64, ClientId)> = writer
             .live()
-            .entries()
             .iter()
             .flat_map(|live| match &live.entry {
                 Entry::Input { id, .. } => vec![(live.turn, *id)],
@@ -71,10 +70,9 @@ impl GateSession {
         let turn = writer.ordinal();
         let open: Vec<Entry> = writer
             .live()
-            .entries()
-            .iter()
-            .filter(|live| live.turn == turn && client(&live.entry))
-            .map(|live| live.entry.clone())
+            .turn_entries(turn)
+            .filter(|live| client(&live.entry))
+            .map(|live| live.into_owned().entry)
             .collect();
         let mut retained = Vec::with_capacity(open.len());
         for mut entry in open {
@@ -89,22 +87,20 @@ impl GateSession {
     fn route(&self) -> Result<Option<Entry>, GatesError> {
         let writer = self.writer()?;
         let turn = writer.ordinal();
+        let route = |entry: &Entry| {
+            matches!(
+                entry,
+                Entry::Value {
+                    what: ValueKind::Route,
+                    ..
+                }
+            )
+        };
         let carried = writer
             .live()
-            .entries()
-            .iter()
-            .filter(|live| live.turn == turn)
-            .map(|live| &live.entry)
-            .chain(writer.pending())
-            .any(|entry| {
-                matches!(
-                    entry,
-                    Entry::Value {
-                        what: ValueKind::Route,
-                        ..
-                    }
-                )
-            });
+            .turn_entries(turn)
+            .any(|live| route(&live.entry))
+            || writer.pending().iter().any(route);
         Ok(self
             .facts
             .route

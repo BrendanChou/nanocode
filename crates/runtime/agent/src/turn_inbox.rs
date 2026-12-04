@@ -1387,6 +1387,7 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
         let model = model.as_str().to_owned();
         #[cfg(feature = "full")]
         let subagents = runtime.take_subagent_updates();
+        #[cfg(not(nanocode_gates_only))]
         let (agent, events) = if crate::thread_scope::sim::mutated(
             crate::thread_scope::sim::Mutation::CellReopenReadsHistory,
         ) {
@@ -1395,6 +1396,8 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
         } else {
             runtime.open(store, &session_id).await?
         };
+        #[cfg(nanocode_gates_only)]
+        let (agent, events) = runtime.open(store, &session_id).await?;
         agent.leave_interrupted_turns_to_host();
         Ok(Self::attach(
             Attach {

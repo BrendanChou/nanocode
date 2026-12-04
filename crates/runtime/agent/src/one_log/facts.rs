@@ -616,6 +616,10 @@ pub(super) fn settle(
         let result: OwnedFact<Box<RawValue>> = Fact::EffectResult(EffectResult {
             call_id: call_id.clone(),
             output: output.clone(),
+            duration_ns: None,
+            status: None,
+            tool: None,
+            structured_result: None,
         });
         writing.append_owned(state.as_deref(), &result)?;
     }
@@ -642,6 +646,10 @@ impl OneLog {
                 let result: OwnedFact<Box<RawValue>> = Fact::EffectResult(EffectResult {
                     call_id: call_id.to_owned(),
                     output: unknown_outcome()?,
+                    duration_ns: None,
+                    status: None,
+                    tool: None,
+                    structured_result: None,
                 });
                 writing.append_owned(state.as_deref(), &result)?;
                 writing.commit(Point::Cancel).await?;

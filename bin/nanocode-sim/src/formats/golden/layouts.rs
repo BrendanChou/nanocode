@@ -142,6 +142,8 @@ async fn blobs() -> Result<Scoped, String> {
                             metadata,
                             hand: None,
                             first: Some(first),
+                            session_id: None,
+                            item_id: None,
                         }),
                     )
                     .map_err(|error| StoreError::NotCommitted(error.to_string()))?;

@@ -448,6 +448,9 @@ impl LifecycleBackend for Owned {
     fn unfinished_request(&self, id: String) -> BackendFuture<Result<bool>> {
         self.0.backend().unfinished_request(id)
     }
+    fn finished_request(&self, id: String) -> BackendFuture<Result<bool>> {
+        self.0.backend().finished_request(id)
+    }
     fn prefetch_request(&self, id: String) -> BackendFuture<Result<bool>> {
         self.0.backend().prefetch_request(id)
     }

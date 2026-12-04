@@ -20,10 +20,19 @@ pub const LOG_VERSION: u8 = 1;
 
 pub const SNAPSHOT_FAMILY: &str = "gatelog_snapshot";
 
-pub const SNAPSHOT_VERSION: u8 = 4;
+pub const SNAPSHOT_VERSION: u8 = 5;
 
-const SNAPSHOT_RELEASES: [(u8, Option<&str>); 4] =
-    [(1, None), (2, None), (3, None), (SNAPSHOT_VERSION, None)];
+pub const SNAPSHOT_READS: [u8; 2] = [4, SNAPSHOT_VERSION];
+
+const SNAPSHOT_RELEASES: [(u8, Option<&str>); 5] = [
+    (1, None),
+    (2, None),
+    (3, None),
+    (4, Some("build-6207f41")),
+    (SNAPSHOT_VERSION, None),
+];
+
+pub const DEFAULT_SNAPSHOT: Option<u8> = None;
 
 pub const TEMPLATE_FAMILY: &str = "gatelog_template";
 
@@ -43,7 +52,10 @@ const LOG_RELEASES: [(u8, Option<&str>); 1] = [(LOG_VERSION, Some("build-8afb98b
 
 const SHARD_RELEASES: [(u8, Option<&str>); 1] = [(SHARD_VERSION, Some("build-8afb98b"))];
 
-const RELEASES: [(u8, Option<&str>); 2] = [(BASE_VERSION, Some("build-8afb98b")), (VERSION, None)];
+const RELEASES: [(u8, Option<&str>); 2] = [
+    (BASE_VERSION, Some("build-8afb98b")),
+    (VERSION, Some("build-a648294")),
+];
 
 #[must_use]
 pub fn releases() -> Vec<(u8, Option<&'static str>)> {
@@ -93,6 +105,18 @@ pub fn snapshot_releases() -> Vec<(u8, Option<&'static str>)> {
         "the newest gate log fold snapshot format is registered last"
     );
     formats
+}
+
+#[must_use]
+pub fn snapshot_default() -> Option<u8> {
+    assert!(
+        DEFAULT_SNAPSHOT.is_none_or(|default| default == SNAPSHOT_VERSION
+            && SNAPSHOT_RELEASES
+                .iter()
+                .any(|(format, release)| *format == default && release.is_some())),
+        "a release reads the default fold snapshot format"
+    );
+    DEFAULT_SNAPSHOT
 }
 
 #[must_use]

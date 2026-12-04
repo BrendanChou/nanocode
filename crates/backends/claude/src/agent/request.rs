@@ -109,7 +109,13 @@ pub(super) fn request_response<'a>(
         request.tool_choice = context.force_text.then(|| json!({"type":"none"}));
 
         let (cleared, floors) = state
-            .wire_cleared(messages, &suffix, request.effort_updates)
+            .wire_cleared(
+                messages,
+                context.stamp,
+                &suffix,
+                request.effort_updates,
+                request.cache_control.as_ref(),
+            )
             .await?;
         let render = state.render(
             context
@@ -117,6 +123,7 @@ pub(super) fn request_response<'a>(
                 .map_or_else(|| client.wire_profile(), crate::FrozenWireProfile::view),
         );
         let (mut sent, mut wire, mut imaged) = render.wire(&mut request, cleared, floors, true)?;
+        state.sync_wire_lineage(&sent);
         telemetry::record_prompt(
             &nanocode_trace::Span::current(),
             &request,
@@ -191,6 +198,10 @@ pub(super) fn request_response<'a>(
                     record: None,
                     upgrade: None,
                     replayed: true,
+                    duration_ns: None,
+                    attempt: None,
+                    time_to_first_event_ns: None,
+                    time_to_first_output_ns: None,
                 });
             }
             Step::Execute if needs_upgrade => {
@@ -217,9 +228,16 @@ pub(super) fn request_response<'a>(
             request.tools = upgrade.code_only_tools.clone();
             suffix.push(Message::text(Role::User, &upgrade.notice).into());
             let (cleared, floors) = state
-                .wire_cleared(messages, &suffix, request.effort_updates)
+                .wire_cleared(
+                    messages,
+                    None,
+                    &suffix,
+                    request.effort_updates,
+                    request.cache_control.as_ref(),
+                )
                 .await?;
             (sent, wire, imaged) = render.wire(&mut request, cleared, floors, false)?;
+            state.sync_wire_lineage(&sent);
 
             recovery = Some(ServerRecovery {
                 retirement_notice: Some(upgrade.notice.clone()),
@@ -249,6 +267,10 @@ pub(super) fn request_response<'a>(
                     record: None,
                     upgrade: Some(upgrade.clone()),
                     replayed: true,
+                    duration_ns: None,
+                    attempt: None,
+                    time_to_first_event_ns: None,
+                    time_to_first_output_ns: None,
                 });
             }
         }
@@ -258,23 +280,36 @@ pub(super) fn request_response<'a>(
             false => None,
         };
         if let Some(inlined) = &inlined {
-            wire = render.body(&request, inlined)?;
+            wire = render.body(&request, inlined, None)?;
         }
         if crate::sim::request_bodies_verified() {
-            let assembled = client
-                .prepare_wire(&request, inlined.as_deref().unwrap_or(&sent), true)
+            let outgoing = inlined.as_deref().unwrap_or(&sent);
+            let assembled = render
+                .body_fresh(&request, outgoing)?
+                .resolved()
+                .await
                 .map_err(provider_error)?;
             let written = wire.resolved().await.map_err(provider_error)?;
-            assert_eq!(
-                written.body(),
-                assembled.body(),
-                "a planned request body writes the assembled bytes"
-            );
-            assert_eq!(
-                written.durable_input().map_err(provider_error)?.get(),
-                assembled.durable_input().map_err(provider_error)?.get(),
-                "a planned request body records the assembled input"
-            );
+            if written.body() != assembled.body() {
+                return Err(provider_error(
+                    "a planned request body differs from the assembled bytes",
+                )
+                .into());
+            }
+            if written.durable_input().map_err(provider_error)?.get()
+                != assembled.durable_input().map_err(provider_error)?.get()
+            {
+                return Err(provider_error(
+                    "a planned request body durable input differs from the assembled input",
+                )
+                .into());
+            }
+            if written.wire_digests() != assembled.wire_digests() {
+                return Err(provider_error(
+                    "a planned request body digests differ from the assembled digests",
+                )
+                .into());
+            }
         }
         if crate::sim::mutated(crate::sim::Mutation::BufferRequestBody) {
             wire = wire.resolved().await.map_err(provider_error)?;
@@ -700,12 +735,17 @@ pub(super) fn request_response<'a>(
                         hedge,
                         request.speed,
                     );
+                    let response_duration_ns = elapsed_ns();
                     return Ok(ResponseOutcome {
                         hedge,
                         message: response,
                         record,
                         upgrade,
                         replayed: false,
+                        duration_ns: Some(response_duration_ns),
+                        attempt: Some(attempt),
+                        time_to_first_event_ns: first_event.map(|ns| ns),
+                        time_to_first_output_ns: first_output,
                     });
                 }
                 Err(error) => error,
@@ -886,16 +926,23 @@ pub struct RenderPolicy {
 impl RenderPolicy {
     pub(super) fn cleared(
         &self,
-        mut messages: Vec<HistoryMessage>,
+        mut messages: history::History,
         cache: Option<&crate::WireCache>,
-    ) -> (Vec<HistoryMessage>, [Option<usize>; 2]) {
+        already_cleared: usize,
+    ) -> (history::History, [Option<usize>; 2], usize) {
         if self.thinking == ThinkingRetention::Turn {
             history::strip_closed_thinking(&mut messages);
         }
         let mut floors = [None; 2];
+        let mut settled = already_cleared;
         if self.clears {
-            let boundaries =
-                clearing::clear_tool_results_cached(&mut messages, self.clearing, cache);
+            let (boundaries, next_settled) = clearing::clear_tool_results_cached(
+                &mut messages,
+                self.clearing,
+                cache,
+                already_cleared,
+            );
+            settled = next_settled;
             if self.clearing_cache_floors {
                 floors = boundaries;
             }
@@ -908,7 +955,7 @@ impl RenderPolicy {
         {
             history::strip_thinking(&mut messages);
         }
-        (messages, floors)
+        (messages, floors, settled)
     }
 
     pub(super) fn render<'a>(
@@ -944,14 +991,17 @@ pub(crate) fn rendered_wire(
         .map(HistoryMessage::from)
         .collect::<Vec<_>>();
     let cache = crate::WireCache::default();
-    let (cleared, floors) = policy.cleared(
-        wire_messages(&messages, &[], request.effort_updates),
+    let (cleared, floors, _) = policy.cleared(
+        history::History::from(wire_messages(&messages, &[], request.effort_updates)),
         Some(&cache),
+        0,
     );
-    let (_, wire, _) =
-        policy
-            .render(&cache, profile.view())
-            .wire(&mut request, cleared, floors, true)?;
+    let (_, wire, _) = policy.render(&cache, profile.view()).wire(
+        &mut request,
+        WireScratch::from_history(cleared),
+        floors,
+        true,
+    )?;
     Ok(wire)
 }
 
@@ -975,43 +1025,82 @@ impl Render<'_> {
     pub(super) fn wire(
         &self,
         request: &mut MessagesRequest,
-        cleared: Vec<HistoryMessage>,
+        mut cleared: WireScratch,
         floors: [Option<usize>; 2],
         prefix: bool,
-    ) -> Result<(Vec<HistoryMessage>, crate::PreparedWire, bool)> {
+    ) -> Result<(WireScratch, crate::PreparedWire, bool)> {
         let subscription = self.profile.uses_subscription();
-        let (mut sent, kept, images) =
-            images::evict_images_cached(self.images, cleared, Some(self.cache));
+        let (sent, kept, images) =
+            images::evict_images_cached(self.images, cleared.sent, Some(self.cache));
+        cleared.sent = sent;
+        if images > 0 {
+            cleared.mark_dirty();
+        }
         let kept = if kept.iter().any(Option::is_some) {
             kept
         } else {
             floors
         };
-        request
-            .cache_floors_editing(
-                self.cache.layout(&sent),
-                &mut sent,
-                kept,
-                subscription,
-                |message: &mut HistoryMessage, edit| edit(&mut message.make_mut()),
-            )
+        let layout = self
+            .cache
+            .layout_stamped(&cleared.sent, Some(cleared.sent.wire_stamp()));
+        let system_before = request.system.as_ref().map(Arc::as_ptr);
+        let floor_edited = std::cell::Cell::new(false);
+        cleared
+            .sent
+            .edit_in_place(|messages, changed| {
+                let result = request.cache_floors_editing(
+                    layout,
+                    messages,
+                    kept,
+                    subscription,
+                    |message: &mut HistoryMessage, edit| {
+                        floor_edited.set(true);
+                        edit(&mut message.make_mut())
+                    },
+                );
+                *changed = floor_edited.get();
+                result
+            })
             .map_err(provider_error)?;
+        if floor_edited.get() {
+            let released_system = request.system.as_ref().map(Arc::as_ptr) != system_before;
+            cleared.record_floor_edit(
+                request.cache_control.as_ref(),
+                released_system || kept != floors,
+            );
+        }
         if prefix {
+            let layout = self
+                .cache
+                .layout_stamped(&cleared.sent, Some(cleared.sent.wire_stamp()));
             request
-                .cache_prefix_with(self.cache.layout(&sent), subscription)
+                .cache_prefix_with(layout, subscription)
                 .map_err(provider_error)?;
         }
-        let wire = self.body(request, &sent)?;
-        Ok((sent, wire, images > 0))
+        let wire = self.body(request, &cleared.sent, Some(cleared.sent.wire_stamp()))?;
+        Ok((cleared, wire, images > 0))
     }
 
     pub(super) fn body(
         &self,
         request: &MessagesRequest,
         sent: &[HistoryMessage],
+        stamp: Option<crate::WireStamp>,
     ) -> Result<crate::PreparedWire> {
         self.profile
-            .prepare_cached_wire(request, sent, true, Some(self.cache))
+            .prepare_cached_wire_stamped(request, sent, true, Some(self.cache), stamp)
+            .map_err(provider_error)
+    }
+
+    pub(super) fn body_fresh(
+        &self,
+        request: &MessagesRequest,
+        sent: &[HistoryMessage],
+    ) -> Result<crate::PreparedWire> {
+        let fresh = self.cache.fresh_empty();
+        self.profile
+            .prepare_cached_wire_stamped(request, sent, true, Some(&fresh), None)
             .map_err(provider_error)
     }
 }

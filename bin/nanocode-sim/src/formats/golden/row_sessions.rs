@@ -105,7 +105,7 @@ fn plan() -> Plan {
 fn workspace() -> Result<PathBuf, String> {
     let dir = PathBuf::from(WORKSPACE);
     std::fs::create_dir_all(&dir).map_err(|error| format!("{WORKSPACE}: {error}"))?;
-    Ok(dir)
+    std::fs::canonicalize(&dir).map_err(|error| format!("{WORKSPACE}: {error}"))
 }
 
 /// SQLite on this thread, so the simulated executor sees every answer at once.

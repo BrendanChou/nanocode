@@ -24,7 +24,7 @@ pub use gate::{
     Accepted, AtRisk, Call, Committed, Effect, Key, ThinkingRetention, Turn, TurnGate, Writer,
     WriterError, key,
 };
-pub use live::{GateMeta, LiveContext, LiveEntry, LiveError, Resume};
+pub use live::{Cursor, Entries, GateMeta, LiveContext, LiveEntry, LiveError, Resume};
 pub use log::{LegacyTables, MigratedSession, Reclaimed, Retention};
 pub use memory::{Fault, MemoryGates, Meter, Reads};
 pub use shard::{Flushed, PackStore, ShardGates, ShardPolicy, Spilled};

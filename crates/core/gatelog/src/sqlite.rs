@@ -7,8 +7,8 @@ use crate::dictionary::Level;
 use crate::formats::template_writable;
 use crate::sql::{Rows, SqlGates, invalid, present, signed, unhex, unsigned};
 use crate::store::{
-    ChunkKey, ChunkSink, GateError, Head, LiveSink, RECORD_END, RECORD_PREFIX, Resolution,
-    Session, Tip, check, record_id, record_key, resolve, snapshot_key,
+    ChunkKey, ChunkSink, GateError, Head, LiveSink, RECORD_END, RECORD_PREFIX, Resolution, Session,
+    Tip, check, record_id, record_key, resolve, snapshot_key,
 };
 use crate::wire::{
     CHECK_BYTES, Encoded, Hash, Kind, open_template, pack_chunks, seal_template, unpack_chunks,
@@ -35,6 +35,7 @@ pub(crate) struct Statements {
     head: &'static str,
     live: &'static str,
     live_after: &'static str,
+    live_range: &'static str,
     live_tip: &'static str,
     put_template: &'static str,
     put_record: &'static str,
@@ -53,6 +54,7 @@ pub(crate) const HEX: Statements = Statements {
     head: "SELECT CAST(m.root AS TEXT), CAST(coalesce((SELECT g.id FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1) - m.slot * CAST(?2 AS INTEGER), 0) AS TEXT), (SELECT hex(substr(g.body, CAST(?3 AS INTEGER))) FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1), m.id, CAST(m.slot AS TEXT) FROM mws_root m WHERE m.session = CAST(?1 AS INTEGER)",
     live: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), hex(g.body) FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(m.root, 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id",
     live_after: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), hex(g.body) FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(m.root, CAST(?3 AS INTEGER) + 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id",
+    live_range: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), hex(g.body) FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(m.root, CAST(?3 AS INTEGER) + 1) AND g.id <= m.slot * CAST(?2 AS INTEGER) + CAST(?4 AS INTEGER) ORDER BY g.id",
     live_tip: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), hex(g.body) FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(m.root, 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1",
     put_template: "INSERT INTO mws_template (digest, body) VALUES (unhex(?1), unhex(?2)) ON CONFLICT (digest) DO NOTHING",
     put_record: "INSERT INTO mws_template (digest, body) VALUES (unhex(?1), unhex(?2)) ON CONFLICT (digest) DO UPDATE SET body = excluded.body",
@@ -71,6 +73,7 @@ pub(crate) const RAW: Statements = Statements {
     head: "SELECT CAST(m.root AS TEXT), CAST(coalesce((SELECT g.id FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1) - m.slot * CAST(?2 AS INTEGER), 0) AS TEXT), (SELECT substr(g.body, CAST(?3 AS INTEGER)) FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1), m.id, CAST(m.slot AS TEXT) FROM mws_root m WHERE m.session = CAST(?1 AS INTEGER)",
     live: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.body FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(m.root, 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id",
     live_after: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.body FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(m.root, CAST(?3 AS INTEGER) + 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id",
+    live_range: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.body FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(m.root, CAST(?3 AS INTEGER) + 1) AND g.id <= m.slot * CAST(?2 AS INTEGER) + CAST(?4 AS INTEGER) ORDER BY g.id",
     live_tip: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.body FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(m.root, 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1",
     put_template: "INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO NOTHING",
     put_record: "INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO UPDATE SET body = excluded.body",
@@ -87,16 +90,46 @@ const SEQ_BITS: u32 = u32::BITS;
 
 const SPAN: i64 = 1 << SEQ_BITS;
 
+const SEQ_MAX: u64 = (1 << SEQ_BITS) - 1;
+
 const EPOCH: u64 = 1;
 
 const HEX_DIGITS: u64 = 2;
 
 const TAIL: i64 = -(CHECK_BYTES as i64);
 
+fn parse_i64(bytes: &[u8]) -> Option<i64> {
+    let (negative, digits) = match bytes.split_first() {
+        Some((b'-', rest)) => (true, rest),
+        Some(_) => (false, bytes),
+        None => return None,
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut value = 0_i64;
+    if negative {
+        for &byte in digits {
+            if !byte.is_ascii_digit() {
+                return None;
+            }
+            let digit = i64::from(byte - b'0');
+            value = value.checked_mul(10)?.checked_sub(digit)?;
+        }
+    } else {
+        for &byte in digits {
+            if !byte.is_ascii_digit() {
+                return None;
+            }
+            let digit = i64::from(byte - b'0');
+            value = value.checked_mul(10)?.checked_add(digit)?;
+        }
+    }
+    Some(value)
+}
+
 pub(crate) fn int(columns: &[Option<&[u8]>], at: usize) -> Result<i64, StoreError> {
-    std::str::from_utf8(present(columns, at)?)
-        .ok()
-        .and_then(|text| text.parse().ok())
+    parse_i64(present(columns, at)?)
         .ok_or_else(|| invalid(format!("a mws row's column {at} is not an integer")))
 }
 
@@ -375,7 +408,10 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             },
         };
         let mut landed = 0_u64;
-        let outcome = if templates.is_empty() && pieces.is_empty() && gate.header.kind != Kind::Compaction {
+        let outcome = if templates.is_empty()
+            && pieces.is_empty()
+            && gate.header.kind != Kind::Compaction
+        {
             let statements = [gate_query];
             let mut sink = |statement: usize, _: &[Option<&[u8]>]| {
                 if statement == 0 {
@@ -439,8 +475,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             self.batch(SqlAccess::Write, "mws_gate", &statements, &mut sink)
                 .await
         };
-        match outcome
-        {
+        match outcome {
             Ok(()) => {}
             Err(StoreError::Unadmitted { .. } | StoreError::Queued { .. }) => {
                 return Err(GateError::Backend(StoreError::NotCommitted(
@@ -502,22 +537,40 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         after: u64,
         sink: &mut dyn LiveSink,
     ) -> Result<Head, StoreError> {
+        self.live_range_sqlite(session, after, None, sink).await
+    }
+
+    pub(crate) async fn live_range_sqlite(
+        &self,
+        session: &Session,
+        after: u64,
+        until: Option<u64>,
+        sink: &mut dyn LiveSink,
+    ) -> Result<Head, StoreError> {
         let key = signed(session.key());
         let rows = self.sqlite_rows();
-        let query = if after == 0 {
-            SqlQuery {
+        let query = match until {
+            Some(until) => SqlQuery {
+                sql: self::statements(rows).live_range,
+                params: vec![
+                    SqlParam::Int(key),
+                    SqlParam::Int(SPAN),
+                    SqlParam::Int(signed(after)),
+                    SqlParam::Int(signed(until.min(SEQ_MAX))),
+                ],
+            },
+            None if after == 0 => SqlQuery {
                 sql: self::statements(rows).live,
                 params: vec![SqlParam::Int(key), SqlParam::Int(SPAN)],
-            }
-        } else {
-            SqlQuery {
+            },
+            None => SqlQuery {
                 sql: self::statements(rows).live_after,
                 params: vec![
                     SqlParam::Int(key),
                     SqlParam::Int(SPAN),
                     SqlParam::Int(signed(after)),
                 ],
-            }
+            },
         };
         let statements = [self.head_query(session), query];
         let mut read: Option<(Head, u64)> = None;
@@ -527,7 +580,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 let row = Self::owned(session, Row::read(rows, columns)?)?;
                 let head = row.head();
                 sink.head(head)?;
-                read = Some((head, head.first()));
+                read = Some((head, head.first().max(after.saturating_add(1))));
                 return Ok(());
             }
             let Some((_, expected)) = read.as_mut() else {
@@ -554,11 +607,11 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 "the session was never claimed".to_owned(),
             ));
         };
-        if expected != head.last + 1 && head.last > 0 {
+        let end = until.map_or(head.last, |until| until.min(head.last));
+        if head.last > 0 && expected <= end {
             return Err(invalid(format!(
-                "the live gates end at {} below the head's {}",
-                expected - 1,
-                head.last
+                "the live gates end at {} below {end}",
+                expected - 1
             )));
         }
         Ok(head)

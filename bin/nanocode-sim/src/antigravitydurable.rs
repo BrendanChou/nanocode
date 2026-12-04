@@ -101,13 +101,15 @@ pub enum AntigravityMutation {
     CostDropped,
     ToolSteerWaits,
     ModelSteerWaits,
+    RedispatchOnResume,
+    RecoverSkipped,
     RetryEventMissing,
     RetryAttemptLost,
     TimingDropped,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 42] = [
+    const ALL: [Self; 44] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -147,6 +149,8 @@ impl AntigravityMutation {
         Self::CostDropped,
         Self::ToolSteerWaits,
         Self::ModelSteerWaits,
+        Self::RedispatchOnResume,
+        Self::RecoverSkipped,
         Self::RetryEventMissing,
         Self::RetryAttemptLost,
         Self::TimingDropped,
@@ -199,6 +203,8 @@ impl AntigravityMutation {
             Self::CostDropped => "antigravity_cost_dropped",
             Self::ToolSteerWaits => "antigravity_tool_steer_waits",
             Self::ModelSteerWaits => "antigravity_model_steer_waits",
+            Self::RedispatchOnResume => "antigravity_redispatch_on_resume",
+            Self::RecoverSkipped => "antigravity_recover_skipped",
             Self::RetryEventMissing => "antigravity_retry_event_missing",
             Self::RetryAttemptLost => "antigravity_retry_attempt_lost",
             Self::TimingDropped => "antigravity_timing_dropped",
@@ -248,7 +254,17 @@ impl AntigravityMutation {
             | Self::OutputKept
             | Self::LogRewritten
             | Self::StepsRepeat
-            | Self::EnvironmentDropped => Production::None,
+            | Self::EnvironmentDropped
+            | Self::RedispatchOnResume
+            | Self::RecoverSkipped => Production::None,
+        }
+    }
+
+    const fn gates(self) -> nanocode_gates::sim::Mutation {
+        match self {
+            Self::RedispatchOnResume => nanocode_gates::sim::Mutation::RedispatchOnResume,
+            Self::RecoverSkipped => nanocode_gates::sim::Mutation::RecoverSkipped,
+            _ => nanocode_gates::sim::Mutation::None,
         }
     }
 
@@ -293,6 +309,8 @@ impl AntigravityMutation {
             | Self::CostDropped
             | Self::ToolSteerWaits
             | Self::ModelSteerWaits
+            | Self::RedispatchOnResume
+            | Self::RecoverSkipped
             | Self::RetryEventMissing
             | Self::RetryAttemptLost
             | Self::TimingDropped => Types::None,
@@ -1295,6 +1313,7 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     nanocode_backend_antigravity::sim::mutate(mutation.production());
     nanocode_agent_types::sim::mutate(mutation.types());
     nanocode_backend_antigravity_tools::sim::mutate(mutation.tools());
+    nanocode_gates::sim::mutate(mutation.gates());
     let mut rng = Rng::derive(seed, "antigravity_durable cases");
     let mut stats = AntigravityStats {
         seeds: 1,
@@ -1389,6 +1408,7 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     nanocode_backend_antigravity::sim::mutate(Production::None);
     nanocode_agent_types::sim::mutate(Types::None);
     nanocode_backend_antigravity_tools::sim::mutate(ToolsMutation::None);
+    nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
     Outcome {
         digest,
         stats,

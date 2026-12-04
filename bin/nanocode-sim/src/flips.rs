@@ -554,7 +554,7 @@ fn windowed(world: &World, adopted: &Adopted<ThreadState>) -> Option<()> {
         "an old writer's open",
         adopt::read_all(&host, THREAD, Reading::Below(SCAN_END)),
     )?;
-    let opened = match opened {
+    let mut opened = match opened {
         Ok(opened) => opened,
         Err(error) => {
             flag(
@@ -922,7 +922,7 @@ fn walked(world: &World, stats: &mut FlipsStats) -> Option<()> {
     let host = world.host();
     let rows = world.rows(THREAD).len() as u64;
     let walked = driven(world, "an adoption walking the whole history", async {
-        let adoption = adopt::read_all(&host, THREAD, Reading::Below(SCAN_END)).await?;
+        let mut adoption = adopt::read_all(&host, THREAD, Reading::Below(SCAN_END)).await?;
         let opened = adoption.usage().rows;
         adoption.history(0, (), |(), _| true).await?;
         adoption.facts_from(0, (), |(), _, _, _| {}).await?;
@@ -1160,6 +1160,11 @@ async fn storm_fact(
         turn: id.to_owned(),
         response: raw(&json!(format!("storm {id}"))),
         content: None,
+        duration_ns: None,
+        attempt: None,
+        replayed: false,
+        time_to_first_event_ns: None,
+        time_to_first_output_ns: None,
     });
     commit_fact(scoped, fold, fact)
         .await

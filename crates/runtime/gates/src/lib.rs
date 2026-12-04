@@ -11,13 +11,14 @@ mod open;
 mod roots;
 pub mod sim;
 mod task;
+mod waypoints;
 mod writer;
 
 pub use compact::Window;
 pub use effects::{GateEffects, Tools, Workspace};
 pub use extract::{Decided, Extract, Extracted, Intended, Messages, Summarized, Used, used};
 pub use facts::{GateConfig, GateFactLog, GateFacts, GateStateStore, SharedGates};
-pub use input::{framed_turn, prompt_id, unframed};
+pub use input::{framed_turn, prompt_id, unframed, unframed_slices};
 pub use open::{Recovery, UNKNOWN_OUTCOME, Unresolved};
 pub use roots::GateRoots;
 pub use task::GateTask;

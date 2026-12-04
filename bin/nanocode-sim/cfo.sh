@@ -80,6 +80,10 @@ default_table='
 1 canary_log_query_drop_event canary --scenario log_query --mutation drop_event
 1 canary_log_query_allow_write canary --scenario log_query --mutation allow_write
 1 canary_log_query_deferred_dropped canary --scenario log_query --mutation deferred_dropped
+1 canary_log_query_ambiguous_named canary --scenario log_query --mutation ambiguous_named
+1 canary_log_query_existing_refused canary --scenario log_query --mutation existing_refused
+1 canary_log_query_ties_unordered canary --scenario log_query --mutation ties_unordered
+1 canary_log_query_window_gap canary --scenario log_query --mutation window_gap
 2 sync_twice pass --scenario sync --twice
 8 streams pass --scenario streams
 2 streams_twice pass --scenario streams --twice
@@ -355,14 +359,21 @@ default_table='
 1 request_close_pinned_wait_read_bravo pass --scenario request_close --seed 3
 1 request_close_pinned_wait_read_alpha pass --scenario request_close --seed 8
 1 canary_request_close_hold_subscribes_first canary:100 --scenario request_close --mutation hold_subscribes_first
-1 canary_host_interrupt_blind_restart canary:8 --scenario host_interrupt --mutation blind_restart
-1 canary_host_interrupt_handoff_flush_skipped canary:8 --scenario host_interrupt --mutation handoff_flush_skipped
+# blind_restart: gatelog unifies turn log and durable state; the split this mutation tests cannot occur.
+# handoff_flush_skipped: turnlog::thread_scope_sim removed; no gatelog equivalent exists.
+# session_reads_last_section: turnlog-only fold logic; gatelog does not use turnlog.
 1 canary_host_interrupt_pending_wire_drops canary:8 --scenario host_interrupt --mutation pending_wire_drops
 1 canary_host_interrupt_boundary_unpinned canary:8 --scenario host_interrupt --mutation boundary_unpinned
 1 canary_host_interrupt_resumable_reread canary:8 --scenario host_interrupt --mutation resumable_reread
 1 canary_host_interrupt_recovered_turns_dropped canary:8 --scenario host_interrupt --mutation recovered_turns_dropped
 4 host_interrupt pass --scenario host_interrupt
 2 host_interrupt_twice pass --scenario host_interrupt --twice
+1 canary_host_interrupt_codex_identified_refused canary:8 --scenario host_interrupt --mutation codex_identified_refused
+1 canary_host_interrupt_claude_identified_refused canary:8 --scenario host_interrupt --mutation claude_identified_refused
+1 canary_host_interrupt_codex_nudge_reply_replaces canary:8 --scenario host_interrupt --mutation codex_nudge_reply_replaces
+1 canary_host_interrupt_turn_rate_limit_unclassified canary --scenario host_interrupt --mutation turn_rate_limit_unclassified
+1 canary_host_interrupt_antigravity_facts_journal_on_store canary:16 --scenario host_interrupt --mutation antigravity_facts_journal_on_store
+1 canary_host_interrupt_antigravity_facts_resume_executes canary:16 --scenario host_interrupt --mutation antigravity_facts_resume_executes
 1 canary_host_interrupt_gatelog_interrupt_ignored canary:8 --scenario host_interrupt --policy gatelog --mutation interrupt_ignored
 1 canary_host_interrupt_gatelog_boundary_unpinned canary:8 --scenario host_interrupt --policy gatelog --mutation boundary_unpinned
 1 canary_host_interrupt_gatelog_resumable_reread canary:8 --scenario host_interrupt --policy gatelog --mutation resumable_reread
@@ -409,6 +420,10 @@ default_table='
 1 canary_antigravity_cost_dropped canary:8 --scenario antigravity_durable --mutation antigravity_cost_dropped
 1 canary_antigravity_tool_steer_waits canary:8 --scenario antigravity_durable --mutation antigravity_tool_steer_waits
 1 canary_antigravity_model_steer_waits canary:8 --scenario antigravity_durable --mutation antigravity_model_steer_waits
+1 canary_antigravity_redispatch_on_resume canary:8 --scenario antigravity_durable --mutation antigravity_redispatch_on_resume
+1 canary_antigravity_recover_skipped canary:8 --scenario antigravity_durable --mutation antigravity_recover_skipped
+1 canary_antigravity_redispatch_on_resume canary:8 --scenario antigravity_durable --mutation antigravity_redispatch_on_resume
+1 canary_antigravity_recover_skipped canary:8 --scenario antigravity_durable --mutation antigravity_recover_skipped
 1 canary_antigravity_retry_event_missing canary:8 --scenario antigravity_durable --mutation antigravity_retry_event_missing
 1 canary_antigravity_retry_attempt_lost canary:8 --scenario antigravity_durable --mutation antigravity_retry_attempt_lost
 1 canary_antigravity_timing_dropped canary:8 --scenario antigravity_durable --mutation antigravity_timing_dropped
@@ -627,6 +642,8 @@ default_table='
 1 canary_formats_writes_unreleased_format canary:8 --scenario formats --mutation writes_unreleased_format
 1 canary_formats_migrate_gates_from_ack canary:8 --scenario formats --mutation migrate_gates_from_ack
 1 canary_formats_migrate_tools_indexed canary:8 --scenario formats --mutation migrate_tools_indexed
+1 canary_formats_migrate_refs_kept canary:8 --scenario formats --mutation migrate_refs_kept
+1 canary_formats_migrate_index_kept canary:8 --scenario formats --mutation migrate_index_kept
 1 canary_formats_migrate_tool_table_dropped canary:8 --scenario formats --mutation migrate_tool_table_dropped
 1 canary_formats_migrate_tool_table_ungated canary:8 --scenario formats --mutation migrate_tool_table_ungated
 1 canary_formats_migrate_record_first canary:8 --scenario formats --mutation migrate_record_first
@@ -763,6 +780,7 @@ default_table='
 1 canary_write_set_sql_fence_unchecked canary:16 --scenario write_set --subject sql --mutation sql_fence_unchecked
 1 canary_write_set_sql_gate_split canary:16 --scenario write_set --subject sql --mutation sql_gate_split
 1 canary_write_set_sql_log_deferred_base_dropped canary:16 --scenario write_set --subject sql --mutation sql_log_deferred_base_dropped
+1 canary_write_set_sql_log_snapshot_before_release canary:16 --scenario write_set --subject sql --mutation sql_log_snapshot_before_release
 1 write_set_sqlite pass --scenario write_set --subject sqlite
 1 canary_write_set_sqlite_duplicate_committed canary:16 --scenario write_set --subject sqlite --mutation sqlite_duplicate_committed
 1 canary_write_set_sqlite_fence_unchecked canary:16 --scenario write_set --subject sqlite --mutation sqlite_fence_unchecked
@@ -778,6 +796,12 @@ default_table='
 1 canary_write_set_native_reply_before_gate canary:16 --scenario write_set --subject native --mutation native_reply_before_gate
 1 canary_write_set_native_redispatch_on_resume canary:16 --scenario write_set --subject native --mutation native_redispatch_on_resume
 1 canary_write_set_native_entry_rewritten canary:16 --scenario write_set --subject native --mutation native_entry_rewritten
+1 canary_write_set_native_finished_rerun canary:16 --scenario write_set --subject native --mutation native_finished_rerun
+1 write_set_block pass:64 --scenario write_set --subject block
+1 canary_write_set_block_chain_unchecked canary:64 --scenario write_set --subject block --mutation block_chain_unchecked
+1 canary_write_set_block_ack_before_sync canary:64 --scenario write_set --subject block --mutation block_ack_before_sync
+1 canary_write_set_block_fence_unchecked canary:16 --scenario write_set --subject block --mutation block_fence_unchecked
+1 canary_write_set_block_padding_skipped canary:16 --scenario write_set --subject block --mutation block_padding_skipped
 1 write_set_sessions pass --scenario write_set --subject sessions
 1 canary_write_set_gates_session_unindexed canary:16 --scenario write_set --subject sessions --mutation gates_session_unindexed
 1 canary_write_set_gates_preview_forgotten canary:16 --scenario write_set --subject sessions --mutation gates_preview_forgotten
@@ -968,7 +992,6 @@ default_table='
 1 canary_thread_scope_scope_writes_untagged canary:16:1:2 --scenario thread_scope --mutation scope_writes_untagged
 1 canary_thread_scope_scope_starts_at_row_zero canary:16:1:2 --scenario thread_scope --mutation scope_starts_at_row_zero
 1 canary_thread_scope_reservation_skipped canary:16:1:2 --scenario thread_scope --mutation reservation_skipped
-1 canary_thread_scope_reimport_advances canary:16:1:2 --scenario thread_scope --mutation reimport_advances
 1 canary_thread_scope_store_skips_fence canary:16:1:2 --scenario thread_scope --mutation store_skips_fence
 1 canary_thread_scope_journal_loads_finished canary:16:1:2 --scenario thread_scope --mutation journal_loads_finished
 1 canary_thread_scope_tail_unbounded canary:16:1:2 --scenario thread_scope --mutation tail_unbounded
@@ -1124,7 +1147,12 @@ default_table='
 1 canary_backend_facts_word_summary_tail_unread canary:8 --scenario backend_facts --mutation word_summary_tail_unread
 1 canary_backend_facts_snapshot_record_stale canary:20 --scenario backend_facts --mutation snapshot_record_stale
 1 canary_backend_facts_history_mirror_stale canary:8 --scenario backend_facts --mutation history_mirror_stale
+1 canary_backend_facts_history_mirror_shared canary:8 --scenario backend_facts --mutation history_mirror_shared
+1 canary_backend_facts_wire_seed_unverified canary:8 --scenario backend_facts --mutation wire_seed_unverified
+1 canary_backend_facts_fold_indexed_mid_turn canary:64 --scenario backend_facts --mutation fold_indexed_mid_turn
 1 canary_backend_facts_snapshot_index_stale canary:20 --scenario backend_facts --mutation snapshot_index_stale
+1 canary_backend_facts_waypoint_skipped canary:20 --scenario backend_facts --mutation waypoint_skipped
+1 canary_backend_facts_pending_template_unread canary:20 --scenario backend_facts --mutation pending_template_unread
 8 secrets pass --scenario secrets
 2 secrets_twice pass --scenario secrets --twice
 1 canary_secrets_paths_ignored canary:20 --scenario secrets --mutation paths_ignored

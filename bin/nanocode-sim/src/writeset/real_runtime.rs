@@ -1402,7 +1402,7 @@ fn stored_bytes(
     live: &nanocode_gatelog::LiveContext,
     content: &nanocode_gatelog::Content,
 ) -> Result<Vec<u8>, String> {
-    match live.resolve(content) {
+    match &*live.resolve(content) {
         nanocode_gatelog::Content::Inline(bytes) => Ok(bytes.clone()),
         nanocode_gatelog::Content::Chunks { chunks, .. } => {
             let keys = chunks

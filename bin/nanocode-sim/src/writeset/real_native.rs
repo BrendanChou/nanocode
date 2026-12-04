@@ -30,17 +30,19 @@ pub enum Mutation {
     ReplyBeforeGate,
     RedispatchOnResume,
     EntryRewritten,
+    FinishedRerun,
     LargePages,
     OrderedSynced,
     CacheUnbounded,
 }
 
-pub const ALL: [Mutation; 8] = [
+pub const ALL: [Mutation; 9] = [
     Mutation::OrderedAcknowledged,
     Mutation::WalDiscarded,
     Mutation::ReplyBeforeGate,
     Mutation::RedispatchOnResume,
     Mutation::EntryRewritten,
+    Mutation::FinishedRerun,
     Mutation::LargePages,
     Mutation::OrderedSynced,
     Mutation::CacheUnbounded,
@@ -78,6 +80,7 @@ impl Mutation {
             Self::ReplyBeforeGate => "native_reply_before_gate",
             Self::RedispatchOnResume => "native_redispatch_on_resume",
             Self::EntryRewritten => "native_entry_rewritten",
+            Self::FinishedRerun => "native_finished_rerun",
             Self::LargePages => "native_large_pages",
             Self::OrderedSynced => "native_ordered_synced",
             Self::CacheUnbounded => "native_cache_unbounded",
@@ -95,6 +98,7 @@ impl Mutation {
             | Self::ReplyBeforeGate
             | Self::EntryRewritten => Invariant::D1,
             Self::RedispatchOnResume => Invariant::D3,
+            Self::FinishedRerun => Invariant::D2,
             Self::LargePages | Self::OrderedSynced | Self::CacheUnbounded => Invariant::D6,
         }
     }
@@ -111,6 +115,10 @@ impl Mutation {
             _ => nanocode_gatelog::sim::Mutation::None,
         };
         nanocode_gatelog::sim::mutate(gatelog);
+        nanocode_agent::backend::sim::mutate(match self {
+            Self::FinishedRerun => nanocode_agent::backend::sim::Mutation::FinishedRerun,
+            _ => nanocode_agent::backend::sim::Mutation::None,
+        });
     }
 }
 

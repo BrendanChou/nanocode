@@ -75,10 +75,12 @@ pub enum FormatsMutation {
     MigrateRecordFirst,
     MigrateReseeded,
     MigrateToolsIndexed,
+    MigrateRefsKept,
+    MigrateIndexKept,
 }
 
 impl FormatsMutation {
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 22] = [
         Self::None,
         Self::WritesUnreleasedFormat,
         Self::DefaultReadOnlyFormat,
@@ -99,6 +101,8 @@ impl FormatsMutation {
         Self::MigrateRecordFirst,
         Self::MigrateReseeded,
         Self::MigrateToolsIndexed,
+        Self::MigrateRefsKept,
+        Self::MigrateIndexKept,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -129,6 +133,8 @@ impl FormatsMutation {
             Self::MigrateRecordFirst => "migrate_record_first",
             Self::MigrateReseeded => "migrate_reseeded",
             Self::MigrateToolsIndexed => "migrate_tools_indexed",
+            Self::MigrateRefsKept => "migrate_refs_kept",
+            Self::MigrateIndexKept => "migrate_index_kept",
         }
     }
 
@@ -162,6 +168,8 @@ impl FormatsMutation {
             Self::PartsSnapshotted => Rule::PartsSnapshotted,
             Self::LinkerFlushesLines => Rule::LinkerFlushesLines,
             Self::EmptyChainResumed => Rule::EmptyChainResumed,
+            Self::MigrateRefsKept => Rule::MigratedRefsKept,
+            Self::MigrateIndexKept => Rule::MigratedIndexKept,
         }
     }
 
@@ -186,7 +194,9 @@ impl FormatsMutation {
             | Self::MigrateToolTableUngated
             | Self::MigrateRecordFirst
             | Self::MigrateReseeded
-            | Self::MigrateToolsIndexed => Gate::Deployed,
+            | Self::MigrateToolsIndexed
+            | Self::MigrateRefsKept
+            | Self::MigrateIndexKept => Gate::Deployed,
         }
     }
 
@@ -209,7 +219,9 @@ impl FormatsMutation {
             | Self::MigrateToolTableUngated
             | Self::MigrateRecordFirst
             | Self::MigrateReseeded
-            | Self::MigrateToolsIndexed => durability_sim::Mutation::None,
+            | Self::MigrateToolsIndexed
+            | Self::MigrateRefsKept
+            | Self::MigrateIndexKept => durability_sim::Mutation::None,
             Self::StateFormatForgotten => durability_sim::Mutation::StateFormatForgotten,
             Self::MigrationReordered => durability_sim::Mutation::MigrationReordered,
         }

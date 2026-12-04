@@ -162,6 +162,8 @@ fn turn_op(writing: &mut Writing, op: Op) -> Result<Point, StoreError> {
                     metadata: raw(&json!({ "legacy": true })),
                     hand: None,
                     first: Some(first),
+                    session_id: None,
+                    item_id: None,
                 }),
             )?;
             event(writing, first, Some(&id), lifecycle("queued", &id))?;
@@ -184,6 +186,7 @@ fn turn_op(writing: &mut Writing, op: Op) -> Result<Point, StoreError> {
                     last,
                     outcome: FactOutcome::Completed,
                     result,
+                    cost_usd: None,
                 },
             )?;
             Ok(Point::Finish)
