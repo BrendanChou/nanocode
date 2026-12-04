@@ -13,6 +13,7 @@ mod handoff;
 mod log_common;
 #[cfg(not(nanocode_gates_only))]
 mod one_log;
+mod record_formats;
 #[cfg(feature = "full")]
 mod remote;
 mod router;
@@ -39,6 +40,7 @@ pub use one_log::{
     ChildScope, OneLog, OneLogJournals, OneLogOver, OneLogStore,
     Policy, ServedStore, child_scope, facts_sim, import_sim,
 };
+pub use record_formats::{RECORD_FORMATS, RecordFormat};
 #[cfg(feature = "full")]
 pub use remote::{ChildHost, ChildSpec, ChildToolCall, ChildTurn, RemoteChildren};
 pub use router::{

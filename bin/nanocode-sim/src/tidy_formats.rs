@@ -244,6 +244,14 @@ fn readers(root: &Path, text: &mut String) -> std::io::Result<()> {
             state(marker.release)
         ));
     }
+    for record in &nanocode_agent::RECORD_FORMATS {
+        text.push_str(&format!(
+            "{} {} {}\n",
+            record.family,
+            record.version,
+            state(record.release)
+        ));
+    }
     for format in &DECLARED {
         for (value, release) in format.released {
             text.push_str(&format!(
@@ -293,6 +301,10 @@ fn defaults(root: &Path, text: &mut String) -> std::io::Result<()> {
     for marker in &MARKER_FORMATS {
         let written = if marker.written { WRITTEN } else { UNWRITTEN };
         text.push_str(&format!("{DEFAULT} {} {written}\n", marker.family));
+    }
+    for record in &nanocode_agent::RECORD_FORMATS {
+        let written = if record.written { WRITTEN } else { UNWRITTEN };
+        text.push_str(&format!("{DEFAULT} {} {written}\n", record.family));
     }
     Ok(())
 }
