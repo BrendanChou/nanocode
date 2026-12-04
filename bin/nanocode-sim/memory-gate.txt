@@ -62,8 +62,8 @@ claude/log=report profile=input turns=1 rounds=1 budget=8388608 formats=released
 # The input line as consumers run it: a budget and only the default formats, which since model_out_refs is written match the released line.
 claude/log=report profile=input turns=1 rounds=1 budget=8388608 formats=default peak_bytes=24330094 margin_bytes=6518
 # The input line on a gate log session store (agent-host gate_sessions over the sole-writer SQLite gate log), both formats.
-claude/gates=report profile=input turns=1 rounds=1 budget=8388608 formats=default peak_bytes=72917665 margin_bytes=6518
-claude/gates=report profile=input turns=1 rounds=1 budget=8388608 formats=released peak_bytes=72917593 margin_bytes=6518
+claude/gates=report profile=input turns=1 rounds=1 budget=8388608 formats=default peak_bytes=66916567 margin_bytes=6518
+claude/gates=report profile=input turns=1 rounds=1 budget=8388608 formats=released peak_bytes=66916568 margin_bytes=6518
 claude/log=report profile=thinking turns=3 rounds=3 budget=1048576 formats=released
 claude/log=limits turns=32 rounds=8 profile=agent rule=index budget=8388608 formats=released reads_per_turn=64
 claude/log=limits profile=thinking turns=6 rounds=6 rule=index budget=16777216 reads_per_turn=686

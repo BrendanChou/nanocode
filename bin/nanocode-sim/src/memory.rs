@@ -835,6 +835,7 @@ pub enum MemoryMutation {
     ChunksCopied,
     EventPayloadCopied,
     ToolInputKept,
+    InputRestoredCopied,
     RecordsUnkept,
     BatchReadsDropped,
     RestoredOwnersHeld,
@@ -863,7 +864,7 @@ pub enum MemoryMutation {
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 46] = [
+    const ALL: [Self; 47] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -885,6 +886,7 @@ impl MemoryMutation {
         Self::ChunksCopied,
         Self::EventPayloadCopied,
         Self::ToolInputKept,
+        Self::InputRestoredCopied,
         Self::RecordsUnkept,
         Self::BatchReadsDropped,
         Self::RestoredOwnersHeld,
@@ -941,6 +943,7 @@ impl MemoryMutation {
             Self::ChunksCopied => "chunks_copied",
             Self::EventPayloadCopied => "event_payload_copied",
             Self::ToolInputKept => "tool_input_kept",
+            Self::InputRestoredCopied => "input_restored_copied",
             Self::RecordsUnkept => "records_unkept",
             Self::BatchReadsDropped => "batch_reads_dropped",
             Self::RestoredOwnersHeld => "restored_owners_held",
@@ -1055,7 +1058,7 @@ impl MemoryMutation {
             Self::ResponseIndexParsed | Self::ChunksCopied => {
                 entry.profiled(RECORD_PROFILE) && entry.peak.is_some()
             }
-            Self::EventPayloadCopied | Self::ToolInputKept => {
+            Self::EventPayloadCopied | Self::ToolInputKept | Self::InputRestoredCopied => {
                 entry.profiled(INPUT_PROFILE) && entry.peak.is_some() && entry.combo == "claude/log"
             }
             Self::GatesInputCopied => {
@@ -1140,6 +1143,7 @@ impl MemoryMutation {
             | Self::ChunksCopied
             | Self::EventPayloadCopied
             | Self::ToolInputKept
+            | Self::InputRestoredCopied
             | Self::AdmittedBaseKept
             | Self::AdmittedRunsUnjoined
             | Self::CommittedKeysUnbounded
@@ -1197,6 +1201,7 @@ impl MemoryMutation {
             Self::ResponseIndexParsed => ClaudeMutation::ResponseIndexParsed,
             Self::EventPayloadCopied => ClaudeMutation::EventPayloadCopied,
             Self::ToolInputKept => ClaudeMutation::ToolInputKept,
+            Self::InputRestoredCopied => ClaudeMutation::InputRestoredCopied,
             Self::RecordsUnkept => ClaudeMutation::RecordsUnkept,
             Self::RestoredOwnersHeld => ClaudeMutation::RestoredOwnersHeld,
             Self::AdmittedBaseKept => ClaudeMutation::AdmittedBaseKept,
@@ -1240,6 +1245,7 @@ impl MemoryMutation {
             | Self::ChunksCopied
             | Self::EventPayloadCopied
             | Self::ToolInputKept
+            | Self::InputRestoredCopied
             | Self::RecordsUnkept
             | Self::RestoredOwnersHeld
             | Self::AdmittedBaseKept

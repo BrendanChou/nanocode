@@ -295,45 +295,92 @@ pub enum Role {
 }
 
 /// Tool input JSON kept as raw bytes: serializes without a parsed-tree peak.
-/// Wire-identical to serde_json::Value for JSON objects.
-#[derive(Debug)]
-pub struct RawInput(Box<RawValue>);
+/// Wire-identical to serde_json::Value for JSON objects. A restored input shares the bytes of the
+/// record it was read from rather than holding a copy.
+pub struct RawInput(Repr);
+
+enum Repr {
+    Owned(Box<RawValue>),
+    Shared(nanocode_sync::SharedStr),
+}
 
 impl RawInput {
     pub fn get(&self) -> &str {
-        self.0.get()
+        match &self.0 {
+            Repr::Owned(raw) => raw.get(),
+            Repr::Shared(shared) => shared.as_str(),
+        }
     }
 
     pub fn to_value(&self) -> Value {
-        serde_json::from_str(self.0.get()).unwrap_or(Value::Null)
+        serde_json::from_str(self.get()).unwrap_or(Value::Null)
     }
 
+    /// The value's compact encoding, written once into a buffer of its exact length: a large
+    /// input is held as the value and its encoding, not through a doubling buffer as well.
     pub fn from_value(v: &Value) -> Self {
-        Self(serde_json::value::to_raw_value(v).expect("a Value serializes to JSON"))
+        struct Counted(usize);
+        impl std::io::Write for Counted {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 += bytes.len();
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut counted = Counted(0);
+        serde_json::to_writer(&mut counted, v).expect("a Value serializes to JSON");
+        let mut bytes = Vec::with_capacity(counted.0);
+        serde_json::to_writer(&mut bytes, v).expect("a Value serializes to JSON");
+        let text = String::from_utf8(bytes).expect("JSON is UTF-8");
+        Self(Repr::Owned(
+            RawValue::from_string(text).expect("a Value serializes to JSON"),
+        ))
     }
 
     pub fn from_string(s: String) -> Result<Self, serde_json::Error> {
-        RawValue::from_string(s).map(Self)
+        RawValue::from_string(s).map(|raw| Self(Repr::Owned(raw)))
+    }
+
+    /// The input as bytes that another owner, such as a response record, already holds.
+    pub fn shared(shared: nanocode_sync::SharedStr) -> Result<Self, serde_json::Error> {
+        serde_json::from_str::<&RawValue>(shared.as_str())?;
+        Ok(Self(Repr::Shared(shared)))
     }
 
     pub fn empty_object() -> Self {
-        Self(RawValue::from_string("{}".to_owned()).expect("valid JSON"))
+        Self(Repr::Owned(
+            RawValue::from_string("{}".to_owned()).expect("valid JSON"),
+        ))
     }
 
     pub fn is_object(&self) -> bool {
-        self.0.get().as_bytes().first() == Some(&b'{')
+        self.get().as_bytes().first() == Some(&b'{')
+    }
+}
+
+impl std::fmt::Debug for RawInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("RawInput").field(&self.get()).finish()
     }
 }
 
 impl Clone for RawInput {
     fn clone(&self) -> Self {
-        Self(RawValue::from_string(self.0.get().to_owned()).expect("a RawInput holds valid JSON"))
+        match &self.0 {
+            Repr::Owned(raw) => Self(Repr::Owned(
+                RawValue::from_string(raw.get().to_owned()).expect("a RawInput holds valid JSON"),
+            )),
+            Repr::Shared(shared) => Self(Repr::Shared(shared.clone())),
+        }
     }
 }
 
 impl PartialEq for RawInput {
     fn eq(&self, other: &Self) -> bool {
-        self.0.get() == other.0.get()
+        self.get() == other.get()
     }
 }
 
@@ -345,13 +392,20 @@ impl Default for RawInput {
 
 impl std::fmt::Display for RawInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0.get())
+        f.write_str(self.get())
     }
 }
 
 impl Serialize for RawInput {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(serializer)
+        match &self.0 {
+            Repr::Owned(raw) => raw.serialize(serializer),
+            Repr::Shared(shared) => {
+                let raw: &RawValue =
+                    serde_json::from_str(shared.as_str()).map_err(serde::ser::Error::custom)?;
+                raw.serialize(serializer)
+            }
+        }
     }
 }
 
@@ -369,7 +423,7 @@ impl From<Value> for RawInput {
 
 impl From<Box<RawValue>> for RawInput {
     fn from(raw: Box<RawValue>) -> Self {
-        Self(raw)
+        Self(Repr::Owned(raw))
     }
 }
 

@@ -1513,7 +1513,11 @@ pub(super) fn restore_inputs(
     });
     for (index, (input, recorded)) in uses.zip(recorded).enumerate() {
         if let Some(recorded) = recorded {
-            *input = crate::RawInput::from_string(recorded.to_string())?;
+            *input = if crate::sim::mutated(crate::sim::Mutation::InputRestoredCopied) {
+                crate::RawInput::from_string(recorded.to_string())?
+            } else {
+                crate::RawInput::shared(recorded)?
+            };
             continue;
         }
         if whole.is_none() {
