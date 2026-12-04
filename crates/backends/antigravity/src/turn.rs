@@ -172,8 +172,14 @@ enum Replayed {
     Preempted,
 }
 
+pub(crate) struct ModelTiming {
+    pub duration_ns: u64,
+    pub time_to_first_event_ns: Option<u64>,
+    pub time_to_first_output_ns: Option<u64>,
+}
+
 pub(crate) enum RequestOutcome {
-    Reply(Reply),
+    Reply(Reply, ModelTiming),
     Preempted,
 }
 
@@ -398,7 +404,11 @@ impl Inner {
             }),
         );
         self.log_usage(call, &profile.model, usage);
-        Ok(RequestOutcome::Reply(reply))
+        Ok(RequestOutcome::Reply(reply, ModelTiming {
+            duration_ns: nanos(started),
+            time_to_first_event_ns: first_event,
+            time_to_first_output_ns: first_output,
+        }))
     }
 
     fn log_usage(&self, call: u64, model: &str, usage: nanocode_backend_antigravity_client::Usage) {
@@ -506,7 +516,7 @@ impl Inner {
             )
             .await;
         let reply = match reply {
-            Ok(RequestOutcome::Reply(reply)) => reply,
+            Ok(RequestOutcome::Reply(reply, _timing)) => reply,
             Ok(RequestOutcome::Preempted) => return Err(NanocodeError::TurnCancelled),
             Err(error) => {
                 emit(
@@ -906,13 +916,13 @@ impl Inner {
             self.sync_facts(&turn.id, &state.contents).await?;
             self.pin_facts().await?;
         }
-        let reply = match replayed {
+        let (reply, model_timing) = match replayed {
             Replayed::Preempted => {
                 state.calls += 1;
                 state.progress.calls = index;
                 return Ok(ReplyOutcome::Preempted);
             }
-            Replayed::Reply(reply) => reply,
+            Replayed::Reply(reply) => (reply, None),
             Replayed::None => {
                 let max_output_tokens = self.profile.get().max_output_tokens;
                 let mut preempt = (self.config.steer_preempts_model
@@ -936,7 +946,7 @@ impl Inner {
                     )
                     .await?
                 {
-                    RequestOutcome::Reply(reply) => reply,
+                    RequestOutcome::Reply(reply, timing) => (reply, Some(timing)),
                     RequestOutcome::Preempted => {
                         state.calls += 1;
                         state.progress.calls = index;
@@ -984,7 +994,7 @@ impl Inner {
                 usage: state.progress.usage,
                 instruction_revision: state.progress.instruction_revision,
             };
-            self.fact_model(&turn.id, index, &parts, &ids, (counters, output_tokens), None, None, None)
+            self.fact_model(&turn.id, index, &parts, &ids, (counters, output_tokens), model_timing.as_ref().map(|t| t.duration_ns), model_timing.as_ref().and_then(|t| t.time_to_first_event_ns), model_timing.as_ref().and_then(|t| t.time_to_first_output_ns))
                 .await?;
         }
         let output = json!({"parts": parts, "usage": reply.usage});
@@ -1138,7 +1148,7 @@ impl Inner {
                 None,
             ))
             .await?;
-        let RequestOutcome::Reply(reply) = reply else {
+        let RequestOutcome::Reply(reply, _timing) = reply else {
             return Err(NanocodeError::TurnCancelled);
         };
         let text = visible(&reply.parts);

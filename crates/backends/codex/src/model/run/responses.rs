@@ -312,8 +312,8 @@ impl ModelRun {
                 replayed,
                 Some(duration_ns),
                 Some(attempt),
-                None,
-                None,
+                Some(response.time_to_first_event_ns),
+                response.time_to_first_output_ns,
             )
             .await?;
         }

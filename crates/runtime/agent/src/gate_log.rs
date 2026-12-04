@@ -407,13 +407,14 @@ impl State {
         let body = result_body(&self.turns[index], state, fields)?;
         let seq = self.next();
         if self.turns[index].state == TurnState::Running {
+            let cost_usd = fields.get("cost_usd").and_then(|v| v.as_f64());
             let fact = Fact::Marker(Marker::Status {
                 turn: self.turns[index].request_id.clone(),
                 status: TurnStatus::Finished {
                     last: seq,
                     outcome,
                     result: body.clone(),
-                    cost_usd: None,
+                    cost_usd,
                 },
             });
             put(&self.facts, fact).await?;
