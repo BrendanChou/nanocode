@@ -2586,6 +2586,7 @@ fn main() -> ExitCode {
     let mut caught = Caught::new();
     let jobs = if mutation != Mutation::None
         || experiment
+        || (args.scenario == Scenario::WriteSet && args.write_set.single_seed())
         || matches!(
             args.scenario,
             Scenario::Executor
@@ -2602,6 +2603,7 @@ fn main() -> ExitCode {
         // to one seed at a time. Controlplane prints a SCORE line with wall-clock rates from
         // inside each seed, so it keeps one too. Python's collector is process-wide and a
         // collection skips while another holds it, so gc_unwind and interp_drop keep one too.
+        // write_set's native subject counts SQLite's synced writes, a process-wide counter.
         1
     } else {
         args.jobs
