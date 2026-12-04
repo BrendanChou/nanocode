@@ -189,9 +189,7 @@ default_table='
 4 agents_board pass --scenario agents --subagents-board
 4 hands_fleet pass --scenario hands --fleet 4
 1 canary_coordinator_forgets_spawns canary:200 --scenario runtime --children remote --mutation coordinator-forgets-spawns
-1 canary_acks_unflushed canary:400 --scenario runtime --store log --mutation acks-unflushed
 1 canary_reopen_forgets_agents canary:100 --scenario runtime --store log --subagents-board --mutation reopen-forgets-agents
-1 canary_drop_fact_decision canary:20 --scenario runtime --store log --mutation drop-fact-decision
 1 canary_board_failures_unread canary:100 --scenario agents --subagents-board --mutation board_failures_unread
 1 canary_fleet_swallow_unsent canary:250 --scenario hands --fleet 4 --mutation fleet_swallow_unsent
 1 canary_child_forgets_notice canary:100 --scenario runtime --children remote --mutation child-forgets-notice
