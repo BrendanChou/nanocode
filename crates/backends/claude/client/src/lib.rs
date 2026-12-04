@@ -49,7 +49,7 @@ pub use thread::{
     CreateReason, MESSAGE_THREADS_BETA, MessageThread, THREAD_IDLE_EXPIRY, ThreadErrorCode,
     ThreadMode, ThreadParam, ThreadRecovery, ThreadTurn,
 };
-pub use wire_cache::{WireCache, WireStamp};
+pub use wire_cache::{WireBodySection, WireCache, WireStamp};
 pub use wire_plan::{Hold, PlannedMessage, RecordBatch, RecordSource, Splice, spliced};
 
 pub const ANTHROPIC_MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";

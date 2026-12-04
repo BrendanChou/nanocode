@@ -36,6 +36,7 @@ mod referenced;
 mod resume;
 mod spliced;
 mod steers;
+pub(crate) mod v7;
 pub use extract::ClaudeExtract;
 pub use facts::ClaudeFacts;
 pub(crate) use fold::tool_output;

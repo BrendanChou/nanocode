@@ -1,0 +1,209 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use super::{ColdBlock, FOLD_COLD_BYTES, FoldError, Kept, Raw, Results};
+use crate::durability::v7;
+
+pub(crate) struct FoldCold {
+    head: [u8; v7::FOLD_COLD_HEAD],
+    table: Vec<u8>,
+    records: Vec<u8>,
+    index: Vec<u8>,
+    blocks: Vec<Arc<ColdBlock>>,
+    frames_len: u64,
+}
+
+#[derive(Default)]
+struct Writing {
+    blocks: Vec<Option<Arc<ColdBlock>>>,
+    ordinals: HashMap<*const ColdBlock, u32>,
+    records: [Vec<u8>; 5],
+    index: Vec<u8>,
+    loose: Vec<Raw>,
+    loose_bytes: usize,
+    loose_block: Option<u32>,
+}
+
+impl Writing {
+    fn record(
+        &mut self,
+        kind: u8,
+        flags: u8,
+        slot: u16,
+        block: u32,
+        entry: &[u8],
+    ) -> Result<(), FoldError> {
+        let [kinds, flagged, slots, blocks, lens] = &mut self.records;
+        kinds.push(kind);
+        flagged.push(flags);
+        slots.extend_from_slice(&slot.to_le_bytes());
+        blocks.extend_from_slice(&block.to_le_bytes());
+        lens.extend_from_slice(&len32(entry.len())?.to_le_bytes());
+        self.index.extend_from_slice(entry);
+        Ok(())
+    }
+
+    fn cold(&mut self, block: &Arc<ColdBlock>, slot: u16) -> Result<(), FoldError> {
+        let fresh = len32(self.blocks.len())?;
+        let ordinal = *self.ordinals.entry(Arc::as_ptr(block)).or_insert(fresh);
+        if ordinal == fresh {
+            self.blocks.push(Some(Arc::clone(block)));
+        }
+        let entry: Arc<[u8]> = match block.known_index(slot) {
+            Some(entry) => Arc::from(entry),
+            None => block.with_json_at(slot, computed_index)?,
+        };
+        let clearable = !matches!(block.results[usize::from(slot)], Results::None);
+        self.record(v7::RECORD_COLD, flags(clearable), slot, ordinal, &entry)
+    }
+
+    fn loose(&mut self, mut raw: Raw) -> Result<(), FoldError> {
+        let entry = match &raw.index {
+            Some(entry) => Arc::clone(entry),
+            None => computed_index(&raw.json)?,
+        };
+        raw.index = Some(Arc::clone(&entry));
+        let block = match self.loose_block {
+            Some(block) => block,
+            None => {
+                let block = len32(self.blocks.len())?;
+                self.blocks.push(None);
+                self.loose_block = Some(block);
+                block
+            }
+        };
+        let slot = u16::try_from(self.loose.len()).expect("a writer block's slots fit u16");
+        let clearable = !matches!(raw.results, Results::None);
+        self.record(v7::RECORD_COLD, flags(clearable), slot, block, &entry)?;
+        self.loose_bytes += raw.json.len();
+        self.loose.push(raw);
+        if self.loose_bytes >= FOLD_COLD_BYTES || self.loose.len() >= usize::from(u16::MAX) {
+            self.flush();
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) {
+        let Some(block) = self.loose_block.take() else {
+            return;
+        };
+        self.blocks[block as usize] = Some(ColdBlock::seal(std::mem::take(&mut self.loose)));
+        self.loose_bytes = 0;
+    }
+}
+
+impl FoldCold {
+    pub(super) fn of(messages: &[Kept]) -> Result<Self, FoldError> {
+        let mut writing = Writing::default();
+        for kept in messages {
+            match kept {
+                Kept::Indexed(_) => writing.record(v7::RECORD_INDEXED, 0, 0, 0, &[])?,
+                Kept::Cold(cold) => writing.cold(&cold.block, cold.slot)?,
+                Kept::Raw(raw) => writing.loose((**raw).clone())?,
+                Kept::Message(boxed) => writing.loose(Raw::of(&boxed.0))?,
+            }
+        }
+        writing.flush();
+        let blocks = writing
+            .blocks
+            .into_iter()
+            .map(|block| block.expect("every writer block is sealed"))
+            .collect::<Vec<_>>();
+        let records = frame(&writing.records.concat())?;
+        let index = frame(&writing.index)?;
+        let mut table = Vec::with_capacity(blocks.len() * v7::FOLD_COLD_BLOCK);
+        let mut frames_len: u64 = 0;
+        for block in &blocks {
+            let body_len = block.body_len();
+            table.extend_from_slice(&frames_len.to_le_bytes());
+            table.extend_from_slice(
+                &u32::try_from(body_len)
+                    .map_err(|_| encode("a cold block body fits u32"))?
+                    .to_le_bytes(),
+            );
+            table.extend_from_slice(&block.plain_len.to_le_bytes());
+            table.extend_from_slice(
+                &u16::try_from(block.ends.len())
+                    .expect("a cold block's slots fit u16")
+                    .to_le_bytes(),
+            );
+            let bash = if block.may_hold_bash() {
+                v7::BLOCK_BASH
+            } else {
+                0
+            };
+            table.extend_from_slice(&bash.to_le_bytes());
+            table.extend_from_slice(&0_u32.to_le_bytes());
+            frames_len += body_len;
+        }
+        let mut head = [0_u8; v7::FOLD_COLD_HEAD];
+        head[0] = v7::FOLD_COLD_VERSION;
+        head[4..8].copy_from_slice(&len32(blocks.len())?.to_le_bytes());
+        head[8..12].copy_from_slice(&len32(messages.len())?.to_le_bytes());
+        head[12..16].copy_from_slice(&len32(records.len())?.to_le_bytes());
+        head[16..20].copy_from_slice(&len32(index.len())?.to_le_bytes());
+        head[20..28].copy_from_slice(&frames_len.to_le_bytes());
+        head[v7::FOLD_COLD_DICTIONARY_AT..v7::FOLD_COLD_DICTIONARY_AT + 4]
+            .copy_from_slice(&0_u32.to_le_bytes());
+        Ok(Self {
+            head,
+            table,
+            records,
+            index,
+            blocks,
+            frames_len,
+        })
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        (self.head.len() + self.table.len() + self.records.len() + self.index.len()) as u64
+            + self.frames_len
+    }
+
+    pub(crate) fn parts(&self) -> [u64; 4] {
+        [
+            (self.head.len() + self.table.len()) as u64,
+            self.records.len() as u64,
+            self.index.len() as u64,
+            self.frames_len,
+        ]
+    }
+
+    pub(crate) fn write_into(
+        &self,
+        write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,
+    ) -> Result<(), FoldError> {
+        write(&self.head)?;
+        write(&self.table)?;
+        write(&self.records)?;
+        write(&self.index)?;
+        for block in &self.blocks {
+            write(&block.body())?;
+        }
+        Ok(())
+    }
+}
+
+const fn flags(clearable: bool) -> u8 {
+    v7::RECORD_INDEX_KNOWN | if clearable { v7::RECORD_CLEARABLE } else { 0 }
+}
+
+fn computed_index(json: &str) -> Result<Arc<[u8]>, FoldError> {
+    let message: crate::Message =
+        serde_json::from_str(json).map_err(|error| FoldError::Encode(error.to_string()))?;
+    let json: Arc<str> = Arc::from(json);
+    Ok(crate::agent::packed_index(&json, &message).map_or_else(|| Arc::from([]), Arc::from))
+}
+
+fn frame(bytes: &[u8]) -> Result<Vec<u8>, FoldError> {
+    nanocode_zstd::compress(bytes, v7::FOLD_COLD_FRAME_LEVEL)
+        .map_err(|error| FoldError::Encode(error.to_string()))
+}
+
+fn len32(len: usize) -> Result<u32, FoldError> {
+    u32::try_from(len).map_err(|_| encode("a fold cold section's counts fit u32"))
+}
+
+fn encode(what: &str) -> FoldError {
+    FoldError::Encode(what.to_owned())
+}

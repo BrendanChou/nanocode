@@ -31,6 +31,7 @@ struct Owner {
     inline_outputs: bool,
     synced_stamp: Option<crate::WireStamp>,
     wire_seed: Option<Arc<[u8]>>,
+    wire_body: Option<nanocode_backend_claude_client::WireBodySection>,
 }
 
 fn store_error(error: nanocode_durability::StoreError) -> NanocodeError {
@@ -82,6 +83,35 @@ pub(crate) fn decided(
 struct Deferred {
     folded: Folded<ClaudeFold>,
     packing: super::fold::Packing,
+    sections: Option<Sections>,
+}
+
+struct Sections {
+    fold_cold: super::fold::FoldCold,
+    wire_body: Option<nanocode_backend_claude_client::WireBodySection>,
+}
+
+impl Sections {
+    fn of(
+        fold: &ClaudeFold,
+        wire_body: Option<nanocode_backend_claude_client::WireBodySection>,
+    ) -> Result<Self> {
+        let fold_cold = fold
+            .fold_cold()
+            .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
+        let [table, records, index, frames] = fold_cold.parts();
+        let wire = wire_body.as_ref().map_or(
+            [0; 4],
+            nanocode_backend_claude_client::WireBodySection::parts,
+        );
+        crate::sim::record_sections([
+            table, records, index, frames, wire[0], wire[1], wire[2], wire[3],
+        ]);
+        Ok(Self {
+            fold_cold,
+            wire_body,
+        })
+    }
 }
 
 impl PackSource for Deferred {
@@ -225,7 +255,15 @@ impl Owner {
             .state()
             .measure()
             .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
-        let deferred = Arc::new(Deferred { folded, packing });
+        let sections = match crate::durability::v7::writes_sections() {
+            true => Some(Sections::of(folded.state(), self.wire_body.take())?),
+            false => None,
+        };
+        let deferred = Arc::new(Deferred {
+            folded,
+            packing,
+            sections,
+        });
         let snapshot = deferred
             .folded
             .packed_by(Arc::clone(&deferred) as Arc<dyn PackSource>);
@@ -288,6 +326,7 @@ impl ClaudeFacts {
             inline_outputs: false,
             synced_stamp: None,
             wire_seed: None,
+            wire_body: None,
         })?;
         Ok(Self {
             jobs,
@@ -464,6 +503,12 @@ impl ClaudeFacts {
             })
         })
         .await
+    }
+
+    pub(crate) fn keep_wire_body(&self, section: nanocode_backend_claude_client::WireBodySection) {
+        let job: Job =
+            Box::new(move |owner| Box::pin(async move { owner.wire_body = Some(section) }));
+        drop(self.jobs.send(job));
     }
 
     pub(crate) fn seed_wire(&self, seed: Vec<u8>) {

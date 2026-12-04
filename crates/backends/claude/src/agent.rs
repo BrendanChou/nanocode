@@ -7949,6 +7949,12 @@ impl State {
             shutdown().await;
         }
         let unverified = crate::sim::mutated(crate::sim::Mutation::WireSeedUnverified);
+        if let Some(facts) = self.facts()
+            && crate::durability::v7::writes_sections()
+            && let Some(section) = self.wire_cache.harvest_wire_body(unverified)
+        {
+            facts.keep_wire_body(section);
+        }
         if let (Some(facts), Some(seed)) = (self.facts(), self.wire_cache.harvest_seed(unverified))
         {
             facts.seed_wire(seed);

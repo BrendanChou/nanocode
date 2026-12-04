@@ -391,6 +391,58 @@ struct Layouts {
 const CHUNK_TARGET: usize = 1024 * 1024;
 static NEXT_SEALED_ID: AtomicU64 = AtomicU64::new(1);
 
+const WIRE_BODY_VERSION: u8 = 1;
+const WIRE_BODY_HEAD: usize = 32;
+const WIRE_BODY_CHUNK: usize = 24;
+const WIRE_BODY_FRAME_LEVEL: i32 = 1;
+
+fn wire_end(end: usize) -> u32 {
+    u32::try_from(end).expect("a sealed chunk fits u32")
+}
+
+pub struct WireBodySection {
+    head: [u8; WIRE_BODY_HEAD],
+    table: Vec<u8>,
+    ends: Vec<u8>,
+    seed: Vec<u8>,
+    frames: Vec<Arc<[u8]>>,
+    frames_len: u64,
+}
+
+impl WireBodySection {
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        (self.head.len() + self.table.len() + self.ends.len() + self.seed.len()) as u64
+            + self.frames_len
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.frames_len == 0
+    }
+
+    #[must_use]
+    pub fn parts(&self) -> [u64; 4] {
+        [
+            (self.head.len() + self.table.len()) as u64,
+            self.ends.len() as u64,
+            self.seed.len() as u64,
+            self.frames_len,
+        ]
+    }
+
+    pub fn write_into<E>(&self, write: &mut dyn FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+        write(&self.head)?;
+        write(&self.table)?;
+        write(&self.ends)?;
+        write(&self.seed)?;
+        for frame in &self.frames {
+            write(frame)?;
+        }
+        Ok(())
+    }
+}
+
 fn next_sealed_id() -> u64 {
     NEXT_SEALED_ID.fetch_add(1, Ordering::Relaxed)
 }
@@ -401,6 +453,8 @@ pub(crate) struct CachedBody {
     frozen: Option<Arc<[(u64, Arc<str>)]>>,
 
     sealed_counts: Vec<usize>,
+    sealed_ends: Vec<u32>,
+    frames: Vec<Option<Arc<[u8]>>>,
     sealed_bytes: usize,
     sealed_messages: usize,
     tail: Arc<String>,
@@ -465,6 +519,9 @@ impl CachedBody {
                 .pop()
                 .expect("sealed counts match sealed chunks");
             self.sealed_messages -= count;
+            self.sealed_ends
+                .truncate(self.sealed_ends.len().saturating_sub(count));
+            self.frames.pop();
             self.sealed_bytes -= chunk.len() + usize::from(!self.sealed.is_empty());
             self.frozen = None;
         }
@@ -488,6 +545,7 @@ impl CachedBody {
         }
         let mut end = first.range().end;
         let mut count = 1;
+        let mut ends = vec![wire_end(end)];
         while end < owner.len() {
             if owner.as_bytes().get(end) != Some(&b',') {
                 return 0;
@@ -499,6 +557,7 @@ impl CachedBody {
                 return 0;
             }
             end = next.range().end;
+            ends.push(wire_end(end));
             count += 1;
         }
         if end != owner.len() || (count == 1 && owner.len() < CHUNK_TARGET) {
@@ -512,6 +571,8 @@ impl CachedBody {
         self.sealed.push((next_sealed_id(), Arc::clone(owner)));
         self.frozen = None;
         self.sealed_counts.push(count);
+        self.sealed_ends.extend(ends);
+        self.frames.push(None);
         self.ids.extend(
             messages[at..at + count]
                 .iter()
@@ -546,6 +607,9 @@ impl CachedBody {
         };
         let count = self.tail_ranges.len();
         let chunk_start = self.sealed_messages;
+        self.sealed_ends
+            .extend(self.tail_ranges.iter().map(|range| wire_end(range.end)));
+        self.frames.push(None);
         for (offset, range) in self.tail_ranges.drain(..).enumerate() {
             if let Some(slice) = SharedStr::slice(Arc::clone(&chunk), range) {
                 messages[chunk_start + offset].adopt_wire(slice);
@@ -559,6 +623,74 @@ impl CachedBody {
         self.sealed.push((next_sealed_id(), chunk));
         self.frozen = None;
         self.sealed_counts.push(count);
+    }
+
+    fn wire_body(&mut self, seed: Vec<u8>) -> Option<WireBodySection> {
+        if self.sealed.is_empty() {
+            return None;
+        }
+        let mut table = Vec::with_capacity(self.sealed.len() * WIRE_BODY_CHUNK);
+        let mut frames = Vec::with_capacity(self.sealed.len());
+        let mut frames_len: u64 = 0;
+        let mut first: u32 = 0;
+        for (((_, chunk), held), &count) in self
+            .sealed
+            .iter()
+            .zip(self.frames.iter_mut())
+            .zip(&self.sealed_counts)
+        {
+            let frame = match held {
+                Some(frame) => Arc::clone(frame),
+                None => {
+                    let frame: Arc<[u8]> =
+                        nanocode_zstd::compress(chunk.as_bytes(), WIRE_BODY_FRAME_LEVEL)
+                            .ok()?
+                            .into();
+                    *held = Some(Arc::clone(&frame));
+                    frame
+                }
+            };
+            let count = u32::try_from(count).ok()?;
+            table.extend_from_slice(&frames_len.to_le_bytes());
+            table.extend_from_slice(&u32::try_from(frame.len()).ok()?.to_le_bytes());
+            table.extend_from_slice(&u32::try_from(chunk.len()).ok()?.to_le_bytes());
+            table.extend_from_slice(&first.to_le_bytes());
+            table.extend_from_slice(&count.to_le_bytes());
+            frames_len += frame.len() as u64;
+            first += count;
+            frames.push(frame);
+        }
+        let mut ends = Vec::with_capacity(self.sealed_ends.len() * 4);
+        let mut start = 0;
+        let mut chunk_ends = self.sealed_counts.iter().scan(0, |at, &count| {
+            *at += count;
+            Some(*at)
+        });
+        let mut chunk_end = chunk_ends.next();
+        for (at, &end) in self.sealed_ends.iter().enumerate() {
+            ends.extend_from_slice(&(end - start).to_le_bytes());
+            start = end + 1;
+            if chunk_end == Some(at + 1) {
+                start = 0;
+                chunk_end = chunk_ends.next();
+            }
+        }
+        let ends = nanocode_zstd::compress(&ends, WIRE_BODY_FRAME_LEVEL).ok()?;
+        let mut head = [0_u8; WIRE_BODY_HEAD];
+        head[0] = WIRE_BODY_VERSION;
+        head[4..8].copy_from_slice(&u32::try_from(self.sealed.len()).ok()?.to_le_bytes());
+        head[8..12].copy_from_slice(&first.to_le_bytes());
+        head[12..16].copy_from_slice(&u32::try_from(ends.len()).ok()?.to_le_bytes());
+        head[16..20].copy_from_slice(&u32::try_from(seed.len()).ok()?.to_le_bytes());
+        head[20..28].copy_from_slice(&frames_len.to_le_bytes());
+        Some(WireBodySection {
+            head,
+            table,
+            ends,
+            seed,
+            frames,
+            frames_len,
+        })
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -831,6 +963,14 @@ impl WireCache {
     /// once the messages it covers fingerprint the same.
     pub fn plant_seed(&self, seed: Arc<[u8]>, verify: bool) {
         self.seed.put((seed, verify));
+    }
+
+    pub fn harvest_wire_body(&self, claims_short: bool) -> Option<WireBodySection> {
+        let seed = self.harvest_seed(claims_short)?;
+        let mut body = self.body.take()?;
+        let section = body.wire_body(seed);
+        self.body.put(body);
+        section
     }
 
     pub fn harvest_seed(&self, claims_short: bool) -> Option<Vec<u8>> {
