@@ -18,10 +18,12 @@ use std::{
 pub(super) struct HistoryMessage(Arc<Entry>, u64);
 
 impl Clone for HistoryMessage {
+    #[inline]
     fn clone(&self) -> Self {
         Self(Arc::clone(&self.0), self.1)
     }
 
+    #[inline]
     fn clone_from(&mut self, source: &Self) {
         if !Arc::ptr_eq(&self.0, &source.0) {
             self.0 = Arc::clone(&source.0);
@@ -1713,6 +1715,7 @@ impl WireMessage for HistoryMessage {
         self.view()
     }
 
+    #[inline]
     fn wire_id(&self) -> Option<u64> {
         Some(self.1)
     }

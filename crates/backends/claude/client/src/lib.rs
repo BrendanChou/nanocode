@@ -1340,6 +1340,7 @@ impl<T: WireMessage + ?Sized> WireMessage for &T {
         (**self).message()
     }
 
+    #[inline]
     fn wire_id(&self) -> Option<u64> {
         (**self).wire_id()
     }
