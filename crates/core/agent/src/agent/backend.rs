@@ -441,6 +441,7 @@ pub mod sim {
         RoutedUnhooked,
         ResumedUnhooked,
         DroppedUnfinished,
+        FinishedRerun,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -516,6 +517,10 @@ pub trait LifecycleBackend: Send + Sync + 'static {
     }
 
     fn unfinished_request(&self, _id: String) -> BackendFuture<Result<bool>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn finished_request(&self, _id: String) -> BackendFuture<Result<bool>> {
         Box::pin(async { Ok(false) })
     }
 

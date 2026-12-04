@@ -627,6 +627,16 @@ impl LifecycleBackend for Driver {
         })
     }
 
+    fn finished_request(&self, id: String) -> BackendFuture<Result<bool>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            match &inner.config.durable {
+                Some(owner) => owner.finished_operation(id).await.map_err(agent_error),
+                None => Ok(false),
+            }
+        })
+    }
+
     fn cancel(&self, key: BackendTurnKey) -> BackendFuture<Result<()>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move { inner.cancel(key.0).await })

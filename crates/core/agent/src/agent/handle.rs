@@ -247,7 +247,11 @@ async fn running(
 ) -> Result<(Arc<dyn super::backend::DurableTurns>, String)> {
     begun(turns, id, prompt, queue)
         .await?
-        .ok_or_else(|| NanocodeError::InvalidRequest(format!("request ID `{id}` already finished")))
+        .ok_or_else(|| finished(id))
+}
+
+fn finished(id: &str) -> NanocodeError {
+    NanocodeError::InvalidRequest(format!("request ID `{id}` already finished"))
 }
 
 async fn refused(
@@ -945,7 +949,16 @@ impl Agent {
         let request_id = self.durable_request_id(request_id);
         let (request, key, _) = self.admit(request_id.as_deref()).await?;
         let durable = match (&self.turns, &request_id) {
-            (Some(turns), Some(id)) => begun(turns, id, &prompt, false).await?,
+            (Some(turns), Some(id)) => match begun(turns, id, &prompt, false).await? {
+                Some(durable) => Some(durable),
+                None if super::backend::sim::mutated(
+                    super::backend::sim::Mutation::FinishedRerun,
+                ) || self.backend.finished_request(id.clone()).await? =>
+                {
+                    None
+                }
+                None => return Err(finished(id)),
+            },
             _ => None,
         };
         let (events, event_stream) = self.events.mirrored_channel();

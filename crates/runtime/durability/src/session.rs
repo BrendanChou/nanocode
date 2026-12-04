@@ -391,10 +391,10 @@ enum Command {
         input: EncodedPayload,
         result: oneshot::Sender<Result<bool>>,
     },
-    UnfinishedOperation {
+    OperationTerminal {
         caller: Caller,
         operation_id: String,
-        result: oneshot::Sender<Result<bool>>,
+        result: oneshot::Sender<Result<Option<bool>>>,
     },
     SteerReceipt {
         caller: Caller,
@@ -543,7 +543,7 @@ impl Command {
             Self::AcceptSteer { result, .. } => drop(result.send(Err(error))),
             Self::CarrySteers { result, .. } => drop(result.send(Err(error))),
             Self::IdentifiedSteerAccepted { result, .. } => drop(result.send(Err(error))),
-            Self::UnfinishedOperation { result, .. } => drop(result.send(Err(error))),
+            Self::OperationTerminal { result, .. } => drop(result.send(Err(error))),
             Self::SteerReceipt { result, .. } => drop(result.send(Err(error))),
             Self::RetainedSteers { result, .. } => drop(result.send(Err(error))),
             Self::ModelCallsStarted { result, .. } => drop(result.send(Err(error))),
@@ -1236,7 +1236,7 @@ impl Driver {
                 });
                 drop(result.send(outcome));
             }
-            Command::UnfinishedOperation {
+            Command::OperationTerminal {
                 caller,
                 operation_id,
                 result,
@@ -1244,7 +1244,7 @@ impl Driver {
                 let outcome = self.authorize(&caller).map(|()| {
                     self.state
                         .operation(&operation_id)
-                        .is_some_and(|operation| !operation.status.is_terminal())
+                        .map(|operation| operation.status.is_terminal())
                 });
                 drop(result.send(outcome));
             }
@@ -1631,7 +1631,7 @@ impl Driver {
             | Command::Release { operation_id, .. }
             | Command::RetainedSteers { operation_id, .. }
             | Command::ModelCallsStarted { operation_id, .. }
-            | Command::UnfinishedOperation { operation_id, .. }
+            | Command::OperationTerminal { operation_id, .. }
             | Command::WithdrawSteer { operation_id, .. } => operation_id,
         };
         Some(id)
@@ -4980,8 +4980,16 @@ impl DurableOwner {
     }
 
     pub async fn unfinished_operation(&self, operation_id: String) -> Result<bool> {
+        Ok(self.operation_terminal(operation_id).await? == Some(false))
+    }
+
+    pub async fn finished_operation(&self, operation_id: String) -> Result<bool> {
+        Ok(self.operation_terminal(operation_id).await? == Some(true))
+    }
+
+    async fn operation_terminal(&self, operation_id: String) -> Result<Option<bool>> {
         let (result, receiver) = oneshot::channel();
-        self.send(Command::UnfinishedOperation {
+        self.send(Command::OperationTerminal {
             caller: self.caller()?,
             operation_id,
             result,
