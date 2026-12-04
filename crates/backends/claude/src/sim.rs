@@ -117,6 +117,18 @@ std::thread_local! {
     static FORMATS_RELEASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+std::thread_local! {
+    static COLD_SECTION_FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn force_cold_section(forced: bool) {
+    COLD_SECTION_FORCED.set(forced);
+}
+
+pub(crate) fn cold_section_forced() -> bool {
+    COLD_SECTION_FORCED.get()
+}
+
 pub fn release_formats(released: bool) {
     FORMATS_RELEASED.set(released);
     assert_eq!(

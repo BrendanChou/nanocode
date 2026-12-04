@@ -144,10 +144,23 @@ impl PackSource for Deferred {
 
     fn split(&self) -> std::result::Result<Option<nanocode_durability::facts::Split>, FoldError> {
         let held = self.sections.as_ref();
-        let mut split = self
-            .folded
-            .state()
-            .pack_split(held.map(|held| Arc::clone(&held.fold_cold)))?;
+        let mut split = match held {
+            _ if !self.folded.state().holds_cold() && !crate::sim::cold_section_forced() => {
+                let mut head = Vec::with_capacity(usize::try_from(self.packing.len).unwrap_or(0));
+                self.folded.state().pack_with(&self.packing, &mut |chunk| {
+                    head.extend_from_slice(chunk);
+                    Ok(())
+                })?;
+                nanocode_durability::facts::Split {
+                    head,
+                    sections: Vec::new(),
+                }
+            }
+            _ => self
+                .folded
+                .state()
+                .pack_split(held.map(|held| Arc::clone(&held.fold_cold)))?,
+        };
         if let Some(wire) = held.and_then(|held| held.wire_body.as_ref()) {
             split.sections.push((
                 crate::durability::v7::WIRE_BODY_KIND,

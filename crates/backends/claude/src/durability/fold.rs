@@ -2210,6 +2210,10 @@ impl ClaudeFold {
         Ok(())
     }
 
+    pub(crate) fn holds_cold(&self) -> bool {
+        self.messages.iter().any(|kept| matches!(kept, Kept::Cold(_)))
+    }
+
     pub(crate) fn pack_split(
         &self,
         cold: Option<Arc<FoldCold>>,

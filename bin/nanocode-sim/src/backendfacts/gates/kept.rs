@@ -248,7 +248,17 @@ fn unpaid(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
     }
 }
 
+struct Forced;
+
+impl Drop for Forced {
+    fn drop(&mut self) {
+        nanocode::claude::sim::force_cold_section(false);
+    }
+}
+
 fn paid(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
+    nanocode::claude::sim::force_cold_section(seed % 2 == 1);
+    let _forced = Forced;
     let shape = shape(draws);
     let gates = Arc::new(MemoryGates::new());
     let first = closed(draws, 0);
