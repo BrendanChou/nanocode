@@ -148,6 +148,10 @@ impl ModelRetries {
                 *retried = (cause, retried.1 + 1);
                 return Some(Retry::Attempt { cause });
             }
+            AgentEventData::Model(ModelEvent::CallStarted(call)) => {
+                self.retried.remove(&call.call_index);
+                return None;
+            }
             AgentEventData::Model(ModelEvent::CallCompleted(call)) => {
                 (call.call_index, call.model.as_str(), true)
             }

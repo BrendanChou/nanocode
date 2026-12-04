@@ -62,11 +62,35 @@ const EXHAUSTION: Scenario = Scenario {
     ],
     final_fault: Some(RATE_LIMIT),
 };
+const BAD_REQUEST: Fault = Fault {
+    status: StatusCode::BAD_REQUEST,
+    body: r#"{"error":{"message":"bad request"}}"#,
+    class: "http",
+    cause: "other",
+    budget: 0,
+    delay_ns: 0,
+};
+const CANCEL_SUCCESS: Scenario = Scenario {
+    retries: &[RATE_LIMIT],
+    final_fault: None,
+};
+const CANCEL_FAILURE: Scenario = Scenario {
+    retries: &[RATE_LIMIT, BAD_REQUEST],
+    final_fault: None,
+};
+const CANCELLED: &str = "antigravity-retry-cancelled";
+const NEXT: &str = "antigravity-retry-next";
 
 #[derive(Clone, Copy)]
 struct Scenario {
     retries: &'static [Fault],
     final_fault: Option<Fault>,
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Settle,
+    Cancel { withhold: bool },
 }
 
 struct RetrySender {
@@ -117,13 +141,29 @@ fn check_retry(event: &AgentEvent, call: u32, attempt: u32, fault: &Fault) -> Re
         || payload["max_attempts"].as_u64() != Some(u64::from(attempt + fault.budget))
         || payload["delay_ns"].as_u64() != Some(fault.delay_ns)
         || payload["error_class"].as_str() != Some(fault.class)
-        || payload["error"].as_str().is_none_or(str::is_empty)
     {
         return Err(format!(
             "unexpected retry payload for attempt {attempt}: {payload}"
         ));
     }
+    let Some(error) = payload["error"].as_str() else {
+        return Err(format!("retry {attempt} reported no error: {payload}"));
+    };
+    let status = format!("Gemini API returned {}: ", fault.status.as_u16());
+    if !error.starts_with(&status) || error.contains("\nhint:") {
+        return Err(format!("retry {attempt} reported error {error:?}"));
+    }
     Ok(())
+}
+
+fn model_event(event: &AgentEvent) -> bool {
+    matches!(
+        event.kind,
+        AgentEventKind::ModelCallStarted
+            | AgentEventKind::ModelAttemptRetrying
+            | AgentEventKind::ModelCallCompleted
+            | AgentEventKind::ModelCallFailed
+    )
 }
 
 fn check_delay(
@@ -154,15 +194,7 @@ fn check(events: &[(u64, AgentEvent)], sends: &[u64], scenario: Scenario) -> Res
             sends.len()
         ));
     }
-    let mut events = events.iter().filter(|(_, event)| {
-        matches!(
-            event.kind,
-            AgentEventKind::ModelCallStarted
-                | AgentEventKind::ModelAttemptRetrying
-                | AgentEventKind::ModelCallCompleted
-                | AgentEventKind::ModelCallFailed
-        )
-    });
+    let mut events = events.iter().filter(|(_, event)| model_event(event));
     let (_, start) = events.next().ok_or("missing model call start")?;
     let data = start.data().map_err(|error| error.to_string())?;
     let AgentEventData::Model(ModelEvent::CallStarted(call)) = data else {
@@ -228,7 +260,11 @@ fn check_terminal(
         {
             call.call_index
         }
-        AgentEventData::Model(ModelEvent::CallFailed(call)) if !recovered => call.call_index,
+        AgentEventData::Model(ModelEvent::CallFailed(call))
+            if !recovered && call.error.contains("\nhint: ") =>
+        {
+            call.call_index
+        }
         _ => return Err(format!("unexpected terminal model event: {data:?}")),
     };
     if terminal_call != call_index {
@@ -278,7 +314,147 @@ async fn run(sender: Arc<RetrySender>, media: &Media) -> Result<(), String> {
     }
 }
 
-fn simulate_case(seed: u64, label: &str, scenario: Scenario) -> (u64, Vec<String>) {
+async fn cancel_first(
+    agent: &nanocode::Agent,
+    events: &mut nanocode::AgentEvents,
+    seen: &mut Vec<AgentEvent>,
+) -> Result<(), String> {
+    let turn = agent
+        .prompt(PromptRequest::new(PROMPT).request_id(CANCELLED))
+        .await
+        .map_err(|error| format!("admit: {error}"))?;
+    let control = turn.control();
+    let mut result = pin!(turn.result());
+    loop {
+        let recv = pin!(events.recv());
+        match select(recv, result.as_mut()).await {
+            Either::Left((Some(event), _)) => {
+                let retrying = event.kind == AgentEventKind::ModelAttemptRetrying;
+                seen.push(event);
+                if retrying {
+                    break;
+                }
+            }
+            Either::Left((None, _)) => return Err("the events ended before the retry".to_owned()),
+            Either::Right(_) => return Err("the first turn ended before its retry".to_owned()),
+        }
+    }
+    control
+        .cancel()
+        .await
+        .map_err(|error| format!("cancel: {error}"))?;
+    match result.await {
+        Err(NanocodeError::TurnCancelled) => Ok(()),
+        Err(error) => Err(format!("the cancelled turn ended with {error}")),
+        Ok(done) => Err(format!(
+            "the cancelled turn finished with {:?}",
+            done.final_message
+        )),
+    }
+}
+
+fn check_cancelled(
+    events: &[AgentEvent],
+    fault: &Fault,
+    expect_failure: bool,
+    withhold: bool,
+) -> Result<(), String> {
+    let mut observer = ModelRetries::default();
+    let mut starts = Vec::new();
+    let mut attempts = 0_u32;
+    let mut completed = None;
+    let mut failed = None;
+    for event in events.iter().filter(|event| model_event(event)) {
+        let data = event.data().map_err(|error| error.to_string())?;
+        match &data {
+            AgentEventData::Model(ModelEvent::CallStarted(call)) => {
+                starts.push(call.call_index);
+                if withhold && starts.len() == 2 {
+                    continue;
+                }
+            }
+            AgentEventData::Model(ModelEvent::CallCompleted(call)) => {
+                completed = Some((call.call_index, call.attempt));
+            }
+            AgentEventData::Model(ModelEvent::CallFailed(call)) => {
+                failed = Some(call.call_index);
+            }
+            _ => {}
+        }
+        if event.kind == AgentEventKind::ModelAttemptRetrying {
+            let call = starts.first().copied().ok_or("a retry preceded its call")?;
+            check_retry(event, call, 1, fault)?;
+        }
+        match observer.observe(&data) {
+            Some(Retry::Attempt { .. }) => attempts += 1,
+            Some(settled) => return Err(format!("the cancelled retry settled as {settled:?}")),
+            None => {}
+        }
+    }
+    let [first, second] = starts.as_slice() else {
+        return Err(format!("expected two model calls, saw {starts:?}"));
+    };
+    if first != second {
+        return Err(format!("the next call used index {second}, not {first}"));
+    }
+    if attempts != 1 {
+        return Err(format!("expected one retry notice, saw {attempts}"));
+    }
+    match (expect_failure, completed, failed) {
+        (false, Some((call, 1)), None) if call == *first => {}
+        (true, None, Some(call)) if call == *first => {}
+        _ => {
+            return Err(format!(
+                "unexpected second call terminal: completed={completed:?} failed={failed:?}"
+            ));
+        }
+    }
+    if let Some(cause) = observer.exhausted() {
+        return Err(format!("a cancelled retry left exhausted cause {cause}"));
+    }
+    Ok(())
+}
+
+async fn run_cancel(sender: Arc<RetrySender>, media: &Media, withhold: bool) -> Result<(), String> {
+    let (store, _) = media.open(Store::Kv).await?;
+    let http = Arc::clone(&sender);
+    let runtime = runtime(http, store, agy_tools(), true)?;
+    let (agent, mut events) = runtime
+        .spawn()
+        .session_id(SESSION)
+        .build()
+        .await
+        .map_err(|error| format!("open: {error}"))?;
+    let mut seen = Vec::new();
+    cancel_first(&agent, &mut events, &mut seen).await?;
+    let next = agent
+        .prompt(PromptRequest::new(PROMPT).request_id(NEXT))
+        .await
+        .map_err(|error| format!("admit the next turn: {error}"))?
+        .result()
+        .await;
+    while let Some(event) = events.try_recv() {
+        seen.push(event);
+    }
+    let sends = sender.sends.read(Vec::len);
+    if sends != 2 {
+        return Err(format!("expected 2 sends, saw {sends}"));
+    }
+    let scenario = sender.scenario;
+    let fault = scenario.retries.first().ok_or("no retry was expected")?;
+    check_cancelled(&seen, fault, scenario.retries.get(1).is_some(), withhold)?;
+    match (scenario.retries.get(1), next) {
+        (None, Ok(result)) if result.final_message == DONE => Ok(()),
+        (Some(_), Err(NanocodeError::Response(_))) => Ok(()),
+        (_, Ok(result)) => Err(format!(
+            "unexpected next message {:?}",
+            result.final_message
+        )),
+        (_, Err(error)) => Err(format!("the next turn: {error}")),
+    }
+}
+
+fn simulate_case(seed: u64, label: &str, scenario: Scenario, mode: Mode) -> (u64, Vec<String>) {
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
     let media = media(seed, &clock);
@@ -287,7 +463,13 @@ fn simulate_case(seed: u64, label: &str, scenario: Scenario) -> (u64, Vec<String
         clock: Arc::clone(&clock),
         sends: Atom::default(),
     });
-    let (ended, result) = epoch(seed, &clock, label, run(Arc::clone(&sender), &media));
+    let work = async {
+        match mode {
+            Mode::Settle => run(Arc::clone(&sender), &media).await,
+            Mode::Cancel { withhold } => run_cancel(Arc::clone(&sender), &media, withhold).await,
+        }
+    };
+    let (ended, result) = epoch(seed, &clock, label, work);
     let errors = match (ended, result) {
         (Ended::Finished, Some(Ok(()))) => Vec::new(),
         (Ended::Finished, Some(Err(error))) => vec![format!("{label}: {error}")],
@@ -296,7 +478,12 @@ fn simulate_case(seed: u64, label: &str, scenario: Scenario) -> (u64, Vec<String
     (sender.sends.read(Vec::len) as u64, errors)
 }
 
-pub(super) fn simulate(seed: u64, stats: &mut AntigravityStats, digest: &mut u64) -> Vec<String> {
+pub(super) fn simulate(
+    seed: u64,
+    mutation: AntigravityMutation,
+    stats: &mut AntigravityStats,
+    digest: &mut u64,
+) -> Vec<String> {
     let timeout = &[TIMEOUT_408, DISABLED];
     let retries: &'static [Fault] = match seed % 3 {
         0 => &[RATE_LIMIT],
@@ -320,14 +507,26 @@ pub(super) fn simulate(seed: u64, stats: &mut AntigravityStats, digest: &mut u64
             },
         ));
     }
+    let cancel = Mode::Cancel {
+        withhold: mutation == AntigravityMutation::RetryStartWithheld,
+    };
+    let cancels = [
+        ("antigravity retry cancel then success", CANCEL_SUCCESS),
+        ("antigravity retry cancel then failure", CANCEL_FAILURE),
+    ];
     let mut wrong = Vec::new();
-    for (label, scenario) in scenarios {
-        let (calls, errors) = simulate_case(seed, label, scenario);
+    let mut record = |(calls, errors): (u64, Vec<String>)| {
         stats.cases += 1;
         stats.epochs += 1;
         stats.model_calls += calls;
         *digest = fnv(*digest, &calls.to_le_bytes());
         wrong.extend(errors);
+    };
+    for (label, scenario) in scenarios {
+        record(simulate_case(seed, label, scenario, Mode::Settle));
+    }
+    for (label, scenario) in cancels {
+        record(simulate_case(seed, label, scenario, cancel));
     }
     wrong
 }

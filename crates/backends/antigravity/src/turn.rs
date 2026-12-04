@@ -42,6 +42,7 @@ struct ModelStream<'a> {
     started: nanocode_platform::Instant,
     first_event: Option<u64>,
     first_output: Option<u64>,
+    attempt: u32,
 }
 
 fn elapsed_ns(started: nanocode_platform::Instant) -> u64 {
@@ -59,7 +60,9 @@ impl ModelStream<'_> {
                 delay,
                 error,
                 error_class,
+                ..
             } => {
+                self.attempt = next_attempt;
                 self.first_event = None;
                 self.first_output = None;
                 if !crate::sim::mutated(crate::sim::Mutation::RetryEventMissing) {
@@ -109,11 +112,11 @@ impl ModelStream<'_> {
         }
     }
 
-    fn completed(&self, model: &str, reply: &Reply, attempt: u32) {
+    fn completed(&self, model: &str, reply: &Reply) {
         let attempt = if crate::sim::mutated(crate::sim::Mutation::RetryAttemptLost) {
             1
         } else {
-            attempt
+            self.attempt
         };
         let call = self.call;
         let duration_ns = elapsed_ns(self.started);
@@ -418,14 +421,15 @@ impl Inner {
             started: nanocode_platform::now(),
             first_event: None,
             first_output: None,
+            attempt: 1,
         };
         let result = self
             .config
             .client
             .stream_contents_events(model, body, &facts, &mut |event| stream.observe(event))
             .await;
-        let (reply, attempt) = match result {
-            Ok(completed) => completed,
+        let reply = match result {
+            Ok(reply) => reply,
             Err(error) => {
                 emit(
                     events,
@@ -441,7 +445,7 @@ impl Inner {
                 return Err(model_error(&error));
             }
         };
-        stream.completed(model, &reply, attempt);
+        stream.completed(model, &reply);
         self.log_usage(call, model, reply.usage);
         Ok(reply)
     }

@@ -845,6 +845,7 @@ impl Endpoint {
 #[non_exhaustive]
 pub enum StreamEvent<'a> {
     Part(&'a Part),
+    #[non_exhaustive]
     Retrying {
         attempt: u32,
         next_attempt: u32,
@@ -1155,7 +1156,6 @@ impl Client {
             }
         })
         .await
-        .map(|(reply, _)| reply)
     }
 
     pub async fn stream_contents(
@@ -1172,7 +1172,6 @@ impl Client {
             }
         })
         .await
-        .map(|(reply, _)| reply)
     }
 
     pub async fn stream_contents_events(
@@ -1181,7 +1180,7 @@ impl Client {
         body: ContentsBody,
         facts: &BodyFacts,
         on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
-    ) -> Result<(Reply, u32), ClientError> {
+    ) -> Result<Reply, ClientError> {
         let body = self.contents_body(model, body, facts)?;
         self.stream_request(model, &body, on_event).await
     }
@@ -1269,7 +1268,7 @@ impl Client {
         model: &str,
         body: &RequestBody,
         on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
-    ) -> Result<(Reply, u32), ClientError> {
+    ) -> Result<Reply, ClientError> {
         let path = self
             .endpoint
             .model_path(model, "streamGenerateContent?alt=sse");
@@ -1284,12 +1283,12 @@ impl Client {
                 })
                 .await;
             let Backoff {
-                error,
+                mut error,
                 error_class,
                 wait,
                 remaining,
             } = match result {
-                Ok(reply) => return Ok((reply, attempt)),
+                Ok(reply) => return Ok(reply),
                 Err(Attempt::Fatal(error)) if error.failure() == Failure::ServiceDisabled => {
                     let Some(wait) = disabled.next() else {
                         return Err(error);
@@ -1317,6 +1316,9 @@ impl Client {
             let Some(next_attempt) = attempt.checked_add(1) else {
                 return Err(error);
             };
+            if let ClientError::Status { hint, .. } = &mut error {
+                *hint = None;
+            }
             on_event(StreamEvent::Retrying {
                 attempt,
                 next_attempt,
@@ -1481,7 +1483,6 @@ impl Attempt {
 
 const fn status_class(status: u16) -> &'static str {
     match status {
-        401 => "http_auth",
         408 => "http_timeout",
         429 => "http_rate_limit",
         503 => "http_overloaded",

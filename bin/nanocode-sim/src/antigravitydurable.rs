@@ -102,10 +102,11 @@ pub enum AntigravityMutation {
     CostDropped,
     RetryEventMissing,
     RetryAttemptLost,
+    RetryStartWithheld,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 39] = [
+    const ALL: [Self; 40] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -145,6 +146,7 @@ impl AntigravityMutation {
         Self::CostDropped,
         Self::RetryEventMissing,
         Self::RetryAttemptLost,
+        Self::RetryStartWithheld,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -194,6 +196,7 @@ impl AntigravityMutation {
             Self::CostDropped => "antigravity_cost_dropped",
             Self::RetryEventMissing => "antigravity_retry_event_missing",
             Self::RetryAttemptLost => "antigravity_retry_attempt_lost",
+            Self::RetryStartWithheld => "antigravity_retry_start_withheld",
         }
     }
 
@@ -237,7 +240,8 @@ impl AntigravityMutation {
             | Self::OutputKept
             | Self::LogRewritten
             | Self::StepsRepeat
-            | Self::EnvironmentDropped => Production::None,
+            | Self::EnvironmentDropped
+            | Self::RetryStartWithheld => Production::None,
         }
     }
 
@@ -281,7 +285,8 @@ impl AntigravityMutation {
             | Self::EnvironmentDropped
             | Self::CostDropped
             | Self::RetryEventMissing
-            | Self::RetryAttemptLost => Types::None,
+            | Self::RetryAttemptLost
+            | Self::RetryStartWithheld => Types::None,
         }
     }
 
@@ -1361,7 +1366,7 @@ fn check_behaviors(
     stats.epochs += 1;
     wrong.extend(environment::simulate(seed));
     wrong.extend(check_pricing());
-    wrong.extend(retry::simulate(seed, stats, digest));
+    wrong.extend(retry::simulate(seed, mutation, stats, digest));
     wrong
 }
 
