@@ -5,6 +5,7 @@ use std::fmt;
 use nanocode_durability_core::StoreError;
 
 use crate::content::{At, ContentIndex};
+use crate::dictionary::{self, Dictionary, Level};
 use crate::store::{ChunkKey, Head, LiveSink};
 use crate::wire::{
     Block, ClientId, Content, Decoded, Entry, Hash, Header, Kind, Outcome, WireError, decode,
@@ -99,13 +100,32 @@ pub struct LiveContext {
 
 /// Entries of the gates before the latest turn, packed in their kept encoding:
 /// one body per gate, in segments that are filled and never grown, so a long
-/// session holds its history as bytes rather than as decoded entries.
+/// session holds its history as bytes rather than as decoded entries. A full
+/// segment is compressed once; reading it back decompresses it whole.
 #[derive(Clone, Debug, Default)]
 struct Cold {
-    segments: Vec<Vec<u8>>,
+    segments: Vec<Segment>,
     gates: Vec<ColdGate>,
     entries: usize,
     bytes: usize,
+    last: LastRead,
+}
+
+/// The packed gate a lookup by place last decoded, so repeated contents
+/// naming entries of one gate decompress and decode it once.
+#[derive(Debug, Default)]
+struct LastRead(std::sync::Mutex<Cursor>);
+
+impl Clone for LastRead {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Segment {
+    Open(Vec<u8>),
+    Sealed { frame: Box<[u8]>, plain: usize },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -114,27 +134,49 @@ struct ColdGate {
     segment: u32,
     start: u32,
     end: u32,
+    /// Which of the gate's first 64 entries hold inline content, so a
+    /// reference to one checks without decoding the gate.
+    inline: u64,
+}
+
+/// The plain bytes of the sealed segment a reader last decompressed.
+#[derive(Debug, Default)]
+struct Plain {
+    segment: Option<u32>,
+    bytes: Vec<u8>,
 }
 
 const SEGMENT: usize = 64 * 1024;
+const SEGMENT_DICTIONARY: Dictionary = Dictionary::GATELOG_V1;
+
+const fn holds_inline(entry: &Entry) -> bool {
+    matches!(entry.content(), Some(Content::Inline(_)))
+}
 
 impl Cold {
     fn push(&mut self, entries: &[LiveEntry], body: &mut Vec<u8>) {
         body.clear();
         let mut scratch = Vec::new();
-        for live in entries {
+        let mut inline = 0_u64;
+        for (index, live) in entries.iter().enumerate() {
             put_entry(body, &mut scratch, &live.entry);
+            if index < 64 && holds_inline(&live.entry) {
+                inline |= 1 << index;
+            }
         }
-        let fits = self
-            .segments
-            .last()
-            .is_some_and(|segment| segment.capacity() - segment.len() >= body.len());
+        let fits = matches!(
+            self.segments.last(),
+            Some(Segment::Open(bytes)) if bytes.capacity() - bytes.len() >= body.len()
+        );
         if !fits {
+            self.seal_last();
             self.segments
-                .push(Vec::with_capacity(SEGMENT.max(body.len())));
+                .push(Segment::Open(Vec::with_capacity(SEGMENT.max(body.len()))));
         }
         let segment = self.segments.len() - 1;
-        let bytes = &mut self.segments[segment];
+        let Some(Segment::Open(bytes)) = self.segments.last_mut() else {
+            unreachable!("the last segment was just opened")
+        };
         let start = bytes.len();
         bytes.extend_from_slice(body);
         self.gates.push(ColdGate {
@@ -142,19 +184,65 @@ impl Cold {
             segment: u32::try_from(segment).expect("a session holds fewer than 2^32 segments"),
             start: u32::try_from(start).expect("a segment holds less than 4 GiB"),
             end: u32::try_from(bytes.len()).expect("a segment holds less than 4 GiB"),
+            inline,
         });
         self.entries += entries.len();
         self.bytes += body.len();
     }
 
-    fn body(&self, gate: usize) -> &[u8] {
+    /// Compresses the last segment when it shrinks by at least an eighth;
+    /// otherwise trims it to its length.
+    fn seal_last(&mut self) {
+        let Some(last) = self.segments.last_mut() else {
+            return;
+        };
+        let Segment::Open(bytes) = last else {
+            return;
+        };
+        if bytes.is_empty() {
+            return;
+        }
+        match dictionary::compress(bytes, SEGMENT_DICTIONARY, Level::MIN) {
+            Ok(frame) if frame.len() < bytes.len() - bytes.len() / 8 => {
+                *last = Segment::Sealed {
+                    frame: frame.into_boxed_slice(),
+                    plain: bytes.len(),
+                };
+            }
+            _ => bytes.shrink_to_fit(),
+        }
+    }
+
+    fn body<'a>(&'a self, gate: usize, plain: &'a mut Plain) -> &'a [u8] {
         let ColdGate {
             segment,
             start,
             end,
             ..
         } = self.gates[gate];
-        &self.segments[segment as usize][start as usize..end as usize]
+        let bytes = match &self.segments[segment as usize] {
+            Segment::Open(bytes) => bytes.as_slice(),
+            Segment::Sealed { frame, plain: len } => {
+                if plain.segment != Some(segment) {
+                    plain.bytes =
+                        dictionary::decompress(frame, SEGMENT_DICTIONARY, Some(*len as u64))
+                            .unwrap_or_else(|error| {
+                                panic!(
+                                    "a sealed segment decompresses as it was compressed: {error}"
+                                )
+                            });
+                    plain.segment = Some(segment);
+                }
+                plain.bytes.as_slice()
+            }
+        };
+        &bytes[start as usize..end as usize]
+    }
+
+    /// Whether an entry of a packed gate holds inline content, when the
+    /// gate's bitmask covers it.
+    fn inline(&self, gate: usize, entry: u64) -> Option<bool> {
+        (entry < 64).then(|| self.gates[gate].inline >> entry & 1 == 1)
     }
 }
 
@@ -175,6 +263,7 @@ struct Tally {
 pub struct Entries<'a> {
     live: &'a LiveContext,
     gate: usize,
+    plain: Plain,
     decoded: std::vec::IntoIter<LiveEntry>,
     hot: std::slice::Iter<'a, LiveEntry>,
 }
@@ -188,7 +277,7 @@ impl<'a> Iterator for Entries<'a> {
                 return Some(Cow::Owned(live));
             }
             if self.gate < self.live.cold.gates.len() {
-                self.decoded = self.live.cold_gate(self.gate).into_iter();
+                self.decoded = self.live.cold_gate(self.gate, &mut self.plain).into_iter();
                 self.gate += 1;
                 continue;
             }
@@ -202,6 +291,7 @@ impl<'a> Iterator for Entries<'a> {
 #[derive(Debug, Default)]
 pub struct Cursor {
     gate: Option<usize>,
+    plain: Plain,
     held: Vec<LiveEntry>,
 }
 
@@ -287,6 +377,7 @@ impl LiveContext {
         let mut body = Vec::new();
         let mut scratch = Vec::new();
         let mut rest = self.entries.as_slice();
+        let mut plain = Plain::default();
         for (at, gate) in self.gates.iter().enumerate() {
             if at < self.cold.gates.len() {
                 let header = Header {
@@ -295,7 +386,12 @@ impl LiveContext {
                     seq: gate.seq,
                     turn: gate.turn,
                 };
-                put_kept_gate_body(out, &header, gate.compressed, self.cold.body(at));
+                put_kept_gate_body(
+                    out,
+                    &header,
+                    gate.compressed,
+                    self.cold.body(at, &mut plain),
+                );
                 continue;
             }
             let count = rest
@@ -395,6 +491,7 @@ impl LiveContext {
         Entries {
             live: self,
             gate: 0,
+            plain: Plain::default(),
             decoded: Vec::new().into_iter(),
             hot: self.entries.iter(),
         }
@@ -405,7 +502,7 @@ impl LiveContext {
         let Some(hot) = index.checked_sub(self.cold.entries) else {
             let gate = self.cold.gates.partition_point(|gate| gate.first <= index) - 1;
             if cursor.gate != Some(gate) {
-                cursor.held = self.cold_gate(gate);
+                cursor.held = self.cold_gate(gate, &mut cursor.plain);
                 cursor.gate = Some(gate);
             }
             return cursor
@@ -425,6 +522,7 @@ impl LiveContext {
         Entries {
             live: self,
             gate: if before { packed } else { 0 },
+            plain: Plain::default(),
             decoded: Vec::new().into_iter(),
             hot: self.entries.iter(),
         }
@@ -462,7 +560,9 @@ impl LiveContext {
             return Some(Cow::Borrowed(live));
         }
         let gate = self.cold.gates.len().checked_sub(1)?;
-        self.cold_gate(gate).pop().map(Cow::Owned)
+        self.cold_gate(gate, &mut Plain::default())
+            .pop()
+            .map(Cow::Owned)
     }
 
     /// Whether any entry carries a turn's content: an input, an output, a
@@ -494,9 +594,9 @@ impl LiveContext {
         self.chunks.values().copied()
     }
 
-    fn cold_gate(&self, gate: usize) -> Vec<LiveEntry> {
+    fn cold_gate(&self, gate: usize, plain: &mut Plain) -> Vec<LiveEntry> {
         let meta = self.gates[gate];
-        let entries = decode_entries(self.cold.body(gate))
+        let entries = decode_entries(self.cold.body(gate, plain))
             .unwrap_or_else(|error| panic!("a packed gate decodes as it was encoded: {error}"));
         entries
             .into_iter()
@@ -559,8 +659,9 @@ impl LiveContext {
             return;
         }
         let mut all = Vec::with_capacity(self.len());
+        let mut plain = Plain::default();
         for gate in 0..self.cold.gates.len() {
-            all.extend(self.cold_gate(gate));
+            all.extend(self.cold_gate(gate, &mut plain));
         }
         all.append(&mut self.entries);
         self.entries = all;
@@ -715,8 +816,37 @@ impl LiveContext {
             .binary_search_by_key(&seq, |gate| gate.seq)
             .ok()?;
         let index = usize::try_from(entry).ok()?;
-        let mut entries = self.cold_gate(gate);
-        (index < entries.len()).then(|| Cow::Owned(entries.swap_remove(index)))
+        let mut last = self
+            .cold
+            .last
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.gate != Some(gate) {
+            last.held = self.cold_gate(gate, &mut last.plain);
+            last.gate = Some(gate);
+        }
+        last.held.get(index).cloned().map(Cow::Owned)
+    }
+
+    /// Whether the entry at this place exists and holds inline content,
+    /// reading packed gates only past their bitmask.
+    fn names_inline(&self, seq: u64, entry: u64) -> bool {
+        if let Ok(at) = self
+            .entries
+            .binary_search_by_key(&(seq, entry), |live| (live.at.seq, live.at.entry))
+        {
+            return holds_inline(&self.entries[at].entry);
+        }
+        let Ok(gate) =
+            self.gates[..self.cold.gates.len()].binary_search_by_key(&seq, |gate| gate.seq)
+        else {
+            return false;
+        };
+        self.cold.inline(gate, entry).unwrap_or_else(|| {
+            self.entry(seq, entry)
+                .is_some_and(|live| holds_inline(&live.entry))
+        })
     }
 
     #[must_use]
@@ -865,7 +995,10 @@ impl LiveContext {
             }
             if matches!(
                 entry,
-                Entry::Input { .. } | Entry::Output { .. } | Entry::Result { .. } | Entry::Value { .. }
+                Entry::Input { .. }
+                    | Entry::Output { .. }
+                    | Entry::Result { .. }
+                    | Entry::Value { .. }
             ) {
                 self.tally.turn_entries += 1;
             }
@@ -904,12 +1037,7 @@ impl LiveContext {
                         entry: *entry,
                     });
                 }
-                let known = self.entry(*seq, *entry).is_some_and(|live| {
-                    live.entry
-                        .content()
-                        .is_some_and(|content| matches!(content, Content::Inline(_)))
-                });
-                if !known {
+                if !self.names_inline(*seq, *entry) {
                     return Err(LiveError::Dangling {
                         seq: *seq,
                         entry: *entry,
@@ -936,7 +1064,7 @@ impl LiveContext {
     }
 }
 
-fn content_reserve(content: &Content) -> usize {
+const fn content_reserve(content: &Content) -> usize {
     match content {
         Content::Inline(bytes) => 12 + bytes.len(),
         Content::Chunks { chunks, .. } => 24 + chunks.len().saturating_mul(44),

@@ -40,6 +40,7 @@ const DICT_GATELOG_V1: &[u8] = concat!(
 pub struct Level(i32);
 
 impl Level {
+    pub(crate) const MIN: Self = Self(LEVEL_MIN);
     pub(crate) const MAX: Self = Self(LEVEL_MAX);
 
     #[must_use]
