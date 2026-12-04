@@ -91,8 +91,13 @@ impl Gates {
         usize::try_from(seq.saturating_sub(self.first)).map_or(self.len(), |at| at.min(self.len()))
     }
 
-    pub fn iter(&self) -> impl DoubleEndedIterator<Item = GateMeta> + ExactSizeIterator + '_ {
-        (0..self.len()).map(|at| self.get(at).expect("a gate index lies inside the gates"))
+    #[must_use]
+    pub fn iter(&self) -> GatesIter<'_> {
+        GatesIter {
+            gates: self,
+            front: 0,
+            back: self.len(),
+        }
     }
 
     fn push(&mut self, gate: GateMeta) {
@@ -122,6 +127,61 @@ impl Gates {
         self.compressed.shrink_to_fit();
     }
 }
+
+/// Iterates gates by index, so skip and nth jump instead of stepping.
+#[derive(Clone, Debug)]
+pub struct GatesIter<'a> {
+    gates: &'a Gates,
+    front: usize,
+    back: usize,
+}
+
+impl GatesIter<'_> {
+    fn at(&self, at: usize) -> GateMeta {
+        self.gates
+            .get(at)
+            .expect("a gate index lies inside the gates")
+    }
+}
+
+impl Iterator for GatesIter<'_> {
+    type Item = GateMeta;
+
+    fn next(&mut self) -> Option<GateMeta> {
+        (self.front < self.back).then(|| {
+            self.front += 1;
+            self.at(self.front - 1)
+        })
+    }
+
+    fn nth(&mut self, n: usize) -> Option<GateMeta> {
+        self.front = self.front.saturating_add(n).min(self.back);
+        self.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.back - self.front;
+        (len, Some(len))
+    }
+}
+
+impl DoubleEndedIterator for GatesIter<'_> {
+    fn next_back(&mut self) -> Option<GateMeta> {
+        (self.front < self.back).then(|| {
+            self.back -= 1;
+            self.at(self.back)
+        })
+    }
+
+    fn nth_back(&mut self, n: usize) -> Option<GateMeta> {
+        self.back = self.back.saturating_sub(n).max(self.front);
+        self.next_back()
+    }
+}
+
+impl ExactSizeIterator for GatesIter<'_> {}
+
+impl std::iter::FusedIterator for GatesIter<'_> {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LiveError {
