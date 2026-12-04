@@ -143,7 +143,7 @@ impl Raw {
             .into();
         Self {
             words: crate::agent::json_words(&json),
-            index: crate::agent::packed_index(&json, message).map(Arc::from),
+            index: None,
             results: Some(typed_results(message)),
             json,
             typed: OnceLock::new(),
@@ -389,10 +389,15 @@ impl Kept {
                 put_bytes(packed, index.as_deref().unwrap_or_default());
             }
             Self::Raw(raw) => {
+                let index = match &raw.index {
+                    Some(index) => Some(std::borrow::Cow::Borrowed(&**index)),
+                    None => crate::agent::packed_index(&raw.json, &raw.message())
+                        .map(std::borrow::Cow::Owned),
+                };
                 packed.push(PACKED_MESSAGE);
                 packed.extend_from_slice(&raw.words.to_le_bytes());
                 put_text(packed, &raw.json);
-                put_bytes(packed, raw.index.as_deref().unwrap_or_default());
+                put_bytes(packed, index.as_deref().unwrap_or_default());
             }
             Self::Indexed { digest: None } => packed.push(PACKED_INDEXED),
             Self::Indexed {
