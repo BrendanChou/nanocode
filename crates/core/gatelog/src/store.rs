@@ -250,6 +250,10 @@ pub trait GateStore: MaybeSend + MaybeSync {
         false
     }
 
+    fn reads_snapshots(&self) -> bool {
+        self.keeps_snapshots()
+    }
+
     fn put_snapshot<'a>(
         &'a self,
         _session: &'a Session,

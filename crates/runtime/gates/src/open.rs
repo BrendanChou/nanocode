@@ -835,7 +835,7 @@ pub(crate) async fn history(
     session: &Session,
     extract: &dyn Extract,
 ) -> Result<Option<serde_json::Value>, GatesError> {
-    let (mut live, prefetched) = if store.keeps_snapshots()
+    let (mut live, prefetched) = if store.reads_snapshots()
         && let Some((_, _, live, _, prefetched_chunks)) =
             GateSession::kept_live(store, session).await
     {

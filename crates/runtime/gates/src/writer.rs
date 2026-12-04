@@ -142,7 +142,7 @@ impl GateSession {
         session: Session,
         policy: Policy,
     ) -> Result<Self, GatesError> {
-        if store.keeps_snapshots()
+        if store.reads_snapshots()
             && let Some((kept, snap_seq, live, prefetched, prefetched_chunks)) =
                 Self::kept_live(&*store, &session).await
         {

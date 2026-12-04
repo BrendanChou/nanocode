@@ -294,6 +294,10 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
             && (self.snapshots || crate::sim::mutated(crate::sim::Mutation::SnapshotBeforeRelease))
     }
 
+    fn reads_snapshots(&self) -> bool {
+        self.snapshots || crate::sim::mutated(crate::sim::Mutation::SnapshotBeforeRelease)
+    }
+
     fn put_snapshot<'a>(
         &'a self,
         session: &'a Session,
@@ -314,9 +318,8 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
     ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
         Box::pin(async move {
             match self.layout {
-                Layout::Sole(_) => self.snapshot_sqlite(session).await,
+                Layout::Sole(_) | Layout::Sqlite(_) => self.snapshot_sqlite(session).await,
                 Layout::Log(_) => self.snapshot_log(session).await,
-                Layout::Sqlite(_) => Ok(None),
             }
         })
     }

@@ -726,7 +726,7 @@ impl GateSession {
     }
 
     async fn restored(&mut self, family: &str, format: u32) -> Result<(), GatesError> {
-        if !self.store().keeps_snapshots() {
+        if !self.store().reads_snapshots() {
             return Ok(());
         }
         let (kept, verified) = match self.held.take() {
