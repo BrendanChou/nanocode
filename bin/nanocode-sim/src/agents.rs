@@ -1673,6 +1673,15 @@ async fn check_listing_delivery(
     if full != json!({"agents": [second]}) {
         return Err(format!("the filtered output page differs: {full}"));
     }
+    for invalid in [
+        json!({"agent_ids": null, "include_completed": true}),
+        json!({"include_output": null, "include_completed": true}),
+        json!({"agent_ids": [0], "include_completed": true}),
+    ] {
+        if list_agents_tool(tools, invalid.clone()).await.is_ok() {
+            return Err(format!("invalid list_agents input succeeded: {invalid}"));
+        }
+    }
     let pending = registry
         .activity(DIRECTORY_SESSION)
         .await

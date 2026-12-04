@@ -373,11 +373,30 @@ struct TargetAgent {
     agent_id: AgentId,
 }
 
+const fn default_true() -> bool {
+    true
+}
+
+fn deserialize_agent_ids<'de, D>(deserializer: D) -> Result<Option<Vec<AgentId>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let ids = Vec::<AgentId>::deserialize(deserializer)?;
+    if ids.iter().any(|id| id.get() == 0) {
+        return Err(serde::de::Error::custom(
+            "each agent_ids entry must be at least 1",
+        ));
+    }
+    Ok(Some(ids))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DirectoryTask {
+    #[serde(default, deserialize_with = "deserialize_agent_ids")]
     agent_ids: Option<Vec<AgentId>>,
-    include_output: Option<bool>,
+    #[serde(default = "default_true")]
+    include_output: bool,
     #[serde(default)]
     include_completed: bool,
     #[serde(default)]
@@ -2329,7 +2348,7 @@ impl Tool for ListAgents {
         })
     }
 
-    recovers!(self, input, context, self.execute(input, context));
+    recovers!(self, input, context, self.list(input, context));
 
     fn execute<'life0, 'life1, 'async_trait>(
         &'life0 self,
@@ -2359,13 +2378,8 @@ impl ListAgents {
             .registry
             .upgrade()
             .ok_or_else(|| std::io::Error::other("subagent runtime is closed"))?;
-        let agent_ids = agent_ids
-            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::DirectoryIgnoresIds))
-            .map(|mut ids| {
-                ids.sort_unstable();
-                ids.dedup();
-                ids
-            });
+        let agent_ids =
+            agent_ids.filter(|_| !crate::sim::mutated(crate::sim::Mutation::DirectoryIgnoresIds));
         let (agents, next_after_agent_id) = registry
             .directory_page(
                 context.session_id(),
@@ -2376,7 +2390,6 @@ impl ListAgents {
                 limit,
             )
             .await?;
-        let include_output = include_output.unwrap_or(true);
         let receipt = if include_output
             || crate::sim::mutated(crate::sim::Mutation::DirectoryObservesStatus)
         {
