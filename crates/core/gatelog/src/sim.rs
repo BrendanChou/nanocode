@@ -30,10 +30,13 @@ pub enum Mutation {
     SnapshotColdUnchecked,
     SnapshotPlainUnchecked,
     SnapshotLiftedIdsUnseen,
+    SnapshotChunkUnchecked,
+    SnapshotChunkGeneration,
+    SnapshotChunkMissing,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 29] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -60,6 +63,9 @@ impl Mutation {
         Self::SnapshotColdUnchecked,
         Self::SnapshotPlainUnchecked,
         Self::SnapshotLiftedIdsUnseen,
+        Self::SnapshotChunkUnchecked,
+        Self::SnapshotChunkGeneration,
+        Self::SnapshotChunkMissing,
     ];
 
     #[must_use]
@@ -92,6 +98,9 @@ impl Mutation {
             Self::SnapshotColdUnchecked => "snapshot_cold_unchecked",
             Self::SnapshotPlainUnchecked => "snapshot_plain_unchecked",
             Self::SnapshotLiftedIdsUnseen => "snapshot_lifted_ids_unseen",
+            Self::SnapshotChunkUnchecked => "snapshot_chunk_unchecked",
+            Self::SnapshotChunkGeneration => "snapshot_chunk_generation",
+            Self::SnapshotChunkMissing => "snapshot_chunk_missing",
         }
     }
 

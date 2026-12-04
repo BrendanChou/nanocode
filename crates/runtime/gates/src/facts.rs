@@ -738,10 +738,14 @@ impl GateSession {
             Some(kept) => (kept, std::mem::replace(&mut self.held_verified, false)),
             None => {
                 self.held_verified = false;
-                let Some(body) = self.store().snapshot(self.session()).await? else {
+                let Some(assembled) =
+                    crate::kept::read_snapshot(&**self.store(), self.session()).await?
+                else {
                     return Ok(());
                 };
-                let Some(kept) = Kept::decode(self.session().key(), &body) else {
+                let Some(kept) =
+                    Kept::decode(self.session().key(), &assembled.body, assembled.verified)
+                else {
                     return Ok(());
                 };
                 (kept, false)
@@ -853,7 +857,9 @@ impl GateSession {
         {
             return Ok(false);
         }
-        self.store().put_snapshot(self.session(), &body).await?;
+        if !self.put_body(&body).await? {
+            return Ok(false);
+        }
         if turns.is_some() {
             self.turns = turns;
         }

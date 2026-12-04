@@ -77,10 +77,19 @@ fn run_in<T>(
 
 fn stored(seed: u64, clock: &Arc<Clock>, gates: &MemoryGates) -> Result<Option<Vec<u8>>, String> {
     run_in(seed, clock, async {
+        let session = Session::new(SESSION);
+        let mut assembler = nanocode_gatelog::sections::Assembler::new(session.key());
         gates
-            .snapshot(&Session::new(SESSION))
+            .snapshot_rows(&session, &mut assembler)
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        match assembler.finish() {
+            Some(assembled) => Ok(Some(assembled.body)),
+            None => gates
+                .snapshot(&session)
+                .await
+                .map_err(|error| error.to_string()),
+        }
     })?
 }
 
@@ -92,9 +101,17 @@ fn replaced(
 ) -> Result<MemoryGates, String> {
     let copy = gates.copied();
     run_in(seed, clock, async {
-        copy.put_snapshot(&Session::new(SESSION), &body)
-            .await
-            .map_err(|error| error.to_string())
+        copy.put_snapshot_rows(
+            &Session::new(SESSION),
+            nanocode_gatelog::SnapshotRows {
+                head: &body,
+                rows: &[],
+                dropped: &[],
+                cleared: true,
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())
     })??;
     Ok(copy)
 }

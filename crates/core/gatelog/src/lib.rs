@@ -34,8 +34,9 @@ pub use shard::{Flushed, PackStore, ShardGates, ShardPolicy, Spilled};
 pub use sql::SqlGates;
 pub use store::{
     CELLS_PREFIX, ChunkKey, ChunkSink, GateError, GateStore, Head, LegacyMigrator, LiveSink,
-    NotifyingGates, Opened, RECORD_PREFIX, Resolution, Session, Tip, cells_key, check, record_key,
-    resolve,
+    NotifyingGates, Opened, RECORD_PREFIX, Resolution, Session, SnapshotRows, SnapshotSink, Tip,
+    cells_key, check, record_key, resolve, snapshot_chunks_range, snapshot_key,
+    snapshot_rows_range,
 };
 pub use wire::{
     Block, CHECK_BYTES, CHUNK_ENVELOPE, ChunkRef, ChunkRow, ClientId, Content, Decoded,

@@ -50,6 +50,71 @@ pub struct LiveSections {
     pub index: Vec<u8>,
 }
 
+impl LiveSections {
+    #[must_use]
+    pub fn cold_regions(&self) -> Vec<crate::sections::Region> {
+        self.regions().unwrap_or_default()
+    }
+
+    fn regions(&self) -> Option<Vec<crate::sections::Region>> {
+        let cold = &self.cold;
+        let u32_at = |at: usize| {
+            cold.get(at..at + 4)
+                .and_then(|bytes| bytes.try_into().ok())
+                .map(|bytes: [u8; 4]| u32::from_le_bytes(bytes) as usize)
+        };
+        let u64_at = |at: usize| {
+            cold.get(at..at + 8)
+                .and_then(|bytes| bytes.try_into().ok())
+                .map(u64::from_le_bytes)
+                .and_then(|value| usize::try_from(value).ok())
+        };
+        let segments = u32_at(8)?;
+        let frames = u64_at(16)?;
+        let table = u64_at(24)?;
+        let gates_at = COLD_HEAD.checked_add(segments.checked_mul(SEGMENT_RECORD)?)?;
+        let frames_at = gates_at.checked_add(table)?;
+        let ids_at = frames_at.checked_add(frames)?;
+        if ids_at > cold.len() {
+            return None;
+        }
+        let last = segments.checked_sub(1);
+        let record = |index: usize| COLD_HEAD + index * SEGMENT_RECORD;
+        let frame_cut = match last {
+            Some(last) => Some(frames_at.checked_add(u64_at(record(last))?)?),
+            None => None,
+        };
+        let ids_cut = match last {
+            Some(last) => {
+                let mut held = 0_usize;
+                for index in 0..last {
+                    held = held.checked_add(u32_at(record(index) + 16)?)?;
+                }
+                Some(ids_at.checked_add(held.checked_mul(ID_BYTES)?)?)
+            }
+            None => None,
+        };
+        Some(vec![
+            crate::sections::Region {
+                start: COLD_HEAD,
+                cut: last.map(record),
+            },
+            crate::sections::Region {
+                start: gates_at,
+                cut: None,
+            },
+            crate::sections::Region {
+                start: frames_at,
+                cut: frame_cut,
+            },
+            crate::sections::Region {
+                start: ids_at,
+                cut: ids_cut,
+            },
+        ])
+    }
+}
+
 struct Fixed<'a> {
     bytes: &'a [u8],
     at: usize,

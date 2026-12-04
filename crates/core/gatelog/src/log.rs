@@ -8,9 +8,10 @@ use std::sync::atomic::Ordering;
 
 use crate::formats::{LOG_FAMILY, LOG_VERSION};
 use crate::sql::{Rows, SqlGates, invalid, signed, unsigned};
+use crate::sqlite::{SnapshotKeys, SnapshotSql};
 use crate::store::{
-    ChunkKey, ChunkSink, GateError, Head, LiveSink, Opened, Resolution, Session, Tip, check,
-    resolve, snapshot_key,
+    ChunkKey, ChunkSink, GateError, Head, LiveSink, Opened, Resolution, Session, SnapshotRows,
+    SnapshotSink, Tip, check, resolve, snapshot_key, snapshot_rows_range,
 };
 use crate::wire::{CHECK_BYTES, Encoded, HASH_BYTES, Hash, Kind};
 
@@ -67,11 +68,18 @@ const TEMPLATE: &str = "SELECT body FROM mws_log_template WHERE digest = $1::byt
 
 const PUT_TEMPLATE: &str = "INSERT INTO mws_log_template (digest, body) VALUES ($1::bytea, $2::bytea) ON CONFLICT (digest) DO NOTHING";
 
+const DROP_SNAPSHOT_ROW: &str = "DELETE FROM mws_log_template WHERE digest = $1::bytea";
+
+const DROP_SNAPSHOT_ROWS: &str =
+    "DELETE FROM mws_log_template WHERE digest >= $1::bytea AND digest < $2::bytea";
+
+const SNAPSHOT_ROWS: &str = "SELECT digest, body FROM mws_log_template WHERE digest >= $1::bytea AND digest < $2::bytea ORDER BY digest";
+
 const PUT_SNAPSHOT: &str = "INSERT INTO mws_log_template (digest, body) VALUES ($1::bytea, $2::bytea) ON CONFLICT (digest) DO UPDATE SET body = excluded.body";
 
 const RECLAIM: &str = "WITH r AS (SELECT coalesce(max(b.seq), 0) AS root FROM mws_log_base b WHERE b.session = $1::bigint), g AS (DELETE FROM mws_log x USING r WHERE x.session = $1::bigint AND x.seq < r.root RETURNING 1), c AS (DELETE FROM mws_log_chunk x USING r WHERE x.session = $1::bigint AND x.seq < r.root RETURNING 1), b AS (DELETE FROM mws_log_base x USING r WHERE x.session = $1::bigint AND x.seq < r.root RETURNING 1) SELECT (SELECT count(*) FROM g), (SELECT count(*) FROM c), (SELECT count(*) FROM b)";
 
-const FORGET: &str = "WITH o AS (DELETE FROM mws_log_owner WHERE session = $1::bigint AND id = $2::text RETURNING session), g AS (DELETE FROM mws_log x USING o WHERE x.session = o.session RETURNING 1), c AS (DELETE FROM mws_log_chunk x USING o WHERE x.session = o.session RETURNING 1), b AS (DELETE FROM mws_log_base x USING o WHERE x.session = o.session RETURNING 1), s AS (DELETE FROM mws_log_template WHERE digest = $3::bytea RETURNING 1) SELECT (SELECT count(*) FROM o), (SELECT count(*) FROM g), (SELECT count(*) FROM c), (SELECT count(*) FROM b)";
+const FORGET: &str = "WITH o AS (DELETE FROM mws_log_owner WHERE session = $1::bigint AND id = $2::text RETURNING session), g AS (DELETE FROM mws_log x USING o WHERE x.session = o.session RETURNING 1), c AS (DELETE FROM mws_log_chunk x USING o WHERE x.session = o.session RETURNING 1), b AS (DELETE FROM mws_log_base x USING o WHERE x.session = o.session RETURNING 1), s AS (DELETE FROM mws_log_template WHERE digest >= $3::bytea AND digest < $4::bytea RETURNING 1) SELECT (SELECT count(*) FROM o), (SELECT count(*) FROM g), (SELECT count(*) FROM c), (SELECT count(*) FROM b)";
 
 const PARTITIONED_HEAD: &str =
     "SELECT epoch, last, root, id FROM mws_head WHERE session = $1::bigint";
@@ -194,7 +202,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
     }
 
     pub(crate) async fn forget_log(&self, session: &Session) -> Result<bool, StoreError> {
-        let snap = snapshot_key(session);
+        let (snap, snap_end) = snapshot_rows_range(session);
         match self
             .log_ints::<4>(
                 SqlAccess::Write,
@@ -205,6 +213,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                     SqlParam::Int(signed(session.key())),
                     SqlParam::Text(session.id()),
                     SqlParam::Bytes(&snap),
+                    SqlParam::Bytes(&snap_end),
                 ],
             )
             .await?
@@ -769,6 +778,61 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             PUT_TEMPLATE,
             vec![SqlParam::Bytes(digest), SqlParam::Bytes(body)],
             &mut sink,
+        )
+        .await
+    }
+
+    pub(crate) async fn put_snapshot_rows_log(
+        &self,
+        session: &Session,
+        write: SnapshotRows<'_>,
+    ) -> Result<bool, StoreError> {
+        let keys = SnapshotKeys::new(session, &write);
+        if !write.fits(keys.key(), 1, self.host.row_bytes_max()) {
+            return Ok(false);
+        }
+        self.ensure_log().await?;
+        let sql = SnapshotSql {
+            put: PUT_SNAPSHOT,
+            drop_one: DROP_SNAPSHOT_ROW,
+            drop_range: DROP_SNAPSHOT_ROWS,
+        };
+        let queries = keys.queries(write, &sql);
+        let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
+        self.host
+            .stream(
+                SqlAccess::Write,
+                Settle::Ordered,
+                "mws_log_put_snapshot",
+                &queries,
+                &mut sink,
+            )
+            .await?;
+        Ok(true)
+    }
+
+    pub(crate) async fn snapshot_rows_log(
+        &self,
+        session: &Session,
+        sink: &mut dyn SnapshotSink,
+    ) -> Result<(), StoreError> {
+        let (start, end) = snapshot_rows_range(session);
+        let prefix = start.len();
+        let rows = self.log_rows()?;
+        let mut each = |_: usize, columns: &[Option<&[u8]>]| {
+            let digest = rows.bytes(columns, 0)?;
+            let suffix = digest
+                .get(prefix..)
+                .ok_or_else(|| invalid("a snapshot row's key is shorter than its session's"))?;
+            sink.row(suffix, &rows.bytes(columns, 1)?)
+        };
+        self.log_query(
+            SqlAccess::Read,
+            Settle::Durable,
+            "mws_log_template",
+            SNAPSHOT_ROWS,
+            vec![SqlParam::Bytes(&start), SqlParam::Bytes(&end)],
+            &mut each,
         )
         .await
     }

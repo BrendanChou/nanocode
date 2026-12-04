@@ -112,10 +112,13 @@ pub enum BackendFactsMutation {
     SnapshotColumnsUnchecked,
     SnapshotPlainUnchecked,
     SnapshotLiftedIdsUnseen,
+    SnapshotChunkUnchecked,
+    SnapshotChunkGeneration,
+    SnapshotChunkMissing,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 54] = [
+    pub const ALL: [Self; 57] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -170,6 +173,9 @@ impl BackendFactsMutation {
         Self::SnapshotColumnsUnchecked,
         Self::SnapshotPlainUnchecked,
         Self::SnapshotLiftedIdsUnseen,
+        Self::SnapshotChunkUnchecked,
+        Self::SnapshotChunkGeneration,
+        Self::SnapshotChunkMissing,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -229,6 +235,9 @@ impl BackendFactsMutation {
             Self::SnapshotColumnsUnchecked => "snapshot_columns_unchecked",
             Self::SnapshotPlainUnchecked => "snapshot_plain_unchecked",
             Self::SnapshotLiftedIdsUnseen => "snapshot_lifted_ids_unseen",
+            Self::SnapshotChunkUnchecked => "snapshot_chunk_unchecked",
+            Self::SnapshotChunkGeneration => "snapshot_chunk_generation",
+            Self::SnapshotChunkMissing => "snapshot_chunk_missing",
         }
     }
 
@@ -1254,6 +1263,15 @@ fn owned_mutation(mutation: BackendFactsMutation) {
         }
         BackendFactsMutation::SnapshotLiftedIdsUnseen => {
             nanocode_gatelog::sim::Mutation::SnapshotLiftedIdsUnseen
+        }
+        BackendFactsMutation::SnapshotChunkUnchecked => {
+            nanocode_gatelog::sim::Mutation::SnapshotChunkUnchecked
+        }
+        BackendFactsMutation::SnapshotChunkGeneration => {
+            nanocode_gatelog::sim::Mutation::SnapshotChunkGeneration
+        }
+        BackendFactsMutation::SnapshotChunkMissing => {
+            nanocode_gatelog::sim::Mutation::SnapshotChunkMissing
         }
         _ => nanocode_gatelog::sim::Mutation::None,
     });

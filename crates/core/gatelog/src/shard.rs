@@ -15,9 +15,10 @@ use crate::dictionary::{self, Dictionary, LEVEL_MAX, Level};
 use crate::formats::SHARD_FAMILY;
 use crate::sim::{self, Mutation};
 use crate::sql::{Rows, invalid, present, signed, unsigned};
-use crate::sqlite::{blob, int};
+use crate::sqlite::{SnapshotKeys, SnapshotSql, blob, int, snapshot_row};
 use crate::store::{
-    ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Session, Tip, check, snapshot_key,
+    ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Session, SnapshotRows, SnapshotSink,
+    Tip, check, snapshot_key, snapshot_rows_range,
 };
 use crate::wire::{
     Encoded, HASH_BYTES, Hash, Kind, UnwrappedGate, pack_chunks, put_var, rewrap_chunks,
@@ -263,6 +264,9 @@ struct Statements {
     even: Table,
     odd: Table,
     put_snapshot: &'static str,
+    drop_snapshot_row: &'static str,
+    drop_snapshot_rows: &'static str,
+    snapshot_rows: &'static str,
     put_template: &'static str,
     template: &'static str,
     per_byte: u64,
@@ -271,7 +275,10 @@ struct Statements {
 const HEX: Statements = Statements {
     even: table!("0", "hex(", ")", "unhex(", ")"),
     odd: table!("1", "hex(", ")", "unhex(", ")"),
-    put_snapshot: "INSERT INTO mws_template (digest, body) VALUES (unhex(?1), unhex(?2)) ON CONFLICT (digest) DO UPDATE SET body = excluded.body",
+    put_snapshot: "INSERT OR REPLACE INTO mws_template (digest, body) VALUES (unhex(?1), unhex(?2))",
+    drop_snapshot_row: "DELETE FROM mws_template WHERE digest = unhex(?1)",
+    drop_snapshot_rows: "DELETE FROM mws_template WHERE digest >= unhex(?1) AND digest < unhex(?2)",
+    snapshot_rows: "SELECT hex(digest), hex(body) FROM mws_template WHERE digest >= unhex(?1) AND digest < unhex(?2) ORDER BY digest",
     put_template: "INSERT INTO mws_template (digest, body) VALUES (unhex(?1), unhex(?2)) ON CONFLICT (digest) DO NOTHING",
     template: "SELECT hex(body) FROM mws_template WHERE digest = unhex(?1)",
     per_byte: HEX_DIGITS,
@@ -280,7 +287,10 @@ const HEX: Statements = Statements {
 const RAW: Statements = Statements {
     even: table!("0", "", "", "", ""),
     odd: table!("1", "", "", "", ""),
-    put_snapshot: "INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO UPDATE SET body = excluded.body",
+    put_snapshot: "INSERT OR REPLACE INTO mws_template (digest, body) VALUES (?1, ?2)",
+    drop_snapshot_row: "DELETE FROM mws_template WHERE digest = ?1",
+    drop_snapshot_rows: "DELETE FROM mws_template WHERE digest >= ?1 AND digest < ?2",
+    snapshot_rows: "SELECT digest, body FROM mws_template WHERE digest >= ?1 AND digest < ?2 ORDER BY digest",
     put_template: "INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO NOTHING",
     template: "SELECT body FROM mws_template WHERE digest = ?1",
     per_byte: 1,
@@ -3028,6 +3038,59 @@ impl<H: Sql + ?Sized> ShardGates<H> {
         .await
     }
 
+    async fn put_snapshot_rows_now(
+        &self,
+        session: &Session,
+        write: SnapshotRows<'_>,
+    ) -> Result<bool, StoreError> {
+        if pack_mutated(PACK_MUTATION_SNAPSHOT_DROPPED) {
+            return Ok(false);
+        }
+        let statements = self.statements();
+        let keys = SnapshotKeys::new(session, &write);
+        if !write.fits(keys.key(), statements.per_byte, self.host.row_bytes_max()) {
+            return Ok(false);
+        }
+        let sql = SnapshotSql {
+            put: statements.put_snapshot,
+            drop_one: statements.drop_snapshot_row,
+            drop_range: statements.drop_snapshot_rows,
+        };
+        let queries = keys.queries(write, &sql);
+        let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
+        self.stream(
+            SqlAccess::Write,
+            "mws_shard_put_snapshot",
+            &queries,
+            &mut sink,
+        )
+        .await?;
+        Ok(true)
+    }
+
+    async fn snapshot_rows_now(
+        &self,
+        session: &Session,
+        sink: &mut dyn SnapshotSink,
+    ) -> Result<(), StoreError> {
+        let rows = self.rows;
+        let (start, end) = snapshot_rows_range(session);
+        let prefix = start.len();
+        let mut each =
+            |_: usize, columns: &[Option<&[u8]>]| snapshot_row(rows, prefix, columns, sink);
+        let statements = [SqlQuery {
+            sql: self.statements().snapshot_rows,
+            params: vec![SqlParam::Bytes(&start), SqlParam::Bytes(&end)],
+        }];
+        self.stream(
+            SqlAccess::Read,
+            "mws_shard_snapshot",
+            &statements,
+            &mut each,
+        )
+        .await
+    }
+
     async fn snapshot_now(&self, session: &Session) -> Result<Option<Vec<u8>>, StoreError> {
         let rows = self.rows;
         let key = snapshot_key(session);
@@ -3067,6 +3130,22 @@ impl<H: Sql + ?Sized> GateStore for ShardGates<H> {
         session: &'a Session,
     ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
         Box::pin(self.snapshot_now(session))
+    }
+
+    fn put_snapshot_rows<'a>(
+        &'a self,
+        session: &'a Session,
+        write: SnapshotRows<'a>,
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(self.put_snapshot_rows_now(session, write))
+    }
+
+    fn snapshot_rows<'a>(
+        &'a self,
+        session: &'a Session,
+        sink: &'a mut dyn SnapshotSink,
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(self.snapshot_rows_now(session, sink))
     }
 
     fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {

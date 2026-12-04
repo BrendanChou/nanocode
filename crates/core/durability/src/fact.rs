@@ -654,6 +654,10 @@ pub trait PackSource: Send + Sync {
 pub trait SectionSource: Send + Sync {
     fn section_len(&self) -> u64;
 
+    fn appended_from(&self) -> Option<u64> {
+        None
+    }
+
     fn write_section(
         &self,
         write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,

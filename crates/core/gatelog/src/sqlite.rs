@@ -8,7 +8,8 @@ use crate::formats::template_writable;
 use crate::sql::{Rows, SqlGates, invalid, present, signed, unhex, unsigned};
 use crate::store::{
     ChunkKey, ChunkSink, GateError, Head, LiveSink, RECORD_END, RECORD_PREFIX, Resolution, Session,
-    Tip, check, record_id, record_key, resolve, snapshot_key,
+    SnapshotRows, SnapshotSink, Tip, check, record_id, record_key, resolve, snapshot_chunks_range,
+    snapshot_key, snapshot_rows_range,
 };
 use crate::wire::{
     CHECK_BYTES, Encoded, Hash, Kind, open_template, pack_chunks, seal_template, unpack_chunks,
@@ -40,6 +41,9 @@ pub(crate) struct Statements {
     live_tip: &'static str,
     put_template: &'static str,
     put_record: &'static str,
+    put_snapshot: &'static str,
+    drop_record: &'static str,
+    drop_records: &'static str,
     records: &'static str,
     sole_gate: &'static str,
     sole_spill: &'static str,
@@ -60,6 +64,9 @@ pub(crate) const HEX: Statements = Statements {
     live_tip: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), hex(g.body) FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(m.root, 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1",
     put_template: "INSERT INTO mws_template (digest, body) VALUES (unhex(?1), unhex(?2)) ON CONFLICT (digest) DO NOTHING",
     put_record: "INSERT INTO mws_template (digest, body) VALUES (unhex(?1), unhex(?2)) ON CONFLICT (digest) DO UPDATE SET body = excluded.body",
+    put_snapshot: "INSERT OR REPLACE INTO mws_template (digest, body) VALUES (unhex(?1), unhex(?2))",
+    drop_record: "DELETE FROM mws_template WHERE digest = unhex(?1)",
+    drop_records: "DELETE FROM mws_template WHERE digest >= unhex(?1) AND digest < unhex(?2)",
     records: "SELECT hex(digest), hex(body) FROM mws_template WHERE digest >= unhex(?1) AND digest < unhex(?2) ORDER BY digest",
     sole_gate: "INSERT INTO mws_gate (id, body, chunks) VALUES (CAST(?1 AS INTEGER), unhex(?2), nullif(unhex(?3), x''))",
     sole_spill: "INSERT INTO mws_spill (gate, piece, body) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), unhex(?3))",
@@ -80,6 +87,9 @@ pub(crate) const RAW: Statements = Statements {
     live_tip: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.body FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(m.root, 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1",
     put_template: "INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO NOTHING",
     put_record: "INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO UPDATE SET body = excluded.body",
+    put_snapshot: "INSERT OR REPLACE INTO mws_template (digest, body) VALUES (?1, ?2)",
+    drop_record: "DELETE FROM mws_template WHERE digest = ?1",
+    drop_records: "DELETE FROM mws_template WHERE digest >= ?1 AND digest < ?2",
     records: "SELECT digest, body FROM mws_template WHERE digest >= ?1 AND digest < ?2 ORDER BY digest",
     sole_gate: "INSERT INTO mws_gate (id, body, chunks) VALUES (CAST(?1 AS INTEGER), ?2, nullif(?3, x''))",
     sole_spill: "INSERT INTO mws_spill (gate, piece, body) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), ?3)",
@@ -148,6 +158,93 @@ pub(crate) fn blob<'c>(
         Rows::Text => unhex(bytes).map(Cow::Owned),
         Rows::Binary => Ok(Cow::Borrowed(bytes)),
     }
+}
+
+pub(crate) struct SnapshotSql {
+    pub(crate) put: &'static str,
+    pub(crate) drop_one: &'static str,
+    pub(crate) drop_range: &'static str,
+}
+
+pub(crate) struct SnapshotKeys {
+    key: Vec<u8>,
+    start: Vec<u8>,
+    end: Vec<u8>,
+    dropped: Vec<Vec<u8>>,
+    rows: Vec<Vec<u8>>,
+}
+
+impl SnapshotKeys {
+    pub(crate) fn new(session: &Session, write: &SnapshotRows<'_>) -> Self {
+        let key = snapshot_key(session);
+        let (start, end) = snapshot_chunks_range(session);
+        let dropped = write
+            .dropped
+            .iter()
+            .map(|suffix| [key.as_slice(), suffix].concat())
+            .collect();
+        let rows = write
+            .rows
+            .iter()
+            .map(|(suffix, _)| [key.as_slice(), suffix].concat())
+            .collect();
+        Self {
+            key,
+            start,
+            end,
+            dropped,
+            rows,
+        }
+    }
+
+    pub(crate) fn key(&self) -> &[u8] {
+        &self.key
+    }
+
+    pub(crate) fn queries<'q>(
+        &'q self,
+        write: SnapshotRows<'q>,
+        sql: &SnapshotSql,
+    ) -> Vec<SqlQuery<'q>> {
+        let mut queries = Vec::with_capacity(2 + self.dropped.len() + self.rows.len());
+        if write.cleared {
+            queries.push(SqlQuery {
+                sql: sql.drop_range,
+                params: vec![SqlParam::Bytes(&self.start), SqlParam::Bytes(&self.end)],
+            });
+        }
+        queries.extend(self.dropped.iter().map(|key| SqlQuery {
+            sql: sql.drop_one,
+            params: vec![SqlParam::Bytes(key)],
+        }));
+        queries.push(SqlQuery {
+            sql: sql.put,
+            params: vec![SqlParam::Bytes(&self.key), SqlParam::Bytes(write.head)],
+        });
+        queries.extend(
+            self.rows
+                .iter()
+                .zip(write.rows)
+                .map(|(key, (_, body))| SqlQuery {
+                    sql: sql.put,
+                    params: vec![SqlParam::Bytes(key), SqlParam::Bytes(body)],
+                }),
+        );
+        queries
+    }
+}
+
+pub(crate) fn snapshot_row(
+    rows: Rows,
+    prefix: usize,
+    columns: &[Option<&[u8]>],
+    sink: &mut dyn SnapshotSink,
+) -> Result<(), StoreError> {
+    let digest = blob(rows, columns, 0)?;
+    let suffix = digest
+        .get(prefix..)
+        .ok_or_else(|| invalid("a snapshot row's key is shorter than its session's"))?;
+    sink.row(suffix, &blob(rows, columns, 1)?)
 }
 
 const fn statements(rows: Rows) -> &'static Statements {
@@ -912,7 +1009,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         }
         let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
         let statements = [SqlQuery {
-            sql: statements(self.sqlite_rows()).put_record,
+            sql: statements(self.sqlite_rows()).put_snapshot,
             params: vec![SqlParam::Bytes(&key), SqlParam::Bytes(body)],
         }];
         self.batch_settled(
@@ -978,6 +1075,52 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         self.batch(SqlAccess::Read, "mws_snapshot", &statements, &mut sink)
             .await?;
         Ok(body)
+    }
+
+    pub(crate) async fn put_snapshot_rows_sqlite(
+        &self,
+        session: &Session,
+        write: SnapshotRows<'_>,
+    ) -> Result<bool, StoreError> {
+        let statements = statements(self.sqlite_rows());
+        let keys = SnapshotKeys::new(session, &write);
+        if !write.fits(keys.key(), statements.per_byte, self.host.row_bytes_max()) {
+            return Ok(false);
+        }
+        let sql = SnapshotSql {
+            put: statements.put_snapshot,
+            drop_one: statements.drop_record,
+            drop_range: statements.drop_records,
+        };
+        let queries = keys.queries(write, &sql);
+        let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
+        self.batch_settled(
+            SqlAccess::Write,
+            Settle::Ordered,
+            "mws_put_snapshot",
+            &queries,
+            &mut sink,
+        )
+        .await?;
+        Ok(true)
+    }
+
+    pub(crate) async fn snapshot_rows_sqlite(
+        &self,
+        session: &Session,
+        sink: &mut dyn SnapshotSink,
+    ) -> Result<(), StoreError> {
+        let rows = self.sqlite_rows();
+        let (start, end) = snapshot_rows_range(session);
+        let prefix = start.len();
+        let mut each =
+            |_: usize, columns: &[Option<&[u8]>]| snapshot_row(rows, prefix, columns, sink);
+        let statements = [SqlQuery {
+            sql: statements(rows).records,
+            params: vec![SqlParam::Bytes(&start), SqlParam::Bytes(&end)],
+        }];
+        self.batch(SqlAccess::Read, "mws_snapshot", &statements, &mut each)
+            .await
     }
 
     pub(crate) async fn records_sqlite(&self) -> Result<Vec<(String, Vec<u8>)>, StoreError> {

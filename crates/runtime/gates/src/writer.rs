@@ -107,6 +107,7 @@ pub struct GateSession {
     pub(crate) held: Option<crate::kept::Kept>,
     pub(crate) held_verified: bool,
     pub(crate) turns: Option<crate::turns::SnapshotTurns>,
+    pub(crate) chunks: nanocode_gatelog::sections::Chunks,
     checkpoint_every_gates: u64,
     checkpoint_every_bytes: u64,
     checkpoint_seq: u64,
@@ -143,11 +144,12 @@ impl GateSession {
         policy: Policy,
     ) -> Result<Self, GatesError> {
         if store.reads_snapshots()
-            && let Some((kept, snap_seq, live, prefetched, prefetched_chunks)) =
+            && let Some((kept, snap_seq, live, prefetched, prefetched_chunks, chunks)) =
                 Self::kept_live(&*store, &session).await
         {
             let mut opened =
                 Self::over(store, session, policy, live, prefetched, prefetched_chunks);
+            opened.chunks = chunks;
             let verified =
                 kept.is_some() && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnvalidated);
             opened.held = kept;
@@ -248,6 +250,7 @@ impl GateSession {
             held: None,
             held_verified: false,
             turns: None,
+            chunks: nanocode_gatelog::sections::Chunks::default(),
             checkpoint_every_gates: 0,
             checkpoint_every_bytes: 0,
             checkpoint_seq: 0,
@@ -264,20 +267,26 @@ impl GateSession {
         LiveContext,
         Vec<(Hash, Vec<u8>)>,
         Vec<(ChunkKey, Vec<u8>)>,
+        nanocode_gatelog::sections::Chunks,
     )> {
-        let body = store.snapshot(session).await.ok()??;
+        let assembled = crate::kept::read_snapshot(store, session).await.ok()??;
         let tip = store.tip(session).await.ok()??;
         let unvalidated = crate::sim::mutated(crate::sim::Mutation::SnapshotUnvalidated);
-        let (kept, snap_seq, snap_root, live) =
-            crate::kept::Kept::decode_live(session.key(), &body, tip, unvalidated)?;
-        drop(body);
+        let (kept, snap_seq, snap_root, live) = crate::kept::Kept::decode_live(
+            session.key(),
+            &assembled.body,
+            tip,
+            unvalidated,
+            assembled.verified,
+        )?;
+        let chunks = assembled.chunks;
         if kept.is_some() {
             assert_eq!(
                 live.head().last,
                 tip.head.last,
                 "a kept live context ends at the tip"
             );
-            return Some((kept, snap_seq, live, Vec::new(), Vec::new()));
+            return Some((kept, snap_seq, live, Vec::new(), Vec::new(), chunks));
         }
         let mut tail = TailResume::new(session.key(), live, snap_seq, snap_root);
         let stored = store.live_after(session, snap_seq, &mut tail).await.ok()?;
@@ -294,7 +303,14 @@ impl GateSession {
             stored.last,
             "a partially replayed live context ends at the tip"
         );
-        Some((None, snap_seq, tail.live, tail.templates, tail.chunks))
+        Some((
+            None,
+            snap_seq,
+            tail.live,
+            tail.templates,
+            tail.chunks,
+            chunks,
+        ))
     }
 
     #[must_use]
@@ -348,7 +364,9 @@ impl GateSession {
         else {
             return Ok(false);
         };
-        self.store.put_snapshot(&self.session, &body).await?;
+        if !self.put_body(&body).await? {
+            return Ok(false);
+        }
         self.checkpoint_seq = head.last;
         self.checkpoint_bytes = 0;
         assert_eq!(
@@ -370,6 +388,29 @@ impl GateSession {
     }
 
     #[must_use]
+    pub(crate) async fn put_body(&mut self, body: &[u8]) -> Result<bool, StoreError> {
+        if !self.chunks.holds() {
+            self.store.put_snapshot(&self.session, body).await?;
+            return Ok(true);
+        }
+        let written = self
+            .store
+            .put_snapshot_rows(
+                &self.session,
+                nanocode_gatelog::SnapshotRows {
+                    head: body,
+                    rows: &[],
+                    dropped: &[],
+                    cleared: true,
+                },
+            )
+            .await?;
+        if written {
+            self.chunks = nanocode_gatelog::sections::Chunks::default();
+        }
+        Ok(written)
+    }
+
     pub const fn store(&self) -> &Arc<dyn GateStore> {
         &self.store
     }
@@ -829,7 +870,7 @@ impl GateSession {
                         self.policy.codec,
                         writer.live(),
                     )
-                    && self.store.put_snapshot(&self.session, &body).await.is_ok()
+                    && self.put_body(&body).await.unwrap_or(false)
                 {
                     self.checkpoint_seq = head.last;
                     self.checkpoint_bytes = 0;

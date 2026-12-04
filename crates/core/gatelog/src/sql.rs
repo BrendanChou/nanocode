@@ -9,7 +9,7 @@ use nanocode_sync::AtomMap;
 use crate::formats::{FAMILY, LOG_FAMILY, snapshot_default};
 use crate::store::{
     ChunkKey, ChunkSink, GateError, GateStore, Head, LegacyMigrator, LiveSink, Opened, Session,
-    Tip, cells_key,
+    SnapshotRows, SnapshotSink, Tip, cells_key,
 };
 use crate::wire::{Encoded, Hash};
 
@@ -311,6 +311,35 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
             match self.layout {
                 Layout::Sole(_) | Layout::Sqlite(_) => self.snapshot_sqlite(session).await,
                 Layout::Log(_) => self.snapshot_log(session).await,
+            }
+        })
+    }
+
+    fn put_snapshot_rows<'a>(
+        &'a self,
+        session: &'a Session,
+        write: SnapshotRows<'a>,
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            match self.layout {
+                Layout::Sole(_) => self.put_snapshot_rows_sqlite(session, write).await,
+                Layout::Log(_) => self.put_snapshot_rows_log(session, write).await,
+                Layout::Sqlite(_) => Ok(false),
+            }
+        })
+    }
+
+    fn snapshot_rows<'a>(
+        &'a self,
+        session: &'a Session,
+        sink: &'a mut dyn SnapshotSink,
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            match self.layout {
+                Layout::Sole(_) | Layout::Sqlite(_) => {
+                    self.snapshot_rows_sqlite(session, sink).await
+                }
+                Layout::Log(_) => self.snapshot_rows_log(session, sink).await,
             }
         })
     }

@@ -135,6 +135,11 @@ impl nanocode_durability_core::SectionSource for FoldCold {
         self.len()
     }
 
+    fn appended_from(&self) -> Option<u64> {
+        let [front, records, index, _] = self.parts();
+        Some(front + records + index)
+    }
+
     fn write_section(
         &self,
         write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,

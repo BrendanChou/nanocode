@@ -20,21 +20,24 @@ pub const LOG_VERSION: u8 = 1;
 
 pub const SNAPSHOT_FAMILY: &str = "gatelog_snapshot";
 
-pub const SNAPSHOT_VERSION: u8 = 7;
+pub const SNAPSHOT_VERSION: u8 = 8;
 
 pub const SECTIONED_SNAPSHOT: u8 = 7;
 
-pub const SNAPSHOT_READS: [u8; 4] = [4, 5, 6, SNAPSHOT_VERSION];
+pub const CHUNKED_SNAPSHOT: u8 = 8;
+
+pub const SNAPSHOT_READS: [u8; 5] = [4, 5, 6, SECTIONED_SNAPSHOT, SNAPSHOT_VERSION];
 
 pub const SNAPSHOT_WRITE: u8 = 5;
 
-const SNAPSHOT_RELEASES: [(u8, Option<&str>); 7] = [
+const SNAPSHOT_RELEASES: [(u8, Option<&str>); 8] = [
     (1, None),
     (2, None),
     (3, None),
     (4, Some("build-6207f41")),
     (5, Some("build-5716e5d")),
     (6, Some("build-0fff251")),
+    (SECTIONED_SNAPSHOT, None),
     (SNAPSHOT_VERSION, None),
 ];
 

@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
 use nanocode_durability_core::{
-    FoldError, PackRead, PackSource, Packed, SectionSource, Snapshot, Split, Values,
+    FoldError, PackRead, PackSource, Packed, SectionSource, Snapshot, Split, StoreError, Values,
 };
-use nanocode_gatelog::sections::{self, Section, Sections};
+use nanocode_gatelog::sections::{self, Assembled, Assembler, Section, Sections};
 use nanocode_gatelog::{
-    Codec, Hash, Head as GateHead, LiveContext, LiveSections, SnapshotReader, SnapshotWriter, Tip,
-    WireError, seal_snapshot_with,
+    Codec, GateStore, Hash, Head as GateHead, LiveContext, LiveSections, Session, SnapshotReader,
+    SnapshotWriter, Tip, WireError, seal_snapshot_with,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -18,6 +18,20 @@ const LENGTH_BYTES: usize = std::mem::size_of::<u64>();
 const JSON_STATE: u8 = 0;
 
 const PACKED_STATE: u8 = 1;
+
+pub(crate) async fn read_snapshot(
+    store: &dyn GateStore,
+    session: &Session,
+) -> Result<Option<Assembled>, StoreError> {
+    let mut assembler = Assembler::new(session.key());
+    store.snapshot_rows(session, &mut assembler).await?;
+    let opened = assembler.opened();
+    let assembled = assembler.finish();
+    if opened && assembled.is_none() {
+        crate::sim::refused_sections();
+    }
+    Ok(assembled)
+}
 
 pub(crate) struct Kept {
     pub(crate) last: u64,
@@ -212,8 +226,8 @@ impl Kept {
         .map_err(String::from)
     }
 
-    pub(crate) fn decode(session_key: u64, body: &[u8]) -> Option<Self> {
-        let verify = !crate::sim::mutated(crate::sim::Mutation::SnapshotUnchecked);
+    pub(crate) fn decode(session_key: u64, body: &[u8], verified: bool) -> Option<Self> {
+        let verify = !verified && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnchecked);
         if sections::sectioned(body) {
             let opened = Sections::open(session_key, body, verify).ok()?;
             let mut reader = opened.reader(sections::HEAD).ok()??;
@@ -240,8 +254,9 @@ impl Kept {
         body: &[u8],
         tip: Tip,
         unvalidated: bool,
+        verified: bool,
     ) -> Option<(Option<Self>, u64, u64, LiveContext)> {
-        let verify = !crate::sim::mutated(crate::sim::Mutation::SnapshotUnchecked);
+        let verify = !verified && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnchecked);
         if sections::sectioned(body) {
             let decoded = Self::decode_sectioned_live(session_key, body, tip, unvalidated, verify);
             if decoded.is_none() {

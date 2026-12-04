@@ -182,6 +182,31 @@ pub trait ChunkSink: MaybeSend {
     fn chunk(&mut self, key: ChunkKey, body: &[u8]) -> Result<(), StoreError>;
 }
 
+pub trait SnapshotSink: MaybeSend {
+    fn row(&mut self, key: &[u8], body: &[u8]) -> Result<(), StoreError>;
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SnapshotRows<'a> {
+    pub head: &'a [u8],
+    pub rows: &'a [(Vec<u8>, Vec<u8>)],
+    pub dropped: &'a [Vec<u8>],
+    pub cleared: bool,
+}
+
+impl SnapshotRows<'_> {
+    #[must_use]
+    pub fn fits(&self, key: &[u8], per_byte: u64, limit: Option<u64>) -> bool {
+        let Some(limit) = limit else {
+            return true;
+        };
+        std::iter::once(self.head)
+            .chain(self.rows.iter().map(|(_, body)| body.as_slice()))
+            .zip(std::iter::once(0).chain(self.rows.iter().map(|(suffix, _)| suffix.len())))
+            .all(|(body, suffix)| per_byte * (key.len() + suffix + body.len()) as u64 + 64 < limit)
+    }
+}
+
 pub const RECORD_PREFIX: &[u8] = b"\0nanocode-session\0";
 
 pub(crate) const RECORD_END: &[u8] = b"\0nanocode-session\x01";
@@ -198,6 +223,21 @@ pub fn cells_key(session: &Session) -> Vec<u8> {
 #[must_use]
 pub fn snapshot_key(session: &Session) -> Vec<u8> {
     [SNAPSHOT_PREFIX, session.id().as_bytes()].concat()
+}
+
+#[must_use]
+pub fn snapshot_rows_range(session: &Session) -> (Vec<u8>, Vec<u8>) {
+    let key = snapshot_key(session);
+    let mut end = key.clone();
+    end.push(1);
+    (key, end)
+}
+
+#[must_use]
+pub fn snapshot_chunks_range(session: &Session) -> (Vec<u8>, Vec<u8>) {
+    let (mut start, end) = snapshot_rows_range(session);
+    start.push(0);
+    (start, end)
 }
 
 #[must_use]
@@ -269,6 +309,32 @@ pub trait GateStore: MaybeSend + MaybeSync {
         _session: &'a Session,
     ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
         Box::pin(async { Ok(None) })
+    }
+
+    fn put_snapshot_rows<'a>(
+        &'a self,
+        session: &'a Session,
+        write: SnapshotRows<'a>,
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            if !write.rows.is_empty() || write.cleared || !write.dropped.is_empty() {
+                return Ok(false);
+            }
+            self.put_snapshot(session, write.head).await.map(|()| true)
+        })
+    }
+
+    fn snapshot_rows<'a>(
+        &'a self,
+        session: &'a Session,
+        sink: &'a mut dyn SnapshotSink,
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            if let Some(head) = self.snapshot(session).await? {
+                sink.row(&[], &head)?;
+            }
+            Ok(())
+        })
     }
 
     fn keeps_cells(&self) -> bool {
@@ -570,6 +636,22 @@ impl<S: GateStore> GateStore for NotifyingGates<S> {
         session: &'a Session,
     ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
         self.inner.snapshot(session)
+    }
+
+    fn put_snapshot_rows<'a>(
+        &'a self,
+        session: &'a Session,
+        write: SnapshotRows<'a>,
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        self.inner.put_snapshot_rows(session, write)
+    }
+
+    fn snapshot_rows<'a>(
+        &'a self,
+        session: &'a Session,
+        sink: &'a mut dyn SnapshotSink,
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.inner.snapshot_rows(session, sink)
     }
 
     fn keeps_cells(&self) -> bool {

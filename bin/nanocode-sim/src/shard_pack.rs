@@ -522,6 +522,22 @@ impl GateStore for AutoFlushShard {
         self.shard.snapshot(session)
     }
 
+    fn put_snapshot_rows<'a>(
+        &'a self,
+        session: &'a Session,
+        write: nanocode_gatelog::SnapshotRows<'a>,
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        self.shard.put_snapshot_rows(session, write)
+    }
+
+    fn snapshot_rows<'a>(
+        &'a self,
+        session: &'a Session,
+        sink: &'a mut dyn nanocode_gatelog::SnapshotSink,
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.shard.snapshot_rows(session, sink)
+    }
+
     fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
         self.shard.claim(session)
     }

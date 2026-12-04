@@ -5,7 +5,8 @@ use nanocode_durability_core::{StoreError, StoreFuture};
 use nanocode_sync::{Atom, OrdMap};
 
 use crate::store::{
-    ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Session, Tip, check,
+    ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Session, SnapshotRows, SnapshotSink,
+    Tip, check,
 };
 use crate::wire::{Encoded, Hash};
 
@@ -49,6 +50,7 @@ struct Memory {
     templates: OrdMap<Hash, Arc<[u8]>>,
     records: OrdMap<String, Arc<[u8]>>,
     snapshots: OrdMap<String, Arc<[u8]>>,
+    snapshot_rows: OrdMap<(String, Vec<u8>), Arc<[u8]>>,
     cells: OrdMap<String, Arc<[u8]>>,
     meter: Meter,
 }
@@ -329,6 +331,69 @@ impl GateStore for MemoryGates {
             Ok(self
                 .memory
                 .read(|memory| memory.snapshots.get(session.id()).map(|body| body.to_vec())))
+        })
+    }
+
+    fn put_snapshot_rows<'a>(
+        &'a self,
+        session: &'a Session,
+        write: SnapshotRows<'a>,
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            if self.unkept {
+                return Ok(false);
+            }
+            let id = session.id().to_owned();
+            self.memory.update(|memory| {
+                if write.cleared {
+                    let held: Vec<_> = memory
+                        .snapshot_rows
+                        .range((id.clone(), Vec::new())..)
+                        .take_while(|((owner, _), _)| *owner == id)
+                        .map(|(key, _)| key.clone())
+                        .collect();
+                    for key in held {
+                        memory.snapshot_rows.remove(&key);
+                    }
+                }
+                for suffix in write.dropped {
+                    memory.snapshot_rows.remove(&(id.clone(), suffix.clone()));
+                }
+                memory.snapshots.insert(id.clone(), Arc::from(write.head));
+                for (suffix, body) in write.rows {
+                    memory
+                        .snapshot_rows
+                        .insert((id.clone(), suffix.clone()), Arc::from(body.as_slice()));
+                }
+            });
+            Ok(true)
+        })
+    }
+
+    fn snapshot_rows<'a>(
+        &'a self,
+        session: &'a Session,
+        sink: &'a mut dyn SnapshotSink,
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            let id = session.id().to_owned();
+            let (head, rows) = self.memory.read(|memory| {
+                let head = memory.snapshots.get(&id).cloned();
+                let rows: Vec<_> = memory
+                    .snapshot_rows
+                    .range((id.clone(), Vec::new())..)
+                    .take_while(|((owner, _), _)| *owner == id)
+                    .map(|((_, suffix), body)| (suffix.clone(), Arc::clone(body)))
+                    .collect();
+                (head, rows)
+            });
+            if let Some(head) = head {
+                sink.row(&[], &head)?;
+            }
+            for (suffix, body) in rows {
+                sink.row(&suffix, &body)?;
+            }
+            Ok(())
         })
     }
 

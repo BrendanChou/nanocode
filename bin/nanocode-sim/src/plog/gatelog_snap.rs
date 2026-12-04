@@ -617,6 +617,14 @@ impl GateStore for StaleRootStore {
         self.inner.snapshot(session)
     }
 
+    fn snapshot_rows<'a>(
+        &'a self,
+        session: &'a Session,
+        sink: &'a mut dyn nanocode_gatelog::SnapshotSink,
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.inner.snapshot_rows(session, sink)
+    }
+
     fn tip<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Option<Tip>, StoreError>> {
         let forced = self.forced_root;
         Box::pin(async move {
