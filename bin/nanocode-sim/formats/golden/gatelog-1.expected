@@ -41,14 +41,14 @@ chunk 15.0 ceb8dd2ef1b69ccfed1a398073032293e824ab567bf967e468ad2a14447877da stor
 chunk 15.1 cb2afe105e7002f038679d004e3f3c2a889456c51599991891f437e6ef7ad368 stored 4433 cb2afe105e7002f038679d004e3f3c2a889456c51599991891f437e6ef7ad368
 template_body 142a4fc39b8ce4209bb15fed499d7e3abdbfd47f57b7237ddc060486744fef49 23 142a4fc39b8ce4209bb15fed499d7e3abdbfd47f57b7237ddc060486744fef49
 session golden-gatelog-zstd epoch 1 last 19 root 11
-gate 11 Compaction epoch 1 turn 6 compressed Some(0)
+gate 11 Compaction epoch 1 turn 6 compressed None
 gate 12 Effect epoch 1 turn 6 compressed Some(0)
 gate 13 Reply epoch 1 turn 6 compressed Some(0)
 gate 14 Effect epoch 1 turn 7 compressed Some(0)
 gate 15 Reply epoch 1 turn 7 compressed Some(0)
 gate 16 Reply epoch 1 turn 8 compressed Some(0)
-gate 17 Effect epoch 1 turn 9 compressed Some(0)
-gate 18 Reply epoch 1 turn 9 compressed Some(0)
+gate 17 Effect epoch 1 turn 9 compressed None
+gate 18 Reply epoch 1 turn 9 compressed None
 gate 19 Effect epoch 1 turn 10 compressed Some(0)
 entry 11.0 turn 6 template 142a4fc39b8ce4209bb15fed499d7e3abdbfd47f57b7237ddc060486744fef49
 entry 11.1 turn 6 summary inline 57 974da689229482ad120491afd9cfd9ecf922744ecc056083701cd5a3fd3703a6
