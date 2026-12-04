@@ -979,35 +979,35 @@ impl Agent {
         let request_id = self.durable_request_id(request_id);
         let (request, key, _) = self.admit(request_id.as_deref()).await?;
         let durable = match (&self.turns, &request_id) {
-            (Some(turns), Some(id)) => Some(begun(turns, id, &prompt, false).await?),
-            _ => None,
-        };
-        // If the request ID already finished, return its stored result
-        // without submitting to the backend or calling the model.
-        if let Some(Begun::AlreadyFinished(stored)) = &durable {
-            if !super::backend::sim::mutated(
-                super::backend::sim::Mutation::FinishedRerun,
-            ) {
-                let turn_id = nanocode_platform::uuid_v7().to_string();
-                let (events, event_stream) = self.events.mirrored_channel();
-                drop(events);
-                return Ok(Turn {
-                    result: Self::turn_result(
-                        &turn_id,
-                        Box::pin(async move { Ok(stored.clone()) }),
-                    ),
-                    turn_id,
-                    control: TurnControl {
-                        key,
-                        backend: Arc::clone(&self.backend),
-                    },
-                    request_id,
-                    events: event_stream,
-                });
-            }
-        }
-        let durable_pair = match durable {
-            Some(Begun::Run(turns, id)) => Some((turns, id)),
+            (Some(turns), Some(id)) => match begun(turns, id, &prompt, false).await? {
+                Begun::Run(turns, id) => Some((turns, id)),
+                Begun::AlreadyFinished(stored) => {
+                    // If the request ID already finished, return its stored
+                    // result without submitting to the backend or calling
+                    // the model.
+                    if !super::backend::sim::mutated(
+                        super::backend::sim::Mutation::FinishedRerun,
+                    ) {
+                        let turn_id = nanocode_platform::uuid_v7().to_string();
+                        let (events, event_stream) = self.events.mirrored_channel();
+                        drop(events);
+                        return Ok(Turn {
+                            result: Self::turn_result(
+                                &turn_id,
+                                Box::pin(async move { Ok(stored) }),
+                            ),
+                            turn_id,
+                            control: TurnControl {
+                                key,
+                                backend: Arc::clone(&self.backend),
+                            },
+                            request_id,
+                            events: event_stream,
+                        });
+                    }
+                    None
+                }
+            },
             _ => None,
         };
         let (events, event_stream) = self.events.mirrored_channel();
@@ -1027,9 +1027,9 @@ impl Agent {
             .await;
         let BackendTurn { request_id, result } = match submitted {
             Ok(turn) => turn,
-            Err(error) => return Err(refused(durable_pair.as_ref(), error).await),
+            Err(error) => return Err(refused(durable.as_ref(), error).await),
         };
-        let result = self.finishing(durable_pair, claimed, request, result);
+        let result = self.finishing(durable, claimed, request, result);
         let turn_id = self.canonical_turn_id(turn_id, request_id.as_deref());
         Ok(Turn {
             result: Self::turn_result(&turn_id, result),
