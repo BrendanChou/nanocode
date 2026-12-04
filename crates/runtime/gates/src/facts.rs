@@ -470,16 +470,19 @@ impl GateSession {
             || buffered
                 .iter()
                 .any(|fact| matches!(fact, Fact::EffectResult(_)));
-        if buffered.is_empty() || !round {
-            return Ok(None);
+        if !buffered.is_empty() && round {
+            self.drain(extract, tools, keys).await?;
+            let committed = self.ack().await?;
+            assert!(
+                self.log.buffered.is_empty(),
+                "a pinned model boundary leaves no fact buffered"
+            );
+            return Ok(committed);
         }
-        self.drain(extract, tools, keys).await?;
-        let committed = self.ack().await?;
-        assert!(
-            self.log.buffered.is_empty(),
-            "a pinned model boundary leaves no fact buffered"
-        );
-        Ok(committed)
+        // When the internal buffer is empty (drain already ran) but the
+        // writer still holds pending gate entries, ack them so a crash
+        // cannot lose the model responses and tool intents already written.
+        self.ack().await
     }
 
     pub(crate) async fn drain(

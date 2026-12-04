@@ -1041,6 +1041,7 @@ impl Inner {
                         json!({"call_id": call_id, "tool": call.name, "arguments": call.args, "model_call_index": call_index}),
                     );
                     self.fact_intent(id, &call_id, &call.name).await?;
+                    self.pin_facts().await?;
                     let execution =
                         self.execute(&call.name, &call.args, context, events, call_index);
                     let mut execution = std::pin::pin!(execution);
