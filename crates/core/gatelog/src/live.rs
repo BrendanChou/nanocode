@@ -8,9 +8,9 @@ use crate::content::{At, ContentIndex};
 use crate::dictionary::{self, Dictionary, Level};
 use crate::store::{ChunkKey, Head, LiveSink};
 use crate::wire::{
-    Block, ClientId, Content, Decoded, Entry, Hash, Header, Kind, Outcome, SnapshotReader,
-    WireError, decode, decode_entries, kept_gates_each, kept_gates_streamed, put_entry,
-    put_kept_gate, put_kept_gate_body, put_kept_header,
+    Block, ClientId, Content, Decoded, Entry, Hash, Header, ID_BYTES, Kind, Outcome,
+    SnapshotReader, WireError, decode, decode_entries, id_slots, kept_gates_each,
+    kept_gates_streamed, put_entry, put_kept_gate, put_kept_gate_body, put_kept_header,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -292,7 +292,40 @@ impl Clone for LastRead {
 #[derive(Clone, Debug)]
 enum Segment {
     Open(Vec<u8>),
-    Sealed { frame: Box<[u8]>, plain: usize },
+    Sealed {
+        frame: Box<[u8]>,
+        plain: usize,
+        ids: Box<[ClientId]>,
+    },
+}
+
+fn lift_ids(bytes: &mut [u8]) -> Vec<ClientId> {
+    let mut slots = Vec::new();
+    id_slots(bytes, |at| slots.push(at)).expect("a cold segment holds whole entries");
+    slots
+        .into_iter()
+        .map(|at| {
+            let slot = &mut bytes[at..at + ID_BYTES];
+            let id: ClientId = slot.try_into().expect("an id slot holds an id");
+            slot.fill(0);
+            id
+        })
+        .collect()
+}
+
+fn place_ids(bytes: &mut [u8], ids: &[ClientId]) -> Result<(), WireError> {
+    let mut slots = Vec::with_capacity(ids.len());
+    id_slots(bytes, |at| slots.push(at))?;
+    if slots.len() != ids.len() {
+        return Err(WireError::Length {
+            declared: ids.len() as u64,
+            actual: slots.len() as u64,
+        });
+    }
+    for (at, id) in slots.into_iter().zip(ids) {
+        bytes[at..at + ID_BYTES].copy_from_slice(id);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -364,14 +397,19 @@ impl Cold {
         if bytes.is_empty() {
             return;
         }
+        let ids = lift_ids(bytes);
         match dictionary::compress(bytes, SEGMENT_DICTIONARY, Level::MIN) {
             Ok(frame) if frame.len() < bytes.len() - bytes.len() / 8 => {
                 *last = Segment::Sealed {
                     frame: frame.into_boxed_slice(),
                     plain: bytes.len(),
+                    ids: ids.into_boxed_slice(),
                 };
             }
-            _ => bytes.shrink_to_fit(),
+            _ => {
+                place_ids(bytes, &ids).expect("a lifted segment takes its ids back");
+                bytes.shrink_to_fit();
+            }
         }
     }
 
@@ -384,7 +422,11 @@ impl Cold {
         } = self.gates[gate];
         let bytes = match &self.segments[segment as usize] {
             Segment::Open(bytes) => bytes.as_slice(),
-            Segment::Sealed { frame, plain: len } => {
+            Segment::Sealed {
+                frame,
+                plain: len,
+                ids,
+            } => {
                 if plain.segment != Some(segment) {
                     plain.bytes =
                         dictionary::decompress(frame, SEGMENT_DICTIONARY, Some(*len as u64))
@@ -393,6 +435,9 @@ impl Cold {
                                     "a sealed segment decompresses as it was compressed: {error}"
                                 )
                             });
+                    place_ids(&mut plain.bytes, ids).unwrap_or_else(|error| {
+                        panic!("a sealed segment's ids fill its id slots: {error}")
+                    });
                     plain.segment = Some(segment);
                 }
                 plain.bytes.as_slice()
@@ -403,6 +448,13 @@ impl Cold {
 
     fn inline(&self, gate: usize, entry: u64) -> Option<bool> {
         (entry < 64).then(|| self.gates[gate].inline >> entry & 1 == 1)
+    }
+
+    fn sealed_ids(&self) -> impl Iterator<Item = &ClientId> {
+        self.segments.iter().flat_map(|segment| match segment {
+            Segment::Sealed { ids, .. } => ids.iter(),
+            Segment::Open(_) => [].iter(),
+        })
     }
 }
 

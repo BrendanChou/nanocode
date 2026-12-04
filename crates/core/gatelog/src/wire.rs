@@ -874,6 +874,30 @@ pub fn decode_entries(body: &[u8]) -> Result<Vec<Entry>, WireError> {
     Ok(entries)
 }
 
+pub(crate) fn id_slots(body: &[u8], mut each: impl FnMut(usize)) -> Result<(), WireError> {
+    let mut reader = Reader::new(body);
+    while reader.rest() > 0 {
+        let kind = reader.u8()?;
+        let len = reader.var()?;
+        let start = reader.at;
+        let payload = reader.take(len)?;
+        match kind {
+            INPUT if payload.len() > ID_BYTES => each(start + 1),
+            INPUT => return Err(WireError::Truncated),
+            SEEN => {
+                let mut ids = Reader::new(payload);
+                for _ in 0..ids.var()? {
+                    ids.var()?;
+                    ids.take(ID_BYTES as u64)?;
+                    each(start + ids.at - ID_BYTES);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub fn decode(session_key: u64, bytes: &[u8]) -> Result<Decoded, WireError> {
     let mut reader = Reader::new(bytes);
     let version = reader.u8()?;

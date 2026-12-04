@@ -1,4 +1,4 @@
-
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -7,16 +7,15 @@ use crate::content::{At, ContentIndex};
 use crate::dictionary::{self, Level};
 use crate::store::{ChunkKey, Head};
 use crate::wire::{
-    ClientId, HASH_BYTES, Hash, Header, ID_BYTES, Kind, Outcome, WireError, kept_gates_each,
-    put_kept_gate, put_kept_header,
+    ClientId, Entry, HASH_BYTES, Hash, Header, ID_BYTES, Kind, Outcome, VARINT_MAX, WireError,
+    kept_gates_each, put_kept_gate, put_kept_header, put_var,
 };
 
-const STATE_VERSION: u8 = 1;
-const COLD_VERSION: u8 = 1;
+const STATE_VERSION: u8 = 2;
+const COLD_VERSION: u8 = 2;
 const INDEX_VERSION: u8 = 1;
-const COLD_HEAD: usize = 24;
+const COLD_HEAD: usize = 32;
 const SEGMENT_RECORD: usize = 24;
-const GATE_RECORD: usize = 24;
 const INDEX_HEAD: usize = 24;
 const WHOLE_RECORD: usize = HASH_BYTES + 16;
 const KEY_RECORD: usize = HASH_BYTES + 16;
@@ -86,6 +85,26 @@ impl<'a> Fixed<'a> {
         self.array().map(u64::from_le_bytes)
     }
 
+    fn var(&mut self) -> Result<u64, WireError> {
+        let mut value = 0_u64;
+        for index in 0..VARINT_MAX {
+            let byte = self.u8()?;
+            value |= u64::from(byte & 0x7f) << (index * 7);
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+        }
+        Err(WireError::Tag {
+            what: "live varint",
+            byte: 0x80,
+        })
+    }
+
+    fn signed(&mut self) -> Result<i64, WireError> {
+        let zigzag = self.var()?;
+        Ok((zigzag >> 1) as i64 ^ -((zigzag & 1) as i64))
+    }
+
     fn count(&mut self, each: usize) -> Result<usize, WireError> {
         let count = self.u32()? as usize;
         if count.saturating_mul(each) > self.rest() {
@@ -151,21 +170,30 @@ fn put_names(out: &mut Vec<u8>, names: &[String]) {
     }
 }
 
+fn put_delta(out: &mut Vec<u8>, value: i64) {
+    put_var(out, ((value << 1) ^ (value >> 63)) as u64);
+}
+
 fn put_runs(out: &mut Vec<u8>, runs: &[(usize, u64)], below: usize) {
     let kept: Vec<_> = runs.iter().filter(|(at, _)| *at < below).collect();
     put_u32(out, kept.len());
+    let (mut last_at, mut last_value) = (0_usize, 0_u64);
     for (at, value) in kept {
-        put_u32(out, *at);
-        put_u64(out, *value);
+        put_var(out, (*at - last_at) as u64);
+        put_delta(out, value.wrapping_sub(last_value) as i64);
+        (last_at, last_value) = (*at, *value);
     }
 }
 
 fn read_runs(fixed: &mut Fixed<'_>, below: usize) -> Result<Vec<(usize, u64)>, WireError> {
-    let count = fixed.count(12)?;
+    let count = fixed.count(2)?;
     let mut runs: Vec<(usize, u64)> = Vec::with_capacity(count);
+    let (mut last_at, mut last_value) = (0_usize, 0_u64);
     for _ in 0..count {
-        let at = fixed.u32()? as usize;
-        let value = fixed.u64()?;
+        let step = usize::try_from(fixed.var()?).map_err(|_| WireError::Truncated)?;
+        let at = last_at.checked_add(step).ok_or(WireError::Truncated)?;
+        let value = last_value.wrapping_add(fixed.signed()? as u64);
+        (last_at, last_value) = (at, value);
         let first = runs.is_empty();
         if (first && at != 0)
             || (!first && runs.last().is_some_and(|(last, _)| *last >= at))
@@ -317,15 +345,45 @@ impl LiveContext {
         assert!(rest.is_empty(), "a kept live context writes every entry");
         put_u64(&mut state, kept.len() as u64);
         state.extend_from_slice(&kept);
-        Some(LiveSections {
+        let (cold, mut held) = self.cold.section();
+        for live in &self.entries {
+            match &live.entry {
+                Entry::Input { id, .. } => {
+                    held.insert(*id);
+                }
+                Entry::Seen(ids) => held.extend(ids.iter().map(|(_, id)| *id)),
+                _ => {}
+            }
+        }
+        let sections = LiveSections {
             state,
-            cold: self.cold.section(),
-            index: self.index_section(),
-        })
+            cold,
+            index: self.index_section(&held),
+        };
+        if crate::sim::sections_verified() {
+            self.restores_seen(&sections);
+        }
+        Some(sections)
     }
 
-    fn index_section(&self) -> Vec<u8> {
-        let mut seen: Vec<ClientId> = self.seen.iter().copied().collect();
+    fn restores_seen(&self, sections: &LiveSections) {
+        if let Ok(restored) =
+            Self::from_sections(self.head, &sections.state, &sections.cold, &sections.index)
+        {
+            assert!(
+                restored.seen == self.seen,
+                "gates_snapshot_lifted_ids_unseen: a sectioned snapshot restores other seen client ids than it wrote"
+            );
+        }
+    }
+
+    fn index_section(&self, held: &HashSet<ClientId>) -> Vec<u8> {
+        let mut seen: Vec<ClientId> = self
+            .seen
+            .iter()
+            .filter(|id| !held.contains(*id))
+            .copied()
+            .collect();
         seen.sort_unstable_by_key(|id| u128::from_be_bytes(*id));
         let whole = self.index.whole_sorted();
         let chunks = self.index.chunks_sorted();
@@ -514,7 +572,10 @@ impl LiveContext {
             });
         }
         let unsorted = |what: &'static str| WireError::Tag { what, byte: 0 };
-        let mut ids = HashSet::with_capacity(seen + 64);
+        let mut ids: HashSet<ClientId> = HashSet::with_capacity(seen + 64);
+        if !crate::sim::mutated(crate::sim::Mutation::SnapshotLiftedIdsUnseen) {
+            ids.extend(self.cold.sealed_ids());
+        }
         let mut last: Option<ClientId> = None;
         for _ in 0..seen {
             let id = fixed.array::<ID_BYTES>()?;
@@ -567,30 +628,95 @@ impl LiveContext {
     }
 }
 
-fn kept_segment(segment: &Segment) -> (std::borrow::Cow<'_, [u8]>, usize) {
+fn gate_table(gates: &[ColdGate]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(gates.len() * 8);
+    let mut previous: Option<&ColdGate> = None;
+    for gate in gates {
+        let (first, segment, expected) = match previous {
+            None => (0, 0, 0),
+            Some(before) if before.segment == gate.segment => {
+                (before.first, before.segment, before.end)
+            }
+            Some(before) => (before.first, before.segment, 0),
+        };
+        put_delta(&mut out, i64::from(gate.first) - i64::from(first));
+        put_delta(&mut out, i64::from(gate.segment) - i64::from(segment));
+        put_delta(&mut out, i64::from(gate.start) - i64::from(expected));
+        put_delta(&mut out, i64::from(gate.end) - i64::from(gate.start));
+        put_var(&mut out, gate.inline);
+        previous = Some(gate);
+    }
+    out
+}
+
+fn read_gates(fixed: &mut Fixed<'_>, gates: usize) -> Result<Vec<ColdGate>, WireError> {
+    let word = |base: u32, delta: i64| {
+        u32::try_from(i64::from(base) + delta).map_err(|_| WireError::Tag {
+            what: "live cold gate word",
+            byte: 0,
+        })
+    };
+    let mut out: Vec<ColdGate> = Vec::with_capacity(gates.min(fixed.rest()));
+    for _ in 0..gates {
+        let first = word(out.last().map_or(0, |before| before.first), fixed.signed()?)?;
+        let segment = word(
+            out.last().map_or(0, |before| before.segment),
+            fixed.signed()?,
+        )?;
+        let expected = match out.last() {
+            Some(before) if before.segment == segment => before.end,
+            _ => 0,
+        };
+        let start = word(expected, fixed.signed()?)?;
+        let end = word(start, fixed.signed()?)?;
+        let inline = fixed.var()?;
+        out.push(ColdGate {
+            first,
+            segment,
+            start,
+            end,
+            inline,
+        });
+    }
+    fixed.end()?;
+    Ok(out)
+}
+
+type KeptSegment<'a> = (Cow<'a, [u8]>, usize, Cow<'a, [ClientId]>);
+
+fn kept_segment(segment: &Segment) -> KeptSegment<'_> {
     match segment {
-        Segment::Sealed { frame, plain } => (std::borrow::Cow::Borrowed(&frame[..]), *plain),
-        Segment::Open(bytes) if bytes.is_empty() => (std::borrow::Cow::Borrowed(&bytes[..]), 0),
+        Segment::Sealed { frame, plain, ids } => {
+            (Cow::Borrowed(&frame[..]), *plain, Cow::Borrowed(&ids[..]))
+        }
+        Segment::Open(bytes) if bytes.is_empty() => {
+            (Cow::Borrowed(&bytes[..]), 0, Cow::Borrowed(&[]))
+        }
         Segment::Open(bytes) => {
-            match dictionary::compress(bytes, super::SEGMENT_DICTIONARY, Level::MIN) {
+            let mut lifted = bytes.clone();
+            let ids = super::lift_ids(&mut lifted);
+            match dictionary::compress(&lifted, super::SEGMENT_DICTIONARY, Level::MIN) {
                 Ok(frame) if frame.len() < bytes.len() - bytes.len() / 8 => {
-                    (std::borrow::Cow::Owned(frame), bytes.len())
+                    (Cow::Owned(frame), bytes.len(), Cow::Owned(ids))
                 }
-                _ => (std::borrow::Cow::Borrowed(&bytes[..]), 0),
+                _ => (Cow::Borrowed(&bytes[..]), 0, Cow::Borrowed(&[])),
             }
         }
     }
 }
 
 impl Cold {
-    fn section(&self) -> Vec<u8> {
+    fn section(&self) -> (Vec<u8>, HashSet<ClientId>) {
         let kept: Vec<_> = self.segments.iter().map(kept_segment).collect();
-        let frames: usize = kept.iter().map(|(frame, _)| frame.len()).sum();
+        let frames: usize = kept.iter().map(|(frame, _, _)| frame.len()).sum();
+        let lifted: usize = kept.iter().map(|(_, _, ids)| ids.len()).sum();
+        let table = gate_table(&self.gates);
         let mut out = Vec::with_capacity(
             COLD_HEAD
                 + self.segments.len() * SEGMENT_RECORD
-                + self.gates.len() * GATE_RECORD
-                + frames,
+                + table.len()
+                + frames
+                + lifted * ID_BYTES,
         );
         out.extend_from_slice(&[COLD_VERSION, 0, 0, 0]);
         out.extend_from_slice(
@@ -601,52 +727,52 @@ impl Cold {
         put_u32(&mut out, self.segments.len());
         put_u32(&mut out, self.gates.len());
         put_u64(&mut out, frames as u64);
+        put_u64(&mut out, table.len() as u64);
         let mut at = 0_u64;
-        for (frame, plain) in &kept {
+        for (frame, plain, ids) in &kept {
             let (len, plain) = (frame.len(), *plain);
             put_u64(&mut out, at);
             put_u32(&mut out, len);
             put_u32(&mut out, plain);
-            put_u64(&mut out, 0);
+            put_u32(&mut out, ids.len());
+            put_u32(&mut out, 0);
             at += len as u64;
         }
-        for gate in &self.gates {
-            out.extend_from_slice(&gate.first.to_le_bytes());
-            out.extend_from_slice(&gate.segment.to_le_bytes());
-            out.extend_from_slice(&gate.start.to_le_bytes());
-            out.extend_from_slice(&gate.end.to_le_bytes());
-            put_u64(&mut out, gate.inline);
-        }
-        for (frame, _) in &kept {
+        out.extend_from_slice(&table);
+        for (frame, _, _) in &kept {
             out.extend_from_slice(frame);
         }
-        if crate::sim::sections_verified() {
-            Self::refuses_stale(&out, self.gates.len(), self.entries, self.bytes);
+        let mut held = HashSet::with_capacity(lifted);
+        for (_, _, ids) in &kept {
+            for id in ids.iter() {
+                out.extend_from_slice(id);
+                held.insert(*id);
+            }
         }
-        out
+        if crate::sim::sections_verified() {
+            self.refuses_stale(&out, table.len());
+        }
+        (out, held)
     }
 
-    fn refuses_stale(section: &[u8], gates: usize, entries: usize, bytes: usize) {
-        let mut stale = section.to_vec();
-        let segments = u32::from_le_bytes(stale[8..12].try_into().expect("four bytes")) as usize;
-        let base = COLD_HEAD + segments * SEGMENT_RECORD;
-        let word = |bytes: &[u8], at: usize| {
-            u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"))
-        };
-        let Some(gate) = (0..gates.saturating_sub(1)).find(|&gate| {
-            let row = base + gate * GATE_RECORD;
-            let next = row + GATE_RECORD;
-            word(&stale, row + 4) == word(&stale, next + 4)
-                && word(&stale, next + 12) > word(&stale, next + 8)
-        }) else {
+    fn refuses_stale(&self, section: &[u8], table: usize) {
+        let Some(gate) = self
+            .gates
+            .windows(2)
+            .position(|pair| pair[0].segment == pair[1].segment && pair[1].end > pair[1].start)
+        else {
             return;
         };
-        let row = base + gate * GATE_RECORD;
-        let next = row + GATE_RECORD;
-        let end = stale[next + 12..next + 16].to_vec();
-        stale[row + 12..row + 16].copy_from_slice(&end);
+        let mut gates = self.gates.clone();
+        gates[gate].end = gates[gate + 1].end;
+        let stale_table = gate_table(&gates);
+        let base = COLD_HEAD + self.segments.len() * SEGMENT_RECORD;
+        let mut stale = section[..base].to_vec();
+        stale[24..32].copy_from_slice(&(stale_table.len() as u64).to_le_bytes());
+        stale.extend_from_slice(&stale_table);
+        stale.extend_from_slice(&section[base + table..]);
         assert!(
-            Self::from_section(&stale, gates, entries, bytes).is_err(),
+            Self::from_section(&stale, gates.len(), self.entries, self.bytes).is_err(),
             "gates_snapshot_cold_unchecked: a sectioned snapshot's cold gate that runs over the next gate's bytes restores"
         );
     }
@@ -672,11 +798,12 @@ impl Cold {
         let segments = fixed.u32()? as usize;
         let records = fixed.u32()? as usize;
         let frames = usize::try_from(fixed.u64()?).map_err(|_| WireError::Truncated)?;
+        let gate_bytes = usize::try_from(fixed.u64()?).map_err(|_| WireError::Truncated)?;
         let wanted = segments
             .saturating_mul(SEGMENT_RECORD)
-            .saturating_add(records.saturating_mul(GATE_RECORD))
+            .saturating_add(gate_bytes)
             .saturating_add(frames);
-        if records != gates || wanted != fixed.rest() {
+        if records != gates || wanted > fixed.rest() {
             return Err(WireError::Length {
                 declared: wanted as u64,
                 actual: fixed.rest() as u64,
@@ -686,39 +813,39 @@ impl Cold {
         let stale = |what: &'static str| WireError::Tag { what, byte: 0 };
         let mut table = Vec::with_capacity(segments);
         let mut next = 0_usize;
+        let mut lifted = 0_usize;
         for _ in 0..segments {
             let at = usize::try_from(fixed.u64()?).map_err(|_| WireError::Truncated)?;
             let len = fixed.u32()? as usize;
             let plain = fixed.u32()? as usize;
-            let _reserved = fixed.u64()?;
-            if at != next || at.saturating_add(len) > frames {
+            let ids = fixed.u32()? as usize;
+            let _reserved = fixed.u32()?;
+            if at != next || at.saturating_add(len) > frames || (plain == 0 && ids != 0) {
                 return Err(stale("live cold segments in order"));
             }
             next = at + len;
-            table.push((at, len, plain));
+            table.push((at, len, plain, lifted, ids));
+            lifted = lifted.saturating_add(ids);
         }
         if next != frames {
             return Err(stale("live cold segments filling their frames"));
         }
-        let mut cold_gates = Vec::with_capacity(gates);
-        for _ in 0..gates {
-            let first = fixed.u32()?;
-            let segment = fixed.u32()?;
-            let start = fixed.u32()?;
-            let end = fixed.u32()?;
-            let inline = fixed.u64()?;
-            cold_gates.push(ColdGate {
-                first,
-                segment,
-                start,
-                end,
-                inline,
+        let rest = gate_bytes
+            .saturating_add(frames)
+            .saturating_add(lifted.saturating_mul(ID_BYTES));
+        if rest != fixed.rest() {
+            return Err(WireError::Length {
+                declared: rest as u64,
+                actual: fixed.rest() as u64,
             });
         }
+        let cold_gates = read_gates(&mut Fixed::new(fixed.take(gate_bytes)?), gates)?;
         let area = fixed.take(frames)?;
+        let held = fixed.take(lifted * ID_BYTES)?;
         fixed.end()?;
-        let plain_of =
-            |(_, len, plain): (usize, usize, usize)| if plain == 0 { len } else { plain };
+        let plain_of = |(_, len, plain, _, _): (usize, usize, usize, usize, usize)| {
+            if plain == 0 { len } else { plain }
+        };
         if checked {
             let mut previous: Option<&ColdGate> = None;
             for gate in &cold_gates {
@@ -759,7 +886,7 @@ impl Cold {
         let segments = table
             .into_iter()
             .enumerate()
-            .map(|(index, (at, len, plain))| {
+            .map(|(index, (at, len, plain, from, count))| {
                 let frame = &area[at..at + len];
                 match plain {
                     0 => {
@@ -774,6 +901,10 @@ impl Cold {
                     plain => Segment::Sealed {
                         frame: frame.into(),
                         plain,
+                        ids: held[from * ID_BYTES..(from + count) * ID_BYTES]
+                            .as_chunks::<ID_BYTES>()
+                            .0
+                            .into(),
                     },
                 }
             })
