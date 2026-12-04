@@ -177,7 +177,7 @@ struct ColdRaw {
 const BASH: &str = "-bash-";
 const TOOL_USE_ID: &str = "\"tool_use_id\":\"";
 const FOLD_COLD_BYTES: usize = 64 * 1024;
-pub(crate) struct ColdBlock {
+pub(crate) struct Columns {
     compressed: Box<[u8]>,
     ends: Box<[u32]>,
     plain_len: u32,
@@ -185,6 +185,19 @@ pub(crate) struct ColdBlock {
     output_configs: Box<[bool]>,
     results: Box<[Results]>,
     units: Box<[u32]>,
+}
+
+struct KeptBody {
+    section: Arc<[u8]>,
+    at: std::ops::Range<usize>,
+    slots: u16,
+    plain_len: u32,
+    bash: bool,
+}
+
+pub(crate) struct ColdBlock {
+    columns: OnceLock<Columns>,
+    body: Option<KeptBody>,
     indexes: Box<[u8]>,
     index_ends: Box<[u32]>,
     known: bool,
@@ -202,6 +215,57 @@ struct Derived {
 thread_local! {
     static COLD_PLAIN: std::cell::RefCell<Option<(std::sync::Weak<ColdBlock>, Vec<u8>)>> =
         const { std::cell::RefCell::new(None) };
+}
+
+impl std::ops::Deref for ColdBlock {
+    type Target = Columns;
+
+    fn deref(&self) -> &Columns {
+        self.columns.get_or_init(|| self.read_body())
+    }
+}
+
+impl ColdBlock {
+    fn kept(
+        body: KeptBody,
+        dictionary: &'static [u8],
+        shared: (Arc<sections::FoldIndex>, Box<[u32]>),
+    ) -> Self {
+        Self {
+            columns: OnceLock::new(),
+            body: Some(body),
+            indexes: Box::default(),
+            index_ends: Box::default(),
+            known: true,
+            derived: OnceLock::new(),
+            dictionary,
+            shared: Some(shared),
+        }
+    }
+
+    fn read_body(&self) -> Columns {
+        let body = self
+            .body
+            .as_ref()
+            .expect("a cold block without its columns keeps its body");
+        let mut bytes: &[u8] = &body.section[body.at.clone()];
+        let mut reader = Unpacking {
+            seq: 0,
+            reader: &mut bytes as &mut dyn PackRead,
+            buffer: Vec::new(),
+            at: 0,
+        };
+        let columns = reader
+            .cold_columns()
+            .unwrap_or_else(|error| panic!("a kept cold block body reads as it was written: {error}"));
+        assert!(
+            reader.remaining() == 0
+                && columns.ends.len() == usize::from(body.slots)
+                && columns.plain_len == body.plain_len,
+            "a kept cold block body holds the slots and length its entry gives"
+        );
+        columns
+    }
 }
 
 impl std::fmt::Debug for ColdBlock {
@@ -270,13 +334,16 @@ impl ColdBuilder {
             .expect("cold block compresses with zstd")
             .into_boxed_slice();
         let block = ColdBlock {
-            compressed,
-            ends: self.ends.as_slice().into(),
-            plain_len: u32::try_from(self.plain.len()).expect("cold block fits u32"),
-            words: self.words.as_slice().into(),
-            output_configs: self.output_configs.as_slice().into(),
-            results: std::mem::take(&mut self.results).into_boxed_slice(),
-            units: self.units.as_slice().into(),
+            columns: OnceLock::from(Columns {
+                compressed,
+                ends: self.ends.as_slice().into(),
+                plain_len: u32::try_from(self.plain.len()).expect("cold block fits u32"),
+                words: self.words.as_slice().into(),
+                output_configs: self.output_configs.as_slice().into(),
+                results: std::mem::take(&mut self.results).into_boxed_slice(),
+                units: self.units.as_slice().into(),
+            }),
+            body: None,
             indexes: self.indexes.as_slice().into(),
             index_ends: self.index_ends.as_slice().into(),
             known: std::mem::replace(&mut self.known, true),
@@ -349,12 +416,18 @@ impl ColdBlock {
     }
 
     fn body_len(&self) -> u64 {
+        if let Some(kept) = &self.body {
+            return kept.at.len() as u64;
+        }
         let entries = self.ends.len();
         let results: usize = self.results.iter().map(Results::packed_len).sum();
         (4 + 4 + 8 + self.compressed.len() + entries * (4 + 4 + 1 + 4) + results) as u64
     }
 
     fn body(&self) -> Vec<u8> {
+        if let Some(kept) = &self.body {
+            return kept.section[kept.at.clone()].to_vec();
+        }
         let entries = self.ends.len();
         let mut body = Vec::with_capacity(usize::try_from(self.body_len()).unwrap_or(0));
         body.extend_from_slice(
@@ -454,7 +527,10 @@ impl ColdBlock {
     }
 
     pub(crate) fn may_hold_bash(&self) -> bool {
-        self.derived().bash
+        match (&self.body, self.derived.get()) {
+            (Some(kept), None) => kept.bash,
+            _ => self.derived().bash,
+        }
     }
 
     pub(crate) fn len_at(&self, slot: u16) -> usize {
@@ -848,6 +924,19 @@ impl Unpacking<'_> {
     }
 
     fn cold_block(&mut self) -> Result<ColdBlock, FoldError> {
+        Ok(ColdBlock {
+            columns: OnceLock::from(self.cold_columns()?),
+            body: None,
+            indexes: Box::default(),
+            index_ends: Box::default(),
+            known: true,
+            derived: OnceLock::new(),
+            dictionary: &[],
+            shared: None,
+        })
+    }
+
+    fn cold_columns(&mut self) -> Result<Columns, FoldError> {
         let entries = self.u32("cold block slots")? as usize;
         let plain_len = self.u32("cold block length")?;
         if entries == 0 || entries > usize::from(u16::MAX) || entries as u64 > self.remaining() {
@@ -875,7 +964,7 @@ impl Unpacking<'_> {
         let results = (0..entries)
             .map(|_| self.results())
             .collect::<Result<Box<[Results]>, _>>()?;
-        Ok(ColdBlock {
+        Ok(Columns {
             compressed,
             ends,
             plain_len,
@@ -883,12 +972,6 @@ impl Unpacking<'_> {
             output_configs,
             results,
             units,
-            indexes: Box::default(),
-            index_ends: Box::default(),
-            known: true,
-            derived: OnceLock::new(),
-            dictionary: &[],
-            shared: None,
         })
     }
 

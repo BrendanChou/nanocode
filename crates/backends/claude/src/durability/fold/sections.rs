@@ -1,9 +1,9 @@
 
 use std::sync::{Arc, OnceLock};
 
-use nanocode_durability_core::{FoldError, PackRead};
+use nanocode_durability_core::FoldError;
 
-use super::{ColdRaw, Kept, UNPACK_BUFFER, Unpacking};
+use super::{ColdBlock, ColdRaw, Kept, KeptBody};
 use crate::durability::v7;
 
 pub(super) const KIND: u8 = v7::FOLD_COLD_KIND;
@@ -129,6 +129,7 @@ struct Entry {
     frame_len: usize,
     plain_len: u32,
     slots: u16,
+    bash: bool,
 }
 
 pub(super) fn restore(seq: u64, section: &Arc<[u8]>, count: usize) -> Result<Vec<Kept>, FoldError> {
@@ -201,6 +202,7 @@ pub(super) fn restore(seq: u64, section: &Arc<[u8]>, count: usize) -> Result<Vec
             frame_len,
             plain_len,
             slots,
+            bash: flags & BASH != 0,
         });
     }
     if frames_checked && next != frames_len {
@@ -279,27 +281,24 @@ pub(super) fn restore(seq: u64, section: &Arc<[u8]>, count: usize) -> Result<Vec
         records: lens.into_boxed_slice(),
         decoded: OnceLock::new(),
     });
-    let frames = &bytes[frames_at..];
-    let mut blocks = Vec::with_capacity(table.len());
-    for (entry, named) in table.iter().zip(names) {
-        let mut body: &[u8] = &frames[entry.frame_at..entry.frame_at + entry.frame_len];
-        let mut reader = Unpacking {
-            seq,
-            reader: &mut body as &mut dyn PackRead,
-            buffer: Vec::with_capacity(UNPACK_BUFFER.min(entry.frame_len)),
-            at: 0,
-        };
-        let mut cold = reader.cold_block()?;
-        if reader.remaining() != 0
-            || cold.ends.len() != usize::from(entry.slots)
-            || cold.plain_len != entry.plain_len
-        {
-            return Err(malformed(seq, "block body holding its entry's slots"));
-        }
-        cold.dictionary = dictionary;
-        cold.shared = Some((Arc::clone(&index), named.into_boxed_slice()));
-        blocks.push(Arc::new(cold));
-    }
+    let blocks: Vec<Arc<ColdBlock>> = table
+        .iter()
+        .zip(names)
+        .map(|(entry, named)| {
+            let start = frames_at + entry.frame_at;
+            Arc::new(ColdBlock::kept(
+                KeptBody {
+                    section: Arc::clone(section),
+                    at: start..start + entry.frame_len,
+                    slots: entry.slots,
+                    plain_len: entry.plain_len,
+                    bash: entry.bash,
+                },
+                dictionary,
+                (Arc::clone(&index), named.into_boxed_slice()),
+            ))
+        })
+        .collect();
     for (message, block, slot) in places {
         kept[message as usize] = Kept::Cold(ColdRaw {
             block: Arc::clone(&blocks[block]),
