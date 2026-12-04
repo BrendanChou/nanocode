@@ -98,6 +98,7 @@ fn frozen(directory: &Path, stem: &str, suffix: &str) -> Result<Vec<u8>, String>
 }
 
 pub(super) fn check(root: &Path, stats: &mut FormatsStats) -> Result<(), String> {
+    code_calls::same_build()?;
     let directory = directory(root);
     let mut listed = BTreeSet::new();
     for family in &FAMILIES {

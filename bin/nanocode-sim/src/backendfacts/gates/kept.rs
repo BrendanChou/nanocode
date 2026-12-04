@@ -18,6 +18,15 @@ mod sectioned;
 
 const TEXT: &str = "\"text\":\"";
 
+fn system_messages(body: &str) -> (usize, usize) {
+    let body: Value = serde_json::from_str(body).unwrap_or_default();
+    body["messages"].as_array().map_or((0, 0), |messages| {
+        let system = |message: &&Value| message["role"] == "system";
+        let trailing = messages.iter().rev().take_while(system).count();
+        (messages.iter().filter(system).count() - trailing, trailing)
+    })
+}
+
 struct Read {
     request: Option<Vec<u8>>,
     history: Option<Value>,
@@ -356,6 +365,25 @@ fn paid(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
             folded.len(),
             &kept[at.saturating_sub(120)..(at + 120).min(kept.len())],
             &plain[at.saturating_sub(120)..(at + 120).min(plain.len())]
+        ));
+    }
+    let (opened, carried) = first.bodies.read(|bodies| {
+        (
+            bodies.first().map(|body| system_messages(body).1),
+            bodies.last().map(|body| {
+                let (held, trailing) = system_messages(body);
+                held + trailing
+            }),
+        )
+    });
+    if let (Some(opened), Some(carried), Some((held, trailing))) = (
+        opened,
+        carried,
+        resumed.first().map(|body| system_messages(body)),
+    ) && (held > carried || trailing > opened)
+    {
+        return Err(format!(
+            "claude_gates_snapshot_system: the first request after resuming from the fold snapshot ({shape}) holds {held} system messages before its prompt and {trailing} after it, where the session carried {carried} and its first turn's prompt had {opened} after it"
         ));
     }
     let stripped = replaced(seed, clock, &kept, Vec::new())?;

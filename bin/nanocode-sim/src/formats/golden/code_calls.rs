@@ -49,6 +49,8 @@ const CELL_CALLS: u64 = 3;
 const BUDGET_BYTES: u64 = 64 << 20;
 const TEMP: &str = "$TMPDIR";
 const FAILED_TOOL: &str = "<tool_use_error>";
+const TOOL_ADDITION: &str = "\"type\":\"tool_addition\"";
+const TOOL_REMOVAL: &str = "\"type\":\"tool_removal\"";
 
 /// A Claude mock that answers each turn with one Code Mode cell, which calls a host tool
 /// `CELL_CALLS` times, and then a closing text: every turn leaves a code call round.
@@ -330,20 +332,13 @@ async fn seen(bytes: &[u8]) -> Result<String, String> {
         format!("decisions {}", decisions.join(" ")),
     ];
     lines.extend(code_rounds(&log).await?);
-    let wire = Wire::new();
-    let store = nanocode::session_store(log.store()).map_err(|error| error.to_string())?;
-    let runtime = runtime(&wire, &log, store).await?;
-    let agent = memory::reopen(&runtime, None, memory::Reopen::Open).await?;
-    cell_turn(&agent, &wire, TURNS).await?;
-    memory::close(Some(agent)).await;
-    drop(runtime.shutdown().await);
+    let bodies = resumed(&log).await?;
     drop(log);
-    let bodies = wire.bodies();
     let first = bodies.first().ok_or("the reopened agent sent no request")?;
     let temp = std::env::temp_dir().display().to_string();
     let body: Value =
         serde_json::from_str(&first.replace(&temp, TEMP)).map_err(|error| error.to_string())?;
-    let messages = crate::claudefacts::normalized(body["messages"].clone());
+    let messages = crate::claudefacts::normalized(unchurned(&body));
     let listed = messages.as_array().ok_or("the request has no messages")?;
     lines.push(format!("requests {}", bodies.len()));
     for (at, message) in listed.iter().enumerate() {
@@ -359,6 +354,68 @@ async fn seen(bytes: &[u8]) -> Result<String, String> {
         digest(&serde_json::to_string(&messages).map_err(|error| error.to_string())?)
     ));
     Ok(lines.join("\n") + "\n")
+}
+
+async fn resumed(log: &Arc<OneLog>) -> Result<Vec<String>, String> {
+    let wire = Wire::new();
+    let store = nanocode::session_store(log.store()).map_err(|error| error.to_string())?;
+    let runtime = runtime(&wire, log, store).await?;
+    let agent = memory::reopen(&runtime, None, memory::Reopen::Open).await?;
+    cell_turn(&agent, &wire, TURNS).await?;
+    memory::close(Some(agent)).await;
+    drop(runtime.shutdown().await);
+    Ok(wire.bodies())
+}
+
+pub(super) fn same_build() -> Result<(), String> {
+    run("golden claude_code_calls same build", async {
+        let host = Arc::new(imaged(&written(false, None).await?)?);
+        let log = opened(host).await?;
+        let bodies = resumed(&log).await?;
+        drop(log);
+        match bodies
+            .iter()
+            .position(|body| body.contains(TOOL_ADDITION) || body.contains(TOOL_REMOVAL))
+        {
+            Some(at) => Err(format!(
+                "formats: a session this build wrote announces a tool change in request {at} after it reopens, though the build offers every tool it kept"
+            )),
+            None => Ok(()),
+        }
+    })
+}
+
+fn unchurned(body: &Value) -> Value {
+    let sent = body["tools"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let churned = |block: &Value| {
+        let definition = &block["tool"]["definition"];
+        block["type"] == "tool_addition"
+            && !sent.iter().any(|tool| {
+                tool["name"] == definition["name"]
+                    && tool["description"] == definition["description"]
+                    && tool["input_schema"] == definition["input_schema"]
+            })
+    };
+    let messages = body["messages"].as_array().cloned().unwrap_or_default();
+    Value::Array(
+        messages
+            .into_iter()
+            .filter_map(|mut message| {
+                if message["role"] != "system" {
+                    return Some(message);
+                }
+                let Some(content) = message["content"].as_array_mut() else {
+                    return Some(message);
+                };
+                let before = content.len();
+                content.retain(|block| !churned(block));
+                (content.len() == before || !content.is_empty()).then_some(message)
+            })
+            .collect(),
+    )
 }
 
 fn read(_version: &str, bytes: &[u8]) -> Result<String, String> {
