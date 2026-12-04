@@ -842,6 +842,26 @@ impl Endpoint {
     }
 }
 
+#[non_exhaustive]
+pub enum StreamEvent<'a> {
+    AttemptStarted {
+        attempt: u32,
+    },
+    ResponseHeaders {
+        attempt: u32,
+        send_ns: u64,
+    },
+    Part(&'a Part),
+    Retrying {
+        attempt: u32,
+        next_attempt: u32,
+        max_attempts: u64,
+        delay: Duration,
+        error: &'a ClientError,
+        error_class: &'static str,
+    },
+}
+
 #[derive(Clone)]
 pub struct Client {
     endpoint: Endpoint,
@@ -940,10 +960,7 @@ impl Client {
                 body: body.clone(),
             })
             .await
-            .map_err(|error| match error.is_interrupted() {
-                true => Attempt::Fatal(ClientError::Interrupted(error.detail().to_owned())),
-                false => Attempt::Retry(ClientError::Transport(error.detail().to_owned())),
-            })?;
+            .map_err(|error| Attempt::transport(&error, true))?;
         let status = response.status;
         if status.is_success() {
             return Ok(response);
@@ -980,12 +997,12 @@ impl Client {
             hint,
         };
         Err(match retry {
-            true => Attempt::Retry(error),
+            true => Attempt::Retry(error, status_class(status.as_u16())),
             false => Attempt::Fatal(error),
         })
     }
 
-    fn service_disabled_backoff(&self) -> &'static [Duration] {
+    const fn service_disabled_backoff(&self) -> &'static [Duration] {
         match self.endpoint.route {
             Route::Antigravity { .. } | Route::GoogleAiPlan => &[],
             _ => self.retry.service_disabled,
@@ -1011,10 +1028,10 @@ impl Client {
                     }
                     _ => return Err(error),
                 },
-                Err(Attempt::Retry(error)) if attempt >= self.retry.max_retries => {
+                Err(Attempt::Retry(error, _)) if attempt >= self.retry.max_retries => {
                     return Err(error);
                 }
-                Err(Attempt::Retry(_)) => {
+                Err(Attempt::Retry(..)) => {
                     nanocode_platform::sleep(delay).await;
                     delay = delay.saturating_mul(self.retry.multiplier);
                     attempt += 1;
@@ -1139,7 +1156,13 @@ impl Client {
         on_part: &mut (dyn FnMut(&Part) + Send),
     ) -> Result<Reply, ClientError> {
         let body = RequestBody::from(self.request_body(model, body)?.into_owned());
-        self.stream_request(model, &body, on_part).await
+        self.stream_request(model, &body, &mut |event| {
+            if let StreamEvent::Part(part) = event {
+                on_part(part);
+            }
+        })
+        .await
+        .map(|(reply, _)| reply)
     }
 
     pub async fn stream_contents(
@@ -1150,7 +1173,24 @@ impl Client {
         on_part: &mut (dyn FnMut(&Part) + Send),
     ) -> Result<Reply, ClientError> {
         let body = self.contents_body(model, body, facts)?;
-        self.stream_request(model, &body, on_part).await
+        self.stream_request(model, &body, &mut |event| {
+            if let StreamEvent::Part(part) = event {
+                on_part(part);
+            }
+        })
+        .await
+        .map(|(reply, _)| reply)
+    }
+
+    pub async fn stream_contents_events(
+        &self,
+        model: &str,
+        body: ContentsBody,
+        facts: &BodyFacts,
+        on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
+    ) -> Result<(Reply, u32), ClientError> {
+        let body = self.contents_body(model, body, facts)?;
+        self.stream_request(model, &body, on_event).await
     }
 
     fn contents_body(
@@ -1235,31 +1275,60 @@ impl Client {
         &self,
         model: &str,
         body: &RequestBody,
-        on_part: &mut (dyn FnMut(&Part) + Send),
-    ) -> Result<Reply, ClientError> {
+        on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
+    ) -> Result<(Reply, u32), ClientError> {
         let path = self
             .endpoint
             .model_path(model, "streamGenerateContent?alt=sse");
         let mut delay = self.retry.initial;
-        let mut attempt = 0;
+        let mut retries = 0u32;
+        let mut attempt = 1u32;
         let mut disabled = self.service_disabled_backoff().iter();
         loop {
-            match self.stream_once(&path, body, model, on_part).await {
-                Ok(reply) => return Ok(reply),
-                Err((false, error)) if error.failure() == Failure::ServiceDisabled => {
-                    match disabled.next() {
-                        Some(wait) => nanocode_platform::sleep(*wait).await,
-                        None => return Err(error),
+            on_event(StreamEvent::AttemptStarted { attempt });
+            match self
+                .stream_once(&path, body, model, attempt, on_event)
+                .await
+            {
+                Ok(reply) => return Ok((reply, attempt)),
+                Err(Attempt::Fatal(error)) if error.failure() == Failure::ServiceDisabled => {
+                    let Some(wait) = disabled.next() else {
+                        return Err(error);
+                    };
+                    let remaining = u64::try_from(disabled.len()).unwrap_or(0);
+                    let next_attempt = attempt.saturating_add(1);
+                    on_event(StreamEvent::Retrying {
+                        attempt,
+                        next_attempt,
+                        max_attempts: u64::from(attempt)
+                            .saturating_add(remaining)
+                            .saturating_add(1),
+                        delay: *wait,
+                        error: &error,
+                        error_class: "http",
+                    });
+                    nanocode_platform::sleep(*wait).await;
+                    attempt = next_attempt;
+                }
+                Err(Attempt::Fatal(error)) => return Err(error),
+                Err(Attempt::Retry(error, error_class)) => {
+                    if retries >= self.retry.max_retries {
+                        return Err(error);
                     }
-                }
-                Err((false, error)) | Err((true, error)) if attempt >= self.retry.max_retries => {
-                    return Err(error);
-                }
-                Err((false, error)) => return Err(error),
-                Err((true, _)) => {
+                    let remaining = u64::from(self.retry.max_retries - retries);
+                    let next_attempt = attempt.saturating_add(1);
+                    on_event(StreamEvent::Retrying {
+                        attempt,
+                        next_attempt,
+                        max_attempts: u64::from(attempt).saturating_add(remaining),
+                        delay,
+                        error: &error,
+                        error_class,
+                    });
                     nanocode_platform::sleep(delay).await;
                     delay = delay.saturating_mul(self.retry.multiplier);
-                    attempt += 1;
+                    retries += 1;
+                    attempt = next_attempt;
                 }
             }
         }
@@ -1270,18 +1339,18 @@ impl Client {
         path: &str,
         body: &RequestBody,
         model: &str,
-        on_part: &mut (dyn FnMut(&Part) + Send),
-    ) -> Result<Reply, (bool, ClientError)> {
-        let response = match self
+        attempt: u32,
+        on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
+    ) -> Result<Reply, Attempt> {
+        let started = nanocode_platform::now();
+        let response = self
             .send_once(Method::POST, path, body, Hint::Model(model))
-            .await
-        {
-            Ok(response) => response,
-            Err(Attempt::Retry(error)) => return Err((true, error)),
-            Err(Attempt::Fatal(error)) => return Err((false, error)),
-        };
+            .await?;
+        let send_ns =
+            u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
+        on_event(StreamEvent::ResponseHeaders { attempt, send_ns });
         if self.endpoint.route == Route::GoogleAiPlan {
-            return plan_events(response.body, on_part).await;
+            return plan_events(response.body, on_event).await;
         }
         let mut body = response.body;
         let mut decoder = SseDecoder::default();
@@ -1291,14 +1360,8 @@ impl Client {
         loop {
             let (events, done) = match body.next().await {
                 Some(Ok(bytes)) => (decoder.push(&bytes), false),
-                Some(Err(error)) if error.is_interrupted() => {
-                    return Err((false, ClientError::Interrupted(error.detail().to_owned())));
-                }
                 Some(Err(error)) => {
-                    return Err((
-                        !delivered,
-                        ClientError::Transport(error.detail().to_owned()),
-                    ));
+                    return Err(Attempt::transport(&error, !delivered));
                 }
                 None => (decoder.finish(), true),
             };
@@ -1313,14 +1376,16 @@ impl Client {
                     }
                     _ => serde_json::from_str::<GenerateResponse>(&event),
                 }
-                .map_err(|error| (false, ClientError::Decode(format!("{error}: {event}"))))?;
+                .map_err(|error| {
+                    Attempt::Fatal(ClientError::Decode(format!("{error}: {event}")))
+                })?;
                 let start = chunks.len();
                 absorb(&mut reply, response, &mut chunks);
                 delivered |= matches!(self.endpoint.route, Route::Antigravity { .. })
                     && reply.finish_reason.is_some();
                 for part in &chunks[start..] {
                     delivered = true;
-                    on_part(part);
+                    on_event(StreamEvent::Part(part));
                 }
             }
             if done {
@@ -1329,9 +1394,9 @@ impl Client {
         }
         reply.parts = merge_parts(chunks);
         if reply.parts.is_empty() && reply.finish_reason.is_none() {
-            return Err((
-                true,
+            return Err(Attempt::Retry(
                 ClientError::Decode("stream ended without a candidate".to_owned()),
+                "incomplete_stream",
             ));
         }
         Ok(reply)
@@ -1340,22 +1405,16 @@ impl Client {
 
 async fn plan_events(
     mut body: nanocode_http::layer::Body,
-    on_part: &mut (dyn FnMut(&Part) + Send),
-) -> Result<Reply, (bool, ClientError)> {
+    on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
+) -> Result<Reply, Attempt> {
     let mut decoder = SseDecoder::default();
     let mut stream = plan::Stream::default();
     let mut chunks = Vec::new();
     loop {
         let (events, done) = match body.next().await {
             Some(Ok(bytes)) => (decoder.push(&bytes), false),
-            Some(Err(error)) if error.is_interrupted() => {
-                return Err((false, ClientError::Interrupted(error.detail().to_owned())));
-            }
             Some(Err(error)) => {
-                return Err((
-                    chunks.is_empty(),
-                    ClientError::Transport(error.detail().to_owned()),
-                ));
+                return Err(Attempt::transport(&error, chunks.is_empty()));
             }
             None => (decoder.finish(), true),
         };
@@ -1363,8 +1422,8 @@ async fn plan_events(
             if event.trim().is_empty() || event.trim() == "[DONE]" {
                 continue;
             }
-            for part in stream.event(&event).map_err(|error| (false, error))? {
-                on_part(&part);
+            for part in stream.event(&event).map_err(Attempt::Fatal)? {
+                on_event(StreamEvent::Part(&part));
                 chunks.push(part);
             }
         }
@@ -1372,13 +1431,14 @@ async fn plan_events(
             break;
         }
     }
-    let Some((finish_reason, usage)) = stream.finish().map_err(|error| (false, error))? else {
-        return Err((
-            chunks.is_empty(),
-            ClientError::Decode(
-                "the Interactions stream ended before interaction.completed".to_owned(),
-            ),
-        ));
+    let Some((finish_reason, usage)) = stream.finish().map_err(Attempt::Fatal)? else {
+        let error = ClientError::Decode(
+            "the Interactions stream ended before interaction.completed".to_owned(),
+        );
+        return Err(match chunks.is_empty() {
+            true => Attempt::Retry(error, "incomplete_stream"),
+            false => Attempt::Fatal(error),
+        });
     };
     Ok(Reply {
         parts: merge_parts(chunks),
@@ -1395,8 +1455,31 @@ struct SubscriptionResponse {
 }
 
 enum Attempt {
-    Retry(ClientError),
+    Retry(ClientError, &'static str),
     Fatal(ClientError),
+}
+
+impl Attempt {
+    fn transport(error: &nanocode_http::layer::Error, retryable: bool) -> Self {
+        if error.is_interrupted() {
+            return Self::Fatal(ClientError::Interrupted(error.detail().to_owned()));
+        }
+        let client = ClientError::Transport(error.detail().to_owned());
+        match retryable {
+            true if error.is_timeout() => Self::Retry(client, "transport_timeout"),
+            true => Self::Retry(client, "transport"),
+            false => Self::Fatal(client),
+        }
+    }
+}
+
+const fn status_class(status: u16) -> &'static str {
+    match status {
+        408 => "http_timeout",
+        429 => "http_rate_limit",
+        500 | 502 | 503 | 504 => "http_server",
+        _ => "http",
+    }
 }
 
 fn absorb(reply: &mut Reply, response: GenerateResponse, chunks: &mut Vec<Part>) {
