@@ -3916,6 +3916,7 @@ struct State {
     facts_held: std::sync::atomic::AtomicUsize,
     wire_sent: Slot<Vec<Arc<Vec<HistoryMessage>>>>,
     wire_traits: Slot<WireTraits>,
+    wire_checks: Slot<history::WireChecks>,
     held: Slot<durable::Cursor>,
     held_lists: Slot<(history::History, history::History)>,
     round_lists: Slot<history::History>,
@@ -3927,7 +3928,7 @@ struct State {
     boundary_spare: Slot<Arc<Snapshot>>,
 
     side_view: Atom<Option<Arc<history::History>>>,
-    side_spare: Slot<Arc<history::History>>,
+    side_spares: Slot<Vec<Arc<history::History>>>,
     side_request: Atom<Option<Arc<side::SideRequest>>>,
 
     kept: Atom<Option<Arc<keep::KeptRequest>>>,
@@ -5964,12 +5965,16 @@ impl State {
         wire_messages_into(&mut sent, messages, suffix, effort_updates, &mut traits);
         self.wire_traits.put(traits);
         let (mut sent, floors) = self.cleared(sent);
+        let mut checks = self.wire_checks.take().unwrap_or_default();
+        let known = checks.known(&sent);
         let uncleared = sent
             .iter()
             .enumerate()
+            .skip(known)
             .filter(|(_, message)| message.reaches_wire_uncleared())
             .map(|(at, _)| at)
             .collect::<Vec<_>>();
+        let clean = uncleared.first().copied().unwrap_or(sent.len());
         if !uncleared.is_empty() {
             let policy = self.policy.as_deref().ok_or_else(|| {
                 NanocodeError::InvalidRequest(
@@ -5982,9 +5987,11 @@ impl State {
                 sent[at] = message;
             }
         }
-        for message in &sent {
+        for message in &sent[known..] {
             message.mark_wire_cleared();
         }
+        checks.checked(&sent[..clean]);
+        self.wire_checks.put(checks);
         Ok((sent, floors))
     }
     fn wire_scratch(&self) -> Vec<HistoryMessage> {
@@ -6638,6 +6645,26 @@ impl State {
             "the history's word summary misses a mention"
         );
         mentioned
+    }
+
+    fn output_config_in_effect<'a>(
+        &self,
+        messages: &'a [HistoryMessage],
+    ) -> Option<&'a crate::OutputConfig> {
+        let mut seen = self.words.take().unwrap_or_default();
+        let configured = seen.configured(messages);
+        self.words.put(seen);
+        let found = configured.and_then(|at| messages[at].output_config());
+        debug_assert!(
+            found.map(std::ptr::from_ref)
+                == messages
+                    .iter()
+                    .rev()
+                    .find_map(HistoryMessage::output_config)
+                    .map(std::ptr::from_ref),
+            "the word summary finds the latest output config"
+        );
+        found
     }
 
     fn server_turn_start(&self, messages: &[HistoryMessage]) -> Option<usize> {
