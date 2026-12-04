@@ -28,7 +28,7 @@ mod turn_inbox;
 pub mod turn_log;
 #[cfg(feature = "full")]
 pub use gate_children::gate_children;
-pub use gate_log::{GateLog, GateTurns, sim as gate_log_sim};
+pub use gate_log::{GateLog, GateTurns, SyncTurnFacts, TurnFacts, sim as gate_log_sim};
 pub use gate_wakes::GateWakes;
 pub use gate_holds::GateHolds;
 pub use handoff::{
