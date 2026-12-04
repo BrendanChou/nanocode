@@ -1490,7 +1490,6 @@ impl Archived {
         record.note = self.note;
         if let Some(last) = self.last {
             let body = result_body(&record, record.state, &Map::new())?;
-            record.prompt = None;
             record.last_seq = Some(last);
             record.result = Some(body);
         }
