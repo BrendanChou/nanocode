@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-const EXEC: &str = exec;
+const EXEC: &str = "exec";
 
 pub(super) fn codex_exec(number: usize, code: &str) -> String {
     let id = format!("resp_identified{number}");
