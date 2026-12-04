@@ -29,7 +29,7 @@ const SNAPSHOT_RELEASES: [(u8, Option<&str>); 5] = [
     (2, None),
     (3, None),
     (4, Some("build-6207f41")),
-    (SNAPSHOT_VERSION, None),
+    (SNAPSHOT_VERSION, Some("build-5716e5d")),
 ];
 
 pub const DEFAULT_SNAPSHOT: Option<u8> = None;
