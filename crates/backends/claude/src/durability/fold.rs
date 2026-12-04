@@ -291,6 +291,18 @@ impl ColdRaw {
         serde_json::from_str(&self.json()).expect("a cold Claude message parses")
     }
 
+    /// This message's JSON, decompressing its block only when `cache` holds another block.
+    fn json_cached(&self, cache: &mut Option<(Arc<ColdBlock>, Vec<u8>)>) -> Arc<str> {
+        if !cache
+            .as_ref()
+            .is_some_and(|(block, _)| Arc::ptr_eq(block, &self.block))
+        {
+            *cache = Some((Arc::clone(&self.block), self.block.decompress()));
+        }
+        let (_, plain) = cache.as_ref().expect("cold cache populated");
+        self.block.slice(plain, self.slot).into()
+    }
+
     fn answers(&self, hash: u64) -> bool {
         self.results.answers(hash)
     }
@@ -485,7 +497,12 @@ impl Kept {
         }
     }
 
-    fn restored(&self, pack: bool) -> Option<(RestoredMessage, Option<u32>, Option<Arc<str>>)> {
+    /// Restores this message packed when an index covers it, so resume holds history as
+    /// JSON rather than typed messages; `cache` decodes each cold block once.
+    fn restored(
+        &self,
+        cache: &mut Option<(Arc<ColdBlock>, Vec<u8>)>,
+    ) -> Option<(RestoredMessage, Option<u32>, Option<Arc<str>>)> {
         match self {
             Self::Message(boxed) => {
                 Some((RestoredMessage::Typed(boxed.0.clone()), boxed.1.words, None))
@@ -496,7 +513,7 @@ impl Kept {
                         json: Arc::clone(&raw.json),
                         index: Arc::clone(index),
                     },
-                    None if pack => {
+                    None => {
                         let parsed = raw.parsed();
                         match crate::agent::packed_index(&raw.json, &parsed) {
                             Some(index) => RestoredMessage::Packed {
@@ -506,24 +523,19 @@ impl Kept {
                             None => RestoredMessage::Typed(parsed),
                         }
                     }
-                    None => RestoredMessage::Typed(raw.parsed()),
                 };
                 Some((message, Some(raw.words), Some(Arc::clone(&raw.json))))
             }
             Self::Cold(cold) => {
-                let json: Arc<str> = cold.json().into();
+                let json = cold.json_cached(cache);
                 let parsed: Message =
                     serde_json::from_str(&json).expect("a cold Claude message parses");
-                let message = if pack {
-                    match crate::agent::packed_index(&json, &parsed) {
-                        Some(index) => RestoredMessage::Packed {
-                            json: Arc::clone(&json),
-                            index: index.into(),
-                        },
-                        None => RestoredMessage::Typed(parsed),
-                    }
-                } else {
-                    RestoredMessage::Typed(parsed)
+                let message = match crate::agent::packed_index(&json, &parsed) {
+                    Some(index) => RestoredMessage::Packed {
+                        json: Arc::clone(&json),
+                        index: index.into(),
+                    },
+                    None => RestoredMessage::Typed(parsed),
                 };
                 Some((message, Some(cold.words), Some(json)))
             }
@@ -567,15 +579,7 @@ impl Kept {
                 put_bytes(packed, index);
             }
             Self::Cold(cold) => {
-                let hit = cache
-                    .as_ref()
-                    .is_some_and(|(block, _)| Arc::ptr_eq(block, &cold.block));
-                if !hit {
-                    let plain = cold.block.decompress();
-                    *cache = Some((Arc::clone(&cold.block), plain));
-                }
-                let (_, plain) = cache.as_ref().expect("cold cache populated");
-                let json: Arc<str> = cold.block.slice(plain, cold.slot).into();
+                let json = cold.json_cached(cache);
                 let parsed: Message =
                     serde_json::from_str(&json).expect("a cold Claude message parses");
                 let index = crate::agent::packed_index(&json, &parsed);
@@ -1400,14 +1404,6 @@ impl ClaudeFold {
     }
 
     pub(crate) fn restored(&self) -> Restored {
-        self.restored_with(false)
-    }
-
-    pub(crate) fn restored_packed(&self) -> Restored {
-        self.restored_with(true)
-    }
-
-    fn restored_with(&self, pack: bool) -> Restored {
         assert!(!self.indexed, "a facts-only Claude fold keeps its messages");
         let round = match &self.phase {
             Phase::Tools { calls, .. } => calls
@@ -1418,10 +1414,11 @@ impl ClaudeFold {
         };
         let mut words = Vec::with_capacity(self.messages.len());
         let mut records = Vec::with_capacity(self.messages.len());
+        let mut cache = None;
         let messages = self
             .messages
             .iter()
-            .filter_map(|kept| kept.restored(pack))
+            .filter_map(|kept| kept.restored(&mut cache))
             .map(|(message, word, record)| {
                 words.push(word);
                 records.push(record);
