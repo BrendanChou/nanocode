@@ -101,10 +101,11 @@ pub enum BackendFactsMutation {
     WaypointSkipped,
     PendingTemplateUnread,
     WireSeedUnverified,
+    FoldIndexedMidTurn,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 44] = [
+    pub const ALL: [Self; 45] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -149,6 +150,7 @@ impl BackendFactsMutation {
         Self::WaypointSkipped,
         Self::PendingTemplateUnread,
         Self::WireSeedUnverified,
+        Self::FoldIndexedMidTurn,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -196,6 +198,7 @@ impl BackendFactsMutation {
             Self::SnapshotIndexStale => "snapshot_index_stale",
             Self::HistoryMirrorShared => "history_mirror_shared",
             Self::WireSeedUnverified => "wire_seed_unverified",
+            Self::FoldIndexedMidTurn => "fold_indexed_mid_turn",
             Self::WaypointSkipped => "waypoint_skipped",
             Self::PendingTemplateUnread => "pending_template_unread",
         }
@@ -1172,6 +1175,10 @@ fn owned_mutation(mutation: BackendFactsMutation) {
         ),
         BackendFactsMutation::WireSeedUnverified => (
             nanocode::claude::sim::Mutation::WireSeedUnverified,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::FoldIndexedMidTurn => (
+            nanocode::claude::sim::Mutation::FoldIndexedMidTurn,
             nanocode_backend_codex::sim::Mutation::None,
         ),
         _ => (

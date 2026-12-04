@@ -1146,6 +1146,7 @@ default_table='
 1 canary_backend_facts_history_mirror_stale canary:8 --scenario backend_facts --mutation history_mirror_stale
 1 canary_backend_facts_history_mirror_shared canary:8 --scenario backend_facts --mutation history_mirror_shared
 1 canary_backend_facts_wire_seed_unverified canary:8 --scenario backend_facts --mutation wire_seed_unverified
+1 canary_backend_facts_fold_indexed_mid_turn canary:64 --scenario backend_facts --mutation fold_indexed_mid_turn
 1 canary_backend_facts_snapshot_index_stale canary:20 --scenario backend_facts --mutation snapshot_index_stale
 1 canary_backend_facts_waypoint_skipped canary:20 --scenario backend_facts --mutation waypoint_skipped
 1 canary_backend_facts_pending_template_unread canary:20 --scenario backend_facts --mutation pending_template_unread

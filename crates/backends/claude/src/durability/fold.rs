@@ -1319,6 +1319,10 @@ impl ClaudeFold {
         self.wire_seed = seed;
     }
 
+    pub(crate) fn idle(&self) -> bool {
+        self.open.is_none() && matches!(self.phase, Phase::Ready)
+    }
+
     pub(crate) fn index(&mut self) {
         if self.settled.is_empty()
             && let Some(results) = self

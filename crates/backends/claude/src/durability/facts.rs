@@ -124,9 +124,7 @@ impl Owner {
         let mut folded = fold_facts::<ClaudeFold>(&*self.log)
             .await
             .map_err(store_error)?;
-        if self.index_live {
-            folded.state_mut().index();
-        }
+        self.index_idle(&mut folded);
         Ok(folded)
     }
 
@@ -157,7 +155,8 @@ impl Owner {
         let folded = self.taken().await?;
         let at = folded.seq();
         let refused = match commit_fact_with(&*self.log, folded, decide.clone()).await {
-            Ok((folded, seq)) => {
+            Ok((mut folded, seq)) => {
+                self.index_idle(&mut folded);
                 self.folded = Some(folded);
                 return Ok(seq);
             }
@@ -173,16 +172,15 @@ impl Owner {
         let mut folded = fold_facts::<ClaudeFold>(&*self.log)
             .await
             .map_err(store_error)?;
-        if self.index_live {
-            folded.state_mut().index();
-        }
+        self.index_idle(&mut folded);
         if folded.seq() == at {
             self.folded = Some(folded);
             return Err(store_error(refused));
         }
-        let (folded, seq) = commit_fact_with(&*self.log, folded, decide)
+        let (mut folded, seq) = commit_fact_with(&*self.log, folded, decide)
             .await
             .map_err(store_error)?;
+        self.index_idle(&mut folded);
         self.folded = Some(folded);
         Ok(seq)
     }
@@ -216,9 +214,7 @@ impl Owner {
         let mut folded = fold_facts::<ClaudeFold>(&*self.log)
             .await
             .map_err(store_error)?;
-        if self.index_live {
-            folded.state_mut().index();
-        }
+        self.index_idle(&mut folded);
         self.synced.clear();
         self.synced_stamp = None;
         self.folded = Some(folded);
@@ -231,10 +227,19 @@ impl Owner {
         }
         self.index_live = true;
         self.inline_outputs = !refers;
-        if let Some(folded) = self.folded.as_mut() {
-            folded.state_mut().index();
+        if let Some(mut folded) = self.folded.take() {
+            self.index_idle(&mut folded);
+            self.folded = Some(folded);
         }
         Ok(())
+    }
+
+    fn index_idle(&self, folded: &mut Folded<ClaudeFold>) {
+        let idle = folded.state().idle()
+            || crate::sim::mutated(crate::sim::Mutation::FoldIndexedMidTurn);
+        if self.index_live && idle && !folded.state().indexed() {
+            folded.state_mut().index();
+        }
     }
 }
 

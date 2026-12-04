@@ -61,12 +61,21 @@ pub struct MemoryGates {
     read_gate_bytes: AtomicU64,
     read_chunks: AtomicU64,
     read_chunk_bytes: AtomicU64,
+    unkept: bool,
 }
 
 impl MemoryGates {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[must_use]
+    pub fn without_snapshots() -> Self {
+        Self {
+            unkept: true,
+            ..Self::default()
+        }
     }
 
     pub fn fault_next(&self, fault: Fault) {
@@ -92,6 +101,7 @@ impl MemoryGates {
     pub fn copied(&self) -> Self {
         Self {
             memory: Atom::new(self.memory.read(Clone::clone)),
+            unkept: self.unkept,
             ..Self::default()
         }
     }
@@ -266,7 +276,7 @@ impl GateStore for MemoryGates {
     }
 
     fn keeps_snapshots(&self) -> bool {
-        true
+        !self.unkept
     }
 
     fn put_snapshot<'a>(
