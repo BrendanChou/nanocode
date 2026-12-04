@@ -22,8 +22,12 @@ pub const SNAPSHOT_FAMILY: &str = "gatelog_snapshot";
 
 pub const SNAPSHOT_VERSION: u8 = 4;
 
-const SNAPSHOT_RELEASES: [(u8, Option<&str>); 4] =
-    [(1, None), (2, None), (3, None), (SNAPSHOT_VERSION, None)];
+const SNAPSHOT_RELEASES: [(u8, Option<&str>); 4] = [
+    (1, None),
+    (2, None),
+    (3, None),
+    (SNAPSHOT_VERSION, Some("build-6207f41")),
+];
 
 pub const TEMPLATE_FAMILY: &str = "gatelog_template";
 
