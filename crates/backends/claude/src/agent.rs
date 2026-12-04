@@ -976,6 +976,7 @@ pub struct ClaudeBuilder {
     folded_route: Option<(String, Option<crate::Effort>)>,
     folded_wire_seed: Option<Arc<[u8]>>,
     folded_wire_body: Option<Arc<[u8]>>,
+    folded_system: Option<Arc<Value>>,
     lineage: Option<Lineage>,
     conversation_id: Option<String>,
     system_context: Option<(String, Option<String>)>,
@@ -1092,6 +1093,7 @@ impl ClaudeBuilder {
             folded_route: None,
             folded_wire_seed: None,
             folded_wire_body: None,
+            folded_system: None,
             lineage: None,
             conversation_id: None,
             system_context: None,
@@ -4067,6 +4069,7 @@ struct State {
     environment: Option<crate::ClaudeEnvironment>,
     fixed_date: bool,
     kept_context: Option<durable::SystemContext>,
+    folded_system: Option<Arc<Value>>,
     kept_prefix: Atom<Option<Arc<crate::durability::Prefix>>>,
     sent_prefix: Atom<SentPrefix>,
     offered: std::sync::OnceLock<std::collections::BTreeMap<String, Value>>,
@@ -5456,7 +5459,7 @@ impl State {
         let Some(kept) = self.kept_context.as_ref().filter(|kept| {
             self.kept_prefix.read(Option::is_some) || self.cache_holds(kept.requested)
         }) else {
-            return current;
+            return self.folded_date(current);
         };
         let instructions = if current.key == kept.instructions {
             current.instructions.clone()
@@ -5480,6 +5483,46 @@ impl State {
             key: kept.instructions.clone(),
             fresh: current.fresh,
             fresh_key: current.fresh_key,
+        }
+    }
+    fn folded_date(&self, current: SystemText) -> SystemText {
+        let Some(sent) = self.folded_system.as_deref().filter(|_| {
+            self.kept_context.is_none()
+                && !self.fixed_date
+                && !crate::sim::mutated(crate::sim::Mutation::FoldedDateRefreshed)
+        }) else {
+            return current;
+        };
+        let texts = match sent {
+            Value::String(text) => vec![text.as_str()],
+            Value::Array(blocks) => blocks
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect(),
+            _ => Vec::new(),
+        };
+        let kept = texts
+            .iter()
+            .flat_map(|text| {
+                text.match_indices(crate::environment::DATE)
+                    .map(|(at, date)| {
+                        let rest = &text[at + date.len()..];
+                        &rest[..rest.find('\n').unwrap_or(rest.len())]
+                    })
+            })
+            .filter(|date| !date.is_empty() && *date != current.date)
+            .find(|date| {
+                let environment = crate::environment::dated(&current.environment, date);
+                self.build_system_from(&environment, current.instructions.as_deref())
+                    .is_some_and(|system| system == *sent)
+            });
+        let Some(date) = kept.map(str::to_owned) else {
+            return current;
+        };
+        SystemText {
+            environment: crate::environment::dated(&current.environment, &date),
+            date,
+            ..current
         }
     }
     fn context_notices(&self, conversation: &Conversation) -> Vec<String> {
@@ -5683,6 +5726,9 @@ impl State {
     }
     fn build_system(&self) -> Option<Value> {
         let (environment, instructions) = self.system_context();
+        self.build_system_from(environment, instructions)
+    }
+    fn build_system_from(&self, environment: &str, instructions: Option<&str>) -> Option<Value> {
         if let Some(blocks) = &self.system_blocks
             && self.system_resolver.is_none()
         {
@@ -6561,7 +6607,10 @@ impl State {
         let boundary_current = !self.boundary_stale.load(Ordering::SeqCst)
             && self.round_boundary.read(|boundary| {
                 boundary.conversation.messages.mirrors()
-                    == Some((conversation.messages.wire_stamp(), conversation.messages.len()))
+                    == Some((
+                        conversation.messages.wire_stamp(),
+                        conversation.messages.len(),
+                    ))
                     && boundary.conversation.messages.len() == conversation.messages.len()
                     && boundary.conversation.deferred.is_none()
                     && conversation.deferred.is_none()

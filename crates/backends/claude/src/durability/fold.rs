@@ -1529,6 +1529,7 @@ pub(crate) struct Restored {
     pub(crate) answer: Option<(StopReason, Option<Value>)>,
     pub(crate) wire_seed: Option<Arc<[u8]>>,
     pub(crate) wire_body: Option<Arc<[u8]>>,
+    pub(crate) system: Option<Arc<Value>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -2211,7 +2212,9 @@ impl ClaudeFold {
     }
 
     pub(crate) fn holds_cold(&self) -> bool {
-        self.messages.iter().any(|kept| matches!(kept, Kept::Cold(_)))
+        self.messages
+            .iter()
+            .any(|kept| matches!(kept, Kept::Cold(_)))
     }
 
     pub(crate) fn pack_split(
@@ -2580,6 +2583,10 @@ impl ClaudeFold {
             "every restored message has its record slot"
         );
         Restored {
+            system: self
+                .template
+                .as_ref()
+                .and_then(|template| template.request.system.clone()),
             wire_seed: self.wire_seed.clone(),
             wire_body: self.wire_body.clone(),
             messages,

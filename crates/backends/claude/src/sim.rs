@@ -63,6 +63,7 @@ pub enum Mutation {
     FactsReconcileIgnored,
     FinalAnswerAsked,
     FactsStaleFoldKept,
+    FoldedDateRefreshed,
     CompactionTasksStale,
     FactsModelUnrestored,
     ResumeUnadmitted,

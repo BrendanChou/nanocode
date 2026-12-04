@@ -20,7 +20,7 @@ use serde_json::{Value, json, value::RawValue};
 use crate::{
     executor::{Clock, Ended},
     rng::Rng,
-    steercarry::{epoch, event_stream},
+    steercarry::{CRASH_AFTER, epoch, event_stream},
 };
 
 const TOOL: &str = "mcp__ledger__probe";
@@ -37,6 +37,8 @@ const EXEC: &str = "exec";
 const SCRIPT: &str = "// @exec: {\"yield_time_ms\": 3600000}\ntext(JSON.stringify(await tools.mcp__ledger__probe({})));";
 const REPLAYED: &str = "This nested call was running when its cell moved to another host";
 const GATE_UNKNOWN: &str = "Tool execution interrupted by a host crash";
+const KILL_MARGIN: Duration = Duration::from_secs(30);
+const SYSTEM_DATE: &str = "Today's date: ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Backend {
@@ -549,6 +551,43 @@ fn judged_cell(lane: &Lane, resumed_from: usize) -> Result<(), String> {
     Ok(())
 }
 
+fn until_tomorrow() -> Duration {
+    let now = nanocode_platform::system_time();
+    let since = now
+        .duration_since(nanocode_platform::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let local = i64::try_from(since).unwrap_or(i64::MAX)
+        + i64::from(nanocode_platform::utc_offset_seconds(now));
+    Duration::from_secs(86_400 - local.rem_euclid(86_400).unsigned_abs())
+}
+
+fn kept_system(lane: &Lane, resumed_from: usize) -> Result<(), String> {
+    let bodies = lane.bodies.get();
+    let system = |at: usize| {
+        let body = bodies
+            .get(at)
+            .ok_or("Claude sent no request on one side of the resume")?;
+        serde_json::from_str::<Value>(body)
+            .map(|body| body["system"].to_string())
+            .map_err(|error| format!("a Claude request body is not JSON: {error}"))
+    };
+    let before = system(
+        resumed_from
+            .checked_sub(1)
+            .ok_or("Claude sent no request before the kill")?,
+    )?;
+    let after = system(resumed_from)?;
+    if !before.contains(SYSTEM_DATE) {
+        return Err(format!("Claude's system prompt shows no date: {before}"));
+    }
+    if before != after {
+        return Err(format!(
+            "Claude reopened past midnight sent a different system prompt than before the kill: {before} then {after}"
+        ));
+    }
+    Ok(())
+}
+
 fn judged(lane: &Lane, resumed_from: usize) -> Result<(), String> {
     let backend = lane.backend;
     let bodies = lane.bodies.get();
@@ -592,6 +631,9 @@ fn run(seed: u64, code: bool) -> Result<u64, String> {
     let clock = &Clock::new();
     crate::host::enter(seed, clock);
     let mut rng = Rng::derive(seed, "gate_tools");
+    if code {
+        clock.skip(until_tomorrow().saturating_sub(CRASH_AFTER + KILL_MARGIN));
+    }
     let effect = match rng.pick(2) {
         _ if code => EffectClass::External,
         0 => EffectClass::External,
@@ -654,6 +696,9 @@ fn run(seed: u64, code: bool) -> Result<u64, String> {
             lane.bodies.read(Vec::len)
         })
         .collect();
+    if code {
+        clock.skip(until_tomorrow());
+    }
     match epoch(
         seed,
         clock,
@@ -672,7 +717,9 @@ fn run(seed: u64, code: bool) -> Result<u64, String> {
         ));
     }
     for (lane, from) in lanes.lanes.iter().zip(resumed_from) {
-        if code {
+        if code && lane.backend == Backend::Claude {
+            judged_cell(lane, from).and_then(|()| kept_system(lane, from))
+        } else if code {
             judged_cell(lane, from)
         } else {
             judged(lane, from)

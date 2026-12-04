@@ -16,7 +16,7 @@ pub(crate) fn environment_section(workspace: &str) -> String {
     lines.join("\n")
 }
 
-const DATE: &str = "Today's date: ";
+pub(crate) const DATE: &str = "Today's date: ";
 
 pub(crate) struct WorkingDirectory {
     current: std::sync::Arc<nanocode_sync::Atom<std::path::PathBuf>>,

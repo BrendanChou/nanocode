@@ -58,6 +58,11 @@ impl Clock {
         result
     }
 
+    pub fn skip(&self, by: Duration) {
+        let by_ns = u64::try_from(by.as_nanos()).expect("a simulated skip fits in u64 nanoseconds");
+        self.advance(self.now_ns().saturating_add(by_ns));
+    }
+
     pub fn advance_to_next(&self) -> bool {
         let Some(deadline_ns) = self.next_deadline_ns() else {
             return false;

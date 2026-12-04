@@ -735,6 +735,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         environment: builder.environment,
         fixed_date,
         kept_context,
+        folded_system: builder.folded_system,
         kept_prefix: Atom::new(kept_prefix),
         sent_prefix: Atom::default(),
         offered: std::sync::OnceLock::new(),

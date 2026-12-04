@@ -56,7 +56,7 @@ const ROUTED_REQUEST: &str = "turn-routed";
 const DROPPED_REQUEST: &str = "turn-dropped";
 const FACTS_TURN: &str = "NEXTTURN facts-only";
 const TURN_ID_KEY: &str = "turn_id";
-const CRASH_AFTER: Duration = Duration::from_secs(600);
+pub(crate) const CRASH_AFTER: Duration = Duration::from_secs(600);
 const POLL: Duration = Duration::from_millis(5);
 const EPOCHS_MAX: u64 = 4;
 const GATED_TURNS: [&str; 3] = [FIRST_REQUEST, NEXT_REQUEST, AGAIN_REQUEST];
@@ -109,6 +109,7 @@ pub enum CarryMutation {
     GatesRebuildUnbased,
     GatesCompactionBuffered,
     ClaudeFactsStaleFoldKept,
+    ClaudeFoldedDateRefreshed,
     CodexFactsStaleFoldKept,
     ClaudeMaxTokensKeepsThinking,
     AntigravityFactsResumeExecutes,
@@ -129,7 +130,7 @@ pub enum CarryMutation {
 }
 
 impl CarryMutation {
-    const ALL: [Self; 58] = [
+    const ALL: [Self; 59] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -171,6 +172,7 @@ impl CarryMutation {
         Self::GatesRebuildUnbased,
         Self::GatesCompactionBuffered,
         Self::ClaudeFactsStaleFoldKept,
+        Self::ClaudeFoldedDateRefreshed,
         Self::CodexFactsStaleFoldKept,
         Self::ClaudeMaxTokensKeepsThinking,
         Self::AntigravityFactsResumeExecutes,
@@ -239,6 +241,7 @@ impl CarryMutation {
             Self::GatesRebuildUnbased => "gates_rebuild_unbased",
             Self::GatesCompactionBuffered => "gates_compaction_buffered",
             Self::ClaudeFactsStaleFoldKept => "claude_facts_stale_fold_kept",
+            Self::ClaudeFoldedDateRefreshed => "claude_folded_date_refreshed",
             Self::CodexFactsStaleFoldKept => "codex_facts_stale_fold_kept",
             Self::ClaudeMaxTokensKeepsThinking => "claude_max_tokens_keeps_thinking",
             Self::AntigravityFactsResumeExecutes => "antigravity_facts_resume_executes",
@@ -319,6 +322,7 @@ impl CarryMutation {
             | Self::GatesRebuildUnbased
             | Self::GatesCompactionBuffered
             | Self::ClaudeFactsStaleFoldKept
+            | Self::ClaudeFoldedDateRefreshed
             | Self::CodexFactsStaleFoldKept
             | Self::AntigravityFactsResumeExecutes
             | Self::AntigravityFactsTurnUnseeded
@@ -400,6 +404,7 @@ impl CarryMutation {
             }
             Self::ClaudeFactsRedispatches => nanocode::claude::sim::Mutation::FactsRedispatches,
             Self::ClaudeFactsStaleFoldKept => nanocode::claude::sim::Mutation::FactsStaleFoldKept,
+            Self::ClaudeFoldedDateRefreshed => nanocode::claude::sim::Mutation::FoldedDateRefreshed,
             Self::ClaudeMaxTokensKeepsThinking => {
                 nanocode::claude::sim::Mutation::MaxTokensKeepsThinking
             }
@@ -1252,6 +1257,7 @@ async fn carry_turn(
         | CarryMutation::GatesRebuildUnbased
         | CarryMutation::GatesCompactionBuffered
         | CarryMutation::ClaudeFactsStaleFoldKept
+        | CarryMutation::ClaudeFoldedDateRefreshed
         | CarryMutation::CodexFactsStaleFoldKept
         | CarryMutation::AntigravityFactsResumeExecutes
         | CarryMutation::AntigravityFactsTurnUnseeded
@@ -2419,7 +2425,12 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
         Err(error) => wrong.push(error),
     }
     stats.cases += 1;
-    match crate::gatetools::check(seed) {
+    if mutation == CarryMutation::ClaudeFoldedDateRefreshed {
+        nanocode::claude::sim::mutate(mutation.claude());
+    }
+    let gatetools = crate::gatetools::check(seed);
+    nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
+    match gatetools {
         Ok(calls) => {
             stats.model_calls += calls;
             digest = fnv(digest, format!("gate_tools {calls}").as_bytes());
