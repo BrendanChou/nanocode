@@ -92,9 +92,20 @@ const TEMPLATE_RELEASES: [(u8, Option<&str>); 1] = [(TEMPLATE_VERSION, None)];
 
 pub const CELLS_FAMILY: &str = "gatelog_cells";
 
-pub const CELLS_VERSION: u8 = 1;
+/// Format 1 kept a session's stored Code Mode values inline in its journals row.
+pub const CELLS_INLINE_VERSION: u8 = 1;
 
-const CELLS_RELEASES: [(u8, Option<&str>); 1] = [(CELLS_VERSION, None)];
+/// Format 2 keeps them in a row of their own, written only when they change.
+pub const CELLS_VERSION: u8 = 2;
+
+const CELLS_RELEASES: [(u8, Option<&str>); 2] = [
+    (CELLS_INLINE_VERSION, Some("build-5716e5d")),
+    (CELLS_VERSION, None),
+];
+
+/// The Code Mode cell journal format writers emit: format 1 until a release
+/// reads format 2 and every consumer runs it.
+pub const DEFAULT_CELLS: Option<u8> = None;
 
 const LOG_RELEASES: [(u8, Option<&str>); 1] = [(LOG_VERSION, Some("build-8afb98b"))];
 
@@ -184,6 +195,18 @@ pub fn snapshot_default() -> Option<u8> {
         "a release reads the default fold snapshot format"
     );
     DEFAULT_SNAPSHOT
+}
+
+#[must_use]
+pub fn cells_default() -> Option<u8> {
+    assert!(
+        DEFAULT_CELLS.is_none_or(|default| default == CELLS_VERSION
+            && CELLS_RELEASES
+                .iter()
+                .any(|(format, release)| *format == default && release.is_some())),
+        "a release reads the default Code Mode cell journal format"
+    );
+    DEFAULT_CELLS
 }
 
 #[must_use]
