@@ -890,12 +890,10 @@ impl GateSession {
                 (from, turns.cursor, turns.index)
             },
         );
-        for fact in self
-            .turn_facts_between(&mut cursor, from, entries, extract)
-            .await?
-        {
+        self.turn_facts_between(&mut cursor, from, entries, extract, &mut |fact| {
             index.apply(&inlined(fact), window);
-        }
+        })
+        .await?;
         let live = self.writer()?.live();
         Ok(SnapshotTurns {
             window,
@@ -952,12 +950,10 @@ impl GateSession {
         } else {
             from as usize
         };
-        for fact in self
-            .turn_facts_between(&mut cursor, from, entries, extract)
-            .await?
-        {
+        self.turn_facts_between(&mut cursor, from, entries, extract, &mut |fact| {
             index.apply(&inlined(fact), window);
-        }
+        })
+        .await?;
         if tail {
             for (_, fact) in &self.log.tail {
                 index.apply(fact, window);
@@ -968,26 +964,22 @@ impl GateSession {
 
     pub(crate) async fn turn_indexed(
         &mut self,
-        reader: &Frontier,
+        _reader: &Frontier,
         extract: &dyn Extract,
         tools: &dyn Tools,
         keys: &AtomMap<String, Key>,
     ) -> Result<(TurnIndex, u64), GatesError> {
         let window = self.turn_window();
-        let fold = move |facts: &mut dyn Iterator<Item = &StoredFact>| {
-            let mut index = TurnIndex::default();
-            for fact in facts {
-                index.apply(fact, window);
-            }
-            index
-        };
+        let fold = move |index: &mut TurnIndex, fact: &StoredFact| index.apply(fact, window);
         let Some((index, last)) = self.indexed_turns(extract).await? else {
-            return self.visited(reader, true, extract, tools, keys, fold).await;
+            return self
+                .turns_folded(TurnIndex::default(), extract, tools, keys, fold)
+                .await;
         };
         crate::sim::turn_index_used();
         if crate::sim::turn_index_verified() {
             let (folded, _) = self
-                .visited(reader, true, extract, tools, keys, fold)
+                .turns_folded(TurnIndex::default(), extract, tools, keys, fold)
                 .await?;
             if folded.digest() != index.digest() {
                 return Err(GatesError::Facts(format!(
@@ -1098,58 +1090,11 @@ impl GateSession {
 
     pub(crate) async fn visited<R>(
         &mut self,
-        _reader: &Frontier,
-        turns: bool,
         extract: &dyn Extract,
         tools: &dyn Tools,
         keys: &AtomMap<String, Key>,
         visit: impl FnOnce(&mut dyn Iterator<Item = &StoredFact>) -> R,
     ) -> Result<(R, u64), GatesError> {
-        if turns
-            && matches!(self.log.retained, Retained::Unread)
-            && self.held.is_some()
-            && self.log.trimmed.is_none()
-            && self.writer()?.pending().is_empty()
-            && self.log.tail.is_empty()
-        {
-            let entries = self.writer()?.live().len();
-            let kept: Vec<StoredFact> = self
-                .turn_facts(entries, extract)
-                .await?
-                .into_iter()
-                .map(inlined)
-                .collect();
-            let visited = visit(&mut kept.iter().filter(|fact| names_turn(fact)));
-            let last = self
-                .held
-                .as_ref()
-                .map_or(self.log.last, |kept| kept.fold.seq);
-            return Ok((visited, last));
-        }
-        let turn_entries = if turns && self.log.trimmed.is_none() {
-            match self.log.retained {
-                Retained::Kept { entries } => Some(entries),
-                Retained::Held => self.log.released.map(|released| released.entries),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        if let Some(entries) = turn_entries {
-            let kept: Vec<StoredFact> = self
-                .turn_facts(entries, extract)
-                .await?
-                .into_iter()
-                .map(inlined)
-                .collect();
-            let visited = visit(
-                &mut kept
-                    .iter()
-                    .chain(self.log.tail.iter().map(|(_, fact)| fact))
-                    .filter(|fact| names_turn(fact)),
-            );
-            return Ok((visited, self.log.last));
-        }
         if !matches!(self.log.retained, Retained::Held) || self.log.trimmed.is_some() {
             self.reopened(extract, tools, keys).await?;
         }
@@ -1163,8 +1108,7 @@ impl GateSession {
             let visited = visit(
                 &mut rebuilt
                     .iter()
-                    .chain(self.log.tail.iter().map(|(_, fact)| fact))
-                    .filter(|fact| !turns || names_turn(fact)),
+                    .chain(self.log.tail.iter().map(|(_, fact)| fact)),
             );
             return Ok((visited, self.log.last));
         }
@@ -1174,10 +1118,82 @@ impl GateSession {
                 .prefix
                 .iter()
                 .chain(&self.log.tail)
-                .map(|(_, fact)| fact)
-                .filter(|fact| !turns || names_turn(fact)),
+                .map(|(_, fact)| fact),
         );
         Ok((visited, self.log.last))
+    }
+
+    /// Folds every fact that names a turn into state, one at a time and in log order: a walk of
+    /// the live context hands each decoded input to fold and drops it, so a session with many
+    /// turns never holds them all.
+    pub(crate) async fn turns_folded<S: Send>(
+        &mut self,
+        mut state: S,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+        keys: &AtomMap<String, Key>,
+        mut fold: impl FnMut(&mut S, &StoredFact) + Send,
+    ) -> Result<(S, u64), GatesError> {
+        let mut each = |state: &mut S, fact: &StoredFact| {
+            if names_turn(fact) {
+                fold(state, fact);
+            }
+        };
+        if matches!(self.log.retained, Retained::Unread)
+            && self.held.is_some()
+            && self.log.trimmed.is_none()
+            && self.writer()?.pending().is_empty()
+            && self.log.tail.is_empty()
+        {
+            let entries = self.writer()?.live().len();
+            self.turn_facts(entries, extract, &mut |fact| {
+                each(&mut state, &inlined(fact));
+            })
+            .await?;
+            let last = self
+                .held
+                .as_ref()
+                .map_or(self.log.last, |kept| kept.fold.seq);
+            return Ok((state, last));
+        }
+        let turn_entries = if self.log.trimmed.is_none() {
+            match self.log.retained {
+                Retained::Kept { entries } => Some(entries),
+                Retained::Held => self.log.released.map(|released| released.entries),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(entries) = turn_entries {
+            self.turn_facts(entries, extract, &mut |fact| {
+                each(&mut state, &inlined(fact));
+            })
+            .await?;
+            for (_, fact) in &self.log.tail {
+                each(&mut state, fact);
+            }
+            return Ok((state, self.log.last));
+        }
+        if !matches!(self.log.retained, Retained::Held) || self.log.trimmed.is_some() {
+            self.reopened(extract, tools, keys).await?;
+        }
+        if let Some(released) = self.log.released {
+            for fact in self
+                .rebuild_prefix(released.base, released.entries, extract, tools)
+                .await?
+            {
+                each(&mut state, &inlined(fact));
+            }
+        } else {
+            for (_, fact) in &self.log.prefix {
+                each(&mut state, fact);
+            }
+        }
+        for (_, fact) in &self.log.tail {
+            each(&mut state, fact);
+        }
+        Ok((state, self.log.last))
     }
 
     pub(crate) async fn visited_sequenced<R>(
@@ -1745,7 +1761,18 @@ impl GateFactLog {
         &self,
         visit: impl FnOnce(&mut dyn Iterator<Item = &StoredFact>) -> R + Send + 'static,
     ) -> Result<R, StoreError> {
-        self.visited(false, visit).await
+        let task = self.task().await.map_err(stored)?;
+        let (visited, last) = task
+            .visit(
+                self.extract(),
+                Arc::clone(&self.config.tools),
+                Arc::clone(&self.keys),
+                visit,
+            )
+            .await
+            .map_err(stored)?;
+        self.last.store(last, Ordering::Release);
+        Ok(visited)
     }
 
     pub async fn visit_sequenced<R: Send + 'static>(
@@ -1808,11 +1835,25 @@ impl GateFactLog {
         Ok(index)
     }
 
-    pub async fn visit_turns<R: Send + 'static>(
+    /// Folds every fact that names a turn into state, one at a time and in log order.
+    pub async fn fold_turns<S: Send + 'static>(
         &self,
-        visit: impl FnOnce(&mut dyn Iterator<Item = &StoredFact>) -> R + Send + 'static,
-    ) -> Result<R, StoreError> {
-        self.visited(true, visit).await
+        state: S,
+        fold: impl FnMut(&mut S, &StoredFact) + Send + 'static,
+    ) -> Result<S, StoreError> {
+        let task = self.task().await.map_err(stored)?;
+        let (state, last) = task
+            .fold_turns(
+                self.extract(),
+                Arc::clone(&self.config.tools),
+                Arc::clone(&self.keys),
+                state,
+                fold,
+            )
+            .await
+            .map_err(stored)?;
+        self.last.store(last, Ordering::Release);
+        Ok(state)
     }
 
     async fn persisted(&self, snapshot: Snapshot) -> Result<(), StoreError> {
@@ -1826,27 +1867,6 @@ impl GateFactLog {
         .await
         .map(drop)
         .map_err(stored)
-    }
-
-    async fn visited<R: Send + 'static>(
-        &self,
-        turns: bool,
-        visit: impl FnOnce(&mut dyn Iterator<Item = &StoredFact>) -> R + Send + 'static,
-    ) -> Result<R, StoreError> {
-        let task = self.task().await.map_err(stored)?;
-        let (visited, last) = task
-            .visit(
-                Arc::clone(&self.frontier),
-                turns,
-                self.extract(),
-                Arc::clone(&self.config.tools),
-                Arc::clone(&self.keys),
-                visit,
-            )
-            .await
-            .map_err(stored)?;
-        self.last.store(last, Ordering::Release);
-        Ok(visited)
     }
 
     pub async fn append_at_tip(&self, write: Append) -> Result<u64, StoreError> {

@@ -412,27 +412,30 @@ impl GateSession {
             .map(|(facts, _)| Some(facts))
     }
 
+    /// Hands each turn fact the first entries live entries name to each, one at a time, so a
+    /// fold over them holds one decoded input rather than all of them.
     pub(crate) async fn turn_facts(
         &self,
         entries: usize,
         extract: &dyn Extract,
-    ) -> Result<Vec<OwnedFact<Box<RawValue>>>, GatesError> {
+        each: &mut (dyn FnMut(OwnedFact<Box<RawValue>>) + Send),
+    ) -> Result<(), GatesError> {
         let mut cursor = TurnCursor::default();
-        self.turn_facts_between(&mut cursor, 0, entries, extract)
+        self.turn_facts_between(&mut cursor, 0, entries, extract, each)
             .await
     }
 
-    /// The turn facts live entries from..to name, walking on from cursor, which ends where the
-    /// walk stopped: so a walk that resumes at to from that cursor names what one walk from 0
-    /// would.
+    /// Hands each turn fact live entries from..to name to each, walking on from cursor, which ends
+    /// where the walk stopped: so a walk that resumes at to from that cursor names what one walk
+    /// from 0 would.
     pub(crate) async fn turn_facts_between(
         &self,
         cursor: &mut TurnCursor,
         from: usize,
         to: usize,
         extract: &dyn Extract,
-    ) -> Result<Vec<OwnedFact<Box<RawValue>>>, GatesError> {
-        let mut facts = Vec::new();
+        each: &mut (dyn FnMut(OwnedFact<Box<RawValue>>) + Send),
+    ) -> Result<(), GatesError> {
         let writer = self.writer()?;
         let held = writer.live().len();
         if to > held || from > to {
@@ -442,20 +445,18 @@ impl GateSession {
         }
         if from == 0 {
             for live in writer.live().iter().take(to) {
-                self.turn_fact(cursor, &live.entry, extract, &mut facts)
-                    .await?;
+                self.turn_fact(cursor, &live.entry, extract, each).await?;
             }
-            return Ok(facts);
+            return Ok(());
         }
         let mut at = Cursor::default();
         for index in from..to {
             let live = writer.live().get(index, &mut at).ok_or_else(|| {
                 GatesError::Facts(format!("the live context holds no entry {index}"))
             })?;
-            self.turn_fact(cursor, &live.entry, extract, &mut facts)
-                .await?;
+            self.turn_fact(cursor, &live.entry, extract, each).await?;
         }
-        Ok(facts)
+        Ok(())
     }
 
     async fn turn_fact(
@@ -463,7 +464,7 @@ impl GateSession {
         cursor: &mut TurnCursor,
         entry: &Entry,
         extract: &dyn Extract,
-        facts: &mut Vec<OwnedFact<Box<RawValue>>>,
+        each: &mut (dyn FnMut(OwnedFact<Box<RawValue>>) + Send),
     ) -> Result<(), GatesError> {
         if cursor.summarized
             && !matches!(
@@ -485,7 +486,7 @@ impl GateSession {
                 if input.kind == InputKind::Prompt {
                     cursor.started = Some(input.turn.clone());
                 }
-                facts.push(Fact::Input(input));
+                each(Fact::Input(input));
             }
             Entry::Summary(content) => {
                 let bytes = match self.inline_bytes(content)? {
@@ -500,7 +501,7 @@ impl GateSession {
                     .started
                     .take()
                     .unwrap_or_else(|| std::mem::take(&mut cursor.turn));
-                facts.push(closed(closing, *outcome, 0));
+                each(closed(closing, *outcome, 0));
                 cursor.turn.clear();
             }
             Entry::Seen(_) => cursor.summarized = false,

@@ -231,15 +231,26 @@ impl GateTask {
 
     pub(crate) async fn visit<R: Send + 'static>(
         &self,
-        reader: Frontier,
-        turns: bool,
         extract: Arc<dyn Extract>,
         tools: Arc<dyn Tools>,
         keys: Arc<AtomMap<String, Key>>,
         visit: impl FnOnce(&mut dyn Iterator<Item = &StoredFact>) -> R + Send + 'static,
     ) -> Result<(R, u64), GatesError> {
         owned!(self, |session| session
-            .visited(&reader, turns, &*extract, &*tools, &keys, visit)
+            .visited(&*extract, &*tools, &keys, visit)
+            .await)
+    }
+
+    pub(crate) async fn fold_turns<S: Send + 'static>(
+        &self,
+        extract: Arc<dyn Extract>,
+        tools: Arc<dyn Tools>,
+        keys: Arc<AtomMap<String, Key>>,
+        state: S,
+        fold: impl FnMut(&mut S, &StoredFact) + Send + 'static,
+    ) -> Result<(S, u64), GatesError> {
+        owned!(self, |session| session
+            .turns_folded(state, &*extract, &*tools, &keys, fold)
             .await)
     }
 

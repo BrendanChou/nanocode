@@ -1366,16 +1366,11 @@ impl GateLog {
             .await?;
         if found.prompt.as_ref().is_some_and(|prompt| prompt.first.is_none()) {
             let wanted = request_id.to_owned();
-            let (turns, _) = self
+            let index = self
                 .facts
-                .visit_turns(move |facts| {
-                    let mut index = TurnIndex::default();
-                    for fact in facts {
-                        index.apply(fact, None);
-                    }
-                    rebuilt(index)
-                })
-                .await??;
+                .fold_turns(TurnIndex::default(), |index, fact| index.apply(fact, None))
+                .await?;
+            let (turns, _) = rebuilt(index)?;
             return Ok(turns.into_iter().find(|record| record.request_id == wanted));
         }
         found.record(request_id)
