@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::{ColdBlock, FOLD_COLD_BYTES, FoldError, Kept, Raw, Results};
+use super::{ColdBlock, FOLD_COLD_BYTES, FoldError, Kept, Packing, Raw, Results};
 use crate::durability::v7;
 
 pub(crate) struct FoldCold {
@@ -43,24 +43,20 @@ impl Writing {
         Ok(())
     }
 
-    fn cold(&mut self, block: &Arc<ColdBlock>, slot: u16) -> Result<(), FoldError> {
+    fn cold(&mut self, block: &Arc<ColdBlock>, slot: u16, entry: &[u8]) -> Result<(), FoldError> {
         let fresh = len32(self.blocks.len())?;
         let ordinal = *self.ordinals.entry(Arc::as_ptr(block)).or_insert(fresh);
         if ordinal == fresh {
             self.blocks.push(Some(Arc::clone(block)));
         }
-        let entry: Arc<[u8]> = match block.known_index(slot) {
-            Some(entry) => Arc::from(entry),
-            None => block.with_json_at(slot, computed_index)?,
-        };
         let clearable = !matches!(block.results[usize::from(slot)], Results::None);
-        self.record(v7::RECORD_COLD, flags(clearable), slot, ordinal, &entry)
+        self.record(v7::RECORD_COLD, flags(clearable), slot, ordinal, entry)
     }
 
-    fn loose(&mut self, mut raw: Raw) -> Result<(), FoldError> {
-        let entry = match &raw.index {
-            Some(entry) => Arc::clone(entry),
-            None => computed_index(&raw.json)?,
+    fn loose(&mut self, mut raw: Raw, entry: &[u8]) -> Result<(), FoldError> {
+        let entry: Arc<[u8]> = match &raw.index {
+            Some(held) if **held == *entry => Arc::clone(held),
+            _ => Arc::from(entry),
         };
         raw.index = Some(Arc::clone(&entry));
         let block = match self.loose_block {
@@ -93,14 +89,27 @@ impl Writing {
 }
 
 impl FoldCold {
-    pub(super) fn of(messages: &[Kept]) -> Result<Self, FoldError> {
+    pub(super) fn of(messages: &[Kept], packing: &Packing) -> Result<Self, FoldError> {
+        assert_eq!(
+            packing.ends.len(),
+            messages.len(),
+            "a fold cold section reads its fold's own measure"
+        );
         let mut writing = Writing::default();
-        for kept in messages {
+        let mut start = 0;
+        for ((kept, &end), &borrowed) in messages.iter().zip(&packing.ends).zip(&packing.borrowed) {
+            let entry = match borrowed {
+                true => kept
+                    .own_index()
+                    .expect("a borrowed index stays on its message"),
+                false => &packing.indexes[start..end],
+            };
+            start = end;
             match kept {
                 Kept::Indexed(_) => writing.record(v7::RECORD_INDEXED, 0, 0, 0, &[])?,
-                Kept::Cold(cold) => writing.cold(&cold.block, cold.slot)?,
-                Kept::Raw(raw) => writing.loose((**raw).clone())?,
-                Kept::Message(boxed) => writing.loose(Raw::of(&boxed.0))?,
+                Kept::Cold(cold) => writing.cold(&cold.block, cold.slot, entry)?,
+                Kept::Raw(raw) => writing.loose((**raw).clone(), entry)?,
+                Kept::Message(boxed) => writing.loose(Raw::of(&boxed.0), entry)?,
             }
         }
         writing.flush();
@@ -186,13 +195,6 @@ impl FoldCold {
 
 const fn flags(clearable: bool) -> u8 {
     v7::RECORD_INDEX_KNOWN | if clearable { v7::RECORD_CLEARABLE } else { 0 }
-}
-
-fn computed_index(json: &str) -> Result<Arc<[u8]>, FoldError> {
-    let message: crate::Message =
-        serde_json::from_str(json).map_err(|error| FoldError::Encode(error.to_string()))?;
-    let json: Arc<str> = Arc::from(json);
-    Ok(crate::agent::packed_index(&json, &message).map_or_else(|| Arc::from([]), Arc::from))
 }
 
 fn frame(bytes: &[u8]) -> Result<Vec<u8>, FoldError> {

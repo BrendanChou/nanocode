@@ -94,10 +94,11 @@ struct Sections {
 impl Sections {
     fn of(
         fold: &ClaudeFold,
+        packing: &super::fold::Packing,
         wire_body: Option<nanocode_backend_claude_client::WireBodySection>,
     ) -> Result<Self> {
         let fold_cold = fold
-            .fold_cold()
+            .fold_cold(packing)
             .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
         let [table, records, index, frames] = fold_cold.parts();
         let wire = wire_body.as_ref().map_or(
@@ -275,7 +276,11 @@ impl Owner {
             .measure()
             .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
         let sections = match crate::durability::v7::writes_sections() {
-            true => Some(Sections::of(folded.state(), self.wire_body.take())?),
+            true => Some(Sections::of(
+                folded.state(),
+                &packing,
+                self.wire_body.take(),
+            )?),
             false => None,
         };
         let deferred = Arc::new(Deferred {

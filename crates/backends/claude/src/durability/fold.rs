@@ -16,12 +16,12 @@ use serde_json::{Value, value::RawValue};
 use super::Referenced;
 
 mod cold_section;
-pub(crate) use cold_section::FoldCold;
 use crate::agent::RenderPolicy;
 use crate::{
     ContentBlock, FrozenWireProfile, Message, MessageResponse, MessagesRequest, Role, StopReason,
     ToolResultContent,
 };
+pub(crate) use cold_section::FoldCold;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -2162,8 +2162,8 @@ impl ClaudeFold {
         self.digests_from = self.messages.len();
     }
 
-    pub(crate) fn fold_cold(&self) -> Result<FoldCold, FoldError> {
-        FoldCold::of(&self.messages)
+    pub(crate) fn fold_cold(&self, packing: &Packing) -> Result<FoldCold, FoldError> {
+        FoldCold::of(&self.messages, packing)
     }
 
     pub(crate) fn seed_wire(&mut self, seed: Option<Arc<[u8]>>) {
