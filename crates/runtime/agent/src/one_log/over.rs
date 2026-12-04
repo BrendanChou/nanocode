@@ -233,7 +233,7 @@ async fn settled(logs: &ThreadLogs, thread: &str, policy: &Policy) -> Result<(),
     let within = policy
         .host_call_bound
         .or_else(|| logs.scopes().legacy().call_bound());
-    logs.handles().settled(thread, within).await
+    logs.handles().expect("OneLog::over needs thread-scope handles").settled(thread, within).await
 }
 
 async fn unadopted(

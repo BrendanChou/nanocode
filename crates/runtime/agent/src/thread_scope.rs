@@ -832,7 +832,7 @@ pub struct ThreadLogs {
     policy: ThreadPolicy,
     fold: Arc<ThreadFold>,
     paths: Option<Arc<dyn ThreadPaths>>,
-    handles: Arc<Handles>,
+    handles: Option<Arc<Handles>>,
 }
 
 impl ThreadLogs {
@@ -873,7 +873,7 @@ impl ThreadLogs {
             fold,
             paths: None,
             scopes,
-            handles,
+            handles: Some(handles),
         }
     }
 
@@ -908,8 +908,8 @@ impl ThreadLogs {
         &self.scopes
     }
 
-    pub(crate) const fn handles(&self) -> &Arc<Handles> {
-        &self.handles
+    pub(crate) fn handles(&self) -> Option<&Arc<Handles>> {
+        self.handles.as_ref()
     }
 
     pub async fn get(&self, thread: &str) -> Result<ThreadLog, ScopeError> {
