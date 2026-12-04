@@ -168,7 +168,7 @@ pub(crate) struct FactSeq {
     floor: u64,
     retained: Retained,
     prefix: Vec<(u64, StoredFact)>,
-    tail: Vec<(u64, StoredFact)>,
+    pub(crate) tail: Vec<(u64, StoredFact)>,
     digests: Vec<Digest>,
     blobs: BTreeMap<Digest, Arc<RawValue>>,
     buffered: Vec<Appended>,

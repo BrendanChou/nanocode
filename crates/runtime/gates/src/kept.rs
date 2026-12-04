@@ -427,10 +427,6 @@ fn read_sectioned_state(
     match kind {
         JSON_STATE => read_state(reader, session_key, body, kind, state_len, past),
         PACKED_STATE => {
-            let at = reader.len() - reader.remaining();
-            if past {
-                reader.skip(state_len).ok()?;
-            }
             let mut kept = Vec::new();
             for entry in opened.entries() {
                 if entry.kind >= sections::FOLD_COLD {
@@ -438,8 +434,16 @@ fn read_sectioned_state(
                     kept.push((entry.kind, Arc::<[u8]>::from(bytes.as_ref())));
                 }
             }
+            let (body_box, state_bytes, at) = if past {
+                let bytes = reader.read_vec(state_len).ok()?;
+                (Box::default(), Some(bytes.into_boxed_slice()), 0)
+            } else {
+                let at = reader.len() - reader.remaining();
+                (body.into(), None, at)
+            };
             let sealed = SealedState {
-                body: body.into(),
+                body: body_box,
+                state: state_bytes,
                 session_key,
                 at,
                 len: state_len,
@@ -480,12 +484,14 @@ fn read_state(
             Some((RawValue::from_string(json).ok()?, None))
         }
         PACKED_STATE => {
-            let at = reader.len() - reader.remaining();
             if past {
-                reader.skip(state_len).ok()?;
+                let bytes = reader.read_vec(state_len).ok()?;
+                return Some((RawValue::NULL.to_owned(), Some(Packed::Bytes(bytes))));
             }
+            let at = reader.len() - reader.remaining();
             let sealed = SealedState {
                 body: body.into(),
+                state: None,
                 session_key,
                 at,
                 len: state_len,
@@ -502,6 +508,7 @@ fn read_state(
 
 struct SealedState {
     body: Box<[u8]>,
+    state: Option<Box<[u8]>>,
     session_key: u64,
     at: u64,
     len: u64,
@@ -536,6 +543,9 @@ impl PackSource for SealedState {
         &self,
         write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,
     ) -> Result<(), FoldError> {
+        if let Some(state) = &self.state {
+            return write(state);
+        }
         let mut reader = self.opened()?;
         let mut failed = None;
         let read = reader.each(self.len, |chunk| {
@@ -552,6 +562,12 @@ impl PackSource for SealedState {
     }
 
     fn reader(&self) -> Result<Box<dyn PackRead + '_>, FoldError> {
+        if let Some(state) = &self.state {
+            return Ok(Box::new(SliceRead {
+                bytes: state,
+                sections: self.sections.as_deref().unwrap_or_default(),
+            }));
+        }
         Ok(Box::new(SealedRead {
             reader: self.opened()?,
             left: self.len,
@@ -572,14 +588,36 @@ impl PackSource for SealedState {
             head,
             sections: kept
                 .iter()
-                .map(|(kind, bytes)| {
-                    (
-                        *kind,
-                        Arc::new(Arc::clone(bytes)) as Arc<dyn SectionSource>,
-                    )
-                })
+                .map(|(kind, bytes)| (*kind, Arc::new(Arc::clone(bytes)) as Arc<dyn SectionSource>))
                 .collect(),
         }))
+    }
+}
+
+struct SliceRead<'a> {
+    bytes: &'a [u8],
+    sections: &'a [(u8, Arc<[u8]>)],
+}
+
+impl PackRead for SliceRead<'_> {
+    fn remaining(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_exact(&mut self, into: &mut [u8]) -> Result<(), FoldError> {
+        if into.len() > self.bytes.len() {
+            return Err(FoldError::Encode("a packed state ended early".to_owned()));
+        }
+        into.copy_from_slice(&self.bytes[..into.len()]);
+        self.bytes = &self.bytes[into.len()..];
+        Ok(())
+    }
+
+    fn section(&self, kind: u8) -> Option<Arc<[u8]>> {
+        self.sections
+            .iter()
+            .find(|(kept, _)| *kept == kind)
+            .map(|(_, bytes)| Arc::clone(bytes))
     }
 }
 

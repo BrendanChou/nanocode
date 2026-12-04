@@ -231,8 +231,7 @@ fn template(body: &[u8]) -> Option<Template<'_>> {
             let mut last = None;
             for tool in &tools {
                 let tool = fields(body, tool.clone())?;
-                if keys(&tool).any(|key| !TOOL_FIELDS.iter().any(|known| known.as_bytes() == key))
-                {
+                if keys(&tool).any(|key| !TOOL_FIELDS.iter().any(|known| known.as_bytes() == key)) {
                     return None;
                 }
                 tool_names.push(text(body, field(&tool, "name")?)?);
@@ -392,9 +391,13 @@ fn message(
             [(b"type", kind), (b"data", _)] if &bytes[kind.clone()] == b"\"redacted_thinking\"" => {
                 *thinking = true;
             }
-            [(b"type", kind), (b"tool_use_id", _), (b"content", value), rest @ ..]
-                if &bytes[kind.clone()] == b"\"tool_result\""
-                    && matches!(rest, [] | [(b"is_error", _)]) =>
+            [
+                (b"type", kind),
+                (b"tool_use_id", _),
+                (b"content", value),
+                rest @ ..,
+            ] if &bytes[kind.clone()] == b"\"tool_result\""
+                && matches!(rest, [] | [(b"is_error", _)]) =>
             {
                 if let Some(tokens) = text_result_tokens(&text(bytes, value.clone())?) {
                     results.push((value.clone(), tokens));
@@ -492,8 +495,11 @@ impl Log<'_> {
         let speaker = self::message(message, 0..message.len(), &mut results, &mut self.thinking)?;
         let at = self.messages.len();
         if self.clearing {
-            self.results
-                .extend(results.into_iter().map(|(range, tokens)| (at, range, tokens)));
+            self.results.extend(
+                results
+                    .into_iter()
+                    .map(|(range, tokens)| (at, range, tokens)),
+            );
         }
         let start = self.arena.len();
         self.arena.extend_from_slice(message);
@@ -534,7 +540,10 @@ impl Log<'_> {
                 let [(b"input", input)] = admitted.as_slice() else {
                     return None;
                 };
-                let input: usize = std::str::from_utf8(&value[input.clone()]).ok()?.parse().ok()?;
+                let input: usize = std::str::from_utf8(&value[input.clone()])
+                    .ok()?
+                    .parse()
+                    .ok()?;
                 if input >= self.queued.len() {
                     return None;
                 }
@@ -570,7 +579,10 @@ impl Log<'_> {
             return None;
         }
         let number = |name| -> Option<usize> {
-            std::str::from_utf8(&value[field(&splice, name)?]).ok()?.parse().ok()
+            std::str::from_utf8(&value[field(&splice, name)?])
+                .ok()?
+                .parse()
+                .ok()
         };
         let (from, to) = (number("from")?, number("to")?);
         if from > to || to > self.messages.len() {
@@ -607,7 +619,10 @@ impl Log<'_> {
         let [(b"input", input), (b"before", before), (b"after", after)] = admit.as_slice() else {
             return None;
         };
-        let input: usize = std::str::from_utf8(&value[input.clone()]).ok()?.parse().ok()?;
+        let input: usize = std::str::from_utf8(&value[input.clone()])
+            .ok()?
+            .parse()
+            .ok()?;
         if input >= self.queued.len() {
             return None;
         }
@@ -677,7 +692,8 @@ impl Log<'_> {
             return None;
         }
         let start = self.arena.len();
-        self.arena.extend_from_slice(br#"{"role":"assistant","content":["#);
+        self.arena
+            .extend_from_slice(br#"{"role":"assistant","content":["#);
         let mut calls = Vec::new();
         let mut has_thinking = false;
         for (index, block) in content.iter().enumerate() {
@@ -706,14 +722,16 @@ impl Log<'_> {
                 }
                 Block::Thinking { text, signature } => {
                     has_thinking = true;
-                    self.arena.extend_from_slice(br#"{"type":"thinking","thinking":"#);
+                    self.arena
+                        .extend_from_slice(br#"{"type":"thinking","thinking":"#);
                     quoted(&mut self.arena, text)?;
                     self.arena.extend_from_slice(br#","signature":"#);
                     quoted(&mut self.arena, &String::from_utf8_lossy(signature))?;
                 }
                 Block::Redacted(data) => {
                     has_thinking = true;
-                    self.arena.extend_from_slice(br#"{"type":"redacted_thinking","data":"#);
+                    self.arena
+                        .extend_from_slice(br#"{"type":"redacted_thinking","data":"#);
                     quoted(&mut self.arena, &String::from_utf8_lossy(data))?;
                 }
                 Block::Native(_) | Block::Retrieve(_) => return None,
@@ -777,10 +795,13 @@ impl Log<'_> {
             let output = text(bytes, output_range)?;
             let content = match limit {
                 None => output,
-                Some(limit) => match crate::agent::bound_tool_result(ToolResultContent::Text(output), limit).0 {
-                    ToolResultContent::Text(text) => text,
-                    ToolResultContent::Blocks(_) => return None,
-                },
+                Some(limit) => {
+                    match crate::agent::bound_tool_result(ToolResultContent::Text(output), limit).0
+                    {
+                        ToolResultContent::Text(text) => text,
+                        ToolResultContent::Blocks(_) => return None,
+                    }
+                }
             };
             quoted(&mut out, &content)?;
         }
@@ -800,7 +821,8 @@ impl Log<'_> {
             return None;
         };
         let start = self.arena.len();
-        self.arena.extend_from_slice(br#"{"role":"user","content":["#);
+        self.arena
+            .extend_from_slice(br#"{"role":"user","content":["#);
         for (index, call) in calls.into_iter().enumerate() {
             if index > 0 {
                 self.arena.push(b',');
@@ -838,7 +860,8 @@ impl Log<'_> {
                 quoted(&mut self.arena, CLEARED)?;
                 from = range.end;
             }
-            self.arena.extend_from_within(old_range.start + from..old_range.end);
+            self.arena
+                .extend_from_within(old_range.start + from..old_range.end);
             self.messages[message] = new_start..self.arena.len();
             at = end;
         }
@@ -979,17 +1002,26 @@ async fn spliced_inner(
     let store = Arc::clone(gates.store());
     let live = gates.live().map_err(|error| format!("{error:?}"))?;
     if live.seen(&prompt_id(turn)) {
-        return Ok((Resumed::Declined("the log already holds this prompt"), gates));
+        return Ok((
+            Resumed::Declined("the log already holds this prompt"),
+            gates,
+        ));
     }
     let Some(digest) = live.template() else {
-        return Ok((Resumed::Declined("the live context holds no template"), gates));
+        return Ok((
+            Resumed::Declined("the live context holds no template"),
+            gates,
+        ));
     };
     if !gates
         .unresolved()
         .map_err(|error| format!("{error:?}"))?
         .is_empty()
     {
-        return Ok((Resumed::Declined("the live context holds open effects"), gates));
+        return Ok((
+            Resumed::Declined("the live context holds open effects"),
+            gates,
+        ));
     }
     let PromptInput::Text(instruction) = &prompt.instruction else {
         return Ok((Resumed::Declined(SHAPE), gates));
@@ -1010,13 +1042,100 @@ async fn spliced_inner(
             names.push(name.clone());
         }
     }
+    if !template.clearing
+        && !crate::sim::mutated(crate::sim::Mutation::SplicedPromptDropped)
+        && let Some((snapshot, route_bytes)) = gates.held_exact_fold(
+            <crate::durability::ClaudeFold as nanocode_durability_core::DurableFold>::FAMILY,
+            <crate::durability::ClaudeFold as nanocode_durability_core::DurableFold>::FORMAT,
+            digest,
+        )
+        && let Ok((folded, _)) =
+            nanocode_durability_core::Folded::<crate::durability::ClaudeFold>::open(
+                Some(snapshot),
+                Vec::new(),
+                |_| {
+                    Err(nanocode_durability_core::FoldError::Decode {
+                        seq: 0,
+                        reason: String::new(),
+                    })
+                },
+            )
+    {
+        let mut rendered = Vec::new();
+        if folded
+            .state()
+            .render_spliced(template.thinking_kept, &mut rendered)
+        {
+            let route = route_bytes
+                .as_deref()
+                .and_then(|bytes| std::str::from_utf8(bytes).ok());
+            let identity = SubscriptionIdentity {
+                install_id: template.install.clone(),
+                account_uuid: template.account.clone(),
+                ..SubscriptionIdentity::default()
+            };
+            let user_id = identity
+                .api_user_id(&template.profile_session)
+                .map_err(|error| error.to_string())?;
+            let size = template.head.len()
+                + template.system.map_or(0, <[u8]>::len)
+                + template.tools.as_ref().map_or(0, Vec::len)
+                + rendered.len()
+                + instruction.len()
+                + user_id.len()
+                + 256;
+            let mut out = Vec::with_capacity(size);
+            match route {
+                None => out.extend_from_slice(template.head),
+                Some(model) => {
+                    out.extend_from_slice(&template.head[..template.model.start]);
+                    quoted(&mut out, model).ok_or("the routed model does not encode")?;
+                    out.extend_from_slice(&template.head[template.model.end..]);
+                }
+            }
+            if let Some(system) = template.system {
+                out.extend_from_slice(b",\"system\":");
+                out.extend_from_slice(system);
+            }
+            out.extend_from_slice(b",\"messages\":[");
+            out.extend_from_slice(&rendered);
+            out.extend_from_slice(br#",{"role":"user","content":[{"type":"text","text":"#);
+            quoted(&mut out, instruction).ok_or("the prompt does not encode")?;
+            out.extend_from_slice(b"}]}],");
+            if let Some(tools) = &template.tools {
+                out.extend_from_slice(b"\"tools\":");
+                out.extend_from_slice(tools);
+                out.push(b',');
+            }
+            out.extend_from_slice(b"\"metadata\":{\"user_id\":");
+            quoted(&mut out, &user_id).ok_or("the metadata does not encode")?;
+            out.extend_from_slice(b"},\"stream\":true}");
+            let body = String::from_utf8(out).map_err(|error| error.to_string())?;
+            let wire = PreparedWire::spliced(
+                String::new(),
+                SplicedWire {
+                    agent: template.agent,
+                    context_management: template.context_management,
+                    effort_updates: template.effort_updates,
+                    structured_outputs: template.structured_outputs,
+                    thinking: template.thinking,
+                    thinking_binding: template.thinking_binding,
+                    thinking_updates: template.thinking_updates,
+                },
+            );
+            let mut headers = messages_headers(HeaderMap::new(), &wire, None, &session_id, false)
+                .map_err(|error| error.to_string())?;
+            headers
+                .entry("anthropic-version")
+                .or_insert(HeaderValue::from_static(ANTHROPIC_VERSION));
+            headers.append(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            return Ok((Resumed::Rendered { body, headers }, gates));
+        }
+    }
     gates
         .tool_table(&crate::durability::ClaudeExtract::new(names.clone()))
         .map_err(|error| format!("{error:?}"))?;
-    let entries = gates
-        .live()
-        .map_err(|error| format!("{error:?}"))?
-        .len();
+    let entries = gates.live().map_err(|error| format!("{error:?}"))?.len();
     let mut log = Log {
         arena: Vec::with_capacity(entries.saturating_mul(256)),
         clearing: template.clearing,
@@ -1046,12 +1165,17 @@ async fn spliced_inner(
         return Ok((Resumed::Declined(SHAPE), gates));
     }
     if template.clearing {
-        let tokens = log.results.iter().map(|result| result.2).collect::<Vec<_>>();
+        let tokens = log
+            .results
+            .iter()
+            .map(|result| result.2)
+            .collect::<Vec<_>>();
         let (_, cleared) = cleared_through(&tokens, None);
         if cleared > 0 && template.clearing_floors {
             return Ok((Resumed::Declined(SHAPE), gates));
         }
-        log.cleared(cleared).ok_or("a cleared tool result does not encode")?;
+        log.cleared(cleared)
+            .ok_or("a cleared tool result does not encode")?;
     }
     let identity = SubscriptionIdentity {
         install_id: template.install.clone(),
@@ -1064,7 +1188,11 @@ async fn spliced_inner(
     let size = template.head.len()
         + template.system.map_or(0, <[u8]>::len)
         + template.tools.as_ref().map_or(0, Vec::len)
-        + log.messages.iter().map(|message| message.len() + 1).sum::<usize>()
+        + log
+            .messages
+            .iter()
+            .map(|message| message.len() + 1)
+            .sum::<usize>()
         + instruction.len()
         + user_id.len()
         + 256;
@@ -1083,7 +1211,8 @@ async fn spliced_inner(
     }
     if !crate::sim::mutated(crate::sim::Mutation::SplicedPromptDropped) {
         let start = log.arena.len();
-        log.arena.extend_from_slice(br#"{"role":"user","content":[{"type":"text","text":"#);
+        log.arena
+            .extend_from_slice(br#"{"role":"user","content":[{"type":"text","text":"#);
         quoted(&mut log.arena, instruction).ok_or("the prompt does not encode")?;
         log.arena.extend_from_slice(b"}]}");
         log.push_known(start..log.arena.len(), Speaker::User, false);

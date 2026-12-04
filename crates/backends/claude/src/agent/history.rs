@@ -636,7 +636,8 @@ struct Stored {
     compacted: bool,
     splices: Arc<[Splice]>,
     cleared: OnceLock<Option<Box<MessageDigests>>>,
-    paged: Option<Arc<str>>,
+    is_paged: bool,
+    paged: OnceLock<Arc<str>>,
     tool_uses: Arc<[String]>,
     loaded: Option<Arc<str>>,
     cold: Option<ColdSlot>,
@@ -737,6 +738,15 @@ impl Stored {
             }
             Err(_) => true,
         }
+    }
+
+    fn paged_str(&self) -> Option<Arc<str>> {
+        if !self.is_paged {
+            return None;
+        }
+        Some(Arc::clone(self.paged.get_or_init(|| {
+            self.with_owner(|owner| Arc::<str>::from(crate::spliced(owner, &self.splices)))
+        })))
     }
 
     fn resident(&self) -> Option<Arc<str>> {
@@ -947,9 +957,19 @@ impl Entry {
     }
 
     fn indexed(&self, record: &EncodedPayload, typed: &Message) -> Option<Stored> {
+        self.indexed_for(record, typed, true)
+    }
+
+    fn indexed_for(
+        &self,
+        record: &EncodedPayload,
+        typed: &Message,
+        require_bulk: bool,
+    ) -> Option<Stored> {
         let owner = record.shared_json().ok()?;
         let length = u32::try_from(owner.len()).ok()?;
-        let bulk = typed.role == Role::Assistant
+        let bulk = !require_bulk
+            || typed.role == Role::Assistant
             || typed
                 .content
                 .iter()
@@ -1008,7 +1028,8 @@ impl Entry {
             compacted: <Message as WireMessage>::compacted(typed),
             splices,
             cleared: OnceLock::from(cleared.map(Box::new)),
-            paged,
+            is_paged: paged.is_some(),
+            paged: paged.map_or_else(OnceLock::new, OnceLock::from),
             tool_uses: typed
                 .content
                 .iter()
@@ -1120,11 +1141,9 @@ impl Entry {
             return;
         };
         if let Some(stored) = content.stored() {
-            if let Some(cleared) = &stored.paged {
-                let paged = Content::Paged(Box::new((
-                    stored.key(),
-                    EncodedPayload::from_json(Arc::clone(cleared)),
-                )));
+            if let Some(cleared) = stored.paged_str() {
+                let paged =
+                    Content::Paged(Box::new((stored.key(), EncodedPayload::from_json(cleared))));
                 self.paged(&content, paged);
             }
             return;
@@ -2279,6 +2298,46 @@ impl WireMessage for HistoryMessage {
         Some(self.1)
     }
 
+    fn append_cold_run(
+        messages: &[Self],
+        at: usize,
+        out: &mut String,
+        ranges: &mut Vec<std::ops::Range<usize>>,
+    ) -> usize {
+        let cold_slot = |message: &Self| -> Option<(Arc<crate::durability::ColdBlock>, u16)> {
+            if message.is_cleared() || message.0.typed.load().is_some() {
+                return None;
+            }
+            let content = message.0.content()?;
+            let stored = content.stored()?;
+            if stored.loaded.is_some() {
+                return None;
+            }
+            let cold = stored.cold.as_ref()?;
+            Some((Arc::clone(&cold.block), cold.slot))
+        };
+        let Some((block, first_slot)) = messages.get(at).and_then(cold_slot) else {
+            return 0;
+        };
+        let mut count = 1;
+        while let Some(next) = messages.get(at + count) {
+            let Some((next_block, next_slot)) = cold_slot(next) else {
+                break;
+            };
+            if !Arc::ptr_eq(&block, &next_block)
+                || usize::from(next_slot) != usize::from(first_slot) + count
+            {
+                break;
+            }
+            count += 1;
+        }
+        if count <= 1 {
+            return 0;
+        }
+        block.append_slots_to(first_slot, count, out, ranges);
+        count
+    }
+
     fn layout(&self) -> MessageLayout {
         if !self.is_cleared() && self.0.flags.load(Ordering::Acquire) & LAYOUT_PLAIN != 0 {
             return MessageLayout::plain_eligible();
@@ -2378,7 +2437,8 @@ impl WireMessage for HistoryMessage {
         };
         match &*current {
             Content::Wire(existing) => {
-                if Arc::ptr_eq(existing.owner(), slice.owner()) && existing.range() == slice.range() {
+                if Arc::ptr_eq(existing.owner(), slice.owner()) && existing.range() == slice.range()
+                {
                     return;
                 }
                 debug_assert_eq!(existing.as_str(), slice.as_str());
@@ -2406,7 +2466,9 @@ impl WireMessage for HistoryMessage {
             .0
             .content
             .compare_and_swap(&current, Some(Arc::new(Content::Wire(slice))));
-        if previous.as_ref().is_some_and(|prev| Arc::ptr_eq(prev, &current))
+        if previous
+            .as_ref()
+            .is_some_and(|prev| Arc::ptr_eq(prev, &current))
             && !crate::sim::mutated(crate::sim::Mutation::WireTypedKept)
         {
             self.0.typed.store(None);
@@ -2431,8 +2493,8 @@ impl WireMessage for HistoryMessage {
                 && let Some(stored) = content.stored()
                 && stored.is_resident()
             {
-                return Ok(match &stored.paged {
-                    Some(paged) => Encoded::Shared(Arc::clone(paged)),
+                return Ok(match stored.paged_str() {
+                    Some(paged) => Encoded::Shared(paged),
                     None => Encoded::Owned(
                         stored.with_owner(|owner| crate::spliced(owner, &stored.splices)),
                     ),
@@ -3071,7 +3133,7 @@ pub(crate) fn packed_index(json: &Arc<str>, message: &Message) -> Option<Vec<u8>
         Role::System => return None,
     };
     let entry = Entry::new(message, None, None);
-    let stored = entry.indexed(&EncodedPayload::from_json(Arc::clone(json)), message)?;
+    let stored = entry.indexed_for(&EncodedPayload::from_json(Arc::clone(json)), message, false)?;
     let layout = stored.layout.packed()?;
     let results = entry.results.get()?;
     assert_eq!(
@@ -3096,7 +3158,7 @@ pub(crate) fn packed_index(json: &Arc<str>, message: &Message) -> Option<Vec<u8>
     index.push(u8::from(
         entry.flags.load(Ordering::Acquire) & COMPANIONS != 0,
     ));
-    index.push(u8::from(stored.paged.is_some()));
+    index.push(u8::from(stored.is_paged));
     assert_eq!(
         stored.cleared().is_some(),
         !results.is_empty(),
@@ -3171,21 +3233,9 @@ impl HistoryMessage {
         if paged && results.is_empty() {
             return None;
         }
-        let spliced =
-            |owner: &str| paged.then(|| Arc::<str>::from(crate::spliced(owner, &splices)));
-        let (paged, check) = match (&json, &cold) {
-            (Some(json), _) => (spliced(json), OnceLock::new()),
-            (None, Some(cold)) => match cold.block.unpacked(cold.slot) {
-                Some((check, paged)) => (paged, check.map_or_else(OnceLock::new, OnceLock::from)),
-                None => cold.with_json(|owner| {
-                    (
-                        spliced(owner),
-                        OnceLock::from(nanocode_backend_claude_client::message_check(owner)),
-                    )
-                }),
-            },
-            (None, None) => return None,
-        };
+        if json.is_none() && cold.is_none() {
+            return None;
+        }
         let stored = Stored {
             key: key.map_or_else(OnceLock::new, OnceLock::from),
             length,
@@ -3194,13 +3244,14 @@ impl HistoryMessage {
             words: stored_words,
             turn_start,
             compacted,
-            paged,
+            is_paged: paged,
+            paged: OnceLock::new(),
             splices,
             cleared: OnceLock::new(),
             tool_uses,
             loaded: json,
             cold,
-            check,
+            check: OnceLock::new(),
         };
         let flags = COMPANIONS_KNOWN | HOLD_SETTLED | if companions { COMPANIONS } else { 0 };
         let entry = Entry {

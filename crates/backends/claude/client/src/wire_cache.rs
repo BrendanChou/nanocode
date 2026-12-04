@@ -323,6 +323,7 @@ impl Hashed {
         seed: &[u8],
         verify: bool,
         messages: &[M],
+        body: Option<&CachedBody>,
         encode: &dyn Fn(&crate::Message) -> Result<String, ClaudeError>,
     ) -> Result<Option<Self>, ClaudeError> {
         let mut reader = SeedReader(seed);
@@ -359,7 +360,13 @@ impl Hashed {
         }
         let checks = messages[..count]
             .iter()
-            .map(|message| message.wire_check(encode))
+            .enumerate()
+            .map(
+                |(idx, message)| match body.and_then(|cached| cached.message_slice(idx)) {
+                    Some(slice) => Ok(crate::message_check(slice)),
+                    None => message.wire_check(encode),
+                },
+            )
             .collect::<Result<Vec<_>, _>>()?;
         if verify && fingerprint(&checks) != print {
             return Ok(None);
@@ -579,7 +586,11 @@ impl CachedBody {
                 Arc::from(String::from_utf8(inflate(frame, word(entry + 12)?)?).ok()?);
             let mut ranges = Vec::with_capacity(count);
             let mut end = 0;
-            for length in lengths.get(first * 4..(first + count) * 4)?.as_chunks::<4>().0 {
+            for length in lengths
+                .get(first * 4..(first + count) * 4)?
+                .as_chunks::<4>()
+                .0
+            {
                 let start = match ranges.is_empty() {
                     true => 0,
                     false if plain.as_bytes().get(end) == Some(&b',') => end + 1,
@@ -668,6 +679,55 @@ impl CachedBody {
         count
     }
 
+    pub(crate) fn message_slice(&self, index: usize) -> Option<&str> {
+        if index < self.sealed_messages {
+            let mut offset = index;
+            let mut ends_base = 0;
+            for ((_, chunk), &count) in self.sealed.iter().zip(&self.sealed_counts) {
+                if offset < count {
+                    let start = if offset == 0 {
+                        0
+                    } else {
+                        self.sealed_ends[ends_base + offset - 1] as usize + 1
+                    };
+                    let end = self.sealed_ends[ends_base + offset] as usize;
+                    return chunk.get(start..end);
+                }
+                offset -= count;
+                ends_base += count;
+            }
+            return None;
+        }
+        let range = self.tail_ranges.get(index - self.sealed_messages)?;
+        self.tail.get(range.clone())
+    }
+
+    pub(crate) fn try_adopt_cold_run<M: WireMessage>(
+        &mut self,
+        messages: &[M],
+        at: usize,
+    ) -> usize {
+        let length = self.tail.len();
+        let mut ranges = Vec::new();
+        let added = {
+            let tail = self.owned_tail(length);
+            M::append_cold_run(messages, at, tail, &mut ranges)
+        };
+        if added == 0 {
+            return 0;
+        }
+        self.tail_ranges.extend(ranges);
+        self.ids.extend(
+            messages[at..at + added]
+                .iter()
+                .map(|m| pack_id(m.wire_id())),
+        );
+        if self.tail.len() >= CHUNK_TARGET {
+            self.seal_tail(messages);
+        }
+        added
+    }
+
     pub(crate) fn append<M: WireMessage>(&mut self, json: &str, id: Option<u64>, messages: &[M]) {
         let length = self.tail.len();
         let tail = self.owned_tail(length);
@@ -713,11 +773,13 @@ impl CachedBody {
     }
 
     fn wire_body(&mut self, seed: Vec<u8>) -> Option<WireBodySection> {
-        if self.sealed.is_empty() {
+        let has_tail = !self.tail.is_empty() && !self.tail_ranges.is_empty();
+        if self.sealed.is_empty() && !has_tail {
             return None;
         }
-        let mut table = Vec::with_capacity(self.sealed.len() * WIRE_BODY_CHUNK);
-        let mut frames = Vec::with_capacity(self.sealed.len());
+        let chunk_count = self.sealed.len() + usize::from(has_tail);
+        let mut table = Vec::with_capacity(chunk_count * WIRE_BODY_CHUNK);
+        let mut frames = Vec::with_capacity(chunk_count);
         let mut frames_len: u64 = 0;
         let mut first: u32 = 0;
         for (((_, chunk), held), &count) in self
@@ -747,7 +809,22 @@ impl CachedBody {
             first += count;
             frames.push(frame);
         }
-        let mut ends = Vec::with_capacity(self.sealed_ends.len() * 4);
+        if has_tail {
+            let frame: Arc<[u8]> =
+                nanocode_zstd::compress(self.tail.as_bytes(), WIRE_BODY_FRAME_LEVEL)
+                    .ok()?
+                    .into();
+            let count = u32::try_from(self.tail_ranges.len()).ok()?;
+            table.extend_from_slice(&frames_len.to_le_bytes());
+            table.extend_from_slice(&u32::try_from(frame.len()).ok()?.to_le_bytes());
+            table.extend_from_slice(&u32::try_from(self.tail.len()).ok()?.to_le_bytes());
+            table.extend_from_slice(&first.to_le_bytes());
+            table.extend_from_slice(&count.to_le_bytes());
+            frames_len += frame.len() as u64;
+            first += count;
+            frames.push(frame);
+        }
+        let mut ends = Vec::with_capacity((self.sealed_ends.len() + self.tail_ranges.len()) * 4);
         let mut start = 0;
         let mut chunk_ends = self.sealed_counts.iter().scan(0, |at, &count| {
             *at += count;
@@ -762,10 +839,15 @@ impl CachedBody {
                 chunk_end = chunk_ends.next();
             }
         }
+        if has_tail {
+            for range in &self.tail_ranges {
+                ends.extend_from_slice(&u32::try_from(range.end - range.start).ok()?.to_le_bytes());
+            }
+        }
         let ends = nanocode_zstd::compress(&ends, WIRE_BODY_FRAME_LEVEL).ok()?;
         let mut head = [0_u8; WIRE_BODY_HEAD];
         head[0] = WIRE_BODY_VERSION;
-        head[4..8].copy_from_slice(&u32::try_from(self.sealed.len()).ok()?.to_le_bytes());
+        head[4..8].copy_from_slice(&u32::try_from(chunk_count).ok()?.to_le_bytes());
         head[8..12].copy_from_slice(&first.to_le_bytes());
         head[12..16].copy_from_slice(&u32::try_from(ends.len()).ok()?.to_le_bytes());
         head[16..20].copy_from_slice(&u32::try_from(seed.len()).ok()?.to_le_bytes());
@@ -1079,9 +1161,33 @@ impl WireCache {
         seed
     }
 
+    pub(crate) fn planted_body_for_seed<M: WireMessage>(
+        &self,
+        messages: &[M],
+    ) -> Option<CachedBody> {
+        let bytes = self.planted.take()?;
+        let (seed, verify) = self.seed.take()?;
+        let body = if verify {
+            CachedBody::planted(&bytes, &seed, messages)
+        } else {
+            None
+        };
+        self.seed.put((seed, verify));
+        body
+    }
+
     pub(crate) fn seeded_hashed<M: WireMessage>(
         &self,
         messages: &[M],
+        encode: &dyn Fn(&crate::Message) -> Result<String, ClaudeError>,
+    ) -> Result<Hashed, ClaudeError> {
+        self.seeded_hashed_with_body(messages, None, encode)
+    }
+
+    pub(crate) fn seeded_hashed_with_body<M: WireMessage>(
+        &self,
+        messages: &[M],
+        body: Option<&CachedBody>,
         encode: &dyn Fn(&crate::Message) -> Result<String, ClaudeError>,
     ) -> Result<Hashed, ClaudeError> {
         let previous = self.hashed.take().unwrap_or_default();
@@ -1091,7 +1197,7 @@ impl WireCache {
         if !previous.is_empty() {
             return Ok(previous);
         }
-        let Some(seeded) = Hashed::seeded(&seed, verify, messages, encode)? else {
+        let Some(seeded) = Hashed::seeded(&seed, verify, messages, body, encode)? else {
             return Ok(previous);
         };
         if verify {

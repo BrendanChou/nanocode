@@ -617,7 +617,7 @@ impl LiveContext {
     pub fn from_kept(head: Head, bytes: &[u8]) -> Result<Self, LiveError> {
         let mut live = Self::new(head);
         let indexed = kept_gates_each(bytes, |decoded| live.apply(decoded))?;
-        live.stored = bytes.len() as u64;
+        live.stored = live.stored.saturating_add(bytes.len() as u64);
         live.kept_from(head, indexed)
     }
 
@@ -628,7 +628,7 @@ impl LiveContext {
         let mut live = Self::new(head);
         let stored = reader.remaining();
         let indexed = kept_gates_streamed(reader, |decoded| live.apply(decoded))?;
-        live.stored = stored;
+        live.stored = live.stored.saturating_add(stored);
         live.kept_from(head, indexed)
     }
 
@@ -1254,6 +1254,7 @@ impl LiveContext {
                             ord: *ord,
                             hash: chunk.hash,
                         });
+                        self.stored = self.stored.saturating_add(chunk.len);
                         *ord += 1;
                     }
                 }

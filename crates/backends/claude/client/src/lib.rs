@@ -1464,6 +1464,18 @@ pub trait WireMessage {
         None
     }
 
+    fn append_cold_run(
+        _messages: &[Self],
+        _at: usize,
+        _out: &mut String,
+        _ranges: &mut Vec<std::ops::Range<usize>>,
+    ) -> usize
+    where
+        Self: Sized,
+    {
+        0
+    }
+
     fn layout(&self) -> MessageLayout {
         MessageLayout::message(&self.message())
     }
@@ -4540,13 +4552,12 @@ fn api_body<M: WireMessage>(
         };
         return planned_body(parts, messages, cache, stamp, &encode);
     }
-    let previous = match cache {
-        Some(cache) => cache.seeded_hashed(messages, &encode)?,
-        None => wire_cache::Hashed::default(),
-    };
-    let hashed = resumed_hashed(previous, messages, stamp, &encode)?;
     let mut cached = cache
-        .and_then(|cache| cache.body().or_else(|| cache.planted_body(messages)))
+        .and_then(|cache| {
+            cache
+                .body()
+                .or_else(|| cache.planted_body_for_seed(messages))
+        })
         .unwrap_or_default();
     let body_known = cached.known_stamped(messages, stamp);
     let mut at = cached.truncate(body_known);
@@ -4556,11 +4567,21 @@ fn api_body<M: WireMessage>(
             at += adopted;
             continue;
         }
+        let cold = cached.try_adopt_cold_run(messages, at);
+        if cold > 0 {
+            at += cold;
+            continue;
+        }
         let message = &messages[at];
         let json = message.encoded(false, &encode)?;
         cached.append(&json, message.wire_id(), messages);
         at += 1;
     }
+    let previous = match cache {
+        Some(cache) => cache.seeded_hashed_with_body(messages, Some(&cached), &encode)?,
+        None => wire_cache::Hashed::default(),
+    };
+    let hashed = resumed_hashed(previous, messages, stamp, &encode)?;
     cached.set_stamp(stamp);
     let tail_len = tail.iter().map(|part| part.len()).sum::<usize>() + "],".len();
     let mut head = String::with_capacity(start);

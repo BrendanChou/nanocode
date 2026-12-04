@@ -432,6 +432,28 @@ impl GateSession {
         self.writer().map(Writer::live)
     }
 
+    pub fn held_exact_fold(
+        &self,
+        family: &str,
+        format: u32,
+        template: Hash,
+    ) -> Option<(nanocode_durability_core::Snapshot, Option<Vec<u8>>)> {
+        let kept = self.held.as_ref()?;
+        let writer = self.writer().ok()?;
+        let head = writer.live().head();
+        if kept.fold.family != family
+            || kept.fold.format != format
+            || kept.last != head.last
+            || kept.root != head.root
+            || kept.template != Some(template)
+            || !writer.pending().is_empty()
+            || !self.log.tail.is_empty()
+        {
+            return None;
+        }
+        Some((kept.fold.clone(), kept.route.clone()))
+    }
+
     pub fn input(
         &mut self,
         class: InputClass,
@@ -815,9 +837,9 @@ impl GateSession {
                 Ok(committed)
             }
             Resolution::Retry => {
-                let _ = self.writing().and_then(|writer| {
-                    writer.cancel_sending().map_err(GatesError::Writer)
-                });
+                let _ = self
+                    .writing()
+                    .and_then(|writer| writer.cancel_sending().map_err(GatesError::Writer));
                 Err(GatesError::Uncommitted)
             }
             Resolution::Fenced(head) => {

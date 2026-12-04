@@ -255,9 +255,9 @@ impl ColdBlock {
             buffer: Vec::new(),
             at: 0,
         };
-        let columns = reader
-            .cold_columns()
-            .unwrap_or_else(|error| panic!("a kept cold block body reads as it was written: {error}"));
+        let columns = reader.cold_columns().unwrap_or_else(|error| {
+            panic!("a kept cold block body reads as it was written: {error}")
+        });
         assert!(
             reader.remaining() == 0
                 && columns.ends.len() == usize::from(body.slots)
@@ -473,6 +473,17 @@ impl ColdBlock {
         (!index.is_empty()).then_some(index)
     }
 
+    pub(crate) fn is_known_empty(&self, slot: u16) -> bool {
+        if let Some((index, messages)) = &self.shared {
+            return index.is_known_empty(messages[usize::from(slot)]);
+        }
+        let idx = usize::from(slot);
+        let start = idx
+            .checked_sub(1)
+            .map_or(0, |prev| self.index_ends[prev] as usize);
+        self.known && start == self.index_ends[idx] as usize
+    }
+
     pub(crate) fn known_index(&self, slot: u16) -> Option<&[u8]> {
         if let Some((index, messages)) = &self.shared {
             return index.get(messages[usize::from(slot)]);
@@ -527,10 +538,75 @@ impl ColdBlock {
     }
 
     pub(crate) fn may_hold_bash(&self) -> bool {
-        match (&self.body, self.derived.get()) {
-            (Some(kept), None) => kept.bash,
-            _ => self.derived().bash,
+        if let Some(kept) = &self.body {
+            return kept.bash;
         }
+        if let Some(derived) = self.derived.get() {
+            return derived.bash;
+        }
+        memchr::memmem::find(&self.decompress(), BASH.as_bytes()).is_some()
+    }
+
+    pub(crate) fn append_slots_bytes(
+        &self,
+        start_slot: u16,
+        count: usize,
+        thinking_kept: bool,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let plain = self.decompress();
+        let first = usize::from(start_slot);
+        let mut prev = first
+            .checked_sub(1)
+            .map_or(0, |idx| self.ends[idx] as usize);
+        let end_all = self.ends[first + count - 1] as usize;
+        let span = &plain[prev..end_all];
+        if memchr::memmem::find(span, br#""role":"system""#).is_some()
+            || (!thinking_kept
+                && (memchr::memmem::find(span, br#""type":"thinking""#).is_some()
+                    || memchr::memmem::find(span, br#""type":"redacted_thinking""#).is_some()))
+        {
+            return false;
+        }
+        out.reserve(end_all - prev + count);
+        for idx in first..first + count {
+            let end = self.ends[idx] as usize;
+            if !out.is_empty() {
+                out.push(b',');
+            }
+            out.extend_from_slice(&plain[prev..end]);
+            prev = end;
+        }
+        true
+    }
+
+    pub(crate) fn append_slots_to(
+        self: &Arc<Self>,
+        start_slot: u16,
+        count: usize,
+        out: &mut String,
+        ranges: &mut Vec<std::ops::Range<usize>>,
+    ) {
+        self.with_plain(|plain| {
+            let text = std::str::from_utf8(plain).expect("cold block entries are UTF-8");
+            let first = usize::from(start_slot);
+            let mut prev = first
+                .checked_sub(1)
+                .map_or(0, |idx| self.ends[idx] as usize);
+            let total = self.ends[first + count - 1] as usize - prev + count;
+            out.reserve(total);
+            ranges.reserve(count);
+            for idx in first..first + count {
+                let end = self.ends[idx] as usize;
+                if !out.is_empty() {
+                    out.push(',');
+                }
+                let s = out.len();
+                out.push_str(&text[prev..end]);
+                ranges.push(s..out.len());
+                prev = end;
+            }
+        });
     }
 
     pub(crate) fn len_at(&self, slot: u16) -> usize {
@@ -545,7 +621,7 @@ impl ColdBlock {
         self.with_json_at(slot, |json| Arc::from(json))
     }
 
-    pub(crate) fn with_json_at<R>(self: &Arc<Self>, slot: u16, read: impl FnOnce(&str) -> R) -> R {
+    fn with_plain<R>(self: &Arc<Self>, read: impl FnOnce(&[u8]) -> R) -> R {
         COLD_PLAIN.with(|cell| {
             let mut cached = cell.borrow_mut();
             let hit = cached.as_ref().is_some_and(|(block, _)| {
@@ -553,12 +629,15 @@ impl ColdBlock {
             });
             if !hit {
                 let plain = self.decompress();
-                self.derived_from(&plain);
                 *cached = Some((Arc::downgrade(self), plain));
             }
             let (_, plain) = cached.as_ref().expect("cold plain cached");
-            read(self.slice(plain, slot))
+            read(plain)
         })
+    }
+
+    pub(crate) fn with_json_at<R>(self: &Arc<Self>, slot: u16, read: impl FnOnce(&str) -> R) -> R {
+        self.with_plain(|plain| read(self.slice(plain, slot)))
     }
 
     fn decompress(&self) -> Vec<u8> {
@@ -583,7 +662,9 @@ impl ColdBlock {
 
     fn slice<'a>(&self, plain: &'a [u8], slot: u16) -> &'a str {
         let idx = usize::from(slot);
-        let start = idx.checked_sub(1).map_or(0, |prev| self.ends[prev] as usize);
+        let start = idx
+            .checked_sub(1)
+            .map_or(0, |prev| self.ends[prev] as usize);
         let end = self.ends[idx] as usize;
         std::str::from_utf8(&plain[start..end]).expect("cold block entry is UTF-8")
     }
@@ -593,7 +674,6 @@ impl ColdBlock {
         self.slice(&plain, slot).to_owned()
     }
 }
-
 
 const FOLD_KEEP_TAIL: usize = 16;
 
@@ -1182,19 +1262,18 @@ impl Kept {
                 Some((message, Some(raw.words), Some(Arc::clone(&raw.json))))
             }
             Self::Cold(cold) => {
-                let (message, record) = match cold.block.known_index(cold.slot) {
-                    Some([]) => {
-                        let json = cold.block.json_at(cold.slot);
-                        (RestoredMessage::Recorded(Arc::clone(&json)), Some(json))
-                    }
-                    _ => (
+                let (message, record) = if cold.block.is_known_empty(cold.slot) {
+                    let json = cold.block.json_at(cold.slot);
+                    (RestoredMessage::Recorded(Arc::clone(&json)), Some(json))
+                } else {
+                    (
                         RestoredMessage::Cold {
                             block: Arc::clone(&cold.block),
                             slot: cold.slot,
                             index: None,
                         },
                         None,
-                    ),
+                    )
                 };
                 Some((message, Some(cold.words()), record))
             }
@@ -1720,11 +1799,7 @@ impl DurableFold for ClaudeFold {
                         messages: &self.messages,
                     }),
                     false => {
-                        request.messages = self
-                            .messages
-                            .iter()
-                            .filter_map(Kept::owned)
-                            .collect();
+                        request.messages = self.messages.iter().filter_map(Kept::owned).collect();
                         serde_json::to_vec(&request)
                     }
                 }
@@ -1887,11 +1962,7 @@ impl ClaudeFold {
             request.diagnostics =
                 Some(serde_json::json!({"previous_message_id": self.previous_message_id}));
         }
-        let messages = self
-            .messages
-            .iter()
-            .filter_map(Kept::owned)
-            .collect();
+        let messages = self.messages.iter().filter_map(Kept::owned).collect();
         crate::agent::rendered_body(
             &rendering.policy,
             &rendering.wire_profile,
@@ -1940,11 +2011,7 @@ impl ClaudeFold {
             request.diagnostics =
                 Some(serde_json::json!({"previous_message_id": self.previous_message_id}));
         }
-        let messages = self
-            .messages
-            .iter()
-            .filter_map(Kept::owned)
-            .collect();
+        let messages = self.messages.iter().filter_map(Kept::owned).collect();
         crate::agent::rendered_wire(
             &rendering.policy,
             &rendering.wire_profile,
@@ -2064,10 +2131,12 @@ impl ClaudeFold {
             }
             let raws = batch_indices
                 .iter()
-                .map(|&idx| match std::mem::replace(&mut self.messages[idx], Kept::Indexed(None)) {
-                    Kept::Raw(raw) => *raw,
-                    _ => unreachable!("batch holds only raw messages"),
-                })
+                .map(
+                    |&idx| match std::mem::replace(&mut self.messages[idx], Kept::Indexed(None)) {
+                        Kept::Raw(raw) => *raw,
+                        _ => unreachable!("batch holds only raw messages"),
+                    },
+                )
                 .collect::<Vec<_>>();
             let block = ColdBlock::seal(raws);
             for (slot, idx) in batch_indices.into_iter().enumerate() {
@@ -2354,11 +2423,7 @@ impl ClaudeFold {
                 checkpoint,
             },
         )?;
-        Ok(fold
-            .messages
-            .iter()
-            .filter_map(Kept::owned)
-            .collect())
+        Ok(fold.messages.iter().filter_map(Kept::owned).collect())
     }
 
     pub(crate) fn seeded(checkpoint: &RawValue) -> Result<Vec<ClaudeDecision>, FoldError> {
@@ -2371,11 +2436,7 @@ impl ClaudeFold {
                 checkpoint,
             },
         )?;
-        let messages: Vec<Message> = fold
-            .messages
-            .iter()
-            .filter_map(Kept::owned)
-            .collect();
+        let messages: Vec<Message> = fold.messages.iter().filter_map(Kept::owned).collect();
         assert_eq!(
             messages.len(),
             fold.messages.len(),
@@ -2397,6 +2458,153 @@ impl ClaudeFold {
         }
         assert!(fold.inputs.is_empty(), "a based fold queues no input");
         Ok(seeded)
+    }
+
+    pub(crate) fn render_spliced(&self, thinking_kept: bool, out: &mut Vec<u8>) -> bool {
+        if self.indexed
+            || self.continuing
+            || self.open.is_some()
+            || !self.inputs.is_empty()
+            || !self.pending.is_empty()
+            || !matches!(self.phase, Phase::Ready)
+            || self.messages.is_empty()
+            || !self.settled.is_empty()
+            || self.settled()
+        {
+            return false;
+        }
+        if let Some(wire_body) = &self.wire_body
+            && Self::append_wire_body_bytes(wire_body, self.messages.len(), thinking_kept, out)
+        {
+            return true;
+        }
+        out.clear();
+        let mut at = 0usize;
+        while at < self.messages.len() {
+            match &self.messages[at] {
+                Kept::Cold(cold) => {
+                    let block = &cold.block;
+                    let first_slot = cold.slot;
+                    let mut count = 1usize;
+                    while let Some(Kept::Cold(next)) = self.messages.get(at + count) {
+                        if !Arc::ptr_eq(block, &next.block)
+                            || usize::from(next.slot) != usize::from(first_slot) + count
+                        {
+                            break;
+                        }
+                        count += 1;
+                    }
+                    if !block.append_slots_bytes(first_slot, count, thinking_kept, out) {
+                        return false;
+                    }
+                    at += count;
+                }
+                Kept::Raw(raw) => {
+                    let bytes = raw.json.as_bytes();
+                    if memchr::memmem::find(bytes, br#""role":"system""#).is_some()
+                        || (!thinking_kept
+                            && (memchr::memmem::find(bytes, br#""type":"thinking""#).is_some()
+                                || memchr::memmem::find(bytes, br#""type":"redacted_thinking""#)
+                                    .is_some()))
+                    {
+                        return false;
+                    }
+                    if !out.is_empty() {
+                        out.push(b',');
+                    }
+                    out.extend_from_slice(bytes);
+                    at += 1;
+                }
+                Kept::Message(_) | Kept::Indexed(_) => return false,
+            }
+        }
+        !out.is_empty()
+    }
+
+    fn append_wire_body_bytes(
+        bytes: &[u8],
+        expected_messages: usize,
+        thinking_kept: bool,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        if bytes.len() < 32 || bytes[0] != 1 {
+            return false;
+        }
+        let chunk_count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let message_count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let ends_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let seed_len = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+        let Ok(frames_len) = usize::try_from(u64::from_le_bytes(bytes[20..28].try_into().unwrap()))
+        else {
+            return false;
+        };
+        if chunk_count == 0 || message_count != expected_messages {
+            return false;
+        }
+        let Some(ends_at) = 32usize.checked_add(chunk_count.checked_mul(24).unwrap_or(usize::MAX))
+        else {
+            return false;
+        };
+        let Some(seed_at) = ends_at.checked_add(ends_len) else {
+            return false;
+        };
+        let Some(frames_at) = seed_at.checked_add(seed_len) else {
+            return false;
+        };
+        if frames_at.checked_add(frames_len) != Some(bytes.len()) {
+            return false;
+        }
+        let frames_area = &bytes[frames_at..];
+        let mut total_plain = 0usize;
+        for chunk_idx in 0..chunk_count {
+            let base = 32 + chunk_idx * 24;
+            let plain_len =
+                u32::from_le_bytes(bytes[base + 12..base + 16].try_into().unwrap()) as usize;
+            total_plain = total_plain.saturating_add(plain_len + 1);
+        }
+        out.reserve(total_plain);
+        for chunk_idx in 0..chunk_count {
+            let base = 32 + chunk_idx * 24;
+            let Ok(frame_at) = usize::try_from(u64::from_le_bytes(
+                bytes[base..base + 8].try_into().unwrap(),
+            )) else {
+                return false;
+            };
+            let frame_len =
+                u32::from_le_bytes(bytes[base + 8..base + 12].try_into().unwrap()) as usize;
+            let plain_len =
+                u32::from_le_bytes(bytes[base + 12..base + 16].try_into().unwrap()) as usize;
+            let Some(frame) = frame_at
+                .checked_add(frame_len)
+                .and_then(|end| frames_area.get(frame_at..end))
+            else {
+                return false;
+            };
+            let options = nanocode_zstd::DecoderOptions {
+                max_output_size: Some(plain_len),
+                single_frame: true,
+                ..nanocode_zstd::DecoderOptions::default()
+            };
+            let mut decoder = nanocode_zstd::StreamingDecoder::new(options);
+            if decoder.push(frame).is_err() || decoder.finish().is_err() {
+                return false;
+            }
+            let plain = decoder.take_output();
+            if plain.len() != plain_len
+                || memchr::memmem::find(&plain, br#""role":"system""#).is_some()
+                || (!thinking_kept
+                    && (memchr::memmem::find(&plain, br#""type":"thinking""#).is_some()
+                        || memchr::memmem::find(&plain, br#""type":"redacted_thinking""#)
+                            .is_some()))
+            {
+                return false;
+            }
+            if !out.is_empty() {
+                out.push(b',');
+            }
+            out.extend_from_slice(&plain);
+        }
+        !out.is_empty()
     }
 
     pub(crate) fn restored(&self) -> Restored {
@@ -3534,10 +3742,10 @@ impl ClaudeFold {
                 (true, _) => Some(self.context_tokens(&self.messages)),
                 (false, _) => Some(self.context()),
             },
-            tokens_anchor: self.open.as_ref().map_or_else(
-                || self.context_tokens(&self.messages),
-                |open| open.anchor,
-            ),
+            tokens_anchor: self
+                .open
+                .as_ref()
+                .map_or_else(|| self.context_tokens(&self.messages), |open| open.anchor),
             suppressed: self.continuing,
             rapid_compactions: self.rapid,
             rounds_since_compaction: self.rounds.saturating_sub(u8::from(self.replays())),

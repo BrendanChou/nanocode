@@ -1,4 +1,3 @@
-
 use std::sync::{Arc, OnceLock};
 
 use nanocode_durability_core::FoldError;
@@ -87,14 +86,28 @@ struct Decoded {
 }
 
 impl FoldIndex {
+    pub(crate) fn is_known_empty(&self, message: u32) -> bool {
+        if message == UNNAMED {
+            return false;
+        }
+        let (flags, len) = self.records[message as usize];
+        flags & KNOWN != 0 && len == 0
+    }
+
     pub(crate) fn get(&self, message: u32) -> Option<&[u8]> {
         if message == UNNAMED {
             return None;
         }
-        let decoded = self.decoded.get_or_init(|| self.decode()).as_ref()?;
         let (flags, len) = self.records[message as usize];
+        if flags & KNOWN == 0 {
+            return None;
+        }
+        if len == 0 {
+            return Some(&[]);
+        }
+        let decoded = self.decoded.get_or_init(|| self.decode()).as_ref()?;
         let start = decoded.starts[message as usize] as usize;
-        (flags & KNOWN != 0).then(|| &decoded.plain[start..start + len as usize])
+        Some(&decoded.plain[start..start + len as usize])
     }
 
     fn decode(&self) -> Option<Decoded> {
