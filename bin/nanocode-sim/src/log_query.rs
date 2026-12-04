@@ -1,14 +1,17 @@
 use std::{num::NonZeroU32, ops::Range, process::ExitCode, sync::Arc};
 
+use nanocode_durability_core::{Sql, SqlAccess, SqlStatement};
 use nanocode_log_query::{
-    MemoryLogIndex, PrefixClassifier, QueryBounds, QueryContext, ReadOnlySql, ReadPolicy,
-    ScopeMeta, TenantContext, TenantPolicy, sim as log_sim, validate_readonly_sql,
+    DefaultClassifier, LogIndexWriter, MemoryLogIndex, PrefixClassifier, ProjectedBatch,
+    QueryBounds, QueryContext, ReadOnlySql, ReadPolicy, ScopeMeta, TenantContext, TenantPolicy,
+    fold_stored_rows, sim as log_sim, validate_readonly_sql,
 };
-use nanocode_log_query_runtime::LogProjector;
+use nanocode_log_query_runtime::{LogCatchUp, LogProjector, LogQueryTools, LogSink, MemoryLogSink};
 use nanocode_sync::block_on;
+use nanocode_tool_host::{Tool, ToolContext, ToolInput};
 use nanocode_turnlog::{
     EffectClass, LogHost, Outcome, Record, Status,
-    parted::{ModelParts, PartStore, PartedLog},
+    parted::{ModelParts, PartStore, PartedLog, SqlParts},
     standalone_row,
 };
 use serde_json::{json, value::RawValue};
@@ -258,6 +261,7 @@ async fn run_seed_async(
     }
 
     check_readonly_guard()?;
+    check_sql_replay_and_catchup().await?;
 
     let mut digest = FNV_OFFSET;
     digest = fnv(digest, &(actual_events as u64).to_le_bytes());
@@ -330,6 +334,175 @@ SELECT COUNT(*) FROM nanocode_log_turns;",
         if validate_readonly_sql(sql).is_ok() {
             return Err(format!("unsafe sql was allowed: {sql}"));
         }
+    }
+    Ok(())
+}
+
+async fn check_sql_replay_and_catchup() -> Result<(), String> {
+    let lite: Arc<dyn Sql> =
+        crate::writeset::Lite::open().map_err(|err| format!("open sqlite failed: {err}"))?;
+    LogIndexWriter::migrate(lite.as_ref())
+        .await
+        .map_err(|err| format!("migrate log_query failed: {err}"))?;
+    let parts = Arc::new(SqlParts::new(Arc::clone(&lite)).with_notify(false));
+    let count = NonZeroU32::new(4).expect("non-zero partitions");
+    let log = Arc::new(PartedLog::new(parts, count));
+    log.migrate()
+        .await
+        .map_err(|err| format!("migrate parted failed: {err}"))?;
+    let projector = Arc::new(LogProjector::sql(Arc::clone(&log), Arc::clone(&lite)));
+    let scope = "acme/replay".to_owned();
+    let row1 = encode_records(1, 1_764_800_000_000, "r-turn-1", "replay_one")?;
+    let row2 = encode_records(2, 1_764_800_001_000, "r-turn-2", "replay_two")?;
+    log.append(&scope, &[(1, row1.clone()), (2, row2.clone())])
+        .await
+        .map_err(|err| format!("sqlite append failed: {err}"))?;
+    let drained = projector
+        .drain_all()
+        .await
+        .map_err(|err| format!("sqlite drain failed: {err}"))?;
+    if drained.entries < 2 {
+        return Err(format!("expected >=2 projected entries, got {}", drained.entries));
+    }
+    let part = log.partition(&scope);
+    let mut batch = ProjectedBatch::default();
+    fold_stored_rows(
+        &scope,
+        &[(1, row1), (2, row2)],
+        &DefaultClassifier,
+        &mut batch,
+    )
+    .map_err(|err| format!("fold replay batch failed: {err}"))?;
+    LogIndexWriter::flush_batch_at(
+        lite.as_ref(),
+        &batch,
+        part.0,
+        "nanocode/log_query",
+        drained.last_pos,
+    )
+    .await
+    .map_err(|err| format!("replay flush_batch_at failed: {err}"))?;
+
+    let stmt = SqlStatement {
+        sql: "SELECT CAST(turn_count AS TEXT), CAST(event_count AS TEXT) FROM nanocode_log_sessions WHERE scope = ?1",
+        params: vec![scope.as_str()],
+    };
+    let rows = lite
+        .run(SqlAccess::Read, "sim.replay.session", &[stmt])
+        .await
+        .map_err(|err| format!("read session failed: {err}"))?;
+    let first_row = rows
+        .first()
+        .and_then(|set| set.first())
+        .ok_or_else(|| "missing replayed session row".to_owned())?;
+    let turn_count = first_row.first().and_then(Option::as_deref).unwrap_or("");
+    let event_count = first_row.get(1).and_then(Option::as_deref).unwrap_or("");
+    let expected_events = batch.events.len().to_string();
+    if turn_count != "2" || event_count != expected_events {
+        return Err(format!(
+            "SQLite crash-replay inflated counts: turn_count={turn_count} (expected 2), event_count={event_count} (expected {expected_events})"
+        ));
+    }
+    let rstmt = SqlStatement {
+        sql: "SELECT response FROM nanocode_log_turns WHERE scope = ?1 AND turn_id = 'r-turn-1'",
+        params: vec![scope.as_str()],
+    };
+    let rrows = lite
+        .run(SqlAccess::Read, "sim.replay.turn", &[rstmt])
+        .await
+        .map_err(|err| format!("read turn failed: {err}"))?;
+    let response = rrows
+        .first()
+        .and_then(|set| set.first())
+        .and_then(|row| row.first())
+        .and_then(Option::as_deref)
+        .unwrap_or("");
+    if response != "answer replay_one" {
+        return Err(format!(
+            "SQLite crash-replay duplicated response: {response:?}"
+        ));
+    }
+
+    // Verify MemoryLogSink replay idempotency and LogQueryTools::with_catch_up freshness.
+    let mem_parts = Arc::new(ModelParts::new());
+    let mem_log = Arc::new(PartedLog::new(
+        mem_parts,
+        NonZeroU32::new(4).expect("non-zero partitions"),
+    ));
+    mem_log
+        .migrate()
+        .await
+        .map_err(|err| format!("mem migrate failed: {err}"))?;
+    let mem_index = MemoryLogIndex::new();
+    let mem_sink = Arc::new(MemoryLogSink::new(mem_index.clone()));
+    let mem_proj = Arc::new(LogProjector::memory(
+        Arc::clone(&mem_log),
+        mem_index.clone(),
+    ));
+    let fresh_scope = "acme/fresh".to_owned();
+    let fresh_row = encode_records(1, 1_764_800_002_000, "fresh-turn-1", "catchup_needle")?;
+    mem_log
+        .append(&fresh_scope, &[(1, fresh_row.clone())])
+        .await
+        .map_err(|err| format!("mem append failed: {err}"))?;
+    let tools = LogQueryTools::memory(mem_index.clone())
+        .with_catch_up(Arc::clone(&mem_proj) as Arc<dyn LogCatchUp>)
+        .into_tool();
+    let ctx = ToolContext::new(&fresh_scope, "fresh-turn-1", "call-catchup", &[], 0);
+    let raw_args = RawValue::from_string(
+        json!({
+            "sql": "SELECT scope, turn_id, response FROM nanocode_log_turns WHERE scope = $1",
+            "params": [fresh_scope],
+        })
+        .to_string(),
+    )
+    .map_err(|err| format!("raw args failed: {err}"))?;
+    let output = tools
+        .execute(ToolInput::Function(raw_args), ctx)
+        .await
+        .map_err(|err| format!("log_query with_catch_up failed: {err:?}"))?;
+    let parsed = output.structured_result();
+    let count = parsed
+        .get("row_count")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    if count != 1 {
+        return Err(format!(
+            "LogQueryTools::with_catch_up missed newly committed turn: row_count={count}"
+        ));
+    }
+    let mut mem_batch = ProjectedBatch::default();
+    fold_stored_rows(
+        &fresh_scope,
+        &[(1, fresh_row)],
+        &DefaultClassifier,
+        &mut mem_batch,
+    )
+    .map_err(|err| format!("fold mem batch failed: {err}"))?;
+    let mem_part = mem_log.partition(&fresh_scope);
+    mem_sink
+        .commit(mem_part, "nanocode/log_query", 1, &mem_batch)
+        .await
+        .map_err(|err| format!("mem sink replay commit failed: {err}"))?;
+    let check = mem_index
+        .query(
+            &nanocode_log_query::SessionSetup::default(),
+            QueryBounds::default(),
+            "SELECT turn_count, event_count FROM nanocode_log_sessions WHERE scope = $1",
+            &[fresh_scope.as_str()],
+        )
+        .await
+        .map_err(|err| format!("mem replay verify failed: {err}"))?;
+    let tc = check
+        .rows
+        .first()
+        .and_then(|r| r.first())
+        .and_then(Option::as_deref)
+        .unwrap_or("");
+    if tc != "1" {
+        return Err(format!(
+            "MemoryLogSink replay inflated turn_count: {tc} (expected 1)"
+        ));
     }
     Ok(())
 }

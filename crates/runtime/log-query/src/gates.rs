@@ -379,6 +379,7 @@ impl<C: ScopeClassifier + 'static> GateLogIndex<C> {
             cached.last_seq > 0
                 && now.head.root == cached.root
                 && now.head.last >= cached.last_seq
+                && (now.head.last > cached.last_seq || now.check == cached.tip.check)
         });
         let (mut next, stats) = if can_delta
             && let Some(cached) = prev.as_ref()
@@ -387,9 +388,24 @@ impl<C: ScopeClassifier + 'static> GateLogIndex<C> {
             let after = cached.last_seq;
             let mut sink = SummarySink::new(session.key(), &mut next, extract.as_deref());
             match self.store.live_after(&session, after, &mut sink).await {
-                Ok(head) => {
+                Ok(head)
+                    if head.root == cached.root
+                        || sim::mutated(sim::Mutation::CompactionRace) =>
+                {
                     let delta_stats = sink.finish(head, now);
                     (next, delta_stats)
+                }
+                Ok(_) => {
+                    let mut fresh = SessionCache::default();
+                    let mut full = SummarySink::new(session.key(), &mut fresh, extract.as_deref());
+                    match self.store.live(&session, &mut full).await {
+                        Ok(head) => {
+                            let delta_stats = full.finish(head, now);
+                            (fresh, delta_stats)
+                        }
+                        Err(StoreError::NotCommitted(_)) => return Ok(None),
+                        Err(error) => return Err(error.into()),
+                    }
                 }
                 Err(StoreError::NotCommitted(_)) => return Ok(None),
                 Err(_) => {
@@ -473,7 +489,14 @@ impl<'a> SummarySink<'a> {
     }
 
     fn finish(self, head: Head, tip: Tip) -> SessionDeltaStats {
-        self.cache.tip = tip;
+        self.cache.tip = if tip.head == head {
+            tip
+        } else {
+            let check = (head.last == tip.head.last && head.root == tip.head.root)
+                .then_some(tip.check)
+                .flatten();
+            Tip { head, check }
+        };
         self.cache.last_seq = head.last;
         self.cache.root = head.root;
         SessionDeltaStats {
@@ -681,17 +704,38 @@ impl<C: ScopeClassifier + 'static> LogSource for GateLogIndex<C> {
                             .as_ref()
                             .and_then(|extracts| extracts.extract(&id));
                         let session = Session::new(id.as_str());
-                        let read = Read {
-                            store: self.store.as_ref(),
-                            session: &session,
-                            meta: &meta,
-                            excluded,
-                            extract: extract.as_deref(),
-                            cached: &cached,
-                            scan: &scan,
-                        };
-                        if read.rows(sink).await? {
-                            break;
+                        let mut current = cached;
+                        let mut retried = false;
+                        loop {
+                            let mut tracked = TrackSink { sink, emitted: 0 };
+                            let read = Read {
+                                store: self.store.as_ref(),
+                                session: &session,
+                                meta: &meta,
+                                excluded,
+                                extract: extract.as_deref(),
+                                cached: &current,
+                                scan: &scan,
+                            };
+                            match read.rows(&mut tracked).await {
+                                Ok(true) => return Ok(()),
+                                Ok(false) => break,
+                                Err(LogQueryError::Decode(msg))
+                                    if !retried && tracked.emitted == 0 =>
+                                {
+                                    let Some((refreshed, _)) = self.refresh_session(&id).await?
+                                    else {
+                                        break;
+                                    };
+                                    if refreshed.root != current.root {
+                                        current = refreshed;
+                                        retried = true;
+                                        continue;
+                                    }
+                                    return Err(LogQueryError::Decode(msg));
+                                }
+                                Err(error) => return Err(error),
+                            }
                         }
                     }
                 }
@@ -762,6 +806,22 @@ struct Read<'r> {
     extract: Option<&'r dyn Extract>,
     cached: &'r SessionCache,
     scan: &'r Scan,
+}
+
+struct TrackSink<'a> {
+    sink: &'a mut dyn RowSink,
+    emitted: usize,
+}
+
+impl RowSink for TrackSink<'_> {
+    fn reach(&self) -> Reach {
+        self.sink.reach()
+    }
+
+    fn row(&mut self, cells: &[Option<&str>]) -> bool {
+        self.emitted += 1;
+        self.sink.row(cells)
+    }
 }
 
 impl Read<'_> {

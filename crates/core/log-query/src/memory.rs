@@ -3,6 +3,7 @@ use crate::{
     ReadOnlySql, RowSink, Scan, ScopeMeta, ScopeRow, SessionDelta, SessionSetup, TurnDelta,
     Visibility,
     select::{parse_websearch_query, score_weighted_parts},
+    sim,
 };
 use nanocode_durability_core::{SqlDialect, StoreFuture};
 use nanocode_sync::Atom;
@@ -310,27 +311,45 @@ fn merge(snapshot: &mut Snapshot, batch: &ProjectedBatch) {
             })
             .or_insert_with(|| row.clone());
     }
-    for (scope, delta) in &batch.sessions {
-        let scoped = snapshot.scoped(scope);
-        match &mut scoped.session {
-            Some(existing) => merge_session(existing, delta),
-            None => scoped.session = Some(delta.clone()),
+    let mut new_turns: BTreeMap<&str, i64> = BTreeMap::new();
+    let mut saw_turns: BTreeSet<&str> = BTreeSet::new();
+    for ((scope, turn_id), delta) in &batch.turns {
+        saw_turns.insert(scope.as_str());
+        let turns = &mut snapshot.scoped(scope).turns;
+        if let Some(existing) = turns.get_mut(turn_id) {
+            merge_turn(existing, delta);
+        } else {
+            turns.insert(turn_id.clone(), delta.clone());
+            *new_turns.entry(scope.as_str()).or_insert(0) += 1;
         }
     }
-    for ((scope, turn_id), delta) in &batch.turns {
-        snapshot
-            .scoped(scope)
-            .turns
-            .entry(turn_id.clone())
-            .and_modify(|existing| merge_turn(existing, delta))
-            .or_insert_with(|| delta.clone());
-    }
+    let mut new_events: BTreeMap<&str, i64> = BTreeMap::new();
+    let mut saw_events: BTreeSet<&str> = BTreeSet::new();
     for event in &batch.events {
-        snapshot
-            .scoped(&event.scope)
-            .events
-            .entry((event.seq, event.ordinal))
-            .or_insert_with(|| event.clone());
+        saw_events.insert(event.scope.as_str());
+        let events = &mut snapshot.scoped(&event.scope).events;
+        if let std::collections::btree_map::Entry::Vacant(slot) =
+            events.entry((event.seq, event.ordinal))
+        {
+            slot.insert(event.clone());
+            *new_events.entry(event.scope.as_str()).or_insert(0) += 1;
+        }
+    }
+    for (scope, delta) in &batch.sessions {
+        let mut adjusted = delta.clone();
+        if !sim::mutated(sim::Mutation::ReplayNonIdempotent) {
+            if saw_turns.contains(scope.as_str()) {
+                adjusted.turn_count = new_turns.get(scope.as_str()).copied().unwrap_or(0);
+            }
+            if saw_events.contains(scope.as_str()) {
+                adjusted.event_count = new_events.get(scope.as_str()).copied().unwrap_or(0);
+            }
+        }
+        let scoped = snapshot.scoped(scope);
+        match &mut scoped.session {
+            Some(existing) => merge_session(existing, &adjusted),
+            None => scoped.session = Some(adjusted),
+        }
     }
 }
 

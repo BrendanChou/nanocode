@@ -1,7 +1,7 @@
 use nanocode_durability_core::{Sql, SqlAccess, SqlDialect, SqlStatement, StoreFuture};
 use nanocode_log_query::{
     DefaultClassifier, LogIndexWriter, LogQueryError, MemoryLogIndex, ProjectedBatch,
-    ScopeClassifier, fold_stored_rows,
+    ScopeClassifier, fold_stored_rows, sim,
 };
 use nanocode_partitions::Partition;
 use nanocode_platform::{MaybeSend, MaybeSync};
@@ -40,6 +40,28 @@ pub trait LogSink: MaybeSend + MaybeSync {
         part: Partition,
         reader: &'a str,
         pos: u64,
+    ) -> StoreFuture<'a, Result<(), LogQueryError>>;
+
+    /// Atomically apply `batch` and advance the sink cursor to `pos`, skipping the batch if
+    /// the cursor is already at or past `pos`.
+    fn commit<'a>(
+        &'a self,
+        part: Partition,
+        reader: &'a str,
+        pos: u64,
+        batch: &'a ProjectedBatch,
+    ) -> StoreFuture<'a, Result<(), LogQueryError>> {
+        Box::pin(async move {
+            self.flush(batch).await?;
+            self.advance(part, reader, pos).await
+        })
+    }
+}
+
+pub trait LogCatchUp: MaybeSend + MaybeSync {
+    fn catch_up<'a>(
+        &'a self,
+        scope: Option<&'a str>,
     ) -> StoreFuture<'a, Result<(), LogQueryError>>;
 }
 
@@ -100,6 +122,18 @@ impl LogSink for SqlLogSink {
     ) -> StoreFuture<'a, Result<(), LogQueryError>> {
         Box::pin(async { Ok(()) })
     }
+
+    fn commit<'a>(
+        &'a self,
+        part: Partition,
+        reader: &'a str,
+        pos: u64,
+        batch: &'a ProjectedBatch,
+    ) -> StoreFuture<'a, Result<(), LogQueryError>> {
+        Box::pin(async move {
+            LogIndexWriter::flush_batch_at(self.sql.as_ref(), batch, part.0, reader, pos).await
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -159,6 +193,31 @@ impl LogSink for MemoryLogSink {
                     *entry = pos;
                 }
             });
+            Ok(())
+        })
+    }
+
+    fn commit<'a>(
+        &'a self,
+        part: Partition,
+        _reader: &'a str,
+        pos: u64,
+        batch: &'a ProjectedBatch,
+    ) -> StoreFuture<'a, Result<(), LogQueryError>> {
+        Box::pin(async move {
+            let mut should_apply = true;
+            let mutate = sim::mutated(sim::Mutation::ReplayNonIdempotent);
+            self.cursors.update(|map| {
+                let entry = map.entry(part.0).or_insert(0);
+                if pos <= *entry && !mutate {
+                    should_apply = false;
+                } else if pos > *entry {
+                    *entry = pos;
+                }
+            });
+            if should_apply {
+                self.index.apply(batch);
+            }
             Ok(())
         })
     }
@@ -270,11 +329,12 @@ where
         }
         let events = u64::try_from(batch.events.len()).unwrap_or(u64::MAX);
         let scopes = u64::try_from(grouped.len()).unwrap_or(u64::MAX);
-        self.sink.flush(&batch).await?;
+        self.sink
+            .commit(part, &self.reader, last_pos, &batch)
+            .await?;
         if self.persist_cursor_in_log {
             self.log.cursor(part, &self.reader, last_pos).await?;
         }
-        self.sink.advance(part, &self.reader, last_pos).await?;
         Ok(ProjectedStats {
             entries: u64::try_from(entries.len()).unwrap_or(u64::MAX),
             scopes,
@@ -294,6 +354,24 @@ where
             total.last_pos = total.last_pos.max(stats.last_pos);
         }
         Ok(total)
+    }
+
+    pub async fn drain_partition(&self, part: Partition) -> Result<ProjectedStats, LogQueryError> {
+        let mut total = ProjectedStats::default();
+        loop {
+            let stats = self.project_partition_once(part).await?;
+            if stats.entries == 0 {
+                return Ok(total);
+            }
+            total.entries = total.entries.saturating_add(stats.entries);
+            total.scopes = total.scopes.saturating_add(stats.scopes);
+            total.events = total.events.saturating_add(stats.events);
+            total.last_pos = total.last_pos.max(stats.last_pos);
+        }
+    }
+
+    pub async fn catch_up_scope(&self, scope: &str) -> Result<ProjectedStats, LogQueryError> {
+        self.drain_partition(self.log.partition(scope)).await
     }
 
     pub async fn drain_all(&self) -> Result<ProjectedStats, LogQueryError> {
@@ -322,6 +400,25 @@ where
             }
         }
         Ok(())
+    }
+}
+
+impl<S, K, C> LogCatchUp for LogProjector<S, K, C>
+where
+    S: PartStore + 'static,
+    K: LogSink + 'static,
+    C: ScopeClassifier + 'static,
+{
+    fn catch_up<'a>(
+        &'a self,
+        scope: Option<&'a str>,
+    ) -> StoreFuture<'a, Result<(), LogQueryError>> {
+        Box::pin(async move {
+            match scope {
+                Some(scope) => self.catch_up_scope(scope).await.map(|_| ()),
+                None => self.drain_all().await.map(|_| ()),
+            }
+        })
     }
 }
 

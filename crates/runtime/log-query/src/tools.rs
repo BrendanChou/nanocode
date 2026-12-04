@@ -1,3 +1,4 @@
+use crate::LogCatchUp;
 use nanocode_log_query::{
     AllowAll, LogQueryError, MemoryLogIndex, QueryBounds, QueryContext, QueryResult, ReadOnlySql,
     ReadPolicy, validate_readonly_sql,
@@ -29,6 +30,7 @@ pub struct LogQueryTools {
     sql: Arc<dyn ReadOnlySql>,
     policy: Arc<dyn ReadPolicy>,
     bounds: QueryBounds,
+    catch_up: Option<Arc<dyn LogCatchUp>>,
 }
 
 impl LogQueryTools {
@@ -38,6 +40,7 @@ impl LogQueryTools {
             sql,
             policy,
             bounds: QueryBounds::default(),
+            catch_up: None,
         }
     }
 
@@ -53,6 +56,7 @@ impl LogQueryTools {
             sql,
             policy: Arc::new(AllowAll),
             bounds: QueryBounds::default(),
+            catch_up: None,
         }
     }
 
@@ -65,6 +69,12 @@ impl LogQueryTools {
     #[must_use]
     pub const fn with_bounds(mut self, bounds: QueryBounds) -> Self {
         self.bounds = bounds;
+        self
+    }
+
+    #[must_use]
+    pub fn with_catch_up(mut self, catch_up: Arc<dyn LogCatchUp>) -> Self {
+        self.catch_up = Some(catch_up);
         self
     }
 
@@ -143,6 +153,9 @@ impl TypedHandler<QueryArgs, ToolCallError> for QueryHandler {
         context: ToolContext<'_>,
     ) -> Result<Value, ToolCallError> {
         validate_readonly_sql(&args.sql)?;
+        if let Some(catch_up) = &self.0.catch_up {
+            catch_up.catch_up(None).await?;
+        }
         let qctx = query_context(&context);
         let setup = self.0.policy.session(&qctx)?;
         let mut bounds = self.0.bounds;

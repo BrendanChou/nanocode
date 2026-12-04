@@ -13,12 +13,14 @@ pub enum Mutation {
     ExistingRefused = 6,
     TiesUnordered = 7,
     WindowGap = 8,
+    CompactionRace = 9,
+    ReplayNonIdempotent = 10,
 }
 
 static ACTIVE: AtomicU8 = AtomicU8::new(0);
 
 impl Mutation {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::SkipExclusion,
         Self::DropEvent,
         Self::AllowWrite,
@@ -27,6 +29,8 @@ impl Mutation {
         Self::ExistingRefused,
         Self::TiesUnordered,
         Self::WindowGap,
+        Self::CompactionRace,
+        Self::ReplayNonIdempotent,
     ];
 
     #[must_use]
@@ -41,6 +45,8 @@ impl Mutation {
             Self::ExistingRefused => "existing_refused",
             Self::TiesUnordered => "ties_unordered",
             Self::WindowGap => "window_gap",
+            Self::CompactionRace => "compaction_race",
+            Self::ReplayNonIdempotent => "replay_non_idempotent",
         }
     }
 
@@ -56,6 +62,8 @@ impl Mutation {
             "existing_refused" => Some(Self::ExistingRefused),
             "ties_unordered" => Some(Self::TiesUnordered),
             "window_gap" => Some(Self::WindowGap),
+            "compaction_race" => Some(Self::CompactionRace),
+            "replay_non_idempotent" => Some(Self::ReplayNonIdempotent),
             _ => None,
         }
     }
