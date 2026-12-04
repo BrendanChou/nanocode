@@ -6,7 +6,7 @@ use nanocode_durability_core::{
 };
 use nanocode_sync::AtomMap;
 
-use crate::formats::{FAMILY, LOG_FAMILY};
+use crate::formats::{FAMILY, LOG_FAMILY, snapshot_default};
 use crate::log::Retention;
 use crate::store::{
     ChunkKey, ChunkSink, GateError, GateStore, Head, LegacyMigrator, LiveSink, Opened, Session,
@@ -166,7 +166,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             checked: AtomicBool::new(true),
             retention: Retention::History,
             legacy: None,
-            snapshots: false,
+            snapshots: snapshot_default().is_some(),
         })
     }
 
@@ -192,7 +192,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             checked: AtomicBool::new(false),
             retention,
             legacy: None,
-            snapshots: true,
+            snapshots: snapshot_default().is_some(),
         })
     }
 

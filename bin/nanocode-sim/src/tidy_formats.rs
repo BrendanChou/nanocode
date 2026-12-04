@@ -269,6 +269,12 @@ fn defaults(root: &Path, text: &mut String) -> std::io::Result<()> {
         nanocode::claude::formats::FAMILY,
         nanocode::claude::formats::writable()
     ));
+    text.push_str(&format!(
+        "{DEFAULT} {} {}\n",
+        nanocode_gatelog::formats::SNAPSHOT_FAMILY,
+        nanocode_gatelog::formats::snapshot_default()
+            .map_or_else(|| UNWRITTEN.to_owned(), |format| format.to_string())
+    ));
     for format in &DECLARED {
         text.push_str(&format!(
             "{DEFAULT} {} {}\n",
@@ -407,7 +413,7 @@ pub fn gate(lines: &str, gate: Gate) -> Vec<String> {
             !layout || value == WRITTEN || value == UNWRITTEN,
             "a layout is written or not"
         );
-        if layout && value == UNWRITTEN {
+        if value == UNWRITTEN {
             continue;
         }
         match (reader(lines, family, value), gate) {

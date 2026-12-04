@@ -29,6 +29,8 @@ const SNAPSHOT_RELEASES: [(u8, Option<&str>); 4] = [
     (SNAPSHOT_VERSION, Some("build-6207f41")),
 ];
 
+pub const DEFAULT_SNAPSHOT: Option<u8> = None;
+
 pub const TEMPLATE_FAMILY: &str = "gatelog_template";
 
 pub const TEMPLATE_VERSION: u8 = 1;
@@ -100,6 +102,18 @@ pub fn snapshot_releases() -> Vec<(u8, Option<&'static str>)> {
         "the newest gate log fold snapshot format is registered last"
     );
     formats
+}
+
+#[must_use]
+pub fn snapshot_default() -> Option<u8> {
+    assert!(
+        DEFAULT_SNAPSHOT.is_none_or(|default| default == SNAPSHOT_VERSION
+            && SNAPSHOT_RELEASES
+                .iter()
+                .any(|(format, release)| *format == default && release.is_some())),
+        "a release reads the default fold snapshot format"
+    );
+    DEFAULT_SNAPSHOT
 }
 
 #[must_use]

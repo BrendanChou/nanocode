@@ -25,17 +25,22 @@ pub enum Mutation {
     FenceUnchecked,
     GateSplit,
     DeferredBaseDropped,
+    SnapshotBeforeRelease,
 }
 
-pub const ALL: [Mutation; 3] = [
+pub const ALL: [Mutation; 4] = [
     Mutation::FenceUnchecked,
     Mutation::GateSplit,
     Mutation::DeferredBaseDropped,
+    Mutation::SnapshotBeforeRelease,
 ];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
-        self.crate_mutation().name()
+        match self {
+            Self::SnapshotBeforeRelease => "sql_log_snapshot_before_release",
+            _ => self.crate_mutation().name(),
+        }
     }
 
     pub const fn target(self) -> Invariant {
@@ -43,6 +48,7 @@ impl Mutation {
             Self::FenceUnchecked => Invariant::D4,
             Self::GateSplit => Invariant::D7,
             Self::DeferredBaseDropped => Invariant::D8,
+            Self::SnapshotBeforeRelease => Invariant::D1,
         }
     }
 
@@ -51,6 +57,7 @@ impl Mutation {
             Self::FenceUnchecked => gatelog::sim::Mutation::SqlFenceUnchecked,
             Self::GateSplit => gatelog::sim::Mutation::SqlGateSplit,
             Self::DeferredBaseDropped => gatelog::sim::Mutation::SqlLogDeferredBaseDropped,
+            Self::SnapshotBeforeRelease => gatelog::sim::Mutation::SnapshotBeforeRelease,
         }
     }
 }
@@ -869,6 +876,18 @@ pub fn drive(run: &mut Run, workload: &Workload) {
         .find(|mutation| run.is(super::WriteSetMutation::Sql(*mutation)))
         .map_or(gatelog::sim::Mutation::None, Mutation::crate_mutation);
     let mut store = RealSql::open(run.seed, run.args.mutation);
+    gatelog::sim::mutate(mutation);
+    run.checked(Invariant::D1);
+    if store.gates.keeps_snapshots() != gatelog::formats::snapshot_default().is_some() {
+        run.fail(
+            Invariant::D1,
+            format!(
+                "an append-only log SQL gate store keeps fold snapshots while the registry's default {} is {:?}",
+                gatelog::formats::SNAPSHOT_FAMILY,
+                gatelog::formats::snapshot_default()
+            ),
+        );
+    }
     real_core::drive_on(run, workload, &mut store, mutation);
     for invariant in std::mem::take(&mut store.checked) {
         run.checked(invariant);

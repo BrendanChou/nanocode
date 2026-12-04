@@ -53,6 +53,7 @@ default blob_runs unwritten
 default durability_state 11
 default row_tail 1
 default claude_state 3
+default gatelog_snapshot unwritten
 default session_checkpoint nanocode-session-checkpoint/1
 default jsonl_archive 2
 default antigravity_state antigravity.v2
