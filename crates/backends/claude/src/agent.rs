@@ -2862,19 +2862,34 @@ fn background_texts(session_id: &str, messages: &[HistoryMessage]) -> Vec<String
     let plain = local
         .chars()
         .all(|character| character.is_ascii_alphanumeric() || character == '-' || character == '_');
-    let texts = messages
-        .iter()
-        .filter(|message| !plain || message.holds(&finder))
-        .flat_map(|message| {
-            message
-                .view()
-                .content
-                .iter()
-                .filter(|block| !plain || serializes_str_containing(block, &finder))
-                .filter_map(|block| serde_json::to_string(block).ok())
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
+    let mut last_chunk: Option<(usize, bool)> = None;
+    let mut texts = Vec::new();
+    for message in messages {
+        if plain {
+            if let Some((ptr, slice)) = message.shared_chunk_ptr() {
+                let chunk_hit = match last_chunk {
+                    Some((prev, hit)) if prev == ptr => hit,
+                    _ => {
+                        let hit = finder.find(slice.owner().as_bytes()).is_some();
+                        last_chunk = Some((ptr, hit));
+                        hit
+                    }
+                };
+                if !chunk_hit || finder.find(slice.as_bytes()).is_none() {
+                    continue;
+                }
+            } else if !message.contains_plain(&finder) {
+                continue;
+            }
+        }
+        for block in &message.view().content {
+            if (!plain || serializes_str_containing(block, &finder))
+                && let Ok(text) = serde_json::to_string(block)
+            {
+                texts.push(text);
+            }
+        }
+    }
     assert!(
         !plain || texts.iter().all(|text| text.contains(&local)),
         "a plain session's background texts hold its command prefix"
@@ -3344,6 +3359,7 @@ fn wire_messages(
 struct WireTraits {
     ids: Vec<u64>,
     traits: Vec<u8>,
+    stamp: Option<crate::WireStamp>,
 }
 
 impl WireTraits {
@@ -3367,6 +3383,7 @@ impl WireTraits {
     }
 
     fn read<'a>(&mut self, messages: impl Iterator<Item = &'a HistoryMessage> + Clone) -> &[u8] {
+        self.stamp = None;
         let known = self
             .ids
             .iter()
@@ -3379,8 +3396,96 @@ impl WireTraits {
             self.ids.push(message.wire());
             self.traits.push(Self::of(message));
         }
-        assert_eq!(self.ids.len(), self.traits.len(), "each read message has its traits");
+        assert_eq!(
+            self.ids.len(),
+            self.traits.len(),
+            "each read message has its traits"
+        );
         &self.traits
+    }
+
+    fn read_stamped(
+        &mut self,
+        messages: &[HistoryMessage],
+        stamp: Option<crate::WireStamp>,
+    ) -> &[u8] {
+        let known = if stamp.is_some() && self.stamp == stamp && self.ids.len() <= messages.len() {
+            self.ids.len()
+        } else {
+            self.ids
+                .iter()
+                .zip(messages)
+                .take_while(|(id, message)| **id == message.wire())
+                .count()
+        };
+        self.ids.truncate(known);
+        self.traits.truncate(known);
+        for message in &messages[known..] {
+            self.ids.push(message.wire());
+            self.traits.push(Self::of(message));
+        }
+        self.stamp = stamp;
+        assert_eq!(
+            self.ids.len(),
+            self.traits.len(),
+            "each read message has its traits"
+        );
+        &self.traits
+    }
+}
+
+#[derive(Default)]
+struct WireScratch {
+    sent: history::History,
+    source_stamp: Option<crate::WireStamp>,
+    source_len: usize,
+    effort_updates: bool,
+    changes_any: bool,
+    cleared_entries: usize,
+    cleared_floors: [Option<usize>; 2],
+    floor_edited: bool,
+    floor_control: Option<crate::CacheControl>,
+    any_paged: bool,
+    dirty: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct WireLineage {
+    list: u64,
+    edits: u64,
+    source_stamp: Option<crate::WireStamp>,
+    source_len: usize,
+    effort_updates: bool,
+    cleared_entries: usize,
+    floor_edited: bool,
+}
+
+impl WireScratch {
+    fn from_history(sent: history::History) -> Self {
+        Self {
+            sent,
+            ..Self::default()
+        }
+    }
+
+    const fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    fn record_floor_edit(&mut self, control: Option<&crate::CacheControl>, dirty: bool) {
+        self.floor_edited = true;
+        self.floor_control = control.cloned();
+        if dirty {
+            self.dirty = true;
+        }
+    }
+}
+
+impl std::ops::Deref for WireScratch {
+    type Target = [HistoryMessage];
+
+    fn deref(&self) -> &[HistoryMessage] {
+        &self.sent
     }
 }
 
@@ -3392,7 +3497,11 @@ fn wire_messages_into(
     traits: &mut WireTraits,
 ) {
     let traits = traits.read(messages.iter().chain(suffix));
-    assert_eq!(traits.len(), messages.len() + suffix.len(), "every message has its traits");
+    assert_eq!(
+        traits.len(),
+        messages.len() + suffix.len(),
+        "every message has its traits"
+    );
     let mut placed = 0;
     let mut changes_any = false;
     for (message, &traits) in messages.iter().chain(suffix).zip(traits) {
@@ -3400,8 +3509,8 @@ fn wire_messages_into(
             continue;
         }
         changes_any |= traits & WireTraits::CHANGES != 0;
-        let separated = (traits & WireTraits::COMPANIONS != 0)
-            .then(|| separated_result_companions(message));
+        let separated =
+            (traits & WireTraits::COMPANIONS != 0).then(|| separated_result_companions(message));
         let message = separated.as_ref().unwrap_or(message);
         match sent.get_mut(placed) {
             Some(slot) => slot.clone_from(message),
@@ -3410,7 +3519,11 @@ fn wire_messages_into(
         placed += 1;
     }
     sent.truncate(placed);
-    assert_eq!(sent.len(), placed, "the wire list holds each placed message");
+    assert_eq!(
+        sent.len(),
+        placed,
+        "the wire list holds each placed message"
+    );
     if !changes_any {
         return;
     }
@@ -3914,7 +4027,8 @@ struct State {
     paging: Slot<durable::Paging>,
     words: Slot<history::Words>,
     facts_held: std::sync::atomic::AtomicUsize,
-    wire_sent: Slot<Vec<Arc<Vec<HistoryMessage>>>>,
+    wire_sent: Slot<Vec<Arc<WireScratch>>>,
+    wire_lineage: Atom<WireLineage>,
     wire_traits: Slot<WireTraits>,
     wire_checks: Slot<history::WireChecks>,
     held: Slot<durable::Cursor>,
@@ -4959,6 +5073,7 @@ struct ResponseContext<'a> {
     journal: Option<&'a mut Journal>,
     threaded: bool,
     preempt: Option<&'a mut watch::Receiver<u64>>,
+    stamp: Option<crate::WireStamp>,
 }
 const DEVELOPER_NOTICE_OPEN: &str = "<system-reminder>\n";
 const ATTRIBUTION: &str = "<system-reminder>\nAttribution for git commits and pull requests you create from here on (this replaces Claude Code's own earlier attribution guidance, such as a previous copy of this reminder; the user's own instructions about these lines, such as a CLAUDE.md or memory rule, take precedence over this reminder, but do not add attribution lines this reminder leaves out):\n- End git commit messages with:\nCo-Authored-By: Claude Code <noreply@anthropic.com>\n- End pull request descriptions with:\n\u{1f916} Generated with [Claude Code](https://claude.com/claude-code)\n</system-reminder>\n";
@@ -5001,10 +5116,9 @@ fn push_user_continuation(pending: &mut Vec<HistoryMessage>, text: &str) {
         .rev()
         .find(|message| message.role() != Role::System)
     {
-        Some(message) if message.role() == Role::User => message
-            .make_mut()
-            .content
-            .push(ContentBlock::text(text)),
+        Some(message) if message.role() == Role::User => {
+            message.make_mut().content.push(ContentBlock::text(text))
+        }
         _ => pending.push(Message::text(Role::User, text).into()),
     }
 }
@@ -5957,14 +6071,128 @@ impl State {
     async fn wire_cleared(
         &self,
         messages: &[HistoryMessage],
+        source_stamp: Option<crate::WireStamp>,
         suffix: &[HistoryMessage],
         effort_updates: bool,
-    ) -> Result<(Vec<HistoryMessage>, [Option<usize>; 2])> {
-        let mut sent = self.wire_scratch();
+        cache_control: Option<&crate::CacheControl>,
+    ) -> Result<(WireScratch, [Option<usize>; 2])> {
+        let mut scratch = self.wire_scratch();
+        let policy = self.render_policy();
+        let lineage = *self.wire_lineage.get();
+        let current_stamp = crate::WireStamp {
+            list: lineage.list,
+            edits: lineage.edits,
+        };
+        let incremental = !scratch.dirty
+            && scratch.sent.wire_stamp() == current_stamp
+            && source_stamp.is_some()
+            && scratch.source_stamp == source_stamp
+            && scratch.source_len <= messages.len()
+            && suffix.is_empty()
+            && scratch.effort_updates == effort_updates
+            && !scratch.changes_any
+            && policy.thinking != ThinkingRetention::Turn
+            && !(policy.omit_custom_model_thinking
+                && policy
+                    .model
+                    .parse::<nanocode_agent_core::ClaudeModel>()
+                    .is_err())
+            && (!scratch.floor_edited || scratch.floor_control.as_ref() == cache_control);
+        if incremental {
+            let prev_sent_len = scratch.sent.len();
+            let prev_source_len = scratch.source_len;
+            let mut traits = self.wire_traits.take().unwrap_or_default();
+            let read = traits.read_stamped(messages, source_stamp);
+            let mut changes_any = false;
+            for (message, &kind) in messages[prev_source_len..]
+                .iter()
+                .zip(&read[prev_source_len..])
+            {
+                if !effort_updates && kind & WireTraits::EFFORT_UPDATE != 0 {
+                    continue;
+                }
+                if kind & WireTraits::CHANGES != 0 {
+                    changes_any = true;
+                    break;
+                }
+                let separated = (kind & WireTraits::COMPANIONS != 0)
+                    .then(|| separated_result_companions(message));
+                let placed = separated.as_ref().unwrap_or(message);
+                scratch.any_paged |= placed.paged_original().is_some();
+                scratch.sent.push(placed.clone());
+            }
+            self.wire_traits.put(traits);
+            if !changes_any {
+                let prev_cleared = scratch.cleared_entries;
+                let (sent, floors, next_cleared) =
+                    policy.cleared(scratch.sent, Some(&self.wire_cache), prev_cleared);
+                scratch.sent = sent;
+                if !scratch.floor_edited
+                    || floors == scratch.cleared_floors
+                    || crate::sim::mutated(crate::sim::Mutation::WireStampStale)
+                {
+                    if scratch.any_paged {
+                        let uncleared = scratch
+                            .sent
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, message)| message.reaches_wire_uncleared())
+                            .map(|(at, _)| at)
+                            .collect::<Vec<_>>();
+                        if !uncleared.is_empty() {
+                            let policy = self.policy.as_deref().ok_or_else(|| {
+                                NanocodeError::InvalidRequest(
+                                    "a paged message needs its session's execution policy".into(),
+                                )
+                            })?;
+                            let paged = uncleared
+                                .iter()
+                                .map(|&at| &scratch.sent[at])
+                                .collect::<Vec<_>>();
+                            let loaded = durable::load_paged(policy, &paged).await?;
+                            for (at, message) in uncleared.into_iter().zip(loaded) {
+                                scratch.sent.replace_at(at, message);
+                            }
+                            scratch.dirty = true;
+                        }
+                    }
+                    if next_cleared > prev_cleared || scratch.any_paged {
+                        for message in &scratch.sent {
+                            message.mark_wire_cleared();
+                        }
+                    } else {
+                        for message in &scratch.sent[prev_sent_len..] {
+                            message.mark_wire_cleared();
+                        }
+                    }
+                    scratch.source_len = messages.len();
+                    scratch.cleared_entries = next_cleared;
+                    scratch.cleared_floors = floors;
+                    self.wire_lineage.set(WireLineage {
+                        list: lineage.list,
+                        edits: scratch.sent.wire_stamp().edits,
+                        source_stamp,
+                        source_len: messages.len(),
+                        effort_updates,
+                        cleared_entries: next_cleared,
+                        floor_edited: scratch.floor_edited,
+                    });
+                    return Ok((scratch, floors));
+                }
+            }
+        }
+        let mut sent = scratch.sent.into_vec();
         let mut traits = self.wire_traits.take().unwrap_or_default();
         wire_messages_into(&mut sent, messages, suffix, effort_updates, &mut traits);
         self.wire_traits.put(traits);
-        let (mut sent, floors) = self.cleared(sent);
+        let changes_any = sent
+            .iter()
+            .any(|message| message.role() == Role::System && !message.is_effort_update());
+        let any_paged = sent
+            .iter()
+            .any(|message| message.paged_original().is_some());
+        let (mut sent, floors, settled) =
+            policy.cleared(history::History::from(sent), Some(&self.wire_cache), 0);
         let mut checks = self.wire_checks.take().unwrap_or_default();
         let known = checks.known(&sent);
         let uncleared = sent
@@ -5984,7 +6212,7 @@ impl State {
             let paged = uncleared.iter().map(|&at| &sent[at]).collect::<Vec<_>>();
             let loaded = durable::load_paged(policy, &paged).await?;
             for (at, message) in uncleared.into_iter().zip(loaded) {
-                sent[at] = message;
+                sent.replace_at(at, message);
             }
         }
         for message in &sent[known..] {
@@ -5992,9 +6220,56 @@ impl State {
         }
         checks.checked(&sent[..clean]);
         self.wire_checks.put(checks);
-        Ok((sent, floors))
+        let reusable = suffix.is_empty()
+            && source_stamp.is_some()
+            && !changes_any
+            && policy.thinking != ThinkingRetention::Turn
+            && !(policy.omit_custom_model_thinking
+                && policy
+                    .model
+                    .parse::<nanocode_agent_core::ClaudeModel>()
+                    .is_err());
+        let extends_lineage = reusable
+            && !any_paged
+            && !lineage.floor_edited
+            && source_stamp == lineage.source_stamp
+            && messages.len() >= lineage.source_len
+            && effort_updates == lineage.effort_updates
+            && settled == lineage.cleared_entries;
+        let next_edits = if extends_lineage {
+            lineage.edits
+        } else {
+            lineage.edits + 1
+        };
+        sent.set_stamp(crate::WireStamp {
+            list: lineage.list,
+            edits: next_edits,
+        });
+        self.wire_lineage.set(WireLineage {
+            list: lineage.list,
+            edits: next_edits,
+            source_stamp: reusable.then_some(source_stamp).flatten(),
+            source_len: if reusable { messages.len() } else { 0 },
+            effort_updates,
+            cleared_entries: settled,
+            floor_edited: false,
+        });
+        let scratch = WireScratch {
+            sent,
+            source_stamp: reusable.then_some(source_stamp).flatten(),
+            source_len: if reusable { messages.len() } else { 0 },
+            effort_updates,
+            changes_any,
+            cleared_entries: settled,
+            cleared_floors: floors,
+            floor_edited: false,
+            floor_control: None,
+            any_paged,
+            dirty: !reusable,
+        };
+        Ok((scratch, floors))
     }
-    fn wire_scratch(&self) -> Vec<HistoryMessage> {
+    fn wire_scratch(&self) -> WireScratch {
         let mut kept = self.wire_sent.take().unwrap_or_default();
         let scratch = kept
             .iter()
@@ -6006,19 +6281,31 @@ impl State {
         scratch
     }
 
-    fn recycle_wire(&self, sent: &Arc<Vec<HistoryMessage>>) {
+    fn recycle_wire(&self, sent: &Arc<WireScratch>) {
+        let cap = if self.automatic_cache {
+            Self::WIRE_LISTS_KEPT
+        } else {
+            1
+        };
         let mut kept = self.wire_sent.take().unwrap_or_default();
         kept.push(Arc::clone(sent));
-        if kept.len() > Self::WIRE_LISTS_KEPT {
+        while kept.len() > cap {
             drop(kept.remove(0));
         }
-        assert!(kept.len() <= Self::WIRE_LISTS_KEPT, "the wire keeps its latest lists");
+        assert!(kept.len() <= cap, "the wire keeps its latest lists");
         self.wire_sent.put(kept);
     }
 
-    fn cleared(&self, messages: Vec<HistoryMessage>) -> (Vec<HistoryMessage>, [Option<usize>; 2]) {
-        self.render_policy()
-            .cleared(messages, Some(&self.wire_cache))
+    fn sync_wire_lineage(&self, scratch: &WireScratch) {
+        let stamp = scratch.sent.wire_stamp();
+        self.wire_lineage.update(|lineage| {
+            if stamp.list == lineage.list {
+                lineage.edits = lineage.edits.max(stamp.edits);
+                if scratch.floor_edited {
+                    lineage.floor_edited = true;
+                }
+            }
+        });
     }
     fn render_policy(&self) -> request::RenderPolicy {
         request::RenderPolicy {
@@ -6576,6 +6863,7 @@ impl State {
                     journal: None,
                     threaded: false,
                     preempt: None,
+                    stamp: None,
                 },
             )
             .await;
@@ -6626,10 +6914,10 @@ impl State {
         true
     }
 
-    fn mentions_any(&self, messages: &[HistoryMessage], words: &[&str]) -> bool {
+    fn mentions_any(&self, messages: &history::History, words: &[&str]) -> bool {
         let bits = history::word_bits(words);
         let mut seen = self.words.take().unwrap_or_default();
-        let mentioned = seen.mentioned(messages) & bits != 0;
+        let mentioned = seen.mentioned_history(messages) & bits != 0;
         self.words.put(seen);
         let verified = crate::sim::word_summaries_verified();
         let missed = (cfg!(debug_assertions) || verified)
@@ -6667,14 +6955,34 @@ impl State {
         found
     }
 
-    fn server_turn_start(&self, messages: &[HistoryMessage]) -> Option<usize> {
+    fn output_config_in_effect_history<'a>(
+        &self,
+        messages: &'a history::History,
+    ) -> Option<&'a crate::OutputConfig> {
+        let mut seen = self.words.take().unwrap_or_default();
+        let configured = seen.configured_history(messages);
+        self.words.put(seen);
+        let found = configured.and_then(|at| messages[at].output_config());
+        debug_assert!(
+            found.map(std::ptr::from_ref)
+                == messages
+                    .iter()
+                    .rev()
+                    .find_map(HistoryMessage::output_config)
+                    .map(std::ptr::from_ref),
+            "the word summary finds the latest output config"
+        );
+        found
+    }
+
+    fn server_turn_start(&self, messages: &history::History) -> Option<usize> {
         if !self.mentions_any(messages, &SERVER_TURN_WORDS) {
             return None;
         }
         unfinished_server_turn_start(messages)
     }
 
-    fn discovered_tools(&self, messages: &[HistoryMessage]) -> HashSet<String> {
+    fn discovered_tools(&self, messages: &history::History) -> HashSet<String> {
         if !self.mentions_any(messages, &DISCOVERY_WORDS) {
             return HashSet::new();
         }

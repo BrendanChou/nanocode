@@ -211,7 +211,12 @@ impl State {
         if let Some(Some(messages)) = live {
             return Ok(messages.to_vec());
         }
-        Ok(self.latest_boundary().await?.conversation.packed_messages().into_vec())
+        Ok(self
+            .latest_boundary()
+            .await?
+            .conversation
+            .packed_messages()
+            .into_vec())
     }
 }
 
@@ -254,6 +259,7 @@ impl State {
                     journal: None,
                     threaded: false,
                     preempt: None,
+                    stamp: None,
                 },
             )
             .await

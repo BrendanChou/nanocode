@@ -82,6 +82,8 @@ pub enum Mutation {
     SnapshotRecordStale,
     HistoryMirrorStale,
     SnapshotIndexStale,
+    WireStampStale,
+    WireTypedKept,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -162,7 +164,10 @@ pub(crate) fn word_summaries_verified() -> bool {
 
 pub(crate) fn word_summary_missed() {
     let missed = WORD_SUMMARY_MISSES.get().map(|misses| misses + 1);
-    assert!(missed.is_some(), "only a verifying seed counts word summary misses");
+    assert!(
+        missed.is_some(),
+        "only a verifying seed counts word summary misses"
+    );
     WORD_SUMMARY_MISSES.set(missed);
 }
 
