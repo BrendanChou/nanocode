@@ -970,7 +970,7 @@ enum SnapshotSink {
 
 impl SnapshotWriter {
     fn new(codec: Codec) -> Result<Self, WireError> {
-        Self::opened(codec, vec![crate::formats::snapshot_writable(), 0])
+        Self::opened(codec, vec![single_stream_version(), 0])
     }
 
     fn opened(codec: Codec, plain: Vec<u8>) -> Result<Self, WireError> {
@@ -1013,6 +1013,13 @@ impl SnapshotWriter {
 
 const SNAPSHOT_WINDOW_LOG: u32 = 20;
 
+/// The version a single-stream snapshot frame carries: the one sessions write, or the newest
+/// single-stream version (6) where they write sectioned snapshots, whose own sealing writes the
+/// directory. Other single-stream users (such as a compressed History message) open it either way.
+fn single_stream_version() -> u8 {
+    crate::formats::snapshot_writable().min(crate::formats::SECTIONED_SNAPSHOT - 1)
+}
+
 pub fn seal_snapshot(session_key: u64, codec: Codec, json: &[u8]) -> Result<Vec<u8>, WireError> {
     seal_snapshot_with(session_key, codec, |writer| writer.write(json))
 }
@@ -1048,7 +1055,7 @@ pub fn seal_snapshot_with<E: From<WireError>>(
                 body
             } else {
                 let mut body = Vec::with_capacity(frame.len() + 16);
-                body.push(crate::formats::snapshot_writable());
+                body.push(single_stream_version());
                 body.push(COMPRESSED);
                 put_var(&mut body, dictionary.id());
                 body.extend_from_slice(&frame);
