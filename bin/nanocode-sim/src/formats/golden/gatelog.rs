@@ -354,7 +354,7 @@ async fn session_read(
         "session {name} epoch {} last {} root {}",
         head.epoch, head.last, head.root
     ));
-    for gate in live.gates() {
+    for gate in live.gates().iter() {
         lines.push(format!(
             "gate {} {:?} epoch {} turn {} compressed {:?}",
             gate.seq, gate.kind, gate.epoch, gate.turn, gate.compressed

@@ -183,7 +183,7 @@ fn gated_at(live: &LiveContext, index: usize, ahead: &mut Cursor) -> bool {
         "only a model output is gated"
     );
     let gates = live.gates();
-    let from = gates.partition_point(|gate| gate.seq < output.at.seq);
+    let from = gates.partition_point(output.at.seq);
     let mut next = index + 1;
     for gate in gates.iter().skip(from) {
         while let Some(later) = live

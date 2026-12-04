@@ -216,7 +216,7 @@ pub fn key(session_key: u64, epoch: u64, turn: u64, seq: u64, call: u64, block: 
 impl Writer {
     #[must_use]
     pub fn new(session: Session, live: LiveContext, codec: Codec, at_risk: AtRisk) -> Self {
-        let last = live.gates().last().copied();
+        let last = live.gates().last();
         let ordinal = last.map_or(0, |gate| {
             if gate.kind == Kind::Reply {
                 gate.turn + 1
@@ -801,8 +801,7 @@ impl Writer {
         let epoch = self
             .live
             .gates()
-            .iter()
-            .find(|gate| gate.seq == seq)
+            .find(seq)
             .map_or(self.live.head().epoch, |gate| gate.epoch);
         let keys = batch
             .iter()
@@ -832,7 +831,7 @@ impl Writer {
         let Turn::Reconciling { seq, .. } = &self.turn else {
             return None;
         };
-        let gate = self.live.gates().iter().find(|gate| gate.seq == *seq)?;
+        let gate = self.live.gates().find(*seq)?;
         Some(key(
             self.session.key(),
             gate.epoch,
