@@ -591,9 +591,12 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         wire_cache: {
             let cache = crate::WireCache::default();
             match (&builder.policy, &memory_budget) {
-                (Some(policy), Some(budget)) => cache.plan_bodies(Some(Arc::new(
-                    super::durable::StoredRecords::new(Arc::clone(policy), budget.clone()),
-                ))),
+                (Some(policy), Some(budget)) if policy.pages_messages() => cache.plan_bodies(Some(
+                    Arc::new(super::durable::StoredRecords::new(
+                        Arc::clone(policy),
+                        budget.clone(),
+                    )),
+                )),
                 _ if builder.plan_request_bodies => cache.plan_bodies(None),
                 _ => {}
             }

@@ -4039,7 +4039,7 @@ struct State {
     memory_budget: Option<nanocode_sync::Budget>,
 
     round_boundary: Atom<Arc<Snapshot>>,
-    boundary_spare: Slot<Arc<Snapshot>>,
+    boundary_spare: Slot<Vec<Arc<Snapshot>>>,
 
     side_view: Atom<Option<Arc<history::History>>>,
     side_spares: Slot<Vec<Arc<history::History>>>,
@@ -4865,7 +4865,11 @@ impl State {
     fn publish_boundary(&self, snapshot: Snapshot) -> Arc<Snapshot> {
         let snapshot = Arc::new(snapshot);
         if let Ok(previous) = Arc::try_unwrap(self.round_boundary.set(Arc::clone(&snapshot))) {
-            drop(self.boundary_spare.put(previous));
+            let mut spares = self.boundary_spare.take().unwrap_or_default();
+            if spares.len() < 2 {
+                spares.push(previous);
+            }
+            self.boundary_spare.put(spares);
         }
         self.boundary_stale.store(false, Ordering::SeqCst);
         snapshot
@@ -5689,9 +5693,12 @@ impl State {
         conversation: &mut Conversation,
         messages: Option<&history::History>,
     ) -> Result<Snapshot> {
-        let mut recycled = self
-            .boundary_spare
-            .take()
+        let mut spares = self.boundary_spare.take().unwrap_or_default();
+        let spare = spares.pop();
+        if !spares.is_empty() {
+            self.boundary_spare.put(spares);
+        }
+        let mut recycled = spare
             .and_then(|spare| Arc::try_unwrap(spare).ok())
             .map(|spare| spare.conversation.messages)
             .unwrap_or_default();
@@ -6530,7 +6537,25 @@ impl State {
         let (reasoning_mode, effort) = self.emit_run_started(&request);
         let notices_before = conversation.recovery_notices.len();
 
-        self.publish_round_boundary(conversation).await;
+        let boundary_current = !self.boundary_stale.load(Ordering::SeqCst)
+            && self.round_boundary.read(|boundary| {
+                boundary.conversation.messages.mirrors()
+                    == Some((conversation.messages.wire_stamp(), conversation.messages.len()))
+                    && boundary.conversation.messages.len() == conversation.messages.len()
+                    && boundary.conversation.deferred.is_none()
+                    && conversation.deferred.is_none()
+                    && boundary.conversation.recovery_notices.len()
+                        == conversation.recovery_notices.len()
+                    && boundary.model.as_deref() == Some(self.model().as_str())
+                    && boundary.effort == self.effort()
+                    && boundary.thinking_disabled == self.thinking_mode.get().disabled()
+                    && boundary.fast_mode == self.fast_mode.load(Ordering::SeqCst)
+                    && boundary.developer_notices.len() == self.developer_notices.get().len()
+                    && boundary.discovered.len() == self.discovered.get().len()
+            });
+        if !boundary_current {
+            self.publish_round_boundary(conversation).await;
+        }
         let mut spent = Usage::default();
         let execution: AgentFuture<'_, Result<TurnResult>> =
             Box::pin(self.run_locked(conversation, &request, speed, cancel, &mut spent));

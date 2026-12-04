@@ -62,6 +62,10 @@ impl History {
         self.stamp
     }
 
+    pub(super) const fn mirrors(&self) -> Option<(WireStamp, usize)> {
+        self.mirrors
+    }
+
     pub(super) fn set_stamp(&mut self, stamp: WireStamp) {
         self.stamp = stamp;
         self.mirrors = None;
@@ -72,6 +76,7 @@ impl History {
         let shared = match (self.mirrors, source.mirrors) {
             (Some((stamp, upto)), _) if stamp == source.stamp || stale => Some(upto),
             (_, Some((stamp, upto))) if stamp == self.stamp => Some(upto),
+            (Some((s1, u1)), Some((s2, u2))) if s1 == s2 => Some(u1.min(u2)),
             _ => None,
         }
         .filter(|upto| *upto <= self.messages.len() && *upto <= source.messages.len());

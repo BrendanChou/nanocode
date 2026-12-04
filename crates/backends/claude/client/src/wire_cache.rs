@@ -1,6 +1,9 @@
 use std::{
     ops::Range,
-    sync::{Arc, LazyLock, Weak},
+    sync::{
+        Arc, LazyLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use nanocode_sync::{Atom, SharedStr, Slot};
@@ -175,11 +178,17 @@ struct Layouts {
 }
 
 const CHUNK_TARGET: usize = 1024 * 1024;
+static NEXT_SEALED_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_sealed_id() -> u64 {
+    NEXT_SEALED_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Default)]
 pub(crate) struct CachedBody {
-    sealed: Vec<Arc<str>>,
-    frozen: Option<Arc<[Arc<str>]>>,
+    sealed: Vec<(u64, Arc<str>)>,
+    frozen: Option<Arc<[(u64, Arc<str>)]>>,
+
     sealed_counts: Vec<usize>,
     sealed_bytes: usize,
     sealed_messages: usize,
@@ -236,7 +245,7 @@ impl CachedBody {
         }
         self.tail_ranges.clear();
         while self.sealed_messages > at {
-            let chunk = self
+            let (_, chunk) = self
                 .sealed
                 .pop()
                 .expect("sealed count matches sealed chunks");
@@ -289,7 +298,7 @@ impl CachedBody {
         }
         self.sealed_bytes += owner.len();
         self.sealed_messages += count;
-        self.sealed.push(Arc::clone(owner));
+        self.sealed.push((next_sealed_id(), Arc::clone(owner)));
         self.frozen = None;
         self.sealed_counts.push(count);
         self.ids.extend(
@@ -336,7 +345,7 @@ impl CachedBody {
         }
         self.sealed_bytes += chunk.len();
         self.sealed_messages += count;
-        self.sealed.push(chunk);
+        self.sealed.push((next_sealed_id(), chunk));
         self.frozen = None;
         self.sealed_counts.push(count);
     }
@@ -349,7 +358,7 @@ impl CachedBody {
         }
     }
 
-    pub(crate) fn snapshot(&mut self) -> (Arc<[Arc<str>]>, Arc<String>, usize) {
+    pub(crate) fn snapshot(&mut self) -> (Arc<[(u64, Arc<str>)]>, Arc<String>, usize) {
         let sealed = self
             .frozen
             .get_or_insert_with(|| Arc::from(self.sealed.as_slice()))
@@ -358,7 +367,7 @@ impl CachedBody {
     }
 
     pub(crate) fn push_into(&self, out: &mut String) {
-        for (index, chunk) in self.sealed.iter().enumerate() {
+        for (index, (_, chunk)) in self.sealed.iter().enumerate() {
             if index > 0 {
                 out.push(',');
             }

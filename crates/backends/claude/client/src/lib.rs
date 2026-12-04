@@ -3778,7 +3778,7 @@ enum WireBytes {
 #[derive(Debug)]
 struct Joined {
     head: String,
-    sealed: Arc<[Arc<str>]>,
+    sealed: Arc<[(u64, Arc<str>)]>,
     messages_tail: Arc<String>,
     messages_len: usize,
     tail: String,
@@ -3793,7 +3793,7 @@ impl Joined {
     fn concat(&self) -> String {
         let mut out = String::with_capacity(self.len());
         out.push_str(&self.head);
-        for (index, chunk) in self.sealed.iter().enumerate() {
+        for (index, (_, chunk)) in self.sealed.iter().enumerate() {
             if index > 0 {
                 out.push(',');
             }
@@ -3815,7 +3815,7 @@ impl Joined {
     }
 
     fn push_message_pieces<'a>(&'a self, pieces: &mut Vec<(&'a str, wire_plan::Kind)>) {
-        for (index, chunk) in self.sealed.iter().enumerate() {
+        for (index, (_, chunk)) in self.sealed.iter().enumerate() {
             if index > 0 {
                 pieces.push((",", wire_plan::Kind::Message));
             }
@@ -3889,7 +3889,7 @@ impl transport::layer::BodySource for JoinedSource {
                 Arc::clone(&self.0),
             ))));
         }
-        for (index, chunk) in self.0.sealed.iter().enumerate() {
+        for (index, (_, chunk)) in self.0.sealed.iter().enumerate() {
             if index > 0 {
                 parts.push(Ok(nanocode_bytes::Bytes::from_static(b",")));
             }
@@ -3909,6 +3909,49 @@ impl transport::layer::BodySource for JoinedSource {
             parts.push(Ok(nanocode_bytes::Bytes::from_owner(JoinedChunk::Tail(
                 Arc::clone(&self.0),
             ))));
+        }
+        Box::pin(stream::iter(parts))
+    }
+
+    fn open_parts(&self) -> transport::layer::BodyParts {
+        let mut parts = Vec::with_capacity(self.0.sealed.len() * 2 + 4);
+        if !self.0.head.is_empty() {
+            parts.push(Ok(transport::layer::BodyPart {
+                bytes: nanocode_bytes::Bytes::from_owner(JoinedChunk::Head(Arc::clone(&self.0))),
+                cache_id: None,
+            }));
+        }
+        for (index, (id, chunk)) in self.0.sealed.iter().enumerate() {
+            if index > 0 {
+                parts.push(Ok(transport::layer::BodyPart {
+                    bytes: nanocode_bytes::Bytes::from_static(b","),
+                    cache_id: None,
+                }));
+            }
+            parts.push(Ok(transport::layer::BodyPart {
+                bytes: nanocode_bytes::Bytes::from_owner(JoinedChunk::Sealed(Arc::clone(chunk))),
+                cache_id: Some(*id),
+            }));
+        }
+        if !self.0.messages_tail.is_empty() {
+            if !self.0.sealed.is_empty() {
+                parts.push(Ok(transport::layer::BodyPart {
+                    bytes: nanocode_bytes::Bytes::from_static(b","),
+                    cache_id: None,
+                }));
+            }
+            parts.push(Ok(transport::layer::BodyPart {
+                bytes: nanocode_bytes::Bytes::from_owner(JoinedChunk::MessagesTail(Arc::clone(
+                    &self.0.messages_tail,
+                ))),
+                cache_id: None,
+            }));
+        }
+        if !self.0.tail.is_empty() {
+            parts.push(Ok(transport::layer::BodyPart {
+                bytes: nanocode_bytes::Bytes::from_owner(JoinedChunk::Tail(Arc::clone(&self.0))),
+                cache_id: None,
+            }));
         }
         Box::pin(stream::iter(parts))
     }
@@ -4114,7 +4157,11 @@ impl PreparedWire {
         let mut literal = nanocode_digest::Blake3::new();
         let mut parts = nanocode_digest::Blake3::new();
         let mut at = 0_u64;
-        for (piece, kind) in self.pieces() {
+        let items: Box<dyn Iterator<Item = (&str, wire_plan::Kind)> + '_> = match &self.body {
+            WireBytes::Plan(plan) => Box::new(plan.literal_pieces()),
+            _ => self.pieces(),
+        };
+        for (piece, kind) in items {
             let span = match kind {
                 wire_plan::Kind::Literal => {
                     literal.update(piece.as_bytes());
@@ -4586,13 +4633,11 @@ fn planned_body<M: WireMessage>(
         .iter()
         .map(|message| match message.planned() {
             Some(planned) => Ok(wire_plan::Item::Planned(planned)),
-            None => message.encoded(false, encode).map(|json| {
-                wire_plan::Item::Bytes(match json {
-                    Encoded::Shared(json) => json,
-                    Encoded::Slice(json) => Arc::from(json.as_str()),
-                    Encoded::Borrowed(json) => Arc::from(json),
-                    Encoded::Owned(json) => Arc::from(json),
-                })
+            None => message.encoded(false, encode).map(|json| match json {
+                Encoded::Shared(json) => wire_plan::Item::Bytes(json),
+                Encoded::Slice(json) => wire_plan::Item::Slice(json),
+                Encoded::Borrowed(json) => wire_plan::Item::Bytes(Arc::from(json)),
+                Encoded::Owned(json) => wire_plan::Item::Bytes(Arc::from(json)),
             }),
         })
         .collect::<Result<Vec<_>, _>>()?;

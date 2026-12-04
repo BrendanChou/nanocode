@@ -378,11 +378,6 @@ impl ClaudeBuilder {
         if let Some(facts) = &execution.facts {
             facts.seed_synced(synced_stamp, synced);
         }
-        let builder = if bounded {
-            builder.plan_request_bodies(true)
-        } else {
-            builder
-        };
         Ok(builder.folded_standing(standing))
     }
 

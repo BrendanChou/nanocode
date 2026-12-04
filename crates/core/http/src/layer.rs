@@ -7,7 +7,7 @@ mod body;
 pub mod origin;
 pub mod retry;
 
-pub use body::{BodyChunks, BodySource, RequestBody};
+pub use body::{BodyChunks, BodyPart, BodyParts, BodySource, RequestBody};
 
 #[cfg(not(target_family = "wasm"))]
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
