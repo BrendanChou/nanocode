@@ -29,6 +29,7 @@ use nanocode_agent::GateLog;
 use nanocode_gatelog::{Codec, MemoryGates};
 use nanocode_gates::{GateConfig, GateFacts, GateStateStore, Policy, SharedGates, Window};
 use nanocode_turnlog::EffectClass;
+use nanocode_backend_codex::{client, sim::Mutation as CodexMutation};
 use nanocode_http::sim::Mutation as HttpMutation;
 use nanocode_subagents::sim::Mutation as SubagentsMutation;
 use nanocode_sync::Atom;
@@ -74,8 +75,14 @@ const DRIVES_MAX: u64 = 8;
 pub enum HostInterruptMutation {
     None,
     InterruptIgnored,
+    CodexIdentifiedRefused,
+    ClaudeIdentifiedRefused,
     ReadyStopsRoot,
+    CodexNudgeReplyReplaces,
     SubmitKeepsTurn,
+    TurnRateLimitUnclassified,
+    AntigravityFactsJournalOnStore,
+    AntigravityFactsResumeExecutes,
     BlindRestart,
     PendingWireDrops,
     BoundaryUnpinned,
@@ -86,10 +93,16 @@ pub enum HostInterruptMutation {
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 16] = [
         Self::InterruptIgnored,
+        Self::CodexIdentifiedRefused,
+        Self::ClaudeIdentifiedRefused,
         Self::ReadyStopsRoot,
+        Self::CodexNudgeReplyReplaces,
         Self::SubmitKeepsTurn,
+        Self::TurnRateLimitUnclassified,
+        Self::AntigravityFactsJournalOnStore,
+        Self::AntigravityFactsResumeExecutes,
         Self::BlindRestart,
         Self::PendingWireDrops,
         Self::BoundaryUnpinned,
@@ -103,8 +116,14 @@ impl HostInterruptMutation {
         match self {
             Self::None => "none",
             Self::InterruptIgnored => "interrupt_ignored",
+            Self::CodexIdentifiedRefused => "codex_identified_refused",
+            Self::ClaudeIdentifiedRefused => "claude_identified_refused",
             Self::ReadyStopsRoot => "ready_stops_root",
+            Self::CodexNudgeReplyReplaces => "codex_nudge_reply_replaces",
             Self::SubmitKeepsTurn => "submit_keeps_turn",
+            Self::TurnRateLimitUnclassified => "turn_rate_limit_unclassified",
+            Self::AntigravityFactsJournalOnStore => "antigravity_facts_journal_on_store",
+            Self::AntigravityFactsResumeExecutes => "antigravity_facts_resume_executes",
             Self::BlindRestart => "blind_restart",
             Self::PendingWireDrops => "pending_wire_drops",
             Self::BoundaryUnpinned => "boundary_unpinned",
@@ -134,9 +153,24 @@ impl HostInterruptMutation {
             Self::InterruptIgnored => HttpMutation::InterruptIgnored,
             _ => HttpMutation::None,
         });
+        nanocode_backend_codex::sim::mutate(match self {
+            Self::CodexIdentifiedRefused => CodexMutation::IdentifiedRefused,
+            Self::CodexNudgeReplyReplaces => CodexMutation::NudgeReplyReplacesFinal,
+            _ => CodexMutation::None,
+        });
+        client::sim::mutate(match self {
+            Self::TurnRateLimitUnclassified => client::sim::Mutation::TurnRateLimitUnclassified,
+            _ => client::sim::Mutation::None,
+        });
         nanocode::claude::sim::mutate(match self {
+            Self::ClaudeIdentifiedRefused => ClaudeMutation::IdentifiedRefused,
             Self::PendingWireDrops => ClaudeMutation::PendingWireDrops,
             _ => ClaudeMutation::None,
+        });
+        nanocode_backend_antigravity::sim::mutate(match self {
+            Self::AntigravityFactsJournalOnStore => nanocode_backend_antigravity::sim::Mutation::FactsJournalOnStore,
+            Self::AntigravityFactsResumeExecutes => nanocode_backend_antigravity::sim::Mutation::FactsResumeExecutes,
+            _ => nanocode_backend_antigravity::sim::Mutation::None,
         });
         nanocode_gates::sim::mutate(match self {
             Self::BoundaryUnpinned => nanocode_gates::sim::Mutation::BoundaryUnpinned,
@@ -1026,6 +1060,26 @@ fn simulate(seed: u64) -> Outcome {
     digest = fnv(digest, format!("moved {moved:?} {calls}").as_bytes());
     if !failed.is_empty() {
         wrong.push(format!("moved root {moved:?}: {}", failed.join("; ")));
+    }
+    for backend in BACKENDS {
+        for durability in identified::DURABILITIES {
+            if !durability.reaches(backend) {
+                continue;
+            }
+            let (failed, calls) = identified::simulate_case(seed, backend, durability);
+            stats.identified += 1;
+            stats.model_calls += calls;
+            digest = fnv(
+                digest,
+                format!("identified {backend:?} {durability:?} {calls}").as_bytes(),
+            );
+            if !failed.is_empty() {
+                wrong.push(format!(
+                    "identified child {backend:?} {durability:?}: {}",
+                    failed.join("; ")
+                ));
+            }
+        }
     }
     for lost in lost::LOSSES {
         let (failed, calls) = lost::simulate_case(seed, lost);
