@@ -671,6 +671,21 @@ async fn judged(
     if latest.len() != 1 {
         return Err(format!("ORDER BY with LIMIT 1 answered {latest:?}"));
     }
+    let newest = query(
+        index,
+        &all,
+        &format!(
+            "SELECT turn_id FROM nanocode_log_turns WHERE scope = '{}' ORDER BY started_at_ms DESC LIMIT 1",
+            SESSIONS[0].0
+        ),
+    )
+    .await?;
+    let last = format!("lq-0-{}", expected.turns[0] - 1);
+    if newest != vec![vec![last.clone()]] {
+        return Err(format!(
+            "the newest turn by started_at_ms answered {newest:?}, not {last}"
+        ));
+    }
     *digest = fnv(*digest, &(calls.len() as u64).to_le_bytes());
     Ok(())
 }

@@ -417,7 +417,7 @@ struct Selecting {
     matched: usize,
     bytes: usize,
     full: bool,
-    rows: Vec<(Option<String>, Owned)>,
+    rows: Vec<(Option<String>, usize, Owned)>,
 }
 
 impl Selecting {
@@ -468,7 +468,12 @@ impl Selecting {
                 let ordering = compare_values(
                     left.0.as_deref().unwrap_or_default(),
                     right.0.as_deref().unwrap_or_default(),
-                );
+                )
+                .then(if crate::sim::mutated(crate::sim::Mutation::TiesUnordered) {
+                    std::cmp::Ordering::Equal
+                } else {
+                    left.1.cmp(&right.1)
+                });
                 if desc { ordering.reverse() } else { ordering }
             });
         }
@@ -487,7 +492,7 @@ impl Selecting {
         let mut truncated = self.full || self.matched > self.rows.len();
         let mut rows = Vec::with_capacity(self.rows.len());
         let mut total = 0usize;
-        for (_, row) in self.rows {
+        for (_, _, row) in self.rows {
             let bytes: usize = row.iter().map(|cell| cell.as_ref().map_or(4, String::len)).sum();
             if !rows.is_empty() && total.saturating_add(bytes) > self.max_bytes {
                 truncated = true;
@@ -538,7 +543,7 @@ impl RowSink for Selecting {
                     return false;
                 }
                 self.bytes = self.bytes.saturating_add(bytes);
-                self.rows.push((None, projected));
+                self.rows.push((None, self.matched, projected));
             }
             Some((index, _)) => {
                 if self.cap == 0 {
@@ -550,7 +555,7 @@ impl RowSink for Selecting {
                     .map(|&index| cells.get(index).copied().flatten().map(str::to_owned))
                     .collect();
                 let key = cells.get(index).copied().flatten().map(str::to_owned);
-                self.rows.push((key, projected));
+                self.rows.push((key, self.matched, projected));
                 if self.rows.len() > self.cap.saturating_mul(2) {
                     self.trim();
                 }
