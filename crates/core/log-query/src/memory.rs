@@ -5,16 +5,58 @@ use crate::{
 use nanocode_durability_core::{SqlDialect, StoreFuture};
 use nanocode_sync::Atom;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
 #[derive(Clone, Default)]
+struct Scoped {
+    session: Option<SessionDelta>,
+    turns: BTreeMap<String, TurnDelta>,
+    events: BTreeMap<(i64, i32), EventRow>,
+}
+
+#[derive(Clone, Default)]
 struct Snapshot {
     scopes: BTreeMap<String, ScopeRow>,
-    sessions: BTreeMap<String, SessionDelta>,
-    turns: BTreeMap<(String, String), TurnDelta>,
-    events: BTreeMap<(String, i64, i32), EventRow>,
+    data: BTreeMap<String, Arc<Scoped>>,
+}
+
+impl Snapshot {
+    fn sessions(&self) -> impl Iterator<Item = &SessionDelta> {
+        self.data.values().filter_map(|scoped| scoped.session.as_ref())
+    }
+
+    fn turns(&self) -> impl Iterator<Item = &TurnDelta> {
+        self.data.values().flat_map(|scoped| scoped.turns.values())
+    }
+
+    fn events(&self) -> impl Iterator<Item = &EventRow> {
+        self.data.values().flat_map(|scoped| scoped.events.values())
+    }
+
+    fn scoped(&mut self, scope: &str) -> &mut Scoped {
+        Arc::make_mut(self.data.entry(scope.to_owned()).or_default())
+    }
+}
+
+fn grouped(batch: ProjectedBatch) -> BTreeMap<String, Arc<Scoped>> {
+    let mut groups: BTreeMap<String, Scoped> = BTreeMap::new();
+    for (scope, session) in batch.sessions {
+        groups.entry(scope).or_default().session = Some(session);
+    }
+    for ((scope, turn_id), turn) in batch.turns {
+        groups.entry(scope).or_default().turns.insert(turn_id, turn);
+    }
+    for event in batch.events {
+        let scoped = groups.entry(event.scope.clone()).or_default();
+        scoped.events.entry((event.seq, event.ordinal)).or_insert(event);
+    }
+    groups
+        .into_iter()
+        .map(|(scope, scoped)| (scope, Arc::new(scoped)))
+        .collect()
 }
 
 #[derive(Clone, Default)]
@@ -35,20 +77,21 @@ impl MemoryLogIndex {
         self.state.update(|snapshot| merge(snapshot, batch));
     }
 
-    pub fn replace(&self, scopes: &BTreeSet<String>, batch: &ProjectedBatch) {
+    pub fn replace(&self, scopes: &BTreeSet<String>, mut batch: ProjectedBatch) {
         if scopes.is_empty() && batch.is_empty() {
             return;
         }
+        let rows = std::mem::take(&mut batch.scopes);
+        let data = grouped(batch);
         self.state.update(|snapshot| {
             snapshot.scopes.retain(|scope, _| !scopes.contains(scope));
-            snapshot.sessions.retain(|scope, _| !scopes.contains(scope));
-            snapshot
-                .turns
-                .retain(|(scope, _), _| !scopes.contains(scope));
-            snapshot
-                .events
-                .retain(|(scope, _, _), _| !scopes.contains(scope));
-            merge(snapshot, batch);
+            snapshot.data.retain(|scope, _| !scopes.contains(scope));
+            for (scope, row) in &rows {
+                snapshot.scopes.insert(scope.clone(), row.clone());
+            }
+            for (scope, scoped) in &data {
+                snapshot.data.insert(scope.clone(), Arc::clone(scoped));
+            }
         });
     }
 
@@ -67,7 +110,12 @@ impl MemoryLogIndex {
             if updated_at_ms > row.updated_at_ms {
                 row.updated_at_ms = updated_at_ms;
             }
-            if let Some(session) = snapshot.sessions.get_mut(scope) {
+            if let Some(session) = snapshot
+                .data
+                .contains_key(scope)
+                .then(|| snapshot.scoped(scope))
+                .and_then(|scoped| scoped.session.as_mut())
+            {
                 session.tenant.clone_from(&meta.tenant);
                 session.kind.clone_from(&meta.kind);
                 session.excluded = meta.excluded;
@@ -88,7 +136,7 @@ impl MemoryLogIndex {
         let snapshot = self.state.get();
         let allowed = visible_scopes(&snapshot, setup);
         let mut scored: Vec<(f32, i64, Vec<Option<String>>)> = Vec::new();
-        for event in snapshot.events.values() {
+        for event in snapshot.events() {
             if !allowed.contains(&event.scope) {
                 continue;
             }
@@ -182,23 +230,25 @@ fn merge(snapshot: &mut Snapshot, batch: &ProjectedBatch) {
             .or_insert_with(|| row.clone());
     }
     for (scope, delta) in &batch.sessions {
-        snapshot
-            .sessions
-            .entry(scope.clone())
-            .and_modify(|existing| merge_session(existing, delta))
-            .or_insert_with(|| delta.clone());
+        let scoped = snapshot.scoped(scope);
+        match &mut scoped.session {
+            Some(existing) => merge_session(existing, delta),
+            None => scoped.session = Some(delta.clone()),
+        }
     }
-    for (key, delta) in &batch.turns {
+    for ((scope, turn_id), delta) in &batch.turns {
         snapshot
+            .scoped(scope)
             .turns
-            .entry(key.clone())
+            .entry(turn_id.clone())
             .and_modify(|existing| merge_turn(existing, delta))
             .or_insert_with(|| delta.clone());
     }
     for event in &batch.events {
         snapshot
+            .scoped(&event.scope)
             .events
-            .entry((event.scope.clone(), event.seq, event.ordinal))
+            .entry((event.seq, event.ordinal))
             .or_insert_with(|| event.clone());
     }
 }
@@ -557,7 +607,7 @@ fn execute_memory_sql(
         }
         let projected: Vec<Option<String>> = indices
             .iter()
-            .map(|&idx| row.get(idx).cloned().flatten())
+            .map(|&idx| row.get(idx).cloned().flatten().map(Cow::into_owned))
             .collect();
         let row_bytes: usize = projected
             .iter()
@@ -577,14 +627,16 @@ fn execute_memory_sql(
     })
 }
 
-type TabularRows = (Vec<String>, Vec<Vec<Option<String>>>);
+type Row<'a> = Vec<Option<Cow<'a, str>>>;
 
-fn materialize_source(
-    snapshot: &Snapshot,
+type TabularRows<'a> = (Vec<String>, Vec<Row<'a>>);
+
+fn materialize_source<'a>(
+    snapshot: &'a Snapshot,
     allowed: &BTreeSet<String>,
     source: &str,
     params: &[&str],
-) -> Result<TabularRows, LogQueryError> {
+) -> Result<TabularRows<'a>, LogQueryError> {
     if let Some((func_name, args)) = parse_table_function(source, params)? {
         if func_name.eq_ignore_ascii_case("nanocode_log_search_events") {
             return Ok(materialize_search_events(snapshot, allowed, &args));
@@ -662,11 +714,11 @@ fn resolve_fn_arg(raw: &str, params: &[&str]) -> Result<String, LogQueryError> {
     Ok(base.to_owned())
 }
 
-fn materialize_search_events(
-    snapshot: &Snapshot,
+fn materialize_search_events<'a>(
+    snapshot: &'a Snapshot,
     allowed: &BTreeSet<String>,
     args: &[String],
-) -> TabularRows {
+) -> TabularRows<'a> {
     let query = args.first().map_or("", String::as_str);
     let scope_filter = args.get(1).map_or("", String::as_str);
     let tool_filter = args.get(2).map_or("", String::as_str);
@@ -676,8 +728,8 @@ fn materialize_search_events(
         .unwrap_or(20)
         .clamp(1, 500);
     let parsed = parse_websearch_query(query);
-    let mut scored: Vec<(f32, i64, Vec<Option<String>>)> = Vec::new();
-    for event in snapshot.events.values() {
+    let mut scored: Vec<(f32, i64, Row<'a>)> = Vec::new();
+    for event in snapshot.events() {
         if !allowed.contains(&event.scope)
             || (!scope_filter.is_empty() && event.scope != scope_filter)
             || (!tool_filter.is_empty() && event.tool != tool_filter)
@@ -693,14 +745,14 @@ fn materialize_search_events(
             score,
             event.at_ms,
             vec![
-                Some(event.scope.clone()),
-                Some(event.turn_id.clone()),
-                Some(event.seq.to_string()),
-                Some(event.kind.clone()),
-                Some(event.tool.clone()),
-                Some(make_snippet(&event.text, &parsed.highlights)),
-                Some(event.at_ms.to_string()),
-                Some(format!("{score:.3}")),
+                Some(Cow::Borrowed(event.scope.as_str())),
+                Some(Cow::Borrowed(event.turn_id.as_str())),
+                Some(Cow::Owned(event.seq.to_string())),
+                Some(Cow::Borrowed(event.kind.as_str())),
+                Some(Cow::Borrowed(event.tool.as_str())),
+                Some(Cow::Owned(make_snippet(&event.text, &parsed.highlights))),
+                Some(Cow::Owned(event.at_ms.to_string())),
+                Some(Cow::Owned(format!("{score:.3}"))),
             ],
         ));
     }
@@ -720,11 +772,11 @@ fn materialize_search_events(
     (cols, rows)
 }
 
-fn materialize_search_turns(
-    snapshot: &Snapshot,
+fn materialize_search_turns<'a>(
+    snapshot: &'a Snapshot,
     allowed: &BTreeSet<String>,
     args: &[String],
-) -> TabularRows {
+) -> TabularRows<'a> {
     let query = args.first().map_or("", String::as_str);
     let scope_filter = args.get(1).map_or("", String::as_str);
     let cap = args
@@ -733,8 +785,8 @@ fn materialize_search_turns(
         .unwrap_or(20)
         .clamp(1, 500);
     let parsed = parse_websearch_query(query);
-    let mut scored: Vec<(f32, i64, Vec<Option<String>>)> = Vec::new();
-    for turn in snapshot.turns.values() {
+    let mut scored: Vec<(f32, i64, Row<'a>)> = Vec::new();
+    for turn in snapshot.turns() {
         if !allowed.contains(&turn.scope)
             || (!scope_filter.is_empty() && turn.scope != scope_filter)
         {
@@ -760,16 +812,16 @@ fn materialize_search_turns(
             score,
             turn.started_at_ms,
             vec![
-                Some(turn.scope.clone()),
-                Some(turn.turn_id.clone()),
-                Some(turn.seq.to_string()),
-                Some(turn.status.clone()),
-                Some(turn.outcome.clone()),
-                Some(turn.actor.clone()),
-                Some(turn.prompt.clone()),
-                Some(make_snippet(body, &parsed.highlights)),
-                Some(turn.started_at_ms.to_string()),
-                Some(format!("{score:.3}")),
+                Some(Cow::Borrowed(turn.scope.as_str())),
+                Some(Cow::Borrowed(turn.turn_id.as_str())),
+                Some(Cow::Owned(turn.seq.to_string())),
+                Some(Cow::Borrowed(turn.status.as_str())),
+                Some(Cow::Borrowed(turn.outcome.as_str())),
+                Some(Cow::Borrowed(turn.actor.as_str())),
+                Some(Cow::Borrowed(turn.prompt.as_str())),
+                Some(Cow::Owned(make_snippet(body, &parsed.highlights))),
+                Some(Cow::Owned(turn.started_at_ms.to_string())),
+                Some(Cow::Owned(format!("{score:.3}"))),
             ],
         ));
     }
@@ -798,11 +850,11 @@ fn materialize_search_turns(
     (cols, rows)
 }
 
-fn materialize_grep_events(
-    snapshot: &Snapshot,
+fn materialize_grep_events<'a>(
+    snapshot: &'a Snapshot,
     allowed: &BTreeSet<String>,
     args: &[String],
-) -> TabularRows {
+) -> TabularRows<'a> {
     let needle = args.first().map_or("", String::as_str).to_ascii_lowercase();
     let scope_filter = args.get(1).map_or("", String::as_str);
     let tool_filter = args.get(2).map_or("", String::as_str);
@@ -811,10 +863,10 @@ fn materialize_grep_events(
         .and_then(|val| val.parse::<usize>().ok())
         .unwrap_or(20)
         .clamp(1, 500);
-    let mut matched: Vec<(i64, Vec<Option<String>>)> = Vec::new();
+    let mut matched: Vec<(i64, Vec<Option<Cow<'a, str>>>)> = Vec::new();
     if !needle.is_empty() {
         let needles = [needle.clone()];
-        for event in snapshot.events.values() {
+        for event in snapshot.events() {
             if !allowed.contains(&event.scope)
                 || (!scope_filter.is_empty() && event.scope != scope_filter)
                 || (!tool_filter.is_empty() && event.tool != tool_filter)
@@ -825,13 +877,13 @@ fn materialize_grep_events(
             matched.push((
                 event.at_ms,
                 vec![
-                    Some(event.scope.clone()),
-                    Some(event.turn_id.clone()),
-                    Some(event.seq.to_string()),
-                    Some(event.kind.clone()),
-                    Some(event.tool.clone()),
-                    Some(make_snippet(&event.text, &needles)),
-                    Some(event.at_ms.to_string()),
+                    Some(Cow::Borrowed(event.scope.as_str())),
+                    Some(Cow::Borrowed(event.turn_id.as_str())),
+                    Some(Cow::Owned(event.seq.to_string())),
+                    Some(Cow::Borrowed(event.kind.as_str())),
+                    Some(Cow::Borrowed(event.tool.as_str())),
+                    Some(Cow::Owned(make_snippet(&event.text, &needles))),
+                    Some(Cow::Owned(event.at_ms.to_string())),
                 ],
             ));
         }
@@ -847,11 +899,11 @@ fn materialize_grep_events(
     (cols, rows)
 }
 
-fn materialize_table(
-    snapshot: &Snapshot,
+fn materialize_table<'a>(
+    snapshot: &'a Snapshot,
     allowed: &BTreeSet<String>,
     table: &str,
-) -> Result<TabularRows, LogQueryError> {
+) -> Result<TabularRows<'a>, LogQueryError> {
     match table {
         "nanocode_log_scopes" => Ok((
             vec![
@@ -867,11 +919,11 @@ fn materialize_table(
                 .filter(|row| allowed.contains(&row.scope))
                 .map(|row| {
                     vec![
-                        Some(row.scope.clone()),
-                        Some(row.tenant.clone()),
-                        Some(row.kind.clone()),
-                        Some(row.excluded.to_string()),
-                        Some(row.updated_at_ms.to_string()),
+                        Some(Cow::Borrowed(row.scope.as_str())),
+                        Some(Cow::Borrowed(row.tenant.as_str())),
+                        Some(Cow::Borrowed(row.kind.as_str())),
+                        Some(Cow::Owned(row.excluded.to_string())),
+                        Some(Cow::Owned(row.updated_at_ms.to_string())),
                     ]
                 })
                 .collect(),
@@ -892,8 +944,7 @@ fn materialize_table(
                 "updated_at_ms".to_owned(),
             ],
             snapshot
-                .sessions
-                .values()
+                .sessions()
                 .filter(|row| allowed.contains(&row.scope))
                 .map(|row| {
                     let meta = snapshot.scopes.get(&row.scope);
@@ -901,18 +952,18 @@ fn materialize_table(
                     let kind = meta.map_or(row.kind.as_str(), |s| s.kind.as_str());
                     let excluded = meta.map_or(row.excluded, |s| s.excluded);
                     vec![
-                        Some(row.scope.clone()),
-                        Some(tenant.to_owned()),
-                        Some(kind.to_owned()),
-                        Some(if excluded { "true" } else { "false" }.to_owned()),
-                        row.parent_scope.clone(),
-                        Some(row.title.clone()),
-                        Some(row.harness.clone()),
-                        Some(row.model.clone()),
-                        Some(row.turn_count.to_string()),
-                        Some(row.event_count.to_string()),
-                        Some(row.first_at_ms.to_string()),
-                        Some(row.updated_at_ms.to_string()),
+                        Some(Cow::Borrowed(row.scope.as_str())),
+                        Some(Cow::Borrowed(tenant)),
+                        Some(Cow::Borrowed(kind)),
+                        Some(Cow::Borrowed(if excluded { "true" } else { "false" })),
+                        row.parent_scope.as_deref().map(Cow::Borrowed),
+                        Some(Cow::Borrowed(row.title.as_str())),
+                        Some(Cow::Borrowed(row.harness.as_str())),
+                        Some(Cow::Borrowed(row.model.as_str())),
+                        Some(Cow::Owned(row.turn_count.to_string())),
+                        Some(Cow::Owned(row.event_count.to_string())),
+                        Some(Cow::Owned(row.first_at_ms.to_string())),
+                        Some(Cow::Owned(row.updated_at_ms.to_string())),
                     ]
                 })
                 .collect(),
@@ -932,8 +983,7 @@ fn materialize_table(
                 "ended_at_ms".to_owned(),
             ],
             snapshot
-                .turns
-                .values()
+                .turns()
                 .filter(|row| allowed.contains(&row.scope))
                 .map(|row| {
                     let tenant = snapshot
@@ -941,17 +991,17 @@ fn materialize_table(
                         .get(&row.scope)
                         .map_or(row.tenant.as_str(), |s| s.tenant.as_str());
                     vec![
-                        Some(row.scope.clone()),
-                        Some(row.turn_id.clone()),
-                        Some(tenant.to_owned()),
-                        Some(row.seq.to_string()),
-                        Some(row.status.clone()),
-                        Some(row.outcome.clone()),
-                        Some(row.actor.clone()),
-                        Some(row.prompt.clone()),
-                        Some(row.response.clone()),
-                        Some(row.started_at_ms.to_string()),
-                        Some(row.ended_at_ms.to_string()),
+                        Some(Cow::Borrowed(row.scope.as_str())),
+                        Some(Cow::Borrowed(row.turn_id.as_str())),
+                        Some(Cow::Borrowed(tenant)),
+                        Some(Cow::Owned(row.seq.to_string())),
+                        Some(Cow::Borrowed(row.status.as_str())),
+                        Some(Cow::Borrowed(row.outcome.as_str())),
+                        Some(Cow::Borrowed(row.actor.as_str())),
+                        Some(Cow::Borrowed(row.prompt.as_str())),
+                        Some(Cow::Borrowed(row.response.as_str())),
+                        Some(Cow::Owned(row.started_at_ms.to_string())),
+                        Some(Cow::Owned(row.ended_at_ms.to_string())),
                     ]
                 })
                 .collect(),
@@ -972,8 +1022,7 @@ fn materialize_table(
                 "at_ms".to_owned(),
             ],
             snapshot
-                .events
-                .values()
+                .events()
                 .filter(|row| allowed.contains(&row.scope))
                 .map(|row| {
                     let tenant = snapshot
@@ -981,18 +1030,18 @@ fn materialize_table(
                         .get(&row.scope)
                         .map_or(row.tenant.as_str(), |s| s.tenant.as_str());
                     vec![
-                        Some(row.scope.clone()),
-                        Some(row.seq.to_string()),
-                        Some(row.ordinal.to_string()),
-                        Some(tenant.to_owned()),
-                        Some(row.turn_id.clone()),
-                        Some(row.kind.clone()),
-                        Some(row.tool.clone()),
-                        Some(row.call_id.clone()),
-                        Some(row.status.clone()),
-                        Some(row.text.clone()),
-                        Some(row.payload.clone()),
-                        Some(row.at_ms.to_string()),
+                        Some(Cow::Borrowed(row.scope.as_str())),
+                        Some(Cow::Owned(row.seq.to_string())),
+                        Some(Cow::Owned(row.ordinal.to_string())),
+                        Some(Cow::Borrowed(tenant)),
+                        Some(Cow::Borrowed(row.turn_id.as_str())),
+                        Some(Cow::Borrowed(row.kind.as_str())),
+                        Some(Cow::Borrowed(row.tool.as_str())),
+                        Some(Cow::Borrowed(row.call_id.as_str())),
+                        Some(Cow::Borrowed(row.status.as_str())),
+                        Some(Cow::Borrowed(row.text.as_str())),
+                        Some(Cow::Borrowed(row.payload.as_str())),
+                        Some(Cow::Owned(row.at_ms.to_string())),
                     ]
                 })
                 .collect(),
@@ -1237,7 +1286,7 @@ fn resolve_value(rhs: &str, params: &[&str]) -> Result<String, LogQueryError> {
 
 fn matches_predicates(
     columns: &[String],
-    row: &[Option<String>],
+    row: &[Option<Cow<'_, str>>],
     predicates: &[Predicate],
 ) -> bool {
     for pred in predicates {
@@ -1277,8 +1326,8 @@ fn compare_values(left: &str, right: &str) -> std::cmp::Ordering {
 }
 
 fn compare_cells(
-    left: Option<&Option<String>>,
-    right: Option<&Option<String>>,
+    left: Option<&Option<Cow<'_, str>>>,
+    right: Option<&Option<Cow<'_, str>>>,
 ) -> std::cmp::Ordering {
     let l = left.and_then(Option::as_deref).unwrap_or_default();
     let r = right.and_then(Option::as_deref).unwrap_or_default();

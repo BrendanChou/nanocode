@@ -173,7 +173,7 @@ impl<C: ScopeClassifier + 'static> GateLogIndex<C> {
             return Ok(stats);
         }
         stats.events = batch.events.len() as u64;
-        self.index.replace(&changed, &batch);
+        self.index.replace(&changed, batch);
         self.folded.update(|folded| {
             for id in &changed {
                 match tips.get(id) {
