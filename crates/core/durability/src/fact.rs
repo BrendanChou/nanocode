@@ -227,6 +227,32 @@ pub enum Decision<D> {
     Backend(D),
 }
 
+/// A marker fact a writer may emit only once a released build reads it.
+pub struct MarkerFormat {
+    pub family: &'static str,
+    pub version: u8,
+    /// The first released build that reads it, or None while unreleased.
+    pub release: Option<&'static str>,
+    /// Whether writers emit it by default.
+    pub written: bool,
+}
+
+/// The gated marker facts, in the order docs/FORMATS.md and formats.txt list them.
+pub const MARKER_FORMATS: [MarkerFormat; 2] = [
+    MarkerFormat {
+        family: "context_notice",
+        version: 1,
+        release: None,
+        written: false,
+    },
+    MarkerFormat {
+        family: "run_config",
+        version: 1,
+        release: None,
+        written: false,
+    },
+];
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Marker {

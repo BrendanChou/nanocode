@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, path::Path};
 
 use nanocode_digest::blake3;
-use nanocode_durability_core::{EncodedPayload, JournalState, Transition};
+use nanocode_durability_core::{EncodedPayload, JournalState, MARKER_FORMATS, Transition};
 use nanocode_turnlog::{Format, Formats, Layout, Release};
 
 pub const FORMATS: &str = "bin/nanocode-sim/formats.txt";
@@ -243,6 +243,14 @@ fn readers(root: &Path, text: &mut String) -> std::io::Result<()> {
             state(release)
         ));
     }
+    for marker in &MARKER_FORMATS {
+        text.push_str(&format!(
+            "{} {} {}\n",
+            marker.family,
+            marker.version,
+            state(marker.release)
+        ));
+    }
     for format in &DECLARED {
         for (value, release) in format.released {
             text.push_str(&format!(
@@ -288,6 +296,10 @@ fn defaults(root: &Path, text: &mut String) -> std::io::Result<()> {
             format.name,
             declared(root, format)?
         ));
+    }
+    for marker in &MARKER_FORMATS {
+        let written = if marker.written { WRITTEN } else { UNWRITTEN };
+        text.push_str(&format!("{DEFAULT} {} {written}\n", marker.family));
     }
     Ok(())
 }
