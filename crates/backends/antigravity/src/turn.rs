@@ -924,7 +924,7 @@ impl Inner {
                 }
                 continue;
             }
-            if state.streak >= 2 {
+            if self.reminds() && state.streak >= 2 {
                 state.streak = 0;
                 state.step += 1;
                 state.push(Content::user(vec![Part::text(system_message(REMINDER))]));
@@ -1111,7 +1111,7 @@ impl Inner {
             );
         }
         let called = parts.iter().any(|part| part.function_call.is_some());
-        if !called {
+        if !called && self.reminds() {
             state.streak += 1;
         }
         if !recorded {
@@ -1227,6 +1227,19 @@ impl Inner {
                 append(last, &notice);
             }
         }
+        self.remind(state, &calls, &mut responses);
+        state.push(Content::user(responses));
+        self.persist(state).await
+    }
+
+    fn reminds(&self) -> bool {
+        !self.config.nano.has_code_mode()
+    }
+
+    fn remind(&self, state: &mut State, calls: &[FunctionCall], responses: &mut [Part]) {
+        if !self.reminds() {
+            return;
+        }
         state.streak = match calls.iter().filter(|call| !passive(call)).count() {
             0 => state.streak,
             1 => state.streak + 1,
@@ -1239,8 +1252,6 @@ impl Inner {
                 append(last, &system_message(REMINDER));
             }
         }
-        state.push(Content::user(responses));
-        self.persist(state).await
     }
 
     pub(crate) async fn side_question(&self, question: String) -> Result<SideAnswer> {

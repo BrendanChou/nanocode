@@ -11,6 +11,7 @@ mod placement;
 mod prefix;
 mod retry;
 mod steers;
+mod streak;
 mod workspace;
 
 use std::{
@@ -119,10 +120,11 @@ pub enum AntigravityMutation {
     SessionPathsBeforeInstructions,
     ClearingSkipped,
     CompactionAdvancesOnResume,
+    CodeModeReminded,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 52] = [
+    const ALL: [Self; 53] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -175,6 +177,7 @@ impl AntigravityMutation {
         Self::SessionPathsBeforeInstructions,
         Self::ClearingSkipped,
         Self::CompactionAdvancesOnResume,
+        Self::CodeModeReminded,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -237,6 +240,7 @@ impl AntigravityMutation {
             Self::SessionPathsBeforeInstructions => "antigravity_session_paths_before_instructions",
             Self::ClearingSkipped => "antigravity_clearing_skipped",
             Self::CompactionAdvancesOnResume => "antigravity_compaction_advances_on_resume",
+            Self::CodeModeReminded => "antigravity_code_mode_reminded",
         }
     }
 
@@ -280,6 +284,7 @@ impl AntigravityMutation {
             Self::SessionPathsBeforeInstructions => Production::SessionPathsBeforeInstructions,
             Self::ClearingSkipped => Production::ClearingSkipped,
             Self::CompactionAdvancesOnResume => Production::CompactionAdvancesOnResume,
+            Self::CodeModeReminded => Production::CodeModeReminded,
             Self::Gemini4OffersNone
             | Self::Gemini4DefaultsHigh
             | Self::IgnorePlacementResolver
@@ -358,7 +363,8 @@ impl AntigravityMutation {
             | Self::SessionPrefixUnique
             | Self::SessionPathsBeforeInstructions
             | Self::ClearingSkipped
-            | Self::CompactionAdvancesOnResume => Types::None,
+            | Self::CompactionAdvancesOnResume
+            | Self::CodeModeReminded => Types::None,
         }
     }
 
@@ -1428,6 +1434,12 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     let (calls, errors) = defaults::simulate(seed);
     stats.cases += 1;
     stats.epochs += 1;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
+    let (calls, errors) = streak::simulate(seed);
+    stats.cases += 4;
+    stats.epochs += 4;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
