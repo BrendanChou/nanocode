@@ -1,319 +1,323 @@
-use std::{collections::BTreeMap, fmt::Debug, ops::Range, sync::Arc};
+use std::{collections::BTreeMap, collections::BTreeSet, fmt::Debug, ops::Range, sync::Arc};
 
-use nanocode::turnlog::{OneLog, OneLogStore, Policy, ThreadStore};
-use nanocode_durability_core::{
-    OwnerId, OwnerToken, Settle, StateCommit, StateStore, StoreRecord, SummaryUpdate,
-};
-use nanocode_turnlog::{LogHost, MemoryLog};
+use nanocode_agent::gate_log::{GateLog, SyncTurnFacts, TurnFacts};
+use nanocode_agent::session_log::{Submission, Submitted, TurnRecord, TurnState};
+use nanocode_agent::turn_log::TurnLog;
+use nanocode_agent::input::Prompt;
+use nanocode_gatelog::{AtRisk, Codec, MemoryGates, Session, ThinkingRetention};
+use nanocode_gates::{Extract, Extracted, GateConfig, GateFactLog, Intended, Policy, SharedGates, Tools, Window};
+use nanocode_tool_host::effects::EffectClass;
+use serde_json::{Map, json, value::RawValue};
 
 use crate::rng::Rng;
-use crate::threadscope::{Node, PARTS, ThreadScopeStats, World, driven, flag, publish};
+use crate::threadscope::{ThreadScopeStats, World, driven, flag};
 
-const THREAD: &str = "store";
 const OPS: Range<u64> = 40..160;
-const STATES: u64 = 3;
-const KEYS: u64 = 4;
-const VALUES: u64 = 3;
-const RECORDS_MAX: u64 = 3;
-const STALE_PPM: u64 = 250_000;
-const SKEW_PPM: u64 = 150_000;
+const TURNS: u64 = 6;
 const REOPEN_PPM: u64 = 60_000;
 
-struct Sides {
-    one: OneLogStore,
-    thread: ThreadStore,
-    node: Node,
-    _log: Arc<OneLog>,
+struct MinimalExtract;
+
+impl Extract for MinimalExtract {
+    fn blocks(&self, _: &RawValue) -> Result<Extracted, String> {
+        Ok(Extracted {
+            blocks: Vec::new(),
+            cost: 0,
+            retrievable: false,
+        })
+    }
+    fn response(&self, _: &[nanocode_gatelog::Block]) -> Result<Box<RawValue>, String> {
+        serde_json::value::to_raw_value(&json!({})).map_err(|e| e.to_string())
+    }
+    fn intended(&self, _: &[nanocode_gatelog::Block], _: usize) -> Option<Intended> {
+        None
+    }
 }
 
-fn shown<T: Debug>(answer: &Option<T>) -> String {
-    format!("{answer:?}")
+struct MinimalTools;
+
+impl Tools for MinimalTools {
+    fn effect(&self, _: &str) -> EffectClass {
+        EffectClass::None
+    }
 }
 
-fn open(world: &World, host: &Arc<dyn LogHost>, generation: u64) -> Option<Sides> {
-    let one = driven(
-        world,
-        "a turn log open",
-        nanocode::turnlog::thread_scope_sim::open(Arc::clone(host), THREAD, Policy::default()),
-    );
-    let one = match one? {
-        Ok(one) => one,
-        Err(error) => {
-            flag(&world.wrong, format!("store: the turn log opens: {error}"));
-            return None;
-        }
-    };
-    let node = world.node(&format!("store{generation}"));
-    publish(world, std::slice::from_ref(&node));
-    let log = match driven(world, "a thread get", node.logs.get(THREAD))? {
-        Ok(log) => log,
-        Err(error) => {
-            flag(&world.wrong, format!("store: the thread claims: {error}"));
-            return None;
-        }
-    };
-    Some(Sides {
-        one: one.store(),
-        thread: ThreadStore::new(Arc::new(log)),
-        node,
-        _log: one,
+fn make_config(store: Arc<MemoryGates>) -> Arc<GateConfig> {
+    Arc::new(GateConfig {
+        store: store as SharedGates,
+        policy: Policy {
+            codec: Codec::Plain,
+            at_risk: AtRisk::default(),
+            seen: Window::Turns(10),
+            thinking: ThinkingRetention::Session,
+        },
+        extract: Arc::new(MinimalExtract),
+        tools: Arc::new(MinimalTools),
+        workspace: None,
     })
 }
 
-fn reopened(
-    world: &World,
-    host: &Arc<dyn LogHost>,
-    mut sides: Sides,
-    generation: u64,
-) -> Option<Sides> {
-    let ours = shown(&driven(world, "a flush", sides.one.flush()));
-    let theirs = shown(&driven(world, "a flush", sides.thread.flush()));
-    if ours != theirs {
-        flag(
-            &world.wrong,
-            format!(
-                "store: the flush before reopen {generation} answers {ours} on the turn log but {theirs} on the thread"
-            ),
-        );
-        return None;
+fn make_submission(id: &str, rng: &mut Rng) -> Submission {
+    Submission {
+        request_id: id.to_owned(),
+        prompt: Prompt::new(format!("prompt {}", rng.below(3))),
+        hand: None,
+        metadata: serde_json::value::to_raw_value(&json!(null)).expect("null"),
     }
-    for part in 0..PARTS {
-        let released = driven(
-            world,
-            "a release",
-            sides
-                .node
-                .logs
-                .scopes()
-                .release(nanocode_partitions::Partition(part)),
-        );
-        if let Some(Err(error)) = released {
+}
+
+/// In-memory oracle tracking expected per-turn stored values.
+/// Models what peek (turn read), records (pending), and commit
+/// (finish/cancel) should return for each turn at every point.
+#[derive(Clone, Default)]
+struct Oracle {
+    states: BTreeMap<String, TurnState>,
+}
+
+impl Oracle {
+    fn submit(&mut self, id: &str) {
+        self.states.entry(id.to_owned()).or_insert(TurnState::Queued);
+    }
+
+    fn start(&mut self, id: &str) {
+        if let Some(s) = self.states.get_mut(id) {
+            if !s.is_terminal() {
+                *s = TurnState::Running;
+            }
+        }
+    }
+
+    fn finish(&mut self, id: &str, state: TurnState) {
+        if let Some(s) = self.states.get_mut(id) {
+            if !s.is_terminal() {
+                *s = state;
+            }
+        }
+    }
+
+    fn cancel(&mut self, id: &str) {
+        if let Some(s) = self.states.get_mut(id) {
+            if matches!(s, TurnState::Queued) {
+                *s = TurnState::Cancelled;
+            }
+        }
+    }
+
+    fn expected(&self, id: &str) -> Option<TurnState> {
+        self.states.get(id).copied()
+    }
+
+    fn pending_ids(&self) -> BTreeSet<String> {
+        self.states
+            .iter()
+            .filter(|(_, s)| !s.is_terminal())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+}
+
+struct Sides {
+    log: GateLog,
+    store: Arc<MemoryGates>,
+    oracle: Oracle,
+    _sync: Arc<SyncTurnFacts>,
+}
+
+fn open(store: Arc<MemoryGates>) -> Sides {
+    let config = make_config(Arc::clone(&store));
+    let facts = Arc::new(GateFactLog::new(config, Session::new("store-sim")));
+    let sync_store = SyncTurnFacts::new();
+    let log = GateLog::new_sync(facts, sync_store.clone() as Arc<dyn TurnFacts>);
+    Sides {
+        log,
+        store,
+        oracle: Oracle::default(),
+        _sync: sync_store,
+    }
+}
+
+fn reopened(world: &World, sides: Sides) -> Option<Sides> {
+    // Flush: verify pending is consistent before reopen.
+    let pending = driven(world, "a pre-reopen pending", sides.log.pending());
+    if let Some(Ok(pending)) = &pending {
+        let actual: BTreeSet<_> = pending.iter().map(|r| r.request_id.clone()).collect();
+        let expected = sides.oracle.pending_ids();
+        if actual != expected {
             flag(
                 &world.wrong,
-                format!("store: the thread's node releases partition {part}: {error}"),
+                format!(
+                    "store: before reopen pending is {actual:?} but oracle says {expected:?}"
+                ),
             );
             return None;
         }
     }
-    drop(sides);
-    open(world, host, generation)
-}
-
-fn records(rng: &mut Rng, id: u64) -> Vec<StoreRecord> {
-    (0..rng.below(RECORDS_MAX + 1))
-        .map(|_| StoreRecord {
-            key: format!("k{}", rng.below(KEYS)),
-            value: format!("v{}-{id}", rng.below(VALUES)).into(),
-        })
-        .collect()
-}
-
-struct Owners(BTreeMap<String, Vec<OwnerToken>>);
-
-impl Owners {
-    fn token(&self, rng: &mut Rng, state: &str) -> OwnerToken {
-        match self.0.get(state).map(Vec::as_slice) {
-            None | Some([]) => OwnerToken::new(OwnerId::from("unowned".to_owned()), 0),
-            Some(held) if held.len() > 1 && rng.chance(STALE_PPM) => held
-                [usize::try_from(rng.below(held.len() as u64 - 1)).expect("a token index fits")]
-            .clone(),
-            Some(held) => held[held.len() - 1].clone(),
-        }
-    }
-}
-
-fn revision(world: &World, sides: &mut Sides, rng: &mut Rng, state: &str) -> u64 {
-    let held = driven(world, "a peek", sides.one.peek(state))
-        .and_then(Result::ok)
-        .map_or(0, |stored| stored.revision);
-    if rng.chance(SKEW_PPM) { held + 1 } else { held }
+    let store = sides.store;
+    drop(sides.log);
+    drop(sides._sync);
+    // A fresh sync GateLog starts with clean state.
+    Some(open(store))
 }
 
 fn op(
     rng: &mut Rng,
     world: &World,
     sides: &mut Sides,
-    owners: &mut Owners,
-    id: u64,
-) -> Option<(&'static str, String, String)> {
-    let state = format!("s{}", rng.below(STATES));
-    let key = format!("k{}", rng.below(KEYS));
-    let answered = match rng.below(9) {
-        0 => {
-            let owner = OwnerId::from(format!("owner{id}"));
-            let ours = driven(
-                world,
-                "an acquire",
-                sides.one.acquire(&state, owner.clone()),
-            );
-            let theirs = driven(world, "an acquire", sides.thread.acquire(&state, owner));
-            if let Some(Ok(owned)) = &ours {
-                owners.0.entry(state).or_default().push(owned.owner.clone());
+    step: u64,
+) -> Option<()> {
+    let turn = format!("t{}", rng.below(TURNS));
+    let fields = Map::new();
+    match rng.below(8) {
+        0 | 1 => {
+            let already = sides.oracle.expected(&turn).is_some();
+            sides.oracle.submit(&turn);
+            let result = driven(world, "a submit", sides.log.submit(&make_submission(&turn, rng)));
+            match result {
+                Some(Ok(Submitted::Accepted { .. })) if already => {
+                    flag(
+                        &world.wrong,
+                        format!("store: step {step} submit {turn} accepted but already tracked"),
+                    );
+                    return None;
+                }
+                Some(Ok(Submitted::Existing(_))) if !already => {
+                    flag(
+                        &world.wrong,
+                        format!("store: step {step} submit {turn} existing but not tracked"),
+                    );
+                    return None;
+                }
+                Some(Err(error)) => {
+                    flag(
+                        &world.wrong,
+                        format!("store: step {step} submit {turn} failed: {error}"),
+                    );
+                    return None;
+                }
+                _ => {}
             }
-            ("acquire", shown(&ours), shown(&theirs))
         }
-        1 | 2 => {
-            let token = owners.token(rng, &state);
-            let expected = revision(world, sides, rng, &state);
-            let records = records(rng, id);
-            let payload = format!("p{id}");
-            let summary = SummaryUpdate::default();
-            let settle = if rng.chance(500_000) {
-                Settle::Durable
-            } else {
-                Settle::Ordered
-            };
-            let commit = |store: &mut dyn StateStore| {
-                let commit = StateCommit {
-                    payload: &payload,
-                    records: &records,
-                    events: &[],
-                    summary: &summary,
-                    settle,
-                };
-                driven(
-                    world,
-                    "a commit",
-                    store.commit(&state, &token, expected, commit),
-                )
-            };
-            let ours = commit(&mut sides.one);
-            let theirs = commit(&mut sides.thread);
-            ("commit", shown(&ours), shown(&theirs))
-        }
-        3 => {
-            let token = owners.token(rng, &state);
-            let expected = revision(world, sides, rng, &state);
-            let records = records(rng, id);
-            let payload = format!("p{id}");
-            let ours = driven(
-                world,
-                "a replace",
-                sides
-                    .one
-                    .replace(&state, &token, expected, &payload, &records),
-            );
-            let theirs = driven(
-                world,
-                "a replace",
-                sides
-                    .thread
-                    .replace(&state, &token, expected, &payload, &records),
-            );
-            ("replace", shown(&ours), shown(&theirs))
+        2 | 3 => {
+            sides.oracle.start(&turn);
+            let _result = driven(world, "a start", sides.log.start(&turn));
         }
         4 => {
-            let records = records(rng, id);
-            let ours = driven(world, "a put", sides.one.put_records(&state, &records));
-            let theirs = driven(world, "a put", sides.thread.put_records(&state, &records));
-            ("put_records", shown(&ours), shown(&theirs))
+            let state = if rng.chance(500_000) {
+                TurnState::Completed
+            } else {
+                TurnState::Failed
+            };
+            sides.oracle.finish(&turn, state);
+            let _result = driven(world, "a finish", sides.log.finish(&turn, state, &fields));
         }
         5 => {
-            let ours = driven(world, "a read", sides.one.read_record(&state, &key));
-            let theirs = driven(world, "a read", sides.thread.read_record(&state, &key));
-            ("read_record", shown(&ours), shown(&theirs))
+            sides.oracle.cancel(&turn);
+            let _result = driven(world, "a cancel", sides.log.cancel(&turn, &fields));
         }
         6 => {
-            let limit = usize::try_from(rng.below(STATES + 1)).expect("a limit fits");
-            let ours = driven(world, "a listing", sides.one.list_states(limit));
-            let theirs = driven(world, "a listing", sides.thread.list_states(limit));
-            ("list_states", shown(&ours), shown(&theirs))
-        }
-        7 => {
-            let ours = driven(world, "an owner read", sides.one.owner(&state));
-            let theirs = driven(world, "an owner read", sides.thread.owner(&state));
-            ("owner", shown(&ours), shown(&theirs))
-        }
-        _ => {
-            let ours = driven(world, "a flush", sides.one.flush());
-            let theirs = driven(world, "a flush", sides.thread.flush());
-            ("flush", shown(&ours), shown(&theirs))
-        }
-    };
-    Some(answered)
-}
-
-fn compared(world: &World, sides: &mut Sides, step: u64) {
-    let keys: Vec<String> = (0..KEYS).map(|key| format!("k{key}")).collect();
-    for state in 0..STATES {
-        let state = format!("s{state}");
-        let reads = [
-            (
-                "peek",
-                shown(&driven(world, "a peek", sides.one.peek(&state))),
-                shown(&driven(world, "a peek", sides.thread.peek(&state))),
-            ),
-            (
-                "records",
-                shown(&driven(world, "a listing", sides.one.list_records(&state))),
-                shown(&driven(
-                    world,
-                    "a listing",
-                    sides.thread.list_records(&state),
-                )),
-            ),
-            (
-                "values",
-                shown(&driven(
-                    world,
-                    "a read",
-                    sides.one.read_records(&state, &keys),
-                )),
-                shown(&driven(
-                    world,
-                    "a read",
-                    sides.thread.read_records(&state, &keys),
-                )),
-            ),
-        ];
-        for (what, ours, theirs) in reads {
-            if ours != theirs {
+            // Explicit turn read with oracle comparison.
+            let record = driven(world, "a turn read", sides.log.turn(&turn));
+            let actual_state = record.and_then(|r| r.ok()).flatten().map(|r| r.state);
+            let expected = sides.oracle.expected(&turn);
+            if actual_state != expected {
                 flag(
                     &world.wrong,
                     format!(
-                        "store: after step {step} the turn log's {what} of {state} is {ours} but the thread's {theirs}"
+                        "store: step {step} turn {turn} has state {actual_state:?} but oracle says {expected:?}"
                     ),
                 );
-                return;
+                return None;
             }
+        }
+        _ => {
+            // Pending set comparison.
+            let pending = driven(world, "a pending read", sides.log.pending());
+            if let Some(Ok(pending)) = &pending {
+                let actual: BTreeSet<_> = pending.iter().map(|r| r.request_id.clone()).collect();
+                let expected = sides.oracle.pending_ids();
+                if actual != expected {
+                    flag(
+                        &world.wrong,
+                        format!(
+                            "store: step {step} pending is {actual:?} but oracle says {expected:?}"
+                        ),
+                    );
+                    return None;
+                }
+                // Verify no terminal turns appear in pending.
+                for rec in pending {
+                    if rec.state.is_terminal() {
+                        flag(
+                            &world.wrong,
+                            format!(
+                                "store: step {step} turn {} is terminal ({:?}) but in pending",
+                                rec.request_id, rec.state
+                            ),
+                        );
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+/// Full oracle comparison: verify every turn's stored value and the pending set.
+fn compared(world: &World, sides: &Sides, step: u64) {
+    for idx in 0..TURNS {
+        let turn = format!("t{idx}");
+        let record = driven(world, "a turn read", sides.log.turn(&turn));
+        let actual_state = record.and_then(|r| r.ok()).flatten().map(|r| r.state);
+        let expected = sides.oracle.expected(&turn);
+        if actual_state != expected {
+            flag(
+                &world.wrong,
+                format!(
+                    "store: after step {step} turn {turn} has state {actual_state:?} but oracle says {expected:?}"
+                ),
+            );
+            return;
+        }
+    }
+
+    let pending = driven(world, "a pending read", sides.log.pending());
+    if let Some(Ok(pending)) = &pending {
+        let actual: BTreeSet<_> = pending.iter().map(|r| r.request_id.clone()).collect();
+        let expected = sides.oracle.pending_ids();
+        if actual != expected {
+            flag(
+                &world.wrong,
+                format!(
+                    "store: after step {step} pending is {actual:?} but oracle says {expected:?}"
+                ),
+            );
         }
     }
 }
 
 pub(crate) fn run(rng: &mut Rng, world: &World, stats: &mut ThreadScopeStats) {
-    let host: Arc<dyn LogHost> = Arc::new(MemoryLog::new());
+    let store = Arc::new(MemoryGates::new());
     let mut generation = 0;
-    let mut owners = Owners(BTreeMap::new());
-    let Some(mut sides) = open(world, &host, generation) else {
-        return;
-    };
+    let mut sides = open(store);
     for step in 0..rng.range(OPS.start, OPS.end) {
         if rng.chance(REOPEN_PPM) {
             generation += 1;
             stats.store_reopens += 1;
-            owners.0.clear();
-            let Some(next) = reopened(world, &host, sides, generation) else {
+            let Some(next) = reopened(world, sides) else {
                 return;
             };
             sides = next;
             continue;
         }
         stats.store_ops += 1;
-        let Some((what, ours, theirs)) = op(rng, world, &mut sides, &mut owners, step) else {
-            return;
-        };
-        if ours != theirs {
-            flag(
-                &world.wrong,
-                format!(
-                    "store: step {step} {what} answers {ours} on the turn log but {theirs} on the thread"
-                ),
-            );
+        if op(rng, world, &mut sides, step).is_none() {
             return;
         }
-        compared(world, &mut sides, step);
+        compared(world, &sides, step);
         if world.wrong.read(Option::is_some) {
             return;
         }
     }
 }
+
