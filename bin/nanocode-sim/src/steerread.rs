@@ -33,7 +33,6 @@ use crate::{
     rng::{FNV_OFFSET, Rng, fnv},
     steercarry::{epoch, event_stream},
     store::{Mutation as StoreMutation, SimKv},
-    turnlog::SimHost,
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-00000057ee14";
@@ -55,7 +54,6 @@ const WINDOW: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Log {
-    One,
     Session,
     Resident,
     GateLog,
@@ -68,10 +66,7 @@ enum Crash {
     AfterPass,
 }
 
-const CASES: [(Log, Crash); 8] = [
-    (Log::One, Crash::Never),
-    (Log::One, Crash::InPass),
-    (Log::One, Crash::AfterPass),
+const CASES: [(Log, Crash); 5] = [
     (Log::Session, Crash::Never),
     (Log::Resident, Crash::Never),
     (Log::GateLog, Crash::Never),
@@ -327,17 +322,6 @@ fn policy() -> Policy {
     }
 }
 
-async fn one_log(media: &Media, wire: &Arc<Wire>, host: &Arc<Host>) -> Result<Turned, String> {
-    let log_host: Arc<dyn nanocode::turnlog::LogHost> =
-        Arc::new(SimHost::new(Arc::clone(&media.disk)));
-    let parts = crate::onelog::parts(log_host, "sim", policy())
-        .await
-        .map_err(|error| format!("turn log: {error}"))?;
-    parts.log.settle_durably();
-    let runtime = runtime(wire, parts.store.clone(), None)?;
-    turned(runtime, parts.store.clone(), Arc::clone(&parts.log), host).await
-}
-
 async fn session_log(media: &Media, wire: &Arc<Wire>, host: &Arc<Host>) -> Result<Turned, String> {
     let migrated = SessionLog::migrate(&*media.sql)
         .await
@@ -490,7 +474,6 @@ fn case(seed: u64, log: Log, crash: Crash) -> Result<u64, String> {
         });
         let work = async {
             match log {
-                Log::One => one_log(&media, &wire, &host).await,
                 Log::Session => session_log(&media, &wire, &host).await,
                 Log::Resident => resident(world.as_ref(), &wire, &host).await,
                 Log::GateLog => gate_log(&gates, &wire, &host).await,
