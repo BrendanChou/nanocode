@@ -283,6 +283,56 @@ impl nanocode::FunctionHandler for Lookup {
     }
 }
 
+async fn reached(runtime: &Nanocode, wire: &Wire) -> Result<(), String> {
+    let children = wire.0.case.children;
+    while !wire.0.reached.load(Ordering::Acquire)
+        || wire.0.finished_children.load(Ordering::Acquire) < children
+        || !runtime
+            .pending_turns(SESSION)
+            .await
+            .map_err(|error| format!("pending turns: {error}"))?
+            .iter()
+            .any(|id| id == REQUEST)
+    {
+        nanocode_platform::sleep(POLL).await;
+    }
+    Ok(())
+}
+
+async fn discard(
+    control: &nanocode_subagents::SubagentControl,
+    delay_ms: u64,
+) -> Result<(), String> {
+    nanocode_platform::sleep(Duration::from_millis(delay_ms)).await;
+    control
+        .discard_restored(SESSION)
+        .await
+        .map_err(|error| format!("discard_restored: {error}"))
+}
+
+async fn noted(turn: &nanocode::TurnControl, steers: bool) -> Result<(), String> {
+    if !steers {
+        return Ok(());
+    }
+    match turn.steer(MOVED_NOTE).await {
+        Ok(())
+        | Err(
+            nanocode::NanocodeError::TurnNotSteerable
+            | nanocode::NanocodeError::TurnStopped
+            | nanocode::NanocodeError::TurnCancelled,
+        ) => Ok(()),
+        Err(error) => Err(format!("steering the note on the move: {error}")),
+    }
+}
+
+fn ended(phase: &str, run: (Ended, Option<Result<(), String>>)) -> Option<String> {
+    match run {
+        (Ended::Finished, Some(Ok(()))) => None,
+        (Ended::Finished, Some(Err(error))) => Some(format!("{phase}: {error}")),
+        (ended, _) => Some(format!("{phase} ended {ended:?}")),
+    }
+}
+
 /// Gatelog variant: the same moved-operation test with a gatelog-backed runtime.
 pub(super) fn simulate_case(seed: u64, case: Case) -> (Vec<String>, u64) {
     use nanocode::{
