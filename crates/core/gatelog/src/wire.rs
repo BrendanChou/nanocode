@@ -254,6 +254,22 @@ pub struct Encoded {
     pub plain: usize,
 }
 
+impl Encoded {
+    #[must_use]
+    pub fn compressed(&self) -> Option<u64> {
+        let mut reader = Reader::new(&self.bytes);
+        let _version = reader.u8().ok()?;
+        let flags = reader.u8().ok()?;
+        if flags & COMPRESSED == 0 {
+            return None;
+        }
+        let _epoch = reader.var().ok()?;
+        let _seq = reader.var().ok()?;
+        let _turn = reader.var().ok()?;
+        reader.var().ok()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Decoded {
     pub header: Header,
@@ -946,7 +962,11 @@ pub fn open_template(digest: &Hash, stored: Vec<u8>) -> Result<Vec<u8>, WireErro
     Ok(body)
 }
 
-pub fn put_kept(out: &mut Vec<u8>, indexed: Option<&[String]>, gates: &[(Header, Option<u64>, Vec<&Entry>)]) {
+pub fn put_kept(
+    out: &mut Vec<u8>,
+    indexed: Option<&[String]>,
+    gates: &[(Header, Option<u64>, Vec<&Entry>)],
+) {
     match indexed {
         None => out.push(0),
         Some(names) => {
@@ -991,7 +1011,12 @@ pub fn kept_gates(bytes: &[u8]) -> Result<(Option<Vec<String>>, Vec<Decoded>), W
             }
             Some(names)
         }
-        byte => return Err(WireError::Tag { what: "kept table", byte }),
+        byte => {
+            return Err(WireError::Tag {
+                what: "kept table",
+                byte,
+            });
+        }
     };
     let mut gates = Vec::new();
     while reader.rest() > 0 {
@@ -1002,11 +1027,21 @@ pub fn kept_gates(bytes: &[u8]) -> Result<(Option<Vec<String>>, Vec<Decoded>), W
         let compressed = match reader.u8()? {
             0 => None,
             1 => Some(reader.var()?),
-            byte => return Err(WireError::Tag { what: "kept codec", byte }),
+            byte => {
+                return Err(WireError::Tag {
+                    what: "kept codec",
+                    byte,
+                });
+            }
         };
         let entries = decode_entries(reader.bytes()?)?;
         gates.push(Decoded {
-            header: Header { kind, epoch, seq, turn },
+            header: Header {
+                kind,
+                epoch,
+                seq,
+                turn,
+            },
             entries,
             compressed,
             chunked: false,
