@@ -8,7 +8,7 @@ pub enum Mutation {
     SkipExclusion = 1,
     DropEvent = 2,
     AllowWrite = 3,
-    StaleFold = 4,
+    DeferredDropped = 4,
 }
 
 static ACTIVE: AtomicU8 = AtomicU8::new(0);
@@ -18,7 +18,7 @@ impl Mutation {
         Self::SkipExclusion,
         Self::DropEvent,
         Self::AllowWrite,
-        Self::StaleFold,
+        Self::DeferredDropped,
     ];
 
     #[must_use]
@@ -28,7 +28,7 @@ impl Mutation {
             Self::SkipExclusion => "skip_exclusion",
             Self::DropEvent => "drop_event",
             Self::AllowWrite => "allow_write",
-            Self::StaleFold => "stale_fold",
+            Self::DeferredDropped => "deferred_dropped",
         }
     }
 
@@ -39,7 +39,7 @@ impl Mutation {
             "skip_exclusion" => Some(Self::SkipExclusion),
             "drop_event" => Some(Self::DropEvent),
             "allow_write" => Some(Self::AllowWrite),
-            "stale_fold" => Some(Self::StaleFold),
+            "deferred_dropped" => Some(Self::DeferredDropped),
             _ => None,
         }
     }

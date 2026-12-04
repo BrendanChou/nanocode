@@ -79,7 +79,7 @@ default_table='
 1 canary_log_query_skip_exclusion canary --scenario log_query --mutation skip_exclusion
 1 canary_log_query_drop_event canary --scenario log_query --mutation drop_event
 1 canary_log_query_allow_write canary --scenario log_query --mutation allow_write
-1 canary_log_query_stale_fold canary --scenario log_query --mutation stale_fold
+1 canary_log_query_deferred_dropped canary --scenario log_query --mutation deferred_dropped
 2 sync_twice pass --scenario sync --twice
 8 streams pass --scenario streams
 2 streams_twice pass --scenario streams --twice
