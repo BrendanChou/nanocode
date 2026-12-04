@@ -2131,7 +2131,7 @@ impl ClaudeFold {
             let cold = match cold {
                 Some(cold) => cold,
                 None => {
-                    fresh = FoldCold::of(&self.messages)?;
+                    fresh = FoldCold::of(&self.messages, &self.measure()?)?;
                     &fresh
                 }
             };
