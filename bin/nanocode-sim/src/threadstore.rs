@@ -1,157 +1,319 @@
-use std::{collections::BTreeMap, ops::Range, sync::Arc};
+use std::{collections::BTreeMap, fmt::Debug, ops::Range, sync::Arc};
 
+use nanocode::turnlog::{OneLog, OneLogStore, Policy, ThreadStore};
 use nanocode_durability_core::{
-    Append, DurableFold, FactLog, FoldError, Input, InputKind, OwnedFact,
-    Replay, Seen, Snapshot, StoreError, StoreFuture, StoredFact,
-    commit_fact, fold_facts, Fact,
+    OwnerId, OwnerToken, Settle, StateCommit, StateStore, StoreRecord, SummaryUpdate,
 };
-use nanocode_sync::Atom;
-use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
+use nanocode_turnlog::{LogHost, MemoryLog};
 
 use crate::rng::Rng;
-use crate::threadscope::{ThreadScopeStats, World, driven, flag};
+use crate::threadscope::{Node, PARTS, ThreadScopeStats, World, driven, flag, publish};
 
+const THREAD: &str = "store";
 const OPS: Range<u64> = 40..160;
 const STATES: u64 = 3;
+const KEYS: u64 = 4;
+const VALUES: u64 = 3;
+const RECORDS_MAX: u64 = 3;
+const STALE_PPM: u64 = 250_000;
+const SKEW_PPM: u64 = 150_000;
 const REOPEN_PPM: u64 = 60_000;
 
-struct MemoryFactLog {
-    facts: Atom<Vec<(u64, StoredFact)>>,
-    next: std::sync::atomic::AtomicU64,
+struct Sides {
+    one: OneLogStore,
+    thread: ThreadStore,
+    node: Node,
+    _log: Arc<OneLog>,
 }
 
-impl MemoryFactLog {
-    fn new() -> Self {
-        Self { facts: Atom::new(Vec::new()), next: std::sync::atomic::AtomicU64::new(1) }
-    }
+fn shown<T: Debug>(answer: &Option<T>) -> String {
+    format!("{answer:?}")
 }
 
-impl FactLog for MemoryFactLog {
-    fn replay(&self) -> StoreFuture<'_, Result<Replay, StoreError>> {
-        Box::pin(async {
-            let facts = self.facts.read(Clone::clone);
-            Ok(Replay { snapshot: None, facts, blobs: BTreeMap::new() })
-        })
-    }
-    fn append(&self, after: u64, write: Append) -> StoreFuture<'_, Result<u64, StoreError>> {
-        Box::pin(async move {
-            let unseen: Vec<_> = self.facts.read(|f| {
-                f.iter().filter(|(seq, _)| *seq > after).cloned().collect()
-            });
-            let replay = Replay { snapshot: None, facts: unseen, blobs: BTreeMap::new() };
-            let mut sink = MemSink { next: &self.next, buf: Vec::new() };
-            let seq = write(replay, &mut sink)
-                .map_err(|e| StoreError::Backend(format!("append: {e}")))?;
-            for item in sink.buf.drain(..) {
-                self.facts.update(|f| f.push(item.clone()));
-            }
-            Ok(seq)
-        })
-    }
-    fn logs_facts(&self) -> StoreFuture<'_, Result<bool, StoreError>> {
-        Box::pin(async { Ok(true) })
-    }
-}
-
-struct MemSink<'a> {
-    next: &'a std::sync::atomic::AtomicU64,
-    buf: Vec<(u64, StoredFact)>,
-}
-
-impl nanocode_durability_core::FactSink for MemSink<'_> {
-    fn next(&self) -> u64 { self.next.load(std::sync::atomic::Ordering::SeqCst) }
-    fn put_blob(&mut self, _: &nanocode_durability_core::Digest, _: &RawValue) -> Result<(), FoldError> { Ok(()) }
-    fn put_interned(&mut self, _: &nanocode_durability_core::Digest, _: &RawValue) -> Result<(), FoldError> { Ok(()) }
-    fn append(&mut self, fact: StoredFact) -> Result<u64, FoldError> {
-        let seq = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.buf.push((seq, fact));
-        Ok(seq)
-    }
-    fn cache_due(&self) -> bool { false }
-    fn values(&self) -> Option<&nanocode_durability_core::Values> { None }
-    fn cache(&mut self, _: &Snapshot) -> Result<Vec<(u64, StoredFact)>, FoldError> { Ok(Vec::new()) }
-}
-
-struct SharedStore { logs: Atom<BTreeMap<String, Arc<MemoryFactLog>>> }
-impl SharedStore {
-    fn new() -> Self { Self { logs: Atom::new(BTreeMap::new()) } }
-    fn log(&self, state: &str) -> Arc<MemoryFactLog> {
-        self.logs.update(|m| m.entry(state.to_owned()).or_insert_with(|| Arc::new(MemoryFactLog::new())).clone())
-    }
-}
-
-#[derive(Clone, Default)]
-struct Oracle { counts: BTreeMap<String, u64> }
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
-struct TrackerFold { count: u64 }
-impl DurableFold for TrackerFold {
-    const FAMILY: &'static str = "sim.store_tracker";
-    const FORMAT: u32 = 1;
-    type Decision = u64;
-    fn apply(&mut self, _: u64, _: Seen<'_, u64>) -> Result<(), FoldError> { self.count += 1; Ok(()) }
-    fn request(&self) -> Result<Vec<u8>, FoldError> { Ok(Vec::new()) }
-}
-
-fn raw(text: &str) -> Box<RawValue> { serde_json::value::to_raw_value(text).expect("raw") }
-
-fn fact_for(rng: &mut Rng, state: &str, id: u64) -> OwnedFact<u64> {
-    Fact::Input(Input {
-        turn: format!("t{id}"), kind: InputKind::Prompt,
-        value: raw(&format!("f-{state}-{id}-{}", rng.below(1000))),
-        metadata: raw("null"), hand: None, first: None, session_id: None, item_id: None,
+fn open(world: &World, host: &Arc<dyn LogHost>, generation: u64) -> Option<Sides> {
+    let one = driven(
+        world,
+        "a turn log open",
+        nanocode::turnlog::thread_scope_sim::open(Arc::clone(host), THREAD, Policy::default()),
+    );
+    let one = match one? {
+        Ok(one) => one,
+        Err(error) => {
+            flag(&world.wrong, format!("store: the turn log opens: {error}"));
+            return None;
+        }
+    };
+    let node = world.node(&format!("store{generation}"));
+    publish(world, std::slice::from_ref(&node));
+    let log = match driven(world, "a thread get", node.logs.get(THREAD))? {
+        Ok(log) => log,
+        Err(error) => {
+            flag(&world.wrong, format!("store: the thread claims: {error}"));
+            return None;
+        }
+    };
+    Some(Sides {
+        one: one.store(),
+        thread: ThreadStore::new(Arc::new(log)),
+        node,
+        _log: one,
     })
 }
 
-struct Sides { store: Arc<SharedStore>, oracle: Oracle }
+fn reopened(
+    world: &World,
+    host: &Arc<dyn LogHost>,
+    mut sides: Sides,
+    generation: u64,
+) -> Option<Sides> {
+    let ours = shown(&driven(world, "a flush", sides.one.flush()));
+    let theirs = shown(&driven(world, "a flush", sides.thread.flush()));
+    if ours != theirs {
+        flag(
+            &world.wrong,
+            format!(
+                "store: the flush before reopen {generation} answers {ours} on the turn log but {theirs} on the thread"
+            ),
+        );
+        return None;
+    }
+    for part in 0..PARTS {
+        let released = driven(
+            world,
+            "a release",
+            sides
+                .node
+                .logs
+                .scopes()
+                .release(nanocode_partitions::Partition(part)),
+        );
+        if let Some(Err(error)) = released {
+            flag(
+                &world.wrong,
+                format!("store: the thread's node releases partition {part}: {error}"),
+            );
+            return None;
+        }
+    }
+    drop(sides);
+    open(world, host, generation)
+}
 
-fn op(rng: &mut Rng, world: &World, sides: &mut Sides, id: u64) -> Option<()> {
+fn records(rng: &mut Rng, id: u64) -> Vec<StoreRecord> {
+    (0..rng.below(RECORDS_MAX + 1))
+        .map(|_| StoreRecord {
+            key: format!("k{}", rng.below(KEYS)),
+            value: format!("v{}-{id}", rng.below(VALUES)).into(),
+        })
+        .collect()
+}
+
+struct Owners(BTreeMap<String, Vec<OwnerToken>>);
+
+impl Owners {
+    fn token(&self, rng: &mut Rng, state: &str) -> OwnerToken {
+        match self.0.get(state).map(Vec::as_slice) {
+            None | Some([]) => OwnerToken::new(OwnerId::from("unowned".to_owned()), 0),
+            Some(held) if held.len() > 1 && rng.chance(STALE_PPM) => held
+                [usize::try_from(rng.below(held.len() as u64 - 1)).expect("a token index fits")]
+            .clone(),
+            Some(held) => held[held.len() - 1].clone(),
+        }
+    }
+}
+
+fn revision(world: &World, sides: &mut Sides, rng: &mut Rng, state: &str) -> u64 {
+    let held = driven(world, "a peek", sides.one.peek(state))
+        .and_then(Result::ok)
+        .map_or(0, |stored| stored.revision);
+    if rng.chance(SKEW_PPM) { held + 1 } else { held }
+}
+
+fn op(
+    rng: &mut Rng,
+    world: &World,
+    sides: &mut Sides,
+    owners: &mut Owners,
+    id: u64,
+) -> Option<(&'static str, String, String)> {
     let state = format!("s{}", rng.below(STATES));
-    let log = sides.store.log(&state);
-    match rng.below(2) {
+    let key = format!("k{}", rng.below(KEYS));
+    let answered = match rng.below(9) {
         0 => {
-            let fact = fact_for(rng, &state, id);
-            let fold = match driven(world, "a fold", fold_facts::<TrackerFold>(&*log))? {
-                Ok(f) => f,
-                Err(e) => { flag(&world.wrong, format!("store: fold: {e}")); return None; }
-            };
-            match driven(world, "a commit", commit_fact(&*log, fold, fact))? {
-                Ok((nf, _)) => {
-                    *sides.oracle.counts.entry(state.clone()).or_default() += 1;
-                    let oc = sides.oracle.counts[&state];
-                    if nf.state().count != oc {
-                        flag(&world.wrong, format!("store: count {}/oracle {} {state}", nf.state().count, oc));
-                        return None;
-                    }
-                }
-                Err(e) => { flag(&world.wrong, format!("store: commit: {e}")); return None; }
+            let owner = OwnerId::from(format!("owner{id}"));
+            let ours = driven(
+                world,
+                "an acquire",
+                sides.one.acquire(&state, owner.clone()),
+            );
+            let theirs = driven(world, "an acquire", sides.thread.acquire(&state, owner));
+            if let Some(Ok(owned)) = &ours {
+                owners.0.entry(state).or_default().push(owned.owner.clone());
             }
+            ("acquire", shown(&ours), shown(&theirs))
+        }
+        1 | 2 => {
+            let token = owners.token(rng, &state);
+            let expected = revision(world, sides, rng, &state);
+            let records = records(rng, id);
+            let payload = format!("p{id}");
+            let summary = SummaryUpdate::default();
+            let settle = if rng.chance(500_000) {
+                Settle::Durable
+            } else {
+                Settle::Ordered
+            };
+            let commit = |store: &mut dyn StateStore| {
+                let commit = StateCommit {
+                    payload: &payload,
+                    records: &records,
+                    events: &[],
+                    summary: &summary,
+                    settle,
+                };
+                driven(
+                    world,
+                    "a commit",
+                    store.commit(&state, &token, expected, commit),
+                )
+            };
+            let ours = commit(&mut sides.one);
+            let theirs = commit(&mut sides.thread);
+            ("commit", shown(&ours), shown(&theirs))
+        }
+        3 => {
+            let token = owners.token(rng, &state);
+            let expected = revision(world, sides, rng, &state);
+            let records = records(rng, id);
+            let payload = format!("p{id}");
+            let ours = driven(
+                world,
+                "a replace",
+                sides
+                    .one
+                    .replace(&state, &token, expected, &payload, &records),
+            );
+            let theirs = driven(
+                world,
+                "a replace",
+                sides
+                    .thread
+                    .replace(&state, &token, expected, &payload, &records),
+            );
+            ("replace", shown(&ours), shown(&theirs))
+        }
+        4 => {
+            let records = records(rng, id);
+            let ours = driven(world, "a put", sides.one.put_records(&state, &records));
+            let theirs = driven(world, "a put", sides.thread.put_records(&state, &records));
+            ("put_records", shown(&ours), shown(&theirs))
+        }
+        5 => {
+            let ours = driven(world, "a read", sides.one.read_record(&state, &key));
+            let theirs = driven(world, "a read", sides.thread.read_record(&state, &key));
+            ("read_record", shown(&ours), shown(&theirs))
+        }
+        6 => {
+            let limit = usize::try_from(rng.below(STATES + 1)).expect("a limit fits");
+            let ours = driven(world, "a listing", sides.one.list_states(limit));
+            let theirs = driven(world, "a listing", sides.thread.list_states(limit));
+            ("list_states", shown(&ours), shown(&theirs))
+        }
+        7 => {
+            let ours = driven(world, "an owner read", sides.one.owner(&state));
+            let theirs = driven(world, "an owner read", sides.thread.owner(&state));
+            ("owner", shown(&ours), shown(&theirs))
         }
         _ => {
-            match driven(world, "a fold", fold_facts::<TrackerFold>(&*log))? {
-                Ok(f) => {
-                    let oc = sides.oracle.counts.get(&state).copied().unwrap_or(0);
-                    if f.state().count != oc {
-                        flag(&world.wrong, format!("store: refold {}/oracle {} {state}", f.state().count, oc));
-                        return None;
-                    }
-                }
-                Err(e) => { flag(&world.wrong, format!("store: refold: {e}")); return None; }
+            let ours = driven(world, "a flush", sides.one.flush());
+            let theirs = driven(world, "a flush", sides.thread.flush());
+            ("flush", shown(&ours), shown(&theirs))
+        }
+    };
+    Some(answered)
+}
+
+fn compared(world: &World, sides: &mut Sides, step: u64) {
+    let keys: Vec<String> = (0..KEYS).map(|key| format!("k{key}")).collect();
+    for state in 0..STATES {
+        let state = format!("s{state}");
+        let reads = [
+            (
+                "peek",
+                shown(&driven(world, "a peek", sides.one.peek(&state))),
+                shown(&driven(world, "a peek", sides.thread.peek(&state))),
+            ),
+            (
+                "records",
+                shown(&driven(world, "a listing", sides.one.list_records(&state))),
+                shown(&driven(
+                    world,
+                    "a listing",
+                    sides.thread.list_records(&state),
+                )),
+            ),
+            (
+                "values",
+                shown(&driven(
+                    world,
+                    "a read",
+                    sides.one.read_records(&state, &keys),
+                )),
+                shown(&driven(
+                    world,
+                    "a read",
+                    sides.thread.read_records(&state, &keys),
+                )),
+            ),
+        ];
+        for (what, ours, theirs) in reads {
+            if ours != theirs {
+                flag(
+                    &world.wrong,
+                    format!(
+                        "store: after step {step} the turn log's {what} of {state} is {ours} but the thread's {theirs}"
+                    ),
+                );
+                return;
             }
         }
     }
-    Some(())
 }
 
 pub(crate) fn run(rng: &mut Rng, world: &World, stats: &mut ThreadScopeStats) {
-    let store = Arc::new(SharedStore::new());
-    let mut sides = Sides { store, oracle: Oracle::default() };
+    let host: Arc<dyn LogHost> = Arc::new(MemoryLog::new());
+    let mut generation = 0;
+    let mut owners = Owners(BTreeMap::new());
+    let Some(mut sides) = open(world, &host, generation) else {
+        return;
+    };
     for step in 0..rng.range(OPS.start, OPS.end) {
-        if rng.chance(REOPEN_PPM) { stats.store_reopens += 1; continue; }
+        if rng.chance(REOPEN_PPM) {
+            generation += 1;
+            stats.store_reopens += 1;
+            owners.0.clear();
+            let Some(next) = reopened(world, &host, sides, generation) else {
+                return;
+            };
+            sides = next;
+            continue;
+        }
         stats.store_ops += 1;
-        if op(rng, world, &mut sides, step).is_none() { return; }
-        if world.wrong.read(Option::is_some) { return; }
+        let Some((what, ours, theirs)) = op(rng, world, &mut sides, &mut owners, step) else {
+            return;
+        };
+        if ours != theirs {
+            flag(
+                &world.wrong,
+                format!(
+                    "store: step {step} {what} answers {ours} on the turn log but {theirs} on the thread"
+                ),
+            );
+            return;
+        }
+        compared(world, &mut sides, step);
+        if world.wrong.read(Option::is_some) {
+            return;
+        }
     }
 }
-

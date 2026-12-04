@@ -2216,14 +2216,6 @@ fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>, twice: bo
         }
     }
     if world.wrong.read(Option::is_none) {
-        let gate_sessions = self::world(&mut rng, time);
-        crate::threadsessions::run(&mut rng, &gate_sessions, &mut stats);
-        gate_sessions.net.nodes.set(Vec::new());
-        if let Some(wrong) = gate_sessions.wrong.read(Clone::clone) {
-            flag(&world.wrong, wrong);
-        }
-    }
-    if world.wrong.read(Option::is_none) {
         let over = self::world(&mut rng, time);
         crate::threadover::run(&mut rng, &over, &mut stats);
         over.net.nodes.set(Vec::new());
