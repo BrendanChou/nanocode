@@ -183,8 +183,7 @@ impl Kept {
         if exact || unvalidated {
             let (state, packed) =
                 read_state(&mut reader, session_key, body, kind, state_len, true)?;
-            let live = reader.read_vec(reader.remaining()).ok()?;
-            let live = LiveContext::from_kept(tip.head, &live).ok()?;
+            let live = LiveContext::from_kept_reader(tip.head, &mut reader).ok()?;
             let (snap_seq, snap_root) = (head.last, head.root);
             return Some((
                 Some(Self::of(head, state, packed)),
@@ -207,8 +206,7 @@ impl Kept {
             deferred_base: 0,
         };
         reader.skip(state_len).ok()?;
-        let live = reader.read_vec(reader.remaining()).ok()?;
-        let live = LiveContext::from_kept(snap_head, &live).ok()?;
+        let live = LiveContext::from_kept_reader(snap_head, &mut reader).ok()?;
         Some((None, head.last, head.root, live))
     }
 

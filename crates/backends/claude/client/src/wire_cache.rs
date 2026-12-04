@@ -359,11 +359,7 @@ impl Hashed {
         }
         let checks = messages[..count]
             .iter()
-            .map(|message| {
-                message
-                    .encoded(false, encode)
-                    .map(|json| crate::message_check(&json))
-            })
+            .map(|message| message.wire_check(encode))
             .collect::<Result<Vec<_>, _>>()?;
         if verify && fingerprint(&checks) != print {
             return Ok(None);

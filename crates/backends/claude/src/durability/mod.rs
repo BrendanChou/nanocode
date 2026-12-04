@@ -40,7 +40,7 @@ pub use extract::ClaudeExtract;
 pub use facts::ClaudeFacts;
 pub(crate) use fold::tool_output;
 pub use fold::{ClaudeCourse, ClaudeDecision, ClaudeFold};
-pub(crate) use fold::{Rendering, Restored, RestoredMessage, Standing};
+pub(crate) use fold::{ColdBlock, Rendering, Restored, RestoredMessage, Standing};
 pub(crate) use format::{Prefix, keep_prefix, prefix};
 #[doc(hidden)]
 pub use prefetch::{Prefetch, Prefetches};

@@ -144,16 +144,27 @@ fn stale_indexes(messages: &mut [crate::durability::RestoredMessage]) {
         .iter()
         .filter_map(|message| match message {
             crate::durability::RestoredMessage::Packed { index, .. } => Some(Arc::clone(index)),
+            crate::durability::RestoredMessage::Cold {
+                block, slot, index, ..
+            } => index.clone().or_else(|| block.index(*slot).map(Arc::from)),
             crate::durability::RestoredMessage::Typed(_) => None,
         })
         .collect::<Vec<_>>();
     indexes.rotate_left(1);
     let mut indexes = indexes.into_iter();
     for message in messages.iter_mut() {
-        if let crate::durability::RestoredMessage::Packed { index, .. } = message
-            && let Some(stale) = indexes.next()
-        {
-            *index = stale;
+        match message {
+            crate::durability::RestoredMessage::Packed { index, .. } => {
+                if let Some(stale) = indexes.next() {
+                    *index = stale;
+                }
+            }
+            crate::durability::RestoredMessage::Cold { index, .. } => {
+                if let Some(stale) = indexes.next() {
+                    *index = Some(stale);
+                }
+            }
+            crate::durability::RestoredMessage::Typed(_) => {}
         }
     }
 }
@@ -181,8 +192,33 @@ fn restored_history(
                         "a packed Claude history index does not decode".into(),
                     )
                 }),
+            crate::durability::RestoredMessage::Cold { block, slot, index } => words
+                .and_then(|words| {
+                    let Some(index) = index.as_deref().or_else(|| block.index(slot)) else {
+                        let json = block.json_at(slot);
+                        let parsed: Message = serde_json::from_str(&json).ok()?;
+                        return match crate::agent::packed_index(&json, &parsed) {
+                            Some(index) => HistoryMessage::unpacked(json, words, &index),
+                            None => Some(
+                                HistoryMessage::folded(parsed, Some(json)).with_words(Some(words)),
+                            ),
+                        };
+                    };
+                    HistoryMessage::unpacked_cold(
+                        history::ColdSlot::new(Arc::clone(&block), slot),
+                        words,
+                        index,
+                    )
+                })
+                .ok_or_else(|| {
+                    NanocodeError::InvalidRequest(
+                        "a cold Claude history index does not decode".into(),
+                    )
+                }),
         })
         .collect::<Result<Vec<_>>>()?;
+    let mut history = history;
+    history.shrink_to_fit();
     Ok(history)
 }
 

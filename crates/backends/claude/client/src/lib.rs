@@ -1483,6 +1483,13 @@ pub trait WireMessage {
         Ok(MessageDigests::of(&self.encoded(false, encode)?))
     }
 
+    fn wire_check(
+        &self,
+        encode: &dyn Fn(&Message) -> Result<String, ClaudeError>,
+    ) -> Result<u64, ClaudeError> {
+        self.encoded(false, encode).map(|json| message_check(&json))
+    }
+
     fn planned(&self) -> Option<PlannedMessage> {
         None
     }
@@ -1577,6 +1584,13 @@ impl<T: WireMessage + ?Sized> WireMessage for &T {
         encode: &dyn Fn(&Message) -> Result<String, ClaudeError>,
     ) -> Result<MessageDigests, ClaudeError> {
         (**self).digests(encode)
+    }
+
+    fn wire_check(
+        &self,
+        encode: &dyn Fn(&Message) -> Result<String, ClaudeError>,
+    ) -> Result<u64, ClaudeError> {
+        (**self).wire_check(encode)
     }
 
     fn planned(&self) -> Option<PlannedMessage> {
@@ -4679,7 +4693,8 @@ fn planned_body<M: WireMessage>(
     })
 }
 
-pub(crate) fn message_check(json: &str) -> u64 {
+#[must_use]
+pub fn message_check(json: &str) -> u64 {
     nanocode_digest::xxh64(json.as_bytes(), 0)
 }
 

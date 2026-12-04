@@ -143,13 +143,21 @@ struct ColdRaw {
 
 const TOOL_USE_ID: &str = "\"tool_use_id\":\"";
 const FOLD_COLD_BYTES: usize = 64 * 1024;
-struct ColdBlock {
+pub(crate) struct ColdBlock {
     compressed: Box<[u8]>,
     ends: Box<[u32]>,
     plain_len: u32,
     words: Box<[u32]>,
     output_configs: Box<[bool]>,
     results: Box<[Results]>,
+    units: Box<[u32]>,
+    indexes: Box<[u8]>,
+    index_ends: Box<[u32]>,
+}
+
+thread_local! {
+    static COLD_PLAIN: std::cell::RefCell<Option<(std::sync::Weak<ColdBlock>, Vec<u8>)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 impl std::fmt::Debug for ColdBlock {
@@ -162,31 +170,147 @@ impl std::fmt::Debug for ColdBlock {
     }
 }
 
-impl ColdBlock {
-    fn seal(items: Vec<Raw>) -> Arc<Self> {
-        let total: usize = items.iter().map(|item| item.json.len()).sum();
-        let mut plain = Vec::with_capacity(total);
-        let mut ends = Vec::with_capacity(items.len());
-        let mut words = Vec::with_capacity(items.len());
-        let mut output_configs = Vec::with_capacity(items.len());
-        let mut results = Vec::with_capacity(items.len());
-        for item in items {
-            plain.extend_from_slice(item.json.as_bytes());
-            ends.push(u32::try_from(plain.len()).expect("cold block fits u32"));
-            words.push(item.words);
-            output_configs.push(item.has_output_config);
-            results.push(item.results);
-        }
-        let compressed = nanocode_zstd::compress(&plain, 1)
+#[derive(Default)]
+struct ColdBuilder {
+    plain: Vec<u8>,
+    ends: Vec<u32>,
+    words: Vec<u32>,
+    output_configs: Vec<bool>,
+    results: Vec<Results>,
+    units: Vec<u32>,
+    indexes: Vec<u8>,
+    index_ends: Vec<u32>,
+    places: Vec<usize>,
+}
+
+impl ColdBuilder {
+    fn close_slot(&mut self, words: u32, has_output_config: bool, results: Results) {
+        let start = self.ends.last().map_or(0, |&end| end as usize);
+        let units = units(&self.plain[start..]);
+        self.units
+            .push(u32::try_from(units).expect("cold block units fit u32"));
+        self.ends
+            .push(u32::try_from(self.plain.len()).expect("cold block fits u32"));
+        self.index_ends
+            .push(u32::try_from(self.indexes.len()).expect("cold block indexes fit u32"));
+        self.words.push(words);
+        self.output_configs.push(has_output_config);
+        self.results.push(results);
+    }
+
+    fn push(&mut self, raw: Raw) {
+        self.plain.extend_from_slice(raw.json.as_bytes());
+        self.indexes
+            .extend_from_slice(raw.index.as_deref().unwrap_or_default());
+        self.close_slot(raw.words, raw.has_output_config, raw.results);
+    }
+
+    fn is_full(&self) -> bool {
+        self.plain.len() >= FOLD_COLD_BYTES || self.ends.len() >= usize::from(u16::MAX)
+    }
+
+    fn finish(&mut self) -> Arc<ColdBlock> {
+        let compressed = nanocode_zstd::compress(&self.plain, 1)
             .expect("cold block compresses with zstd")
             .into_boxed_slice();
-        Arc::new(Self {
+        let block = Arc::new(ColdBlock {
             compressed,
-            ends: ends.into_boxed_slice(),
-            plain_len: u32::try_from(plain.len()).expect("cold block fits u32"),
-            words: words.into_boxed_slice(),
-            output_configs: output_configs.into_boxed_slice(),
-            results: results.into_boxed_slice(),
+            ends: self.ends.as_slice().into(),
+            plain_len: u32::try_from(self.plain.len()).expect("cold block fits u32"),
+            words: self.words.as_slice().into(),
+            output_configs: self.output_configs.as_slice().into(),
+            results: std::mem::take(&mut self.results).into_boxed_slice(),
+            units: self.units.as_slice().into(),
+            indexes: self.indexes.as_slice().into(),
+            index_ends: self.index_ends.as_slice().into(),
+        });
+        self.plain.clear();
+        self.ends.clear();
+        self.words.clear();
+        self.output_configs.clear();
+        self.units.clear();
+        self.indexes.clear();
+        self.index_ends.clear();
+        block
+    }
+
+    fn seal_into(&mut self, messages: &mut [Kept]) {
+        let block = self.finish();
+        for (slot, place) in self.places.drain(..).enumerate() {
+            messages[place] = Kept::Cold(ColdRaw {
+                block: Arc::clone(&block),
+                slot: u16::try_from(slot).expect("a cold block's slots fit u16"),
+            });
+        }
+    }
+
+    fn unseal_into(&mut self, messages: &mut [Kept]) -> usize {
+        let plain = std::str::from_utf8(&self.plain).expect("cold block entries are UTF-8");
+        let mut start = 0;
+        let mut index_start = 0;
+        let results = std::mem::take(&mut self.results);
+        for (slot, (place, results)) in self.places.drain(..).zip(results).enumerate() {
+            let end = self.ends[slot] as usize;
+            let index_end = self.index_ends[slot] as usize;
+            let index = &self.indexes[index_start..index_end];
+            messages[place] = Kept::Raw(Box::new(Raw {
+                json: Arc::from(&plain[start..end]),
+                words: self.words[slot],
+                index: (!index.is_empty()).then(|| Arc::from(index)),
+                has_output_config: self.output_configs[slot],
+                results,
+            }));
+            start = end;
+            index_start = index_end;
+        }
+        start
+    }
+}
+
+impl ColdBlock {
+    fn seal(items: Vec<Raw>) -> Arc<Self> {
+        let mut builder = ColdBuilder {
+            plain: Vec::with_capacity(items.iter().map(|item| item.json.len()).sum()),
+            ..ColdBuilder::default()
+        };
+        for item in items {
+            builder.push(item);
+        }
+        builder.finish()
+    }
+
+    pub(crate) fn index(&self, slot: u16) -> Option<&[u8]> {
+        let idx = usize::from(slot);
+        let start = idx
+            .checked_sub(1)
+            .map_or(0, |prev| self.index_ends[prev] as usize);
+        let index = &self.indexes[start..self.index_ends[idx] as usize];
+        (!index.is_empty()).then_some(index)
+    }
+
+    pub(crate) fn len_at(&self, slot: u16) -> usize {
+        let idx = usize::from(slot);
+        let start = idx
+            .checked_sub(1)
+            .map_or(0, |prev| self.ends[prev] as usize);
+        self.ends[idx] as usize - start
+    }
+
+    pub(crate) fn json_at(self: &Arc<Self>, slot: u16) -> Arc<str> {
+        self.with_json_at(slot, |json| Arc::from(json))
+    }
+
+    pub(crate) fn with_json_at<R>(self: &Arc<Self>, slot: u16, read: impl FnOnce(&str) -> R) -> R {
+        COLD_PLAIN.with(|cell| {
+            let mut cached = cell.borrow_mut();
+            let hit = cached.as_ref().is_some_and(|(block, _)| {
+                std::ptr::eq(block.as_ptr(), Arc::as_ptr(self)) && block.strong_count() > 0
+            });
+            if !hit {
+                *cached = Some((Arc::downgrade(self), self.decompress()));
+            }
+            let (_, plain) = cached.as_ref().expect("cold plain cached");
+            read(self.slice(plain, slot))
         })
     }
 
@@ -250,7 +374,15 @@ fn json_results(json: &str) -> Results {
 
 pub(crate) enum RestoredMessage {
     Typed(Message),
-    Packed { json: Arc<str>, index: Arc<[u8]> },
+    Packed {
+        json: Arc<str>,
+        index: Arc<[u8]>,
+    },
+    Cold {
+        block: Arc<ColdBlock>,
+        slot: u16,
+        index: Option<Arc<[u8]>>,
+    },
 }
 
 impl RestoredMessage {
@@ -259,6 +391,9 @@ impl RestoredMessage {
             Self::Typed(message) => message.clone(),
             Self::Packed { json, .. } => {
                 serde_json::from_str(json).expect("a packed Claude message parses")
+            }
+            Self::Cold { block, slot, .. } => {
+                serde_json::from_str(&block.json_at(*slot)).expect("a cold Claude message parses")
             }
         }
     }
@@ -301,6 +436,10 @@ impl ColdRaw {
     }
 
     fn json_cached(&self, cache: &mut Option<(Arc<ColdBlock>, Vec<u8>)>) -> Arc<str> {
+        self.json_in(cache).into()
+    }
+
+    fn json_in<'c>(&self, cache: &'c mut Option<(Arc<ColdBlock>, Vec<u8>)>) -> &'c str {
         if !cache
             .as_ref()
             .is_some_and(|(block, _)| Arc::ptr_eq(block, &self.block))
@@ -308,7 +447,7 @@ impl ColdRaw {
             *cache = Some((Arc::clone(&self.block), self.block.decompress()));
         }
         let (_, plain) = cache.as_ref().expect("cold cache populated");
-        self.block.slice(plain, self.slot).into()
+        self.block.slice(plain, self.slot)
     }
 
     fn answers(&self, hash: u64) -> bool {
@@ -394,6 +533,57 @@ impl Unpacking<'_> {
         Ok(taken)
     }
 
+    fn take_into(&mut self, count: usize, what: &str, out: &mut Vec<u8>) -> Result<(), FoldError> {
+        if self.buffered(count, what)? {
+            out.extend_from_slice(&self.buffer[self.at..self.at + count]);
+            self.at += count;
+            return Ok(());
+        }
+        out.extend_from_slice(&self.buffer[self.at..]);
+        let rest = count - (self.buffer.len() - self.at);
+        self.at = self.buffer.len();
+        let held = out.len();
+        out.resize(held + rest, 0);
+        self.reader.read_exact(&mut out[held..])?;
+        Ok(())
+    }
+
+    fn cold_kept(&mut self, cold: &mut ColdBuilder) -> Result<Option<Kept>, FoldError> {
+        let [tag] = self.array("message tag")?;
+        if tag != PACKED_MESSAGE {
+            return self.tagged(tag).map(Some);
+        }
+        let words = u32::from_le_bytes(self.array("message words")?);
+        let length = self.length("message")?;
+        let start = cold.plain.len();
+        self.take_into(length, "message", &mut cold.plain)?;
+        let json = match std::str::from_utf8(&cold.plain[start..]) {
+            Ok(json) => json,
+            Err(error) => return Err(self.utf8("message", error)),
+        };
+        if !json.starts_with('{') || !json.ends_with('}') {
+            return Err(self.malformed("message object"));
+        }
+        let has_output_config =
+            memchr::memmem::find(json.as_bytes(), OUTPUT_CONFIG.as_bytes()).is_some();
+        let results = json_results(json);
+        let length = self.length("message index")?;
+        self.take_into(length, "message index", &mut cold.indexes)?;
+        cold.close_slot(words, has_output_config, results);
+        Ok(None)
+    }
+
+    fn tagged(&mut self, tag: u8) -> Result<Kept, FoldError> {
+        match tag {
+            PACKED_INDEXED => Ok(Kept::Indexed(None)),
+            PACKED_DIGEST => {
+                self.array::<32>("message digest")?;
+                Ok(Kept::Indexed(None))
+            }
+            _ => Err(self.malformed("known message tag")),
+        }
+    }
+
     fn array<const N: usize>(&mut self, what: &str) -> Result<[u8; N], FoldError> {
         if !self.buffered(N, what)? {
             return Err(self.malformed(what));
@@ -454,12 +644,7 @@ impl Unpacking<'_> {
                     results: json_results(&json),
                 })))
             }
-            PACKED_INDEXED => Ok(Kept::Indexed(None)),
-            PACKED_DIGEST => {
-                self.array::<32>("message digest")?;
-                Ok(Kept::Indexed(None))
-            }
-            _ => Err(self.malformed("known message tag")),
+            tag => self.tagged(tag),
         }
     }
 }
@@ -555,15 +740,12 @@ impl Kept {
         match self {
             Self::Message(boxed) => Some(message_digest(&boxed.0)),
             Self::Raw(raw) => Some(Digest::of(raw.json.as_bytes())),
-            Self::Cold(cold) => Some(Digest::of(cold.json_cached(cache).as_bytes())),
+            Self::Cold(cold) => Some(Digest::of(cold.json_in(cache).as_bytes())),
             Self::Indexed(digest) => digest.as_deref().copied(),
         }
     }
 
-    fn restored(
-        &self,
-        cache: &mut Option<(Arc<ColdBlock>, Vec<u8>)>,
-    ) -> Option<(RestoredMessage, Option<u32>, Option<Arc<str>>)> {
+    fn restored(&self) -> Option<(RestoredMessage, Option<u32>, Option<Arc<str>>)> {
         match self {
             Self::Message(boxed) => {
                 Some((RestoredMessage::Typed(boxed.0.clone()), boxed.1.words, None))
@@ -588,17 +770,12 @@ impl Kept {
                 Some((message, Some(raw.words), Some(Arc::clone(&raw.json))))
             }
             Self::Cold(cold) => {
-                let json = cold.json_cached(cache);
-                let parsed: Message =
-                    serde_json::from_str(&json).expect("a cold Claude message parses");
-                let message = match crate::agent::packed_index(&json, &parsed) {
-                    Some(index) => RestoredMessage::Packed {
-                        json: Arc::clone(&json),
-                        index: index.into(),
-                    },
-                    None => RestoredMessage::Typed(parsed),
+                let message = RestoredMessage::Cold {
+                    block: Arc::clone(&cold.block),
+                    slot: cold.slot,
+                    index: None,
                 };
-                Some((message, Some(cold.words()), Some(json)))
+                Some((message, Some(cold.words()), None))
             }
             Self::Indexed(_) => None,
         }
@@ -619,18 +796,26 @@ impl Kept {
                 (json.len(), index)
             }
             Self::Raw(raw) => {
-                let index = match &raw.index {
-                    Some(index) => Some(index.to_vec()),
-                    None => crate::agent::packed_index(&raw.json, &raw.parsed()),
-                };
+                if let Some(index) = &raw.index {
+                    indexes.extend_from_slice(index);
+                    return Ok((1 + 4 + 8 + raw.json.len() + 8 + index.len()) as u64);
+                }
+                let index = crate::agent::packed_index(&raw.json, &raw.parsed());
                 (raw.json.len(), index)
             }
-            Self::Cold(cold) => {
-                let json = cold.json_cached(cache);
-                let parsed: Message =
-                    serde_json::from_str(&json).expect("a cold Claude message parses");
-                (json.len(), crate::agent::packed_index(&json, &parsed))
-            }
+            Self::Cold(cold) => match cold.block.index(cold.slot) {
+                Some(index) => {
+                    indexes.extend_from_slice(index);
+                    let json = cold.block.len_at(cold.slot);
+                    return Ok((1 + 4 + 8 + json + 8 + index.len()) as u64);
+                }
+                None => {
+                    let json = cold.json_cached(cache);
+                    let parsed: Message =
+                        serde_json::from_str(&json).expect("a cold Claude message parses");
+                    (json.len(), crate::agent::packed_index(&json, &parsed))
+                }
+            },
         };
         let index = index.as_deref().unwrap_or_default();
         indexes.extend_from_slice(index);
@@ -643,20 +828,22 @@ impl Kept {
         index: &[u8],
         write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,
     ) -> Result<(), FoldError> {
-        let (json, words): (Arc<str>, u32) = match self {
+        let (json, words): (std::borrow::Cow<'_, str>, u32) = match self {
             Self::Indexed(_) => return write(&[PACKED_INDEXED]),
             Self::Message(boxed) => {
                 let (message, memo) = &**boxed;
-                let json: Arc<str> = serde_json::to_string(message)
-                    .map_err(|error| FoldError::Encode(error.to_string()))?
-                    .into();
+                let json = serde_json::to_string(message)
+                    .map_err(|error| FoldError::Encode(error.to_string()))?;
                 let words = memo
                     .words
                     .unwrap_or_else(|| crate::agent::json_words(&json));
-                (json, words)
+                (std::borrow::Cow::Owned(json), words)
             }
-            Self::Raw(raw) => (Arc::clone(&raw.json), raw.words),
-            Self::Cold(cold) => (cold.json_cached(cache), cold.words()),
+            Self::Raw(raw) => (std::borrow::Cow::Borrowed(&*raw.json), raw.words),
+            Self::Cold(cold) => (
+                std::borrow::Cow::Borrowed(cold.json_in(cache)),
+                cold.words(),
+            ),
         };
         let mut head = [0_u8; 1 + 4 + 8];
         head[0] = PACKED_MESSAGE;
@@ -668,11 +855,11 @@ impl Kept {
         write(index)
     }
 
-    fn units(&self, cache: &mut Option<(Arc<ColdBlock>, Vec<u8>)>) -> Option<u64> {
+    fn units(&self) -> Option<u64> {
         let (message, memo) = match self {
             Self::Message(boxed) => (&boxed.0, &boxed.1),
             Self::Raw(raw) => return Some(units(raw.json.as_bytes())),
-            Self::Cold(cold) => return Some(units(cold.json_cached(cache).as_bytes())),
+            Self::Cold(cold) => return Some(u64::from(cold.block.units[usize::from(cold.slot)])),
             Self::Indexed(_) => return None,
         };
         Some(*memo.units.get_or_init(|| {
@@ -1116,9 +1303,30 @@ impl DurableFold for ClaudeFold {
         if count as u64 > reader.remaining() {
             return Err(reader.malformed("tag for every message"));
         }
-        let mut messages = Vec::with_capacity(count);
-        for _ in 0..count {
-            messages.push(reader.kept()?);
+        fold.messages.reserve_exact(count);
+        let tail = count.saturating_sub(FOLD_KEEP_TAIL);
+        let mut cold = ColdBuilder::default();
+        for at in 0..tail {
+            match reader.cold_kept(&mut cold)? {
+                Some(kept) => fold.messages.push(kept),
+                None => {
+                    cold.places.push(at);
+                    fold.messages.push(Kept::Indexed(None));
+                }
+            }
+            if cold.is_full() {
+                cold.seal_into(&mut fold.messages);
+                fold.cold_sealed = at + 1;
+            }
+        }
+        fold.cold_pending = cold.unseal_into(&mut fold.messages);
+        drop(cold);
+        for _ in tail..count {
+            let kept = reader.kept()?;
+            if let Kept::Raw(raw) = &kept {
+                fold.cold_pending += raw.json.len();
+            }
+            fold.messages.push(kept);
         }
         if reader.remaining() > 0 {
             let [tag] = reader.array("wire seed tag")?;
@@ -1132,11 +1340,10 @@ impl DurableFold for ClaudeFold {
             return Err(reader.malformed("end after its messages"));
         }
         assert_eq!(
-            messages.len(),
+            fold.messages.len(),
             count,
             "an unpacked fold holds every message"
         );
-        fold.messages = messages;
         Ok(fold)
     }
 }
@@ -1348,9 +1555,7 @@ impl ClaudeFold {
             let mut batch_bytes = 0usize;
             let mut cursor = start;
             while cursor < limit && batch_indices.len() < u16::MAX as usize {
-                if let Kept::Raw(raw) = &self.messages[cursor]
-                    && raw.index.is_none()
-                {
+                if let Kept::Raw(raw) = &self.messages[cursor] {
                     batch_bytes += raw.json.len();
                     batch_indices.push(cursor);
                     if batch_bytes >= FOLD_COLD_BYTES {
@@ -1600,17 +1805,12 @@ impl ClaudeFold {
         };
         let mut words = Vec::with_capacity(self.messages.len());
         let mut records = Vec::with_capacity(self.messages.len());
-        let mut cache = None;
-        let messages = self
-            .messages
-            .iter()
-            .filter_map(|kept| kept.restored(&mut cache))
-            .map(|(message, word, record)| {
-                words.push(word);
-                records.push(record);
-                message
-            })
-            .collect::<Vec<_>>();
+        let mut messages = Vec::with_capacity(self.messages.len());
+        for (message, word, record) in self.messages.iter().filter_map(Kept::restored) {
+            words.push(word);
+            records.push(record);
+            messages.push(message);
+        }
         assert_eq!(
             messages.len(),
             records.len(),
@@ -1765,11 +1965,7 @@ impl ClaudeFold {
 
     fn estimate(&self, kept: &[Kept]) -> u64 {
         self.template.as_ref().map_or(0, |template| {
-            let messages = kept
-                .iter()
-                .scan(None, |cache, kept| Some(kept.units(cache)))
-                .flatten()
-                .collect::<Vec<_>>();
+            let messages = kept.iter().filter_map(Kept::units).collect::<Vec<_>>();
             let mut counted = Units(units(br#"{"messages":[],"system":,"tools":}"#));
             counted.0 += messages.iter().sum::<u64>();
             counted.0 += messages.len().saturating_sub(1) as u64;

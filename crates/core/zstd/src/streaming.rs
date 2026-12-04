@@ -12,6 +12,8 @@ use crate::{
 use std::borrow::Cow;
 use std::mem;
 use std::ops::Range;
+const FRAME_HEADER_BYTES_MAX: usize = 18;
+
 pub struct StreamingDecoder {
     options: DecoderOptions,
     input: Vec<u8>,
@@ -117,6 +119,20 @@ impl StreamingDecoder {
         self.output_pos = self.output.len();
         self.compact_output();
         out
+    }
+    pub fn input_wanted(&self) -> usize {
+        let wanted = match &self.state {
+            DecoderState::FrameHeader => FRAME_HEADER_BYTES_MAX,
+            DecoderState::Skippable { remaining } => *remaining,
+            DecoderState::Frame { stage, .. } => match stage {
+                FrameStage::BlockHeader => BlockHeader::SIZE,
+                FrameStage::BlockPayload { header } => header.payload_size(),
+                FrameStage::Checksum => 4,
+            },
+        };
+        wanted
+            .saturating_sub(self.input.len() - self.input_pos)
+            .max(1)
     }
     pub const fn pending_output_len(&self) -> usize {
         self.output.len().saturating_sub(self.output_pos)
@@ -314,6 +330,18 @@ impl StreamingDecoder {
         }
         let checksum = header.checksum;
         let window_size = usize::try_from(header.window_size).unwrap_or(usize::MAX);
+        if !header.single_segment {
+            let bounded = window_size
+                .saturating_mul(2)
+                .saturating_add(2 * BLOCK_SIZE_MAX)
+                .min(header.content_size.map_or(usize::MAX, |size| {
+                    usize::try_from(size).unwrap_or(usize::MAX)
+                }));
+            if bounded < usize::MAX {
+                self.output
+                    .reserve_exact(bounded.saturating_sub(self.output.len()));
+            }
+        }
         let frame = FrameDecodeState {
             literals_state: LiteralsState::default(),
             sequence_tables: SequenceTablesState::default(),

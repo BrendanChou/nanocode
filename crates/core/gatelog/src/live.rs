@@ -8,8 +8,9 @@ use crate::content::{At, ContentIndex};
 use crate::dictionary::{self, Dictionary, Level};
 use crate::store::{ChunkKey, Head, LiveSink};
 use crate::wire::{
-    Block, ClientId, Content, Decoded, Entry, Hash, Header, Kind, Outcome, WireError, decode,
-    decode_entries, kept_gates_each, put_entry, put_kept_gate, put_kept_gate_body, put_kept_header,
+    Block, ClientId, Content, Decoded, Entry, Hash, Header, Kind, Outcome, SnapshotReader,
+    WireError, decode, decode_entries, kept_gates_each, kept_gates_streamed, put_entry,
+    put_kept_gate, put_kept_gate_body, put_kept_header,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -608,6 +609,22 @@ impl LiveContext {
         let mut live = Self::new(head);
         let indexed = kept_gates_each(bytes, |decoded| live.apply(decoded))?;
         live.stored = bytes.len() as u64;
+        live.kept_from(head, indexed)
+    }
+
+    pub fn from_kept_reader(
+        head: Head,
+        reader: &mut SnapshotReader<'_>,
+    ) -> Result<Self, LiveError> {
+        let mut live = Self::new(head);
+        let stored = reader.remaining();
+        let indexed = kept_gates_streamed(reader, |decoded| live.apply(decoded))?;
+        live.stored = stored;
+        live.kept_from(head, indexed)
+    }
+
+    fn kept_from(mut self, head: Head, indexed: Option<Vec<String>>) -> Result<Self, LiveError> {
+        let live = &mut self;
         let last = live.gates.last().map_or(0, |gate| gate.seq);
         if last != head.last {
             return Err(LiveError::Head { head, last });
@@ -651,7 +668,7 @@ impl LiveContext {
         live.entries
             .shrink_to(live.entries.len().saturating_add(256));
         live.seen.shrink_to(live.seen.len().saturating_add(64));
-        Ok(live)
+        Ok(self)
     }
 
     pub fn claimed(&mut self, head: Head) {

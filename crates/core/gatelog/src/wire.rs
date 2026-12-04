@@ -1200,7 +1200,7 @@ impl<'a> SnapshotReader<'a> {
                         continue;
                     }
                     if *at < frame.len() {
-                        let end = (*at + SNAPSHOT_READ_CHUNK).min(frame.len());
+                        let end = (*at + decoder.input_wanted()).min(frame.len());
                         decoder.push(&frame[*at..end]).map_err(failed)?;
                         *at = end;
                     } else if !*finished {
@@ -1387,14 +1387,152 @@ pub fn put_kept(
     }
 }
 
+trait KeptRead {
+    fn u8(&mut self) -> Result<u8, WireError>;
+    fn take(&mut self, len: u64) -> Result<std::borrow::Cow<'_, [u8]>, WireError>;
+    fn rest(&self) -> u64;
+
+    fn var(&mut self) -> Result<u64, WireError> {
+        let mut value = 0_u64;
+        for index in 0..VARINT_MAX {
+            let byte = self.u8()?;
+            value |= (u64::from(byte) & VARINT_LOW) << (index as u32 * VARINT_PAYLOAD_BITS);
+            if byte & VARINT_MORE == 0 {
+                return Ok(value);
+            }
+        }
+        Err(WireError::Tag {
+            what: "varint",
+            byte: VARINT_MORE,
+        })
+    }
+
+    fn bytes(&mut self) -> Result<std::borrow::Cow<'_, [u8]>, WireError> {
+        let len = self.var()?;
+        self.take(len)
+    }
+
+    fn text(&mut self) -> Result<String, WireError> {
+        String::from_utf8(self.bytes()?.into_owned()).map_err(|_| WireError::Utf8)
+    }
+
+    fn tag<T>(&mut self, what: &'static str, parse: fn(u8) -> Option<T>) -> Result<T, WireError> {
+        let byte = self.u8()?;
+        parse(byte).ok_or(WireError::Tag { what, byte })
+    }
+}
+
+impl KeptRead for Reader<'_> {
+    fn u8(&mut self) -> Result<u8, WireError> {
+        Reader::u8(self)
+    }
+
+    fn take(&mut self, len: u64) -> Result<std::borrow::Cow<'_, [u8]>, WireError> {
+        Reader::take(self, len).map(std::borrow::Cow::Borrowed)
+    }
+
+    fn rest(&self) -> u64 {
+        Reader::rest(self) as u64
+    }
+}
+
+struct BufferedSnapshot<'r, 'a> {
+    reader: &'r mut SnapshotReader<'a>,
+    buffer: Vec<u8>,
+    at: usize,
+}
+
+const KEPT_READ_BUFFER: usize = 64 * 1024;
+
+impl BufferedSnapshot<'_, '_> {
+    fn fill(&mut self, count: usize) -> Result<bool, WireError> {
+        if self.buffer.len() - self.at >= count {
+            return Ok(true);
+        }
+        if count > KEPT_READ_BUFFER {
+            return Ok(false);
+        }
+        self.buffer.drain(..self.at);
+        self.at = 0;
+        let held = self.buffer.len();
+        let wanted = (KEPT_READ_BUFFER - held)
+            .min(usize::try_from(self.reader.remaining()).unwrap_or(usize::MAX));
+        if held + wanted < count {
+            return Err(WireError::Truncated);
+        }
+        self.buffer.resize(held + wanted, 0);
+        self.reader.read_exact(&mut self.buffer[held..])?;
+        Ok(true)
+    }
+}
+
+impl KeptRead for BufferedSnapshot<'_, '_> {
+    fn u8(&mut self) -> Result<u8, WireError> {
+        self.fill(1)?;
+        let byte = self.buffer[self.at];
+        self.at += 1;
+        Ok(byte)
+    }
+
+    fn take(&mut self, len: u64) -> Result<std::borrow::Cow<'_, [u8]>, WireError> {
+        let count = usize::try_from(len).map_err(|_| WireError::Truncated)?;
+        if self.fill(count)? {
+            let taken = &self.buffer[self.at..self.at + count];
+            self.at += count;
+            return Ok(std::borrow::Cow::Borrowed(taken));
+        }
+        let mut taken = Vec::with_capacity(count);
+        taken.extend_from_slice(&self.buffer[self.at..]);
+        self.at = self.buffer.len();
+        let rest = count - taken.len();
+        if (rest as u64) > self.reader.remaining() {
+            return Err(WireError::Truncated);
+        }
+        let held = taken.len();
+        taken.resize(held + rest, 0);
+        self.reader.read_exact(&mut taken[held..])?;
+        Ok(std::borrow::Cow::Owned(taken))
+    }
+
+    fn rest(&self) -> u64 {
+        (self.buffer.len() - self.at) as u64 + self.reader.remaining()
+    }
+}
+
 pub fn kept_gates_each<E>(
     bytes: &[u8],
+    on_gate: impl FnMut(Decoded) -> Result<(), E>,
+) -> Result<Option<Vec<String>>, E>
+where
+    E: From<WireError>,
+{
+    kept_gates_read(&mut Reader::new(bytes), on_gate)
+}
+
+pub fn kept_gates_streamed<E>(
+    reader: &mut SnapshotReader<'_>,
+    on_gate: impl FnMut(Decoded) -> Result<(), E>,
+) -> Result<Option<Vec<String>>, E>
+where
+    E: From<WireError>,
+{
+    kept_gates_read(
+        &mut BufferedSnapshot {
+            reader,
+            buffer: Vec::with_capacity(KEPT_READ_BUFFER),
+            at: 0,
+        },
+        on_gate,
+    )
+}
+
+fn kept_gates_read<E>(
+    reader: &mut impl KeptRead,
     mut on_gate: impl FnMut(Decoded) -> Result<(), E>,
 ) -> Result<Option<Vec<String>>, E>
 where
     E: From<WireError>,
 {
-    let mut reader = Reader::new(bytes);
     let indexed = match reader.u8()? {
         0 => None,
         1 => {
@@ -1429,7 +1567,7 @@ where
                 .into());
             }
         };
-        let entries = decode_entries(reader.bytes()?)?;
+        let entries = decode_entries(&reader.bytes()?)?;
         on_gate(Decoded {
             header: Header {
                 kind,
