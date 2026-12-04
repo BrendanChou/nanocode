@@ -2676,6 +2676,7 @@ impl RegistryState {
         &self,
         session_id: &str,
         include_self: bool,
+        only: Option<Vec<AgentId>>,
         after: Option<AgentId>,
         limit: Option<std::num::NonZeroUsize>,
     ) -> Vec<AgentId> {
@@ -2683,10 +2684,21 @@ impl RegistryState {
             return Vec::new();
         };
         let caller = scope.topology.agent_for_session(session_id);
-        let ids = scope
-            .topology
-            .ids_after(after)
-            .filter(|id| include_self || caller != Some(*id));
+        let visible = |id| include_self || caller != Some(id);
+        if let Some(mut ids) = only {
+            assert!(
+                ids.is_sorted_by(|a, b| a < b),
+                "listed ids must be sorted and unique"
+            );
+            ids.retain(|&id| {
+                after.is_none_or(|after| id > after) && visible(id) && scope.topology.contains(id)
+            });
+            if let Some(limit) = limit {
+                ids.truncate(limit.get().saturating_add(1));
+            }
+            return ids;
+        }
+        let ids = scope.topology.ids_after(after).filter(|&id| visible(id));
         match limit {
             Some(limit) => ids.take(limit.get().saturating_add(1)).collect(),
             None => ids.collect(),
@@ -7859,20 +7871,29 @@ impl Registry {
         session_id: &str,
         include_completed: bool,
         include_self: bool,
+        only: Option<Vec<AgentId>>,
         after: Option<AgentId>,
         limit: Option<std::num::NonZeroUsize>,
     ) -> std::io::Result<(Vec<AgentDirectoryEntry>, Option<AgentId>)> {
         self.await_restored(session_id).await?;
+        let only = only.map(|mut ids| {
+            ids.sort_unstable();
+            ids.dedup();
+            if let Some(after) = after {
+                ids.retain(|&id| id > after);
+            }
+            ids
+        });
         let mut agents = if include_completed {
             let session = session_id.to_owned();
             let ids = self
                 .state
-                .call(move |state| state.listed(&session, include_self, after, limit))
+                .call(move |state| state.listed(&session, include_self, only, after, limit))
                 .await;
             self.listed_cold(session_id, include_self, Some(ids))
                 .await?
         } else {
-            self.listed(session_id, include_completed, include_self, None)
+            self.listed(session_id, include_completed, include_self, only)
                 .await?
         };
         if let Some(after) = after {
@@ -7977,17 +7998,24 @@ impl Registry {
                     let Some(scope) = state.scopes.get(&root) else {
                         return (Ok(Vec::new()), root);
                     };
-                    let unlisted = scope
-                        .cold_pending
-                        .keys()
-                        .filter_map(|leaf| {
-                            scope
-                                .cold
-                                .get(leaf)
-                                .filter(|cold| cold.listing.is_none())
-                                .map(|cold| (*leaf, Arc::clone(&cold.key)))
-                        })
-                        .collect::<Vec<_>>();
+                    let unlisted = |leaf: &u64| {
+                        scope
+                            .cold
+                            .get(leaf)
+                            .filter(|cold| cold.listing.is_none())
+                            .map(|cold| (*leaf, Arc::clone(&cold.key)))
+                    };
+                    let unlisted = match wanted.as_deref() {
+                        Some(ids) => ids
+                            .iter()
+                            .map(|id| durable::leaf_of(*id))
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .filter(|leaf| scope.cold_pending.contains_key(leaf))
+                            .filter_map(|leaf| unlisted(&leaf))
+                            .collect::<Vec<_>>(),
+                        None => scope.cold_pending.keys().filter_map(unlisted).collect(),
+                    };
                     if !unlisted.is_empty() {
                         return (Err(unlisted), root);
                     }
