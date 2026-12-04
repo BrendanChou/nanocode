@@ -5,6 +5,7 @@ use crate::{
 use memchr::memmem::Finder;
 use nanocode_durability::EncodedPayload;
 use nanocode_sync::{SharedStr, SwapOption};
+use nanocode_sys::TipVec;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     collections::HashSet,
@@ -46,9 +47,58 @@ pub(super) fn fresh_list_id() -> u64 {
 }
 
 pub(super) struct History {
-    messages: Vec<HistoryMessage>,
+    messages: Messages,
     stamp: WireStamp,
     mirrors: Option<(WireStamp, usize)>,
+}
+
+#[derive(Clone)]
+enum Messages {
+    Owned(Vec<HistoryMessage>),
+    Shared(TipVec<HistoryMessage>),
+}
+
+impl Messages {
+    fn as_slice(&self) -> &[HistoryMessage] {
+        match self {
+            Self::Owned(messages) => messages,
+            Self::Shared(messages) => messages.as_slice(),
+        }
+    }
+
+    fn tip(&mut self) -> &mut TipVec<HistoryMessage> {
+        if let Self::Owned(messages) = self {
+            *self = Self::Shared(TipVec::from_vec(std::mem::take(messages)));
+        }
+        match self {
+            Self::Shared(messages) => messages,
+            Self::Owned(_) => unreachable!("an owned history list became shared"),
+        }
+    }
+
+    fn vec(&mut self) -> &mut Vec<HistoryMessage> {
+        if let Self::Shared(messages) = self {
+            *self = Self::Owned(std::mem::take(messages).into_vec());
+        }
+        match self {
+            Self::Owned(messages) => messages,
+            Self::Shared(_) => unreachable!("a shared history list became owned"),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [HistoryMessage] {
+        match self {
+            Self::Owned(messages) => messages,
+            Self::Shared(messages) => messages.as_mut_slice(),
+        }
+    }
+
+    fn into_vec(self) -> Vec<HistoryMessage> {
+        match self {
+            Self::Owned(messages) => messages,
+            Self::Shared(messages) => messages.into_vec(),
+        }
+    }
 }
 
 impl History {
@@ -77,7 +127,7 @@ impl History {
             }
             _ => return None,
         };
-        Some(shared.min(self.messages.len()))
+        Some(shared.min(self.len()))
     }
 
     pub(super) fn set_stamp(&mut self, stamp: WireStamp) {
@@ -87,83 +137,105 @@ impl History {
 
     pub(super) fn refill(&mut self, source: &Self) {
         let stale = crate::sim::mutated(crate::sim::Mutation::HistoryMirrorStale);
+        let mirrored = crate::sim::mutated(crate::sim::Mutation::HistoryMirrorShared);
         let shared = match (self.mirrors, source.mirrors) {
             (Some((stamp, upto)), _) if stamp == source.stamp || stale => Some(upto),
             (_, Some((stamp, upto))) if stamp == self.stamp => Some(upto),
-            (Some((mine, upto)), Some((theirs, through)))
-                if mine == theirs
-                    || crate::sim::mutated(crate::sim::Mutation::HistoryMirrorShared) =>
-            {
+            (Some((mine, upto)), Some((theirs, through))) if mine == theirs || mirrored => {
                 Some(upto.min(through))
             }
             _ => None,
         }
-        .filter(|upto| *upto <= self.messages.len() && *upto <= source.messages.len());
+        .filter(|upto| *upto <= self.len() && *upto <= source.len());
         match shared {
             Some(upto) => {
-                let tail = self.messages.get(upto..).unwrap_or_default();
-                let fresh = source.messages.get(upto..).unwrap_or_default();
+                let tail = self.get(upto..).unwrap_or_default();
+                let fresh = source.get(upto..).unwrap_or_default();
                 let same = upto
                     + tail
                         .iter()
                         .zip(fresh)
                         .take_while(|(kept, message)| kept.same(message))
                         .count();
-                if same < self.messages.len() {
-                    self.messages.truncate(same);
+                if same < self.len() {
                     self.bump_edits();
                 }
-                let added = source.messages.get(same..).unwrap_or_default();
-                self.messages.extend_from_slice(added);
+                match &source.messages {
+                    Messages::Shared(messages) if !stale && !mirrored => {
+                        self.messages = Messages::Shared(messages.clone());
+                    }
+                    _ => {
+                        let messages = self.messages.tip();
+                        messages.truncate(same);
+                        for message in source.get(same..).unwrap_or_default() {
+                            messages.push_with(message.clone(), HistoryMessage::same);
+                        }
+                    }
+                }
             }
             None => {
-                self.messages.clone_from(&source.messages);
+                self.messages = match &source.messages {
+                    Messages::Shared(messages) => Messages::Shared(messages.clone()),
+                    Messages::Owned(messages) => {
+                        Messages::Shared(TipVec::from_vec(messages.clone()))
+                    }
+                };
                 self.bump_edits();
             }
         }
-        self.mirrors = Some((source.stamp, source.messages.len()));
+        self.mirrors = Some((source.stamp, source.len()));
         assert_eq!(
-            self.messages.len(),
-            source.messages.len(),
+            self.len(),
+            source.len(),
             "a refilled history holds its source's messages"
         );
         assert!(
-            self.messages.last().map(|last| last.1) == source.messages.last().map(|last| last.1),
+            self.last().map(|last| last.1) == source.last().map(|last| last.1),
             "a refilled history ends where its source ends"
         );
     }
 
     pub(super) fn push(&mut self, message: HistoryMessage) {
-        self.messages.push(message);
+        self.messages.tip().push_with(message, HistoryMessage::same);
     }
 
     pub(super) fn pop(&mut self) -> Option<HistoryMessage> {
-        let popped = self.messages.pop();
+        let popped = match &mut self.messages {
+            Messages::Owned(messages) => messages.pop(),
+            Messages::Shared(messages) => messages.pop(),
+        };
         if popped.is_some() {
             self.bump_edits();
+            let len = self.len();
             if let Some((_, upto)) = &mut self.mirrors {
-                *upto = (*upto).min(self.messages.len());
+                *upto = (*upto).min(len);
             }
         }
         popped
     }
 
     pub(super) fn into_vec(self) -> Vec<HistoryMessage> {
-        self.messages
+        self.messages.into_vec()
+    }
+
+    pub(super) fn vec_mut(&mut self) -> &mut Vec<HistoryMessage> {
+        self.bump_edits();
+        self.mirrors = None;
+        self.messages.vec()
     }
 
     pub(super) fn clear_wire_at(&mut self, index: usize) -> bool {
-        if self.messages[index].has_cleared_bit() {
+        if self[index].has_cleared_bit() {
             return false;
         }
-        self.messages[index].clear_wire();
+        self.messages.as_mut_slice()[index].clear_wire();
         self.bump_edits();
         self.mirrors = None;
         true
     }
 
     pub(super) fn replace_at(&mut self, index: usize, message: HistoryMessage) {
-        self.messages[index] = message;
+        self.messages.as_mut_slice()[index] = message;
         self.bump_edits();
         self.mirrors = None;
     }
@@ -173,7 +245,7 @@ impl History {
         edit: impl FnOnce(&mut [HistoryMessage], &mut bool) -> R,
     ) -> R {
         let mut changed = false;
-        let result = edit(&mut self.messages, &mut changed);
+        let result = edit(self.messages.as_mut_slice(), &mut changed);
         if changed {
             self.bump_edits();
             self.mirrors = None;
@@ -184,21 +256,23 @@ impl History {
 
 impl Default for History {
     fn default() -> Self {
-        Self {
-            messages: Vec::new(),
-            stamp: fresh_stamp(),
-            mirrors: None,
-        }
+        Self::from(Vec::new())
     }
 }
 
 impl From<Vec<HistoryMessage>> for History {
     fn from(messages: Vec<HistoryMessage>) -> Self {
         Self {
-            messages,
+            messages: Messages::Owned(messages),
             stamp: fresh_stamp(),
             mirrors: None,
         }
+    }
+}
+
+impl From<&[HistoryMessage]> for History {
+    fn from(messages: &[HistoryMessage]) -> Self {
+        Self::from(messages.to_vec())
     }
 }
 
@@ -207,7 +281,7 @@ impl Clone for History {
         Self {
             messages: self.messages.clone(),
             stamp: fresh_stamp(),
-            mirrors: Some((self.stamp, self.messages.len())),
+            mirrors: Some((self.stamp, self.len())),
         }
     }
 
@@ -217,18 +291,18 @@ impl Clone for History {
 }
 
 impl Deref for History {
-    type Target = Vec<HistoryMessage>;
+    type Target = [HistoryMessage];
 
-    fn deref(&self) -> &Vec<HistoryMessage> {
-        &self.messages
+    fn deref(&self) -> &[HistoryMessage] {
+        self.messages.as_slice()
     }
 }
 
 impl DerefMut for History {
-    fn deref_mut(&mut self) -> &mut Vec<HistoryMessage> {
+    fn deref_mut(&mut self) -> &mut [HistoryMessage] {
         self.bump_edits();
         self.mirrors = None;
-        &mut self.messages
+        self.messages.as_mut_slice()
     }
 }
 
@@ -245,7 +319,7 @@ impl IntoIterator for History {
     type IntoIter = std::vec::IntoIter<HistoryMessage>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.messages.into_iter()
+        self.into_vec().into_iter()
     }
 }
 
@@ -260,19 +334,19 @@ impl<'a> IntoIterator for &'a History {
     type IntoIter = std::slice::Iter<'a, HistoryMessage>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.messages.iter()
+        self.iter()
     }
 }
 
 impl PartialEq for History {
     fn eq(&self, other: &Self) -> bool {
-        self.messages == other.messages
+        **self == **other
     }
 }
 
 impl Serialize for History {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.messages.serialize(serializer)
+        (**self).serialize(serializer)
     }
 }
 
@@ -2792,19 +2866,39 @@ pub(super) fn media_placeholders(messages: &mut [HistoryMessage]) {
     }
 }
 
-pub(super) fn strip_closed_thinking(messages: &mut Vec<HistoryMessage>) {
+pub(super) fn strip_closed_thinking(messages: &mut History) {
     let Some(open) = messages.iter().rposition(|message| {
         message.role() == Role::User
             && message.any_block(|block| !matches!(block, ContentBlock::ToolResult { .. }))
     }) else {
         return;
     };
-    let mut current = messages.split_off(open);
-    strip_thinking(messages);
-    messages.append(&mut current);
+    strip_thinking_before(messages, open);
 }
 
-pub(super) fn strip_thinking(messages: &mut Vec<HistoryMessage>) {
+pub(super) fn strip_thinking(messages: &mut History) {
+    strip_thinking_before(messages, messages.len());
+}
+
+fn holds_thinking(message: &HistoryMessage) -> bool {
+    message.mentions("thinking")
+        && message.any_block(|block| {
+            matches!(
+                block,
+                ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
+            )
+        })
+}
+
+fn strip_thinking_before(messages: &mut History, end: usize) {
+    if !messages[..end].iter().any(|message| {
+        holds_thinking(message)
+            || (message.view().content.is_empty() && !message.is_effort_update())
+    }) {
+        return;
+    }
+    let messages = messages.vec_mut();
+    let mut current = messages.split_off(end);
     messages.retain_mut(|message| {
         if message.mentions("thinking")
             && message.any_block(|block| {
@@ -2823,6 +2917,7 @@ pub(super) fn strip_thinking(messages: &mut Vec<HistoryMessage>) {
         }
         !message.view().content.is_empty() || message.is_effort_update()
     });
+    messages.append(&mut current);
 }
 
 struct IndexReader<'a>(&'a [u8]);

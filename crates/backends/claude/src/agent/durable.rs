@@ -2254,7 +2254,7 @@ pub(super) async fn unpage(
     conversation: &mut Conversation,
     policy: &dyn ClaudeExecutionPolicy,
 ) -> Result<()> {
-    for messages in [&mut conversation.messages, &mut conversation.compacted] {
+    for messages in [conversation.messages.vec_mut(), &mut conversation.compacted] {
         let paged = messages
             .iter()
             .enumerate()
@@ -2343,7 +2343,7 @@ struct Detached {
 impl Detached {
     fn take(conversation: &mut Conversation) -> Self {
         Self {
-            messages: std::mem::take(&mut conversation.messages),
+            messages: std::mem::take(&mut conversation.messages).into_vec(),
             code_calls: std::mem::take(&mut conversation.code_calls),
             code_calls_omitted: conversation.code_calls_omitted_rounds,
             code_call_pages: conversation.code_call_pages.take(),
