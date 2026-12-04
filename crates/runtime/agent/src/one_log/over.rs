@@ -21,9 +21,9 @@ use nanocode_turnlog::{
 };
 use serde_json::{Map, Value, value::RawValue};
 
-use super::{Exported, Fire, Heard, Imported, OneLog, OneLogStore, Policy, WakeError, legacy};
+use super::{Exported, Fire, Heard, OneLog, OneLogStore, Policy, WakeError, legacy};
 use crate::{
-    durability::{StateStore, StoreError, StoreRecord},
+    durability::{StateStore, StoreError},
     session_log::{LogEntry, LoggedEvent, Started, Submission, Submitted, TurnRecord, TurnState},
     thread_scope::{
         HoldsError, ThreadBinding, ThreadCommand, ThreadHolds, ThreadJournals, ThreadLog,
@@ -854,27 +854,6 @@ impl OneLogOver {
         self.store.settle_durably();
         if let Serving::Legacy(old) = self.current() {
             old.log.settle_durably();
-        }
-    }
-
-    pub async fn import_state(
-        &self,
-        state_id: &str,
-        revision: u64,
-        payload: &str,
-        records: &[StoreRecord],
-    ) -> Result<Imported, StoreError> {
-        match self.fresh().await? {
-            Serving::Resident(_) => {
-                self.store
-                    .import_state(state_id, revision, payload, records)
-                    .await
-            }
-            Serving::Legacy(old) => {
-                old.log
-                    .import_state(state_id, revision, payload, records)
-                    .await
-            }
         }
     }
 
