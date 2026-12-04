@@ -76,6 +76,8 @@ fn input(turn: u64, step: u64, bytes: usize) -> OwnedFact<u64> {
         metadata: raw(&json!(null)),
         hand: None,
         first: None,
+        session_id: None,
+        item_id: None,
     })
 }
 

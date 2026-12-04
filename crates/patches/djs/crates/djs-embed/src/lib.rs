@@ -261,7 +261,6 @@ mod park;
 mod snapshot;
 mod value;
 
-
 pub use data::Data;
 pub use error::{Error, ErrorKind, Exception, Throw};
 pub use instance::{CallId, HostCall, Instance, Interrupt, Limits, Step};
@@ -274,3 +273,8 @@ const _: () = {
     const fn send<T: Send>() {}
     send::<Instance>();
 };
+
+#[cfg(feature = "raw-base")]
+pub fn base_image() -> &'static [u8] {
+    djs_prelude::BASE
+}

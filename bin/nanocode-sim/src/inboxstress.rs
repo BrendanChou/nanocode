@@ -473,12 +473,12 @@ async fn open_gatelog(gates: &Arc<MemoryGates>, wire: &Arc<Wire>, host: &Arc<Hos
     }).pin_model_boundaries());
     let store = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
         .map_err(|error| format!("session store: {error}"))?;
-    let gate_log = GateLog::open(facts.log(SESSION), SESSION).await.map_err(|error| format!("gate log: {error}"))?;
+    let gate_log = GateLog::open(facts.log(SESSION), SESSION).await.map_err(|error| format!("gate log: {error}"))?.acknowledging(true);
     let claude = ClaudeClient::messages_api("http://model.sim/v1", "sk-sim", Duration::from_secs(10), Duration::from_secs(120))
         .map_err(|error| format!("claude client: {error}"))?.with_transport(WireTransport(Arc::clone(wire)));
     let tools = Tools::builder().without_defaults().build().map_err(|error| format!("tools: {error}"))?;
     let runtime = Nanocode::builder().claude(nanocode::ClaudeHarness::new(claude)).tools(tools).runner_management(false)
-        .thinking(Thinking::Low).workspace(std::path::PathBuf::from("/nonexistent/nanocode-sim")).durability(store.clone())
+        .thinking(Thinking::Low).workspace(std::path::PathBuf::from("/nonexistent/nanocode-sim")).durability(store.clone()).gate_turns(facts)
         .build().map_err(|error| format!("runtime build: {error}"))?;
     let record = SessionRecord::root(SESSION, ModelSelection::new(HarnessFamily::Claude, MODEL), None);
     let inbox_host: Arc<dyn InboxHost> = Arc::clone(host) as Arc<dyn InboxHost>;
@@ -511,7 +511,6 @@ fn simulate_case_gatelog(seed: u64, case: Case, mutation: InboxStressMutation) -
     crate::host::enter(seed, &clock);
     let gates = Arc::new(MemoryGates::new());
     let world = World { case, mutation, seed, disk: Disk::new(), wire: Arc::new(Wire::default()), host: Arc::new(Host::default()), script: Script::default() };
-    world.wire.gate.store(true, Ordering::Release);
     let mut run = Run::default();
     let mut done = false;
     for number in 0..EPOCHS_MAX {

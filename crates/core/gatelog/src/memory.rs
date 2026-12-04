@@ -61,12 +61,21 @@ pub struct MemoryGates {
     read_gate_bytes: AtomicU64,
     read_chunks: AtomicU64,
     read_chunk_bytes: AtomicU64,
+    unkept: bool,
 }
 
 impl MemoryGates {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[must_use]
+    pub fn without_snapshots() -> Self {
+        Self {
+            unkept: true,
+            ..Self::default()
+        }
     }
 
     pub fn fault_next(&self, fault: Fault) {
@@ -92,6 +101,7 @@ impl MemoryGates {
     pub fn copied(&self) -> Self {
         Self {
             memory: Atom::new(self.memory.read(Clone::clone)),
+            unkept: self.unkept,
             ..Self::default()
         }
     }
@@ -179,7 +189,13 @@ impl MemoryGates {
         Ok(committed)
     }
 
-    fn live_now(&self, session: &Session, sink: &mut dyn LiveSink) -> Result<Head, StoreError> {
+    fn live_now(
+        &self,
+        session: &Session,
+        after: u64,
+        until: u64,
+        sink: &mut dyn LiveSink,
+    ) -> Result<Head, StoreError> {
         let key = session.key();
         let memory = self.memory.get();
         let tip =
@@ -187,10 +203,12 @@ impl MemoryGates {
                 StoreError::NotCommitted("the session was never claimed".to_owned())
             })?;
         sink.head(tip.head)?;
-        for ((_, seq), record) in memory
-            .gates
-            .range((key, tip.head.first())..=(key, tip.head.last))
-        {
+        let first = tip.head.first().max(after.saturating_add(1));
+        let last = tip.head.last.min(until);
+        if first > last {
+            return Ok(tip.head);
+        }
+        for ((_, seq), record) in memory.gates.range((key, first)..=(key, last)) {
             self.read_gates.fetch_add(1, Ordering::Relaxed);
             self.read_gate_bytes
                 .fetch_add(record.len() as u64, Ordering::Relaxed);
@@ -245,6 +263,28 @@ impl GateStore for MemoryGates {
         })
     }
 
+    fn put_record_fenced<'a>(
+        &'a self,
+        session: &'a Session,
+        epoch: u64,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            let current_epoch = self.memory.read(|memory| {
+                memory.heads.get(&session.key()).map(|h| h.head.epoch).unwrap_or(0)
+            });
+            if current_epoch != 0 && current_epoch != epoch {
+                return Err(StoreError::NotCommitted(format!(
+                    "record write fenced: epoch {epoch} != current {current_epoch}"
+                )));
+            }
+            self.memory.update(|memory| {
+                memory.records.insert(session.id().to_owned(), Arc::from(body));
+            });
+            Ok(())
+        })
+    }
+
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
         Box::pin(async move {
             Ok(self.memory.read(|memory| {
@@ -258,7 +298,7 @@ impl GateStore for MemoryGates {
     }
 
     fn keeps_snapshots(&self) -> bool {
-        true
+        !self.unkept
     }
 
     fn put_snapshot<'a>(
@@ -343,7 +383,17 @@ impl GateStore for MemoryGates {
         session: &'a Session,
         sink: &'a mut dyn LiveSink,
     ) -> StoreFuture<'a, Result<Head, StoreError>> {
-        Box::pin(async move { self.live_now(session, sink) })
+        Box::pin(async move { self.live_now(session, 0, u64::MAX, sink) })
+    }
+
+    fn live_range<'a>(
+        &'a self,
+        session: &'a Session,
+        after: u64,
+        until: u64,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Head, StoreError>> {
+        Box::pin(async move { self.live_now(session, after, until, sink) })
     }
 
     fn chunks<'a>(

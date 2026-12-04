@@ -6,15 +6,35 @@ use nanocode_sync::{Stream, StreamExt};
 
 use super::Error;
 
+#[derive(Clone, Debug)]
+pub struct BodyPart {
+    pub bytes: Bytes,
+    pub cache_id: Option<u64>,
+}
+
 #[cfg(not(target_family = "wasm"))]
 pub type BodyChunks = Pin<Box<dyn Stream<Item = Result<Bytes, Error>> + Send>>;
 #[cfg(target_family = "wasm")]
 pub type BodyChunks = Pin<Box<dyn Stream<Item = Result<Bytes, Error>>>>;
 
+#[cfg(not(target_family = "wasm"))]
+pub type BodyParts = Pin<Box<dyn Stream<Item = Result<BodyPart, Error>> + Send>>;
+#[cfg(target_family = "wasm")]
+pub type BodyParts = Pin<Box<dyn Stream<Item = Result<BodyPart, Error>>>>;
+
 pub trait BodySource: MaybeSend + MaybeSync + 'static {
     fn length(&self) -> u64;
 
     fn open(&self) -> BodyChunks;
+
+    fn open_parts(&self) -> BodyParts {
+        Box::pin(self.open().map(|chunk| {
+            chunk.map(|bytes| BodyPart {
+                bytes,
+                cache_id: None,
+            })
+        }))
+    }
 }
 
 #[derive(Clone)]
@@ -69,6 +89,21 @@ impl RequestBody {
                 (!bytes.is_empty()).then(|| Ok(bytes.clone())),
             )),
             Kind::Source(source) => source.open(),
+        }
+    }
+
+    #[must_use]
+    pub fn open_parts(&self) -> BodyParts {
+        match &self.0 {
+            Kind::Bytes(bytes) => Box::pin(nanocode_sync::stream::iter(
+                (!bytes.is_empty()).then(|| {
+                    Ok(BodyPart {
+                        bytes: bytes.clone(),
+                        cache_id: None,
+                    })
+                }),
+            )),
+            Kind::Source(source) => source.open_parts(),
         }
     }
 

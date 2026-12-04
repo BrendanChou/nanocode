@@ -24,6 +24,7 @@ nanocode-durability.workspace = true
 nanocode-durability-core.workspace = true
 nanocode-gatelog.workspace = true
 nanocode-gates.workspace = true
+nanocode-zstd.workspace = true
 nanocode-sync.workspace = true
 nanocode-types.workspace = true
 nanocode-tools.workspace = true

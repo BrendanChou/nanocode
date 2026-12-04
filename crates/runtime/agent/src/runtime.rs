@@ -118,12 +118,14 @@ struct Assembly {
     #[cfg(feature = "full")]
     subagent_coordination: Option<Arc<dyn nanocode_subagents::Coordination>>,
     gates: Option<Arc<nanocode_gates::GateFacts>>,
+    acknowledge_started: bool,
 }
 
 const CODE_MODE_TOOLS: [&str; 2] = ["exec", "wait"];
 
 struct Gated {
     facts: Arc<nanocode_gates::GateFacts>,
+    acknowledges: bool,
     turns: nanocode_sync::AtomMap<String, crate::GateTurns>,
     extracts: Vec<(HarnessFamily, Arc<dyn nanocode_gates::Extract>)>,
 }
@@ -153,7 +155,8 @@ impl Gated {
             .map_err(|error| NanocodeError::Backend {
                 backend: "gate log",
                 source: Arc::new(error),
-            })?;
+            })?
+            .acknowledging(self.acknowledges);
         Ok(self.turns.update(|turns| {
             if let Some(turns) = turns.get(session_id) {
                 return turns.clone();
@@ -218,6 +221,17 @@ impl<B, D: RuntimeDefaults> RuntimeBuilder<B, D> {
     #[must_use]
     pub fn gate_turns(mut self, facts: Arc<nanocode_gates::GateFacts>) -> Self {
         self.data.gates = Some(facts);
+        self
+    }
+
+    /// Has a gate turn log write each started turn's prompt as a gate before
+    /// `Agent::prompt` returns, for a host that reports a turn accepted or
+    /// running before it ends and keeps no durable copy of the prompt itself.
+    /// Off by default: the prompt then reaches storage with the turn's first
+    /// gate, and such a host calls `Agent::acknowledge` instead.
+    #[must_use]
+    pub const fn acknowledge_started_turns(mut self) -> Self {
+        self.data.acknowledge_started = true;
         self
     }
 
@@ -520,6 +534,19 @@ fn assemble(
                 owners: Arc::downgrade(&ownership),
                 services: Arc::downgrade(&services),
                 coordination: data.subagent_coordination.clone(),
+                // A root whose store keeps only facts has no durable subagent journal: a
+                // Claude root journals its task tree in memory. Remote children run on their
+                // host, so the tree is what finds them again after a restart; it is kept in
+                // the gate log.
+                gates: data
+                    .gates
+                    .clone()
+                    .filter(|_| data.child_host.is_some())
+                    .filter(|_| {
+                        durability
+                            .as_ref()
+                            .is_some_and(crate::durability::SessionStore::facts_only)
+                    }),
             });
             (Some(delegates), Some(updates))
         } else {
@@ -555,6 +582,7 @@ fn assemble(
             }
             Some(Arc::new(Gated {
                 facts,
+                acknowledges: data.acknowledge_started,
                 turns: nanocode_sync::AtomMap::new(),
                 extracts,
             }))

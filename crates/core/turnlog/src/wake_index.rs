@@ -54,10 +54,6 @@ const NEXT_DUE: Dialects = [
     "SELECT CAST(due_ms AS TEXT) FROM nanocode_wake_due ORDER BY due_ms LIMIT 1",
     "SELECT CAST(due_ms AS TEXT) FROM nanocode_wake_due ORDER BY due_ms LIMIT 1",
 ];
-const LISTENING: Dialects = [
-    "SELECT scope FROM nanocode_wake_topic WHERE topic = ?1 AND scope > ?2 ORDER BY scope LIMIT CAST(?3 AS INTEGER)",
-    "SELECT scope FROM nanocode_wake_topic WHERE topic = $1::text AND scope > $2::text ORDER BY scope LIMIT CAST($3::text AS BIGINT)",
-];
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WakeSummary {
@@ -180,29 +176,6 @@ impl<H: Sql + ?Sized> WakeIndex<H> {
             .first()
             .map(|row| number(row.first().and_then(Option::as_ref), "due_ms"))
             .transpose()
-    }
-
-    pub async fn listening(
-        &self,
-        topic: &str,
-        after: &str,
-        limit: usize,
-    ) -> Result<Vec<String>, StoreError> {
-        let limit = limit.to_string();
-        self.read(
-            "wake_index_listening",
-            &LISTENING,
-            vec![topic, after, &limit],
-        )
-        .await?
-        .into_iter()
-        .map(|row| {
-            row.into_iter()
-                .next()
-                .flatten()
-                .ok_or_else(|| invalid("a listening row has no scope"))
-        })
-        .collect()
     }
 }
 

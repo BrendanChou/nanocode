@@ -21,7 +21,7 @@ pub(crate) async fn writer(
     let within = policy.host_call_bound.or_else(|| host.call_bound());
     let declared = policy.effects.clone();
     let log = logs
-        .handles()
+        .handles().expect("OneLog writers need thread-scope handles")
         .writer(thread, within, || {
             opening(Arc::clone(&host), thread, policy.clone())
         })

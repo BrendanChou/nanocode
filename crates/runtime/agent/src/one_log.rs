@@ -514,7 +514,7 @@ impl OneLog {
     }
 
     #[must_use]
-    pub fn effect_of(&self, tool: &str) -> EffectClass {
+    pub(crate) fn effect_of(&self, tool: &str) -> EffectClass {
         self.effects.read(|effects| effects.of(tool))
     }
 
@@ -530,7 +530,7 @@ impl OneLog {
     }
 
     #[must_use]
-    pub fn remembered_bytes(&self) -> usize {
+    fn remembered_bytes(&self) -> usize {
         self.remembered.read(|remembered| {
             remembered
                 .values()
@@ -827,17 +827,6 @@ impl OneLog {
             .await?
     }
 
-    pub async fn field(&self, key: &str, value: Box<RawValue>) -> Result<(), StoreError> {
-        let key = key.to_owned();
-        self.writes(move |writing| {
-            Box::pin(async move {
-                let key = key.as_str();
-                put_host(writing, key, value)
-            })
-        })
-        .await
-    }
-
     pub async fn effect(&self, key: &str, value: Box<RawValue>) -> Result<u64, StoreError> {
         let key = key.to_owned();
         self.writes(move |writing| {
@@ -952,6 +941,8 @@ impl OneLog {
                 metadata: submission.metadata.clone(),
                 hand: submission.hand.clone(),
                 first: Some(first),
+                session_id: None,
+                item_id: None,
             }),
         )?;
         writing.push(Record::Event {
@@ -1088,6 +1079,7 @@ impl OneLog {
                     last,
                     outcome: fact_outcome(outcome),
                     result: body.clone(),
+                    cost_usd: None,
                 },
             ),
         )?;
@@ -1595,6 +1587,8 @@ let events = events.as_slice();
                         metadata: request,
                         hand: None,
                         first: None,
+                        session_id: None,
+                        item_id: None,
                     }),
                 )?;
                 writing.commit(Point::Admission).await?;

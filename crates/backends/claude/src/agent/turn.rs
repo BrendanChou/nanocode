@@ -173,8 +173,17 @@ pub(super) fn call_tool<'a>(
             content = settled;
             is_error = settled_error.unwrap_or(false);
         }
+        let tool_duration_ns = u64::try_from(nanocode_platform::elapsed(began).as_nanos()).ok();
         state
-            .fact_result(id, &content, is_error, metadata.as_ref())
+            .fact_result(
+                id,
+                &content,
+                is_error,
+                metadata.as_ref(),
+                Some(name),
+                tool_duration_ns,
+                structured_result.as_ref(),
+            )
             .await?;
 
         started.open = false;
@@ -327,7 +336,7 @@ pub(super) fn summarize_locked<'a>(
                         .rposition(|message| message.role() == Role::Assistant)
                 })
                 .unwrap_or(messages.len());
-            messages.split_off(start)
+            messages.vec_mut().split_off(start)
         } else {
             Vec::new()
         };
@@ -434,6 +443,7 @@ pub(super) fn summarize_locked<'a>(
                                     journal: None,
                                     threaded: false,
                                     preempt: None,
+                                    stamp: None,
                                 },
                             )
                             .await;
@@ -442,7 +452,10 @@ pub(super) fn summarize_locked<'a>(
                                 if !stripped_thinking && unsigned_thinking(&failure.error) =>
                             {
                                 history::strip_thinking(&mut messages);
-                                history::strip_thinking(&mut retained);
+                                let mut held =
+                                    history::History::from(std::mem::take(&mut retained));
+                                history::strip_thinking(&mut held);
+                                retained = held.into_vec();
                                 history::strip_thinking(&mut context.messages);
                                 stripped_thinking = true;
                             }

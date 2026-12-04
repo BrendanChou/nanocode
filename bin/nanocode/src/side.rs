@@ -563,12 +563,13 @@ impl App {
                 .await
             {
                 Ok(turn) => {
+                    let acknowledged = agent.acknowledge().await;
                     send(SideUpdate::Started(turn.control()));
-                    let result = turn
-                        .result()
-                        .await
-                        .map(drop)
-                        .map_err(|error| error.to_string());
+                    let result = match acknowledged {
+                        Ok(()) => turn.result().await.map(drop),
+                        Err(error) => Err(error),
+                    }
+                    .map_err(|error| error.to_string());
                     send(SideUpdate::Finished(result));
                 }
                 Err(error) => send(SideUpdate::PromptFailed(error.to_string())),

@@ -25,12 +25,14 @@ use super::{
     ANSWER, BASE_URL, Backend, CHILD_DONE, CHILD_MARK, CHILD_TASK, CLAUDE_MODEL, FOUND,
     GEMINI_MODEL, Reply, claude_events, codex_events, gemini_events,
 };
+use nanocode_gatelog::{Codec, MemoryGates};
+use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
+use nanocode_turnlog::EffectClass;
+
 use crate::{
     antigravitydurable::Gemini,
-    disk::Disk,
     executor::{Clock, Ended},
     steercarry::{epoch, event_stream},
-    turnlog::SimHost,
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000000057a2";
@@ -44,19 +46,31 @@ const DIRECT_SUBMIT: &str = "\"name\":\"submit_result\"";
 const RESULTS: [&str; 3] = ["call_output", "tool_result", "functionResponse"];
 const EXEC: &str = "exec";
 const UNSTARTED: &str = "could not start agent";
+const TOOL: &str = "lookup";
 const ACCEPTED: &str = "\"accepted\":true";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Policy {
-    Unconfigured,
-    Durable,
+pub(super) enum Durability {
+    Bare,
+    GateLog,
 }
 
-pub(super) const POLICIES: [Policy; 2] = [Policy::Unconfigured, Policy::Durable];
+pub(super) const DURABILITIES: [Durability; 2] = [Durability::Bare, Durability::GateLog];
 
-impl Policy {
+impl Durability {
     pub(super) const fn reaches(self, backend: Backend) -> bool {
-        !matches!((self, backend), (Self::Unconfigured, Backend::Gemini))
+        match self {
+            Self::Bare => !matches!(backend, Backend::Gemini),
+            Self::GateLog => matches!(backend, Backend::Claude),
+        }
+    }
+}
+
+struct GateEffects;
+
+impl nanocode_gates::Tools for GateEffects {
+    fn effect(&self, _tool: &str) -> EffectClass {
+        EffectClass::External
     }
 }
 
@@ -300,17 +314,35 @@ async fn bare(wire: &Wire, backend: Backend) -> Result<Vec<String>, String> {
     Ok(accepted)
 }
 
-async fn durable(wire: &Wire, backend: Backend) -> Result<Vec<String>, String> {
-    let disk = Disk::new();
-    let host: Arc<dyn nanocode::turnlog::LogHost> = Arc::new(SimHost::new(disk));
-    let parts = crate::onelog::parts(host, "sim", super::log_policy())
-        .await
-        .map_err(|error| format!("turn log: {error}"))?;
-    parts.log.settle_durably();
+fn gate_facts(gates: &Arc<MemoryGates>) -> Arc<GateFacts> {
+    Arc::new(
+        GateFacts::new(GateConfig {
+            store: Arc::clone(gates) as SharedGates,
+            policy: Policy {
+                codec: Codec::Plain,
+                at_risk: Default::default(),
+                seen: Window::Turns(8),
+                thinking: nanocode_gatelog::ThinkingRetention::Session,
+            },
+            extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(vec![
+                TOOL.to_owned(),
+                "exec".to_owned(),
+                "wait".to_owned(),
+                "spawn_agent".to_owned(),
+                "submit_result".to_owned(),
+            ])),
+            tools: Arc::new(GateEffects),
+            workspace: None,
+        })
+        .pin_model_boundaries(),
+    )
+}
+
+async fn durable_gatelog(wire: &Wire, backend: Backend) -> Result<Vec<String>, String> {
+    let gates = Arc::new(MemoryGates::new());
+    let facts = gate_facts(&gates);
     let tools = Tools::builder()
         .without_defaults()
-        .effect_gate(Arc::clone(&parts.gate))
-        .cell_journals(parts.journals.clone())
         .build()
         .map_err(|error| format!("tools: {error}"))?;
     let builder = Nanocode::builder()
@@ -318,7 +350,7 @@ async fn durable(wire: &Wire, backend: Backend) -> Result<Vec<String>, String> {
         .runner_management(false)
         .thinking(Thinking::Low)
         .workspace(std::env::temp_dir())
-        .durability(parts.store.clone());
+        .gates(Arc::clone(&facts));
     let runtime = match backend {
         Backend::Claude => builder
             .claude(nanocode::ClaudeHarness::new(claude_client(wire)?).direct_tools_for(|_| false))
@@ -385,10 +417,11 @@ async fn durable(wire: &Wire, backend: Backend) -> Result<Vec<String>, String> {
     Ok(accepted)
 }
 
-async fn spawned(backend: Backend, policy: Policy, wire: &Wire) -> Result<(), String> {
-    let accepted = match policy {
-        Policy::Unconfigured => bare(wire, backend).await?,
-        Policy::Durable => durable(wire, backend).await?,
+
+async fn spawned(backend: Backend, durability: Durability, wire: &Wire) -> Result<(), String> {
+    let accepted = match durability {
+        Durability::Bare => bare(wire, backend).await?,
+        Durability::GateLog => durable_gatelog(wire, backend).await?,
     };
     let tasks = wire.0.tasks.load(Ordering::Acquire);
     if tasks != 1 {
@@ -410,7 +443,7 @@ async fn spawned(backend: Backend, policy: Policy, wire: &Wire) -> Result<(), St
     Ok(())
 }
 
-pub(super) fn simulate_case(seed: u64, backend: Backend, policy: Policy) -> (Vec<String>, u64) {
+pub(super) fn simulate_case(seed: u64, backend: Backend, durability: Durability) -> (Vec<String>, u64) {
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
     let wire = Wire(Arc::new(Model {
@@ -423,8 +456,8 @@ pub(super) fn simulate_case(seed: u64, backend: Backend, policy: Policy) -> (Vec
     let (ended, result) = epoch(
         seed,
         &clock,
-        &format!("host_interrupt identified {backend:?} {policy:?}"),
-        spawned(backend, policy, &wire),
+        &format!("host_interrupt identified {backend:?} {durability:?}"),
+        spawned(backend, durability, &wire),
     );
     let calls = wire.0.calls.load(Ordering::Acquire);
     let wrong = match (ended, result) {

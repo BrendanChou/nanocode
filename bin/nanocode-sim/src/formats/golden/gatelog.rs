@@ -143,10 +143,17 @@ async fn session_written(
     store: Arc<dyn GateStore>,
     name: &str,
     coding: Coding,
+    tabled: bool,
 ) -> Result<(), String> {
     let mut session = GateSession::open(store, Session::new(name), policy(coding)?)
         .await
         .map_err(failed)?;
+    if tabled {
+        let names = TOOL_TABLE.map(str::to_owned).to_vec();
+        session
+            .tool_table(&nanocode_gates::Messages::new(names))
+            .map_err(failed)?;
+    }
     let template = gatelog::hash(TEMPLATE_BODY);
     for turn in 0..TURNS {
         let prompt = if turn == WIDE_PROMPT_TURN {
@@ -236,9 +243,20 @@ async fn session_written(
 
 fn sessions_written(store: &Arc<dyn GateStore>) -> Result<(), String> {
     for (name, coding) in SESSIONS {
-        block_on(session_written(Arc::clone(store), name, coding))?;
+        block_on(session_written(Arc::clone(store), name, coding, false))?;
     }
     Ok(())
+}
+
+const TOOL_TABLE: [&str; 2] = ["golden_read", "golden_write"];
+
+fn sessions_tabled(store: &Arc<dyn GateStore>) -> Result<(), String> {
+    gatelog::sim::release_formats(true);
+    let written = SESSIONS.iter().try_for_each(|(name, coding)| {
+        block_on(session_written(Arc::clone(store), name, *coding, true))
+    });
+    gatelog::sim::release_formats(false);
+    written
 }
 
 struct Chunks(Vec<(ChunkKey, Vec<u8>)>);
@@ -336,7 +354,7 @@ async fn session_read(
         "session {name} epoch {} last {} root {}",
         head.epoch, head.last, head.root
     ));
-    for gate in live.gates() {
+    for gate in live.gates().iter() {
         lines.push(format!(
             "gate {} {:?} epoch {} turn {} compressed {:?}",
             gate.seq, gate.kind, gate.epoch, gate.turn, gate.compressed
@@ -354,9 +372,11 @@ async fn session_read(
         ));
         if let Some(Content::Chunks { chunks, .. }) = live_entry.entry.content() {
             for chunk in chunks {
-                keys.insert(live.chunk(&chunk.hash).ok_or_else(|| {
-                    format!("{name} has no chunk row for {}", hex(&chunk.hash))
-                })?);
+                keys.insert(
+                    live.chunk(&chunk.hash).ok_or_else(|| {
+                        format!("{name} has no chunk row for {}", hex(&chunk.hash))
+                    })?,
+                );
             }
         }
         if let Entry::Template(digest) = &live_entry.entry {
@@ -710,7 +730,12 @@ fn write(version: &str) -> Result<Vec<u8>, String> {
         inner: MemoryGates::new(),
         image: Atom::new(Image::default()),
     });
-    sessions_written(&(Arc::clone(&capture) as Arc<dyn GateStore>))?;
+    let store = Arc::clone(&capture) as Arc<dyn GateStore>;
+    if version == gatelog::formats::BASE_VERSION.to_string() {
+        sessions_written(&store)?;
+    } else {
+        sessions_tabled(&store)?;
+    }
     json(&*capture.image.get())
 }
 
@@ -821,9 +846,7 @@ impl Tables {
             ..Self::default()
         };
         for owner in frozen.owners {
-            tables
-                .owners
-                .insert(owner.session, (owner.epoch, owner.id));
+            tables.owners.insert(owner.session, (owner.epoch, owner.id));
         }
         for row in frozen.log {
             let templates = row
@@ -953,13 +976,23 @@ impl LogHost {
     }
 
     fn live(tables: &Tables, params: &[SqlParam<'_>]) -> Result<Vec<Vec<Cell>>, StoreError> {
+        Self::live_from(tables, params, 0, i64::MAX)
+    }
+
+    fn live_from(
+        tables: &Tables,
+        params: &[SqlParam<'_>],
+        after: i64,
+        until: i64,
+    ) -> Result<Vec<Vec<Cell>>, StoreError> {
         let session = param_int(params, 0)?;
         let Some((epoch, _)) = tables.owners.get(&session) else {
             return Ok(Vec::new());
         };
         let last = tables.last(session);
         let root = tables.root(session);
-        let first = root.max(1);
+        let first = root.max(1).max(after + 1);
+        let end = last.min(until);
         let mut rows = vec![vec![
             int(*epoch),
             int(last),
@@ -970,12 +1003,12 @@ impl LogHost {
             int(0),
             None,
         ]];
-        if last < first {
+        if end < first {
             return Ok(rows);
         }
         let gates: Vec<_> = tables
             .log
-            .range((session, first)..=(session, last))
+            .range((session, first)..=(session, end))
             .collect();
         let named: BTreeSet<&Vec<u8>> = gates
             .iter()
@@ -998,7 +1031,7 @@ impl LogHost {
         }
         for ((_, seq, ord), (hash, body)) in tables
             .chunks
-            .range((session, first, i64::MIN)..=(session, last, i64::MAX))
+            .range((session, first, i64::MIN)..=(session, end, i64::MAX))
         {
             rows.push(vec![
                 None,
@@ -1048,13 +1081,28 @@ impl LogHost {
         let session = param_int(params, 0)?;
         let epoch = param_int(params, 1)?;
         let seq = param_int(params, 2)?;
-        let deferred = param_int(params, 3)?;
-        let body = param_bytes(params, 4)?;
-        let hashes = param_array(params, 5)?;
-        let bodies = param_array(params, 6)?;
-        let named = param_array(params, 7)?;
-        let digests = param_array(params, 8)?;
-        let texts = param_array(params, 9)?;
+        let simple = params.len() == 4;
+        let (deferred, body, hashes, bodies, named, digests, texts) = if simple {
+            (
+                0,
+                param_bytes(params, 3)?,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        } else {
+            (
+                param_int(params, 3)?,
+                param_bytes(params, 4)?,
+                param_array(params, 5)?,
+                param_array(params, 6)?,
+                param_array(params, 7)?,
+                param_array(params, 8)?,
+                param_array(params, 9)?,
+            )
+        };
         let held = tables
             .owners
             .get(&session)
@@ -1063,7 +1111,11 @@ impl LogHost {
             && !tables.log.contains_key(&(session, seq))
             && (seq == 1 || tables.log.contains_key(&(session, seq - 1)));
         if !landed {
-            return Ok(vec![vec![int(0), int(0), int(0)]]);
+            return Ok(vec![if simple {
+                vec![int(0)]
+            } else {
+                vec![int(0), int(0), int(0)]
+            }]);
         }
         tables
             .log
@@ -1078,7 +1130,11 @@ impl LogHost {
         for (digest, text) in digests.into_iter().zip(texts) {
             tables.templates.entry(digest).or_insert(text);
         }
-        Ok(vec![vec![int(1), int(bases), int(chunks)]])
+        Ok(vec![if simple {
+            vec![int(1)]
+        } else {
+            vec![int(1), int(bases), int(chunks)]
+        }])
     }
 
     fn chunks(tables: &Tables, params: &[SqlParam<'_>]) -> Result<Vec<Vec<Cell>>, StoreError> {
@@ -1109,6 +1165,12 @@ impl LogHost {
         self.tables.modify(|tables| match (operation, statement) {
             ("mws_log_claim" | "mws_log_open", 0) => Self::claimed(tables, params),
             ("mws_log_live", 0) | ("mws_log_open", 1) => Self::live(tables, params),
+            ("mws_log_live_after", 0) => {
+                Self::live_from(tables, params, param_int(params, 1)?, i64::MAX)
+            }
+            ("mws_log_live_range", 0) => {
+                Self::live_from(tables, params, param_int(params, 1)?, param_int(params, 2)?)
+            }
             ("mws_log_tip", 0) => Self::tip(tables, params),
             ("mws_log_gate", 0) => Self::gate(tables, params),
             ("mws_log_chunks", 0) => Self::chunks(tables, params),
@@ -1335,9 +1397,9 @@ fn shard_write(version: &str) -> Result<Vec<u8>, String> {
         shard: Arc::clone(&shard),
     });
     let [(first, first_coding), (second, second_coding)] = SESSIONS;
-    block_on(session_written(Arc::clone(&store), first, first_coding))?;
+    block_on(session_written(Arc::clone(&store), first, first_coding, false))?;
     block_on(shard.roll(ROLLED_AT)).map_err(failed)?;
-    block_on(session_written(Arc::clone(&store), second, second_coding))?;
+    block_on(session_written(Arc::clone(&store), second, second_coding, false))?;
     block_on(shard.spill(
         SPILLED_SEGMENT,
         NonZeroU64::new(PACK_BYTES).ok_or("a pack holds 4 KiB")?,

@@ -109,14 +109,10 @@ pub(crate) async fn accept(
                 .map_err(agent_error)?;
             continue;
         }
-        let boundary = owner
-            .model_calls_started(operation_id.to_owned())
-            .await
-            .map_err(agent_error)?;
         owner
-            .accept_steer(
+            .accept_steer_at(
                 operation_id.to_owned(),
-                boundary,
+                0,
                 prompt,
                 Some(message_id.clone()),
             )

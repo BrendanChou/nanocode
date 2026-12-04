@@ -212,6 +212,8 @@ dependencies = [
  "nanocode-code-mode",
  "nanocode-digest",
  "nanocode-durability",
+ "nanocode-durability-core",
+ "nanocode-executor",
  "nanocode-gatelog",
  "nanocode-gates",
  "nanocode-platform",
@@ -390,6 +392,7 @@ dependencies = [
  "nanocode-trace",
  "nanocode-types",
  "nanocode-url",
+ "nanocode-zstd",
  "serde",
  "serde_json",
 ]
@@ -413,6 +416,7 @@ dependencies = [
  "nanocode-trace",
  "nanocode-types-core",
  "nanocode-url",
+ "nanocode-zstd",
  "serde",
  "serde_json",
  "unicode-normalization",
@@ -806,6 +810,7 @@ name = "nanocode-gates"
 version = "0.7.0"
 dependencies = [
  "nanocode-bytes",
+ "nanocode-code-mode",
  "nanocode-durability-core",
  "nanocode-executor",
  "nanocode-gatelog",
@@ -1390,6 +1395,7 @@ dependencies = [
  "nanocode-websocket",
  "nanocode-workspace",
  "nanocode-workspace-fs",
+ "nanocode-zstd",
  "rusqlite",
  "rustls",
  "serde",
@@ -1621,6 +1627,7 @@ dependencies = [
  "nanocode-sync",
  "nanocode-sys",
  "nanocode-trace",
+ "nanocode-types-core",
  "serde",
  "serde_json",
 ]

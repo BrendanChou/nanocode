@@ -1,5 +1,5 @@
 use super::{
-    CACHE_LIFETIME, HOUR_CACHE_LIFETIME, HistoryMessage, MessagesRequest, Result, State, add_usage,
+    CACHE_LIFETIME, HOUR_CACHE_LIFETIME, MessagesRequest, Result, State, WireScratch, add_usage,
     images, provider_error, spawn_task,
 };
 use crate::FrozenWireProfile;
@@ -14,7 +14,7 @@ use std::{
 
 pub(super) struct KeptRequest {
     pub(super) request: Arc<MessagesRequest>,
-    pub(super) sent: Arc<Vec<HistoryMessage>>,
+    pub(super) sent: Arc<WireScratch>,
     pub(super) wire_profile: Option<FrozenWireProfile>,
     pub(super) origin: Option<Arc<str>>,
     pub(super) reach: Duration,

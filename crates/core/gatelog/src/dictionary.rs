@@ -1,15 +1,46 @@
+use std::borrow::Cow;
+use std::cell::RefCell;
+
 use nanocode_zstd::{DecoderOptions, FrameHeader, StreamingDecoder, parse_frame_header};
 
 use crate::wire::WireError;
 
 pub const NONE: u64 = 0;
+pub const GATELOG_V1: u64 = 1;
 pub const LEVEL_MIN: i32 = 1;
 pub const LEVEL_MAX: i32 = 3;
+
+const DICT_GATELOG_V1: &[u8] = concat!(
+    "crates/ bin/ src/ tests/ target/ Cargo.toml package.json tsconfig.json ",
+    ".rs .ts .tsx .js .jsx .json .md .toml .yaml .sql .sh .py ",
+    "https:// http:// localhost 127.0.0.1 UTF-8 application/json ",
+    "function return const let mut struct enum impl trait pub fn async await ",
+    "match if else for while loop break continue Result Option Error Ok( Err( Some( None ",
+    "import export default interface type class extends implements Promise ",
+    "SELECT FROM WHERE JOIN ORDER BY LIMIT INSERT INTO VALUES UPDATE SET DELETE ",
+    "exec_command apply_patch read_file write_file list_dir search grep glob bash ",
+    "\"exit_code\":0,\"stdout\":\"\",\"stderr\":\"\",\"wall_time_seconds\":",
+    "\"file_path\":\"\",\"old_string\":\"\",\"new_string\":\"\",\"workdir\":\"",
+    "\"offset\":0,\"limit\":100,\"timeout\":30000,\"files\":[],\"lines\":[]",
+    "\"path\":\"src/\",\"command\":\"\",\"query\":\"\",\"pattern\":\"\",\"glob\":\"",
+    "\"is_error\":false,\"is_error\":true,\"stop_reason\":\"tool_use\",\"stop_reason\":\"end_turn\"",
+    "\"role\":\"assistant\",\"role\":\"user\",\"role\":\"system\",\"message\":\"",
+    "\"thinking\":\"\",\"signature\":\"\",\"redacted_thinking\":\"",
+    "\"status\":\"ok\",\"status\":\"error\",\"error\":\"\",\"result\":\"\",\"output\":\"",
+    "Summary: Turn batch settled notes output input file line error status completed failed\n",
+    "true false null 0 1 2 3 4 5 6 7 8 9 ",
+    "{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_\",\"content\":\"",
+    "{\"type\":\"tool_use\",\"id\":\"toolu_\",\"name\":\"",
+    "\",\"input\":{",
+    "{\"type\":\"text\",\"text\":\"",
+    "\"id\":\"call_\"id\":\"msg_\"id\":\"toolu_",
+).as_bytes();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Level(i32);
 
 impl Level {
+    pub(crate) const MIN: Self = Self(LEVEL_MIN);
     pub(crate) const MAX: Self = Self(LEVEL_MAX);
 
     #[must_use]
@@ -39,6 +70,11 @@ impl Dictionary {
         bytes: &[],
     };
 
+    pub const GATELOG_V1: Self = Self {
+        id: GATELOG_V1,
+        bytes: DICT_GATELOG_V1,
+    };
+
     #[must_use]
     pub const fn id(self) -> u64 {
         self.id
@@ -50,7 +86,7 @@ impl Dictionary {
     }
 }
 
-const SHIPPED: [Dictionary; 1] = [Dictionary::NONE];
+const SHIPPED: [Dictionary; 2] = [Dictionary::NONE, Dictionary::GATELOG_V1];
 
 #[must_use]
 pub fn shipped(id: u64) -> Option<Dictionary> {
@@ -67,6 +103,28 @@ pub enum Codec {
         level: Level,
         dictionary: Dictionary,
     },
+}
+
+pub(crate) fn compress(
+    plain: &[u8],
+    dictionary: Dictionary,
+    level: Level,
+) -> Result<Vec<u8>, WireError> {
+    nanocode_zstd::compress_with_dictionary(plain, dictionary.bytes(), level.get())
+        .map_err(|error| WireError::Codec(error.to_string()))
+}
+
+pub(crate) fn streaming(dictionary: Dictionary, size: u64) -> Result<StreamingDecoder, WireError> {
+    let capacity = usize::try_from(size).map_err(|_| WireError::Truncated)?;
+    let options = DecoderOptions {
+        max_output_size: Some(capacity),
+        single_frame: true,
+        ..DecoderOptions::default()
+    };
+    Ok(match dictionary.bytes.is_empty() {
+        true => StreamingDecoder::new(options),
+        false => StreamingDecoder::with_dictionary(options, Cow::Borrowed(dictionary.bytes)),
+    })
 }
 
 pub fn decompress(
@@ -92,13 +150,10 @@ pub fn decompress(
         single_frame: true,
         ..DecoderOptions::default()
     };
-    let mut decoder = if dictionary.bytes.is_empty() {
-        StreamingDecoder::new(options)
-    } else {
-        StreamingDecoder::with_dictionary(options, dictionary.bytes)
-    };
+    thread_local! {
+        static DECODER: RefCell<StreamingDecoder> = RefCell::new(StreamingDecoder::default());
+    }
+    let dict = (!dictionary.bytes.is_empty()).then_some(Cow::Borrowed(dictionary.bytes));
     let failed = |error: nanocode_zstd::Error| WireError::Codec(error.to_string());
-    decoder.push(frame).map_err(failed)?;
-    decoder.finish().map_err(failed)?;
-    Ok(decoder.take_output())
+    DECODER.with_borrow_mut(|decoder| decoder.decompress_reuse(frame, options, dict).map_err(failed))
 }

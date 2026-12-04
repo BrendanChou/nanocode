@@ -6,7 +6,7 @@ use nanocode_durability_core::{
 };
 use nanocode_sync::AtomMap;
 
-use crate::formats::{FAMILY, LOG_FAMILY};
+use crate::formats::{FAMILY, LOG_FAMILY, snapshot_default};
 use crate::log::Retention;
 use crate::store::{
     ChunkKey, ChunkSink, GateError, GateStore, Head, LegacyMigrator, LiveSink, Opened, Session,
@@ -166,7 +166,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             checked: AtomicBool::new(true),
             retention: Retention::History,
             legacy: None,
-            snapshots: false,
+            snapshots: snapshot_default().is_some(),
         })
     }
 
@@ -192,7 +192,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             checked: AtomicBool::new(false),
             retention,
             legacy: None,
-            snapshots: false,
+            snapshots: snapshot_default().is_some(),
         })
     }
 
@@ -290,8 +290,12 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
     }
 
     fn keeps_snapshots(&self) -> bool {
-        matches!(self.layout, Layout::Sole(_))
+        matches!(self.layout, Layout::Sole(_) | Layout::Log(_))
             && (self.snapshots || crate::sim::mutated(crate::sim::Mutation::SnapshotBeforeRelease))
+    }
+
+    fn reads_snapshots(&self) -> bool {
+        self.snapshots || crate::sim::mutated(crate::sim::Mutation::SnapshotBeforeRelease)
     }
 
     fn put_snapshot<'a>(
@@ -302,7 +306,8 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         Box::pin(async move {
             match self.layout {
                 Layout::Sole(_) => self.put_snapshot_sqlite(session, body).await,
-                Layout::Log(_) | Layout::Sqlite(_) => Ok(()),
+                Layout::Log(_) => self.put_snapshot_log(session, body).await,
+                Layout::Sqlite(_) => Ok(()),
             }
         })
     }
@@ -313,8 +318,8 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
     ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
         Box::pin(async move {
             match self.layout {
-                Layout::Sole(_) => self.snapshot_sqlite(session).await,
-                Layout::Log(_) | Layout::Sqlite(_) => Ok(None),
+                Layout::Sole(_) | Layout::Sqlite(_) => self.snapshot_sqlite(session).await,
+                Layout::Log(_) => self.snapshot_log(session).await,
             }
         })
     }
@@ -446,6 +451,40 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
                     self.live_tip_sqlite(session, sink).await
                 }
                 Layout::Sole(_) | Layout::Sqlite(_) => self.live_sqlite(session, sink).await,
+            }
+        })
+    }
+
+    fn live_after<'a>(
+        &'a self,
+        session: &'a Session,
+        after: u64,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Head, StoreError>> {
+        Box::pin(async move {
+            match self.layout {
+                Layout::Log(_) => self.live_after_log(session, after, sink).await,
+                Layout::Sole(_) | Layout::Sqlite(_) => {
+                    self.live_after_sqlite(session, after, sink).await
+                }
+            }
+        })
+    }
+
+    fn live_range<'a>(
+        &'a self,
+        session: &'a Session,
+        after: u64,
+        until: u64,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Head, StoreError>> {
+        Box::pin(async move {
+            match self.layout {
+                Layout::Log(_) => self.live_range_log(session, after, until, sink).await,
+                Layout::Sole(_) | Layout::Sqlite(_) => {
+                    self.live_range_sqlite(session, after, Some(until), sink)
+                        .await
+                }
             }
         })
     }

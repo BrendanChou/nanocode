@@ -125,7 +125,7 @@ impl ContentIndex {
                 rows: Vec::new(),
             };
         }
-        let mut refs = Vec::new();
+        let mut refs = Vec::with_capacity(bytes.len() / CHUNK_AVG + 1);
         let mut rows = Vec::new();
         for chunk in chunks(bytes) {
             let digest = hash(chunk);
@@ -159,6 +159,22 @@ impl ContentIndex {
             }
             Content::Inline(_) | Content::Same { .. } | Content::Workspace { .. } => {}
         }
+    }
+
+    pub(crate) fn whole_sorted(&self) -> Vec<(Hash, At)> {
+        let mut whole: Vec<(Hash, At)> = self.whole.iter().map(|(hash, at)| (*hash, *at)).collect();
+        whole.sort_unstable_by_key(|(hash, _)| *hash);
+        whole
+    }
+
+    pub(crate) fn chunks_sorted(&self) -> Vec<Hash> {
+        let mut chunks: Vec<Hash> = self.chunks.iter().copied().collect();
+        chunks.sort_unstable();
+        chunks
+    }
+
+    pub(crate) const fn restored(whole: HashMap<Hash, At>, chunks: HashSet<Hash>) -> Self {
+        Self { whole, chunks }
     }
 
     #[must_use]

@@ -184,6 +184,7 @@ impl PgSql {
                 }
             }
         }
+        connection.clear_bounds();
         let Some(reset) = within(&mut connection, bounds.statement, &reset).await else {
             let error = unanswered(&self.writes, connection, &key).await;
             self.time(operation, started, acquired);

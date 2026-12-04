@@ -2,7 +2,7 @@ use std::fmt;
 
 use nanocode_digest::{BLAKE3_OUTPUT_BYTES, blake3, xxh64};
 
-use crate::dictionary::{self, Codec, Dictionary, Level};
+use crate::dictionary::{self, Codec, Dictionary, LEVEL_MAX, Level};
 use crate::formats::{BASE_VERSION, VERSION};
 use crate::sim::{self, Mutation};
 
@@ -215,14 +215,7 @@ impl Entry {
             Self::Result { content, .. } | Self::Summary(content) => content.payload_len(),
             Self::Template(_) => HASH_BYTES,
             Self::Value { bytes, .. } => bytes.len(),
-            Self::Seen(ids) => ids
-                .iter()
-                .map(|(turn, _)| {
-                    let mut turn_bytes = Vec::new();
-                    put_var(&mut turn_bytes, *turn);
-                    turn_bytes.len() + ID_BYTES
-                })
-                .sum(),
+            Self::Seen(ids) => ids.iter().map(|(turn, _)| var_len(*turn) + ID_BYTES).sum(),
             Self::Close(_) => 0,
             Self::Tools(names) => names.iter().map(String::len).sum(),
         }
@@ -259,6 +252,22 @@ pub struct Encoded {
     pub bytes: Vec<u8>,
     pub chunks: Vec<ChunkRow>,
     pub plain: usize,
+}
+
+impl Encoded {
+    #[must_use]
+    pub fn compressed(&self) -> Option<u64> {
+        let mut reader = Reader::new(&self.bytes);
+        let _version = reader.u8().ok()?;
+        let flags = reader.u8().ok()?;
+        if flags & COMPRESSED == 0 {
+            return None;
+        }
+        let _epoch = reader.var().ok()?;
+        let _seq = reader.var().ok()?;
+        let _turn = reader.var().ok()?;
+        reader.var().ok()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -491,16 +500,108 @@ fn put_payload(out: &mut Vec<u8>, entry: &Entry) -> u8 {
     }
 }
 
-pub fn put_entry(out: &mut Vec<u8>, scratch: &mut Vec<u8>, entry: &Entry) {
-    scratch.clear();
-    let kind = put_payload(scratch, entry);
+fn content_wire_len(content: &Content) -> usize {
+    1 + match content {
+        Content::Inline(bytes) => var_len(bytes.len() as u64) + bytes.len(),
+        Content::Chunks { total, chunks } => {
+            var_len(*total)
+                + var_len(chunks.len() as u64)
+                + chunks
+                    .iter()
+                    .map(|chunk| HASH_BYTES + var_len(chunk.len))
+                    .sum::<usize>()
+        }
+        Content::Same { seq, entry } => var_len(*seq) + var_len(*entry),
+        Content::Workspace { path, len, .. } => {
+            HASH_BYTES + var_len(path.len() as u64) + path.len() + HASH_BYTES + var_len(*len)
+        }
+    }
+}
+
+fn block_wire_len(block: &Block) -> usize {
+    1 + match block {
+        Block::Text(text) => var_len(text.len() as u64) + text.len(),
+        Block::ToolUse { id, tool, input } => {
+            var_len(id.len() as u64)
+                + id.len()
+                + var_len(*tool)
+                + var_len(input.len() as u64)
+                + input.len()
+        }
+        Block::Thinking { text, signature } => {
+            var_len(text.len() as u64)
+                + text.len()
+                + var_len(signature.len() as u64)
+                + signature.len()
+        }
+        Block::Redacted(bytes) | Block::Native(bytes) | Block::Retrieve(bytes) => {
+            var_len(bytes.len() as u64) + bytes.len()
+        }
+    }
+}
+
+fn entry_payload_wire_len(entry: &Entry) -> (u8, usize) {
+    match entry {
+        Entry::Input { content, .. } => (INPUT, 1 + ID_BYTES + content_wire_len(content)),
+        Entry::Output { call, blocks } => (
+            OUTPUT,
+            var_len(*call)
+                + var_len(blocks.len() as u64)
+                + blocks.iter().map(block_wire_len).sum::<usize>(),
+        ),
+        Entry::Result {
+            call,
+            block,
+            content,
+            ..
+        } => (
+            RESULT,
+            var_len(*call) + var_len(*block) + 1 + content_wire_len(content),
+        ),
+        Entry::Template(_) => (TEMPLATE, HASH_BYTES),
+        Entry::Value { bytes, .. } => (VALUE, 1 + var_len(bytes.len() as u64) + bytes.len()),
+        Entry::Summary(content) => (SUMMARY, content_wire_len(content)),
+        Entry::Seen(ids) => (
+            SEEN,
+            var_len(ids.len() as u64)
+                + ids
+                    .iter()
+                    .map(|(turn, _)| var_len(*turn) + ID_BYTES)
+                    .sum::<usize>(),
+        ),
+        Entry::Close(_) => (CLOSE, 1),
+        Entry::Tools(names) => (
+            TOOLS,
+            var_len(names.len() as u64)
+                + names
+                    .iter()
+                    .map(|name| var_len(name.len() as u64) + name.len())
+                    .sum::<usize>(),
+        ),
+    }
+}
+
+pub fn put_entry(out: &mut Vec<u8>, _scratch: &mut Vec<u8>, entry: &Entry) {
+    let (kind, len) = entry_payload_wire_len(entry);
+    out.reserve(1 + var_len(len as u64) + len);
     out.push(kind);
-    put_bytes(out, scratch);
+    put_var(out, len as u64);
+    let before = out.len();
+    let written_kind = put_payload(out, entry);
+    assert_eq!(written_kind, kind);
+    assert_eq!(out.len() - before, len);
 }
 
 #[must_use]
 pub fn entries_body(entries: &[Entry]) -> Vec<u8> {
-    let mut body = Vec::new();
+    let total = entries
+        .iter()
+        .map(|entry| {
+            let (_, len) = entry_payload_wire_len(entry);
+            1 + var_len(len as u64) + len
+        })
+        .sum();
+    let mut body = Vec::with_capacity(total);
     let mut scratch = Vec::new();
     for entry in entries {
         put_entry(&mut body, &mut scratch, entry);
@@ -516,18 +617,22 @@ pub fn encode(
     codec: Codec,
 ) -> Result<Encoded, WireError> {
     let plain = entries_body(entries);
+    let plain_len = plain.len();
     let mut flags = header.kind.byte();
     if !chunks.is_empty() {
         flags |= CHUNKED;
     }
     let (body, dictionary) = match codec {
-        Codec::Plain => (plain.clone(), None),
+        Codec::Plain => (plain, None),
         Codec::Zstd { level, dictionary } => {
-            flags |= COMPRESSED;
-            let frame =
-                nanocode_zstd::compress_with_dictionary(&plain, dictionary.bytes(), level.get())
-                    .map_err(|error| WireError::Codec(error.to_string()))?;
-            (frame, Some(dictionary.id()))
+            let frame = dictionary::compress(&plain, dictionary, level)?;
+            if chunks.is_empty() && frame.len() + var_len(dictionary.id()) >= plain_len {
+                (plain, None)
+            } else {
+                drop(plain);
+                flags |= COMPRESSED;
+                (frame, Some(dictionary.id()))
+            }
         }
     };
     let chunks = match codec {
@@ -535,12 +640,10 @@ pub fn encode(
         Codec::Zstd { level, dictionary } => chunks
             .into_iter()
             .map(|row| {
-                nanocode_zstd::compress_with_dictionary(&row.body, dictionary.bytes(), level.get())
-                    .map(|body| ChunkRow {
-                        hash: row.hash,
-                        body,
-                    })
-                    .map_err(|error| WireError::Codec(error.to_string()))
+                dictionary::compress(&row.body, dictionary, level).map(|body| ChunkRow {
+                    hash: row.hash,
+                    body,
+                })
             })
             .collect::<Result<_, _>>()?,
     };
@@ -559,7 +662,7 @@ pub fn encode(
     if let Some(id) = dictionary {
         put_var(&mut bytes, id);
     }
-    put_var(&mut bytes, plain.len() as u64);
+    put_var(&mut bytes, plain_len as u64);
     put_var(&mut bytes, body.len() as u64);
     bytes.extend_from_slice(&body);
     let check = xxh64(&bytes, session_key);
@@ -568,7 +671,7 @@ pub fn encode(
         header,
         bytes,
         chunks,
-        plain: plain.len(),
+        plain: plain_len,
     })
 }
 
@@ -713,7 +816,7 @@ fn entry(kind: u8, reader: &mut Reader<'_>) -> Result<Entry, WireError> {
         OUTPUT => {
             let call = reader.var()?;
             let count = reader.var()?;
-            let mut blocks = Vec::new();
+            let mut blocks = Vec::with_capacity(usize::try_from(count).unwrap_or(0).min(64));
             for _ in 0..count {
                 blocks.push(block(reader)?);
             }
@@ -762,7 +865,7 @@ fn entry(kind: u8, reader: &mut Reader<'_>) -> Result<Entry, WireError> {
 
 pub fn decode_entries(body: &[u8]) -> Result<Vec<Entry>, WireError> {
     let mut reader = Reader::new(body);
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity(4);
     while reader.rest() > 0 {
         let kind = reader.u8()?;
         let mut payload = Reader::new(reader.bytes()?);
@@ -809,15 +912,17 @@ pub fn decode(session_key: u64, bytes: &[u8]) -> Result<Decoded, WireError> {
         }
         reader.done()?;
     }
-    let plain = match compressed {
-        None => body.to_vec(),
+    let plain: std::borrow::Cow<'_, [u8]> = match compressed {
+        None => std::borrow::Cow::Borrowed(body),
         Some(id) if torn => {
             let dictionary = dictionary::shipped(id).ok_or(WireError::Dictionary(id))?;
-            dictionary::decompress(body, dictionary, Some(plain_len)).unwrap_or_default()
+            std::borrow::Cow::Owned(
+                dictionary::decompress(body, dictionary, Some(plain_len)).unwrap_or_default(),
+            )
         }
         Some(id) => {
             let dictionary = dictionary::shipped(id).ok_or(WireError::Dictionary(id))?;
-            dictionary::decompress(body, dictionary, Some(plain_len))?
+            std::borrow::Cow::Owned(dictionary::decompress(body, dictionary, Some(plain_len))?)
         }
     };
     if plain.len() as u64 != plain_len && !torn {
@@ -850,22 +955,111 @@ pub fn decode(session_key: u64, bytes: &[u8]) -> Result<Decoded, WireError> {
     })
 }
 
-pub fn seal_snapshot(session_key: u64, codec: Codec, json: &[u8]) -> Result<Vec<u8>, WireError> {
-    let mut body = vec![crate::formats::SNAPSHOT_VERSION];
-    match codec {
-        Codec::Plain => {
-            body.push(0);
-            body.extend_from_slice(json);
-        }
-        Codec::Zstd { level, dictionary } => {
-            body.push(COMPRESSED);
-            put_var(&mut body, dictionary.id());
-            let frame =
-                nanocode_zstd::compress_with_dictionary(json, dictionary.bytes(), level.get())
-                    .map_err(|error| WireError::Codec(error.to_string()))?;
-            body.extend_from_slice(&frame);
+pub struct SnapshotWriter {
+    sink: SnapshotSink,
+    written: u64,
+}
+
+enum SnapshotSink {
+    Plain(Vec<u8>),
+    Zstd {
+        encoder: nanocode_zstd::StreamingEncoder,
+        dictionary: Dictionary,
+    },
+}
+
+impl SnapshotWriter {
+    fn new(codec: Codec) -> Result<Self, WireError> {
+        Self::opened(codec, vec![single_stream_version(), 0])
+    }
+
+    fn opened(codec: Codec, plain: Vec<u8>) -> Result<Self, WireError> {
+        let sink = match codec {
+            Codec::Plain => SnapshotSink::Plain(plain),
+            Codec::Zstd { level, dictionary } => {
+                let tight = Level::new(LEVEL_MAX).unwrap_or(level);
+                let encoder = nanocode_zstd::StreamingEncoder::windowed(
+                    dictionary.bytes(),
+                    tight.get(),
+                    SNAPSHOT_WINDOW_LOG,
+                )
+                .map_err(|error| WireError::Codec(error.to_string()))?;
+                SnapshotSink::Zstd {
+                    encoder,
+                    dictionary,
+                }
+            }
+        };
+        Ok(Self { sink, written: 0 })
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) -> Result<(), WireError> {
+        self.written += bytes.len() as u64;
+        match &mut self.sink {
+            SnapshotSink::Plain(body) => {
+                body.extend_from_slice(bytes);
+                Ok(())
+            }
+            SnapshotSink::Zstd { encoder, .. } => encoder
+                .write(bytes)
+                .map_err(|error| WireError::Codec(error.to_string())),
         }
     }
+
+    pub const fn written(&self) -> u64 {
+        self.written
+    }
+}
+
+const SNAPSHOT_WINDOW_LOG: u32 = 20;
+
+fn single_stream_version() -> u8 {
+    crate::formats::snapshot_writable().min(crate::formats::SECTIONED_SNAPSHOT - 1)
+}
+
+pub fn seal_snapshot(session_key: u64, codec: Codec, json: &[u8]) -> Result<Vec<u8>, WireError> {
+    seal_snapshot_with(session_key, codec, |writer| writer.write(json))
+}
+
+pub fn seal_snapshot_with<E: From<WireError>>(
+    session_key: u64,
+    codec: Codec,
+    mut produce: impl FnMut(&mut SnapshotWriter) -> Result<(), E>,
+) -> Result<Vec<u8>, E> {
+    let mut writer = SnapshotWriter::new(codec)?;
+    produce(&mut writer)?;
+    let written = writer.written;
+    let mut body = match writer.sink {
+        SnapshotSink::Plain(body) => body,
+        SnapshotSink::Zstd {
+            encoder,
+            dictionary,
+        } => {
+            let frame = encoder
+                .finish()
+                .map_err(|error| WireError::Codec(error.to_string()))?;
+            if frame.len() + var_len(dictionary.id()) >= written as usize {
+                drop(frame);
+                let mut plain = SnapshotWriter::new(Codec::Plain)?;
+                produce(&mut plain)?;
+                assert_eq!(
+                    plain.written, written,
+                    "a snapshot writes the same bytes each time"
+                );
+                let SnapshotSink::Plain(body) = plain.sink else {
+                    unreachable!("a plain writer keeps its body")
+                };
+                body
+            } else {
+                let mut body = Vec::with_capacity(frame.len() + 16);
+                body.push(single_stream_version());
+                body.push(COMPRESSED);
+                put_var(&mut body, dictionary.id());
+                body.extend_from_slice(&frame);
+                body
+            }
+        }
+    };
     let check = xxh64(&body, session_key);
     body.extend_from_slice(&check.to_le_bytes());
     assert!(
@@ -873,6 +1067,40 @@ pub fn seal_snapshot(session_key: u64, codec: Codec, json: &[u8]) -> Result<Vec<
         "a sealed snapshot holds its check"
     );
     Ok(body)
+}
+
+pub fn seal_stream_with<E: From<WireError>>(
+    codec: Codec,
+    mut produce: impl FnMut(&mut SnapshotWriter) -> Result<(), E>,
+) -> Result<(Option<u64>, Vec<u8>), E> {
+    let mut writer = SnapshotWriter::opened(codec, Vec::new())?;
+    produce(&mut writer)?;
+    let written = writer.written;
+    match writer.sink {
+        SnapshotSink::Plain(body) => Ok((None, body)),
+        SnapshotSink::Zstd {
+            encoder,
+            dictionary,
+        } => {
+            let frame = encoder
+                .finish()
+                .map_err(|error| WireError::Codec(error.to_string()))?;
+            if (frame.len() as u64) < written {
+                return Ok((Some(dictionary.id()), frame));
+            }
+            drop(frame);
+            let mut plain = SnapshotWriter::opened(Codec::Plain, Vec::new())?;
+            produce(&mut plain)?;
+            assert_eq!(
+                plain.written, written,
+                "a snapshot stream writes the same bytes each time"
+            );
+            let SnapshotSink::Plain(body) = plain.sink else {
+                unreachable!("a plain writer keeps its body")
+            };
+            Ok((None, body))
+        }
+    }
 }
 
 pub fn open_snapshot(session_key: u64, body: &[u8], verify: bool) -> Result<Vec<u8>, WireError> {
@@ -890,7 +1118,7 @@ pub fn open_snapshot(session_key: u64, body: &[u8], verify: bool) -> Result<Vec<
     }
     let mut reader = Reader::new(sealed);
     let version = reader.u8()?;
-    if version != crate::formats::SNAPSHOT_VERSION {
+    if !crate::formats::snapshot_reads(version) || version >= crate::formats::SECTIONED_SNAPSHOT {
         return Err(WireError::Version(version));
     }
     let flags = reader.u8()?;
@@ -906,6 +1134,200 @@ pub fn open_snapshot(session_key: u64, body: &[u8], verify: bool) -> Result<Vec<
             let dictionary = dictionary::shipped(id).ok_or(WireError::Dictionary(id))?;
             dictionary::decompress(payload, dictionary, None)
         }
+    }
+}
+
+const SNAPSHOT_READ_CHUNK: usize = 16 * 1024;
+
+pub struct SnapshotReader<'a> {
+    source: SnapshotSource<'a>,
+    len: u64,
+    read: u64,
+}
+
+enum SnapshotSource<'a> {
+    Plain(&'a [u8]),
+    Zstd {
+        frame: &'a [u8],
+        at: usize,
+        finished: bool,
+        decoder: Box<nanocode_zstd::StreamingDecoder>,
+    },
+}
+
+impl<'a> SnapshotReader<'a> {
+    pub fn open(session_key: u64, body: &'a [u8], verify: bool) -> Result<Self, WireError> {
+        let split = body
+            .len()
+            .checked_sub(CHECK_BYTES)
+            .ok_or(WireError::Truncated)?;
+        let (sealed, check) = body.split_at(split);
+        let mut stored = [0; CHECK_BYTES];
+        stored.copy_from_slice(check);
+        let stored = u64::from_le_bytes(stored);
+        if verify {
+            let computed = xxh64(sealed, session_key);
+            if stored != computed {
+                return Err(WireError::Checksum { stored, computed });
+            }
+        }
+        let mut reader = Reader::new(sealed);
+        let version = reader.u8()?;
+        if !crate::formats::snapshot_reads(version) || version >= crate::formats::SECTIONED_SNAPSHOT
+        {
+            return Err(WireError::Version(version));
+        }
+        let flags = reader.u8()?;
+        let dictionary = match flags {
+            0 => None,
+            COMPRESSED => Some(reader.var()?),
+            _ => return Err(WireError::Flags(flags)),
+        };
+        let payload = reader.take(reader.rest() as u64)?;
+        Self::frame(payload, dictionary)
+    }
+
+    pub fn frame(payload: &'a [u8], dictionary: Option<u64>) -> Result<Self, WireError> {
+        let Some(id) = dictionary else {
+            return Ok(Self {
+                source: SnapshotSource::Plain(payload),
+                len: payload.len() as u64,
+                read: 0,
+            });
+        };
+        let dictionary = dictionary::shipped(id).ok_or(WireError::Dictionary(id))?;
+        let len = match nanocode_zstd::parse_frame_header(payload) {
+            Ok(nanocode_zstd::FrameHeader::Zstandard(header)) => header.content_size,
+            Ok(_) => None,
+            Err(error) => return Err(WireError::Codec(error.to_string())),
+        }
+        .ok_or(WireError::Truncated)?;
+        Ok(Self {
+            source: SnapshotSource::Zstd {
+                frame: payload,
+                at: 0,
+                finished: false,
+                decoder: Box::new(dictionary::streaming(dictionary, len)?),
+            },
+            len,
+            read: 0,
+        })
+    }
+
+    #[must_use]
+    pub const fn len(&self) -> u64 {
+        self.len
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[must_use]
+    pub const fn remaining(&self) -> u64 {
+        self.len - self.read
+    }
+
+    pub fn read_exact(&mut self, out: &mut [u8]) -> Result<(), WireError> {
+        if (out.len() as u64) > self.remaining() {
+            return Err(WireError::Truncated);
+        }
+        match &mut self.source {
+            SnapshotSource::Plain(payload) => {
+                let at = usize::try_from(self.read).map_err(|_| WireError::Truncated)?;
+                out.copy_from_slice(&payload[at..at + out.len()]);
+            }
+            SnapshotSource::Zstd {
+                frame,
+                at,
+                finished,
+                decoder,
+            } => {
+                let failed = |error: nanocode_zstd::Error| WireError::Codec(error.to_string());
+                let mut filled = 0;
+                while filled < out.len() {
+                    let read = decoder.read(&mut out[filled..]);
+                    filled += read;
+                    if read > 0 {
+                        continue;
+                    }
+                    if *at < frame.len() {
+                        let end = (*at + decoder.input_wanted()).min(frame.len());
+                        decoder.push(&frame[*at..end]).map_err(failed)?;
+                        *at = end;
+                    } else if !*finished {
+                        decoder.finish().map_err(failed)?;
+                        *finished = true;
+                    } else {
+                        return Err(WireError::Truncated);
+                    }
+                }
+            }
+        }
+        self.read += out.len() as u64;
+        Ok(())
+    }
+
+    pub fn read_vec(&mut self, len: u64) -> Result<Vec<u8>, WireError> {
+        if len > self.remaining() {
+            return Err(WireError::Truncated);
+        }
+        let mut out = vec![0; usize::try_from(len).map_err(|_| WireError::Truncated)?];
+        self.read_exact(&mut out)?;
+        Ok(out)
+    }
+
+    pub fn read_u8(&mut self) -> Result<u8, WireError> {
+        let mut byte = [0; 1];
+        self.read_exact(&mut byte)?;
+        Ok(byte[0])
+    }
+
+    pub fn read_u64(&mut self) -> Result<u64, WireError> {
+        let mut word = [0; 8];
+        self.read_exact(&mut word)?;
+        Ok(u64::from_le_bytes(word))
+    }
+
+    pub fn skip(&mut self, mut len: u64) -> Result<(), WireError> {
+        if len > self.remaining() {
+            return Err(WireError::Truncated);
+        }
+        if let SnapshotSource::Plain(_) = self.source {
+            self.read += len;
+            return Ok(());
+        }
+        let mut scratch =
+            vec![0; SNAPSHOT_READ_CHUNK.min(usize::try_from(len).unwrap_or(usize::MAX))];
+        while len > 0 {
+            let now = scratch
+                .len()
+                .min(usize::try_from(len).unwrap_or(usize::MAX));
+            self.read_exact(&mut scratch[..now])?;
+            len -= now as u64;
+        }
+        Ok(())
+    }
+
+    pub fn each(
+        &mut self,
+        mut len: u64,
+        mut chunk: impl FnMut(&[u8]) -> Result<(), WireError>,
+    ) -> Result<(), WireError> {
+        if len > self.remaining() {
+            return Err(WireError::Truncated);
+        }
+        let mut scratch = vec![0; SNAPSHOT_READ_CHUNK * 4];
+        while len > 0 {
+            let now = scratch
+                .len()
+                .min(usize::try_from(len).unwrap_or(usize::MAX));
+            self.read_exact(&mut scratch[..now])?;
+            chunk(&scratch[..now])?;
+            len -= now as u64;
+        }
+        Ok(())
     }
 }
 
@@ -948,7 +1370,7 @@ pub fn open_template(digest: &Hash, stored: Vec<u8>) -> Result<Vec<u8>, WireErro
     Ok(body)
 }
 
-pub fn put_kept(out: &mut Vec<u8>, indexed: Option<&[String]>, gates: &[(Header, Option<u64>, Vec<&Entry>)]) {
+pub fn put_kept_header(out: &mut Vec<u8>, indexed: Option<&[String]>) {
     match indexed {
         None => out.push(0),
         Some(names) => {
@@ -959,43 +1381,229 @@ pub fn put_kept(out: &mut Vec<u8>, indexed: Option<&[String]>, gates: &[(Header,
             }
         }
     }
+}
+
+pub fn put_kept_gate<'a>(
+    out: &mut Vec<u8>,
+    body: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+    header: &Header,
+    compressed: Option<u64>,
+    entries: impl IntoIterator<Item = &'a Entry>,
+) {
+    body.clear();
+    for entry in entries {
+        put_entry(body, scratch, entry);
+    }
+    put_kept_gate_body(out, header, compressed, body);
+}
+
+/// Writes one kept gate whose entries are already encoded, as `put_entry`
+/// writes them one after another.
+pub fn put_kept_gate_body(
+    out: &mut Vec<u8>,
+    header: &Header,
+    compressed: Option<u64>,
+    body: &[u8],
+) {
+    out.push(header.kind.byte());
+    put_var(out, header.epoch);
+    put_var(out, header.seq);
+    put_var(out, header.turn);
+    match compressed {
+        None => out.push(0),
+        Some(id) => {
+            out.push(1);
+            put_var(out, id);
+        }
+    }
+    put_bytes(out, body);
+}
+
+pub fn put_kept(
+    out: &mut Vec<u8>,
+    indexed: Option<&[String]>,
+    gates: &[(Header, Option<u64>, Vec<&Entry>)],
+) {
+    put_kept_header(out, indexed);
     let mut body = Vec::new();
     let mut scratch = Vec::new();
     for (header, compressed, entries) in gates {
-        out.push(header.kind.byte());
-        put_var(out, header.epoch);
-        put_var(out, header.seq);
-        put_var(out, header.turn);
-        match compressed {
-            None => out.push(0),
-            Some(id) => {
-                out.push(1);
-                put_var(out, *id);
-            }
-        }
-        body.clear();
-        for entry in entries {
-            put_entry(&mut body, &mut scratch, entry);
-        }
-        put_bytes(out, &body);
+        put_kept_gate(
+            out,
+            &mut body,
+            &mut scratch,
+            header,
+            *compressed,
+            entries.iter().copied(),
+        );
     }
 }
 
-pub fn kept_gates(bytes: &[u8]) -> Result<(Option<Vec<String>>, Vec<Decoded>), WireError> {
-    let mut reader = Reader::new(bytes);
+trait KeptRead {
+    fn u8(&mut self) -> Result<u8, WireError>;
+    fn take(&mut self, len: u64) -> Result<std::borrow::Cow<'_, [u8]>, WireError>;
+    fn rest(&self) -> u64;
+
+    fn var(&mut self) -> Result<u64, WireError> {
+        let mut value = 0_u64;
+        for index in 0..VARINT_MAX {
+            let byte = self.u8()?;
+            value |= (u64::from(byte) & VARINT_LOW) << (index as u32 * VARINT_PAYLOAD_BITS);
+            if byte & VARINT_MORE == 0 {
+                return Ok(value);
+            }
+        }
+        Err(WireError::Tag {
+            what: "varint",
+            byte: VARINT_MORE,
+        })
+    }
+
+    fn bytes(&mut self) -> Result<std::borrow::Cow<'_, [u8]>, WireError> {
+        let len = self.var()?;
+        self.take(len)
+    }
+
+    fn text(&mut self) -> Result<String, WireError> {
+        String::from_utf8(self.bytes()?.into_owned()).map_err(|_| WireError::Utf8)
+    }
+
+    fn tag<T>(&mut self, what: &'static str, parse: fn(u8) -> Option<T>) -> Result<T, WireError> {
+        let byte = self.u8()?;
+        parse(byte).ok_or(WireError::Tag { what, byte })
+    }
+}
+
+impl KeptRead for Reader<'_> {
+    fn u8(&mut self) -> Result<u8, WireError> {
+        Reader::u8(self)
+    }
+
+    fn take(&mut self, len: u64) -> Result<std::borrow::Cow<'_, [u8]>, WireError> {
+        Reader::take(self, len).map(std::borrow::Cow::Borrowed)
+    }
+
+    fn rest(&self) -> u64 {
+        Reader::rest(self) as u64
+    }
+}
+
+struct BufferedSnapshot<'r, 'a> {
+    reader: &'r mut SnapshotReader<'a>,
+    buffer: Vec<u8>,
+    at: usize,
+}
+
+const KEPT_READ_BUFFER: usize = 64 * 1024;
+
+impl BufferedSnapshot<'_, '_> {
+    fn fill(&mut self, count: usize) -> Result<bool, WireError> {
+        if self.buffer.len() - self.at >= count {
+            return Ok(true);
+        }
+        if count > KEPT_READ_BUFFER {
+            return Ok(false);
+        }
+        self.buffer.drain(..self.at);
+        self.at = 0;
+        let held = self.buffer.len();
+        let wanted = (KEPT_READ_BUFFER - held)
+            .min(usize::try_from(self.reader.remaining()).unwrap_or(usize::MAX));
+        if held + wanted < count {
+            return Err(WireError::Truncated);
+        }
+        self.buffer.resize(held + wanted, 0);
+        self.reader.read_exact(&mut self.buffer[held..])?;
+        Ok(true)
+    }
+}
+
+impl KeptRead for BufferedSnapshot<'_, '_> {
+    fn u8(&mut self) -> Result<u8, WireError> {
+        self.fill(1)?;
+        let byte = self.buffer[self.at];
+        self.at += 1;
+        Ok(byte)
+    }
+
+    fn take(&mut self, len: u64) -> Result<std::borrow::Cow<'_, [u8]>, WireError> {
+        let count = usize::try_from(len).map_err(|_| WireError::Truncated)?;
+        if self.fill(count)? {
+            let taken = &self.buffer[self.at..self.at + count];
+            self.at += count;
+            return Ok(std::borrow::Cow::Borrowed(taken));
+        }
+        let mut taken = Vec::with_capacity(count);
+        taken.extend_from_slice(&self.buffer[self.at..]);
+        self.at = self.buffer.len();
+        let rest = count - taken.len();
+        if (rest as u64) > self.reader.remaining() {
+            return Err(WireError::Truncated);
+        }
+        let held = taken.len();
+        taken.resize(held + rest, 0);
+        self.reader.read_exact(&mut taken[held..])?;
+        Ok(std::borrow::Cow::Owned(taken))
+    }
+
+    fn rest(&self) -> u64 {
+        (self.buffer.len() - self.at) as u64 + self.reader.remaining()
+    }
+}
+
+pub fn kept_gates_each<E>(
+    bytes: &[u8],
+    on_gate: impl FnMut(Decoded) -> Result<(), E>,
+) -> Result<Option<Vec<String>>, E>
+where
+    E: From<WireError>,
+{
+    kept_gates_read(&mut Reader::new(bytes), on_gate)
+}
+
+pub fn kept_gates_streamed<E>(
+    reader: &mut SnapshotReader<'_>,
+    on_gate: impl FnMut(Decoded) -> Result<(), E>,
+) -> Result<Option<Vec<String>>, E>
+where
+    E: From<WireError>,
+{
+    kept_gates_read(
+        &mut BufferedSnapshot {
+            reader,
+            buffer: Vec::with_capacity(KEPT_READ_BUFFER),
+            at: 0,
+        },
+        on_gate,
+    )
+}
+
+fn kept_gates_read<E>(
+    reader: &mut impl KeptRead,
+    mut on_gate: impl FnMut(Decoded) -> Result<(), E>,
+) -> Result<Option<Vec<String>>, E>
+where
+    E: From<WireError>,
+{
     let indexed = match reader.u8()? {
         0 => None,
         1 => {
             let count = reader.var()?;
-            let mut names = Vec::new();
+            let mut names = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
             for _ in 0..count {
                 names.push(reader.text()?);
             }
             Some(names)
         }
-        byte => return Err(WireError::Tag { what: "kept table", byte }),
+        byte => {
+            return Err(WireError::Tag {
+                what: "kept table",
+                byte,
+            }
+            .into());
+        }
     };
-    let mut gates = Vec::new();
     while reader.rest() > 0 {
         let kind = reader.tag("kept gate", Kind::from_byte)?;
         let epoch = reader.var()?;
@@ -1004,16 +1612,36 @@ pub fn kept_gates(bytes: &[u8]) -> Result<(Option<Vec<String>>, Vec<Decoded>), W
         let compressed = match reader.u8()? {
             0 => None,
             1 => Some(reader.var()?),
-            byte => return Err(WireError::Tag { what: "kept codec", byte }),
+            byte => {
+                return Err(WireError::Tag {
+                    what: "kept codec",
+                    byte,
+                }
+                .into());
+            }
         };
-        let entries = decode_entries(reader.bytes()?)?;
-        gates.push(Decoded {
-            header: Header { kind, epoch, seq, turn },
+        let entries = decode_entries(&reader.bytes()?)?;
+        on_gate(Decoded {
+            header: Header {
+                kind,
+                epoch,
+                seq,
+                turn,
+            },
             entries,
             compressed,
             chunked: false,
-        });
+        })?;
     }
+    Ok(indexed)
+}
+
+pub fn kept_gates(bytes: &[u8]) -> Result<(Option<Vec<String>>, Vec<Decoded>), WireError> {
+    let mut gates = Vec::new();
+    let indexed = kept_gates_each(bytes, |decoded| -> Result<(), WireError> {
+        gates.push(decoded);
+        Ok(())
+    })?;
     Ok((indexed, gates))
 }
 
@@ -1054,4 +1682,125 @@ pub fn chunk_body(row: &ChunkRow, compressed: Option<u64>) -> Result<Vec<u8>, Wi
         return Err(WireError::ChunkHash);
     }
     Ok(body)
+}
+
+pub(crate) struct UnwrappedGate {
+    pub version: u8,
+    pub flags: u8,
+    pub level: u8,
+    pub epoch: u64,
+    pub seq: u64,
+    pub turn: u64,
+    pub dictionary: u64,
+    pub plain: Vec<u8>,
+}
+
+const PROBE_LEVELS: [i32; 3] = [3, 1, 2];
+
+pub(crate) fn unwrap_compressed_gate(session_key: u64, bytes: &[u8]) -> Option<UnwrappedGate> {
+    let mut reader = Reader::new(bytes);
+    let version = reader.u8().ok()?;
+    if version != BASE_VERSION && version != VERSION {
+        return None;
+    }
+    let flags = reader.u8().ok()?;
+    if flags & !FLAGS_KNOWN != 0 || flags & COMPRESSED == 0 {
+        return None;
+    }
+    let _kind = Kind::from_byte(flags & KIND_BITS)?;
+    let epoch = reader.var().ok()?;
+    let seq = reader.var().ok()?;
+    let turn = reader.var().ok()?;
+    let dictionary_id = reader.var().ok()?;
+    let plain_len = reader.var().ok()?;
+    let body_len = reader.var().ok()?;
+    let body = reader.take(body_len).ok()?;
+    let computed = xxh64(&bytes[..reader.at], session_key);
+    let stored = u64::from_le_bytes(reader.array().ok()?);
+    if stored != computed || reader.done().is_err() {
+        return None;
+    }
+    let dictionary = dictionary::shipped(dictionary_id)?;
+    let plain = dictionary::decompress(body, dictionary, Some(plain_len)).ok()?;
+    if plain.len() as u64 != plain_len {
+        return None;
+    }
+    let level = PROBE_LEVELS.into_iter().find(|&level| {
+        Level::new(level)
+            .and_then(|level| dictionary::compress(&plain, dictionary, level).ok())
+            .is_some_and(|rebuilt| rebuilt == body)
+    })?;
+    Some(UnwrappedGate {
+        version,
+        flags,
+        level: level as u8,
+        epoch,
+        seq,
+        turn,
+        dictionary: dictionary_id,
+        plain,
+    })
+}
+
+pub(crate) fn rewrap_compressed_gate(
+    session_key: u64,
+    unwrapped: &UnwrappedGate,
+) -> Result<Vec<u8>, WireError> {
+    let dictionary = dictionary::shipped(unwrapped.dictionary)
+        .ok_or(WireError::Dictionary(unwrapped.dictionary))?;
+    let level = Level::new(i32::from(unwrapped.level)).ok_or(WireError::Tag {
+        what: "zstd level",
+        byte: unwrapped.level,
+    })?;
+    let frame = dictionary::compress(&unwrapped.plain, dictionary, level)?;
+    let mut bytes = Vec::with_capacity(GATE_ENVELOPE_MAX + frame.len());
+    bytes.push(unwrapped.version);
+    bytes.push(unwrapped.flags);
+    put_var(&mut bytes, unwrapped.epoch);
+    put_var(&mut bytes, unwrapped.seq);
+    put_var(&mut bytes, unwrapped.turn);
+    put_var(&mut bytes, unwrapped.dictionary);
+    put_var(&mut bytes, unwrapped.plain.len() as u64);
+    put_var(&mut bytes, frame.len() as u64);
+    bytes.extend_from_slice(&frame);
+    let check = xxh64(&bytes, session_key);
+    bytes.extend_from_slice(&check.to_le_bytes());
+    Ok(bytes)
+}
+
+pub(crate) fn unwrap_chunks(
+    packed: &[u8],
+    dictionary: Dictionary,
+    level: Level,
+) -> Option<Vec<(Hash, Vec<u8>)>> {
+    let rows = unpack_chunks(packed).ok()?;
+    let mut plain_rows = Vec::with_capacity(rows.len());
+    for (digest, body) in rows {
+        let plain = dictionary::decompress(body, dictionary, None).ok()?;
+        if *blake3(&plain).as_bytes() != digest {
+            return None;
+        }
+        let rebuilt = dictionary::compress(&plain, dictionary, level).ok()?;
+        if rebuilt != body {
+            return None;
+        }
+        plain_rows.push((digest, plain));
+    }
+    Some(plain_rows)
+}
+
+pub(crate) fn rewrap_chunks(
+    plain_rows: &[(Hash, &[u8])],
+    dictionary: Dictionary,
+    level: Level,
+) -> Result<Vec<u8>, WireError> {
+    let mut rows = Vec::with_capacity(plain_rows.len());
+    for (digest, plain) in plain_rows {
+        let body = dictionary::compress(plain, dictionary, level)?;
+        rows.push(ChunkRow {
+            hash: *digest,
+            body,
+        });
+    }
+    Ok(pack_chunks(&rows))
 }

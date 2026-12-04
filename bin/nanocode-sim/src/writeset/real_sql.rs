@@ -25,17 +25,22 @@ pub enum Mutation {
     FenceUnchecked,
     GateSplit,
     DeferredBaseDropped,
+    SnapshotBeforeRelease,
 }
 
-pub const ALL: [Mutation; 3] = [
+pub const ALL: [Mutation; 4] = [
     Mutation::FenceUnchecked,
     Mutation::GateSplit,
     Mutation::DeferredBaseDropped,
+    Mutation::SnapshotBeforeRelease,
 ];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
-        self.crate_mutation().name()
+        match self {
+            Self::SnapshotBeforeRelease => "sql_log_snapshot_before_release",
+            _ => self.crate_mutation().name(),
+        }
     }
 
     pub const fn target(self) -> Invariant {
@@ -43,6 +48,7 @@ impl Mutation {
             Self::FenceUnchecked => Invariant::D4,
             Self::GateSplit => Invariant::D7,
             Self::DeferredBaseDropped => Invariant::D8,
+            Self::SnapshotBeforeRelease => Invariant::D1,
         }
     }
 
@@ -51,6 +57,7 @@ impl Mutation {
             Self::FenceUnchecked => gatelog::sim::Mutation::SqlFenceUnchecked,
             Self::GateSplit => gatelog::sim::Mutation::SqlGateSplit,
             Self::DeferredBaseDropped => gatelog::sim::Mutation::SqlLogDeferredBaseDropped,
+            Self::SnapshotBeforeRelease => gatelog::sim::Mutation::SnapshotBeforeRelease,
         }
     }
 }
@@ -293,8 +300,18 @@ impl SimPg {
                 Ok(vec![row])
             }
             "mws_log_gate" => {
-                let deferred_base = params.int(3);
-                let body = params.bytes(4);
+                let simple = matches!(params, Params::Typed(typed) if typed.len() == 4)
+                    || matches!(params, Params::Text(text) if text.len() == 4);
+                let (deferred_base, body, hashes, bodies) = if simple {
+                    (0, params.bytes(3), Vec::new(), Vec::new())
+                } else {
+                    (
+                        params.int(3),
+                        params.bytes(4),
+                        params.bytes_array(5),
+                        params.bytes_array(6),
+                    )
+                };
                 let compaction = body
                     .get(1)
                     .is_some_and(|b| b & 0b11 == gatelog::Kind::Compaction.byte());
@@ -304,8 +321,8 @@ impl SimPg {
                     root: compaction,
                     base: Some(deferred_base),
                     body,
-                    hashes: params.bytes_array(5),
-                    bodies: params.bytes_array(6),
+                    hashes,
+                    bodies,
                 };
                 Ok(self
                     .gate(store, gate)?
@@ -316,7 +333,11 @@ impl SimPg {
                         } else {
                             0
                         };
-                        vec![Cell::Int(gates), Cell::Int(bases), Cell::Int(chunks)]
+                        if simple {
+                            vec![Cell::Int(gates)]
+                        } else {
+                            vec![Cell::Int(gates), Cell::Int(bases), Cell::Int(chunks)]
+                        }
                     })
                     .collect())
             }
@@ -855,6 +876,18 @@ pub fn drive(run: &mut Run, workload: &Workload) {
         .find(|mutation| run.is(super::WriteSetMutation::Sql(*mutation)))
         .map_or(gatelog::sim::Mutation::None, Mutation::crate_mutation);
     let mut store = RealSql::open(run.seed, run.args.mutation);
+    gatelog::sim::mutate(mutation);
+    run.checked(Invariant::D1);
+    if store.gates.keeps_snapshots() != gatelog::formats::snapshot_default().is_some() {
+        run.fail(
+            Invariant::D1,
+            format!(
+                "an append-only log SQL gate store keeps fold snapshots while the registry's default {} is {:?}",
+                gatelog::formats::SNAPSHOT_FAMILY,
+                gatelog::formats::snapshot_default()
+            ),
+        );
+    }
     real_core::drive_on(run, workload, &mut store, mutation);
     for invariant in std::mem::take(&mut store.checked) {
         run.checked(invariant);

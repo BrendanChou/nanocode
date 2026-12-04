@@ -21,9 +21,9 @@ use nanocode_turnlog::{
 };
 use serde_json::{Map, Value, value::RawValue};
 
-use super::{Exported, Fire, Heard, Imported, OneLog, OneLogStore, Policy, WakeError, legacy};
+use super::{Exported, Fire, Heard, OneLog, OneLogStore, Policy, WakeError, legacy};
 use crate::{
-    durability::{StateStore, StoreError, StoreRecord},
+    durability::{StateStore, StoreError},
     session_log::{LogEntry, LoggedEvent, Started, Submission, Submitted, TurnRecord, TurnState},
     thread_scope::{
         HoldsError, ThreadBinding, ThreadCommand, ThreadHolds, ThreadJournals, ThreadLog,
@@ -233,7 +233,7 @@ async fn settled(logs: &ThreadLogs, thread: &str, policy: &Policy) -> Result<(),
     let within = policy
         .host_call_bound
         .or_else(|| logs.scopes().legacy().call_bound());
-    logs.handles().settled(thread, within).await
+    logs.handles().expect("OneLog::over needs thread-scope handles").settled(thread, within).await
 }
 
 async fn unadopted(
@@ -641,18 +641,10 @@ impl OneLogOver {
         local(&self.logs.get(&self.thread).await.map_err(refused)?)
     }
 
-    pub async fn read<R>(&self, read: impl FnOnce(&ThreadState) -> R) -> Result<R, StoreError> {
+    async fn read<R>(&self, read: impl FnOnce(&ThreadState) -> R) -> Result<R, StoreError> {
         match self.fresh().await? {
             Serving::Resident(_) => Ok(read(&*self.published().await?)),
             Serving::Legacy(_) => Err(legacy_read(&self.thread)),
-        }
-    }
-
-    #[must_use]
-    pub fn remembered_bytes(&self) -> usize {
-        match self.current() {
-            Serving::Resident(bound) => bound.log.state().map_or(0, |state| state.weighed()),
-            Serving::Legacy(old) => old.log.remembered_bytes(),
         }
     }
 
@@ -841,7 +833,7 @@ impl OneLogOver {
 
     pub async fn held_bytes(&self) -> usize {
         match self.current() {
-            Serving::Resident(_) => self.remembered_bytes(),
+            Serving::Resident(bound) => bound.log.state().map_or(0, |state| state.weighed()),
             Serving::Legacy(old) => old.log.held_bytes().await,
         }
     }
@@ -865,27 +857,6 @@ impl OneLogOver {
         }
     }
 
-    pub async fn import_state(
-        &self,
-        state_id: &str,
-        revision: u64,
-        payload: &str,
-        records: &[StoreRecord],
-    ) -> Result<Imported, StoreError> {
-        match self.fresh().await? {
-            Serving::Resident(_) => {
-                self.store
-                    .import_state(state_id, revision, payload, records)
-                    .await
-            }
-            Serving::Legacy(old) => {
-                old.log
-                    .import_state(state_id, revision, payload, records)
-                    .await
-            }
-        }
-    }
-
     pub async fn export_state(&self, state_id: &str) -> Result<Option<Exported>, StoreError> {
         match self.fresh().await? {
             Serving::Resident(_) => self.store.export_state(state_id).await,
@@ -903,7 +874,7 @@ impl OneLogOver {
     }
 
     #[must_use]
-    pub fn effect_of(&self, tool: &str) -> EffectClass {
+    fn effect_of(&self, tool: &str) -> EffectClass {
         match self.current() {
             Serving::Resident(bound) => bound.holds.effect_of(tool),
             Serving::Legacy(old) => old.log.effect_of(tool),

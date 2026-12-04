@@ -14,7 +14,7 @@ impl ClaudeBuilder {
         self,
         policy: Arc<dyn ClaudeExecutionPolicy>,
         restored: crate::durability::Restored,
-    ) -> Result<(Self, Vec<u64>)> {
+    ) -> Result<(Self, Vec<u64>, Option<crate::WireStamp>)> {
         let crate::durability::Restored {
             mut messages,
             mut words,
@@ -28,10 +28,14 @@ impl ClaudeBuilder {
             tokens,
             settled,
             answer,
+            wire_seed,
+            wire_body,
             ..
         } = restored;
         let mut this = self;
         this.folded_route = model.clone().map(|model| (model, effort));
+        this.folded_wire_seed = wire_seed;
+        this.folded_wire_body = wire_body;
         let summary = match summary {
             Some(summary) => {
                 messages.remove(0);
@@ -110,12 +114,15 @@ impl ClaudeBuilder {
         {
             return this
                 .restored_execution_policy(policy, None)
-                .map(|this| (this, Vec::new()));
+                .map(|this| (this, Vec::new(), None));
         }
         let messages = restored_history(messages, words, records)?;
+        let history = history::History::from(messages);
+        let synced_stamp =
+            (summary.is_empty() && history.len() == folded).then_some(history.wire_stamp());
         let snapshot = Snapshot {
             conversation: Conversation {
-                messages: messages.into(),
+                messages: history,
                 auto_compaction_suppressed: !summary.is_empty(),
                 summary,
                 previous_message_id,
@@ -130,7 +137,7 @@ impl ClaudeBuilder {
             .map(HistoryMessage::wire)
             .collect();
         this.restored_execution_policy(policy, Some(snapshot))
-            .map(|this| (this, synced))
+            .map(|this| (this, synced, synced_stamp))
     }
 }
 
@@ -139,16 +146,29 @@ fn stale_indexes(messages: &mut [crate::durability::RestoredMessage]) {
         .iter()
         .filter_map(|message| match message {
             crate::durability::RestoredMessage::Packed { index, .. } => Some(Arc::clone(index)),
-            crate::durability::RestoredMessage::Typed(_) => None,
+            crate::durability::RestoredMessage::Cold {
+                block, slot, index, ..
+            } => index.clone().or_else(|| block.index(*slot).map(Arc::from)),
+            crate::durability::RestoredMessage::Typed(_)
+            | crate::durability::RestoredMessage::Recorded(_) => None,
         })
         .collect::<Vec<_>>();
     indexes.rotate_left(1);
     let mut indexes = indexes.into_iter();
     for message in messages.iter_mut() {
-        if let crate::durability::RestoredMessage::Packed { index, .. } = message
-            && let Some(stale) = indexes.next()
-        {
-            *index = stale;
+        match message {
+            crate::durability::RestoredMessage::Packed { index, .. } => {
+                if let Some(stale) = indexes.next() {
+                    *index = stale;
+                }
+            }
+            crate::durability::RestoredMessage::Cold { index, .. } => {
+                if let Some(stale) = indexes.next() {
+                    *index = Some(stale);
+                }
+            }
+            crate::durability::RestoredMessage::Typed(_)
+            | crate::durability::RestoredMessage::Recorded(_) => {}
         }
     }
 }
@@ -169,6 +189,11 @@ fn restored_history(
             crate::durability::RestoredMessage::Typed(message) => {
                 Ok(HistoryMessage::folded(message, record).with_words(words))
             }
+            crate::durability::RestoredMessage::Recorded(json) => {
+                HistoryMessage::restored(EncodedPayload::from_json(record.unwrap_or(json)))
+                    .map(|message| message.with_words(words))
+                    .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))
+            }
             crate::durability::RestoredMessage::Packed { json, index } => words
                 .and_then(|words| HistoryMessage::unpacked(record.unwrap_or(json), words, &index))
                 .ok_or_else(|| {
@@ -176,8 +201,33 @@ fn restored_history(
                         "a packed Claude history index does not decode".into(),
                     )
                 }),
+            crate::durability::RestoredMessage::Cold { block, slot, index } => words
+                .and_then(|words| {
+                    let Some(index) = index.as_deref().or_else(|| block.index(slot)) else {
+                        let json = block.json_at(slot);
+                        let parsed: Message = serde_json::from_str(&json).ok()?;
+                        return match crate::agent::packed_index(&json, &parsed) {
+                            Some(index) => HistoryMessage::unpacked(json, words, &index),
+                            None => Some(
+                                HistoryMessage::folded(parsed, Some(json)).with_words(Some(words)),
+                            ),
+                        };
+                    };
+                    HistoryMessage::unpacked_cold(
+                        history::ColdSlot::new(Arc::clone(&block), slot),
+                        words,
+                        index,
+                    )
+                })
+                .ok_or_else(|| {
+                    NanocodeError::InvalidRequest(
+                        "a cold Claude history index does not decode".into(),
+                    )
+                }),
         })
         .collect::<Result<Vec<_>>>()?;
+    let mut history = history;
+    history.shrink_to_fit();
     Ok(history)
 }
 
@@ -681,16 +731,7 @@ impl Indexed {
     fn scan(&mut self, session_id: &str, message: &HistoryMessage) {
         self.texts
             .extend(background_texts(session_id, std::slice::from_ref(message)));
-        self.tool_uses.extend(
-            message
-                .view()
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    ContentBlock::ToolUse { id, .. } => Some(id.clone()),
-                    _ => None,
-                }),
-        );
+        self.tool_uses.extend(history::tool_use_ids(message));
     }
 }
 
@@ -1358,7 +1399,11 @@ impl State {
                 pending.refill(&cursor.pending);
                 held.pending = pending;
                 held.snapshot = snapshot;
-                assert_eq!(held.pending.len(), cursor.pending.len(), "a held cursor holds the pending history");
+                assert_eq!(
+                    held.pending.len(),
+                    cursor.pending.len(),
+                    "a held cursor holds the pending history"
+                );
                 let round = held.index;
                 drop(self.held.put(held));
                 if let (Some(policy), Some(operation)) =
@@ -1495,7 +1540,10 @@ impl State {
                 .await?;
         }
         loop {
-            let seen = self.session.get().map_or(0, crate::session::Session::revision);
+            let seen = self
+                .session
+                .get()
+                .map_or(0, crate::session::Session::revision);
             let (checkpoint, settlement) = self.settlement(conversation, &policy, result).await?;
             let (state, policy, operation) =
                 (Arc::clone(&state), Arc::clone(&policy), operation.clone());
@@ -1603,22 +1651,23 @@ impl State {
                 recorded: shared,
             },
         ) = call;
-        let input_value = input.to_value();
         let (writes, timing) = journal;
         let index = cursor.index;
         let step = format!("tool-{index}-{id}");
         let effect = cursor.effect(self, &step);
         let admitted = if let Some(effect) = &effect {
+            let payload = if self.pages_messages() {
+                serde_json::value::to_raw_value(&Call {
+                    id,
+                    input: &input,
+                    name,
+                })
+                .map_err(provider_error)?
+            } else {
+                serde_json::value::to_raw_value(&Value::Null).map_err(provider_error)?
+            };
             effect
-                .begin_tool(
-                    serde_json::value::to_raw_value(&Call {
-                        id,
-                        input: &input,
-                        name,
-                    })
-                    .map_err(provider_error)?,
-                    writes,
-                )
+                .begin_tool(payload, writes)
                 .await?
         } else {
             Step::Execute
@@ -1677,13 +1726,19 @@ impl State {
             _ => None,
         };
         let interrupted = interrupted && recovered.is_none() && !undispatched;
+        let input_value = input.to_value();
+        drop(input);
         let checked = handler
             .filter(|_| crate::upstream::tool_definition(name).is_some())
             .and_then(|_| {
                 cursor.template.tools.iter().find_map(|tool| match tool {
-                    ClaudeToolSpec::Client(tool) if tool.name == name => Some(
-                        crate::tools::input::validate(name, tool.input_schema.as_value(), &input_value),
-                    ),
+                    ClaudeToolSpec::Client(tool) if tool.name == name => {
+                        Some(crate::tools::input::validate(
+                            name,
+                            tool.input_schema.as_value(),
+                            &input_value,
+                        ))
+                    }
                     _ => None,
                 })
             });
@@ -1724,7 +1779,7 @@ impl State {
         } else if interrupted {
             let content = ToolResultContent::Text(HOST_CRASHED.into());
             if self.facts().is_some_and(|facts| facts.facts_only()) {
-                self.fact_result(id, &content, true, None).await?;
+                self.fact_result(id, &content, true, None, None, None, None).await?;
             }
             ContentBlock::tool_result_content(id, content, true)
         } else if cancel.is_cancelled() {
@@ -1895,8 +1950,10 @@ fn apply_pages(conversation: &mut Conversation, pages: ContinuationPages) -> Res
 }
 
 fn decode_stored(payloads: Vec<EncodedPayload>) -> Result<Vec<HistoryMessage>> {
-    let messages: Vec<HistoryMessage> = decode_pages(payloads)?;
-    messages.iter().for_each(HistoryMessage::committed);
+    let mut messages = Vec::with_capacity(payloads.len());
+    for payload in payloads {
+        messages.push(HistoryMessage::restored_stored(payload).map_err(provider_error)?);
+    }
     Ok(messages)
 }
 
@@ -1904,7 +1961,7 @@ pub(super) fn prepend_compacted(
     conversation: &mut Conversation,
     persisted: Vec<EncodedPayload>,
 ) -> Result<()> {
-    let mut compacted: Vec<HistoryMessage> = decode_pages(persisted)?;
+    let mut compacted = decode_stored(persisted)?;
     compacted.append(&mut conversation.compacted);
     conversation.compacted = compacted;
     conversation.compacted_pages = None;
@@ -2206,7 +2263,7 @@ pub(super) async fn unpage(
     conversation: &mut Conversation,
     policy: &dyn ClaudeExecutionPolicy,
 ) -> Result<()> {
-    for messages in [&mut conversation.messages, &mut conversation.compacted] {
+    for messages in [conversation.messages.vec_mut(), &mut conversation.compacted] {
         let paged = messages
             .iter()
             .enumerate()
@@ -2295,7 +2352,7 @@ struct Detached {
 impl Detached {
     fn take(conversation: &mut Conversation) -> Self {
         Self {
-            messages: std::mem::take(&mut conversation.messages),
+            messages: std::mem::take(&mut conversation.messages).into_vec(),
             code_calls: std::mem::take(&mut conversation.code_calls),
             code_calls_omitted: conversation.code_calls_omitted_rounds,
             code_call_pages: conversation.code_call_pages.take(),

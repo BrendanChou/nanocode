@@ -42,6 +42,7 @@ pub mod sha512;
 mod stack;
 mod swap;
 pub mod teddy;
+mod tip;
 #[cfg(target_os = "macos")]
 pub mod trust_settings;
 #[cfg(unix)]
@@ -73,6 +74,7 @@ pub use pin::{Scope, Scoped};
 pub use random::fill_random;
 pub use stack::current_thread_stack_remaining_bytes;
 pub use swap::{AsRaw, Enclosed, Guard, Pointer, Swap, SwapOption, Swapped};
+pub use tip::TipVec;
 pub use waker::AtomicWaker;
 pub use zero::{zero, zero_vec};
 

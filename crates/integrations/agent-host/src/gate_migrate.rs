@@ -79,14 +79,16 @@ pub async fn migrate_sessions(
                 continue;
             }
         };
-        let cells = cells(old, &id).await?;
+        let mut cells = cells(old, &id).await?;
         if !cells.is_empty() {
             if !gates.keeps_cells() {
                 migrated.push((id, Migrated::Unsupported(family)));
                 continue;
             }
-            let body = cells.encode().map_err(Error::InvalidState)?;
-            gates.put_cells(&Session::new(&id), &body).await?;
+            cells
+                .put(&**gates, &Session::new(&id))
+                .await
+                .map_err(Error::InvalidState)?;
         }
         let prompted = old.seed_turns(&id).await?;
         let turn = match prompted.last() {

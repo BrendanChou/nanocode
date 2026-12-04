@@ -100,6 +100,8 @@ pub struct AntigravityFold {
     prompted: Option<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compacting: Option<Compaction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instruction_revision: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
@@ -111,6 +113,8 @@ pub(crate) struct Counters {
     pub(crate) prompt_tokens: u64,
     pub(crate) settings_sent: bool,
     pub(crate) usage: crate::driver::Usage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) instruction_revision: Option<u64>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -118,6 +122,8 @@ struct Steer {
     input: String,
     text: String,
     placed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revision: Option<u64>,
 }
 
 pub(crate) enum SteerReceipt<'a> {
@@ -265,6 +271,7 @@ pub(crate) struct Resumed {
     pub(crate) answered: Option<(String, u32)>,
     pub(crate) requests: Vec<String>,
     pub(crate) steers: Vec<(String, String)>,
+    pub(crate) instruction_revision: Option<u64>,
 }
 
 fn rejected(seq: u64, reason: impl Into<String>) -> FoldError {
@@ -337,6 +344,7 @@ impl DurableFold for AntigravityFold {
                 }
                 if self.open.as_ref() == Some(&turn) {
                     self.open = None;
+                    self.instruction_revision = None;
                     if let Some(counters) = self.counters.as_mut() {
                         counters.executions += 1;
                     }
@@ -348,7 +356,15 @@ impl DurableFold for AntigravityFold {
     }
 
     fn request(&self) -> Result<Vec<u8>, FoldError> {
-        serde_json::to_vec(&self.contents).map_err(|error| FoldError::Encode(error.to_string()))
+        let gemini = self
+            .settings
+            .as_ref()
+            .is_none_or(|(model, _)| crate::profile::Profile::for_model(model.as_str()).gemini);
+        let contents = match gemini {
+            true => crate::clearing::clear_borrowed(&self.contents, None),
+            false => std::borrow::Cow::Borrowed(self.contents.as_slice()),
+        };
+        serde_json::to_vec(&*contents).map_err(|error| FoldError::Encode(error.to_string()))
     }
 }
 
@@ -444,6 +460,7 @@ impl AntigravityFold {
                 .cloned()
                 .chain(requested(&self.contents))
                 .collect(),
+            instruction_revision: self.instruction_revision,
         }
     }
 
@@ -525,6 +542,7 @@ impl AntigravityFold {
                 .settings_sent
                 .unwrap_or(!checkpoint.contents.is_empty()),
             usage: crate::driver::Usage::default(),
+            instruction_revision: None,
         });
         self.contents = checkpoint.contents;
         self.requests = checkpoint.requests;
@@ -559,12 +577,21 @@ impl AntigravityFold {
                 let prompt: nanocode_agent_core::input::Prompt = decode(seq, "steer", input.value)?;
                 if !self.steers.contains_key(message_id) {
                     let text = crate::driver::prompt_text(&prompt.instruction);
+                    let revision = prompt.instruction_revision();
+                    let placed = requested(&self.contents).any(|held| held == text);
+                    if placed
+                        && let Some(revision) = revision
+                        && !crate::sim::mutated(crate::sim::Mutation::SteerRevisionIgnored)
+                    {
+                        self.instruction_revision = Some(revision);
+                    }
                     self.steers.insert(
                         message_id.clone(),
                         Steer {
                             input: input.value.get().to_owned(),
-                            placed: requested(&self.contents).any(|held| held == text),
+                            placed,
                             text,
+                            revision,
                         },
                     );
                 }
@@ -583,6 +610,7 @@ impl AntigravityFold {
                 let prompt: nanocode_agent_core::input::Prompt =
                     decode(seq, "prompt", input.value)?;
                 let text = crate::driver::prompt_text(&prompt.instruction);
+                self.instruction_revision = prompt.instruction_revision();
                 self.prompted = Some((input.turn.clone(), text));
                 if crate::sim::mutated(crate::sim::Mutation::FactsPromptOpens) {
                     self.open = Some(input.turn.clone());
@@ -642,6 +670,11 @@ impl AntigravityFold {
         for steer in self.steers.values_mut() {
             if !steer.placed && held.contains(&steer.text) {
                 steer.placed = true;
+                if let Some(revision) = steer.revision
+                    && !crate::sim::mutated(crate::sim::Mutation::SteerRevisionIgnored)
+                {
+                    self.instruction_revision = Some(revision);
+                }
             }
         }
     }
@@ -727,6 +760,10 @@ impl AntigravityFold {
         self.open = Some(out.turn.clone());
         if reply.counters.is_some() {
             self.counters = reply.counters;
+            if let Some(revision) = reply.counters.and_then(|counters| counters.instruction_revision)
+            {
+                self.instruction_revision = Some(revision);
+            }
         }
         self.settled.clear();
         if !calls.is_empty() {

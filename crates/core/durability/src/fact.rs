@@ -129,6 +129,8 @@ pub enum TurnStatus {
         last: u64,
         outcome: Outcome,
         result: Box<RawValue>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_usd: Option<f64>,
     },
 }
 
@@ -148,6 +150,10 @@ pub struct Input<V> {
     pub hand: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -166,6 +172,20 @@ pub struct ModelOut<V> {
     pub response: V,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<ContentRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_to_first_event_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_to_first_output_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replayed: bool,
+}
+
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -187,6 +207,14 @@ pub struct Intent<V> {
 pub struct EffectResult<V> {
     pub call_id: String,
     pub output: V,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_result: Option<Box<RawValue>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -198,6 +226,32 @@ pub enum Decision<D> {
     Host { key: String, value: Box<RawValue> },
     Backend(D),
 }
+
+/// A marker fact a writer may emit only once a released build reads it.
+pub struct MarkerFormat {
+    pub family: &'static str,
+    pub version: u8,
+    /// The first released build that reads it, or None while unreleased.
+    pub release: Option<&'static str>,
+    /// Whether writers emit it by default.
+    pub written: bool,
+}
+
+/// The gated marker facts, in the order docs/FORMATS.md and formats.txt list them.
+pub const MARKER_FORMATS: [MarkerFormat; 2] = [
+    MarkerFormat {
+        family: "context_notice",
+        version: 1,
+        release: None,
+        written: false,
+    },
+    MarkerFormat {
+        family: "run_config",
+        version: 1,
+        release: None,
+        written: false,
+    },
+];
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -225,6 +279,26 @@ pub enum Marker {
     Hold {
         key: String,
         held: bool,
+    },
+    ContextNotice {
+        turn: String,
+        role: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_model_call_index: Option<u64>,
+    },
+    RunConfig {
+        turn: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orchestration: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transport: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        websocket_url: Option<String>,
     },
     Blob {
         digest: Digest,
@@ -269,6 +343,8 @@ impl<V, D> Fact<V, D> {
                 metadata: value(&input.metadata)?,
                 hand: input.hand.clone(),
                 first: input.first,
+                session_id: input.session_id.clone(),
+                item_id: input.item_id.clone(),
             }),
             Self::ModelOut(out) => Fact::ModelOut(ModelOut {
                 turn: out.turn.clone(),
@@ -278,6 +354,11 @@ impl<V, D> Fact<V, D> {
                 } else {
                     out.content.clone()
                 },
+                duration_ns: out.duration_ns,
+                attempt: out.attempt.clone(),
+                time_to_first_event_ns: out.time_to_first_event_ns,
+                time_to_first_output_ns: out.time_to_first_output_ns,
+                replayed: out.replayed,
             }),
             Self::Intent(intent) => Fact::Intent(Intent {
                 turn: intent.turn.clone(),
@@ -294,6 +375,10 @@ impl<V, D> Fact<V, D> {
             Self::EffectResult(result) => Fact::EffectResult(EffectResult {
                 call_id: result.call_id.clone(),
                 output: value(&result.output)?,
+                duration_ns: result.duration_ns,
+                status: result.status.clone(),
+                tool: result.tool.clone(),
+                structured_result: result.structured_result.clone(),
             }),
             Self::Decision(chosen) => Fact::Decision(match chosen {
                 Decision::Time { unix_millis } => Decision::Time {
@@ -401,6 +486,11 @@ pub trait DurableFold: Default + Serialize + DeserializeOwned {
             seq,
             reason: format!("a {} fold keeps no packed state", Self::FAMILY),
         })
+    }
+
+    fn unpack_from(seq: u64, packed: &mut dyn PackRead) -> Result<Self, FoldError> {
+        let bytes = packed.read_vec(packed.remaining())?;
+        Self::unpack(seq, &bytes)
     }
 }
 
@@ -539,6 +629,198 @@ pub fn referenced<'a>(facts: impl IntoIterator<Item = &'a StoredFact>) -> Vec<Di
         .collect()
 }
 
+pub trait PackSource: Send + Sync {
+    fn packed_len(&self) -> u64;
+
+    fn pack_into(
+        &self,
+        write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,
+    ) -> Result<(), FoldError>;
+
+    fn reader(&self) -> Result<Box<dyn PackRead + '_>, FoldError> {
+        let mut bytes = Vec::with_capacity(usize::try_from(self.packed_len()).unwrap_or(0));
+        self.pack_into(&mut |chunk| {
+            bytes.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        Ok(Box::new(OwnedRead { bytes, at: 0 }))
+    }
+
+    fn split(&self) -> Result<Option<Split>, FoldError> {
+        Ok(None)
+    }
+}
+
+pub trait SectionSource: Send + Sync {
+    fn section_len(&self) -> u64;
+
+    fn write_section(
+        &self,
+        write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,
+    ) -> Result<(), FoldError>;
+}
+
+impl SectionSource for Vec<u8> {
+    fn section_len(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn write_section(
+        &self,
+        write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,
+    ) -> Result<(), FoldError> {
+        write(self)
+    }
+}
+
+impl SectionSource for std::sync::Arc<[u8]> {
+    fn section_len(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn write_section(
+        &self,
+        write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,
+    ) -> Result<(), FoldError> {
+        write(self)
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Split {
+    pub head: Vec<u8>,
+    pub sections: Vec<(u8, std::sync::Arc<dyn SectionSource>)>,
+}
+
+pub trait PackRead {
+    fn remaining(&self) -> u64;
+
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), FoldError>;
+
+    fn section(&self, _kind: u8) -> Option<std::sync::Arc<[u8]>> {
+        None
+    }
+
+    fn read_vec(&mut self, len: u64) -> Result<Vec<u8>, FoldError> {
+        if len > self.remaining() {
+            return Err(FoldError::Encode(format!(
+                "a packed read of {len} bytes passes the {} left",
+                self.remaining()
+            )));
+        }
+        let mut out = vec![0; usize::try_from(len).unwrap_or(usize::MAX)];
+        self.read_exact(&mut out)?;
+        Ok(out)
+    }
+}
+
+impl PackRead for &[u8] {
+    fn remaining(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), FoldError> {
+        let Some((now, rest)) = self.split_at_checked(out.len()) else {
+            return Err(FoldError::Encode(format!(
+                "a packed read of {} bytes passes the {} left",
+                out.len(),
+                self.len()
+            )));
+        };
+        out.copy_from_slice(now);
+        *self = rest;
+        Ok(())
+    }
+}
+
+struct OwnedRead {
+    bytes: Vec<u8>,
+    at: usize,
+}
+
+impl PackRead for OwnedRead {
+    fn remaining(&self) -> u64 {
+        (self.bytes.len() - self.at) as u64
+    }
+
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), FoldError> {
+        let mut rest = &self.bytes[self.at..];
+        rest.read_exact(out)?;
+        self.at += out.len();
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub enum Packed {
+    Bytes(Vec<u8>),
+    Deferred(std::sync::Arc<dyn PackSource>),
+}
+
+impl Packed {
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        match self {
+            Self::Bytes(bytes) => bytes.len() as u64,
+            Self::Deferred(source) => source.packed_len(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn write_into(
+        &self,
+        write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,
+    ) -> Result<(), FoldError> {
+        match self {
+            Self::Bytes(bytes) => write(bytes),
+            Self::Deferred(source) => {
+                let mut written = 0_u64;
+                source.pack_into(&mut |bytes| {
+                    written += bytes.len() as u64;
+                    write(bytes)
+                })?;
+                if written != source.packed_len() {
+                    return Err(FoldError::Encode(format!(
+                        "a deferred pack wrote {written} bytes of the {} it measured",
+                        source.packed_len()
+                    )));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn into_bytes(self) -> Result<Vec<u8>, FoldError> {
+        match self {
+            Self::Bytes(bytes) => Ok(bytes),
+            Self::Deferred(_) => {
+                let mut bytes = Vec::with_capacity(usize::try_from(self.len()).unwrap_or(0));
+                self.write_into(&mut |chunk| {
+                    bytes.extend_from_slice(chunk);
+                    Ok(())
+                })?;
+                Ok(bytes)
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for Packed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bytes(bytes) => formatter.debug_tuple("Bytes").field(&bytes.len()).finish(),
+            Self::Deferred(source) => formatter
+                .debug_tuple("Deferred")
+                .field(&source.packed_len())
+                .finish(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Snapshot {
     pub family: String,
@@ -548,7 +830,7 @@ pub struct Snapshot {
     pub values: Values,
     pub state: Box<RawValue>,
     #[serde(skip)]
-    pub packed: Option<Vec<u8>>,
+    pub packed: Option<Packed>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -609,6 +891,10 @@ impl<F: DurableFold> Folded<F> {
     #[must_use]
     pub const fn state(&self) -> &F {
         &self.state
+    }
+
+    pub const fn state_mut(&mut self) -> &mut F {
+        &mut self.state
     }
 
     #[must_use]
@@ -691,8 +977,23 @@ impl<F: DurableFold> Folded<F> {
             let stale = Some(snapshot.format);
             return Ok((Self::default(), Start::Replayed { stale }));
         }
-        let state = match &snapshot.packed {
-            Some(packed) => F::unpack(snapshot.seq, packed)?,
+        let state = match snapshot.packed {
+            Some(Packed::Bytes(packed)) => F::unpack(snapshot.seq, &packed)?,
+            Some(Packed::Deferred(source)) => {
+                let mut reader = source.reader()?;
+                let state = F::unpack_from(snapshot.seq, &mut *reader)?;
+                if reader.remaining() != 0 {
+                    return Err(FoldError::Decode {
+                        seq: snapshot.seq,
+                        reason: format!(
+                            "a packed {} fold leaves {} bytes unread",
+                            F::FAMILY,
+                            reader.remaining()
+                        ),
+                    });
+                }
+                state
+            }
             None => {
                 serde_json::from_str(snapshot.state.get()).map_err(|error| FoldError::Decode {
                     seq: snapshot.seq,
@@ -871,8 +1172,21 @@ impl<F: DurableFold> Folded<F> {
             applied: self.applied,
             values: self.values.clone(),
             state: RawValue::NULL.to_owned(),
-            packed: Some(packed),
+            packed: Some(Packed::Bytes(packed)),
         })
+    }
+
+    #[must_use]
+    pub fn packed_by(&self, source: std::sync::Arc<dyn PackSource>) -> Snapshot {
+        Snapshot {
+            family: F::FAMILY.to_owned(),
+            format: F::FORMAT,
+            seq: self.seq,
+            applied: self.applied,
+            values: self.values.clone(),
+            state: RawValue::NULL.to_owned(),
+            packed: Some(Packed::Deferred(source)),
+        }
     }
 
     pub fn diverges<'b>(

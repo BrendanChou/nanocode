@@ -61,7 +61,9 @@ mod lease;
 mod live;
 mod log;
 mod log_query;
+mod pageparity;
 mod loggates;
+mod logwindows;
 mod longthread;
 mod machines;
 mod maxtokens;
@@ -88,6 +90,7 @@ mod scope;
 mod scripted;
 mod secrets;
 mod server;
+mod shard_pack;
 #[cfg(unix)]
 mod shellstop;
 mod simulate;
@@ -104,9 +107,9 @@ mod streams;
 mod sync;
 mod tasks;
 mod threadcompat;
+mod threadexport;
 mod threadgrowth;
 mod threadholds;
-mod threadimport;
 mod threadjournals;
 mod threadlegacy;
 mod threadopens;
@@ -183,6 +186,7 @@ use crate::{
     lease::{LeaseMutation, LeaseStats},
     live::{LiveMutation, LiveStats},
     log_query::{LogQueryMutation, LogQueryStats},
+    pageparity::{PageParityMutation, PageParityStats},
     longthread::{LongThreadMutation, LongThreadStats},
     mcp_events::{McpEventsSimMutation, McpEventsStats},
     memory::{MemoryMutation, MemoryStats},
@@ -199,6 +203,7 @@ use crate::{
     scale::{ScaleConfig, ScaleLoad, ScaleMutation, ScaleStats},
     scope::{ScopeMutation, ScopeStats},
     secrets::{SecretsMutation, SecretsStats},
+    shard_pack::{ShardPackMutation, ShardPackStats},
     simulate::{Options, run_seed},
     slog::{SlogMutation, SlogStats},
     spawnburst::{SpawnBurstArgs, SpawnBurstStats},
@@ -240,6 +245,7 @@ enum Scenario {
     CellCalls,
     Live,
     LogQuery,
+    PageParity,
     LongThread,
     Retention,
     RequestClose,
@@ -296,6 +302,7 @@ enum Scenario {
     Formats,
     Memory,
     McpEvents,
+    ShardPack,
 }
 
 struct Args {
@@ -323,10 +330,10 @@ struct Args {
     cell_calls: CellCallsMutation,
     live: LiveMutation,
     log_query: LogQueryMutation,
+    page_parity: PageParityMutation,
     long_thread: LongThreadMutation,
     retention: RetentionMutation,
     request_close: RequestCloseMutation,
-    request_close_gatelog: bool,
     steer_carry_gatelog: bool,
 
     host_interrupt: HostInterruptMutation,
@@ -381,6 +388,7 @@ struct Args {
     admission: AdmissionMutation,
     formats: FormatsMutation,
     memory: MemoryMutation,
+    shard_pack: ShardPackMutation,
     #[cfg(unix)]
     alloc: alloc::AllocMutation,
     #[cfg(unix)]
@@ -455,6 +463,7 @@ fn usage() -> ExitCode {
        admission: [--mutation {}]
        formats: [--mutation {}]
        memory: [--mutation {}]
+       shard_pack: [--mutation {}]
        --formats-corpus: write the format corpus and formats.txt",
         Mutation::names(),
         TurnMutation::names(),
@@ -517,7 +526,8 @@ fn usage() -> ExitCode {
         FlipsMutation::names(),
         AdmissionMutation::names(),
         FormatsMutation::names(),
-        MemoryMutation::names()
+        MemoryMutation::names(),
+        ShardPackMutation::names()
     );
     ExitCode::from(2)
 }
@@ -575,10 +585,10 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut cell_calls = CellCallsMutation::None;
     let mut live = LiveMutation::None;
     let mut log_query = LogQueryMutation::None;
+    let mut page_parity = PageParityMutation::None;
     let mut long_thread = LongThreadMutation::None;
     let mut retention = RetentionMutation::None;
     let mut request_close = RequestCloseMutation::None;
-    let mut request_close_gatelog = false;
     let mut steer_carry_gatelog = false;
 
     let mut host_interrupt = HostInterruptMutation::None;
@@ -633,6 +643,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut admission = AdmissionMutation::NONE;
     let mut formats = FormatsMutation::None;
     let mut memory = MemoryMutation::None;
+    let mut shard_pack = ShardPackMutation::None;
     #[cfg(unix)]
     let mut capture = capture::CaptureMutation::None;
     #[cfg(target_os = "linux")]
@@ -641,10 +652,18 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut alloc = alloc::AllocMutation::None;
     #[cfg(unix)]
     let mut egress = egress::EgressMutation::None;
+    nanocode_gatelog::sim::verify_sections(true);
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
         match flag.as_str() {
             "--twice" => twice = true,
+            "--snapshot-write" => {
+                nanocode_gatelog::sim::write_snapshots_at(rest.next()?.parse().ok()?);
+            }
+            "--snapshot-unread" => {
+                nanocode_gatelog::sim::read_snapshots_without(rest.next()?.parse().ok()?);
+            }
+            "--sections" => nanocode::claude::sim::release_sections(true),
             "--seed-lines" => seed_lines = true,
             "--jobs" => jobs = rest.next()?.parse().ok().filter(|&jobs| jobs > 0)?,
             "--trace-dir" => live::trace_to(rest.next()?),
@@ -681,9 +700,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
             "--child-cancel-unsent-once" => whole.child_cancel_unsent_once = true,
             "--policy" => {
                 let name = rest.next()?;
-                if scenario == Scenario::RequestClose && name == "gatelog" {
-                    request_close_gatelog = true;
-                } else if scenario == Scenario::HostInterrupt && name == "gatelog" {
+                if scenario == Scenario::HostInterrupt && name == "gatelog" {
                     host_interrupt_gatelog = true;
                 } else {
                     turns.policy = PolicyKind::parse(name)?;
@@ -728,6 +745,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "cell_calls" => Scenario::CellCalls,
                     "live" => Scenario::Live,
                     "log_query" => Scenario::LogQuery,
+                    "page_parity" => Scenario::PageParity,
                     "long_thread" => Scenario::LongThread,
                     "retention" => Scenario::Retention,
                     "request_close" => Scenario::RequestClose,
@@ -774,6 +792,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "admission" => Scenario::Admission,
                     "formats" => Scenario::Formats,
                     "memory" => Scenario::Memory,
+                    "shard_pack" => Scenario::ShardPack,
                     "slog" => Scenario::Slog,
                     "append" => Scenario::Append,
                     "spawn_burst" => Scenario::SpawnBurst,
@@ -847,6 +866,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         }
         (Scenario::Cost, Some(name)) => cost = CostMutation::parse(name)?,
         (Scenario::LogQuery, Some(name)) => log_query = LogQueryMutation::parse(name)?,
+        (Scenario::PageParity, Some(name)) => page_parity = PageParityMutation::parse(name)?,
         (Scenario::Plog, Some(name)) => plog = PlogMutation::parse(name)?,
         (Scenario::Secrets, Some(name)) => secrets = SecretsMutation::parse(name)?,
         (Scenario::Wakes, Some(name)) => wakes = WakesMutation::parse(name)?,
@@ -897,6 +917,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         (Scenario::Admission, Some(name)) => admission = AdmissionMutation::parse(name)?,
         (Scenario::Formats, Some(name)) => formats = FormatsMutation::parse(name)?,
         (Scenario::Memory, Some(name)) => memory = MemoryMutation::parse(name)?,
+        (Scenario::ShardPack, Some(name)) => shard_pack = ShardPackMutation::parse(name)?,
         (Scenario::Slog, Some(name)) => slog = SlogMutation::parse(name)?,
         (Scenario::Append, Some(name)) => append = AppendMutation::parse(name)?,
         (Scenario::SpawnBurst, Some(name)) => spawn_burst.mutation = spawnburst::parse(name)?,
@@ -949,10 +970,10 @@ fn parse_args(args: &[String]) -> Option<Args> {
         cell_calls,
         live,
         log_query,
+        page_parity,
         long_thread,
         retention,
         request_close,
-        request_close_gatelog,
         steer_carry_gatelog,
         host_interrupt,
         host_interrupt_gatelog,
@@ -1006,6 +1027,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         admission,
         formats,
         memory,
+        shard_pack,
         #[cfg(unix)]
         alloc,
         #[cfg(unix)]
@@ -1108,6 +1130,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     if args.scenario == Scenario::LogQuery {
         return log_query::replay(seed, args.log_query);
     }
+    if args.scenario == Scenario::PageParity {
+        return pageparity::replay(seed, args.page_parity);
+    }
     if args.scenario == Scenario::Plog {
         return plog::replay(seed, args.plog);
     }
@@ -1203,6 +1228,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::Memory {
         return memory::replay(seed, args.memory);
+    }
+    if args.scenario == Scenario::ShardPack {
+        return shard_pack::replay(seed, args.shard_pack);
     }
     if args.scenario == Scenario::Slog {
         return slog::replay(seed, args.slog);
@@ -1581,6 +1609,7 @@ fn mutations() -> ExitCode {
     add("controlplane", ControlplaneMutation::names());
     add("cost", CostMutation::names());
     add("log_query", log_query::names());
+    add("page_parity", PageParityMutation::names());
     add("plog", plog::names());
     add("secrets", secrets::names());
     add("wakes", wakes::names());
@@ -1627,6 +1656,7 @@ fn mutations() -> ExitCode {
     add("admission", AdmissionMutation::names());
     add("formats", FormatsMutation::names());
     add("memory", MemoryMutation::names());
+    add("shard_pack", ShardPackMutation::names());
     #[cfg(unix)]
     {
         add("alloc", alloc::AllocMutation::names());
@@ -1687,6 +1717,7 @@ struct Totals {
     controlplane_totals: ControlplaneStats,
     cost_totals: CostStats,
     log_query_totals: LogQueryStats,
+    page_parity_totals: PageParityStats,
     plog_totals: PlogStats,
     secrets_totals: SecretsStats,
     wakes_totals: WakesStats,
@@ -1728,6 +1759,7 @@ struct Totals {
     admission_totals: AdmissionStats,
     formats_totals: FormatsStats,
     memory_totals: MemoryStats,
+    shard_pack_totals: ShardPackStats,
     #[cfg(unix)]
     capture_totals: capture::CaptureStats,
     #[cfg(target_os = "linux")]
@@ -1765,6 +1797,7 @@ impl Totals {
         self.controlplane_totals.add(&other.controlplane_totals);
         self.cost_totals.add(&other.cost_totals);
         self.log_query_totals.add(&other.log_query_totals);
+        self.page_parity_totals.add(&other.page_parity_totals);
         self.plog_totals.add(&other.plog_totals);
         self.secrets_totals.add(&other.secrets_totals);
         self.wakes_totals.add(&other.wakes_totals);
@@ -1808,6 +1841,7 @@ impl Totals {
         self.admission_totals.add(&other.admission_totals);
         self.formats_totals.add(&other.formats_totals);
         self.memory_totals.add(&other.memory_totals);
+        self.shard_pack_totals.add(&other.shard_pack_totals);
         #[cfg(unix)]
         self.capture_totals.add(&other.capture_totals);
         #[cfg(target_os = "linux")]
@@ -1898,7 +1932,6 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.request_close_totals,
-            args.request_close_gatelog,
         ),
         Scenario::HostInterrupt => hostinterrupt::judge(
             seed,
@@ -1984,6 +2017,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.log_query_totals,
+        ),
+        Scenario::PageParity => pageparity::judge(
+            seed,
+            args.page_parity,
+            args.twice,
+            args.options.verbose,
+            &mut totals.page_parity_totals,
         ),
         Scenario::Plog => plog::judge(
             seed,
@@ -2253,6 +2293,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.options.verbose,
             &mut totals.memory_totals,
         ),
+        Scenario::ShardPack => shard_pack::judge(
+            seed,
+            args.shard_pack,
+            args.twice,
+            args.options.verbose,
+            &mut totals.shard_pack_totals,
+        ),
         Scenario::Slog => slog::judge(
             seed,
             args.slog,
@@ -2417,6 +2464,10 @@ fn main() -> ExitCode {
     if args == ["--mutations"] {
         return mutations();
     }
+    if !args.iter().any(|arg| arg == "formats" || arg == "--formats-corpus") {
+        nanocode_gatelog::sim::release_snapshot_turns(true);
+        nanocode_gates::sim::verify_turn_index(true);
+    }
     if args.first().map(String::as_str) == Some("--repo-cache-disk") {
         return repocache::disk(&args[1..]);
     }
@@ -2442,6 +2493,9 @@ fn main() -> ExitCode {
     }
     if args.first().map(String::as_str) == Some("--memory") {
         return memory::main(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("--shard-pack-bench") {
+        return shard_pack::bench();
     }
     if args.first().map(String::as_str) == Some("--warm") {
         return threadwarm::main(&args[1..]);
@@ -2481,6 +2535,7 @@ fn main() -> ExitCode {
             && args.controlplane != ControlplaneMutation::None)
         || (args.scenario == Scenario::Cost && args.cost != CostMutation::None)
         || (args.scenario == Scenario::LogQuery && args.log_query != LogQueryMutation::None)
+        || (args.scenario == Scenario::PageParity && args.page_parity != PageParityMutation::None)
         || (args.scenario == Scenario::Plog && args.plog != PlogMutation::None)
         || (args.scenario == Scenario::Secrets && args.secrets != SecretsMutation::None)
         || (args.scenario == Scenario::Wakes && args.wakes != WakesMutation::None)
@@ -2533,6 +2588,7 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::Admission && args.admission != AdmissionMutation::NONE)
         || (args.scenario == Scenario::Formats && args.formats != FormatsMutation::None)
         || (args.scenario == Scenario::Memory && args.memory != MemoryMutation::None)
+        || (args.scenario == Scenario::ShardPack && args.shard_pack != ShardPackMutation::None)
         || (args.scenario == Scenario::Slog && args.slog != SlogMutation::None)
         || (args.scenario == Scenario::Append && args.append != AppendMutation::None)
         || (args.scenario == Scenario::SpawnBurst && spawnburst::mutated(args.spawn_burst))
@@ -2542,6 +2598,7 @@ fn main() -> ExitCode {
     let mut caught = Caught::new();
     let jobs = if mutation != Mutation::None
         || experiment
+        || (args.scenario == Scenario::WriteSet && args.write_set.single_seed())
         || matches!(
             args.scenario,
             Scenario::Executor
@@ -2558,6 +2615,7 @@ fn main() -> ExitCode {
         // to one seed at a time. Controlplane prints a SCORE line with wall-clock rates from
         // inside each seed, so it keeps one too. Python's collector is process-wide and a
         // collection skips while another holds it, so gc_unwind and interp_drop keep one too.
+        // write_set's native subject counts SQLite's synced writes, a process-wide counter.
         1
     } else {
         args.jobs
@@ -2609,6 +2667,7 @@ fn main() -> ExitCode {
         controlplane_totals,
         cost_totals,
         log_query_totals,
+        page_parity_totals,
         plog_totals,
         secrets_totals,
         wakes_totals,
@@ -2650,6 +2709,7 @@ fn main() -> ExitCode {
         admission_totals,
         formats_totals,
         memory_totals,
+        shard_pack_totals,
         #[cfg(unix)]
         capture_totals,
         #[cfg(target_os = "linux")]
@@ -2889,6 +2949,16 @@ fn main() -> ExitCode {
             args.twice,
             args.log_query,
             &log_query_totals,
+        );
+    }
+    if args.scenario == Scenario::PageParity {
+        return pageparity::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.page_parity,
+            &page_parity_totals,
         );
     }
     if args.scenario == Scenario::HandRouter {
@@ -3239,6 +3309,16 @@ fn main() -> ExitCode {
             args.twice,
             args.memory,
             &memory_totals,
+        );
+    }
+    if args.scenario == Scenario::ShardPack {
+        return shard_pack::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.shard_pack,
+            &shard_pack_totals,
         );
     }
     if args.scenario == Scenario::Executor {

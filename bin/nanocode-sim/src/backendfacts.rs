@@ -34,6 +34,7 @@ mod retry;
 mod session;
 mod standing;
 mod stream;
+mod turnindex;
 
 const SCOPE: &str = "backend-facts";
 const LEGACY_STATE: &str = "session";
@@ -97,10 +98,23 @@ pub enum BackendFactsMutation {
     SnapshotRecordStale,
     HistoryMirrorStale,
     SnapshotIndexStale,
+    HistoryMirrorShared,
+    WaypointSkipped,
+    PendingTemplateUnread,
+    WireSeedUnverified,
+    FoldIndexedMidTurn,
+    TurnStartPast,
+    TurnIndexStale,
+    SnapshotFrameUnchecked,
+    SnapshotSlotsUnchecked,
+    SnapshotIndexUnchecked,
+    SnapshotColdUnchecked,
+    SnapshotColumnsUnchecked,
+    SnapshotPlainUnchecked,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 53] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -141,6 +155,19 @@ impl BackendFactsMutation {
         Self::SnapshotRecordStale,
         Self::HistoryMirrorStale,
         Self::SnapshotIndexStale,
+        Self::HistoryMirrorShared,
+        Self::WaypointSkipped,
+        Self::PendingTemplateUnread,
+        Self::WireSeedUnverified,
+        Self::FoldIndexedMidTurn,
+        Self::TurnStartPast,
+        Self::TurnIndexStale,
+        Self::SnapshotFrameUnchecked,
+        Self::SnapshotSlotsUnchecked,
+        Self::SnapshotIndexUnchecked,
+        Self::SnapshotColdUnchecked,
+        Self::SnapshotColumnsUnchecked,
+        Self::SnapshotPlainUnchecked,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -186,6 +213,19 @@ impl BackendFactsMutation {
             Self::SnapshotRecordStale => "snapshot_record_stale",
             Self::HistoryMirrorStale => "history_mirror_stale",
             Self::SnapshotIndexStale => "snapshot_index_stale",
+            Self::HistoryMirrorShared => "history_mirror_shared",
+            Self::WireSeedUnverified => "wire_seed_unverified",
+            Self::FoldIndexedMidTurn => "fold_indexed_mid_turn",
+            Self::WaypointSkipped => "waypoint_skipped",
+            Self::PendingTemplateUnread => "pending_template_unread",
+            Self::TurnStartPast => "turn_start_past",
+            Self::TurnIndexStale => "turn_index_stale",
+            Self::SnapshotFrameUnchecked => "snapshot_frame_unchecked",
+            Self::SnapshotSlotsUnchecked => "snapshot_slots_unchecked",
+            Self::SnapshotIndexUnchecked => "snapshot_index_unchecked",
+            Self::SnapshotColdUnchecked => "snapshot_cold_unchecked",
+            Self::SnapshotColumnsUnchecked => "snapshot_columns_unchecked",
+            Self::SnapshotPlainUnchecked => "snapshot_plain_unchecked",
         }
     }
 
@@ -461,6 +501,8 @@ impl Family for AntigravityFold {
             metadata: raw(&Value::Null)?,
             hand: None,
             first: None,
+            session_id: None,
+            item_id: None,
         }))
     }
 }
@@ -792,6 +834,10 @@ impl<F: Family> World<F> {
         let result = Fact::EffectResult(EffectResult {
             call_id: call.id,
             output: raw(&wire)?,
+            duration_ns: None,
+            status: None,
+            structured_result: None,
+            tool: None,
         });
         Ok(self.commit(result, Point::Progress)?.is_some())
     }
@@ -895,6 +941,8 @@ impl<F: Family> World<F> {
             metadata: raw(&json!({}))?,
             hand: None,
             first: None,
+            session_id: None,
+            item_id: None,
         });
         if self.commit(fact, Point::Admission)?.is_none() {
             return Ok(());
@@ -941,6 +989,11 @@ impl<F: Family> World<F> {
                 turn: turn.clone(),
                 response,
                 content: None,
+                duration_ns: None,
+                attempt: None,
+                replayed: false,
+                time_to_first_event_ns: None,
+                time_to_first_output_ns: None,
             }),
             Point::Progress,
         )?
@@ -1141,12 +1194,41 @@ fn owned_mutation(mutation: BackendFactsMutation) {
             nanocode::claude::sim::Mutation::SnapshotIndexStale,
             nanocode_backend_codex::sim::Mutation::None,
         ),
+        BackendFactsMutation::HistoryMirrorShared => (
+            nanocode::claude::sim::Mutation::HistoryMirrorShared,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::WireSeedUnverified => (
+            nanocode::claude::sim::Mutation::WireSeedUnverified,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::SnapshotFrameUnchecked => (
+            nanocode::claude::sim::Mutation::SnapshotFrameUnchecked,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::SnapshotSlotsUnchecked => (
+            nanocode::claude::sim::Mutation::SnapshotSlotsUnchecked,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::SnapshotIndexUnchecked => (
+            nanocode::claude::sim::Mutation::SnapshotIndexUnchecked,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::SnapshotColumnsUnchecked => (
+            nanocode::claude::sim::Mutation::SnapshotColumnsUnchecked,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::FoldIndexedMidTurn => (
+            nanocode::claude::sim::Mutation::FoldIndexedMidTurn,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
         _ => (
             nanocode::claude::sim::Mutation::None,
             nanocode_backend_codex::sim::Mutation::None,
         ),
     };
     nanocode::claude::sim::mutate(claude);
+    nanocode::claude::sim::verify_request_bodies(true);
     nanocode_backend_codex::sim::mutate(codex);
     nanocode_backend_antigravity::sim::mutate(match mutation {
         BackendFactsMutation::AntigravityAbandonedCommitPoisons => {
@@ -1161,6 +1243,12 @@ fn owned_mutation(mutation: BackendFactsMutation) {
         BackendFactsMutation::CompactionCloseDropped => {
             nanocode_gatelog::sim::Mutation::CompactionCloseDropped
         }
+        BackendFactsMutation::SnapshotColdUnchecked => {
+            nanocode_gatelog::sim::Mutation::SnapshotColdUnchecked
+        }
+        BackendFactsMutation::SnapshotPlainUnchecked => {
+            nanocode_gatelog::sim::Mutation::SnapshotPlainUnchecked
+        }
         _ => nanocode_gatelog::sim::Mutation::None,
     });
     nanocode_gates::sim::mutate(match mutation {
@@ -1172,6 +1260,12 @@ fn owned_mutation(mutation: BackendFactsMutation) {
         }
         BackendFactsMutation::SnapshotUnchecked => nanocode_gates::sim::Mutation::SnapshotUnchecked,
         BackendFactsMutation::SnapshotUnpriced => nanocode_gates::sim::Mutation::SnapshotUnpriced,
+        BackendFactsMutation::WaypointSkipped => nanocode_gates::sim::Mutation::WaypointSkipped,
+        BackendFactsMutation::TurnStartPast => nanocode_gates::sim::Mutation::TurnStartPast,
+        BackendFactsMutation::TurnIndexStale => nanocode_gates::sim::Mutation::TurnIndexStale,
+        BackendFactsMutation::PendingTemplateUnread => {
+            nanocode_gates::sim::Mutation::PendingTemplateUnread
+        }
         _ => nanocode_gates::sim::Mutation::None,
     });
 }
@@ -1198,6 +1292,7 @@ fn run_seed(seed: u64, mutation: BackendFactsMutation) -> Result<u64, String> {
         let retried = retry::run(seed)?;
         let standing = standing::run(seed)?;
         let resent = resend::run(seed)?;
+        let indexed = turnindex::run(seed)?;
         Ok([
             antigravity.to_le_bytes(),
             owned.to_le_bytes(),
@@ -1210,6 +1305,7 @@ fn run_seed(seed: u64, mutation: BackendFactsMutation) -> Result<u64, String> {
             retried.to_le_bytes(),
             standing.to_le_bytes(),
             resent.to_le_bytes(),
+            indexed.to_le_bytes(),
         ]
         .iter()
         .fold(digest, |digest, bytes| fnv(digest, bytes)))

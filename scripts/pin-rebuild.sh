@@ -16,7 +16,8 @@ build-<short> release with nanocode-ts's own scripts/release.mjs. The last line 
   --python-too   also pin python-revision.json (default keeps nanocode-ts master's python pin)
 
 Environment: PIN_DIR (clones, default ~/.cache/nanocode-pin), PIN_LOG (log file),
-PIN_LLVM (LLVM bin dir with clang 22, default /usr/lib/llvm-22/bin).
+PIN_LLVM (LLVM bin dir with clang 22, default /usr/lib/llvm-22/bin), SHIPPY_REMOTE_BUILD
+(default 0: build locally).
 Stock defaults only: nothing here sets an eval or product flag, and nothing deploys.
 EOF
   exit 2
@@ -40,6 +41,7 @@ mkdir -p "$W"
 LOG=${PIN_LOG:-$W/pin-rebuild-$(date -u +%Y%m%dT%H%M%SZ).log}
 LLVM=${PIN_LLVM:-/usr/lib/llvm-22/bin}
 export NANOCODE_CC=$LLVM/clang PATH=$LLVM:$PATH
+export SHIPPY_REMOTE_BUILD=${SHIPPY_REMOTE_BUILD:-0}
 
 say() { echo "[pin $(date -u +%H:%M:%S)] $*" | tee -a "$LOG" >&2; }
 step() { say "$*"; "$@" >>"$LOG" 2>&1 || { say "FAILED: $* (see $LOG)"; tail -40 "$LOG" >&2; exit 1; }; }
@@ -47,6 +49,9 @@ step() { say "$*"; "$@" >>"$LOG" 2>&1 || { say "FAILED: $* (see $LOG)"; tail -40
 [ -x "$NANOCODE_CC" ] || { say "missing $NANOCODE_CC: python-capi needs clang 22 (apt.llvm.org clang-22 lld-22 llvm-22)"; exit 1; }
 [ -d "$NC/.git" ] || step git clone -q https://github.com/nanocodexyz/nanocode.git "$NC"
 [ -d "$TS/.git" ] || step git clone -q https://github.com/nanocodexyz/nanocode-ts.git "$TS"
+# nanocode-ts's build and prepare scripts read the core checkout at ../nanocodex.
+[ -e "$W/nanocodex" ] || ln -s nanocode "$W/nanocodex"
+[ "$(cd "$W/nanocodex" && pwd -P)" = "$(cd "$NC" && pwd -P)" ] || { say "$W/nanocodex is not $NC; remove it or point it at $NC"; exit 1; }
 
 step git -C "$NC" fetch -q origin master
 [ -n "$REV" ] || REV=$(git -C "$NC" rev-parse origin/master)

@@ -302,6 +302,11 @@ impl CheckpointFormat for AntigravityCheckpointFormat {
                 turn: turn.to_owned(),
                 response: serde_json::value::to_raw_value(&reply).map_err(Error::InvalidPayload)?,
                 content: None,
+                duration_ns: None,
+                attempt: None,
+                time_to_first_event_ns: None,
+                time_to_first_output_ns: None,
+                replayed: false,
             }));
         }
         if !seed.requests.is_empty() {
@@ -352,6 +357,8 @@ fn steered(turn: &str, steer: &nanocode_durability::UnfinishedSteer) -> Result<S
         metadata: raw(&Value::Null)?,
         hand: None,
         first: None,
+        session_id: None,
+        item_id: None,
     }))
 }
 
@@ -421,6 +428,7 @@ fn unfinished_facts(
         .counters
         .map(|counters| crate::fold::Counters {
             usage: progress.usage,
+            instruction_revision: progress.instruction_revision,
             ..counters
         })
         .ok_or_else(|| invalid("it holds no counters"))?;
@@ -438,6 +446,11 @@ fn unfinished_facts(
         turn: turn.clone(),
         response: serde_json::value::to_raw_value(&response).map_err(Error::InvalidPayload)?,
         content: None,
+        duration_ns: None,
+        attempt: None,
+        time_to_first_event_ns: None,
+        time_to_first_output_ns: None,
+        replayed: false,
     }));
     let moved = serde_json::value::to_raw_value(&nanocode_tool_host::contract::ToolOutputWire {
         output: nanocode_tool_host::contract::ToolOutputBody::Text(crate::turn::MOVED.to_owned()),
@@ -474,6 +487,10 @@ fn unfinished_facts(
         facts.push(Fact::EffectResult(EffectResult {
             call_id: id,
             output: moved.clone(),
+            duration_ns: None,
+            status: None,
+            tool: None,
+            structured_result: None,
         }));
     }
     for steer in steers {
@@ -507,6 +524,11 @@ fn resumed(turn: &str, counters: crate::fold::Counters, held: usize) -> Result<V
             turn: turn.to_owned(),
             response: serde_json::value::to_raw_value(&reply).map_err(Error::InvalidPayload)?,
             content: None,
+            duration_ns: None,
+            attempt: None,
+            time_to_first_event_ns: None,
+            time_to_first_output_ns: None,
+            replayed: false,
         }),
         decided(
             turn,

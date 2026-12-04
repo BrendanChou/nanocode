@@ -286,9 +286,24 @@ pub(super) fn pending_turns<'a>(
     id: &'a str,
 ) -> FormatFuture<'a, Result<Vec<StoredTurn>>> {
     Box::pin(async move {
-        let state = this.require_head(id).await?;
-        this.stored_turns(id, state.pending_operations(), false)
-            .await
+        match this.require_head(id).await {
+            Ok(state) => {
+                this.stored_turns(id, state.pending_operations(), false)
+                    .await
+            }
+            Err(Error::SessionNotFound { .. }) if this.store.facts_only() => {
+                // Facts-only stores (gate log) keep no state payload.
+                // Read pending turns from the gate log history instead.
+                match facts_history(this, id).await? {
+                    Some((_, turns)) => Ok(turns
+                        .into_iter()
+                        .filter(|turn| turn.status == TurnStatus::Pending)
+                        .collect()),
+                    None => Ok(Vec::new()),
+                }
+            }
+            Err(error) => Err(error),
+        }
     })
 }
 
@@ -333,18 +348,37 @@ pub(super) fn turn<'a>(
     request_id: &'a str,
 ) -> FormatFuture<'a, Result<Option<StoredTurn>>> {
     Box::pin(async move {
-        let mut state = this.require_head(id).await?;
-        if state.operation(request_id).is_none() && !state.receipts_exclude(request_id) {
-            state
-                .hydrate(&mut this.store.clone(), id, &mut HashSet::new(), true)
-                .await?;
+        match this.require_head(id).await {
+            Ok(mut state) => {
+                if state.operation(request_id).is_none() && !state.receipts_exclude(request_id) {
+                    state
+                        .hydrate(&mut this.store.clone(), id, &mut HashSet::new(), true)
+                        .await?;
+                }
+                let Some(operation) = state.operation(request_id) else {
+                    // A facts-only store (gate log) keeps its turns in the gate log, not in
+                    // the state it answers here: read the turn from there.
+                    return match facts_history(this, id).await? {
+                        Some((_, turns)) => {
+                            Ok(turns.into_iter().find(|turn| turn.id == request_id))
+                        }
+                        None => Ok(None),
+                    };
+                };
+                Ok(this
+                    .stored_turns(id, vec![(request_id, operation)], false)
+                    .await?
+                    .pop())
+            }
+            Err(Error::SessionNotFound { .. }) if this.store.facts_only() => {
+                // Facts-only stores (gate log) keep no state payload.
+                // Read the turn from the gate log history instead.
+                match facts_history(this, id).await? {
+                    Some((_, turns)) => Ok(turns.into_iter().find(|turn| turn.id == request_id)),
+                    None => Ok(None),
+                }
+            }
+            Err(error) => Err(error),
         }
-        let Some(operation) = state.operation(request_id) else {
-            return Ok(None);
-        };
-        Ok(this
-            .stored_turns(id, vec![(request_id, operation)], false)
-            .await?
-            .pop())
     })
 }

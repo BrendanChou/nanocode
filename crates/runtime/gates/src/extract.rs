@@ -347,6 +347,77 @@ impl Serialize for Untokened {
     }
 }
 
+impl Messages {
+    fn fast_response(
+        &self,
+        envelope: &[u8],
+        content: &[Block],
+    ) -> Result<Option<Box<RawValue>>, String> {
+        let approx_content: usize = content
+            .iter()
+            .map(|b| match b {
+                Block::Text(t) => t.len(),
+                Block::ToolUse { input, .. } => input.len(),
+                Block::Thinking { text, signature } => text.len() + signature.len(),
+                Block::Redacted(d) | Block::Native(d) | Block::Retrieve(d) => d.len(),
+            })
+            .sum();
+        if approx_content > 4096
+            || envelope.len() < 2
+            || envelope[0] != b'{'
+            || envelope[envelope.len() - 1] != b'}'
+        {
+            return Ok(None);
+        }
+        let Ok(env_str) = std::str::from_utf8(envelope) else {
+            return Ok(None);
+        };
+        if env_str.contains("\"content\"") {
+            return Ok(None);
+        }
+        let has_usage = if !env_str.contains("\"usage\"") {
+            false
+        } else {
+            let inner = &env_str[..env_str.len() - 1];
+            let marker = "\"usage\":{\"input_tokens\":";
+            let Some(pos) = inner.rfind(marker) else {
+                return Ok(None);
+            };
+            let prefix_ok = pos == 1 || inner.as_bytes().get(pos - 1) == Some(&b',');
+            let rest = &inner[pos + marker.len()..];
+            let Some(digits) = rest.strip_suffix('}') else {
+                return Ok(None);
+            };
+            if !prefix_ok || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Ok(None);
+            }
+            true
+        };
+        let rendered = serde_json::to_string(&Rendered {
+            tools: &self.tools,
+            content,
+        })
+        .map_err(|error| error.to_string())?;
+        let inner = &env_str[1..env_str.len() - 1];
+        let mut out = String::with_capacity(
+            12 + rendered.len() + inner.len() + if has_usage { 2 } else { 46 },
+        );
+        out.push_str("{\"content\":");
+        out.push_str(&rendered);
+        if !inner.is_empty() {
+            out.push(',');
+            out.push_str(inner);
+        }
+        if !has_usage {
+            out.push_str(",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}");
+        }
+        out.push('}');
+        RawValue::from_string(out)
+            .map(Some)
+            .map_err(|error| error.to_string())
+    }
+}
+
 struct Rendered<'a> {
     tools: &'a [String],
     content: &'a [Block],
@@ -459,6 +530,9 @@ impl Extract for Messages {
         let Some((Block::Native(envelope), content)) = blocks.split_first() else {
             return Err("a model output starts with no response envelope".to_owned());
         };
+        if let Some(raw) = self.fast_response(envelope, content)? {
+            return Ok(raw);
+        }
         let envelope: Fields<'_> =
             serde_json::from_slice(envelope).map_err(|error| error.to_string())?;
         serde_json::value::to_raw_value(&Response {

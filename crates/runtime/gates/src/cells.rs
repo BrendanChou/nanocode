@@ -1,21 +1,21 @@
-#[cfg(not(target_family = "wasm"))]
-use std::collections::{BTreeMap, HashMap, HashSet};
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(nanocode_gates_only))]
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+#[cfg(not(nanocode_gates_only))]
 use std::sync::Arc;
 
-#[cfg(not(target_family = "wasm"))]
-use nanocode_gatelog::formats::CELLS_VERSION;
-#[cfg(not(target_family = "wasm"))]
-use nanocode_gatelog::{GateStore, Session};
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(nanocode_gates_only))]
+use nanocode_gatelog::formats::{CELLS_INLINE_VERSION, CELLS_VERSION};
+#[cfg(not(nanocode_gates_only))]
+use nanocode_gatelog::{GateStore, Hash, Session};
+#[cfg(not(nanocode_gates_only))]
 use nanocode_sync::{Actor, Atom};
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(nanocode_gates_only))]
 use nanocode_tool_host::code_mode::{
     CellJournal, CellJournalHeader, CellJournalSink, CellJournalUpdate,
 };
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(nanocode_gates_only))]
 use nanocode_tool_host::embedded::HostFuture;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(nanocode_gates_only))]
 use serde::{Deserialize, Serialize};
 
 pub const CELL_TOOLS: [&str; 2] = ["exec", "wait"];
@@ -24,26 +24,181 @@ pub const CELL_TOOLS: [&str; 2] = ["exec", "wait"];
 pub fn replayed(tool: &str) -> bool {
     CELL_TOOLS.contains(&tool) && !crate::sim::mutated(crate::sim::Mutation::CellsRedispatched)
 }
-
-#[cfg(not(target_family = "wasm"))]
-#[derive(Default, Deserialize, Serialize)]
+/// A session's Code Mode cell journals and stored values.
+///
+/// Format 1 kept the stored values inline in the journals row, so every
+/// journal save rewrote them. Format 2 keeps each stored value in a slot row
+/// of its own, written only when no slot of its name holds that value yet: the
+/// journals row and the stored row name slots instead of copying values. A
+/// slot is taken for another value only once no written row names it, so a
+/// cell that started before a value changed still replays with the value it
+/// started with.
+#[cfg(not(nanocode_gates_only))]
+#[derive(Default)]
 pub struct Cells {
+    cells: BTreeMap<u64, Vec<CellJournalUpdate>>,
+    stored: Option<String>,
+    /// The slot of each current stored value, once placed.
+    current: Option<Placed>,
+    /// The slots of each cell header's script, tools and stored values, once
+    /// placed.
+    refs: BTreeMap<u64, Refs>,
+    /// The digest of the value in each slot this writer read or wrote.
+    known: BTreeMap<String, BTreeMap<u32, Hash>>,
+    /// The slots the written rows name, which no other value may take.
+    held: BTreeMap<String, BTreeSet<u32>>,
+    /// Slot rows to write before the rows that name them.
+    pending: Vec<(String, u32, String)>,
+    split: bool,
+}
+
+#[cfg(not(nanocode_gates_only))]
+type Slots = BTreeMap<String, u32>;
+
+/// The slot names of a cell header's script and tools, which stay the same
+/// while the cell runs and are mostly the same across cells.
+#[cfg(not(nanocode_gates_only))]
+const SCRIPT: &str = "\0script";
+#[cfg(not(nanocode_gates_only))]
+const TOOLS: &str = "\0tools";
+
+/// The slots a cell header names instead of holding its script, tools and
+/// stored values.
+#[cfg(not(nanocode_gates_only))]
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Refs {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    stored: Slots,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    script: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tools: Option<u32>,
+}
+
+#[cfg(not(nanocode_gates_only))]
+impl Refs {
+    fn named(&self) -> impl Iterator<Item = (&str, u32)> {
+        self.stored
+            .iter()
+            .map(|(name, slot)| (name.as_str(), *slot))
+            .chain(self.script.map(|slot| (SCRIPT, slot)))
+            .chain(self.tools.map(|slot| (TOOLS, slot)))
+    }
+}
+
+/// The stored row of format 2: the slot of each stored value, or the stored
+/// text itself when it is no JSON object of values.
+#[cfg(not(nanocode_gates_only))]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Placed {
+    Slots(Slots),
+    Text(String),
+}
+
+#[cfg(not(nanocode_gates_only))]
+#[derive(Deserialize)]
+struct Inline {
     cells: BTreeMap<u64, Vec<CellJournalUpdate>>,
     stored: Option<String>,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(nanocode_gates_only))]
+#[derive(Deserialize)]
+struct Journals {
+    cells: BTreeMap<u64, Vec<CellJournalUpdate>>,
+    #[serde(default)]
+    slots: BTreeMap<u64, Refs>,
+}
+
+#[cfg(not(nanocode_gates_only))]
+#[derive(Serialize)]
+struct InlineRef<'a> {
+    cells: &'a BTreeMap<u64, Vec<CellJournalUpdate>>,
+    stored: &'a Option<String>,
+}
+
+#[cfg(not(nanocode_gates_only))]
+#[derive(Serialize)]
+struct JournalsRef<'a> {
+    cells: &'a BTreeMap<u64, Vec<CellJournalUpdate>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    slots: &'a BTreeMap<u64, Refs>,
+}
+
+/// The session whose cells row holds another session's stored Code Mode
+/// value slots.
+#[cfg(not(nanocode_gates_only))]
+#[must_use]
+pub fn stored_session(session_id: &str) -> Session {
+    Session::new(["\0stored\0", session_id].concat())
+}
+
+/// The session whose cells row holds one slot of a stored Code Mode value.
+#[cfg(not(nanocode_gates_only))]
+fn slot_session(session_id: &str, name: &str, slot: u32) -> Session {
+    use std::fmt::Write as _;
+    let digest = nanocode_gatelog::hash(name.as_bytes());
+    let mut id = String::with_capacity(session_id.len() + 52);
+    id.push_str("\0stored\0");
+    id.push_str(session_id);
+    let _ = write!(id, "\0{slot}\0");
+    for byte in &digest[..16] {
+        let _ = write!(id, "{byte:02x}");
+    }
+    Session::new(id)
+}
+
+/// Whether writers emit format 2: only once a release reads it and
+/// `formats::DEFAULT_CELLS` names it, so a rollback still reads every row.
+#[cfg(not(nanocode_gates_only))]
+fn split_written() -> bool {
+    nanocode_gatelog::formats::cells_default() == Some(CELLS_VERSION)
+}
+
+#[cfg(not(nanocode_gates_only))]
+fn versioned(json: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(1 + json.len());
+    body.push(CELLS_VERSION);
+    body.extend_from_slice(json);
+    body
+}
+
+#[cfg(not(nanocode_gates_only))]
+fn unversioned(body: &[u8], what: &str) -> Result<Vec<u8>, String> {
+    match body.split_first() {
+        Some((&CELLS_VERSION, rest)) => Ok(rest.to_vec()),
+        Some((version, _)) => Err(format!("{what} is version {version}, not {CELLS_VERSION}")),
+        None => Err(format!("{what} is empty")),
+    }
+}
+
+#[cfg(not(nanocode_gates_only))]
+fn header_mut(
+    cells: &mut BTreeMap<u64, Vec<CellJournalUpdate>>,
+    id: u64,
+) -> Option<&mut CellJournalHeader> {
+    cells
+        .get_mut(&id)
+        .and_then(|updates| updates.first_mut())
+        .and_then(|update| update.header.as_mut())
+}
+
+#[cfg(not(nanocode_gates_only))]
 impl Cells {
     #[must_use]
     pub fn of(journals: Vec<CellJournal>, stored: Option<String>) -> Self {
         if crate::sim::mutated(crate::sim::Mutation::MigrateCellsDropped) {
             return Self::default();
         }
-        let cells = journals
-            .into_iter()
-            .map(|journal| (journal.cell_id, vec![whole(journal)]))
-            .collect();
-        Self { cells, stored }
+        Self {
+            cells: journals
+                .into_iter()
+                .map(|journal| (journal.cell_id, vec![whole(journal)]))
+                .collect(),
+            stored,
+            ..Self::default()
+        }
     }
 
     #[must_use]
@@ -51,24 +206,305 @@ impl Cells {
         self.cells.is_empty() && self.stored.is_none()
     }
 
-    pub fn encode(&self) -> Result<Vec<u8>, String> {
-        let json = serde_json::to_vec(self).map_err(|error| error.to_string())?;
+    /// The journals row of format 2: each cell header names the slots of its
+    /// stored values instead of copying them. Values no slot holds yet are
+    /// queued for slots of their own.
+    pub fn encode(&mut self) -> Result<Vec<u8>, String> {
+        let unplaced: Vec<u64> = self
+            .cells
+            .iter()
+            .filter(|(id, updates)| {
+                !self.refs.contains_key(id)
+                    && updates
+                        .first()
+                        .is_some_and(|update| update.header.is_some())
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in unplaced {
+            let Some(header) = header_mut(&mut self.cells, id) else {
+                continue;
+            };
+            let script =
+                serde_json::to_string(&header.script).map_err(|error| error.to_string())?;
+            let tools = serde_json::to_string(&header.tools).map_err(|error| error.to_string())?;
+            let values: Vec<(String, String)> = header
+                .stored
+                .iter()
+                .map(|(name, value)| {
+                    serde_json::to_string(value)
+                        .map(|text| (name.clone(), text))
+                        .map_err(|error| error.to_string())
+                })
+                .collect::<Result<_, _>>()?;
+            let mut refs = Refs {
+                script: Some(self.place(SCRIPT, script)),
+                tools: Some(self.place(TOOLS, tools)),
+                ..Refs::default()
+            };
+            for (name, text) in values {
+                let slot = self.place(&name, text);
+                refs.stored.insert(name, slot);
+            }
+            self.refs.insert(id, refs);
+        }
+        let mut taken = Vec::with_capacity(self.refs.len());
+        for id in self.refs.keys() {
+            if let Some(header) = header_mut(&mut self.cells, *id) {
+                taken.push((
+                    *id,
+                    std::mem::take(&mut header.stored),
+                    std::mem::take(&mut header.script),
+                    std::mem::replace(&mut header.tools, Arc::from([])),
+                ));
+            }
+        }
+        let json = serde_json::to_vec(&JournalsRef {
+            cells: &self.cells,
+            slots: &self.refs,
+        });
+        for (id, stored, script, tools) in taken {
+            if let Some(header) = header_mut(&mut self.cells, id) {
+                header.stored = stored;
+                header.script = script;
+                header.tools = tools;
+            }
+        }
+        Ok(versioned(&json.map_err(|error| error.to_string())?))
+    }
+
+    /// The journals row of format 1, stored values inline, which writers emit
+    /// until `formats::DEFAULT_CELLS` names format 2.
+    pub fn encode_inline(&self) -> Result<Vec<u8>, String> {
+        let json = serde_json::to_vec(&InlineRef {
+            cells: &self.cells,
+            stored: &self.stored,
+        })
+        .map_err(|error| error.to_string())?;
         let mut body = Vec::with_capacity(1 + json.len());
-        body.push(CELLS_VERSION);
+        body.push(CELLS_INLINE_VERSION);
         body.extend_from_slice(&json);
         Ok(body)
     }
 
+    /// The stored row of format 2, placing the current values in slots, or
+    /// None while the session has no stored values.
+    fn encode_stored(&mut self) -> Result<Option<Vec<u8>>, String> {
+        let Some(stored) = self.stored.clone() else {
+            return Ok(None);
+        };
+        let placed = match serde_json::from_str::<BTreeMap<String, serde_json::Value>>(&stored) {
+            Ok(values) => {
+                let mut slots = Slots::new();
+                for (name, value) in values {
+                    let text = serde_json::to_string(&value).map_err(|error| error.to_string())?;
+                    let slot = self.place(&name, text);
+                    slots.insert(name, slot);
+                }
+                Placed::Slots(slots)
+            }
+            Err(_) => Placed::Text(stored),
+        };
+        let json = serde_json::to_vec(&placed).map_err(|error| error.to_string())?;
+        self.current = Some(placed);
+        Ok(Some(versioned(&json)))
+    }
+
+    /// The slot holding `text` for `name`: one that already holds it, or the
+    /// lowest slot no row names, queued to be written.
+    fn place(&mut self, name: &str, text: String) -> u32 {
+        let digest = nanocode_gatelog::hash(text.as_bytes());
+        if let Some(slot) = self.known.get(name).and_then(|slots| {
+            slots
+                .iter()
+                .find(|(_, known)| **known == digest)
+                .map(|(slot, _)| *slot)
+        }) {
+            return slot;
+        }
+        let mut busy: BTreeSet<u32> = self.held.get(name).cloned().unwrap_or_default();
+        if let Some(Placed::Slots(slots)) = &self.current {
+            busy.extend(slots.get(name));
+        }
+        for refs in self.refs.values() {
+            busy.extend(
+                refs.named()
+                    .filter(|(named, _)| *named == name)
+                    .map(|(_, slot)| slot),
+            );
+        }
+        busy.extend(
+            self.pending
+                .iter()
+                .filter(|(pending, _, _)| pending == name)
+                .map(|(_, slot, _)| *slot),
+        );
+        let slot = (0..).find(|slot| !busy.contains(slot)).unwrap_or(u32::MAX);
+        self.known
+            .entry(name.to_owned())
+            .or_default()
+            .insert(slot, digest);
+        self.pending.push((name.to_owned(), slot, text));
+        slot
+    }
+
+    /// Records that the written rows name exactly the slots placed now.
+    fn hold(&mut self) {
+        let mut held: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+        if let Some(Placed::Slots(slots)) = &self.current {
+            for (name, slot) in slots {
+                held.entry(name.clone()).or_default().insert(*slot);
+            }
+        }
+        for refs in self.refs.values() {
+            for (name, slot) in refs.named() {
+                held.entry(name.to_owned()).or_default().insert(slot);
+            }
+        }
+        self.held = held;
+    }
+
+    /// Decodes a journals row. A format 2 row names stored values it does not
+    /// hold, so its headers stay empty until `fill` reads them.
     pub fn decode(body: &[u8]) -> Result<Self, String> {
         match body.split_first() {
+            Some((&CELLS_INLINE_VERSION, json)) => {
+                let inline: Inline =
+                    serde_json::from_slice(json).map_err(|error| error.to_string())?;
+                Ok(Self {
+                    cells: inline.cells,
+                    stored: inline.stored,
+                    ..Self::default()
+                })
+            }
             Some((&CELLS_VERSION, json)) => {
-                serde_json::from_slice(json).map_err(|error| error.to_string())
+                let journals: Journals =
+                    serde_json::from_slice(json).map_err(|error| error.to_string())?;
+                Ok(Self {
+                    cells: journals.cells,
+                    refs: journals.slots,
+                    split: true,
+                    ..Self::default()
+                })
             }
             Some((version, _)) => Err(format!(
-                "Code Mode cell journals are version {version}, not {CELLS_VERSION}"
+                "Code Mode cell journals are version {version}, not {CELLS_INLINE_VERSION} or {CELLS_VERSION}"
             )),
             None => Err("a Code Mode cell journal body is empty".to_owned()),
         }
+    }
+
+    /// Reads the stored row and every slot the rows name, filling the cell
+    /// headers and the current stored values.
+    async fn fill<S: GateStore + ?Sized>(
+        &mut self,
+        store: &S,
+        session_id: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<(), String> {
+        self.current = match body {
+            None => None,
+            Some(body) => Some(
+                serde_json::from_slice(&unversioned(&body, "a stored Code Mode values row")?)
+                    .map_err(|error| error.to_string())?,
+            ),
+        };
+        let mut named: BTreeSet<(String, u32)> = BTreeSet::new();
+        if let Some(Placed::Slots(slots)) = &self.current {
+            named.extend(slots.iter().map(|(name, slot)| (name.clone(), *slot)));
+        }
+        for refs in self.refs.values() {
+            named.extend(refs.named().map(|(name, slot)| (name.to_owned(), slot)));
+        }
+        let mut values: BTreeMap<(String, u32), serde_json::Value> = BTreeMap::new();
+        for (name, slot) in named {
+            let Some(body) = store
+                .cells(&slot_session(session_id, &name, slot))
+                .await
+                .map_err(|error| error.to_string())?
+            else {
+                return Err(format!(
+                    "Code Mode cell journals name stored value {name:?} in slot {slot}, which holds no row"
+                ));
+            };
+            let text = unversioned(&body, "a stored Code Mode value slot")?;
+            self.known
+                .entry(name.clone())
+                .or_default()
+                .insert(slot, nanocode_gatelog::hash(&text));
+            values.insert(
+                (name, slot),
+                serde_json::from_slice(&text).map_err(|error| error.to_string())?,
+            );
+        }
+        let gather = |slots: &Slots| -> BTreeMap<String, serde_json::Value> {
+            slots
+                .iter()
+                .filter_map(|(name, slot)| {
+                    values
+                        .get(&(name.clone(), *slot))
+                        .map(|value| (name.clone(), value.clone()))
+                })
+                .collect()
+        };
+        let part = |name: &str, slot: Option<u32>| -> Result<Option<serde_json::Value>, String> {
+            slot.map(|slot| {
+                values
+                    .get(&(name.to_owned(), slot))
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!(
+                            "a Code Mode cell header names {name:?} slot {slot}, which was not read"
+                        )
+                    })
+            })
+            .transpose()
+        };
+        let ids: Vec<u64> = self.refs.keys().copied().collect();
+        for id in ids {
+            let refs = &self.refs[&id];
+            let stored = gather(&refs.stored);
+            let script = part(SCRIPT, refs.script)?;
+            let tools = part(TOOLS, refs.tools)?;
+            if let Some(header) = header_mut(&mut self.cells, id) {
+                header.stored = stored;
+                if let Some(script) = script {
+                    header.script =
+                        serde_json::from_value(script).map_err(|error| error.to_string())?;
+                }
+                if let Some(tools) = tools {
+                    header.tools =
+                        serde_json::from_value(tools).map_err(|error| error.to_string())?;
+                }
+            }
+        }
+        self.stored = match &self.current {
+            None => None,
+            Some(Placed::Text(text)) => Some(text.clone()),
+            Some(Placed::Slots(slots)) => {
+                Some(serde_json::to_string(&gather(slots)).map_err(|error| error.to_string())?)
+            }
+        };
+        self.hold();
+        Ok(())
+    }
+
+    /// Writes the session's rows: slots first, then the stored row, then the
+    /// journals row, so no row names a slot that was not written.
+    pub async fn put<S: GateStore + ?Sized>(
+        &mut self,
+        store: &S,
+        session: &Session,
+    ) -> Result<(), String> {
+        self.split = false;
+        persist(
+            store,
+            session,
+            &stored_session(session.id()),
+            self,
+            Write::Journals,
+        )
+        .await
     }
 
     pub(crate) fn calls(&self) -> HashSet<String> {
@@ -89,7 +525,9 @@ impl Cells {
 
     fn save(&mut self, update: CellJournalUpdate) -> Result<(), String> {
         if update.header.is_some() {
-            self.cells.insert(update.cell_id, vec![update]);
+            let id = update.cell_id;
+            self.cells.insert(id, vec![update]);
+            self.refs.remove(&id);
             return Ok(());
         }
         let Some(updates) = self.cells.get_mut(&update.cell_id) else {
@@ -101,9 +539,20 @@ impl Cells {
         updates.push(update);
         Ok(())
     }
+
+    fn forget(&mut self, cell_id: u64) -> bool {
+        self.refs.remove(&cell_id);
+        self.cells.remove(&cell_id).is_some()
+    }
+}
+#[cfg(not(nanocode_gates_only))]
+enum Write {
+    None,
+    Journals,
+    Stored,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(nanocode_gates_only))]
 fn whole(journal: CellJournal) -> CellJournalUpdate {
     CellJournalUpdate {
         session_id: journal.session_id,
@@ -131,7 +580,7 @@ fn whole(journal: CellJournal) -> CellJournalUpdate {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(nanocode_gates_only))]
 #[derive(Default)]
 enum Held {
     #[default]
@@ -139,93 +588,253 @@ enum Held {
     Read(Cells),
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(nanocode_gates_only))]
 type Gates = Arc<dyn GateStore + Send + Sync>;
 
-#[cfg(not(target_family = "wasm"))]
-pub struct GateCells {
-    store: Gates,
-    sessions: Arc<Atom<HashMap<String, Actor<Held>>>>,
+#[cfg(not(nanocode_gates_only))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Async,
+    Sync,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(nanocode_gates_only))]
+pub struct GateCells {
+    store: Gates,
+    async_sessions: Arc<Atom<HashMap<String, Actor<Held>>>>,
+    sync_sessions: Arc<Atom<HashMap<String, Arc<nanocode_sync::Slot<Held>>>>>,
+    mode: Mode,
+}
+
+#[cfg(not(nanocode_gates_only))]
 impl GateCells {
+    /// Create a GateCells that processes jobs on a tokio Actor task.
     #[must_use]
     pub fn new(store: Gates) -> Arc<Self> {
         Arc::new(Self {
             store,
-            sessions: Arc::default(),
+            async_sessions: Arc::default(),
+            sync_sessions: Arc::default(),
+            mode: Mode::Async,
         })
     }
 
-    fn session(&self, session_id: &str) -> Result<Actor<Held>, String> {
+    /// Create a GateCells that processes jobs synchronously in the calling
+    /// future, for sim executors whose drive() cannot pump Actor tasks.
+    #[must_use]
+    pub fn new_sync(store: Gates) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            async_sessions: Arc::default(),
+            sync_sessions: Arc::default(),
+            mode: Mode::Sync,
+        })
+    }
+
+    fn session_async(&self, session_id: &str) -> Result<Actor<Held>, String> {
         let running = |sessions: &HashMap<String, Actor<Held>>| {
             sessions
                 .get(session_id)
                 .filter(|session| !session.is_stopped())
                 .cloned()
         };
-        if let Some(session) = self.sessions.read(running) {
+        if let Some(session) = self.async_sessions.read(running) {
             return Ok(session);
         }
         let spawned = Actor::spawn(Held::Unread).map_err(|error| error.to_string())?;
-        Ok(self.sessions.update(|sessions| {
+        Ok(self.async_sessions.update(|sessions| {
             running(sessions).unwrap_or_else(|| {
+                let actor = spawned.clone();
                 sessions.insert(session_id.to_owned(), spawned.clone());
-                spawned.clone()
+                actor
             })
         }))
+    }
+
+    fn session_sync(&self, session_id: &str) -> Arc<nanocode_sync::Slot<Held>> {
+        let existing = |sessions: &HashMap<String, Arc<nanocode_sync::Slot<Held>>>| {
+            sessions.get(session_id).cloned()
+        };
+        if let Some(slot) = self.sync_sessions.read(existing) {
+            return slot;
+        }
+        let created = Arc::new(nanocode_sync::Slot::new(Some(Held::Unread)));
+        self.sync_sessions.update(|sessions| {
+            existing(sessions).unwrap_or_else(|| {
+                let slot = Arc::clone(&created);
+                sessions.insert(session_id.to_owned(), created.clone());
+                slot
+            })
+        })
     }
 
     fn with<R: Send + 'static>(
         &self,
         session_id: &str,
-        change: impl FnOnce(&mut Cells) -> Result<(R, bool), String> + Send + 'static,
+        change: impl FnOnce(&mut Cells) -> Result<(R, Write), String> + Send + 'static,
+    ) -> HostFuture<'static, Result<R, String>> {
+        match self.mode {
+            Mode::Async => self.with_async(session_id, change),
+            Mode::Sync => self.with_sync(session_id, change),
+        }
+    }
+
+    fn with_async<R: Send + 'static>(
+        &self,
+        session_id: &str,
+        change: impl FnOnce(&mut Cells) -> Result<(R, Write), String> + Send + 'static,
     ) -> HostFuture<'static, Result<R, String>> {
         let store = Arc::clone(&self.store);
-        let session = self.session(session_id);
+        let session = self.session_async(session_id);
         let id = Session::new(session_id);
         Box::pin(async move {
-            let ran = session?.run(move |held| {
-                Box::pin(async move {
-                    if let Held::Unread = held {
-                        let read = store.cells(&id).await.map_err(|error| error.to_string())?;
-                        *held = Held::Read(match read {
-                            Some(body) => Cells::decode(&body)?,
-                            None => Cells::default(),
-                        });
-                    }
-                    let Held::Read(cells) = held else {
-                        return Err("Code Mode cell journals were not read".to_owned());
-                    };
-                    let (answer, changed) = change(cells)?;
-                    if changed {
-                        let body = cells.encode()?;
-                        if let Err(error) = store.put_cells(&id, &body).await {
-                            *held = Held::Unread;
-                            return Err(error.to_string());
-                        }
-                    }
-                    Ok(answer)
-                })
-            });
+            let ran = session?.run(move |held| Box::pin(apply_change(store, id, held, change)));
             ran.await.map_err(|stopped| stopped.to_string())?
+        })
+    }
+
+    fn with_sync<R: Send + 'static>(
+        &self,
+        session_id: &str,
+        change: impl FnOnce(&mut Cells) -> Result<(R, Write), String> + Send + 'static,
+    ) -> HostFuture<'static, Result<R, String>> {
+        let store = Arc::clone(&self.store);
+        let slot = self.session_sync(session_id);
+        let id = Session::new(session_id);
+        Box::pin(async move {
+            let mut held = slot.take().unwrap_or(Held::Unread);
+            let answer = apply_change(store, id, &mut held, change).await;
+            slot.put(held);
+            answer
         })
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+/// The job both the Actor (async) and Slot (sync) paths run, so sims that
+/// exercise GateCells through new_sync test the read, change and persist
+/// sequence production runs through the Actor in new().
+#[cfg(not(nanocode_gates_only))]
+async fn apply_change<R>(
+    store: Gates,
+    id: Session,
+    held: &mut Held,
+    change: impl FnOnce(&mut Cells) -> Result<(R, Write), String>,
+) -> Result<R, String> {
+    let stored_id = stored_session(id.id());
+    if let Held::Unread = held {
+        *held = Held::Read(read(&*store, &id, &stored_id).await?);
+    }
+    let Held::Read(cells) = held else {
+        return Err("Code Mode cell journals were not read".to_owned());
+    };
+    let (answer, write) = change(cells)?;
+    if let Err(error) = persist(&*store, &id, &stored_id, cells, write).await {
+        *held = Held::Unread;
+        return Err(error);
+    }
+    Ok(answer)
+}
+
+#[cfg(not(nanocode_gates_only))]
+async fn read<S: GateStore + ?Sized>(
+    store: &S,
+    id: &Session,
+    stored_id: &Session,
+) -> Result<Cells, String> {
+    let read = store.cells(id).await.map_err(|error| error.to_string())?;
+    let mut cells = match read {
+        Some(body) => Cells::decode(&body)?,
+        None => Cells {
+            split: true,
+            ..Cells::default()
+        },
+    };
+    if cells.split {
+        let stored = store
+            .cells(stored_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        cells.fill(store, id.id(), stored).await?;
+    }
+    Ok(cells)
+}
+
+/// Writes what `write` changed. Format 2 writes the queued slots, then the
+/// stored row, then the journals row; a session read in format 1 writes all
+/// three, the stored row before the journals row that makes it read.
+#[cfg(not(nanocode_gates_only))]
+async fn persist<S: GateStore + ?Sized>(
+    store: &S,
+    id: &Session,
+    stored_id: &Session,
+    cells: &mut Cells,
+    write: Write,
+) -> Result<(), String> {
+    if !split_written() {
+        if matches!(write, Write::None) {
+            return Ok(());
+        }
+        let body = cells.encode_inline()?;
+        cells.split = false;
+        return store
+            .put_cells(id, &body)
+            .await
+            .map_err(|error| error.to_string());
+    }
+    let journals = matches!(write, Write::Journals) || !cells.split;
+    let stored = matches!(write, Write::Stored) || !cells.split;
+    if !journals && !stored {
+        return Ok(());
+    }
+    let stored = if stored { cells.encode_stored()? } else { None };
+    let journals = if journals {
+        Some(cells.encode()?)
+    } else {
+        None
+    };
+    for (name, slot, text) in std::mem::take(&mut cells.pending) {
+        store
+            .put_cells(
+                &slot_session(id.id(), &name, slot),
+                &versioned(text.as_bytes()),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    if let Some(body) = stored {
+        store
+            .put_cells(stored_id, &body)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    if let Some(body) = journals {
+        store
+            .put_cells(id, &body)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    cells.split = true;
+    cells.hold();
+    Ok(())
+}
+
+#[cfg(not(nanocode_gates_only))]
 impl CellJournalSink for GateCells {
     fn save(&self, update: CellJournalUpdate) -> HostFuture<'static, Result<(), String>> {
         let session_id = update.session_id.clone();
         self.with(&session_id, move |cells| {
-            cells.save(update).map(|()| ((), true))
+            cells.save(update).map(|()| ((), Write::Journals))
         })
     }
 
     fn forget(&self, session_id: &str, cell_id: u64) -> HostFuture<'static, ()> {
         let forgotten = self.with(session_id, move |cells| {
-            Ok(((), cells.cells.remove(&cell_id).is_some()))
+            let write = if cells.forget(cell_id) {
+                Write::Journals
+            } else {
+                Write::None
+            };
+            Ok(((), write))
         });
         Box::pin(async move {
             if let Err(error) = forgotten.await {
@@ -235,7 +844,7 @@ impl CellJournalSink for GateCells {
     }
 
     fn load(&self, session_id: &str) -> HostFuture<'static, Result<Vec<CellJournal>, String>> {
-        self.with(session_id, |cells| Ok((cells.journals(), false)))
+        self.with(session_id, |cells| Ok((cells.journals(), Write::None)))
     }
 
     fn save_stored(
@@ -246,11 +855,11 @@ impl CellJournalSink for GateCells {
         self.with(session_id, move |cells| {
             let changed = cells.stored.as_deref() != Some(stored.as_str());
             cells.stored = Some(stored);
-            Ok(((), changed))
+            Ok(((), if changed { Write::Stored } else { Write::None }))
         })
     }
 
     fn load_stored(&self, session_id: &str) -> HostFuture<'static, Result<Option<String>, String>> {
-        self.with(session_id, |cells| Ok((cells.stored.clone(), false)))
+        self.with(session_id, |cells| Ok((cells.stored.clone(), Write::None)))
     }
 }

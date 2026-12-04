@@ -12,7 +12,7 @@ use nanocode_sync::{Atom, Slot};
 use serde_json::value::RawValue;
 
 use crate::{
-    Compaction, Event, Extension, Fold, LogHost, Rider, ScopeRows, StoredCheckpoint, TurnLog, Write,
+    Compaction, Event, Extension, Fold, LogHost, ReadOnlyLog, Rider, ScopeRows, StoredCheckpoint, Write,
 };
 
 pub enum Reading {
@@ -27,7 +27,7 @@ pub struct Usage {
 }
 
 pub struct Adoption {
-    log: TurnLog,
+    log: ReadOnlyLog,
     host: Arc<Counted>,
     next: u64,
 }
@@ -292,7 +292,7 @@ pub async fn read_all(
 
 async fn opened(host: &Arc<Counted>, scope: &str) -> Result<Adoption, StoreError> {
     let below = host.below;
-    let opened = TurnLog::open(Arc::clone(host) as Arc<dyn LogHost>, scope).await?;
+    let mut opened = ReadOnlyLog::open(Arc::clone(host) as Arc<dyn LogHost>, scope).await?;
     let next = opened.load_all().await?;
     assert!(
         next <= below,
@@ -323,49 +323,37 @@ impl Adoption {
         }
     }
 
-    pub async fn read<R>(&self, read: impl FnOnce(&Fold) -> R + Send + 'static) -> R
-    where
-        R: Send + 'static,
-    {
-        self.log.read(read).await
+    pub fn read<R>(&self, read: impl FnOnce(&Fold) -> R) -> R {
+        self.log.read(read)
     }
 
     pub async fn read_retired<R>(
-        &self,
-        read: impl FnOnce(&Fold) -> R + Send + 'static,
-    ) -> Result<R, StoreError>
-    where
-        R: Send + 'static,
-    {
+        &mut self,
+        read: impl FnOnce(&Fold) -> R,
+    ) -> Result<R, StoreError> {
         self.log.read_retired(read).await
     }
 
     pub async fn history<S>(
-        &self,
+        &mut self,
         after: u64,
         kept: S,
-        take: impl FnMut(&mut S, &Event) -> bool + Send + 'static,
-    ) -> Result<S, StoreError>
-    where
-        S: Send + 'static,
-    {
+        take: impl FnMut(&mut S, &Event) -> bool,
+    ) -> Result<S, StoreError> {
         self.log.history(after, kept, take).await
     }
 
     pub async fn facts_from<S>(
-        &self,
+        &mut self,
         after: u64,
         kept: S,
-        take: impl FnMut(&mut S, u64, Option<&str>, &StoredFact) + Send + 'static,
-    ) -> Result<S, StoreError>
-    where
-        S: Send + 'static,
-    {
+        take: impl FnMut(&mut S, u64, Option<&str>, &StoredFact),
+    ) -> Result<S, StoreError> {
         self.log.facts_from(after, kept, take).await
     }
 
     pub async fn blobs(
-        &self,
+        &mut self,
         digests: &[Digest],
     ) -> Result<BTreeMap<Digest, Box<RawValue>>, StoreError> {
         self.log.blobs(digests).await

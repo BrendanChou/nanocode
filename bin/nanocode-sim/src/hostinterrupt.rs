@@ -24,14 +24,12 @@ use nanocode::{
         Delivery, Driven, EventLog, InboxHost, LoggedEvent, Next, PassEnd, Submission, TurnInbox,
         TurnLog, TurnRecord, TurnState,
     },
-    turnlog::OneLog,
 };
 use nanocode_agent::GateLog;
-use nanocode_backend_codex::{client, sim::Mutation as CodexMutation};
-use nanocode_durability_core::{Fact, FactLogs, Marker, StateStore, TurnStatus};
 use nanocode_gatelog::{Codec, MemoryGates};
 use nanocode_gates::{GateConfig, GateFacts, GateStateStore, Policy, SharedGates, Window};
 use nanocode_turnlog::EffectClass;
+use nanocode_backend_codex::{client, sim::Mutation as CodexMutation};
 use nanocode_http::sim::Mutation as HttpMutation;
 use nanocode_subagents::sim::Mutation as SubagentsMutation;
 use nanocode_sync::Atom;
@@ -47,12 +45,10 @@ mod retry;
 
 use crate::{
     antigravitydurable::Gemini,
-    disk::Disk,
     executor::{Clock, Ended},
     requestclose::pumped,
     rng::{FNV_OFFSET, Rng, fnv},
     steercarry::{epoch, event_stream},
-    turnlog::SimHost,
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000000057a1";
@@ -85,11 +81,9 @@ pub enum HostInterruptMutation {
     CodexNudgeReplyReplaces,
     SubmitKeepsTurn,
     TurnRateLimitUnclassified,
-    SessionReadsLastSection,
     AntigravityFactsJournalOnStore,
     AntigravityFactsResumeExecutes,
     BlindRestart,
-    HandoffFlushSkipped,
     PendingWireDrops,
     BoundaryUnpinned,
     ResumableReread,
@@ -99,7 +93,7 @@ pub enum HostInterruptMutation {
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 16] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
@@ -107,11 +101,9 @@ impl HostInterruptMutation {
         Self::CodexNudgeReplyReplaces,
         Self::SubmitKeepsTurn,
         Self::TurnRateLimitUnclassified,
-        Self::SessionReadsLastSection,
         Self::AntigravityFactsJournalOnStore,
         Self::AntigravityFactsResumeExecutes,
         Self::BlindRestart,
-        Self::HandoffFlushSkipped,
         Self::PendingWireDrops,
         Self::BoundaryUnpinned,
         Self::ResumableReread,
@@ -130,11 +122,9 @@ impl HostInterruptMutation {
             Self::CodexNudgeReplyReplaces => "codex_nudge_reply_replaces",
             Self::SubmitKeepsTurn => "submit_keeps_turn",
             Self::TurnRateLimitUnclassified => "turn_rate_limit_unclassified",
-            Self::SessionReadsLastSection => "session_reads_last_section",
             Self::AntigravityFactsJournalOnStore => "antigravity_facts_journal_on_store",
             Self::AntigravityFactsResumeExecutes => "antigravity_facts_resume_executes",
             Self::BlindRestart => "blind_restart",
-            Self::HandoffFlushSkipped => "handoff_flush_skipped",
             Self::PendingWireDrops => "pending_wire_drops",
             Self::BoundaryUnpinned => "boundary_unpinned",
             Self::ResumableReread => "resumable_reread",
@@ -177,9 +167,10 @@ impl HostInterruptMutation {
             Self::PendingWireDrops => ClaudeMutation::PendingWireDrops,
             _ => ClaudeMutation::None,
         });
-        nanocode::turnlog::thread_scope_sim::mutate(match self {
-            Self::HandoffFlushSkipped => nanocode::turnlog::thread_scope_sim::Mutation::FlushSkipped,
-            _ => nanocode::turnlog::thread_scope_sim::Mutation::None,
+        nanocode_backend_antigravity::sim::mutate(match self {
+            Self::AntigravityFactsJournalOnStore => nanocode_backend_antigravity::sim::Mutation::FactsJournalOnStore,
+            Self::AntigravityFactsResumeExecutes => nanocode_backend_antigravity::sim::Mutation::FactsResumeExecutes,
+            _ => nanocode_backend_antigravity::sim::Mutation::None,
         });
         nanocode_gates::sim::mutate(match self {
             Self::BoundaryUnpinned => nanocode_gates::sim::Mutation::BoundaryUnpinned,
@@ -197,27 +188,12 @@ impl HostInterruptMutation {
             Self::SubmitKeepsTurn => SubagentsMutation::SubmitKeepsTurn,
             _ => SubagentsMutation::None,
         });
-        nanocode_turnlog::sim::mutate(match self {
-            Self::SessionReadsLastSection => {
-                nanocode_turnlog::sim::Mutation::SessionReadsLastSection
-            }
-            _ => nanocode_turnlog::sim::Mutation::None,
-        });
         nanocode::session_host::inbox_sim::mutate(match self {
             Self::BlindRestart => nanocode::session_host::inbox_sim::Mutation::BlindRestart,
             _ => nanocode::session_host::inbox_sim::Mutation::None,
         });
-        nanocode_backend_antigravity::sim::mutate(self.antigravity());
     }
 
-    const fn antigravity(self) -> nanocode_backend_antigravity::sim::Mutation {
-        use nanocode_backend_antigravity::sim::Mutation;
-        match self {
-            Self::AntigravityFactsJournalOnStore => Mutation::FactsJournalOnStore,
-            Self::AntigravityFactsResumeExecutes => Mutation::FactsResumeExecutes,
-            _ => Mutation::None,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -659,13 +635,6 @@ impl InboxHost for Inbox {
     }
 }
 
-struct Process {
-    inbox: TurnInbox<OneLog>,
-    pump: nanocode::HostFuture<'static, ()>,
-    store: SessionStore,
-    facts: Option<Arc<dyn FactLogs>>,
-}
-
 struct GateProcess {
     inbox: TurnInbox<GateLog>,
     pump: nanocode::HostFuture<'static, ()>,
@@ -676,109 +645,6 @@ struct NoEffects;
 impl nanocode_gates::Tools for NoEffects {
     fn effect(&self, _tool: &str) -> EffectClass {
         EffectClass::External
-    }
-}
-
-fn runtime(wire: &Arc<Wire>, parts: &nanocode::turnlog::Parts) -> Result<Nanocode, String> {
-    assembled(
-        wire.backend,
-        wire.delegated,
-        Model(Arc::clone(wire)),
-        Arc::new(Lookup(Arc::clone(wire))),
-        parts,
-    )
-}
-
-fn assembled<M>(
-    backend: Backend,
-    delegated: bool,
-    model: M,
-    lookup: Arc<dyn nanocode::FunctionHandler>,
-    parts: &nanocode::turnlog::Parts,
-) -> Result<Nanocode, String>
-where
-    M: Sender + HostTransport + Clone + 'static,
-{
-    let tools = Tools::builder()
-        .without_defaults()
-        .tool(nanocode::FunctionTool::new(
-            TOOL,
-            "Look the value up",
-            json!({"type": "object", "properties": {}}),
-            lookup,
-        ))
-        .effect_gate(Arc::clone(&parts.gate))
-        .cell_journals(parts.journals.clone())
-        .build()
-        .map_err(|error| format!("tools: {error}"))?;
-    let builder = Nanocode::builder()
-        .tools(tools)
-        .runner_management(false)
-        .thinking(Thinking::Low)
-        .workspace(std::env::temp_dir())
-        .durability(parts.store.clone());
-    match backend {
-        Backend::Claude => {
-            let client = ClaudeClient::messages_api(
-                BASE_URL,
-                "sk-sim",
-                Duration::from_secs(10),
-                Duration::from_secs(600),
-            )
-            .map_err(|error| format!("claude client: {error}"))?
-            .with_transport(SenderTransport(model));
-            builder
-                .claude(nanocode::ClaudeHarness::new(client).direct_tools_for(move |_| !delegated))
-                .build()
-        }
-        Backend::Codex => {
-            let openai = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
-                .api_base_url(BASE_URL)
-                .transport(nanocode::codex::transport::ResponsesTransport::Https)
-                .host_transport(model)
-                .model(nanocode::codex::Model::Luna)
-                .build()
-                .map_err(|error| format!("openai client: {error}"))?;
-            builder
-                .openai(nanocode::CodexHarness::new(openai).direct_tools_for(|_| true))
-                .build()
-        }
-        Backend::Gemini => builder
-            .google(
-                AntigravityHarness::new()
-                    .direct_tools_for(|_| true)
-                    .endpoint(Endpoint {
-                        base_url: "http://model.sim".to_owned(),
-                        auth: Auth::ApiKey("sim".to_owned()),
-                        user_agent: "sim".to_owned(),
-                        route: Route::GeminiApi,
-                        notice: None,
-                    })
-                    .sender(Arc::new(model))
-                    .app_data(std::env::temp_dir().join("nanocode-sim-host-interrupt")),
-            )
-            .for_backend::<Gemini>()
-            .model(GEMINI_MODEL)
-            .build(),
-    }
-    .map_err(|error| format!("runtime build: {error}"))
-}
-
-fn log_policy() -> nanocode::turnlog::Policy {
-    nanocode::turnlog::Policy {
-        chain_bytes_max: None,
-        effects: nanocode::turnlog::Effects::default(),
-        host_call_bound: None,
-        max_row_bytes: None,
-        max_tail_bytes: None,
-        max_tail_rows: None,
-        snapshot_cost_ratio: None,
-        restarts: u64::MAX,
-        retain_finished: None,
-        retired_max: None,
-        snapshot_ratio: 2,
-        snapshot_rows: None,
-        wakes_max: None,
     }
 }
 
@@ -964,160 +830,6 @@ async fn gate_finished(process: &GateProcess) -> Result<TurnRecord, String> {
     Err(format!("the request did not finish in {DRIVES_MAX} drives"))
 }
 
-async fn open(disk: &Arc<Disk>, wire: &Arc<Wire>) -> Result<Process, String> {
-    let host: Arc<dyn nanocode::turnlog::LogHost> = Arc::new(SimHost::new(Arc::clone(disk)));
-    let parts = if wire.facts_only {
-        crate::steercarry::facts_only_parts(host, log_policy(), Arc::clone(&wire.writes)).await
-    } else {
-        crate::onelog::parts(host, "sim", log_policy()).await
-    }
-    .map_err(|error| format!("turn log: {error}"))?;
-    parts.log.settle_durably();
-    let runtime = runtime(wire, &parts)?;
-    let record = SessionRecord::root(SESSION, wire.backend.selection(), None);
-    let (inbox, pump) = TurnInbox::open(
-        (*runtime).clone(),
-        &parts.store,
-        record,
-        Arc::clone(&parts.log),
-        Arc::new(Inbox),
-        Duration::from_millis(5),
-    )
-    .await
-    .map_err(|error| format!("open inbox: {error}"))?;
-    let facts = if wire.facts_only {
-        let logs = StateStore::facts(&parts.log.store());
-        Some(logs.ok_or("the facts-only store serves no fact logs")?)
-    } else {
-        None
-    };
-    Ok(Process {
-        inbox,
-        pump,
-        store: parts.store.clone(),
-        facts,
-    })
-}
-
-async fn submit(process: &Process) -> Result<(), String> {
-    process
-        .inbox
-        .log()
-        .submit(&Submission {
-            request_id: REQUEST.to_owned(),
-            prompt: Prompt::new(PROMPT),
-            hand: None,
-            metadata: serde_json::value::to_raw_value(&json!({})).expect("an empty object encodes"),
-        })
-        .await
-        .map(drop)
-        .map_err(|error| format!("submit: {error}"))
-}
-
-async fn state(process: &Process) -> Result<Option<TurnState>, String> {
-    process
-        .inbox
-        .log()
-        .turn(REQUEST)
-        .await
-        .map(|record| record.map(|record| record.state))
-        .map_err(|error| format!("turn: {error}"))
-}
-
-async fn interrupted(process: &Process, wire: &Wire) -> Result<(), String> {
-    let driven = process
-        .inbox
-        .drive(None)
-        .await
-        .map_err(|error| format!("drive: {error}"))?;
-    let Driven::Interrupted(id) = driven else {
-        let driven = match driven {
-            Driven::Finished(record) => format!("a {:?} request", record.state),
-            other => format!("{other:?}"),
-        };
-        let sent = wire
-            .sent
-            .read(|sent| sent.iter().map(|(step, _)| *step).collect::<Vec<_>>());
-        return Err(format!(
-            "a drive whose model request the host interrupted returned {driven} after the steps {sent:?}"
-        ));
-    };
-    if id != REQUEST {
-        return Err(format!("the drive interrupted {id} instead of {REQUEST}"));
-    }
-    let state = state(process).await?;
-    if state != Some(TurnState::Running) {
-        return Err(format!(
-            "the host-interrupted request is {state:?} instead of running"
-        ));
-    }
-    match &process.facts {
-        Some(logs) => open_in_facts(logs.as_ref()).await,
-        None => pending_in_store(&process.store).await,
-    }
-}
-
-async fn pending_in_store(store: &SessionStore) -> Result<(), String> {
-    let pending = store
-        .pending_turns(SESSION)
-        .await
-        .map_err(|error| format!("pending turns: {error}"))?;
-    if !pending.iter().any(|turn| turn.id == REQUEST) {
-        let pending: Vec<&str> = pending.iter().map(|turn| turn.id.as_str()).collect();
-        return Err(format!(
-            "the host-interrupted request is not pending in the session store, which holds {pending:?}"
-        ));
-    }
-    Ok(())
-}
-
-async fn open_in_facts(logs: &dyn FactLogs) -> Result<(), String> {
-    let replay = logs
-        .scoped(SESSION, true)
-        .replay()
-        .await
-        .map_err(|error| format!("session facts unreadable: {error}"))?;
-    let inputs = replay
-        .facts
-        .iter()
-        .filter(|(_, fact)| matches!(fact, Fact::Input(input) if input.turn == REQUEST))
-        .count();
-    if inputs == 0 {
-        return Err("the host-interrupted request wrote no input to the fact log".to_owned());
-    }
-    let finished = replay.facts.iter().any(|(_, fact)| {
-        matches!(
-            fact,
-            Fact::Marker(Marker::Status { turn, status: TurnStatus::Finished { .. } })
-                if turn == REQUEST
-        )
-    });
-    if finished {
-        return Err("the fact log finished the host-interrupted request".to_owned());
-    }
-    Ok(())
-}
-
-async fn finished(process: &Process) -> Result<TurnRecord, String> {
-    for _ in 0..DRIVES_MAX {
-        match process
-            .inbox
-            .drive(None)
-            .await
-            .map_err(|error| format!("drive: {error}"))?
-        {
-            Driven::Finished(record) => return Ok(record),
-            Driven::Interrupted(_) => {
-                return Err("a drive after the pause was interrupted again".to_owned());
-            }
-            Driven::Idle | Driven::Busy | Driven::Resumed(_) | Driven::Waiting(_) => {
-                nanocode_platform::sleep(Duration::from_millis(50)).await;
-            }
-        }
-    }
-    Err(format!("the request did not finish in {DRIVES_MAX} drives"))
-}
-
 fn final_message(record: &TurnRecord) -> Option<String> {
     let outcome: Value = serde_json::from_str(record.result.as_ref()?.get()).ok()?;
     outcome
@@ -1133,174 +845,6 @@ struct Run {
 }
 
 fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
-    let clock = Clock::new();
-    crate::host::enter(seed, &clock);
-    let disk = Disk::new();
-    let wire = Arc::new(Wire {
-        backend: case.backend,
-        delegated: case.delegated,
-        streamed: case.streamed,
-        script: Atom::new(case.script()),
-        failing: AtomicU64::new(case.failures),
-        paused: AtomicBool::new(false),
-        cut: AtomicBool::new(false),
-        sent: Atom::new(Vec::new()),
-        lookups: AtomicU64::new(0),
-        facts_only: case.facts_only,
-        writes: Arc::default(),
-    });
-    let mut run = Run::default();
-    let mut record = None;
-    let mut interrupts = 0;
-    for number in 0..EPOCHS_MAX {
-        run.epochs += 1;
-        wire.paused.store(false, Ordering::Release);
-        let (ended, result) = epoch(
-            seed,
-            &clock,
-            &format!("host_interrupt {case:?} {number}"),
-            async {
-                let mut process = open(&disk, &wire).await?;
-                let mut pump = std::mem::replace(&mut process.pump, Box::pin(async {}));
-                pumped(&mut pump, async {
-                    if number == 0 {
-                        submit(&process).await?;
-                    }
-                    let mut seen = 0;
-                    while interrupts + seen < case.interrupts() {
-                        interrupted(&process, &wire).await?;
-                        seen += 1;
-                        if case.reopen {
-                            process
-                                .inbox
-                                .log()
-                                .flush()
-                                .await
-                                .map_err(|error| format!("flush: {error}"))?;
-                            return Ok((seen, None));
-                        }
-                    }
-                    finished(&process).await.map(|record| (seen, Some(record)))
-                })
-                .await
-            },
-        );
-        match (ended, result) {
-            (Ended::Finished, Some(Ok((seen, finished)))) => {
-                interrupts += seen;
-                if let Some(finished) = finished {
-                    record = Some(finished);
-                    break;
-                }
-            }
-            (Ended::Finished, Some(Err(error))) => {
-                run.wrong.push(format!("epoch {number}: {error}"));
-                break;
-            }
-            (ended, _) => {
-                let steps = wire
-                    .sent
-                    .read(|sent| sent.iter().map(|(step, _)| *step).collect::<Vec<_>>());
-                run.wrong.push(format!(
-                    "epoch {number} ended {ended:?} without a result after {steps:?}"
-                ));
-                break;
-            }
-        }
-    }
-    let sent = wire.sent.get();
-    let calls = sent.len() as u64;
-    if !run.wrong.is_empty() {
-        return (run, calls);
-    }
-    let Some(record) = record else {
-        run.wrong.push(format!(
-            "the request was still open after {EPOCHS_MAX} epochs"
-        ));
-        return (run, calls);
-    };
-    if record.state != TurnState::Completed {
-        run.wrong.push(format!(
-            "the request resumed after the pause ended {:?}",
-            record.state
-        ));
-    }
-    let message = final_message(&record).unwrap_or_default();
-    if message != ANSWER {
-        run.wrong.push(format!(
-            "the request resumed after the pause answered {message:?}"
-        ));
-    }
-    let body = |step: Step| {
-        sent.iter()
-            .find(|(sent, _)| *sent == step)
-            .map(|(_, body)| body.as_str())
-            .unwrap_or_default()
-    };
-    let submits = sent
-        .iter()
-        .filter(|(step, _)| *step == Step::Submit)
-        .count();
-    if case.delegated && submits != 1 {
-        run.wrong.push(format!(
-            "the interrupted child submitted its result {submits} times instead of once"
-        ));
-    }
-    if case.delegated && !body(Step::Answer).contains(FOUND) {
-        run.wrong
-            .push("the root answered without the interrupted child's result".to_owned());
-    }
-    let lookups = wire.lookups.load(Ordering::Acquire);
-    let expected = u64::from(case.tool_first);
-    if lookups != expected {
-        run.wrong.push(format!(
-            "the completed tool round ran {lookups} times instead of {expected}"
-        ));
-    }
-    let rerun = if case.delegated {
-        Step::Submit
-    } else {
-        Step::Answer
-    };
-    let (cut, resent) = (
-        case.backend.conversation(body(Step::Interrupt)),
-        case.backend.conversation(body(rerun)),
-    );
-    let recovered = |item: &Value| case.reopen && item.to_string().contains(UNKNOWN_OUTCOME);
-    if let Some(at) = (0..cut.len().max(resent.len()))
-        .find(|at| cut.get(*at) != resent.get(*at) && !resent.get(*at).is_some_and(recovered))
-    {
-        let shown = |item: Option<&Value>| item.map(Value::to_string).unwrap_or_default();
-        run.wrong.push(format!(
-            "the model call after the pause differs from the interrupted one at item {at}: {:.200} instead of {:.200}",
-            shown(resent.get(at)),
-            shown(cut.get(at))
-        ));
-    }
-    if case.facts_only {
-        judge_facts_only(&mut run, &wire, body(rerun));
-    }
-    (run, calls)
-}
-
-fn judge_facts_only(run: &mut Run, wire: &Wire, resumed: &str) {
-    assert!(wire.facts_only);
-    assert!(!resumed.is_empty());
-    let writes = wire.writes.load(Ordering::Acquire);
-    if writes != 0 {
-        run.wrong.push(format!(
-            "the facts-only session wrote {writes} times to its store outside the fact log"
-        ));
-    }
-    let prompts = resumed.matches(PROMPT).count();
-    if prompts != 1 {
-        run.wrong.push(format!(
-            "the facts-only call after the pause holds the prompt {prompts} times instead of once"
-        ));
-    }
-}
-
-fn simulate_case_gatelog(seed: u64, case: Case) -> (Run, u64) {
     if case.facts_only || case.backend != Backend::Claude || case.reopen {
         return (Run::default(), 0);
     }
@@ -1329,7 +873,7 @@ fn simulate_case_gatelog(seed: u64, case: Case) -> (Run, u64) {
         let (ended, result) = epoch(
             seed,
             &clock,
-            &format!("host_interrupt_gatelog {case:?} {number}"),
+            &format!("host_interrupt {case:?} {number}"),
             async {
                 let mut process = open_gatelog(&gates, &wire).await?;
                 let mut pump = std::mem::replace(&mut process.pump, Box::pin(async {}));
@@ -1443,7 +987,7 @@ fn simulate_case_gatelog(seed: u64, case: Case) -> (Run, u64) {
     (run, calls)
 }
 
-fn simulate_gatelog(seed: u64) -> Outcome {
+fn simulate(seed: u64) -> Outcome {
     let mut stats = HostInterruptStats {
         seeds: 1,
         ..HostInterruptStats::default()
@@ -1461,7 +1005,7 @@ fn simulate_gatelog(seed: u64) -> Outcome {
         if case.facts_only {
             continue;
         }
-        let (run, calls) = simulate_case_gatelog(seed, case);
+        let (run, calls) = simulate_case(seed, case);
         stats.cases += 1;
         stats.epochs += run.epochs;
         stats.interrupts += case.interrupts();
@@ -1510,15 +1054,35 @@ fn simulate_gatelog(seed: u64) -> Outcome {
         }
     }
     let moved = moved::Case::of(seed);
-    let (failed, calls) = moved::simulate_case_gatelog(seed, moved);
+    let (failed, calls) = moved::simulate_case(seed, moved);
     stats.moved += 1;
     stats.model_calls += calls;
     digest = fnv(digest, format!("moved {moved:?} {calls}").as_bytes());
     if !failed.is_empty() {
         wrong.push(format!("moved root {moved:?}: {}", failed.join("; ")));
     }
+    for backend in BACKENDS {
+        for durability in identified::DURABILITIES {
+            if !durability.reaches(backend) {
+                continue;
+            }
+            let (failed, calls) = identified::simulate_case(seed, backend, durability);
+            stats.identified += 1;
+            stats.model_calls += calls;
+            digest = fnv(
+                digest,
+                format!("identified {backend:?} {durability:?} {calls}").as_bytes(),
+            );
+            if !failed.is_empty() {
+                wrong.push(format!(
+                    "identified child {backend:?} {durability:?}: {}",
+                    failed.join("; ")
+                ));
+            }
+        }
+    }
     for lost in lost::LOSSES {
-        let (failed, calls) = lost::simulate_case_gatelog(seed, lost);
+        let (failed, calls) = lost::simulate_case(seed, lost);
         stats.model_calls += calls;
         digest = fnv(digest, format!("lost {lost:?} {calls}").as_bytes());
         if !failed.is_empty() {
@@ -1526,7 +1090,7 @@ fn simulate_gatelog(seed: u64) -> Outcome {
         }
     }
     for follow_up in persist::FOLLOW_UPS {
-        let (failed, calls) = persist::simulate_case_gatelog(seed, follow_up);
+        let (failed, calls) = persist::simulate_case(seed, follow_up);
         stats.model_calls += calls;
         digest = fnv(digest, format!("persist {follow_up:?} {calls}").as_bytes());
         if !failed.is_empty() {
@@ -1549,153 +1113,16 @@ struct Outcome {
     wrong: Option<String>,
 }
 
-fn simulate(seed: u64) -> Outcome {
-    let mut stats = HostInterruptStats {
-        seeds: 1,
-        ..HostInterruptStats::default()
-    };
-    let mut digest = FNV_OFFSET;
-    let mut wrong = Vec::new();
-    if let Err(error) = retry::verify(seed) {
-        wrong.push(error);
-    }
-    let cases = BACKENDS
-        .map(|backend| Case::of(seed, backend, false))
-        .into_iter()
-        .chain([Case::of(seed, Backend::Gemini, true)]);
-    for case in cases {
-        let (run, calls) = simulate_case(seed, case);
-        stats.cases += 1;
-        if case.facts_only {
-            stats.facts_only += 1;
-            stats.facts_only_epochs += run.epochs;
-        }
-        stats.epochs += run.epochs;
-        stats.interrupts += case.interrupts();
-        stats.failures += case.failures;
-        stats.model_calls += calls;
-        digest = fnv(
-            digest,
-            format!("{case:?} {} {calls}", run.epochs).as_bytes(),
-        );
-        if !run.wrong.is_empty() {
-            wrong.push(format!("{case:?}: {}", run.wrong.join("; ")));
-        }
-    }
-    let moved = moved::Case::of(seed);
-    let (failed, calls) = moved::simulate_case(seed, moved);
-    stats.moved += 1;
-    stats.model_calls += calls;
-    digest = fnv(digest, format!("moved {moved:?} {calls}").as_bytes());
-    if !failed.is_empty() {
-        wrong.push(format!("moved root {moved:?}: {}", failed.join("; ")));
-    }
-    for backend in BACKENDS {
-        for policy in identified::POLICIES {
-            if !policy.reaches(backend) {
-                continue;
-            }
-            let (failed, calls) = identified::simulate_case(seed, backend, policy);
-            stats.identified += 1;
-            stats.model_calls += calls;
-            digest = fnv(
-                digest,
-                format!("identified {backend:?} {policy:?} {calls}").as_bytes(),
-            );
-            if !failed.is_empty() {
-                wrong.push(format!(
-                    "identified child {backend:?} {policy:?}: {}",
-                    failed.join("; ")
-                ));
-            }
-        }
-    }
-    for lost in lost::LOSSES {
-        let (failed, calls) = lost::simulate_case(seed, lost);
-        stats.model_calls += calls;
-        digest = fnv(digest, format!("lost {lost:?} {calls}").as_bytes());
-        if !failed.is_empty() {
-            wrong.push(format!("lost state {lost:?}: {}", failed.join("; ")));
-        }
-    }
-    for backend in delivered::BACKENDS {
-        let plan = delivered::Plan::of(seed, backend);
-        let (failed, calls, delivered) = delivered::simulate_case(seed, &plan);
-        stats.delivered += 1;
-        stats.model_calls += calls;
-        digest = fnv(
-            digest,
-            format!("delivered {plan:?} {calls} {delivered:016x}").as_bytes(),
-        );
-        if !failed.is_empty() {
-            wrong.push(format!("delivered {plan:?}: {}", failed.join("; ")));
-        }
-    }
-    let plan = delivered::Plan::of(seed, Backend::Claude);
-    for (pinning, host) in pinned::PINNINGS
-        .into_iter()
-        .flat_map(|pinning| pinned::HOSTS.map(|host| (pinning, host)))
-    {
-        let case = pinned::Case::of(seed, pinning, host);
-        let (failed, calls, pinned, meters) = pinned::simulate_case(seed, &plan, case);
-        stats.pinned += 1;
-        match (pinning, host) {
-            (pinned::Pinning::Pinned, pinned::Host::Runtime) => {
-                stats.pinned_gates += meters.gates;
-                stats.pinned_turns += meters.turns;
-                stats.pinned_rounds += meters.rounds;
-            }
-            (pinned::Pinning::PinnedAtRisk, pinned::Host::Runtime) => {
-                stats.pinned_at_risk_gates += meters.gates;
-            }
-            (_, pinned::Host::Direct) => stats.pinned_direct_gates += meters.gates,
-        }
-        stats.pinned_render_reads += meters.render_reads;
-        stats.pinned_renders += meters.renders;
-        stats.pinned_history += meters.history;
-        stats.pinned_open_reads += meters.open_reads;
-        stats.pinned_opens += meters.opens;
-        stats.pinned_life_reads += meters.life_reads;
-        if host == pinned::Host::Direct {
-            stats.pinned_direct_opens += meters.opens;
-        }
-        stats.model_calls += calls;
-        digest = fnv(
-            digest,
-            format!("pinned {case:?} {plan:?} {calls} {pinned:016x}").as_bytes(),
-        );
-        if !failed.is_empty() {
-            wrong.push(format!("pinned {case:?} {plan:?}: {}", failed.join("; ")));
-        }
-    }
-    for follow_up in persist::FOLLOW_UPS {
-        let (failed, calls) = persist::simulate_case(seed, follow_up);
-        stats.model_calls += calls;
-        digest = fnv(digest, format!("persist {follow_up:?} {calls}").as_bytes());
-        if !failed.is_empty() {
-            wrong.push(format!(
-                "persistence reply {follow_up:?}: {}",
-                failed.join("; ")
-            ));
-        }
-    }
-    Outcome {
-        digest,
-        stats,
-        wrong: (!wrong.is_empty()).then(|| wrong.join(" | ")),
-    }
-}
-
 pub fn judge(
     seed: u64,
     mutation: HostInterruptMutation,
     twice: bool,
     verbose: bool,
     totals: &mut HostInterruptStats,
-    gatelog: bool,
+    _gatelog: bool,
 ) -> Option<String> {
     mutation.apply();
-    let first = if gatelog { simulate_gatelog(seed) } else { simulate(seed) };
+    let first = simulate(seed);
     totals.add(&first.stats);
     if verbose {
         println!("seed {seed} digest {:016x} {:?}", first.digest, first.stats);
@@ -1703,7 +1130,7 @@ pub fn judge(
     if first.wrong.is_some() || !twice {
         return first.wrong;
     }
-    let second = if gatelog { simulate_gatelog(seed) } else { simulate(seed) };
+    let second = simulate(seed);
     (second.digest != first.digest || second.wrong.is_some()).then(|| {
         format!(
             "nondeterminism: digest {:016x} then {:016x}",

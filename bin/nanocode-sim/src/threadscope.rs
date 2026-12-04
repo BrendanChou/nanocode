@@ -305,7 +305,7 @@ pub struct ThreadScopeStats {
     pub claim_bytes_max: u64,
     pub claim_rows_max: u64,
     pub history_bytes_max: u64,
-    pub import_ops: u64,
+    pub export_ops: u64,
     pub store_ops: u64,
     pub store_reopens: u64,
     pub journal_ops: u64,
@@ -388,7 +388,7 @@ impl ThreadScopeStats {
         self.claim_bytes_max = self.claim_bytes_max.max(other.claim_bytes_max);
         self.claim_rows_max = self.claim_rows_max.max(other.claim_rows_max);
         self.history_bytes_max = self.history_bytes_max.max(other.history_bytes_max);
-        self.import_ops += other.import_ops;
+        self.export_ops += other.export_ops;
         self.store_ops += other.store_ops;
         self.store_reopens += other.store_reopens;
         self.journal_ops += other.journal_ops;
@@ -910,6 +910,10 @@ fn scoped(rng: &mut Rng, turns: u64, state: Option<&ThreadState>) -> ThreadComma
                         Fact::EffectResult(EffectResult {
                             call_id,
                             output: raw(&json!({ "done": true })),
+                            duration_ns: None,
+                            status: None,
+                            structured_result: None,
+                            tool: None,
                         }),
                         held,
                     )],
@@ -997,6 +1001,8 @@ fn fact_input(rng: &mut Rng) -> OwnedFact<u64> {
         metadata: raw(&json!(null)),
         hand: None,
         first: None,
+        session_id: None,
+        item_id: None,
     })
 }
 
@@ -2200,6 +2206,14 @@ fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>, twice: bo
         if let Some(wrong) = store.wrong.read(Clone::clone) {
             flag(&world.wrong, wrong);
         }
+    if world.wrong.read(Option::is_none) {
+        let gate_sessions = self::world(&mut rng, time);
+        crate::threadsessions::run(&mut rng, &gate_sessions, &mut stats);
+        gate_sessions.net.nodes.set(Vec::new());
+        if let Some(wrong) = gate_sessions.wrong.read(Clone::clone) {
+            flag(&world.wrong, wrong);
+        }
+    }
     }
     if world.wrong.read(Option::is_none) {
         let journals = self::world(&mut rng, time);
@@ -2218,10 +2232,10 @@ fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>, twice: bo
         }
     }
     if world.wrong.read(Option::is_none) {
-        let imports = self::world(&mut rng, time);
-        crate::threadimport::run(&mut rng, &imports, &mut stats);
-        imports.net.nodes.set(Vec::new());
-        if let Some(wrong) = imports.wrong.read(Clone::clone) {
+        let exports = self::world(&mut rng, time);
+        crate::threadexport::run(&mut rng, &exports, &mut stats);
+        exports.net.nodes.set(Vec::new());
+        if let Some(wrong) = exports.wrong.read(Clone::clone) {
             flag(&world.wrong, wrong);
         }
     }

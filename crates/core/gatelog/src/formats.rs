@@ -20,10 +20,74 @@ pub const LOG_VERSION: u8 = 1;
 
 pub const SNAPSHOT_FAMILY: &str = "gatelog_snapshot";
 
-pub const SNAPSHOT_VERSION: u8 = 4;
+pub const SNAPSHOT_VERSION: u8 = 7;
 
-const SNAPSHOT_RELEASES: [(u8, Option<&str>); 4] =
-    [(1, None), (2, None), (3, None), (SNAPSHOT_VERSION, None)];
+pub const SECTIONED_SNAPSHOT: u8 = 7;
+
+pub const SNAPSHOT_READS: [u8; 4] = [4, 5, 6, SNAPSHOT_VERSION];
+
+pub const SNAPSHOT_WRITE: u8 = 6;
+
+const SNAPSHOT_RELEASES: [(u8, Option<&str>); 7] = [
+    (1, None),
+    (2, None),
+    (3, None),
+    (4, Some("build-6207f41")),
+    (5, Some("build-5716e5d")),
+    (6, Some("build-0fff251")),
+    (SNAPSHOT_VERSION, None),
+];
+
+pub const DEFAULT_SNAPSHOT: Option<u8> = None;
+
+/// A fold snapshot's head may carry the turn index through its live gates (a session host's turn
+/// records and event sequence, and where the walk of the gates' turn facts stopped), so a reopened
+/// session folds only the gates after it. A reader that does not know the field ignores it and
+/// folds every turn fact; one that knows it uses it only while the live gates still start and end
+/// where the index says.
+pub const SNAPSHOT_TURNS_FAMILY: &str = "gatelog_snapshot_turns";
+
+pub const SNAPSHOT_TURNS_VERSION: u8 = 1;
+
+const SNAPSHOT_TURNS_RELEASES: [(u8, Option<&str>); 1] =
+    [(SNAPSHOT_TURNS_VERSION, Some("build-0fff251"))];
+
+/// Whether sessions write the turn index by default: not until a release reads it.
+pub const DEFAULT_SNAPSHOT_TURNS: Option<u8> = None;
+
+#[must_use]
+pub fn snapshot_turns_releases() -> Vec<(u8, Option<&'static str>)> {
+    let formats = SNAPSHOT_TURNS_RELEASES.to_vec();
+    assert_eq!(
+        formats.last().map(|(format, _)| *format),
+        Some(SNAPSHOT_TURNS_VERSION),
+        "the newest fold snapshot turn index is registered last"
+    );
+    formats
+}
+
+#[must_use]
+pub fn snapshot_turns_default() -> Option<u8> {
+    assert!(
+        DEFAULT_SNAPSHOT_TURNS.is_none_or(|default| SNAPSHOT_TURNS_RELEASES
+            .iter()
+            .any(|(format, release)| *format == default && release.is_some())),
+        "a release reads the default fold snapshot turn index"
+    );
+    DEFAULT_SNAPSHOT_TURNS
+}
+
+/// Whether a session's fold snapshot carries its turn index: by default once a release reads
+/// it, or wherever a simulator or benchmark released it with
+/// [crate::sim::release_snapshot_turns].
+#[must_use]
+pub const SNAPSHOT_TURNS_WRITE: bool = true;
+
+pub fn snapshot_turns_written() -> bool {
+    SNAPSHOT_TURNS_WRITE
+        || snapshot_turns_default().is_some()
+        || crate::sim::snapshot_turns_released()
+}
 
 pub const TEMPLATE_FAMILY: &str = "gatelog_template";
 
@@ -35,15 +99,29 @@ const TEMPLATE_RELEASES: [(u8, Option<&str>); 1] = [(TEMPLATE_VERSION, None)];
 
 pub const CELLS_FAMILY: &str = "gatelog_cells";
 
-pub const CELLS_VERSION: u8 = 1;
+/// Format 1 kept a session's stored Code Mode values inline in its journals row.
+pub const CELLS_INLINE_VERSION: u8 = 1;
 
-const CELLS_RELEASES: [(u8, Option<&str>); 1] = [(CELLS_VERSION, None)];
+/// Format 2 keeps them in a row of their own, written only when they change.
+pub const CELLS_VERSION: u8 = 2;
+
+const CELLS_RELEASES: [(u8, Option<&str>); 2] = [
+    (CELLS_INLINE_VERSION, Some("build-5716e5d")),
+    (CELLS_VERSION, Some("build-37c503f")),
+];
+
+/// The Code Mode cell journal format writers emit: format 1 until a release
+/// reads format 2 and every consumer runs it.
+pub const DEFAULT_CELLS: Option<u8> = None;
 
 const LOG_RELEASES: [(u8, Option<&str>); 1] = [(LOG_VERSION, Some("build-8afb98b"))];
 
 const SHARD_RELEASES: [(u8, Option<&str>); 1] = [(SHARD_VERSION, Some("build-8afb98b"))];
 
-const RELEASES: [(u8, Option<&str>); 2] = [(BASE_VERSION, Some("build-8afb98b")), (VERSION, None)];
+const RELEASES: [(u8, Option<&str>); 2] = [
+    (BASE_VERSION, Some("build-8afb98b")),
+    (VERSION, Some("build-a648294")),
+];
 
 #[must_use]
 pub fn releases() -> Vec<(u8, Option<&'static str>)> {
@@ -93,6 +171,49 @@ pub fn snapshot_releases() -> Vec<(u8, Option<&'static str>)> {
         "the newest gate log fold snapshot format is registered last"
     );
     formats
+}
+
+#[must_use]
+pub fn snapshot_writable() -> u8 {
+    if let Some(version) = crate::sim::snapshot_written() {
+        return version;
+    }
+    assert!(
+        SNAPSHOT_RELEASES
+            .iter()
+            .any(|(format, release)| *format == SNAPSHOT_WRITE && release.is_some()),
+        "a release reads the fold snapshot version sessions write"
+    );
+    SNAPSHOT_WRITE
+}
+
+#[must_use]
+pub fn snapshot_reads(version: u8) -> bool {
+    SNAPSHOT_READS.contains(&version) && !crate::sim::snapshot_unread(version)
+}
+
+#[must_use]
+pub fn snapshot_default() -> Option<u8> {
+    assert!(
+        DEFAULT_SNAPSHOT.is_none_or(|default| default == SNAPSHOT_VERSION
+            && SNAPSHOT_RELEASES
+                .iter()
+                .any(|(format, release)| *format == default && release.is_some())),
+        "a release reads the default fold snapshot format"
+    );
+    DEFAULT_SNAPSHOT
+}
+
+#[must_use]
+pub fn cells_default() -> Option<u8> {
+    assert!(
+        DEFAULT_CELLS.is_none_or(|default| default == CELLS_VERSION
+            && CELLS_RELEASES
+                .iter()
+                .any(|(format, release)| *format == default && release.is_some())),
+        "a release reads the default Code Mode cell journal format"
+    );
+    DEFAULT_CELLS
 }
 
 #[must_use]

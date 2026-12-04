@@ -615,6 +615,10 @@ impl World {
             let result = Fact::EffectResult(EffectResult {
                 call_id: call,
                 output,
+                duration_ns: None,
+                status: None,
+                structured_result: None,
+                tool: None,
             });
             self.commit(result, Point::Recovery)?;
         }
@@ -712,6 +716,8 @@ impl World {
             metadata: raw("{}".to_owned()),
             hand: None,
             first: None,
+            session_id: None,
+            item_id: None,
         });
         if self.commit(fact, Point::Admission)?.is_none() {
             return Ok(());
@@ -736,6 +742,7 @@ impl World {
                 last,
                 outcome: Outcome::Completed,
                 result: raw("{}".to_owned()),
+                cost_usd: None,
             },
         });
         if self.commit(finished, Point::Finish)?.is_some() {
@@ -765,6 +772,11 @@ impl World {
             turn: turn.clone(),
             response,
             content: None,
+            duration_ns: None,
+            attempt: None,
+            replayed: false,
+            time_to_first_event_ns: None,
+            time_to_first_output_ns: None,
         });
         let Some(model_out) = self.commit(out, Point::Progress)? else {
             return Ok(());
@@ -809,6 +821,10 @@ impl World {
         let result = Fact::EffectResult(EffectResult {
             call_id: call,
             output,
+            duration_ns: None,
+            status: None,
+            structured_result: None,
+            tool: None,
         });
         self.commit(result, Point::Progress).map(drop)
     }

@@ -23,7 +23,7 @@ impl TaskShell {
     }
 }
 
-const fn running(session: i64) -> ExecCommandResult {
+pub(super) const fn running(session: i64) -> ExecCommandResult {
     ExecCommandResult {
         error: None,
         chunk_id: None,
@@ -103,7 +103,7 @@ struct NoticeWire {
 
 struct NoticeSender(Arc<NoticeWire>);
 
-fn exec(code: &str) -> Vec<Value> {
+pub(super) fn exec(code: &str) -> Vec<Value> {
     vec![
         json!({"functionCall": {"name": "exec", "args": {"code": code, "yield_time_ms": CELL_YIELD}}}),
     ]

@@ -1,4 +1,5 @@
 pub mod formats;
+pub mod sections;
 pub mod sim;
 
 mod content;
@@ -21,10 +22,12 @@ pub use dictionary::{
     Codec, Dictionary, LEVEL_MAX, LEVEL_MIN, Level, NONE as NO_DICTIONARY, shipped,
 };
 pub use gate::{
-    Accepted, AtRisk, Call, Committed, Effect, Key, ThinkingRetention, Turn, TurnGate, Writer,
-    WriterError, key,
+    Accepted, AtRisk, Call, Committed, DEFAULT_AT_RISK_ROUNDS, DEFAULT_AT_RISK_TOKENS, Effect, Key,
+    ThinkingRetention, Turn, TurnGate, Writer, WriterError, key,
 };
-pub use live::{GateMeta, LiveContext, LiveEntry, LiveError, Resume};
+pub use live::{
+    Cursor, Entries, GateMeta, LiveContext, LiveEntry, LiveError, LiveSections, Resume,
+};
 pub use log::{LegacyTables, MigratedSession, Reclaimed, Retention};
 pub use memory::{Fault, MemoryGates, Meter, Reads};
 pub use shard::{Flushed, PackStore, ShardGates, ShardPolicy, Spilled};
@@ -36,7 +39,8 @@ pub use store::{
 pub use wire::{
     Block, CHECK_BYTES, CHUNK_ENVELOPE, ChunkRef, ChunkRow, ClientId, Content, Decoded,
     ENTRY_HEADER_MAX, Encoded, Entry, GATE_ENVELOPE_MAX, HASH_BYTES, Hash, Header, ID_BYTES,
-    InputClass, Kind, Outcome, Status, VARINT_MAX, ValueKind, WireError, chunk_body, decode,
-    decode_entries, encode, entries_body, kept_gates, open_snapshot, pack_chunks, put_entry, put_kept, put_var,
-    seal_snapshot, session_key, unpack_chunks, var_len,
+    InputClass, Kind, Outcome, SnapshotReader, SnapshotWriter, Status, VARINT_MAX, ValueKind,
+    WireError, chunk_body, decode, decode_entries, encode, entries_body, kept_gates, open_snapshot,
+    pack_chunks, put_entry, put_kept, put_var, seal_snapshot, seal_snapshot_with, seal_stream_with,
+    session_key, unpack_chunks, var_len,
 };

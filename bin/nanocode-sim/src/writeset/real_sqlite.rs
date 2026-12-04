@@ -26,9 +26,10 @@ pub enum Mutation {
     SoleLiveTip,
     TemplateMarkIgnored,
     SnapshotBeforeRelease,
+    RootWrittenEveryGate,
 }
 
-pub const ALL: [Mutation; 8] = [
+pub const ALL: [Mutation; 9] = [
     Mutation::DuplicateCommitted,
     Mutation::FenceUnchecked,
     Mutation::UncertainRetried,
@@ -37,6 +38,7 @@ pub const ALL: [Mutation; 8] = [
     Mutation::SoleLiveTip,
     Mutation::TemplateMarkIgnored,
     Mutation::SnapshotBeforeRelease,
+    Mutation::RootWrittenEveryGate,
 ];
 
 pub const COVERAGE: &[&str] = &[
@@ -64,12 +66,15 @@ pub const COVERAGE: &[&str] = &[
     "sqlite_reopened",
     "sqlite_template_sealed",
     "sqlite_template_raw",
+    "sqlite_gate_single_row",
+    "sqlite_sole_ordered_meta",
 ];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
         match self {
             Self::LiveErrorMasked | Self::ClaimUnchecked => self.gates_mutation().name(),
+            Self::RootWrittenEveryGate => "sqlite_root_written_every_gate",
             _ => self.crate_mutation().name(),
         }
     }
@@ -83,6 +88,7 @@ impl Mutation {
             | Self::SnapshotBeforeRelease => Invariant::D1,
             Self::FenceUnchecked | Self::ClaimUnchecked => Invariant::D4,
             Self::UncertainRetried => Invariant::D3,
+            Self::RootWrittenEveryGate => Invariant::D6,
         }
     }
 
@@ -94,7 +100,9 @@ impl Mutation {
             Self::SoleLiveTip => gatelog::sim::Mutation::SoleLiveTip,
             Self::TemplateMarkIgnored => gatelog::sim::Mutation::TemplateMarkIgnored,
             Self::SnapshotBeforeRelease => gatelog::sim::Mutation::SnapshotBeforeRelease,
-            Self::LiveErrorMasked | Self::ClaimUnchecked => gatelog::sim::Mutation::None,
+            Self::LiveErrorMasked | Self::ClaimUnchecked | Self::RootWrittenEveryGate => {
+                gatelog::sim::Mutation::None
+            }
         }
     }
 
@@ -114,6 +122,7 @@ const SEEN_TURNS: u64 = 4;
 const TURNS_MIN: u64 = 8;
 const TURNS_MAX: u64 = 20;
 const WRITERS: usize = 2;
+const LAYOUT_ODDS: u64 = 2;
 const BINARY_ODDS: u64 = 2;
 const SPILL_ODDS: u64 = 2;
 const STAY_ODDS: u64 = 2;
@@ -139,6 +148,12 @@ const TOO_BIG: &str = "string or blob too big";
 const DROPPED: &str = "the sim SQLite connection dropped before the batch was sent";
 const RESTARTED: &str = "the sim SQLite host restarted inside the transaction";
 const REPLY_LOST: &str = "the sim SQLite reply was lost after the commit";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layout {
+    Fenced,
+    Sole,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fault {
@@ -621,16 +636,19 @@ struct State {
     tables: Tables,
     traces: Vec<Trace>,
     rng: Rng,
+    sole: bool,
     binary: bool,
     limit: Option<u64>,
     key: u64,
+    root_written_every_gate: bool,
     points: BTreeSet<&'static str>,
     oversized: Vec<String>,
+    write_amp: Vec<String>,
     written: u64,
 }
 
 impl State {
-    fn gate_of(&self, statements: &[(&'static str, Params<'_>)]) -> (u64, Sent) {
+    fn gate_of(&self, statements: &[(&'static str, Params<'_>)]) -> (u64, Kind, Sent) {
         let mut body = None;
         let mut inline = Vec::new();
         let mut pieces = Vec::new();
@@ -656,20 +674,86 @@ impl State {
         } else {
             inline
         };
-        let seq = gatelog::decode(self.key, &body)
+        let header = gatelog::decode(self.key, &body)
             .expect("SqlGates sends gates the wire decodes")
-            .header
-            .seq;
-        (seq, Sent { body, packed })
+            .header;
+        (header.seq, header.kind, Sent { body, packed })
     }
 
     fn batch(
         &mut self,
         conn: usize,
         operation: &str,
+        settle: Option<Settle>,
         statements: &[(&'static str, Params<'_>)],
     ) -> Result<Vec<Vec<Vec<Cell>>>, StoreError> {
         let gate = (operation == "mws_gate").then(|| self.gate_of(statements));
+        if let Some((seq, kind, _)) = &gate
+            && *kind != Kind::Compaction
+        {
+            let mut root_writes = statements
+                .iter()
+                .filter(|(sql, _)| {
+                    matches!(
+                        Statement::of(sql),
+                        Statement::MoveRoot | Statement::MoveRootSole
+                    )
+                })
+                .count();
+            if self.root_written_every_gate {
+                root_writes += 1;
+            }
+            let spills = statements
+                .iter()
+                .filter(|(sql, _)| {
+                    matches!(Statement::of(sql), Statement::Spill | Statement::SoleSpill)
+                })
+                .count();
+            let templates = statements
+                .iter()
+                .filter(|(sql, _)| matches!(Statement::of(sql), Statement::PutTemplate))
+                .count();
+            let writes = statements
+                .iter()
+                .filter(|(sql, _)| Statement::of(sql).writes())
+                .count()
+                + usize::from(self.root_written_every_gate);
+            if root_writes > 0 {
+                self.write_amp.push(format!(
+                    "non-compaction gate {seq} wrote mws_root {root_writes} times"
+                ));
+            } else if spills == 0 && writes != 1 + templates {
+                self.write_amp.push(format!(
+                    "unspilled non-compaction gate {seq} ran {writes} write statements instead of {}",
+                    1 + templates
+                ));
+            } else {
+                self.points.insert("sqlite_gate_single_row");
+            }
+        }
+        if let Some(settle) = settle {
+            let expected = if self.sole {
+                Settle::Ordered
+            } else {
+                Settle::Durable
+            };
+            match operation {
+                "mws_gate" if settle != Settle::Durable => {
+                    self.write_amp
+                        .push("mws_gate did not request Settle::Durable".to_owned());
+                }
+                "mws_claim" | "mws_put_template" | "mws_put_snapshot" => {
+                    if settle != expected {
+                        self.write_amp.push(format!(
+                            "{operation} requested {settle:?} instead of {expected:?}"
+                        ));
+                    } else if self.sole {
+                        self.points.insert("sqlite_sole_ordered_meta");
+                    }
+                }
+                _ => {}
+            }
+        }
         let trace = &mut self.traces[conn];
         if matches!(operation, "mws_tip" | "mws_claim" | "mws_live")
             && trace.unresolved.take().is_some()
@@ -692,8 +776,8 @@ impl State {
             }
             _ => None,
         };
-        let seq = gate.as_ref().map(|(seq, _)| *seq);
-        if let Some((seq, sent)) = gate {
+        let seq = gate.as_ref().map(|(seq, _, _)| *seq);
+        if let Some((seq, _, sent)) = gate {
             trace.writes += 1;
             if trace.unresolved == Some(seq) {
                 trace.blind.push(seq);
@@ -798,7 +882,7 @@ impl Sql for Conn {
                 .collect();
             let results = self
                 .db
-                .with(|state| state.batch(self.id, operation, &statements))?;
+                .with(|state| state.batch(self.id, operation, None, &statements))?;
             Ok(results
                 .iter()
                 .map(|rows| {
@@ -843,7 +927,7 @@ impl Sql for BinaryConn {
     fn stream<'a>(
         &'a self,
         _access: SqlAccess,
-        _settle: Settle,
+        settle: Settle,
         operation: &'static str,
         statements: &'a [SqlQuery<'a>],
         sink: &'a mut dyn SqlSink,
@@ -856,7 +940,7 @@ impl Sql for BinaryConn {
             let results = self
                 .0
                 .db
-                .with(|state| state.batch(self.0.id, operation, &typed))?;
+                .with(|state| state.batch(self.0.id, operation, Some(settle), &typed))?;
             for (statement, rows) in results.iter().enumerate() {
                 for row in rows {
                     let cells: Vec<Option<Vec<u8>>> = row.iter().map(Cell::binary).collect();
@@ -949,6 +1033,7 @@ struct Writer {
 struct Sim<'r> {
     run: &'r mut Run,
     db: Arc<SimDb>,
+    layout: Layout,
     binary: bool,
     session: gatelog::Session,
     rng: Rng,
@@ -996,8 +1081,11 @@ impl Sim<'_> {
             } else {
                 Arc::new(host)
             };
-            let gates = block_on(gatelog::SqlGates::sole(sql))
-                .expect("the sim SQLite takes the gate log schema");
+            let gates = match self.layout {
+                Layout::Fenced => gatelog::SqlGates::reader(sql),
+                Layout::Sole => block_on(gatelog::SqlGates::sole(sql)),
+            }
+            .expect("the sim SQLite takes the gate log schema");
             let store = Arc::new(gates);
             match block_on(GateSession::open(
                 Arc::clone(&store) as Arc<dyn GateStore>,
@@ -1503,7 +1591,7 @@ impl Sim<'_> {
     }
 }
 
-fn templated(run: &mut Run, db: &Arc<SimDb>, binary: bool, released: bool) {
+fn templated(run: &mut Run, db: &Arc<SimDb>, layout: Layout, binary: bool, released: bool) {
     let digest = gatelog::hash(TEMPLATE_BODY);
     let Some(stored) = db.with(|state| state.tables.templates.get(digest.as_slice()).cloned())
     else {
@@ -1540,9 +1628,12 @@ fn templated(run: &mut Run, db: &Arc<SimDb>, binary: bool, released: bool) {
     } else {
         Arc::new(host)
     };
-    let read = block_on(gatelog::SqlGates::sole(sql))
-        .map_err(|error| error.to_string())
-        .and_then(|gates| block_on(gates.template(&digest)).map_err(|error| error.to_string()));
+    let read = match layout {
+        Layout::Fenced => gatelog::SqlGates::reader(sql),
+        Layout::Sole => block_on(gatelog::SqlGates::sole(sql)),
+    }
+    .map_err(|error| error.to_string())
+    .and_then(|gates| block_on(gates.template(&digest)).map_err(|error| error.to_string()));
     match read {
         Ok(Some(body)) if body == TEMPLATE_BODY => {}
         other => run.fail(
@@ -1556,18 +1647,21 @@ fn templated(run: &mut Run, db: &Arc<SimDb>, binary: bool, released: bool) {
     }
 }
 
-fn claims(run: &mut Run, binary: bool, limit: Option<u64>) {
+fn claims(run: &mut Run, layout: Layout, binary: bool, limit: Option<u64>) {
     let label = "write_set_sqlite_claims";
     let db = Arc::new(SimDb {
         state: Slot::new(Some(State {
             tables: Tables::default(),
             traces: Vec::new(),
             rng: Rng::derive(run.seed, label),
+            sole: layout == Layout::Sole,
             binary,
             limit,
             key: gatelog::Session::new(label).key(),
+            root_written_every_gate: false,
             points: BTreeSet::new(),
             oversized: Vec::new(),
+            write_amp: Vec::new(),
             written: 0,
         })),
     });
@@ -1585,7 +1679,10 @@ fn claims(run: &mut Run, binary: bool, limit: Option<u64>) {
         } else {
             Arc::new(host)
         };
-        let gates = block_on(gatelog::SqlGates::sole(sql));
+        let gates = match layout {
+            Layout::Fenced => gatelog::SqlGates::reader(sql),
+            Layout::Sole => block_on(gatelog::SqlGates::sole(sql)),
+        };
         Arc::new(gates.expect("the sim SQLite takes the gate log schema"))
     };
     let default = open();
@@ -1622,7 +1719,11 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
         Mutation::gates_mutation,
     );
     let mut rng = Rng::derive(run.seed, "write_set_sqlite");
-
+    let layout = if rng.below(LAYOUT_ODDS) == 0 {
+        Layout::Fenced
+    } else {
+        Layout::Sole
+    };
     let binary = rng.below(BINARY_ODDS) == 0;
     let limit = (rng.below(SPILL_ODDS) == 0).then_some(ROW_LIMIT);
     let writers = WRITERS;
@@ -1633,15 +1734,21 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
             tables: Tables::default(),
             traces: Vec::new(),
             rng: Rng::derive(run.seed, "write_set_sqlite_host"),
+            sole: layout == Layout::Sole,
             binary,
             limit,
             key: session.key(),
+            root_written_every_gate: picked == Some(Mutation::RootWrittenEveryGate),
             points: BTreeSet::new(),
             oversized: Vec::new(),
+            write_amp: Vec::new(),
             written: 0,
         })),
     });
-    run.cover("sqlite_sole");
+    run.cover(match layout {
+        Layout::Fenced => "sqlite_fenced",
+        Layout::Sole => "sqlite_sole",
+    });
     run.cover(if binary {
         "sqlite_binary"
     } else {
@@ -1649,11 +1756,12 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     });
     gatelog::sim::mutate(mutation);
     nanocode_gates::sim::mutate(gates);
-    claims(run, binary, limit);
+    claims(run, layout, binary, limit);
     gatelog::sim::release_formats(released);
     let mut sim = Sim {
         run,
         db: Arc::clone(&db),
+        layout,
         binary,
         session,
         rng,
@@ -1666,14 +1774,15 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     sim.drive(writers);
     let (acked, fenced, restarts) = (sim.acked.len() as u64, sim.fenced, sim.restarts);
     drop(sim);
-    templated(run, &db, binary, released);
+    templated(run, &db, layout, binary, released);
     gatelog::sim::release_formats(false);
     gatelog::sim::mutate(gatelog::sim::Mutation::None);
     nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
-    let (points, oversized, blind, spilled, bodies) = db.with(|state| {
+    let (points, oversized, write_amp, blind, spilled, bodies) = db.with(|state| {
         (
             std::mem::take(&mut state.points),
             std::mem::take(&mut state.oversized),
+            std::mem::take(&mut state.write_amp),
             state
                 .traces
                 .iter()
@@ -1697,6 +1806,10 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     run.checked(Invariant::D1);
     for message in oversized {
         run.fail(Invariant::D1, message);
+    }
+    run.checked(Invariant::D6);
+    for message in write_amp {
+        run.fail(Invariant::D6, message);
     }
     run.checked(Invariant::D3);
     for seq in blind {

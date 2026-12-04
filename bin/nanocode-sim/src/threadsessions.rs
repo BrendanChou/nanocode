@@ -6,8 +6,9 @@ use nanocode::{
     turnlog::{LogHost, OneLog, Policy, ThreadState},
 };
 use nanocode_durability_core::{
-    Decision, DurableFold, Fact, FactLog, FactLogs, FoldError, Folded, Input, InputKind, ModelOut,
-    OwnedFact, Seen, StateStore, VALUE_INLINE_BYTES, Value, commit_fact, fold_facts,
+    Decision, DurableFold, Fact, FactLog, FactLogs, FoldError, Folded, Input, InputKind, Marker,
+    ModelOut, Outcome, OwnedFact, Seen, StateStore, TurnStatus, VALUE_INLINE_BYTES, Value,
+    commit_fact, fold_facts,
 };
 use nanocode_turnlog::{CachedAt, FOLD_SNAPSHOT_KEY, Record, SNAPSHOT_RATIO, cache_key};
 use serde::{Deserialize, Serialize};
@@ -178,6 +179,8 @@ async fn turn(
                 metadata: raw("system"),
                 hand: None,
                 first: None,
+                session_id: None,
+                item_id: None,
             }),
         )
         .await?;
@@ -189,6 +192,11 @@ async fn turn(
                 turn: id.to_owned(),
                 response,
                 content: None,
+                duration_ns: None,
+                attempt: None,
+                replayed: false,
+                time_to_first_event_ns: None,
+                time_to_first_output_ns: None,
             }),
         )
         .await?;
@@ -481,12 +489,19 @@ pub(crate) async fn agrees(
                 metadata: raw("system"),
                 hand: None,
                 first: None,
+                session_id: None,
+                item_id: None,
             })
         } else {
             Fact::ModelOut(ModelOut {
                 turn: "resident".to_owned(),
                 response: message(rng),
                 content: None,
+                duration_ns: None,
+                attempt: None,
+                replayed: false,
+                time_to_first_event_ns: None,
+                time_to_first_output_ns: None,
             })
         };
         expected.fold = match commit_fact(&*scoped, fold, fact).await {
@@ -495,4 +510,303 @@ pub(crate) async fn agrees(
         };
     }
     Ok(checked)
+}
+
+// --- Gate log session sim (product types only, no sim-only traits) ---
+
+use nanocode_gatelog::{AtRisk, Block, Codec, MemoryGates, ThinkingRetention};
+use nanocode_gates::{
+    Extract, Extracted, GateConfig, GateFacts, Intended, Policy as GatePolicy, SharedGates, Tools,
+    Window,
+};
+use nanocode_tool_host::effects::EffectClass;
+
+use crate::{
+    executor::{Clock, Executor, Task},
+    rng::Rng as SimRng,
+    threadscope::{ThreadScopeStats, World, flag},
+};
+
+const GATE_OPS: std::ops::Range<u64> = 40..160;
+const GATE_STATES: u64 = 2;
+const GATE_REOPEN_PPM: u64 = 60_000;
+const GATE_BLOB_PPM: u64 = 300_000;
+const GATE_SCOPE: &str = "gate-sessions";
+
+/// Minimal Extract: wraps every response as a single Text block.
+struct TextExtract;
+
+impl Extract for TextExtract {
+    fn blocks(&self, response: &RawValue) -> Result<Extracted, String> {
+        Ok(Extracted {
+            blocks: vec![Block::Text(response.get().to_owned())],
+            cost: 0,
+            retrievable: false,
+        })
+    }
+
+    fn response(&self, blocks: &[Block]) -> Result<Box<RawValue>, String> {
+        match blocks.first() {
+            Some(Block::Text(text)) => {
+                RawValue::from_string(text.clone()).map_err(|e| e.to_string())
+            }
+            _ => Err("no text block".to_owned()),
+        }
+    }
+
+    fn intended(&self, _blocks: &[Block], _block: usize) -> Option<Intended> {
+        None
+    }
+}
+
+/// Minimal Tools: nothing is external.
+struct NoTools;
+
+impl Tools for NoTools {
+    fn effect(&self, _tool: &str) -> EffectClass {
+        EffectClass::None
+    }
+}
+
+fn gate_config(store: Arc<MemoryGates>) -> GateConfig {
+    GateConfig {
+        store: store as SharedGates,
+        policy: GatePolicy {
+            codec: Codec::Plain,
+            at_risk: AtRisk { max: None },
+            seen: Window::Turns(1),
+            thinking: ThinkingRetention::Session,
+        },
+        extract: Arc::new(TextExtract),
+        tools: Arc::new(NoTools),
+        workspace: None,
+    }
+}
+
+fn gate_message(rng: &mut Rng) -> Box<RawValue> {
+    let bytes = if rng.chance(GATE_BLOB_PPM) {
+        VALUE_INLINE_BYTES
+            + usize::try_from(rng.below(VALUE_INLINE_BYTES as u64 * 2)).expect("a length fits")
+    } else {
+        usize::try_from(rng.range(MESSAGE_BYTES.start, MESSAGE_BYTES.end)).expect("a length fits")
+    };
+    raw(&format!("{} {}", rng.below(1_000_000), "m".repeat(bytes)))
+}
+
+/// In-memory oracle tracking expected fold state per session: what a refold reads now, and what
+/// survives a reopen. The gate log writes a turn's facts when the turn closes (no at-risk bound
+/// here), so a reopen keeps each session as its last closed turn left it.
+#[derive(Clone, Default)]
+struct Oracle {
+    folds: Vec<(String, String)>,
+    closed: Vec<(String, String)>,
+}
+
+impl Oracle {
+    fn set(held: &mut Vec<(String, String)>, state: &str, json: String) {
+        held.retain(|(s, _)| s != state);
+        held.push((state.to_owned(), json));
+    }
+
+    fn reopened(&mut self) {
+        self.folds.clone_from(&self.closed);
+    }
+}
+
+fn oracle_json(fold: &Folded<Transcript>) -> Result<String, String> {
+    serde_json::to_string(fold.state()).map_err(|e| e.to_string())
+}
+
+/// One async step of the gate log session sim.
+/// Scoped fact logs are kept alive across steps to maintain reader frontiers.
+async fn gate_step(
+    rng: &mut Rng,
+    scoped: &[Arc<dyn FactLog>],
+    oracle: &mut Oracle,
+    step: u64,
+) -> Result<(u64, u64), String> {
+    let idx = usize::try_from(rng.below(GATE_STATES)).expect("state index fits");
+    let state_name = format!("session-{idx}");
+    let facts = &*scoped[idx];
+    let mut checks = 0_u64;
+    let mut blobs = 0_u64;
+    match rng.below(3) {
+        0 => {
+            // Fold, commit Input + ModelOut, compare with oracle
+            let fold = fold_facts::<Transcript>(facts)
+                .await
+                .map_err(|e| format!("gate sessions step {step}: fold: {e}"))?;
+            let turn_id = format!("gt{step}");
+            let sys = raw(&format!("sys {step} {}", "s".repeat(VALUE_INLINE_BYTES)));
+            let (fold, _) = commit_fact(
+                facts,
+                fold,
+                Fact::Input(Input {
+                    turn: turn_id.clone(),
+                    kind: InputKind::Prompt,
+                    value: sys,
+                    metadata: raw("m"),
+                    hand: None,
+                    first: None,
+                    session_id: None,
+                    item_id: None,
+                }),
+            )
+            .await
+            .map_err(|e| format!("gate sessions step {step}: input: {e}"))?;
+            let response = gate_message(rng);
+            let (fold, _) = commit_fact(
+                facts,
+                fold,
+                Fact::ModelOut(ModelOut {
+                    turn: turn_id.clone(),
+                    response,
+                    content: None,
+                    duration_ns: None,
+                    attempt: None,
+                    replayed: false,
+                    time_to_first_event_ns: None,
+                    time_to_first_output_ns: None,
+                }),
+            )
+            .await
+            .map_err(|e| format!("gate sessions step {step}: model: {e}"))?;
+            let (fold, _) = commit_fact(
+                facts,
+                fold,
+                Fact::Marker(Marker::Status {
+                    turn: turn_id,
+                    status: TurnStatus::Finished {
+                        last: 0,
+                        outcome: Outcome::Completed,
+                        result: raw("{}"),
+                        cost_usd: None,
+                    },
+                }),
+            )
+            .await
+            .map_err(|e| format!("gate sessions step {step}: finish: {e}"))?;
+            let j = oracle_json(&fold)?;
+            Oracle::set(&mut oracle.closed, &state_name, j.clone());
+            Oracle::set(&mut oracle.folds, &state_name, j);
+            checks += 1;
+        }
+        1 => {
+            // Fold and compare with oracle (read-only)
+            let f = fold_facts::<Transcript>(facts)
+                .await
+                .map_err(|e| format!("gate sessions step {step}: fold: {e}"))?;
+            let j = oracle_json(&f)?;
+            if let Some((_, oracle_j)) = oracle.folds.iter().find(|(s, _)| *s == state_name) {
+                if j != *oracle_j {
+                    return Err(format!(
+                        "gate sessions step {step}: refold of {state_name} differs from oracle"
+                    ));
+                }
+            }
+            checks += 1;
+        }
+        _ => {
+            // Commit a blob-sized ModelOut (tests blob handling)
+            let fold = fold_facts::<Transcript>(facts)
+                .await
+                .map_err(|e| format!("gate sessions step {step}: fold: {e}"))?;
+            let blob_bytes = VALUE_INLINE_BYTES
+                + usize::try_from(rng.below(VALUE_INLINE_BYTES as u64 * 3)).expect("a length fits");
+            let blob_response = raw(&format!(
+                "{} {}",
+                rng.below(1_000_000),
+                "b".repeat(blob_bytes)
+            ));
+            let (nf, _) = commit_fact(
+                facts,
+                fold,
+                Fact::ModelOut(ModelOut {
+                    turn: format!("blob{step}"),
+                    response: blob_response,
+                    content: None,
+                    duration_ns: None,
+                    attempt: None,
+                    replayed: false,
+                    time_to_first_event_ns: None,
+                    time_to_first_output_ns: None,
+                }),
+            )
+            .await
+            .map_err(|e| format!("gate sessions step {step}: blob: {e}"))?;
+            let j = oracle_json(&nf)?;
+            Oracle::set(&mut oracle.folds, &state_name, j);
+            blobs += 1;
+        }
+    }
+    Ok((checks, blobs))
+}
+
+fn make_scoped(facts: &GateFacts) -> Vec<Arc<dyn FactLog>> {
+    (0..GATE_STATES)
+        .map(|i| facts.scoped(&format!("session-{i}"), false))
+        .collect()
+}
+
+pub(crate) fn run(rng: &mut Rng, world: &World, stats: &mut ThreadScopeStats) {
+    use std::cell::RefCell;
+
+    let store = Arc::new(MemoryGates::new());
+    let mut oracle = Oracle::default();
+    let ops = rng.range(GATE_OPS.start, GATE_OPS.end);
+    let error: RefCell<Option<String>> = RefCell::new(None);
+    let counts: RefCell<(u64, u64, u64, u64)> = RefCell::new((0, 0, 0, 0));
+
+    let clock = Clock::new();
+    let wrong = Arc::clone(&world.wrong);
+    let seed = rng.below(u64::MAX);
+    let mut rng_inner = Rng::derive(seed, GATE_SCOPE);
+
+    let task: Task<'_> = Box::pin(async {
+        let config = gate_config(Arc::clone(&store));
+        let mut gate_facts = Arc::new(GateFacts::new(config));
+        // Keep scoped fact logs alive across all steps so reader frontiers
+        // prevent trim() from discarding facts the oracle still expects.
+        let mut scoped = make_scoped(&gate_facts);
+
+        for step in 0..ops {
+            if rng_inner.chance(GATE_REOPEN_PPM) {
+                // Reopen: drop facts and scoped readers, re-create on the SAME store. Only
+                // closed turns reached MemoryGates, so the oracle goes back to them.
+                drop(scoped);
+                drop(gate_facts);
+                oracle.reopened();
+                let config = gate_config(Arc::clone(&store));
+                gate_facts = Arc::new(GateFacts::new(config));
+                scoped = make_scoped(&gate_facts);
+                counts.borrow_mut().3 += 1;
+                continue;
+            }
+            match gate_step(&mut rng_inner, &scoped, &mut oracle, step).await {
+                Ok((c, b)) => {
+                    let mut held = counts.borrow_mut();
+                    held.0 += 1;
+                    held.1 += c;
+                    held.2 += b;
+                }
+                Err(e) => {
+                    flag(&wrong, e.clone());
+                    *error.borrow_mut() = Some(e);
+                    return;
+                }
+            }
+            if wrong.read(Option::is_some) {
+                return;
+            }
+        }
+    });
+
+    let mut executor = Executor::new(clock, SimRng::derive(seed, GATE_SCOPE));
+    executor.run(vec![task], None);
+
+    let (op_count, check_count, blob_count, reopen_count) = *counts.borrow();
+    stats.store_ops += op_count;
+    stats.store_reopens += reopen_count;
+    stats.session_checks += check_count;
+    stats.session_blobs_checked += blob_count;
 }

@@ -1,3 +1,4 @@
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use nanocode_durability_core::{Append, Replay, Snapshot, StoredFact};
@@ -51,9 +52,10 @@ impl GateTask {
         prefetched: Vec<(Hash, Vec<u8>)>,
         prefetched_chunks: Vec<(ChunkKey, Vec<u8>)>,
     ) -> Result<Self, GatesError> {
-        let opened = GateSession::open_resumed(store, session, policy, live, prefetched, prefetched_chunks)
-            .await?
-            .with_workspace(workspace);
+        let opened =
+            GateSession::open_resumed(store, session, policy, live, prefetched, prefetched_chunks)
+                .await?
+                .with_workspace(workspace);
         let actor = Actor::spawn(opened).map_err(|_| GatesError::Stopped)?;
         Ok(Self { actor })
     }
@@ -127,6 +129,10 @@ impl GateTask {
 
     pub async fn claim(&self) -> Result<(), GatesError> {
         owned!(self, |session| session.claim().await)
+    }
+
+    pub async fn verify_fence(&self) -> Result<(), GatesError> {
+        owned!(self, |session| session.verify_fence().await)
     }
 
     pub async fn flush(&self) -> Result<Committed, GatesError> {
@@ -225,22 +231,85 @@ impl GateTask {
 
     pub(crate) async fn visit<R: Send + 'static>(
         &self,
-        reader: Frontier,
-        turns: bool,
         extract: Arc<dyn Extract>,
         tools: Arc<dyn Tools>,
         keys: Arc<AtomMap<String, Key>>,
         visit: impl FnOnce(&mut dyn Iterator<Item = &StoredFact>) -> R + Send + 'static,
     ) -> Result<(R, u64), GatesError> {
         owned!(self, |session| session
-            .visited(&reader, turns, &*extract, &*tools, &keys, visit)
+            .visited(&*extract, &*tools, &keys, visit)
             .await)
+    }
+
+    pub(crate) async fn fold_turns<S: Send + 'static>(
+        &self,
+        extract: Arc<dyn Extract>,
+        tools: Arc<dyn Tools>,
+        keys: Arc<AtomMap<String, Key>>,
+        state: S,
+        fold: impl FnMut(&mut S, &StoredFact) + Send + 'static,
+    ) -> Result<(S, u64), GatesError> {
+        owned!(self, |session| session
+            .turns_folded(state, &*extract, &*tools, &keys, fold)
+            .await)
+    }
+
+    pub(crate) async fn turn_index(
+        &self,
+        reader: Frontier,
+        extract: Arc<dyn Extract>,
+        tools: Arc<dyn Tools>,
+        keys: Arc<AtomMap<String, Key>>,
+    ) -> Result<(crate::TurnIndex, u64), GatesError> {
+        owned!(self, |session| session
+            .turn_indexed(&reader, &*extract, &*tools, &keys)
+            .await)
+    }
+
+    pub(crate) async fn visit_sequenced<R: Send + 'static>(
+        &self,
+        reader: Frontier,
+        extract: Arc<dyn Extract>,
+        tools: Arc<dyn Tools>,
+        keys: Arc<AtomMap<String, Key>>,
+        visit: impl FnOnce(&mut dyn Iterator<Item = (u64, &StoredFact)>) -> R + Send + 'static,
+    ) -> Result<(R, u64), GatesError> {
+        owned!(self, |session| session
+            .visited_sequenced(&reader, &*extract, &*tools, &keys, visit)
+            .await)
+    }
+
+    pub(crate) async fn visit_from<S: Send + 'static>(
+        &self,
+        through: u64,
+        turn: Option<String>,
+        extract: Arc<dyn Extract>,
+        tools: Arc<dyn Tools>,
+        keys: Arc<AtomMap<String, Key>>,
+        state: S,
+        visit: impl FnMut(&mut S, u64, &StoredFact) -> ControlFlow<()> + Send + 'static,
+    ) -> Result<(S, u64), GatesError> {
+        owned!(self, |session| {
+            let mut state = state;
+            let mut visit = visit;
+            let last = session
+                .visited_from(
+                    through,
+                    turn.as_deref(),
+                    &*extract,
+                    &*tools,
+                    &keys,
+                    &mut |seq, fact| visit(&mut state, seq, fact),
+                )
+                .await?;
+            Ok((state, last))
+        })
     }
 
     pub(crate) async fn append(
         &self,
         reader: Frontier,
-        after: u64,
+        after: Option<u64>,
         write: Append,
         extract: Arc<dyn Extract>,
         tools: Arc<dyn Tools>,

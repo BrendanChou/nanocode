@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 
 use nanocode_digest::Blake3;
@@ -28,7 +29,7 @@ machine! {
         Pending => [Pending, Gated, Replied],
         Gated => [Executing],
         Executing => [Pending],
-        Reconciling => [Pending],
+        Reconciling => [Pending, Replied],
         Replied => [Closed],
         Closed => [],
     }
@@ -50,9 +51,39 @@ pub struct Call {
     pub effect: Effect,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub const DEFAULT_AT_RISK_TOKENS: u64 = 25_000;
+
+pub const DEFAULT_AT_RISK_ROUNDS: u64 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AtRisk {
     pub max: Option<u64>,
+}
+
+impl Default for AtRisk {
+    fn default() -> Self {
+        Self::STANDARD
+    }
+}
+
+impl AtRisk {
+    pub const DISABLED: Self = Self { max: None };
+
+    pub const STANDARD: Self = Self {
+        max: Some(DEFAULT_AT_RISK_TOKENS),
+    };
+
+    #[must_use]
+    pub const fn exceeded(self, cost: u64, rounds: u64, retrievable: bool) -> bool {
+        let Some(max) = self.max else {
+            return false;
+        };
+        if max == 0 {
+            cost > 0 || !retrievable
+        } else {
+            cost > max || rounds >= DEFAULT_AT_RISK_ROUNDS
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -173,6 +204,7 @@ struct Pending {
     entries: Vec<Entry>,
     rows: Vec<ChunkRow>,
     cost: u64,
+    rounds: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -197,13 +229,8 @@ pub struct Writer {
     previous: Option<Entry>,
 }
 
-fn retains_turn(live: &LiveContext) -> bool {
-    live.entries().iter().any(|live| {
-        matches!(
-            live.entry,
-            Entry::Input { .. } | Entry::Output { .. } | Entry::Result { .. } | Entry::Value { .. }
-        )
-    })
+const fn retains_turn(live: &LiveContext) -> bool {
+    live.holds_turn()
 }
 
 #[must_use]
@@ -220,7 +247,7 @@ pub fn key(session_key: u64, epoch: u64, turn: u64, seq: u64, call: u64, block: 
 impl Writer {
     #[must_use]
     pub fn new(session: Session, live: LiveContext, codec: Codec, at_risk: AtRisk) -> Self {
-        let last = live.gates().last().copied();
+        let last = live.gates().last();
         let ordinal = last.map_or(0, |gate| {
             if gate.kind == Kind::Reply {
                 gate.turn + 1
@@ -229,7 +256,7 @@ impl Writer {
             }
         });
         let turn = opened(&live, &live.open_calls());
-        let previous = live.entries().last().map(|live| live.entry.clone());
+        let previous = live.last().map(|live| live.into_owned().entry);
         Self {
             session,
             live,
@@ -319,6 +346,11 @@ impl Writer {
     #[must_use]
     pub fn pending(&self) -> &[Entry] {
         &self.pending.entries
+    }
+
+    #[must_use]
+    pub fn pending_chunks(&self) -> &[ChunkRow] {
+        &self.pending.rows
     }
 
     const fn idle(&self) -> Result<(), WriterError> {
@@ -449,10 +481,10 @@ impl Writer {
         }
         self.pending.entries.push(Entry::Output { call, blocks });
         self.pending.cost = self.pending.cost.saturating_add(cost);
+        self.pending.rounds = self.pending.rounds.saturating_add(1);
         Ok(self
             .at_risk
-            .max
-            .is_some_and(|max| self.pending.cost > max || !retrievable))
+            .exceeded(self.pending.cost, self.pending.rounds, retrievable))
     }
 
     pub fn batch(&mut self, calls: Vec<Call>) -> Result<Option<&Encoded>, WriterError> {
@@ -538,10 +570,11 @@ impl Writer {
                         .ok()
                         .and_then(|entry| self.pending.entries.get(entry))
                         .and_then(Entry::content)
+                        .map(Cow::Borrowed)
                 } else {
                     Some(self.live.resolve(content))
                 };
-                match first {
+                match first.as_deref() {
                     Some(Content::Inline(bytes)) => Ok(Some(bytes.clone())),
                     _ => Err(unresolved()),
                 }
@@ -595,14 +628,12 @@ impl Writer {
             .collect::<Result<Vec<_>, WriterError>>()?;
         let values: Vec<Entry> = self
             .live
-            .entries()
-            .iter()
+            .turn_entries(self.ordinal)
             .filter(|live| {
-                live.turn == self.ordinal
-                    && matches!(live.entry, Entry::Value { .. })
+                matches!(live.entry, Entry::Value { .. })
                     && !sim::mutated(Mutation::CompactionValuesDropped)
             })
-            .map(|live| live.entry.clone())
+            .map(|live| live.into_owned().entry)
             .collect();
         let seq = self.next_seq();
         let mut index = ContentIndex::default();
@@ -652,25 +683,16 @@ impl Writer {
         }
         if then == Turn::Open
             && !sim::mutated(Mutation::CompactionCloseDropped)
+            && let Some((_, outcome)) = self.live.last_close()
         {
-            if let Some(close) = self
-                .live
-                .entries()
-                .iter()
-                .rev()
-                .find_map(|live| match &live.entry {
-                    Entry::Close(outcome) => Some(Entry::Close(*outcome)),
-                    _ => None,
-                })
-            {
-                entries.push(close);
-            }
+            entries.push(Entry::Close(outcome));
         }
         entries.push(Entry::Seen(seen));
         self.pending = Pending {
             entries,
             rows,
             cost: 0,
+            rounds: 0,
         };
         self.send(Kind::Compaction, then)
     }
@@ -723,10 +745,7 @@ impl Writer {
                 ..sending.gate.header.clone()
             };
             if header != sending.gate.header {
-                let compressed = match self.codec {
-                    Codec::Plain => None,
-                    Codec::Zstd { dictionary, .. } => Some(dictionary.id()),
-                };
+                let compressed = sending.gate.compressed();
                 let chunks = sending
                     .gate
                     .chunks
@@ -779,10 +798,7 @@ impl Writer {
         let decoded = Decoded {
             header: gate.header.clone(),
             entries,
-            compressed: match self.codec {
-                Codec::Plain => None,
-                Codec::Zstd { dictionary, .. } => Some(dictionary.id()),
-            },
+            compressed: gate.compressed(),
             chunked: !gate.chunks.is_empty(),
         };
         let acked = decoded
@@ -804,6 +820,41 @@ impl Writer {
         })
     }
 
+    pub fn cancel_sending(&mut self) -> Result<(), WriterError> {
+        let Some(Sending {
+            gate,
+            mut entries,
+            ..
+        }) = self.sending.take()
+        else {
+            return Err(WriterError::NotSending);
+        };
+        if gate.header.kind == Kind::Compaction {
+            return Ok(());
+        }
+        if gate.header.kind == Kind::Reply
+            && matches!(entries.last(), Some(Entry::Close(_)))
+        {
+            entries.pop();
+        }
+        let compressed = gate.compressed();
+        let mut rows = Vec::with_capacity(gate.chunks.len());
+        for row in &gate.chunks {
+            rows.push(ChunkRow {
+                hash: row.hash,
+                body: chunk_body(row, compressed)?,
+            });
+        }
+        let restored_rounds = entries
+            .iter()
+            .filter(|entry| matches!(entry, Entry::Output { .. }))
+            .count() as u64;
+        self.pending.rounds = self.pending.rounds.saturating_add(restored_rounds);
+        self.pending.entries.splice(0..0, entries);
+        self.pending.rows.splice(0..0, rows);
+        Ok(())
+    }
+
     pub fn dispatch(&mut self) -> Result<Vec<(Call, Key)>, WriterError> {
         self.idle()?;
         let Turn::Gated { seq, batch } = &self.turn else {
@@ -817,8 +868,7 @@ impl Writer {
         let epoch = self
             .live
             .gates()
-            .iter()
-            .find(|gate| gate.seq == seq)
+            .find(seq)
             .map_or(self.live.head().epoch, |gate| gate.epoch);
         let keys = batch
             .iter()
@@ -848,7 +898,7 @@ impl Writer {
         let Turn::Reconciling { seq, .. } = &self.turn else {
             return None;
         };
-        let gate = self.live.gates().iter().find(|gate| gate.seq == *seq)?;
+        let gate = self.live.gates().find(*seq)?;
         Some(key(
             self.session.key(),
             gate.epoch,
@@ -961,5 +1011,61 @@ fn opened(live: &LiveContext, open: &[(u64, u64, u64)]) -> Turn {
         }
         (Some(gate), None) if gate.kind == Kind::Compaction && retains_turn(live) => Turn::Pending,
         _ => Turn::Open,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_sending_restores_pending_and_allows_retry() {
+        let session = Session::new("dst-cancel-sending");
+        let mut writer = Writer::new(
+            session,
+            LiveContext::default(),
+            Codec::Plain,
+            AtRisk::default(),
+        );
+        writer
+            .claimed(Head {
+                epoch: 1,
+                last: 0,
+                root: 0,
+                deferred_base: 0,
+            })
+            .unwrap();
+        let prompt = b"hello world";
+        writer
+            .input(InputClass::Prompt, [1u8; ID_BYTES], prompt)
+            .unwrap();
+        writer.reply(Outcome::Completed).unwrap();
+        assert!(writer.sending().is_some());
+        assert!(matches!(
+            writer.reply(Outcome::Completed),
+            Err(WriterError::Sending)
+        ));
+
+        writer.cancel_sending().unwrap();
+        assert!(writer.sending().is_none());
+        assert!(!writer.pending().is_empty());
+        assert!(!matches!(writer.pending().last(), Some(Entry::Close(_))));
+
+        let encoded = writer.reply(Outcome::Completed).unwrap();
+        assert_eq!(encoded.header.seq, 1);
+        let head = Head {
+            epoch: 1,
+            last: 1,
+            root: 0,
+            deferred_base: 0,
+        };
+        writer.committed(head).unwrap();
+        assert_eq!(writer.live().head().last, 1);
+    }
+
+    #[test]
+    fn reconciling_allows_direct_reply_on_cancel_or_failure() {
+        assert!(TurnGate::Reconciling.next(TurnGate::Replied).is_ok());
+        assert!(TurnGate::Reconciling.next(TurnGate::Pending).is_ok());
     }
 }

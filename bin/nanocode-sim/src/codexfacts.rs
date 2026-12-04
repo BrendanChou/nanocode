@@ -118,6 +118,7 @@ async fn finish(
             last,
             outcome: nanocode_durability_core::Outcome::Completed,
             result,
+            cost_usd: None,
         },
     });
     commit_fact(log, folded, fact)

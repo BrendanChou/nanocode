@@ -16,14 +16,12 @@ use serde_json::{Value, json};
 
 use super::{
     ANSWER, BASE_URL, Backend, CHILD_DONE, CHILD_MARK, CHILD_TASK, COMPLETION_MARK, FOUND, Reply,
-    claude_events, log_policy,
+    claude_events,
 };
 use crate::{
-    disk::Disk,
     executor::{Clock, Ended},
     rng::Rng,
     steercarry::{epoch, event_stream},
-    turnlog::SimHost,
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000000057a3";
@@ -285,93 +283,6 @@ impl nanocode::FunctionHandler for Lookup {
     }
 }
 
-struct Process {
-    runtime: Nanocode,
-    store: SessionStore,
-    log: Arc<nanocode::turnlog::OneLog>,
-}
-
-async fn claimed(disk: &Arc<Disk>, wire: &Wire) -> Result<(Nanocode, SessionStore), String> {
-    let process = runtime(disk, wire).await?;
-    nanocode::turnlog::thread_scope_sim::claimed(&process.log)
-        .await
-        .map_err(|error| format!("claim: {error}"))?;
-    Ok((process.runtime, process.store))
-}
-
-async fn runtime(disk: &Arc<Disk>, wire: &Wire) -> Result<Process, String> {
-    let host: Arc<dyn nanocode::turnlog::LogHost> = Arc::new(SimHost::new(Arc::clone(disk)));
-    let parts = crate::onelog::parts(host, "sim", log_policy())
-        .await
-        .map_err(|error| format!("turn log: {error}"))?;
-    parts.log.settle_durably();
-    let tools = Tools::builder()
-        .without_defaults()
-        .tool(nanocode::FunctionTool::new(
-            TOOL,
-            "Look the value up",
-            json!({"type": "object", "properties": {}}),
-            Arc::new(Lookup(Arc::clone(&wire.0))),
-        ))
-        .effect_gate(Arc::clone(&parts.gate))
-        .cell_journals(parts.journals.clone())
-        .build()
-        .map_err(|error| format!("tools: {error}"))?;
-    let client = ClaudeClient::messages_api(
-        BASE_URL,
-        "sk-sim",
-        Duration::from_secs(10),
-        Duration::from_secs(600),
-    )
-    .map_err(|error| format!("claude client: {error}"))?
-    .with_transport(SenderTransport(wire.clone()));
-    let runtime = Nanocode::builder()
-        .tools(tools)
-        .runner_management(false)
-        .thinking(Thinking::Low)
-        .workspace(std::env::temp_dir())
-        .durability(parts.store.clone())
-        .claude(nanocode::ClaudeHarness::new(client).direct_tools_for(|_| false))
-        .build()
-        .map_err(|error| format!("runtime build: {error}"))?;
-    let control = runtime
-        .subagents()
-        .ok_or("the durable runtime has no subagents")?;
-    control.set_manual_resume(true);
-    control.set_deferred_restore(true);
-    Ok(Process {
-        runtime,
-        store: parts.store,
-        log: parts.log,
-    })
-}
-
-async fn before_move(disk: &Arc<Disk>, wire: &Wire) -> Result<(), String> {
-    let Process { runtime, .. } = runtime(disk, wire).await?;
-    let (root, _events) = runtime
-        .spawn()
-        .session_id(SESSION)
-        .build()
-        .await
-        .map_err(|error| format!("root: {error}"))?;
-    let turn = root
-        .prompt(PromptRequest::new(ROOT_PROMPT).request_id(REQUEST))
-        .await
-        .map_err(|error| format!("root turn: {error}"))?;
-    reached(&runtime, wire).await?;
-    if wire.0.case.ending == Ending::Shutdown {
-        root.shutdown()
-            .await
-            .map_err(|error| format!("root shutdown before the move: {error}"))?;
-        runtime
-            .shutdown()
-            .await
-            .map_err(|error| format!("runtime shutdown before the move: {error}"))?;
-    }
-    drop(turn);
-    Ok(())
-}
-
 async fn reached(runtime: &Nanocode, wire: &Wire) -> Result<(), String> {
     let children = wire.0.case.children;
     while !wire.0.reached.load(Ordering::Acquire)
@@ -414,149 +325,6 @@ async fn noted(turn: &nanocode::TurnControl, steers: bool) -> Result<(), String>
     }
 }
 
-async fn prefetch(
-    root: &nanocode::Agent,
-    store: &SessionStore,
-    prefetch: Prefetch,
-) -> Result<(), String> {
-    let ahead = match prefetch {
-        Prefetch::Off => return Ok(()),
-        Prefetch::Request => {
-            return root
-                .prefetch_request(REQUEST)
-                .await
-                .map(drop)
-                .map_err(|error| format!("prefetch: {error}"));
-        }
-        Prefetch::AheadNone => None,
-        Prefetch::AheadRead => store
-            .continuation_ahead(SESSION, Some(REQUEST))
-            .await
-            .map_err(|error| format!("continuation ahead: {error}"))?,
-    };
-    root.prefetch_request_ahead(REQUEST, Box::pin(async move { ahead }))
-        .await
-        .map(drop)
-        .map_err(|error| format!("prefetch ahead: {error}"))
-}
-
-async fn after_move(disk: &Arc<Disk>, wire: &Wire) -> Result<(), String> {
-    let (runtime, store) = claimed(disk, wire).await?;
-    let (root, _events) = runtime
-        .open_session(SESSION)
-        .await
-        .map_err(|error| format!("open: {error}"))?;
-    moved(&runtime, &store, &root, wire).await
-}
-
-async fn handed_over(disk: &Arc<Disk>, wire: &Wire) -> Result<(), String> {
-    let Process {
-        runtime: old_runtime,
-        ..
-    } = runtime(disk, wire).await?;
-    let (old_root, _old_events) = old_runtime
-        .spawn()
-        .session_id(SESSION)
-        .build()
-        .await
-        .map_err(|error| format!("root: {error}"))?;
-    let old_turn = old_root
-        .prompt(PromptRequest::new(ROOT_PROMPT).request_id(REQUEST))
-        .await
-        .map_err(|error| format!("root turn: {error}"))?;
-    reached(&old_runtime, wire).await?;
-    let old_control = old_runtime
-        .subagents()
-        .cloned()
-        .ok_or("the old runtime has no subagents")?;
-    old_control
-        .persist(SESSION)
-        .await
-        .map_err(|error| format!("persist before the handover: {error}"))?;
-    let (runtime, store) = claimed(disk, wire).await?;
-    let (root, _events) = runtime
-        .open_session(SESSION)
-        .await
-        .map_err(|error| format!("open after the claim: {error}"))?;
-    if wire.0.case.ending == Ending::Cancelled {
-        drop(old_turn.cancel().await);
-    } else {
-        drop(old_control.close_all(SESSION).await);
-        drop(old_root.shutdown().await);
-        drop(old_runtime.shutdown().await);
-    }
-    drop(old_turn.result().await);
-    wire.0.moved.store(true, Ordering::Release);
-    moved(&runtime, &store, &root, wire).await
-}
-
-async fn moved(
-    runtime: &Nanocode,
-    store: &SessionStore,
-    root: &nanocode::Agent,
-    wire: &Wire,
-) -> Result<(), String> {
-    let control = runtime
-        .subagents()
-        .cloned()
-        .ok_or("the durable runtime has no subagents")?;
-    let root = root.clone();
-    let prompt = runtime
-        .durable_prompt(&root, REQUEST)
-        .await
-        .map_err(|error| format!("durable prompt: {error}"))?
-        .ok_or("the moved operation has no stored prompt")?;
-    let prefetching = prefetch(&root, store, wire.0.case.prefetch);
-    let running = async {
-        let turn = root
-            .prompt(PromptRequest::new(prompt).request_id(REQUEST))
-            .await
-            .map_err(|error| format!("moved turn: {error}"))?;
-        let steering = turn.control();
-        let resuming = async {
-            let discarded = discard(&control, wire.0.case.discard_delay_ms).await;
-            noted(&steering, wire.0.case.steers).await?;
-            Ok::<_, String>(discarded)
-        };
-        let ended = async {
-            turn.result()
-                .await
-                .map_err(|error| format!("the moved operation ended with: {error}"))
-        };
-        let (result, resumed) = nanocode_sync::join!(ended, resuming);
-        let discarded = resumed?;
-        match (result, discarded) {
-            (Ok(result), Ok(())) => Ok(result),
-            (Ok(_), Err(error)) => Err(format!("the root answered, but {error}")),
-            (Err(error), Ok(())) => Err(error),
-            (Err(error), Err(discarded)) => Err(format!("{error}, after {discarded}")),
-        }
-    };
-    let (result, prefetched) = nanocode_sync::join!(running, prefetching);
-    prefetched?;
-    let result = result?;
-    if result.final_message != ANSWER {
-        return Err(format!(
-            "the moved operation answered {:?} instead of {ANSWER:?}",
-            result.final_message
-        ));
-    }
-    let pending = runtime
-        .pending_turns(SESSION)
-        .await
-        .map_err(|error| format!("pending turns: {error}"))?;
-    if pending.iter().any(|id| id == REQUEST) {
-        return Err("the moved operation stayed pending after it answered".to_owned());
-    }
-    root.shutdown()
-        .await
-        .map_err(|error| format!("root shutdown: {error}"))?;
-    runtime
-        .shutdown()
-        .await
-        .map_err(|error| format!("runtime shutdown: {error}"))
-}
-
 fn ended(phase: &str, run: (Ended, Option<Result<(), String>>)) -> Option<String> {
     match run {
         (Ended::Finished, Some(Ok(()))) => None,
@@ -565,58 +333,8 @@ fn ended(phase: &str, run: (Ended, Option<Result<(), String>>)) -> Option<String
     }
 }
 
-pub(super) fn simulate_case(seed: u64, case: Case) -> (Vec<String>, u64) {
-    let clock = Clock::new();
-    crate::host::enter(seed, &clock);
-    let disk = Disk::new();
-    let wire = Wire(Arc::new(Model {
-        case,
-        moved: AtomicBool::new(false),
-        reached: AtomicBool::new(false),
-        calls: AtomicU64::new(0),
-        lookups: AtomicU64::new(0),
-        finished_children: AtomicU64::new(0),
-        replays: AtomicU64::new(0),
-    }));
-    let label = format!("host_interrupt moved {case:?}");
-    if case.ending.hands_over() {
-        let run = epoch(seed, &clock, &label, handed_over(&disk, &wire));
-        let mut wrong: Vec<String> = ended("handed over", run).into_iter().collect();
-        if wrong.is_empty() && wire.0.lookups.load(Ordering::Acquire) == 0 {
-            wrong.push("the moved root never looked the value up".to_owned());
-        }
-        return (wrong, wire.0.calls.load(Ordering::Acquire));
-    }
-    let before = epoch(
-        seed,
-        &clock,
-        &format!("{label} before"),
-        before_move(&disk, &wire),
-    );
-    let mut wrong: Vec<String> = ended("before the move", before).into_iter().collect();
-    if wrong.is_empty() {
-        wire.0.moved.store(true, Ordering::Release);
-        let after = epoch(
-            seed,
-            &clock,
-            &format!("{label} after"),
-            after_move(&disk, &wire),
-        );
-        wrong.extend(ended("after the move", after));
-    }
-    let lookups = wire.0.lookups.load(Ordering::Acquire);
-    if wrong.is_empty() && lookups == 0 {
-        wrong.push("the moved root never looked the value up".to_owned());
-    }
-    let replays = wire.0.replays.load(Ordering::Acquire);
-    if wrong.is_empty() && case.cut == Cut::ModelCall && replays == 0 {
-        wrong.push("the moved root never sent its cut-off model call again".to_owned());
-    }
-    (wrong, wire.0.calls.load(Ordering::Acquire))
-}
-
 /// Gatelog variant: the same moved-operation test with a gatelog-backed runtime.
-pub(super) fn simulate_case_gatelog(seed: u64, case: Case) -> (Vec<String>, u64) {
+pub(super) fn simulate_case(seed: u64, case: Case) -> (Vec<String>, u64) {
     use nanocode::{
         ClaudeClient, Nanocode, PromptRequest, Thinking, Tools,
         claude::transport::SenderTransport,

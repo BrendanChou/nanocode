@@ -181,12 +181,15 @@ impl AgentRuntime {
         agent: &Agent,
         request_id: &str,
     ) -> Result<Option<Prompt>, NanocodeError> {
-        match self
-            .durable_store()?
-            .turn(agent.session_id(), request_id)
-            .await
-            .map_err(catalog_error)?
-        {
+        let store = self.durable_store()?;
+        let stored = match store.facts_only() {
+            true => None,
+            false => store
+                .turn(agent.session_id(), request_id)
+                .await
+                .map_err(catalog_error)?,
+        };
+        match stored {
             Some(turn) => agent.decode_durable_prompt(turn.input).map(Some),
             None => {
                 let Some(turns) = self.gate_turns(agent.session_id()).await? else {

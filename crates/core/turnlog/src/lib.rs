@@ -25,11 +25,10 @@ mod writer;
 pub use codec::{extensible, standalone, standalone_plain, standalone_row};
 pub use effect::{EffectClass, Effects};
 pub use fold::{
-    BLOB_PAGE_PREFIX, BLOB_PAGE_ROWS, CachedAt, CachedFold, Checkpoint, Event,
-    FOLD_SNAPSHOT_KEY, Fold, OpenCall, Phase, RESIDENT_RUN_ENTRIES, RETIRED_KEY,
-    RETIRED_PAGE_PREFIX, RETIRED_PAGES_KEY, RETIRED_RUN_KEY, Recovered, Response, Retired, Retry,
-    SEGMENT_PAGE_PREFIX, SEGMENT_PAGES_KEY, Segment, Turn, cache_key, input_digest, internal_host,
-    tag,
+    BLOB_PAGE_PREFIX, BLOB_PAGE_ROWS, CachedAt, Checkpoint, Event, FOLD_SNAPSHOT_KEY, Fold,
+    OpenCall, Phase, RESIDENT_RUN_ENTRIES, RETIRED_KEY, RETIRED_PAGE_PREFIX, RETIRED_PAGES_KEY,
+    RETIRED_RUN_KEY, Recovered, Response, Retired, Retry, Segment, Turn, cache_key, input_digest,
+    internal_host, tag,
 };
 pub use formats::{Encoder, Format, FormatError, Formats, Release, Stamp};
 pub use hold::{Answer, Answered, HeldCall, Hold, HoldError, Resumption};
@@ -37,7 +36,7 @@ pub use host::{
     CHECKPOINT_PART_BYTES, Compaction, Extension, LogHost, MemoryLog, MemoryWrites, Rider,
     SCAN_END, ScopeRows, SqlLog, StoredCheckpoint, Write, host_id,
 };
-pub use image::{FileIo, Header, Image, ImageOptions, Medium};
+pub use image::{Header, Image, ImageOptions, Medium};
 pub use layouts::{
     CHILD_SCOPE_CHARS, CHILD_SCOPE_DIGEST_BYTES, Layout, LayoutError, Written, child_scope_key,
     child_scope_keyed,
@@ -48,11 +47,11 @@ pub use stamps::{Landed, Stamps, tagged_row};
 pub use wake::{ArmedWake, Trigger, Unfit, Wake, Wakes, sim as wake_sim};
 pub use wake_index::{Statements, WakeIndex, WakeRider, WakeSummary};
 pub const CHAIN_WINDOW_BYTES: usize = codec::WINDOW;
-pub const EVENT_GAP: u64 = 1 << 14;
+pub(crate) const EVENT_GAP: u64 = 1 << 14;
 pub const FIRST_ROW: u64 = 1;
 pub const LEGACY_OPEN_RETRIES: u32 = 8;
 pub const SNAPSHOT_RATIO: usize = 2;
-pub use reader::Row;
-pub use writer::{
-    CacheRead, FactBlobs, FactsRead, Follower, Point, Stats, TurnLog, Writing, rows,
-};
+pub use reader::{Row, rows};
+pub use legacy_read::ReadOnlyLog;
+// Minimal writer exports retained while legacy hosts finish migrating to the gate log.
+pub use writer::{CacheRead, FactBlobs, FactsRead, Follower, Point, Stats, TurnLog, Writing};

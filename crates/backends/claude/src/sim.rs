@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -28,6 +28,7 @@ pub enum Mutation {
     ResponseIndexParsed,
     EventPayloadCopied,
     ToolInputKept,
+    InputRestoredCopied,
     HoldSubscribesFirst,
     RecordsUnkept,
     FoldResumeReadmits,
@@ -81,6 +82,15 @@ pub enum Mutation {
     SnapshotRecordStale,
     HistoryMirrorStale,
     SnapshotIndexStale,
+    WireStampStale,
+    WireTypedKept,
+    WireSeedUnverified,
+    FoldIndexedMidTurn,
+    HistoryMirrorShared,
+    SnapshotFrameUnchecked,
+    SnapshotSlotsUnchecked,
+    SnapshotIndexUnchecked,
+    SnapshotColumnsUnchecked,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -161,7 +171,10 @@ pub(crate) fn word_summaries_verified() -> bool {
 
 pub(crate) fn word_summary_missed() {
     let missed = WORD_SUMMARY_MISSES.get().map(|misses| misses + 1);
-    assert!(missed.is_some(), "only a verifying seed counts word summary misses");
+    assert!(
+        missed.is_some(),
+        "only a verifying seed counts word summary misses"
+    );
     WORD_SUMMARY_MISSES.set(missed);
 }
 
@@ -176,6 +189,21 @@ pub fn records_reparsed() -> u64 {
 
 pub(crate) fn reparsed() {
     RECORDS_REPARSED.with(|reparsed| reparsed.set(reparsed.get() + 1));
+}
+
+std::thread_local! {
+    static INDEXED_MID_TURN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times a facts-only fold on this thread was indexed while a turn was open, which
+/// drops the messages the turn's next round reads.
+#[must_use]
+pub fn indexed_mid_turn() -> u64 {
+    INDEXED_MID_TURN.with(std::cell::Cell::get)
+}
+
+pub(crate) fn indexed_open_turn() {
+    INDEXED_MID_TURN.with(|indexed| indexed.set(indexed.get() + 1));
 }
 
 std::thread_local! {
@@ -244,4 +272,27 @@ impl Drop for KeepTask {
     fn drop(&mut self) {
         KEEP_TASKS.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+static SECTIONS_RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn release_sections(released: bool) {
+    SECTIONS_RELEASED.store(released, Ordering::Release);
+}
+
+pub(crate) fn sections_released() -> bool {
+    SECTIONS_RELEASED.load(Ordering::Acquire)
+}
+
+static SECTIONS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+pub(crate) fn record_sections(parts: [u64; 8]) {
+    for (held, part) in SECTIONS.iter().zip(parts) {
+        held.store(part, Ordering::Relaxed);
+    }
+}
+
+#[must_use]
+pub fn sections_written() -> [u64; 8] {
+    SECTIONS.each_ref().map(|held| held.load(Ordering::Relaxed))
 }

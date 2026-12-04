@@ -14,6 +14,8 @@ use super::{
 use crate::executor::{Clock, Ended, Executor, Task};
 use crate::rng::Rng;
 
+mod sectioned;
+
 const TEXT: &str = "\"text\":\"";
 
 struct Read {
@@ -268,15 +270,49 @@ fn paid(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
         (&gates, &plain),
         &format!("{shape}, closed"),
     )?;
-    let torn = torn(&body, draws, &shape)?;
-    let torn = replaced(seed, clock, &gates, torn)?;
-    same(
-        seed,
-        clock,
-        &first,
-        (&torn, &plain),
-        &format!("{shape}, torn snapshot"),
-    )?;
+    for (what, damaged) in sectioned::damaged(&body, Session::new(SESSION).key(), codec(draws.bulk))
+    {
+        let damaged = replaced(seed, clock, &gates, damaged)?;
+        let refused = nanocode_durability_core::sim::snapshots_refused()
+            + nanocode_gates::sim::sections_refused();
+        same(
+            seed,
+            clock,
+            &first,
+            (&damaged, &plain),
+            &format!("{shape}, {what}"),
+        )?;
+        if nanocode_durability_core::sim::snapshots_refused()
+            + nanocode_gates::sim::sections_refused()
+            == refused
+        {
+            return Err(format!(
+                "claude_gates_snapshot_refused: a session resumed from a {what} ({shape}) read it instead of folding its gate log"
+            ));
+        }
+        finished(
+            seed,
+            clock,
+            &Arc::new(damaged),
+            &closed(draws, 1),
+            &format!("the next turn resumed from a {what}"),
+        )?;
+    }
+    if body
+        .first()
+        .is_some_and(|&version| nanocode_gatelog::formats::snapshot_reads(version))
+        && !nanocode_gatelog::sections::sectioned(&body)
+    {
+        let torn = torn(&body, draws, &shape)?;
+        let torn = replaced(seed, clock, &gates, torn)?;
+        same(
+            seed,
+            clock,
+            &first,
+            (&torn, &plain),
+            &format!("{shape}, torn snapshot"),
+        )?;
+    }
     let cut = replaced(seed, clock, &gates, body[..body.len() / 2].to_vec())?;
     same(
         seed,
@@ -330,6 +366,20 @@ fn paid(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
         (&kept, &stripped),
         &format!("{shape}, next turn"),
     )?;
+    if let Some(next_body) = stored(seed, clock, &kept)? {
+        for (what, damaged) in
+            sectioned::damaged(&next_body, Session::new(SESSION).key(), codec(draws.bulk))
+        {
+            let damaged = replaced(seed, clock, &kept, damaged)?;
+            same(
+                seed,
+                clock,
+                &again,
+                (&damaged, &stripped),
+                &format!("{shape}, next turn, {what}"),
+            )?;
+        }
+    }
     let stale = Shared::new(Draws {
         between: true,
         ..draws

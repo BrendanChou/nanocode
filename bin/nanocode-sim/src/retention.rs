@@ -199,6 +199,8 @@ fn admit(log: &TurnLog, turn: &Turn) -> Result<(), String> {
                     metadata: raw(&json!({})),
                     hand: None,
                     first: Some(first),
+                    session_id: None,
+                    item_id: None,
                 }),
             )?;
             writing.push(Record::Event {
@@ -272,6 +274,7 @@ fn finish(log: &TurnLog, turn: &Turn) -> Result<(), String> {
                         last,
                         outcome: FactOutcome::Completed,
                         result,
+                        cost_usd: None,
                     },
                 }),
             )?;

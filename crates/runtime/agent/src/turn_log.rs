@@ -83,6 +83,14 @@ pub trait TurnLog: EventLog {
 
     fn start<'a>(&'a self, request_id: &'a str) -> Logged<'a, Option<Started>>;
 
+    fn start_unacked<'a>(&'a self, request_id: &'a str) -> Logged<'a, Option<Started>> {
+        self.start(request_id)
+    }
+
+    fn acknowledge_start<'a>(&'a self, _request_id: &'a str) -> Logged<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn finish<'a>(
         &'a self,
         request_id: &'a str,

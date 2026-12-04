@@ -1,16 +1,21 @@
 mod cancel;
+mod clearing;
 mod close;
+mod compact_resume;
 mod defaults;
 mod delegation;
 mod environment;
 mod notices;
 mod output;
 mod placement;
+mod prefix;
+mod retry;
 mod steers;
+mod streak;
 mod workspace;
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ops::Range,
     process::ExitCode,
     sync::{
@@ -27,22 +32,23 @@ use nanocode::{
     durability::SessionStore,
 };
 use nanocode_agent_types::sim::Mutation as Types;
-use nanocode_backend_antigravity::{AntigravityFold, sim::Mutation as Production};
+use nanocode_backend_antigravity::{
+    AntigravityExtract, AntigravityFold, sim::Mutation as Production,
+};
 use nanocode_backend_antigravity_tools::sim::Mutation as ToolsMutation;
 use nanocode_durability_core::{Digest, Fact, FoldError, Folded, KeyValueStore};
-use nanocode_gatelog::{Codec, MemoryGates};
+use nanocode_gatelog::{Codec, Key, MemoryGates};
 use nanocode_gates::{GateConfig, GateFacts, GateStateStore, SharedGates, Window};
 use nanocode_sync::{Atom, Signal};
+use nanocode_tool_host::effects::Recovered;
 use serde_json::{Value, json};
 
 use crate::{
-
     executor::{Clock, Ended},
     faults::{Durability, Profile},
     rng::{FNV_OFFSET, Rng, fnv},
     steercarry::{epoch, event_stream},
     store::{Mutation as StoreMutation, SimKv},
-
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000000a6d01";
@@ -101,10 +107,24 @@ pub enum AntigravityMutation {
     CostDropped,
     ToolSteerWaits,
     ModelSteerWaits,
+    SteerBoundaryRaces,
+    SteerRetainDuplicates,
+    SteerOrderBroken,
+    CarryBeforeAttempt,
+    RedispatchOnResume,
+    RecoverSkipped,
+    RetryEventMissing,
+    RetryAttemptLost,
+    TimingDropped,
+    SessionPrefixUnique,
+    SessionPathsBeforeInstructions,
+    ClearingSkipped,
+    CompactionAdvancesOnResume,
+    CodeModeReminded,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 39] = [
+    const ALL: [Self; 53] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -144,6 +164,20 @@ impl AntigravityMutation {
         Self::CostDropped,
         Self::ToolSteerWaits,
         Self::ModelSteerWaits,
+        Self::SteerBoundaryRaces,
+        Self::SteerRetainDuplicates,
+        Self::SteerOrderBroken,
+        Self::CarryBeforeAttempt,
+        Self::RedispatchOnResume,
+        Self::RecoverSkipped,
+        Self::RetryEventMissing,
+        Self::RetryAttemptLost,
+        Self::TimingDropped,
+        Self::SessionPrefixUnique,
+        Self::SessionPathsBeforeInstructions,
+        Self::ClearingSkipped,
+        Self::CompactionAdvancesOnResume,
+        Self::CodeModeReminded,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -193,6 +227,20 @@ impl AntigravityMutation {
             Self::CostDropped => "antigravity_cost_dropped",
             Self::ToolSteerWaits => "antigravity_tool_steer_waits",
             Self::ModelSteerWaits => "antigravity_model_steer_waits",
+            Self::SteerBoundaryRaces => "antigravity_steer_boundary_races",
+            Self::SteerRetainDuplicates => "antigravity_steer_retain_duplicates",
+            Self::SteerOrderBroken => "antigravity_steer_order_broken",
+            Self::CarryBeforeAttempt => "antigravity_carry_before_attempt",
+            Self::RedispatchOnResume => "antigravity_redispatch_on_resume",
+            Self::RecoverSkipped => "antigravity_recover_skipped",
+            Self::RetryEventMissing => "antigravity_retry_event_missing",
+            Self::RetryAttemptLost => "antigravity_retry_attempt_lost",
+            Self::TimingDropped => "antigravity_timing_dropped",
+            Self::SessionPrefixUnique => "antigravity_session_prefix_unique",
+            Self::SessionPathsBeforeInstructions => "antigravity_session_paths_before_instructions",
+            Self::ClearingSkipped => "antigravity_clearing_skipped",
+            Self::CompactionAdvancesOnResume => "antigravity_compaction_advances_on_resume",
+            Self::CodeModeReminded => "antigravity_code_mode_reminded",
         }
     }
 
@@ -225,6 +273,18 @@ impl AntigravityMutation {
             Self::CostDropped => Production::CostDropped,
             Self::ToolSteerWaits => Production::ToolSteerWaits,
             Self::ModelSteerWaits => Production::ModelSteerWaits,
+            Self::SteerBoundaryRaces => Production::SteerBoundaryRaces,
+            Self::SteerRetainDuplicates => Production::SteerRetainDuplicates,
+            Self::SteerOrderBroken => Production::SteerOrderBroken,
+            Self::CarryBeforeAttempt => Production::CarryBeforeAttempt,
+            Self::RetryEventMissing => Production::RetryEventMissing,
+            Self::RetryAttemptLost => Production::RetryAttemptLost,
+            Self::TimingDropped => Production::TimingDropped,
+            Self::SessionPrefixUnique => Production::SessionPrefixUnique,
+            Self::SessionPathsBeforeInstructions => Production::SessionPathsBeforeInstructions,
+            Self::ClearingSkipped => Production::ClearingSkipped,
+            Self::CompactionAdvancesOnResume => Production::CompactionAdvancesOnResume,
+            Self::CodeModeReminded => Production::CodeModeReminded,
             Self::Gemini4OffersNone
             | Self::Gemini4DefaultsHigh
             | Self::IgnorePlacementResolver
@@ -236,7 +296,17 @@ impl AntigravityMutation {
             | Self::OutputKept
             | Self::LogRewritten
             | Self::StepsRepeat
-            | Self::EnvironmentDropped => Production::None,
+            | Self::EnvironmentDropped
+            | Self::RedispatchOnResume
+            | Self::RecoverSkipped => Production::None,
+        }
+    }
+
+    const fn gates(self) -> nanocode_gates::sim::Mutation {
+        match self {
+            Self::RedispatchOnResume => nanocode_gates::sim::Mutation::RedispatchOnResume,
+            Self::RecoverSkipped => nanocode_gates::sim::Mutation::RecoverSkipped,
+            _ => nanocode_gates::sim::Mutation::None,
         }
     }
 
@@ -280,7 +350,21 @@ impl AntigravityMutation {
             | Self::EnvironmentDropped
             | Self::CostDropped
             | Self::ToolSteerWaits
-            | Self::ModelSteerWaits => Types::None,
+            | Self::ModelSteerWaits
+            | Self::SteerBoundaryRaces
+            | Self::SteerRetainDuplicates
+            | Self::SteerOrderBroken
+            | Self::CarryBeforeAttempt
+            | Self::RedispatchOnResume
+            | Self::RecoverSkipped
+            | Self::RetryEventMissing
+            | Self::RetryAttemptLost
+            | Self::TimingDropped
+            | Self::SessionPrefixUnique
+            | Self::SessionPathsBeforeInstructions
+            | Self::ClearingSkipped
+            | Self::CompactionAdvancesOnResume
+            | Self::CodeModeReminded => Types::None,
         }
     }
 
@@ -359,6 +443,8 @@ struct Wire {
     hang: AtomicBool,
     recovered: AtomicU64,
     runs: Atom<Vec<String>>,
+    started: Atom<BTreeSet<Key>>,
+    receipts: Atom<BTreeMap<Key, String>>,
 }
 
 impl Wire {
@@ -577,15 +663,27 @@ impl nanocode::FunctionHandler for Tool {
         _input: Value,
         context: nanocode::tools::ToolContext<'a>,
     ) -> nanocode::HostFuture<'a, Result<Value, String>> {
+        let key = context.effect_key();
         Box::pin(async move {
             self.0.check_tool_context(name, &context);
+            if let Some(key) = key {
+                self.0.started.update(|started| {
+                    started.insert(key);
+                });
+            }
             self.0.runs.update(|runs| runs.push(name.to_owned()));
             if name == HOLD && self.0.hang.swap(false, Ordering::AcqRel) {
                 loop {
                     nanocode_platform::sleep(POLL).await;
                 }
             }
-            Ok(Value::String(format!("{name} output")))
+            let output = format!("{name} output");
+            if let Some(key) = key {
+                self.0.receipts.update(|receipts| {
+                    receipts.insert(key, output.clone());
+                });
+            }
+            Ok(Value::String(output))
         })
     }
 }
@@ -846,15 +944,48 @@ impl nanocode_gates::Tools for NoEffects {
     }
 }
 
+struct WireEffects(Arc<Wire>);
+
+impl nanocode_gates::Tools for WireEffects {
+    fn effect(&self, _tool: &str) -> nanocode_turnlog::EffectClass {
+        nanocode_turnlog::EffectClass::External
+    }
+
+    fn recover<'a>(
+        &'a self,
+        _tool: &'a str,
+        key: &'a Key,
+    ) -> nanocode::HostFuture<'a, Result<Recovered, String>> {
+        let key = *key;
+        Box::pin(async move {
+            if let Some(output) = self.0.receipts.read(|receipts| receipts.get(&key).cloned()) {
+                return Ok(Recovered::Output(nanocode_tool_runtime::ToolOutput::text(
+                    output,
+                )));
+            }
+            if self.0.started.read(|started| started.contains(&key)) {
+                self.0.recovered.fetch_add(1, Ordering::AcqRel);
+                return Ok(Recovered::Unknown);
+            }
+            Ok(Recovered::NotDispatched)
+        })
+    }
+}
+
 struct Media {
     kv: SimKv,
     gates: Arc<MemoryGates>,
 }
 
 impl Media {
-    async fn open(
+    async fn open(&self, store: Store) -> Result<(SessionStore, Option<Arc<GateFacts>>), String> {
+        self.open_with(store, Arc::new(NoEffects)).await
+    }
+
+    async fn open_with(
         &self,
         store: Store,
+        tools: Arc<dyn nanocode_gates::Tools>,
     ) -> Result<(SessionStore, Option<Arc<GateFacts>>), String> {
         match store {
             Store::Kv => {
@@ -863,18 +994,21 @@ impl Media {
                 Ok((store, None))
             }
             Store::GateLog => {
-                let facts = Arc::new(GateFacts::new(GateConfig {
-                    store: Arc::clone(&self.gates) as SharedGates,
-                    policy: nanocode_gates::Policy {
-                        codec: Codec::Plain,
-                        at_risk: Default::default(),
-                        seen: Window::Turns(8),
-                        thinking: nanocode_gatelog::ThinkingRetention::Session,
-                    },
-                    extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new())),
-                    tools: Arc::new(NoEffects),
-                    workspace: None,
-                }).pin_model_boundaries());
+                let facts = Arc::new(
+                    GateFacts::new(GateConfig {
+                        store: Arc::clone(&self.gates) as SharedGates,
+                        policy: nanocode_gates::Policy {
+                            codec: Codec::Plain,
+                            at_risk: Default::default(),
+                            seen: Window::Turns(8),
+                            thinking: nanocode_gatelog::ThinkingRetention::Session,
+                        },
+                        extract: Arc::new(AntigravityExtract::new(Vec::new())),
+                        tools,
+                        workspace: None,
+                    })
+                    .pin_model_boundaries(),
+                );
                 let store = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
                     .map_err(|error| format!("session store: {error}"))?;
                 Ok((store, Some(facts)))
@@ -905,7 +1039,9 @@ async fn epoch_work(
     media: &Media,
     stage: &Atom<Stage>,
 ) -> Result<(), String> {
-    let (store, facts) = media.open(case.store).await?;
+    let (store, facts) = media
+        .open_with(case.store, Arc::new(WireEffects(Arc::clone(wire))))
+        .await?;
     let runtime = runtime(
         Arc::new(Sender(Arc::clone(wire))),
         store,
@@ -1030,7 +1166,10 @@ fn check_pricing() -> Option<String> {
     None
 }
 
-async fn refolds(facts: &dyn nanocode_durability_core::FactLogs, bodies: &[String]) -> Result<u64, String> {
+async fn refolds(
+    facts: &dyn nanocode_durability_core::FactLogs,
+    bodies: &[String],
+) -> Result<u64, String> {
     let logs = facts;
     let replay = logs
         .scoped(SESSION, true)
@@ -1225,6 +1364,7 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     nanocode_backend_antigravity::sim::mutate(mutation.production());
     nanocode_agent_types::sim::mutate(mutation.types());
     nanocode_backend_antigravity_tools::sim::mutate(mutation.tools());
+    nanocode_gates::sim::mutate(mutation.gates());
     let mut rng = Rng::derive(seed, "antigravity_durable cases");
     let mut stats = AntigravityStats {
         seeds: 1,
@@ -1297,8 +1437,38 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    let (calls, errors) = streak::simulate(seed);
+    stats.cases += 4;
+    stats.epochs += 4;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
     let (calls, errors) = steers::simulate(seed);
     stats.cases += 4;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
+    let (calls, errors) = retry::simulate(seed);
+    stats.cases += 1;
+    stats.epochs += 1;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
+    let (calls, errors) = prefix::simulate(seed);
+    stats.cases += 1;
+    stats.epochs += 1;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
+    let (calls, errors) = clearing::simulate(seed);
+    stats.cases += 2;
+    stats.epochs += 2;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
+    let (calls, errors) = compact_resume::simulate(seed);
+    stats.cases += 1;
+    stats.epochs += 2;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
@@ -1313,6 +1483,7 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     nanocode_backend_antigravity::sim::mutate(Production::None);
     nanocode_agent_types::sim::mutate(Types::None);
     nanocode_backend_antigravity_tools::sim::mutate(ToolsMutation::None);
+    nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
     Outcome {
         digest,
         stats,

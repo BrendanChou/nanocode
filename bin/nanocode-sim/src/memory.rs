@@ -18,16 +18,15 @@ use nanocode::{
         transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     },
     durability::SessionStore,
-    turnlog::{OneLog, Policy},
 };
 use nanocode_backend_antigravity::sim::Mutation as GeminiMutation;
 use nanocode_durability::sim::Mutation as DurabilityMutation;
 use nanocode_durability_core::{
-    Fact, KeyValue, KeyValueStore, StateStore, StoreError, StoreFuture, Value as FactValue,
+    KeyValue, KeyValueStore, StoreError, StoreFuture,
     Versioned,
 };
 use nanocode_sync::{Atom, Budget, StreamExt};
-use nanocode_turnlog::sim::Mutation as TurnLogMutation;
+use nanocode_turnlog::sim::Mutation as LogMutation;
 use serde_json::{Value, json};
 
 use crate::{
@@ -35,8 +34,6 @@ use crate::{
     rng::{FNV_OFFSET, Rng, fnv},
 };
 
-mod disklog;
-mod pglog;
 mod reads;
 mod rebuilt;
 mod scan;
@@ -68,7 +65,9 @@ const HOST_LIMITS: [&str; 13] = [
     "PREFIX", "REPLAY", "BUDGET", "WRITE", "REOPEN", "FLAT", "BUILD", "READS", "SLOPE", "TAIL",
     "REPARSE", "REREAD", "LEAK",
 ];
-const READ_LIMITS: [&str; 7] = ["PREFIX", "REPLAY", "WRITE", "REOPEN", "READS", "REREAD", "TAIL"];
+const READ_LIMITS: [&str; 7] = [
+    "PREFIX", "REPLAY", "WRITE", "REOPEN", "READS", "REREAD", "TAIL",
+];
 const COLD_LIMITS: [&str; 3] = ["PREFIX", "REPLAY", "COLD"];
 const REREAD_ROWS_PER_MESSAGE: u64 = 2;
 const REBUILT_FIELD: &str = "rebuilt=on";
@@ -183,7 +182,6 @@ pub enum Reopen {
 pub enum Store {
     Pages,
     Memo,
-    Log,
     Gates,
 }
 
@@ -270,30 +268,6 @@ pub const MODES: &[Mode] = &[
         durable: true,
         store: Store::Pages,
         reopen: Reopen::Replay,
-    },
-    Mode {
-        name: "log",
-        durable: true,
-        store: Store::Log,
-        reopen: Reopen::Never,
-    },
-    Mode {
-        name: "warm",
-        durable: true,
-        store: Store::Log,
-        reopen: Reopen::Marks,
-    },
-    Mode {
-        name: "cold",
-        durable: true,
-        store: Store::Log,
-        reopen: Reopen::Every,
-    },
-    Mode {
-        name: "restart",
-        durable: true,
-        store: Store::Log,
-        reopen: Reopen::Restart,
     },
     Mode {
         name: "gates",
@@ -496,7 +470,7 @@ struct Options {
     budget_overrun: bool,
     rows_unsplit: bool,
     claude: ClaudeMutation,
-    turnlog: TurnLogMutation,
+    turnlog: LogMutation,
     stop_on_breach: bool,
     watched: &'static [&'static str],
     verbose: bool,
@@ -536,7 +510,7 @@ impl Options {
             budget_overrun: false,
             rows_unsplit: false,
             claude: ClaudeMutation::None,
-            turnlog: TurnLogMutation::None,
+            turnlog: LogMutation::None,
             stop_on_breach: false,
             watched: &[],
             verbose: false,
@@ -786,7 +760,17 @@ pub fn main(args: &[String]) -> ExitCode {
     let mut breached = 0_usize;
     let mut broken = 0_usize;
     let mut failed = 0_usize;
-    for (backend, mode, entry) in options.runs() {
+    let runs = options.runs();
+    for only in &options.only {
+        if !runs
+            .iter()
+            .any(|(_, _, entry)| entry.is_some_and(|entry| std::ptr::eq(entry, only)))
+        {
+            failed += 1;
+            println!("{:<14} ERROR no backend/mode runs this line: {}", only.combo, only.line);
+        }
+    }
+    for (backend, mode, entry) in runs {
         let combo = format!("{}/{}", backend.name, mode.name);
         let run = entry.map_or_else(|| options.clone(), |only| options.applied(only.case));
         let measured = measure(backend, mode, &run, entry.and_then(|only| only.peak))
@@ -835,6 +819,7 @@ pub enum MemoryMutation {
     ChunksCopied,
     EventPayloadCopied,
     ToolInputKept,
+    InputRestoredCopied,
     RecordsUnkept,
     BatchReadsDropped,
     RestoredOwnersHeld,
@@ -860,10 +845,12 @@ pub enum MemoryMutation {
     FactsUnsealed,
     HeldChainsUnbounded,
     GatesInputCopied,
+    WireStampStale,
+    WireTypedKept,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 46] = [
+    const ALL: [Self; 49] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -885,6 +872,7 @@ impl MemoryMutation {
         Self::ChunksCopied,
         Self::EventPayloadCopied,
         Self::ToolInputKept,
+        Self::InputRestoredCopied,
         Self::RecordsUnkept,
         Self::BatchReadsDropped,
         Self::RestoredOwnersHeld,
@@ -910,6 +898,8 @@ impl MemoryMutation {
         Self::FactsUnsealed,
         Self::HeldChainsUnbounded,
         Self::GatesInputCopied,
+        Self::WireStampStale,
+        Self::WireTypedKept,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -941,6 +931,7 @@ impl MemoryMutation {
             Self::ChunksCopied => "chunks_copied",
             Self::EventPayloadCopied => "event_payload_copied",
             Self::ToolInputKept => "tool_input_kept",
+            Self::InputRestoredCopied => "input_restored_copied",
             Self::RecordsUnkept => "records_unkept",
             Self::BatchReadsDropped => "batch_reads_dropped",
             Self::RestoredOwnersHeld => "restored_owners_held",
@@ -966,6 +957,8 @@ impl MemoryMutation {
             Self::SealedFactsHeld => "sealed_facts_held",
             Self::SealedFactsLate => "sealed_facts_late",
             Self::GatesInputCopied => "gates_input_copied",
+            Self::WireStampStale => "wire_stamp_stale",
+            Self::WireTypedKept => "wire_typed_kept",
         }
     }
 
@@ -976,7 +969,7 @@ impl MemoryMutation {
             && entry.case.reopen.is_none();
         let referring = entry.verdict == Verdict::Report
             && entry.case.budget.is_some()
-            && gated_combo(entry).is_some_and(|(_, mode)| mode.store == Store::Log);
+            && false;
         match self {
             Self::None => peaked || referring,
             Self::StepTransientAlloc => peaked,
@@ -1055,7 +1048,7 @@ impl MemoryMutation {
             Self::ResponseIndexParsed | Self::ChunksCopied => {
                 entry.profiled(RECORD_PROFILE) && entry.peak.is_some()
             }
-            Self::EventPayloadCopied | Self::ToolInputKept => {
+            Self::EventPayloadCopied | Self::ToolInputKept | Self::InputRestoredCopied => {
                 entry.profiled(INPUT_PROFILE) && entry.peak.is_some() && entry.combo == "claude/log"
             }
             Self::GatesInputCopied => {
@@ -1092,6 +1085,15 @@ impl MemoryMutation {
                     && entry.case.compact.is_some()
                     && entry.case.budget.is_none()
             }
+            Self::WireStampStale => {
+                peaked && entry.combo == "claude/paged" && entry.case.budget.is_none()
+            }
+            Self::WireTypedKept => {
+                (peaked && entry.combo.starts_with("claude/"))
+                    || (entry.combo == "claude/cold"
+                        && entry.verdict == Verdict::Limits
+                        && entry.case.reopen == Some(6_205_000))
+            }
         }
     }
 
@@ -1118,11 +1120,13 @@ impl MemoryMutation {
             | Self::ContentsCopied
             | Self::ThreadReadsHistory => &[],
             Self::RecordReadUncapped => &["ERROR"],
+            Self::WireStampStale => &["PEAK", "RETAINED"],
+            Self::WireTypedKept => &["PEAK", "REOPEN", "RETAINED"],
             Self::BudgetOverrun => &["BUDGET"],
             Self::RowsUnsplit => &["WRITE"],
-            Self::FactsResident
-            | Self::FirstTurnRehydrates
-            | Self::RestoredOwnersHeld => &["REOPEN", "FLAT", "BUDGET"],
+            Self::FactsResident | Self::FirstTurnRehydrates | Self::RestoredOwnersHeld => {
+                &["REOPEN", "FLAT", "BUDGET"]
+            }
             Self::LoadsDecodedWhole | Self::HeldChainsUnbounded => &["REOPEN"],
             Self::KeepTaskOutlivesState => &["LEAK"],
             Self::ReceiptHitHydratesAll => &["READS"],
@@ -1140,6 +1144,7 @@ impl MemoryMutation {
             | Self::ChunksCopied
             | Self::EventPayloadCopied
             | Self::ToolInputKept
+            | Self::InputRestoredCopied
             | Self::AdmittedBaseKept
             | Self::AdmittedRunsUnjoined
             | Self::CommittedKeysUnbounded
@@ -1197,31 +1202,32 @@ impl MemoryMutation {
             Self::ResponseIndexParsed => ClaudeMutation::ResponseIndexParsed,
             Self::EventPayloadCopied => ClaudeMutation::EventPayloadCopied,
             Self::ToolInputKept => ClaudeMutation::ToolInputKept,
+            Self::InputRestoredCopied => ClaudeMutation::InputRestoredCopied,
             Self::RecordsUnkept => ClaudeMutation::RecordsUnkept,
             Self::RestoredOwnersHeld => ClaudeMutation::RestoredOwnersHeld,
             Self::AdmittedBaseKept => ClaudeMutation::AdmittedBaseKept,
             Self::AdmittedRunsUnjoined => ClaudeMutation::AdmittedRunsUnjoined,
             Self::KeepTaskOutlivesState => ClaudeMutation::KeepTaskOutlivesState,
+            Self::WireStampStale => ClaudeMutation::WireStampStale,
+            Self::WireTypedKept => ClaudeMutation::WireTypedKept,
             Self::ReadRowsHeld | Self::PlainsUnshared | Self::ChunksCopied => ClaudeMutation::None,
         }
     }
 
-    const fn turnlog(self) -> TurnLogMutation {
+    const fn turnlog(self) -> LogMutation {
         match self {
-            Self::FactsResident => TurnLogMutation::FactsResident,
-            Self::ReadRowsHeld => TurnLogMutation::ReadRowsHeld,
-            Self::PlainsUnshared => TurnLogMutation::PlainsUnshared,
-            Self::BatchReadsDropped => TurnLogMutation::BatchReadsDropped,
-            Self::EstimatePerCommitPages => TurnLogMutation::EstimatePerCommitPages,
-            Self::EstimatedDeclinesUnmeasured => TurnLogMutation::EstimatedDeclinesUnmeasured,
-            Self::EstimatedDeclineMeasuredOnce => {
-                TurnLogMutation::EstimatedDeclineMeasuredOnce
-            }
-            Self::ReopenScansHistory => TurnLogMutation::ReopenScansHistory,
-            Self::DeclineKeepsCommitSize => TurnLogMutation::DeclineKeepsCommitSize,
-            Self::BlobOwnersSought => TurnLogMutation::RecordOwnersSought,
-            Self::SealedFactsHeld => TurnLogMutation::SealedFactsHeld,
-            Self::SealedFactsLate => TurnLogMutation::SealedFactsLate,
+            Self::FactsResident => LogMutation::FactsResident,
+            Self::ReadRowsHeld => LogMutation::ReadRowsHeld,
+            Self::PlainsUnshared => LogMutation::PlainsUnshared,
+            Self::BatchReadsDropped => LogMutation::BatchReadsDropped,
+            Self::EstimatePerCommitPages => LogMutation::EstimatePerCommitPages,
+            Self::EstimatedDeclinesUnmeasured => LogMutation::EstimatedDeclinesUnmeasured,
+            Self::EstimatedDeclineMeasuredOnce => LogMutation::EstimatedDeclineMeasuredOnce,
+            Self::ReopenScansHistory => LogMutation::ReopenScansHistory,
+            Self::DeclineKeepsCommitSize => LogMutation::DeclineKeepsCommitSize,
+            Self::BlobOwnersSought => LogMutation::RecordOwnersSought,
+            Self::SealedFactsHeld => LogMutation::SealedFactsHeld,
+            Self::SealedFactsLate => LogMutation::SealedFactsLate,
             Self::None
             | Self::FirstTurnRehydrates
             | Self::StepTransientAlloc
@@ -1240,6 +1246,7 @@ impl MemoryMutation {
             | Self::ChunksCopied
             | Self::EventPayloadCopied
             | Self::ToolInputKept
+            | Self::InputRestoredCopied
             | Self::RecordsUnkept
             | Self::RestoredOwnersHeld
             | Self::AdmittedBaseKept
@@ -1249,13 +1256,14 @@ impl MemoryMutation {
             | Self::KeepTaskOutlivesState
             | Self::ReceiptHitHydratesAll
             | Self::RestoreReadsHistory
-            | Self::GatesInputCopied => TurnLogMutation::None,
-            Self::ShelvedKeysWhole => TurnLogMutation::ShelvedKeysWhole,
-            Self::LoadsDecodedWhole => TurnLogMutation::LoadsDecodedWhole,
-            Self::HeldChainsUncounted => TurnLogMutation::HeldChainsUncounted,
-            Self::HeldChainsUnbounded => TurnLogMutation::HeldChainsUnbounded,
-            Self::LeavesResident => TurnLogMutation::LeavesResident,
-            Self::FactsUnsealed => TurnLogMutation::FactsUnsealed,
+            | Self::GatesInputCopied => LogMutation::None,
+            Self::ShelvedKeysWhole => LogMutation::ShelvedKeysWhole,
+            Self::LoadsDecodedWhole => LogMutation::LoadsDecodedWhole,
+            Self::HeldChainsUncounted => LogMutation::HeldChainsUncounted,
+            Self::HeldChainsUnbounded => LogMutation::HeldChainsUnbounded,
+            Self::LeavesResident => LogMutation::LeavesResident,
+            Self::FactsUnsealed => LogMutation::FactsUnsealed,
+            Self::WireStampStale | Self::WireTypedKept => LogMutation::None,
         }
     }
 
@@ -1667,9 +1675,9 @@ impl Report {
             breaches.push("READS");
         }
         if (self.reread && self.rereads.iter().any(|reread| reread.over()))
-            || self.reread_bytes.is_some_and(|limit| {
-                self.rereads.iter().any(|reread| reread.over_bytes(limit))
-            })
+            || self
+                .reread_bytes
+                .is_some_and(|limit| self.rereads.iter().any(|reread| reread.over_bytes(limit)))
         {
             breaches.push("REREAD");
         }
@@ -1791,6 +1799,14 @@ async fn session(
     STEP_TRANSIENT_BYTES.store(transient, Ordering::Release);
     THREADS.store(options.threads, Ordering::Release);
     nanocode::claude::sim::mutate(options.claude);
+    nanocode::claude::sim::verify_request_bodies(
+        options.mutation == MemoryMutation::None
+            && backend.name == "claude"
+            && mode.name == "cold"
+            && options.turns == 450
+            && options.reopen == Some(33_554_432)
+            && !options.released,
+    );
     nanocode_turnlog::sim::mutate(options.turnlog);
     nanocode_durability::sim::mutate(options.mutation.durability());
     nanocode_durability_core::sim::mutate(options.mutation.durability_core());
@@ -1812,7 +1828,8 @@ async fn session(
     release_formats(false, false);
     nanocode_turnlog::sim::release_blob_runs(false);
     nanocode::claude::sim::mutate(ClaudeMutation::None);
-    nanocode_turnlog::sim::mutate(TurnLogMutation::None);
+    nanocode::claude::sim::verify_request_bodies(false);
+    nanocode_turnlog::sim::mutate(LogMutation::None);
     nanocode_durability::sim::mutate(DurabilityMutation::None);
     nanocode_durability_core::sim::mutate(nanocode_durability_core::sim::Mutation::None);
     nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
@@ -1830,29 +1847,11 @@ fn release_formats(released: bool, budgeted: bool) {
 
 struct Stores {
     session: Option<SessionStore>,
-    log: Option<Arc<OneLog>>,
-    server: Option<Server>,
     largest: Arc<AtomicU64>,
     reads: Arc<reads::Reads>,
 }
 
-#[derive(Clone)]
-enum Server {
-    Disk(Arc<dyn nanocode::turnlog::LogHost>),
-    Pg(String),
-}
 
-impl Server {
-    async fn host(
-        &self,
-        (largest, reads): (&Arc<AtomicU64>, &Arc<reads::Reads>),
-    ) -> Result<Arc<dyn nanocode::turnlog::LogHost>, String> {
-        match self {
-            Self::Disk(host) => Ok(Arc::clone(host)),
-            Self::Pg(database) => pglog::attach(database, largest, reads).await,
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug)]
 struct Restart {
@@ -1933,20 +1932,11 @@ impl Stores {
         if !mode.durable {
             return Ok(Self {
                 session: None,
-                log: None,
-                server: None,
                 largest,
                 reads,
             });
         }
-        let (store, log, server) = match mode.store {
-            Store::Log => {
-                let (server, host) = served(disk, (&largest, &reads), options).await?;
-                let log = logged(host, options).await?;
-                let store = nanocode::session_store(log.store())
-                    .map_err(|error| format!("session store: {error}"))?;
-                (store, Some(log), Some(server))
-            }
+        let store = match mode.store {
             Store::Gates => {
                 let gates: nanocode_gates::SharedGates = Arc::new(
                     nanocode_gatelog::SqlGates::sole(crate::writeset::Lite::open()?)
@@ -1956,13 +1946,13 @@ impl Stores {
                 let (store, _) = nanocode_agent_host::gate_sessions(gates, (backend.extract)());
                 let store = nanocode::session_store(store)
                     .map_err(|error| format!("session store: {error}"))?;
-                (store, None, None)
+                store
             }
             Store::Pages | Store::Memo => {
                 let kv = FileKv::new(disk.0.clone(), Arc::clone(&largest));
                 let store = nanocode::session_store(KeyValueStore::new(kv))
                     .map_err(|error| format!("session store: {error}"))?;
-                (store, None, None)
+                store
             }
         };
         let store = if mode.store == Store::Memo {
@@ -1976,46 +1966,11 @@ impl Stores {
         };
         Ok(Self {
             session: Some(session),
-            log,
-            server,
             largest,
             reads,
         })
     }
 
-    async fn restarted(self, options: &Options) -> Result<(Self, reads::Read), String> {
-        let server = self.server.clone().ok_or("only a turn log restarts")?;
-        let (largest, reads) = (Arc::clone(&self.largest), Arc::clone(&self.reads));
-        let dropped = self.log.as_ref().map(Arc::downgrade);
-        self.flush().await?;
-        let waited = nanocode_platform::timeout(CONNECT_TIMEOUT, async {
-            while dropped.as_ref().is_some_and(|log| log.strong_count() > 0) {
-                nanocode_platform::sleep(RESTART_POLL).await;
-            }
-        });
-        drop(waited.await);
-        assert!(
-            dropped.is_some_and(|log| log.upgrade().is_none()),
-            "a restart drops the turn log it reopens"
-        );
-        let before = reads.read();
-        let host = server.host((&largest, &reads)).await?;
-        let log = logged(host, options).await?;
-        let store = nanocode::session_store(log.store())
-            .map_err(|error| format!("session store: {error}"))?;
-        let session = match options.budget {
-            Some(bytes) => store.with_memory_budget(Budget::bounded(bytes)),
-            None => store,
-        };
-        let restarted = Self {
-            session: Some(session),
-            log: Some(log),
-            server: Some(server),
-            largest,
-            reads,
-        };
-        Ok((restarted, before))
-    }
 
     fn largest_write(&self) -> u64 {
         self.largest.load(Ordering::Acquire)
@@ -2025,76 +1980,11 @@ impl Stores {
         self.reads.read()
     }
 
-    async fn flush(self) -> Result<(), String> {
-        drop(self.session);
-        let Some(log) = self.log else {
-            return Ok(());
-        };
-        let mut store = log.store();
-        store
-            .flush()
-            .await
-            .map_err(|error| format!("the log does not flush: {error}"))
-    }
+    async fn flush(&mut self) -> Result<(), String> { Ok(()) }
 }
 
-async fn referred(log: &OneLog) -> References {
-    let (referred, blobbed) = log
-        .read(|fold| {
-            fold.facts()
-                .filter_map(|(_, fact)| match fact {
-                    Fact::ModelOut(out) if out.content.is_some() => Some(&out.response),
-                    _ => None,
-                })
-                .fold((0_u64, 0_u64), |(referred, blobbed), response| {
-                    let blob = u64::from(matches!(response, FactValue::Blob(_)));
-                    (referred + 1, blobbed + blob)
-                })
-        })
-        .await;
-    References { referred, blobbed }
-}
 
-async fn served(
-    disk: &Disk,
-    (largest, reads): (&Arc<AtomicU64>, &Arc<reads::Reads>),
-    options: &Options,
-) -> Result<(Server, Arc<dyn nanocode::turnlog::LogHost>), String> {
-    if let Some(url) = pglog::url() {
-        let (host, database) = pglog::log(&url, largest, reads).await?;
-        return Ok((Server::Pg(database), host));
-    }
-    let host_row_bytes = if options.rows_unsplit {
-        u64::MAX
-    } else {
-        options.row_bytes
-    };
-    let host: Arc<dyn nanocode::turnlog::LogHost> = Arc::new(disklog::DiskLog::new(
-        disk.0.join("log"),
-        host_row_bytes,
-        Arc::clone(largest),
-        Arc::clone(reads),
-    )?);
-    Ok((Server::Disk(Arc::clone(&host)), host))
-}
 
-async fn logged(
-    host: Arc<dyn nanocode::turnlog::LogHost>,
-    options: &Options,
-) -> Result<Arc<OneLog>, String> {
-    let key = LOG_SCOPE.len().max(nanocode::turnlog::CHILD_SCOPE_CHARS) + SEQ_DIGITS;
-    let limit = usize::try_from(options.row_bytes).expect("a row limit fits");
-    assert!(key < limit, "a row has room past its key");
-    let policy = Policy {
-        max_row_bytes: (!options.rows_unsplit).then_some(limit - key),
-        chain_bytes_max: Some(nanocode::turnlog::CHAIN_WINDOW_BYTES),
-        snapshot_ratio: 1,
-        ..Policy::default()
-    };
-    nanocode::turnlog::thread_scope_sim::open(host, LOG_SCOPE, policy)
-        .await
-        .map_err(|error| format!("the log does not open: {error}"))
-}
 
 async fn run(
     backend: &Backend,
@@ -2105,7 +1995,7 @@ async fn run(
 ) -> Result<Report, String> {
     let model = Arc::new(Model::new(backend, options));
     let mut stores = Stores::open(backend, mode, disk, options).await?;
-    let mut runtime = (backend.runtime)(&model, stores.session.clone(), tools())?;
+    let runtime = (backend.runtime)(&model, stores.session.clone(), tools())?;
     let baseline = Heap::count().live;
     let keep_tasks = nanocode::claude::sim::keep_tasks();
     let mut report = Report {
@@ -2136,20 +2026,7 @@ async fn run(
     for turn in 0..total {
         let start = Heap::reset_peak();
         let reads = stores.reads();
-        let held = if marks.contains(&turn) && mode.reopen == Reopen::Restart {
-            let restarted = restart(
-                backend,
-                options,
-                &model,
-                (stores, runtime, &mut agent),
-                turn,
-            );
-            let (restarted, restarted_runtime, restart) = restarted.await?;
-            stores = restarted;
-            runtime = restarted_runtime;
-            report.restarts.push(restart);
-            Heap::count().live
-        } else if marks.contains(&turn) {
+        let held = if marks.contains(&turn) {
             let session = stores.session.as_ref();
             let heap = reopened(&runtime, session, &model, &mut agent, (turn, baseline)).await?;
             report.reopens.push((turn, heap));
@@ -2194,11 +2071,6 @@ async fn run(
             break;
         }
     }
-    if options.budget.is_some()
-        && let Some(log) = &stores.log
-    {
-        report.references = Some(referred(log).await);
-    }
     report.reparsed = nanocode::claude::sim::records_reparsed() - reparsed;
     report.requests = model.requests.load(Ordering::Acquire);
     report.unstable = model.unstable.load(Ordering::Acquire);
@@ -2211,10 +2083,9 @@ async fn run(
 
 fn marks(mode: &Mode, turns: u64) -> Vec<u64> {
     let first = match mode.reopen {
-        Reopen::Every => return (1..=turns).collect(),
         Reopen::Marks => turns / 16,
         Reopen::Restart => turns / 8,
-        Reopen::Never | Reopen::Open | Reopen::Loaded | Reopen::Replay => return Vec::new(),
+        Reopen::Never | Reopen::Open | Reopen::Loaded | Reopen::Replay | Reopen::Every => return Vec::new(),
     };
     let mut marks: Vec<u64> = [first, turns / 4, turns / 2, turns]
         .into_iter()
@@ -2228,37 +2099,6 @@ fn marks(mode: &Mode, turns: u64) -> Vec<u64> {
     marks
 }
 
-async fn restart(
-    backend: &Backend,
-    options: &Options,
-    model: &Arc<Model>,
-    (stores, runtime, agent): (Stores, Nanocode, &mut Option<nanocode::Agent>),
-    turn: u64,
-) -> Result<(Stores, Nanocode, Restart), String> {
-    close(agent.take()).await;
-    drop(runtime.shutdown().await);
-    drop(runtime);
-    let (stores, before) = stores.restarted(options).await?;
-    let runtime = (backend.runtime)(model, stores.session.clone(), tools())?;
-    let opened = reopen(&runtime, stores.session.as_ref(), Reopen::Open).await?;
-    let reopened = stores.reads();
-    model.begin(turn);
-    prompt(&opened, turn).await?;
-    let first = stores.reads();
-    *agent = Some(opened);
-    assert!(agent.is_some(), "the restarted agent stays open");
-    let restart = Restart {
-        turn,
-        reopen: reopened.since(before),
-        first: first.since(reopened),
-        messages: model.messages() as u64,
-    };
-    assert!(
-        restart.reopen.calls > 0,
-        "a restart reads its log from the host"
-    );
-    Ok((stores, runtime, restart))
-}
 
 async fn reopened(
     runtime: &Nanocode,

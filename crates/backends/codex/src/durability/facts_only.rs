@@ -99,9 +99,12 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
         .and_then(|metadata| metadata.get("session_id"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or(state_id);
-    let (workspace, context) = fold
-        .context()
-        .ok_or_else(|| invalid("holds history without its canonical context"))?;
+    let Some((workspace, context)) = fold.context() else {
+        if fold.open_round().is_none() && fold.continuation().is_none() {
+            return Ok(None);
+        }
+        return Err(invalid("holds history without its canonical context"));
+    };
     let rendered = fold.rendered_template();
     let templated = restored
         .and_then(|template| template.get("prompt_cache_key"))
@@ -358,6 +361,38 @@ impl ExecutionPolicy for FactsExecution {
         _snapshot: SessionSnapshot,
     ) -> ExecutionFuture<'a, AgentResult<()>> {
         done()
+    }
+
+    fn commits_initial(&self) -> bool {
+        true
+    }
+
+    fn commit_initial_checkpoint<'a>(
+        &'a self,
+        _snapshot: Option<SessionSnapshot>,
+        settings: crate::execution::InitialSettings,
+    ) -> ExecutionFuture<'a, AgentResult<()>> {
+        Box::pin(async move {
+            if self.facts.read(|fold| fold.template().is_some()).await? {
+                return Ok(());
+            }
+            let mut template = serde_json::Map::new();
+            template.insert("model".into(), Value::from(settings.model.as_str()));
+            template.insert(
+                "service_tier".into(),
+                Value::from(settings.service_tier.as_str()),
+            );
+            let decision = super::CodexDecision::Template {
+                request: serde_json::value::to_raw_value(&template).map_err(|error| {
+                    invalid(&format!(
+                        "holds a request template that does not encode: {error}"
+                    ))
+                })?,
+                tool_output_tokens: crate::model::run::spawned_tool_output_tokens(settings.model),
+            };
+            let fact = crate::model::run::facts::decided_by(true, &self.state_id, decision)?;
+            self.facts.commit(fact).await.map(drop)
+        })
     }
 
     fn admit<'a>(
