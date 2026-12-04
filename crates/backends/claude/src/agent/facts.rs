@@ -451,7 +451,16 @@ impl State {
             .take_while(|(folded, live)| same(folded, live))
             .count();
         if prefix == folded.len() && !open {
+            let admits = facts.facts_only();
             for message in self.typed_messages(&messages[prefix..]).await? {
+                if admits && !crate::sim::mutated(crate::sim::Mutation::FactsAdmittedStale) {
+                    facts
+                        .decide_with(turn, move |fold| {
+                            admission(fold.admits(&message), message).map(Some)
+                        })
+                        .await?;
+                    continue;
+                }
                 let (queued, message) = facts
                     .read(move |fold| {
                         let queued = fold.queued().position(|queued| *queued == message);

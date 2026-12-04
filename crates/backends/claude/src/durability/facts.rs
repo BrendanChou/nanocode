@@ -28,6 +28,7 @@ struct Owner {
     folded: Option<Folded<ClaudeFold>>,
     synced: Vec<u64>,
     index_live: bool,
+    inline_outputs: bool,
     synced_stamp: Option<crate::WireStamp>,
 }
 
@@ -219,11 +220,12 @@ impl Owner {
         Ok(())
     }
 
-    async fn index_live(&mut self) -> Result<()> {
+    async fn index_live(&mut self, refers: bool) -> Result<()> {
         if self.log.persists() || self.log.remembers() {
             return Ok(());
         }
         self.index_live = true;
+        self.inline_outputs = !refers;
         if let Some(folded) = self.folded.as_mut() {
             folded.state_mut().index();
         }
@@ -244,6 +246,7 @@ impl ClaudeFacts {
             folded: None,
             synced: Vec::new(),
             index_live: false,
+            inline_outputs: false,
             synced_stamp: None,
         })?;
         Ok(Self {
@@ -261,8 +264,8 @@ impl ClaudeFacts {
         self.reconciles
     }
 
-    pub(crate) async fn index_live(&self) -> Result<()> {
-        self.run(|owner| Box::pin(owner.index_live())).await?
+    pub(crate) async fn index_live(&self, refers: bool) -> Result<()> {
+        self.run(move |owner| Box::pin(owner.index_live(refers))).await?
     }
 
     pub(crate) async fn decide(&self, turn: &str, decision: super::ClaudeDecision) -> Result<u64> {
@@ -337,7 +340,7 @@ impl ClaudeFacts {
     pub(crate) async fn refers(&self) -> Result<bool> {
         self.run(|owner| {
             Box::pin(async move {
-                let refers = owner.log.content_refs();
+                let refers = owner.log.content_refs() && !owner.inline_outputs;
                 let indexed = owner.read(ClaudeFold::indexed).await?;
                 Ok(refers && indexed)
             })
