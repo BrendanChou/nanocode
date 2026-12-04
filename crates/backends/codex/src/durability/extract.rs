@@ -165,6 +165,16 @@ impl Extract for CodexExtract {
         Ok(Block::Native(input.to_vec()))
     }
 
+    fn arguments(&self, input: &[u8]) -> Result<Vec<u8>, String> {
+        let called: serde_json::Value = serde_json::from_slice(input)
+            .map_err(|error| format!("a Codex function call does not decode: {error}"))?;
+        called["arguments"]
+            .as_str()
+            .or_else(|| called["input"].as_str())
+            .map(|arguments| arguments.as_bytes().to_vec())
+            .ok_or_else(|| "a Codex tool call holds neither arguments nor input".to_owned())
+    }
+
     fn native(&self, blocks: &[Block], block: usize) -> Option<Used> {
         let Block::Native(bytes) = blocks.get(block)? else {
             return None;

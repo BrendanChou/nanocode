@@ -96,7 +96,9 @@ fn wal_frames(_wal: &Wal, frames: c_int) -> rusqlite::Result<()> {
 }
 
 pub async fn open(path: &Path, synchronous: Synchronous) -> Result<SqlGates<Sqlite>, StoreError> {
-    SqlGates::sole(Arc::new(Sqlite::open(path, synchronous)?)).await
+    SqlGates::sole(Arc::new(Sqlite::open(path, synchronous)?))
+        .await
+        .map(SqlGates::with_snapshots)
 }
 
 struct Row {

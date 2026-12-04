@@ -19,8 +19,8 @@ use serde::Deserialize;
 use nanocode_digest::Sha256;
 
 use super::{
-    CompactionStats, JOURNAL_READ_BUFFER_BYTES, Journal, JsonlSync, Replacement, archive, backend,
-    briefs, cores, identity,
+    JOURNAL_READ_BUFFER_BYTES, Journal, JsonlSync, Replacement, archive, backend, briefs, cores,
+    identity,
     listing::Listing,
     process_alive,
     shared::Shared,
@@ -343,10 +343,6 @@ pub(super) fn created(metadata: &Metadata) -> std::time::SystemTime {
 }
 
 impl Sessions {
-    pub(super) fn open(directory: PathBuf) -> Result<Self, StoreError> {
-        Self::open_with(directory, None)
-    }
-
     fn open_with(directory: PathBuf, temporaries: Option<PathBuf>) -> Result<Self, StoreError> {
         if fs::metadata(&directory).is_ok_and(|metadata| !metadata.is_dir()) {
             return Err(backend(format!(
@@ -439,27 +435,6 @@ impl Sessions {
             Err(error) => {
                 nanocode_trace::warn!(%error, state_id, "could not mark this process as the owner of a JSONL session");
             }
-        }
-    }
-
-    pub(super) fn live_owner(&mut self, state_id: &str) -> Result<Option<u32>, StoreError> {
-        let key = self.home(state_id);
-        if self.held.contains_key(&key) {
-            return Ok(None);
-        }
-        let mut file = match fs::File::open(self.owner_path(&key)) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(backend(error)),
-        };
-        match file.try_lock_shared() {
-            Ok(()) => Ok(None),
-            Err(fs::TryLockError::WouldBlock) => {
-                let mut pid = String::new();
-                file.read_to_string(&mut pid).map_err(backend)?;
-                Ok(Some(pid.trim().parse().unwrap_or(0)))
-            }
-            Err(fs::TryLockError::Error(error)) => Err(backend(error)),
         }
     }
 
@@ -1353,146 +1328,5 @@ impl Sessions {
     ) -> Result<(), StoreError> {
         let summaries = &mut self.summaries;
         self.listing.change(&[], || summaries.remember(remembered))
-    }
-
-    pub(super) fn written(&self) -> Vec<String> {
-        let touched = |key: &String| {
-            self.touched.contains(key) && self.journals.contains_key(key) && !self.is_home(key)
-        };
-        let mut written = self
-            .touched
-            .iter()
-            .filter(|key| touched(key))
-            .cloned()
-            .chain(
-                self.homes
-                    .iter()
-                    .filter(|(_, home)| touched(home))
-                    .map(|(member, _)| member.clone()),
-            )
-            .collect::<Vec<_>>();
-        written.sort_unstable();
-        written
-    }
-
-    pub(super) fn archive(&mut self) -> Result<usize, StoreError> {
-        let mut archived = 0;
-        let mut touched = std::mem::take(&mut self.touched)
-            .into_iter()
-            .collect::<Vec<_>>();
-        let latest = touched
-            .iter()
-            .filter(|key| !self.is_home(key))
-            .filter_map(|key| Some((self.journals.get(key)?.used, key)))
-            .max()
-            .map(|(_, key)| key.clone());
-        let marked = resident(&self.directory)?;
-        if let Some(previous) = marked.clone()
-            && latest.as_ref().is_some_and(|latest| *latest != previous)
-            && !touched.contains(&previous)
-            && self.path(&previous).is_file()
-        {
-            self.hold(&previous);
-            if self.held.contains_key(&previous) && self.journal(&previous, false)?.is_some() {
-                touched.push(previous);
-            }
-        }
-        touched.sort_unstable();
-        for key in touched {
-            let Some(mut opened) = self.journals.remove(&key) else {
-                continue;
-            };
-            if self.is_home(&key) {
-                self.journals.insert(key, opened);
-                continue;
-            }
-            let path = self.path(&key);
-            let index = path.with_added_extension("index");
-            if latest.as_ref() == Some(&key) {
-                let kept = self
-                    .listing
-                    .change(&[names(&path), names(&index)].concat(), || {
-                        opened.journal.sidecar = true;
-                        if opened.journal.superseded() {
-                            opened.journal.compact()?;
-                        }
-                        opened.journal.flush_index();
-                        opened.journal.harden()
-                    });
-                self.journals.insert(key.clone(), opened);
-                kept?;
-                if marked.as_ref() != Some(&key) {
-                    let marker = self.directory.join(RESIDENT);
-                    self.listing
-                        .change(&[], || fs::write(&marker, &key))
-                        .map_err(backend)?;
-                }
-                continue;
-            }
-            opened.journal.sidecar = false;
-            let owner_path = self.owner_path(&key);
-            let owner = self.held.remove(&key);
-            let summaries = &mut self.summaries;
-            let changed = [names(&path), names(&index)].concat();
-            let stored = self.listing.change(&changed, || {
-                let from = identity(&fs::metadata(&path).map_err(backend)?)?;
-                if opened.journal.superseded() {
-                    opened.journal.compact()?;
-                }
-                opened.journal.harden()?;
-                drop(opened);
-                let compacted = identity(&fs::metadata(&path).map_err(backend)?)?;
-                if !archive::archive(&path).map_err(backend)? {
-                    if compacted != from {
-                        summaries.moved(&from, &compacted, 0, None)?;
-                    }
-                    return Ok(false);
-                }
-                let stored = fs::metadata(archive::archived(&path)).map_err(backend)?;
-                summaries.moved(&from, &identity(&stored)?, stored.len(), None)?;
-                match fs::remove_file(&index) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(backend(error)),
-                }
-                if owner.is_some() {
-                    match fs::remove_file(&owner_path) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(backend(error)),
-                    }
-                }
-                Ok::<_, StoreError>(true)
-            });
-            match (&stored, owner) {
-                (Ok(true), _) => archived += 1,
-                (_, Some(owner)) => {
-                    self.held.insert(key, owner);
-                }
-                (_, None) => {}
-            }
-            stored?;
-        }
-        Ok(archived)
-    }
-
-    pub(super) fn compact(&mut self) -> Result<CompactionStats, StoreError> {
-        let mut total = CompactionStats {
-            before_bytes: 0,
-            after_bytes: 0,
-            records_removed: 0,
-        };
-        let files = files(&self.directory, self.temporaries.as_deref())?;
-        self.temporaries = None;
-        for Found { key, .. } in files {
-            let Some(journal) = self.existing(&key)? else {
-                continue;
-            };
-            let stats = journal.compact()?;
-            total.before_bytes += stats.before_bytes;
-            total.after_bytes += stats.after_bytes;
-            total.records_removed += stats.records_removed;
-        }
-        Ok(total)
     }
 }

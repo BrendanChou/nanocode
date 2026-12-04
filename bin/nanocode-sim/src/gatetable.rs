@@ -622,10 +622,10 @@ fn held(seed: u64) -> Result<u64, String> {
     let lanes = lanes(EffectClass::External);
     let media = match Rng::derive(seed, "gate_table held").pick(2) {
         0 => Media::Memory(Arc::new(MemoryGates::new())),
-        _ => Media::files(),
+        _ => Media::sqlite()?,
     };
     let label = format!("{label} {}", media.name());
-    let store = block_on(media.store(1)).map_err(|error| format!("{label}: {error}"))?;
+    let store = block_on(media.store()).map_err(|error| format!("{label}: {error}"))?;
     match epoch(seed, clock, &label, first_run(&lanes, Arc::clone(&store))) {
         (Ended::Finished, Some(Ok(()))) => {}
         (Ended::Finished, Some(Err(error))) => return Err(format!("{label}: {error}")),
@@ -673,11 +673,11 @@ fn released(seed: u64) -> Result<u64, String> {
     };
     let media = match rng.pick(2) {
         0 => Media::Memory(Arc::new(MemoryGates::new())),
-        _ => Media::files(),
+        _ => Media::sqlite()?,
     };
     let lanes = lanes(effect);
     let label = format!("gate_table {effect:?} {}", media.name());
-    let store = block_on(media.store(1)).map_err(|error| format!("{label}: {error}"))?;
+    let store = block_on(media.store()).map_err(|error| format!("{label}: {error}"))?;
     match epoch(
         seed,
         clock,
@@ -696,7 +696,7 @@ fn released(seed: u64) -> Result<u64, String> {
             lane.bodies.read(Vec::len)
         })
         .collect();
-    let store = block_on(media.store(2)).map_err(|error| format!("{label}: {error}"))?;
+    let store = block_on(media.store()).map_err(|error| format!("{label}: {error}"))?;
     let intents = match epoch(
         seed,
         clock,

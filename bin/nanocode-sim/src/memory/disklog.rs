@@ -336,6 +336,8 @@ impl LogHost for DiskLog {
             let tail = self.tail(scope);
             let rows = self.rows(scope, tail.snapshot.unwrap_or(0), tail.end)?;
             self.reads.returned_rows(&rows);
+            let bytes = rows.iter().map(|(_, body)| body.len() as u64).sum();
+            self.reads.loaded(rows.len() as u64, bytes);
             Ok(rows)
         })
     }

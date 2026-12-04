@@ -14,29 +14,24 @@ pub const SHARD_FAMILY: &str = "gatelog_shard";
 
 pub const SHARD_VERSION: u8 = 2;
 
-pub const FILE_FAMILY: &str = "gatelog_file";
-
-pub const FILE_VERSION: u8 = 1;
-
-pub const FILE_MAGIC: [u8; 7] = *b"ncgates";
-
 pub const LOG_FAMILY: &str = "gatelog_log";
 
 pub const LOG_VERSION: u8 = 1;
 
-const FILE_RELEASES: [(u8, Option<&str>); 1] = [(FILE_VERSION, None)];
-
-pub const SESSIONS_FAMILY: &str = "gatelog_sessions";
-
-pub const SESSIONS_VERSION: u8 = 1;
-
-const SESSIONS_RELEASES: [(u8, Option<&str>); 1] = [(SESSIONS_VERSION, None)];
-
 pub const SNAPSHOT_FAMILY: &str = "gatelog_snapshot";
 
-pub const SNAPSHOT_VERSION: u8 = 3;
+pub const SNAPSHOT_VERSION: u8 = 4;
 
-const SNAPSHOT_RELEASES: [(u8, Option<&str>); 3] = [(1, None), (2, None), (SNAPSHOT_VERSION, None)];
+const SNAPSHOT_RELEASES: [(u8, Option<&str>); 4] =
+    [(1, None), (2, None), (3, None), (SNAPSHOT_VERSION, None)];
+
+pub const TEMPLATE_FAMILY: &str = "gatelog_template";
+
+pub const TEMPLATE_VERSION: u8 = 1;
+
+pub const DEFAULT_TEMPLATE: Option<u8> = None;
+
+const TEMPLATE_RELEASES: [(u8, Option<&str>); 1] = [(TEMPLATE_VERSION, None)];
 
 pub const CELLS_FAMILY: &str = "gatelog_cells";
 
@@ -90,17 +85,6 @@ pub fn shard_releases() -> Vec<(u8, Option<&'static str>)> {
 }
 
 #[must_use]
-pub fn sessions_releases() -> Vec<(u8, Option<&'static str>)> {
-    let formats = SESSIONS_RELEASES.to_vec();
-    assert_eq!(
-        formats.last().map(|(format, _)| *format),
-        Some(SESSIONS_VERSION),
-        "the newest session record format is registered last"
-    );
-    formats
-}
-
-#[must_use]
 pub fn snapshot_releases() -> Vec<(u8, Option<&'static str>)> {
     let formats = SNAPSHOT_RELEASES.to_vec();
     assert_eq!(
@@ -134,12 +118,26 @@ pub fn log_releases() -> Vec<(u8, Option<&'static str>)> {
 }
 
 #[must_use]
-pub fn file_releases() -> Vec<(u8, Option<&'static str>)> {
-    let formats = FILE_RELEASES.to_vec();
+pub fn template_releases() -> Vec<(u8, Option<&'static str>)> {
+    let formats = TEMPLATE_RELEASES.to_vec();
     assert_eq!(
         formats.last().map(|(format, _)| *format),
-        Some(FILE_VERSION),
-        "the newest local gate file format is registered last"
+        Some(TEMPLATE_VERSION),
+        "the newest gate log template encoding is registered last"
     );
     formats
+}
+
+#[must_use]
+pub fn template_writable() -> Option<u8> {
+    if crate::sim::formats_released() {
+        return Some(TEMPLATE_VERSION);
+    }
+    assert!(
+        DEFAULT_TEMPLATE.is_none_or(|default| TEMPLATE_RELEASES
+            .iter()
+            .any(|(format, release)| *format == default && release.is_some())),
+        "a release reads the default template encoding"
+    );
+    DEFAULT_TEMPLATE
 }

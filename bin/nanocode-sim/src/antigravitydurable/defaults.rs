@@ -75,7 +75,7 @@ impl nanocode_http::layer::Sender for DefaultSender {
 }
 
 async fn run(wire: Arc<DefaultWire>, media: &Media) -> Result<(), String> {
-    let (store, _) = media.open(Store::Kv).await?;
+    let (store, _facts) = media.open(Store::Kv).await?;
     let runtime = Nanocode::builder()
         .runner_management(false)
         .thinking(Thinking::Low)

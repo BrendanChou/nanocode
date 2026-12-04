@@ -161,6 +161,9 @@ pub trait RuntimeDefaults: Clone + Default + Send + Sync + 'static {
     fn default_store_async() -> Option<BackendFuture<nanocode_durability::Result<SessionStore>>> {
         None
     }
+    fn default_gates() -> Option<nanocode_durability::Result<Arc<nanocode_gates::GateFacts>>> {
+        None
+    }
     fn build(self) -> Result<Arc<Self::Host>>;
     fn disable_machine_tools(&mut self);
 }
@@ -218,6 +221,9 @@ pub trait DefaultRuntimeBackend: RuntimeBackend + Clone {
 
 pub trait BuiltinFormats {
     fn builtin_formats() -> Vec<Arc<dyn CheckpointFormat>>;
+    fn gate_extracts() -> Vec<(BackendId, Arc<dyn nanocode_gates::Extract>)> {
+        Vec::new()
+    }
 }
 
 impl BuiltinFormats for () {

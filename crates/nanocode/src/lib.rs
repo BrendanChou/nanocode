@@ -165,11 +165,11 @@ pub fn session_store<S: durability::StateStore + 'static>(
 pub mod turnlog {
     pub use nanocode_agent::{
         ChildScope, Done, Exported, FinishedFilter, Fire, Found, Heard, Imported, Job, KeptFact,
-        Moved, OneLog, OneLogJournals, OneLogOver, OneLogStore, Policy, Probe, Probes,
-        Probing, ServedStore, Staged, ThreadCommand, ThreadFacts, ThreadFold, ThreadHolds,
-        ThreadJournals, ThreadLog, ThreadLogs, ThreadPath, ThreadPaths, ThreadPolicy, ThreadReply,
-        ThreadState, ThreadStore, ThreadTurns, ThreadWakes, WakeError, Window, child_scope,
-        facts_sim, import_sim, session_log_sim, thread_history, thread_scope_sim,
+        Moved, OneLog, OneLogJournals, OneLogOver, OneLogStore, Policy, Probe, Probes, Probing,
+        ServedStore, Staged, ThreadCommand, ThreadFacts, ThreadFold, ThreadHolds, ThreadJournals,
+        ThreadLog, ThreadLogs, ThreadPath, ThreadPaths, ThreadPolicy, ThreadReply, ThreadState,
+        ThreadStore, ThreadTurns, ThreadWakes, WakeError, Window, child_scope, facts_sim,
+        import_sim, session_log_sim, thread_history, thread_scope_sim,
     };
     pub use nanocode_tool_runtime::effects::{EffectCall, EffectGate};
     pub use nanocode_turnlog::*;
@@ -269,11 +269,9 @@ impl<F: nanocode_agent_config::configuration::DefaultRuntimeBackend>
 pub type NanocodeBuilder<B = nanocode_agent::Unselected> =
     nanocode_agent::RuntimeBuilder<B, Defaults>;
 #[cfg(feature = "subagents")]
-pub use nanocode_agent::{
-    ChildHost, ChildSpec, ChildToolCall, ChildTurn, RemoteChildren,
-};
-#[cfg(feature = "subagents")]
 pub use nanocode_agent::SubagentUpdates;
+#[cfg(feature = "subagents")]
+pub use nanocode_agent::{ChildHost, ChildSpec, ChildToolCall, ChildTurn, RemoteChildren};
 pub use nanocode_agent::{
     DurableOutcome, EventSink, PromptRejection, SessionEvent, SessionEvents, SpawnBuilder,
     Unselected, admit_prompt, router_sim,
@@ -281,13 +279,18 @@ pub use nanocode_agent::{
 
 #[cfg(not(nanocode_gates_only))]
 pub use nanocode_log_query_runtime as log_query;
+pub use nanocode_mcp_events as mcp_events;
 pub use nanocode_scope as scope;
 
 pub mod gates {
     pub use nanocode_agent::GateLog;
-    pub use nanocode_backend_claude::durability::ClaudeExtract;
+    #[cfg(not(target_family = "wasm"))]
+    pub use nanocode_agent_host::{GateLogs, gate_sessions, home_gates};
+    #[cfg(feature = "subagents")]
+    pub use nanocode_agent::gate_children;
     #[cfg(not(nanocode_claude_only))]
     pub use nanocode_backend_antigravity::AntigravityExtract;
+    pub use nanocode_backend_claude::durability::ClaudeExtract;
     #[cfg(not(nanocode_claude_only))]
     pub use nanocode_backend_codex::durability::CodexExtract;
     pub use nanocode_gatelog as log;
@@ -427,5 +430,3 @@ pub mod backend {
     pub use nanocode_tools::{Tool, ToolCollection, ToolContext, ToolInput};
 }
 
-#[cfg(not(target_family = "wasm"))]
-pub use nanocode_store_jsonl::{CompactionStats, JsonlArchiver, JsonlStore, JsonlSync};

@@ -106,6 +106,8 @@ pub enum Mutation {
     UnindexedInteriorsUnloaded,
     EstimatePerCommitPages,
     EstimatedDeclinesUnmeasured,
+    EstimatedDeclineMeasuredOnce,
+    ReopenScansHistory,
     FactsUnsealed,
     DeclineKeepsCommitSize,
     EvictOmitsBaseHeld,
@@ -117,6 +119,7 @@ pub enum Mutation {
     SealedFactsLate,
     SealedTierKept,
     HeldChainsUnbounded,
+    LargeSealUnreported,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -138,7 +141,10 @@ thread_local! {
     static ARCHIVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ACCUMULATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static HELD_CHAINS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static LINKED_DECODES: std::cell::RefCell<BTreeMap<u64, u64>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+    static LARGE_SEAL: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static LARGE_SEALS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static LARGE_SEALS_REPORTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static LINKED_DECODES: std::cell::RefCell<Option<BTreeMap<u64, u64>>> = const { std::cell::RefCell::new(None) };
 }
 
 pub fn mutate(mutation: Mutation) {
@@ -248,16 +254,24 @@ pub(crate) fn chains_held(bytes: u64) {
     HELD_CHAINS.set(HELD_CHAINS.get().max(bytes));
 }
 
+pub fn count_linked_decodes() {
+    LINKED_DECODES.with_borrow_mut(|decodes| *decodes = Some(BTreeMap::new()));
+}
+
 pub fn linked_decodes() -> (u64, u64) {
     LINKED_DECODES.with_borrow_mut(|decodes| {
-        let counted = (decodes.values().sum(), decodes.len() as u64);
-        decodes.clear();
-        counted
+        decodes.take().map_or((0, 0), |decodes| {
+            (decodes.values().sum(), decodes.len() as u64)
+        })
     })
 }
 
 pub(crate) fn decoded_linked(seq: u64) {
-    LINKED_DECODES.with_borrow_mut(|decodes| *decodes.entry(seq).or_default() += 1);
+    LINKED_DECODES.with_borrow_mut(|decodes| {
+        if let Some(decodes) = decodes {
+            *decodes.entry(seq).or_default() += 1;
+        }
+    });
 }
 
 pub(crate) fn archived(suffix_bytes: usize, bound_bytes: usize) {
@@ -269,6 +283,42 @@ pub(crate) fn archived(suffix_bytes: usize, bound_bytes: usize) {
 #[must_use]
 pub fn archived_past() -> (u64, u64) {
     (ARCHIVES.replace(0), ARCHIVED_PAST.replace(0))
+}
+
+pub fn bound_large_seals(bytes: Option<usize>) {
+    assert!(bytes != Some(0), "a large seal writes at least one byte");
+    LARGE_SEAL.set(bytes);
+    LARGE_SEALS.set(0);
+    LARGE_SEALS_REPORTED.set(0);
+}
+
+pub(crate) fn large_seal_bytes() -> Option<usize> {
+    LARGE_SEAL.get()
+}
+
+pub(crate) fn sealed(written: usize, bound: usize) {
+    assert!(written > 0, "a seal writes its snapshot");
+    assert!(bound > 0, "the large seal bound passes an empty seal");
+    if written > bound {
+        LARGE_SEALS.set(LARGE_SEALS.get() + 1);
+    }
+}
+
+pub(crate) fn large_seal_reported(written: usize, bound: usize) {
+    assert!(
+        written > bound,
+        "a reported seal is past the large seal bound"
+    );
+    LARGE_SEALS_REPORTED.set(LARGE_SEALS_REPORTED.get() + 1);
+    assert!(
+        LARGE_SEALS_REPORTED.get() <= LARGE_SEALS.get(),
+        "every reported seal is a large one"
+    );
+}
+
+#[must_use]
+pub fn large_seals() -> (u64, u64) {
+    (LARGE_SEALS.replace(0), LARGE_SEALS_REPORTED.replace(0))
 }
 
 pub(crate) fn snapshot_ended(tail: usize, due: usize) {

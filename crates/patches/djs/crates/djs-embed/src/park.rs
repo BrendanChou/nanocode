@@ -153,8 +153,9 @@ impl Instance {
     pub fn park(mut self) -> Result<(Parked, Option<Instance>), Error> {
         let snapshot = self.snapshot.clone();
         // The image form: the dead stack slots cleared, so they are no difference.
+        let image = snapshot.image()?;
         let (heap, delta) = self.guard(|vm| {
-            let image = snapshot.image();
+            let image = &*image;
             let len = vm.image().len();
             // The pages the calls wrote, when the heap tracked them: only they differ.
             let delta = match vm.heap().arena().written(image.len()) {
@@ -205,8 +206,11 @@ impl Parked {
             delta,
         } = self;
         let foreign = || Error::Usage("the parked state is not of this snapshot".into());
-        let bytes = spare
-            .or_else(|| copied(snapshot.image(), heap, limits.memory))
+        let bytes = match spare {
+            Some(spare) => Some(spare),
+            None => copied(&snapshot.image()?, heap, limits.memory),
+        };
+        let bytes = bytes
             .and_then(|bytes| patched(bytes, heap, &delta))
             .ok_or_else(foreign)?;
         let opts = vm_options(limits.memory, snapshot.frozen_builtins());
@@ -327,7 +331,7 @@ impl Snapshot {
 fn static_fingerprint(snapshot: &Snapshot) -> u64 {
     *snapshot
         .fingerprint_cell()
-        .get_or_init(|| image_fingerprint(snapshot.image()))
+        .get_or_init(|| snapshot.image().map_or(0, |image| image_fingerprint(&image)))
 }
 
 /// [`hash_words`] over an image's bytes.

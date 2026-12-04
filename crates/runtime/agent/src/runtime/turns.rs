@@ -3,12 +3,22 @@ use std::fmt;
 use super::{AgentRuntime, catalog_error};
 use crate::{
     Agent, ExecutionPolicyDisposition, HarnessFamily, NanocodeError, PromptRequest,
-    durability::TurnStatus, input::Prompt,
+    durability::{StoreError, TurnStatus},
+    input::Prompt,
+    session_log::TurnRecord,
+    turn_log::TurnLog,
 };
 #[cfg(feature = "full")]
 use nanocode_subagents::COMPLETION_REQUEST_PREFIX;
 #[cfg(not(feature = "full"))]
 const COMPLETION_REQUEST_PREFIX: &str = "subagent-completion:";
+
+fn gate_error(error: StoreError) -> NanocodeError {
+    NanocodeError::Backend {
+        backend: "gate log",
+        source: std::sync::Arc::new(error),
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DurableOutcome {
@@ -123,14 +133,40 @@ impl AgentRuntime {
     }
 
     pub async fn pending_turns(&self, session_id: &str) -> Result<Vec<String>, NanocodeError> {
-        Ok(self
+        let mut pending: Vec<String> = self
             .durable_store()?
             .pending_turns(session_id)
             .await
             .map_err(catalog_error)?
             .into_iter()
             .map(|turn| turn.id)
-            .collect())
+            .collect();
+        for record in self.gate_pending(session_id).await? {
+            if !pending.contains(&record.request_id) {
+                pending.push(record.request_id);
+            }
+        }
+        Ok(pending)
+    }
+
+    async fn gate_turns(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<crate::GateTurns>, NanocodeError> {
+        let Some(gated) = &self.inner.gated else {
+            return Ok(None);
+        };
+        if crate::gate_log::sim::mutated(crate::gate_log::sim::Mutation::TurnsUnread) {
+            return Ok(None);
+        }
+        gated.turns(session_id).await.map(Some)
+    }
+
+    async fn gate_pending(&self, session_id: &str) -> Result<Vec<TurnRecord>, NanocodeError> {
+        let Some(turns) = self.gate_turns(session_id).await? else {
+            return Ok(Vec::new());
+        };
+        TurnLog::pending(turns.log()).await.map_err(gate_error)
     }
 
     pub(crate) fn durable_turns(&self) -> bool {
@@ -152,7 +188,15 @@ impl AgentRuntime {
             .map_err(catalog_error)?
         {
             Some(turn) => agent.decode_durable_prompt(turn.input).map(Some),
-            None => Ok(None),
+            None => {
+                let Some(turns) = self.gate_turns(agent.session_id()).await? else {
+                    return Ok(None);
+                };
+                Ok(TurnLog::turn(turns.log(), request_id)
+                    .await
+                    .map_err(gate_error)?
+                    .and_then(|record| record.prompt))
+            }
         }
     }
 

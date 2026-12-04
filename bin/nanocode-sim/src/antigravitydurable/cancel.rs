@@ -48,7 +48,7 @@ impl nanocode::FunctionHandler for Hang {
 }
 
 async fn run(wire: Arc<CancelWire>, media: &Media, store: Store) -> Result<(), String> {
-    let (session, parts) = media.open(store).await?;
+    let (session, _facts) = media.open(store).await?;
     let builder = Tools::builder()
         .without_defaults()
         .tool(nanocode::FunctionTool::new(
@@ -57,15 +57,13 @@ async fn run(wire: Arc<CancelWire>, media: &Media, store: Store) -> Result<(), S
             json!({"type": "object", "properties": {}}),
             Arc::new(Hang(Arc::clone(&wire))),
         ));
-    let tools = match &parts {
-        Some(parts) => builder.effect_gate(Arc::clone(&parts.gate)),
-        None => builder,
-    }
-    .build()
-    .map_err(|error| error.to_string())?;
+    let tools = builder
+        .build()
+        .map_err(|error| error.to_string())?;
     let runtime = runtime(
         Arc::new(CancelSender(Arc::clone(&wire))),
         session,
+        _facts,
         tools,
         true,
     )?;
@@ -81,16 +79,6 @@ async fn run(wire: Arc<CancelWire>, media: &Media, store: Store) -> Result<(), S
         .await
         .map_err(|error| format!("admit: {error}"))?;
     wire.holding.wait().await;
-    if let Some(parts) = &parts {
-        let settled = parts
-            .log
-            .settle_intents(CANCELLED)
-            .await
-            .map_err(|error| format!("settle intents: {error}"))?;
-        if settled.is_empty() {
-            return Err("the running tool call left no intent to settle".to_owned());
-        }
-    }
     turn.cancel()
         .await
         .map_err(|error| format!("cancel: {error}"))?;
@@ -127,7 +115,7 @@ async fn run(wire: Arc<CancelWire>, media: &Media, store: Store) -> Result<(), S
 pub(super) fn simulate(seed: u64) -> (u64, Vec<String>) {
     let mut calls = 0;
     let mut wrong = Vec::new();
-    for store in [Store::Kv, Store::Log] {
+    for store in [Store::Kv, Store::GateLog] {
         let clock = Clock::new();
         crate::host::enter(seed, &clock);
         let media = media(seed, &clock);

@@ -153,6 +153,13 @@ impl nanocode_agent_config::configuration::BuiltinFormats for AntigravityHarness
     fn builtin_formats() -> Vec<Arc<dyn CheckpointFormat>> {
         vec![Arc::new(crate::durability::AntigravityCheckpointFormat)]
     }
+
+    fn gate_extracts() -> Vec<(BackendId, Arc<dyn nanocode_gates::Extract>)> {
+        vec![(
+            BackendId::new(FAMILY),
+            Arc::new(crate::AntigravityExtract::new(Vec::new())),
+        )]
+    }
 }
 
 impl RuntimeBackend for AntigravityHarness {

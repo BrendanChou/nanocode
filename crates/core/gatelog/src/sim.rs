@@ -22,18 +22,15 @@ pub enum Mutation {
     CompactionValuesDropped,
     CompactionCloseDropped,
     GateVersionForgotten,
-    FileTornTrusted,
-    FileAckBeforeSync,
-    FileRotationSkipped,
     SqlLogDeferredBaseDropped,
-    FileRecordsShared,
-    FileSnapshotRefused,
     TableBeforeRelease,
     SoleLiveTip,
+    TemplateMarkIgnored,
+    SnapshotBeforeRelease,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 23] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -52,14 +49,11 @@ impl Mutation {
         Self::CompactionValuesDropped,
         Self::CompactionCloseDropped,
         Self::GateVersionForgotten,
-        Self::FileTornTrusted,
-        Self::FileAckBeforeSync,
-        Self::FileRotationSkipped,
         Self::SqlLogDeferredBaseDropped,
-        Self::FileRecordsShared,
-        Self::FileSnapshotRefused,
         Self::TableBeforeRelease,
         Self::SoleLiveTip,
+        Self::TemplateMarkIgnored,
+        Self::SnapshotBeforeRelease,
     ];
 
     #[must_use]
@@ -84,14 +78,11 @@ impl Mutation {
             Self::CompactionValuesDropped => "compaction_values_dropped",
             Self::CompactionCloseDropped => "compaction_close_dropped",
             Self::GateVersionForgotten => "gate_version_forgotten",
-            Self::FileTornTrusted => "file_torn_trusted",
-            Self::FileAckBeforeSync => "file_ack_before_sync",
-            Self::FileRotationSkipped => "file_rotation_skipped",
             Self::SqlLogDeferredBaseDropped => "sql_log_deferred_base_dropped",
-            Self::FileRecordsShared => "file_records_shared",
-            Self::FileSnapshotRefused => "file_snapshot_refused",
             Self::TableBeforeRelease => "table_before_release",
             Self::SoleLiveTip => "sole_live_tip",
+            Self::TemplateMarkIgnored => "template_mark_ignored",
+            Self::SnapshotBeforeRelease => "snapshot_before_release",
         }
     }
 

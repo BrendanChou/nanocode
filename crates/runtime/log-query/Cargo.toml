@@ -13,6 +13,8 @@ description = "Turnkey read-only SQL tools and incremental turn-log projector ov
 
 [dependencies]
 nanocode-durability-core.workspace = true
+nanocode-gatelog.workspace = true
+nanocode-gates.workspace = true
 nanocode-log-query.workspace = true
 nanocode-partitions.workspace = true
 nanocode-platform.workspace = true

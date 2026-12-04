@@ -11,7 +11,6 @@ use super::sync_journal;
 const SUFFIX: &str = ".zst";
 const FORMAT: u8 = 2;
 const FIRST_FORMAT: u8 = 1;
-const LEVEL: i32 = 1;
 static DICTIONARY: &[u8] = include_bytes!("session2.dict");
 static FIRST_DICTIONARY: &[u8] = include_bytes!("session.dict");
 
@@ -27,15 +26,6 @@ pub(super) fn unarchived(name: &str) -> Option<&str> {
 
 pub(super) fn exists(path: &Path) -> bool {
     path.is_file() || archived(path).is_file()
-}
-
-pub(super) fn compress(bytes: &[u8]) -> io::Result<Vec<u8>> {
-    let frame = nanocode_zstd::compress_with_dictionary(bytes, DICTIONARY, LEVEL)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    let mut archive = Vec::with_capacity(frame.len() + 1);
-    archive.push(FORMAT);
-    archive.extend_from_slice(&frame);
-    Ok(archive)
 }
 
 pub(super) fn decompress(archive: &[u8]) -> io::Result<Vec<u8>> {
@@ -61,23 +51,6 @@ pub(super) fn decompress(archive: &[u8]) -> io::Result<Vec<u8>> {
     decoder.push(frame).map_err(unreadable)?;
     decoder.finish().map_err(unreadable)?;
     Ok(decoder.take_output())
-}
-
-pub(super) fn archive(path: &Path) -> io::Result<bool> {
-    let before = fs::metadata(path)?;
-    let bytes = fs::read(path)?;
-    let directory = path.parent().unwrap_or_else(|| Path::new("."));
-    let target = archived(path);
-    let archive = compress(&bytes)?;
-    write(directory, &target, &archive, true)?;
-    let after = fs::metadata(path)?;
-    if !unchanged(&before, &after) || after.len() != bytes.len() as u64 {
-        fs::remove_file(&target)?;
-        return Ok(false);
-    }
-    fs::remove_file(path)?;
-    sync_directory(directory)?;
-    Ok(true)
 }
 
 pub(super) fn restore(path: &Path) -> io::Result<()> {
@@ -114,21 +87,6 @@ fn write(directory: &Path, path: &Path, bytes: &[u8], replace: bool) -> io::Resu
         Err(error) if !replace && error.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(error.error),
     }
-}
-
-#[cfg(unix)]
-fn unchanged(before: &fs::Metadata, after: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
-    before.ino() == after.ino()
-        && before.dev() == after.dev()
-        && before.size() == after.size()
-        && before.mtime_nsec() == after.mtime_nsec()
-        && before.mtime() == after.mtime()
-}
-
-#[cfg(not(unix))]
-fn unchanged(before: &fs::Metadata, after: &fs::Metadata) -> bool {
-    before.len() == after.len() && before.modified().ok() == after.modified().ok()
 }
 
 #[cfg(unix)]

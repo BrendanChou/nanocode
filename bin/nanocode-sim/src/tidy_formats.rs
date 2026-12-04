@@ -208,13 +208,6 @@ fn readers(root: &Path, text: &mut String) -> std::io::Result<()> {
             state(release)
         ));
     }
-    for (format, release) in nanocode_gatelog::formats::file_releases() {
-        text.push_str(&format!(
-            "{} {format} {}\n",
-            nanocode_gatelog::formats::FILE_FAMILY,
-            state(release)
-        ));
-    }
     for (format, release) in nanocode_gatelog::formats::shard_releases() {
         text.push_str(&format!(
             "{} {format} {}\n",
@@ -222,17 +215,17 @@ fn readers(root: &Path, text: &mut String) -> std::io::Result<()> {
             state(release)
         ));
     }
-    for (format, release) in nanocode_gatelog::formats::sessions_releases() {
-        text.push_str(&format!(
-            "{} {format} {}\n",
-            nanocode_gatelog::formats::SESSIONS_FAMILY,
-            state(release)
-        ));
-    }
     for (format, release) in nanocode_gatelog::formats::snapshot_releases() {
         text.push_str(&format!(
             "{} {format} {}\n",
             nanocode_gatelog::formats::SNAPSHOT_FAMILY,
+            state(release)
+        ));
+    }
+    for (format, release) in nanocode_gatelog::formats::template_releases() {
+        text.push_str(&format!(
+            "{} {format} {}\n",
+            nanocode_gatelog::formats::TEMPLATE_FAMILY,
             state(release)
         ));
     }

@@ -99,12 +99,6 @@ const ALLOWED: &[Allowed] = &[
         why: "nanocode-sync's own FuturesUnordered, which keeps futures-util's order: futures polled in the order they were woken; simulated crates still use InOrder",
     },
     Allowed {
-        path: "crates/integrations/store-jsonl/src/gates.rs",
-        call: "thread::Builder",
-        uses: 1,
-        why: "LocalGates' blocking file I/O and fdatasync run on its owning worker thread behind channels, as AGENTS.md requires; the simulator drives the same GateFiles through FileGates instead",
-    },
-    Allowed {
         path: "crates/integrations/store-jsonl/src/lib.rs",
         call: "Instant::now",
         uses: 5,

@@ -611,6 +611,7 @@ impl GateSession {
             return Ok(false);
         };
         let live = writer.live().kept();
+        let stored = writer.live().stored();
         let body = Kept {
             last: tip.head.last,
             root: tip.head.root,
@@ -622,6 +623,11 @@ impl GateSession {
         }
         .encode(self.session().key(), self.policy().codec)
         .map_err(GatesError::Facts)?;
+        if body.len() as u64 >= stored
+            && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnpriced)
+        {
+            return Ok(false);
+        }
         self.store().put_snapshot(self.session(), &body).await?;
         Ok(true)
     }
@@ -891,6 +897,8 @@ impl GateSession {
             })
             .collect();
         calls.sort_by_key(|call| call.block);
+        let copied = crate::sim::mutated(crate::sim::Mutation::BlobsCopied)
+            .then(|| self.log.blobs.clone());
         if let Batch::Gated { keys: gated, .. } = self.batch(calls).await? {
             for (call, key) in gated {
                 if let Some(known) = self.facts.id_of(call.call, call.block) {
@@ -898,6 +906,7 @@ impl GateSession {
                 }
             }
         }
+        drop(std::hint::black_box(copied));
         Ok(())
     }
 }
@@ -1065,6 +1074,13 @@ impl GateFactLog {
             chunks,
         } = resumable;
         self.task_resumed(live, templates, chunks).await
+    }
+
+    pub async fn claim(&self) -> Result<(), GatesError> {
+        if crate::sim::mutated(crate::sim::Mutation::TakeoverUnclaimed) {
+            return Ok(());
+        }
+        self.task().await?.claim().await
     }
 
     pub async fn ack(&self) -> Result<Option<Committed>, GatesError> {
@@ -1345,6 +1361,20 @@ impl GateFacts {
     }
 
     #[must_use]
+    pub fn extract(&self) -> Arc<dyn Extract> {
+        Arc::clone(&self.config.extract)
+    }
+
+    pub async fn holds(&self, state: &str) -> Result<bool, StoreError> {
+        Ok(self.config.store.tip(&Session::new(state)).await?.is_some())
+    }
+
+    #[must_use]
+    pub fn bound(&self, state: &str) -> Option<Arc<dyn Extract>> {
+        self.logs.get(state)?.bound.get().cloned()
+    }
+
+    #[must_use]
     pub const fn pin_model_boundaries(mut self) -> Self {
         self.pins = true;
         self
@@ -1393,6 +1423,26 @@ impl FactLogs for GateFacts {
                 &*self.config.extract,
             )
             .await
+            .map_err(stored)
+        })
+    }
+
+    fn steer_read(
+        &self,
+        state: String,
+        message_id: String,
+    ) -> StoreFuture<'_, Result<Option<Option<bool>>, StoreError>> {
+        Box::pin(async move {
+            if crate::sim::mutated(crate::sim::Mutation::SteerReadFromOperations) {
+                return Ok(None);
+            }
+            crate::open::steer_read(
+                &*self.config.store,
+                &Session::new(state),
+                crate::input::steer_id(&message_id),
+            )
+            .await
+            .map(Some)
             .map_err(stored)
         })
     }

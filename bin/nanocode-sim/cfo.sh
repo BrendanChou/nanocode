@@ -51,10 +51,8 @@ default_table='
 4 store_slots_twice pass --scenario store --records slots --twice
 16 agents pass --scenario agents
 4 agents_twice pass --scenario agents --twice
-8 turns_reference pass --scenario turns
 8 turns_turnlog pass --scenario turns --policy turnlog
 2 turns_turnlog_twice pass --scenario turns --policy turnlog --twice
-2 turns_reference_calm pass --scenario turns --calm
 2 turns_turnlog_row_limit pass --scenario turns --policy turnlog --row-limit 1024
 8 turns_gatelog pass --scenario turns --policy gatelog
 2 turns_gatelog_twice pass --scenario turns --policy gatelog --twice
@@ -81,6 +79,7 @@ default_table='
 1 canary_log_query_skip_exclusion canary --scenario log_query --mutation skip_exclusion
 1 canary_log_query_drop_event canary --scenario log_query --mutation drop_event
 1 canary_log_query_allow_write canary --scenario log_query --mutation allow_write
+1 canary_log_query_stale_fold canary --scenario log_query --mutation stale_fold
 2 sync_twice pass --scenario sync --twice
 8 streams pass --scenario streams
 2 streams_twice pass --scenario streams --twice
@@ -107,13 +106,6 @@ default_table='
 1 canary_recovery_skips_clientless canary --scenario turns --mutation recovery_skips_clientless
 1 canary_tick_not_atomic canary --scenario turns --mutation tick_not_atomic
 1 canary_seal_skipped canary:250 --scenario turns --live-seqs floor --mutation seal_skipped
-1 canary_gatelog_durable_seq_before_commit canary --scenario turns --policy gatelog --mutation durable_seq_before_commit
-1 canary_gatelog_finish_before_row canary --scenario turns --policy gatelog --mutation finish_before_row
-1 canary_gatelog_gate_releases_early canary --scenario turns --policy gatelog --mutation gate_releases_early
-1 canary_gatelog_idempotent_reported_unknown canary --scenario turns --policy gatelog --mutation idempotent_reported_unknown
-1 canary_gatelog_recovery_skips_clientless canary --scenario turns --policy gatelog --mutation recovery_skips_clientless
-1 canary_gatelog_tick_not_atomic canary --scenario turns --policy gatelog --mutation tick_not_atomic
-1 canary_gatelog_seal_skipped canary:250 --scenario turns --policy gatelog --live-seqs floor --mutation seal_skipped
 1 canary_http_reuse_dirty canary:100 --scenario runtime --store kv --wire http --mutation http-reuse-dirty
 1 canary_http_no_read_timeout canary:200 --scenario runtime --store kv --wire http --mutation http-no-read-timeout
 1 canary_tool_result_twice canary:40 --scenario runtime --store kv --wire http --mutation tool-result-twice
@@ -336,6 +328,7 @@ default_table='
 1 canary_steer_carry_gates_table_before_release canary:8 --scenario steer_carry --mutation gates_table_before_release
 1 canary_steer_carry_gates_cells_unreplayed canary:4 --scenario steer_carry --mutation gates_cells_unreplayed
 1 canary_steer_carry_gates_cells_redispatched canary:4 --scenario steer_carry --mutation gates_cells_redispatched
+1 canary_steer_carry_gates_steer_read_from_operations canary:4 --scenario steer_carry --mutation gates_steer_read_from_operations
 1 canary_claude_facts_stale_fold_kept canary:16 --scenario steer_carry --mutation claude_facts_stale_fold_kept
 1 canary_claude_max_tokens_keeps_thinking canary:8 --scenario steer_carry --mutation claude_max_tokens_keeps_thinking
 1 canary_codex_facts_stale_fold_kept canary:16 --scenario steer_carry --mutation codex_facts_stale_fold_kept
@@ -392,6 +385,8 @@ default_table='
 1 canary_host_interrupt_gatelog_boundary_unpinned canary:8 --scenario host_interrupt --policy gatelog --mutation boundary_unpinned
 1 canary_host_interrupt_gatelog_resumable_reread canary:8 --scenario host_interrupt --policy gatelog --mutation resumable_reread
 1 canary_host_interrupt_gatelog_recovered_turns_dropped canary:8 --scenario host_interrupt --policy gatelog --mutation recovered_turns_dropped
+1 canary_host_interrupt_gatelog_turns_unread canary:8 --scenario host_interrupt --policy gatelog --mutation gate_turns_unread
+1 canary_host_interrupt_gatelog_takeover_unclaimed canary:8 --scenario host_interrupt --policy gatelog --mutation gates_takeover_unclaimed
 4 antigravity_durable pass --scenario antigravity_durable
 2 antigravity_durable_twice pass --scenario antigravity_durable --twice
 1 canary_antigravity_moved_forgets_results canary:8 --scenario antigravity_durable --mutation antigravity_moved_forgets_results
@@ -686,6 +681,7 @@ default_table='
 1 canary_memory_chunks_copied canary:2:2 --scenario memory --mutation chunks_copied
 1 canary_memory_event_payload_copied canary:2:2 --scenario memory --mutation event_payload_copied
 1 canary_memory_tool_input_kept canary:2:2 --scenario memory --mutation tool_input_kept
+1 canary_memory_gates_input_copied canary:2:2 --scenario memory --mutation gates_input_copied
 1 canary_memory_records_unkept canary:1:1 --scenario memory --mutation records_unkept
 1 canary_memory_batch_reads_dropped canary:1:1 --scenario memory --mutation batch_reads_dropped
 1 canary_memory_resumable_reads_history canary:1:1 --scenario memory --mutation resumable_reads_history
@@ -705,36 +701,10 @@ default_table='
 1 canary_memory_blob_owners_sought canary:2:2 --scenario memory --mutation blob_owners_sought
 1 canary_memory_sealed_facts_held canary:1:1 --scenario memory --mutation sealed_facts_held
 1 canary_memory_sealed_facts_late canary:1:1 --scenario memory --mutation sealed_facts_late
+1 canary_memory_reopen_scans_history canary:1:1 --scenario memory --mutation reopen_scans_history
 1 canary_memory_estimated_declines_unmeasured canary:2:2 --scenario memory --mutation estimated_declines_unmeasured
+1 canary_memory_estimated_decline_measured_once canary:2:2 --scenario memory --mutation estimated_decline_measured_once
 1 canary_memory_facts_unsealed canary:1:1 --scenario memory --mutation facts_unsealed
-8 one_log_facts pass --scenario one_log_facts
-2 one_log_facts_twice pass --scenario one_log_facts --twice
-1 canary_one_log_facts_fold_reads_unlogged canary:8 --scenario one_log_facts --mutation fold_reads_unlogged
-1 canary_one_log_facts_commit_buffered canary:20 --scenario one_log_facts --mutation commit_buffered
-1 canary_one_log_facts_unseen_skipped canary:8 --scenario one_log_facts --mutation unseen_skipped
-1 canary_one_log_facts_intent_replayed canary:20 --scenario one_log_facts --mutation intent_replayed
-1 canary_one_log_facts_intent_copied canary:8 --scenario one_log_facts --mutation intent_copied
-1 canary_one_log_facts_content_ref_ungated canary:16 --scenario one_log_facts --mutation content_ref_ungated
-1 canary_one_log_facts_archive_keeps_head canary:8 --scenario one_log_facts --mutation archive_keeps_head
-1 canary_one_log_facts_content_ref_dropped canary:16 --scenario one_log_facts --mutation content_ref_dropped
-1 canary_one_log_facts_scope_leaks canary:8 --scenario one_log_facts --mutation scope_leaks
-1 canary_one_log_facts_admission_copied canary:8 --scenario one_log_facts --mutation admission_copied
-1 canary_one_log_facts_cache_gap canary:8 --scenario one_log_facts --mutation cache_gap
-1 canary_one_log_facts_remembered_skips_tail canary:8 --scenario one_log_facts --mutation remembered_skips_tail
-1 canary_one_log_facts_cache_never_due canary:8 --scenario one_log_facts --mutation cache_never_due
-1 canary_one_log_facts_host_copied canary:8 --scenario one_log_facts --mutation host_copied
-1 canary_one_log_facts_cancel_leaves_intent canary:8 --scenario one_log_facts --mutation cancel_leaves_intent
-1 canary_one_log_facts_scoped_input_lowered canary:8 --scenario one_log_facts --mutation scoped_input_lowered
-1 canary_one_log_facts_intent_optional canary:8 --scenario one_log_facts --mutation intent_optional
-1 canary_one_log_facts_abandon_unsettled canary:8 --scenario one_log_facts --mutation abandon_unsettled
-1 canary_one_log_facts_cache_inline canary:8 --scenario one_log_facts --mutation cache_inline
-1 canary_one_log_facts_facts_scan_on_writer canary:8 --scenario one_log_facts --mutation facts_scan_on_writer
-1 canary_one_log_facts_sibling_blobs_unseen canary:8 --scenario one_log_facts --mutation sibling_blobs_unseen
-1 canary_one_log_facts_opening_skips_own_tail canary:8 --scenario one_log_facts --mutation opening_skips_own_tail
-1 canary_one_log_facts_replay_uncounted canary:8 --scenario one_log_facts --mutation replay_uncounted
-1 canary_one_log_facts_replay_counts_own canary:8 --scenario one_log_facts --mutation replay_counts_own
-1 canary_one_log_facts_blobs_rescanned canary:8 --scenario one_log_facts --mutation blobs_rescanned
-1 canary_one_log_facts_cache_rescanned canary:8 --scenario one_log_facts --mutation cache_rescanned
 1 retention_seed_0 pass --scenario retention --seed 0
 1 retention_seed_1 pass --scenario retention --seed 1
 1 retention_seed_2 pass --scenario retention --seed 2
@@ -749,7 +719,6 @@ default_table='
 1 canary_retention_paged_blobs_unpaged canary:4 --scenario retention --mutation paged_blobs_unpaged
 1 canary_retention_cold_archive_indexed canary:4 --scenario retention --seed 235 --mutation cold_archive_indexed
 1 canary_retention_retired_prints_ignored canary:4 --scenario retention --mutation retired_prints_ignored
-1 canary_one_log_facts_fold_stops_at_own_fact canary:8 --scenario one_log_facts --mutation fold_stops_at_own_fact
 4 migrated pass --scenario migrated
 1 migrated_twice pass --scenario migrated --twice
 1 canary_migrated_open_migrates canary:32 --scenario migrated --mutation open_migrates
@@ -818,13 +787,9 @@ default_table='
 1 canary_write_set_sqlite_live_error_masked canary:16 --scenario write_set --subject sqlite --mutation gates_live_error_masked
 1 canary_write_set_sqlite_claim_unchecked canary:16 --scenario write_set --subject sqlite --mutation gates_claim_unchecked
 1 canary_write_set_sqlite_sole_live_tip canary:16 --scenario write_set --subject sqlite --mutation sole_live_tip
-1 write_set_file pass --scenario write_set --subject file
-1 canary_write_set_file_torn_trusted canary:16 --scenario write_set --subject file --mutation file_torn_trusted
-1 canary_write_set_file_ack_before_sync canary:16 --scenario write_set --subject file --mutation file_ack_before_sync
-1 canary_write_set_file_rotation_skipped canary:16 --scenario write_set --subject file --mutation file_rotation_skipped
-1 canary_write_set_file_records_shared canary:16 --scenario write_set --subject file --mutation file_records_shared
-1 canary_write_set_file_snapshot_refused canary:16 --scenario write_set --subject file --mutation file_snapshot_refused
-1 write_set_native pass --scenario write_set --subject native
+1 canary_write_set_sqlite_template_mark_ignored canary:16 --scenario write_set --subject sqlite --mutation template_mark_ignored
+1 canary_write_set_sqlite_snapshot_before_release canary:16 --scenario write_set --subject sqlite --mutation snapshot_before_release
+1 write_set_native pass:128 --scenario write_set --subject native
 1 canary_write_set_native_ordered_acknowledged canary:64 --scenario write_set --subject native --mutation native_ordered_acknowledged
 1 canary_write_set_native_wal_discarded canary:16 --scenario write_set --subject native --mutation native_wal_discarded
 1 canary_write_set_native_reply_before_gate canary:16 --scenario write_set --subject native --mutation native_reply_before_gate
@@ -956,6 +921,7 @@ default_table='
 1 canary_write_set_subagents_fork_spawn_unlogged canary:16 --scenario write_set --subject subagents --mutation subagents_fork_spawn_unlogged
 1 canary_write_set_subagents_batch_ids_random canary:16 --scenario write_set --subject subagents --mutation subagents_batch_ids_random
 1 canary_write_set_subagents_spawns_unread canary:16 --scenario write_set --subject subagents --mutation subagents_spawns_unread
+1 canary_write_set_subagents_listing_resumes canary:16 --scenario write_set --subject subagents --mutation subagents_listing_resumes
 1 canary_write_set_subagents_gemini_fork_id_minted canary:16 --scenario write_set --subject subagents --mutation subagents_gemini_fork_id_minted
 1 canary_write_set_subagents_gemini_result_formatted canary:16 --scenario write_set --subject subagents --mutation subagents_gemini_result_formatted
 
@@ -1133,6 +1099,7 @@ default_table='
 1 canary_facts_facts_resident canary:20 --scenario facts --mutation facts_resident
 1 canary_facts_blobs_resident canary:20 --scenario facts --mutation blobs_resident
 1 canary_facts_archive_keeps_head canary:16 --scenario facts --mutation archive_keeps_head
+1 canary_facts_large_seal_unreported canary:16 --scenario facts --mutation large_seal_unreported
 1 canary_facts_released_blobs_empty canary:20 --scenario facts --mutation released_blobs_empty
 8 backend_facts pass --scenario backend_facts
 2 backend_facts_twice pass --scenario backend_facts --twice
@@ -1168,11 +1135,13 @@ default_table='
 1 canary_backend_facts_spliced_harness_declined canary:20 --scenario backend_facts --mutation spliced_harness_declined
 1 canary_backend_facts_snapshot_unvalidated canary:20 --scenario backend_facts --mutation snapshot_unvalidated
 1 canary_backend_facts_snapshot_unchecked canary:20 --scenario backend_facts --mutation snapshot_unchecked
+1 canary_backend_facts_snapshot_unpriced canary:20 --scenario backend_facts --mutation snapshot_unpriced
 1 canary_backend_facts_scratch_opened_eagerly canary:20 --scenario backend_facts --mutation scratch_opened_eagerly
 1 canary_backend_facts_resume_schema_sorted canary:20 --scenario backend_facts --mutation resume_schema_sorted
 1 canary_backend_facts_word_summary_tail_unread canary:8 --scenario backend_facts --mutation word_summary_tail_unread
 1 canary_backend_facts_snapshot_record_stale canary:20 --scenario backend_facts --mutation snapshot_record_stale
 1 canary_backend_facts_history_mirror_stale canary:8 --scenario backend_facts --mutation history_mirror_stale
+1 canary_backend_facts_snapshot_index_stale canary:20 --scenario backend_facts --mutation snapshot_index_stale
 8 secrets pass --scenario secrets
 2 secrets_twice pass --scenario secrets --twice
 1 canary_secrets_paths_ignored canary:20 --scenario secrets --mutation paths_ignored
@@ -1261,6 +1230,13 @@ default_table='
 1 scale_skewed pass --scenario scale --load skewed
 1 scale_skewed_twice pass --scenario scale --load skewed --twice
 1 canary_scale_ignore_hot canary:16 --scenario scale --load skewed --mutation ignore_hot
+8 mcp_events pass --scenario mcp_events
+2 mcp_events_twice pass --scenario mcp_events --twice
+1 canary_mcp_events_skip_event_dedupe canary:16 --scenario mcp_events --mutation skip_event_dedupe
+1 canary_mcp_events_skip_cursor_advance_on_heartbeat canary:16 --scenario mcp_events --mutation skip_cursor_advance_on_heartbeat
+1 canary_mcp_events_skip_webhook_sig_check canary:16 --scenario mcp_events --mutation skip_webhook_sig_check
+1 canary_mcp_events_skip_task_input_dedupe canary:16 --scenario mcp_events --mutation skip_task_input_dedupe
+1 canary_mcp_events_terminal_task_overwritten canary:16 --scenario mcp_events --mutation terminal_task_overwritten
 '
 default_known='
 '

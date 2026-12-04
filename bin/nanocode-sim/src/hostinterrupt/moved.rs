@@ -656,7 +656,10 @@ pub(super) fn simulate_case_gatelog(seed: u64, case: Case) -> (Vec<String>, u64)
         )
     }
 
-    fn gate_runtime(gates: &Arc<MemoryGates>, wire: &Wire) -> Result<Nanocode, String> {
+    fn gate_runtime(
+        gates: &Arc<MemoryGates>,
+        wire: &Wire,
+    ) -> Result<(Nanocode, Arc<GateFacts>), String> {
         let facts = gate_facts(gates);
         let tools = Tools::builder()
             .without_defaults()
@@ -681,14 +684,15 @@ pub(super) fn simulate_case_gatelog(seed: u64, case: Case) -> (Vec<String>, u64)
             .runner_management(false)
             .thinking(Thinking::Low)
             .workspace(std::env::temp_dir())
-            .gates(facts)
+            .gates(Arc::clone(&facts))
             .claude(nanocode::ClaudeHarness::new(client).direct_tools_for(|_| false))
             .build()
+            .map(|runtime| (runtime, facts))
             .map_err(|error| format!("runtime build: {error}"))
     }
 
     async fn gate_before_move(gates: &Arc<MemoryGates>, wire: &Wire) -> Result<(), String> {
-        let runtime = gate_runtime(gates, wire)?;
+        let (runtime, _) = gate_runtime(gates, wire)?;
         let control = runtime
             .subagents()
             .ok_or("the durable runtime has no subagents")?;
@@ -719,7 +723,7 @@ pub(super) fn simulate_case_gatelog(seed: u64, case: Case) -> (Vec<String>, u64)
     }
 
     async fn gate_after_move(gates: &Arc<MemoryGates>, wire: &Wire) -> Result<(), String> {
-        let runtime = gate_runtime(gates, wire)?;
+        let (runtime, _) = gate_runtime(gates, wire)?;
         let control = runtime
             .subagents()
             .ok_or("the durable runtime has no subagents")?;
@@ -733,7 +737,7 @@ pub(super) fn simulate_case_gatelog(seed: u64, case: Case) -> (Vec<String>, u64)
     }
 
     async fn gate_handed_over(gates: &Arc<MemoryGates>, wire: &Wire) -> Result<(), String> {
-        let old_runtime = gate_runtime(gates, wire)?;
+        let (old_runtime, _) = gate_runtime(gates, wire)?;
         let old_control = old_runtime
             .subagents()
             .cloned()
@@ -755,7 +759,7 @@ pub(super) fn simulate_case_gatelog(seed: u64, case: Case) -> (Vec<String>, u64)
             .persist(SESSION)
             .await
             .map_err(|error| format!("persist before the handover: {error}"))?;
-        let runtime = gate_runtime(gates, wire)?;
+        let (runtime, facts) = gate_runtime(gates, wire)?;
         let new_control = runtime
             .subagents()
             .ok_or("the new durable runtime has no subagents")?;
@@ -765,6 +769,11 @@ pub(super) fn simulate_case_gatelog(seed: u64, case: Case) -> (Vec<String>, u64)
             .open_session(SESSION)
             .await
             .map_err(|error| format!("open after the claim: {error}"))?;
+        facts
+            .log(SESSION)
+            .claim()
+            .await
+            .map_err(|error| format!("claim: {error}"))?;
         if wire.0.case.ending == Ending::Cancelled {
             drop(old_turn.cancel().await);
         } else {

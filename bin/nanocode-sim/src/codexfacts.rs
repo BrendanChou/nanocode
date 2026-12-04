@@ -3,10 +3,12 @@ use std::sync::Arc;
 use nanocode::turnlog::EffectClass;
 use nanocode_backend_codex::durability::{CodexDecision, CodexExtract, CodexFold};
 use nanocode_durability_core::{
-    Decision, Digest, Fact, FoldError, Folded, InputKind, Marker, OwnedFact, StoredFact,
-    commit_fact, fold_facts,
+    Decision, Digest, Fact, FoldError, Folded, InputKind, Marker, OwnedFact, StoreError,
+    StoredFact, commit_fact, fold_facts,
 };
-use nanocode_gatelog::{AtRisk, Codec, GateStore, MemoryGates, Session, ThinkingRetention};
+use nanocode_gatelog::{
+    AtRisk, Codec, GateStore, Head, LiveSink, MemoryGates, Session, ThinkingRetention,
+};
 use nanocode_gates::{GateConfig, GateFactLog, Policy, Tools, Window};
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -122,6 +124,19 @@ async fn finish(
         .await
         .map(|(folded, _)| folded)
         .map_err(|error| format!("codex_gates_close_failed: {error}"))
+}
+
+struct Weighed(u64);
+
+impl LiveSink for Weighed {
+    fn head(&mut self, _head: Head) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    fn gate(&mut self, _seq: u64, record: &[u8]) -> Result<(), StoreError> {
+        self.0 += record.len() as u64;
+        Ok(())
+    }
 }
 
 async fn gated(
@@ -274,9 +289,18 @@ async fn gated(
         .snapshot(&Session::new(state))
         .await
         .map_err(|error| format!("codex_gates_snapshot_unreadable: {error}"))?;
-    if kept.is_none() && compactions == 0 {
+    let mut weighed = Weighed(0);
+    store
+        .live(&Session::new(state), &mut weighed)
+        .await
+        .map_err(|error| format!("codex_gates_live_unreadable: {error}"))?;
+    if let Some(body) = &kept
+        && body.len() as u64 >= weighed.0
+    {
         return Err(format!(
-            "codex_gates_snapshot_written: a session closed between turns over {gates} gates kept no fold snapshot"
+            "codex_gates_snapshot_unpaid: a session closed between turns over {gates} gates kept a {}-byte fold snapshot, no smaller than its {} bytes of live gates",
+            body.len(),
+            weighed.0
         ));
     }
     let restored =

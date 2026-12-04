@@ -567,7 +567,7 @@ impl GateSession {
         Ok(())
     }
 
-    async fn claim(&mut self) -> Result<(), GatesError> {
+    pub(crate) async fn claim(&mut self) -> Result<(), GatesError> {
         let read = match &self.lane {
             Lane::Reading(writer) => writer.live().head(),
             Lane::Writing(_) => return Ok(()),

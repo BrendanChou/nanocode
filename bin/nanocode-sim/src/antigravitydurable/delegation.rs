@@ -182,7 +182,7 @@ impl nanocode::FunctionHandler for CheckHost {
 }
 
 async fn run(wire: Arc<DelegationWire>, media: &Media) -> Result<(), String> {
-    let (store, _) = media.open(Store::Kv).await?;
+    let (store, _facts) = media.open(Store::Kv).await?;
     let tools = Tools::builder()
         .without_defaults()
         .tool(nanocode::FunctionTool::new(
@@ -196,6 +196,7 @@ async fn run(wire: Arc<DelegationWire>, media: &Media) -> Result<(), String> {
     let runtime = runtime(
         Arc::new(DelegationSender(Arc::clone(&wire))),
         store,
+        None,
         tools,
         false,
     )?;
@@ -294,7 +295,6 @@ pub(super) fn simulate(seed: u64) -> (u64, Vec<String>) {
             false,
             Arc::clone(&clock),
         ),
-        disk: Disk::new(),
         gates: Arc::new(nanocode_gatelog::MemoryGates::new()),
     };
     let wire = Arc::new(DelegationWire::default());

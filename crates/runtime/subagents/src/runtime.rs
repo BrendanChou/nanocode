@@ -3901,7 +3901,8 @@ impl Registry {
             return;
         };
         let root = handle.session_id().to_owned();
-        if journal.store().keeps_only_facts()
+        if (journal.store().keeps_only_facts()
+            || self.claims.read(|claims| claims.hosts.contains_key(&root)))
             && !crate::sim::mutated(crate::sim::Mutation::FactsJournaled)
         {
             self.claims.update(|claims| {
@@ -6291,6 +6292,7 @@ impl Registry {
         contract: OutputContract,
         spawned: Option<durable::Spawned>,
         unstarted: durable::Unstarted,
+        start: bool,
     ) -> std::io::Result<()> {
         let id = descriptor.id;
         let child_session_id = descriptor.session_id.clone();
@@ -6327,7 +6329,9 @@ impl Registry {
                 ))),
             };
         }
-        self.enqueue_unstarted(&root_session_id, id);
+        if start {
+            self.enqueue_unstarted(&root_session_id, id);
+        }
         Ok(())
     }
 
@@ -9362,6 +9366,29 @@ impl SubagentControl {
 
     pub fn start_restore(&self, root_session_id: &str) {
         self.registry.start_restore(root_session_id);
+    }
+
+    pub fn keep_facts(&self, root_session_id: &str, host: crate::facts::Host) {
+        self.registry.keep_facts(root_session_id, host);
+    }
+
+    pub async fn reopen_facts(&self, root_session_id: &str, resume: bool) -> std::io::Result<usize> {
+        let parent = self
+            .registry
+            .session_handles
+            .read(|handles| handles.get(root_session_id).cloned())
+            .ok_or_else(|| {
+                std::io::Error::other(format!(
+                    "facts-only root {root_session_id} reopens its task tree only once its session is open"
+                ))
+            })?;
+        let tree = if resume {
+            crate::tools::reopen_facts(&parent, &self.registry, root_session_id).await
+        } else {
+            crate::tools::list_facts(&parent, &self.registry, root_session_id).await
+        }
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+        Ok(tree.children.len())
     }
 
     pub fn set_manual_resume(&self, manual: bool) {

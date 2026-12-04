@@ -5507,15 +5507,23 @@ struct KeyGeneration {
 
 impl KeyGeneration {
     fn hash(key: &str) -> Option<(&str, u128)> {
-        let (prefix, hex) = key.rsplit_once(':')?;
-        if hex.len() != 64
-            || !hex
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        {
+        let split = key.len().checked_sub(65)?;
+        let bytes = key.as_bytes();
+        if bytes[split] != b':' {
             return None;
         }
-        Some((prefix, u128::from_str_radix(&hex[..32], 16).ok()?))
+        let mut hash = 0_u128;
+        for (at, &byte) in bytes[split + 1..].iter().enumerate() {
+            let digit = match byte {
+                b'0'..=b'9' => byte - b'0',
+                b'a'..=b'f' => byte - b'a' + 10,
+                _ => return None,
+            };
+            if at < 32 {
+                hash = hash << 4 | u128::from(digit);
+            }
+        }
+        Some((&key[..split], hash))
     }
 
     fn insert(&mut self, key: &str) {
@@ -5531,8 +5539,8 @@ impl KeyGeneration {
         }
     }
 
-    fn contains(&self, key: &str) -> bool {
-        match Self::hash(key) {
+    fn contains(&self, key: &str, hashed: Option<(&str, u128)>) -> bool {
+        match hashed {
             Some((prefix, hash)) => self
                 .hashes
                 .iter()
@@ -5548,10 +5556,11 @@ impl CommittedKeys {
     }
 
     fn contains(&self, key: &str) -> bool {
-        if self.current.contains(key) {
+        let hashed = KeyGeneration::hash(key);
+        if self.current.contains(key, hashed) {
             return true;
         }
-        let found = self.previous.contains(key);
+        let found = self.previous.contains(key, hashed);
         if found {
             self.renewed.borrow_mut().push(key.to_owned());
         }

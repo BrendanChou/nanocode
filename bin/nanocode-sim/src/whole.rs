@@ -13,6 +13,8 @@ use nanocode::{
     durability::{MemoryStore, SessionStore, TurnStatus},
 };
 use nanocode_durability_core::KeyValueStore;
+use nanocode_gatelog::{Codec, MemoryGates};
+use nanocode_gates::{GateConfig, GateFacts, GateStateStore, SharedGates, Window};
 use serde_json::{Value, json};
 
 use crate::{
@@ -54,7 +56,7 @@ const EPOCHS_MAX: u64 = CRASHES_MAX + 1;
 pub enum StoreKind {
     Memory,
     Kv,
-    Log,
+    GateLog,
 }
 
 impl StoreKind {
@@ -62,7 +64,7 @@ impl StoreKind {
         match name {
             "memory" => Some(Self::Memory),
             "kv" => Some(Self::Kv),
-            "log" => Some(Self::Log),
+            "log" | "gatelog" => Some(Self::GateLog),
             _ => None,
         }
     }
@@ -71,7 +73,7 @@ impl StoreKind {
         match self {
             Self::Memory => "memory",
             Self::Kv => "kv",
-            Self::Log => "log",
+            Self::GateLog => "log",
         }
     }
 }
@@ -201,13 +203,13 @@ impl Shape {
         let roots = rng.range(1, ROOTS_MAX);
         let turns = rng.range(1, TURNS_MAX);
         let store = options.store.unwrap_or_else(|| match options.children {
-            ChildMode::Remote => StoreKind::Log,
+            ChildMode::Remote => StoreKind::GateLog,
             ChildMode::Local if rng.chance(crate::rng::PPM / 2) => StoreKind::Memory,
             ChildMode::Local => StoreKind::Kv,
         });
         let crashes = match store {
             StoreKind::Memory => Vec::new(),
-            StoreKind::Kv | StoreKind::Log => {
+            StoreKind::Kv | StoreKind::GateLog => {
                 let count = rng.range(0, CRASHES_MAX);
                 let mut crashes: Vec<u64> = (0..count)
                     .map(|_| rng.range(0, CRASH_HORIZON_MS) * 1_000_000)
@@ -256,7 +258,7 @@ impl Shape {
                 ChildFaults::of(seed, options.calm)
             },
             lost_acks: match store {
-                StoreKind::Log if !options.calm => {
+                StoreKind::GateLog if !options.calm => {
                     Rng::derive(seed, "whole-lost-ack").range(0, LOST_ACK_PPM_MAX)
                 }
                 _ => 0,
@@ -363,7 +365,7 @@ impl nanocode::FunctionHandler for EffectTool {
     }
 }
 
-fn tools(world: &Arc<World>, parts: Option<&nanocode::turnlog::Parts>) -> Tools {
+fn tools(world: &Arc<World>, parts: Option<&GateLogParts>) -> Tools {
     let builder = Tools::builder()
         .without_defaults()
         .tool(nanocode::FunctionTool::new(
@@ -381,10 +383,25 @@ fn tools(world: &Arc<World>, parts: Option<&nanocode::turnlog::Parts>) -> Tools 
     builder.build().expect("the simulated tools build")
 }
 
+struct GateLogParts {
+    gate: Arc<dyn nanocode_tool_host::effects::EffectGate>,
+    journals: nanocode_tool_host::code_mode::CellJournals,
+    #[allow(dead_code)]
+    facts: Arc<GateFacts>,
+}
+
+struct NoEffects;
+impl nanocode_gates::Tools for NoEffects {
+    fn effect(&self, _tool: &str) -> nanocode_turnlog::EffectClass {
+        nanocode_turnlog::EffectClass::External
+    }
+}
+
 struct Durable {
     kind: StoreKind,
     kv: Option<SimKv>,
     disk: Arc<Disk>,
+    gates: Arc<MemoryGates>,
     folded: Arc<nanocode_sync::Atom<Option<Vec<u8>>>>,
     keeps_stale: bool,
     region: Arc<nanocode_sync::Atom<Option<Vec<u8>>>>,
@@ -425,7 +442,7 @@ impl nanocode::claude::RootRegion for SimRegion {
 impl Durable {
     async fn session_store(
         &self,
-    ) -> Result<(SessionStore, Option<nanocode::turnlog::Parts>), String> {
+    ) -> Result<(SessionStore, Option<GateLogParts>), String> {
         let store = match self.kind {
             StoreKind::Memory => MemoryStore::new()
                 .map_err(|error| format!("MemoryStore::new failed: {error}"))
@@ -437,34 +454,26 @@ impl Durable {
                 self.kv.clone().expect("a kv seed has a kv"),
             ))
             .map_err(|error| format!("session store: {error}")),
-            StoreKind::Log => {
-                let host: Arc<dyn nanocode::turnlog::LogHost> = Arc::new(TracedHost(
-                    SimHost::new(Arc::clone(&self.disk)),
-                    Arc::clone(&self.world),
-                    self.lost_acks.clone(),
-                ));
-                let policy = nanocode::turnlog::Policy {
-                    chain_bytes_max: None,
-                    effects: nanocode::turnlog::Effects::default(),
-                    host_call_bound: None,
-                    max_row_bytes: None,
-                    max_tail_bytes: None,
-                    max_tail_rows: None,
-                    snapshot_cost_ratio: None,
-                    restarts: u64::MAX,
-                    retain_finished: None,
-                    retired_max: None,
-                    snapshot_ratio: 2,
-                    snapshot_rows: None,
-                    wakes_max: None,
-                };
-                let parts = crate::onelog::parts(host, "sim", policy)
-                    .await
-                    .map_err(|error| format!("turn log: {error}"))?;
-                if self.settle_durably {
-                    parts.log.settle_durably();
-                }
-                return Ok((self.started(parts.store.clone()), Some(parts)));
+            StoreKind::GateLog => {
+                let facts = Arc::new(GateFacts::new(GateConfig {
+                    store: Arc::clone(&self.gates) as SharedGates,
+                    policy: nanocode_gates::Policy {
+                        codec: Codec::Plain,
+                        at_risk: Default::default(),
+                        seen: Window::Turns(8),
+                        thinking: nanocode_gatelog::ThinkingRetention::Session,
+                    },
+                    extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new())),
+                    tools: Arc::new(NoEffects),
+                    workspace: None,
+                }).pin_model_boundaries());
+                let gate: Arc<dyn nanocode_tool_host::effects::EffectGate> = Arc::clone(&facts) as _;
+                let journals = facts.cell_journals()
+                    .map(|cells| nanocode_tool_host::code_mode::CellJournals::with_sink(cells))
+                    .unwrap_or_default();
+                let store = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
+                    .map_err(|error| format!("session store: {error}"))?;
+                return Ok((self.started(store), Some(GateLogParts { gate, journals, facts })));
             }
         };
         store.map(|store| (self.started(store), None))
@@ -642,7 +651,7 @@ impl nanocode::http::Layer for CodexUnreachable {
 
 fn runtime(
     store: SessionStore,
-    parts: Option<&nanocode::turnlog::Parts>,
+    parts: Option<&GateLogParts>,
     claude: ClaudeClient,
     world: &Arc<World>,
     children: Option<&Arc<SimChildren>>,
@@ -658,8 +667,11 @@ fn runtime(
         .tools(tools(world, parts))
         .runner_management(false)
         .thinking(Thinking::Low)
-        .workspace(PathBuf::from(WORKSPACE))
-        .durability(store);
+        .workspace(PathBuf::from(WORKSPACE));
+    let builder = match parts {
+        Some(parts) => builder.gates(Arc::clone(&parts.facts)),
+        None => builder.durability(store),
+    };
     let builder = match crate::boardagents::plane() {
         Some(plane) => builder.subagent_coordination(plane),
         None => builder,
@@ -1179,13 +1191,6 @@ async fn verify(
         agents.push(open_root(&runtime, &store, root, number, world).await?);
         check_acked(&store, root, world).await;
     }
-    if let Some(parts) = &parts {
-        let checked = crate::claudefacts::check(&parts.log, world, wire.mutation()).await;
-        world.trace(&format!(
-            "claude facts rebuilt {} of {} model requests from {:?}",
-            checked.matched, checked.calls, checked.kinds
-        ));
-    }
     let (after, completed) = listing(&runtime, shape).await?;
     if shape.stop != Stop::Close
         && let Some(difference) = difference(&before, &after)
@@ -1296,13 +1301,6 @@ async fn epoch(
     stopped?;
     settle(&runtime, &store, shape, world).await?;
     settled(&runtime, shape, world).await?;
-    if let Some(parts) = &parts {
-        let checked = crate::claudefacts::check(&parts.log, world, wire.mutation()).await;
-        world.trace(&format!(
-            "claude facts rebuilt {} of {} model requests from {:?}",
-            checked.matched, checked.calls, checked.kinds
-        ));
-    }
     if shape.stop == Stop::Never && shape.cancel_turn.is_none() && *pending.get() {
         world.wrong("the restored root never made the call its mapped root image made".to_owned());
     }
@@ -1399,6 +1397,7 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
         region: Arc::new(nanocode_sync::Atom::new(None)),
         world: Arc::clone(&world),
         disk: Disk::new(),
+        gates: Arc::new(MemoryGates::new()),
         settle_durably: remote.is_some() && options.child_mutation != ChildMutation::SettlesLazily,
         skips_clear: options.child_mutation == ChildMutation::RegionSkipsClear,
         deferred_start: options.deferred_start,

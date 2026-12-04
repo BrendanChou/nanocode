@@ -89,6 +89,7 @@ pub struct LiveContext {
     seen: HashSet<ClientId>,
     template: Option<Hash>,
     resident: usize,
+    stored: u64,
     tools: Option<Vec<String>>,
     indexed: Option<Vec<String>>,
 }
@@ -151,6 +152,7 @@ impl LiveContext {
         for decoded in gates {
             live.apply(decoded)?;
         }
+        live.stored = bytes.len() as u64;
         let last = live.gates.last().map_or(0, |gate| gate.seq);
         if last != head.last {
             return Err(LiveError::Head { head, last });
@@ -299,6 +301,19 @@ impl LiveContext {
     }
 
     #[must_use]
+    pub const fn stored(&self) -> u64 {
+        self.stored
+    }
+
+    pub fn apply_stored(&mut self, decoded: Decoded, stored: u64) -> Result<(), LiveError> {
+        let before = self.gates.len();
+        self.apply(decoded)?;
+        assert!(self.gates.len() <= before + 1, "one gate applies at a time");
+        self.stored += stored;
+        Ok(())
+    }
+
+    #[must_use]
     pub fn resident(&self) -> usize {
         self.resident + self.index.index_bytes()
     }
@@ -370,6 +385,7 @@ impl LiveContext {
         self.seen.clear();
         self.template = None;
         self.resident = 0;
+        self.stored = 0;
         self.tools = None;
     }
 
@@ -554,7 +570,7 @@ impl LiveSink for Resume {
         };
         let applied = decode(self.session_key, record)
             .map_err(LiveError::from)
-            .and_then(|decoded| live.apply(decoded));
+            .and_then(|decoded| live.apply_stored(decoded, record.len() as u64));
         if let Err(error) = applied {
             let text = error.to_string();
             self.failed = Some(error);

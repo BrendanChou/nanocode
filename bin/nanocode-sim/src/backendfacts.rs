@@ -90,15 +90,17 @@ pub enum BackendFactsMutation {
     SplicedHarnessDeclined,
     SnapshotUnvalidated,
     SnapshotUnchecked,
+    SnapshotUnpriced,
     ScratchOpenedEagerly,
     ResumeSchemaSorted,
     WordSummaryTailUnread,
     SnapshotRecordStale,
     HistoryMirrorStale,
+    SnapshotIndexStale,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 38] = [
+    pub const ALL: [Self; 40] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -132,11 +134,13 @@ impl BackendFactsMutation {
         Self::SplicedHarnessDeclined,
         Self::SnapshotUnvalidated,
         Self::SnapshotUnchecked,
+        Self::SnapshotUnpriced,
         Self::ScratchOpenedEagerly,
         Self::ResumeSchemaSorted,
         Self::WordSummaryTailUnread,
         Self::SnapshotRecordStale,
         Self::HistoryMirrorStale,
+        Self::SnapshotIndexStale,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -175,11 +179,13 @@ impl BackendFactsMutation {
             Self::SplicedHarnessDeclined => "spliced_harness_declined",
             Self::SnapshotUnvalidated => "snapshot_unvalidated",
             Self::SnapshotUnchecked => "snapshot_unchecked",
+            Self::SnapshotUnpriced => "snapshot_unpriced",
             Self::ScratchOpenedEagerly => "scratch_opened_eagerly",
             Self::ResumeSchemaSorted => "resume_schema_sorted",
             Self::WordSummaryTailUnread => "word_summary_tail_unread",
             Self::SnapshotRecordStale => "snapshot_record_stale",
             Self::HistoryMirrorStale => "history_mirror_stale",
+            Self::SnapshotIndexStale => "snapshot_index_stale",
         }
     }
 
@@ -1131,6 +1137,10 @@ fn owned_mutation(mutation: BackendFactsMutation) {
             nanocode::claude::sim::Mutation::HistoryMirrorStale,
             nanocode_backend_codex::sim::Mutation::None,
         ),
+        BackendFactsMutation::SnapshotIndexStale => (
+            nanocode::claude::sim::Mutation::SnapshotIndexStale,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
         _ => (
             nanocode::claude::sim::Mutation::None,
             nanocode_backend_codex::sim::Mutation::None,
@@ -1161,6 +1171,7 @@ fn owned_mutation(mutation: BackendFactsMutation) {
             nanocode_gates::sim::Mutation::SnapshotUnvalidated
         }
         BackendFactsMutation::SnapshotUnchecked => nanocode_gates::sim::Mutation::SnapshotUnchecked,
+        BackendFactsMutation::SnapshotUnpriced => nanocode_gates::sim::Mutation::SnapshotUnpriced,
         _ => nanocode_gates::sim::Mutation::None,
     });
 }

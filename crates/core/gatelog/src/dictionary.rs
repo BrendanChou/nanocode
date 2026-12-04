@@ -10,6 +10,8 @@ pub const LEVEL_MAX: i32 = 3;
 pub struct Level(i32);
 
 impl Level {
+    pub(crate) const MAX: Self = Self(LEVEL_MAX);
+
     #[must_use]
     pub const fn new(level: i32) -> Option<Self> {
         if level >= LEVEL_MIN && level <= LEVEL_MAX {

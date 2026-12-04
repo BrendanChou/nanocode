@@ -2,7 +2,7 @@ use std::fmt;
 
 use nanocode_digest::{BLAKE3_OUTPUT_BYTES, blake3, xxh64};
 
-use crate::dictionary::{self, Codec};
+use crate::dictionary::{self, Codec, Dictionary, Level};
 use crate::formats::{BASE_VERSION, VERSION};
 use crate::sim::{self, Mutation};
 
@@ -20,6 +20,7 @@ const KIND_BITS: u8 = 0b11;
 const COMPRESSED: u8 = 1 << 2;
 const CHUNKED: u8 = 1 << 3;
 const FLAGS_KNOWN: u8 = KIND_BITS | COMPRESSED | CHUNKED;
+const TEMPLATE_MARK: u8 = 0x00;
 const VARINT_PAYLOAD_BITS: u32 = 7;
 const VARINT_MORE: u8 = 1 << VARINT_PAYLOAD_BITS;
 const VARINT_LOW: u64 = (1 << VARINT_PAYLOAD_BITS) - 1;
@@ -906,6 +907,45 @@ pub fn open_snapshot(session_key: u64, body: &[u8], verify: bool) -> Result<Vec<
             dictionary::decompress(payload, dictionary, None)
         }
     }
+}
+
+pub fn seal_template(body: &[u8], level: Level) -> Result<Option<Vec<u8>>, WireError> {
+    let mut sealed = vec![TEMPLATE_MARK, crate::formats::TEMPLATE_VERSION];
+    put_var(&mut sealed, Dictionary::NONE.id());
+    let frame =
+        nanocode_zstd::compress_with_dictionary(body, Dictionary::NONE.bytes(), level.get())
+            .map_err(|error| WireError::Codec(error.to_string()))?;
+    sealed.extend_from_slice(&frame);
+    assert!(
+        sealed.len() > frame.len(),
+        "a sealed template holds its header"
+    );
+    let marked = body.first() == Some(&TEMPLATE_MARK);
+    Ok((marked || sealed.len() < body.len()).then_some(sealed))
+}
+
+pub fn open_template(digest: &Hash, stored: Vec<u8>) -> Result<Vec<u8>, WireError> {
+    if stored.first() != Some(&TEMPLATE_MARK) || sim::mutated(Mutation::TemplateMarkIgnored) {
+        return Ok(stored);
+    }
+    let mut reader = Reader::new(&stored);
+    assert_eq!(
+        reader.u8()?,
+        TEMPLATE_MARK,
+        "a sealed template starts with its mark"
+    );
+    let version = reader.u8()?;
+    if version != crate::formats::TEMPLATE_VERSION {
+        return Err(WireError::Version(version));
+    }
+    let id = reader.var()?;
+    let dictionary = dictionary::shipped(id).ok_or(WireError::Dictionary(id))?;
+    let frame = reader.take(reader.rest() as u64)?;
+    let body = dictionary::decompress(frame, dictionary, None)?;
+    if *blake3(&body).as_bytes() != *digest {
+        return Err(WireError::ChunkHash);
+    }
+    Ok(body)
 }
 
 pub fn put_kept(out: &mut Vec<u8>, indexed: Option<&[String]>, gates: &[(Header, Option<u64>, Vec<&Entry>)]) {

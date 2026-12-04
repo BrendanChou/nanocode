@@ -173,9 +173,12 @@ impl Extract for ClaudeExtract {
     fn spliced(&self, decision: &serde_json::value::RawValue) -> Vec<serde_json::Value> {
         #[derive(Deserialize)]
         struct Splice {
+            from: u32,
+            to: u32,
             messages: Vec<serde_json::Value>,
         }
         #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
         enum Decision {
             Splice(Splice),
             #[serde(other)]
@@ -185,6 +188,9 @@ impl Extract for ClaudeExtract {
         else {
             return Vec::new();
         };
+        if splice.from != 0 || splice.to != 0 {
+            return Vec::new();
+        }
         let mut items = Vec::new();
         for message in &splice.messages {
             let Some(role) = message.get("role").and_then(|r| r.as_str()) else {

@@ -23,6 +23,7 @@
 # reread=on gates the rows the first turn after each reopen reads at 2 per message of its request (REREAD).
 # reread_bytes=N gates the bytes the first turn after each reopen reads at N per message of its request (REREAD).
 # A combo=reads line gates only PREFIX, REPLAY, WRITE, REOPEN, READS, REREAD and TAIL, for a combo whose reopen bound is still open.
+# A combo=cold line gates only PREFIX, REPLAY and COLD: each restart reads at most 2 rows per message past the log's load.
 # A combo=peak line gates everything but RETAINED and TRANSIENT, for a combo whose retained and
 # transient bounds are still open: Gemini keeps its contents as parsed values rather than one owner JSON.
 # nc-build runs the lines in this order, so peak_bytes holds for a line only in its place here.
@@ -36,7 +37,7 @@ codex/paged peak_bytes=22536513 margin_bytes=6518
 codex/memo peak_bytes=22447768 margin_bytes=6518
 codex/reload peak_bytes=22447514 margin_bytes=6518
 codex/replay peak_bytes=22667000 margin_bytes=6518
-claude/paged budget=67108864 peak_bytes=16102267 margin_bytes=6518
+claude/paged budget=67108864 peak_bytes=16720520 margin_bytes=6518
 claude/memo turns=192 rounds=2 profile=tools compact=32 peak_bytes=2598454 margin_bytes=6518
 gemini/paged=peak peak_bytes=18423075 margin_bytes=1048576
 claude/log=limits turns=12 rounds=2 profile=agent budget=67108864 formats=released rebuilt=on
@@ -53,13 +54,16 @@ claude/log=report turns=20 row_bytes=65536
 claude/log=measure profile=thinking turns=45 rounds=10 rule=index budget=67108864 formats=released peak_bytes=25165824 margin_bytes=0
 claude/warm=measure turns=3200 rounds=2 profile=agent compact=32 budget=67108864 formats=released reopen_bytes=33554432
 claude/log=measure turns=800 rounds=2 profile=agent compact=32 formats=released peak_bytes=9775273 margin_bytes=262144
-claude/log=measure profile=agent turns=3200 rounds=2 compact=32 formats=released peak_bytes=31619579 margin_bytes=65536
+claude/log=measure profile=agent turns=3200 rounds=2 compact=32 formats=released peak_bytes=30960218 margin_bytes=65536
 claude/log=report profile=thinking turns=6 rounds=6 rule=index budget=16777216 threads=on peak_bytes=25165824 margin_bytes=0
 claude/log=report profile=response turns=1 rounds=1 budget=8388608 formats=released peak_bytes=10554509 margin_bytes=6518
 claude/log=report profile=record turns=1 rounds=1 budget=8388608 formats=released peak_bytes=21424031 margin_bytes=6518
 claude/log=report profile=input turns=1 rounds=1 budget=8388608 formats=released peak_bytes=24330094 margin_bytes=6518
-# The input line as consumers run it: a budget, and only the default formats (model_out_refs unwritten). Report only until it flips, then gated near 2x the 6 MB input.
-claude/log=report profile=input turns=1 rounds=1 budget=8388608 formats=default
+# The input line as consumers run it: a budget and only the default formats, which since model_out_refs is written match the released line.
+claude/log=report profile=input turns=1 rounds=1 budget=8388608 formats=default peak_bytes=24330094 margin_bytes=6518
+# The input line on a gate log session store (agent-host gate_sessions over the sole-writer SQLite gate log), both formats.
+claude/gates=report profile=input turns=1 rounds=1 budget=8388608 formats=default peak_bytes=72917665 margin_bytes=6518
+claude/gates=report profile=input turns=1 rounds=1 budget=8388608 formats=released peak_bytes=72917593 margin_bytes=6518
 claude/log=report profile=thinking turns=3 rounds=3 budget=1048576 formats=released
 claude/log=limits turns=32 rounds=8 profile=agent rule=index budget=8388608 formats=released reads_per_turn=64
 claude/log=limits profile=thinking turns=6 rounds=6 rule=index budget=16777216 reads_per_turn=686
@@ -68,5 +72,10 @@ claude/cold=limits turns=6 rounds=1 profile=response budget=33554432 formats=rel
 claude/warm=measure turns=800 rounds=2 profile=agent compact=32 budget=8388608 reopen_bytes=33554432 peak_bytes=11807234 margin_bytes=262144
 claude/cold=report turns=39 rounds=1 profile=response budget=8388608 formats=released reopen_bytes=33554432 flat=plateau
 claude/cold=reads turns=450 rounds=2 profile=agent compact=32 reopen_bytes=33554432 reads_per_turn=1024
-claude/cold=limits turns=450 rounds=2 profile=agent compact=32 reopen_bytes=6145000 flat=plateau reads_per_turn=1024
+claude/cold=limits turns=450 rounds=2 profile=agent compact=32 reopen_bytes=6205000 flat=plateau reads_per_turn=1024
 claude/cold=report turns=1240 rounds=2 profile=agent compact=32 reopen_bytes=33554432
+claude/log=reads turns=3200 rounds=2 profile=agent compact=32 formats=released
+claude/cold=reads turns=450 rounds=2 profile=agent compact=32 reopen_bytes=33554432 reads_per_turn=1024 formats=released
+claude/restart=cold turns=800 rounds=2 profile=agent compact=32
+claude/restart=measure turns=6400 rounds=2 profile=agent compact=32
+claude/restart=measure turns=6400 rounds=2 profile=agent compact=32 formats=released

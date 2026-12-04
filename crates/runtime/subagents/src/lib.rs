@@ -46,7 +46,7 @@ pub use runtime::{
     parse_completion_prompt, resumable_sessions,
 };
 pub use tools::{
-    AgentStartReport, AgentTask, AgentToolResult, install_tools, reopen_facts, start_agent,
+    AgentStartReport, AgentTask, AgentToolResult, install_tools, list_facts, reopen_facts, start_agent,
     start_agent_called, start_agent_with, start_agents, start_agents_observed, start_fork_agent,
 };
 

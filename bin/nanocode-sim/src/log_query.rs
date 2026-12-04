@@ -65,6 +65,9 @@ fn simulate(seed: u64, mutation: LogQueryMutation) -> LogQueryOutcome {
     let result = block_on(run_seed_async(
         &mut rng, parts, scopes_n, turns_n, batch_size, &mut stats,
     ));
+    let result = result.and_then(|digest| {
+        crate::loggates::check(seed).map(|gates| fnv(digest, &gates.to_le_bytes()))
+    });
     log_sim::set_mutation(LogQueryMutation::None);
     let (digest, wrong) = match result {
         Ok(digest) => (digest, None),

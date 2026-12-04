@@ -703,10 +703,22 @@ pub(super) fn run_rounds<'a>(
                     HistoryMessage::recorded_view(assistant, record, state.memory_budget.is_some())
                 }
                 None => {
-                    let assistant = HistoryMessage::from(assistant);
-                    let view = assistant.view();
-                    let inputs = super::history::tool_inputs(&view);
-                    (assistant, view, inputs)
+                    let mut assistant = assistant;
+                    let json =
+                        nanocode_agent_core::events::exact_json(&assistant)
+                            .map_err(provider_error)?;
+                    let shed = super::history::shed_inputs(&json, &mut assistant);
+                    let record =
+                        nanocode_durability::EncodedPayload::from_json(Arc::from(json));
+                    if shed {
+                        super::history::restore_inputs(&record, &mut assistant)
+                            .map_err(provider_error)?;
+                    }
+                    HistoryMessage::recorded_view(
+                        assistant,
+                        record,
+                        state.memory_budget.is_some(),
+                    )
                 }
             };
             let mut call_inputs = inputs.into_iter().map(Some).collect::<Vec<_>>();
@@ -1799,6 +1811,7 @@ pub(super) fn run_rounds<'a>(
             }
             conversation.messages.refill(&pending);
             state.round_lists.put(pending);
+            state.cursor_lists.put(std::mem::take(&mut cursor.pending));
             conversation.previous_message_id = previous_message_id;
             conversation.summary.clear();
             conversation.pending_continuation = false;

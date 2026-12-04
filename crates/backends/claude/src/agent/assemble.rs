@@ -686,6 +686,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         held: Slot::default(),
         held_lists: Slot::default(),
         round_lists: Slot::default(),
+        cursor_lists: Slot::default(),
         held_response: Slot::default(),
         memory_budget,
         conversation: Desk::spawn(restored.conversation)?,

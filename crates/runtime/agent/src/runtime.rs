@@ -355,7 +355,11 @@ impl<B, D: RuntimeDefaults> RuntimeBuilder<B, D> {
             .collect::<Vec<_>>();
         self.data.backends.extend(D::default_backends(&existing));
         if self.data.durability.is_none() {
-            self.data.durability = Some(D::default_store().map_err(Arc::new));
+            match D::default_gates() {
+                Some(Ok(facts)) => self = self.gates(facts),
+                Some(Err(error)) => self.data.durability = Some(Err(Arc::new(error))),
+                None => self.data.durability = Some(D::default_store().map_err(Arc::new)),
+            }
         }
         if D::BUILTIN_CODEC {
             nanocode_tool_host::image::install(&nanocode_tool_host::image::Builtin);

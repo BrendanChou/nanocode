@@ -563,7 +563,7 @@ async fn session_load(host: &Host, shape: Shape, rng: &mut Rng) -> Result<Fetche
         nanocode_turnlog::sim::fetches(),
         host.meter.range_calls.load(Ordering::Relaxed),
     );
-    let _ = nanocode_turnlog::sim::linked_decodes();
+    nanocode_turnlog::sim::count_linked_decodes();
     let before = host.meter.cost();
     let started = std::time::Instant::now();
     sessions

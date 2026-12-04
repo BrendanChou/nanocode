@@ -36,13 +36,13 @@ use nanocode_sync::{Atom, Signal};
 use serde_json::{Value, json};
 
 use crate::{
-    disk::Disk,
+
     executor::{Clock, Ended},
     faults::{Durability, Profile},
     rng::{FNV_OFFSET, Rng, fnv},
     steercarry::{epoch, event_stream},
     store::{Mutation as StoreMutation, SimKv},
-    turnlog::SimHost,
+
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000000a6d01";
@@ -337,7 +337,6 @@ impl AntigravityStats {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Store {
     Kv,
-    Log,
     GateLog,
 }
 
@@ -743,15 +742,20 @@ fn harness(sender: Arc<dyn nanocode_http::layer::Sender>, direct: bool) -> Antig
 fn runtime(
     sender: Arc<dyn nanocode_http::layer::Sender>,
     store: SessionStore,
+    facts: Option<Arc<GateFacts>>,
     tools: Tools,
     direct: bool,
 ) -> Result<Nanocode, String> {
-    Nanocode::builder()
+    let builder = Nanocode::builder()
         .tools(tools)
         .runner_management(false)
         .thinking(Thinking::Low)
-        .workspace(std::env::temp_dir())
-        .durability(store)
+        .workspace(std::env::temp_dir());
+    let builder = match facts {
+        Some(facts) => builder.gates(facts),
+        None => builder.durability(store),
+    };
+    builder
         .google(harness(sender, direct))
         .for_backend::<Gemini>()
         .model(MODEL)
@@ -844,7 +848,6 @@ impl nanocode_gates::Tools for NoEffects {
 
 struct Media {
     kv: SimKv,
-    disk: Arc<Disk>,
     gates: Arc<MemoryGates>,
 }
 
@@ -852,36 +855,12 @@ impl Media {
     async fn open(
         &self,
         store: Store,
-    ) -> Result<(SessionStore, Option<nanocode::turnlog::Parts>), String> {
+    ) -> Result<(SessionStore, Option<Arc<GateFacts>>), String> {
         match store {
-            Store::Kv => Ok((
-                nanocode::session_store(KeyValueStore::new(self.kv.clone()))
-                    .map_err(|error| format!("session store: {error}"))?,
-                None,
-            )),
-            Store::Log => {
-                let host: Arc<dyn nanocode::turnlog::LogHost> =
-                    Arc::new(SimHost::new(Arc::clone(&self.disk)));
-                let policy = nanocode::turnlog::Policy {
-                    chain_bytes_max: None,
-                    effects: nanocode::turnlog::Effects::default(),
-                    host_call_bound: None,
-                    max_row_bytes: None,
-                    max_tail_bytes: None,
-                    max_tail_rows: None,
-                    snapshot_cost_ratio: None,
-                    restarts: u64::MAX,
-                    retain_finished: None,
-                    retired_max: None,
-                    snapshot_ratio: 2,
-                    snapshot_rows: None,
-                    wakes_max: None,
-                };
-                let parts = crate::onelog::parts(host, "sim", policy)
-                    .await
-                    .map_err(|error| format!("turn log: {error}"))?;
-                parts.log.settle_durably();
-                Ok((parts.store.clone(), Some(parts)))
+            Store::Kv => {
+                let store = nanocode::session_store(KeyValueStore::new(self.kv.clone()))
+                    .map_err(|error| format!("session store: {error}"))?;
+                Ok((store, None))
             }
             Store::GateLog => {
                 let facts = Arc::new(GateFacts::new(GateConfig {
@@ -898,7 +877,7 @@ impl Media {
                 }).pin_model_boundaries());
                 let store = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
                     .map_err(|error| format!("session store: {error}"))?;
-                Ok((store, None))
+                Ok((store, Some(facts)))
             }
         }
     }
@@ -926,12 +905,12 @@ async fn epoch_work(
     media: &Media,
     stage: &Atom<Stage>,
 ) -> Result<(), String> {
-    let (store, parts) = media.open(case.store).await?;
-    let gate = parts.as_ref().map(|parts| Arc::clone(&parts.gate));
+    let (store, facts) = media.open(case.store).await?;
     let runtime = runtime(
         Arc::new(Sender(Arc::clone(wire))),
         store,
-        tools(wire, gate),
+        facts,
+        tools(wire, None),
         true,
     )?;
     let fresh = *stage.get() == Stage::Fresh;
@@ -1051,10 +1030,8 @@ fn check_pricing() -> Option<String> {
     None
 }
 
-async fn refolds(log: &Arc<nanocode::turnlog::OneLog>, bodies: &[String]) -> Result<u64, String> {
-    let store = log.store();
-    let logs = nanocode_durability_core::StateStore::facts(&store)
-        .ok_or("antigravity_facts: a log store serves no fact logs")?;
+async fn refolds(facts: &dyn nanocode_durability_core::FactLogs, bodies: &[String]) -> Result<u64, String> {
+    let logs = facts;
     let replay = logs
         .scoped(SESSION, true)
         .replay()
@@ -1118,7 +1095,6 @@ fn media(seed: u64, clock: &Arc<Clock>) -> Media {
     profile.durability = Durability::OnAck;
     Media {
         kv: SimKv::new(seed, profile, StoreMutation::None, false, Arc::clone(clock)),
-        disk: Disk::new(),
         gates: Arc::new(MemoryGates::new()),
     }
 }
@@ -1171,12 +1147,13 @@ fn simulate_case(seed: u64, case: &Case) -> (Run, u64) {
         return (run, calls);
     }
     check_runs(case, &wire, &mut run);
-    if case.store == Store::Log {
+    if case.store == Store::GateLog {
         let bodies = wire.bodies.get();
         let checked = epoch(seed, &clock, &format!("{label} facts"), async {
-            let (_, parts) = media.open(Store::Log).await?;
-            let parts = parts.ok_or("a log store opened without its turn log")?;
-            refolds(&parts.log, &bodies).await
+            let (_store, facts) = media.open(Store::GateLog).await?;
+            let facts = facts.ok_or("antigravity_facts: a gatelog store serves no fact logs")?;
+            let facts: Arc<dyn nanocode_durability_core::FactLogs> = facts;
+            refolds(&*facts, &bodies).await
         });
         match checked {
             (Ended::Finished, Some(Ok(checked))) => run.fact_requests += checked,
@@ -1244,7 +1221,7 @@ struct Outcome {
     wrong: Option<String>,
 }
 
-fn simulate(seed: u64, mutation: AntigravityMutation, gatelog: bool) -> Outcome {
+fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     nanocode_backend_antigravity::sim::mutate(mutation.production());
     nanocode_agent_types::sim::mutate(mutation.types());
     nanocode_backend_antigravity_tools::sim::mutate(mutation.tools());
@@ -1255,7 +1232,7 @@ fn simulate(seed: u64, mutation: AntigravityMutation, gatelog: bool) -> Outcome 
     };
     let mut digest = FNV_OFFSET;
     let mut wrong = Vec::new();
-    let stores = if gatelog { vec![Store::GateLog] } else { vec![Store::Kv, Store::Log] };
+    let stores = vec![Store::Kv, Store::GateLog];
     for store in stores {
         for crash in [false, true] {
             let hold = usize::try_from(rng.below(u64::try_from(CALLS).expect("calls fit u64")))
@@ -1349,9 +1326,8 @@ pub fn judge(
     twice: bool,
     verbose: bool,
     totals: &mut AntigravityStats,
-    gatelog: bool,
 ) -> Option<String> {
-    let first = simulate(seed, mutation, gatelog);
+    let first = simulate(seed, mutation);
     totals.add(&first.stats);
     if verbose {
         println!("seed {seed} digest {:016x} {:?}", first.digest, first.stats);
@@ -1359,7 +1335,7 @@ pub fn judge(
     if first.wrong.is_some() || !twice {
         return first.wrong;
     }
-    let second = simulate(seed, mutation, gatelog);
+    let second = simulate(seed, mutation);
     (second.digest != first.digest || second.wrong.is_some()).then(|| {
         format!(
             "nondeterminism: digest {:016x} then {:016x}",

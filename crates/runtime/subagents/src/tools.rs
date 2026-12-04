@@ -772,6 +772,7 @@ async fn record_batch(
             fork: false,
             budget_usd: None,
             options: super::durable::Unstarted::of(options),
+            nested: None,
         })
         .collect();
     if crate::sim::mutated(crate::sim::Mutation::FactsBatchSpawnUnlogged) {
@@ -824,7 +825,7 @@ pub async fn start_agent_called(
         host_context,
         false,
         None,
-        Some(call_id),
+        Some(Called::Direct(call_id)),
     )
     .await
 }
@@ -834,6 +835,30 @@ pub async fn reopen_facts(
     parent: &AgentHandle,
     registry: &Arc<Registry>,
     root_session_id: &str,
+) -> AgentToolResult<crate::facts::Tree> {
+    reopened_facts(parent, registry, root_session_id, true).await
+}
+
+#[doc(hidden)]
+pub async fn list_facts(
+    parent: &AgentHandle,
+    registry: &Arc<Registry>,
+    root_session_id: &str,
+) -> AgentToolResult<crate::facts::Tree> {
+    reopened_facts(
+        parent,
+        registry,
+        root_session_id,
+        crate::sim::mutated(crate::sim::Mutation::FactsListingResumes),
+    )
+    .await
+}
+
+pub(crate) async fn reopened_facts(
+    parent: &AgentHandle,
+    registry: &Arc<Registry>,
+    root_session_id: &str,
+    resume: bool,
 ) -> AgentToolResult<crate::facts::Tree> {
     registry.register_handle(parent.clone());
     let host = registry
@@ -908,9 +933,10 @@ pub async fn reopen_facts(
                 contract,
                 Some(super::durable::Spawned {
                     session: child.of.parent.clone(),
-                    call: child.of.call.clone(),
+                    call: child.nested.clone().unwrap_or_else(|| child.of.call.clone()),
                 }),
                 unstarted,
+                resume,
             )
             .await?;
         registry.send(root_session_id, AgentUpdate::Added(descriptor));
@@ -927,8 +953,10 @@ pub async fn reopen_facts(
                 .await;
             continue;
         }
-        let capacity = registry.reserve_turn().await?;
-        start_unstarted(registry, root_session_id, child.of.agent_id, capacity).await;
+        if resume {
+            let capacity = registry.reserve_turn().await?;
+            start_unstarted(registry, root_session_id, child.of.agent_id, capacity).await;
+        }
         if settled {
             registry
                 .facts_settled(root_session_id, child.of.agent_id, child.output.clone())
@@ -937,6 +965,7 @@ pub async fn reopen_facts(
     }
     for sent in tree
         .undelivered()
+        .filter(|_| resume)
         .filter(|_| !crate::sim::mutated(crate::sim::Mutation::FactsReopenForgetsSends))
     {
         let SendMessageTask {
@@ -1008,6 +1037,20 @@ async fn start_agent_with_host_context(
     .await
 }
 
+#[derive(Clone, Copy)]
+enum Called<'a> {
+    Direct(&'a str),
+    Nested(&'a str),
+}
+
+impl<'a> Called<'a> {
+    const fn id(self) -> &'a str {
+        match self {
+            Self::Direct(id) | Self::Nested(id) => id,
+        }
+    }
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn start_child<'a>(
@@ -1020,7 +1063,7 @@ fn start_child<'a>(
     host_context: Option<Arc<str>>,
     fork: bool,
     capacity: Option<TurnCapacity>,
-    call_id: Option<&'a str>,
+    called: Option<Called<'a>>,
 ) -> RegistryFuture<'a, AgentToolResult<AgentStartReport>> {
     Box::pin(async move {
         if fork && parent.session_id() != session_id {
@@ -1083,9 +1126,14 @@ fn start_child<'a>(
                     .map_or_else(|| options.clone(), |route| route.options(options.clone())),
             )?
         };
-        let ledger = match call_id {
-            None => registry.facts_spawns(session_id).await?,
-            Some(_) => None,
+        let call_id = called.map(Called::id);
+        let nested = match called {
+            Some(Called::Nested(call)) => Some(call),
+            Some(Called::Direct(_)) | None => None,
+        };
+        let ledger = match called {
+            None | Some(Called::Nested(_)) => registry.facts_spawns(session_id).await?,
+            Some(Called::Direct(_)) => None,
         };
         let session = match (&ledger, call_id) {
             (Some(_), _) if crate::sim::mutated(crate::sim::Mutation::FactsSpawnIdsRandom) => None,
@@ -1149,6 +1197,7 @@ fn start_child<'a>(
                     fork,
                     budget_usd: budget,
                     options: super::durable::Unstarted::of(&options),
+                    nested: nested.map(str::to_owned),
                 };
                 if let Err(error) = record_one(ledger, spawn).await {
                     child.abandon_created().await;
@@ -1156,7 +1205,7 @@ fn start_child<'a>(
                 }
                 Some(super::durable::Spawned {
                     session: caller.to_owned(),
-                    call: ledger.call(0),
+                    call: nested.map_or_else(|| ledger.call(0), str::to_owned),
                 })
             }
             (None, Some(call)) => Some(super::durable::Spawned {
@@ -1310,6 +1359,7 @@ async fn enqueue_child(
                 call: call_id.to_owned(),
             }),
             super::durable::Unstarted::of(&options),
+            true,
         )
         .await?;
     registry.send(
@@ -1657,6 +1707,7 @@ impl SpawnAgent {
             let parent = self.parent.clone();
             let session_id = context.session_id().to_owned();
             let call_id = context.call_id().to_owned();
+            let nested = context.deferred_output();
             let pending = super::platform::spawn(async move {
                 start_child(
                     &parent,
@@ -1668,7 +1719,11 @@ impl SpawnAgent {
                     host_context,
                     false,
                     Some(capacity),
-                    Some(&call_id),
+                    Some(if nested {
+                        Called::Nested(&call_id)
+                    } else {
+                        Called::Direct(&call_id)
+                    }),
                 )
                 .await
             });

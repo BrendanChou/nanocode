@@ -163,6 +163,12 @@ impl Extract for AntigravityExtract {
         Ok(Block::Native(input.to_vec()))
     }
 
+    fn arguments(&self, input: &[u8]) -> Result<Vec<u8>, String> {
+        let part: serde_json::Value = serde_json::from_slice(input)
+            .map_err(|error| format!("a Gemini function call does not decode: {error}"))?;
+        serde_json::to_vec(&part["functionCall"]["args"]).map_err(|error| error.to_string())
+    }
+
     fn native(&self, blocks: &[Block], block: usize) -> Option<Used> {
         let (Block::Native(envelope), Block::Native(bytes)) = (blocks.first()?, blocks.get(block)?)
         else {

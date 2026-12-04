@@ -9,8 +9,8 @@ use crate::live::{LiveContext, LiveError};
 use crate::sim::{self, Mutation};
 use crate::store::{Head, Session};
 use crate::wire::{
-    Block, ChunkRow, ClientId, Content, Encoded, Entry, Hash, Header, ID_BYTES, InputClass, Kind,
-    Outcome, Status, ValueKind, WireError, chunk_body, decode, encode,
+    Block, ChunkRow, ClientId, Content, Decoded, Encoded, Entry, Hash, Header, ID_BYTES,
+    InputClass, Kind, Outcome, Status, ValueKind, WireError, chunk_body, encode,
 };
 
 machine! {
@@ -178,6 +178,7 @@ struct Pending {
 #[derive(Clone, Debug)]
 struct Sending {
     gate: Encoded,
+    entries: Vec<Entry>,
     templates: Vec<Hash>,
     then: Turn,
 }
@@ -707,6 +708,7 @@ impl Writer {
             .sending
             .insert(Sending {
                 gate,
+                entries: pending.entries,
                 templates,
                 then,
             })
@@ -721,7 +723,6 @@ impl Writer {
                 ..sending.gate.header.clone()
             };
             if header != sending.gate.header {
-                let decoded = decode(self.session.key(), &sending.gate.bytes)?;
                 let compressed = match self.codec {
                     Codec::Plain => None,
                     Codec::Zstd { dictionary, .. } => Some(dictionary.id()),
@@ -740,7 +741,7 @@ impl Writer {
                 sending.gate = encode(
                     self.session.key(),
                     header,
-                    &decoded.entries,
+                    &sending.entries,
                     chunks,
                     self.codec,
                 )?;
@@ -755,6 +756,7 @@ impl Writer {
     pub fn committed(&mut self, head: Head) -> Result<Committed, WriterError> {
         let Some(Sending {
             gate,
+            entries,
             templates,
             then,
         }) = self.sending.take()
@@ -765,6 +767,7 @@ impl Writer {
             let expected = gate.header.seq;
             self.sending = Some(Sending {
                 gate,
+                entries,
                 templates,
                 then,
             });
@@ -773,7 +776,15 @@ impl Writer {
                 got: head.last,
             });
         }
-        let decoded = decode(self.session.key(), &gate.bytes)?;
+        let decoded = Decoded {
+            header: gate.header.clone(),
+            entries,
+            compressed: match self.codec {
+                Codec::Plain => None,
+                Codec::Zstd { dictionary, .. } => Some(dictionary.id()),
+            },
+            chunked: !gate.chunks.is_empty(),
+        };
         let acked = decoded
             .entries
             .iter()
@@ -783,7 +794,7 @@ impl Writer {
             })
             .collect();
         self.previous = decoded.entries.last().cloned();
-        self.live.apply(decoded)?;
+        self.live.apply_stored(decoded, gate.bytes.len() as u64)?;
         self.live.claimed(head);
         self.turn = then;
         Ok(Committed {

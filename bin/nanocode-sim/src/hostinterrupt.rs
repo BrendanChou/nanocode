@@ -94,10 +94,12 @@ pub enum HostInterruptMutation {
     BoundaryUnpinned,
     ResumableReread,
     RecoveredTurnsDropped,
+    GateTurnsUnread,
+    TakeoverUnclaimed,
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 18] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
@@ -114,6 +116,8 @@ impl HostInterruptMutation {
         Self::BoundaryUnpinned,
         Self::ResumableReread,
         Self::RecoveredTurnsDropped,
+        Self::GateTurnsUnread,
+        Self::TakeoverUnclaimed,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -135,6 +139,8 @@ impl HostInterruptMutation {
             Self::BoundaryUnpinned => "boundary_unpinned",
             Self::ResumableReread => "resumable_reread",
             Self::RecoveredTurnsDropped => "recovered_turns_dropped",
+            Self::GateTurnsUnread => "gate_turns_unread",
+            Self::TakeoverUnclaimed => "gates_takeover_unclaimed",
         }
     }
 
@@ -178,10 +184,12 @@ impl HostInterruptMutation {
         nanocode_gates::sim::mutate(match self {
             Self::BoundaryUnpinned => nanocode_gates::sim::Mutation::BoundaryUnpinned,
             Self::ResumableReread => nanocode_gates::sim::Mutation::ResumableReread,
+            Self::TakeoverUnclaimed => nanocode_gates::sim::Mutation::TakeoverUnclaimed,
             _ => nanocode_gates::sim::Mutation::None,
         });
         nanocode_agent::gate_log_sim::mutate(match self {
             Self::RecoveredTurnsDropped => nanocode_agent::gate_log_sim::Mutation::RecoveredTurnsDropped,
+            Self::GateTurnsUnread => nanocode_agent::gate_log_sim::Mutation::TurnsUnread,
             _ => nanocode_agent::gate_log_sim::Mutation::None,
         });
         nanocode_subagents::sim::mutate(match self {

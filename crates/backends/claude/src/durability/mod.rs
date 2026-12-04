@@ -40,7 +40,7 @@ pub use extract::ClaudeExtract;
 pub use facts::ClaudeFacts;
 pub(crate) use fold::tool_output;
 pub use fold::{ClaudeCourse, ClaudeDecision, ClaudeFold};
-pub(crate) use fold::{Rendering, Restored, Standing};
+pub(crate) use fold::{Rendering, Restored, RestoredMessage, Standing};
 pub(crate) use format::{Prefix, keep_prefix, prefix};
 #[doc(hidden)]
 pub use prefetch::{Prefetch, Prefetches};
@@ -365,9 +365,14 @@ impl ClaudeBuilder {
             pending: nanocode_sync::Slot::new(Some(restored.steers.clone())),
             kept: nanocode_sync::AtomMap::default(),
         });
-        self.child_journal(journal)
-            .folded_execution_policy(policy, restored)
-            .map(|builder| builder.folded_standing(standing))
+        let execution = Arc::clone(&policy);
+        let (builder, synced) = self
+            .child_journal(journal)
+            .folded_execution_policy(policy, restored)?;
+        if let Some(facts) = &execution.facts {
+            facts.seed_synced(synced);
+        }
+        Ok(builder.folded_standing(standing))
     }
 
     pub(crate) async fn deferred_durability(

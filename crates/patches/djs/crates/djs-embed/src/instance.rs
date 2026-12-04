@@ -140,7 +140,7 @@ pub(crate) fn exception(vm: &mut Vm, e: Raw) -> Error {
 impl Instance {
     pub(crate) fn new(snapshot: Snapshot, limits: Limits) -> Result<Instance, Error> {
         let opts = vm_options(limits.memory, snapshot.frozen_builtins());
-        let bytes = snapshot.image_buffer(limits.memory);
+        let bytes = snapshot.image_buffer(limits.memory)?;
         let mut vm = guard_vm(|| Vm::from_bytes_trusted(bytes, opts))?.map_err(|e| match e {
             djs_core::heap::LoadError::TooLarge => Error::OutOfMemory,
             e => Error::Usage(format!("cannot load the snapshot: {e:?}")),
@@ -202,10 +202,11 @@ impl Instance {
             return Ok(());
         }
         self.call = None;
-        let image = self.snapshot.clone();
+        let snapshot = self.snapshot.clone();
+        let image = snapshot.image()?;
         let reset = self.guard(|vm| {
-            vm.reset_to(image.image())?;
-            vm.track_image(image.image_len(), std::iter::empty());
+            vm.reset_to(&image)?;
+            vm.track_image(image.len(), std::iter::empty());
             Ok::<(), djs_core::heap::LoadError>(())
         })?;
         match reset {
@@ -225,9 +226,10 @@ impl Instance {
     /// [`Instance::reset`] can, by copying the image. For a pool that keeps the instances
     /// short calls leave and drops the others.
     pub fn reset_written(&mut self) -> Result<bool, Error> {
-        let image = self.snapshot.clone();
+        let snapshot = self.snapshot.clone();
+        let image = snapshot.image()?;
         let restored = self.guard(|vm| {
-            let restored = vm.restore_image(image.image());
+            let restored = vm.restore_image(&image);
             if restored {
                 vm.set_interrupt(None);
             }

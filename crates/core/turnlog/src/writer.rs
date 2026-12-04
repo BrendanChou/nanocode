@@ -1804,6 +1804,7 @@ fn sealed_rewrite(index: &Index) -> usize {
     (index.bytes - index.run_bytes).saturating_add(fresh.saturating_mul(SEALED_REWRITES))
 }
 const SEALED_PAGE_BYTES: usize = WINDOW / 8;
+const LARGE_SEAL_BYTES: usize = 8 << 20;
 
 async fn read_sections(
     host: &dyn LogHost,
@@ -3152,6 +3153,20 @@ const fn snapshot_level(due: bool, bound: bool) -> i32 {
     }
 }
 
+async fn scanned_from_snapshot(
+    host: &dyn LogHost,
+    scope: &str,
+) -> Result<Vec<(u64, String)>, StoreError> {
+    let mut rows = host.scan(scope, FIRST_ROW, i64::MAX.unsigned_abs()).await?;
+    let snapshot = rows.iter().rposition(|(_, body)| {
+        crate::stamps::tagged_row(body)
+            .ok()
+            .and_then(|row| row.chars().next())
+            == Some(codec::SNAPSHOT)
+    });
+    Ok(rows.split_off(snapshot.unwrap_or(0)))
+}
+
 pub struct Follower {
     decoded: History,
     first: Option<u64>,
@@ -3180,7 +3195,11 @@ impl Follower {
         scope: Arc<str>,
         within: Option<Duration>,
     ) -> Result<Self, StoreError> {
-        let stored = host.load(&scope).await?;
+        let stored = if crate::sim::mutated(crate::sim::Mutation::ReopenScansHistory) {
+            scanned_from_snapshot(&*host, &scope).await?
+        } else {
+            host.load(&scope).await?
+        };
         let mut follower = Self {
             decoded: History::default(),
             first: None,
@@ -3543,7 +3562,10 @@ impl Measured {
 #[derive(Clone, Copy)]
 struct Trial {
     estimated: bool,
+    floor: usize,
     later: usize,
+    least: usize,
+    least_later: usize,
     rewrite: usize,
     size: usize,
 }
@@ -3616,10 +3638,21 @@ impl Writer {
             later >= rewrite,
             "a later snapshot's size holds its rewrite"
         );
+        let floor = basis.rewrite;
+        let least = basis.size(plain - inline.min(plain), floor);
+        let least_later = basis.size(plain - committed.min(plain), floor);
+        assert!(least <= size, "a measured rewrite sizes no more than its estimate");
+        assert!(
+            least_later <= later,
+            "a measured rewrite sizes a later snapshot no more than its estimate"
+        );
         self.state = plain;
         Ok(Trial {
             estimated: true,
+            floor,
             later,
+            least,
+            least_later,
             rewrite,
             size,
         })
@@ -3628,7 +3661,10 @@ impl Writer {
     fn decide(&mut self, (ratio, cost): (usize, Option<usize>), tail: usize, trial: Trial) -> bool {
         let Trial {
             estimated,
+            floor,
             later,
+            least,
+            least_later,
             rewrite,
             size,
         } = trial;
@@ -3638,18 +3674,28 @@ impl Writer {
         if reopened && tail >= ratio * rewrite {
             return true;
         }
-        if reopened
-            && estimated
-            && !self.remeasured
+        let scaled = estimated
+            && !self.fold.blob_runs()
+            && !crate::sim::mutated(crate::sim::Mutation::EstimatedDeclineMeasuredOnce);
+        let unscaled = self.snapshot + self.tail > ratio * least
+            && tail >= cost.map_or(0, |cost| cost * least)
+            && tail >= ratio * floor;
+        if estimated
+            && ((scaled && unscaled) || (reopened && !self.remeasured))
             && !crate::sim::mutated(crate::sim::Mutation::EstimatedDeclinesUnmeasured)
         {
             self.remeasured = true;
             assert!(
-                tail < ratio * rewrite,
+                !reopened || tail < ratio * rewrite,
                 "a trial measures only an estimated rewrite its tail has not paid"
             );
             return true;
         }
+        let (later, rewrite) = if scaled {
+            (least_later, floor)
+        } else {
+            (later, rewrite)
+        };
         let size = if crate::sim::mutated(crate::sim::Mutation::DeclineKeepsCommitSize) {
             size
         } else {
@@ -3686,7 +3732,7 @@ impl Writer {
         false
     }
 
-    fn snapshotted(&mut self, part: Partitioned, sealing: &Sealing) {
+    fn snapshotted(&mut self, scope: &str, part: Partitioned, sealing: &Sealing) {
         let Sealing {
             seq,
             rows,
@@ -3728,6 +3774,20 @@ impl Writer {
         });
         self.snapshot = bytes + part.rewrite;
         self.check = bytes + part.rewrite;
+        let written = bytes + rewritten;
+        let bound = crate::sim::large_seal_bytes().unwrap_or(LARGE_SEAL_BYTES);
+        crate::sim::sealed(written, bound);
+        if written > bound && !crate::sim::mutated(crate::sim::Mutation::LargeSealUnreported) {
+            nanocode_trace::info!(
+                scope = %scope,
+                seq,
+                written_bytes = written,
+                resident_bytes = bytes + part.rewrite,
+                plain_bytes = self.state,
+                "sealed a turn log snapshot past the large seal bound"
+            );
+            crate::sim::large_seal_reported(written, bound);
+        }
         nanocode_trace::event!(target: "nc_metrics", nanocode_trace::Level::INFO, {
             histogram.nc.turnlog.snapshot_bytes = u64::try_from(bytes + part.rewrite).unwrap_or(u64::MAX),
             histogram.nc.turnlog.snapshot_plain_bytes = u64::try_from(self.state).unwrap_or(u64::MAX)
@@ -6574,7 +6634,10 @@ impl Writing {
                     let later = measured.size(packed.plain - committed.min(packed.plain), rewrite);
                     let trial = Trial {
                         estimated: false,
+                        floor: rewrite,
                         later,
+                        least: size,
+                        least_later: later,
                         rewrite,
                         size,
                     };
@@ -6904,7 +6967,7 @@ impl Writing {
                 };
                 let due = writer.snapshot.max(self.ratio * (bytes + part.rewrite));
                 crate::sim::snapshot_ended(writer.tail, due + writer.tail_body_max);
-                writer.snapshotted(part, &sealing);
+                writer.snapshotted(&self.scope, part, &sealing);
             }
             None => {
                 let added = if extended.is_some() {

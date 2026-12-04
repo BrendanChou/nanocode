@@ -3,7 +3,6 @@
 mod archive;
 mod briefs;
 mod compact;
-mod gates;
 mod index;
 mod listing;
 mod migrate;
@@ -12,8 +11,6 @@ mod sessions;
 mod shared;
 mod summaries;
 
-pub use compact::CompactionStats;
-pub use gates::{LocalFolder, LocalGates};
 use sessions::Sessions;
 
 use nanocode_digest::Sha256;
@@ -45,7 +42,7 @@ const SEAL_POLL_LONGEST: Duration = Duration::from_millis(100);
 const SHARED_RECORD: char = '\u{1}';
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum JsonlSync {
+enum JsonlSync {
     #[default]
     Commit,
     Flush,
@@ -2711,48 +2708,6 @@ pub struct JsonlStore {
     colocated: Arc<Colocated>,
 }
 
-#[derive(Clone)]
-pub struct JsonlArchiver {
-    jobs: mpsc::UnboundedSender<Job>,
-    failed: Arc<OnceLock<StoreError>>,
-    colocated: Arc<Colocated>,
-}
-
-impl JsonlArchiver {
-    pub async fn archive(&self) -> Result<usize, StoreError> {
-        let mut store = JsonlStore {
-            jobs: self.jobs.clone(),
-            closed: None,
-            failed: Arc::clone(&self.failed),
-            colocated: Arc::clone(&self.colocated),
-        };
-        store.write(Sessions::archive).await
-    }
-
-    pub async fn written(&self) -> Result<Vec<String>, StoreError> {
-        let mut store = JsonlStore {
-            jobs: self.jobs.clone(),
-            closed: None,
-            failed: Arc::clone(&self.failed),
-            colocated: Arc::clone(&self.colocated),
-        };
-        store.read(|sessions| Ok(sessions.written())).await
-    }
-
-    pub async fn live_owner(&self, state_id: &str) -> Result<Option<u32>, StoreError> {
-        let mut store = JsonlStore {
-            jobs: self.jobs.clone(),
-            closed: None,
-            failed: Arc::clone(&self.failed),
-            colocated: Arc::clone(&self.colocated),
-        };
-        let state_id = state_id.to_owned();
-        store
-            .read(move |sessions| sessions.live_owner(&state_id))
-            .await
-    }
-}
-
 struct Colocated(std::sync::mpsc::Sender<(String, String)>);
 
 impl Colocation for Colocated {
@@ -2762,53 +2717,12 @@ impl Colocation for Colocated {
 }
 
 impl JsonlStore {
-    pub fn open(directory: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let sessions = Sessions::open(directory.as_ref().to_owned())?;
-        Self::start(move || Ok(sessions)).map(|(store, _)| store)
-    }
-
-    pub fn open_home(home: &Path) -> Result<Self, StoreError> {
-        let sessions = Sessions::open_home(home, false)?;
-        Self::start(move || Ok(sessions)).map(|(store, _)| store)
-    }
-
-    pub async fn open_async(directory: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let directory = directory.as_ref().to_owned();
-        Self::opened(Self::start(move || Sessions::open(directory))?).await
-    }
-
-    pub async fn open_home_async(home: &Path) -> Result<Self, StoreError> {
+    pub fn open_legacy(home: &Path) -> Result<Self, StoreError> {
         let home = home.to_owned();
-        Self::opened(Self::start(move || Sessions::open_home(&home, true))?).await
-    }
-
-    pub fn open_home_in_background(home: &Path) -> Result<Self, StoreError> {
-        let home = home.to_owned();
-        Self::start(move || Sessions::open_home(&home, true)).map(|(store, _)| store)
-    }
-
-    pub fn open_home_in_background_with(home: &Path, sync: JsonlSync) -> Result<Self, StoreError> {
-        let home = home.to_owned();
-        Self::start(move || Sessions::open_home(&home, true).map(|sessions| sessions.synced(sync)))
-            .map(|(store, _)| store)
-    }
-
-    pub fn open_home_in_background_inline(home: &Path) -> Result<Self, StoreError> {
-        let home = home.to_owned();
-        Self::start(move || Sessions::open_home_with(&home, true, true)).map(|(store, _)| store)
-    }
-
-    pub async fn compact(&mut self) -> Result<CompactionStats, StoreError> {
-        self.write(Sessions::compact).await
-    }
-
-    #[must_use]
-    pub fn archiver(&self) -> JsonlArchiver {
-        JsonlArchiver {
-            jobs: self.jobs.clone(),
-            failed: Arc::clone(&self.failed),
-            colocated: Arc::clone(&self.colocated),
-        }
+        Self::start(move || {
+            Sessions::open_home(&home, true).map(|sessions| sessions.synced(JsonlSync::Flush))
+        })
+        .map(|(store, _)| store)
     }
 
     pub async fn close(self) -> Result<(), StoreError> {
@@ -2920,13 +2834,6 @@ impl JsonlStore {
             },
             opened,
         ))
-    }
-
-    async fn opened(
-        (store, opened): (Self, oneshot::Receiver<Result<(), StoreError>>),
-    ) -> Result<Self, StoreError> {
-        opened.await.map_err(|_| stopped())??;
-        Ok(store)
     }
 
     fn write<T: Send + 'static>(

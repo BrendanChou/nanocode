@@ -170,7 +170,7 @@ async fn check(agent: &Agent, path: &str, expected: &str) -> Result<(), String> 
 }
 
 async fn run(model: Arc<ProbeModel>, media: &Media) -> Result<(), String> {
-    let (store, _) = media.open(Store::Kv).await?;
+    let (store, _facts) = media.open(Store::Kv).await?;
     let original = runtime_for(Arc::clone(&model), store.clone(), false)?;
     let (original, _) = original
         .spawn()
@@ -231,7 +231,6 @@ pub(super) fn simulate(seed: u64) -> (u64, Vec<String>) {
             false,
             Arc::clone(&clock),
         ),
-        disk: Disk::new(),
         gates: Arc::new(nanocode_gatelog::MemoryGates::new()),
     };
     let model = Arc::new(ProbeModel::default());

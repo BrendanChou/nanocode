@@ -10,7 +10,14 @@ pub const STATELESS_SUPPORTED_PROTOCOL_VERSIONS: [&str; 5] = [
     "2025-03-26",
     "2024-11-05",
 ];
+pub const HEADER_MISMATCH: i64 = -32020;
+pub const MISSING_REQUIRED_CLIENT_CAPABILITY: i64 = -32021;
 pub const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
+pub const NOT_FOUND: i64 = -32023;
+pub const FORBIDDEN: i64 = -32024;
+pub const RESOURCE_EXHAUSTED: i64 = -32025;
+pub const UNSUPPORTED: i64 = -32026;
+pub const CALLBACK_ENDPOINT_ERROR: i64 = -32027;
 
 pub const INITIALIZE: &str = "initialize";
 pub const INITIALIZED: &str = "notifications/initialized";
@@ -25,6 +32,23 @@ pub const ROOTS_LIST: &str = "roots/list";
 pub const ELICITATION_CREATE: &str = "elicitation/create";
 pub const SERVER_DISCOVER: &str = "server/discover";
 pub const PROMPTS_GET: &str = "prompts/get";
+pub const SUBSCRIPTIONS_LISTEN: &str = "subscriptions/listen";
+pub const SUBSCRIPTIONS_ACKNOWLEDGED: &str = "notifications/subscriptions/acknowledged";
+pub const TASKS_GET: &str = "tasks/get";
+pub const TASKS_UPDATE: &str = "tasks/update";
+pub const TASKS_CANCEL: &str = "tasks/cancel";
+pub const TASKS_NOTIFICATION: &str = "notifications/tasks";
+pub const EVENTS_LIST: &str = "events/list";
+pub const EVENTS_POLL: &str = "events/poll";
+pub const EVENTS_STREAM: &str = "events/stream";
+pub const EVENTS_SUBSCRIBE: &str = "events/subscribe";
+pub const EVENTS_UNSUBSCRIBE: &str = "events/unsubscribe";
+pub const EVENTS_ACTIVE: &str = "notifications/events/active";
+pub const EVENTS_EVENT: &str = "notifications/events/event";
+pub const EVENTS_HEARTBEAT: &str = "notifications/events/heartbeat";
+pub const EVENTS_ERROR: &str = "notifications/events/error";
+pub const EVENTS_TERMINATED: &str = "notifications/events/terminated";
+pub const EVENTS_LIST_CHANGED: &str = "notifications/events/list_changed";
 
 pub type JsonObject = Map<String, Value>;
 
@@ -32,6 +56,9 @@ pub const RESUME_META_KEY: &str = "io.nanocode/resume";
 pub const PROTOCOL_VERSION_META_KEY: &str = "io.modelcontextprotocol/protocolVersion";
 pub const CLIENT_INFO_META_KEY: &str = "io.modelcontextprotocol/clientInfo";
 pub const CLIENT_CAPABILITIES_META_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
+pub const SUBSCRIPTION_ID_META_KEY: &str = "io.modelcontextprotocol/subscriptionId";
+pub const TASKS_EXTENSION: &str = "io.modelcontextprotocol/tasks";
+pub const EVENTS_EXTENSION: &str = "io.modelcontextprotocol/events";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Implementation {
@@ -79,9 +106,19 @@ pub struct ServerCapabilities {
     pub resources: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompts: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<JsonObject>,
 }
 
 impl ServerCapabilities {
+    #[must_use]
+    pub fn from_negotiated(info: &Value) -> Self {
+        info.get("capabilities")
+            .cloned()
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default()
+    }
+
     #[must_use]
     pub const fn supports_tools(&self) -> bool {
         self.tools.is_some()
@@ -91,6 +128,67 @@ impl ServerCapabilities {
     pub const fn supports_resources(&self) -> bool {
         self.resources.is_some()
     }
+
+    #[must_use]
+    pub fn supports_extension(&self, identifier: &str) -> bool {
+        self.extensions
+            .as_ref()
+            .is_some_and(|extensions| extensions.contains_key(identifier))
+    }
+
+    #[must_use]
+    pub fn supports_tasks(&self) -> bool {
+        self.supports_extension(TASKS_EXTENSION)
+    }
+
+    #[must_use]
+    pub fn supports_events(&self) -> bool {
+        self.supports_extension(EVENTS_EXTENSION)
+    }
+
+    #[must_use]
+    pub fn events_list_changed(&self) -> bool {
+        self.extensions
+            .as_ref()
+            .and_then(|extensions| extensions.get(EVENTS_EXTENSION))
+            .and_then(Value::as_object)
+            .and_then(|settings| settings.get("listChanged"))
+            .and_then(Value::as_bool)
+            == Some(true)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionFilter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_list_changed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompts_list_changed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources_list_changed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_subscriptions: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events_list_changed: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionsListenParams {
+    pub notifications: SubscriptionFilter,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<JsonObject>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionsAcknowledgedParams {
+    pub notifications: SubscriptionFilter,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<JsonObject>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

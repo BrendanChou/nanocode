@@ -189,10 +189,10 @@ dependencies = [
  "nanocode-home",
  "nanocode-io",
  "nanocode-log-query-runtime",
+ "nanocode-mcp-events",
  "nanocode-platform",
  "nanocode-process-contracts",
  "nanocode-scope",
- "nanocode-store-jsonl",
  "nanocode-subagents",
  "nanocode-sync",
  "nanocode-sys",
@@ -272,6 +272,7 @@ dependencies = [
  "nanocode-process",
  "nanocode-process-contracts",
  "nanocode-store-jsonl",
+ "nanocode-store-sqlite",
  "nanocode-sync",
  "nanocode-tool-contracts",
  "nanocode-tool-host",
@@ -593,8 +594,6 @@ dependencies = [
  "nanocode-process",
  "nanocode-psh",
  "nanocode-psh-embedded",
- "nanocode-store-jsonl",
- "nanocode-store-sqlite",
  "nanocode-sync",
  "nanocode-sys",
  "nanocode-tempo",
@@ -994,6 +993,8 @@ name = "nanocode-log-query-runtime"
 version = "0.7.0"
 dependencies = [
  "nanocode-durability-core",
+ "nanocode-gatelog",
+ "nanocode-gates",
  "nanocode-log-query",
  "nanocode-partitions",
  "nanocode-platform",
@@ -1031,6 +1032,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocode-mcp-events"
+version = "0.7.0"
+dependencies = [
+ "nanocode-durability-core",
+ "nanocode-http",
+ "nanocode-mcp",
+ "nanocode-mcp-http",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-trace",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nanocode-mcp-http"
 version = "0.7.0"
 dependencies = [
@@ -1057,6 +1073,7 @@ dependencies = [
  "nanocode-http",
  "nanocode-io",
  "nanocode-mcp",
+ "nanocode-mcp-events",
  "nanocode-mcp-http",
  "nanocode-platform",
  "nanocode-process",
@@ -1343,6 +1360,9 @@ dependencies = [
  "nanocode-log-query",
  "nanocode-log-query-runtime",
  "nanocode-machine",
+ "nanocode-mcp",
+ "nanocode-mcp-events",
+ "nanocode-mcp-http",
  "nanocode-mpp",
  "nanocode-partitions",
  "nanocode-platform",
@@ -1382,7 +1402,6 @@ version = "0.7.0"
 dependencies = [
  "nanocode-digest",
  "nanocode-durability-core",
- "nanocode-gatelog",
  "nanocode-platform",
  "nanocode-sync",
  "nanocode-sys",
@@ -1739,7 +1758,6 @@ dependencies = [
  "nanocode-psh-embedded",
  "nanocode-python",
  "nanocode-shell",
- "nanocode-store-jsonl",
  "nanocode-store-sqlite",
  "nanocode-sync",
  "nanocode-tool-runtime",
