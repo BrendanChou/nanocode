@@ -4,7 +4,7 @@ use nanocode::{
     ClaudeClient, Nanocode, PromptRequest, Tools,
     claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
 };
-use nanocode_gatelog::{GateStore, INLINE_MAX, MemoryGates, WHOLE_MAX};
+use nanocode_gatelog::{GateStore, INLINE_MAX, MemoryGates, SqlGates, WHOLE_MAX};
 use nanocode_log_query::{PrefixClassifier, QueryBounds, ReadOnlySql, ScopeMeta, SessionSetup};
 use nanocode_log_query_runtime::{GateLogIndex, GateSessions};
 use nanocode_sync::{Atom, block_on};
@@ -42,17 +42,27 @@ enum Backend {
     Memory,
     Shard,
     Log,
+    Sqlite,
 }
 
 impl Backend {
-    const ALL: [Self; 3] = [Self::Memory, Self::Shard, Self::Log];
+    const ALL: [Self; 4] = [Self::Memory, Self::Shard, Self::Log, Self::Sqlite];
 
     const fn name(self) -> &'static str {
         match self {
             Self::Memory => "memory",
             Self::Shard => "do_shard",
             Self::Log => "pg_log",
+            Self::Sqlite => "sqlite_sole",
         }
+    }
+}
+
+struct TempSqliteDir(std::path::PathBuf);
+
+impl Drop for TempSqliteDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -61,7 +71,169 @@ async fn open(backend: Backend) -> Result<Store, String> {
         Backend::Memory => Arc::new(MemoryGates::new()),
         Backend::Shard => crate::formats::shard_gates().await?,
         Backend::Log => crate::formats::log_gates().await?,
+        Backend::Sqlite => Arc::new(
+            SqlGates::sole(crate::writeset::Lite::open()?)
+                .await
+                .map_err(|error| format!("sole sqlite gates: {error}"))?,
+        ),
     })
+}
+
+async fn check_native_sqlite_worker(seed: u64) -> Result<u64, String> {
+    let dir = std::env::temp_dir().join(format!(
+        "nanocode-sim-loggates-native-{}-{seed}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|error| format!("sqlite dir: {error}"))?;
+    let _guard = TempSqliteDir(dir.clone());
+    let path = dir.join("gates.sqlite");
+    let sqlite = nanocode_store_sqlite::Sqlite::open(
+        &path,
+        nanocode_store_sqlite::Synchronous::Full,
+    )
+    .map_err(|error| format!("open native sqlite: {error}"))?;
+    let store: Store = Arc::new(
+        SqlGates::sole(Arc::new(sqlite))
+            .await
+            .map_err(|error| format!("native sole sqlite gates: {error}"))?,
+    );
+    let sid = "0190f5a2-7c1e-7000-8000-00000010b001";
+    let policy = nanocode_gates::Policy {
+        codec: nanocode_gatelog::Codec::Plain,
+        at_risk: nanocode_gatelog::AtRisk { max: None },
+        seen: nanocode_gates::Window::Turns(1),
+        thinking: nanocode_gatelog::ThinkingRetention::Session,
+    };
+    let mut gate_session = nanocode_gates::GateSession::open(
+        Arc::clone(&store) as Arc<dyn GateStore>,
+        nanocode_gatelog::Session::new(sid),
+        policy,
+    )
+    .await
+    .map_err(|error| format!("open gate session: {error:?}"))?;
+    let template = json!({
+        "rendering": {
+            "request": {
+                "model": MODEL,
+                "max_tokens": 1024,
+                "messages": [],
+                "tools": [
+                    {"name": "ledger_scan", "input_schema": {"type": "object", "properties": {"ledger_scan_arg": {"type": "string"}}, "required": ["ledger_scan_arg"]}},
+                    {"name": "ledger_write", "input_schema": {"type": "object", "properties": {"ledger_write_arg": {"type": "string"}}, "required": ["ledger_write_arg"]}}
+                ]
+            }
+        }
+    });
+    let template_bytes = template.to_string().into_bytes();
+    let digest = nanocode_gatelog::hash(&template_bytes);
+    gate_session
+        .template(digest, &template_bytes)
+        .await
+        .map_err(|error| format!("template: {error:?}"))?;
+
+    async fn write_turn(gs: &mut nanocode_gates::GateSession, seed: u64, idx: u64) -> Result<(), String> {
+        let turn_id = format!("native-turn-{seed}-{idx}");
+        let mut id = [0u8; 16];
+        id[..8].copy_from_slice(&seed.to_le_bytes());
+        id[8..].copy_from_slice(&idx.to_le_bytes());
+        let framed = serde_json::to_vec(&json!({
+            "turn": turn_id,
+            "kind": "prompt",
+            "value": {"instruction": format!("native prompt {seed} {idx}")},
+            "metadata": {"actor": "native-worker"},
+            "hand": null,
+            "first": null
+        }))
+        .map_err(|error| format!("frame input: {error}"))?;
+        let _ = gs
+            .input(nanocode_gatelog::InputClass::Prompt, id, &framed)
+            .map_err(|error| format!("input: {error:?}"))?;
+        gs.value(
+            nanocode_gatelog::ValueKind::Time,
+            (1_764_700_000_000_u64 + idx * 1000).to_le_bytes().to_vec(),
+        )
+        .map_err(|error| format!("time: {error:?}"))?;
+        gs.value(nanocode_gatelog::ValueKind::Route, MODEL.as_bytes().to_vec())
+            .map_err(|error| format!("route: {error:?}"))?;
+        let _ = gs
+            .output(
+                idx * 2 + 1,
+                vec![nanocode_gatelog::Block::ToolUse {
+                    id: format!("toolu_nat_{idx}"),
+                    tool: 0,
+                    input: br#"{"ledger_scan_arg":"k"}"#.to_vec(),
+                }],
+                10,
+                true,
+            )
+            .await
+            .map_err(|error| format!("output1: {error:?}"))?;
+        gs.result(
+            idx * 2 + 1,
+            0,
+            nanocode_gatelog::Status::Ok,
+            format!("{ROW} native_res_{seed}_{idx}").as_bytes(),
+        )
+        .map_err(|error| format!("result: {error:?}"))?;
+        let _ = gs
+            .output(
+                idx * 2 + 2,
+                vec![nanocode_gatelog::Block::Text(format!("native reply {seed} {idx}"))],
+                10,
+                true,
+            )
+            .await
+            .map_err(|error| format!("output2: {error:?}"))?;
+        let _ = gs
+            .reply(nanocode_gatelog::Outcome::Completed)
+            .await
+            .map_err(|error| format!("reply: {error:?}"))?;
+        gs.published()
+            .map_err(|error| format!("published: {error:?}"))?;
+        Ok(())
+    }
+
+    write_turn(&mut gate_session, seed, 0).await?;
+    let sessions: Arc<dyn GateSessions> = Arc::new(vec![sid.to_owned()]);
+    let cold = GateLogIndex::new(Arc::clone(&store), sessions);
+    let r1 = cold.refresh().await.map_err(|error| format!("refresh 1: {error}"))?;
+    if r1.folded != 1 {
+        return Err(format!("native sqlite refresh 1 folded {}, not 1", r1.folded));
+    }
+    let all = SessionSetup::default();
+    let calls = query(
+        &cold,
+        &all,
+        "SELECT tool, call_id FROM nanocode_log_events WHERE kind = 'tool_call'",
+    )
+    .await?;
+    if calls != vec![vec!["ledger_scan".to_owned(), "toolu_nat_0".to_owned()]] {
+        return Err(format!("native sqlite cold tool calls: {calls:?}"));
+    }
+    write_turn(&mut gate_session, seed, 1).await?;
+    let r2 = cold.refresh().await.map_err(|error| format!("refresh 2: {error}"))?;
+    if r2.folded != 1 {
+        return Err(format!("native sqlite refresh 2 folded {}, not 1", r2.folded));
+    }
+    let r3 = cold.refresh().await.map_err(|error| format!("refresh 3: {error}"))?;
+    if r3.folded != 0 {
+        return Err(format!("native sqlite unchanged refresh folded {}", r3.folded));
+    }
+    let cnt = query(&cold, &all, "SELECT COUNT(*) FROM nanocode_log_turns").await?;
+    if cnt != vec![vec!["2".to_owned()]] {
+        return Err(format!("native sqlite turn count: {cnt:?}"));
+    }
+    let grep = query(
+        &cold,
+        &all,
+        &format!("SELECT turn_id FROM nanocode_log_grep_events('native_res_{seed}_1', '', '', 10)"),
+    )
+    .await?;
+    if grep.len() != 1 {
+        return Err(format!("native sqlite grep: {grep:?}"));
+    }
+    Ok(fnv(FNV_OFFSET, &2_u64.to_le_bytes()))
 }
 
 struct Wire {
@@ -79,9 +251,12 @@ impl HttpTransport for Wire {
                 *calls
             });
             let (block, delta, stop) = if call % 2 == 1 {
+                let key = format!("{}_arg", TOOLS[self.tool]);
+                let input = json!({ key.clone(): "v" });
+                let partial = input.to_string();
                 (
-                    json!({"type": "tool_use", "id": format!("toolu_lq{call}"), "name": TOOLS[self.tool], "input": {}}),
-                    json!({"type": "input_json_delta", "partial_json": "{}"}),
+                    json!({"type": "tool_use", "id": format!("toolu_lq{call}"), "name": TOOLS[self.tool], "input": input}),
+                    json!({"type": "input_json_delta", "partial_json": partial}),
                     "tool_use",
                 )
             } else {
@@ -156,10 +331,11 @@ fn runtime(
     .with_transport(SharedWire(wire));
     let mut tools = Tools::builder().without_defaults();
     for name in TOOLS {
+        let key = format!("{name}_arg");
         tools = tools.tool(nanocode::FunctionTool::new(
             name,
             "Read one ledger row",
-            json!({"type": "object", "properties": {}}),
+            json!({"type": "object", "properties": { key.clone(): {"type": "string"} }, "required": [key]}),
             Arc::new(Ledger),
         ));
     }
@@ -479,9 +655,11 @@ pub fn check(seed: u64) -> Result<u64, String> {
     let bound = Arc::new(Bound::default());
     let ids: Vec<String> = SESSIONS.iter().map(|(id, _, _)| (*id).to_owned()).collect();
     let sessions: Arc<dyn GateSessions> = Arc::new(ids);
-    let index = GateLogIndex::new(Arc::clone(&store), sessions)
+    let index = GateLogIndex::new(Arc::clone(&store), Arc::clone(&sessions))
         .with_classifier(Arc::new(classifier()))
         .with_extracts(Arc::clone(&bound) as Arc<dyn nanocode_log_query_runtime::GateExtracts>);
+    let cold = GateLogIndex::new(Arc::clone(&store), sessions)
+        .with_classifier(Arc::new(classifier()));
     let clock = &Clock::new();
     crate::host::enter(seed, clock);
     let mut digest = FNV_OFFSET;
@@ -502,5 +680,38 @@ pub fn check(seed: u64) -> Result<u64, String> {
     expected.turns[0] += 1;
     block_on(judged(&index, &tools, seed, &expected, &mut digest))
         .map_err(|error| failed(format!("after another turn: {error}")))?;
+    let _ = block_on(index.refresh()).map_err(|error| failed(error.to_string()))?;
+    let again = block_on(index.refresh()).map_err(|error| failed(error.to_string()))?;
+    if again.folded != 0 {
+        return Err(failed(format!(
+            "an unchanged store refolded {} sessions",
+            again.folded
+        )));
+    }
+    if matches!(backend, Backend::Sqlite) {
+        let native = block_on(check_native_sqlite_worker(seed)).map_err(failed)?;
+        digest = fnv(digest, &native.to_le_bytes());
+    }
+    let cold_calls = block_on(query(
+        &cold,
+        &SessionSetup::default(),
+        "SELECT scope, tool FROM nanocode_log_events WHERE kind = 'tool_call'",
+    ))
+    .map_err(|error| failed(format!("cold tool_call query: {error}")))?;
+    if cold_calls.is_empty() {
+        return Err(failed("cold reader saw no tool calls".to_owned()));
+    }
+    for row in &cold_calls {
+        let session = SESSIONS
+            .iter()
+            .position(|(id, _, _)| *id == row[0])
+            .unwrap_or(0);
+        if row[1] != TOOLS[tools[session]] {
+            return Err(failed(format!(
+                "cold reader folded tool {:?}, expected {:?}",
+                row[1], TOOLS[tools[session]]
+            )));
+        }
+    }
     Ok(digest)
 }
