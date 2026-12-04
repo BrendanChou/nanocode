@@ -488,11 +488,11 @@ impl Kept {
         }
     }
 
-    fn digest(&self) -> Option<Digest> {
+    fn digest(&self, cache: &mut Option<(Arc<ColdBlock>, Vec<u8>)>) -> Option<Digest> {
         match self {
             Self::Message(boxed) => Some(message_digest(&boxed.0)),
             Self::Raw(raw) => Some(Digest::of(raw.json.as_bytes())),
-            Self::Cold(cold) => Some(Digest::of(cold.json().as_bytes())),
+            Self::Cold(cold) => Some(Digest::of(cold.json_cached(cache).as_bytes())),
             Self::Indexed { digest } => *digest,
         }
     }
@@ -599,11 +599,11 @@ impl Kept {
         Ok(())
     }
 
-    fn units(&self) -> Option<u64> {
+    fn units(&self, cache: &mut Option<(Arc<ColdBlock>, Vec<u8>)>) -> Option<u64> {
         let (message, memo) = match self {
             Self::Message(boxed) => (&boxed.0, &boxed.1),
             Self::Raw(raw) => return Some(units(raw.json.as_bytes())),
-            Self::Cold(cold) => return Some(units(cold.json().as_bytes())),
+            Self::Cold(cold) => return Some(units(cold.json_cached(cache).as_bytes())),
             Self::Indexed { .. } => return None,
         };
         Some(*memo.units.get_or_init(|| {
@@ -1178,7 +1178,7 @@ impl ClaudeFold {
             .get(at..)
             .unwrap_or_default()
             .iter()
-            .map(Kept::digest)
+            .scan(None, |cache, kept| Some(kept.digest(cache)))
             .collect()
     }
 
@@ -1287,10 +1287,11 @@ impl ClaudeFold {
 
     pub(crate) fn index(&mut self) {
         self.indexed = true;
+        let mut cache = None;
         for kept in &mut self.messages {
             if !matches!(kept, Kept::Indexed { .. }) {
                 *kept = Kept::Indexed {
-                    digest: kept.digest(),
+                    digest: kept.digest(&mut cache),
                 };
             }
         }
@@ -1578,7 +1579,11 @@ impl ClaudeFold {
 
     fn estimate(&self, kept: &[Kept]) -> u64 {
         self.template.as_ref().map_or(0, |template| {
-            let messages = kept.iter().filter_map(Kept::units).collect::<Vec<_>>();
+            let messages = kept
+                .iter()
+                .scan(None, |cache, kept| Some(kept.units(cache)))
+                .flatten()
+                .collect::<Vec<_>>();
             let mut counted = Units(units(br#"{"messages":[],"system":,"tools":}"#));
             counted.0 += messages.iter().sum::<u64>();
             counted.0 += messages.len().saturating_sub(1) as u64;
