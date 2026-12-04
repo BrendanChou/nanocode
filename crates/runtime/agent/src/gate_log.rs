@@ -8,8 +8,10 @@ use nanocode_durability::facts::{
     IntentTarget, Marker, ModelOut, Outcome as FactOutcome, StoredFact, TurnStatus, Value,
 };
 use nanocode_gates::{GateFactLog, GatesError, prompt_id};
+use nanocode_gates::cells::GateCells;
 use nanocode_sync::{Actor, OnceCell, Stopped};
 use nanocode_tool_host::embedded::HostFuture;
+use nanocode_tool_host::code_mode::{CellJournalSink, CellJournals};
 use serde::Serialize;
 use serde_json::{Map, Value as Json, value::RawValue};
 
@@ -82,6 +84,7 @@ pub struct GateLog {
     facts: Arc<GateFactLog>,
     session_id: Arc<str>,
     resumed: bool,
+    cells: Option<Arc<GateCells>>,
 }
 
 fn refused(error: GatesError) -> StoreError {
@@ -509,6 +512,7 @@ impl GateLog {
             facts,
             session_id: Arc::from(session_id),
             resumed: false,
+            cells: None,
         })
     }
 
@@ -533,6 +537,7 @@ impl GateLog {
             facts,
             session_id: Arc::from(session_id),
             resumed: true,
+            cells: None,
         })
     }
 
@@ -566,6 +571,25 @@ impl GateLog {
     #[must_use]
     pub const fn facts(&self) -> &Arc<GateFactLog> {
         &self.facts
+    }
+
+    /// Attach cell journal support backed by the gate store.
+    #[must_use]
+    pub fn with_cells(mut self, cells: Arc<GateCells>) -> Self {
+        self.cells = Some(cells);
+        self
+    }
+
+    /// A CellJournalSink backed by the gate store, when the session keeps cells.
+    #[must_use]
+    pub fn sink(&self) -> Option<Arc<dyn CellJournalSink>> {
+        self.cells.as_ref().map(|cells| Arc::clone(cells) as Arc<dyn CellJournalSink>)
+    }
+
+    /// CellJournals backed by the gate store, when the session keeps cells.
+    #[must_use]
+    pub fn journals(&self) -> Option<CellJournals> {
+        self.sink().map(CellJournals::with_sink)
     }
 
     pub async fn submit(&self, submission: &Submission) -> Result<Submitted, StoreError> {
@@ -1409,6 +1433,25 @@ impl GateTurns {
             .filter(|record| record.state == TurnState::Running)
             .filter_map(|record| record.prompt.map(|prompt| (record.request_id, prompt)))
             .collect())
+    }
+
+    /// Attach cell journal support to the underlying gate log.
+    #[must_use]
+    pub fn with_cells(mut self, cells: Arc<GateCells>) -> Self {
+        let log = Arc::try_unwrap(self.log)
+            .unwrap_or_else(|_arc| {
+                // This should only be called right after open, before any clones.
+                panic!("with_cells called after the GateLog was shared");
+            })
+            .with_cells(cells);
+        self.log = Arc::new(log);
+        self
+    }
+
+    /// A CellJournalSink backed by the gate store.
+    #[must_use]
+    pub fn sink(&self) -> Option<Arc<dyn CellJournalSink>> {
+        self.log.sink()
     }
 }
 
