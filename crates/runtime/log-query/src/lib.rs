@@ -1,7 +1,9 @@
+mod gate_projector;
 mod gates;
 mod projector;
 mod tools;
 
+pub use gate_projector::{DirtySessions, GateLogProjector};
 pub use gates::{
     GateExtracts, GateLogIndex, GateRefresh, GateSessions, RecordedSessions, SharedGateStore,
 };

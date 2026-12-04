@@ -1,5 +1,7 @@
+use std::collections::BTreeSet;
 use nanocode_durability_core::{StoreError, StoreFuture};
 use nanocode_platform::{MaybeSend, MaybeSync};
+use nanocode_sync::Atom;
 
 use crate::wire::{CHECK_BYTES, Encoded, Hash, Kind, session_key};
 
@@ -406,6 +408,26 @@ pub trait GateStore: MaybeSend + MaybeSync {
         })
     }
 
+    /// Stream up to `limit` gates with `seq > after` in sequence order, including gates before
+    /// `head.root` so an async search projector never skips pre-compaction turns when compaction
+    /// advances `head.root` ahead of the projector cursor.
+    fn gates_after<'a>(
+        &'a self,
+        session: &'a Session,
+        after: u64,
+        limit: u64,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Head, StoreError>> {
+        let until = after.saturating_add(limit);
+        self.live_range(session, after, until, sink)
+    }
+
+    /// Return `(session_id, last_seq)` for all known sessions in a single store round-trip when
+    /// supported (used for O(1)-query cold startup / crash-recovery catch-up).
+    fn session_tips(&self) -> StoreFuture<'_, Result<Option<Vec<(String, u64)>>, StoreError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn chunks<'a>(
         &'a self,
         session: &'a Session,
@@ -465,4 +487,219 @@ pub trait LegacyMigrator: MaybeSend + MaybeSync {
         &'a self,
         session_id: &'a str,
     ) -> StoreFuture<'a, Result<(), StoreError>>;
+}
+
+/// Zero-DB-overhead wrapper around any `GateStore` that records sessions with newly committed
+/// gates in an in-memory dirty set (~50 ns per append, 0 extra SQL/WAL/indexes) so an async
+/// projector tails strictly in `O(dirty_sessions)`.
+pub struct NotifyingGates<S> {
+    inner: S,
+    dirty: Atom<BTreeSet<String>>,
+}
+
+impl<S> NotifyingGates<S> {
+    #[must_use]
+    pub fn new(inner: S) -> Self {
+        Self {
+            inner,
+            dirty: Atom::new(BTreeSet::new()),
+        }
+    }
+
+    #[must_use]
+    pub fn inner(&self) -> &S {
+        &self.inner
+    }
+
+    pub fn mark_dirty(&self, session_id: &str) {
+        self.dirty.update(|set| {
+            set.insert(session_id.to_owned());
+        });
+    }
+
+    #[must_use]
+    pub fn has_dirty(&self) -> bool {
+        !self.dirty.get().is_empty()
+    }
+
+    #[must_use]
+    pub fn take_dirty(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        self.dirty.update(|set| {
+            out.extend(std::mem::take(set));
+        });
+        out
+    }
+}
+
+impl<S: GateStore> GateStore for NotifyingGates<S> {
+    fn keeps_records(&self) -> bool {
+        self.inner.keeps_records()
+    }
+
+    fn put_record<'a>(
+        &'a self,
+        session: &'a Session,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.inner.put_record(session, body)
+    }
+
+    fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
+        self.inner.records()
+    }
+
+    fn keeps_snapshots(&self) -> bool {
+        self.inner.keeps_snapshots()
+    }
+
+    fn reads_snapshots(&self) -> bool {
+        self.inner.reads_snapshots()
+    }
+
+    fn put_snapshot<'a>(
+        &'a self,
+        session: &'a Session,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.inner.put_snapshot(session, body)
+    }
+
+    fn snapshot<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        self.inner.snapshot(session)
+    }
+
+    fn keeps_cells(&self) -> bool {
+        self.inner.keeps_cells()
+    }
+
+    fn put_cells<'a>(
+        &'a self,
+        session: &'a Session,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.inner.put_cells(session, body)
+    }
+
+    fn cells<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        self.inner.cells(session)
+    }
+
+    fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
+        self.inner.claim(session)
+    }
+
+    fn tip<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Option<Tip>, StoreError>> {
+        self.inner.tip(session)
+    }
+
+    fn open<'a>(
+        &'a self,
+        session: &'a Session,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Opened, StoreError>> {
+        self.inner.open(session, sink)
+    }
+
+    fn append<'a>(
+        &'a self,
+        session: &'a Session,
+        head: Head,
+        gate: &'a Encoded,
+    ) -> StoreFuture<'a, Result<Head, GateError>> {
+        Box::pin(async move {
+            let next = self.inner.append(session, head, gate).await?;
+            self.mark_dirty(session.id());
+            Ok(next)
+        })
+    }
+
+    fn append_templated<'a>(
+        &'a self,
+        session: &'a Session,
+        head: Head,
+        gate: &'a Encoded,
+        templates: &'a [Hash],
+        uploads: &'a [(Hash, &'a [u8])],
+    ) -> StoreFuture<'a, Result<Head, GateError>> {
+        Box::pin(async move {
+            let next = self
+                .inner
+                .append_templated(session, head, gate, templates, uploads)
+                .await?;
+            self.mark_dirty(session.id());
+            Ok(next)
+        })
+    }
+
+    fn live<'a>(
+        &'a self,
+        session: &'a Session,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Head, StoreError>> {
+        self.inner.live(session, sink)
+    }
+
+    fn live_after<'a>(
+        &'a self,
+        session: &'a Session,
+        after: u64,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Head, StoreError>> {
+        self.inner.live_after(session, after, sink)
+    }
+
+    fn live_range<'a>(
+        &'a self,
+        session: &'a Session,
+        after: u64,
+        until: u64,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Head, StoreError>> {
+        self.inner.live_range(session, after, until, sink)
+    }
+
+    fn gates_after<'a>(
+        &'a self,
+        session: &'a Session,
+        after: u64,
+        limit: u64,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Head, StoreError>> {
+        self.inner.gates_after(session, after, limit, sink)
+    }
+
+    fn session_tips(&self) -> StoreFuture<'_, Result<Option<Vec<(String, u64)>>, StoreError>> {
+        self.inner.session_tips()
+    }
+
+    fn chunks<'a>(
+        &'a self,
+        session: &'a Session,
+        keys: &'a [ChunkKey],
+        sink: &'a mut dyn ChunkSink,
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.inner.chunks(session, keys, sink)
+    }
+
+    fn template<'a>(
+        &'a self,
+        digest: &'a Hash,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        self.inner.template(digest)
+    }
+
+    fn put_template<'a>(
+        &'a self,
+        digest: &'a Hash,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.inner.put_template(digest, body)
+    }
 }

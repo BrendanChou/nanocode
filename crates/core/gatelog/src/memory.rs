@@ -194,6 +194,7 @@ impl MemoryGates {
         session: &Session,
         after: u64,
         until: u64,
+        include_history: bool,
         sink: &mut dyn LiveSink,
     ) -> Result<Head, StoreError> {
         let key = session.key();
@@ -203,7 +204,11 @@ impl MemoryGates {
                 StoreError::NotCommitted("the session was never claimed".to_owned())
             })?;
         sink.head(tip.head)?;
-        let first = tip.head.first().max(after.saturating_add(1));
+        let first = if include_history {
+            after.saturating_add(1)
+        } else {
+            tip.head.first().max(after.saturating_add(1))
+        };
         let last = tip.head.last.min(until);
         if first > last {
             return Ok(tip.head);
@@ -383,7 +388,7 @@ impl GateStore for MemoryGates {
         session: &'a Session,
         sink: &'a mut dyn LiveSink,
     ) -> StoreFuture<'a, Result<Head, StoreError>> {
-        Box::pin(async move { self.live_now(session, 0, u64::MAX, sink) })
+        Box::pin(async move { self.live_now(session, 0, u64::MAX, false, sink) })
     }
 
     fn live_range<'a>(
@@ -393,7 +398,18 @@ impl GateStore for MemoryGates {
         until: u64,
         sink: &'a mut dyn LiveSink,
     ) -> StoreFuture<'a, Result<Head, StoreError>> {
-        Box::pin(async move { self.live_now(session, after, until, sink) })
+        Box::pin(async move { self.live_now(session, after, until, false, sink) })
+    }
+
+    fn gates_after<'a>(
+        &'a self,
+        session: &'a Session,
+        after: u64,
+        limit: u64,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Head, StoreError>> {
+        let until = after.saturating_add(limit);
+        Box::pin(async move { self.live_now(session, after, until, true, sink) })
     }
 
     fn chunks<'a>(

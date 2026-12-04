@@ -7,7 +7,6 @@ use nanocode_durability_core::{
 use nanocode_sync::AtomMap;
 
 use crate::formats::{FAMILY, LOG_FAMILY, snapshot_default};
-use crate::log::Retention;
 use crate::store::{
     ChunkKey, ChunkSink, GateError, GateStore, Head, LegacyMigrator, LiveSink, Opened, Session,
     Tip, cells_key,
@@ -131,7 +130,6 @@ pub struct SqlGates<H: ?Sized> {
     pub(crate) host: Arc<H>,
     pub(crate) slots: AtomMap<u64, i64>,
     pub(crate) checked: AtomicBool,
-    pub(crate) retention: Retention,
     pub(crate) legacy: Option<Arc<dyn LegacyMigrator + Send + Sync>>,
     snapshots: bool,
 }
@@ -164,17 +162,12 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             host,
             slots: AtomMap::new(),
             checked: AtomicBool::new(true),
-            retention: Retention::History,
             legacy: None,
             snapshots: snapshot_default().is_some(),
         })
     }
 
     pub async fn log(host: Arc<H>) -> Result<Self, StoreError> {
-        Self::log_retaining(host, Retention::History).await
-    }
-
-    pub async fn log_retaining(host: Arc<H>, retention: Retention) -> Result<Self, StoreError> {
         if host.dialect() != SqlDialect::Postgres {
             return Err(invalid(
                 "the append-only gate log layout runs only on Postgres",
@@ -190,7 +183,6 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             host,
             slots: AtomMap::new(),
             checked: AtomicBool::new(false),
-            retention,
             legacy: None,
             snapshots: snapshot_default().is_some(),
         })
@@ -212,7 +204,6 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             host,
             slots: AtomMap::new(),
             checked: AtomicBool::new(true),
-            retention: Retention::History,
             legacy: None,
             snapshots: false,
         })
@@ -485,6 +476,32 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
                     self.live_range_sqlite(session, after, Some(until), sink)
                         .await
                 }
+            }
+        })
+    }
+
+    fn gates_after<'a>(
+        &'a self,
+        session: &'a Session,
+        after: u64,
+        limit: u64,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Head, StoreError>> {
+        Box::pin(async move {
+            match self.layout {
+                Layout::Log(_) => self.gates_after_log(session, after, limit, sink).await,
+                Layout::Sole(_) | Layout::Sqlite(_) => {
+                    self.gates_after_sqlite(session, after, limit, sink).await
+                }
+            }
+        })
+    }
+
+    fn session_tips(&self) -> StoreFuture<'_, Result<Option<Vec<(String, u64)>>, StoreError>> {
+        Box::pin(async move {
+            match self.layout {
+                Layout::Log(_) => self.session_tips_log().await.map(Some),
+                Layout::Sole(_) | Layout::Sqlite(_) => self.session_tips_sqlite().await.map(Some),
             }
         })
     }

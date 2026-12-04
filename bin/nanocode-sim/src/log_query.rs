@@ -6,7 +6,10 @@ use nanocode_log_query::{
     QueryBounds, QueryContext, ReadOnlySql, ReadPolicy, ScopeMeta, TenantContext, TenantPolicy,
     fold_stored_rows, sim as log_sim, validate_readonly_sql,
 };
-use nanocode_log_query_runtime::{LogCatchUp, LogProjector, LogQueryTools, LogSink, MemoryLogSink};
+use nanocode_log_query_runtime::{
+    DirtySessions, GateLogProjector, LogCatchUp, LogProjector, LogQueryTools, LogSink,
+    MemoryLogSink,
+};
 use nanocode_sync::block_on;
 use nanocode_tool_host::{Tool, ToolContext, ToolInput};
 use nanocode_turnlog::{
@@ -262,6 +265,7 @@ async fn run_seed_async(
 
     check_readonly_guard()?;
     check_sql_replay_and_catchup().await?;
+    check_gate_log_projector().await?;
 
     let mut digest = FNV_OFFSET;
     digest = fnv(digest, &(actual_events as u64).to_le_bytes());
@@ -502,6 +506,175 @@ async fn check_sql_replay_and_catchup() -> Result<(), String> {
     if tc != "1" {
         return Err(format!(
             "MemoryLogSink replay inflated turn_count: {tc} (expected 1)"
+        ));
+    }
+    Ok(())
+}
+
+async fn check_gate_log_projector() -> Result<(), String> {
+    use nanocode_gatelog::{
+        AtRisk, Block, Codec, GateStore, InputClass, NotifyingGates, Outcome as GateOutcome,
+        Session, SqlGates, Status as GateStatus, ThinkingRetention, ValueKind,
+    };
+    use nanocode_gates::{GateSession, Policy, Window};
+
+    let lite: Arc<dyn Sql> =
+        crate::writeset::Lite::open().map_err(|err| format!("open gate proj sqlite: {err}"))?;
+    LogIndexWriter::migrate(lite.as_ref())
+        .await
+        .map_err(|err| format!("migrate gate proj log_query: {err}"))?;
+    let raw_gates = SqlGates::sole(Arc::clone(&lite))
+        .await
+        .map_err(|err| format!("open SqlGates::sole: {err}"))?;
+    let notifying = Arc::new(NotifyingGates::new(raw_gates));
+    let scope = "acme/gate-proj";
+    let session = Session::new(scope);
+    let policy = Policy {
+        codec: Codec::Zstd {
+            level: nanocode_gatelog::Level::new(1).expect("level"),
+            dictionary: nanocode_gatelog::Dictionary::GATELOG_V1,
+        },
+        at_risk: AtRisk { max: None },
+        seen: Window::Turns(2),
+        thinking: ThinkingRetention::Session,
+    };
+    let mut gs = GateSession::open(
+        Arc::clone(&notifying) as Arc<dyn GateStore>,
+        session,
+        policy,
+    )
+    .await
+    .map_err(|err| format!("open GateSession: {err:?}"))?;
+
+    // Write 2 turns, compact (advancing head.root!), then write 1 more turn — BEFORE projecting!
+    for idx in 0u64..3 {
+        let mut id = [0u8; 16];
+        id[..8].copy_from_slice(&idx.to_le_bytes());
+        let mut framed = Vec::new();
+        let tid = format!("gt-{idx}");
+        nanocode_gatelog::put_var(&mut framed, tid.len() as u64);
+        framed.extend_from_slice(tid.as_bytes());
+        nanocode_gatelog::put_var(&mut framed, 0);
+        nanocode_gatelog::put_var(&mut framed, 0);
+        let meta = br#"{"actor":"alice"}"#;
+        nanocode_gatelog::put_var(&mut framed, meta.len() as u64);
+        framed.extend_from_slice(meta);
+        let prompt_json = json!({ "instruction": format!("gate prompt {idx}") }).to_string();
+        framed.extend_from_slice(prompt_json.as_bytes());
+        let _ = gs
+            .input(InputClass::Prompt, id, &framed)
+            .map_err(|err| format!("input: {err:?}"))?;
+        gs.value(
+            ValueKind::Time,
+            (1_764_800_000_000u64 + idx * 1000).to_le_bytes().to_vec(),
+        )
+        .map_err(|err| format!("time: {err:?}"))?;
+        let _ = gs
+            .output(
+                idx * 4 + 1,
+                vec![Block::ToolUse {
+                    id: format!("gc-{idx}"),
+                    tool: 0,
+                    input: br#"{"path":"a.rs"}"#.to_vec(),
+                }],
+                10,
+                true,
+            )
+            .await
+            .map_err(|err| format!("tool_use: {err:?}"))?;
+        let body = if idx == 1 {
+            // Multi-chunk compressed payload (>64 KiB) to verify zstd chunk_body + 8 KiB prefix cap
+            format!("chunk_needle_hit {}", "x".repeat(120_000))
+        } else {
+            format!("gate result {idx}")
+        };
+        gs.result(idx * 4 + 1, 0, GateStatus::Ok, body.as_bytes())
+            .map_err(|err| format!("result: {err:?}"))?;
+        let _ = gs
+            .output(idx * 4 + 2, vec![Block::Text(format!("gate answer {idx}"))], 10, true)
+            .await
+            .map_err(|err| format!("answer: {err:?}"))?;
+        let _ = gs
+            .reply(GateOutcome::Completed)
+            .await
+            .map_err(|err| format!("reply: {err:?}"))?;
+        gs.published()
+            .map_err(|err| format!("published: {err:?}"))?;
+        if idx == 1 {
+            gs.compact([0u8; 32], b"compacted summary", Vec::new())
+                .await
+                .map_err(|err| format!("compact: {err:?}"))?;
+        }
+    }
+
+    let projector = GateLogProjector::sql(Arc::clone(&notifying), Arc::clone(&lite))
+        .with_dirty(Arc::clone(&notifying) as Arc<dyn DirtySessions>);
+    let stats = projector
+        .drain_dirty()
+        .await
+        .map_err(|err| format!("gate projector drain_dirty: {err}"))?;
+    if stats.entries < 3 {
+        return Err(format!("expected >=3 projected gates, got {}", stats.entries));
+    }
+    // Verify ALL 3 turns survived across compaction (gates_after ignores head.root!)
+    let rows = lite
+        .run(
+            SqlAccess::Read,
+            "sim.gate_proj.verify",
+            &[
+                SqlStatement {
+                    sql: "SELECT CAST(COUNT(*) AS TEXT) FROM nanocode_log_turns WHERE scope = ?1",
+                    params: vec![scope],
+                },
+                SqlStatement {
+                    sql: "SELECT CAST(MAX(length(text)) AS TEXT), CAST(MAX(length(payload)) AS TEXT) FROM nanocode_log_events WHERE scope = ?1",
+                    params: vec![scope],
+                },
+            ],
+        )
+        .await
+        .map_err(|err| format!("verify gate proj rows: {err}"))?;
+    let turn_cnt = rows
+        .first()
+        .and_then(|s| s.first())
+        .and_then(|r| r.first())
+        .and_then(Option::as_deref)
+        .unwrap_or("");
+    if turn_cnt != "3" {
+        return Err(format!(
+            "GateLogProjector missed pre-compaction turns: turn_count={turn_cnt} (expected 3)"
+        ));
+    }
+    let max_text: usize = rows
+        .get(1)
+        .and_then(|s| s.first())
+        .and_then(|r| r.first())
+        .and_then(Option::as_deref)
+        .unwrap_or("0")
+        .parse()
+        .unwrap_or(0);
+    let max_payload: usize = rows
+        .get(1)
+        .and_then(|s| s.first())
+        .and_then(|r| r.get(1))
+        .and_then(Option::as_deref)
+        .unwrap_or("999")
+        .parse()
+        .unwrap_or(999);
+    if max_text > 8_192 || max_payload != 0 {
+        return Err(format!(
+            "GateLogProjector bloat check failed: max_text={max_text} (<=8192), max_payload={max_payload} (==0)"
+        ));
+    }
+    // Verify 1-query session_tips + reconcile_all is an idempotent no-op once caught up.
+    let rec = projector
+        .reconcile_all()
+        .await
+        .map_err(|err| format!("reconcile_all failed: {err}"))?;
+    if rec.entries != 0 {
+        return Err(format!(
+            "reconcile_all re-projected {} already-projected gates",
+            rec.entries
         ));
     }
     Ok(())

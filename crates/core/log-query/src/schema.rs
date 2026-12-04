@@ -9,8 +9,6 @@ const PG_V1: &[&str] = &[
        kind TEXT NOT NULL DEFAULT '', excluded BOOLEAN NOT NULL DEFAULT FALSE, \
        updated_at_ms BIGINT NOT NULL DEFAULT 0\
      )",
-    "CREATE INDEX IF NOT EXISTS nanocode_log_scopes_visible_cover \
-     ON nanocode_log_scopes (scope) INCLUDE (tenant, kind) WHERE NOT excluded",
     "CREATE INDEX IF NOT EXISTS nanocode_log_scopes_tenant_kind \
      ON nanocode_log_scopes (tenant, kind, scope) WHERE NOT excluded",
     "CREATE TABLE IF NOT EXISTS nanocode_log_sessions (\
@@ -23,7 +21,6 @@ const PG_V1: &[&str] = &[
      )",
     "CREATE INDEX IF NOT EXISTS nanocode_log_sessions_updated \
      ON nanocode_log_sessions (tenant, updated_at_ms DESC, scope) \
-     INCLUDE (kind, turn_count, event_count, title, model, harness, parent_scope, first_at_ms) \
      WHERE NOT excluded",
     "CREATE INDEX IF NOT EXISTS nanocode_log_sessions_parent \
      ON nanocode_log_sessions (parent_scope) WHERE parent_scope IS NOT NULL",
@@ -34,37 +31,22 @@ const PG_V1: &[&str] = &[
        actor TEXT NOT NULL DEFAULT '', prompt TEXT NOT NULL DEFAULT '', \
        response TEXT NOT NULL DEFAULT '', started_at_ms BIGINT NOT NULL DEFAULT 0, \
        ended_at_ms BIGINT NOT NULL DEFAULT 0, \
-       search_tsv TSVECTOR GENERATED ALWAYS AS (\
-         setweight(to_tsvector('english', left(prompt, 32768)), 'A') \
-         || setweight(to_tsvector('english', left(response, 32768)), 'B') \
-         || setweight(to_tsvector('english', actor || ' ' || status || ' ' || outcome), 'C')\
-       ) STORED, \
        PRIMARY KEY (scope, turn_id)\
-     ) PARTITION BY HASH (scope)",
-    "DO $$ BEGIN \
-       FOR i IN 0..15 LOOP \
-         EXECUTE format(\
-           'CREATE TABLE IF NOT EXISTS nanocode_log_turns_p_%s PARTITION OF nanocode_log_turns FOR VALUES WITH (MODULUS 16, REMAINDER %s)', \
-           i, i\
-         ); \
-       END LOOP; \
-     END $$",
+     )",
     "CREATE INDEX IF NOT EXISTS nanocode_log_turns_scope_seq \
      ON nanocode_log_turns (scope, seq) \
-     INCLUDE (tenant, scope_kind, turn_id, status, outcome, actor, started_at_ms, ended_at_ms) \
      WHERE NOT excluded",
     "CREATE INDEX IF NOT EXISTS nanocode_log_turns_started \
      ON nanocode_log_turns (tenant, started_at_ms DESC, scope) \
-     INCLUDE (scope_kind, turn_id, status, outcome, actor) \
      WHERE NOT excluded",
     "CREATE INDEX IF NOT EXISTS nanocode_log_turns_active_status \
      ON nanocode_log_turns (tenant, status, started_at_ms DESC) \
      WHERE status <> 'finished' AND NOT excluded",
     "DO $$ BEGIN \
        IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'btree_gin') THEN \
-         EXECUTE 'CREATE INDEX IF NOT EXISTS nanocode_log_turns_fts ON nanocode_log_turns USING GIN (tenant, search_tsv) WITH (fastupdate = on, gin_pending_list_limit = 512) WHERE NOT excluded'; \
+         EXECUTE 'CREATE INDEX IF NOT EXISTS nanocode_log_turns_fts ON nanocode_log_turns USING GIN (tenant, (setweight(to_tsvector(''english'', left(prompt, 8192)), ''A'') || setweight(to_tsvector(''english'', left(response, 8192)), ''B'') || setweight(to_tsvector(''english'', actor || '' '' || status || '' '' || outcome), ''C''))) WITH (fastupdate = on, gin_pending_list_limit = 4096) WHERE NOT excluded'; \
        ELSE \
-         EXECUTE 'CREATE INDEX IF NOT EXISTS nanocode_log_turns_fts ON nanocode_log_turns USING GIN (search_tsv) WITH (fastupdate = on, gin_pending_list_limit = 512) WHERE NOT excluded'; \
+         EXECUTE 'CREATE INDEX IF NOT EXISTS nanocode_log_turns_fts ON nanocode_log_turns USING GIN ((setweight(to_tsvector(''english'', left(prompt, 8192)), ''A'') || setweight(to_tsvector(''english'', left(response, 8192)), ''B'') || setweight(to_tsvector(''english'', actor || '' '' || status || '' '' || outcome), ''C''))) WITH (fastupdate = on, gin_pending_list_limit = 4096) WHERE NOT excluded'; \
        END IF; \
      END $$",
     "CREATE TABLE IF NOT EXISTS nanocode_log_events (\
@@ -74,10 +56,6 @@ const PG_V1: &[&str] = &[
        kind TEXT NOT NULL, tool TEXT NOT NULL DEFAULT '', call_id TEXT NOT NULL DEFAULT '', \
        status TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '', \
        payload TEXT NOT NULL DEFAULT '', at_ms BIGINT NOT NULL DEFAULT 0, \
-       search_tsv TSVECTOR GENERATED ALWAYS AS (\
-         setweight(to_tsvector('english', tool || ' ' || kind), 'A') \
-         || setweight(to_tsvector('english', left(text, 32768)), 'B')\
-       ) STORED, \
        PRIMARY KEY (scope, seq, ordinal, at_ms)\
      ) PARTITION BY RANGE (at_ms)",
     "CREATE TABLE IF NOT EXISTS nanocode_log_events_default \
@@ -87,17 +65,15 @@ const PG_V1: &[&str] = &[
      WHERE turn_id <> '' AND NOT excluded",
     "CREATE INDEX IF NOT EXISTS nanocode_log_events_tenant_at \
      ON nanocode_log_events (tenant, at_ms DESC) \
-     INCLUDE (scope, scope_kind, seq, ordinal, kind) \
      WHERE NOT excluded",
     "CREATE INDEX IF NOT EXISTS nanocode_log_events_tool \
      ON nanocode_log_events (tenant, tool, at_ms DESC) \
-     INCLUDE (scope, scope_kind, turn_id, seq, ordinal, kind, status) \
      WHERE tool <> '' AND NOT excluded",
     "DO $$ BEGIN \
        IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'btree_gin') THEN \
-         EXECUTE 'CREATE INDEX IF NOT EXISTS nanocode_log_events_fts ON nanocode_log_events USING GIN (tenant, search_tsv) WITH (fastupdate = on, gin_pending_list_limit = 512) WHERE NOT excluded'; \
+         EXECUTE 'CREATE INDEX IF NOT EXISTS nanocode_log_events_fts ON nanocode_log_events USING GIN (tenant, (setweight(to_tsvector(''english'', tool || '' '' || kind), ''A'') || setweight(to_tsvector(''english'', left(text, 8192)), ''B''))) WITH (fastupdate = on, gin_pending_list_limit = 4096) WHERE NOT excluded AND text <> '''''; \
        ELSE \
-         EXECUTE 'CREATE INDEX IF NOT EXISTS nanocode_log_events_fts ON nanocode_log_events USING GIN (search_tsv) WITH (fastupdate = on, gin_pending_list_limit = 512) WHERE NOT excluded'; \
+         EXECUTE 'CREATE INDEX IF NOT EXISTS nanocode_log_events_fts ON nanocode_log_events USING GIN ((setweight(to_tsvector(''english'', tool || '' '' || kind), ''A'') || setweight(to_tsvector(''english'', left(text, 8192)), ''B''))) WITH (fastupdate = on, gin_pending_list_limit = 4096) WHERE NOT excluded AND text <> '''''; \
        END IF; \
      END $$",
     "CREATE OR REPLACE FUNCTION nanocode_log_ensure_event_partitions(\
@@ -172,15 +148,16 @@ const PG_V1: &[&str] = &[
          END IF; \
          IF scope_filter <> '' THEN \
            RETURN QUERY \
-           WITH top_hits AS MATERIALIZED (\
-             SELECT e.scope, e.turn_id, e.seq, e.ordinal, e.kind, e.tool, e.at_ms, \
-               ts_rank(e.search_tsv, tsq, 32)::REAL AS rank \
-             FROM public.nanocode_log_events e \
-             WHERE NOT e.excluded \
-               AND e.scope = scope_filter \
-               AND e.tenant = req_tenant \
-               AND e.search_tsv @@ tsq \
-               AND (tool_filter = '' OR e.tool = tool_filter) \
+          WITH top_hits AS MATERIALIZED (\
+            SELECT e.scope, e.turn_id, e.seq, e.ordinal, e.kind, e.tool, e.at_ms, \
+              ts_rank((setweight(to_tsvector('english', e.tool || ' ' || e.kind), 'A') || setweight(to_tsvector('english', left(e.text, 8192)), 'B')), tsq, 32)::REAL AS rank \
+            FROM public.nanocode_log_events e \
+            WHERE NOT e.excluded \
+              AND e.text <> '' \
+              AND e.scope = scope_filter \
+              AND e.tenant = req_tenant \
+              AND (setweight(to_tsvector('english', e.tool || ' ' || e.kind), 'A') || setweight(to_tsvector('english', left(e.text, 8192)), 'B')) @@ tsq \
+              AND (tool_filter = '' OR e.tool = tool_filter) \
                AND (req_exclude IS NULL OR NOT (e.scope_kind = ANY(req_exclude))) \
              ORDER BY rank DESC, e.at_ms DESC \
              LIMIT lim\
@@ -197,14 +174,15 @@ const PG_V1: &[&str] = &[
            ORDER BY h.rank DESC, h.at_ms DESC; \
          ELSIF tool_filter <> '' THEN \
            RETURN QUERY \
-           WITH matched AS MATERIALIZED (\
-             SELECT e.scope, e.turn_id, e.seq, e.ordinal, e.kind, e.tool, e.at_ms, \
-               ts_rank(e.search_tsv, tsq, 32)::REAL AS rank \
-             FROM public.nanocode_log_events e \
-             WHERE NOT e.excluded \
-               AND e.tenant = req_tenant \
-               AND e.search_tsv @@ tsq \
-               AND e.tool = tool_filter \
+          WITH matched AS MATERIALIZED (\
+            SELECT e.scope, e.turn_id, e.seq, e.ordinal, e.kind, e.tool, e.at_ms, \
+              ts_rank((setweight(to_tsvector('english', e.tool || ' ' || e.kind), 'A') || setweight(to_tsvector('english', left(e.text, 8192)), 'B')), tsq, 32)::REAL AS rank \
+            FROM public.nanocode_log_events e \
+            WHERE NOT e.excluded \
+              AND e.text <> '' \
+              AND e.tenant = req_tenant \
+              AND (setweight(to_tsvector('english', e.tool || ' ' || e.kind), 'A') || setweight(to_tsvector('english', left(e.text, 8192)), 'B')) @@ tsq \
+              AND e.tool = tool_filter \
                AND (req_exclude IS NULL OR NOT (e.scope_kind = ANY(req_exclude))) \
              LIMIT cand_lim\
            ), \
@@ -226,14 +204,15 @@ const PG_V1: &[&str] = &[
            ORDER BY h.rank DESC, h.at_ms DESC; \
          ELSE \
            RETURN QUERY \
-           WITH matched AS MATERIALIZED (\
-             SELECT e.scope, e.turn_id, e.seq, e.ordinal, e.kind, e.tool, e.at_ms, \
-               ts_rank(e.search_tsv, tsq, 32)::REAL AS rank \
-             FROM public.nanocode_log_events e \
-             WHERE NOT e.excluded \
-               AND e.tenant = req_tenant \
-               AND e.search_tsv @@ tsq \
-               AND (req_exclude IS NULL OR NOT (e.scope_kind = ANY(req_exclude))) \
+          WITH matched AS MATERIALIZED (\
+            SELECT e.scope, e.turn_id, e.seq, e.ordinal, e.kind, e.tool, e.at_ms, \
+              ts_rank((setweight(to_tsvector('english', e.tool || ' ' || e.kind), 'A') || setweight(to_tsvector('english', left(e.text, 8192)), 'B')), tsq, 32)::REAL AS rank \
+            FROM public.nanocode_log_events e \
+            WHERE NOT e.excluded \
+              AND e.text <> '' \
+              AND e.tenant = req_tenant \
+              AND (setweight(to_tsvector('english', e.tool || ' ' || e.kind), 'A') || setweight(to_tsvector('english', left(e.text, 8192)), 'B')) @@ tsq \
+              AND (req_exclude IS NULL OR NOT (e.scope_kind = ANY(req_exclude))) \
              LIMIT cand_lim\
            ), \
            top_hits AS MATERIALIZED (\
@@ -277,15 +256,15 @@ const PG_V1: &[&str] = &[
          END IF; \
          IF scope_filter <> '' THEN \
            RETURN QUERY \
-           WITH top_hits AS MATERIALIZED (\
-             SELECT t.scope, t.turn_id, t.seq, t.status, t.outcome, t.actor, t.started_at_ms, \
-               ts_rank(t.search_tsv, tsq, 32)::REAL AS rank \
-             FROM public.nanocode_log_turns t \
-             WHERE NOT t.excluded \
-               AND t.scope = scope_filter \
-               AND t.tenant = req_tenant \
-               AND t.search_tsv @@ tsq \
-               AND (req_exclude IS NULL OR NOT (t.scope_kind = ANY(req_exclude))) \
+          WITH top_hits AS MATERIALIZED (\
+            SELECT t.scope, t.turn_id, t.seq, t.status, t.outcome, t.actor, t.started_at_ms, \
+              ts_rank((setweight(to_tsvector('english', left(t.prompt, 8192)), 'A') || setweight(to_tsvector('english', left(t.response, 8192)), 'B') || setweight(to_tsvector('english', t.actor || ' ' || t.status || ' ' || t.outcome), 'C')), tsq, 32)::REAL AS rank \
+            FROM public.nanocode_log_turns t \
+            WHERE NOT t.excluded \
+              AND t.scope = scope_filter \
+              AND t.tenant = req_tenant \
+              AND (setweight(to_tsvector('english', left(t.prompt, 8192)), 'A') || setweight(to_tsvector('english', left(t.response, 8192)), 'B') || setweight(to_tsvector('english', t.actor || ' ' || t.status || ' ' || t.outcome), 'C')) @@ tsq \
+              AND (req_exclude IS NULL OR NOT (t.scope_kind = ANY(req_exclude))) \
              ORDER BY rank DESC, t.started_at_ms DESC \
              LIMIT lim\
            ) \
@@ -300,14 +279,14 @@ const PG_V1: &[&str] = &[
            ORDER BY h.rank DESC, h.started_at_ms DESC; \
          ELSE \
            RETURN QUERY \
-           WITH matched AS MATERIALIZED (\
-             SELECT t.scope, t.turn_id, t.seq, t.status, t.outcome, t.actor, t.started_at_ms, \
-               ts_rank(t.search_tsv, tsq, 32)::REAL AS rank \
-             FROM public.nanocode_log_turns t \
-             WHERE NOT t.excluded \
-               AND t.tenant = req_tenant \
-               AND t.search_tsv @@ tsq \
-               AND (req_exclude IS NULL OR NOT (t.scope_kind = ANY(req_exclude))) \
+          WITH matched AS MATERIALIZED (\
+            SELECT t.scope, t.turn_id, t.seq, t.status, t.outcome, t.actor, t.started_at_ms, \
+              ts_rank((setweight(to_tsvector('english', left(t.prompt, 8192)), 'A') || setweight(to_tsvector('english', left(t.response, 8192)), 'B') || setweight(to_tsvector('english', t.actor || ' ' || t.status || ' ' || t.outcome), 'C')), tsq, 32)::REAL AS rank \
+            FROM public.nanocode_log_turns t \
+            WHERE NOT t.excluded \
+              AND t.tenant = req_tenant \
+              AND (setweight(to_tsvector('english', left(t.prompt, 8192)), 'A') || setweight(to_tsvector('english', left(t.response, 8192)), 'B') || setweight(to_tsvector('english', t.actor || ' ' || t.status || ' ' || t.outcome), 'C')) @@ tsq \
+              AND (req_exclude IS NULL OR NOT (t.scope_kind = ANY(req_exclude))) \
              LIMIT cand_lim\
            ), \
            top_hits AS MATERIALIZED (\
@@ -332,10 +311,9 @@ const PG_V1: &[&str] = &[
 
 const SQLITE_V1: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS nanocode_log_scopes (scope TEXT PRIMARY KEY, tenant TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT '', excluded INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID",
-    "CREATE INDEX IF NOT EXISTS nanocode_log_scopes_visible_cover ON nanocode_log_scopes (scope, tenant, kind) WHERE excluded = 0",
     "CREATE INDEX IF NOT EXISTS nanocode_log_scopes_tenant_kind ON nanocode_log_scopes (tenant, kind, scope) WHERE excluded = 0",
     "CREATE TABLE IF NOT EXISTS nanocode_log_sessions (scope TEXT PRIMARY KEY, tenant TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT '', excluded INTEGER NOT NULL DEFAULT 0, parent_scope TEXT, title TEXT NOT NULL DEFAULT '', harness TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', turn_count INTEGER NOT NULL DEFAULT 0, event_count INTEGER NOT NULL DEFAULT 0, first_at_ms INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID",
-    "CREATE INDEX IF NOT EXISTS nanocode_log_sessions_updated ON nanocode_log_sessions (tenant, updated_at_ms DESC, scope, turn_count, event_count) WHERE excluded = 0",
+    "CREATE INDEX IF NOT EXISTS nanocode_log_sessions_updated ON nanocode_log_sessions (tenant, updated_at_ms DESC, scope) WHERE excluded = 0",
     "CREATE INDEX IF NOT EXISTS nanocode_log_sessions_parent ON nanocode_log_sessions (parent_scope) WHERE parent_scope IS NOT NULL",
     "CREATE TABLE IF NOT EXISTS nanocode_log_turns (scope TEXT NOT NULL, turn_id TEXT NOT NULL, tenant TEXT NOT NULL DEFAULT '', scope_kind TEXT NOT NULL DEFAULT '', excluded INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL, status TEXT NOT NULL DEFAULT '', outcome TEXT NOT NULL DEFAULT '', actor TEXT NOT NULL DEFAULT '', prompt TEXT NOT NULL DEFAULT '', response TEXT NOT NULL DEFAULT '', started_at_ms INTEGER NOT NULL DEFAULT 0, ended_at_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (scope, turn_id)) WITHOUT ROWID",
     "CREATE INDEX IF NOT EXISTS nanocode_log_turns_scope_seq ON nanocode_log_turns (scope, seq) WHERE excluded = 0",
@@ -398,9 +376,9 @@ pub fn trigram_migration_sql(role: Option<&str>) -> Result<Vec<String>, LogQuery
         "CREATE EXTENSION IF NOT EXISTS pg_trgm".to_owned(),
         "DO $$ BEGIN \
            IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'btree_gin') THEN \
-             EXECUTE 'CREATE INDEX IF NOT EXISTS nanocode_log_events_text_trgm ON nanocode_log_events USING GIN (tenant, left(text, 8192) gin_trgm_ops) WITH (fastupdate = on, gin_pending_list_limit = 512) WHERE NOT excluded'; \
+             EXECUTE 'CREATE INDEX IF NOT EXISTS nanocode_log_events_text_trgm ON nanocode_log_events USING GIN (tenant, left(text, 8192) gin_trgm_ops) WITH (fastupdate = on, gin_pending_list_limit = 4096) WHERE NOT excluded AND text <> '''''; \
            ELSE \
-             EXECUTE 'CREATE INDEX IF NOT EXISTS nanocode_log_events_text_trgm ON nanocode_log_events USING GIN (left(text, 8192) gin_trgm_ops) WITH (fastupdate = on, gin_pending_list_limit = 512) WHERE NOT excluded'; \
+             EXECUTE 'CREATE INDEX IF NOT EXISTS nanocode_log_events_text_trgm ON nanocode_log_events USING GIN (left(text, 8192) gin_trgm_ops) WITH (fastupdate = on, gin_pending_list_limit = 4096) WHERE NOT excluded AND text <> '''''; \
            END IF; \
          END $$"
             .to_owned(),
@@ -432,6 +410,7 @@ pub fn trigram_migration_sql(role: Option<&str>) -> Result<Vec<String>, LogQuery
                   SELECT e.scope, e.turn_id, e.seq, e.ordinal, e.kind, e.tool, e.at_ms \
                   FROM public.nanocode_log_events e \
                   WHERE NOT e.excluded \
+                    AND e.text <> '' \
                     AND e.scope = scope_filter \
                     AND e.tenant = req_tenant \
                     AND left(e.text, 8192) ILIKE like_pat ESCAPE E'\\\\' \
@@ -453,6 +432,7 @@ pub fn trigram_migration_sql(role: Option<&str>) -> Result<Vec<String>, LogQuery
                   SELECT e.scope, e.turn_id, e.seq, e.ordinal, e.kind, e.tool, e.at_ms \
                   FROM public.nanocode_log_events e \
                   WHERE NOT e.excluded \
+                    AND e.text <> '' \
                     AND e.scope = scope_filter \
                     AND e.tenant = req_tenant \
                     AND (left(e.text, 8192) || '') ILIKE like_pat ESCAPE E'\\\\' \
@@ -478,6 +458,7 @@ pub fn trigram_migration_sql(role: Option<&str>) -> Result<Vec<String>, LogQuery
                  SELECT e.scope, e.turn_id, e.seq, e.ordinal, e.kind, e.tool, e.at_ms \
                  FROM public.nanocode_log_events e \
                  WHERE NOT e.excluded \
+                   AND e.text <> '' \
                    AND e.tenant = req_tenant \
                    AND left(e.text, 8192) ILIKE like_pat ESCAPE E'\\\\' \
                    AND (tool_filter = '' OR e.tool = tool_filter) \

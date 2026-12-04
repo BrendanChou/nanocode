@@ -28,13 +28,14 @@ pub use gate::{
 pub use live::{
     Cursor, Entries, GateMeta, LiveContext, LiveEntry, LiveError, LiveSections, Resume,
 };
-pub use log::{LegacyTables, MigratedSession, Reclaimed, Retention};
+pub use log::{LegacyTables, MigratedSession, Reclaimed};
 pub use memory::{Fault, MemoryGates, Meter, Reads};
 pub use shard::{Flushed, PackStore, ShardGates, ShardPolicy, Spilled};
 pub use sql::SqlGates;
 pub use store::{
     CELLS_PREFIX, ChunkKey, ChunkSink, GateError, GateStore, Head, LegacyMigrator, LiveSink,
-    Opened, RECORD_PREFIX, Resolution, Session, Tip, cells_key, check, record_key, resolve,
+    NotifyingGates, Opened, RECORD_PREFIX, Resolution, Session, Tip, cells_key, check, record_key,
+    resolve,
 };
 pub use wire::{
     Block, CHECK_BYTES, CHUNK_ENVELOPE, ChunkRef, ChunkRow, ClientId, Content, Decoded,
