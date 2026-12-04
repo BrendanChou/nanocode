@@ -760,6 +760,10 @@ impl ModelRun {
     }
 }
 
+pub(crate) const fn spawned_tool_output_tokens(model: Model) -> usize {
+    history_tool_output_tokens(model, tool_output_tokens(model, None))
+}
+
 fn code_only_checkpoint(mut checkpoint: ModelCheckpoint, runtime: &ToolRuntime) -> ModelCheckpoint {
     if !runtime.is_code_only() {
         return checkpoint;

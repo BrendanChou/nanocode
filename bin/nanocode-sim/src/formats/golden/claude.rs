@@ -286,6 +286,7 @@ fn refs_write(version: &str) -> Result<Vec<u8>, String> {
 }
 
 fn refs_read(_version: &str, bytes: &[u8]) -> Result<String, String> {
+    run("golden claude_model_out_refs migrate", migrated(bytes))?;
     let count = run("golden claude_model_out_refs count", referenced(bytes))?;
     let seen = run("golden claude_model_out_refs read", seen(bytes))?;
     Ok(format!("referenced {count}\n{seen}"))
@@ -377,6 +378,8 @@ fn finished_turns(turns: u64) -> Vec<(u64, nanocode_durability_core::StoredFact)
                 metadata: Stored::Inline(raw("{}")),
                 hand: None,
                 first: None,
+                session_id: None,
+                item_id: None,
             }),
         ));
         facts.push((
@@ -387,11 +390,20 @@ fn finished_turns(turns: u64) -> Vec<(u64, nanocode_durability_core::StoredFact)
                     last: seq + 2,
                     outcome: Outcome::Completed,
                     result: raw("null"),
+                    cost_usd: None,
                 },
             }),
         ));
     }
     facts
+}
+
+fn turn_log_only(fact: &nanocode_durability_core::StoredFact) -> Option<&'static str> {
+    match fact {
+        Fact::ModelOut(out) if out.content.is_some() => Some("a model output by reference"),
+        fact if decision_tag(fact).as_deref() == Some("indexed") => Some("an indexed fold decision"),
+        _ => None,
+    }
 }
 
 /// Migrates the fixture's legacy session into a gate log as PgLegacyMigrator does, and sessions
@@ -403,6 +415,12 @@ async fn migrated(bytes: &[u8]) -> Result<(), String> {
         .await
         .map_err(failed)?;
     let count = facts.len();
+    if let Some(kept) = facts.iter().find_map(|(seq, fact)| turn_log_only(fact).map(|kind| (seq, kind))) {
+        return Err(format!(
+            "the legacy claude session migrates fact {} as {}, which only a turn log reads",
+            kept.0, kept.1
+        ));
+    }
     let intents: Vec<String> = facts
         .iter()
         .filter_map(|(_, fact)| match fact {

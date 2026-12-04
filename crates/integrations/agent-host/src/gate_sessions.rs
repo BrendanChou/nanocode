@@ -1,7 +1,7 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
 use nanocode_durability::StoreError;
-use nanocode_gatelog::{AtRisk, Codec, Session, ThinkingRetention};
+use nanocode_gatelog::{AtRisk, Codec, Dictionary, LEVEL_MIN, Level, Session, ThinkingRetention};
 use nanocode_gates::{Extract, GateConfig, GateFacts, GateStateStore, Policy, SharedGates, Window};
 use nanocode_turnlog::{EffectClass, Effects};
 
@@ -13,8 +13,16 @@ const BUSY: Duration = Duration::from_secs(10);
 
 const RESENT_TURNS: u64 = 1;
 
+const LEVEL: Level = match Level::new(LEVEL_MIN) {
+    Some(level) => level,
+    None => panic!("the minimum zstd level is a level"),
+};
+
 pub(crate) const POLICY: Policy = Policy {
-    codec: Codec::Plain,
+    codec: Codec::Zstd {
+        level: LEVEL,
+        dictionary: Dictionary::GATELOG_V1,
+    },
     at_risk: AtRisk { max: None },
     seen: Window::Turns(RESENT_TURNS),
     thinking: ThinkingRetention::Session,

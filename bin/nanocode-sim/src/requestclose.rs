@@ -15,11 +15,11 @@ use nanocode::{
     claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     durability::SessionRecord,
     session_host::{
-        Delivery, Driven, InboxHost, LoggedEvent, Next, PassEnd, Submission, TurnInbox, TurnLog, TurnRecord,
+        Delivery, Driven, InboxHost, LoggedEvent, Next, PassEnd, Submission, TurnInbox, TurnRecord,
         TurnState, inbox_sim,
     },
 };
-use nanocode_agent::GateLog;
+use nanocode_agent::{GateLog, TurnLog};
 use nanocode_gatelog::{Codec, MemoryGates};
 use nanocode_gates::{GateConfig, GateFacts, GateStateStore, Policy, SharedGates, Window};
 use nanocode_subagents::sim::Mutation as SubagentMutation;

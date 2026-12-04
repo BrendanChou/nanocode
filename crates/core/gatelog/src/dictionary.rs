@@ -40,6 +40,7 @@ const DICT_GATELOG_V1: &[u8] = concat!(
 pub struct Level(i32);
 
 impl Level {
+    pub(crate) const MIN: Self = Self(LEVEL_MIN);
     pub(crate) const MAX: Self = Self(LEVEL_MAX);
 
     #[must_use]
@@ -111,6 +112,19 @@ pub(crate) fn compress(
 ) -> Result<Vec<u8>, WireError> {
     nanocode_zstd::compress_with_dictionary(plain, dictionary.bytes(), level.get())
         .map_err(|error| WireError::Codec(error.to_string()))
+}
+
+pub(crate) fn streaming(dictionary: Dictionary, size: u64) -> Result<StreamingDecoder, WireError> {
+    let capacity = usize::try_from(size).map_err(|_| WireError::Truncated)?;
+    let options = DecoderOptions {
+        max_output_size: Some(capacity),
+        single_frame: true,
+        ..DecoderOptions::default()
+    };
+    Ok(match dictionary.bytes.is_empty() {
+        true => StreamingDecoder::new(options),
+        false => StreamingDecoder::with_dictionary(options, Cow::Borrowed(dictionary.bytes)),
+    })
 }
 
 pub fn decompress(

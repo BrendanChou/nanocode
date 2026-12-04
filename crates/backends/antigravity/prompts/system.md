@@ -164,7 +164,4 @@ Active Workspaces:
 {{workspaces}}
 Command Working Directory: {{cwd}}
 Files relating to the user's requests should be written in the locations listed above. Avoid writing project files to tmp, in the .gemini dir, or directly to the Desktop and similar folders unless explicitly asked.
-App Data Directory: {{app_data}}
-Conversation ID: {{conversation_id}}
-Artifact Directory Path: {{artifact_dir}}
 </user_information>

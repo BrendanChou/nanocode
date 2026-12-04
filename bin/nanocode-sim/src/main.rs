@@ -61,7 +61,9 @@ mod lease;
 mod live;
 mod log;
 mod log_query;
+mod pageparity;
 mod loggates;
+mod logwindows;
 mod longthread;
 mod machines;
 mod maxtokens;
@@ -105,9 +107,9 @@ mod streams;
 mod sync;
 mod tasks;
 mod threadcompat;
+mod threadexport;
 mod threadgrowth;
 mod threadholds;
-mod threadimport;
 mod threadjournals;
 mod threadlegacy;
 mod threadopens;
@@ -184,6 +186,7 @@ use crate::{
     lease::{LeaseMutation, LeaseStats},
     live::{LiveMutation, LiveStats},
     log_query::{LogQueryMutation, LogQueryStats},
+    pageparity::{PageParityMutation, PageParityStats},
     longthread::{LongThreadMutation, LongThreadStats},
     mcp_events::{McpEventsSimMutation, McpEventsStats},
     memory::{MemoryMutation, MemoryStats},
@@ -242,6 +245,7 @@ enum Scenario {
     CellCalls,
     Live,
     LogQuery,
+    PageParity,
     LongThread,
     Retention,
     RequestClose,
@@ -326,6 +330,7 @@ struct Args {
     cell_calls: CellCallsMutation,
     live: LiveMutation,
     log_query: LogQueryMutation,
+    page_parity: PageParityMutation,
     long_thread: LongThreadMutation,
     retention: RetentionMutation,
     request_close: RequestCloseMutation,
@@ -580,6 +585,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut cell_calls = CellCallsMutation::None;
     let mut live = LiveMutation::None;
     let mut log_query = LogQueryMutation::None;
+    let mut page_parity = PageParityMutation::None;
     let mut long_thread = LongThreadMutation::None;
     let mut retention = RetentionMutation::None;
     let mut request_close = RequestCloseMutation::None;
@@ -650,6 +656,12 @@ fn parse_args(args: &[String]) -> Option<Args> {
     while let Some(flag) = rest.next() {
         match flag.as_str() {
             "--twice" => twice = true,
+            "--snapshot-write" => {
+                nanocode_gatelog::sim::write_snapshots_at(rest.next()?.parse().ok()?);
+            }
+            "--snapshot-unread" => {
+                nanocode_gatelog::sim::read_snapshots_without(rest.next()?.parse().ok()?);
+            }
             "--seed-lines" => seed_lines = true,
             "--jobs" => jobs = rest.next()?.parse().ok().filter(|&jobs| jobs > 0)?,
             "--trace-dir" => live::trace_to(rest.next()?),
@@ -731,6 +743,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "cell_calls" => Scenario::CellCalls,
                     "live" => Scenario::Live,
                     "log_query" => Scenario::LogQuery,
+                    "page_parity" => Scenario::PageParity,
                     "long_thread" => Scenario::LongThread,
                     "retention" => Scenario::Retention,
                     "request_close" => Scenario::RequestClose,
@@ -851,6 +864,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         }
         (Scenario::Cost, Some(name)) => cost = CostMutation::parse(name)?,
         (Scenario::LogQuery, Some(name)) => log_query = LogQueryMutation::parse(name)?,
+        (Scenario::PageParity, Some(name)) => page_parity = PageParityMutation::parse(name)?,
         (Scenario::Plog, Some(name)) => plog = PlogMutation::parse(name)?,
         (Scenario::Secrets, Some(name)) => secrets = SecretsMutation::parse(name)?,
         (Scenario::Wakes, Some(name)) => wakes = WakesMutation::parse(name)?,
@@ -954,6 +968,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         cell_calls,
         live,
         log_query,
+        page_parity,
         long_thread,
         retention,
         request_close,
@@ -1112,6 +1127,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::LogQuery {
         return log_query::replay(seed, args.log_query);
+    }
+    if args.scenario == Scenario::PageParity {
+        return pageparity::replay(seed, args.page_parity);
     }
     if args.scenario == Scenario::Plog {
         return plog::replay(seed, args.plog);
@@ -1589,6 +1607,7 @@ fn mutations() -> ExitCode {
     add("controlplane", ControlplaneMutation::names());
     add("cost", CostMutation::names());
     add("log_query", log_query::names());
+    add("page_parity", PageParityMutation::names());
     add("plog", plog::names());
     add("secrets", secrets::names());
     add("wakes", wakes::names());
@@ -1696,6 +1715,7 @@ struct Totals {
     controlplane_totals: ControlplaneStats,
     cost_totals: CostStats,
     log_query_totals: LogQueryStats,
+    page_parity_totals: PageParityStats,
     plog_totals: PlogStats,
     secrets_totals: SecretsStats,
     wakes_totals: WakesStats,
@@ -1775,6 +1795,7 @@ impl Totals {
         self.controlplane_totals.add(&other.controlplane_totals);
         self.cost_totals.add(&other.cost_totals);
         self.log_query_totals.add(&other.log_query_totals);
+        self.page_parity_totals.add(&other.page_parity_totals);
         self.plog_totals.add(&other.plog_totals);
         self.secrets_totals.add(&other.secrets_totals);
         self.wakes_totals.add(&other.wakes_totals);
@@ -1994,6 +2015,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.log_query_totals,
+        ),
+        Scenario::PageParity => pageparity::judge(
+            seed,
+            args.page_parity,
+            args.twice,
+            args.options.verbose,
+            &mut totals.page_parity_totals,
         ),
         Scenario::Plog => plog::judge(
             seed,
@@ -2434,6 +2462,10 @@ fn main() -> ExitCode {
     if args == ["--mutations"] {
         return mutations();
     }
+    if !args.iter().any(|arg| arg == "formats" || arg == "--formats-corpus") {
+        nanocode_gatelog::sim::release_snapshot_turns(true);
+        nanocode_gates::sim::verify_turn_index(true);
+    }
     if args.first().map(String::as_str) == Some("--repo-cache-disk") {
         return repocache::disk(&args[1..]);
     }
@@ -2501,6 +2533,7 @@ fn main() -> ExitCode {
             && args.controlplane != ControlplaneMutation::None)
         || (args.scenario == Scenario::Cost && args.cost != CostMutation::None)
         || (args.scenario == Scenario::LogQuery && args.log_query != LogQueryMutation::None)
+        || (args.scenario == Scenario::PageParity && args.page_parity != PageParityMutation::None)
         || (args.scenario == Scenario::Plog && args.plog != PlogMutation::None)
         || (args.scenario == Scenario::Secrets && args.secrets != SecretsMutation::None)
         || (args.scenario == Scenario::Wakes && args.wakes != WakesMutation::None)
@@ -2563,6 +2596,7 @@ fn main() -> ExitCode {
     let mut caught = Caught::new();
     let jobs = if mutation != Mutation::None
         || experiment
+        || (args.scenario == Scenario::WriteSet && args.write_set.single_seed())
         || matches!(
             args.scenario,
             Scenario::Executor
@@ -2579,6 +2613,7 @@ fn main() -> ExitCode {
         // to one seed at a time. Controlplane prints a SCORE line with wall-clock rates from
         // inside each seed, so it keeps one too. Python's collector is process-wide and a
         // collection skips while another holds it, so gc_unwind and interp_drop keep one too.
+        // write_set's native subject counts SQLite's synced writes, a process-wide counter.
         1
     } else {
         args.jobs
@@ -2630,6 +2665,7 @@ fn main() -> ExitCode {
         controlplane_totals,
         cost_totals,
         log_query_totals,
+        page_parity_totals,
         plog_totals,
         secrets_totals,
         wakes_totals,
@@ -2911,6 +2947,16 @@ fn main() -> ExitCode {
             args.twice,
             args.log_query,
             &log_query_totals,
+        );
+    }
+    if args.scenario == Scenario::PageParity {
+        return pageparity::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.page_parity,
+            &page_parity_totals,
         );
     }
     if args.scenario == Scenario::HandRouter {

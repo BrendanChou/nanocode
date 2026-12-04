@@ -110,8 +110,23 @@ impl Scan {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    Whole,
+    Leading,
+    Newest(usize),
+}
+
 pub trait RowSink: MaybeSend {
     fn row(&mut self, cells: &[Option<&str>]) -> bool;
+
+    fn reach(&self) -> Reach {
+        Reach::Whole
+    }
+
+    fn matched(&self) -> usize {
+        0
+    }
 }
 
 pub trait LogSource: MaybeSend + MaybeSync {
@@ -411,13 +426,14 @@ struct Selecting {
     names: Vec<String>,
     indices: Vec<usize>,
     order: Option<(usize, bool)>,
+    newest: bool,
     count_only: bool,
     cap: usize,
     max_bytes: usize,
     matched: usize,
     bytes: usize,
     full: bool,
-    rows: Vec<(Option<String>, Owned)>,
+    rows: Vec<(Option<String>, usize, Owned)>,
 }
 
 impl Selecting {
@@ -452,6 +468,11 @@ impl Selecting {
                 .order_by
                 .as_ref()
                 .and_then(|(col, desc)| Some((position(col)?, *desc))),
+            newest: parsed
+                .order_by
+                .as_ref()
+                .is_some_and(|(col, desc)| *desc && col.eq_ignore_ascii_case("seq"))
+                && position("seq").is_some(),
             count_only: parsed.count_only,
             cap: parsed.limit.map_or(max_rows, |limit| limit.min(max_rows)),
             max_bytes: usize::try_from(bounds.max_bytes).unwrap_or(usize::MAX),
@@ -468,7 +489,12 @@ impl Selecting {
                 let ordering = compare_values(
                     left.0.as_deref().unwrap_or_default(),
                     right.0.as_deref().unwrap_or_default(),
-                );
+                )
+                .then(if crate::sim::mutated(crate::sim::Mutation::TiesUnordered) {
+                    std::cmp::Ordering::Equal
+                } else {
+                    left.1.cmp(&right.1)
+                });
                 if desc { ordering.reverse() } else { ordering }
             });
         }
@@ -487,7 +513,7 @@ impl Selecting {
         let mut truncated = self.full || self.matched > self.rows.len();
         let mut rows = Vec::with_capacity(self.rows.len());
         let mut total = 0usize;
-        for (_, row) in self.rows {
+        for (_, _, row) in self.rows {
             let bytes: usize = row.iter().map(|cell| cell.as_ref().map_or(4, String::len)).sum();
             if !rows.is_empty() && total.saturating_add(bytes) > self.max_bytes {
                 truncated = true;
@@ -505,6 +531,19 @@ impl Selecting {
 }
 
 impl RowSink for Selecting {
+    fn reach(&self) -> Reach {
+        match self.order {
+            _ if self.count_only => Reach::Whole,
+            None => Reach::Leading,
+            Some(_) if self.newest => Reach::Newest(self.cap),
+            Some(_) => Reach::Whole,
+        }
+    }
+
+    fn matched(&self) -> usize {
+        self.matched
+    }
+
     fn row(&mut self, cells: &[Option<&str>]) -> bool {
         for (index, op, value) in &self.predicates {
             let Some(index) = index else {
@@ -538,7 +577,7 @@ impl RowSink for Selecting {
                     return false;
                 }
                 self.bytes = self.bytes.saturating_add(bytes);
-                self.rows.push((None, projected));
+                self.rows.push((None, self.matched, projected));
             }
             Some((index, _)) => {
                 if self.cap == 0 {
@@ -550,7 +589,7 @@ impl RowSink for Selecting {
                     .map(|&index| cells.get(index).copied().flatten().map(str::to_owned))
                     .collect();
                 let key = cells.get(index).copied().flatten().map(str::to_owned);
-                self.rows.push((key, projected));
+                self.rows.push((key, self.matched, projected));
                 if self.rows.len() > self.cap.saturating_mul(2) {
                     self.trim();
                 }

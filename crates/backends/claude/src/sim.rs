@@ -84,6 +84,9 @@ pub enum Mutation {
     SnapshotIndexStale,
     WireStampStale,
     WireTypedKept,
+    WireSeedUnverified,
+    FoldIndexedMidTurn,
+    HistoryMirrorShared,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -182,6 +185,21 @@ pub fn records_reparsed() -> u64 {
 
 pub(crate) fn reparsed() {
     RECORDS_REPARSED.with(|reparsed| reparsed.set(reparsed.get() + 1));
+}
+
+std::thread_local! {
+    static INDEXED_MID_TURN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times a facts-only fold on this thread was indexed while a turn was open, which
+/// drops the messages the turn's next round reads.
+#[must_use]
+pub fn indexed_mid_turn() -> u64 {
+    INDEXED_MID_TURN.with(std::cell::Cell::get)
+}
+
+pub(crate) fn indexed_open_turn() {
+    INDEXED_MID_TURN.with(|indexed| indexed.set(indexed.get() + 1));
 }
 
 std::thread_local! {

@@ -36,6 +36,8 @@ pub(crate) fn decided_by(
             metadata: raw(&())?,
             hand: None,
             first: None,
+            session_id: None,
+            item_id: None,
         }),
         decision => Fact::Decision(Decision::Backend(decision)),
     })
@@ -284,6 +286,11 @@ pub(super) async fn fact_compaction(
         turn,
         response: raw(&serde_json::json!({ "output": output }))?,
         content: None,
+        duration_ns: None,
+        attempt: None,
+        time_to_first_event_ns: None,
+        time_to_first_output_ns: None,
+        replayed: false,
     });
     facts.commit(fact).await.map(drop)
 }
@@ -294,6 +301,10 @@ pub(super) async fn fact_model(
     id: &str,
     output: &[ResponseItem],
     replayed: bool,
+    duration_ns: Option<u64>,
+    attempt: Option<u32>,
+    time_to_first_event_ns: Option<u64>,
+    time_to_first_output_ns: Option<u64>,
 ) -> Result<()> {
     if replayed
         && facts
@@ -309,6 +320,11 @@ pub(super) async fn fact_model(
         turn: turn.to_owned(),
         response: raw(&serde_json::json!({"id": id, "output": output}))?,
         content: None,
+        duration_ns,
+        attempt: attempt.map(|a| format!("{a}")),
+        time_to_first_event_ns,
+        time_to_first_output_ns,
+        replayed,
     });
     facts.commit(fact).await.map(drop)
 }
@@ -390,9 +406,18 @@ pub(super) async fn fact_result(
         metadata: completed.metadata.clone(),
         process_trace: None,
     };
+    let status_str = if completed.success { "completed" } else { "failed" };
+    let structured_raw = match &completed.structured_result {
+        serde_json::Value::Null => None,
+        value => Some(raw(value)?),
+    };
     let fact = Fact::EffectResult(EffectResult {
         call_id: completed.call_id.clone(),
         output: raw(&wire)?,
+        duration_ns: Some(completed.duration_ns),
+        status: Some(status_str.to_owned()),
+        tool: Some(completed.tool.clone()),
+        structured_result: structured_raw,
     });
     facts.commit(fact).await.map(drop)
 }

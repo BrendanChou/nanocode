@@ -227,12 +227,31 @@ pub trait GateStore: MaybeSend + MaybeSync {
         Box::pin(async { Err(unkept()) })
     }
 
+    /// Write a session record, rejecting the write if the session's epoch
+    /// has advanced past .  Backends that fence gate writes (Postgres
+    /// via mws_log_fence, SQLite/DO via sole-writer) override this to verify
+    /// the epoch in the same transaction.  The default falls back to the
+    /// unfenced put_record for stores whose sole-writer discipline already
+    /// prevents cross-process races.
+    fn put_record_fenced<'a>(
+        &'a self,
+        session: &'a Session,
+        _epoch: u64,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.put_record(session, body)
+    }
+
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
         Box::pin(async { Err(unkept()) })
     }
 
     fn keeps_snapshots(&self) -> bool {
         false
+    }
+
+    fn reads_snapshots(&self) -> bool {
+        self.keeps_snapshots()
     }
 
     fn put_snapshot<'a>(
@@ -365,6 +384,28 @@ pub trait GateStore: MaybeSend + MaybeSync {
         })
     }
 
+    fn live_range<'a>(
+        &'a self,
+        session: &'a Session,
+        after: u64,
+        until: u64,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Head, StoreError>> {
+        Box::pin(async move {
+            let mut range = Until {
+                until,
+                sink,
+                head: None,
+                past: false,
+            };
+            let read = self.live_after(session, after, &mut range).await;
+            match (read, range.head) {
+                (Err(_), Some(head)) if range.past => Ok(head),
+                (read, _) => read,
+            }
+        })
+    }
+
     fn chunks<'a>(
         &'a self,
         session: &'a Session,
@@ -382,6 +423,41 @@ pub trait GateStore: MaybeSend + MaybeSync {
         digest: &'a Hash,
         body: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>>;
+}
+
+struct Until<'s> {
+    until: u64,
+    sink: &'s mut dyn LiveSink,
+    head: Option<Head>,
+    past: bool,
+}
+
+const PAST_RANGE: &str = "the live read passed the end of its range";
+
+impl LiveSink for Until<'_> {
+    fn head(&mut self, head: Head) -> Result<(), StoreError> {
+        self.head = Some(head);
+        self.sink.head(head)
+    }
+
+    fn gate(&mut self, seq: u64, record: &[u8]) -> Result<(), StoreError> {
+        if seq > self.until {
+            self.past = true;
+            return Err(StoreError::Backend(PAST_RANGE.to_owned()));
+        }
+        self.sink.gate(seq, record)
+    }
+
+    fn template(&mut self, digest: Hash, body: &[u8]) -> Result<(), StoreError> {
+        self.sink.template(digest, body)
+    }
+
+    fn chunk(&mut self, key: ChunkKey, body: &[u8]) -> Result<(), StoreError> {
+        if key.seq > self.until {
+            return Ok(());
+        }
+        self.sink.chunk(key, body)
+    }
 }
 
 pub trait LegacyMigrator: MaybeSend + MaybeSync {

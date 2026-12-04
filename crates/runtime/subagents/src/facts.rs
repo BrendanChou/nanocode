@@ -290,6 +290,7 @@ fn recording(
                 last,
                 outcome: Outcome::Completed,
                 result: closed,
+                cost_usd: None,
             },
         }))
     }))
@@ -315,6 +316,8 @@ pub fn started(
         metadata: raw(of)?,
         hand: None,
         first: None,
+        session_id: None,
+        item_id: None,
     })
 }
 
@@ -341,6 +344,8 @@ pub fn delivered(
         })?,
         hand: None,
         first: None,
+        session_id: None,
+        item_id: None,
     })
 }
 
@@ -352,6 +357,8 @@ pub fn prompted(turn: &str, prompt: Box<RawValue>) -> Result<Input<Box<RawValue>
         metadata: raw(&())?,
         hand: None,
         first: None,
+        session_id: None,
+        item_id: None,
     })
 }
 
@@ -362,6 +369,7 @@ pub fn finished(turn: &str, last: u64, outcome: Outcome) -> Result<StoredFact, S
             last,
             outcome,
             result: raw(&())?,
+            cost_usd: None,
         },
     }))
 }
@@ -375,6 +383,8 @@ pub fn stored(input: Input<Box<RawValue>>) -> StoredFact {
         metadata: Value::Inline(input.metadata),
         hand: input.hand,
         first: input.first,
+        session_id: None,
+        item_id: None,
     })
 }
 

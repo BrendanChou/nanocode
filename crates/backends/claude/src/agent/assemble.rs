@@ -590,10 +590,19 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         steer_preempts_model: builder.steer_preempts_model,
         wire_cache: {
             let cache = crate::WireCache::default();
+            if let Some(seed) = builder.folded_wire_seed.clone() {
+                cache.plant_seed(
+                    seed,
+                    !crate::sim::mutated(crate::sim::Mutation::WireSeedUnverified),
+                );
+            }
             match (&builder.policy, &memory_budget) {
-                (Some(policy), Some(budget)) => cache.plan_bodies(Some(Arc::new(
-                    super::durable::StoredRecords::new(Arc::clone(policy), budget.clone()),
-                ))),
+                (Some(policy), Some(budget)) if policy.pages_messages() => cache.plan_bodies(Some(
+                    Arc::new(super::durable::StoredRecords::new(
+                        Arc::clone(policy),
+                        budget.clone(),
+                    )),
+                )),
                 _ if builder.plan_request_bodies => cache.plan_bodies(None),
                 _ => {}
             }

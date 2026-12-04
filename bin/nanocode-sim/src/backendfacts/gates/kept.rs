@@ -268,15 +268,20 @@ fn paid(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
         (&gates, &plain),
         &format!("{shape}, closed"),
     )?;
-    let torn = torn(&body, draws, &shape)?;
-    let torn = replaced(seed, clock, &gates, torn)?;
-    same(
-        seed,
-        clock,
-        &first,
-        (&torn, &plain),
-        &format!("{shape}, torn snapshot"),
-    )?;
+    if body
+        .first()
+        .is_some_and(|&version| nanocode_gatelog::formats::snapshot_reads(version))
+    {
+        let torn = torn(&body, draws, &shape)?;
+        let torn = replaced(seed, clock, &gates, torn)?;
+        same(
+            seed,
+            clock,
+            &first,
+            (&torn, &plain),
+            &format!("{shape}, torn snapshot"),
+        )?;
+    }
     let cut = replaced(seed, clock, &gates, body[..body.len() / 2].to_vec())?;
     same(
         seed,

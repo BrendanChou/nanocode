@@ -30,7 +30,7 @@ mod event;
 mod factory;
 mod facts;
 mod history;
-pub(crate) use history::{json_words, packed_index};
+pub(crate) use history::{json_words, packed_index, unpacked_paged};
 mod images;
 mod keep;
 mod owner;
@@ -974,6 +974,7 @@ pub struct ClaudeBuilder {
     policy: Option<Arc<dyn ClaudeExecutionPolicy>>,
     restored: Option<Box<Snapshot>>,
     folded_route: Option<(String, Option<crate::Effort>)>,
+    folded_wire_seed: Option<Arc<[u8]>>,
     lineage: Option<Lineage>,
     conversation_id: Option<String>,
     system_context: Option<(String, Option<String>)>,
@@ -1088,6 +1089,7 @@ impl ClaudeBuilder {
             policy: None,
             restored: None,
             folded_route: None,
+            folded_wire_seed: None,
             lineage: None,
             conversation_id: None,
             system_context: None,
@@ -2862,24 +2864,27 @@ fn background_texts(session_id: &str, messages: &[HistoryMessage]) -> Vec<String
     let plain = local
         .chars()
         .all(|character| character.is_ascii_alphanumeric() || character == '-' || character == '_');
+    let bash = local.contains(crate::durability::ColdBlock::BASH);
     let mut last_chunk: Option<(usize, bool)> = None;
     let mut texts = Vec::new();
     for message in messages {
         if plain {
-            if let Some((ptr, slice)) = message.shared_chunk_ptr() {
-                let chunk_hit = match last_chunk {
-                    Some((prev, hit)) if prev == ptr => hit,
-                    _ => {
-                        let hit = finder.find(slice.owner().as_bytes()).is_some();
-                        last_chunk = Some((ptr, hit));
-                        hit
+            match message.plain_chunk(&finder, bash) {
+                Ok((ptr, slice)) => {
+                    let chunk_hit = match last_chunk {
+                        Some((prev, hit)) if prev == ptr => hit,
+                        _ => {
+                            let hit = finder.find(slice.owner().as_bytes()).is_some();
+                            last_chunk = Some((ptr, hit));
+                            hit
+                        }
+                    };
+                    if !chunk_hit || finder.find(slice.as_bytes()).is_none() {
+                        continue;
                     }
-                };
-                if !chunk_hit || finder.find(slice.as_bytes()).is_none() {
-                    continue;
                 }
-            } else if !message.contains_plain(&finder) {
-                continue;
+                Err(false) => continue,
+                Err(true) => {}
             }
         }
         for block in &message.view().content {
@@ -4039,7 +4044,7 @@ struct State {
     memory_budget: Option<nanocode_sync::Budget>,
 
     round_boundary: Atom<Arc<Snapshot>>,
-    boundary_spare: Slot<Arc<Snapshot>>,
+    boundary_spare: Slot<Vec<Arc<Snapshot>>>,
 
     side_view: Atom<Option<Arc<history::History>>>,
     side_spares: Slot<Vec<Arc<history::History>>>,
@@ -4865,7 +4870,11 @@ impl State {
     fn publish_boundary(&self, snapshot: Snapshot) -> Arc<Snapshot> {
         let snapshot = Arc::new(snapshot);
         if let Ok(previous) = Arc::try_unwrap(self.round_boundary.set(Arc::clone(&snapshot))) {
-            drop(self.boundary_spare.put(previous));
+            let mut spares = self.boundary_spare.take().unwrap_or_default();
+            if spares.len() < 2 {
+                spares.push(previous);
+            }
+            self.boundary_spare.put(spares);
         }
         self.boundary_stale.store(false, Ordering::SeqCst);
         snapshot
@@ -5060,6 +5069,10 @@ struct ResponseOutcome {
     upgrade: Option<durable::CodeOnlyUpgrade>,
 
     replayed: bool,
+    duration_ns: Option<u64>,
+    attempt: Option<u32>,
+    time_to_first_event_ns: Option<u64>,
+    time_to_first_output_ns: Option<u64>,
 }
 struct ResponseContext<'a> {
     origin: Option<Arc<str>>,
@@ -5689,9 +5702,12 @@ impl State {
         conversation: &mut Conversation,
         messages: Option<&history::History>,
     ) -> Result<Snapshot> {
-        let mut recycled = self
-            .boundary_spare
-            .take()
+        let mut spares = self.boundary_spare.take().unwrap_or_default();
+        let spare = spares.pop();
+        if !spares.is_empty() {
+            self.boundary_spare.put(spares);
+        }
+        let mut recycled = spare
             .and_then(|spare| Arc::try_unwrap(spare).ok())
             .map(|spare| spare.conversation.messages)
             .unwrap_or_default();
@@ -6530,7 +6546,25 @@ impl State {
         let (reasoning_mode, effort) = self.emit_run_started(&request);
         let notices_before = conversation.recovery_notices.len();
 
-        self.publish_round_boundary(conversation).await;
+        let boundary_current = !self.boundary_stale.load(Ordering::SeqCst)
+            && self.round_boundary.read(|boundary| {
+                boundary.conversation.messages.mirrors()
+                    == Some((conversation.messages.wire_stamp(), conversation.messages.len()))
+                    && boundary.conversation.messages.len() == conversation.messages.len()
+                    && boundary.conversation.deferred.is_none()
+                    && conversation.deferred.is_none()
+                    && boundary.conversation.recovery_notices.len()
+                        == conversation.recovery_notices.len()
+                    && boundary.model.as_deref() == Some(self.model().as_str())
+                    && boundary.effort == self.effort()
+                    && boundary.thinking_disabled == self.thinking_mode.get().disabled()
+                    && boundary.fast_mode == self.fast_mode.load(Ordering::SeqCst)
+                    && boundary.developer_notices.len() == self.developer_notices.get().len()
+                    && boundary.discovered.len() == self.discovered.get().len()
+            });
+        if !boundary_current {
+            self.publish_round_boundary(conversation).await;
+        }
         let mut spent = Usage::default();
         let execution: AgentFuture<'_, Result<TurnResult>> =
             Box::pin(self.run_locked(conversation, &request, speed, cancel, &mut spent));
@@ -7903,6 +7937,11 @@ impl State {
     async fn release_local(&self) -> Result<()> {
         for shutdown in &self.adapter_shutdown {
             shutdown().await;
+        }
+        let unverified = crate::sim::mutated(crate::sim::Mutation::WireSeedUnverified);
+        if let (Some(facts), Some(seed)) = (self.facts(), self.wire_cache.harvest_seed(unverified))
+        {
+            facts.seed_wire(seed);
         }
         if let Some(policy) = &self.policy {
             policy.shutdown().await?;

@@ -182,6 +182,13 @@ impl Matcher {
         }
     }
 
+    pub(crate) fn rebase(&mut self, shift: usize) {
+        let shift = u32::try_from(shift).expect("a rebase moves positions the hash tables hold");
+        for slot in self.long.iter_mut().chain(self.short.iter_mut()) {
+            *slot = slot.saturating_sub(shift);
+        }
+    }
+
     pub(crate) fn block(&mut self, data: &[u8], start: usize, end: usize, emitter: &mut Emitter) {
         assert!(end <= data.len() && start <= end);
         assert!(

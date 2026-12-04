@@ -9,7 +9,9 @@ use nanocode_agent_core::{
     events::{AgentEventKind, AgentEventPublisher},
     input::{Prompt, PromptMessageRole},
 };
-use nanocode_backend_antigravity_client::{ClientError, Content, FunctionCall, Part, Reply};
+use nanocode_backend_antigravity_client::{
+    ClientError, Content, FunctionCall, Part, Reply, StreamEvent,
+};
 use nanocode_backend_antigravity_tools::{
     REMINDER, local_timestamp, system_message, truncate, with_header,
 };
@@ -31,6 +33,108 @@ pub(crate) const INTERRUPTED: &str =
 pub(crate) enum Output {
     Published,
     Withheld,
+}
+
+struct ModelStream<'a> {
+    call: u64,
+    output: Output,
+    events: &'a AgentEventPublisher,
+    started: nanocode_platform::Instant,
+    attempt_started_ns: Option<u64>,
+    send_ns: Option<u64>,
+    response_headers_ns: Option<u64>,
+    first_event: Option<u64>,
+    first_output: Option<u64>,
+}
+
+fn elapsed_ns(started: nanocode_platform::Instant) -> u64 {
+    u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX)
+}
+
+impl ModelStream<'_> {
+    fn observe(&mut self, event: StreamEvent<'_>) {
+        match event {
+            StreamEvent::AttemptStarted { .. } => {
+                self.attempt_started_ns = Some(elapsed_ns(self.started));
+                self.send_ns = None;
+                self.response_headers_ns = None;
+                self.first_event = None;
+                self.first_output = None;
+            }
+            StreamEvent::ResponseHeaders { send_ns, .. } => {
+                self.send_ns = Some(send_ns);
+                self.response_headers_ns = Some(elapsed_ns(self.started));
+            }
+            StreamEvent::Part(part) => self.part(part),
+            StreamEvent::Retrying {
+                attempt,
+                next_attempt,
+                max_attempts,
+                delay,
+                error,
+                error_class,
+            } => {
+                self.first_event = None;
+                self.first_output = None;
+                if !crate::sim::mutated(crate::sim::Mutation::RetryEventMissing) {
+                    emit(
+                        self.events,
+                        AgentEventKind::ModelAttemptRetrying,
+                        json!({
+                            "model_call_index": self.call,
+                            "error_class": error_class,
+                            "attempt": attempt,
+                            "next_attempt": next_attempt,
+                            "max_attempts": max_attempts,
+                            "delay_ns": u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX),
+                            "error": error.to_string(),
+                        }),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn part(&mut self, part: &Part) {
+        self.first_event
+            .get_or_insert_with(|| elapsed_ns(self.started));
+        let Some(text) = part.text.as_deref().filter(|text| !text.is_empty()) else {
+            return;
+        };
+        self.first_output
+            .get_or_insert_with(|| elapsed_ns(self.started));
+        if self.output == Output::Withheld {
+            return;
+        }
+        let call = self.call;
+        if part.is_thought() {
+            emit(
+                self.events,
+                AgentEventKind::ReasoningSummaryDelta,
+                json!({"model_call_index": call, "text": text}),
+            );
+        } else {
+            emit(
+                self.events,
+                AgentEventKind::AssistantDelta,
+                json!({"model_call_index": call, "item_id": format!("call-{call}"), "text": text}),
+            );
+        }
+    }
+
+    fn timing(&self, duration_ns: u64, first_event_ns: u64) -> Value {
+        json!({
+            "replayed": false,
+            "attempt_started_ns": self.attempt_started_ns,
+            "send_ns": self.send_ns,
+            "response_headers_ns": self.response_headers_ns,
+            "first_event_ns": first_event_ns,
+            "first_output_ns": self.first_output,
+            "response_completed_ns": duration_ns,
+            "total_ns": duration_ns,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -172,8 +276,14 @@ enum Replayed {
     Preempted,
 }
 
+pub(crate) struct ModelTiming {
+    pub duration_ns: u64,
+    pub time_to_first_event_ns: Option<u64>,
+    pub time_to_first_output_ns: Option<u64>,
+}
+
 pub(crate) enum RequestOutcome {
-    Reply(Reply),
+    Reply(Reply, ModelTiming),
     Preempted,
 }
 
@@ -274,8 +384,12 @@ impl Inner {
             }
             None => None,
         };
+        let contents = match profile.gemini {
+            true => crate::clearing::clear_contents(&state.contents, config.tool_result_clearing),
+            false => Arc::clone(&state.contents),
+        };
         let request = Request {
-            contents: &state.contents,
+            contents: &contents,
             extra,
             prefix: &config.prefix,
             cached: cached.as_deref(),
@@ -301,36 +415,18 @@ impl Inner {
             }),
         );
         let started = nanocode_platform::now();
-        let nanos = |since: nanocode_platform::Instant| {
-            u64::try_from(nanocode_platform::elapsed(since).as_nanos()).unwrap_or(u64::MAX)
+        let mut stream = ModelStream {
+            call,
+            output,
+            events,
+            started,
+            attempt_started_ns: None,
+            send_ns: None,
+            response_headers_ns: None,
+            first_event: None,
+            first_output: None,
         };
-        let mut first_event = None;
-        let mut first_output = None;
-        let mut on_part = |part: &Part| {
-            first_event.get_or_insert_with(|| nanos(started));
-            match (part.text.as_deref(), part.is_thought()) {
-                (Some(text), _) if !text.is_empty() && output == Output::Withheld => {
-                    first_output.get_or_insert_with(|| nanos(started));
-                }
-                (Some(text), true) if !text.is_empty() => {
-                    first_output.get_or_insert_with(|| nanos(started));
-                    emit(
-                        events,
-                        AgentEventKind::ReasoningSummaryDelta,
-                        json!({"model_call_index": call, "text": text}),
-                    );
-                }
-                (Some(text), false) if !text.is_empty() => {
-                    first_output.get_or_insert_with(|| nanos(started));
-                    emit(
-                        events,
-                        AgentEventKind::AssistantDelta,
-                        json!({"model_call_index": call, "item_id": format!("call-{call}"), "text": text}),
-                    );
-                }
-                _ => {}
-            }
-        };
+        let mut on_event = |event: StreamEvent<'_>| stream.observe(event);
         let reply = nanocode_sync::select! {
             () = steered(preempt) => {
                 emit(
@@ -340,15 +436,21 @@ impl Inner {
                         "call_index": call,
                         "model_call_index": call,
                         "model": profile.model,
-                        "duration_ns": nanos(started),
+                        "duration_ns": elapsed_ns(started),
                         "error": "a steer preempted this model call",
                     }),
                 );
                 return Ok(RequestOutcome::Preempted);
             }
-            reply = config.client.stream_contents(&profile.model, body, &facts, &mut on_part) => reply,
+            reply = config.client.stream_contents_events(
+                &profile.model,
+                body,
+                &facts,
+                &mut on_event,
+            ) => reply,
         };
-        let reply = match reply {
+        drop(on_event);
+        let (reply, attempt) = match reply {
             Ok(reply) => reply,
             Err(error) => {
                 emit(
@@ -358,7 +460,7 @@ impl Inner {
                         "call_index": call,
                         "model_call_index": call,
                         "model": profile.model,
-                        "duration_ns": nanos(started),
+                        "duration_ns": elapsed_ns(started),
                         "error": error.to_string(),
                     }),
                 );
@@ -367,38 +469,57 @@ impl Inner {
         };
         let usage = reply.usage;
         let output_tokens = usage.candidates_token_count + usage.thoughts_token_count;
-        emit(
-            events,
-            AgentEventKind::ModelCallCompleted,
-            json!({
-                "call_index": call,
-                "model_call_index": call,
-                "model": profile.model,
-                "attempt": 1,
-                "connection_generation": 0,
-                "status": reply
-                    .finish_reason
-                    .as_deref()
-                    .unwrap_or("STOP")
-                    .to_ascii_lowercase(),
-                "duration_ns": nanos(started),
-                "time_to_first_event_ns": first_event.unwrap_or_else(|| nanos(started)),
-                "time_to_first_output_ns": first_output,
-                "tool_calls": reply.parts.iter().filter(|part| part.function_call.is_some()).count(),
-                "usage": {
-                    "input_tokens": usage.prompt_token_count,
-                    "input_tokens_details": {
-                        "cached_tokens": usage.cached_content_token_count,
-                        "cache_write_tokens": 0,
-                    },
-                    "output_tokens": output_tokens,
-                    "output_tokens_details": {"reasoning_tokens": usage.thoughts_token_count},
-                    "total_tokens": usage.total_token_count.max(usage.prompt_token_count + output_tokens),
+        let duration_ns = elapsed_ns(started);
+        let first_event_ns = stream.first_event.unwrap_or(duration_ns);
+        let reported_attempt = if crate::sim::mutated(crate::sim::Mutation::RetryAttemptLost) {
+            1
+        } else {
+            attempt
+        };
+        let mut completed = json!({
+            "call_index": call,
+            "model_call_index": call,
+            "model": profile.model,
+            "attempt": reported_attempt,
+            "connection_generation": 0,
+            "status": reply
+                .finish_reason
+                .as_deref()
+                .unwrap_or("STOP")
+                .to_ascii_lowercase(),
+            "duration_ns": duration_ns,
+            "time_to_first_event_ns": first_event_ns,
+            "time_to_first_output_ns": stream.first_output,
+            "tool_calls": reply.parts.iter().filter(|part| part.function_call.is_some()).count(),
+            "usage": {
+                "input_tokens": usage.prompt_token_count,
+                "input_tokens_details": {
+                    "cached_tokens": usage.cached_content_token_count,
+                    "cache_write_tokens": 0,
                 },
-            }),
-        );
+                "output_tokens": output_tokens,
+                "output_tokens_details": {"reasoning_tokens": usage.thoughts_token_count},
+                "total_tokens": usage.total_token_count.max(usage.prompt_token_count + output_tokens),
+            },
+        });
+        if !crate::sim::mutated(crate::sim::Mutation::TimingDropped)
+            && let Some(object) = completed.as_object_mut()
+        {
+            object.insert(
+                "timing".to_owned(),
+                stream.timing(duration_ns, first_event_ns),
+            );
+        }
+        emit(events, AgentEventKind::ModelCallCompleted, completed);
         self.log_usage(call, &profile.model, usage);
-        Ok(RequestOutcome::Reply(reply))
+        Ok(RequestOutcome::Reply(
+            reply,
+            ModelTiming {
+                duration_ns,
+                time_to_first_event_ns: stream.first_event,
+                time_to_first_output_ns: stream.first_output,
+            },
+        ))
     }
 
     fn log_usage(&self, call: u64, model: &str, usage: nanocode_backend_antigravity_client::Usage) {
@@ -506,7 +627,7 @@ impl Inner {
             )
             .await;
         let reply = match reply {
-            Ok(RequestOutcome::Reply(reply)) => reply,
+            Ok(RequestOutcome::Reply(reply, _timing)) => reply,
             Ok(RequestOutcome::Preempted) => return Err(NanocodeError::TurnCancelled),
             Err(error) => {
                 emit(
@@ -766,12 +887,11 @@ impl Inner {
                     self.fact_compacted(&turn.id, state, true).await?;
                     self.persist(state).await?;
                 }
-                let binds = self.inject_steers(state, turn);
-                let outcome = self.reply(state, turn, &binds, advance).await?;
+                let outcome = self.reply(state, turn, advance).await?;
                 if crate::sim::mutated(crate::sim::Mutation::SteerBoundaryPerProcess) {
                     turn.calls.store(state.progress.calls, Ordering::SeqCst);
                 }
-                assert_eq!(turn.calls.load(Ordering::SeqCst), state.progress.calls);
+                assert!(turn.calls.load(Ordering::SeqCst) >= state.progress.calls);
                 if matches!(outcome, ReplyOutcome::Called | ReplyOutcome::Preempted)
                     || !turn.steers.get().is_empty()
                 {
@@ -886,18 +1006,31 @@ impl Inner {
         &self,
         state: &mut State,
         turn: &Turn,
-        binds: &[crate::driver::Steer],
         advance: bool,
     ) -> Result<ReplyOutcome> {
         let events = &turn.events;
         let index = state.progress.calls + 1;
-        assert!(turn.calls.load(Ordering::SeqCst) <= index);
-        if !crate::sim::mutated(crate::sim::Mutation::SteerBoundaryPerProcess) {
-            turn.calls.fetch_max(index, Ordering::SeqCst);
-        }
         let step = format!("model-{index}");
-        let replayed = self.begin_model(state, &step, index, advance).await?;
-        self.bind_steers(turn, binds, index).await?;
+        let started = turn.calls.load(Ordering::SeqCst);
+        let (replayed, binds) = if started >= index {
+            let replayed = self.begin_model(state, &step, index, advance).await?;
+            let only_bound = !matches!(replayed, Replayed::None);
+            let binds = self.inject_steers(state, turn, index, only_bound);
+            if !binds.is_empty() && !only_bound && !self.facts_only() {
+                self.persist(state).await?;
+            }
+            (replayed, binds)
+        } else {
+            let binds = self.inject_steers(state, turn, index, false);
+            if !crate::sim::mutated(crate::sim::Mutation::SteerBoundaryPerProcess) {
+                turn.calls.fetch_max(index, Ordering::SeqCst);
+            }
+            let replayed = self
+                .begin_model(state, &step, index, advance || !binds.is_empty())
+                .await?;
+            (replayed, binds)
+        };
+        self.bind_steers(turn, &binds, index).await?;
         let call_index = state.calls;
         let recorded =
             !matches!(replayed, Replayed::None) && self.recorded(&turn.id, index).await?;
@@ -906,13 +1039,13 @@ impl Inner {
             self.sync_facts(&turn.id, &state.contents).await?;
             self.pin_facts().await?;
         }
-        let reply = match replayed {
+        let (reply, model_timing) = match replayed {
             Replayed::Preempted => {
                 state.calls += 1;
                 state.progress.calls = index;
                 return Ok(ReplyOutcome::Preempted);
             }
-            Replayed::Reply(reply) => reply,
+            Replayed::Reply(reply) => (reply, None),
             Replayed::None => {
                 let max_output_tokens = self.profile.get().max_output_tokens;
                 let mut preempt = (self.config.steer_preempts_model
@@ -936,7 +1069,7 @@ impl Inner {
                     )
                     .await?
                 {
-                    RequestOutcome::Reply(reply) => reply,
+                    RequestOutcome::Reply(reply, timing) => (reply, Some(timing)),
                     RequestOutcome::Preempted => {
                         state.calls += 1;
                         state.progress.calls = index;
@@ -984,7 +1117,7 @@ impl Inner {
                 usage: state.progress.usage,
                 instruction_revision: state.progress.instruction_revision,
             };
-            self.fact_model(&turn.id, index, &parts, &ids, (counters, output_tokens))
+            self.fact_model(&turn.id, index, &parts, &ids, (counters, output_tokens), model_timing.as_ref().map(|t| t.duration_ns), model_timing.as_ref().and_then(|t| t.time_to_first_event_ns), model_timing.as_ref().and_then(|t| t.time_to_first_output_ns))
                 .await?;
         }
         let output = json!({"parts": parts, "usage": reply.usage});
@@ -1064,7 +1197,7 @@ impl Inner {
                     }
                 }
             };
-            self.fact_result(&call_id, (key, &body), wrapped.as_ref())
+            self.fact_result(&call_id, (key, &body), wrapped.as_ref(), Some(&call.name), None)
                 .await?;
             emit(
                 events,
@@ -1149,7 +1282,7 @@ impl Inner {
                 None,
             ))
             .await?;
-        let RequestOutcome::Reply(reply) = reply else {
+        let RequestOutcome::Reply(reply, _timing) = reply else {
             return Err(NanocodeError::TurnCancelled);
         };
         let text = visible(&reply.parts);

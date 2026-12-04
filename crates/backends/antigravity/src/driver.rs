@@ -47,6 +47,7 @@ pub struct Config {
     pub facts: Option<crate::facts::AntigravityFacts>,
     pub host_reinvokes_root: bool,
     pub steer_preempts_model: bool,
+    pub tool_result_clearing: Option<(u32, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -100,6 +101,7 @@ pub(crate) type Job = Box<dyn FnOnce() -> BackendFuture<()> + Send>;
 pub(crate) struct Steer {
     pub(crate) index: Option<u32>,
     pub(crate) after: Option<u32>,
+    pub(crate) bound: Option<u32>,
     pub(crate) id: Option<String>,
     pub(crate) prompt: Prompt,
 }
@@ -132,6 +134,7 @@ pub(crate) struct Inner {
     pub(crate) thinking: Atom<Thinking>,
     pub(crate) turns: Atom<BTreeMap<u64, Arc<Turn>>>,
     pub(crate) jobs: nanocode_sync::mpsc::UnboundedSender<Job>,
+    pub(crate) steer_jobs: nanocode_sync::mpsc::UnboundedSender<Job>,
     pub(crate) life: AtomicU8,
     pub(crate) noticed: AtomicBool,
     pub(crate) notices: Atom<Vec<String>>,
@@ -442,6 +445,12 @@ impl Driver {
                 job().await;
             }
         });
+        let (steer_jobs, mut steer_queue) = nanocode_sync::mpsc::unbounded_channel::<Job>();
+        nanocode_platform::spawn(async move {
+            while let Some(job) = steer_queue.recv().await {
+                job().await;
+            }
+        });
         let profile = config.profile.clone();
         let thinking = config.thinking;
         let fresh = State {
@@ -457,6 +466,7 @@ impl Driver {
                 thinking: Atom::new(thinking),
                 turns: Atom::default(),
                 jobs,
+                steer_jobs,
                 life: AtomicU8::new(OPEN),
                 noticed: AtomicBool::new(false),
                 notices: Atom::default(),
@@ -622,6 +632,16 @@ impl LifecycleBackend for Driver {
         Box::pin(async move {
             match &inner.config.durable {
                 Some(owner) => owner.unfinished_operation(id).await.map_err(agent_error),
+                None => Ok(false),
+            }
+        })
+    }
+
+    fn finished_request(&self, id: String) -> BackendFuture<Result<bool>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            match &inner.config.durable {
+                Some(owner) => owner.finished_operation(id).await.map_err(agent_error),
                 None => Ok(false),
             }
         })

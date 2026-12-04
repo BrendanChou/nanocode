@@ -453,22 +453,14 @@ async fn turns(
         bound
             .0
             .update(|bound| bound.insert(SESSIONS[session].0.to_owned(), Arc::clone(&facts)));
-        let opened = if *wires[session].calls.get() == 0 {
-            runtime
-                .spawn()
-                .session_id(SESSIONS[session].0)
-                .backend::<nanocode::Claude>()
-                .model(nanocode::ClaudeModel::Haiku55)
-                .build()
-                .await
-                .map_err(|error| format!("spawn: {error}"))
-        } else {
-            runtime
-                .open_session(SESSIONS[session].0)
-                .await
-                .map_err(|error| format!("reopen: {error}"))
-        };
-        let (agent, events) = opened?;
+        let (agent, events) = runtime
+            .spawn()
+            .session_id(SESSIONS[session].0)
+            .backend::<nanocode::Claude>()
+            .model(nanocode::ClaudeModel::Haiku55)
+            .build()
+            .await
+            .map_err(|error| format!("spawn: {error}"))?;
         drop(events);
         let done = *wires[session].calls.get() / 2;
         for turn in done..done + count {
@@ -679,6 +671,21 @@ async fn judged(
     if latest.len() != 1 {
         return Err(format!("ORDER BY with LIMIT 1 answered {latest:?}"));
     }
+    let newest = query(
+        index,
+        &all,
+        &format!(
+            "SELECT turn_id FROM nanocode_log_turns WHERE scope = '{}' ORDER BY started_at_ms DESC LIMIT 1",
+            SESSIONS[0].0
+        ),
+    )
+    .await?;
+    let last = format!("lq-0-{}", expected.turns[0] - 1);
+    if newest != vec![vec![last.clone()]] {
+        return Err(format!(
+            "the newest turn by started_at_ms answered {newest:?}, not {last}"
+        ));
+    }
     *digest = fnv(*digest, &(calls.len() as u64).to_le_bytes());
     Ok(())
 }
@@ -705,6 +712,22 @@ pub fn check(seed: u64) -> Result<u64, String> {
     };
     let label = format!("log_query over {} gates ({effect:?})", backend.name());
     let failed = |error: String| format!("{label}: {error}");
+    if nanocode_log_query::sim::mutated(nanocode_log_query::sim::Mutation::ExistingRefused) {
+        nanocode_durability::sim::mutate(nanocode_durability::sim::Mutation::ExistingRefused);
+    }
+    let checked = checked(seed, backend, effect, &label, &failed, &mut rng);
+    nanocode_durability::sim::mutate(nanocode_durability::sim::Mutation::None);
+    checked
+}
+
+fn checked(
+    seed: u64,
+    backend: Backend,
+    effect: EffectClass,
+    label: &str,
+    failed: &dyn Fn(String) -> String,
+    rng: &mut Rng,
+) -> Result<u64, String> {
     let store = block_on(open(backend)).map_err(failed)?;
     let wires: Vec<Arc<Wire>> = (0..SESSIONS.len())
         .map(|session| {
@@ -765,6 +788,10 @@ pub fn check(seed: u64) -> Result<u64, String> {
         let native = block_on(check_native_sqlite_worker(seed)).map_err(failed)?;
         digest = fnv(digest, &native.to_le_bytes());
     }
+    let windows = block_on(open(backend)).map_err(failed)?;
+    let windowed = block_on(crate::logwindows::check(seed, windows))
+        .map_err(|error| failed(format!("windows: {error}")))?;
+    digest = fnv(digest, &windowed.to_le_bytes());
     let cold_calls = block_on(query(
         &cold,
         &SessionSetup::default(),

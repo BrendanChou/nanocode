@@ -6,7 +6,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use nanocode_durability_core::{Digest, FoldError, StoreError, StoredFact, referenced};
+use nanocode_durability_core::{
+    ContentRef, Decision, Digest, EncodedPayload, Fact, FoldError, ModelOut, StoreError, StoredFact,
+    Text, Value, referenced,
+};
+use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
+use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::value::RawValue;
 
 use crate::codec::{self, History, LINKED, PART, SECTION, SNAPSHOT};
@@ -41,15 +46,15 @@ impl ReadOnlyLog {
         if let Some(&(row, _)) = stored.first() { self.fold.start_segment(row); }
         let headed = headed_at(&stored);
         let (head, tail) = stored.split_at(headed);
-        self.fold_rows(head.to_vec())?;
+        let mut history = History::default();
+        self.fold_rows(head.to_vec(), &mut history)?;
         self.warm_blob_pages().await?;
-        self.fold_rows(tail.to_vec())?;
+        self.fold_rows(tail.to_vec(), &mut history)?;
         Ok(())
     }
 
-    fn fold_rows(&mut self, stored: Vec<(u64, String)>) -> Result<(), StoreError> {
-        let mut history = History::default();
-        reader::each_row(stored, &mut history, |row| {
+    fn fold_rows(&mut self, stored: Vec<(u64, String)>, history: &mut History) -> Result<(), StoreError> {
+        reader::each_row(stored, history, |row| {
             if row.snapshot {
                 self.fold = Fold::default();
                 self.fold.start_segment(row.seq);
@@ -77,6 +82,7 @@ impl ReadOnlyLog {
     }
 
     pub async fn load_all(&mut self) -> Result<u64, StoreError> {
+        self.load_index().await?;
         let mut cold = self.fold.cold_owners();
         while !cold.is_empty() {
             self.warm_owners(&cold).await?;
@@ -89,6 +95,26 @@ impl ReadOnlyLog {
         Ok(self.next)
     }
 
+    async fn load_index(&mut self) -> Result<(), StoreError> {
+        if let Some(section) = self.fold.cold_root() {
+            self.fold.rooted(self.read_section("index root", section).await?)?;
+        }
+        for (first, section) in self.fold.all_cold_interiors() {
+            self.fold.interiored(&first, self.read_section(&first, section).await?)?;
+        }
+        for (first, section) in self.fold.cold_pages() {
+            self.fold.paged(&first, self.read_section(&first, section).await?)?;
+        }
+        for (slot, first, section) in self.fold.cold_run_chunks() {
+            self.fold.run_chunked(slot, &first, self.read_section(&format!("run {slot} chunk {first}"), section).await?)?;
+        }
+        for (slot, first, section) in self.fold.all_cold_run_pages() {
+            self.fold.run_paged(slot, &first, self.read_section(&format!("run {slot} page {first}"), section).await?)?;
+        }
+        self.fold.unshelve_all();
+        Ok(())
+    }
+
     pub(crate) async fn warm_owners(&mut self, owners: &[String]) -> Result<(), StoreError> {
         for owner in owners { self.fold.unshelve_owner(owner); }
         if let Some(section) = self.fold.cold_root() {
@@ -98,7 +124,7 @@ impl ReadOnlyLog {
         for (first, section) in &interiors {
             self.fold.interiored(first, self.read_section(first, *section).await?)?;
         }
-        let pages: Vec<_> = owners.iter().filter_map(|o| self.fold.unpaged(o)).collect();
+        let pages: BTreeMap<_, _> = owners.iter().filter_map(|o| self.fold.unpaged(o)).collect();
         for (first, section) in &pages {
             self.fold.paged(first, self.read_section(first, *section).await?)?;
         }
@@ -119,15 +145,11 @@ impl ReadOnlyLog {
 
     async fn warm_run_pages(&mut self, owners: &[&str]) -> Result<(), StoreError> {
         if self.fold.blob_runs() {
-            let mut warmed: Vec<String> = Vec::new();
             loop {
                 let sought = self.fold.cold_run_sought(owners.iter().copied());
-                if sought.is_empty() || sought.iter().all(|((_, first, _), _)| warmed.iter().any(|w| w == first)) { break; }
+                if sought.is_empty() { break; }
                 for ((slot, first, section), wanted) in &sought {
-                    if !warmed.iter().any(|w| w == first) {
-                        self.fold.run_sought(*slot, first, self.read_section(&format!("run {slot} page {first}"), *section).await?, wanted)?;
-                        warmed.push(first.clone());
-                    }
+                    self.fold.run_sought(*slot, first, self.read_section(&format!("run {slot} page {first}"), *section).await?, wanted)?;
                 }
             }
         } else {
@@ -168,6 +190,13 @@ impl ReadOnlyLog {
             let key_pages = self.fold.key_pages(key);
             for (first, section) in &key_pages {
                 self.fold.paged(first, self.read_section(first, *section).await?)?;
+            }
+            for (slot, first, section) in self.fold.cold_run_chunks() {
+                self.fold.run_chunked(slot, &first, self.read_section(&format!("run {slot} chunk {first}"), section).await?)?;
+            }
+            let (low, high) = (format!("{key}\n"), format!("{key}\u{b}"));
+            for (slot, first, section) in self.fold.cold_run_range(&low, &high) {
+                self.fold.run_paged(slot, &first, self.read_section(&format!("run {slot} page {first}"), section).await?)?;
             }
         }
         let Some(sections) = self.fold.cold(owner).map(<[Section]>::to_vec) else { return Ok(()) };
@@ -313,7 +342,7 @@ impl ReadOnlyLog {
             let (back, _) = codec::linked(&stored[0].1[LINKED.len_utf8()..])?;
             let first = section.row.checked_sub(back).ok_or_else(|| StoreError::Backend(format!("section of {label} at row {} links back past start", section.row)))?;
             if first < section.row {
-                let all = self.host.scan(&self.scope, first, end).await?;
+                let all = chain_rows(self.host.scan(&self.scope, first, end).await?);
                 let mut records = Vec::new();
                 reader::each_row(all, &mut History::default(), |row| {
                     if row.seq >= section.row { for record in row.records()? { records.push(record); } }
@@ -332,6 +361,19 @@ impl ReadOnlyLog {
 
     #[must_use]
     pub const fn next(&self) -> u64 { self.next }
+}
+
+fn chain_rows(stored: Vec<(u64, String)>) -> Vec<(u64, String)> {
+    let mut linked = false;
+    stored
+        .into_iter()
+        .filter(|(_, body)| {
+            if !body.starts_with(PART) {
+                linked = body.starts_with(LINKED);
+            }
+            linked
+        })
+        .collect()
 }
 
 fn unsectioned(stored: Vec<(u64, String)>) -> Vec<(u64, String)> {
@@ -394,7 +436,12 @@ pub async fn migration_facts(host: Arc<dyn LogHost>, session_id: &str) -> Result
             }
         }
     }
-    let facts: Vec<(u64, StoredFact)> = fact_map.into_iter().collect();
+    let owners = owners(&blob_map);
+    let facts: Vec<(u64, StoredFact)> = fact_map
+        .into_iter()
+        .filter(|(_, fact)| !indexing(fact))
+        .map(|(seq, fact)| Ok((seq, inlined(fact, &owners, &blob_map)?)))
+        .collect::<Result<_, StoreError>>()?;
     if facts.is_empty() { return Ok((facts, BTreeMap::new())); }
     let digests: Vec<Digest> = referenced(facts.iter().map(|(_, f)| f));
     if digests.is_empty() { return Ok((facts, BTreeMap::new())); }
@@ -407,4 +454,154 @@ pub async fn migration_facts(host: Arc<dyn LogHost>, session_id: &str) -> Result
         }
     }
     Ok((facts, blobs))
+}
+
+const RESPONSE_CONTENT: &str = "content";
+const REFERENCED_CALLS: &str = "calls";
+const INDEXED_DECISION: &str = "\"indexed\"";
+
+fn indexing(fact: &StoredFact) -> bool {
+    matches!(fact, Fact::Decision(Decision::Backend(decision)) if decision.get() == INDEXED_DECISION)
+        && !crate::sim::mutated(crate::sim::Mutation::MigratedIndexKept)
+}
+
+fn owners(stored: &BTreeMap<String, Text>) -> BTreeMap<&str, Vec<&str>> {
+    let mut owners: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for key in stored.keys() {
+        if let Some((state, record)) = key.split_once('\n') {
+            owners.entry(record).or_default().push(state);
+        }
+    }
+    owners
+}
+
+fn unreadable(key: &str, detail: impl std::fmt::Display) -> StoreError {
+    StoreError::Backend(format!(
+        "a model output names its response record {key}, which the turn log cannot read: {detail}"
+    ))
+}
+
+fn inlined(
+    fact: StoredFact,
+    owners: &BTreeMap<&str, Vec<&str>>,
+    stored: &BTreeMap<String, Text>,
+) -> Result<StoredFact, StoreError> {
+    if crate::sim::mutated(crate::sim::Mutation::MigratedRefsKept) {
+        return Ok(fact);
+    }
+    let Fact::ModelOut(ModelOut {
+        turn,
+        response,
+        content: Some(ContentRef::Record { key, digest, .. }),
+        ..
+    }) = fact
+    else {
+        return Ok(fact);
+    };
+    let Value::Inline(response) = response else {
+        return Err(unreadable(&key, "its referring response is a blob"));
+    };
+    let record = owners
+        .get(key.as_str())
+        .into_iter()
+        .flatten()
+        .map(|state| owned_record(state, &key, stored))
+        .find(|record| {
+            record
+                .as_ref()
+                .map_or(true, |json| Digest::of(json.as_bytes()) == digest)
+        })
+        .ok_or_else(|| unreadable(&key, "no stored record holds its content"))??;
+    let response = responded(&response, &record).map_err(|error| unreadable(&key, error))?;
+    Ok(Fact::ModelOut(ModelOut {
+        turn,
+        response: Value::Inline(response),
+        content: None,
+        duration_ns: None,
+        attempt: None,
+        time_to_first_event_ns: None,
+        time_to_first_output_ns: None,
+        replayed: false,
+    }))
+}
+
+fn owned_record(
+    state: &str,
+    key: &str,
+    stored: &BTreeMap<String, Text>,
+) -> Result<String, StoreError> {
+    let value = stored
+        .get(&format!("{state}\n{key}"))
+        .map(Text::as_str)
+        .ok_or_else(|| unreadable(key, "its owner holds no value"))?;
+    let whole = if EncodedPayload::is_spliced(value) {
+        EncodedPayload::unspliced(value, &|shared| {
+            stored.get(&format!("{state}\n{shared}")).map(Text::as_str)
+        })
+        .map_err(|error| unreadable(key, error))?
+    } else {
+        value.to_owned()
+    };
+    let payload = EncodedPayload::from_record(whole.into()).map_err(|error| unreadable(key, error))?;
+    payload
+        .json()
+        .map(str::to_owned)
+        .map_err(|error| unreadable(key, error))
+}
+
+fn responded(response: &RawValue, record: &str) -> Result<Box<RawValue>, serde_json::Error> {
+    let Entries(fields) = serde_json::from_str(response.get())?;
+    let Entries(held) = serde_json::from_str(record)?;
+    let content = held
+        .into_iter()
+        .find(|(name, _)| name == RESPONSE_CONTENT)
+        .ok_or_else(|| serde::de::Error::custom("the record holds no content"))?;
+    let mut merged: Vec<(String, Box<RawValue>)> = Vec::with_capacity(fields.len());
+    for (name, value) in fields {
+        match name.as_str() {
+            REFERENCED_CALLS => {}
+            RESPONSE_CONTENT => {
+                return Err(serde::de::Error::custom(
+                    "a response by reference carries its own content",
+                ));
+            }
+            _ => merged.push((name, value)),
+        }
+    }
+    merged.push(content);
+    serde_json::value::to_raw_value(&Entries(merged))
+}
+
+struct Entries(Vec<(String, Box<RawValue>)>);
+
+impl<'de> Deserialize<'de> for Entries {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> Visitor<'de> for Visit {
+            type Value = Entries;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(entry) = map.next_entry::<String, Box<RawValue>>()? {
+                    entries.push(entry);
+                }
+                Ok(Entries(entries))
+            }
+        }
+        deserializer.deserialize_map(Visit)
+    }
+}
+
+impl Serialize for Entries {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (name, value) in &self.0 {
+            map.serialize_entry(name, value)?;
+        }
+        map.end()
+    }
 }

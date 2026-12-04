@@ -19,8 +19,8 @@ pub(super) fn resume_turn<'a>(
                 None
             }
             Some(turns) => match super::begun(turns, &id, &prompt, false).await? {
-                Some(durable) => Some(durable),
-                None => return Ok(()),
+                super::Begun::Run(turns, id) => Some((turns, id)),
+                super::Begun::AlreadyFinished(_) => return Ok(()),
             },
             None => None,
         };

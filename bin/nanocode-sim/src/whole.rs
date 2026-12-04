@@ -669,7 +669,12 @@ fn runtime(
         .thinking(Thinking::Low)
         .workspace(PathBuf::from(WORKSPACE));
     let builder = match parts {
-        Some(parts) => builder.gates(Arc::clone(&parts.facts)),
+        // The runtime has to own the very store the sim opens and reads sessions with:
+        // gates() would build a second store over the same facts, and every
+        // open_loaded_owned after a restart would be refused as a different store.
+        Some(parts) => builder
+            .durability(store)
+            .gate_turns(Arc::clone(&parts.facts)),
         None => builder.durability(store),
     };
     let builder = match crate::boardagents::plane() {

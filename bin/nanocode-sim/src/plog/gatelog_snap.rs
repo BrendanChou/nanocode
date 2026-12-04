@@ -810,6 +810,7 @@ async fn run_async(seed: u64, defect: SnapDefect) -> Result<String, String> {
     let store_raw = Arc::new(
         SqlGates::log(Arc::clone(&host) as Arc<dyn Sql>)
             .await
+            .map(SqlGates::with_snapshots)
             .map_err(|e| e.to_string())?,
     );
     assert!(store_raw.keeps_snapshots(), "SqlGates::log keeps snapshots");

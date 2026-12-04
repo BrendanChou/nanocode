@@ -1,16 +1,15 @@
 use std::{ops::Range, sync::Arc};
 
 use nanocode::turnlog::{OneLog, Policy, ThreadStore};
-use nanocode_durability_core::{StoreError, StoreRecord};
+use nanocode_durability_core::{OwnerId, StateStore, StoreError, StoreRecord};
 use nanocode_turnlog::{LogHost, MemoryLog};
 
 use crate::rng::Rng;
 use crate::threadscope::{ThreadScopeStats, World, driven, flag, publish};
 
-const THREAD: &str = "imports";
+const THREAD: &str = "exports";
 const OPS: Range<u64> = 20..80;
 const STATES: u64 = 3;
-const REVISIONS: u64 = 3;
 const PAYLOADS: u64 = 2;
 const KEYS: u64 = 3;
 const VALUES: u64 = 2;
@@ -35,6 +34,21 @@ fn records(rng: &mut Rng) -> Vec<StoreRecord> {
     records
 }
 
+async fn session(
+    store: &mut impl StateStore,
+    state: &str,
+    owner: OwnerId,
+    payload: &str,
+    records: &[StoreRecord],
+) -> Result<u64, StoreError> {
+    let owned = store.acquire(state, owner).await?;
+    let revision = store
+        .replace(state, &owned.owner, owned.state.revision, payload, records)
+        .await?;
+    store.flush().await?;
+    Ok(revision)
+}
+
 fn open(world: &World) -> Option<(Arc<OneLog>, ThreadStore)> {
     let host: Arc<dyn LogHost> = Arc::new(MemoryLog::new());
     let one = match driven(
@@ -46,48 +60,49 @@ fn open(world: &World) -> Option<(Arc<OneLog>, ThreadStore)> {
         Err(error) => {
             flag(
                 &world.wrong,
-                format!("imports: the turn log opens: {error}"),
+                format!("exports: the turn log opens: {error}"),
             );
             return None;
         }
     };
-    let node = world.node("imports0");
+    let node = world.node("exports0");
     publish(world, std::slice::from_ref(&node));
     match driven(world, "a thread get", node.logs.get(THREAD))? {
         Ok(log) => Some((one, ThreadStore::new(Arc::new(log)))),
         Err(error) => {
-            flag(&world.wrong, format!("imports: the thread claims: {error}"));
+            flag(&world.wrong, format!("exports: the thread claims: {error}"));
             None
         }
     }
 }
 
 pub(crate) fn run(rng: &mut Rng, world: &World, stats: &mut ThreadScopeStats) {
-    let Some((one, store)) = open(world) else {
+    let Some((one, mut store)) = open(world) else {
         return;
     };
+    let mut legacy = one.store();
     for step in 0..rng.range(OPS.start, OPS.end) {
-        stats.import_ops += 1;
+        stats.export_ops += 1;
         let state = format!("s{}", rng.below(STATES));
         let (what, ours, theirs) = if rng.chance(650_000) {
-            let revision = rng.below(REVISIONS);
+            let owner = OwnerId::from(format!("owner{step}"));
             let payload = format!("p{}", rng.below(PAYLOADS));
             let records = records(rng);
             let Some(ours) = driven(
                 world,
-                "an import",
-                one.import_state(&state, revision, &payload, &records),
+                "a session",
+                session(&mut legacy, &state, owner.clone(), &payload, &records),
             ) else {
                 return;
             };
             let Some(theirs) = driven(
                 world,
-                "an import",
-                store.import_state(&state, revision, &payload, &records),
+                "a session",
+                session(&mut store, &state, owner, &payload, &records),
             ) else {
                 return;
             };
-            ("import", shown(&ours), shown(&theirs))
+            ("session", shown(&ours), shown(&theirs))
         } else {
             let Some(ours) = driven(world, "an export", one.export_state(&state)) else {
                 return;
@@ -101,7 +116,7 @@ pub(crate) fn run(rng: &mut Rng, world: &World, stats: &mut ThreadScopeStats) {
             flag(
                 &world.wrong,
                 format!(
-                    "imports: step {step} {what} of {state} answers {ours} on the turn log but {theirs} on the thread"
+                    "exports: step {step} {what} of {state} answers {ours} on the turn log but {theirs} on the thread"
                 ),
             );
             return;

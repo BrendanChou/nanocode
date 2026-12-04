@@ -30,11 +30,11 @@ use crate::{
 
 mod adopt;
 mod binding;
+mod export;
 mod facts;
 mod finished;
 pub mod history;
 mod holds;
-mod import;
 mod journals;
 mod parts;
 mod path;
@@ -569,6 +569,8 @@ fn admit(
         metadata: submission.metadata.clone(),
         hand: submission.hand.clone(),
         first: Some(first),
+        session_id: None,
+        item_id: None,
     });
     let records = vec![
         fact_at(state.next_fact(), &input, None),
@@ -639,6 +641,7 @@ fn close(
                 last,
                 outcome: fact_outcome(ended),
                 result: body.clone(),
+                cost_usd: None,
             },
         ),
     ];
@@ -829,7 +832,7 @@ pub struct ThreadLogs {
     policy: ThreadPolicy,
     fold: Arc<ThreadFold>,
     paths: Option<Arc<dyn ThreadPaths>>,
-    handles: Arc<Handles>,
+    handles: Option<Arc<Handles>>,
 }
 
 impl ThreadLogs {
@@ -870,7 +873,7 @@ impl ThreadLogs {
             fold,
             paths: None,
             scopes,
-            handles,
+            handles: Some(handles),
         }
     }
 
@@ -905,8 +908,8 @@ impl ThreadLogs {
         &self.scopes
     }
 
-    pub(crate) const fn handles(&self) -> &Arc<Handles> {
-        &self.handles
+    pub(crate) fn handles(&self) -> Option<&Arc<Handles>> {
+        self.handles.as_ref()
     }
 
     pub async fn get(&self, thread: &str) -> Result<ThreadLog, ScopeError> {

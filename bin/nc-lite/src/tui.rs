@@ -391,6 +391,7 @@ impl Tui {
             return Ok(());
         };
         let turn = session.agent.prompt(text).await?;
+        session.agent.acknowledge().await?;
         self.turn = Some(Running {
             control: turn.control(),
             result: Box::pin(turn.result()),

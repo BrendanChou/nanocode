@@ -279,6 +279,8 @@ pub fn unframed(class: InputClass, bytes: &[u8]) -> Result<(Input<Box<RawValue>>
             metadata,
             hand,
             first,
+            session_id: None,
+            item_id: None,
         },
         keyed,
     ))

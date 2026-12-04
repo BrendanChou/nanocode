@@ -17,7 +17,6 @@ use nanocode::{
     session_host::{
         Delivery, InboxHost, LoggedEvent, Next, PassEnd, SessionLog, TurnInbox, TurnLog, Wake,
     },
-    turnlog::{OneLog, Policy, ThreadTurns},
 };
 use nanocode_agent::GateLog;
 use nanocode_durability_core::KeyValueStore;
@@ -30,7 +29,7 @@ use crate::{
     disk::Disk,
     executor::{Clock, Ended},
     faults::{Durability, Profile},
-    rng::{FNV_OFFSET, Rng, fnv},
+    rng::{FNV_OFFSET, fnv},
     steercarry::{epoch, event_stream},
     store::{Mutation as StoreMutation, SimKv},
 };
@@ -55,7 +54,6 @@ const WINDOW: Duration = Duration::from_millis(5);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Log {
     Session,
-    Resident,
     GateLog,
 }
 
@@ -66,9 +64,8 @@ enum Crash {
     AfterPass,
 }
 
-const CASES: [(Log, Crash); 5] = [
+const CASES: [(Log, Crash); 4] = [
     (Log::Session, Crash::Never),
-    (Log::Resident, Crash::Never),
     (Log::GateLog, Crash::Never),
     (Log::GateLog, Crash::InPass),
     (Log::GateLog, Crash::AfterPass),
@@ -303,25 +300,6 @@ async fn turned<L: TurnLog + ?Sized>(
     }
     Ok(Turned { read })
 }
-
-fn policy() -> Policy {
-    Policy {
-        chain_bytes_max: None,
-        effects: nanocode::turnlog::Effects::default(),
-        host_call_bound: None,
-        max_row_bytes: None,
-        max_tail_bytes: None,
-        max_tail_rows: None,
-        snapshot_cost_ratio: None,
-        restarts: u64::MAX,
-        retain_finished: None,
-        retired_max: None,
-        snapshot_ratio: 2,
-        snapshot_rows: None,
-        wakes_max: None,
-    }
-}
-
 async fn session_log(media: &Media, wire: &Arc<Wire>, host: &Arc<Host>) -> Result<Turned, String> {
     let migrated = SessionLog::migrate(&*media.sql)
         .await
@@ -332,33 +310,6 @@ async fn session_log(media: &Media, wire: &Arc<Wire>, host: &Arc<Host>) -> Resul
     let runtime = runtime(wire, store.clone(), None)?;
     turned(runtime, store, log, host).await
 }
-
-async fn resident(
-    world: Option<&crate::threadscope::World>,
-    wire: &Arc<Wire>,
-    host: &Arc<Host>,
-) -> Result<Turned, String> {
-    let Some(world) = world else {
-        return Err("the resident case has no thread world".to_owned());
-    };
-    let node = world.node("steer-read");
-    crate::threadscope::publish(world, std::slice::from_ref(&node));
-    let logs = Arc::new(node.logs.clone());
-    let over = OneLog::over(Arc::clone(&logs), THREAD, &policy())
-        .await
-        .map_err(|error| format!("over: {error}"))?;
-    let store =
-        nanocode::session_store(over.store()).map_err(|error| format!("session store: {error}"))?;
-    let log = logs
-        .get(THREAD)
-        .await
-        .map_err(|error| format!("thread get: {error}"))?;
-    let turns = ThreadTurns::new(Arc::new(log), policy().restarts)
-        .map_err(|error| format!("thread turns: {error}"))?;
-    let runtime = runtime(wire, store.clone(), None)?;
-    turned(runtime, store, Arc::new(turns), host).await
-}
-
 struct NoEffects;
 
 impl nanocode_gates::Tools for NoEffects {
@@ -458,8 +409,7 @@ fn case(seed: u64, log: Log, crash: Crash) -> Result<u64, String> {
     let label = format!("steer_read {log:?} {crash:?}");
     let gates: SharedGates = Arc::new(MemoryGates::new());
     let media = media(seed, &clock);
-    let mut rng = Rng::derive(seed, &label);
-    let world = (log == Log::Resident).then(|| crate::threadscope::world(&mut rng, &clock));
+
     let wire = Arc::new(Wire::default());
     wire.hang_second
         .store(crash == Crash::InPass, Ordering::Release);
@@ -475,7 +425,6 @@ fn case(seed: u64, log: Log, crash: Crash) -> Result<u64, String> {
         let work = async {
             match log {
                 Log::Session => session_log(&media, &wire, &host).await,
-                Log::Resident => resident(world.as_ref(), &wire, &host).await,
                 Log::GateLog => gate_log(&gates, &wire, &host).await,
             }
         };

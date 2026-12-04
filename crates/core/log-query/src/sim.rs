@@ -10,17 +10,23 @@ pub enum Mutation {
     AllowWrite = 3,
     DeferredDropped = 4,
     AmbiguousNamed = 5,
+    ExistingRefused = 6,
+    TiesUnordered = 7,
+    WindowGap = 8,
 }
 
 static ACTIVE: AtomicU8 = AtomicU8::new(0);
 
 impl Mutation {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 8] = [
         Self::SkipExclusion,
         Self::DropEvent,
         Self::AllowWrite,
         Self::DeferredDropped,
         Self::AmbiguousNamed,
+        Self::ExistingRefused,
+        Self::TiesUnordered,
+        Self::WindowGap,
     ];
 
     #[must_use]
@@ -32,6 +38,9 @@ impl Mutation {
             Self::AllowWrite => "allow_write",
             Self::DeferredDropped => "deferred_dropped",
             Self::AmbiguousNamed => "ambiguous_named",
+            Self::ExistingRefused => "existing_refused",
+            Self::TiesUnordered => "ties_unordered",
+            Self::WindowGap => "window_gap",
         }
     }
 
@@ -44,6 +53,9 @@ impl Mutation {
             "allow_write" => Some(Self::AllowWrite),
             "deferred_dropped" => Some(Self::DeferredDropped),
             "ambiguous_named" => Some(Self::AmbiguousNamed),
+            "existing_refused" => Some(Self::ExistingRefused),
+            "ties_unordered" => Some(Self::TiesUnordered),
+            "window_gap" => Some(Self::WindowGap),
             _ => None,
         }
     }

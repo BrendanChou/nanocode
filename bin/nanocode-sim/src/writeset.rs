@@ -404,6 +404,12 @@ impl WriteSetArgs {
     pub fn experiment(self) -> bool {
         self.mutated() || self.layout == Layout::Current
     }
+
+    /// The native subject's D6 reads `nanocode-store-sqlite`'s synced-write counter, which is process-wide, so
+    /// its seeds must not share a process with other seeds' SQLite writes.
+    pub fn single_seed(self) -> bool {
+        self.subject == Subject::Native
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -477,9 +483,7 @@ impl Run {
             | Subject::ClaudeChildren
             | Subject::AntigravityChildren => store::Shape::Pg,
             Subject::Shard => store::Shape::DoShard,
-            Subject::Sqlite | Subject::Native | Subject::MigrateNative => {
-                store::Shape::Do
-            }
+            Subject::Sqlite | Subject::Native | Subject::MigrateNative => store::Shape::Do,
             Subject::Model | Subject::Core => {
                 args.store.unwrap_or_else(|| store::Shape::pick(&mut rng))
             }

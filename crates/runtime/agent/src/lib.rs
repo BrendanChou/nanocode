@@ -6,26 +6,31 @@ pub use nanocode_durability as durability;
 mod delegates;
 #[cfg(feature = "full")]
 mod gate_children;
-mod gate_log;
+pub mod gate_log;
+mod gate_wakes;
+mod gate_holds;
 mod handoff;
 mod log_common;
 #[cfg(not(nanocode_gates_only))]
 mod one_log;
+mod record_formats;
 #[cfg(feature = "full")]
 mod remote;
 mod router;
 pub use router::sim as router_sim;
 mod runtime;
 mod session_events;
-mod session_log;
+pub mod session_log;
 mod stored_event;
 #[cfg(not(nanocode_gates_only))]
 mod thread_scope;
 mod turn_inbox;
-mod turn_log;
+pub mod turn_log;
 #[cfg(feature = "full")]
 pub use gate_children::gate_children;
-pub use gate_log::{GateLog, GateTurns, sim as gate_log_sim};
+pub use gate_log::{GateLog, GateTurns, SyncTurnFacts, TurnFacts, sim as gate_log_sim};
+pub use gate_wakes::GateWakes;
+pub use gate_holds::GateHolds;
 pub use handoff::{
     Base, Missing, ResumeError, Settled, Unresumable, base_checkpoint, settle_pending,
 };
@@ -35,6 +40,7 @@ pub use one_log::{
     ChildScope, OneLog, OneLogJournals, OneLogOver, OneLogStore,
     Policy, ServedStore, child_scope, facts_sim, import_sim,
 };
+pub use record_formats::{RECORD_FORMATS, RecordFormat};
 #[cfg(feature = "full")]
 pub use remote::{ChildHost, ChildSpec, ChildToolCall, ChildTurn, RemoteChildren};
 pub use router::{

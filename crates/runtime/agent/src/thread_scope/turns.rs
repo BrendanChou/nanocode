@@ -45,6 +45,10 @@ fn settle(staged: &mut Staged, turn: &str, owners: Owners) -> Result<Vec<String>
         let result: OwnedFact<_> = Fact::EffectResult(EffectResult {
             call_id: call_id.clone(),
             output: output.clone(),
+            duration_ns: None,
+            status: None,
+            tool: None,
+            structured_result: None,
         });
         staged.fact(&result, state.clone())?;
     }

@@ -229,6 +229,7 @@ fn unfinished_turn(seed: &Seed, offset: u64) -> Result<Vec<StoredFact>, StoreErr
             status: TurnStatus::Finished {
                 last: offset + turn.len() as u64,
                 outcome: Outcome::Completed,
+                cost_usd: None,
                 result,
             },
         }));
@@ -399,6 +400,7 @@ fn settled_turn(seed: &Seed) -> Result<Vec<StoredFact>, StoreError> {
         status: TurnStatus::Finished {
             last,
             outcome: Outcome::Completed,
+            cost_usd: None,
             result,
         },
     }));
@@ -442,6 +444,11 @@ fn kept(
             .response(&blocks)
             .map_err(|error| invalid("a seeded model output", error))?,
         content: out.content.clone(),
+        duration_ns: None,
+        attempt: None,
+        time_to_first_event_ns: None,
+        time_to_first_output_ns: None,
+        replayed: false,
     }))
 }
 

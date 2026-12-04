@@ -43,10 +43,12 @@ use crate::{
 };
 
 mod kept;
+mod pages;
 
 const SCOPE: &str = "backend-facts-gates";
 const TASKS_SCOPE: &str = "backend-facts-gates-tasks";
 const UPSTREAM_SCOPE: &str = "backend-facts-gates-upstream";
+const BOUNDED_SCOPE: &str = "backend-facts-gates-bounded";
 const BULK_SCOPE: &str = "backend-facts-gates-bulk";
 const BULK_BYTES: usize = 2 * 1024;
 const LETTERS: u64 = 26;
@@ -98,6 +100,7 @@ struct Shared {
     tasks: bool,
     upstream: bool,
     bulk: bool,
+    bounded: bool,
     turns: AtomicU64,
     board: Atom<Option<Value>>,
     bodies: Atom<Vec<String>>,
@@ -119,6 +122,7 @@ impl Shared {
             tasks,
             upstream,
             bulk,
+            bounded,
         } = draws;
         Arc::new(Self {
             rounds,
@@ -133,6 +137,7 @@ impl Shared {
             tasks,
             upstream,
             bulk,
+            bounded,
             turns: AtomicU64::new(0),
             board: Atom::default(),
             bodies: Atom::default(),
@@ -422,6 +427,13 @@ fn numbered(file: &str) -> String {
         .join("\n")
 }
 
+fn gates_for(shared: &Shared) -> Arc<MemoryGates> {
+    Arc::new(match shared.bounded {
+        true => MemoryGates::without_snapshots(),
+        false => MemoryGates::new(),
+    })
+}
+
 fn config(gates: Arc<MemoryGates>, shared: Arc<Shared>) -> GateConfig {
     GateConfig {
         store: gates,
@@ -537,7 +549,16 @@ async fn turn(gates: Arc<MemoryGates>, wire: Wire) -> Result<String, String> {
     let boarded = board.clone();
     let facts = Arc::new(GateFacts::new(config(gates, Arc::clone(&shared))));
     let log = facts.log(SESSION);
-    let state = DurableSession::open(GateStateStore::new(facts), SESSION)
+    let store = nanocode::session_store(GateStateStore::new(facts))
+        .map_err(|error| format!("session store: {error}"))?;
+    let store = match shared.bounded {
+        true => store.with_memory_budget(nanocode_sync::Budget::bounded(
+            u64::try_from(nanocode_sync::Semaphore::MAX_PERMITS)
+                .expect("the largest budget fits u64"),
+        )),
+        false => store,
+    };
+    let state = DurableSession::open_shared(store.shared_store(), SESSION.to_owned(), None)
         .await
         .map_err(|error| error.to_string())?;
     let client = ClaudeClient::messages_api(
@@ -612,6 +633,7 @@ async fn turn(gates: Arc<MemoryGates>, wire: Wire) -> Result<String, String> {
                 outcome: Outcome::Completed,
                 result: serde_json::value::to_raw_value(&Value::Null)
                     .map_err(|error| error.to_string())?,
+                cost_usd: None,
             },
         });
         commit_fact(&*log, folded, finished)
@@ -833,7 +855,7 @@ fn reference(
     clock: &Arc<Clock>,
     shared: &Arc<Shared>,
 ) -> Result<(Vec<String>, Option<Value>), String> {
-    let gates = Arc::new(MemoryGates::new());
+    let gates = gates_for(&shared);
     let wire = Wire {
         shared: Arc::clone(shared),
         epoch: 0,
@@ -862,10 +884,11 @@ fn spliced_closed(
     };
     let Some(spliced) = spliced else {
         return Err(format!(
-            "claude_gates_spliced_closed: the spliced renderer declines a closed session (upstream {}, compact {}, tasks {}) that the resume renderer renders in {} bytes",
+            "claude_gates_spliced_closed: the spliced renderer declines a closed session (upstream {}, compact {}, tasks {}, bounded {}) that the resume renderer renders in {} bytes",
             shared.upstream,
             shared.compact,
             shared.tasks,
+            shared.bounded,
             resumed.len()
         ));
     };
@@ -948,6 +971,7 @@ struct Draws {
     tasks: bool,
     upstream: bool,
     bulk: bool,
+    bounded: bool,
 }
 
 async fn close_checked(gates: &MemoryGates, shared: Arc<Shared>) -> Result<(), String> {
@@ -983,7 +1007,7 @@ fn close_carried(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), Stri
             .close_compact = true;
         s
     };
-    let gates = Arc::new(MemoryGates::new());
+    let gates = gates_for(&shared);
     let wire = Wire {
         shared: Arc::clone(&shared),
         epoch: 0,
@@ -1033,6 +1057,7 @@ pub(super) fn run(seed: u64) -> Result<u64, String> {
         tasks: Rng::derive(seed, TASKS_SCOPE).below(2) == 1,
         upstream: !compact && Rng::derive(seed, UPSTREAM_SCOPE).below(2) == 1,
         bulk: false,
+        bounded: Rng::derive(seed, BOUNDED_SCOPE).below(2) == 1,
     };
     let escalated = (compact && !draws.escalate).then_some(Draws {
         escalate: true,
@@ -1054,6 +1079,7 @@ pub(super) fn run(seed: u64) -> Result<u64, String> {
             close_carried(seed, &clock, draws)?;
         }
         kept::check(seed, &clock, draws)?;
+        pages::check(seed, &clock, draws)?;
         Ok(swept)
     })
 }
@@ -1116,18 +1142,20 @@ fn crash_and_resume(
         tasks,
         upstream,
         bulk: _,
+        bounded,
     } = draws;
     let shape = format!(
-        "rounds {rounds}, crash at request {crash} of {}, reads {reads}, compact {compact}, receipts {receipts}, escalate {escalate}, at risk {at_risk}, between turns {between}, tasks {tasks}, upstream {upstream}",
+        "rounds {rounds}, crash at request {crash} of {}, reads {reads}, compact {compact}, receipts {receipts}, escalate {escalate}, at risk {at_risk}, between turns {between}, tasks {tasks}, upstream {upstream}, bounded {bounded}",
         live.len()
     );
     let shared = Shared::new(draws);
-    let gates = Arc::new(MemoryGates::new());
+    let gates = gates_for(&shared);
     let held = Wire {
         shared: Arc::clone(&shared),
         epoch: 0,
         hold: Some(crash),
     };
+    let indexed = nanocode::claude::sim::indexed_mid_turn();
     let first = epoch(seed, clock, &gates, held, CRASH_AFTER);
     if first != (Ended::Crashed, None) {
         return Err(format!(
@@ -1149,6 +1177,12 @@ fn crash_and_resume(
                 "the resumed gated Claude turn ({shape}): {outcome:?}"
             ));
         }
+    }
+    let indexed = nanocode::claude::sim::indexed_mid_turn() - indexed;
+    if indexed > 0 {
+        return Err(format!(
+            "claude_gates_indexed_mid_turn: a facts-only session ({shape}) indexed its fold {indexed} times while a turn was open, dropping the messages the turn's next round reads"
+        ));
     }
     let bodies = shared.bodies.read(Clone::clone);
     let resent = bodies

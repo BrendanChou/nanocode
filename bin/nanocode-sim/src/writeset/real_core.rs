@@ -205,10 +205,9 @@ fn ledger(run: &mut Run, world: &mut World, seq: u64, entries: &[record::Entry])
 fn owed(run: &mut Run, world: &mut World, live: &gatelog::LiveContext) {
     let head = live.head();
     let at = |seq: u64| {
-        live.entries()
-            .iter()
+        live.iter()
             .filter(move |entry| entry.at.seq == seq)
-            .map(|entry| &entry.entry)
+            .map(|entry| entry.into_owned().entry)
     };
     for owed in std::mem::take(&mut world.owed) {
         run.checked(Invariant::D1);
@@ -569,13 +568,11 @@ impl Core {
             _ => (0, Vec::new()),
         };
         let number = self.writer.ordinal();
-        let region: Vec<&gatelog::Entry> = self
+        let region: Vec<gatelog::Entry> = self
             .writer
             .live()
-            .entries()
-            .iter()
-            .filter(|entry| entry.turn == number)
-            .map(|entry| &entry.entry)
+            .turn_entries(number)
+            .map(|entry| entry.into_owned().entry)
             .collect();
         let open = region.iter().find_map(|entry| match entry {
             gatelog::Entry::Input { class, id, .. } if *class != gatelog::InputClass::Harness => {

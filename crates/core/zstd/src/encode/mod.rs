@@ -97,54 +97,172 @@ pub fn compress(content: &[u8], level: i32) -> Result<Vec<u8>> {
 }
 
 pub fn compress_with_dictionary(content: &[u8], dictionary: &[u8], level: i32) -> Result<Vec<u8>> {
-    let chosen = choose(level, content.len(), dictionary.len())?;
+    if dictionary.is_empty() {
+        return compress_joined(content, content.len(), 0, level);
+    }
+    let joined = [dictionary, content].concat();
+    compress_joined(&joined, content.len(), dictionary.len(), level)
+}
+
+fn compress_joined(data: &[u8], content: usize, dictionary: usize, level: i32) -> Result<Vec<u8>> {
+    assert_eq!(
+        data.len(),
+        content + dictionary,
+        "a frame's data is its dictionary and content"
+    );
+    let chosen = choose(level, content, dictionary)?;
     let window = 1_usize << chosen.window_log;
-    let single_segment = content.len() <= window;
-    let mut out = Vec::with_capacity(
-        content.len().min(BLOCK_SIZE_MAX) + BLOCK_HEADER_SIZE + FRAME_HEADER_MAX,
-    );
-    write_frame_header(
-        &mut out,
-        content.len() as u64,
-        chosen.window_log,
-        single_segment,
-    );
-    let joined;
-    let data: &[u8] = if dictionary.is_empty() {
-        content
-    } else {
-        joined = [dictionary, content].concat();
-        &joined
-    };
+    let single_segment = content <= window;
+    let mut out =
+        Vec::with_capacity(content.min(BLOCK_SIZE_MAX) + BLOCK_HEADER_SIZE + FRAME_HEADER_MAX);
+    write_frame_header(&mut out, content as u64, chosen.window_log, single_segment);
     let distance_max = if single_segment { data.len() } else { window };
-    let block_max = content.len().min(BLOCK_SIZE_MAX);
-    let mut encoder = Encoder {
-        matcher: Matcher::new(
-            chosen.strategy,
-            chosen.hash_log,
-            chosen.chain_log,
-            chosen.match_min,
-            distance_max,
-        ),
-        emitter: Emitter::new(block_max),
-        sequences: SequenceCoder::default(),
-        huffman: Huffman::default(),
-        block: Vec::with_capacity(block_max),
-    };
-    encoder.emitter.reset();
-    encoder.sequences.reset();
-    encoder.matcher.prime(data, dictionary.len());
+    let mut encoder = Encoder::new(chosen, distance_max, content.min(BLOCK_SIZE_MAX));
+    encoder.matcher.prime(data, dictionary);
     let frame_start = out.len();
-    encoder.blocks(&mut out, data, dictionary.len());
-    let blocks = content.len().div_ceil(BLOCK_SIZE_MAX).max(1);
+    encoder.blocks(&mut out, data, dictionary);
+    let blocks = content.div_ceil(BLOCK_SIZE_MAX).max(1);
     assert!(
-        out.len() - frame_start <= content.len() + blocks * BLOCK_HEADER_SIZE,
+        out.len() - frame_start <= content + blocks * BLOCK_HEADER_SIZE,
         "a frame is never larger than its raw blocks"
     );
     Ok(out)
 }
 
 const FRAME_HEADER_MAX: usize = 4 + 1 + 1 + 8;
+
+const STREAMED_SIZE_AT: usize = 4 + 1 + 1;
+
+const DRAIN_BYTES: usize = 1 << 20;
+
+pub struct StreamingEncoder {
+    level: i32,
+    dictionary: usize,
+    data: Vec<u8>,
+    held: usize,
+    streamed: Option<Streamed>,
+}
+
+struct Streamed {
+    encoder: Encoder,
+    out: Vec<u8>,
+    window: usize,
+    position: usize,
+    drained: u64,
+}
+
+impl StreamingEncoder {
+    pub fn new(dictionary: &[u8], level: i32) -> Result<Self> {
+        let chosen = choose(level, 1 << 30, dictionary.len())?;
+        let held = dictionary.len() + (1_usize << chosen.window_log) + 1 + DRAIN_BYTES;
+        let mut data = Vec::with_capacity(dictionary.len() + BLOCK_SIZE_MAX);
+        data.extend_from_slice(dictionary);
+        Ok(Self {
+            level,
+            dictionary: dictionary.len(),
+            data,
+            held: held + 2 * BLOCK_SIZE_MAX,
+            streamed: None,
+        })
+    }
+
+    pub const fn content_len(&self) -> u64 {
+        match &self.streamed {
+            Some(streamed) => streamed.drained + (self.data.len() - self.dictionary) as u64,
+            None => (self.data.len() - self.dictionary) as u64,
+        }
+    }
+
+    pub fn write(&mut self, mut bytes: &[u8]) -> Result<()> {
+        while !bytes.is_empty() {
+            let (now, rest) = bytes.split_at(bytes.len().min(BLOCK_SIZE_MAX));
+            bytes = rest;
+            if self.data.len() + now.len() > self.data.capacity() {
+                let wanted = self.held.max(self.data.len() + now.len());
+                self.data.reserve_exact(wanted - self.data.len());
+            }
+            self.data.extend_from_slice(now);
+            if self.streamed.is_none() {
+                self.start()?;
+            }
+            if let Some(streamed) = self.streamed.as_mut() {
+                streamed.blocks(&mut self.data, false);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<Vec<u8>> {
+        let Some(mut streamed) = self.streamed.take() else {
+            let content = self.data.len() - self.dictionary;
+            return compress_joined(&self.data, content, self.dictionary, self.level);
+        };
+        streamed.blocks(&mut self.data, true);
+        let size = streamed.drained + (self.data.len() - self.dictionary) as u64;
+        let size = u32::try_from(size)
+            .map_err(|_| Error::InvalidParameter("a streamed frame holds less than 4 GiB"))?;
+        streamed.out[STREAMED_SIZE_AT..STREAMED_SIZE_AT + 4].copy_from_slice(&size.to_le_bytes());
+        Ok(streamed.out)
+    }
+
+    fn start(&mut self) -> Result<()> {
+        let content = self.data.len() - self.dictionary;
+        let chosen = choose(self.level, 1 << 30, self.dictionary)?;
+        let window = 1_usize << chosen.window_log;
+        if content <= window || content + self.dictionary <= 1 << 20 {
+            return Ok(());
+        }
+        assert_eq!(
+            choose(self.level, content, self.dictionary)?,
+            chosen,
+            "a frame past its window keeps the parameters of any longer frame"
+        );
+        let mut out = Vec::with_capacity(FRAME_HEADER_MAX + BLOCK_SIZE_MAX);
+        write_frame_header(&mut out, u64::from(u32::MAX), chosen.window_log, false);
+        assert_eq!(
+            out.len(),
+            STREAMED_SIZE_AT + 4,
+            "a streamed frame names its size in four bytes after its window"
+        );
+        let mut encoder = Encoder::new(chosen, window, BLOCK_SIZE_MAX);
+        encoder.matcher.prime(&self.data, self.dictionary);
+        self.streamed = Some(Streamed {
+            encoder,
+            out,
+            window,
+            position: self.dictionary,
+            drained: 0,
+        });
+        Ok(())
+    }
+}
+
+impl Streamed {
+    fn blocks(&mut self, data: &mut Vec<u8>, finish: bool) {
+        while data.len() - self.position > BLOCK_SIZE_MAX {
+            let end = self.position + BLOCK_SIZE_MAX;
+            self.encoder
+                .block(&mut self.out, data, self.position, end, false);
+            self.position = end;
+        }
+        if finish {
+            let end = data.len();
+            assert!(end > self.position, "a streamed frame ends with a block");
+            self.encoder
+                .block(&mut self.out, data, self.position, end, true);
+            self.position = end;
+            return;
+        }
+        let keep = self.window + 1;
+        if self.position > keep + DRAIN_BYTES {
+            let shift = self.position - keep;
+            data.drain(..shift);
+            self.position -= shift;
+            self.drained += shift as u64;
+            self.encoder.matcher.rebase(shift);
+        }
+    }
+}
 
 fn write_frame_header(out: &mut Vec<u8>, size: u64, window_log: u32, single_segment: bool) {
     out.extend_from_slice(&ZSTD_MAGIC_NUMBER.to_le_bytes());
@@ -184,6 +302,25 @@ struct Encoder {
 }
 
 impl Encoder {
+    fn new(chosen: Parameters, distance_max: usize, block_max: usize) -> Self {
+        let mut encoder = Self {
+            matcher: Matcher::new(
+                chosen.strategy,
+                chosen.hash_log,
+                chosen.chain_log,
+                chosen.match_min,
+                distance_max,
+            ),
+            emitter: Emitter::new(block_max),
+            sequences: SequenceCoder::default(),
+            huffman: Huffman::default(),
+            block: Vec::with_capacity(block_max),
+        };
+        encoder.emitter.reset();
+        encoder.sequences.reset();
+        encoder
+    }
+
     fn blocks(&mut self, out: &mut Vec<u8>, data: &[u8], start: usize) {
         if start == data.len() {
             return write_block_header(out, true, BlockType::Raw, 0);

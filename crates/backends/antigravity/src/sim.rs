@@ -58,6 +58,16 @@ pub enum Mutation {
     MigrateCountersDropped,
     ToolSteerWaits,
     ModelSteerWaits,
+    SteerBoundaryRaces,
+    SteerRetainDuplicates,
+    SteerOrderBroken,
+    CarryBeforeAttempt,
+    RetryEventMissing,
+    RetryAttemptLost,
+    TimingDropped,
+    SessionPrefixUnique,
+    SessionPathsBeforeInstructions,
+    ClearingSkipped,
     CodeModeReminded,
 }
 

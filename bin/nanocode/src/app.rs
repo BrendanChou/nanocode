@@ -1944,11 +1944,16 @@ impl App {
                 let request = PromptRequest::new(sent.clone()).request_id(id.clone());
                 match agent.prompt(request).await {
                     Ok(turn) => {
+                        let acknowledged = agent.acknowledge().await;
                         drop(tx.send(AppEvent::TurnStarted {
                             generation,
                             control: turn.control(),
                         }));
-                        let result = turn.result().await.map_err(|error| {
+                        let result = match acknowledged {
+                            Ok(()) => turn.result().await,
+                            Err(error) => Err(error),
+                        }
+                        .map_err(|error| {
                             report_owner_moved(&tx, generation, &error);
                             error.to_string()
                         });

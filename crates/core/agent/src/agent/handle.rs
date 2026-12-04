@@ -223,20 +223,60 @@ impl Drop for SeedClaim {
     }
 }
 
+pub(super) enum Begun {
+    Run(Arc<dyn super::backend::DurableTurns>, String),
+    AlreadyFinished(Option<TurnResult>),
+}
+
 pub(super) async fn begun(
     turns: &Arc<dyn super::backend::DurableTurns>,
     id: &str,
     prompt: &Prompt,
     queue: bool,
-) -> Result<Option<(Arc<dyn super::backend::DurableTurns>, String)>> {
+) -> Result<Begun> {
     let admission = match queue {
         true => turns.queue(id.to_owned(), prompt.clone()).await?,
         false => turns.begin(id.to_owned(), prompt.clone()).await?,
     };
     Ok(match admission {
-        super::backend::TurnAdmission::Run => Some((Arc::clone(turns), id.to_owned())),
-        super::backend::TurnAdmission::Finished => None,
+        super::backend::TurnAdmission::Run => Begun::Run(Arc::clone(turns), id.to_owned()),
+        super::backend::TurnAdmission::Finished { report } => {
+            Begun::AlreadyFinished(stored_result(id, &report)?)
+        }
     })
+}
+
+fn stored_result(
+    id: &str,
+    report: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<TurnResult>> {
+    if report.get("status").and_then(serde_json::Value::as_str) != Some("completed") {
+        return Ok(None);
+    }
+    let Some(final_message) = report.get("final_message") else {
+        return Ok(None);
+    };
+    let final_message = final_message.as_str().ok_or_else(|| {
+        NanocodeError::InvalidCheckpoint(format!(
+            "request ID `{id}` stored a final message that is not text"
+        ))
+    })?;
+    let usage = report
+        .get("usage")
+        .map(|usage| serde_json::from_value(usage.clone()))
+        .transpose()
+        .map_err(|error| {
+            NanocodeError::InvalidCheckpoint(format!(
+                "request ID `{id}` stored usage that does not decode: {error}"
+            ))
+        })?;
+    Ok(Some(TurnResult {
+        request_id: Some(id.to_owned()),
+        turn_id: None,
+        final_message: final_message.to_owned(),
+        usage,
+        boundary: None,
+    }))
 }
 
 async fn running(
@@ -245,9 +285,14 @@ async fn running(
     prompt: &Prompt,
     queue: bool,
 ) -> Result<(Arc<dyn super::backend::DurableTurns>, String)> {
-    begun(turns, id, prompt, queue)
-        .await?
-        .ok_or_else(|| NanocodeError::InvalidRequest(format!("request ID `{id}` already finished")))
+    match begun(turns, id, prompt, queue).await? {
+        Begun::Run(turns, id) => Ok((turns, id)),
+        Begun::AlreadyFinished(_) => Err(finished(id)),
+    }
+}
+
+fn finished(id: &str) -> NanocodeError {
+    NanocodeError::InvalidRequest(format!("request ID `{id}` already finished"))
 }
 
 async fn refused(
@@ -287,7 +332,10 @@ pub(super) async fn ended(
 ) -> Result<TurnResult> {
     let result = result.await;
     let ending = match &result {
-        Ok(_) => Some(super::backend::TurnEnding::Completed),
+        Ok(turn) => Some(super::backend::TurnEnding::Completed {
+            final_message: turn.final_message.clone(),
+            usage: turn.usage.clone(),
+        }),
         Err(error) => failure(error),
     };
     if let Some(ending) = ending {
@@ -945,7 +993,35 @@ impl Agent {
         let request_id = self.durable_request_id(request_id);
         let (request, key, _) = self.admit(request_id.as_deref()).await?;
         let durable = match (&self.turns, &request_id) {
-            (Some(turns), Some(id)) => begun(turns, id, &prompt, false).await?,
+            (Some(turns), Some(id)) => match begun(turns, id, &prompt, false).await? {
+                Begun::Run(turns, id) => Some((turns, id)),
+                Begun::AlreadyFinished(stored) => {
+                    let rerun =
+                        super::backend::sim::mutated(super::backend::sim::Mutation::FinishedRerun);
+                    match stored {
+                        Some(stored) if !rerun => {
+                            let turn_id = nanocode_platform::uuid_v7().to_string();
+                            let (events, event_stream) = self.events.mirrored_channel();
+                            drop(events);
+                            return Ok(Turn {
+                                result: Self::turn_result(
+                                    &turn_id,
+                                    Box::pin(async move { Ok(stored) }),
+                                ),
+                                turn_id,
+                                control: TurnControl {
+                                    key,
+                                    backend: Arc::clone(&self.backend),
+                                },
+                                request_id,
+                                events: event_stream,
+                            });
+                        }
+                        _ if rerun || self.backend.finished_request(id.clone()).await? => None,
+                        _ => return Err(finished(id)),
+                    }
+                }
+            },
             _ => None,
         };
         let (events, event_stream) = self.events.mirrored_channel();
@@ -1140,6 +1216,22 @@ impl Agent {
         prompt: impl Into<Prompt>,
     ) -> Result<SteerReceiptStatus> {
         self.backend.steer_receipt(id, prompt.into()).await
+    }
+
+    /// Makes the prompts of the turns this agent has started durable now.
+    ///
+    /// On a facts-only (gate log) session a started turn's prompt reaches
+    /// storage with the turn's first gate, so a crash before then loses the
+    /// turn. A host that tells a caller a turn was accepted or started before
+    /// it ends, and keeps no durable copy of the prompt itself, calls this
+    /// after [`Agent::prompt`] returns and before it replies. It writes one
+    /// gate when the session holds unwritten facts and nothing otherwise, and
+    /// does nothing on a session without durable turns.
+    pub async fn acknowledge(&self) -> Result<()> {
+        match &self.turns {
+            Some(turns) => turns.acknowledge().await,
+            None => Ok(()),
+        }
     }
 
     #[doc(hidden)]

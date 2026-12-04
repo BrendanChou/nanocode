@@ -231,6 +231,8 @@ fn next_turn(
                 metadata: raw(&json!(null)),
                 hand: None,
                 first: None,
+                session_id: None,
+                item_id: None,
             });
             Some((vec![turn], fact))
         }
@@ -242,6 +244,11 @@ fn next_turn(
                 turn: turn.clone(),
                 response: raw(&json!("a child's answer")),
                 content: None,
+                duration_ns: None,
+                attempt: None,
+                replayed: false,
+                time_to_first_event_ns: None,
+                time_to_first_output_ns: None,
             });
             Some((Vec::new(), fact))
         }

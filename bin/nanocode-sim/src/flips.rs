@@ -1160,6 +1160,11 @@ async fn storm_fact(
         turn: id.to_owned(),
         response: raw(&json!(format!("storm {id}"))),
         content: None,
+        duration_ns: None,
+        attempt: None,
+        replayed: false,
+        time_to_first_event_ns: None,
+        time_to_first_output_ns: None,
     });
     commit_fact(scoped, fold, fact)
         .await

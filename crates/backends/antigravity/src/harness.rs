@@ -33,6 +33,7 @@ pub struct AntigravityHarness {
     direct_subagents: bool,
     host_reinvokes_root: bool,
     steer_preempts_model: bool,
+    tool_result_clearing: Option<(u32, u64)>,
     connection: Arc<nanocode_sync::OnceCell<Connection>>,
 }
 
@@ -126,6 +127,12 @@ impl AntigravityHarness {
     #[must_use]
     pub const fn steer_preempts_model(mut self, preempts: bool) -> Self {
         self.steer_preempts_model = preempts;
+        self
+    }
+
+    #[must_use]
+    pub const fn tool_result_clearing(mut self, keep: u32, at_least_tokens: u64) -> Self {
+        self.tool_result_clearing = Some((keep, at_least_tokens));
         self
     }
 
@@ -492,17 +499,31 @@ impl AntigravityHarness {
         let runtime = ToolRuntime::new_with_tools(workspace.to_path_buf(), Vec::new(), &selected);
         let nano = NanoTools::new(runtime, &selected, &session, profile.claude_read_file);
         let skills = skills(&workspace);
-        let system = crate::prompts::system(&crate::prompts::Environment {
+        let mut system = crate::prompts::system(&crate::prompts::Environment {
             os: OS,
             workspace: &workspace,
-            app_data: &app_data,
-            conversation: &session,
             skills: &skills,
         });
-        let system = match settings.instructions.as_deref() {
-            Some(extra) if !extra.trim().is_empty() => format!("{system}\n{extra}"),
-            _ => system,
-        };
+        let local_paths = durable.is_none() || settings.tools.is_none();
+        let extra = settings
+            .instructions
+            .as_deref()
+            .filter(|extra| !extra.trim().is_empty());
+        let before_instructions = crate::sim::mutated(crate::sim::Mutation::SessionPrefixUnique)
+            || (local_paths
+                && crate::sim::mutated(crate::sim::Mutation::SessionPathsBeforeInstructions));
+        if before_instructions {
+            system.push('\n');
+            system.push_str(&crate::prompts::session_information(&app_data, &session));
+        }
+        if let Some(extra) = extra {
+            system.push('\n');
+            system.push_str(extra);
+        }
+        if local_paths && !before_instructions {
+            system.push('\n');
+            system.push_str(&crate::prompts::session_information(&app_data, &session));
+        }
         let prefix = Prefix::new(&system, &nano.declarations);
         let mut cache_config = self.cache;
         if std::env::var("NANOCODE_ANTIGRAVITY_EXPLICIT_CACHE").is_ok_and(|value| value == "1") {
@@ -547,6 +568,7 @@ impl AntigravityHarness {
             facts,
             host_reinvokes_root: self.host_reinvokes_root,
             steer_preempts_model: self.steer_preempts_model,
+            tool_result_clearing: self.tool_result_clearing,
         });
         factory.bind(&driver.inner);
         let driver = match folded {

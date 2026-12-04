@@ -40,7 +40,7 @@ pub use extract::ClaudeExtract;
 pub use facts::ClaudeFacts;
 pub(crate) use fold::tool_output;
 pub use fold::{ClaudeCourse, ClaudeDecision, ClaudeFold};
-pub(crate) use fold::{Rendering, Restored, RestoredMessage, Standing};
+pub(crate) use fold::{ColdBlock, Rendering, Restored, RestoredMessage, Standing};
 pub(crate) use format::{Prefix, keep_prefix, prefix};
 #[doc(hidden)]
 pub use prefetch::{Prefetch, Prefetches};
@@ -341,11 +341,7 @@ impl ClaudeBuilder {
             opened: nanocode_sync::OnceCell::new(),
         });
         let facts = ClaudeFacts::opened(log, true)?;
-        let restored = if bounded {
-            facts.read(ClaudeFold::restored_packed).await?
-        } else {
-            facts.read(ClaudeFold::restored).await?
-        };
+        let restored = facts.read(ClaudeFold::restored).await?;
         let standing = facts.read(ClaudeFold::standing).await?;
         facts.index_live(bounded).await?;
         let journal = nanocode_agent_core::backend::ChildJournal::new(Arc::new(ScratchJournal(
@@ -378,11 +374,6 @@ impl ClaudeBuilder {
         if let Some(facts) = &execution.facts {
             facts.seed_synced(synced_stamp, synced);
         }
-        let builder = if bounded {
-            builder.plan_request_bodies(true)
-        } else {
-            builder
-        };
         Ok(builder.folded_standing(standing))
     }
 

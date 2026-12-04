@@ -486,12 +486,13 @@ pub(crate) async fn migrate_probed<H: Sql + ?Sized>(
     }
 }
 
-const CREATED_CONCURRENTLY: [&str; 5] = [
+const CREATED_CONCURRENTLY: [&str; 6] = [
     "pg_type_typname_nsp_index",
     "pg_class_relname_nsp_index",
     "pg_proc_proname_args_nsp_index",
     "(ERROR 42710)",
     "(ERROR 42P07)",
+    "convert_to(bytea",
 ];
 
 fn created_concurrently(text: &str) -> bool {

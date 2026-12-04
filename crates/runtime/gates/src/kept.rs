@@ -1,9 +1,14 @@
-use nanocode_durability_core::{Snapshot, Values};
+use std::sync::Arc;
+
+use nanocode_durability_core::{FoldError, PackRead, PackSource, Packed, Snapshot, Values};
 use nanocode_gatelog::{
-    Codec, Hash, Head as GateHead, LiveContext, Tip, open_snapshot, seal_snapshot,
+    Codec, Hash, Head as GateHead, LiveContext, SnapshotReader, SnapshotWriter, Tip, WireError,
+    seal_snapshot_with,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+
+use crate::turns::SnapshotTurns;
 
 const LENGTH_BYTES: usize = std::mem::size_of::<u64>();
 
@@ -18,6 +23,7 @@ pub(crate) struct Kept {
     pub(crate) template: Option<Hash>,
     pub(crate) route: Option<Vec<u8>>,
     pub(crate) fold: Snapshot,
+    pub(crate) turns: Option<SnapshotTurns>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -32,17 +38,33 @@ struct Head {
     seq: u64,
     applied: u64,
     values: Values,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turns: Option<SnapshotTurns>,
 }
 
-fn put_part(payload: &mut Vec<u8>, part: &[u8]) {
-    payload.extend_from_slice(&(part.len() as u64).to_le_bytes());
-    payload.extend_from_slice(part);
+fn write_part(writer: &mut SnapshotWriter, part: &[u8]) -> Result<(), WireError> {
+    writer.write(&(part.len() as u64).to_le_bytes())?;
+    writer.write(part)
 }
 
-fn part(payload: &[u8]) -> Option<(&[u8], &[u8])> {
-    let (length, rest) = payload.split_at_checked(LENGTH_BYTES)?;
-    let length = usize::try_from(u64::from_le_bytes(length.try_into().ok()?)).ok()?;
-    rest.split_at_checked(length)
+enum Sealing {
+    Wire(WireError),
+    Fold(String),
+}
+
+impl From<WireError> for Sealing {
+    fn from(error: WireError) -> Self {
+        Self::Wire(error)
+    }
+}
+
+impl From<Sealing> for String {
+    fn from(error: Sealing) -> Self {
+        match error {
+            Sealing::Wire(error) => error.to_string(),
+            Sealing::Fold(error) => error,
+        }
+    }
 }
 
 impl Kept {
@@ -66,22 +88,21 @@ impl Kept {
             seq: 0,
             applied: 0,
             values: Values::default(),
+            turns: None,
         };
         let head = serde_json::to_vec(&head).map_err(|error| error.to_string())?;
-        let state = b"null";
-        let mut payload = Vec::with_capacity(
-            2 * LENGTH_BYTES + 1 + head.len() + state.len() + live.kept_reserve(),
-        );
-        put_part(&mut payload, &head);
-        payload.push(JSON_STATE);
-        put_part(&mut payload, state);
-        let held = payload.len();
-        if !live.kept_into(&mut payload) || payload.len() == held {
+        if !live.kept_fits() {
             return Ok(None);
         }
-        seal_snapshot(session_key, codec, &payload)
-            .map(Some)
-            .map_err(|error| error.to_string())
+        seal_snapshot_with(session_key, codec, |writer| {
+            write_part(writer, &head)?;
+            writer.write(&[JSON_STATE])?;
+            write_part(writer, b"null")?;
+            live.kept_each(|bytes| writer.write(bytes))?;
+            Ok::<(), Sealing>(())
+        })
+        .map(Some)
+        .map_err(String::from)
     }
 
     pub(crate) fn encode(
@@ -101,84 +122,55 @@ impl Kept {
             seq: self.fold.seq,
             applied: self.fold.applied,
             values: self.fold.values,
+            turns: self.turns,
         };
         let head = serde_json::to_vec(&head).map_err(|error| error.to_string())?;
-        let live_reserve = live.kept_reserve();
-        let prefix = 2 * LENGTH_BYTES + 1 + head.len();
-        let mut payload = if let Some(mut packed) = self.fold.packed.take() {
-            drop(self.fold.state);
-            let state_len = packed.len();
-            let needed = prefix
-                .saturating_add(state_len)
-                .saturating_add(live_reserve);
-            if packed.capacity() < needed {
-                packed.reserve_exact(needed - packed.len());
+        let packed = self.fold.packed.take();
+        let state = self.fold.state;
+        let fits = live.kept_fits();
+        seal_snapshot_with(session_key, codec, |writer| {
+            write_part(writer, &head)?;
+            match &packed {
+                Some(packed) => {
+                    writer.write(&[PACKED_STATE])?;
+                    writer.write(&packed.len().to_le_bytes())?;
+                    let mut failed = None;
+                    let written = packed.write_into(&mut |bytes| {
+                        writer.write(bytes).map_err(|error| {
+                            let reason = error.to_string();
+                            failed = Some(error);
+                            FoldError::Encode(reason)
+                        })
+                    });
+                    if let Some(error) = failed {
+                        return Err(Sealing::Wire(error));
+                    }
+                    written.map_err(|error| Sealing::Fold(error.to_string()))?;
+                }
+                None => {
+                    writer.write(&[JSON_STATE])?;
+                    write_part(writer, state.get().as_bytes())?;
+                }
             }
-            packed.resize(prefix + state_len, 0);
-            packed.copy_within(0..state_len, prefix);
-            let mut at = 0;
-            packed[at..at + LENGTH_BYTES].copy_from_slice(&(head.len() as u64).to_le_bytes());
-            at += LENGTH_BYTES;
-            packed[at..at + head.len()].copy_from_slice(&head);
-            at += head.len();
-            packed[at] = PACKED_STATE;
-            at += 1;
-            packed[at..at + LENGTH_BYTES].copy_from_slice(&(state_len as u64).to_le_bytes());
-            packed
-        } else {
-            let state = self.fold.state.get().as_bytes();
-            let mut payload = Vec::with_capacity(
-                prefix
-                    .saturating_add(state.len())
-                    .saturating_add(live_reserve),
+            let held = writer.written();
+            assert!(
+                held > 2 * LENGTH_BYTES as u64 + head.len() as u64,
+                "a payload holds its head and fold"
             );
-            put_part(&mut payload, &head);
-            payload.push(JSON_STATE);
-            put_part(&mut payload, state);
-            drop(self.fold.state);
-            payload
-        };
-        let held = payload.len();
-        live.kept_into(&mut payload);
-        assert!(
-            held > 2 * LENGTH_BYTES + head.len() && payload.len() >= held,
-            "a payload holds its head and fold"
-        );
-        seal_snapshot(session_key, codec, &payload).map_err(|error| error.to_string())
+            if fits {
+                live.kept_each(|bytes| writer.write(bytes))?;
+            }
+            Ok::<(), Sealing>(())
+        })
+        .map_err(String::from)
     }
 
     pub(crate) fn decode(session_key: u64, body: &[u8]) -> Option<Self> {
         let verify = !crate::sim::mutated(crate::sim::Mutation::SnapshotUnchecked);
-        let payload = open_snapshot(session_key, body, verify).ok()?;
-        let (head, rest) = part(&payload)?;
-        let head: Head = serde_json::from_slice(head).ok()?;
-        let (kind, rest) = rest.split_first()?;
-        let (state, _) = part(rest)?;
-        let (state, packed) = match *kind {
-            JSON_STATE => {
-                let json = String::from_utf8(state.to_vec()).ok()?;
-                (RawValue::from_string(json).ok()?, None)
-            }
-            PACKED_STATE => (RawValue::NULL.to_owned(), Some(state.to_vec())),
-            _ => return None,
-        };
-        let fold = Snapshot {
-            family: head.family,
-            format: head.format,
-            seq: head.seq,
-            applied: head.applied,
-            values: head.values,
-            state,
-            packed,
-        };
-        Some(Self {
-            last: head.last,
-            root: head.root,
-            check: head.check,
-            template: head.template,
-            route: head.route,
-            fold,
-        })
+        let mut reader = SnapshotReader::open(session_key, body, verify).ok()?;
+        let (head, kind, state_len) = read_head(&mut reader)?;
+        let (state, packed) = read_state(&mut reader, session_key, body, kind, state_len, false)?;
+        Some(Self::of(head, state, packed))
     }
 
     pub(crate) fn decode_live(
@@ -188,58 +180,24 @@ impl Kept {
         unvalidated: bool,
     ) -> Option<(Option<Self>, u64, u64, LiveContext)> {
         let verify = !crate::sim::mutated(crate::sim::Mutation::SnapshotUnchecked);
-        let mut payload = open_snapshot(session_key, body, verify).ok()?;
-        let (head, kind, state_start, state_len, live_start) = {
-            let (head_bytes, rest) = part(&payload)?;
-            let head: Head = serde_json::from_slice(head_bytes).ok()?;
-            let (&kind, rest) = rest.split_first()?;
-            let (state, live_bytes) = part(rest)?;
-            if live_bytes.is_empty() {
-                return None;
-            }
-            let base = payload.as_ptr() as usize;
-            let state_start = state.as_ptr() as usize - base;
-            let live_start = live_bytes.as_ptr() as usize - base;
-            (head, kind, state_start, state.len(), live_start)
-        };
+        let mut reader = SnapshotReader::open(session_key, body, verify).ok()?;
+        let (head, kind, state_len) = read_head(&mut reader)?;
+        if reader.remaining() <= state_len {
+            return None;
+        }
         let exact =
             tip.head.last == head.last && tip.head.root == head.root && tip.check == head.check;
         if exact || unvalidated {
-            let live = LiveContext::from_kept(tip.head, &payload[live_start..]).ok()?;
-            let (state, packed) = match kind {
-                JSON_STATE => {
-                    let json =
-                        String::from_utf8(payload[state_start..state_start + state_len].to_vec())
-                            .ok()?;
-                    (RawValue::from_string(json).ok()?, None)
-                }
-                PACKED_STATE => {
-                    payload.copy_within(state_start..state_start + state_len, 0);
-                    payload.truncate(state_len);
-                    (RawValue::NULL.to_owned(), Some(payload))
-                }
-                _ => return None,
-            };
-            let snap_seq = head.last;
-            let snap_root = head.root;
-            let fold = Snapshot {
-                family: head.family,
-                format: head.format,
-                seq: head.seq,
-                applied: head.applied,
-                values: head.values,
-                state,
-                packed,
-            };
-            let kept = Self {
-                last: head.last,
-                root: head.root,
-                check: head.check,
-                template: head.template,
-                route: head.route,
-                fold,
-            };
-            return Some((Some(kept), snap_seq, snap_root, live));
+            let (state, packed) =
+                read_state(&mut reader, session_key, body, kind, state_len, true)?;
+            let live = LiveContext::from_kept_reader(tip.head, &mut reader).ok()?;
+            let (snap_seq, snap_root) = (head.last, head.root);
+            return Some((
+                Some(Self::of(head, state, packed)),
+                snap_seq,
+                snap_root,
+                live,
+            ));
         }
         if head.last == 0
             || head.check.is_none()
@@ -254,7 +212,150 @@ impl Kept {
             root: head.root,
             deferred_base: 0,
         };
-        let live = LiveContext::from_kept(snap_head, &payload[live_start..]).ok()?;
+        reader.skip(state_len).ok()?;
+        let live = LiveContext::from_kept_reader(snap_head, &mut reader).ok()?;
         Some((None, head.last, head.root, live))
+    }
+
+    fn of(head: Head, state: Box<RawValue>, packed: Option<Packed>) -> Self {
+        let fold = Snapshot {
+            family: head.family,
+            format: head.format,
+            seq: head.seq,
+            applied: head.applied,
+            values: head.values,
+            state,
+            packed,
+        };
+        Self {
+            last: head.last,
+            root: head.root,
+            check: head.check,
+            template: head.template,
+            route: head.route,
+            fold,
+            turns: head.turns,
+        }
+    }
+}
+
+fn read_head(reader: &mut SnapshotReader<'_>) -> Option<(Head, u8, u64)> {
+    let head_len = reader.read_u64().ok()?;
+    let head = reader.read_vec(head_len).ok()?;
+    let head: Head = serde_json::from_slice(&head).ok()?;
+    let kind = reader.read_u8().ok()?;
+    let state_len = reader.read_u64().ok()?;
+    if state_len > reader.remaining() {
+        return None;
+    }
+    Some((head, kind, state_len))
+}
+
+fn read_state(
+    reader: &mut SnapshotReader<'_>,
+    session_key: u64,
+    body: &[u8],
+    kind: u8,
+    state_len: u64,
+    past: bool,
+) -> Option<(Box<RawValue>, Option<Packed>)> {
+    match kind {
+        JSON_STATE => {
+            let json = String::from_utf8(reader.read_vec(state_len).ok()?).ok()?;
+            Some((RawValue::from_string(json).ok()?, None))
+        }
+        PACKED_STATE => {
+            let at = reader.len() - reader.remaining();
+            if past {
+                reader.skip(state_len).ok()?;
+            }
+            let sealed = SealedState {
+                body: body.into(),
+                session_key,
+                at,
+                len: state_len,
+            };
+            Some((
+                RawValue::NULL.to_owned(),
+                Some(Packed::Deferred(Arc::new(sealed))),
+            ))
+        }
+        _ => None,
+    }
+}
+
+struct SealedState {
+    body: Box<[u8]>,
+    session_key: u64,
+    at: u64,
+    len: u64,
+}
+
+impl SealedState {
+    fn opened(&self) -> Result<SnapshotReader<'_>, FoldError> {
+        let mut reader = SnapshotReader::open(self.session_key, &self.body, false)
+            .map_err(|error| FoldError::Encode(error.to_string()))?;
+        reader
+            .skip(self.at)
+            .map_err(|error| FoldError::Encode(error.to_string()))?;
+        Ok(reader)
+    }
+}
+
+impl PackSource for SealedState {
+    fn packed_len(&self) -> u64 {
+        self.len
+    }
+
+    fn pack_into(
+        &self,
+        write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,
+    ) -> Result<(), FoldError> {
+        let mut reader = self.opened()?;
+        let mut failed = None;
+        let read = reader.each(self.len, |chunk| {
+            write(chunk).map_err(|error| {
+                let reason = error.to_string();
+                failed = Some(error);
+                WireError::Codec(reason)
+            })
+        });
+        if let Some(error) = failed {
+            return Err(error);
+        }
+        read.map_err(|error| FoldError::Encode(error.to_string()))
+    }
+
+    fn reader(&self) -> Result<Box<dyn PackRead + '_>, FoldError> {
+        Ok(Box::new(SealedRead {
+            reader: self.opened()?,
+            left: self.len,
+        }))
+    }
+}
+
+struct SealedRead<'a> {
+    reader: SnapshotReader<'a>,
+    left: u64,
+}
+
+impl PackRead for SealedRead<'_> {
+    fn remaining(&self) -> u64 {
+        self.left
+    }
+
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), FoldError> {
+        if out.len() as u64 > self.left {
+            return Err(FoldError::Encode(format!(
+                "a packed read of {} bytes passes the {} left",
+                out.len(),
+                self.left
+            )));
+        }
+        self.reader
+            .read_exact(out)
+            .map_err(|error| FoldError::Encode(error.to_string()))?;
+        self.left -= out.len() as u64;
+        Ok(())
     }
 }

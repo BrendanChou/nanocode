@@ -13,8 +13,8 @@ pub use cache::{CacheConfig, ExplicitCache};
 pub use http::{
     ADC_LOGIN_COMMAND, Auth, AuthMethod, BodyFacts, Client, ClientError, Endpoint, Failure,
     GoogleConfig, PLAN_USER_AGENT, RetryPolicy, Route, SETUP_COMMAND, SUBSCRIPTION_BASE_URL,
-    SUBSCRIPTION_LOGIN_COMMAND, Trajectory, USER_AGENT_SUBSCRIPTION, VERTEX_GLOBAL_LOCATION,
-    classify, error_message, vertex_base_url,
+    SUBSCRIPTION_LOGIN_COMMAND, StreamEvent, Trajectory, USER_AGENT_SUBSCRIPTION,
+    VERTEX_GLOBAL_LOCATION, classify, error_message, vertex_base_url,
 };
 pub use json::Json;
 pub use nanocode_google_auth::{CredentialKind, GoogleAuth, ProjectSource};

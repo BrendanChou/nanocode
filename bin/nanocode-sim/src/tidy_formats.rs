@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, path::Path};
 
 use nanocode_digest::blake3;
-use nanocode_durability_core::{EncodedPayload, JournalState, Transition};
+use nanocode_durability_core::{EncodedPayload, JournalState, MARKER_FORMATS, Transition};
 use nanocode_turnlog::{Format, Formats, Layout, Release};
 
 pub const FORMATS: &str = "bin/nanocode-sim/formats.txt";
@@ -222,6 +222,13 @@ fn readers(root: &Path, text: &mut String) -> std::io::Result<()> {
             state(release)
         ));
     }
+    for (format, release) in nanocode_gatelog::formats::snapshot_turns_releases() {
+        text.push_str(&format!(
+            "{} {format} {}\n",
+            nanocode_gatelog::formats::SNAPSHOT_TURNS_FAMILY,
+            state(release)
+        ));
+    }
     for (format, release) in nanocode_gatelog::formats::template_releases() {
         text.push_str(&format!(
             "{} {format} {}\n",
@@ -234,6 +241,22 @@ fn readers(root: &Path, text: &mut String) -> std::io::Result<()> {
             "{} {format} {}\n",
             nanocode_gatelog::formats::CELLS_FAMILY,
             state(release)
+        ));
+    }
+    for marker in &MARKER_FORMATS {
+        text.push_str(&format!(
+            "{} {} {}\n",
+            marker.family,
+            marker.version,
+            state(marker.release)
+        ));
+    }
+    for record in &nanocode_agent::RECORD_FORMATS {
+        text.push_str(&format!(
+            "{} {} {}\n",
+            record.family,
+            record.version,
+            state(record.release)
         ));
     }
     for format in &DECLARED {
@@ -269,12 +292,32 @@ fn defaults(root: &Path, text: &mut String) -> std::io::Result<()> {
         nanocode::claude::formats::FAMILY,
         nanocode::claude::formats::writable()
     ));
+    text.push_str(&format!(
+        "{DEFAULT} {} {}\n",
+        nanocode_gatelog::formats::SNAPSHOT_FAMILY,
+        nanocode_gatelog::formats::snapshot_default()
+            .map_or_else(|| UNWRITTEN.to_owned(), |format| format.to_string())
+    ));
+    text.push_str(&format!(
+        "{DEFAULT} {} {}\n",
+        nanocode_gatelog::formats::SNAPSHOT_TURNS_FAMILY,
+        nanocode_gatelog::formats::snapshot_turns_default()
+            .map_or_else(|| UNWRITTEN.to_owned(), |format| format.to_string())
+    ));
     for format in &DECLARED {
         text.push_str(&format!(
             "{DEFAULT} {} {}\n",
             format.name,
             declared(root, format)?
         ));
+    }
+    for marker in &MARKER_FORMATS {
+        let written = if marker.written { WRITTEN } else { UNWRITTEN };
+        text.push_str(&format!("{DEFAULT} {} {written}\n", marker.family));
+    }
+    for record in &nanocode_agent::RECORD_FORMATS {
+        let written = if record.written { WRITTEN } else { UNWRITTEN };
+        text.push_str(&format!("{DEFAULT} {} {written}\n", record.family));
     }
     Ok(())
 }
@@ -407,7 +450,7 @@ pub fn gate(lines: &str, gate: Gate) -> Vec<String> {
             !layout || value == WRITTEN || value == UNWRITTEN,
             "a layout is written or not"
         );
-        if layout && value == UNWRITTEN {
+        if value == UNWRITTEN {
             continue;
         }
         match (reader(lines, family, value), gate) {

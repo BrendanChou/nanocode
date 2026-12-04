@@ -930,6 +930,8 @@ fn pending(
         metadata: raw(&serde_json::json!({ super::fold::PENDING_AFTER: after }))?,
         hand: None,
         first: None,
+        session_id: None,
+        item_id: None,
     }))
 }
 
@@ -946,6 +948,8 @@ fn steered(turn: &str, steer: &nanocode_durability::UnfinishedSteer) -> Result<[
             metadata: raw(&Value::Null)?,
             hand: None,
             first: None,
+            session_id: None,
+            item_id: None,
         }),
         seed(turn, super::ClaudeDecision::Admitted { input: 0 })?,
     ])
@@ -1069,6 +1073,11 @@ async fn unfinished_facts(
             turn: turn.clone(),
             response: serde_json::value::to_raw_value(&response).map_err(Error::InvalidPayload)?,
             content: None,
+            duration_ns: None,
+            attempt: None,
+            time_to_first_event_ns: None,
+            time_to_first_output_ns: None,
+            replayed: false,
         }));
         let mut results = Vec::new();
         for call in round {
@@ -1110,6 +1119,10 @@ async fn unfinished_facts(
             results.push(Fact::EffectResult(EffectResult {
                 call_id: id.to_owned(),
                 output: serde_json::value::to_raw_value(&wire).map_err(Error::InvalidPayload)?,
+                duration_ns: None,
+                status: None,
+                tool: None,
+                structured_result: None,
             }));
         }
         facts.extend(results);

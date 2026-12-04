@@ -955,26 +955,97 @@ pub fn decode(session_key: u64, bytes: &[u8]) -> Result<Decoded, WireError> {
     })
 }
 
-pub fn seal_snapshot(session_key: u64, codec: Codec, json: &[u8]) -> Result<Vec<u8>, WireError> {
-    let mut body = vec![crate::formats::SNAPSHOT_VERSION];
-    match codec {
-        Codec::Plain => {
-            body.push(0);
-            body.extend_from_slice(json);
+pub struct SnapshotWriter {
+    sink: SnapshotSink,
+    written: u64,
+}
+
+enum SnapshotSink {
+    Plain(Vec<u8>),
+    Zstd {
+        encoder: nanocode_zstd::StreamingEncoder,
+        dictionary: Dictionary,
+    },
+}
+
+impl SnapshotWriter {
+    fn new(codec: Codec) -> Result<Self, WireError> {
+        let sink = match codec {
+            Codec::Plain => SnapshotSink::Plain(vec![crate::formats::snapshot_writable(), 0]),
+            Codec::Zstd { level, dictionary } => {
+                let tight = Level::new(LEVEL_MAX).unwrap_or(level);
+                let encoder = nanocode_zstd::StreamingEncoder::new(dictionary.bytes(), tight.get())
+                    .map_err(|error| WireError::Codec(error.to_string()))?;
+                SnapshotSink::Zstd {
+                    encoder,
+                    dictionary,
+                }
+            }
+        };
+        Ok(Self { sink, written: 0 })
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) -> Result<(), WireError> {
+        self.written += bytes.len() as u64;
+        match &mut self.sink {
+            SnapshotSink::Plain(body) => {
+                body.extend_from_slice(bytes);
+                Ok(())
+            }
+            SnapshotSink::Zstd { encoder, .. } => encoder
+                .write(bytes)
+                .map_err(|error| WireError::Codec(error.to_string())),
         }
-        Codec::Zstd { level, dictionary } => {
-            let tight = Level::new(LEVEL_MAX).unwrap_or(level);
-            let frame = dictionary::compress(json, dictionary, tight)?;
-            if frame.len() + var_len(dictionary.id()) >= json.len() {
-                body.push(0);
-                body.extend_from_slice(json);
+    }
+
+    pub const fn written(&self) -> u64 {
+        self.written
+    }
+}
+
+pub fn seal_snapshot(session_key: u64, codec: Codec, json: &[u8]) -> Result<Vec<u8>, WireError> {
+    seal_snapshot_with(session_key, codec, |writer| writer.write(json))
+}
+
+pub fn seal_snapshot_with<E: From<WireError>>(
+    session_key: u64,
+    codec: Codec,
+    mut produce: impl FnMut(&mut SnapshotWriter) -> Result<(), E>,
+) -> Result<Vec<u8>, E> {
+    let mut writer = SnapshotWriter::new(codec)?;
+    produce(&mut writer)?;
+    let written = writer.written;
+    let mut body = match writer.sink {
+        SnapshotSink::Plain(body) => body,
+        SnapshotSink::Zstd {
+            encoder,
+            dictionary,
+        } => {
+            let frame = encoder
+                .finish()
+                .map_err(|error| WireError::Codec(error.to_string()))?;
+            if frame.len() + var_len(dictionary.id()) >= written as usize {
+                drop(frame);
+                let mut plain = SnapshotWriter::new(Codec::Plain)?;
+                produce(&mut plain)?;
+                assert_eq!(
+                    plain.written, written,
+                    "a snapshot writes the same bytes each time"
+                );
+                let SnapshotSink::Plain(body) = plain.sink else {
+                    unreachable!("a plain writer keeps its body")
+                };
+                body
             } else {
+                let mut body = Vec::with_capacity(frame.len() + 16);
+                body.push(crate::formats::snapshot_writable());
                 body.push(COMPRESSED);
                 put_var(&mut body, dictionary.id());
                 body.extend_from_slice(&frame);
+                body
             }
         }
-    }
+    };
     let check = xxh64(&body, session_key);
     body.extend_from_slice(&check.to_le_bytes());
     assert!(
@@ -999,7 +1070,7 @@ pub fn open_snapshot(session_key: u64, body: &[u8], verify: bool) -> Result<Vec<
     }
     let mut reader = Reader::new(sealed);
     let version = reader.u8()?;
-    if version != crate::formats::SNAPSHOT_VERSION {
+    if !crate::formats::snapshot_reads(version) {
         return Err(WireError::Version(version));
     }
     let flags = reader.u8()?;
@@ -1015,6 +1086,195 @@ pub fn open_snapshot(session_key: u64, body: &[u8], verify: bool) -> Result<Vec<
             let dictionary = dictionary::shipped(id).ok_or(WireError::Dictionary(id))?;
             dictionary::decompress(payload, dictionary, None)
         }
+    }
+}
+
+const SNAPSHOT_READ_CHUNK: usize = 16 * 1024;
+
+pub struct SnapshotReader<'a> {
+    source: SnapshotSource<'a>,
+    len: u64,
+    read: u64,
+}
+
+enum SnapshotSource<'a> {
+    Plain(&'a [u8]),
+    Zstd {
+        frame: &'a [u8],
+        at: usize,
+        finished: bool,
+        decoder: Box<nanocode_zstd::StreamingDecoder>,
+    },
+}
+
+impl<'a> SnapshotReader<'a> {
+    pub fn open(session_key: u64, body: &'a [u8], verify: bool) -> Result<Self, WireError> {
+        let split = body
+            .len()
+            .checked_sub(CHECK_BYTES)
+            .ok_or(WireError::Truncated)?;
+        let (sealed, check) = body.split_at(split);
+        let mut stored = [0; CHECK_BYTES];
+        stored.copy_from_slice(check);
+        let stored = u64::from_le_bytes(stored);
+        if verify {
+            let computed = xxh64(sealed, session_key);
+            if stored != computed {
+                return Err(WireError::Checksum { stored, computed });
+            }
+        }
+        let mut reader = Reader::new(sealed);
+        let version = reader.u8()?;
+        if !crate::formats::snapshot_reads(version) {
+            return Err(WireError::Version(version));
+        }
+        let flags = reader.u8()?;
+        let dictionary = match flags {
+            0 => None,
+            COMPRESSED => Some(reader.var()?),
+            _ => return Err(WireError::Flags(flags)),
+        };
+        let payload = reader.take(reader.rest() as u64)?;
+        let Some(id) = dictionary else {
+            return Ok(Self {
+                source: SnapshotSource::Plain(payload),
+                len: payload.len() as u64,
+                read: 0,
+            });
+        };
+        let dictionary = dictionary::shipped(id).ok_or(WireError::Dictionary(id))?;
+        let len = match nanocode_zstd::parse_frame_header(payload) {
+            Ok(nanocode_zstd::FrameHeader::Zstandard(header)) => header.content_size,
+            Ok(_) => None,
+            Err(error) => return Err(WireError::Codec(error.to_string())),
+        }
+        .ok_or(WireError::Truncated)?;
+        Ok(Self {
+            source: SnapshotSource::Zstd {
+                frame: payload,
+                at: 0,
+                finished: false,
+                decoder: Box::new(dictionary::streaming(dictionary, len)?),
+            },
+            len,
+            read: 0,
+        })
+    }
+
+    #[must_use]
+    pub const fn len(&self) -> u64 {
+        self.len
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[must_use]
+    pub const fn remaining(&self) -> u64 {
+        self.len - self.read
+    }
+
+    pub fn read_exact(&mut self, out: &mut [u8]) -> Result<(), WireError> {
+        if (out.len() as u64) > self.remaining() {
+            return Err(WireError::Truncated);
+        }
+        match &mut self.source {
+            SnapshotSource::Plain(payload) => {
+                let at = usize::try_from(self.read).map_err(|_| WireError::Truncated)?;
+                out.copy_from_slice(&payload[at..at + out.len()]);
+            }
+            SnapshotSource::Zstd {
+                frame,
+                at,
+                finished,
+                decoder,
+            } => {
+                let failed = |error: nanocode_zstd::Error| WireError::Codec(error.to_string());
+                let mut filled = 0;
+                while filled < out.len() {
+                    let read = decoder.read(&mut out[filled..]);
+                    filled += read;
+                    if read > 0 {
+                        continue;
+                    }
+                    if *at < frame.len() {
+                        let end = (*at + decoder.input_wanted()).min(frame.len());
+                        decoder.push(&frame[*at..end]).map_err(failed)?;
+                        *at = end;
+                    } else if !*finished {
+                        decoder.finish().map_err(failed)?;
+                        *finished = true;
+                    } else {
+                        return Err(WireError::Truncated);
+                    }
+                }
+            }
+        }
+        self.read += out.len() as u64;
+        Ok(())
+    }
+
+    pub fn read_vec(&mut self, len: u64) -> Result<Vec<u8>, WireError> {
+        if len > self.remaining() {
+            return Err(WireError::Truncated);
+        }
+        let mut out = vec![0; usize::try_from(len).map_err(|_| WireError::Truncated)?];
+        self.read_exact(&mut out)?;
+        Ok(out)
+    }
+
+    pub fn read_u8(&mut self) -> Result<u8, WireError> {
+        let mut byte = [0; 1];
+        self.read_exact(&mut byte)?;
+        Ok(byte[0])
+    }
+
+    pub fn read_u64(&mut self) -> Result<u64, WireError> {
+        let mut word = [0; 8];
+        self.read_exact(&mut word)?;
+        Ok(u64::from_le_bytes(word))
+    }
+
+    pub fn skip(&mut self, mut len: u64) -> Result<(), WireError> {
+        if len > self.remaining() {
+            return Err(WireError::Truncated);
+        }
+        if let SnapshotSource::Plain(_) = self.source {
+            self.read += len;
+            return Ok(());
+        }
+        let mut scratch =
+            vec![0; SNAPSHOT_READ_CHUNK.min(usize::try_from(len).unwrap_or(usize::MAX))];
+        while len > 0 {
+            let now = scratch
+                .len()
+                .min(usize::try_from(len).unwrap_or(usize::MAX));
+            self.read_exact(&mut scratch[..now])?;
+            len -= now as u64;
+        }
+        Ok(())
+    }
+
+    pub fn each(
+        &mut self,
+        mut len: u64,
+        mut chunk: impl FnMut(&[u8]) -> Result<(), WireError>,
+    ) -> Result<(), WireError> {
+        if len > self.remaining() {
+            return Err(WireError::Truncated);
+        }
+        let mut scratch = vec![0; SNAPSHOT_READ_CHUNK * 4];
+        while len > 0 {
+            let now = scratch
+                .len()
+                .min(usize::try_from(len).unwrap_or(usize::MAX));
+            self.read_exact(&mut scratch[..now])?;
+            chunk(&scratch[..now])?;
+            len -= now as u64;
+        }
+        Ok(())
     }
 }
 
@@ -1078,6 +1338,21 @@ pub fn put_kept_gate<'a>(
     compressed: Option<u64>,
     entries: impl IntoIterator<Item = &'a Entry>,
 ) {
+    body.clear();
+    for entry in entries {
+        put_entry(body, scratch, entry);
+    }
+    put_kept_gate_body(out, header, compressed, body);
+}
+
+/// Writes one kept gate whose entries are already encoded, as `put_entry`
+/// writes them one after another.
+pub fn put_kept_gate_body(
+    out: &mut Vec<u8>,
+    header: &Header,
+    compressed: Option<u64>,
+    body: &[u8],
+) {
     out.push(header.kind.byte());
     put_var(out, header.epoch);
     put_var(out, header.seq);
@@ -1088,10 +1363,6 @@ pub fn put_kept_gate<'a>(
             out.push(1);
             put_var(out, id);
         }
-    }
-    body.clear();
-    for entry in entries {
-        put_entry(body, scratch, entry);
     }
     put_bytes(out, body);
 }
@@ -1116,14 +1387,152 @@ pub fn put_kept(
     }
 }
 
+trait KeptRead {
+    fn u8(&mut self) -> Result<u8, WireError>;
+    fn take(&mut self, len: u64) -> Result<std::borrow::Cow<'_, [u8]>, WireError>;
+    fn rest(&self) -> u64;
+
+    fn var(&mut self) -> Result<u64, WireError> {
+        let mut value = 0_u64;
+        for index in 0..VARINT_MAX {
+            let byte = self.u8()?;
+            value |= (u64::from(byte) & VARINT_LOW) << (index as u32 * VARINT_PAYLOAD_BITS);
+            if byte & VARINT_MORE == 0 {
+                return Ok(value);
+            }
+        }
+        Err(WireError::Tag {
+            what: "varint",
+            byte: VARINT_MORE,
+        })
+    }
+
+    fn bytes(&mut self) -> Result<std::borrow::Cow<'_, [u8]>, WireError> {
+        let len = self.var()?;
+        self.take(len)
+    }
+
+    fn text(&mut self) -> Result<String, WireError> {
+        String::from_utf8(self.bytes()?.into_owned()).map_err(|_| WireError::Utf8)
+    }
+
+    fn tag<T>(&mut self, what: &'static str, parse: fn(u8) -> Option<T>) -> Result<T, WireError> {
+        let byte = self.u8()?;
+        parse(byte).ok_or(WireError::Tag { what, byte })
+    }
+}
+
+impl KeptRead for Reader<'_> {
+    fn u8(&mut self) -> Result<u8, WireError> {
+        Reader::u8(self)
+    }
+
+    fn take(&mut self, len: u64) -> Result<std::borrow::Cow<'_, [u8]>, WireError> {
+        Reader::take(self, len).map(std::borrow::Cow::Borrowed)
+    }
+
+    fn rest(&self) -> u64 {
+        Reader::rest(self) as u64
+    }
+}
+
+struct BufferedSnapshot<'r, 'a> {
+    reader: &'r mut SnapshotReader<'a>,
+    buffer: Vec<u8>,
+    at: usize,
+}
+
+const KEPT_READ_BUFFER: usize = 64 * 1024;
+
+impl BufferedSnapshot<'_, '_> {
+    fn fill(&mut self, count: usize) -> Result<bool, WireError> {
+        if self.buffer.len() - self.at >= count {
+            return Ok(true);
+        }
+        if count > KEPT_READ_BUFFER {
+            return Ok(false);
+        }
+        self.buffer.drain(..self.at);
+        self.at = 0;
+        let held = self.buffer.len();
+        let wanted = (KEPT_READ_BUFFER - held)
+            .min(usize::try_from(self.reader.remaining()).unwrap_or(usize::MAX));
+        if held + wanted < count {
+            return Err(WireError::Truncated);
+        }
+        self.buffer.resize(held + wanted, 0);
+        self.reader.read_exact(&mut self.buffer[held..])?;
+        Ok(true)
+    }
+}
+
+impl KeptRead for BufferedSnapshot<'_, '_> {
+    fn u8(&mut self) -> Result<u8, WireError> {
+        self.fill(1)?;
+        let byte = self.buffer[self.at];
+        self.at += 1;
+        Ok(byte)
+    }
+
+    fn take(&mut self, len: u64) -> Result<std::borrow::Cow<'_, [u8]>, WireError> {
+        let count = usize::try_from(len).map_err(|_| WireError::Truncated)?;
+        if self.fill(count)? {
+            let taken = &self.buffer[self.at..self.at + count];
+            self.at += count;
+            return Ok(std::borrow::Cow::Borrowed(taken));
+        }
+        let mut taken = Vec::with_capacity(count);
+        taken.extend_from_slice(&self.buffer[self.at..]);
+        self.at = self.buffer.len();
+        let rest = count - taken.len();
+        if (rest as u64) > self.reader.remaining() {
+            return Err(WireError::Truncated);
+        }
+        let held = taken.len();
+        taken.resize(held + rest, 0);
+        self.reader.read_exact(&mut taken[held..])?;
+        Ok(std::borrow::Cow::Owned(taken))
+    }
+
+    fn rest(&self) -> u64 {
+        (self.buffer.len() - self.at) as u64 + self.reader.remaining()
+    }
+}
+
 pub fn kept_gates_each<E>(
     bytes: &[u8],
+    on_gate: impl FnMut(Decoded) -> Result<(), E>,
+) -> Result<Option<Vec<String>>, E>
+where
+    E: From<WireError>,
+{
+    kept_gates_read(&mut Reader::new(bytes), on_gate)
+}
+
+pub fn kept_gates_streamed<E>(
+    reader: &mut SnapshotReader<'_>,
+    on_gate: impl FnMut(Decoded) -> Result<(), E>,
+) -> Result<Option<Vec<String>>, E>
+where
+    E: From<WireError>,
+{
+    kept_gates_read(
+        &mut BufferedSnapshot {
+            reader,
+            buffer: Vec::with_capacity(KEPT_READ_BUFFER),
+            at: 0,
+        },
+        on_gate,
+    )
+}
+
+fn kept_gates_read<E>(
+    reader: &mut impl KeptRead,
     mut on_gate: impl FnMut(Decoded) -> Result<(), E>,
 ) -> Result<Option<Vec<String>>, E>
 where
     E: From<WireError>,
 {
-    let mut reader = Reader::new(bytes);
     let indexed = match reader.u8()? {
         0 => None,
         1 => {
@@ -1158,7 +1567,7 @@ where
                 .into());
             }
         };
-        let entries = decode_entries(reader.bytes()?)?;
+        let entries = decode_entries(&reader.bytes()?)?;
         on_gate(Decoded {
             header: Header {
                 kind,

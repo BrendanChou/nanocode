@@ -416,6 +416,10 @@ pub(super) fn run_rounds<'a>(
                         record: None,
                         upgrade: None,
                         replayed: true,
+                        duration_ns: None,
+                        attempt: None,
+                        time_to_first_event_ns: None,
+                        time_to_first_output_ns: None,
                     });
                 }
                 state
@@ -676,6 +680,10 @@ pub(super) fn run_rounds<'a>(
                     &response.message,
                     response.record.as_ref(),
                     response.replayed,
+                    response.duration_ns,
+                    response.attempt,
+                    response.time_to_first_event_ns,
+                    response.time_to_first_output_ns,
                 )
                 .await?;
             if !response.replayed && cursor.recovered_code_index == Some(index) {

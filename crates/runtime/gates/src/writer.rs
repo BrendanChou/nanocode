@@ -106,6 +106,7 @@ pub struct GateSession {
     prefetched_chunks: Vec<(ChunkKey, Vec<u8>)>,
     pub(crate) held: Option<crate::kept::Kept>,
     pub(crate) held_verified: bool,
+    pub(crate) turns: Option<crate::turns::SnapshotTurns>,
     checkpoint_every_gates: u64,
     checkpoint_every_bytes: u64,
     checkpoint_seq: u64,
@@ -113,7 +114,7 @@ pub struct GateSession {
 }
 
 impl GateSession {
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(nanocode_gates_only))]
     pub(crate) async fn replayable(&self) -> Result<std::collections::HashSet<String>, GatesError> {
         if !self.store.keeps_cells() {
             return Ok(std::collections::HashSet::new());
@@ -131,7 +132,7 @@ impl GateSession {
             .calls())
     }
 
-    #[cfg(target_family = "wasm")]
+    #[cfg(nanocode_gates_only)]
     pub(crate) async fn replayable(&self) -> Result<std::collections::HashSet<String>, GatesError> {
         Ok(std::collections::HashSet::new())
     }
@@ -141,7 +142,7 @@ impl GateSession {
         session: Session,
         policy: Policy,
     ) -> Result<Self, GatesError> {
-        if store.keeps_snapshots()
+        if store.reads_snapshots()
             && let Some((kept, snap_seq, live, prefetched, prefetched_chunks)) =
                 Self::kept_live(&*store, &session).await
         {
@@ -246,6 +247,7 @@ impl GateSession {
             prefetched_chunks,
             held: None,
             held_verified: false,
+            turns: None,
             checkpoint_every_gates: 0,
             checkpoint_every_bytes: 0,
             checkpoint_seq: 0,
@@ -360,13 +362,10 @@ impl GateSession {
         let Ok(writer) = self.writer() else {
             return Vec::new();
         };
-        writer
-            .live()
-            .entries()
-            .iter()
-            .map(|live| &live.entry)
-            .chain(writer.pending())
-            .filter_map(viewed)
+        let live = writer.live();
+        live.iter()
+            .filter_map(|live| viewed(&live.entry))
+            .chain(writer.pending().iter().filter_map(viewed))
             .collect()
     }
 
@@ -452,13 +451,11 @@ impl GateSession {
 
     pub async fn decision(&mut self, digest: Hash, body: &[u8]) -> Result<(), GatesError> {
         let writer = self.writer()?;
-        let known = writer
-            .live()
-            .entries()
-            .iter()
-            .map(|live| &live.entry)
-            .chain(writer.pending())
-            .any(|entry| *entry == Entry::Template(digest));
+        let known = writer.live().templates().contains(&digest)
+            || writer
+                .pending()
+                .iter()
+                .any(|entry| *entry == Entry::Template(digest));
         if !known {
             self.upload(digest, body);
         }
@@ -478,6 +475,14 @@ impl GateSession {
             .position(|(known, _)| known == digest)
         {
             return Ok(self.prefetched[at].1.clone());
+        }
+        if let Some((_, body)) = self
+            .uploads
+            .iter()
+            .find(|(known, _)| known == digest)
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::PendingTemplateUnread))
+        {
+            return Ok(body.clone());
         }
         self.store
             .template(digest)
@@ -509,26 +514,13 @@ impl GateSession {
 
     pub async fn prefetch(&mut self) -> Result<(), GatesError> {
         let live = self.writer()?.live();
-        let mut keys = std::collections::BTreeSet::new();
-        let mut templates = std::collections::BTreeSet::new();
-        for entry in live.entries().iter().map(|live| &live.entry) {
-            if let Entry::Template(digest) = entry
-                && !self.prefetched.iter().any(|(known, _)| known == digest)
-            {
-                templates.insert(*digest);
-            }
-            let Some(Content::Chunks { chunks, .. }) =
-                entry.content().map(|content| live.resolve(content))
-            else {
-                continue;
-            };
-            for chunk in chunks {
-                let key = live.chunk(&chunk.hash).ok_or_else(|| {
-                    GatesError::Facts("a chunk is outside the live context".to_owned())
-                })?;
-                keys.insert(key);
-            }
-        }
+        let mut keys: std::collections::BTreeSet<_> = live.chunk_keys().collect();
+        let templates: std::collections::BTreeSet<_> = live
+            .templates()
+            .iter()
+            .filter(|digest| !self.prefetched.iter().any(|(known, _)| known == *digest))
+            .copied()
+            .collect();
         for (known, _) in &self.prefetched_chunks {
             keys.remove(known);
         }

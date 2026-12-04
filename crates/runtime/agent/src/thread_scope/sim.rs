@@ -21,7 +21,6 @@ pub enum Mutation {
     LostUnretried,
     KeepAllEvents,
     ReservationSkipped,
-    ReimportAdvances,
     StoreSkipsFence,
     JournalLoadsFinished,
     KeepFinishedTurns,
@@ -60,7 +59,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 40] = [
         Self::PartDropped,
         Self::AdoptionSkipsRetired,
         Self::AdoptionSkipsBlobs,
@@ -76,7 +75,6 @@ impl Mutation {
         Self::LostUnretried,
         Self::KeepAllEvents,
         Self::ReservationSkipped,
-        Self::ReimportAdvances,
         Self::StoreSkipsFence,
         Self::JournalLoadsFinished,
         Self::KeepFinishedTurns,
@@ -123,7 +121,6 @@ impl Mutation {
             Self::LostUnretried => "lost_unretried",
             Self::KeepAllEvents => "keep_all_events",
             Self::ReservationSkipped => "reservation_skipped",
-            Self::ReimportAdvances => "reimport_advances",
             Self::StoreSkipsFence => "store_skips_fence",
             Self::JournalLoadsFinished => "journal_loads_finished",
             Self::KeepFinishedTurns => "keep_finished_turns",
@@ -225,4 +222,29 @@ pub fn mutate(mutation: Mutation) {
 #[must_use]
 pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
+}
+
+// Gate-log alternatives for sim callers that migrate off OneLog.
+
+pub use crate::gate_log::GateLog;
+
+/// Open a `GateLog` backed by a `GateFactLog`, the gate-log
+/// counterpart of `open` (which creates an `Arc<OneLog>`).
+pub async fn open_gate(
+    facts: std::sync::Arc<nanocode_gates::GateFactLog>,
+    session_id: &str,
+) -> Result<std::sync::Arc<GateLog>, crate::durability::StoreError> {
+    Ok(std::sync::Arc::new(GateLog::open(facts, session_id).await?))
+}
+
+/// Open a `GateLog` with cell journal support, backed by a
+/// `GateFactLog` and `GateCells`.
+pub async fn open_gate_with_cells(
+    facts: std::sync::Arc<nanocode_gates::GateFactLog>,
+    session_id: &str,
+    cells: std::sync::Arc<nanocode_gates::cells::GateCells>,
+) -> Result<std::sync::Arc<GateLog>, crate::durability::StoreError> {
+    Ok(std::sync::Arc::new(
+        GateLog::open(facts, session_id).await?.with_cells(cells),
+    ))
 }
