@@ -656,6 +656,12 @@ fn parse_args(args: &[String]) -> Option<Args> {
     while let Some(flag) = rest.next() {
         match flag.as_str() {
             "--twice" => twice = true,
+            "--snapshot-write" => {
+                nanocode_gatelog::sim::write_snapshots_at(rest.next()?.parse().ok()?);
+            }
+            "--snapshot-unread" => {
+                nanocode_gatelog::sim::read_snapshots_without(rest.next()?.parse().ok()?);
+            }
             "--seed-lines" => seed_lines = true,
             "--jobs" => jobs = rest.next()?.parse().ok().filter(|&jobs| jobs > 0)?,
             "--trace-dir" => live::trace_to(rest.next()?),

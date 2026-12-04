@@ -122,3 +122,26 @@ pub fn release_formats(released: bool) {
 pub(crate) fn formats_released() -> bool {
     FORMATS_RELEASED.get()
 }
+
+static SNAPSHOT_WRITTEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+static SNAPSHOT_UNREAD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn write_snapshots_at(version: u8) {
+    SNAPSHOT_WRITTEN.store(version, std::sync::atomic::Ordering::Release);
+}
+
+pub fn read_snapshots_without(version: u8) {
+    SNAPSHOT_UNREAD.store(version, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn snapshot_written() -> Option<u8> {
+    match SNAPSHOT_WRITTEN.load(std::sync::atomic::Ordering::Acquire) {
+        0 => None,
+        version => Some(version),
+    }
+}
+
+pub(crate) fn snapshot_unread(version: u8) -> bool {
+    SNAPSHOT_UNREAD.load(std::sync::atomic::Ordering::Acquire) == version
+}

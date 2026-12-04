@@ -741,6 +741,7 @@ default_table='
 4 write_set pass --scenario write_set
 1 write_set_twice pass --scenario write_set --twice
 1 write_set_do pass --scenario write_set --store do
+1 write_set_do_snapshot_v6 pass --scenario write_set --store do --snapshot-write 6
 1 write_set_scale pass:8:1:30 --scenario write_set --scale 1600
 1 write_set_core pass --scenario write_set --subject core
 1 write_set_core_do pass --scenario write_set --subject core --store do
@@ -1112,6 +1113,8 @@ default_table='
 1 canary_facts_released_blobs_empty canary:20 --scenario facts --mutation released_blobs_empty
 8 backend_facts pass --scenario backend_facts
 2 backend_facts_twice pass --scenario backend_facts --twice
+2 backend_facts_snapshot_v6 pass --scenario backend_facts --snapshot-write 6
+2 backend_facts_snapshot_v6_unread pass --scenario backend_facts --snapshot-write 6 --snapshot-unread 6
 1 canary_backend_facts_result_without_intent canary:20 --scenario backend_facts --mutation result_without_intent
 1 canary_backend_facts_media_unrendered canary:20 --scenario backend_facts --mutation media_unrendered
 1 canary_backend_facts_undecided_notice canary:20 --scenario backend_facts --mutation undecided_notice

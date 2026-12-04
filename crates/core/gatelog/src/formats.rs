@@ -20,16 +20,19 @@ pub const LOG_VERSION: u8 = 1;
 
 pub const SNAPSHOT_FAMILY: &str = "gatelog_snapshot";
 
-pub const SNAPSHOT_VERSION: u8 = 5;
+pub const SNAPSHOT_VERSION: u8 = 6;
 
-pub const SNAPSHOT_READS: [u8; 2] = [4, SNAPSHOT_VERSION];
+pub const SNAPSHOT_READS: [u8; 3] = [4, 5, SNAPSHOT_VERSION];
 
-const SNAPSHOT_RELEASES: [(u8, Option<&str>); 5] = [
+pub const SNAPSHOT_WRITE: u8 = 5;
+
+const SNAPSHOT_RELEASES: [(u8, Option<&str>); 6] = [
     (1, None),
     (2, None),
     (3, None),
     (4, Some("build-6207f41")),
-    (SNAPSHOT_VERSION, Some("build-5716e5d")),
+    (5, Some("build-5716e5d")),
+    (SNAPSHOT_VERSION, None),
 ];
 
 pub const DEFAULT_SNAPSHOT: Option<u8> = None;
@@ -105,6 +108,25 @@ pub fn snapshot_releases() -> Vec<(u8, Option<&'static str>)> {
         "the newest gate log fold snapshot format is registered last"
     );
     formats
+}
+
+#[must_use]
+pub fn snapshot_writable() -> u8 {
+    if let Some(version) = crate::sim::snapshot_written() {
+        return version;
+    }
+    assert!(
+        SNAPSHOT_RELEASES
+            .iter()
+            .any(|(format, release)| *format == SNAPSHOT_WRITE && release.is_some()),
+        "a release reads the fold snapshot version sessions write"
+    );
+    SNAPSHOT_WRITE
+}
+
+#[must_use]
+pub fn snapshot_reads(version: u8) -> bool {
+    SNAPSHOT_READS.contains(&version) && !crate::sim::snapshot_unread(version)
 }
 
 #[must_use]

@@ -971,7 +971,7 @@ enum SnapshotSink {
 impl SnapshotWriter {
     fn new(codec: Codec) -> Result<Self, WireError> {
         let sink = match codec {
-            Codec::Plain => SnapshotSink::Plain(vec![crate::formats::SNAPSHOT_VERSION, 0]),
+            Codec::Plain => SnapshotSink::Plain(vec![crate::formats::snapshot_writable(), 0]),
             Codec::Zstd { level, dictionary } => {
                 let tight = Level::new(LEVEL_MAX).unwrap_or(level);
                 let encoder = nanocode_zstd::StreamingEncoder::new(dictionary.bytes(), tight.get())
@@ -1038,7 +1038,7 @@ pub fn seal_snapshot_with<E: From<WireError>>(
                 body
             } else {
                 let mut body = Vec::with_capacity(frame.len() + 16);
-                body.push(crate::formats::SNAPSHOT_VERSION);
+                body.push(crate::formats::snapshot_writable());
                 body.push(COMPRESSED);
                 put_var(&mut body, dictionary.id());
                 body.extend_from_slice(&frame);
@@ -1070,7 +1070,7 @@ pub fn open_snapshot(session_key: u64, body: &[u8], verify: bool) -> Result<Vec<
     }
     let mut reader = Reader::new(sealed);
     let version = reader.u8()?;
-    if !crate::formats::SNAPSHOT_READS.contains(&version) {
+    if !crate::formats::snapshot_reads(version) {
         return Err(WireError::Version(version));
     }
     let flags = reader.u8()?;
@@ -1125,7 +1125,7 @@ impl<'a> SnapshotReader<'a> {
         }
         let mut reader = Reader::new(sealed);
         let version = reader.u8()?;
-        if !crate::formats::SNAPSHOT_READS.contains(&version) {
+        if !crate::formats::snapshot_reads(version) {
             return Err(WireError::Version(version));
         }
         let flags = reader.u8()?;
