@@ -1,15 +1,17 @@
 use std::{num::NonZeroU32, ops::Range, process::ExitCode, sync::Arc};
 
-use nanocode_durability_core::{Sql, SqlAccess, SqlStatement};
+use nanocode_durability_core::{Sql, SqlAccess, SqlStatement, StoreError};
 use nanocode_log_query::{
-    DefaultClassifier, LogIndexWriter, MemoryLogIndex, PrefixClassifier, ProjectedBatch,
+    DefaultClassifier, LogIndexWriter, LogQueryError, MemoryLogIndex, PrefixClassifier, ProjectedBatch,
     QueryBounds, QueryContext, ReadOnlySql, ReadPolicy, ScopeMeta, TenantContext, TenantPolicy,
     fold_stored_rows, sim as log_sim, validate_readonly_sql,
 };
 use nanocode_log_query_runtime::{
-    DirtySessions, GateLogProjector, LogCatchUp, LogProjector, LogQueryTools, LogSink,
-    MemoryLogSink,
+    GateLogProjector, LogCatchUp, LogProjector, LogQueryTools,
+    LogSink, MemoryLogSink, SqlLogSink,
+    gate_sim::{self, GateMutation},
 };
+use nanocode_partitions::Partition;
 use nanocode_sync::block_on;
 use nanocode_tool_host::{Tool, ToolContext, ToolInput};
 use nanocode_turnlog::{
@@ -57,6 +59,7 @@ pub struct LogQueryOutcome {
 
 fn simulate(seed: u64, mutation: LogQueryMutation) -> LogQueryOutcome {
     log_sim::set_mutation(mutation);
+    gate_sim::set_mutation(to_gate_mutation(mutation));
     let mut rng = Rng::derive(seed, "log_query");
     let parts = u32::try_from(rng.range(2, 9)).unwrap_or(4);
     let scopes_n = usize::try_from(rng.range(4, 13)).unwrap_or(6);
@@ -69,12 +72,13 @@ fn simulate(seed: u64, mutation: LogQueryMutation) -> LogQueryOutcome {
     };
 
     let result = block_on(run_seed_async(
-        &mut rng, parts, scopes_n, turns_n, batch_size, &mut stats,
+        seed, mutation, &mut rng, parts, scopes_n, turns_n, batch_size, &mut stats,
     ));
     let result = result.and_then(|digest| {
         crate::loggates::check(seed).map(|gates| fnv(digest, &gates.to_le_bytes()))
     });
     log_sim::set_mutation(LogQueryMutation::None);
+    gate_sim::set_mutation(GateMutation::None);
     let (digest, wrong) = match result {
         Ok(digest) => (digest, None),
         Err(message) => (0, Some(message)),
@@ -88,6 +92,8 @@ fn simulate(seed: u64, mutation: LogQueryMutation) -> LogQueryOutcome {
 }
 
 async fn run_seed_async(
+    seed: u64,
+    mutation: LogQueryMutation,
     rng: &mut Rng,
     parts: u32,
     scopes_n: usize,
@@ -265,7 +271,7 @@ async fn run_seed_async(
 
     check_readonly_guard()?;
     check_sql_replay_and_catchup().await?;
-    check_gate_log_projector().await?;
+    check_gate_log_projector_dst(seed, mutation).await?;
 
     let mut digest = FNV_OFFSET;
     digest = fnv(digest, &(actual_events as u64).to_le_bytes());
@@ -511,175 +517,716 @@ async fn check_sql_replay_and_catchup() -> Result<(), String> {
     Ok(())
 }
 
-async fn check_gate_log_projector() -> Result<(), String> {
-    use nanocode_gatelog::{
-        AtRisk, Block, Codec, GateStore, InputClass, NotifyingGates, Outcome as GateOutcome,
-        Session, SqlGates, Status as GateStatus, ThinkingRetention, ValueKind,
-    };
-    use nanocode_gates::{GateSession, Policy, Window};
+fn to_gate_mutation(mutation: LogQueryMutation) -> GateMutation {
+    match mutation {
+        LogQueryMutation::ReplayNonIdempotent => GateMutation::ReplayNonIdempotent,
+        LogQueryMutation::GateCrossBatchStateLost => GateMutation::GateCrossBatchStateLost,
+        LogQueryMutation::GateSeqUnordered => GateMutation::GateSeqUnordered,
+        LogQueryMutation::GateChunkUnbounded => GateMutation::GateChunkUnbounded,
+        _ => GateMutation::None,
+    }
+}
 
-    let lite: Arc<dyn Sql> =
-        crate::writeset::Lite::open().map_err(|err| format!("open gate proj sqlite: {err}"))?;
-    LogIndexWriter::migrate(lite.as_ref())
-        .await
-        .map_err(|err| format!("migrate gate proj log_query: {err}"))?;
-    let raw_gates = SqlGates::sole(Arc::clone(&lite))
-        .await
-        .map_err(|err| format!("open SqlGates::sole: {err}"))?;
-    let notifying = Arc::new(NotifyingGates::new(raw_gates));
-    let scope = "acme/gate-proj";
-    let session = Session::new(scope);
-    let policy = Policy {
-        codec: Codec::Zstd {
-            level: nanocode_gatelog::Level::new(1).expect("level"),
-            dictionary: nanocode_gatelog::Dictionary::GATELOG_V1,
-        },
-        at_risk: AtRisk { max: None },
-        seen: Window::Turns(2),
-        thinking: ThinkingRetention::Session,
-    };
-    let mut gs = GateSession::open(
-        Arc::clone(&notifying) as Arc<dyn GateStore>,
-        session,
-        policy,
-    )
-    .await
-    .map_err(|err| format!("open GateSession: {err:?}"))?;
+#[derive(Clone)]
+struct GateFaultState {
+    enabled: bool,
+    rng: Rng,
+    gap_injected: bool,
+    transient_budget: u32,
+    shuffle_budget: u32,
+}
 
-    // Write 2 turns, compact (advancing head.root!), then write 1 more turn — BEFORE projecting!
-    for idx in 0u64..3 {
-        let mut id = [0u8; 16];
-        id[..8].copy_from_slice(&idx.to_le_bytes());
-        let mut framed = Vec::new();
-        let tid = format!("gt-{idx}");
-        nanocode_gatelog::put_var(&mut framed, tid.len() as u64);
-        framed.extend_from_slice(tid.as_bytes());
-        nanocode_gatelog::put_var(&mut framed, 0);
-        nanocode_gatelog::put_var(&mut framed, 0);
-        let meta = br#"{"actor":"alice"}"#;
-        nanocode_gatelog::put_var(&mut framed, meta.len() as u64);
-        framed.extend_from_slice(meta);
-        let prompt_json = json!({ "instruction": format!("gate prompt {idx}") }).to_string();
-        framed.extend_from_slice(prompt_json.as_bytes());
-        let _ = gs
-            .input(InputClass::Prompt, id, &framed)
-            .map_err(|err| format!("input: {err:?}"))?;
-        gs.value(
-            ValueKind::Time,
-            (1_764_800_000_000u64 + idx * 1000).to_le_bytes().to_vec(),
-        )
-        .map_err(|err| format!("time: {err:?}"))?;
-        let _ = gs
-            .output(
-                idx * 4 + 1,
-                vec![Block::ToolUse {
-                    id: format!("gc-{idx}"),
-                    tool: 0,
-                    input: br#"{"path":"a.rs"}"#.to_vec(),
-                }],
-                10,
-                true,
-            )
-            .await
-            .map_err(|err| format!("tool_use: {err:?}"))?;
-        let body = if idx == 1 {
-            // Multi-chunk compressed payload (>64 KiB) to verify zstd chunk_body + 8 KiB prefix cap
-            format!("chunk_needle_hit {}", "x".repeat(120_000))
-        } else {
-            format!("gate result {idx}")
-        };
-        gs.result(idx * 4 + 1, 0, GateStatus::Ok, body.as_bytes())
-            .map_err(|err| format!("result: {err:?}"))?;
-        let _ = gs
-            .output(idx * 4 + 2, vec![Block::Text(format!("gate answer {idx}"))], 10, true)
-            .await
-            .map_err(|err| format!("answer: {err:?}"))?;
-        let _ = gs
-            .reply(GateOutcome::Completed)
-            .await
-            .map_err(|err| format!("reply: {err:?}"))?;
-        gs.published()
-            .map_err(|err| format!("published: {err:?}"))?;
-        if idx == 1 {
-            gs.compact([0u8; 32], b"compacted summary", Vec::new())
-                .await
-                .map_err(|err| format!("compact: {err:?}"))?;
+struct FaultyGateStore<S> {
+    inner: Arc<S>,
+    faults: nanocode_sync::Atom<GateFaultState>,
+}
+
+impl<S> FaultyGateStore<S> {
+    fn new(inner: Arc<S>, seed: u64) -> Self {
+        Self {
+            inner,
+            faults: nanocode_sync::Atom::new(GateFaultState {
+                enabled: true,
+                rng: Rng::derive(seed, "gate_store_faults"),
+                gap_injected: false,
+                transient_budget: 6,
+                shuffle_budget: 24,
+            }),
         }
     }
 
-    let projector = GateLogProjector::sql(Arc::clone(&notifying), Arc::clone(&lite))
-        .with_dirty(Arc::clone(&notifying) as Arc<dyn DirtySessions>);
-    let stats = projector
-        .drain_dirty()
+    fn set_enabled(&self, enabled: bool) {
+        self.faults.update(|s| s.enabled = enabled);
+    }
+}
+
+struct BufferingLiveSink {
+    head: Option<nanocode_gatelog::Head>,
+    gates: Vec<(u64, Vec<u8>)>,
+    chunks: Vec<(nanocode_gatelog::ChunkKey, Vec<u8>)>,
+    templates: Vec<(nanocode_gatelog::Hash, Vec<u8>)>,
+}
+
+impl nanocode_gatelog::LiveSink for BufferingLiveSink {
+    fn head(&mut self, head: nanocode_gatelog::Head) -> Result<(), StoreError> {
+        self.head = Some(head);
+        Ok(())
+    }
+
+    fn gate(&mut self, seq: u64, record: &[u8]) -> Result<(), StoreError> {
+        self.gates.push((seq, record.to_vec()));
+        Ok(())
+    }
+
+    fn chunk(&mut self, key: nanocode_gatelog::ChunkKey, body: &[u8]) -> Result<(), StoreError> {
+        self.chunks.push((key, body.to_vec()));
+        Ok(())
+    }
+
+    fn template(&mut self, digest: nanocode_gatelog::Hash, body: &[u8]) -> Result<(), StoreError> {
+        self.templates.push((digest, body.to_vec()));
+        Ok(())
+    }
+}
+
+impl<S: nanocode_gatelog::GateStore + Send + Sync> nanocode_gatelog::GateStore
+    for FaultyGateStore<S>
+{
+    fn claim<'a>(
+        &'a self,
+        session: &'a nanocode_gatelog::Session,
+    ) -> nanocode_durability_core::StoreFuture<'a, Result<nanocode_gatelog::Head, StoreError>> {
+        self.inner.claim(session)
+    }
+
+    fn tip<'a>(
+        &'a self,
+        session: &'a nanocode_gatelog::Session,
+    ) -> nanocode_durability_core::StoreFuture<'a, Result<Option<nanocode_gatelog::Tip>, StoreError>>
+    {
+        self.inner.tip(session)
+    }
+
+    fn append<'a>(
+        &'a self,
+        session: &'a nanocode_gatelog::Session,
+        head: nanocode_gatelog::Head,
+        gate: &'a nanocode_gatelog::Encoded,
+    ) -> nanocode_durability_core::StoreFuture<
+        'a,
+        Result<nanocode_gatelog::Head, nanocode_gatelog::GateError>,
+    > {
+        self.inner.append(session, head, gate)
+    }
+
+    fn live<'a>(
+        &'a self,
+        session: &'a nanocode_gatelog::Session,
+        sink: &'a mut dyn nanocode_gatelog::LiveSink,
+    ) -> nanocode_durability_core::StoreFuture<'a, Result<nanocode_gatelog::Head, StoreError>> {
+        self.inner.live(session, sink)
+    }
+
+    fn gates_after<'a>(
+        &'a self,
+        session: &'a nanocode_gatelog::Session,
+        after: u64,
+        limit: u64,
+        sink: &'a mut dyn nanocode_gatelog::LiveSink,
+    ) -> nanocode_durability_core::StoreFuture<'a, Result<nanocode_gatelog::Head, StoreError>> {
+        Box::pin(async move {
+            let mut action = 0u8;
+            let mut stale_raw: Option<(u64, Vec<u8>)> = None;
+            self.faults.update(|s| {
+                if !s.enabled {
+                    return;
+                }
+                let roll = s.rng.below(100);
+                if roll < 12 && s.transient_budget > 0 {
+                    s.transient_budget -= 1;
+                    action = 1;
+                } else if roll < 65 && s.shuffle_budget > 0 {
+                    s.shuffle_budget -= 1;
+                    action = 2;
+                }
+            });
+            if action == 1 {
+                return Err(StoreError::Backend("injected gate read fault".to_owned()));
+            }
+            if action == 0 {
+                return self.inner.gates_after(session, after, limit, sink).await;
+            }
+            if after > 0 {
+                let mut prev_buf = BufferingLiveSink {
+                    head: None,
+                    gates: Vec::new(),
+                    chunks: Vec::new(),
+                    templates: Vec::new(),
+                };
+                if self
+                    .inner
+                    .gates_after(session, after.saturating_sub(1), 1, &mut prev_buf)
+                    .await
+                    .is_ok()
+                {
+                    stale_raw = prev_buf.gates.into_iter().next();
+                }
+            }
+            let mut buf = BufferingLiveSink {
+                head: None,
+                gates: Vec::new(),
+                chunks: Vec::new(),
+                templates: Vec::new(),
+            };
+            let head = self
+                .inner
+                .gates_after(session, after, limit, &mut buf)
+                .await?;
+            if let Some(h) = buf.head {
+                sink.head(h)?;
+            }
+            for (k, b) in buf.chunks {
+                sink.chunk(k, &b)?;
+            }
+            for (d, b) in buf.templates {
+                sink.template(d, &b)?;
+            }
+            let mut gates = buf.gates;
+            if !gates.is_empty() {
+                let mut inject_gap = false;
+                let mut shuffle_seed = 0u64;
+                self.faults.update(|s| {
+                    shuffle_seed = s.rng.below(u64::MAX);
+                    if !s.gap_injected && gates.len() >= 2 && (shuffle_seed & 1) == 0 {
+                        s.gap_injected = true;
+                        inject_gap = true;
+                    }
+                });
+                if inject_gap {
+                    gates.remove(0);
+                }
+                if let Some((dup_seq, dup_raw)) = gates.first().cloned() {
+                    gates.push((dup_seq, dup_raw));
+                }
+                if let Some((stale_seq, stale_bytes)) = stale_raw {
+                    gates.push((stale_seq, stale_bytes));
+                }
+                if gates.len() > 1 {
+                    let mut r = Rng::derive(shuffle_seed, "gate_shuffle");
+                    for i in (1..gates.len()).rev() {
+                        let j = r.below((i + 1) as u64) as usize;
+                        gates.swap(i, j);
+                    }
+                }
+            }
+            for (seq, raw) in gates {
+                sink.gate(seq, &raw)?;
+            }
+            Ok(head)
+        })
+    }
+
+    fn session_tips<'a>(
+        &'a self,
+    ) -> nanocode_durability_core::StoreFuture<'a, Result<Option<Vec<(String, u64)>>, StoreError>>
+    {
+        self.inner.session_tips()
+    }
+
+    fn chunks<'a>(
+        &'a self,
+        session: &'a nanocode_gatelog::Session,
+        keys: &'a [nanocode_gatelog::ChunkKey],
+        sink: &'a mut dyn nanocode_gatelog::ChunkSink,
+    ) -> nanocode_durability_core::StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            let mut fail = false;
+            self.faults.update(|s| {
+                if s.enabled && s.transient_budget > 0 && s.rng.below(10) == 0 {
+                    s.transient_budget -= 1;
+                    fail = true;
+                }
+            });
+            if fail {
+                return Err(StoreError::Backend("injected chunk read fault".to_owned()));
+            }
+            self.inner.chunks(session, keys, sink).await
+        })
+    }
+
+    fn template<'a>(
+        &'a self,
+        digest: &'a nanocode_gatelog::Hash,
+    ) -> nanocode_durability_core::StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        self.inner.template(digest)
+    }
+
+    fn put_template<'a>(
+        &'a self,
+        digest: &'a nanocode_gatelog::Hash,
+        body: &'a [u8],
+    ) -> nanocode_durability_core::StoreFuture<'a, Result<(), StoreError>> {
+        self.inner.put_template(digest, body)
+    }
+}
+
+#[derive(Clone)]
+struct SinkFaultState {
+    enabled: bool,
+    rng: Rng,
+    pre_budget: u32,
+    post_budget: u32,
+}
+
+struct FaultySqlSink {
+    inner: Arc<SqlLogSink>,
+    faults: nanocode_sync::Atom<SinkFaultState>,
+}
+
+impl FaultySqlSink {
+    fn new(inner: Arc<SqlLogSink>, seed: u64) -> Self {
+        Self {
+            inner,
+            faults: nanocode_sync::Atom::new(SinkFaultState {
+                enabled: true,
+                rng: Rng::derive(seed, "sink_faults"),
+                pre_budget: 5,
+                post_budget: 5,
+            }),
+        }
+    }
+
+    fn set_enabled(&self, enabled: bool) {
+        self.faults.update(|s| s.enabled = enabled);
+    }
+}
+
+impl LogSink for FaultySqlSink {
+    fn cursor<'a>(
+        &'a self,
+        part: Partition,
+        reader: &'a str,
+    ) -> nanocode_durability_core::StoreFuture<'a, Result<u64, LogQueryError>> {
+        self.inner.cursor(part, reader)
+    }
+
+    fn flush<'a>(
+        &'a self,
+        batch: &'a ProjectedBatch,
+    ) -> nanocode_durability_core::StoreFuture<'a, Result<(), LogQueryError>> {
+        self.inner.flush(batch)
+    }
+
+    fn advance<'a>(
+        &'a self,
+        part: Partition,
+        reader: &'a str,
+        pos: u64,
+    ) -> nanocode_durability_core::StoreFuture<'a, Result<(), LogQueryError>> {
+        self.inner.advance(part, reader, pos)
+    }
+
+    fn commit<'a>(
+        &'a self,
+        part: Partition,
+        reader: &'a str,
+        pos: u64,
+        batch: &'a ProjectedBatch,
+    ) -> nanocode_durability_core::StoreFuture<'a, Result<(), LogQueryError>> {
+        Box::pin(async move {
+            let mut mode = 0u8;
+            self.faults.update(|s| {
+                if !s.enabled {
+                    return;
+                }
+                let roll = s.rng.below(100);
+                if roll < 12 && s.pre_budget > 0 {
+                    s.pre_budget -= 1;
+                    mode = 1;
+                } else if roll < 24 && s.post_budget > 0 {
+                    s.post_budget -= 1;
+                    mode = 2;
+                }
+            });
+            if mode == 1 {
+                return Err(LogQueryError::Store(StoreError::Backend(
+                    "injected pre-commit sink fault".to_owned(),
+                )));
+            }
+            self.inner.commit(part, reader, pos, batch).await?;
+            if mode == 2 {
+                return Err(LogQueryError::Store(StoreError::Backend(
+                    "injected post-commit sink fault".to_owned(),
+                )));
+            }
+            Ok(())
+        })
+    }
+}
+
+async fn check_gate_log_projector_dst(
+    seed: u64,
+    mutation: LogQueryMutation,
+) -> Result<(), String> {
+    let mut rng = Rng::derive(seed, "gate_log_projector_dst");
+    let notifying = Arc::new(nanocode_gatelog::NotifyingGates::new(
+        nanocode_gatelog::MemoryGates::new(),
+    ));
+    let faulty_store = Arc::new(FaultyGateStore::new(notifying.clone(), seed));
+
+    let live_sql: Arc<dyn Sql> =
+        crate::writeset::Lite::open().map_err(|e| format!("open live sqlite: {e}"))?;
+    LogIndexWriter::migrate(live_sql.as_ref())
         .await
-        .map_err(|err| format!("gate projector drain_dirty: {err}"))?;
-    if stats.entries < 3 {
-        return Err(format!("expected >=3 projected gates, got {}", stats.entries));
+        .map_err(|e| format!("migrate live log_query: {e}"))?;
+    let live_sink_inner = Arc::new(SqlLogSink::new(live_sql.clone()));
+    let faulty_sink = Arc::new(FaultySqlSink::new(live_sink_inner.clone(), seed));
+
+    let session_count = 3 + rng.below(3) as usize;
+    let batch_size = 1 + rng.below(2);
+    let max_text = 4_096usize;
+
+    let mut projector = GateLogProjector::with_sink(
+        faulty_store.clone(),
+        faulty_sink.clone(),
+        Arc::new(DefaultClassifier),
+    )
+    .with_dirty(notifying.clone())
+    .with_batch_size(batch_size)
+    .with_max_text_bytes(max_text);
+
+    let mut sessions = Vec::with_capacity(session_count);
+    let mut writers = Vec::with_capacity(session_count);
+    let mut expected_chunk_tokens: Vec<(String, String)> = Vec::new();
+    let tools = vec!["bash".to_owned(), "read".to_owned(), "grep".to_owned()];
+
+    for s_idx in 0..session_count {
+        let name = if s_idx == session_count - 1 {
+            format!("excluded-gate-dst-{seed}-{s_idx}")
+        } else {
+            format!("tenant-a/gate-dst-{seed}-{s_idx}")
+        };
+        let session = nanocode_gatelog::Session::new(&name);
+        let head = nanocode_gatelog::GateStore::claim(notifying.as_ref(), &session)
+            .await
+            .map_err(|e| format!("claim session: {e}"))?;
+        let codec = if (s_idx as u64 + seed).is_multiple_of(2) {
+            nanocode_gatelog::Codec::Zstd { level: nanocode_gatelog::Level::new(3).expect("zstd level"), dictionary: nanocode_gatelog::Dictionary::GATELOG_V1 }
+        } else {
+            nanocode_gatelog::Codec::Plain
+        };
+        let mut writer = nanocode_gatelog::Writer::new(
+            session,
+            nanocode_gatelog::LiveContext::new(head),
+            codec,
+            nanocode_gatelog::AtRisk::STANDARD,
+        );
+        writer
+            .retable(&tools, |_, _, _| Err("unused".to_owned()))
+            .map_err(|e| format!("retable: {e:?}"))?;
+        sessions.push(name);
+        writers.push((writer, head, 0u64));
     }
-    // Verify ALL 3 turns survived across compaction (gates_after ignores head.root!)
-    let rows = lite
-        .run(
-            SqlAccess::Read,
-            "sim.gate_proj.verify",
-            &[
-                SqlStatement {
-                    sql: "SELECT CAST(COUNT(*) AS TEXT) FROM nanocode_log_turns WHERE scope = ?1",
-                    params: vec![scope],
-                },
-                SqlStatement {
-                    sql: "SELECT CAST(MAX(length(text)) AS TEXT), CAST(MAX(length(payload)) AS TEXT) FROM nanocode_log_events WHERE scope = ?1",
-                    params: vec![scope],
-                },
-            ],
-        )
-        .await
-        .map_err(|err| format!("verify gate proj rows: {err}"))?;
-    let turn_cnt = rows
-        .first()
-        .and_then(|s| s.first())
-        .and_then(|r| r.first())
-        .and_then(Option::as_deref)
-        .unwrap_or("");
-    if turn_cnt != "3" {
-        return Err(format!(
-            "GateLogProjector missed pre-compaction turns: turn_count={turn_cnt} (expected 3)"
-        ));
+
+    let mut now_ms = 1_700_000_000_000_u64 + (seed % 10_000) * 1000;
+    let turns_per_session = 3 + rng.below(3) as usize;
+    let mut id_counter = 1u128;
+
+    for turn_round in 0..turns_per_session {
+        for s_idx in 0..session_count {
+            let sess_name = sessions[s_idx].clone();
+            let session = nanocode_gatelog::Session::new(&sess_name);
+            let (writer, head, call_seq) = &mut writers[s_idx];
+            let turn_id = format!("gt-{seed}-{s_idx}-{turn_round}");
+            let tool_idx = ((rng.below(100) as usize) + turn_round) % tools.len();
+            let call_id = format!("call-{s_idx}-{turn_round}");
+            let prompt_frame = json!({
+                "turn_id": turn_id,
+                "actor": "user",
+                "prompt": format!("gate prompt {s_idx}-{turn_round}"),
+            })
+            .to_string();
+
+            now_ms += 100;
+            writer
+                .value(nanocode_gatelog::ValueKind::Time, now_ms.to_le_bytes().to_vec())
+                .map_err(|e| format!("value A: {e:?}"))?;
+            id_counter += 1;
+            writer
+                .input(
+                    nanocode_gatelog::InputClass::Prompt,
+                    id_counter.to_le_bytes(),
+                    prompt_frame.as_bytes(),
+                )
+                .map_err(|e| format!("input: {e:?}"))?;
+            let call_a = *call_seq;
+            *call_seq += 1;
+            let _ = writer
+                .output(
+                    call_a,
+                    vec![nanocode_gatelog::Block::ToolUse {
+                        id: call_id.clone(),
+                        tool: tool_idx as u64,
+                        input: json!({ "cmd": format!("echo {turn_round}") })
+                            .to_string()
+                            .into_bytes(),
+                    }],
+                    1_000,
+                    true,
+                )
+                .map_err(|e| format!("output A: {e:?}"))?;
+            let encoded_a = writer
+                .at_risk()
+                .map_err(|err| format!("encode gate A failed: {err:?}"))?;
+            let head_a = nanocode_gatelog::GateStore::append(
+                notifying.as_ref(),
+                &session,
+                *head,
+                encoded_a,
+            )
+            .await
+            .map_err(|err| format!("append gate A failed: {err:?}"))?;
+            *head = head_a;
+            let _ = writer.committed(head_a);
+
+            if rng.below(3) == 0 {
+                let _ = projector.drain_dirty().await;
+            }
+            if rng.below(4) == 0 {
+                projector = GateLogProjector::with_sink(
+                    faulty_store.clone(),
+                    faulty_sink.clone(),
+                    Arc::new(DefaultClassifier),
+                )
+                .with_dirty(notifying.clone())
+                .with_batch_size(batch_size)
+                .with_max_text_bytes(max_text);
+            }
+
+            now_ms += 50;
+            writer
+                .value(nanocode_gatelog::ValueKind::Time, now_ms.to_le_bytes().to_vec())
+                .map_err(|e| format!("value B: {e:?}"))?;
+            let is_large = turn_round == 1;
+            let result_bytes = if is_large {
+                let marker = format!("CHUNK_MARKER_{seed}_{s_idx}_{turn_round}:");
+                expected_chunk_tokens.push((sess_name.clone(), marker.clone()));
+                let mut big = marker.into_bytes();
+                big.resize(96 * 1024, b'Z');
+                big
+            } else {
+                format!("small result {s_idx}-{turn_round}").into_bytes()
+            };
+            writer
+                .result(call_a, 0, nanocode_gatelog::Status::Ok, &result_bytes)
+                .map_err(|e| format!("result B: {e:?}"))?;
+            let call_b = *call_seq;
+            *call_seq += 1;
+            let _ = writer
+                .output(
+                    call_b,
+                    vec![nanocode_gatelog::Block::Text(format!(
+                        "reply {s_idx}-{turn_round}"
+                    ))],
+                    500,
+                    true,
+                )
+                .map_err(|e| format!("output B: {e:?}"))?;
+            let encoded_b = writer
+                .reply(nanocode_gatelog::Outcome::Completed)
+                .map_err(|err| format!("encode gate B failed: {err:?}"))?;
+            let head_b = nanocode_gatelog::GateStore::append(
+                notifying.as_ref(),
+                &session,
+                *head,
+                encoded_b,
+            )
+            .await
+            .map_err(|err| format!("append gate B failed: {err:?}"))?;
+            *head = head_b;
+            let _ = writer.committed(head_b);
+            let _ = writer.published();
+
+            if turn_round == 1 && (s_idx == 0 || rng.below(2) == 0) {
+                now_ms += 25;
+                let summary = format!("compacted summary {s_idx} after turn {turn_round}");
+                let encoded_c = writer
+                    .compact([0u8; 32], summary.as_bytes(), Vec::new(), Vec::new(), &[])
+                    .map_err(|err| format!("encode compact failed: {err:?}"))?;
+                let head_c = nanocode_gatelog::GateStore::append(
+                    notifying.as_ref(),
+                    &session,
+                    *head,
+                    encoded_c,
+                )
+                .await
+                .map_err(|err| format!("append compact failed: {err:?}"))?;
+                *head = head_c;
+                let _ = writer.committed(head_c);
+            }
+
+            if rng.below(5) == 0 {
+                let _ = notifying.take_dirty();
+            } else if rng.below(2) == 0 {
+                let _ = projector.drain_dirty().await;
+            }
+            if rng.below(3) == 0 {
+                projector = GateLogProjector::with_sink(
+                    faulty_store.clone(),
+                    faulty_sink.clone(),
+                    Arc::new(DefaultClassifier),
+                )
+                .with_dirty(notifying.clone())
+                .with_batch_size(batch_size)
+                .with_max_text_bytes(max_text);
+            }
+        }
     }
-    let max_text: usize = rows
-        .get(1)
-        .and_then(|s| s.first())
-        .and_then(|r| r.first())
-        .and_then(Option::as_deref)
-        .unwrap_or("0")
-        .parse()
-        .unwrap_or(0);
-    let max_payload: usize = rows
-        .get(1)
-        .and_then(|s| s.first())
-        .and_then(|r| r.get(1))
-        .and_then(Option::as_deref)
-        .unwrap_or("999")
-        .parse()
-        .unwrap_or(999);
-    if max_text > 8_192 || max_payload != 0 {
-        return Err(format!(
-            "GateLogProjector bloat check failed: max_text={max_text} (<=8192), max_payload={max_payload} (==0)"
-        ));
-    }
-    // Verify 1-query session_tips + reconcile_all is an idempotent no-op once caught up.
-    let rec = projector
+
+    faulty_store.set_enabled(false);
+    faulty_sink.set_enabled(false);
+    let recovery = GateLogProjector::with_sink(
+        faulty_store.clone(),
+        faulty_sink.clone(),
+        Arc::new(DefaultClassifier),
+    )
+    .with_batch_size(batch_size)
+    .with_max_text_bytes(max_text);
+
+    recovery
         .reconcile_all()
         .await
         .map_err(|err| format!("reconcile_all failed: {err}"))?;
-    if rec.entries != 0 {
+
+    let ref_sql: Arc<dyn Sql> =
+        crate::writeset::Lite::open().map_err(|e| format!("open ref sqlite: {e}"))?;
+    LogIndexWriter::migrate(ref_sql.as_ref())
+        .await
+        .map_err(|e| format!("migrate ref log_query: {e}"))?;
+    let prev_gate_mut = to_gate_mutation(mutation);
+    gate_sim::set_mutation(GateMutation::None);
+    let oracle = GateLogProjector::sql(notifying.clone(), ref_sql.clone())
+        .with_batch_size(2048)
+        .with_max_text_bytes(max_text);
+    let oracle_res = oracle.reconcile_all().await;
+    gate_sim::set_mutation(prev_gate_mut);
+    oracle_res.map_err(|err| format!("oracle backfill failed: {err}"))?;
+
+    let tables = [
+        (
+            "scopes",
+            "SELECT scope, tenant, kind, CAST(excluded AS TEXT), CAST(updated_at_ms AS TEXT) FROM nanocode_log_scopes ORDER BY scope",
+        ),
+        (
+            "sessions",
+            "SELECT scope, tenant, kind, CAST(excluded AS TEXT), CAST(turn_count AS TEXT), CAST(event_count AS TEXT), CAST(first_at_ms AS TEXT), CAST(updated_at_ms AS TEXT) FROM nanocode_log_sessions ORDER BY scope",
+        ),
+        (
+            "turns",
+            "SELECT scope, turn_id, tenant, scope_kind, CAST(excluded AS TEXT), CAST(seq AS TEXT), status, outcome, actor, prompt, response, CAST(started_at_ms AS TEXT), CAST(ended_at_ms AS TEXT) FROM nanocode_log_turns ORDER BY scope, turn_id",
+        ),
+        (
+            "events",
+            "SELECT scope, CAST(seq AS TEXT), CAST(ordinal AS TEXT), turn_id, kind, tool, call_id, status, text, payload, CAST(at_ms AS TEXT) FROM nanocode_log_events ORDER BY scope, seq, ordinal",
+        ),
+    ];
+
+    for (label, sql) in tables {
+        let live_rows = dump_sql_rows(live_sql.as_ref(), sql).await;
+        let ref_rows = dump_sql_rows(ref_sql.as_ref(), sql).await;
+        if live_rows != ref_rows {
+            let diff_idx = live_rows
+                .iter()
+                .zip(ref_rows.iter())
+                .position(|(a, b)| a != b)
+                .unwrap_or_else(|| live_rows.len().min(ref_rows.len()));
+            return Err(format!(
+                "gate_projector_parity: table {label} diverged at row {diff_idx} (live={} rows, ref={} rows)",
+                live_rows.len(),
+                ref_rows.len()
+            ));
+        }
+    }
+
+    let non_empty_payload = query_scalar_u64(
+        live_sql.as_ref(),
+        "SELECT CAST(COUNT(*) AS TEXT) FROM nanocode_log_events WHERE payload <> ''",
+        &[],
+    )
+    .await;
+    if non_empty_payload != 0 {
         return Err(format!(
-            "reconcile_all re-projected {} already-projected gates",
-            rec.entries
+            "gate_projector: expected 0 non-empty payloads, got {non_empty_payload}"
         ));
     }
+
+    let max_text_s = max_text.to_string();
+    let oversized_text = query_scalar_u64(
+        live_sql.as_ref(),
+        "SELECT CAST(COUNT(*) AS TEXT) FROM nanocode_log_events WHERE LENGTH(CAST(text AS BLOB)) > CAST(?1 AS INTEGER)",
+        &[max_text_s.as_str()],
+    )
+    .await;
+    if oversized_text != 0 {
+        return Err(format!(
+            "gate_projector: expected 0 oversized event texts, got {oversized_text}"
+        ));
+    }
+
+    for (scope, marker) in &expected_chunk_tokens {
+        let pat = format!("{marker}%");
+        let found = query_scalar_u64(
+            live_sql.as_ref(),
+            "SELECT CAST(COUNT(*) AS TEXT) FROM nanocode_log_events WHERE scope = ?1 AND kind = 'tool_result' AND text LIKE ?2",
+            &[scope.as_str(), pat.as_str()],
+        )
+        .await;
+        if found != 1 {
+            return Err(format!(
+                "gate_projector_chunks: expected decompressed chunk prefix {marker} in {scope}, got {found}"
+            ));
+        }
+    }
+
+    let first_scope = &sessions[0];
+    recovery
+        .catch_up(Some(first_scope.as_str()))
+        .await
+        .map_err(|err| format!("gate_projector catch_up barrier failed: {err}"))?;
     Ok(())
 }
 
+async fn query_scalar_u64(sql: &dyn Sql, query: &'static str, params: &[&str]) -> u64 {
+    let stmt = SqlStatement {
+        sql: query,
+        params: params.to_vec(),
+    };
+    let Ok(res) = sql.transaction("sim_gate_scalar", &[stmt]).await else {
+        return 0;
+    };
+    res.first()
+        .and_then(|rows| rows.first())
+        .and_then(|cols| cols.first())
+        .and_then(|v| v.as_deref())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+async fn dump_sql_rows(sql: &dyn Sql, query: &'static str) -> Vec<Vec<String>> {
+    let stmt = SqlStatement {
+        sql: query,
+        params: Vec::new(),
+    };
+    let Ok(res) = sql.transaction("sim_gate_dump", &[stmt]).await else {
+        return Vec::new();
+    };
+    res.into_iter()
+        .next()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|cols| cols.into_iter().map(|c| c.unwrap_or_default()).collect())
+        .collect()
+}
 fn encode_records(seq: u64, at: u64, turn: &str, marker: &str) -> Result<String, String> {
     let raw = |value: serde_json::Value| -> Result<Box<RawValue>, String> {
         RawValue::from_string(value.to_string()).map_err(|err| err.to_string())

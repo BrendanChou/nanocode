@@ -15,12 +15,15 @@ pub enum Mutation {
     WindowGap = 8,
     CompactionRace = 9,
     ReplayNonIdempotent = 10,
+    GateCrossBatchStateLost = 11,
+    GateSeqUnordered = 12,
+    GateChunkUnbounded = 13,
 }
 
 static ACTIVE: AtomicU8 = AtomicU8::new(0);
 
 impl Mutation {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 13] = [
         Self::SkipExclusion,
         Self::DropEvent,
         Self::AllowWrite,
@@ -31,6 +34,9 @@ impl Mutation {
         Self::WindowGap,
         Self::CompactionRace,
         Self::ReplayNonIdempotent,
+        Self::GateCrossBatchStateLost,
+        Self::GateSeqUnordered,
+        Self::GateChunkUnbounded,
     ];
 
     #[must_use]
@@ -47,6 +53,9 @@ impl Mutation {
             Self::WindowGap => "window_gap",
             Self::CompactionRace => "compaction_race",
             Self::ReplayNonIdempotent => "replay_non_idempotent",
+            Self::GateCrossBatchStateLost => "gate_cross_batch_state_lost",
+            Self::GateSeqUnordered => "gate_seq_unordered",
+            Self::GateChunkUnbounded => "gate_chunk_unbounded",
         }
     }
 
@@ -64,6 +73,9 @@ impl Mutation {
             "window_gap" => Some(Self::WindowGap),
             "compaction_race" => Some(Self::CompactionRace),
             "replay_non_idempotent" => Some(Self::ReplayNonIdempotent),
+            "gate_cross_batch_state_lost" => Some(Self::GateCrossBatchStateLost),
+            "gate_seq_unordered" => Some(Self::GateSeqUnordered),
+            "gate_chunk_unbounded" => Some(Self::GateChunkUnbounded),
             _ => None,
         }
     }

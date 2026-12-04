@@ -1,7 +1,7 @@
 use nanocode_durability_core::{Sql, SqlAccess, SqlDialect, SqlStatement, StoreFuture};
 use nanocode_log_query::{
     DefaultClassifier, LogIndexWriter, LogQueryError, MemoryLogIndex, ProjectedBatch,
-    ScopeClassifier, fold_stored_rows, sim,
+    ScopeClassifier, fold_stored_rows,
 };
 use nanocode_partitions::Partition;
 use nanocode_platform::{MaybeSend, MaybeSync};
@@ -206,7 +206,7 @@ impl LogSink for MemoryLogSink {
     ) -> StoreFuture<'a, Result<(), LogQueryError>> {
         Box::pin(async move {
             let mut should_apply = true;
-            let mutate = sim::mutated(sim::Mutation::ReplayNonIdempotent);
+            let mutate = crate::gate_sim::mutated(crate::gate_sim::GateMutation::ReplayNonIdempotent);
             self.cursors.update(|map| {
                 let entry = map.entry(part.0).or_insert(0);
                 if pos <= *entry && !mutate {

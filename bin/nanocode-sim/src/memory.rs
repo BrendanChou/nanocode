@@ -275,6 +275,12 @@ pub const MODES: &[Mode] = &[
         store: Store::Gates,
         reopen: Reopen::Never,
     },
+    Mode {
+        name: "gates_reopen",
+        durable: true,
+        store: Store::Gates,
+        reopen: Reopen::Marks,
+    },
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -847,10 +853,11 @@ pub enum MemoryMutation {
     GatesInputCopied,
     WireStampStale,
     WireTypedKept,
+    GatesCrashRehydrates,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 49] = [
+    const ALL: [Self; 50] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -900,6 +907,7 @@ impl MemoryMutation {
         Self::GatesInputCopied,
         Self::WireStampStale,
         Self::WireTypedKept,
+        Self::GatesCrashRehydrates,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -959,6 +967,7 @@ impl MemoryMutation {
             Self::GatesInputCopied => "gates_input_copied",
             Self::WireStampStale => "wire_stamp_stale",
             Self::WireTypedKept => "wire_typed_kept",
+            Self::GatesCrashRehydrates => "gates_crash_rehydrates",
         }
     }
 
@@ -970,8 +979,9 @@ impl MemoryMutation {
         let referring = entry.verdict == Verdict::Report
             && entry.case.budget.is_some()
             && false;
+        let gates_reopen = entry.combo == "claude/gates_reopen" && entry.gated();
         match self {
-            Self::None => peaked || referring,
+            Self::None => peaked || referring || gates_reopen,
             Self::StepTransientAlloc => peaked,
             Self::ModelOutInline => referring,
             Self::BudgetOverrun => entry.case.budget.is_some() && entry.gated(),
@@ -1086,13 +1096,18 @@ impl MemoryMutation {
                     && entry.case.budget.is_none()
             }
             Self::WireStampStale => {
-                peaked && entry.combo == "claude/paged" && entry.case.budget.is_none()
+                !entry.thinking()
+                    && (entry.combo == "claude/paged" || entry.combo == "claude/gates")
+                    && entry.gated()
             }
             Self::WireTypedKept => {
-                (peaked && entry.combo.starts_with("claude/"))
-                    || (entry.combo == "claude/cold"
-                        && entry.verdict == Verdict::Limits
-                        && entry.case.reopen == Some(6_205_000))
+                !entry.thinking()
+                    && (entry.combo == "claude/memo" || entry.combo == "claude/gates")
+                    && entry.gated()
+                    && entry.profiled("tools")
+            }
+            Self::GatesCrashRehydrates => {
+                !entry.thinking() && entry.combo == "claude/gates_reopen" && entry.gated()
             }
         }
     }
@@ -1124,7 +1139,10 @@ impl MemoryMutation {
             Self::WireTypedKept => &["PEAK", "REOPEN", "RETAINED"],
             Self::BudgetOverrun => &["BUDGET"],
             Self::RowsUnsplit => &["WRITE"],
-            Self::FactsResident | Self::FirstTurnRehydrates | Self::RestoredOwnersHeld => {
+            Self::FactsResident
+            | Self::FirstTurnRehydrates
+            | Self::RestoredOwnersHeld
+            | Self::GatesCrashRehydrates => {
                 &["REOPEN", "FLAT", "BUDGET"]
             }
             Self::LoadsDecodedWhole | Self::HeldChainsUnbounded => &["REOPEN"],
@@ -1190,7 +1208,7 @@ impl MemoryMutation {
             | Self::SealedFactsLate
             | Self::FactsUnsealed
             | Self::GatesInputCopied => ClaudeMutation::None,
-            Self::FirstTurnRehydrates | Self::RestoreReadsHistory => {
+            Self::FirstTurnRehydrates | Self::RestoreReadsHistory | Self::GatesCrashRehydrates => {
                 ClaudeMutation::FirstTurnRehydratesConversation
             }
             Self::BufferRequestBody => ClaudeMutation::BufferRequestBody,
@@ -1263,7 +1281,7 @@ impl MemoryMutation {
             Self::HeldChainsUnbounded => LogMutation::HeldChainsUnbounded,
             Self::LeavesResident => LogMutation::LeavesResident,
             Self::FactsUnsealed => LogMutation::FactsUnsealed,
-            Self::WireStampStale | Self::WireTypedKept => LogMutation::None,
+            Self::WireStampStale | Self::WireTypedKept | Self::GatesCrashRehydrates => LogMutation::None,
         }
     }
 
@@ -1349,6 +1367,9 @@ fn judged(seed: u64, mutation: MemoryMutation, totals: &mut MemoryStats) -> Opti
         return Some(format!("memory-gate.txt names no combo {}", entry.combo));
     };
     let mut options = Options::defaults().applied(entry.case);
+    if seed != 0 && (entry.combo == "claude/gates" || entry.combo == "claude/gates_reopen") {
+        options.seed = seed;
+    }
     options.gate = true;
     options.gate_transient = entry.verdict == Verdict::Full;
     options.mutated(mutation);
@@ -1938,12 +1959,15 @@ impl Stores {
         }
         let store = match mode.store {
             Store::Gates => {
+                let sqlite = crate::writeset::Lite::open_at(&disk.0.join("gates.sqlite"))?;
                 let gates: nanocode_gates::SharedGates = Arc::new(
-                    nanocode_gatelog::SqlGates::sole(crate::writeset::Lite::open()?)
+                    nanocode_gatelog::SqlGates::sole(sqlite)
                         .await
-                        .map_err(|error| format!("gate log: {error}"))?,
+                        .map_err(|error| format!("gate log: {error}"))?
+                        .with_snapshots(),
                 );
-                let (store, _) = nanocode_agent_host::gate_sessions(gates, (backend.extract)());
+                let (store, logs) = nanocode_agent_host::gate_sessions(gates, (backend.extract)());
+                GATE_FACTS.set(Some(Arc::clone(logs.facts())));
                 let store = nanocode::session_store(store)
                     .map_err(|error| format!("session store: {error}"))?;
                 store
@@ -2015,7 +2039,7 @@ async fn run(
         ..Report::default()
     };
     let reparsed = nanocode::claude::sim::records_reparsed();
-    let marks = marks(mode, options.turns);
+    let marks = marks(mode, options.turns, options.seed);
     let total = options.turns
         + u64::from(matches!(
             mode.reopen,
@@ -2081,7 +2105,26 @@ async fn run(
     Ok(report)
 }
 
-fn marks(mode: &Mode, turns: u64) -> Vec<u64> {
+fn marks(mode: &Mode, turns: u64, seed: u64) -> Vec<u64> {
+    if mode.store == Store::Gates && mode.reopen == Reopen::Marks && turns >= 8 {
+        if seed != Options::defaults().seed {
+            let mut rng = Rng::derive(seed, "gates_reopen_marks");
+            let count = 2 + rng.below(3) as usize;
+            let mut chosen = std::collections::BTreeSet::new();
+            for _ in 0..count {
+                let m = (turns / 4).max(2) + rng.below((turns - (turns / 4).max(2)).max(1));
+                chosen.insert(m.min(turns));
+            }
+            chosen.insert(turns);
+            return chosen.into_iter().collect();
+        }
+        let mut marks: Vec<u64> = [turns / 4, turns / 2, (turns * 3) / 4, turns]
+            .into_iter()
+            .filter(|mark| *mark > 0)
+            .collect();
+        marks.dedup();
+        return marks;
+    }
     let first = match mode.reopen {
         Reopen::Marks => turns / 16,
         Reopen::Restart => turns / 8,
@@ -2837,14 +2880,21 @@ impl nanocode::http::Layer for CodexWire {
     }
 }
 
+static GATE_FACTS: std::sync::LazyLock<nanocode_sync::Atom<Option<Arc<nanocode_gates::GateFacts>>>> = std::sync::LazyLock::new(|| nanocode_sync::Atom::new(None));
+
 fn builder(store: Option<SessionStore>, tools: Tools) -> nanocode::NanocodeBuilder {
     let builder = Nanocode::builder()
         .tools(tools)
         .runner_management(false)
         .thinking(Thinking::Low)
         .workspace(std::env::temp_dir());
-    match store {
+    let builder = match store {
         Some(store) => builder.durability(store),
+        None => builder,
+    };
+    let facts = GATE_FACTS.update(|slot| slot.take());
+    match facts {
+        Some(facts) => builder.gate_turns(facts),
         None => builder,
     }
 }

@@ -27,9 +27,11 @@ pub enum Mutation {
     TemplateMarkIgnored,
     SnapshotBeforeRelease,
     RootWrittenEveryGate,
+    AtRiskRoundsIgnored,
+    AtRiskCancelDropsCost,
 }
 
-pub const ALL: [Mutation; 9] = [
+pub const ALL: [Mutation; 11] = [
     Mutation::DuplicateCommitted,
     Mutation::FenceUnchecked,
     Mutation::UncertainRetried,
@@ -39,6 +41,8 @@ pub const ALL: [Mutation; 9] = [
     Mutation::TemplateMarkIgnored,
     Mutation::SnapshotBeforeRelease,
     Mutation::RootWrittenEveryGate,
+    Mutation::AtRiskRoundsIgnored,
+    Mutation::AtRiskCancelDropsCost,
 ];
 
 pub const COVERAGE: &[&str] = &[
@@ -70,6 +74,8 @@ pub const COVERAGE: &[&str] = &[
     "sqlite_sole_ordered_meta",
     "sqlite_reply_resent",
     "sqlite_batch_reopened",
+    "sqlite_at_risk_rounds",
+    "sqlite_at_risk_busy",
 ];
 
 impl Mutation {
@@ -87,7 +93,9 @@ impl Mutation {
             | Self::LiveErrorMasked
             | Self::SoleLiveTip
             | Self::TemplateMarkIgnored
-            | Self::SnapshotBeforeRelease => Invariant::D1,
+            | Self::SnapshotBeforeRelease
+            | Self::AtRiskRoundsIgnored
+            | Self::AtRiskCancelDropsCost => Invariant::D1,
             Self::FenceUnchecked | Self::ClaimUnchecked => Invariant::D4,
             Self::UncertainRetried => Invariant::D3,
             Self::RootWrittenEveryGate => Invariant::D6,
@@ -102,6 +110,8 @@ impl Mutation {
             Self::SoleLiveTip => gatelog::sim::Mutation::SoleLiveTip,
             Self::TemplateMarkIgnored => gatelog::sim::Mutation::TemplateMarkIgnored,
             Self::SnapshotBeforeRelease => gatelog::sim::Mutation::SnapshotBeforeRelease,
+            Self::AtRiskRoundsIgnored => gatelog::sim::Mutation::AtRiskRoundsIgnored,
+            Self::AtRiskCancelDropsCost => gatelog::sim::Mutation::AtRiskCancelDropsCost,
             Self::LiveErrorMasked | Self::ClaimUnchecked | Self::RootWrittenEveryGate => {
                 gatelog::sim::Mutation::None
             }
@@ -1793,6 +1803,9 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     drop(sim);
     templated(run, &db, layout, binary, released);
     gatelog::sim::release_formats(false);
+    if let Err(error) = block_on(check_at_risk_and_busy_dst(run)) {
+        run.fail(Invariant::D1, error);
+    }
     gatelog::sim::mutate(gatelog::sim::Mutation::None);
     nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
     let (points, oversized, write_amp, blind, spilled, bodies) = db.with(|state| {
@@ -1843,4 +1856,316 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     run.count("sqlite_fenced", fenced);
     run.count("sqlite_restarts", restarts);
     run.count("sqlite_spill_rows", spilled);
+}
+
+
+struct BusyGateSql {
+    inner: Arc<super::Lite>,
+    busy_left: std::sync::atomic::AtomicU32,
+}
+
+impl BusyGateSql {
+    fn new(inner: Arc<super::Lite>, busy_count: u32) -> Self {
+        Self {
+            inner,
+            busy_left: std::sync::atomic::AtomicU32::new(busy_count),
+        }
+    }
+
+    fn arm(&self, busy_count: u32) {
+        self.busy_left
+            .store(busy_count, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl nanocode_durability::Sql for BusyGateSql {
+    fn dialect(&self) -> nanocode_durability::SqlDialect {
+        self.inner.dialect()
+    }
+
+    fn call_bound(&self) -> Option<nanocode_platform::Duration> {
+        self.inner.call_bound()
+    }
+
+    fn transaction<'a>(
+        &'a self,
+        tag: &'static str,
+        statements: &'a [nanocode_durability::SqlStatement<'a>],
+    ) -> nanocode_durability::StoreFuture<
+        'a,
+        Result<Vec<Vec<Vec<Option<String>>>>, nanocode_durability::StoreError>,
+    > {
+        Box::pin(async move {
+            let is_write = statements.iter().any(|s| { let q = s.sql.trim_start(); q.starts_with("INSERT") || q.starts_with("UPDATE") || q.starts_with("DELETE") });
+            if is_write {
+                let prev = self.busy_left.try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |n| if n > 0 { Some(n - 1) } else { None },
+                );
+                if prev.is_ok() {
+                    return Err(nanocode_durability::StoreError::Backend(
+                        "SQLITE_BUSY: simulated fsync stall".to_owned(),
+                    ));
+                }
+            }
+            self.inner.transaction(tag, statements).await
+        })
+    }
+}
+
+struct GateCountingSink {
+    gates: Vec<(u64, gatelog::Kind)>,
+    key: u64,
+}
+
+impl gatelog::LiveSink for GateCountingSink {
+    fn head(&mut self, _head: gatelog::Head) -> Result<(), nanocode_durability::StoreError> {
+        Ok(())
+    }
+
+    fn gate(&mut self, seq: u64, record: &[u8]) -> Result<(), nanocode_durability::StoreError> {
+        if let Ok(decoded) = gatelog::decode(self.key, record) {
+            self.gates.push((seq, decoded.header.kind));
+        }
+        Ok(())
+    }
+
+    fn chunk(
+        &mut self,
+        _key: gatelog::ChunkKey,
+        _body: &[u8],
+    ) -> Result<(), nanocode_durability::StoreError> {
+        Ok(())
+    }
+
+    fn template(
+        &mut self,
+        _digest: gatelog::Hash,
+        _body: &[u8],
+    ) -> Result<(), nanocode_durability::StoreError> {
+        Ok(())
+    }
+}
+
+async fn check_at_risk_and_busy_dst(run: &mut Run) -> Result<(), String> {
+    let seed = run.seed;
+    let mut rng = Rng::derive(seed, "sqlite_at_risk_busy");
+    let lite = super::Lite::open().map_err(|e| format!("open lite: {e}"))?;
+    let sql = Arc::new(BusyGateSql::new(lite, 0));
+    let gates = gatelog::SqlGates::sole(sql.clone())
+        .await
+        .map_err(|e| format!("open SqlGates: {e}"))?;
+
+    let codec = if (seed & 1) == 0 {
+        gatelog::Codec::Zstd { level: gatelog::Level::new(3).expect("zstd level"), dictionary: gatelog::Dictionary::GATELOG_V1 }
+    } else {
+        gatelog::Codec::Plain
+    };
+
+    let sess_rounds = format!("sqlite-at-risk-rounds-{seed}");
+    let session_rounds = gatelog::Session::new(&sess_rounds);
+    let mut head_rounds = gatelog::GateStore::claim(&gates, &session_rounds)
+        .await
+        .map_err(|e| format!("claim rounds: {e}"))?;
+    let mut writer = gatelog::Writer::new(
+        session_rounds.clone(),
+        gatelog::LiveContext::new(head_rounds),
+        codec,
+        gatelog::AtRisk::STANDARD,
+    );
+    writer
+        .retable(&["read".to_owned(), "grep".to_owned()], |_, _, _| {
+            Err("unused".to_owned())
+        })
+        .map_err(|e| format!("retable rounds: {e:?}"))?;
+    writer
+        .input(gatelog::InputClass::Prompt, [1u8; 16], b"read chain")
+        .map_err(|e| format!("input rounds: {e:?}"))?;
+
+    let total_rounds = 4 + rng.below(6);
+    let mut at_risk_flushes = 0u64;
+    let mut seq_before_crash = 0u64;
+    let mut call_no = 0u64;
+
+    for round in 1..=total_rounds {
+        let needs_flush = writer
+            .output(
+                call_no,
+                vec![gatelog::Block::ToolUse {
+                    id: format!("c-{round}"),
+                    tool: round % 2,
+                    input: serde_json::json!({ "r": round }).to_string().into_bytes(),
+                }],
+                400,
+                false,
+            )
+            .map_err(|e| format!("output rounds: {e:?}"))?;
+        writer
+            .result(
+                call_no,
+                0,
+                gatelog::Status::Ok,
+                format!("read-result-{round}").as_bytes(),
+            )
+            .map_err(|e| format!("result rounds: {e:?}"))?;
+        call_no += 1;
+
+        let expected_flush = round % gatelog::DEFAULT_AT_RISK_ROUNDS == 0;
+        if needs_flush != expected_flush {
+            return Err(format!(
+                "at_risk round={round} expected_flush={expected_flush} got={needs_flush}"
+            ));
+        }
+
+        if needs_flush {
+            at_risk_flushes += 1;
+            if round == gatelog::DEFAULT_AT_RISK_ROUNDS {
+                sql.arm(1);
+            }
+            let mut committed = false;
+            for _ in 0..3 {
+                let encoded = writer
+                    .at_risk()
+                    .map_err(|e| format!("encode at_risk: {e:?}"))?;
+                match gatelog::GateStore::append(&gates, &session_rounds, head_rounds, encoded)
+                    .await
+                {
+                    Ok(head) => {
+                        head_rounds = head;
+                        let _ = writer.committed(head);
+                        seq_before_crash = head.last;
+                        committed = true;
+                        break;
+                    }
+                    Err(_) => {
+                        run.cover("sqlite_at_risk_busy");
+                        let _ = writer.cancel_sending();
+                    }
+                }
+            }
+            if !committed {
+                return Err("at_risk retry after SQLITE_BUSY never committed".to_owned());
+            }
+
+            let mut reader = GateCountingSink {
+                gates: Vec::new(),
+                key: session_rounds.key(),
+            };
+            gatelog::GateStore::gates_after(&gates, &session_rounds, 0, 64, &mut reader)
+                .await
+                .map_err(|e| format!("concurrent reader gates_after failed: {e}"))?;
+            if reader.gates.len() as u64 != seq_before_crash {
+                return Err(format!(
+                    "reader saw {} gates after at_risk commit seq {}",
+                    reader.gates.len(),
+                    seq_before_crash
+                ));
+            }
+        }
+    }
+
+    let _ = writer
+        .output(
+            call_no,
+            vec![gatelog::Block::Text("chain done".to_owned())],
+            200,
+            true,
+        )
+        .map_err(|e| format!("output final: {e:?}"))?;
+    let reply = writer
+        .reply(gatelog::Outcome::Completed)
+        .map_err(|e| format!("encode reply: {e:?}"))?;
+    let final_head = gatelog::GateStore::append(&gates, &session_rounds, head_rounds, reply)
+        .await
+        .map_err(|e| format!("append reply: {e:?}"))?;
+    let _ = writer.committed(final_head);
+    let _ = writer.published();
+
+    let expected_flushes = total_rounds / gatelog::DEFAULT_AT_RISK_ROUNDS;
+    if at_risk_flushes != expected_flushes || final_head.last != expected_flushes + 1 {
+        return Err(format!(
+            "at_risk flush count mismatch: flushes={at_risk_flushes} expected={expected_flushes} last={}",
+            final_head.last
+        ));
+    }
+    run.cover("sqlite_at_risk_rounds");
+
+    let sess_cost = format!("sqlite-at-risk-cost-{seed}");
+    let session_cost = gatelog::Session::new(&sess_cost);
+    let head_cost = gatelog::GateStore::claim(&gates, &session_cost)
+        .await
+        .map_err(|e| format!("claim cost: {e}"))?;
+    let mut cost_writer = gatelog::Writer::new(
+        session_cost.clone(),
+        gatelog::LiveContext::new(head_cost),
+        codec,
+        gatelog::AtRisk::STANDARD,
+    );
+    cost_writer
+        .input(gatelog::InputClass::Prompt, [2u8; 16], b"heavy cost")
+        .map_err(|e| format!("input cost: {e:?}"))?;
+    let hit_cost = cost_writer
+        .output(
+            0,
+            vec![gatelog::Block::Text("expensive".to_owned())],
+            gatelog::DEFAULT_AT_RISK_TOKENS + 500,
+            true,
+        )
+        .map_err(|e| format!("output cost: {e:?}"))?;
+    if !hit_cost {
+        return Err("expected token threshold to trigger at_risk on round 1".to_owned());
+    }
+    sql.arm(1);
+    let encoded = cost_writer
+        .at_risk()
+        .map_err(|e| format!("encode cost at_risk: {e:?}"))?;
+    if gatelog::GateStore::append(&gates, &session_cost, head_cost, encoded)
+        .await
+        .is_ok()
+    {
+        return Err("expected injected SQLITE_BUSY on cost checkpoint".to_owned());
+    }
+    let _ = cost_writer.cancel_sending();
+    let still_exceeded = cost_writer
+        .output(
+            1,
+            vec![gatelog::Block::Text("tiny followup".to_owned())],
+            10,
+            true,
+        )
+        .map_err(|e| format!("output followup: {e:?}"))?;
+    if !still_exceeded {
+        return Err("cancel_sending lost pending token cost for at_risk checkpoint".to_owned());
+    }
+
+    let sess_disabled = format!("sqlite-at-risk-disabled-{seed}");
+    let session_disabled = gatelog::Session::new(&sess_disabled);
+    let head_dis = gatelog::GateStore::claim(&gates, &session_disabled)
+        .await
+        .map_err(|e| format!("claim disabled: {e}"))?;
+    let mut dis_writer = gatelog::Writer::new(
+        session_disabled,
+        gatelog::LiveContext::new(head_dis),
+        codec,
+        gatelog::AtRisk::DISABLED,
+    );
+    dis_writer
+        .input(gatelog::InputClass::Prompt, [3u8; 16], b"disabled")
+        .map_err(|e| format!("input disabled: {e:?}"))?;
+    for r in 0..6u64 {
+        if dis_writer
+            .output(
+                r,
+                vec![gatelog::Block::Text(format!("r{r}"))],
+                gatelog::DEFAULT_AT_RISK_TOKENS * 2,
+                false,
+            )
+            .map_err(|e| format!("output disabled: {e:?}"))?
+        {
+            return Err("AtRisk::DISABLED unexpectedly triggered checkpoint".to_owned());
+        }
+    }
+
+    Ok(())
 }

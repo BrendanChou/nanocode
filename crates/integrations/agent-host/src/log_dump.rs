@@ -7,8 +7,8 @@ use std::{
 
 use nanocode_durability::{Sql, SqlAccess, SqlStatement, StoreError};
 use nanocode_gatelog::{
-    Block, ChunkKey, ChunkSink, Content, Decoded, Entry, GateStore, Hash, Head, InputClass, Kind,
-    LiveSink, Outcome, Session, SqlGates, Status, ValueKind, decode,
+    Block, ChunkKey, ChunkRow, ChunkSink, Content, Decoded, Entry, GateStore, Hash, Head,
+    InputClass, Kind, LiveSink, Outcome, Session, SqlGates, Status, ValueKind, chunk_body, decode,
 };
 use nanocode_store_sqlite::{DEFAULT_BUSY, Sqlite, Synchronous};
 use serde_json::{Value, json};
@@ -142,22 +142,57 @@ async fn dump_session(
     session_id: &str,
     out: &mut (dyn Write + Send),
 ) -> Result<(u64, u64), StoreError> {
+    const DUMP_BATCH: u64 = 64;
     let session = Session::new(session_id);
-    let mut collector = GateCollector {
-        session_key: session.key(),
-        gates: Vec::new(),
-        chunks: BTreeMap::new(),
-    };
-    gates.live(&session, &mut collector).await?;
-    let missing = collect_missing_chunks(&collector.gates, &collector.chunks);
-    if !missing.is_empty() {
-        let mut fetched = ChunkCollector {
-            chunks: std::mem::take(&mut collector.chunks),
+    let precompaction_skipped =
+        crate::sim::mutated(crate::sim::Mutation::DumpSkipsPrecompaction);
+    let mut resolved: BTreeMap<(u64, u64), Vec<u8>> = BTreeMap::new();
+    let mut tools: Vec<String> = Vec::new();
+    let mut total_gates = 0_u64;
+    let mut total_entries = 0_u64;
+    let mut after = 0_u64;
+    loop {
+        let mut collector = GateCollector {
+            session_key: session.key(),
+            gates: Vec::new(),
+            chunks: BTreeMap::new(),
         };
-        gates.chunks(&session, &missing, &mut fetched).await?;
-        collector.chunks = fetched.chunks;
+        if precompaction_skipped {
+            gates.live(&session, &mut collector).await?;
+        } else {
+            gates
+                .gates_after(&session, after, DUMP_BATCH, &mut collector)
+                .await?;
+        }
+        if collector.gates.is_empty() {
+            break;
+        }
+        for gate in &collector.gates {
+            after = after.max(gate.header.seq);
+        }
+        let missing = collect_missing_chunks(&collector.gates, &collector.chunks);
+        if !missing.is_empty() {
+            let mut fetched = ChunkCollector {
+                chunks: std::mem::take(&mut collector.chunks),
+            };
+            gates.chunks(&session, &missing, &mut fetched).await?;
+            collector.chunks = fetched.chunks;
+        }
+        let (g, e) = write_session_entries(
+            session_id,
+            &collector.gates,
+            &collector.chunks,
+            &mut resolved,
+            &mut tools,
+            out,
+        )?;
+        total_gates = total_gates.saturating_add(g);
+        total_entries = total_entries.saturating_add(e);
+        if precompaction_skipped {
+            break;
+        }
     }
-    write_session_entries(session_id, &collector.gates, &collector.chunks, out)
+    Ok((total_gates, total_entries))
 }
 
 fn collect_missing_chunks(
@@ -190,10 +225,10 @@ fn write_session_entries(
     session_id: &str,
     gates: &[Decoded],
     chunks: &BTreeMap<Hash, Vec<u8>>,
+    resolved: &mut BTreeMap<(u64, u64), Vec<u8>>,
+    tools: &mut Vec<String>,
     out: &mut dyn Write,
 ) -> Result<(u64, u64), StoreError> {
-    let mut resolved: BTreeMap<(u64, u64), Vec<u8>> = BTreeMap::new();
-    let mut tools: Vec<String> = Vec::new();
     let mut gate_count = 0_u64;
     let mut entry_count = 0_u64;
     for gate in gates {
@@ -201,15 +236,16 @@ fn write_session_entries(
         for (idx, entry) in gate.entries.iter().enumerate() {
             let entry_index = idx as u64;
             if let Entry::Tools(names) = entry {
-                tools = names.clone();
+                *tools = names.clone();
             }
             let payload = format_entry(
                 gate.header.seq,
                 entry_index,
+                gate.compressed,
                 entry,
                 chunks,
-                &mut resolved,
-                &tools,
+                resolved,
+                tools,
             );
             let line = json!({
                 "session": session_id,
@@ -234,6 +270,7 @@ fn write_session_entries(
 fn format_entry(
     seq: u64,
     entry_index: u64,
+    compressed: Option<u64>,
     entry: &Entry,
     chunks: &BTreeMap<Hash, Vec<u8>>,
     resolved: &mut BTreeMap<(u64, u64), Vec<u8>>,
@@ -243,7 +280,7 @@ fn format_entry(
         Entry::Input { class, id, content } => json!({
             "class": input_class_name(*class),
             "id": hex_bytes(id),
-            "content": format_content(seq, entry_index, content, chunks, resolved),
+            "content": format_content(seq, entry_index, compressed, content, chunks, resolved),
         }),
         Entry::Output { call, blocks } => json!({
             "call": call,
@@ -258,7 +295,7 @@ fn format_entry(
             "call": call,
             "block": block,
             "status": status_name(*status),
-            "content": format_content(seq, entry_index, content, chunks, resolved),
+            "content": format_content(seq, entry_index, compressed, content, chunks, resolved),
         }),
         Entry::Template(digest) => json!({ "digest": hex_bytes(digest) }),
         Entry::Value { what, bytes } => json!({
@@ -266,7 +303,7 @@ fn format_entry(
             "value": format_bytes(bytes),
         }),
         Entry::Summary(content) => json!({
-            "content": format_content(seq, entry_index, content, chunks, resolved),
+            "content": format_content(seq, entry_index, compressed, content, chunks, resolved),
         }),
         Entry::Seen(ids) => json!({
             "seen": ids
@@ -282,6 +319,7 @@ fn format_entry(
 fn format_content(
     seq: u64,
     entry_index: u64,
+    compressed: Option<u64>,
     content: &Content,
     chunks: &BTreeMap<Hash, Vec<u8>>,
     resolved: &mut BTreeMap<(u64, u64), Vec<u8>>,
@@ -294,9 +332,20 @@ fn format_content(
         Content::Chunks { total, chunks: refs } => {
             let mut combined = Vec::with_capacity((*total).min(16 * 1024 * 1024) as usize);
             let mut complete = true;
+            let skip_decompress = crate::sim::mutated(crate::sim::Mutation::DumpSkipsDecompress);
             for chunk in refs {
                 match chunks.get(&chunk.hash) {
-                    Some(body) => combined.extend_from_slice(body),
+                    Some(body) if skip_decompress => combined.extend_from_slice(body),
+                    Some(body) => {
+                        let row = ChunkRow {
+                            hash: chunk.hash,
+                            body: body.clone(),
+                        };
+                        match chunk_body(&row, compressed) {
+                            Ok(plain) => combined.extend_from_slice(&plain),
+                            Err(_) => complete = false,
+                        }
+                    }
                     None => complete = false,
                 }
             }

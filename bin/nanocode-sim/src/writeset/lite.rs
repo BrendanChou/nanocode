@@ -21,6 +21,15 @@ impl Lite {
             .map_err(|error| format!("open the sim SQLite: {error}"))
     }
 
+    pub(crate) fn open_at(path: &std::path::Path) -> Result<Arc<Self>, String> {
+        let connection = Connection::open(path)
+            .map_err(|error| format!("open the sim SQLite at {}: {error}", path.display()))?;
+        connection
+            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=OFF; PRAGMA cache_size=-1024;")
+            .map_err(|error| format!("configure sim SQLite: {error}"))?;
+        Ok(Arc::new(Self(Slot::new(Some(connection)))))
+    }
+
     fn batch(&self, statements: &[(&str, Vec<Value>)], each: &mut Each<'_>) -> Result<(), StoreError> {
         let mut connection = self
             .0

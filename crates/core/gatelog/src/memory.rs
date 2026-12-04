@@ -45,6 +45,7 @@ struct Stored {
 #[derive(Clone, Default)]
 struct Memory {
     heads: OrdMap<u64, Tip>,
+    names: OrdMap<u64, String>,
     gates: OrdMap<(u64, u64), Arc<[u8]>>,
     chunks: OrdMap<(u64, u64, u32), Stored>,
     templates: OrdMap<Hash, Arc<[u8]>>,
@@ -126,6 +127,7 @@ impl MemoryGates {
                 epoch: tip.head.epoch + 1,
                 ..tip.head
             };
+            memory.names.insert(session.key(), session.id().to_owned());
             memory.heads.insert(
                 session.key(),
                 Tip {
@@ -475,6 +477,25 @@ impl GateStore for MemoryGates {
     ) -> StoreFuture<'a, Result<Head, StoreError>> {
         let until = after.saturating_add(limit);
         Box::pin(async move { self.live_now(session, after, until, true, sink) })
+    }
+
+
+    fn session_tips(&self) -> StoreFuture<'_, Result<Option<Vec<(String, u64)>>, StoreError>> {
+        Box::pin(async move {
+            let tips = self.memory.read(|memory| {
+                memory
+                    .heads
+                    .iter()
+                    .filter_map(|(key, tip)| {
+                        memory
+                            .names
+                            .get(key)
+                            .map(|id| (id.clone(), tip.head.last))
+                    })
+                    .collect()
+            });
+            Ok(Some(tips))
+        })
     }
 
     fn chunks<'a>(

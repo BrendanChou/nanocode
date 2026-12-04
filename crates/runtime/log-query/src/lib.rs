@@ -1,4 +1,5 @@
 mod gate_projector;
+pub mod gate_sim;
 mod gates;
 mod projector;
 mod tools;

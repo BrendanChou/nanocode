@@ -2356,9 +2356,11 @@ impl<S: StateStore> FactsOnly<S> {
         if self.checked.contains(state_id) {
             return Ok(());
         }
-        if self.payloads.peek(state_id).await?.payload.is_none()
-            && let Some(summary) = self.facts.read_summary(state_id).await?
-        {
+        if self.payloads.peek(state_id).await?.payload.is_some() {
+            self.checked.insert(state_id.to_owned());
+            return Ok(());
+        }
+        if let Some(summary) = self.facts.read_summary(state_id).await? {
             let record: crate::SessionRecord = serde_json::from_str(&summary.value)
                 .map_err(|error| StoreError::Backend(format!("a session record is invalid: {error}")))?;
             let mut state = crate::DurableState::default();
@@ -2382,8 +2384,8 @@ impl<S: StateStore> FactsOnly<S> {
                 )
                 .await?;
             self.payloads.release(state_id, &owned.owner).await?;
+            self.checked.insert(state_id.to_owned());
         }
-        self.checked.insert(state_id.to_owned());
         Ok(())
     }
 

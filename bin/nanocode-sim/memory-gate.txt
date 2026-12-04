@@ -43,3 +43,6 @@ gemini/paged=peak peak_bytes=18423075 margin_bytes=1048576
 # The input line on a gate log session store (agent-host gate_sessions over the sole-writer SQLite gate log), both formats.
 claude/gates=report profile=input turns=1 rounds=1 budget=8388608 formats=default peak_bytes=42635340 margin_bytes=6518
 claude/gates=report profile=input turns=1 rounds=1 budget=8388608 formats=released peak_bytes=42635341 margin_bytes=6518
+claude/gates turns=48 rounds=3 profile=tools compact=16 budget=8388608 peak_bytes=3900000 margin_bytes=6518
+claude/gates_reopen turns=48 rounds=3 profile=tools compact=16 budget=8388608 reopen_bytes=4800000 peak_bytes=4800000 margin_bytes=6518
+claude/gates_reopen turns=96 rounds=1 compact=12 budget=8388608 flat=plateau reopen_bytes=3000000 peak_bytes=3000000 margin_bytes=6518

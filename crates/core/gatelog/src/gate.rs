@@ -74,14 +74,16 @@ impl AtRisk {
     };
 
     #[must_use]
-    pub const fn exceeded(self, cost: u64, rounds: u64, retrievable: bool) -> bool {
+    pub fn exceeded(self, cost: u64, rounds: u64, retrievable: bool) -> bool {
         let Some(max) = self.max else {
             return false;
         };
         if max == 0 {
             cost > 0 || !retrievable
         } else {
-            cost > max || rounds >= DEFAULT_AT_RISK_ROUNDS
+            let round_hit =
+                !sim::mutated(Mutation::AtRiskRoundsIgnored) && rounds >= DEFAULT_AT_RISK_ROUNDS;
+            cost > max || round_hit
         }
     }
 }
@@ -213,6 +215,7 @@ struct Sending {
     entries: Vec<Entry>,
     templates: Vec<Hash>,
     then: Turn,
+    cost: u64,
 }
 
 #[derive(Debug)]
@@ -733,6 +736,7 @@ impl Writer {
                 entries: pending.entries,
                 templates,
                 then,
+                cost: pending.cost,
             })
             .gate)
     }
@@ -778,6 +782,7 @@ impl Writer {
             entries,
             templates,
             then,
+            cost,
         }) = self.sending.take()
         else {
             return Err(WriterError::NotSending);
@@ -789,6 +794,7 @@ impl Writer {
                 entries,
                 templates,
                 then,
+                cost,
             });
             return Err(WriterError::Seq {
                 expected,
@@ -824,6 +830,7 @@ impl Writer {
         let Some(Sending {
             gate,
             mut entries,
+            cost,
             ..
         }) = self.sending.take()
         else {
@@ -850,6 +857,9 @@ impl Writer {
             .filter(|entry| matches!(entry, Entry::Output { .. }))
             .count() as u64;
         self.pending.rounds = self.pending.rounds.saturating_add(restored_rounds);
+        if !sim::mutated(Mutation::AtRiskCancelDropsCost) {
+            self.pending.cost = self.pending.cost.saturating_add(cost);
+        }
         self.pending.entries.splice(0..0, entries);
         self.pending.rows.splice(0..0, rows);
         Ok(())
