@@ -884,10 +884,11 @@ fn spliced_closed(
     };
     let Some(spliced) = spliced else {
         return Err(format!(
-            "claude_gates_spliced_closed: the spliced renderer declines a closed session (upstream {}, compact {}, tasks {}) that the resume renderer renders in {} bytes",
+            "claude_gates_spliced_closed: the spliced renderer declines a closed session (upstream {}, compact {}, tasks {}, bounded {}) that the resume renderer renders in {} bytes",
             shared.upstream,
             shared.compact,
             shared.tasks,
+            shared.bounded,
             resumed.len()
         ));
     };
@@ -1154,6 +1155,7 @@ fn crash_and_resume(
         epoch: 0,
         hold: Some(crash),
     };
+    let indexed = nanocode::claude::sim::indexed_mid_turn();
     let first = epoch(seed, clock, &gates, held, CRASH_AFTER);
     if first != (Ended::Crashed, None) {
         return Err(format!(
@@ -1175,6 +1177,12 @@ fn crash_and_resume(
                 "the resumed gated Claude turn ({shape}): {outcome:?}"
             ));
         }
+    }
+    let indexed = nanocode::claude::sim::indexed_mid_turn() - indexed;
+    if indexed > 0 {
+        return Err(format!(
+            "claude_gates_indexed_mid_turn: a facts-only session ({shape}) indexed its fold {indexed} times while a turn was open, dropping the messages the turn's next round reads"
+        ));
     }
     let bodies = shared.bodies.read(Clone::clone);
     let resent = bodies

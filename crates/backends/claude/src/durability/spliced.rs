@@ -544,6 +544,9 @@ impl Log<'_> {
                 self.push_known(start..self.arena.len(), Speaker::User, false);
             }
             b"admit" if matches!(self.phase, Phase::Ready) => self.admit(value, inner.clone())?,
+            b"splice" if matches!(self.phase, Phase::Ready) && self.queued.is_empty() => {
+                self.splice(value, inner.clone())?;
+            }
             b"carried" => {
                 let carried = fields(value, inner.clone())?;
                 if !container_free(value, &carried) {
@@ -556,6 +559,46 @@ impl Log<'_> {
                 && !crate::sim::mutated(crate::sim::Mutation::SplicedHarnessDeclined) => {}
             _ => return None,
         }
+        Some(())
+    }
+
+    /// Replaces messages `from..to` with the decision's messages, as the
+    /// fold does, keeping each later message and its clearable results.
+    fn splice(&mut self, value: &[u8], inner: Range<usize>) -> Option<()> {
+        let splice = fields(value, inner)?;
+        if keys(&splice).any(|key| !matches!(key, b"from" | b"to" | b"messages")) {
+            return None;
+        }
+        let number = |name| -> Option<usize> {
+            std::str::from_utf8(&value[field(&splice, name)?]).ok()?.parse().ok()
+        };
+        let (from, to) = (number("from")?, number("to")?);
+        if from > to || to > self.messages.len() {
+            return None;
+        }
+        let messages = elements(value, field(&splice, "messages")?)?;
+        let tail = self.messages.split_off(to);
+        let speakers = self.speakers.split_off(to);
+        self.messages.truncate(from);
+        self.speakers.truncate(from);
+        let mut later = Vec::new();
+        self.results.retain(|(at, range, tokens)| {
+            if *at >= to {
+                later.push((*at - to, range.clone(), *tokens));
+            }
+            *at < from
+        });
+        for range in messages {
+            self.push(&value[range])?;
+        }
+        let at = self.messages.len();
+        self.messages.extend(tail);
+        self.speakers.extend(speakers);
+        self.results.extend(
+            later
+                .into_iter()
+                .map(|(offset, range, tokens)| (at + offset, range, tokens)),
+        );
         Some(())
     }
 

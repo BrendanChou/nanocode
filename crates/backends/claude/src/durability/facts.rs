@@ -264,6 +264,9 @@ impl Owner {
         let idle = folded.state().idle()
             || crate::sim::mutated(crate::sim::Mutation::FoldIndexedMidTurn);
         if self.index_live && idle && !folded.state().indexed() {
+            if !folded.state().idle() {
+                crate::sim::indexed_open_turn();
+            }
             folded.state_mut().index();
         }
     }
