@@ -537,14 +537,22 @@ impl GateSession {
         let mut facts: Vec<OwnedFact<Box<RawValue>>> = Vec::with_capacity(count);
         for index in 0..count {
             let keep_reads = track_outputs && last_close.is_none_or(|close| index > close);
+            let made = facts.len();
             let closed = self
                 .walked(&mut walk, index, keep_reads, extract, tools, &mut facts)
                 .await?;
+            for (seq, fact) in (base + made as u64 + 1..).zip(&facts[made..]) {
+                waypoints.made(seq, fact);
+            }
             if closed && index < held && walk.settled() {
                 waypoints.passed(walk.seq(), walk.reach, index + 1, || walk.ungated());
             }
         }
+        let made = facts.len();
         walk.summarize(&mut facts);
+        for (seq, fact) in (base + made as u64 + 1..).zip(&facts[made..]) {
+            waypoints.made(seq, fact);
+        }
         assert_eq!(
             facts.len() as u64,
             walk.made,

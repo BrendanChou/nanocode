@@ -189,6 +189,7 @@ async fn paged(facts: &Arc<GateFactLog>, turns: u64, shape: &str) -> Result<u64,
     let walked = facts
         .visit_from(
             0,
+            None,
             Vec::new(),
             |walked: &mut Vec<(u64, String)>, seq, fact| {
                 walked.push((seq, encoded(fact)));

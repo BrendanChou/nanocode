@@ -259,6 +259,7 @@ impl GateTask {
     pub(crate) async fn visit_from<S: Send + 'static>(
         &self,
         through: u64,
+        turn: Option<String>,
         extract: Arc<dyn Extract>,
         tools: Arc<dyn Tools>,
         keys: Arc<AtomMap<String, Key>>,
@@ -269,9 +270,14 @@ impl GateTask {
             let mut state = state;
             let mut visit = visit;
             let last = session
-                .visited_from(through, &*extract, &*tools, &keys, &mut |seq, fact| {
-                    visit(&mut state, seq, fact)
-                })
+                .visited_from(
+                    through,
+                    turn.as_deref(),
+                    &*extract,
+                    &*tools,
+                    &keys,
+                    &mut |seq, fact| visit(&mut state, seq, fact),
+                )
                 .await?;
             Ok((state, last))
         })

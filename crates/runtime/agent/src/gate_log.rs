@@ -1318,9 +1318,12 @@ impl GateLog {
         let extract = self.facts.extract();
         let paging = self
             .facts
-            .visit_from(query.through, Paging::default(), move |page, seq, fact| {
-                page.visited(&query, &*extract, seq, fact)
-            })
+            .visit_from(
+                query.through,
+                request_id,
+                Paging::default(),
+                move |page, seq, fact| page.visited(&query, &*extract, seq, fact),
+            )
             .await?;
         let next_cursor = paging.events.last().map_or(after, |event| event.seq);
         Ok(LogPage {

@@ -102,10 +102,11 @@ pub enum BackendFactsMutation {
     PendingTemplateUnread,
     WireSeedUnverified,
     FoldIndexedMidTurn,
+    TurnStartPast,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 45] = [
+    pub const ALL: [Self; 46] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -151,6 +152,7 @@ impl BackendFactsMutation {
         Self::PendingTemplateUnread,
         Self::WireSeedUnverified,
         Self::FoldIndexedMidTurn,
+        Self::TurnStartPast,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -201,6 +203,7 @@ impl BackendFactsMutation {
             Self::FoldIndexedMidTurn => "fold_indexed_mid_turn",
             Self::WaypointSkipped => "waypoint_skipped",
             Self::PendingTemplateUnread => "pending_template_unread",
+            Self::TurnStartPast => "turn_start_past",
         }
     }
 
@@ -1214,6 +1217,7 @@ fn owned_mutation(mutation: BackendFactsMutation) {
         BackendFactsMutation::SnapshotUnchecked => nanocode_gates::sim::Mutation::SnapshotUnchecked,
         BackendFactsMutation::SnapshotUnpriced => nanocode_gates::sim::Mutation::SnapshotUnpriced,
         BackendFactsMutation::WaypointSkipped => nanocode_gates::sim::Mutation::WaypointSkipped,
+        BackendFactsMutation::TurnStartPast => nanocode_gates::sim::Mutation::TurnStartPast,
         BackendFactsMutation::PendingTemplateUnread => {
             nanocode_gates::sim::Mutation::PendingTemplateUnread
         }

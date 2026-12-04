@@ -53,10 +53,11 @@ pub enum Mutation {
     BlobsCopied,
     WaypointSkipped,
     PendingTemplateUnread,
+    TurnStartPast,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 47] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -103,6 +104,7 @@ impl Mutation {
         Self::BlobsCopied,
         Self::WaypointSkipped,
         Self::PendingTemplateUnread,
+        Self::TurnStartPast,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -153,6 +155,7 @@ impl Mutation {
             Self::BlobsCopied => "gates_blobs_copied",
             Self::WaypointSkipped => "gates_waypoint_skipped",
             Self::PendingTemplateUnread => "gates_pending_template_unread",
+            Self::TurnStartPast => "gates_turn_start_past",
         }
     }
 }

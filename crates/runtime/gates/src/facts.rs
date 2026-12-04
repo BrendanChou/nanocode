@@ -1033,6 +1033,7 @@ impl GateSession {
     pub(crate) async fn visited_from(
         &mut self,
         through: u64,
+        turn: Option<&str>,
         extract: &dyn Extract,
         tools: &dyn Tools,
         keys: &AtomMap<String, Key>,
@@ -1043,13 +1044,13 @@ impl GateSession {
         }
         let walked = if let Some(released) = self.log.released {
             crate::sim::walked_released();
-            self.walked_released(released, through, extract, tools, visit)
+            self.walked_released(released, through, turn, extract, tools, visit)
                 .await?
         } else {
             let start = self
                 .log
                 .waypoints
-                .before(through, usize::MAX)
+                .from(through, turn, usize::MAX)
                 .map_or(0, |waypoint| waypoint.seq);
             let from = self.log.prefix.partition_point(|(seq, _)| *seq <= start);
             visited(self.log.prefix.get(from..).unwrap_or_default(), visit)
@@ -1064,11 +1065,12 @@ impl GateSession {
         &mut self,
         released: Released,
         through: u64,
+        turn: Option<&str>,
         extract: &dyn Extract,
         tools: &dyn Tools,
         visit: &mut Visit<'_>,
     ) -> Result<ControlFlow<()>, GatesError> {
-        let (mut walk, start) = match self.log.waypoints.before(through, released.entries) {
+        let (mut walk, start) = match self.log.waypoints.from(through, turn, released.entries) {
             Some(waypoint) => (Walk::resumed(released.base, waypoint), waypoint.entries),
             None => (Walk::new(released.base), 0),
         };
@@ -1148,6 +1150,9 @@ impl GateSession {
         .map_err(StoreError::from)?;
         let Collect { next, facts, blobs } = sink;
         self.log.tail.extend((first..).zip(facts.iter().cloned()));
+        for (seq, fact) in (first..).zip(&facts) {
+            self.log.waypoints.made(seq, fact);
+        }
         self.log
             .digests
             .extend(facts.iter().filter_map(|fact| match fact {
@@ -1563,6 +1568,7 @@ impl GateFactLog {
     pub async fn visit_from<S: Send + 'static>(
         &self,
         through: u64,
+        turn: Option<&str>,
         state: S,
         visit: impl FnMut(&mut S, u64, &StoredFact) -> ControlFlow<()> + Send + 'static,
     ) -> Result<S, StoreError> {
@@ -1570,6 +1576,7 @@ impl GateFactLog {
         let (state, last) = task
             .visit_from(
                 through,
+                turn.map(str::to_owned),
                 self.extract(),
                 Arc::clone(&self.config.tools),
                 Arc::clone(&self.keys),

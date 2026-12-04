@@ -1,4 +1,6 @@
-use nanocode_durability_core::Intent;
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use nanocode_durability_core::{Fact, Input, Intent, Marker, ModelOut};
 use serde_json::value::RawValue;
 
 pub const WAYPOINTS: u64 = 1_024;
@@ -17,6 +19,7 @@ pub(crate) struct Waypoints {
     stride: u64,
     closed: u64,
     held: Vec<Waypoint>,
+    starts: Vec<(u64, u64)>,
 }
 
 impl Default for Waypoints {
@@ -25,6 +28,7 @@ impl Default for Waypoints {
             stride: 1,
             closed: 0,
             held: Vec::new(),
+            starts: Vec::new(),
         }
     }
 }
@@ -69,10 +73,75 @@ impl Waypoints {
         });
     }
 
+    pub(crate) fn made<V, D>(&mut self, seq: u64, fact: &Fact<V, D>) {
+        let Some(turn) = turn_of(fact) else {
+            return;
+        };
+        let turn = hashed(turn);
+        if let Some((last_turn, last)) = self.starts.last() {
+            assert!(*last < seq, "turn facts are made in sequence");
+            if *last_turn == turn {
+                return;
+            }
+        }
+        self.starts.push((turn, seq));
+    }
+
     pub(crate) fn before(&self, through: u64, entries: usize) -> Option<&Waypoint> {
         let at = self
             .held
             .partition_point(|held| held.reach <= through && held.entries <= entries);
         at.checked_sub(1).and_then(|at| self.held.get(at))
     }
+
+    pub(crate) fn from(
+        &self,
+        through: u64,
+        turn: Option<&str>,
+        entries: usize,
+    ) -> Option<&Waypoint> {
+        let after = self.before(through, entries);
+        let Some(turn) = turn else {
+            return after;
+        };
+        let turn = hashed(turn);
+        let Some((_, first)) = self.starts.iter().find(|(held, _)| *held == turn) else {
+            return after;
+        };
+        let first = *first;
+        let at = self
+            .held
+            .partition_point(|held| held.seq < first && held.entries <= entries);
+        let at = if crate::sim::mutated(crate::sim::Mutation::TurnStartPast) {
+            (at + 1).min(self.held.len())
+        } else {
+            at
+        };
+        let start = at.checked_sub(1).and_then(|at| self.held.get(at));
+        match (after, start) {
+            (Some(after), Some(start)) if after.seq >= start.seq => Some(after),
+            (_, Some(start)) => Some(start),
+            (after, None) => after,
+        }
+    }
+}
+
+pub(crate) fn turn_of<V, D>(fact: &Fact<V, D>) -> Option<&str> {
+    match fact {
+        Fact::Input(Input { turn, .. })
+        | Fact::ModelOut(ModelOut { turn, .. })
+        | Fact::Marker(
+            Marker::Status { turn, .. }
+            | Marker::ContextNotice { turn, .. }
+            | Marker::RunConfig { turn, .. },
+        ) => Some(turn),
+        Fact::Intent(Intent { turn, .. }) => turn.as_deref(),
+        Fact::EffectResult(_) | Fact::Decision(_) | Fact::Base(_) | Fact::Marker(_) => None,
+    }
+}
+
+fn hashed(turn: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    turn.hash(&mut hasher);
+    hasher.finish()
 }
