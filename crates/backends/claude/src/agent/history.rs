@@ -957,6 +957,27 @@ impl HistoryMessage {
         }
     }
 
+    pub(super) fn holds(&self, finder: &Finder<'_>) -> bool {
+        if self.has_cleared_bit() {
+            return true;
+        }
+        let Some(content) = self.0.content() else {
+            return true;
+        };
+        match &*content {
+            Content::Stored(stored) => stored
+                .loaded
+                .as_deref()
+                .is_none_or(|owner| finder.find(owner.as_bytes()).is_some()),
+            Content::Full(..) | Content::Paged { .. } => {
+                self.0.typed.load().is_some()
+                    || content
+                        .json()
+                        .is_none_or(|json| finder.find(json.as_bytes()).is_some())
+            }
+        }
+    }
+
     pub(super) fn mentions(&self, text: &str) -> bool {
         if let Some(at) = word_at(text) {
             if at == NOTICE_AT {

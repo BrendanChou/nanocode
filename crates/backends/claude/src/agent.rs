@@ -2864,7 +2864,7 @@ fn background_texts(session_id: &str, messages: &[HistoryMessage]) -> Vec<String
         .all(|character| character.is_ascii_alphanumeric() || character == '-' || character == '_');
     let texts = messages
         .iter()
-        .filter(|message| !plain || message.mentions(&local))
+        .filter(|message| !plain || message.holds(&finder))
         .flat_map(|message| {
             message
                 .view()
