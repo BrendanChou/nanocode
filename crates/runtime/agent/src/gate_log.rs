@@ -174,7 +174,6 @@ fn result_body(
 
 fn close(record: &mut TurnRecord, state: TurnState, body: Box<RawValue>, seq: u64) -> LoggedEvent {
     record.state = state;
-    record.prompt = None;
     record.note = None;
     record.retry = None;
     record.last_seq = Some(seq);
@@ -286,7 +285,6 @@ fn rebuilt(
             record.note = held.note.cloned();
             if let Some(last) = held.last_seq {
                 let body = result_body(&record, held.state, &Map::new())?;
-                record.prompt = None;
                 record.last_seq = Some(last);
                 record.result = Some(body);
             }
