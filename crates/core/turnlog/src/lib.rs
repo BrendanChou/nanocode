@@ -52,7 +52,5 @@ pub const EVENT_GAP: u64 = 1 << 14;
 pub const FIRST_ROW: u64 = 1;
 pub const LEGACY_OPEN_RETRIES: u32 = 8;
 pub const SNAPSHOT_RATIO: usize = 2;
-pub use reader::Row;
-pub use writer::{
-    CacheRead, FactBlobs, FactsRead, Follower, Point, Stats, TurnLog, Writing, rows,
-};
+pub use reader::{Row, rows};
+pub use writer::{CacheRead, FactBlobs, FactsRead, Follower, Point, Stats, TurnLog, Writing};

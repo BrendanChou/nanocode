@@ -253,7 +253,7 @@ where
             if fold_stored_rows(scope, rows, self.classifier.as_ref(), &mut batch).is_err() {
                 let min_seq = rows.iter().map(|(seq, _)| *seq).min().unwrap_or(0);
                 let full = self.log.as_ref().load(scope).await?;
-                let decoded = nanocode_turnlog::rows(&full)?;
+                let decoded = nanocode_turnlog::legacy_read::rows(&full)?;
                 for row in &decoded {
                     if row.seq >= min_seq {
                         let records = row.records()?;

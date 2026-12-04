@@ -2849,8 +2849,6 @@ fn measured(fold: &Fold, keep: u64, keep_fact: u64) -> Result<usize, StoreError>
     Ok(bytes)
 }
 
-pub use crate::reader::rows;
-
 fn each_row(
     stored: Vec<(u64, String)>,
     history: &mut History,

@@ -312,7 +312,7 @@ pub fn fold_stored_rows(
     classifier: &dyn ScopeClassifier,
     batch: &mut ProjectedBatch,
 ) -> Result<(), LogQueryError> {
-    let decoded = nanocode_turnlog::rows(stored)?;
+    let decoded = nanocode_turnlog::legacy_read::rows(stored)?;
     for row in &decoded {
         let records = row.records()?;
         fold_records(scope, row.seq, &records, classifier, batch);

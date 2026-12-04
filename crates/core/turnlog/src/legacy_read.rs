@@ -11,6 +11,7 @@ use serde_json::value::RawValue;
 
 use crate::Record;
 pub use crate::host::{LogHost, SqlLog};
+pub use crate::reader::{Row, rows};
 
 /// Read every fact and its referenced blobs from a legacy turnlog session,
 /// using only the host's rows.  No TurnLog, Fold or writer dependency.
