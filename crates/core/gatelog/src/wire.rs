@@ -974,8 +974,12 @@ impl SnapshotWriter {
             Codec::Plain => SnapshotSink::Plain(vec![crate::formats::snapshot_writable(), 0]),
             Codec::Zstd { level, dictionary } => {
                 let tight = Level::new(LEVEL_MAX).unwrap_or(level);
-                let encoder = nanocode_zstd::StreamingEncoder::new(dictionary.bytes(), tight.get())
-                    .map_err(|error| WireError::Codec(error.to_string()))?;
+                let encoder = nanocode_zstd::StreamingEncoder::windowed(
+                    dictionary.bytes(),
+                    tight.get(),
+                    SNAPSHOT_WINDOW_LOG,
+                )
+                .map_err(|error| WireError::Codec(error.to_string()))?;
                 SnapshotSink::Zstd {
                     encoder,
                     dictionary,
@@ -1002,6 +1006,8 @@ impl SnapshotWriter {
         self.written
     }
 }
+
+const SNAPSHOT_WINDOW_LOG: u32 = 20;
 
 pub fn seal_snapshot(session_key: u64, codec: Codec, json: &[u8]) -> Result<Vec<u8>, WireError> {
     seal_snapshot_with(session_key, codec, |writer| writer.write(json))
