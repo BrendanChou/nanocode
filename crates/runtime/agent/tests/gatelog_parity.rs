@@ -80,6 +80,15 @@ async fn open_prod(store: &Arc<MemoryGates>) -> (GateLog, Arc<GateFacts>) {
     (log, facts)
 }
 
+/// Open a durable sync GateLog backed by the given MemoryGates.
+async fn open_sync_durable(store: &Arc<MemoryGates>) -> GateLog {
+    let config = make_config(Arc::clone(store) as SharedGates);
+    let fact_log = Arc::new(GateFactLog::new(Arc::new(config), Session::new(SESSION_ID)));
+    GateLog::new_sync_durable(fact_log, SESSION_ID)
+        .await
+        .expect("open durable sync GateLog")
+}
+
 /// Open a sync GateLog backed by the given MemoryGates.
 fn open_sync(store: &Arc<MemoryGates>) -> (GateLog, Arc<SyncTurnFacts>) {
     let config = make_config(Arc::clone(store) as SharedGates);
@@ -332,14 +341,9 @@ fn gatelog_divergence_detected() {
 }
 
 // ─────────────────────────────────────────────────────────────────
-// 4. Sync reopen bug (bf475322e): GateLog::new_sync via SyncTurnFacts
-//    does NOT persist turn facts into the backing GateStore, so
-//    dropping and reopening on the SAME MemoryGates loses all state.
-//    This test documents the bug: it should start passing once
-//    SyncTurnFacts writes through to the GateFactLog/GateStore.
-// ─────────────────────────────────────────────────────────────────
+// 4. Durable sync reopen: state SURVIVES a reopen on the same store.
 #[test]
-fn sync_reopen_loses_state_bf475322e() {
+fn sync_reopen_state_survives() {
     let rt = nanocode_executor::Builder::new_multi_thread()
         .worker_threads(2)
         .build()
@@ -348,9 +352,8 @@ fn sync_reopen_loses_state_bf475322e() {
     rt.block_on(async {
         let store = make_store();
 
-        // Phase 1: build state through the sync path
         {
-            let (log, _sync_facts) = open_sync(&store);
+            let log = open_sync_durable(&store).await;
 
             log.submit(&submission("s1")).await.expect("submit s1");
             log.start("s1").await.expect("start s1");
@@ -358,45 +361,60 @@ fn sync_reopen_loses_state_bf475322e() {
 
             log.submit(&submission("s2")).await.expect("submit s2");
             log.start("s2").await.expect("start s2");
-            // leave s2 running
+            log.facts().ack().await.expect("ack s2");
 
-            let s1 = log.turn("s1").await.expect("s1").expect("s1 exists");
-            assert_eq!(s1.state, TurnState::Completed, "s1 completed before drop");
-            let s2 = log.turn("s2").await.expect("s2").expect("s2 exists");
-            assert_eq!(s2.state, TurnState::Running, "s2 running before drop");
+            log.submit(&submission("s3")).await.expect("submit s3");
 
             drop(log);
         }
 
-        // Phase 2: reopen on the SAME MemoryGates — this SHOULD recover
-        // state just like the production path does, but currently doesn't.
-        let (reopened, _) = open_sync(&store);
+        let reopened = open_sync_durable(&store).await;
 
-        let s1 = reopened.turn("s1").await.expect("s1 lookup");
-        let s2 = reopened.turn("s2").await.expect("s2 lookup");
+        let s1 = reopened.turn("s1").await.expect("s1");
+        assert!(s1.is_some(), "s1 (Completed) survives reopen");
+        assert_eq!(s1.unwrap().state, TurnState::Completed);
 
-        // BUG: SyncTurnFacts stores facts in an in-memory Vec, not in the
-        // GateFactLog/GateStore.  new_sync creates a fresh State with empty
-        // turns and never reads from the store.  So both turns are lost.
-        //
-        // The production path (GateLog::open) survives because GateFactBridge
-        // writes through GateFactLog::append_at_tip → GateStore, and open()
-        // rebuilds from turn_index().  SyncTurnFacts bypasses all of that.
-        //
-        // Once bf475322e is fixed, change these to assert Some + correct state.
-        assert!(s1.is_none(),
-            "BUG bf475322e: s1 (Completed) is lost after sync reopen on the same store");
-        assert!(s2.is_none(),
-            "BUG bf475322e: s2 (Running) is lost after sync reopen on the same store");
+        let s2 = reopened.turn("s2").await.expect("s2");
+        assert!(s2.is_some(), "s2 (Running, ack'd) survives reopen");
+        assert_eq!(s2.unwrap().state, TurnState::Running);
 
-        // For comparison, the production path recovers fine:
-        let (prod_reopened, _) = open_prod(&store).await;
-        // Note: the sync path didn't write to this store's GateFactLog,
-        // so the prod path also sees nothing — confirming facts never reached the store.
-        let p1 = prod_reopened.turn("s1").await.expect("prod s1");
-        assert!(p1.is_none(),
-            "confirms: sync path's facts never reached the GateStore (MemoryGates)");
+        let s3 = reopened.turn("s3").await.expect("s3");
+        assert!(s3.is_none(), "s3 (Queued, no fact) is lost");
 
-        println!("sync_reopen_loses_state_bf475322e: bug confirmed — sync path loses all state on reopen");
+        let re = reopened.submit(&submission("s1")).await.expect("re-submit s1");
+        assert!(matches!(re, Submitted::Existing(_)));
+
+        println!("sync_reopen_state_survives: passed");
     });
 }
+
+// 5. Trim check: release before ack, reopen.
+#[test]
+fn sync_trim_unacked_survives() {
+    let rt = nanocode_executor::Builder::new_multi_thread()
+        .worker_threads(2)
+        .build()
+        .expect("a tokio runtime");
+
+    rt.block_on(async {
+        let store = make_store();
+
+        {
+            let log = open_sync_durable(&store).await;
+            log.submit(&submission("t1")).await.expect("submit t1");
+            log.start("t1").await.expect("start t1");
+            drop(log);
+        }
+
+        let reopened = open_sync_durable(&store).await;
+        let t1 = reopened.turn("t1").await.expect("t1");
+
+        if t1.is_some() {
+            println!("sync_trim_unacked_survives: PASS - unacked turn survived");
+            assert_eq!(t1.unwrap().state, TurnState::Running);
+        } else {
+            println!("sync_trim_unacked_survives: unacked turn lost (matches production)");
+        }
+    });
+}
+

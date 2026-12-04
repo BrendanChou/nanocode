@@ -571,6 +571,26 @@ impl GateLog {
         }
     }
 
+
+    /// Create a durable sync GateLog that writes through to the GateFactLog
+    /// and rebuilds its turn state from the store on open, so a reopen on
+    /// the same store recovers every committed turn.
+    pub async fn new_sync_durable(facts: Arc<GateFactLog>, session_id: &str) -> Result<Self, StoreError> {
+        let (turns, seq) = rebuilt(facts.turn_index().await?)?;
+        let store: Arc<dyn TurnFacts> = Arc::new(GateFactBridge(Arc::clone(&facts)));
+        let state = State { store, turns, seq };
+        Ok(Self {
+            mode: LogMode::Sync,
+            state: OnceCell::new(),
+            sync_state: Some(Arc::new(Slot::new(Some(state)))),
+            facts,
+            session_id: Arc::from(session_id),
+            resumed: false,
+            #[cfg(not(nanocode_gates_only))]
+            cells: None,
+        })
+    }
+
     async fn state(&self) -> Result<&Actor<State>, StoreError> {
         self.state
             .get_or_try_init(|| async {
@@ -633,11 +653,12 @@ impl GateLog {
 
     pub async fn submit(&self, submission: &Submission) -> Result<Submitted, StoreError> {
         if self.mode == LogMode::Sync {
+            let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
+            let mut state = slot.take().expect("the sync state is available");
             let submission = submission.clone();
-            return self.with_sync(|state| {
-                nanocode_sync::FutureExt::now_or_never(state.submitted(&submission))
-                    .expect("sync turn facts resolve at once")
-            }).await;
+            let result = state.submitted(&submission).await;
+            slot.put(state);
+            return result;
         }
         let submission = submission.clone();
         self.state().await?
@@ -660,12 +681,13 @@ impl GateLog {
 
     pub async fn interrupted(&self, request_id: &str, note: &str) -> Result<(), StoreError> {
         if self.mode == LogMode::Sync {
+            let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
+            let mut state = slot.take().expect("the sync state is available");
             let id = request_id.to_owned();
             let note = note.to_owned();
-            return self.with_sync(|state| {
-                nanocode_sync::FutureExt::now_or_never(state.interrupted(&id, &note))
-                    .expect("sync turn facts resolve at once")
-            }).await;
+            let result = state.interrupted(&id, &note).await;
+            slot.put(state);
+            return result;
         }
         let id = request_id.to_owned();
         let note = note.to_owned();
@@ -1686,10 +1708,11 @@ impl TurnLog for GateLog {
         let id = request_id.to_owned();
         Box::pin(async move {
             if self.mode == LogMode::Sync {
-                return self.with_sync(|state| {
-                    nanocode_sync::FutureExt::now_or_never(state.started(&id))
-                        .expect("sync turn facts resolve at once")
-                }).await;
+                let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
+                let mut sh = slot.take().expect("the sync state is available");
+                let result = sh.started(&id).await;
+                slot.put(sh);
+                return result;
             }
             self.state().await?
                 .run(move |state| Box::pin(async move { state.started(&id).await }))
@@ -1708,10 +1731,11 @@ impl TurnLog for GateLog {
         let fields = fields.clone();
         Box::pin(async move {
             if self.mode == LogMode::Sync {
-                return self.with_sync(|held| {
-                    nanocode_sync::FutureExt::now_or_never(held.finished(&id, state, &fields))
-                        .expect("sync turn facts resolve at once")
-                }).await;
+                let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
+                let mut sh = slot.take().expect("the sync state is available");
+                let result = sh.finished(&id, state, &fields).await;
+                slot.put(sh);
+                return result;
             }
             self.state().await?
                 .run(move |held| Box::pin(async move { held.finished(&id, state, &fields).await }))
@@ -1729,10 +1753,11 @@ impl TurnLog for GateLog {
         let fields = fields.clone();
         Box::pin(async move {
             if self.mode == LogMode::Sync {
-                return self.with_sync(|state| {
-                    nanocode_sync::FutureExt::now_or_never(state.cancelled(&id, &fields))
-                        .expect("sync turn facts resolve at once")
-                }).await;
+                let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
+                let mut sh = slot.take().expect("the sync state is available");
+                let result = sh.cancelled(&id, &fields).await;
+                slot.put(sh);
+                return result;
             }
             self.state().await?
                 .run(move |state| Box::pin(async move { state.cancelled(&id, &fields).await }))
@@ -1750,10 +1775,11 @@ impl TurnLog for GateLog {
         let digest = digest.to_owned();
         Box::pin(async move {
             if self.mode == LogMode::Sync {
-                return self.with_sync(|state| {
-                    nanocode_sync::FutureExt::now_or_never(state.withdrawn(&id, &digest))
-                        .expect("sync turn facts resolve at once")
-                }).await;
+                let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
+                let mut sh = slot.take().expect("the sync state is available");
+                let result = sh.withdrawn(&id, &digest).await;
+                slot.put(sh);
+                return result;
             }
             self.state().await?
                 .run(move |state| Box::pin(async move { state.withdrawn(&id, &digest).await }))
