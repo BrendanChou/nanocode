@@ -223,3 +223,28 @@ pub fn mutate(mutation: Mutation) {
 pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
 }
+
+// Gate-log alternatives for sim callers that migrate off OneLog.
+
+pub use crate::gate_log::GateLog;
+
+/// Open a `GateLog` backed by a `GateFactLog`, the gate-log
+/// counterpart of `open` (which creates an `Arc<OneLog>`).
+pub async fn open_gate(
+    facts: std::sync::Arc<nanocode_gates::GateFactLog>,
+    session_id: &str,
+) -> Result<std::sync::Arc<GateLog>, crate::durability::StoreError> {
+    Ok(std::sync::Arc::new(GateLog::open(facts, session_id).await?))
+}
+
+/// Open a `GateLog` with cell journal support, backed by a
+/// `GateFactLog` and `GateCells`.
+pub async fn open_gate_with_cells(
+    facts: std::sync::Arc<nanocode_gates::GateFactLog>,
+    session_id: &str,
+    cells: std::sync::Arc<nanocode_gates::cells::GateCells>,
+) -> Result<std::sync::Arc<GateLog>, crate::durability::StoreError> {
+    Ok(std::sync::Arc::new(
+        GateLog::open(facts, session_id).await?.with_cells(cells),
+    ))
+}
