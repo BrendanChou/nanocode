@@ -1146,6 +1146,15 @@ default_table='
 2 backend_facts_twice pass --scenario backend_facts --twice
 2 backend_facts_snapshot_v6 pass --scenario backend_facts --snapshot-write 6
 2 backend_facts_snapshot_v6_unread pass --scenario backend_facts --snapshot-write 6 --snapshot-unread 6
+2 backend_facts_sections_v7 pass --scenario backend_facts --sections --snapshot-write 7
+1 canary_backend_facts_compaction_close_dropped canary:20 --scenario backend_facts --mutation compaction_close_dropped
+1 canary_backend_facts_snapshot_frame_unchecked canary:20 --scenario backend_facts --sections --snapshot-write 7 --mutation snapshot_frame_unchecked
+1 canary_backend_facts_snapshot_slots_unchecked canary:20 --scenario backend_facts --sections --snapshot-write 7 --mutation snapshot_slots_unchecked
+1 canary_backend_facts_snapshot_index_unchecked canary:20 --scenario backend_facts --sections --snapshot-write 7 --mutation snapshot_index_unchecked
+1 canary_backend_facts_snapshot_cold_unchecked canary:20 --scenario backend_facts --sections --snapshot-write 7 --mutation snapshot_cold_unchecked
+1 canary_backend_facts_snapshot_columns_unchecked canary:20 --scenario backend_facts --sections --snapshot-write 7 --mutation snapshot_columns_unchecked
+1 canary_backend_facts_snapshot_plain_unchecked canary:20 --scenario backend_facts --sections --snapshot-write 7 --mutation snapshot_plain_unchecked
+1 canary_backend_facts_snapshot_lifted_ids_unseen canary:20 --scenario backend_facts --sections --snapshot-write 7 --mutation snapshot_lifted_ids_unseen
 1 canary_backend_facts_result_without_intent canary:20 --scenario backend_facts --mutation result_without_intent
 1 canary_backend_facts_media_unrendered canary:20 --scenario backend_facts --mutation media_unrendered
 1 canary_backend_facts_undecided_notice canary:20 --scenario backend_facts --mutation undecided_notice
