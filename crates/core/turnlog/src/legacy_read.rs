@@ -6,7 +6,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use nanocode_durability_core::{Digest, FoldError, StoreError, StoredFact, referenced};
+use nanocode_durability_core::{
+    ContentRef, Decision, Digest, EncodedPayload, Fact, FoldError, ModelOut, StoreError, StoredFact,
+    Text, Value, referenced,
+};
+use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
+use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::value::RawValue;
 
 use crate::codec::{self, History, LINKED, PART, SECTION, SNAPSHOT};
@@ -394,7 +399,12 @@ pub async fn migration_facts(host: Arc<dyn LogHost>, session_id: &str) -> Result
             }
         }
     }
-    let facts: Vec<(u64, StoredFact)> = fact_map.into_iter().collect();
+    let owners = owners(&blob_map);
+    let facts: Vec<(u64, StoredFact)> = fact_map
+        .into_iter()
+        .filter(|(_, fact)| !indexing(fact))
+        .map(|(seq, fact)| Ok((seq, inlined(fact, &owners, &blob_map)?)))
+        .collect::<Result<_, StoreError>>()?;
     if facts.is_empty() { return Ok((facts, BTreeMap::new())); }
     let digests: Vec<Digest> = referenced(facts.iter().map(|(_, f)| f));
     if digests.is_empty() { return Ok((facts, BTreeMap::new())); }
@@ -407,4 +417,148 @@ pub async fn migration_facts(host: Arc<dyn LogHost>, session_id: &str) -> Result
         }
     }
     Ok((facts, blobs))
+}
+
+const RESPONSE_CONTENT: &str = "content";
+const REFERENCED_CALLS: &str = "calls";
+const INDEXED_DECISION: &str = "\"indexed\"";
+
+fn indexing(fact: &StoredFact) -> bool {
+    matches!(fact, Fact::Decision(Decision::Backend(decision)) if decision.get() == INDEXED_DECISION)
+        && !crate::sim::mutated(crate::sim::Mutation::MigratedIndexKept)
+}
+
+fn owners(stored: &BTreeMap<String, Text>) -> BTreeMap<&str, Vec<&str>> {
+    let mut owners: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for key in stored.keys() {
+        if let Some((state, record)) = key.split_once('\n') {
+            owners.entry(record).or_default().push(state);
+        }
+    }
+    owners
+}
+
+fn unreadable(key: &str, detail: impl std::fmt::Display) -> StoreError {
+    StoreError::Backend(format!(
+        "a model output names its response record {key}, which the turn log cannot read: {detail}"
+    ))
+}
+
+fn inlined(
+    fact: StoredFact,
+    owners: &BTreeMap<&str, Vec<&str>>,
+    stored: &BTreeMap<String, Text>,
+) -> Result<StoredFact, StoreError> {
+    if crate::sim::mutated(crate::sim::Mutation::MigratedRefsKept) {
+        return Ok(fact);
+    }
+    let Fact::ModelOut(ModelOut {
+        turn,
+        response,
+        content: Some(ContentRef::Record { key, digest, .. }),
+    }) = fact
+    else {
+        return Ok(fact);
+    };
+    let Value::Inline(response) = response else {
+        return Err(unreadable(&key, "its referring response is a blob"));
+    };
+    let record = owners
+        .get(key.as_str())
+        .into_iter()
+        .flatten()
+        .map(|state| owned_record(state, &key, stored))
+        .find(|record| {
+            record
+                .as_ref()
+                .map_or(true, |json| Digest::of(json.as_bytes()) == digest)
+        })
+        .ok_or_else(|| unreadable(&key, "no stored record holds its content"))??;
+    let response = responded(&response, &record).map_err(|error| unreadable(&key, error))?;
+    Ok(Fact::ModelOut(ModelOut {
+        turn,
+        response: Value::Inline(response),
+        content: None,
+    }))
+}
+
+fn owned_record(
+    state: &str,
+    key: &str,
+    stored: &BTreeMap<String, Text>,
+) -> Result<String, StoreError> {
+    let value = stored
+        .get(&format!("{state}\n{key}"))
+        .map(Text::as_str)
+        .ok_or_else(|| unreadable(key, "its owner holds no value"))?;
+    let whole = if EncodedPayload::is_spliced(value) {
+        EncodedPayload::unspliced(value, &|shared| {
+            stored.get(&format!("{state}\n{shared}")).map(Text::as_str)
+        })
+        .map_err(|error| unreadable(key, error))?
+    } else {
+        value.to_owned()
+    };
+    let payload = EncodedPayload::from_record(whole.into()).map_err(|error| unreadable(key, error))?;
+    payload
+        .json()
+        .map(str::to_owned)
+        .map_err(|error| unreadable(key, error))
+}
+
+fn responded(response: &RawValue, record: &str) -> Result<Box<RawValue>, serde_json::Error> {
+    let Entries(fields) = serde_json::from_str(response.get())?;
+    let Entries(held) = serde_json::from_str(record)?;
+    let content = held
+        .into_iter()
+        .find(|(name, _)| name == RESPONSE_CONTENT)
+        .ok_or_else(|| serde::de::Error::custom("the record holds no content"))?;
+    let mut merged: Vec<(String, Box<RawValue>)> = Vec::with_capacity(fields.len());
+    for (name, value) in fields {
+        match name.as_str() {
+            REFERENCED_CALLS => {}
+            RESPONSE_CONTENT => {
+                return Err(serde::de::Error::custom(
+                    "a response by reference carries its own content",
+                ));
+            }
+            _ => merged.push((name, value)),
+        }
+    }
+    merged.push(content);
+    serde_json::value::to_raw_value(&Entries(merged))
+}
+
+struct Entries(Vec<(String, Box<RawValue>)>);
+
+impl<'de> Deserialize<'de> for Entries {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> Visitor<'de> for Visit {
+            type Value = Entries;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(entry) = map.next_entry::<String, Box<RawValue>>()? {
+                    entries.push(entry);
+                }
+                Ok(Entries(entries))
+            }
+        }
+        deserializer.deserialize_map(Visit)
+    }
+}
+
+impl Serialize for Entries {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (name, value) in &self.0 {
+            map.serialize_entry(name, value)?;
+        }
+        map.end()
+    }
 }
