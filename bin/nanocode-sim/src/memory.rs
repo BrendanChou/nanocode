@@ -2019,7 +2019,7 @@ async fn run(
     let total = options.turns
         + u64::from(matches!(
             mode.reopen,
-            Reopen::Loaded | Reopen::Open | Reopen::Replay
+            Reopen::Marks | Reopen::Every | Reopen::Restart
         ));
     let mut agent = Some((backend.spawn)(&runtime, mode.durable).await?);
     let _ = nanocode_turnlog::sim::tail_past();
