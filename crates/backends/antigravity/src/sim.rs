@@ -67,6 +67,7 @@ pub enum Mutation {
     TimingDropped,
     SessionPrefixUnique,
     SessionPathsBeforeInstructions,
+    ClearingSkipped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

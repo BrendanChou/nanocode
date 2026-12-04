@@ -33,6 +33,7 @@ pub struct AntigravityHarness {
     direct_subagents: bool,
     host_reinvokes_root: bool,
     steer_preempts_model: bool,
+    tool_result_clearing: Option<(u32, u64)>,
     connection: Arc<nanocode_sync::OnceCell<Connection>>,
 }
 
@@ -126,6 +127,12 @@ impl AntigravityHarness {
     #[must_use]
     pub const fn steer_preempts_model(mut self, preempts: bool) -> Self {
         self.steer_preempts_model = preempts;
+        self
+    }
+
+    #[must_use]
+    pub const fn tool_result_clearing(mut self, keep: u32, at_least_tokens: u64) -> Self {
+        self.tool_result_clearing = Some((keep, at_least_tokens));
         self
     }
 
@@ -561,6 +568,7 @@ impl AntigravityHarness {
             facts,
             host_reinvokes_root: self.host_reinvokes_root,
             steer_preempts_model: self.steer_preempts_model,
+            tool_result_clearing: self.tool_result_clearing,
         });
         factory.bind(&driver.inner);
         let driver = match folded {

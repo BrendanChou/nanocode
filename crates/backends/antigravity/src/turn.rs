@@ -384,8 +384,12 @@ impl Inner {
             }
             None => None,
         };
+        let contents = match profile.gemini {
+            true => crate::clearing::clear_contents(&state.contents, config.tool_result_clearing),
+            false => Arc::clone(&state.contents),
+        };
         let request = Request {
-            contents: &state.contents,
+            contents: &contents,
             extra,
             prefix: &config.prefix,
             cached: cached.as_deref(),

@@ -47,6 +47,7 @@ pub struct Config {
     pub facts: Option<crate::facts::AntigravityFacts>,
     pub host_reinvokes_root: bool,
     pub steer_preempts_model: bool,
+    pub tool_result_clearing: Option<(u32, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]

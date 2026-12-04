@@ -1,0 +1,169 @@
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use nanocode_backend_antigravity_client::Content;
+use serde_json::{Map, Value};
+
+pub(crate) const CLEARED: &str = "[Old tool result content cleared]";
+pub(crate) const KEEP_TOOL_RESULTS: u32 = 12;
+pub(crate) const CLEAR_AT_LEAST_TOKENS: u64 = 80_000;
+const MIN_CLEARABLE_CHARS: u64 = 64;
+
+fn estimate_text_tokens(text: &str) -> u64 {
+    let units = if text.is_ascii() {
+        text.len()
+    } else {
+        text.encode_utf16().count()
+    };
+    let tokens = (units as u64).div_ceil(4);
+    assert!(tokens <= units as u64);
+    assert!(text.is_empty() == (tokens == 0));
+    tokens
+}
+
+fn is_clearable_text(text: &str) -> bool {
+    let chars = text.chars().count() as u64;
+    assert!(chars <= text.len() as u64);
+    assert!(text.is_empty() == (chars == 0));
+    chars >= MIN_CLEARABLE_CHARS
+}
+
+fn response_tokens(value: &Value) -> Option<u64> {
+    let tokens = match value {
+        Value::String(text) => is_clearable_text(text).then(|| estimate_text_tokens(text)),
+        Value::Object(map) => {
+            let mut total = 0_u64;
+            let mut found = false;
+            for field in map.values() {
+                if let Value::String(text) = field
+                    && is_clearable_text(text)
+                {
+                    total = total.saturating_add(estimate_text_tokens(text));
+                    found = true;
+                }
+            }
+            found.then_some(total)
+        }
+        _ => None,
+    };
+    assert!(tokens.is_none_or(|count| count > 0));
+    assert!(tokens.is_some() || !matches!(value, Value::String(text) if is_clearable_text(text)));
+    tokens
+}
+
+fn clear_value(value: &Value) -> Value {
+    let cleared = match value {
+        Value::String(text) if is_clearable_text(text) => Value::String(CLEARED.to_owned()),
+        Value::Object(map) => {
+            let mut next = Map::with_capacity(map.len());
+            for (key, field) in map {
+                let replacement = match field {
+                    Value::String(text) if is_clearable_text(text) => {
+                        Value::String(CLEARED.to_owned())
+                    }
+                    other => other.clone(),
+                };
+                next.insert(key.clone(), replacement);
+            }
+            Value::Object(next)
+        }
+        other => other.clone(),
+    };
+    assert!(matches!(value, Value::Object(_)) == matches!(cleared, Value::Object(_)));
+    assert!(response_tokens(&cleared).is_none());
+    cleared
+}
+
+fn cleared_through(tokens: &[u64], keep: u32, at_least_tokens: u64) -> usize {
+    assert!(at_least_tokens > 0);
+    let keep = usize::try_from(keep).unwrap_or(usize::MAX);
+    if tokens.len() <= keep {
+        return 0;
+    }
+    let limit = tokens.len() - keep;
+    let mut cleared = 0;
+    let mut pending = 0_u64;
+    for (index, &count) in tokens.iter().take(limit).enumerate() {
+        pending = pending.saturating_add(count);
+        if pending >= at_least_tokens {
+            cleared = index + 1;
+            pending = 0;
+        }
+    }
+    assert!(cleared <= limit);
+    cleared
+}
+
+fn clearable_positions(contents: &[Content]) -> (Vec<(usize, usize)>, Vec<u64>) {
+    let mut entries = Vec::new();
+    let mut tokens = Vec::new();
+    for (content_index, content) in contents.iter().enumerate() {
+        for (part_index, part) in content.parts.iter().enumerate() {
+            if let Some(response) = part.function_response.as_ref()
+                && let Some(count) = response_tokens(&response.response)
+            {
+                entries.push((content_index, part_index));
+                tokens.push(count);
+            }
+        }
+    }
+    assert!(entries.len() == tokens.len());
+    assert!(entries.iter().all(|&(index, _)| index < contents.len()));
+    (entries, tokens)
+}
+
+fn apply_clearing(contents: &[Content], entries: &[(usize, usize)]) -> Vec<Content> {
+    assert!(!entries.is_empty());
+    let mut out = contents.to_vec();
+    for &(content_index, part_index) in entries {
+        if let Some(content) = out.get_mut(content_index)
+            && let Some(part) = content.parts_mut().get_mut(part_index)
+            && let Some(response) = part.function_response.as_mut()
+        {
+            response.response = clear_value(&response.response);
+        }
+    }
+    assert!(out.len() == contents.len());
+    out
+}
+
+pub(crate) fn clear_borrowed(
+    contents: &[Content],
+    policy: Option<(u32, u64)>,
+) -> Cow<'_, [Content]> {
+    if crate::sim::mutated(crate::sim::Mutation::ClearingSkipped) {
+        return Cow::Borrowed(contents);
+    }
+    let (keep, at_least_tokens) = policy.unwrap_or((KEEP_TOOL_RESULTS, CLEAR_AT_LEAST_TOKENS));
+    if at_least_tokens == 0 {
+        return Cow::Borrowed(contents);
+    }
+    let (entries, tokens) = clearable_positions(contents);
+    let cleared = cleared_through(&tokens, keep, at_least_tokens);
+    assert!(cleared <= entries.len());
+    let Some(slice) = entries.get(..cleared) else {
+        return Cow::Borrowed(contents);
+    };
+    if slice.is_empty() {
+        return Cow::Borrowed(contents);
+    }
+    let out = apply_clearing(contents, slice);
+    assert!(out.len() == contents.len());
+    Cow::Owned(out)
+}
+
+pub(crate) fn clear_contents(
+    contents: &Arc<Vec<Content>>,
+    policy: Option<(u32, u64)>,
+) -> Arc<Vec<Content>> {
+    let result = match clear_borrowed(contents.as_slice(), policy) {
+        Cow::Borrowed(_) => Arc::clone(contents),
+        Cow::Owned(cleared) => Arc::new(cleared),
+    };
+    assert!(result.len() == contents.len());
+    assert!(
+        !crate::sim::mutated(crate::sim::Mutation::ClearingSkipped)
+            || Arc::ptr_eq(&result, contents)
+    );
+    result
+}

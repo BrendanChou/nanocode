@@ -1,4 +1,5 @@
 mod cancel;
+mod clearing;
 mod close;
 mod defaults;
 mod delegation;
@@ -115,10 +116,11 @@ pub enum AntigravityMutation {
     TimingDropped,
     SessionPrefixUnique,
     SessionPathsBeforeInstructions,
+    ClearingSkipped,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 50] = [
+    const ALL: [Self; 51] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -169,6 +171,7 @@ impl AntigravityMutation {
         Self::TimingDropped,
         Self::SessionPrefixUnique,
         Self::SessionPathsBeforeInstructions,
+        Self::ClearingSkipped,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -229,6 +232,7 @@ impl AntigravityMutation {
             Self::TimingDropped => "antigravity_timing_dropped",
             Self::SessionPrefixUnique => "antigravity_session_prefix_unique",
             Self::SessionPathsBeforeInstructions => "antigravity_session_paths_before_instructions",
+            Self::ClearingSkipped => "antigravity_clearing_skipped",
         }
     }
 
@@ -270,6 +274,7 @@ impl AntigravityMutation {
             Self::TimingDropped => Production::TimingDropped,
             Self::SessionPrefixUnique => Production::SessionPrefixUnique,
             Self::SessionPathsBeforeInstructions => Production::SessionPathsBeforeInstructions,
+            Self::ClearingSkipped => Production::ClearingSkipped,
             Self::Gemini4OffersNone
             | Self::Gemini4DefaultsHigh
             | Self::IgnorePlacementResolver
@@ -346,7 +351,8 @@ impl AntigravityMutation {
             | Self::RetryAttemptLost
             | Self::TimingDropped
             | Self::SessionPrefixUnique
-            | Self::SessionPathsBeforeInstructions => Types::None,
+            | Self::SessionPathsBeforeInstructions
+            | Self::ClearingSkipped => Types::None,
         }
     }
 
@@ -1433,6 +1439,12 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     let (calls, errors) = prefix::simulate(seed);
     stats.cases += 1;
     stats.epochs += 1;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
+    let (calls, errors) = clearing::simulate(seed);
+    stats.cases += 2;
+    stats.epochs += 2;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
