@@ -350,15 +350,20 @@ pub(super) fn turn<'a>(
     Box::pin(async move {
         match this.require_head(id).await {
             Ok(mut state) => {
-                if state.operation(request_id).is_none()
-                    && !state.receipts_exclude(request_id)
-                {
+                if state.operation(request_id).is_none() && !state.receipts_exclude(request_id) {
                     state
                         .hydrate(&mut this.store.clone(), id, &mut HashSet::new(), true)
                         .await?;
                 }
                 let Some(operation) = state.operation(request_id) else {
-                    return Ok(None);
+                    // A facts-only store (gate log) keeps its turns in the gate log, not in
+                    // the state it answers here: read the turn from there.
+                    return match facts_history(this, id).await? {
+                        Some((_, turns)) => {
+                            Ok(turns.into_iter().find(|turn| turn.id == request_id))
+                        }
+                        None => Ok(None),
+                    };
                 };
                 Ok(this
                     .stored_turns(id, vec![(request_id, operation)], false)
@@ -369,9 +374,7 @@ pub(super) fn turn<'a>(
                 // Facts-only stores (gate log) keep no state payload.
                 // Read the turn from the gate log history instead.
                 match facts_history(this, id).await? {
-                    Some((_, turns)) => {
-                        Ok(turns.into_iter().find(|turn| turn.id == request_id))
-                    }
+                    Some((_, turns)) => Ok(turns.into_iter().find(|turn| turn.id == request_id)),
                     None => Ok(None),
                 }
             }
