@@ -612,6 +612,7 @@ async fn turn(gates: Arc<MemoryGates>, wire: Wire) -> Result<String, String> {
                 outcome: Outcome::Completed,
                 result: serde_json::value::to_raw_value(&Value::Null)
                     .map_err(|error| error.to_string())?,
+                cost_usd: None,
             },
         });
         commit_fact(&*log, folded, finished)

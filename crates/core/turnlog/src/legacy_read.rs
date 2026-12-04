@@ -456,6 +456,7 @@ fn inlined(
         turn,
         response,
         content: Some(ContentRef::Record { key, digest, .. }),
+        ..
     }) = fact
     else {
         return Ok(fact);

@@ -316,6 +316,8 @@ pub fn started(
         metadata: raw(of)?,
         hand: None,
         first: None,
+        session_id: None,
+        item_id: None,
     })
 }
 
@@ -342,6 +344,8 @@ pub fn delivered(
         })?,
         hand: None,
         first: None,
+        session_id: None,
+        item_id: None,
     })
 }
 
@@ -353,6 +357,8 @@ pub fn prompted(turn: &str, prompt: Box<RawValue>) -> Result<Input<Box<RawValue>
         metadata: raw(&())?,
         hand: None,
         first: None,
+        session_id: None,
+        item_id: None,
     })
 }
 

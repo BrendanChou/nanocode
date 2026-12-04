@@ -169,6 +169,11 @@ fn model_out(rng: &mut Rng, world: &World, sides: &Sides, id: u64) -> Option<(St
         turn: format!("operation{}", rng.below(TURNS)),
         response: raw(&json!({ "response": id })),
         content: None,
+        duration_ns: None,
+        attempt: None,
+        replayed: false,
+        time_to_first_event_ns: None,
+        time_to_first_output_ns: None,
     });
     committed(world, sides, &state, fact)
 }

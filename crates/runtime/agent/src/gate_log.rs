@@ -210,6 +210,7 @@ fn rebuilt(
                 metadata: Value::Inline(metadata),
                 hand,
                 first,
+                ..
             }) => {
                 if seen.iter().any(|held| held.request_id == turn) {
                     continue;
@@ -361,6 +362,8 @@ impl State {
                 metadata: Value::Inline(record.metadata.clone()),
                 hand: record.hand.clone(),
                 first: Some(record.first_seq),
+                session_id: None,
+                item_id: None,
             });
             put(&self.facts, fact).await?;
         }

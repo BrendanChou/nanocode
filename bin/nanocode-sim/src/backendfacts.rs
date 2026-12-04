@@ -464,6 +464,8 @@ impl Family for AntigravityFold {
             metadata: raw(&Value::Null)?,
             hand: None,
             first: None,
+            session_id: None,
+            item_id: None,
         }))
     }
 }
@@ -795,6 +797,10 @@ impl<F: Family> World<F> {
         let result = Fact::EffectResult(EffectResult {
             call_id: call.id,
             output: raw(&wire)?,
+            duration_ns: None,
+            status: None,
+            structured_result: None,
+            tool: None,
         });
         Ok(self.commit(result, Point::Progress)?.is_some())
     }
@@ -898,6 +904,8 @@ impl<F: Family> World<F> {
             metadata: raw(&json!({}))?,
             hand: None,
             first: None,
+            session_id: None,
+            item_id: None,
         });
         if self.commit(fact, Point::Admission)?.is_none() {
             return Ok(());
@@ -944,6 +952,11 @@ impl<F: Family> World<F> {
                 turn: turn.clone(),
                 response,
                 content: None,
+                duration_ns: None,
+                attempt: None,
+                replayed: false,
+                time_to_first_event_ns: None,
+                time_to_first_output_ns: None,
             }),
             Point::Progress,
         )?

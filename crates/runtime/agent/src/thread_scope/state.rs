@@ -1672,7 +1672,6 @@ fn lowered(status: &TurnStatus) -> Status {
                 crate::durability::facts::Outcome::Failed => Outcome::Failed,
             },
             result: result.clone(),
-            cost_usd: None,
         },
     }
 }

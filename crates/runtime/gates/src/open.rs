@@ -558,7 +558,14 @@ impl GateSession {
                         facts.push(Fact::Intent(intent));
                     }
                     state.resulted.insert((call, block));
-                    facts.push(Fact::EffectResult(EffectResult { call_id, output }));
+                    facts.push(Fact::EffectResult(EffectResult {
+                        call_id,
+                        output,
+                        duration_ns: None,
+                        status: None,
+                        tool: None,
+                        structured_result: None,
+                    }));
                 }
                 Entry::Template(digest) => {
                     let digest = *digest;

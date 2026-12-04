@@ -478,6 +478,8 @@ impl GateSession {
                 metadata: resolve(input.metadata)?,
                 hand: input.hand,
                 first: input.first,
+                session_id: input.session_id,
+                item_id: input.item_id,
             }),
             Fact::ModelOut(out) => Fact::ModelOut(nanocode_durability_core::ModelOut {
                 turn: out.turn,

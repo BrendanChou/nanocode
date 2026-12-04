@@ -378,6 +378,8 @@ fn finished_turns(turns: u64) -> Vec<(u64, nanocode_durability_core::StoredFact)
                 metadata: Stored::Inline(raw("{}")),
                 hand: None,
                 first: None,
+                session_id: None,
+                item_id: None,
             }),
         ));
         facts.push((
@@ -388,6 +390,7 @@ fn finished_turns(turns: u64) -> Vec<(u64, nanocode_durability_core::StoredFact)
                     last: seq + 2,
                     outcome: Outcome::Completed,
                     result: raw("null"),
+                    cost_usd: None,
                 },
             }),
         ));

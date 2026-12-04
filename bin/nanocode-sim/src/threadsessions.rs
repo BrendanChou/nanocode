@@ -178,6 +178,8 @@ async fn turn(
                 metadata: raw("system"),
                 hand: None,
                 first: None,
+                session_id: None,
+                item_id: None,
             }),
         )
         .await?;
@@ -189,6 +191,11 @@ async fn turn(
                 turn: id.to_owned(),
                 response,
                 content: None,
+                duration_ns: None,
+                attempt: None,
+                replayed: false,
+                time_to_first_event_ns: None,
+                time_to_first_output_ns: None,
             }),
         )
         .await?;
@@ -481,12 +488,19 @@ pub(crate) async fn agrees(
                 metadata: raw("system"),
                 hand: None,
                 first: None,
+                session_id: None,
+                item_id: None,
             })
         } else {
             Fact::ModelOut(ModelOut {
                 turn: "resident".to_owned(),
                 response: message(rng),
                 content: None,
+                duration_ns: None,
+                attempt: None,
+                replayed: false,
+                time_to_first_event_ns: None,
+                time_to_first_output_ns: None,
             })
         };
         expected.fold = match commit_fact(&*scoped, fold, fact).await {

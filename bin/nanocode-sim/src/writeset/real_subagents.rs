@@ -638,6 +638,8 @@ fn stored(input: Input<Box<RawValue>>) -> StoredFact {
         metadata: Value::Inline(input.metadata),
         hand: input.hand,
         first: input.first,
+        session_id: None,
+        item_id: None,
     })
 }
 
@@ -722,6 +724,11 @@ impl Ctx<'_> {
                 turn: turn.to_owned(),
                 response: Value::Inline(raw(&text)?),
                 content: None,
+                duration_ns: None,
+                attempt: None,
+                replayed: false,
+                time_to_first_event_ns: None,
+                time_to_first_output_ns: None,
             }),
         )
         .await?;
@@ -734,6 +741,7 @@ impl Ctx<'_> {
                     last,
                     outcome: Outcome::Completed,
                     result: raw(&json!("done"))?,
+                    cost_usd: None,
                 },
             }),
         )
@@ -894,6 +902,11 @@ impl Ctx<'_> {
                         &json!({"role": "assistant", "content": content}),
                     )?),
                     content: None,
+                    duration_ns: None,
+                    attempt: None,
+                    replayed: false,
+                    time_to_first_event_ns: None,
+                    time_to_first_output_ns: None,
                 }),
             )
             .await?;
@@ -926,6 +939,10 @@ impl Ctx<'_> {
             Fact::EffectResult(EffectResult {
                 call_id: call.to_owned(),
                 output: Value::Inline(raw(&output)?),
+                duration_ns: None,
+                status: None,
+                structured_result: None,
+                tool: None,
             }),
         )
         .await
@@ -1090,6 +1107,8 @@ impl Ctx<'_> {
             metadata: raw(&json!({}))?,
             hand: None,
             first: None,
+            session_id: None,
+            item_id: None,
         };
         if !done.inputs.contains(ROOT_TURN) {
             self.append(ROOT, stored(prompt)).await?;
@@ -2475,6 +2494,8 @@ async fn drive_live(
             metadata: raw(&json!({}))?,
             hand: None,
             first: None,
+            session_id: None,
+            item_id: None,
         };
         put_live(facts, ROOT, stored(prompt)).await?;
     }
@@ -2552,6 +2573,10 @@ async fn drive_live(
                 Fact::EffectResult(EffectResult {
                     call_id: send.call.clone(),
                     output: Value::Inline(wired_output(&receipt)?),
+                    duration_ns: None,
+                    status: None,
+                    structured_result: None,
+                    tool: None,
                 }),
             )
             .await?;
@@ -2566,6 +2591,11 @@ async fn drive_live(
                 turn: ROOT_TURN.to_owned(),
                 response: Value::Inline(raw(&text)?),
                 content: None,
+                duration_ns: None,
+                attempt: None,
+                replayed: false,
+                time_to_first_event_ns: None,
+                time_to_first_output_ns: None,
             }),
         )
         .await?;
@@ -2579,6 +2609,7 @@ async fn drive_live(
                     last,
                     outcome: Outcome::Completed,
                     result: raw(&json!("done"))?,
+                    cost_usd: None,
                 },
             }),
         )
@@ -2644,6 +2675,10 @@ async fn spawn_called(
                 output: Value::Inline(wired_output(
                     &json!({"agent_id": id, "role": format!("role {}", agent.id), "status": {"state": "running"}}),
                 )?),
+                duration_ns: None,
+                status: None,
+                structured_result: None,
+                tool: None,
             }),
         )
         .await?;
@@ -2764,6 +2799,11 @@ async fn put_uses(facts: &GateFacts, family: Family, calls: &[Called<'_>]) -> Re
             turn: ROOT_TURN.to_owned(),
             response: Value::Inline(raw(&family.called(calls))?),
             content: None,
+            duration_ns: None,
+            attempt: None,
+            replayed: false,
+            time_to_first_event_ns: None,
+            time_to_first_output_ns: None,
         }),
     )
     .await?;

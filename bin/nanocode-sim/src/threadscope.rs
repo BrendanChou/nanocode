@@ -910,6 +910,10 @@ fn scoped(rng: &mut Rng, turns: u64, state: Option<&ThreadState>) -> ThreadComma
                         Fact::EffectResult(EffectResult {
                             call_id,
                             output: raw(&json!({ "done": true })),
+                            duration_ns: None,
+                            status: None,
+                            structured_result: None,
+                            tool: None,
                         }),
                         held,
                     )],
@@ -997,6 +1001,8 @@ fn fact_input(rng: &mut Rng) -> OwnedFact<u64> {
         metadata: raw(&json!(null)),
         hand: None,
         first: None,
+        session_id: None,
+        item_id: None,
     })
 }
 

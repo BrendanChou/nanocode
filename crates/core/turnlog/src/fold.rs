@@ -6487,7 +6487,6 @@ impl Fold {
                     last: *last,
                     outcome: *outcome,
                     result: result.clone(),
-                    cost_usd: None,
                 }))?,
             }
             if let Some(recovered) = turn.recovered {
@@ -6656,7 +6655,6 @@ fn lowered(status: &TurnStatus) -> Status {
                 FactOutcome::Failed => Outcome::Failed,
             },
             result: result.clone(),
-            cost_usd: None,
         },
     }
 }
