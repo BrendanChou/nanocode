@@ -26,7 +26,7 @@ pub const SECTIONED_SNAPSHOT: u8 = 7;
 
 pub const SNAPSHOT_READS: [u8; 4] = [4, 5, 6, SNAPSHOT_VERSION];
 
-pub const SNAPSHOT_WRITE: u8 = 6;
+pub const SNAPSHOT_WRITE: u8 = 5;
 
 const SNAPSHOT_RELEASES: [(u8, Option<&str>); 7] = [
     (1, None),
@@ -81,12 +81,8 @@ pub fn snapshot_turns_default() -> Option<u8> {
 /// it, or wherever a simulator or benchmark released it with
 /// [crate::sim::release_snapshot_turns].
 #[must_use]
-pub const SNAPSHOT_TURNS_WRITE: bool = true;
-
 pub fn snapshot_turns_written() -> bool {
-    SNAPSHOT_TURNS_WRITE
-        || snapshot_turns_default().is_some()
-        || crate::sim::snapshot_turns_released()
+    snapshot_turns_default().is_some() || crate::sim::snapshot_turns_released()
 }
 
 pub const TEMPLATE_FAMILY: &str = "gatelog_template";
