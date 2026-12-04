@@ -409,6 +409,11 @@ struct Tally {
     templates: Vec<Hash>,
     logged: Vec<Vec<String>>,
     unordered: bool,
+    /// One past the largest tool index an applied `ToolUse` names, so a
+    /// restored context checks its table without reading cold gates back.
+    /// `u64::MAX` once a retable rewrites indexes, which sends the check
+    /// back to the full scan.
+    tool_bound: u64,
 }
 
 pub struct Entries<'a> {
@@ -636,19 +641,22 @@ impl LiveContext {
                 .logged
                 .iter()
                 .all(|logged| logged.as_slice() == names.as_slice());
+            let tabled = u64::try_from(names.len()).is_ok_and(|len| live.tally.tool_bound <= len);
             if matches_logged {
-                for entry in live.iter() {
-                    if let Entry::Output { blocks, .. } = &entry.entry {
-                        for block in blocks {
-                            if let Block::ToolUse { tool, .. } = block
-                                && usize::try_from(*tool)
-                                    .ok()
-                                    .is_none_or(|at| at >= names.len())
-                            {
-                                return Err(LiveError::Untabled {
-                                    seq: entry.at.seq,
-                                    tool: *tool,
-                                });
+                if !tabled {
+                    for entry in live.iter() {
+                        if let Entry::Output { blocks, .. } = &entry.entry {
+                            for block in blocks {
+                                if let Block::ToolUse { tool, .. } = block
+                                    && usize::try_from(*tool)
+                                        .ok()
+                                        .is_none_or(|at| at >= names.len())
+                                {
+                                    return Err(LiveError::Untabled {
+                                        seq: entry.at.seq,
+                                        tool: *tool,
+                                    });
+                                }
                             }
                         }
                     }
@@ -944,6 +952,7 @@ impl LiveContext {
             }
         }
         self.indexed = Some(names.to_vec());
+        self.tally.tool_bound = u64::MAX;
         self.settle();
         assert_eq!(
             self.indexed.as_deref(),
@@ -1170,7 +1179,15 @@ impl LiveContext {
                 }
                 Entry::Summary(_) => self.tally.summaries += 1,
                 Entry::Close(outcome) => self.tally.last_close = Some((self.len(), *outcome)),
-                Entry::Output { .. } | Entry::Result { .. } | Entry::Value { .. } => {}
+                Entry::Output { blocks, .. } => {
+                    for block in blocks {
+                        if let Block::ToolUse { tool, .. } = block {
+                            self.tally.tool_bound =
+                                self.tally.tool_bound.max(tool.saturating_add(1));
+                        }
+                    }
+                }
+                Entry::Result { .. } | Entry::Value { .. } => {}
             }
             if matches!(
                 entry,

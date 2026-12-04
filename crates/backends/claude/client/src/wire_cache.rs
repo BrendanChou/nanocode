@@ -71,10 +71,10 @@ fn known_packed<M: WireMessage>(ids: &[u64], messages: &[M]) -> usize {
 }
 
 fn fingerprint(checks: &[u64]) -> u64 {
-    let bytes = checks
-        .iter()
-        .flat_map(|check| check.to_le_bytes())
-        .collect::<Vec<u8>>();
+    let mut bytes = Vec::with_capacity(checks.len() * 8);
+    for check in checks {
+        bytes.extend_from_slice(&check.to_le_bytes());
+    }
     nanocode_digest::xxh64(&bytes, 0)
 }
 
