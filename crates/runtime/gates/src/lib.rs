@@ -11,6 +11,7 @@ mod open;
 mod roots;
 pub mod sim;
 mod task;
+mod waypoints;
 mod writer;
 
 pub use compact::Window;

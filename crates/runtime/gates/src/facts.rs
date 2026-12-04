@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -22,7 +23,9 @@ use crate::effects::{Tools, Workspace};
 use crate::extract::{Decided, Extract};
 use crate::input::{framed, keyed_id};
 use crate::kept::Kept;
+use crate::open::Walk;
 use crate::task::GateTask;
+use crate::waypoints::Waypoints;
 use crate::writer::{Batch, GateSession, GatesError, Policy};
 use nanocode_tool_host::effects::EffectClass;
 
@@ -61,7 +64,7 @@ pub(crate) struct FactState {
 }
 
 impl FactState {
-    fn between_turns(&self) -> bool {
+    pub(crate) fn between_turns(&self) -> bool {
         self.turn.is_empty()
             && self.calls == 0
             && self.unkeyed == 0
@@ -171,6 +174,7 @@ pub(crate) struct FactSeq {
     trimmed: Option<u64>,
     released: Option<Released>,
     kept: Option<Snapshot>,
+    waypoints: Waypoints,
 }
 
 impl FactSeq {
@@ -185,6 +189,7 @@ impl FactSeq {
         self.floor = through;
         self.retained = Retained::Compacted;
         self.released = None;
+        self.waypoints = Waypoints::default();
     }
 
     fn read_by(&mut self, reader: &Frontier) {
@@ -674,7 +679,7 @@ impl GateSession {
     ) -> Result<(), GatesError> {
         self.drain(extract, tools, keys).await?;
         let base = self.log.last;
-        let rebuilt = self.rebuild(base, extract, tools, keys).await?;
+        let (rebuilt, waypoints) = self.rebuild(base, extract, tools, keys).await?;
         self.prefetched_done();
         self.log.last = base + rebuilt.len() as u64;
         self.log.prefix = (base + 1..).zip(rebuilt.into_iter().map(inlined)).collect();
@@ -685,6 +690,7 @@ impl GateSession {
         self.log.retained = Retained::Held;
         self.log.trimmed = None;
         self.log.released = None;
+        self.log.waypoints = waypoints;
         Ok(())
     }
 
@@ -1024,6 +1030,68 @@ impl GateSession {
         Ok((visited, self.log.last))
     }
 
+    pub(crate) async fn visited_from(
+        &mut self,
+        through: u64,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+        keys: &AtomMap<String, Key>,
+        visit: &mut Visit<'_>,
+    ) -> Result<u64, GatesError> {
+        if !matches!(self.log.retained, Retained::Held) || self.log.trimmed.is_some() {
+            self.reopened(extract, tools, keys).await?;
+        }
+        let walked = if let Some(released) = self.log.released {
+            crate::sim::walked_released();
+            self.walked_released(released, through, extract, tools, visit)
+                .await?
+        } else {
+            let start = self
+                .log
+                .waypoints
+                .before(through, usize::MAX)
+                .map_or(0, |waypoint| waypoint.seq);
+            let from = self.log.prefix.partition_point(|(seq, _)| *seq <= start);
+            visited(
+                self.log.prefix.get(from..).unwrap_or_default(),
+                through,
+                visit,
+            )
+        };
+        if walked.is_continue() {
+            let _ = visited(&self.log.tail, through, visit);
+        }
+        Ok(self.log.last)
+    }
+
+    async fn walked_released(
+        &mut self,
+        released: Released,
+        through: u64,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+        visit: &mut Visit<'_>,
+    ) -> Result<ControlFlow<()>, GatesError> {
+        let (mut walk, start) = match self.log.waypoints.before(through, released.entries) {
+            Some(waypoint) => (Walk::resumed(released.base, waypoint), waypoint.entries),
+            None => (Walk::new(released.base), 0),
+        };
+        assert!(
+            start <= released.entries,
+            "a released walk starts within the released entries"
+        );
+        let mut made = Vec::new();
+        for index in start..released.entries {
+            self.walked(&mut walk, index, false, extract, tools, &mut made)
+                .await?;
+            if drained(&mut made, &walk, through, visit).is_break() {
+                return Ok(ControlFlow::Break(()));
+            }
+        }
+        walk.summarize(&mut made);
+        Ok(drained(&mut made, &walk, through, visit))
+    }
+
     pub(crate) async fn appended(
         &mut self,
         reader: &Frontier,
@@ -1218,6 +1286,44 @@ impl GateSession {
         drop(std::hint::black_box(copied));
         Ok(())
     }
+}
+
+pub(crate) type Visit<'a> = dyn FnMut(u64, &StoredFact) -> ControlFlow<()> + Send + 'a;
+
+fn reach(seq: u64, fact: &StoredFact) -> u64 {
+    match fact {
+        Fact::Marker(Marker::Status {
+            status: TurnStatus::Finished { last, .. },
+            ..
+        }) => seq.max(*last),
+        _ => seq,
+    }
+}
+
+fn visited(facts: &[(u64, StoredFact)], through: u64, visit: &mut Visit<'_>) -> ControlFlow<()> {
+    for (seq, fact) in facts {
+        if reach(*seq, fact) > through {
+            visit(*seq, fact)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn drained(
+    made: &mut Vec<OwnedFact<Box<RawValue>>>,
+    walk: &Walk,
+    through: u64,
+    visit: &mut Visit<'_>,
+) -> ControlFlow<()> {
+    let first = walk.seq() + 1 - made.len() as u64;
+    assert!(first > 0, "a walked fact takes a sequence past zero");
+    for (seq, fact) in (first..).zip(made.drain(..)) {
+        let fact = inlined(fact);
+        if reach(seq, &fact) > through {
+            visit(seq, &fact)?;
+        }
+    }
+    ControlFlow::Continue(())
 }
 
 struct Collect {
@@ -1470,6 +1576,28 @@ impl GateFactLog {
             .map_err(stored)?;
         self.last.store(last, Ordering::Release);
         Ok(visited)
+    }
+
+    pub async fn visit_from<S: Send + 'static>(
+        &self,
+        through: u64,
+        state: S,
+        visit: impl FnMut(&mut S, u64, &StoredFact) -> ControlFlow<()> + Send + 'static,
+    ) -> Result<S, StoreError> {
+        let task = self.task().await.map_err(stored)?;
+        let (state, last) = task
+            .visit_from(
+                through,
+                self.extract(),
+                Arc::clone(&self.config.tools),
+                Arc::clone(&self.keys),
+                state,
+                visit,
+            )
+            .await
+            .map_err(stored)?;
+        self.last.store(last, Ordering::Release);
+        Ok(state)
     }
 
     pub async fn visit_turns<R: Send + 'static>(

@@ -474,6 +474,14 @@ impl GateSession {
         {
             return Ok(self.prefetched[at].1.clone());
         }
+        if let Some((_, body)) = self
+            .uploads
+            .iter()
+            .find(|(known, _)| known == digest)
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::PendingTemplateUnread))
+        {
+            return Ok(body.clone());
+        }
         self.store
             .template(digest)
             .await?

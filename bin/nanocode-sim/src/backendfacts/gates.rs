@@ -43,6 +43,7 @@ use crate::{
 };
 
 mod kept;
+mod pages;
 
 const SCOPE: &str = "backend-facts-gates";
 const TASKS_SCOPE: &str = "backend-facts-gates-tasks";
@@ -1055,6 +1056,7 @@ pub(super) fn run(seed: u64) -> Result<u64, String> {
             close_carried(seed, &clock, draws)?;
         }
         kept::check(seed, &clock, draws)?;
+        pages::check(seed, &clock, draws)?;
         Ok(swept)
     })
 }

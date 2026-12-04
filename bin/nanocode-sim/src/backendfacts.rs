@@ -98,10 +98,12 @@ pub enum BackendFactsMutation {
     HistoryMirrorStale,
     SnapshotIndexStale,
     HistoryMirrorShared,
+    WaypointSkipped,
+    PendingTemplateUnread,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 43] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -143,6 +145,8 @@ impl BackendFactsMutation {
         Self::HistoryMirrorStale,
         Self::SnapshotIndexStale,
         Self::HistoryMirrorShared,
+        Self::WaypointSkipped,
+        Self::PendingTemplateUnread,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -189,6 +193,8 @@ impl BackendFactsMutation {
             Self::HistoryMirrorStale => "history_mirror_stale",
             Self::SnapshotIndexStale => "snapshot_index_stale",
             Self::HistoryMirrorShared => "history_mirror_shared",
+            Self::WaypointSkipped => "waypoint_skipped",
+            Self::PendingTemplateUnread => "pending_template_unread",
         }
     }
 
@@ -1192,6 +1198,10 @@ fn owned_mutation(mutation: BackendFactsMutation) {
         }
         BackendFactsMutation::SnapshotUnchecked => nanocode_gates::sim::Mutation::SnapshotUnchecked,
         BackendFactsMutation::SnapshotUnpriced => nanocode_gates::sim::Mutation::SnapshotUnpriced,
+        BackendFactsMutation::WaypointSkipped => nanocode_gates::sim::Mutation::WaypointSkipped,
+        BackendFactsMutation::PendingTemplateUnread => {
+            nanocode_gates::sim::Mutation::PendingTemplateUnread
+        }
         _ => nanocode_gates::sim::Mutation::None,
     });
 }

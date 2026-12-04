@@ -1,3 +1,4 @@
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use nanocode_agent_core::NanocodeError;
@@ -1216,52 +1217,68 @@ impl GateLog {
         max_bytes: Option<usize>,
     ) -> Result<LogPage, StoreError> {
         let wanted = request_id.map(str::to_owned);
-        self.facts
-            .visit_sequenced(move |iter| {
-                let mut events = Vec::new();
-                let mut bytes = 0usize;
-                let mut has_more = false;
-                for (seq, fact) in iter {
-                    let derived = derive_events(seq, fact);
-                    if derived.is_empty() {
+        let through = (after.saturating_add(1) / SUB).saturating_sub(1);
+        let paging = self
+            .facts
+            .visit_from(through, Paging::default(), move |page, seq, fact| {
+                if let Some(wanted) = &wanted
+                    && turn_of(fact) != Some(wanted.as_str())
+                {
+                    return ControlFlow::Continue(());
+                }
+                for result in derive_events(seq, fact) {
+                    let Ok(event) = result else {
+                        continue;
+                    };
+                    if event.seq <= after {
                         continue;
                     }
-                    for result in derived {
-                        let event = match result {
-                            Ok(event) => event,
-                            Err(_) => continue,
-                        };
-                        if event.seq <= after {
-                            continue;
-                        }
-                        if let Some(ref wanted) = wanted {
-                            if event.request_id.as_deref() != Some(wanted.as_str()) {
-                                continue;
-                            }
-                        }
-                        let size = event.event.get().len();
-                        if events.len() == limit
-                            || max_bytes
-                                .is_some_and(|max| !events.is_empty() && bytes + size > max)
-                        {
-                            has_more = true;
-                            break;
-                        }
-                        bytes += size;
-                        events.push(event);
+                    if let Some(wanted) = &wanted
+                        && event.request_id.as_deref() != Some(wanted.as_str())
+                    {
+                        continue;
                     }
-                    if has_more {
-                        break;
+                    let size = event.event.get().len();
+                    if page.events.len() == limit
+                        || max_bytes
+                            .is_some_and(|max| !page.events.is_empty() && page.bytes + size > max)
+                    {
+                        page.has_more = true;
+                        return ControlFlow::Break(());
                     }
+                    page.bytes += size;
+                    page.events.push(event);
                 }
-                let next_cursor = events.last().map_or(after, |e| e.seq);
-                LogPage {
-                    events,
-                    next_cursor,
-                    has_more,
-                }
+                ControlFlow::Continue(())
             })
-            .await
+            .await?;
+        let next_cursor = paging.events.last().map_or(after, |event| event.seq);
+        Ok(LogPage {
+            events: paging.events,
+            next_cursor,
+            has_more: paging.has_more,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Paging {
+    events: Vec<LoggedEvent>,
+    bytes: usize,
+    has_more: bool,
+}
+
+fn turn_of(fact: &StoredFact) -> Option<&str> {
+    match fact {
+        Fact::Input(Input { turn, .. })
+        | Fact::ModelOut(ModelOut { turn, .. })
+        | Fact::Marker(
+            Marker::Status { turn, .. }
+            | Marker::ContextNotice { turn, .. }
+            | Marker::RunConfig { turn, .. },
+        ) => Some(turn),
+        Fact::Intent(FactIntent { turn, .. }) => turn.as_deref(),
+        Fact::EffectResult(_) | Fact::Decision(_) | Fact::Base(_) | Fact::Marker(_) => None,
     }
 }
 

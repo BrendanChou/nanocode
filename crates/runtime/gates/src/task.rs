@@ -1,3 +1,4 @@
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use nanocode_durability_core::{Append, Replay, Snapshot, StoredFact};
@@ -51,9 +52,10 @@ impl GateTask {
         prefetched: Vec<(Hash, Vec<u8>)>,
         prefetched_chunks: Vec<(ChunkKey, Vec<u8>)>,
     ) -> Result<Self, GatesError> {
-        let opened = GateSession::open_resumed(store, session, policy, live, prefetched, prefetched_chunks)
-            .await?
-            .with_workspace(workspace);
+        let opened =
+            GateSession::open_resumed(store, session, policy, live, prefetched, prefetched_chunks)
+                .await?
+                .with_workspace(workspace);
         let actor = Actor::spawn(opened).map_err(|_| GatesError::Stopped)?;
         Ok(Self { actor })
     }
@@ -252,6 +254,27 @@ impl GateTask {
         owned!(self, |session| session
             .visited_sequenced(&reader, &*extract, &*tools, &keys, visit)
             .await)
+    }
+
+    pub(crate) async fn visit_from<S: Send + 'static>(
+        &self,
+        through: u64,
+        extract: Arc<dyn Extract>,
+        tools: Arc<dyn Tools>,
+        keys: Arc<AtomMap<String, Key>>,
+        state: S,
+        visit: impl FnMut(&mut S, u64, &StoredFact) -> ControlFlow<()> + Send + 'static,
+    ) -> Result<(S, u64), GatesError> {
+        owned!(self, |session| {
+            let mut state = state;
+            let mut visit = visit;
+            let last = session
+                .visited_from(through, &*extract, &*tools, &keys, &mut |seq, fact| {
+                    visit(&mut state, seq, fact)
+                })
+                .await?;
+            Ok((state, last))
+        })
     }
 
     pub(crate) async fn append(
