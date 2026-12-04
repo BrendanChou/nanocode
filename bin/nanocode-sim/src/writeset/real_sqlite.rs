@@ -68,6 +68,8 @@ pub const COVERAGE: &[&str] = &[
     "sqlite_template_raw",
     "sqlite_gate_single_row",
     "sqlite_sole_ordered_meta",
+    "sqlite_reply_resent",
+    "sqlite_batch_reopened",
 ];
 
 impl Mutation {
@@ -1422,7 +1424,14 @@ impl Sim<'_> {
                     self.fenced(w);
                     return Settled::Fenced;
                 }
-                GatesError::Uncommitted | GatesError::Store(_) => {}
+                // The store did not commit the gate, and the writer put its entries back in
+                // pending (00da83fc3): nothing is left to send again, so the writer reopens
+                // from the store, as a host whose write failed reopens its session.
+                GatesError::Uncommitted => {
+                    self.restart(w);
+                    return Settled::Lost;
+                }
+                GatesError::Store(_) => {}
                 other => {
                     self.run
                         .fail(Invariant::D1, format!("a gate failed outright: {other}"));
@@ -1445,7 +1454,18 @@ impl Sim<'_> {
 
     fn reply(&mut self, w: usize) -> Step {
         self.arm(w);
-        let committed = match block_on(self.writer(w).session.reply(Outcome::Completed)) {
+        let mut replied = block_on(self.writer(w).session.reply(Outcome::Completed));
+        // An uncommitted reply gate's entries are pending again (00da83fc3), so the same
+        // writer replies again in process; a store that answers "not committed" for a gate
+        // it kept would append it twice here.
+        for _ in 0..SENDS_MAX {
+            if !matches!(replied, Err(GatesError::Uncommitted)) {
+                break;
+            }
+            self.run.cover("sqlite_reply_resent");
+            replied = block_on(self.writer(w).session.reply(Outcome::Completed));
+        }
+        let committed = match replied {
             Ok(committed) => committed,
             Err(error) => match self.settle(w, error) {
                 Settled::Committed(committed) => committed,
@@ -1513,6 +1533,11 @@ impl Sim<'_> {
                 return Ok(Step::Done);
             }
             Err(error) => {
+                // An uncommitted batch gate leaves the turn gated with nothing to send: only a
+                // reopen recovers it, and the turn runs again from what the store holds.
+                if matches!(error, GatesError::Uncommitted) {
+                    self.run.cover("sqlite_batch_reopened");
+                }
                 if let Settled::Committed(committed) = self.settle(w, error) {
                     self.acked(w, committed.head.last);
                     self.restart(w);
