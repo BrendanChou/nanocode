@@ -114,6 +114,19 @@ pub(crate) fn compress(
         .map_err(|error| WireError::Codec(error.to_string()))
 }
 
+pub(crate) fn streaming(dictionary: Dictionary, size: u64) -> Result<StreamingDecoder, WireError> {
+    let capacity = usize::try_from(size).map_err(|_| WireError::Truncated)?;
+    let options = DecoderOptions {
+        max_output_size: Some(capacity),
+        single_frame: true,
+        ..DecoderOptions::default()
+    };
+    Ok(match dictionary.bytes.is_empty() {
+        true => StreamingDecoder::new(options),
+        false => StreamingDecoder::with_dictionary(options, Cow::Borrowed(dictionary.bytes)),
+    })
+}
+
 pub fn decompress(
     frame: &[u8],
     dictionary: Dictionary,

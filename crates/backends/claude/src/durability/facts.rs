@@ -2,8 +2,8 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 use nanocode_agent_core::{NanocodeError, Result};
 use nanocode_durability::facts::{
-    Decision, Fact, FactLog, FoldError, Folded, Input, InputKind, OwnedFact, commit_fact_with,
-    fold_facts,
+    Decision, Fact, FactLog, FoldError, Folded, Input, InputKind, OwnedFact, PackSource,
+    commit_fact_with, fold_facts,
 };
 use nanocode_sync::{future, mpsc, oneshot};
 
@@ -77,6 +77,24 @@ pub(crate) fn decided(
         _ => Fact::Decision(Decision::Backend(decision)),
     };
     Ok(fact)
+}
+
+struct Deferred {
+    folded: Folded<ClaudeFold>,
+    packing: super::fold::Packing,
+}
+
+impl PackSource for Deferred {
+    fn packed_len(&self) -> u64 {
+        self.packing.len
+    }
+
+    fn pack_into(
+        &self,
+        write: &mut dyn FnMut(&[u8]) -> std::result::Result<(), FoldError>,
+    ) -> std::result::Result<(), FoldError> {
+        self.folded.state().pack_with(&self.packing, write)
+    }
 }
 
 fn serve(mut owner: Owner, mut jobs: mpsc::UnboundedReceiver<Job>) -> impl Future<Output = ()> {
@@ -203,11 +221,19 @@ impl Owner {
         };
         let mut folded = folded;
         folded.state_mut().seed_wire(self.wire_seed.take());
-        let snapshot = folded
-            .packed()
+        let packing = folded
+            .state()
+            .measure()
             .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
-        self.folded = Some(folded);
-        self.log.persist(snapshot).await.map_err(store_error)
+        let deferred = Arc::new(Deferred { folded, packing });
+        let snapshot = deferred
+            .folded
+            .packed_by(Arc::clone(&deferred) as Arc<dyn PackSource>);
+        let persisted = self.log.persist(snapshot).await;
+        self.folded = Arc::try_unwrap(deferred)
+            .ok()
+            .map(|deferred| deferred.folded);
+        persisted.map_err(store_error)
     }
 
     async fn refresh(&mut self) -> Result<()> {

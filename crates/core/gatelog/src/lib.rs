@@ -36,7 +36,8 @@ pub use store::{
 pub use wire::{
     Block, CHECK_BYTES, CHUNK_ENVELOPE, ChunkRef, ChunkRow, ClientId, Content, Decoded,
     ENTRY_HEADER_MAX, Encoded, Entry, GATE_ENVELOPE_MAX, HASH_BYTES, Hash, Header, ID_BYTES,
-    InputClass, Kind, Outcome, Status, VARINT_MAX, ValueKind, WireError, chunk_body, decode,
-    decode_entries, encode, entries_body, kept_gates, open_snapshot, pack_chunks, put_entry, put_kept, put_var,
-    seal_snapshot, session_key, unpack_chunks, var_len,
+    InputClass, Kind, Outcome, SnapshotReader, SnapshotWriter, Status, VARINT_MAX, ValueKind,
+    WireError, chunk_body, decode, decode_entries, encode, entries_body, kept_gates, open_snapshot,
+    pack_chunks, put_entry, put_kept, put_var, seal_snapshot, seal_snapshot_with, session_key,
+    unpack_chunks, var_len,
 };

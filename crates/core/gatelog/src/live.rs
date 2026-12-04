@@ -240,6 +240,8 @@ impl From<WireError> for LiveError {
     }
 }
 
+const KEPT_CHUNK: usize = 64 * 1024;
+
 #[derive(Clone, Debug, Default)]
 pub struct LiveContext {
     head: Head,
@@ -509,6 +511,33 @@ impl LiveContext {
     }
 
     pub fn kept_into(&self, out: &mut Vec<u8>) -> bool {
+        if !self.kept_fits() {
+            return false;
+        }
+        self.kept_to(out, |_| Ok::<(), std::convert::Infallible>(()))
+            .unwrap_or_else(|never| match never {});
+        true
+    }
+
+    pub fn kept_each<E>(&self, mut write: impl FnMut(&[u8]) -> Result<(), E>) -> Result<bool, E> {
+        if !self.kept_fits() {
+            return Ok(false);
+        }
+        let mut out = Vec::with_capacity(KEPT_CHUNK * 2);
+        self.kept_to(&mut out, |out| {
+            if out.len() >= KEPT_CHUNK {
+                write(out)?;
+                out.clear();
+            }
+            Ok(())
+        })?;
+        if !out.is_empty() {
+            write(&out)?;
+        }
+        Ok(true)
+    }
+
+    pub fn kept_fits(&self) -> bool {
         if let Some(names) = self.indexed.as_deref()
             && self
                 .tally
@@ -518,20 +547,36 @@ impl LiveContext {
         {
             return false;
         }
-        let start = out.len();
+        let mut rest = self.entries.as_slice();
+        for gate in self.gates.iter().skip(self.cold.gates.len()) {
+            let count = rest
+                .iter()
+                .take_while(|live| live.at.seq == gate.seq)
+                .count();
+            rest = &rest[count..];
+        }
+        rest.is_empty()
+    }
+
+    fn kept_to<E>(
+        &self,
+        out: &mut Vec<u8>,
+        mut spill: impl FnMut(&mut Vec<u8>) -> Result<(), E>,
+    ) -> Result<(), E> {
         put_kept_header(out, self.indexed.as_deref());
         let mut body = Vec::new();
         let mut scratch = Vec::new();
         let mut rest = self.entries.as_slice();
         let mut plain = Plain::default();
         for (at, gate) in self.gates.iter().enumerate() {
+            spill(out)?;
+            let header = Header {
+                kind: gate.kind,
+                epoch: gate.epoch,
+                seq: gate.seq,
+                turn: gate.turn,
+            };
             if at < self.cold.gates.len() {
-                let header = Header {
-                    kind: gate.kind,
-                    epoch: gate.epoch,
-                    seq: gate.seq,
-                    turn: gate.turn,
-                };
                 put_kept_gate_body(
                     out,
                     &header,
@@ -546,12 +591,6 @@ impl LiveContext {
                 .count();
             let (entries, after) = rest.split_at(count);
             rest = after;
-            let header = Header {
-                kind: gate.kind,
-                epoch: gate.epoch,
-                seq: gate.seq,
-                turn: gate.turn,
-            };
             put_kept_gate(
                 out,
                 &mut body,
@@ -561,11 +600,8 @@ impl LiveContext {
                 entries.iter().map(|live| &live.entry),
             );
         }
-        if !rest.is_empty() {
-            out.truncate(start);
-            return false;
-        }
-        true
+        assert!(rest.is_empty(), "a kept live context writes every entry");
+        spill(out)
     }
 
     pub fn from_kept(head: Head, bytes: &[u8]) -> Result<Self, LiveError> {

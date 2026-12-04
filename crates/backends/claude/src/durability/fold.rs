@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 use nanocode_agent_core::input::Prompt;
 use nanocode_durability_core::{
     Base, BlockRef, ContentRef, Decision, Digest, DurableFold, EffectResult, Fact, FoldError,
-    Input, InputKind, Intent, IntentTarget, Marker, ModelOut, Seen, TurnStatus,
+    Input, InputKind, Intent, IntentTarget, Marker, ModelOut, PackRead, Seen, TurnStatus,
 };
 use nanocode_tool_host::{
     ToolOutput,
@@ -338,12 +338,16 @@ const PACKED_DIGEST: u8 = 2;
 
 const PACKED_WIRE_SEED: u8 = 3;
 
-struct Unpacking<'a> {
+const UNPACK_BUFFER: usize = 256 * 1024;
+
+struct Unpacking<'r> {
     seq: u64,
-    bytes: &'a [u8],
+    reader: &'r mut dyn PackRead,
+    buffer: Vec<u8>,
+    at: usize,
 }
 
-impl<'a> Unpacking<'a> {
+impl Unpacking<'_> {
     fn malformed(&self, what: &str) -> FoldError {
         FoldError::Decode {
             seq: self.seq,
@@ -351,17 +355,52 @@ impl<'a> Unpacking<'a> {
         }
     }
 
-    fn take(&mut self, count: usize, what: &str) -> Result<&'a [u8], FoldError> {
-        let Some((taken, rest)) = self.bytes.split_at_checked(count) else {
+    fn remaining(&self) -> u64 {
+        (self.buffer.len() - self.at) as u64 + self.reader.remaining()
+    }
+
+    fn buffered(&mut self, count: usize, what: &str) -> Result<bool, FoldError> {
+        if count as u64 > self.remaining() {
             return Err(self.malformed(what));
-        };
-        self.bytes = rest;
+        }
+        if self.buffer.len() - self.at >= count {
+            return Ok(true);
+        }
+        if count > UNPACK_BUFFER {
+            return Ok(false);
+        }
+        self.buffer.drain(..self.at);
+        self.at = 0;
+        let held = self.buffer.len();
+        let wanted = (UNPACK_BUFFER - held)
+            .min(usize::try_from(self.reader.remaining()).unwrap_or(usize::MAX));
+        self.buffer.resize(held + wanted, 0);
+        self.reader.read_exact(&mut self.buffer[held..])?;
+        Ok(true)
+    }
+
+    fn take(&mut self, count: usize, what: &str) -> Result<Vec<u8>, FoldError> {
+        if self.buffered(count, what)? {
+            let taken = self.buffer[self.at..self.at + count].to_vec();
+            self.at += count;
+            return Ok(taken);
+        }
+        let mut taken = Vec::with_capacity(count);
+        taken.extend_from_slice(&self.buffer[self.at..]);
+        self.at = self.buffer.len();
+        let rest = taken.len();
+        taken.resize(count, 0);
+        self.reader.read_exact(&mut taken[rest..])?;
         Ok(taken)
     }
 
     fn array<const N: usize>(&mut self, what: &str) -> Result<[u8; N], FoldError> {
+        if !self.buffered(N, what)? {
+            return Err(self.malformed(what));
+        }
         let mut array = [0; N];
-        array.copy_from_slice(self.take(N, what)?);
+        array.copy_from_slice(&self.buffer[self.at..self.at + N]);
+        self.at += N;
         Ok(array)
     }
 
@@ -370,13 +409,26 @@ impl<'a> Unpacking<'a> {
         usize::try_from(length).map_err(|_| self.malformed(what))
     }
 
-    fn text(&mut self, what: &str) -> Result<&'a str, FoldError> {
-        let length = self.length(what)?;
-        let bytes = self.take(length, what)?;
-        std::str::from_utf8(bytes).map_err(|error| FoldError::Decode {
+    fn utf8(&self, what: &str, error: std::str::Utf8Error) -> FoldError {
+        FoldError::Decode {
             seq: self.seq,
             reason: format!("a packed Claude {what} is not UTF-8: {error}"),
-        })
+        }
+    }
+
+    fn text(&mut self, what: &str) -> Result<Arc<str>, FoldError> {
+        let length = self.length(what)?;
+        if self.buffered(length, what)? {
+            let bytes = &self.buffer[self.at..self.at + length];
+            let text = std::str::from_utf8(bytes).map_err(|error| self.utf8(what, error))?;
+            let text = Arc::from(text);
+            self.at += length;
+            return Ok(text);
+        }
+        let bytes = self.take(length, what)?;
+        String::from_utf8(bytes)
+            .map(Arc::from)
+            .map_err(|error| self.utf8(what, error.utf8_error()))
     }
 
     fn kept(&mut self) -> Result<Kept, FoldError> {
@@ -391,7 +443,7 @@ impl<'a> Unpacking<'a> {
                 let length = self.length("message index")?;
                 let index = self.take(length, "message index")?;
                 Ok(Kept::Raw(Box::new(Raw {
-                    json: Arc::from(json),
+                    json: Arc::clone(&json),
                     words,
                     index: (!index.is_empty()).then(|| Arc::from(index)),
                     has_output_config: memchr::memmem::find(
@@ -399,7 +451,7 @@ impl<'a> Unpacking<'a> {
                         OUTPUT_CONFIG.as_bytes(),
                     )
                     .is_some(),
-                    results: json_results(json),
+                    results: json_results(&json),
                 })))
             }
             PACKED_INDEXED => Ok(Kept::Indexed(None)),
@@ -410,15 +462,6 @@ impl<'a> Unpacking<'a> {
             _ => Err(self.malformed("known message tag")),
         }
     }
-}
-
-fn put_text(packed: &mut Vec<u8>, text: &str) {
-    put_bytes(packed, text.as_bytes());
-}
-
-fn put_bytes(packed: &mut Vec<u8>, bytes: &[u8]) {
-    packed.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-    packed.extend_from_slice(bytes);
 }
 
 #[derive(Clone, Debug, Default)]
@@ -561,12 +604,47 @@ impl Kept {
         }
     }
 
-    fn pack(
+    fn measure(
         &self,
-        packed: &mut Vec<u8>,
         cache: &mut Option<(Arc<ColdBlock>, Vec<u8>)>,
+        indexes: &mut Vec<u8>,
+    ) -> Result<u64, FoldError> {
+        let (json, index) = match self {
+            Self::Indexed(_) => return Ok(1),
+            Self::Message(boxed) => {
+                let json: Arc<str> = serde_json::to_string(&boxed.0)
+                    .map_err(|error| FoldError::Encode(error.to_string()))?
+                    .into();
+                let index = crate::agent::packed_index(&json, &boxed.0);
+                (json.len(), index)
+            }
+            Self::Raw(raw) => {
+                let index = match &raw.index {
+                    Some(index) => Some(index.to_vec()),
+                    None => crate::agent::packed_index(&raw.json, &raw.parsed()),
+                };
+                (raw.json.len(), index)
+            }
+            Self::Cold(cold) => {
+                let json = cold.json_cached(cache);
+                let parsed: Message =
+                    serde_json::from_str(&json).expect("a cold Claude message parses");
+                (json.len(), crate::agent::packed_index(&json, &parsed))
+            }
+        };
+        let index = index.as_deref().unwrap_or_default();
+        indexes.extend_from_slice(index);
+        Ok((1 + 4 + 8 + json + 8 + index.len()) as u64)
+    }
+
+    fn pack_with(
+        &self,
+        cache: &mut Option<(Arc<ColdBlock>, Vec<u8>)>,
+        index: &[u8],
+        write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,
     ) -> Result<(), FoldError> {
-        match self {
+        let (json, words): (Arc<str>, u32) = match self {
+            Self::Indexed(_) => return write(&[PACKED_INDEXED]),
             Self::Message(boxed) => {
                 let (message, memo) = &**boxed;
                 let json: Arc<str> = serde_json::to_string(message)
@@ -575,40 +653,19 @@ impl Kept {
                 let words = memo
                     .words
                     .unwrap_or_else(|| crate::agent::json_words(&json));
-                let index = crate::agent::packed_index(&json, message);
-                packed.push(PACKED_MESSAGE);
-                packed.extend_from_slice(&words.to_le_bytes());
-                put_text(packed, &json);
-                put_bytes(packed, index.as_deref().unwrap_or_default());
+                (json, words)
             }
-            Self::Raw(raw) => {
-                let computed = match &raw.index {
-                    Some(_) => None,
-                    None => crate::agent::packed_index(&raw.json, &raw.parsed()),
-                };
-                let index = raw
-                    .index
-                    .as_deref()
-                    .or(computed.as_deref())
-                    .unwrap_or_default();
-                packed.push(PACKED_MESSAGE);
-                packed.extend_from_slice(&raw.words.to_le_bytes());
-                put_text(packed, &raw.json);
-                put_bytes(packed, index);
-            }
-            Self::Cold(cold) => {
-                let json = cold.json_cached(cache);
-                let parsed: Message =
-                    serde_json::from_str(&json).expect("a cold Claude message parses");
-                let index = crate::agent::packed_index(&json, &parsed);
-                packed.push(PACKED_MESSAGE);
-                packed.extend_from_slice(&cold.words().to_le_bytes());
-                put_text(packed, &json);
-                put_bytes(packed, index.as_deref().unwrap_or_default());
-            }
-            Self::Indexed(_) => packed.push(PACKED_INDEXED),
-        }
-        Ok(())
+            Self::Raw(raw) => (Arc::clone(&raw.json), raw.words),
+            Self::Cold(cold) => (cold.json_cached(cache), cold.words()),
+        };
+        let mut head = [0_u8; 1 + 4 + 8];
+        head[0] = PACKED_MESSAGE;
+        head[1..5].copy_from_slice(&words.to_le_bytes());
+        head[5..].copy_from_slice(&(json.len() as u64).to_le_bytes());
+        write(&head)?;
+        write(json.as_bytes())?;
+        write(&(index.len() as u64).to_le_bytes())?;
+        write(index)
     }
 
     fn units(&self, cache: &mut Option<(Arc<ColdBlock>, Vec<u8>)>) -> Option<u64> {
@@ -647,6 +704,13 @@ pub(crate) fn message_digest(message: &Message) -> Digest {
     assert_ne!(json.len(), 0, "a serialized message has bytes");
     assert!(json.starts_with('{'), "a serialized message is an object");
     digest
+}
+
+pub(crate) struct Packing {
+    skeleton: String,
+    indexes: Vec<u8>,
+    ends: Vec<usize>,
+    pub(crate) len: u64,
 }
 
 struct Units(u64);
@@ -1005,50 +1069,66 @@ impl DurableFold for ClaudeFold {
     }
 
     fn pack(&self) -> Result<Option<Vec<u8>>, FoldError> {
-        let skeleton = serde_json::to_string(&self.skeleton())
-            .map_err(|error| FoldError::Encode(error.to_string()))?;
-        let mut packed = Vec::new();
-        put_text(&mut packed, &skeleton);
-        packed.extend_from_slice(&(self.messages.len() as u64).to_le_bytes());
-        let mut cache = None;
-        for kept in &self.messages {
-            kept.pack(&mut packed, &mut cache)?;
-        }
-        if let Some(seed) = &self.wire_seed {
-            packed.push(PACKED_WIRE_SEED);
-            put_bytes(&mut packed, seed);
-        }
-        assert!(
-            packed.len() > skeleton.len() + self.messages.len(),
-            "a packed fold holds its skeleton and a tag per message"
+        let packing = self.measure()?;
+        let mut packed = Vec::with_capacity(usize::try_from(packing.len).unwrap_or(0));
+        self.pack_with(&packing, &mut |bytes| {
+            packed.extend_from_slice(bytes);
+            Ok(())
+        })?;
+        assert_eq!(
+            packed.len() as u64,
+            packing.len,
+            "a packed fold is as long as its measure"
         );
         Ok(Some(packed))
     }
 
     fn unpack(seq: u64, packed: &[u8]) -> Result<Self, FoldError> {
-        let mut reader = Unpacking { seq, bytes: packed };
-        let skeleton = reader.text("skeleton")?;
-        let mut fold: Self = serde_json::from_str(skeleton).map_err(|error| FoldError::Decode {
+        let mut packed = packed;
+        let fold = Self::unpack_from(seq, &mut packed)?;
+        if !packed.is_empty() {
+            return Err(FoldError::Decode {
+                seq,
+                reason: "a packed Claude fold has no end after its messages".to_owned(),
+            });
+        }
+        Ok(fold)
+    }
+
+    fn unpack_from(seq: u64, packed: &mut dyn PackRead) -> Result<Self, FoldError> {
+        let mut reader = Unpacking {
             seq,
-            reason: format!("a packed Claude skeleton does not decode: {error}"),
-        })?;
+            reader: packed,
+            buffer: Vec::with_capacity(UNPACK_BUFFER),
+            at: 0,
+        };
+        let skeleton = reader.text("skeleton")?;
+        let mut fold: Self =
+            serde_json::from_str(&skeleton).map_err(|error| FoldError::Decode {
+                seq,
+                reason: format!("a packed Claude skeleton does not decode: {error}"),
+            })?;
+        drop(skeleton);
         if !fold.messages.is_empty() {
             return Err(reader.malformed("skeleton without messages"));
         }
         let count = reader.length("message count")?;
-        if count > reader.bytes.len() {
+        if count as u64 > reader.remaining() {
             return Err(reader.malformed("tag for every message"));
         }
         let mut messages = Vec::with_capacity(count);
         for _ in 0..count {
             messages.push(reader.kept()?);
         }
-        if let Some((&PACKED_WIRE_SEED, rest)) = reader.bytes.split_first() {
-            reader.bytes = rest;
+        if reader.remaining() > 0 {
+            let [tag] = reader.array("wire seed tag")?;
+            if tag != PACKED_WIRE_SEED {
+                return Err(reader.malformed("end after its messages"));
+            }
             let length = reader.length("wire seed")?;
             fold.wire_seed = Some(Arc::from(reader.take(length, "wire seed")?));
         }
-        if !reader.bytes.is_empty() {
+        if reader.remaining() > 0 {
             return Err(reader.malformed("end after its messages"));
         }
         assert_eq!(
@@ -1301,6 +1381,60 @@ impl ClaudeFold {
             self.cold_sealed = cursor;
             self.cold_pending = self.cold_pending.saturating_sub(batch_bytes);
         }
+    }
+
+    pub(crate) fn measure(&self) -> Result<Packing, FoldError> {
+        let skeleton = serde_json::to_string(&self.skeleton())
+            .map_err(|error| FoldError::Encode(error.to_string()))?;
+        let mut indexes = Vec::new();
+        let mut ends = Vec::with_capacity(self.messages.len());
+        let mut len = (8 + skeleton.len() + 8) as u64;
+        let mut cache = None;
+        for kept in &self.messages {
+            len += kept.measure(&mut cache, &mut indexes)?;
+            ends.push(indexes.len());
+        }
+        if let Some(seed) = &self.wire_seed {
+            len += (1 + 8 + seed.len()) as u64;
+        }
+        assert!(
+            len > (skeleton.len() + self.messages.len()) as u64,
+            "a packed fold holds its skeleton and a tag per message"
+        );
+        indexes.shrink_to_fit();
+        Ok(Packing {
+            skeleton,
+            indexes,
+            ends,
+            len,
+        })
+    }
+
+    pub(crate) fn pack_with(
+        &self,
+        packing: &Packing,
+        write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,
+    ) -> Result<(), FoldError> {
+        assert_eq!(
+            packing.ends.len(),
+            self.messages.len(),
+            "a fold packs with its own measure"
+        );
+        write(&(packing.skeleton.len() as u64).to_le_bytes())?;
+        write(packing.skeleton.as_bytes())?;
+        write(&(self.messages.len() as u64).to_le_bytes())?;
+        let mut cache = None;
+        let mut start = 0;
+        for (kept, &end) in self.messages.iter().zip(&packing.ends) {
+            kept.pack_with(&mut cache, &packing.indexes[start..end], write)?;
+            start = end;
+        }
+        if let Some(seed) = &self.wire_seed {
+            write(&[PACKED_WIRE_SEED])?;
+            write(&(seed.len() as u64).to_le_bytes())?;
+            write(seed)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn settle_digests(&mut self) {
