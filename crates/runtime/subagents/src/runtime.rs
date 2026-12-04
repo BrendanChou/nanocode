@@ -705,8 +705,6 @@ enum RestorationState {
 
 type RestorationOutcome = watch::Receiver<RestorationState>;
 
-/// A facts-only root whose task tree rebuild waits for start_restore: its handle and the
-/// restoration its readers wait on.
 type PendingFacts = (AgentHandle, Arc<watch::Sender<RestorationState>>);
 
 type Reply = Box<dyn std::any::Any + Send>;
@@ -3741,9 +3739,6 @@ impl Registry {
             .read(|claims| claims.facts.contains_key(root_session_id))
     }
 
-    /// Keep the task tree of every root this registry adopts in its gate log through host,
-    /// and rebuild it from there when the root opens, as a journal root restores from its
-    /// journal. A root whose host [Self::keep_facts] kept is left to that caller.
     pub fn keep_gate_facts(&self, host: crate::facts::Host) {
         self.gate_facts.set(Some(Arc::new(host)));
     }
@@ -3758,9 +3753,6 @@ impl Registry {
         });
     }
 
-    /// Record a delegation call a remote child of a facts-only root made through this runtime:
-    /// its input before it runs (output None), then its output text. A rebuild reads them
-    /// beside the child's log, which holds none of its model's outputs.
     pub async fn facts_remote_call(
         &self,
         session_id: &str,
@@ -3797,8 +3789,6 @@ impl Registry {
             .map_err(std::io::Error::other)
     }
 
-    /// Record the status a child of a facts-only root settled at: the child's log holds its
-    /// turns, not what the runtime decided at their end.
     async fn facts_record_settled(&self, root_session_id: &str, id: AgentId) {
         if !self.keeps_only_facts(root_session_id)
             || crate::sim::mutated(crate::sim::Mutation::FactsSettleUnlogged)
@@ -3842,8 +3832,6 @@ impl Registry {
         }
     }
 
-    /// Record that a remote child of a facts-only root took a turn or steer request, so a
-    /// rebuild does not redeliver the messages it carries.
     pub async fn facts_remote_dispatched(
         &self,
         session_id: &str,
@@ -3973,8 +3961,6 @@ impl Registry {
                     });
                     let settled = match recorded {
                         Some((revision, status)) => {
-                            // An accepted result outlives a later turn that was interrupted,
-                            // as last_output did before the restart.
                             session.last_output = match &status {
                                 AgentStatus::Completed { output } => Some(output.clone()),
                                 AgentStatus::Interrupted => submitted
@@ -3990,8 +3976,6 @@ impl Registry {
                             revision
                         }
                         None => {
-                            // A child whose turns all finished without an accepted
-                            // submit_result failed, as it did before the restart.
                             session.status = complete_session(session, submitted.map(|_| output));
                             submitted.unwrap_or(finished)
                         }
@@ -4169,9 +4153,6 @@ impl Registry {
         }
     }
 
-    /// The facts-only counterpart of spawn_restore: rebuild the root's task tree from its
-    /// gate log, resume the children whose turn was cut and redeliver unsent messages.
-    /// Readers of the tree wait until its children are back.
     fn spawn_facts_reopen(
         self: &Arc<Self>,
         parent: AgentHandle,
@@ -8172,8 +8153,6 @@ impl Registry {
         in_reply_to: Option<MessageId>,
         body: String,
     ) -> std::io::Result<MessageReceipt> {
-        // A facts-only reopen redelivers while it holds the task tree's restoration, as a
-        // journal restore does, so this does not wait for it.
         delivery::deliver_message(
             self,
             session_id,
@@ -8450,8 +8429,6 @@ impl Registry {
         self.facts_dropped(root_session_id, id, to).await;
     }
 
-    /// A facts-only root's log still holds a send whose delivery the runtime gave up (rejected
-    /// or failed): record that, so a rebuild does not deliver it after all.
     pub(super) async fn facts_dropped(&self, root_session_id: &str, id: MessageId, to: &str) {
         if self.keeps_only_facts(root_session_id)
             && !crate::sim::mutated(crate::sim::Mutation::FactsDropUnlogged)

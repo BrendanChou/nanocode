@@ -177,8 +177,6 @@ fn steer_id(session_id: &str, id: MessageId) -> String {
     format!("subagent-steer:{session_id}:{id}")
 }
 
-/// The messages a turn or steer request delivers to a child, by the request id the harness
-/// gave it.
 pub(crate) fn delivers(request_id: &str, session_id: &str) -> Vec<MessageId> {
     let steered = request_id
         .strip_prefix("subagent-steer:")

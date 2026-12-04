@@ -26,9 +26,6 @@ pub struct Policy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GatesError {
     Fenced(Head),
-    /// The store did not commit the gate. flush() put its entries back in pending, so there
-    /// is no gate left to send again: a reply gate is rebuilt by replying again, and any gate
-    /// is recovered by reopening the session from the store.
     Uncommitted,
     Stopped,
     Store(StoreError),
@@ -46,7 +43,7 @@ impl fmt::Display for GatesError {
                 head.epoch, head.last
             ),
             Self::Uncommitted => {
-                f.write_str("the store did not commit the gate; its entries are pending again")
+                f.write_str("the store did not commit the gate and put its entries back in pending: reply again, or reopen the session from the store")
             }
             Self::Stopped => f.write_str("the session's owning task stopped"),
             Self::Store(error) => write!(f, "{error}"),

@@ -1359,8 +1359,6 @@ async fn enqueue_child(
         None => admit_options(&registry.spawn_policy(), &policy_parent, options.clone())?,
     };
     registry.admit_spawn(session_id).await?;
-    // A call nested in a Code Mode cell is in no model output a rebuild reads, so a facts-only
-    // root records the child in its spawns ledger, as start_child does.
     let ledger = match nested
         && !crate::sim::mutated(crate::sim::Mutation::FactsQueuedSpawnUnlogged)
     {

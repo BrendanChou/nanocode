@@ -72,9 +72,6 @@ pub(super) fn resume_interrupted<'a>(
                 .resume_turns(&claim.resumption.turns, request_id, &mut claim.resumed)
                 .await;
             claim.remaining = Some(remaining);
-            // The requested turn is itself interrupted: its restored conversation still ends in
-            // the round it was cut in. Keep the resumption claimed until the caller has handed
-            // that turn to the backend, so no other turn runs on that round first.
             let held = (interrupted
                 && !super::super::backend::sim::mutated(
                     super::super::backend::sim::Mutation::ResumedOrderLost,

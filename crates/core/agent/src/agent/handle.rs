@@ -149,8 +149,6 @@ impl Resumption {
     }
 }
 
-/// What admitting a request holds: its claim, its backend key, whether it resumes an
-/// interrupted turn, and the resumption it holds until it reaches the backend.
 type Admission<'a> = (
     Option<RequestClaim>,
     BackendTurnKey,

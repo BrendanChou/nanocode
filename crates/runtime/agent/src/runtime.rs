@@ -534,10 +534,6 @@ fn assemble(
                 owners: Arc::downgrade(&ownership),
                 services: Arc::downgrade(&services),
                 coordination: data.subagent_coordination.clone(),
-                // A root whose store keeps only facts has no durable subagent journal: a
-                // Claude root journals its task tree in memory. Remote children run on their
-                // host, so the tree is what finds them again after a restart; it is kept in
-                // the gate log.
                 gates: data
                     .gates
                     .clone()

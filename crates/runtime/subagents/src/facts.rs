@@ -22,9 +22,6 @@ pub const SUBMIT: &str = crate::tools::SUBMIT_RESULT_TOOL;
 
 pub const SPAWNS: &str = "nanocode-spawns";
 
-/// The scope beside a remote child's own log that holds the delegation calls it made through
-/// its parent runtime (spawn, send, submit). The child's model runs on its host, so its own log
-/// holds no model output a rebuild could read them from.
 pub const REMOTE_CALLS: &str = "nanocode-remote-calls";
 
 pub struct Use {
@@ -119,9 +116,7 @@ pub struct Child {
     pub open: Option<(String, Vec<u8>)>,
     pub output: serde_json::Value,
     pub nested: Option<String>,
-    /// The instruction revision whose turn submitted an accepted result, if one did.
     pub submitted: Option<u64>,
-    /// The latest status the runtime settled the child at, with its instruction revision.
     pub settled: Option<(u64, serde_json::Value)>,
 }
 
@@ -140,7 +135,6 @@ pub struct Tree {
     pub sends: Vec<Sent>,
     pub delivered: BTreeSet<(String, String, String)>,
     pub messages: u64,
-    /// The message ids each remote child's host took, by the child's state.
     pub dispatched: BTreeMap<String, BTreeSet<u64>>,
 }
 
@@ -205,8 +199,6 @@ struct RemoteCall {
     revision: Option<u64>,
 }
 
-/// Record a delegation call a remote child made: once with its input before it runs, once
-/// with its output text after.
 pub(crate) async fn record_remote_call(
     logs: &dyn FactLogs,
     child: &str,
@@ -234,8 +226,6 @@ struct SettledRecord {
     status: serde_json::Value,
 }
 
-/// Record the status a child settled at, and the instruction revision it settled: the
-/// runtime decides both at the end of a turn, and the child's log holds neither.
 pub(crate) async fn record_settled(
     logs: &dyn FactLogs,
     child: &str,
@@ -250,8 +240,6 @@ pub(crate) async fn record_settled(
     append_once(logs, child, &turn, value).await
 }
 
-/// Record that a remote child's host took a turn or steer request: the messages it carries
-/// reached the child, though the child's open turn is not in its log yet.
 pub(crate) async fn record_dispatched(
     logs: &dyn FactLogs,
     child: &str,
@@ -261,8 +249,6 @@ pub(crate) async fn record_dispatched(
     append_once(logs, child, &turn, raw(&request_id)?).await
 }
 
-/// Record that the runtime gave up delivering a message to a child (its harness rejected
-/// it), so a rebuild does not deliver it after all.
 pub(crate) async fn record_dropped(
     logs: &dyn FactLogs,
     child: &str,
@@ -736,7 +722,6 @@ fn read_fact<'a>(
     Ok(())
 }
 
-/// A session's facts, with the delegation calls a remote child recorded beside its log.
 async fn session_of(
     logs: &dyn FactLogs,
     calls: &dyn Calls,
@@ -772,8 +757,6 @@ async fn session_of(
             continue;
         }
         if let Some(request_id) = turn.strip_prefix(&dispatched_prefix) {
-            // A turn the host took counts as one the child ran, though its input may not
-            // have reached the log.
             if !request_id.starts_with("subagent-steer:") {
                 session.turns.insert(request_id.to_owned());
             }
@@ -871,8 +854,6 @@ pub async fn rebuild(
                 },
                 (None, None) => continue,
             };
-            // A remote child can delegate before its own log holds its task: its calls sit
-            // beside the log, so its subtree is read whether or not it started here.
             parents.push(state.clone());
             let open = child
                 .inputs
@@ -901,7 +882,6 @@ pub async fn rebuild(
     Ok(tree)
 }
 
-/// A send whose message a remote child's host took counts as delivered.
 fn taken(tree: &mut Tree) {
     let mut taken = Vec::new();
     for sent in &tree.sends {
