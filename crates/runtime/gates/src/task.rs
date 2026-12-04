@@ -237,6 +237,19 @@ impl GateTask {
             .await)
     }
 
+    pub(crate) async fn visit_sequenced<R: Send + 'static>(
+        &self,
+        reader: Frontier,
+        extract: Arc<dyn Extract>,
+        tools: Arc<dyn Tools>,
+        keys: Arc<AtomMap<String, Key>>,
+        visit: impl FnOnce(&mut dyn Iterator<Item = (u64, &StoredFact)>) -> R + Send + 'static,
+    ) -> Result<(R, u64), GatesError> {
+        owned!(self, |session| session
+            .visited_sequenced(&reader, &*extract, &*tools, &keys, visit)
+            .await)
+    }
+
     pub(crate) async fn append(
         &self,
         reader: Frontier,

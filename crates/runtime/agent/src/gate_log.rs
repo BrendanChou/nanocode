@@ -3,7 +3,8 @@ use std::sync::Arc;
 use nanocode_agent_core::NanocodeError;
 use nanocode_agent_core::backend::{BackendFuture, DurableTurns, TurnAdmission, TurnEnding};
 use nanocode_durability::facts::{
-    Fact, FactLog, Input, InputKind, Marker, Outcome as FactOutcome, StoredFact, TurnStatus, Value,
+    EffectResult as FactEffectResult, Fact, FactLog, Input, InputKind, Intent as FactIntent,
+    IntentTarget, Marker, ModelOut, Outcome as FactOutcome, StoredFact, TurnStatus, Value,
 };
 use nanocode_gates::{GateFactLog, GatesError, prompt_id};
 use nanocode_sync::{Actor, OnceCell, Stopped};
@@ -16,7 +17,8 @@ use crate::{
     input::Prompt,
     log_common::{encoded, logged, raw},
     session_log::{
-        LoggedEvent, Started, Submission, Submitted, TurnRecord, TurnState, now, submission_digest,
+        LogPage, LoggedEvent, Started, Submission, Submitted, TurnRecord, TurnState, now,
+        submission_digest,
     },
     turn_log::{EventLog, Logged, Recording, TurnLog},
 };
@@ -612,6 +614,242 @@ impl EventLog for GateLog {
 
     fn flush(&self) -> Logged<'_, ()> {
         Box::pin(async { Ok(()) })
+    }
+}
+
+// ----- Event page derivation from gate entries -----
+
+#[derive(Serialize)]
+struct DerivedEvent<'a> {
+    source: &'static str,
+    event: DerivedInner<'a>,
+}
+
+#[derive(Serialize)]
+struct DerivedInner<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    payload: DerivedPayload<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum DerivedPayload<'a> {
+    InputAccepted {
+        kind: &'static str,
+        request_id: &'a str,
+    },
+    ModelCallCompleted {
+        #[serde(flatten)]
+        usage: &'a RawValue,
+    },
+    ToolCall {
+        call_id: &'a str,
+        tool: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        arguments: Option<&'a RawValue>,
+    },
+    ToolResult {
+        call_id: &'a str,
+        result: &'a RawValue,
+    },
+    RunCompleted {
+        request_id: &'a str,
+        status: &'static str,
+    },
+}
+
+fn derive_event(seq: u64, fact: &StoredFact) -> Option<Result<LoggedEvent, StoreError>> {
+    let at = now();
+    match fact {
+        Fact::Input(Input {
+            turn,
+            kind: InputKind::Prompt,
+            first,
+            ..
+        }) => {
+            let event_seq = first.unwrap_or(seq);
+            let body = raw(&DerivedEvent {
+                source: "agent",
+                event: DerivedInner {
+                    kind: "input.accepted",
+                    payload: DerivedPayload::InputAccepted {
+                        kind: "prompt",
+                        request_id: turn,
+                    },
+                },
+            });
+            Some(body.map(|body| logged(event_seq, Some(turn), at, body)))
+        }
+        Fact::ModelOut(ModelOut {
+            turn, response, ..
+        }) => {
+            let response_json = match response {
+                Value::Inline(v) => v,
+                _ => return None,
+            };
+            let body = raw(&DerivedEvent {
+                source: "agent",
+                event: DerivedInner {
+                    kind: "model.call.completed",
+                    payload: DerivedPayload::ModelCallCompleted {
+                        usage: response_json,
+                    },
+                },
+            });
+            Some(body.map(|body| logged(seq, Some(turn), at, body)))
+        }
+        Fact::Intent(FactIntent {
+            turn,
+            call_id,
+            tool,
+            target,
+        }) => {
+            let input = match target {
+                IntentTarget::Nested { input, .. } => match input {
+                    Value::Inline(v) => Some(v.as_ref()),
+                    _ => None,
+                },
+                IntentTarget::ToolUse(_) => None,
+            };
+            let body = raw(&DerivedEvent {
+                source: "agent",
+                event: DerivedInner {
+                    kind: "tool.call",
+                    payload: DerivedPayload::ToolCall {
+                        call_id,
+                        tool,
+                        arguments: input,
+                    },
+                },
+            });
+            Some(body.map(|body| logged(seq, turn.as_deref(), at, body)))
+        }
+        Fact::EffectResult(FactEffectResult { call_id, output }) => {
+            let output_value = match output {
+                Value::Inline(v) => v,
+                _ => return None,
+            };
+            let body = raw(&DerivedEvent {
+                source: "agent",
+                event: DerivedInner {
+                    kind: "tool.result",
+                    payload: DerivedPayload::ToolResult {
+                        call_id,
+                        result: output_value,
+                    },
+                },
+            });
+            Some(body.map(|body| logged(seq, None, at, body)))
+        }
+        Fact::Marker(Marker::Status {
+            turn,
+            status: TurnStatus::Finished { last, outcome, .. },
+        }) => {
+            let status_str = match outcome {
+                FactOutcome::Completed => "completed",
+                FactOutcome::Failed => "failed",
+                FactOutcome::Cancelled => "cancelled",
+            };
+            let event_seq = *last;
+            let body = raw(&DerivedEvent {
+                source: "agent",
+                event: DerivedInner {
+                    kind: "run.completed",
+                    payload: DerivedPayload::RunCompleted {
+                        request_id: turn,
+                        status: status_str,
+                    },
+                },
+            });
+            Some(body.map(|body| logged(event_seq, Some(turn), at, body)))
+        }
+        _ => None,
+    }
+}
+
+impl GateLog {
+    pub async fn page(&self, after: u64, limit: usize) -> Result<LogPage, StoreError> {
+        self.paged(None, after, limit, None).await
+    }
+
+    pub async fn page_bounded(
+        &self,
+        after: u64,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<LogPage, StoreError> {
+        self.paged(None, after, limit, Some(max_bytes)).await
+    }
+
+    pub async fn turn_page(
+        &self,
+        request_id: &str,
+        after: u64,
+        limit: usize,
+    ) -> Result<LogPage, StoreError> {
+        self.paged(Some(request_id), after, limit, None).await
+    }
+
+    pub async fn turn_page_bounded(
+        &self,
+        request_id: &str,
+        after: u64,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<LogPage, StoreError> {
+        self.paged(Some(request_id), after, limit, Some(max_bytes))
+            .await
+    }
+
+    async fn paged(
+        &self,
+        request_id: Option<&str>,
+        after: u64,
+        limit: usize,
+        max_bytes: Option<usize>,
+    ) -> Result<LogPage, StoreError> {
+        let wanted = request_id.map(str::to_owned);
+        self.facts
+            .visit_sequenced(move |iter| {
+                let mut events = Vec::new();
+                let mut bytes = 0usize;
+                let mut has_more = false;
+                for (seq, fact) in iter {
+                    let Some(result) = derive_event(seq, fact) else {
+                        continue;
+                    };
+                    let event = match result {
+                        Ok(event) => event,
+                        Err(_) => continue,
+                    };
+                    if event.seq <= after {
+                        continue;
+                    }
+                    if let Some(ref wanted) = wanted {
+                        if event.request_id.as_deref() != Some(wanted.as_str()) {
+                            continue;
+                        }
+                    }
+                    let size = event.event.get().len();
+                    if events.len() == limit
+                        || max_bytes
+                            .is_some_and(|max| !events.is_empty() && bytes + size > max)
+                    {
+                        has_more = true;
+                        break;
+                    }
+                    bytes += size;
+                    events.push(event);
+                }
+                let next_cursor = events.last().map_or(after, |e| e.seq);
+                LogPage {
+                    events,
+                    next_cursor,
+                    has_more,
+                }
+            })
+            .await
     }
 }
 
