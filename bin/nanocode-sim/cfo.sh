@@ -87,6 +87,7 @@ default_table='
 4 page_parity pass --scenario page_parity
 2 page_parity_twice pass --scenario page_parity --twice
 1 canary_page_parity_results_unattributed canary:8 --scenario page_parity --mutation results_unattributed
+1 canary_page_parity_archived_turn_unread canary:8 --scenario page_parity --mutation archived_turn_unread
 2 sync_twice pass --scenario sync --twice
 8 streams pass --scenario streams
 2 streams_twice pass --scenario streams --twice

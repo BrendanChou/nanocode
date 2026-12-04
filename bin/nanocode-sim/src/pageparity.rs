@@ -49,15 +49,22 @@ const DRIVES_MAX: u64 = 400;
 const DRIVE_PAUSE: Duration = Duration::from_millis(20);
 const LIMITS: [usize; 5] = [1, 2, 3, 7, 10_000];
 const MAX_BYTES: [Option<usize>; 3] = [None, Some(1), Some(600)];
+const ARCHIVE_WINDOW: u64 = 1;
+const UNKNOWN: &str = "parity-turn-unknown";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageParityMutation {
     None,
     ResultsUnattributed,
+    ArchivedTurnUnread,
 }
 
 impl PageParityMutation {
-    const ALL: [Self; 2] = [Self::None, Self::ResultsUnattributed];
+    const ALL: [Self; 3] = [
+        Self::None,
+        Self::ResultsUnattributed,
+        Self::ArchivedTurnUnread,
+    ];
 
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL
@@ -69,6 +76,7 @@ impl PageParityMutation {
         match self {
             Self::None => "none",
             Self::ResultsUnattributed => "results_unattributed",
+            Self::ArchivedTurnUnread => "archived_turn_unread",
         }
     }
 
@@ -78,6 +86,7 @@ impl PageParityMutation {
             Self::ResultsUnattributed => {
                 nanocode_agent::gate_log_sim::Mutation::ResultsUnattributed
             }
+            Self::ArchivedTurnUnread => nanocode_agent::gate_log_sim::Mutation::ArchivedTurnUnread,
         }
     }
 
@@ -739,19 +748,14 @@ impl nanocode_gates::Tools for Effects {
     }
 }
 
-async fn gate_log(
-    gates: &SharedGates,
-    wire: &Arc<Wire>,
-    plan: &Plan,
-    pages: &mut u64,
-) -> Result<Vec<(Option<String>, Stream)>, String> {
-    let facts = Arc::new(
+fn gate_facts(gates: &SharedGates, window: u64) -> Arc<GateFacts> {
+    Arc::new(
         GateFacts::new(GateConfig {
             store: Arc::clone(gates),
             policy: nanocode_gates::Policy {
                 codec: Codec::Plain,
                 at_risk: nanocode_gatelog::AtRisk { max: None },
-                seen: Window::Turns(plan.turns()),
+                seen: Window::Turns(window),
                 thinking: nanocode_gatelog::ThinkingRetention::Session,
             },
             extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(vec![
@@ -761,7 +765,73 @@ async fn gate_log(
             workspace: None,
         })
         .pin_model_boundaries(),
-    );
+    )
+}
+
+async fn reopened(gates: &SharedGates, window: u64) -> Result<GateLog, String> {
+    GateLog::open(gate_facts(gates, window).log(SESSION), SESSION)
+        .await
+        .map_err(|error| format!("reopen the gate log with a window of {window}: {error}"))
+}
+
+fn read(record: Option<&nanocode::session_host::TurnRecord>) -> Result<String, String> {
+    record.map_or_else(
+        || Ok("none".to_owned()),
+        |record| {
+            let report = record
+                .report()
+                .map_err(|error| format!("report {}: {error}", record.request_id))?;
+            Ok(format!(
+                "{} {:?} {} {:?} {:?} {} {:?} {} {report:?}",
+                record.request_id,
+                record.state,
+                record.digest,
+                record.prompt,
+                record.hand,
+                record.metadata.get(),
+                record.note,
+                record.first_seq,
+            ))
+        },
+    )
+}
+
+async fn records(gates: &SharedGates, plan: &Plan) -> Result<(), String> {
+    let held = reopened(gates, plan.turns()).await?;
+    let archived = reopened(gates, ARCHIVE_WINDOW).await?;
+    let mut ids: Vec<String> = (0..plan.turns()).map(request_id).collect();
+    ids.push(UNKNOWN.to_owned());
+    for id in ids {
+        let within = held
+            .turn(&id)
+            .await
+            .map_err(|error| format!("turn {id} within the window: {error}"))?;
+        let past = archived
+            .turn(&id)
+            .await
+            .map_err(|error| format!("turn {id} past the window: {error}"))?;
+        if within.is_some() != (id != UNKNOWN) {
+            return Err(format!(
+                "page_parity_archived: the gate log holding every turn reads {id} as {within:?}"
+            ));
+        }
+        let (within, past) = (read(within.as_ref())?, read(past.as_ref())?);
+        if within != past {
+            return Err(format!(
+                "page_parity_archived: {id} reads {within} holding every turn and {past} holding {ARCHIVE_WINDOW}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn gate_log(
+    gates: &SharedGates,
+    wire: &Arc<Wire>,
+    plan: &Plan,
+    pages: &mut u64,
+) -> Result<Vec<(Option<String>, Stream)>, String> {
+    let facts = gate_facts(gates, plan.turns());
     let store = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
         .map_err(|error| format!("session store: {error}"))?;
     let facts_log = facts.log(SESSION);
@@ -787,7 +857,9 @@ async fn gate_log(
         .build()
         .map_err(|error| format!("runtime build: {error}"))?;
     session(runtime, store, Arc::clone(&log), wire, plan).await?;
-    streams(&*log, Side::GateLog, plan, pages).await
+    let streamed = streams(&*log, Side::GateLog, plan, pages).await?;
+    records(gates, plan).await?;
+    Ok(streamed)
 }
 
 fn ran<T>(

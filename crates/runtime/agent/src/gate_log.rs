@@ -44,6 +44,7 @@ pub mod sim {
         TitleValueStale,
         TurnsUnread,
         ResultsUnattributed,
+        ArchivedTurnUnread,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -1309,6 +1310,25 @@ impl GateLog {
             .await
     }
 
+    async fn archived(&self, request_id: &str) -> Result<Option<TurnRecord>, StoreError> {
+        let wanted = request_id.to_owned();
+        let found = self
+            .facts
+            .visit_from(0, Some(request_id), Archived::default(), move |held, _, fact| {
+                held.visited(&wanted, fact)
+            })
+            .await?;
+        if found.prompt.as_ref().is_some_and(|prompt| prompt.first.is_none()) {
+            let wanted = request_id.to_owned();
+            let (turns, _) = self
+                .facts
+                .visit_turns(move |facts| rebuilt(facts, None))
+                .await??;
+            return Ok(turns.into_iter().find(|record| record.request_id == wanted));
+        }
+        found.record(request_id)
+    }
+
     async fn paged(
         &self,
         request_id: Option<&str>,
@@ -1339,6 +1359,90 @@ impl GateLog {
             next_cursor,
             has_more: paging.has_more,
         })
+    }
+}
+
+struct Prompted {
+    prompt: Box<RawValue>,
+    metadata: Box<RawValue>,
+    hand: Option<String>,
+    first: Option<u64>,
+}
+
+#[derive(Default)]
+struct Archived {
+    prompt: Option<Prompted>,
+    state: Option<TurnState>,
+    note: Option<String>,
+    last: Option<u64>,
+}
+
+impl Archived {
+    fn visited(&mut self, wanted: &str, fact: &StoredFact) -> ControlFlow<()> {
+        match fact {
+            Fact::Input(Input {
+                turn,
+                kind: InputKind::Prompt,
+                value: Value::Inline(value),
+                metadata: Value::Inline(metadata),
+                hand,
+                first,
+                ..
+            }) if turn == wanted && self.prompt.is_none() => {
+                self.prompt = Some(Prompted {
+                    prompt: value.to_owned(),
+                    metadata: metadata.to_owned(),
+                    hand: hand.clone(),
+                    first: *first,
+                });
+            }
+            Fact::Marker(Marker::Status { turn, status })
+                if turn == wanted && self.prompt.is_some() =>
+            {
+                match status {
+                    TurnStatus::Finished { outcome, last, .. } => {
+                        self.state = Some(state_of(outcome));
+                        self.note = None;
+                        self.last = Some(*last);
+                        return ControlFlow::Break(());
+                    }
+                    TurnStatus::Interrupted { note } => self.note = Some(note.clone()),
+                    TurnStatus::Running | TurnStatus::Cancelling | TurnStatus::Retrying { .. } => {}
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn record(self, request_id: &str) -> Result<Option<TurnRecord>, StoreError> {
+        let Some(Prompted {
+            prompt,
+            metadata,
+            hand,
+            first,
+        }) = self.prompt
+        else {
+            return Ok(None);
+        };
+        let prompt: Prompt = serde_json::from_str(prompt.get())
+            .map_err(|error| invalid("decode a turn prompt", &error))?;
+        let mut record = queued(
+            request_id.to_owned(),
+            prompt,
+            hand,
+            metadata,
+            first.unwrap_or_default(),
+        )?;
+        record.state = self.state.unwrap_or(TurnState::Running);
+        record.note = self.note;
+        if let Some(last) = self.last {
+            let body = result_body(&record, record.state, &Map::new())?;
+            record.prompt = None;
+            record.last_seq = Some(last);
+            record.result = Some(body);
+        }
+        Ok(Some(record))
     }
 }
 
@@ -1486,14 +1590,21 @@ impl TurnLog for GateLog {
     fn turn<'a>(&'a self, request_id: &'a str) -> Logged<'a, Option<TurnRecord>> {
         let id = request_id.to_owned();
         Box::pin(async move {
-            self.state().await?
+            let held = self
+                .state()
+                .await?
                 .run(move |state| {
                     Box::pin(
                         async move { state.position(&id).map(|index| state.turns[index].clone()) },
                     )
                 })
                 .await
-                .map_err(stopped)
+                .map_err(stopped)?;
+            match held {
+                Some(record) => Ok(Some(record)),
+                None if sim::mutated(sim::Mutation::ArchivedTurnUnread) => Ok(None),
+                None => self.archived(request_id).await,
+            }
         })
     }
 
