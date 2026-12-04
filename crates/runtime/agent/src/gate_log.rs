@@ -617,49 +617,178 @@ impl EventLog for GateLog {
     }
 }
 
+
 // ----- Event page derivation from gate entries -----
+// Produces the Stored<SessionEvent> wire shape:
+//   { source: "agent", event: { type: "...", payload: {...} } }
+// with model.call.completed usage parsed from the ModelOut response,
+// and assistant.message derived from ModelOut content blocks.
 
 #[derive(Serialize)]
-struct DerivedEvent<'a> {
+struct StoredAgentEvent<'a> {
     source: &'static str,
-    event: DerivedInner<'a>,
+    event: EventBody<'a>,
 }
 
 #[derive(Serialize)]
-struct DerivedInner<'a> {
+struct EventBody<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
-    payload: DerivedPayload<'a>,
+    payload: &'a RawValue,
+}
+
+/// Usage fields in the model.call.completed payload, matching the turn log's
+/// ModelCallCompleted shape that nanoeval's Atif.ts reads.
+#[derive(Serialize)]
+struct ModelCallPayload<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    call_index: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<&'a str>,
+    usage: ModelCallUsage,
 }
 
 #[derive(Serialize)]
-#[serde(untagged)]
-enum DerivedPayload<'a> {
-    InputAccepted {
-        kind: &'static str,
-        request_id: &'a str,
-    },
-    ModelCallCompleted {
-        #[serde(flatten)]
-        usage: &'a RawValue,
-    },
-    ToolCall {
-        call_id: &'a str,
-        tool: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        arguments: Option<&'a RawValue>,
-    },
-    ToolResult {
-        call_id: &'a str,
-        result: &'a RawValue,
-    },
-    RunCompleted {
-        request_id: &'a str,
-        status: &'static str,
-    },
+struct ModelCallUsage {
+    input_tokens: u64,
+    input_tokens_details: InputTokensDetails,
+    output_tokens: u64,
+    total_tokens: u64,
 }
 
-fn derive_event(seq: u64, fact: &StoredFact) -> Option<Result<LoggedEvent, StoreError>> {
+#[derive(Serialize)]
+struct InputTokensDetails {
+    cached_tokens: u64,
+    cache_write_tokens: u64,
+}
+
+#[derive(Serialize)]
+struct InputAcceptedPayload<'a> {
+    kind: &'static str,
+    request_id: &'a str,
+}
+
+#[derive(Serialize)]
+struct ToolCallPayload<'a> {
+    call_id: &'a str,
+    tool: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arguments: Option<&'a RawValue>,
+}
+
+#[derive(Serialize)]
+struct ToolResultPayload<'a> {
+    call_id: &'a str,
+    result: &'a RawValue,
+}
+
+#[derive(Serialize)]
+struct RunCompletedPayload<'a> {
+    request_id: &'a str,
+    status: &'static str,
+}
+
+#[derive(Serialize)]
+struct AssistantMessagePayload<'a> {
+    text: &'a str,
+    model_call_index: u64,
+}
+
+fn event_body(kind: &'static str, payload: &impl Serialize) -> Result<Box<RawValue>, StoreError> {
+    let payload_raw = raw(payload)?;
+    raw(&StoredAgentEvent {
+        source: "agent",
+        event: EventBody {
+            kind,
+            payload: &payload_raw,
+        },
+    })
+}
+
+/// Parse the Claude API response to extract usage tokens.
+fn parse_usage(response: &RawValue) -> (ModelCallUsage, Option<String>, Option<String>) {
+    let parsed: Result<Json, _> = serde_json::from_str(response.get());
+    let (input_tokens, output_tokens, cached_tokens, cache_write_tokens, model, stop_reason) =
+        match parsed {
+            Ok(Json::Object(ref obj)) => {
+                let usage = obj.get("usage");
+                let input = usage
+                    .and_then(|u| u.get("input_tokens"))
+                    .and_then(Json::as_u64)
+                    .unwrap_or(0);
+                let output = usage
+                    .and_then(|u| u.get("output_tokens"))
+                    .and_then(Json::as_u64)
+                    .unwrap_or(0);
+                let cached = usage
+                    .and_then(|u| u.get("cache_read_input_tokens"))
+                    .and_then(Json::as_u64)
+                    .unwrap_or(0);
+                let cache_write = usage
+                    .and_then(|u| u.get("cache_creation_input_tokens"))
+                    .and_then(Json::as_u64)
+                    .unwrap_or(0);
+                let model = obj
+                    .get("model")
+                    .and_then(Json::as_str)
+                    .map(str::to_owned);
+                let stop = obj
+                    .get("stop_reason")
+                    .and_then(Json::as_str)
+                    .map(str::to_owned);
+                (
+                    input.saturating_add(cached).saturating_add(cache_write),
+                    output,
+                    cached,
+                    cache_write,
+                    model,
+                    stop,
+                )
+            }
+            _ => (0, 0, 0, 0, None, None),
+        };
+    (
+        ModelCallUsage {
+            input_tokens,
+            input_tokens_details: InputTokensDetails {
+                cached_tokens,
+                cache_write_tokens,
+            },
+            output_tokens,
+            total_tokens: input_tokens.saturating_add(output_tokens),
+        },
+        model,
+        stop_reason,
+    )
+}
+
+/// Extract text content from the ModelOut response for assistant.message events.
+fn extract_text(response: &RawValue) -> Option<String> {
+    let parsed: Json = serde_json::from_str(response.get()).ok()?;
+    let content = parsed.get("content")?.as_array()?;
+    let mut text = String::new();
+    for block in content {
+        if block.get("type").and_then(Json::as_str) == Some("text") {
+            if let Some(t) = block.get("text").and_then(Json::as_str) {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(t);
+            }
+        }
+    }
+    if text.is_empty() { None } else { Some(text) }
+}
+
+/// Derive one or more events from a gate fact. Returns a Vec because ModelOut
+/// produces both model.call.completed and assistant.message.
+fn derive_events(
+    seq: u64,
+    fact: &StoredFact,
+    model_call_index: &mut u64,
+) -> Vec<Result<LoggedEvent, StoreError>> {
     let at = now();
     match fact {
         Fact::Input(Input {
@@ -669,35 +798,47 @@ fn derive_event(seq: u64, fact: &StoredFact) -> Option<Result<LoggedEvent, Store
             ..
         }) => {
             let event_seq = first.unwrap_or(seq);
-            let body = raw(&DerivedEvent {
-                source: "agent",
-                event: DerivedInner {
-                    kind: "input.accepted",
-                    payload: DerivedPayload::InputAccepted {
-                        kind: "prompt",
-                        request_id: turn,
-                    },
+            let body = event_body(
+                "input.accepted",
+                &InputAcceptedPayload {
+                    kind: "prompt",
+                    request_id: turn,
                 },
-            });
-            Some(body.map(|body| logged(event_seq, Some(turn), at, body)))
+            );
+            vec![body.map(|body| logged(event_seq, Some(turn), at, body))]
         }
         Fact::ModelOut(ModelOut {
             turn, response, ..
         }) => {
             let response_json = match response {
                 Value::Inline(v) => v,
-                _ => return None,
+                _ => return Vec::new(),
             };
-            let body = raw(&DerivedEvent {
-                source: "agent",
-                event: DerivedInner {
-                    kind: "model.call.completed",
-                    payload: DerivedPayload::ModelCallCompleted {
-                        usage: response_json,
-                    },
-                },
-            });
-            Some(body.map(|body| logged(seq, Some(turn), at, body)))
+            *model_call_index += 1;
+            let (usage, model, stop_reason) = parse_usage(response_json);
+            let mut events = Vec::new();
+
+            // model.call.completed with proper usage nesting
+            let payload = ModelCallPayload {
+                call_index: Some(*model_call_index),
+                model: model.as_deref(),
+                status: stop_reason.as_deref(),
+                usage,
+            };
+            let body = event_body("model.call.completed", &payload);
+            events.push(body.map(|body| logged(seq, Some(turn), at, body)));
+
+            // assistant.message from content text blocks
+            if let Some(text) = extract_text(response_json) {
+                let msg_payload = AssistantMessagePayload {
+                    text: &text,
+                    model_call_index: *model_call_index,
+                };
+                let msg_body = event_body("assistant.message", &msg_payload);
+                events.push(msg_body.map(|body| logged(seq, Some(turn), at, body)));
+            }
+
+            events
         }
         Fact::Intent(FactIntent {
             turn,
@@ -712,35 +853,29 @@ fn derive_event(seq: u64, fact: &StoredFact) -> Option<Result<LoggedEvent, Store
                 },
                 IntentTarget::ToolUse(_) => None,
             };
-            let body = raw(&DerivedEvent {
-                source: "agent",
-                event: DerivedInner {
-                    kind: "tool.call",
-                    payload: DerivedPayload::ToolCall {
-                        call_id,
-                        tool,
-                        arguments: input,
-                    },
+            let body = event_body(
+                "tool.call",
+                &ToolCallPayload {
+                    call_id,
+                    tool,
+                    arguments: input,
                 },
-            });
-            Some(body.map(|body| logged(seq, turn.as_deref(), at, body)))
+            );
+            vec![body.map(|body| logged(seq, turn.as_deref(), at, body))]
         }
         Fact::EffectResult(FactEffectResult { call_id, output }) => {
             let output_value = match output {
                 Value::Inline(v) => v,
-                _ => return None,
+                _ => return Vec::new(),
             };
-            let body = raw(&DerivedEvent {
-                source: "agent",
-                event: DerivedInner {
-                    kind: "tool.result",
-                    payload: DerivedPayload::ToolResult {
-                        call_id,
-                        result: output_value,
-                    },
+            let body = event_body(
+                "tool.result",
+                &ToolResultPayload {
+                    call_id,
+                    result: output_value,
                 },
-            });
-            Some(body.map(|body| logged(seq, None, at, body)))
+            );
+            vec![body.map(|body| logged(seq, None, at, body))]
         }
         Fact::Marker(Marker::Status {
             turn,
@@ -752,19 +887,16 @@ fn derive_event(seq: u64, fact: &StoredFact) -> Option<Result<LoggedEvent, Store
                 FactOutcome::Cancelled => "cancelled",
             };
             let event_seq = *last;
-            let body = raw(&DerivedEvent {
-                source: "agent",
-                event: DerivedInner {
-                    kind: "run.completed",
-                    payload: DerivedPayload::RunCompleted {
-                        request_id: turn,
-                        status: status_str,
-                    },
+            let body = event_body(
+                "run.completed",
+                &RunCompletedPayload {
+                    request_id: turn,
+                    status: status_str,
                 },
-            });
-            Some(body.map(|body| logged(event_seq, Some(turn), at, body)))
+            );
+            vec![body.map(|body| logged(event_seq, Some(turn), at, body))]
         }
-        _ => None,
+        _ => Vec::new(),
     }
 }
 
@@ -815,32 +947,39 @@ impl GateLog {
                 let mut events = Vec::new();
                 let mut bytes = 0usize;
                 let mut has_more = false;
+                let mut model_call_index = 0u64;
                 for (seq, fact) in iter {
-                    let Some(result) = derive_event(seq, fact) else {
-                        continue;
-                    };
-                    let event = match result {
-                        Ok(event) => event,
-                        Err(_) => continue,
-                    };
-                    if event.seq <= after {
+                    let derived = derive_events(seq, fact, &mut model_call_index);
+                    if derived.is_empty() {
                         continue;
                     }
-                    if let Some(ref wanted) = wanted {
-                        if event.request_id.as_deref() != Some(wanted.as_str()) {
+                    for result in derived {
+                        let event = match result {
+                            Ok(event) => event,
+                            Err(_) => continue,
+                        };
+                        if event.seq <= after {
                             continue;
                         }
+                        if let Some(ref wanted) = wanted {
+                            if event.request_id.as_deref() != Some(wanted.as_str()) {
+                                continue;
+                            }
+                        }
+                        let size = event.event.get().len();
+                        if events.len() == limit
+                            || max_bytes
+                                .is_some_and(|max| !events.is_empty() && bytes + size > max)
+                        {
+                            has_more = true;
+                            break;
+                        }
+                        bytes += size;
+                        events.push(event);
                     }
-                    let size = event.event.get().len();
-                    if events.len() == limit
-                        || max_bytes
-                            .is_some_and(|max| !events.is_empty() && bytes + size > max)
-                    {
-                        has_more = true;
+                    if has_more {
                         break;
                     }
-                    bytes += size;
-                    events.push(event);
                 }
                 let next_cursor = events.last().map_or(after, |e| e.seq);
                 LogPage {
