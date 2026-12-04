@@ -26,8 +26,86 @@ struct Sides {
     turns: ThreadTurns,
     node: Node,
     recovering: BTreeSet<String>,
+    oracle: Oracle,
 }
 
+
+#[derive(Clone, Debug, Default)]
+struct Oracle {
+    states: BTreeMap<String, TurnState>,
+    pending: BTreeSet<String>,
+    finished_results: BTreeMap<String, TurnState>,
+    ops: u64,
+}
+
+impl Oracle {
+    fn submit(&mut self, request_id: &str) {
+        self.ops += 1;
+        if !self.states.contains_key(request_id) {
+            self.states.insert(request_id.to_owned(), TurnState::Queued);
+            self.pending.insert(request_id.to_owned());
+        }
+    }
+
+    fn start(&mut self, request_id: &str) {
+        self.ops += 1;
+        if let Some(state) = self.states.get(request_id) {
+            if !state.is_terminal() {
+                self.states.insert(request_id.to_owned(), TurnState::Running);
+            }
+        }
+    }
+
+    fn finish(&mut self, request_id: &str, state: TurnState) {
+        self.ops += 1;
+        if let Some(current) = self.states.get(request_id) {
+            if !current.is_terminal() {
+                self.states.insert(request_id.to_owned(), state);
+                self.pending.remove(request_id);
+                self.finished_results.insert(request_id.to_owned(), state);
+            }
+        }
+    }
+
+    fn cancel(&mut self, request_id: &str) {
+        self.ops += 1;
+        if let Some(current) = self.states.get(request_id) {
+            if matches!(current, TurnState::Queued) {
+                self.states.insert(request_id.to_owned(), TurnState::Cancelled);
+                self.pending.remove(request_id);
+                self.finished_results.insert(request_id.to_owned(), TurnState::Cancelled);
+            }
+        }
+    }
+
+    fn check(&self, world: &World, step: u64) -> bool {
+        for (turn, state) in &self.states {
+            if state.is_terminal() && self.pending.contains(turn) {
+                flag(
+                    &world.wrong,
+                    format!(
+                        "turns oracle: step {step} turn {turn} is terminal ({}) but in pending",
+                        state.as_str()
+                    ),
+                );
+                return false;
+            }
+        }
+        for (turn, result) in &self.finished_results {
+            if !result.is_terminal() {
+                flag(
+                    &world.wrong,
+                    format!(
+                        "turns oracle: step {step} turn {turn} has non-terminal result {}",
+                        result.as_str()
+                    ),
+                );
+                return false;
+            }
+        }
+        true
+    }
+}
 const RENUMBERED: [&str; 3] = ["created_at: ", "seq: ", "seq: Some("];
 
 pub(crate) fn normalized(text: String) -> String {
@@ -68,11 +146,19 @@ fn open(world: &World, policy: &Policy, generation: u64) -> Option<Sides> {
         state.pending().map(|turn| turn.id.clone()).collect()
     });
     match ThreadTurns::new(Arc::new(log), policy.restarts) {
-        Ok(turns) => Some(Sides {
-            turns,
-            node,
-            recovering,
-        }),
+        Ok(turns) => {
+            let mut oracle = Oracle::default();
+            for turn in &recovering {
+                oracle.states.insert(turn.clone(), TurnState::Running);
+                oracle.pending.insert(turn.clone());
+            }
+            Some(Sides {
+                turns,
+                node,
+                recovering,
+                oracle,
+            })
+        }
         Err(error) => {
             flag(
                 &world.wrong,
@@ -226,6 +312,10 @@ fn compared(world: &World, sides: &Sides, step: u64) {
                 return;
             }
         }
+    }
+
+    if !sides.oracle.check(&world, step) {
+        return;
     }
 }
 
