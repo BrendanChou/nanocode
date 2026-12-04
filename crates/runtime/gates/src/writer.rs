@@ -695,9 +695,7 @@ impl GateSession {
             // new writer.  This is safe only when the Writer has no
             // pending or sending entries that would be lost.
             let idle = match &self.lane {
-                Lane::Reading(writer) => {
-                    writer.pending().is_empty() && writer.sending().is_none()
-                }
+                Lane::Reading(writer) => writer.pending().is_empty() && writer.sending().is_none(),
                 _ => false,
             };
             if !idle {
