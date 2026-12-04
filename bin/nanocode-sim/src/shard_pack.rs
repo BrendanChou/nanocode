@@ -249,14 +249,15 @@ impl SqliteHost {
                         .map_err(|error| StoreError::Backend(format!("{operation}: {error}")))?;
                     let col_count = stmt.column_count();
                     if col_count == 0 {
-                        stmt.execute(params_from_iter(bound.iter())).map_err(|error| {
-                            StoreError::Backend(format!("{operation}: {error}"))
-                        })?;
+                        stmt.execute(params_from_iter(bound.iter()))
+                            .map_err(|error| {
+                                StoreError::Backend(format!("{operation}: {error}"))
+                            })?;
                         continue;
                     }
-                    let mut rows = stmt.query(params_from_iter(bound.iter())).map_err(|error| {
-                        StoreError::Backend(format!("{operation}: {error}"))
-                    })?;
+                    let mut rows = stmt
+                        .query(params_from_iter(bound.iter()))
+                        .map_err(|error| StoreError::Backend(format!("{operation}: {error}")))?;
                     while let Some(row) = rows
                         .next()
                         .map_err(|error| StoreError::Backend(format!("{operation}: {error}")))?
@@ -327,8 +328,7 @@ impl Sql for SqliteHost {
                     .iter()
                     .map(|col| {
                         col.map(|bytes| {
-                            String::from_utf8(bytes.to_vec())
-                                .unwrap_or_else(|_| String::new())
+                            String::from_utf8(bytes.to_vec()).unwrap_or_else(|_| String::new())
                         })
                     })
                     .collect();
@@ -389,13 +389,8 @@ impl MeteredPacks {
     }
 
     fn total_bytes(&self) -> u64 {
-        self.objects.read(|objects| {
-            objects
-                .packs
-                .values()
-                .map(|bytes| bytes.len() as u64)
-                .sum()
-        })
+        self.objects
+            .read(|objects| objects.packs.values().map(|bytes| bytes.len() as u64).sum())
     }
 
     fn reset_reads(&self) {
@@ -406,7 +401,8 @@ impl MeteredPacks {
     }
 
     fn read_stats(&self) -> (u64, u64) {
-        self.objects.read(|objects| (objects.reads, objects.bytes_read))
+        self.objects
+            .read(|objects| (objects.reads, objects.bytes_read))
     }
 
     fn set_fail_put(&self, at: Option<u64>) {
@@ -420,7 +416,11 @@ impl MeteredPacks {
 }
 
 impl PackStore for MeteredPacks {
-    fn put<'a>(&'a self, name: &'a str, bytes: &'a [u8]) -> StoreFuture<'a, Result<(), StoreError>> {
+    fn put<'a>(
+        &'a self,
+        name: &'a str,
+        bytes: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             self.objects.update(|objects| {
                 match objects.fail_put {
@@ -645,11 +645,23 @@ fn realistic_turn_gate(
         "bench", "validate", "compact", "replay", "recover", "stream", "encode", "decode",
     ];
     let topics = [
-        "cold segment pack", "zstd dictionary window", "snapshot upsert", "recursive CTE walk",
-        "chunk boundary hash", "index seek range", "spill crash recovery", "fence epoch check",
-        "durable tip offset", "wire varint header", "group block table", "checksum trailer",
+        "cold segment pack",
+        "zstd dictionary window",
+        "snapshot upsert",
+        "recursive CTE walk",
+        "chunk boundary hash",
+        "index seek range",
+        "spill crash recovery",
+        "fence epoch check",
+        "durable tip offset",
+        "wire varint header",
+        "group block table",
+        "checksum trailer",
     ];
-    let mut rng = Rng::derive(seed ^ turn.wrapping_mul(0x9E37_79B9_7F4A_7C15), "turn_payload");
+    let mut rng = Rng::derive(
+        seed ^ turn.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+        "turn_payload",
+    );
     let path = paths[rng.pick(paths.len())];
     let verb = verbs[rng.pick(verbs.len())];
     let topic = topics[rng.pick(topics.len())];
@@ -883,14 +895,8 @@ fn run_seed_inner(seed: u64) -> (u64, Option<String>, ShardPackStats) {
         for turn in 0..cold_turns {
             let seq = main_head.next();
             let wide = turn == 17 || turn == 91;
-            let (gate, chunks) = realistic_turn_gate(
-                main_session.key(),
-                seed,
-                seq,
-                turn,
-                codec,
-                wide,
-            )?;
+            let (gate, chunks) =
+                realistic_turn_gate(main_session.key(), seed, seq, turn, codec, wide)?;
             raw_main_bytes += gate.bytes.len() as u64 + pack_chunks(&gate.chunks).len() as u64;
             for (ord, (digest, plain)) in chunks.into_iter().enumerate() {
                 expected_chunks.push((
@@ -944,8 +950,7 @@ fn run_seed_inner(seed: u64) -> (u64, Option<String>, ShardPackStats) {
         for extra in 0..hot_turns {
             let turn = cold_turns + extra;
             let seq = main_head.next();
-            let (gate, _) =
-                realistic_turn_gate(main_session.key(), seed, seq, turn, codec, false)?;
+            let (gate, _) = realistic_turn_gate(main_session.key(), seed, seq, turn, codec, false)?;
             expected_main.push((seq, gate.bytes.clone()));
             let landed = append_batch(&shard, &[(&main_session, main_head, &gate)]).await?;
             main_head = landed[0];
@@ -1007,12 +1012,9 @@ fn run_seed_inner(seed: u64) -> (u64, Option<String>, ShardPackStats) {
             .iter()
             .map(|(_, gate, _)| gate.len() as u64)
             .sum();
-        let text_packed = ShardGates::<()>::pack_cold_slice(
-            main_session.key(),
-            1,
-            &text_only_frames,
-        )
-        .map_err(|error| format!("pack_cold_slice failed: {error:?}"))?;
+        let text_packed =
+            ShardGates::<()>::pack_cold_slice(main_session.key(), 1, &text_only_frames)
+                .map_err(|error| format!("pack_cold_slice failed: {error:?}"))?;
         let text_turns = text_only_frames.len() as u64;
         let bytes_per_turn = text_packed.len() as u64 / text_turns;
         stats.bytes_per_turn_max = bytes_per_turn;
@@ -1024,13 +1026,9 @@ fn run_seed_inner(seed: u64) -> (u64, Option<String>, ShardPackStats) {
             ));
         }
 
-        let unpacked_direct = ShardGates::<()>::unpack_cold_slice(
-            main_session.key(),
-            1,
-            text_turns,
-            &text_packed,
-        )
-        .map_err(|error| format!("unpack_cold_slice failed: {error:?}"))?;
+        let unpacked_direct =
+            ShardGates::<()>::unpack_cold_slice(main_session.key(), 1, text_turns, &text_packed)
+                .map_err(|error| format!("unpack_cold_slice failed: {error:?}"))?;
         if unpacked_direct.len() != text_only_frames.len() {
             return Err("unpack_cold_slice returned wrong frame count".to_owned());
         }
@@ -1043,13 +1041,9 @@ fn run_seed_inner(seed: u64) -> (u64, Option<String>, ShardPackStats) {
         }
 
         let legacy_bytes = legacy_v2_slice(&text_only_frames[..4]);
-        let unpacked_legacy = ShardGates::<()>::unpack_cold_slice(
-            main_session.key(),
-            1,
-            4,
-            &legacy_bytes,
-        )
-        .map_err(|error| format!("legacy v2 unpack failed: {error:?}"))?;
+        let unpacked_legacy =
+            ShardGates::<()>::unpack_cold_slice(main_session.key(), 1, 4, &legacy_bytes)
+                .map_err(|error| format!("legacy v2 unpack failed: {error:?}"))?;
         for ((seq, gate, _), (u_seq, u_gate, _)) in
             text_only_frames[..4].iter().zip(&unpacked_legacy)
         {
@@ -1109,7 +1103,8 @@ fn run_seed_inner(seed: u64) -> (u64, Option<String>, ShardPackStats) {
                 expected_chunks.len()
             ));
         }
-        for ((key, want_plain), (got_key, stored_body)) in expected_chunks.iter().zip(&got_chunks.0) {
+        for ((key, want_plain), (got_key, stored_body)) in expected_chunks.iter().zip(&got_chunks.0)
+        {
             if key != got_key {
                 return Err("chunk key order mismatch".to_owned());
             }
@@ -1280,13 +1275,11 @@ fn run_seed_inner(seed: u64) -> (u64, Option<String>, ShardPackStats) {
         let (seg_pack, idx_at, idx_len) = ShardGates::<()>::pack_cold_segment(&seg_sessions)
             .map_err(|error| format!("pack_cold_segment failed: {error:?}"))?;
         for (idx, peer) in [&peer_a, &peer_b, &peer_c].iter().enumerate() {
-            let unpacked = ShardGates::<()>::unpack_cold_segment_slice(
-                &seg_pack,
-                idx_at,
-                idx_len,
-                peer.key(),
-            )
-            .map_err(|error| format!("unpack_cold_segment_slice peer {idx} failed: {error:?}"))?;
+            let unpacked =
+                ShardGates::<()>::unpack_cold_segment_slice(&seg_pack, idx_at, idx_len, peer.key())
+                    .map_err(|error| {
+                        format!("unpack_cold_segment_slice peer {idx} failed: {error:?}")
+                    })?;
             let got: Vec<(u64, Vec<u8>)> = unpacked
                 .into_iter()
                 .map(|(seq, gate, _)| (seq, gate))
@@ -1331,9 +1324,8 @@ pub fn judge(
     if let Some(error) = second_wrong {
         return Some(error);
     }
-    (second_digest != digest).then(|| {
-        format!("nondeterminism: digest {digest:016x} then {second_digest:016x}")
-    })
+    (second_digest != digest)
+        .then(|| format!("nondeterminism: digest {digest:016x} then {second_digest:016x}"))
 }
 
 pub fn replay(seed: u64, mutation: ShardPackMutation) -> String {
@@ -1396,9 +1388,8 @@ pub fn bench() -> ExitCode {
 
         for turn in 0..turns {
             let seq = turn + 1;
-            let (enc_none, _) =
-                realistic_turn_gate(session.key(), 42, seq, turn, zstd_none, false)
-                    .expect("encode none");
+            let (enc_none, _) = realistic_turn_gate(session.key(), 42, seq, turn, zstd_none, false)
+                .expect("encode none");
             let (enc_v1, _) = realistic_turn_gate(session.key(), 42, seq, turn, zstd_v1, false)
                 .expect("encode v1");
             plain_total += enc_none.plain as u64;
@@ -1414,8 +1405,8 @@ pub fn bench() -> ExitCode {
                 .iter()
                 .map(|gate| (gate.header.seq, gate.bytes.as_slice(), &[][..]))
                 .collect();
-            let raw = ShardGates::<()>::pack_cold_slice(session.key(), 1, &refs)
-                .expect("raw v2 pack");
+            let raw =
+                ShardGates::<()>::pack_cold_slice(session.key(), 1, &refs).expect("raw v2 pack");
             ShardGates::<()>::set_pack_mutation(PACK_MUTATION_NONE);
             raw.len() as u64
         };
@@ -1493,7 +1484,10 @@ pub fn bench() -> ExitCode {
             v2_packs.reset_reads();
             let tv2 = std::time::Instant::now();
             let mut v2_all = GateCollect::new();
-            v2_reopened.live(&session, &mut v2_all).await.expect("live v2");
+            v2_reopened
+                .live(&session, &mut v2_all)
+                .await
+                .expect("live v2");
             let v2_us = tv2.elapsed().as_micros() as u64;
             let (_, v2_sql_bytes) = v2_host.meters();
             let (_, v2_pack_bytes) = v2_packs.read_stats();
@@ -1549,7 +1543,10 @@ pub fn bench() -> ExitCode {
             packs.reset_reads();
             let t0 = std::time::Instant::now();
             let mut all = GateCollect::new();
-            reopened_full.live(&session, &mut all).await.expect("live full");
+            reopened_full
+                .live(&session, &mut all)
+                .await
+                .expect("live full");
             let full_us = t0.elapsed().as_micros() as u64;
             let (_, sql_full_bytes) = host.meters();
             let (_, pack_full_bytes) = packs.read_stats();
@@ -1626,4 +1623,3 @@ pub fn bench() -> ExitCode {
 
     ExitCode::SUCCESS
 }
-
