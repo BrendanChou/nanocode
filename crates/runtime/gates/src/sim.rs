@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use nanocode_workspace_fs::Digest;
 
@@ -54,10 +54,11 @@ pub enum Mutation {
     WaypointSkipped,
     PendingTemplateUnread,
     TurnStartPast,
+    TurnIndexStale,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 47] = [
+    pub const ALL: [Self; 48] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -105,6 +106,7 @@ impl Mutation {
         Self::WaypointSkipped,
         Self::PendingTemplateUnread,
         Self::TurnStartPast,
+        Self::TurnIndexStale,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -156,6 +158,7 @@ impl Mutation {
             Self::WaypointSkipped => "gates_waypoint_skipped",
             Self::PendingTemplateUnread => "gates_pending_template_unread",
             Self::TurnStartPast => "gates_turn_start_past",
+            Self::TurnIndexStale => "gates_turn_index_stale",
         }
     }
 }
@@ -171,6 +174,28 @@ pub fn mutated(mutation: Mutation) -> bool {
 }
 
 pub use crate::waypoints::WAYPOINTS;
+
+static TURN_INDEX_VERIFIED: AtomicBool = AtomicBool::new(false);
+static TURN_INDEX_USES: AtomicU64 = AtomicU64::new(0);
+
+/// Makes every session that reads its turns from a fold snapshot's turn index also fold every
+/// turn fact and fail when the two differ.
+pub fn verify_turn_index(verified: bool) {
+    TURN_INDEX_VERIFIED.store(verified, Ordering::SeqCst);
+}
+
+pub(crate) fn turn_index_verified() -> bool {
+    TURN_INDEX_VERIFIED.load(Ordering::Relaxed)
+}
+
+/// How many times a session read its turns from a fold snapshot's turn index.
+pub fn turn_index_uses() -> u64 {
+    TURN_INDEX_USES.load(Ordering::Acquire)
+}
+
+pub(crate) fn turn_index_used() {
+    TURN_INDEX_USES.fetch_add(1, Ordering::AcqRel);
+}
 
 static WAYPOINT_CAP: AtomicU64 = AtomicU64::new(WAYPOINTS);
 static RELEASED_WALKS: AtomicU64 = AtomicU64::new(0);

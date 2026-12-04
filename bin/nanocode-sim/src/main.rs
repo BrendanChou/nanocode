@@ -2462,6 +2462,10 @@ fn main() -> ExitCode {
     if args == ["--mutations"] {
         return mutations();
     }
+    if !args.iter().any(|arg| arg == "formats" || arg == "--formats-corpus") {
+        nanocode_gatelog::sim::release_snapshot_turns(true);
+        nanocode_gates::sim::verify_turn_index(true);
+    }
     if args.first().map(String::as_str) == Some("--repo-cache-disk") {
         return repocache::disk(&args[1..]);
     }

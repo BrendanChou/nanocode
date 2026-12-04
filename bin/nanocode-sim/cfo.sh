@@ -1160,6 +1160,7 @@ default_table='
 1 canary_backend_facts_waypoint_skipped canary:20 --scenario backend_facts --mutation waypoint_skipped
 1 canary_backend_facts_pending_template_unread canary:20 --scenario backend_facts --mutation pending_template_unread
 1 canary_backend_facts_turn_start_past canary:20 --scenario backend_facts --mutation turn_start_past
+1 canary_backend_facts_turn_index_stale canary:64 --scenario backend_facts --mutation turn_index_stale
 8 secrets pass --scenario secrets
 2 secrets_twice pass --scenario secrets --twice
 1 canary_secrets_paths_ignored canary:20 --scenario secrets --mutation paths_ignored

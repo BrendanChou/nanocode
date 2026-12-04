@@ -37,6 +37,50 @@ const SNAPSHOT_RELEASES: [(u8, Option<&str>); 6] = [
 
 pub const DEFAULT_SNAPSHOT: Option<u8> = None;
 
+/// A fold snapshot's head may carry the turn index through its live gates (a session host's turn
+/// records and event sequence, and where the walk of the gates' turn facts stopped), so a reopened
+/// session folds only the gates after it. A reader that does not know the field ignores it and
+/// folds every turn fact; one that knows it uses it only while the live gates still start and end
+/// where the index says.
+pub const SNAPSHOT_TURNS_FAMILY: &str = "gatelog_snapshot_turns";
+
+pub const SNAPSHOT_TURNS_VERSION: u8 = 1;
+
+const SNAPSHOT_TURNS_RELEASES: [(u8, Option<&str>); 1] = [(SNAPSHOT_TURNS_VERSION, None)];
+
+/// Whether sessions write the turn index by default: not until a release reads it.
+pub const DEFAULT_SNAPSHOT_TURNS: Option<u8> = None;
+
+#[must_use]
+pub fn snapshot_turns_releases() -> Vec<(u8, Option<&'static str>)> {
+    let formats = SNAPSHOT_TURNS_RELEASES.to_vec();
+    assert_eq!(
+        formats.last().map(|(format, _)| *format),
+        Some(SNAPSHOT_TURNS_VERSION),
+        "the newest fold snapshot turn index is registered last"
+    );
+    formats
+}
+
+#[must_use]
+pub fn snapshot_turns_default() -> Option<u8> {
+    assert!(
+        DEFAULT_SNAPSHOT_TURNS.is_none_or(|default| SNAPSHOT_TURNS_RELEASES
+            .iter()
+            .any(|(format, release)| *format == default && release.is_some())),
+        "a release reads the default fold snapshot turn index"
+    );
+    DEFAULT_SNAPSHOT_TURNS
+}
+
+/// Whether a session's fold snapshot carries its turn index: by default once a release reads
+/// it, or wherever a simulator or benchmark released it with
+/// [crate::sim::release_snapshot_turns].
+#[must_use]
+pub fn snapshot_turns_written() -> bool {
+    snapshot_turns_default().is_some() || crate::sim::snapshot_turns_released()
+}
+
 pub const TEMPLATE_FAMILY: &str = "gatelog_template";
 
 pub const TEMPLATE_VERSION: u8 = 1;

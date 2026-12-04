@@ -8,6 +8,8 @@ use nanocode_gatelog::{
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
+use crate::turns::SnapshotTurns;
+
 const LENGTH_BYTES: usize = std::mem::size_of::<u64>();
 
 const JSON_STATE: u8 = 0;
@@ -21,6 +23,7 @@ pub(crate) struct Kept {
     pub(crate) template: Option<Hash>,
     pub(crate) route: Option<Vec<u8>>,
     pub(crate) fold: Snapshot,
+    pub(crate) turns: Option<SnapshotTurns>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -35,6 +38,8 @@ struct Head {
     seq: u64,
     applied: u64,
     values: Values,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turns: Option<SnapshotTurns>,
 }
 
 fn write_part(writer: &mut SnapshotWriter, part: &[u8]) -> Result<(), WireError> {
@@ -83,6 +88,7 @@ impl Kept {
             seq: 0,
             applied: 0,
             values: Values::default(),
+            turns: None,
         };
         let head = serde_json::to_vec(&head).map_err(|error| error.to_string())?;
         if !live.kept_fits() {
@@ -116,6 +122,7 @@ impl Kept {
             seq: self.fold.seq,
             applied: self.fold.applied,
             values: self.fold.values,
+            turns: self.turns,
         };
         let head = serde_json::to_vec(&head).map_err(|error| error.to_string())?;
         let packed = self.fold.packed.take();
@@ -227,6 +234,7 @@ impl Kept {
             template: head.template,
             route: head.route,
             fold,
+            turns: head.turns,
         }
     }
 }

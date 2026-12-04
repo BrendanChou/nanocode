@@ -243,6 +243,18 @@ impl GateTask {
             .await)
     }
 
+    pub(crate) async fn turn_index(
+        &self,
+        reader: Frontier,
+        extract: Arc<dyn Extract>,
+        tools: Arc<dyn Tools>,
+        keys: Arc<AtomMap<String, Key>>,
+    ) -> Result<(crate::TurnIndex, u64), GatesError> {
+        owned!(self, |session| session
+            .turn_indexed(&reader, &*extract, &*tools, &keys)
+            .await)
+    }
+
     pub(crate) async fn visit_sequenced<R: Send + 'static>(
         &self,
         reader: Frontier,

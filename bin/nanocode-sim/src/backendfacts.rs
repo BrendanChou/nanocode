@@ -34,6 +34,7 @@ mod retry;
 mod session;
 mod standing;
 mod stream;
+mod turnindex;
 
 const SCOPE: &str = "backend-facts";
 const LEGACY_STATE: &str = "session";
@@ -103,10 +104,11 @@ pub enum BackendFactsMutation {
     WireSeedUnverified,
     FoldIndexedMidTurn,
     TurnStartPast,
+    TurnIndexStale,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 47] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -153,6 +155,7 @@ impl BackendFactsMutation {
         Self::WireSeedUnverified,
         Self::FoldIndexedMidTurn,
         Self::TurnStartPast,
+        Self::TurnIndexStale,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -204,6 +207,7 @@ impl BackendFactsMutation {
             Self::WaypointSkipped => "waypoint_skipped",
             Self::PendingTemplateUnread => "pending_template_unread",
             Self::TurnStartPast => "turn_start_past",
+            Self::TurnIndexStale => "turn_index_stale",
         }
     }
 
@@ -1218,6 +1222,7 @@ fn owned_mutation(mutation: BackendFactsMutation) {
         BackendFactsMutation::SnapshotUnpriced => nanocode_gates::sim::Mutation::SnapshotUnpriced,
         BackendFactsMutation::WaypointSkipped => nanocode_gates::sim::Mutation::WaypointSkipped,
         BackendFactsMutation::TurnStartPast => nanocode_gates::sim::Mutation::TurnStartPast,
+        BackendFactsMutation::TurnIndexStale => nanocode_gates::sim::Mutation::TurnIndexStale,
         BackendFactsMutation::PendingTemplateUnread => {
             nanocode_gates::sim::Mutation::PendingTemplateUnread
         }
@@ -1247,6 +1252,7 @@ fn run_seed(seed: u64, mutation: BackendFactsMutation) -> Result<u64, String> {
         let retried = retry::run(seed)?;
         let standing = standing::run(seed)?;
         let resent = resend::run(seed)?;
+        let indexed = turnindex::run(seed)?;
         Ok([
             antigravity.to_le_bytes(),
             owned.to_le_bytes(),
@@ -1259,6 +1265,7 @@ fn run_seed(seed: u64, mutation: BackendFactsMutation) -> Result<u64, String> {
             retried.to_le_bytes(),
             standing.to_le_bytes(),
             resent.to_le_bytes(),
+            indexed.to_le_bytes(),
         ]
         .iter()
         .fold(digest, |digest, bytes| fnv(digest, bytes)))

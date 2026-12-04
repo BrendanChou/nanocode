@@ -39,6 +39,7 @@ gatelog_snapshot 3 unreleased
 gatelog_snapshot 4 read build-6207f41
 gatelog_snapshot 5 read build-5716e5d
 gatelog_snapshot 6 unreleased
+gatelog_snapshot_turns 1 unreleased
 gatelog_template 1 unreleased
 gatelog_cells 1 unreleased
 context_notice 1 unreleased
@@ -60,6 +61,7 @@ default durability_state 11
 default row_tail 1
 default claude_state 3
 default gatelog_snapshot unwritten
+default gatelog_snapshot_turns unwritten
 default session_checkpoint nanocode-session-checkpoint/1
 default jsonl_archive 2
 default antigravity_state antigravity.v2

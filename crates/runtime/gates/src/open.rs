@@ -19,6 +19,7 @@ use crate::effects::Tools;
 use crate::extract::{Decided, Extract, Summarized, used};
 use crate::facts::FactState;
 use crate::input::unframed;
+use crate::turns::TurnCursor;
 use crate::waypoints::{Ungated, Waypoint, Waypoints};
 use crate::writer::{GateSession, GatesError};
 
@@ -416,63 +417,100 @@ impl GateSession {
         entries: usize,
         extract: &dyn Extract,
     ) -> Result<Vec<OwnedFact<Box<RawValue>>>, GatesError> {
-        let mut turn = String::new();
-        let mut started: Option<String> = None;
-        let mut summarized = false;
+        let mut cursor = TurnCursor::default();
+        self.turn_facts_between(&mut cursor, 0, entries, extract)
+            .await
+    }
+
+    /// The turn facts live entries from..to name, walking on from cursor, which ends where the
+    /// walk stopped: so a walk that resumes at to from that cursor names what one walk from 0
+    /// would.
+    pub(crate) async fn turn_facts_between(
+        &self,
+        cursor: &mut TurnCursor,
+        from: usize,
+        to: usize,
+        extract: &dyn Extract,
+    ) -> Result<Vec<OwnedFact<Box<RawValue>>>, GatesError> {
         let mut facts = Vec::new();
-        let held = self.writer()?.live().len();
-        if entries > held {
+        let writer = self.writer()?;
+        let held = writer.live().len();
+        if to > held || from > to {
             return Err(GatesError::Facts(format!(
-                "a fold snapshot covers {entries} live entries but the live context holds {held}"
+                "a turn walk over live entries {from}..{to} passes the {held} the live context holds"
             )));
         }
-        let writer = self.writer()?;
-        for live in writer.live().iter().take(entries) {
-            let entry = &live.entry;
-            if summarized
-                && !matches!(
-                    entry,
-                    Entry::Seen(_) | Entry::Value { .. } | Entry::Close(_)
-                )
-                && !client(entry)
-            {
-                continue;
+        if from == 0 {
+            for live in writer.live().iter().take(to) {
+                self.turn_fact(cursor, &live.entry, extract, &mut facts)
+                    .await?;
             }
-            match entry {
-                Entry::Input { class, content, .. } => {
-                    let bytes = match self.inline_bytes(content)? {
-                        Some(bytes) => Cow::Borrowed(bytes),
-                        None => Cow::Owned(self.bytes(content).await?),
-                    };
-                    let (input, _) = unframed(*class, &bytes).map_err(GatesError::Facts)?;
-                    turn.clone_from(&input.turn);
-                    if input.kind == InputKind::Prompt {
-                        started = Some(input.turn.clone());
-                    }
-                    facts.push(Fact::Input(input));
-                }
-                Entry::Summary(content) => {
-                    let bytes = match self.inline_bytes(content)? {
-                        Some(bytes) => Cow::Borrowed(bytes),
-                        None => Cow::Owned(self.bytes(content).await?),
-                    };
-                    extract.summary(&bytes).map_err(GatesError::Facts)?;
-                    summarized = true;
-                }
-                Entry::Close(outcome) => {
-                    let closing = started.take().unwrap_or_else(|| std::mem::take(&mut turn));
-                    facts.push(closed(closing, *outcome, 0));
-                    turn.clear();
-                }
-                Entry::Seen(_) => summarized = false,
-                Entry::Output { .. }
-                | Entry::Result { .. }
-                | Entry::Template(_)
-                | Entry::Value { .. }
-                | Entry::Tools(_) => {}
-            }
+            return Ok(facts);
+        }
+        let mut at = Cursor::default();
+        for index in from..to {
+            let live = writer.live().get(index, &mut at).ok_or_else(|| {
+                GatesError::Facts(format!("the live context holds no entry {index}"))
+            })?;
+            self.turn_fact(cursor, &live.entry, extract, &mut facts)
+                .await?;
         }
         Ok(facts)
+    }
+
+    async fn turn_fact(
+        &self,
+        cursor: &mut TurnCursor,
+        entry: &Entry,
+        extract: &dyn Extract,
+        facts: &mut Vec<OwnedFact<Box<RawValue>>>,
+    ) -> Result<(), GatesError> {
+        if cursor.summarized
+            && !matches!(
+                entry,
+                Entry::Seen(_) | Entry::Value { .. } | Entry::Close(_)
+            )
+            && !client(entry)
+        {
+            return Ok(());
+        }
+        match entry {
+            Entry::Input { class, content, .. } => {
+                let bytes = match self.inline_bytes(content)? {
+                    Some(bytes) => Cow::Borrowed(bytes),
+                    None => Cow::Owned(self.bytes(content).await?),
+                };
+                let (input, _) = unframed(*class, &bytes).map_err(GatesError::Facts)?;
+                cursor.turn.clone_from(&input.turn);
+                if input.kind == InputKind::Prompt {
+                    cursor.started = Some(input.turn.clone());
+                }
+                facts.push(Fact::Input(input));
+            }
+            Entry::Summary(content) => {
+                let bytes = match self.inline_bytes(content)? {
+                    Some(bytes) => Cow::Borrowed(bytes),
+                    None => Cow::Owned(self.bytes(content).await?),
+                };
+                extract.summary(&bytes).map_err(GatesError::Facts)?;
+                cursor.summarized = true;
+            }
+            Entry::Close(outcome) => {
+                let closing = cursor
+                    .started
+                    .take()
+                    .unwrap_or_else(|| std::mem::take(&mut cursor.turn));
+                facts.push(closed(closing, *outcome, 0));
+                cursor.turn.clear();
+            }
+            Entry::Seen(_) => cursor.summarized = false,
+            Entry::Output { .. }
+            | Entry::Result { .. }
+            | Entry::Template(_)
+            | Entry::Value { .. }
+            | Entry::Tools(_) => {}
+        }
+        Ok(())
     }
 
     pub(crate) async fn rebuild(

@@ -11,7 +11,7 @@ use nanocode_durability::facts::{
 use nanocode_gatelog::Block;
 #[cfg(not(nanocode_gates_only))]
 use nanocode_gates::cells::GateCells;
-use nanocode_gates::{Extract, GateFactLog, GatesError, prompt_id};
+use nanocode_gates::{Extract, GateFactLog, GatesError, TurnIndex, prompt_id};
 use nanocode_sync::{Actor, OnceCell, Stopped};
 #[cfg(not(nanocode_gates_only))]
 use nanocode_tool_host::code_mode::{CellJournalSink, CellJournals};
@@ -201,91 +201,24 @@ fn retire<T>(turns: &mut Vec<T>, window: Option<u64>, terminal: impl Fn(&T) -> b
     });
 }
 
-struct Seen<'a> {
-    request_id: &'a str,
-    prompt: &'a RawValue,
-    metadata: &'a RawValue,
-    hand: Option<&'a String>,
-    first_seq: u64,
-    state: TurnState,
-    note: Option<&'a String>,
-    last_seq: Option<u64>,
-}
-
-fn rebuilt(
-    facts: &mut dyn Iterator<Item = &StoredFact>,
-    window: Option<u64>,
-) -> Result<(Vec<TurnRecord>, u64), StoreError> {
-    let mut seen: Vec<Seen<'_>> = Vec::new();
-    let mut seq = 0;
-    for fact in facts {
-        match fact {
-            Fact::Input(Input {
-                turn,
-                kind: InputKind::Prompt,
-                value: Value::Inline(value),
-                metadata: Value::Inline(metadata),
-                hand,
-                first,
-                ..
-            }) => {
-                if seen.iter().any(|held| held.request_id == turn) {
-                    continue;
-                }
-                let first_seq = first.unwrap_or(seq + 1);
-                seq = seq.max(first_seq);
-                seen.push(Seen {
-                    request_id: turn,
-                    prompt: value,
-                    metadata,
-                    hand: hand.as_ref(),
-                    first_seq,
-                    state: TurnState::Running,
-                    note: None,
-                    last_seq: None,
-                });
-            }
-            Fact::Marker(Marker::Status { turn, status }) => {
-                let Some(held) = seen.iter_mut().find(|held| held.request_id == turn) else {
-                    continue;
-                };
-                match status {
-                    TurnStatus::Finished { outcome, .. } => {
-                        seq += 1;
-                        held.state = state_of(outcome);
-                        held.note = None;
-                        held.last_seq = Some(seq);
-                        retire(&mut seen, window, |held| held.state.is_terminal());
-                    }
-                    TurnStatus::Interrupted { note } => held.note = Some(note),
-                    TurnStatus::Running | TurnStatus::Cancelling | TurnStatus::Retrying { .. } => {}
-                }
-            }
-            Fact::Input(_)
-            | Fact::ModelOut(_)
-            | Fact::Intent(_)
-            | Fact::EffectResult(_)
-            | Fact::Decision(_)
-            | Fact::Base(_)
-            | Fact::Marker(_) => {}
-        }
-    }
-    let turns = seen
+fn rebuilt(index: TurnIndex) -> Result<(Vec<TurnRecord>, u64), StoreError> {
+    let TurnIndex { turns, seq } = index;
+    let turns = turns
         .into_iter()
         .map(|held| {
             let prompt: Prompt = serde_json::from_str(held.prompt.get())
                 .map_err(|error| invalid("decode a turn prompt", &error))?;
             let mut record = queued(
-                held.request_id.to_owned(),
+                held.request_id,
                 prompt,
-                held.hand.cloned(),
-                held.metadata.to_owned(),
+                held.hand,
+                held.metadata,
                 held.first_seq,
             )?;
-            record.state = held.state;
-            record.note = held.note.cloned();
+            record.state = held.outcome.as_ref().map_or(TurnState::Running, state_of);
+            record.note = held.note;
             if let Some(last) = held.last_seq {
-                let body = result_body(&record, held.state, &Map::new())?;
+                let body = result_body(&record, record.state, &Map::new())?;
                 record.last_seq = Some(last);
                 record.result = Some(body);
             }
@@ -556,10 +489,7 @@ impl GateLog {
                 let (turns, seq) = if self.resumed {
                     (Vec::new(), 0)
                 } else {
-                    let window = self.facts.resend_turns();
-                    self.facts
-                        .visit_turns(move |facts| rebuilt(facts, window))
-                        .await??
+                    rebuilt(self.facts.turn_index().await?)?
                 };
                 let state = State {
                     facts: Arc::clone(&self.facts),
@@ -1322,7 +1252,13 @@ impl GateLog {
             let wanted = request_id.to_owned();
             let (turns, _) = self
                 .facts
-                .visit_turns(move |facts| rebuilt(facts, None))
+                .visit_turns(move |facts| {
+                    let mut index = TurnIndex::default();
+                    for fact in facts {
+                        index.apply(fact, None);
+                    }
+                    rebuilt(index)
+                })
                 .await??;
             return Ok(turns.into_iter().find(|record| record.request_id == wanted));
         }

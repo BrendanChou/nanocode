@@ -11,8 +11,8 @@ use nanocode_durability_core::{
     StoredFact, StoredState, SummaryFilter, TurnStatus, Value, Values, prompt_preview,
 };
 use nanocode_gatelog::{
-    Block, Call, Committed, Content, Effect, GateStore, Hash, Key, Outcome, Session, Status,
-    ValueKind, hash,
+    Block, Call, Committed, Content, Cursor, Effect, GateStore, Hash, Key, LiveContext, Outcome,
+    Session, Status, ValueKind, hash,
 };
 use nanocode_sync::{Atom, AtomMap, OnceCell, OrdMap, Slot};
 use nanocode_workspace_fs::{Digest as WorkspaceDigest, Manifest};
@@ -25,6 +25,7 @@ use crate::input::{framed, keyed_id};
 use crate::kept::Kept;
 use crate::open::Walk;
 use crate::task::GateTask;
+use crate::turns::{SnapshotTurns, TurnCursor, TurnIndex};
 use crate::waypoints::Waypoints;
 use crate::writer::{Batch, GateSession, GatesError, Policy};
 use nanocode_tool_host::effects::EffectClass;
@@ -314,6 +315,36 @@ fn inlined(fact: OwnedFact<Box<RawValue>>) -> StoredFact {
 
 const fn names_turn(fact: &StoredFact) -> bool {
     matches!(fact, Fact::Input(_) | Fact::Marker(Marker::Status { .. }))
+}
+
+fn first_gate(live: &LiveContext) -> u64 {
+    live.gates().get(0).map_or(0, |gate| gate.seq)
+}
+
+fn last_entry(live: &LiveContext, entries: usize) -> Option<(u64, u64)> {
+    let last = entries.checked_sub(1)?;
+    live.get(last, &mut Cursor::default())
+        .map(|entry| (entry.at.seq, entry.at.entry))
+}
+
+/// Whether a turn index still covers the first of a live context's entries: the same window, the
+/// same first gate (a compaction starts a new one) and the same last covered entry.
+fn covers(
+    turns: &SnapshotTurns,
+    live: Result<&LiveContext, GatesError>,
+    entries: usize,
+    window: Option<u64>,
+) -> bool {
+    let Ok(live) = live else {
+        return false;
+    };
+    let Ok(covered) = usize::try_from(turns.entries) else {
+        return false;
+    };
+    turns.window == window
+        && covered <= entries
+        && first_gate(live) == turns.first
+        && last_entry(live, covered) == turns.last
 }
 
 const fn kept(fact: &StoredFact) -> bool {
@@ -739,8 +770,10 @@ impl GateSession {
             template,
             route,
             fold,
+            turns,
             ..
         } = kept;
+        self.turns = turns;
         let digests = fold.values.digests().to_vec();
         self.facts = FactState {
             blobs: digests.clone(),
@@ -782,14 +815,21 @@ impl GateSession {
         if !settled {
             return Ok(false);
         }
+        let (head_last, head_root) = (head.last, head.root);
+        let turns = if nanocode_gatelog::formats::snapshot_turns_written() {
+            Some(self.sealed_turns(extract).await?)
+        } else {
+            None
+        };
         let Some(tip) = self
             .store()
             .tip(self.session())
             .await?
-            .filter(|tip| tip.head.last == head.last && tip.head.root == head.root)
+            .filter(|tip| tip.head.last == head_last && tip.head.root == head_root)
         else {
             return Ok(false);
         };
+        let writer = self.writer()?;
         let live = writer.live();
         let stored = live.stored();
         let body = Kept {
@@ -799,6 +839,7 @@ impl GateSession {
             template: self.facts.template,
             route: self.facts.route.clone(),
             fold: snapshot,
+            turns: turns.clone(),
         }
         .encode(self.session().key(), self.policy().codec, live)
         .map_err(GatesError::Facts)?;
@@ -808,7 +849,155 @@ impl GateSession {
             return Ok(false);
         }
         self.store().put_snapshot(self.session(), &body).await?;
+        if turns.is_some() {
+            self.turns = turns;
+        }
         Ok(true)
+    }
+
+    const fn turn_window(&self) -> Option<u64> {
+        match self.policy().seen {
+            Window::Turns(turns) => Some(turns),
+        }
+    }
+
+    /// The turn index through every live entry, for a fold snapshot to carry: the one this
+    /// session restored or last sealed, walked on over the entries after it, or a walk of them all
+    /// when the live context no longer starts where it did (a compaction).
+    async fn sealed_turns(&self, extract: &dyn Extract) -> Result<SnapshotTurns, GatesError> {
+        let window = self.turn_window();
+        let entries = self.writer()?.live().len();
+        let base = self
+            .turns
+            .as_ref()
+            .filter(|turns| {
+                covers(
+                    turns,
+                    self.writer().map(|writer| writer.live()),
+                    entries,
+                    window,
+                )
+            })
+            .cloned();
+        let (from, mut cursor, mut index) = base.map_or_else(
+            || (0, TurnCursor::default(), TurnIndex::default()),
+            |turns| {
+                let from = if crate::sim::mutated(crate::sim::Mutation::TurnIndexStale) {
+                    entries
+                } else {
+                    turns.entries as usize
+                };
+                (from, turns.cursor, turns.index)
+            },
+        );
+        for fact in self
+            .turn_facts_between(&mut cursor, from, entries, extract)
+            .await?
+        {
+            index.apply(&inlined(fact), window);
+        }
+        let live = self.writer()?.live();
+        Ok(SnapshotTurns {
+            window,
+            first: first_gate(live),
+            entries: entries as u64,
+            last: last_entry(live, entries),
+            cursor,
+            index,
+        })
+    }
+
+    /// The turn index a fold snapshot carried, walked on over the live entries after it and the
+    /// facts past them, when it still covers this live context: what folding every turn fact
+    /// visited would give, without decoding the inputs it already covers.
+    async fn indexed_turns(
+        &self,
+        extract: &dyn Extract,
+    ) -> Result<Option<(TurnIndex, u64)>, GatesError> {
+        let window = self.turn_window();
+        let writer = self.writer()?;
+        if self.log.trimmed.is_some() {
+            return Ok(None);
+        }
+        let (entries, tail, last, turns) = if matches!(self.log.retained, Retained::Unread)
+            && let Some(held) = self.held.as_ref()
+            && writer.pending().is_empty()
+            && self.log.tail.is_empty()
+        {
+            (
+                writer.live().len(),
+                false,
+                held.fold.seq,
+                held.turns.as_ref(),
+            )
+        } else if let Retained::Kept { entries } = self.log.retained {
+            (entries, true, self.log.last, self.turns.as_ref())
+        } else {
+            return Ok(None);
+        };
+        let Some(turns) = turns
+            .filter(|turns| covers(turns, Ok(writer.live()), entries, window))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let SnapshotTurns {
+            entries: from,
+            mut cursor,
+            mut index,
+            ..
+        } = turns;
+        let from = if crate::sim::mutated(crate::sim::Mutation::TurnIndexStale) {
+            entries
+        } else {
+            from as usize
+        };
+        for fact in self
+            .turn_facts_between(&mut cursor, from, entries, extract)
+            .await?
+        {
+            index.apply(&inlined(fact), window);
+        }
+        if tail {
+            for (_, fact) in &self.log.tail {
+                index.apply(fact, window);
+            }
+        }
+        Ok(Some((index, last)))
+    }
+
+    pub(crate) async fn turn_indexed(
+        &mut self,
+        reader: &Frontier,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+        keys: &AtomMap<String, Key>,
+    ) -> Result<(TurnIndex, u64), GatesError> {
+        let window = self.turn_window();
+        let fold = move |facts: &mut dyn Iterator<Item = &StoredFact>| {
+            let mut index = TurnIndex::default();
+            for fact in facts {
+                index.apply(fact, window);
+            }
+            index
+        };
+        let Some((index, last)) = self.indexed_turns(extract).await? else {
+            return self.visited(reader, true, extract, tools, keys, fold).await;
+        };
+        crate::sim::turn_index_used();
+        if crate::sim::turn_index_verified() {
+            let (folded, _) = self
+                .visited(reader, true, extract, tools, keys, fold)
+                .await?;
+            if folded.digest() != index.digest() {
+                return Err(GatesError::Facts(format!(
+                    "gates_turn_index_stale: the turn index a fold snapshot carried reads {} where folding every turn fact gives {}",
+                    index.digest(),
+                    folded.digest()
+                )));
+            }
+        }
+        Ok((index, last))
     }
 
     pub(crate) async fn replayed(
@@ -1600,6 +1789,23 @@ impl GateFactLog {
             .map_err(stored)?;
         self.last.store(last, Ordering::Release);
         Ok(state)
+    }
+
+    /// The turns this session's facts name, folded with its resend window: from a fold snapshot's
+    /// turn index when it still covers the live gates, otherwise by folding every turn fact.
+    pub async fn turn_index(&self) -> Result<TurnIndex, StoreError> {
+        let task = self.task().await.map_err(stored)?;
+        let (index, last) = task
+            .turn_index(
+                Arc::clone(&self.frontier),
+                self.extract(),
+                Arc::clone(&self.config.tools),
+                Arc::clone(&self.keys),
+            )
+            .await
+            .map_err(stored)?;
+        self.last.store(last, Ordering::Release);
+        Ok(index)
     }
 
     pub async fn visit_turns<R: Send + 'static>(
