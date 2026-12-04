@@ -424,6 +424,9 @@ impl ClaudeFacts {
             Box::pin(async move {
                 owner.synced.extend(added);
                 owner.synced_stamp = Some(stamp);
+                if let Some(folded) = owner.folded.as_mut() {
+                    folded.state_mut().settle_digests();
+                }
             })
         })
         .await
@@ -444,6 +447,9 @@ impl ClaudeFacts {
             Box::pin(async move {
                 owner.synced = synced;
                 owner.synced_stamp = stamp;
+                if let Some(folded) = owner.folded.as_mut() {
+                    folded.state_mut().settle_digests();
+                }
             })
         })
         .await
