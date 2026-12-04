@@ -52,22 +52,19 @@ pub enum Mutation {
     PreviewForgotten,
     HistoryRepliesDropped,
     TitleValueStale,
-    PromptUnacked,
 }
 
-pub const ALL: [Mutation; 5] = [
+pub const ALL: [Mutation; 4] = [
     Mutation::SessionUnindexed,
     Mutation::PreviewForgotten,
     Mutation::HistoryRepliesDropped,
     Mutation::TitleValueStale,
-    Mutation::PromptUnacked,
 ];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
         match self {
             Self::TitleValueStale => "runtime_title_value_stale",
-            Self::PromptUnacked => "runtime_prompt_unacked",
             Self::SessionUnindexed | Self::PreviewForgotten | Self::HistoryRepliesDropped => {
                 self.gates().name()
             }
@@ -79,8 +76,7 @@ impl Mutation {
             Self::SessionUnindexed
             | Self::PreviewForgotten
             | Self::HistoryRepliesDropped
-            | Self::TitleValueStale
-            | Self::PromptUnacked => Invariant::D1,
+            | Self::TitleValueStale => Invariant::D1,
         }
     }
 
@@ -89,14 +85,13 @@ impl Mutation {
             Self::SessionUnindexed => nanocode_gates::sim::Mutation::SessionUnindexed,
             Self::PreviewForgotten => nanocode_gates::sim::Mutation::PreviewForgotten,
             Self::HistoryRepliesDropped => nanocode_gates::sim::Mutation::HistoryRepliesDropped,
-            Self::TitleValueStale | Self::PromptUnacked => nanocode_gates::sim::Mutation::None,
+            Self::TitleValueStale => nanocode_gates::sim::Mutation::None,
         }
     }
 
     const fn runtime(self) -> nanocode_agent::gate_log_sim::Mutation {
         match self {
             Self::TitleValueStale => nanocode_agent::gate_log_sim::Mutation::TitleValueStale,
-            Self::PromptUnacked => nanocode_agent::gate_log_sim::Mutation::PromptUnacked,
             Self::SessionUnindexed | Self::PreviewForgotten | Self::HistoryRepliesDropped => {
                 nanocode_agent::gate_log_sim::Mutation::None
             }

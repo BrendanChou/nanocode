@@ -434,6 +434,12 @@ pub trait DurableTurns: Send + Sync {
     fn routed(&self, request_id: String, started: bool) -> BackendFuture<Result<()>>;
 
     fn end(&self, request_id: String, ending: TurnEnding) -> BackendFuture<Result<()>>;
+
+    /// Makes the turns begun so far durable now instead of with their first
+    /// gate. A store that writes each admission durably needs nothing here.
+    fn acknowledge(&self) -> BackendFuture<Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 pub mod sim {

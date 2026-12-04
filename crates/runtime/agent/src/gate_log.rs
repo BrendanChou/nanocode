@@ -41,7 +41,6 @@ pub mod sim {
         RecoveredTurnsDropped,
         TitleValueStale,
         TurnsUnread,
-        PromptUnacked,
         ResultsUnattributed,
     }
 
@@ -82,6 +81,16 @@ struct State {
     seq: u64,
 }
 
+/// A session's turn log kept as facts in its gate log.
+///
+/// Starting a turn appends its prompt as an `Input` fact, which writes
+/// nothing by itself: it reaches storage with the next fact that writes a
+/// gate (an intent to call an external tool, an at-risk model output, or the
+/// turn's end), so the prompt costs no write of its own. Until then a crash
+/// loses the turn. A host that tells a caller the turn was accepted or
+/// started before it ends, and keeps no durable copy of the prompt itself,
+/// calls [`GateFactLog::ack`] (or `Agent::acknowledge`) after starting it
+/// and before it replies, which writes the prompt as one gate.
 pub struct GateLog {
     state: OnceCell<Actor<State>>,
     facts: Arc<GateFactLog>,
@@ -371,13 +380,6 @@ impl State {
                 item_id: None,
             });
             put(&self.facts, fact).await?;
-            // Ensure the prompt Input is durable in the gate log before
-            // acknowledging the turn.  Without this, gates() returns false
-            // for Fact::Input so the prompt sits in the GateSession buffer;
-            // a crash before the next gate-triggering fact loses it.
-            if !sim::mutated(sim::Mutation::PromptUnacked) {
-                self.facts.ack().await.map_err(refused)?;
-            }
         }
         let seq = self.next();
         let record = &mut self.turns[index];
@@ -1725,6 +1727,17 @@ impl DurableTurns for GateTurns {
                 .await
                 .map(drop)
                 .map_err(turn_error)
+        })
+    }
+
+    fn acknowledge(&self) -> BackendFuture<nanocode_agent_core::Result<()>> {
+        let log = Arc::clone(&self.log);
+        Box::pin(async move {
+            log.facts
+                .ack()
+                .await
+                .map(drop)
+                .map_err(|error| turn_error(refused(error)))
         })
     }
 }

@@ -1499,6 +1499,13 @@ impl GateFactLog {
         self.task().await?.verify_fence().await
     }
 
+    /// Writes the facts this session has buffered as one gate, so they
+    /// survive a crash, and returns `None` when nothing was buffered.
+    ///
+    /// Facts that gate nothing (a turn's prompt `Input`, for one) wait in
+    /// the buffer for the next gate. A host that answers a caller before that
+    /// gate, such as replying that a turn was accepted, and keeps no durable
+    /// copy of what it answered for, calls this first.
     pub async fn ack(&self) -> Result<Option<Committed>, GatesError> {
         self.apply(None).await?;
         self.task().await?.ack().await
