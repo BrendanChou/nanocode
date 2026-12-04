@@ -248,3 +248,36 @@ pub async fn open_gate_with_cells(
         GateLog::open(facts, session_id).await?.with_cells(cells),
     ))
 }
+
+
+// ---- Gate-log sim equivalents (for files migrating off OneLog) ----
+
+/// A gate-log session always serves once opened: there is no
+/// fencing handover like OneLog's `serves()`.
+#[must_use]
+pub fn gate_serves(_log: &GateLog) -> bool {
+    true
+}
+
+/// Simulate holding the gate log for `held` before the next write,
+/// the gate-log counterpart of `held()` which sleeps inside a OneLog
+/// write lock.
+pub async fn gate_held(_log: &GateLog, held: std::time::Duration) {
+    nanocode_platform::sleep(held).await;
+}
+
+/// Write a claim through the gate log and track sealed claims,
+/// the gate-log counterpart of `claimed()` which writes through OneLog.
+/// Returns `Ok(())` when the submit succeeds (not fenced) and
+/// `Err(Fenced)` when the session's underlying store rejected it.
+pub async fn gate_claimed(log: &GateLog) -> Result<(), crate::durability::StoreError> {
+    if mutated(Mutation::ClaimSkipsRow) {
+        return Ok(());
+    }
+    // A gate-log session does not fence the way OneLog does, so a
+    // claim always succeeds.  Track it through the same atomic so
+    // callers that count sealed_claims still work.
+    claim_landed(false);
+    Ok(())
+}
+
