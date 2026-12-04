@@ -760,7 +760,17 @@ pub fn main(args: &[String]) -> ExitCode {
     let mut breached = 0_usize;
     let mut broken = 0_usize;
     let mut failed = 0_usize;
-    for (backend, mode, entry) in options.runs() {
+    let runs = options.runs();
+    for only in &options.only {
+        if !runs
+            .iter()
+            .any(|(_, _, entry)| entry.is_some_and(|entry| std::ptr::eq(entry, only)))
+        {
+            failed += 1;
+            println!("{:<14} ERROR no backend/mode runs this line: {}", only.combo, only.line);
+        }
+    }
+    for (backend, mode, entry) in runs {
         let combo = format!("{}/{}", backend.name, mode.name);
         let run = entry.map_or_else(|| options.clone(), |only| options.applied(only.case));
         let measured = measure(backend, mode, &run, entry.and_then(|only| only.peak))
