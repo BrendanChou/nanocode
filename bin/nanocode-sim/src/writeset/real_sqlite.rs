@@ -100,9 +100,9 @@ impl Mutation {
             Self::SoleLiveTip => gatelog::sim::Mutation::SoleLiveTip,
             Self::TemplateMarkIgnored => gatelog::sim::Mutation::TemplateMarkIgnored,
             Self::SnapshotBeforeRelease => gatelog::sim::Mutation::SnapshotBeforeRelease,
-            Self::LiveErrorMasked
-            | Self::ClaimUnchecked
-            | Self::RootWrittenEveryGate => gatelog::sim::Mutation::None,
+            Self::LiveErrorMasked | Self::ClaimUnchecked | Self::RootWrittenEveryGate => {
+                gatelog::sim::Mutation::None
+            }
         }
     }
 
@@ -701,6 +701,10 @@ impl State {
                     matches!(Statement::of(sql), Statement::Spill | Statement::SoleSpill)
                 })
                 .count();
+            let templates = statements
+                .iter()
+                .filter(|(sql, _)| matches!(Statement::of(sql), Statement::PutTemplate))
+                .count();
             let writes = statements
                 .iter()
                 .filter(|(sql, _)| Statement::of(sql).writes())
@@ -710,9 +714,10 @@ impl State {
                 self.write_amp.push(format!(
                     "non-compaction gate {seq} wrote mws_root {root_writes} times"
                 ));
-            } else if spills == 0 && writes != 1 {
+            } else if spills == 0 && writes != 1 + templates {
                 self.write_amp.push(format!(
-                    "unspilled non-compaction gate {seq} ran {writes} write statements instead of 1"
+                    "unspilled non-compaction gate {seq} ran {writes} write statements instead of {}",
+                    1 + templates
                 ));
             } else {
                 self.points.insert("sqlite_gate_single_row");
