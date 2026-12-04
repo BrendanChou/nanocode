@@ -2505,6 +2505,10 @@ impl<S: StateStore> StateStore for FactsOnly<S> {
         self.payloads.release(state_id, owner)
     }
 
+    fn flush(&mut self) -> StoreFuture<'_, Result<(), StoreError>> {
+        self.facts.flush()
+    }
+
     fn acquire_with<'a>(
         &'a mut self,
         state_id: &'a str,
