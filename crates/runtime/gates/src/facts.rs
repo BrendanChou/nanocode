@@ -752,7 +752,6 @@ impl GateSession {
             template: self.facts.template,
             route: self.facts.route.clone(),
             fold: snapshot,
-            live: None,
         }
         .encode(self.session().key(), self.policy().codec, live)
         .map_err(GatesError::Facts)?;

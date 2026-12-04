@@ -259,43 +259,22 @@ impl GateSession {
         Vec<(ChunkKey, Vec<u8>)>,
     )> {
         let body = store.snapshot(session).await.ok()??;
-        let kept = crate::kept::Kept::decode(session.key(), &body)?;
-        let bytes = kept.live.as_deref()?;
         let tip = store.tip(session).await.ok()??;
-        let exact =
-            tip.head.last == kept.last && tip.head.root == kept.root && tip.check == kept.check;
-        if exact {
-            let live = LiveContext::from_kept(tip.head, bytes).ok()?;
+        let unvalidated = crate::sim::mutated(crate::sim::Mutation::SnapshotUnvalidated);
+        let (kept, snap_seq, snap_root, live) =
+            crate::kept::Kept::decode_live(session.key(), &body, tip, unvalidated)?;
+        drop(body);
+        if kept.is_some() {
             assert_eq!(
                 live.head().last,
                 tip.head.last,
                 "a kept live context ends at the tip"
             );
-            let snap_seq = kept.last;
-            return Some((Some(kept), snap_seq, live, Vec::new(), Vec::new()));
+            return Some((kept, snap_seq, live, Vec::new(), Vec::new()));
         }
-        if crate::sim::mutated(crate::sim::Mutation::SnapshotUnvalidated) {
-            let live = LiveContext::from_kept(tip.head, bytes).ok()?;
-            let snap_seq = kept.last;
-            return Some((Some(kept), snap_seq, live, Vec::new(), Vec::new()));
-        }
-        if kept.last == 0
-            || kept.check.is_none()
-            || tip.head.last < kept.last
-            || tip.head.root != kept.root
-        {
-            return None;
-        }
-        let snap_head = Head {
-            epoch: tip.head.epoch,
-            last: kept.last,
-            root: kept.root,
-            deferred_base: 0,
-        };
-        let live = LiveContext::from_kept(snap_head, bytes).ok()?;
-        let mut tail = TailResume::new(session.key(), live, kept.last, kept.root);
-        let stored = store.live_after(session, kept.last, &mut tail).await.ok()?;
-        if stored.root != kept.root || stored.last < kept.last {
+        let mut tail = TailResume::new(session.key(), live, snap_seq, snap_root);
+        let stored = store.live_after(session, snap_seq, &mut tail).await.ok()?;
+        if stored.root != snap_root || stored.last < snap_seq {
             return None;
         }
         let last = tail.live.gates().last().map_or(0, |gate| gate.seq);
@@ -308,7 +287,7 @@ impl GateSession {
             stored.last,
             "a partially replayed live context ends at the tip"
         );
-        Some((None, kept.last, tail.live, tail.templates, tail.chunks))
+        Some((None, snap_seq, tail.live, tail.templates, tail.chunks))
     }
 
     #[must_use]

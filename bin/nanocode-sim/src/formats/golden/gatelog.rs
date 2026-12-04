@@ -354,9 +354,11 @@ async fn session_read(
         ));
         if let Some(Content::Chunks { chunks, .. }) = live_entry.entry.content() {
             for chunk in chunks {
-                keys.insert(live.chunk(&chunk.hash).ok_or_else(|| {
-                    format!("{name} has no chunk row for {}", hex(&chunk.hash))
-                })?);
+                keys.insert(
+                    live.chunk(&chunk.hash).ok_or_else(|| {
+                        format!("{name} has no chunk row for {}", hex(&chunk.hash))
+                    })?,
+                );
             }
         }
         if let Entry::Template(digest) = &live_entry.entry {
@@ -821,9 +823,7 @@ impl Tables {
             ..Self::default()
         };
         for owner in frozen.owners {
-            tables
-                .owners
-                .insert(owner.session, (owner.epoch, owner.id));
+            tables.owners.insert(owner.session, (owner.epoch, owner.id));
         }
         for row in frozen.log {
             let templates = row
@@ -1048,13 +1048,28 @@ impl LogHost {
         let session = param_int(params, 0)?;
         let epoch = param_int(params, 1)?;
         let seq = param_int(params, 2)?;
-        let deferred = param_int(params, 3)?;
-        let body = param_bytes(params, 4)?;
-        let hashes = param_array(params, 5)?;
-        let bodies = param_array(params, 6)?;
-        let named = param_array(params, 7)?;
-        let digests = param_array(params, 8)?;
-        let texts = param_array(params, 9)?;
+        let simple = params.len() == 4;
+        let (deferred, body, hashes, bodies, named, digests, texts) = if simple {
+            (
+                0,
+                param_bytes(params, 3)?,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        } else {
+            (
+                param_int(params, 3)?,
+                param_bytes(params, 4)?,
+                param_array(params, 5)?,
+                param_array(params, 6)?,
+                param_array(params, 7)?,
+                param_array(params, 8)?,
+                param_array(params, 9)?,
+            )
+        };
         let held = tables
             .owners
             .get(&session)
@@ -1063,7 +1078,11 @@ impl LogHost {
             && !tables.log.contains_key(&(session, seq))
             && (seq == 1 || tables.log.contains_key(&(session, seq - 1)));
         if !landed {
-            return Ok(vec![vec![int(0), int(0), int(0)]]);
+            return Ok(vec![if simple {
+                vec![int(0)]
+            } else {
+                vec![int(0), int(0), int(0)]
+            }]);
         }
         tables
             .log
@@ -1078,7 +1097,11 @@ impl LogHost {
         for (digest, text) in digests.into_iter().zip(texts) {
             tables.templates.entry(digest).or_insert(text);
         }
-        Ok(vec![vec![int(1), int(bases), int(chunks)]])
+        Ok(vec![if simple {
+            vec![int(1)]
+        } else {
+            vec![int(1), int(bases), int(chunks)]
+        }])
     }
 
     fn chunks(tables: &Tables, params: &[SqlParam<'_>]) -> Result<Vec<Vec<Cell>>, StoreError> {

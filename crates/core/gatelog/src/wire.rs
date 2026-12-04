@@ -1057,11 +1057,7 @@ pub fn open_template(digest: &Hash, stored: Vec<u8>) -> Result<Vec<u8>, WireErro
     Ok(body)
 }
 
-pub fn put_kept(
-    out: &mut Vec<u8>,
-    indexed: Option<&[String]>,
-    gates: &[(Header, Option<u64>, Vec<&Entry>)],
-) {
+pub fn put_kept_header(out: &mut Vec<u8>, indexed: Option<&[String]>) {
     match indexed {
         None => out.push(0),
         Some(names) => {
@@ -1072,35 +1068,67 @@ pub fn put_kept(
             }
         }
     }
+}
+
+pub fn put_kept_gate<'a>(
+    out: &mut Vec<u8>,
+    body: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+    header: &Header,
+    compressed: Option<u64>,
+    entries: impl IntoIterator<Item = &'a Entry>,
+) {
+    out.push(header.kind.byte());
+    put_var(out, header.epoch);
+    put_var(out, header.seq);
+    put_var(out, header.turn);
+    match compressed {
+        None => out.push(0),
+        Some(id) => {
+            out.push(1);
+            put_var(out, id);
+        }
+    }
+    body.clear();
+    for entry in entries {
+        put_entry(body, scratch, entry);
+    }
+    put_bytes(out, body);
+}
+
+pub fn put_kept(
+    out: &mut Vec<u8>,
+    indexed: Option<&[String]>,
+    gates: &[(Header, Option<u64>, Vec<&Entry>)],
+) {
+    put_kept_header(out, indexed);
     let mut body = Vec::new();
     let mut scratch = Vec::new();
     for (header, compressed, entries) in gates {
-        out.push(header.kind.byte());
-        put_var(out, header.epoch);
-        put_var(out, header.seq);
-        put_var(out, header.turn);
-        match compressed {
-            None => out.push(0),
-            Some(id) => {
-                out.push(1);
-                put_var(out, *id);
-            }
-        }
-        body.clear();
-        for entry in entries {
-            put_entry(&mut body, &mut scratch, entry);
-        }
-        put_bytes(out, &body);
+        put_kept_gate(
+            out,
+            &mut body,
+            &mut scratch,
+            header,
+            *compressed,
+            entries.iter().copied(),
+        );
     }
 }
 
-pub fn kept_gates(bytes: &[u8]) -> Result<(Option<Vec<String>>, Vec<Decoded>), WireError> {
+pub fn kept_gates_each<E>(
+    bytes: &[u8],
+    mut on_gate: impl FnMut(Decoded) -> Result<(), E>,
+) -> Result<Option<Vec<String>>, E>
+where
+    E: From<WireError>,
+{
     let mut reader = Reader::new(bytes);
     let indexed = match reader.u8()? {
         0 => None,
         1 => {
             let count = reader.var()?;
-            let mut names = Vec::new();
+            let mut names = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
             for _ in 0..count {
                 names.push(reader.text()?);
             }
@@ -1110,10 +1138,10 @@ pub fn kept_gates(bytes: &[u8]) -> Result<(Option<Vec<String>>, Vec<Decoded>), W
             return Err(WireError::Tag {
                 what: "kept table",
                 byte,
-            });
+            }
+            .into());
         }
     };
-    let mut gates = Vec::new();
     while reader.rest() > 0 {
         let kind = reader.tag("kept gate", Kind::from_byte)?;
         let epoch = reader.var()?;
@@ -1126,11 +1154,12 @@ pub fn kept_gates(bytes: &[u8]) -> Result<(Option<Vec<String>>, Vec<Decoded>), W
                 return Err(WireError::Tag {
                     what: "kept codec",
                     byte,
-                });
+                }
+                .into());
             }
         };
         let entries = decode_entries(reader.bytes()?)?;
-        gates.push(Decoded {
+        on_gate(Decoded {
             header: Header {
                 kind,
                 epoch,
@@ -1140,8 +1169,17 @@ pub fn kept_gates(bytes: &[u8]) -> Result<(Option<Vec<String>>, Vec<Decoded>), W
             entries,
             compressed,
             chunked: false,
-        });
+        })?;
     }
+    Ok(indexed)
+}
+
+pub fn kept_gates(bytes: &[u8]) -> Result<(Option<Vec<String>>, Vec<Decoded>), WireError> {
+    let mut gates = Vec::new();
+    let indexed = kept_gates_each(bytes, |decoded| -> Result<(), WireError> {
+        gates.push(decoded);
+        Ok(())
+    })?;
     Ok((indexed, gates))
 }
 
