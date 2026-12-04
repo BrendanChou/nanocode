@@ -888,7 +888,13 @@ impl Inner {
                 if state.prompt_tokens >= self.compaction_limit() {
                     self.compact(state, events).await?;
                     self.fact_compacted(&turn.id, state, true).await?;
-                    self.persist(state).await?;
+                    if advance
+                        || crate::sim::mutated(crate::sim::Mutation::CompactionAdvancesOnResume)
+                    {
+                        self.persist(state).await?;
+                    } else {
+                        self.save(state);
+                    }
                 }
                 let outcome = self.reply(state, turn, advance).await?;
                 if crate::sim::mutated(crate::sim::Mutation::SteerBoundaryPerProcess) {
