@@ -812,6 +812,12 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         body: &[u8],
     ) -> Result<(), StoreError> {
         let key = snapshot_key(session);
+        if let Some(limit) = self.host.row_bytes_max()
+            && statements(self.sqlite_rows()).per_byte * (key.len() + body.len()) as u64 + 64
+                >= limit
+        {
+            return Ok(());
+        }
         let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
         let statements = [SqlQuery {
             sql: statements(self.sqlite_rows()).put_record,
