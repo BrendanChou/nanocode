@@ -421,6 +421,7 @@ fn unfinished_facts(
         .counters
         .map(|counters| crate::fold::Counters {
             usage: progress.usage,
+            instruction_revision: progress.instruction_revision,
             ..counters
         })
         .ok_or_else(|| invalid("it holds no counters"))?;
