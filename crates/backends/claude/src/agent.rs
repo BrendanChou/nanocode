@@ -975,6 +975,7 @@ pub struct ClaudeBuilder {
     restored: Option<Box<Snapshot>>,
     folded_route: Option<(String, Option<crate::Effort>)>,
     folded_wire_seed: Option<Arc<[u8]>>,
+    folded_wire_body: Option<Arc<[u8]>>,
     lineage: Option<Lineage>,
     conversation_id: Option<String>,
     system_context: Option<(String, Option<String>)>,
@@ -1090,6 +1091,7 @@ impl ClaudeBuilder {
             restored: None,
             folded_route: None,
             folded_wire_seed: None,
+            folded_wire_body: None,
             lineage: None,
             conversation_id: None,
             system_context: None,
@@ -3228,7 +3230,7 @@ impl Conversation {
         if self.summary.is_empty() {
             messages.refill(&self.messages);
         } else {
-            messages.clear();
+            messages.vec_mut().clear();
             messages.push(HistoryMessage::from(Message::text(
                 Role::User,
                 format!("{COMPACT_CONTINUED}\n\n{}", self.summary),
@@ -3245,16 +3247,19 @@ impl Conversation {
                         |block| matches!(block, ContentBlock::Text { text, .. } if text == notice),
                     )
             }) {
-                messages.insert(0, Message::text(Role::User, notice).into());
+                messages
+                    .vec_mut()
+                    .insert(0, Message::text(Role::User, notice).into());
             }
         }
         messages
     }
 
-    fn recover_unfinished_server_turn(&mut self, messages: &mut Vec<HistoryMessage>) -> bool {
+    fn recover_unfinished_server_turn(&mut self, messages: &mut history::History) -> bool {
         let Some(start) = unfinished_server_turn_start(messages) else {
             return false;
         };
+        let messages = messages.vec_mut();
 
         let mut evidence =
             serde_json::to_string(&messages.split_off(start)).expect("provider messages serialize");
@@ -5123,14 +5128,16 @@ fn is_output_limit_continuation(message: &Message) -> bool {
         })
 }
 
-fn push_user_continuation(pending: &mut Vec<HistoryMessage>, text: &str) {
+fn push_user_continuation(pending: &mut history::History, text: &str) {
     match pending
-        .iter_mut()
-        .rev()
-        .find(|message| message.role() != Role::System)
+        .iter()
+        .rposition(|message| message.role() != Role::System)
     {
-        Some(message) if message.role() == Role::User => {
-            message.make_mut().content.push(ContentBlock::text(text))
+        Some(at) if pending[at].role() == Role::User => {
+            pending[at]
+                .make_mut()
+                .content
+                .push(ContentBlock::text(text));
         }
         _ => pending.push(Message::text(Role::User, text).into()),
     }
@@ -5149,13 +5156,13 @@ fn drop_cut_thinking(pending: &mut history::History) {
                 .content
                 .retain(|block| !is_thinking(block));
             if pending[cut].view().content.is_empty() {
-                pending.remove(cut);
+                pending.vec_mut().remove(cut);
                 if let Some(previous) = pending[..cut]
                     .iter()
                     .rposition(|message| message.role() != Role::System)
                     .filter(|previous| pending[*previous].role() == Role::User)
                 {
-                    let continuation = pending.remove(cut);
+                    let continuation = pending.vec_mut().remove(cut);
                     pending[previous]
                         .make_mut()
                         .content
@@ -5174,8 +5181,13 @@ const fn tool_change(block: &ContentBlock) -> bool {
     )
 }
 
-fn strip_tool_changes(messages: &mut Vec<HistoryMessage>) {
-    messages.retain_mut(|message| {
+fn strip_tool_changes(messages: &mut history::History) {
+    if !messages.iter().any(|message| {
+        message.role() == Role::System && message.view().content.iter().any(tool_change)
+    }) {
+        return;
+    }
+    messages.vec_mut().retain_mut(|message| {
         if message.role() == Role::System && message.view().content.iter().any(tool_change) {
             message
                 .make_mut()
@@ -6937,7 +6949,7 @@ impl State {
     async fn recover_server_turn(
         &self,
         conversation: &mut Conversation,
-        messages: &mut Vec<HistoryMessage>,
+        messages: &mut history::History,
     ) -> bool {
         if !conversation.recover_unfinished_server_turn(messages) {
             return false;
@@ -7939,6 +7951,12 @@ impl State {
             shutdown().await;
         }
         let unverified = crate::sim::mutated(crate::sim::Mutation::WireSeedUnverified);
+        if let Some(facts) = self.facts()
+            && crate::durability::v7::writes_sections()
+            && let Some(section) = self.wire_cache.harvest_wire_body(unverified)
+        {
+            facts.keep_wire_body(section);
+        }
         if let (Some(facts), Some(seed)) = (self.facts(), self.wire_cache.harvest_seed(unverified))
         {
             facts.seed_wire(seed);

@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -87,6 +87,10 @@ pub enum Mutation {
     WireSeedUnverified,
     FoldIndexedMidTurn,
     HistoryMirrorShared,
+    SnapshotFrameUnchecked,
+    SnapshotSlotsUnchecked,
+    SnapshotIndexUnchecked,
+    SnapshotColumnsUnchecked,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -268,4 +272,27 @@ impl Drop for KeepTask {
     fn drop(&mut self) {
         KEEP_TASKS.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+static SECTIONS_RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn release_sections(released: bool) {
+    SECTIONS_RELEASED.store(released, Ordering::Release);
+}
+
+pub(crate) fn sections_released() -> bool {
+    SECTIONS_RELEASED.load(Ordering::Acquire)
+}
+
+static SECTIONS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+pub(crate) fn record_sections(parts: [u64; 8]) {
+    for (held, part) in SECTIONS.iter().zip(parts) {
+        held.store(part, Ordering::Relaxed);
+    }
+}
+
+#[must_use]
+pub fn sections_written() -> [u64; 8] {
+    SECTIONS.each_ref().map(|held| held.load(Ordering::Relaxed))
 }

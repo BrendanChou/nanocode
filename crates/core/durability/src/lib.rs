@@ -17,8 +17,9 @@ pub use fact::{
     AgentMessageInput, Base, BlobRef, BlockRef, ContentRef, DIGEST_BYTES, Decision, Digest,
     Divergence, DurableFold, EffectResult, Fact, FactSink, FoldError, Folded, Input, InputKind,
     Intent, IntentTarget, MARKER_FORMATS, Marker, MarkerFormat, ModelOut, Outcome, OwnedFact,
-    PackRead, PackSource, Packed, Seen, Snapshot, Start, StoredFact, TurnStatus, VALUE_INLINE_BYTES,
-    Value, Values, referenced,
+    PackRead, PackSource, Packed, SectionSource, Seen, Snapshot, Split, Start, StoredFact,
+    TurnStatus,
+    VALUE_INLINE_BYTES, Value, Values, referenced,
 };
 pub use fact_log::{
     Append, FactLog, FactLogs, Opening, Replay, commit_fact, commit_fact_with, fold_facts,

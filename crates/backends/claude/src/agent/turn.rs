@@ -336,7 +336,7 @@ pub(super) fn summarize_locked<'a>(
                         .rposition(|message| message.role() == Role::Assistant)
                 })
                 .unwrap_or(messages.len());
-            messages.split_off(start)
+            messages.vec_mut().split_off(start)
         } else {
             Vec::new()
         };
@@ -452,7 +452,10 @@ pub(super) fn summarize_locked<'a>(
                                 if !stripped_thinking && unsigned_thinking(&failure.error) =>
                             {
                                 history::strip_thinking(&mut messages);
-                                history::strip_thinking(&mut retained);
+                                let mut held =
+                                    history::History::from(std::mem::take(&mut retained));
+                                history::strip_thinking(&mut held);
+                                retained = held.into_vec();
                                 history::strip_thinking(&mut context.messages);
                                 stripped_thinking = true;
                             }

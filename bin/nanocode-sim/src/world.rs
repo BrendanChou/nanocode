@@ -32,6 +32,7 @@ struct State {
     effects: BTreeMap<String, u64>,
     sent: BTreeMap<String, BTreeSet<u64>>,
     acked: BTreeMap<String, BTreeMap<u64, String>>,
+    started: BTreeMap<String, BTreeSet<u64>>,
     seen: BTreeMap<String, BTreeSet<(u64, u64)>>,
     cancel_target: Option<String>,
     held: BTreeSet<String>,
@@ -153,6 +154,20 @@ impl World {
 
     pub fn acked(&self, label: &str) -> BTreeMap<u64, String> {
         self.with(|state| state.acked.get(label).cloned().unwrap_or_default())
+    }
+
+    pub fn start_turn(&self, label: &str, turn: u64) {
+        self.with(|state| {
+            state
+                .started
+                .entry(label.to_owned())
+                .or_default()
+                .insert(turn);
+        });
+    }
+
+    pub fn started(&self, label: &str) -> BTreeSet<u64> {
+        self.with(|state| state.started.get(label).cloned().unwrap_or_default())
     }
 
     pub fn see(&self, label: &str, turn: u64) {

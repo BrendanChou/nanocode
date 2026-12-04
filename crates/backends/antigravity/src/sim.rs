@@ -68,6 +68,7 @@ pub enum Mutation {
     SessionPrefixUnique,
     SessionPathsBeforeInstructions,
     ClearingSkipped,
+    CompactionAdvancesOnResume,
     CodeModeReminded,
 }
 

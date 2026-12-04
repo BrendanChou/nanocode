@@ -672,9 +672,13 @@ fn runtime(
         // The runtime has to own the very store the sim opens and reads sessions with:
         // gates() would build a second store over the same facts, and every
         // open_loaded_owned after a restart would be refused as a different store.
+        // The sim reports a turn running once prompt() returns and keeps no
+        // durable copy of its prompt, so it has each started turn's prompt
+        // written before prompt() returns.
         Some(parts) => builder
             .durability(store)
-            .gate_turns(Arc::clone(&parts.facts)),
+            .gate_turns(Arc::clone(&parts.facts))
+            .acknowledge_started_turns(),
         None => builder.durability(store),
     };
     let builder = match crate::boardagents::plane() {
@@ -796,6 +800,16 @@ async fn check_acked(store: &SessionStore, root: u64, world: &World) {
             ));
         }
     }
+    for turn in world.started(&label) {
+        if !world.acked(&label).contains_key(&turn) {
+            let status = stored_status(store, &session, &format!("turn-{turn}")).await;
+            if status.is_none() {
+                world.wrong(format!(
+                    "acked_turn_lost: {label} turn {turn} was started but is not in the store after a restart"
+                ));
+            }
+        }
+    }
 }
 
 async fn submit(
@@ -808,6 +822,7 @@ async fn submit(
     world: &World,
 ) -> Result<String, String> {
     let request_id = format!("turn-{turn}");
+    world.start_turn(label, turn);
     let submitted = agent
         .prompt(PromptRequest::new(root_prompt(label, turn)).request_id(&request_id))
         .await;
@@ -1342,6 +1357,16 @@ fn drop_spawned() {
 const JOURNAL_LOST_PPM_MAX: u64 = 1_000_000;
 
 pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
+    if options.mutation == WireMutation::CloseByPrompt {
+        nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::CloseByPrompt);
+    }
+    if options.mutation == WireMutation::ResumedOrderLost {
+        nanocode_agent::backend::sim::mutate(nanocode_agent::backend::sim::Mutation::ResumedOrderLost);
+    }
+    if options.mutation == WireMutation::PromptUnacked {
+        nanocode_agent::gate_log::sim::mutate(nanocode_agent::gate_log::sim::Mutation::PromptUnacked);
+    }
+    nanocode_agent::gate_log::sim::set_crash_window(CRASH_HORIZON_MS / (ROOTS_MAX * TURNS_MAX));
     if options.mutation == WireMutation::ReopenForgetsAgents {
         nanocode_board::sim::mutate(nanocode_board::sim::Mutation::ReopenForgetsAgents);
     }
@@ -1358,6 +1383,33 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
     }
     if options.child_mutation == ChildMutation::ResumeMessaged {
         nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::RemoteResumeMessaged);
+    }
+    if options.child_mutation == ChildMutation::TreeUnreopened {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsTreeUnreopened);
+    }
+    if options.child_mutation == ChildMutation::RemoteCallsUnlogged {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsRemoteCallsUnlogged);
+    }
+    if options.child_mutation == ChildMutation::RemoteSendsUnlogged {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsRemoteSendsUnlogged);
+    }
+    if options.child_mutation == ChildMutation::QueuedSpawnUnlogged {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsQueuedSpawnUnlogged);
+    }
+    if options.child_mutation == ChildMutation::LastOutputDropped {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsLastOutputDropped);
+    }
+    if options.child_mutation == ChildMutation::DropUnlogged {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsDropUnlogged);
+    }
+    if options.child_mutation == ChildMutation::RemoteCallsUnread {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsRemoteCallsUnread);
+    }
+    if options.child_mutation == ChildMutation::DispatchUnlogged {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsDispatchUnlogged);
+    }
+    if options.child_mutation == ChildMutation::SettleUnlogged {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsSettleUnlogged);
     }
     let shape = Shape::of(seed, options);
     if std::env::var_os("NANOCODE_SIM_POLLS").is_some() {

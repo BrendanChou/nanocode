@@ -92,6 +92,11 @@ fn choose(level: i32, content: usize, dictionary: usize) -> Result<Parameters> {
     Ok(chosen)
 }
 
+fn capped(mut chosen: Parameters, window_log: u32) -> Parameters {
+    chosen.window_log = chosen.window_log.min(window_log).max(WINDOW_LOG_MIN);
+    chosen
+}
+
 pub fn compress(content: &[u8], level: i32) -> Result<Vec<u8>> {
     compress_with_dictionary(content, &[], level)
 }
@@ -133,10 +138,11 @@ const FRAME_HEADER_MAX: usize = 4 + 1 + 1 + 8;
 
 const STREAMED_SIZE_AT: usize = 4 + 1 + 1;
 
-const DRAIN_BYTES: usize = 1 << 20;
+const DRAIN_BYTES: usize = 1 << 18;
 
 pub struct StreamingEncoder {
     level: i32,
+    window_log: u32,
     dictionary: usize,
     data: Vec<u8>,
     held: usize,
@@ -153,12 +159,18 @@ struct Streamed {
 
 impl StreamingEncoder {
     pub fn new(dictionary: &[u8], level: i32) -> Result<Self> {
-        let chosen = choose(level, 1 << 30, dictionary.len())?;
-        let held = dictionary.len() + (1_usize << chosen.window_log) + 1 + DRAIN_BYTES;
+        Self::windowed(dictionary, level, u32::MAX)
+    }
+
+    pub fn windowed(dictionary: &[u8], level: i32, window_log: u32) -> Result<Self> {
+        let chosen = capped(choose(level, 1 << 30, dictionary.len())?, window_log);
+        let window = 1_usize << chosen.window_log;
+        let held = dictionary.len() + window + 1 + DRAIN_BYTES;
         let mut data = Vec::with_capacity(dictionary.len() + BLOCK_SIZE_MAX);
         data.extend_from_slice(dictionary);
         Ok(Self {
             level,
+            window_log,
             dictionary: dictionary.len(),
             data,
             held: held + 2 * BLOCK_SIZE_MAX,
@@ -207,13 +219,19 @@ impl StreamingEncoder {
 
     fn start(&mut self) -> Result<()> {
         let content = self.data.len() - self.dictionary;
-        let chosen = choose(self.level, 1 << 30, self.dictionary)?;
+        let chosen = capped(
+            choose(self.level, 1 << 30, self.dictionary)?,
+            self.window_log,
+        );
         let window = 1_usize << chosen.window_log;
         if content <= window || content + self.dictionary <= 1 << 20 {
             return Ok(());
         }
         assert_eq!(
-            choose(self.level, content, self.dictionary)?,
+            capped(
+                choose(self.level, content, self.dictionary)?,
+                self.window_log
+            ),
             chosen,
             "a frame past its window keeps the parameters of any longer frame"
         );

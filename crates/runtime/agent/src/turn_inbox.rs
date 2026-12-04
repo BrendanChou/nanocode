@@ -1670,10 +1670,16 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
         }
         let id = id.to_owned();
         let started = admission
-            .commit(Box::pin(async move { Ok(log.start(&id).await?) }))
+            .commit(Box::pin(async move { Ok(log.start_unacked(&id).await?) }))
             .await?;
         Ok(match started {
-            Some(started) => Admitted::Started(started),
+            Some(started) => {
+                self.shared
+                    .log
+                    .acknowledge_start(&started.record.request_id)
+                    .await?;
+                Admitted::Started(started)
+            }
             None => Admitted::Missing,
         })
     }

@@ -342,7 +342,12 @@ async fn checked(gates: Arc<MemoryGates>, shared: Arc<Shared>, plan: Plan) -> Re
         .map_err(|error| format!("fold the gate log: {error}"))?;
     let before = nanocode_gates::sim::released_walks();
     paged(&log, plan.turns, "released").await?;
-    if nanocode_gates::sim::released_walks() == before {
+    let snapshotted =
+        nanocode_gatelog::GateStore::snapshot(&*gates, &nanocode_gatelog::Session::new(SESSION))
+            .await
+            .map_err(|error| error.to_string())?
+            .is_some_and(|body| nanocode_gatelog::sections::sectioned(&body));
+    if !snapshotted && nanocode_gates::sim::released_walks() == before {
         return Err(
             "gates_pages_unreleased: a folded settled gate log paged without releasing its prefix"
                 .to_owned(),

@@ -91,6 +91,9 @@ pub(crate) struct Walk {
     reach: u64,
     state: FactState,
     started: Option<String>,
+    /// Whether the started turn ran (a model output, or a harness input of its own) since
+    /// its prompt.
+    ran: bool,
     ungated: BTreeMap<(u64, u64), Intent<Box<RawValue>>>,
     summarized: Option<Summarized>,
     cursor: Cursor,
@@ -105,6 +108,7 @@ impl Walk {
             reach: base,
             state: FactState::default(),
             started: None,
+            ran: false,
             ungated: BTreeMap::new(),
             summarized: None,
             cursor: Cursor::default(),
@@ -201,6 +205,25 @@ fn gated_at(live: &LiveContext, index: usize, ahead: &mut Cursor) -> bool {
         }
     }
     false
+}
+
+/// Whether an input names the turn the next close ends: a prompt starts its turn, and so
+/// does a harness input of another turn while the started turn has not run yet: a turn
+/// with no prompt of its own (a subagent completion notice) ran while a later turn's
+/// prompt waited in the queue.
+fn starts(
+    input: &nanocode_durability_core::Input<Box<RawValue>>,
+    started: Option<&str>,
+    ran: bool,
+) -> bool {
+    match input.kind {
+        InputKind::Prompt => true,
+        InputKind::Harness => {
+            !ran && started.is_some_and(|started| started != input.turn)
+                && !crate::sim::mutated(crate::sim::Mutation::CloseByPrompt)
+        }
+        _ => false,
+    }
 }
 
 fn closed(turn: String, outcome: Outcome, last: u64) -> OwnedFact<Box<RawValue>> {
@@ -633,12 +656,16 @@ impl GateSession {
                 if !keyed {
                     walk.state.unkeyed += 1;
                 }
-                if input.kind == InputKind::Prompt {
+                if starts(&input, walk.started.as_deref(), walk.ran) {
                     walk.started = Some(input.turn.clone());
+                    walk.ran = input.kind != InputKind::Prompt;
+                } else if walk.started.as_deref() == Some(input.turn.as_str()) {
+                    walk.ran |= input.kind == InputKind::Harness;
                 }
                 walk.push(out, Fact::Input(input));
             }
             Entry::Output { call, blocks } => {
+                walk.ran = true;
                 let call = *call;
                 let response = extract.response(blocks).map_err(GatesError::Facts)?;
                 walk.push(

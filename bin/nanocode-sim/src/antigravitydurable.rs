@@ -1,6 +1,7 @@
 mod cancel;
 mod clearing;
 mod close;
+mod compact_resume;
 mod defaults;
 mod delegation;
 mod environment;
@@ -118,11 +119,12 @@ pub enum AntigravityMutation {
     SessionPrefixUnique,
     SessionPathsBeforeInstructions,
     ClearingSkipped,
+    CompactionAdvancesOnResume,
     CodeModeReminded,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 52] = [
+    const ALL: [Self; 53] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -174,6 +176,7 @@ impl AntigravityMutation {
         Self::SessionPrefixUnique,
         Self::SessionPathsBeforeInstructions,
         Self::ClearingSkipped,
+        Self::CompactionAdvancesOnResume,
         Self::CodeModeReminded,
     ];
 
@@ -236,6 +239,7 @@ impl AntigravityMutation {
             Self::SessionPrefixUnique => "antigravity_session_prefix_unique",
             Self::SessionPathsBeforeInstructions => "antigravity_session_paths_before_instructions",
             Self::ClearingSkipped => "antigravity_clearing_skipped",
+            Self::CompactionAdvancesOnResume => "antigravity_compaction_advances_on_resume",
             Self::CodeModeReminded => "antigravity_code_mode_reminded",
         }
     }
@@ -279,6 +283,7 @@ impl AntigravityMutation {
             Self::SessionPrefixUnique => Production::SessionPrefixUnique,
             Self::SessionPathsBeforeInstructions => Production::SessionPathsBeforeInstructions,
             Self::ClearingSkipped => Production::ClearingSkipped,
+            Self::CompactionAdvancesOnResume => Production::CompactionAdvancesOnResume,
             Self::CodeModeReminded => Production::CodeModeReminded,
             Self::Gemini4OffersNone
             | Self::Gemini4DefaultsHigh
@@ -358,6 +363,7 @@ impl AntigravityMutation {
             | Self::SessionPrefixUnique
             | Self::SessionPathsBeforeInstructions
             | Self::ClearingSkipped
+            | Self::CompactionAdvancesOnResume
             | Self::CodeModeReminded => Types::None,
         }
     }
@@ -1456,6 +1462,12 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     wrong.extend(errors);
     let (calls, errors) = clearing::simulate(seed);
     stats.cases += 2;
+    stats.epochs += 2;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
+    let (calls, errors) = compact_resume::simulate(seed);
+    stats.cases += 1;
     stats.epochs += 2;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());

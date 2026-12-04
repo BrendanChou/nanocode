@@ -27,10 +27,12 @@ pub enum Mutation {
     SoleLiveTip,
     TemplateMarkIgnored,
     SnapshotBeforeRelease,
+    SnapshotColdUnchecked,
+    SnapshotPlainUnchecked,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 25] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -54,6 +56,8 @@ impl Mutation {
         Self::SoleLiveTip,
         Self::TemplateMarkIgnored,
         Self::SnapshotBeforeRelease,
+        Self::SnapshotColdUnchecked,
+        Self::SnapshotPlainUnchecked,
     ];
 
     #[must_use]
@@ -83,6 +87,8 @@ impl Mutation {
             Self::SoleLiveTip => "sole_live_tip",
             Self::TemplateMarkIgnored => "template_mark_ignored",
             Self::SnapshotBeforeRelease => "snapshot_before_release",
+            Self::SnapshotColdUnchecked => "snapshot_cold_unchecked",
+            Self::SnapshotPlainUnchecked => "snapshot_plain_unchecked",
         }
     }
 
@@ -102,6 +108,16 @@ pub fn mutate(mutation: Mutation) {
 
 pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
+}
+
+static SECTIONS_VERIFIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn verify_sections(verified: bool) {
+    SECTIONS_VERIFIED.store(verified, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn sections_verified() -> bool {
+    SECTIONS_VERIFIED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static SNAPSHOT_TURNS_RELEASED: std::sync::atomic::AtomicBool =
@@ -157,4 +173,10 @@ pub(crate) fn snapshot_written() -> Option<u8> {
 
 pub(crate) fn snapshot_unread(version: u8) -> bool {
     SNAPSHOT_UNREAD.load(std::sync::atomic::Ordering::Acquire) == version
+}
+
+/// Whether this process's sessions write a fold snapshot version their readers skip, so a reopen
+/// replays its gates instead of folding from the snapshot.
+pub fn written_snapshot_unread() -> bool {
+    snapshot_written().is_some_and(snapshot_unread)
 }

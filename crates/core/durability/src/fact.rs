@@ -645,12 +645,61 @@ pub trait PackSource: Send + Sync {
         })?;
         Ok(Box::new(OwnedRead { bytes, at: 0 }))
     }
+
+    fn split(&self) -> Result<Option<Split>, FoldError> {
+        Ok(None)
+    }
+}
+
+pub trait SectionSource: Send + Sync {
+    fn section_len(&self) -> u64;
+
+    fn write_section(
+        &self,
+        write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,
+    ) -> Result<(), FoldError>;
+}
+
+impl SectionSource for Vec<u8> {
+    fn section_len(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn write_section(
+        &self,
+        write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,
+    ) -> Result<(), FoldError> {
+        write(self)
+    }
+}
+
+impl SectionSource for std::sync::Arc<[u8]> {
+    fn section_len(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn write_section(
+        &self,
+        write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,
+    ) -> Result<(), FoldError> {
+        write(self)
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Split {
+    pub head: Vec<u8>,
+    pub sections: Vec<(u8, std::sync::Arc<dyn SectionSource>)>,
 }
 
 pub trait PackRead {
     fn remaining(&self) -> u64;
 
     fn read_exact(&mut self, out: &mut [u8]) -> Result<(), FoldError>;
+
+    fn section(&self, _kind: u8) -> Option<std::sync::Arc<[u8]>> {
+        None
+    }
 
     fn read_vec(&mut self, len: u64) -> Result<Vec<u8>, FoldError> {
         if len > self.remaining() {

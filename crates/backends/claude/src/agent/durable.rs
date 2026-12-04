@@ -29,11 +29,13 @@ impl ClaudeBuilder {
             settled,
             answer,
             wire_seed,
+            wire_body,
             ..
         } = restored;
         let mut this = self;
         this.folded_route = model.clone().map(|model| (model, effort));
         this.folded_wire_seed = wire_seed;
+        this.folded_wire_body = wire_body;
         let summary = match summary {
             Some(summary) => {
                 messages.remove(0);
@@ -147,7 +149,8 @@ fn stale_indexes(messages: &mut [crate::durability::RestoredMessage]) {
             crate::durability::RestoredMessage::Cold {
                 block, slot, index, ..
             } => index.clone().or_else(|| block.index(*slot).map(Arc::from)),
-            crate::durability::RestoredMessage::Typed(_) => None,
+            crate::durability::RestoredMessage::Typed(_)
+            | crate::durability::RestoredMessage::Recorded(_) => None,
         })
         .collect::<Vec<_>>();
     indexes.rotate_left(1);
@@ -164,7 +167,8 @@ fn stale_indexes(messages: &mut [crate::durability::RestoredMessage]) {
                     *index = Some(stale);
                 }
             }
-            crate::durability::RestoredMessage::Typed(_) => {}
+            crate::durability::RestoredMessage::Typed(_)
+            | crate::durability::RestoredMessage::Recorded(_) => {}
         }
     }
 }
@@ -184,6 +188,11 @@ fn restored_history(
         .map(|(message, (words, record))| match message {
             crate::durability::RestoredMessage::Typed(message) => {
                 Ok(HistoryMessage::folded(message, record).with_words(words))
+            }
+            crate::durability::RestoredMessage::Recorded(json) => {
+                HistoryMessage::restored(EncodedPayload::from_json(record.unwrap_or(json)))
+                    .map(|message| message.with_words(words))
+                    .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))
             }
             crate::durability::RestoredMessage::Packed { json, index } => words
                 .and_then(|words| HistoryMessage::unpacked(record.unwrap_or(json), words, &index))
@@ -2254,7 +2263,7 @@ pub(super) async fn unpage(
     conversation: &mut Conversation,
     policy: &dyn ClaudeExecutionPolicy,
 ) -> Result<()> {
-    for messages in [&mut conversation.messages, &mut conversation.compacted] {
+    for messages in [conversation.messages.vec_mut(), &mut conversation.compacted] {
         let paged = messages
             .iter()
             .enumerate()
@@ -2343,7 +2352,7 @@ struct Detached {
 impl Detached {
     fn take(conversation: &mut Conversation) -> Self {
         Self {
-            messages: std::mem::take(&mut conversation.messages),
+            messages: std::mem::take(&mut conversation.messages).into_vec(),
             code_calls: std::mem::take(&mut conversation.code_calls),
             code_calls_omitted: conversation.code_calls_omitted_rounds,
             code_call_pages: conversation.code_call_pages.take(),

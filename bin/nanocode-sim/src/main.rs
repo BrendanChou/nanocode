@@ -652,6 +652,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut alloc = alloc::AllocMutation::None;
     #[cfg(unix)]
     let mut egress = egress::EgressMutation::None;
+    nanocode_gatelog::sim::verify_sections(true);
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
         match flag.as_str() {
@@ -662,6 +663,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
             "--snapshot-unread" => {
                 nanocode_gatelog::sim::read_snapshots_without(rest.next()?.parse().ok()?);
             }
+            "--sections" => nanocode::claude::sim::release_sections(true),
             "--seed-lines" => seed_lines = true,
             "--jobs" => jobs = rest.next()?.parse().ok().filter(|&jobs| jobs > 0)?,
             "--trace-dir" => live::trace_to(rest.next()?),

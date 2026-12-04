@@ -6,8 +6,9 @@ use nanocode::{
     turnlog::{LogHost, OneLog, Policy, ThreadState},
 };
 use nanocode_durability_core::{
-    Decision, DurableFold, Fact, FactLog, FactLogs, FoldError, Folded, Input, InputKind, ModelOut,
-    OwnedFact, Seen, StateStore, VALUE_INLINE_BYTES, Value, commit_fact, fold_facts,
+    Decision, DurableFold, Fact, FactLog, FactLogs, FoldError, Folded, Input, InputKind, Marker,
+    ModelOut, Outcome, OwnedFact, Seen, StateStore, TurnStatus, VALUE_INLINE_BYTES, Value,
+    commit_fact, fold_facts,
 };
 use nanocode_turnlog::{CachedAt, FOLD_SNAPSHOT_KEY, Record, SNAPSHOT_RATIO, cache_key};
 use serde::{Deserialize, Serialize};
@@ -511,16 +512,12 @@ pub(crate) async fn agrees(
     Ok(checked)
 }
 
-
-
 // --- Gate log session sim (product types only, no sim-only traits) ---
 
-use nanocode_gatelog::{
-    AtRisk, Block, Codec, MemoryGates, ThinkingRetention,
-};
+use nanocode_gatelog::{AtRisk, Block, Codec, MemoryGates, ThinkingRetention};
 use nanocode_gates::{
-    Extract, Extracted, GateConfig, GateFacts, Intended,
-    Policy as GatePolicy, SharedGates, Tools, Window,
+    Extract, Extracted, GateConfig, GateFacts, Intended, Policy as GatePolicy, SharedGates, Tools,
+    Window,
 };
 use nanocode_tool_host::effects::EffectClass;
 
@@ -589,19 +586,31 @@ fn gate_config(store: Arc<MemoryGates>) -> GateConfig {
 fn gate_message(rng: &mut Rng) -> Box<RawValue> {
     let bytes = if rng.chance(GATE_BLOB_PPM) {
         VALUE_INLINE_BYTES
-            + usize::try_from(rng.below(VALUE_INLINE_BYTES as u64 * 2))
-                .expect("a length fits")
+            + usize::try_from(rng.below(VALUE_INLINE_BYTES as u64 * 2)).expect("a length fits")
     } else {
-        usize::try_from(rng.range(MESSAGE_BYTES.start, MESSAGE_BYTES.end))
-            .expect("a length fits")
+        usize::try_from(rng.range(MESSAGE_BYTES.start, MESSAGE_BYTES.end)).expect("a length fits")
     };
     raw(&format!("{} {}", rng.below(1_000_000), "m".repeat(bytes)))
 }
 
-/// In-memory oracle tracking expected fold state per session.
+/// In-memory oracle tracking expected fold state per session: what a refold reads now, and what
+/// survives a reopen. The gate log writes a turn's facts when the turn closes (no at-risk bound
+/// here), so a reopen keeps each session as its last closed turn left it.
 #[derive(Clone, Default)]
 struct Oracle {
     folds: Vec<(String, String)>,
+    closed: Vec<(String, String)>,
+}
+
+impl Oracle {
+    fn set(held: &mut Vec<(String, String)>, state: &str, json: String) {
+        held.retain(|(s, _)| s != state);
+        held.push((state.to_owned(), json));
+    }
+
+    fn reopened(&mut self) {
+        self.folds.clone_from(&self.closed);
+    }
 }
 
 fn oracle_json(fold: &Folded<Transcript>) -> Result<String, String> {
@@ -650,7 +659,7 @@ async fn gate_step(
                 facts,
                 fold,
                 Fact::ModelOut(ModelOut {
-                    turn: turn_id,
+                    turn: turn_id.clone(),
                     response,
                     content: None,
                     duration_ns: None,
@@ -662,9 +671,24 @@ async fn gate_step(
             )
             .await
             .map_err(|e| format!("gate sessions step {step}: model: {e}"))?;
+            let (fold, _) = commit_fact(
+                facts,
+                fold,
+                Fact::Marker(Marker::Status {
+                    turn: turn_id,
+                    status: TurnStatus::Finished {
+                        last: 0,
+                        outcome: Outcome::Completed,
+                        result: raw("{}"),
+                        cost_usd: None,
+                    },
+                }),
+            )
+            .await
+            .map_err(|e| format!("gate sessions step {step}: finish: {e}"))?;
             let j = oracle_json(&fold)?;
-            oracle.folds.retain(|(s, _)| *s != state_name);
-            oracle.folds.push((state_name, j));
+            Oracle::set(&mut oracle.closed, &state_name, j.clone());
+            Oracle::set(&mut oracle.folds, &state_name, j);
             checks += 1;
         }
         1 => {
@@ -688,8 +712,7 @@ async fn gate_step(
                 .await
                 .map_err(|e| format!("gate sessions step {step}: fold: {e}"))?;
             let blob_bytes = VALUE_INLINE_BYTES
-                + usize::try_from(rng.below(VALUE_INLINE_BYTES as u64 * 3))
-                    .expect("a length fits");
+                + usize::try_from(rng.below(VALUE_INLINE_BYTES as u64 * 3)).expect("a length fits");
             let blob_response = raw(&format!(
                 "{} {}",
                 rng.below(1_000_000),
@@ -712,8 +735,7 @@ async fn gate_step(
             .await
             .map_err(|e| format!("gate sessions step {step}: blob: {e}"))?;
             let j = oracle_json(&nf)?;
-            oracle.folds.retain(|(s, _)| *s != state_name);
-            oracle.folds.push((state_name, j));
+            Oracle::set(&mut oracle.folds, &state_name, j);
             blobs += 1;
         }
     }
@@ -749,10 +771,11 @@ pub(crate) fn run(rng: &mut Rng, world: &World, stats: &mut ThreadScopeStats) {
 
         for step in 0..ops {
             if rng_inner.chance(GATE_REOPEN_PPM) {
-                // Reopen: drop facts and scoped readers, re-create on the SAME store.
-                // Oracle is preserved; fact data persists in MemoryGates.
+                // Reopen: drop facts and scoped readers, re-create on the SAME store. Only
+                // closed turns reached MemoryGates, so the oracle goes back to them.
                 drop(scoped);
                 drop(gate_facts);
+                oracle.reopened();
                 let config = gate_config(Arc::clone(&store));
                 gate_facts = Arc::new(GateFacts::new(config));
                 scoped = make_scoped(&gate_facts);
@@ -787,4 +810,3 @@ pub(crate) fn run(rng: &mut Rng, world: &World, stats: &mut ThreadScopeStats) {
     stats.session_checks += check_count;
     stats.session_blobs_checked += blob_count;
 }
-

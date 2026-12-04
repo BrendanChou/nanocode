@@ -43,10 +43,19 @@ pub enum Mutation {
     FactsSpawnIdsRandom,
     FactsSpawnsUnread,
     FactsListingResumes,
+    FactsTreeUnreopened,
+    FactsRemoteCallsUnread,
+    FactsRemoteCallsUnlogged,
+    FactsRemoteSendsUnlogged,
+    FactsQueuedSpawnUnlogged,
+    FactsSettleUnlogged,
+    FactsDispatchUnlogged,
+    FactsDropUnlogged,
+    FactsLastOutputDropped,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 49] = [
         Self::None,
         Self::WaitRepeatsIds,
         Self::WaitRepeatsUnread,
@@ -87,6 +96,15 @@ impl Mutation {
         Self::FactsSpawnIdsRandom,
         Self::FactsSpawnsUnread,
         Self::FactsListingResumes,
+        Self::FactsTreeUnreopened,
+        Self::FactsRemoteCallsUnread,
+        Self::FactsRemoteCallsUnlogged,
+        Self::FactsRemoteSendsUnlogged,
+        Self::FactsQueuedSpawnUnlogged,
+        Self::FactsSettleUnlogged,
+        Self::FactsDispatchUnlogged,
+        Self::FactsDropUnlogged,
+        Self::FactsLastOutputDropped,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -131,6 +149,15 @@ impl Mutation {
             Self::FactsSpawnIdsRandom => "subagents_facts_spawn_ids_random",
             Self::FactsSpawnsUnread => "subagents_facts_spawns_unread",
             Self::FactsListingResumes => "subagents_facts_listing_resumes",
+            Self::FactsTreeUnreopened => "subagents_facts_tree_unreopened",
+            Self::FactsRemoteCallsUnread => "subagents_facts_remote_calls_unread",
+            Self::FactsRemoteCallsUnlogged => "subagents_facts_remote_calls_unlogged",
+            Self::FactsRemoteSendsUnlogged => "subagents_facts_remote_sends_unlogged",
+            Self::FactsQueuedSpawnUnlogged => "subagents_facts_queued_spawn_unlogged",
+            Self::FactsSettleUnlogged => "subagents_facts_settle_unlogged",
+            Self::FactsDispatchUnlogged => "subagents_facts_dispatch_unlogged",
+            Self::FactsDropUnlogged => "subagents_facts_drop_unlogged",
+            Self::FactsLastOutputDropped => "subagents_facts_last_output_dropped",
         }
     }
 }

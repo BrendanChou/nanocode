@@ -1283,6 +1283,7 @@ impl Client {
         let mut delay = self.retry.initial;
         let mut retries = 0u32;
         let mut attempt = 1u32;
+        let mut stalled = false;
         let mut disabled = self.service_disabled_backoff().iter();
         loop {
             on_event(StreamEvent::AttemptStarted { attempt });
@@ -1311,10 +1312,12 @@ impl Client {
                     attempt = next_attempt;
                 }
                 Err(Attempt::Fatal(error)) => return Err(error),
+                Err(Attempt::Retry(error, "stream_timeout")) if stalled => return Err(error),
                 Err(Attempt::Retry(error, error_class)) => {
                     if retries >= self.retry.max_retries {
                         return Err(error);
                     }
+                    stalled |= error_class == "stream_timeout";
                     let remaining = u64::from(self.retry.max_retries - retries);
                     let next_attempt = attempt.saturating_add(1);
                     on_event(StreamEvent::Retrying {
@@ -1360,6 +1363,17 @@ impl Client {
         loop {
             let (events, done) = match body.next().await {
                 Some(Ok(bytes)) => (decoder.push(&bytes), false),
+                Some(Err(error))
+                    if delivered
+                        && reply.finish_reason.is_none()
+                        && error.is_timeout()
+                        && !error.is_interrupted() =>
+                {
+                    return Err(Attempt::Retry(
+                        ClientError::Transport(error.detail().to_owned()),
+                        "stream_timeout",
+                    ));
+                }
                 Some(Err(error)) => {
                     return Err(Attempt::transport(&error, !delivered));
                 }

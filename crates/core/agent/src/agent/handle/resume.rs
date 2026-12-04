@@ -50,11 +50,11 @@ pub(super) fn resume_turn<'a>(
 pub(super) fn resume_interrupted<'a>(
     this: &'a Agent,
     request_id: Option<&'a str>,
-) -> HandleFuture<'a, Result<bool>> {
+) -> HandleFuture<'a, Result<(bool, Option<ResumptionClaim<'a>>)>> {
     Box::pin(async move {
         loop {
             let Some(resumption) = this.interrupted.turns.load_full() else {
-                return Ok(false);
+                return Ok((false, None));
             };
             if resumption.claimed.swap(true, Ordering::AcqRel) {
                 resumption.done.wait().await;
@@ -72,7 +72,15 @@ pub(super) fn resume_interrupted<'a>(
                 .resume_turns(&claim.resumption.turns, request_id, &mut claim.resumed)
                 .await;
             claim.remaining = Some(remaining);
-            return result.map(|()| interrupted);
+            // The requested turn is itself interrupted: its restored conversation still ends in
+            // the round it was cut in. Keep the resumption claimed until the caller has handed
+            // that turn to the backend, so no other turn runs on that round first.
+            let held = (interrupted
+                && !super::super::backend::sim::mutated(
+                    super::super::backend::sim::Mutation::ResumedOrderLost,
+                ))
+            .then_some(claim);
+            return result.map(|()| (interrupted, held));
         }
     })
 }
@@ -193,20 +201,20 @@ pub(super) fn claim_request<'a>(this: &'a Agent, id: &'a str) -> HandleFuture<'a
 pub(super) fn admit<'a>(
     this: &'a Agent,
     id: Option<&'a str>,
-) -> HandleFuture<'a, Result<(Option<RequestClaim>, BackendTurnKey, bool)>> {
+) -> HandleFuture<'a, Result<Admission<'a>>> {
     Box::pin(async move {
         if id.is_some_and(|id| id.trim().is_empty()) {
             return Err(NanocodeError::InvalidRequest(
                 "request ID must not be empty".to_owned(),
             ));
         }
-        let interrupted = this.resume_interrupted(id).await?;
+        let (interrupted, resuming) = this.resume_interrupted(id).await?;
         let Some(id) = id else {
-            return Ok((None, this.next_key(), false));
+            return Ok((None, this.next_key(), false, resuming));
         };
         let claim = this.claim_request(id).await;
         let key = claim.admitted.key;
-        Ok((Some(claim), key, interrupted))
+        Ok((Some(claim), key, interrupted, resuming))
     })
 }
 

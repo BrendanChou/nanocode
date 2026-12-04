@@ -29,7 +29,7 @@ machine! {
         Pending => [Pending, Gated, Replied],
         Gated => [Executing],
         Executing => [Pending],
-        Reconciling => [Pending],
+        Reconciling => [Pending, Replied],
         Replied => [Closed],
         Closed => [],
     }
@@ -788,6 +788,36 @@ impl Writer {
         })
     }
 
+    pub fn cancel_sending(&mut self) -> Result<(), WriterError> {
+        let Some(Sending {
+            gate,
+            mut entries,
+            ..
+        }) = self.sending.take()
+        else {
+            return Err(WriterError::NotSending);
+        };
+        if gate.header.kind == Kind::Compaction {
+            return Ok(());
+        }
+        if gate.header.kind == Kind::Reply
+            && matches!(entries.last(), Some(Entry::Close(_)))
+        {
+            entries.pop();
+        }
+        let compressed = gate.compressed();
+        let mut rows = Vec::with_capacity(gate.chunks.len());
+        for row in &gate.chunks {
+            rows.push(ChunkRow {
+                hash: row.hash,
+                body: chunk_body(row, compressed)?,
+            });
+        }
+        self.pending.entries.splice(0..0, entries);
+        self.pending.rows.splice(0..0, rows);
+        Ok(())
+    }
+
     pub fn dispatch(&mut self) -> Result<Vec<(Call, Key)>, WriterError> {
         self.idle()?;
         let Turn::Gated { seq, batch } = &self.turn else {
@@ -944,5 +974,61 @@ fn opened(live: &LiveContext, open: &[(u64, u64, u64)]) -> Turn {
         }
         (Some(gate), None) if gate.kind == Kind::Compaction && retains_turn(live) => Turn::Pending,
         _ => Turn::Open,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_sending_restores_pending_and_allows_retry() {
+        let session = Session::new("dst-cancel-sending");
+        let mut writer = Writer::new(
+            session,
+            LiveContext::default(),
+            Codec::Plain,
+            AtRisk::default(),
+        );
+        writer
+            .claimed(Head {
+                epoch: 1,
+                last: 0,
+                root: 0,
+                deferred_base: 0,
+            })
+            .unwrap();
+        let prompt = b"hello world";
+        writer
+            .input(InputClass::Prompt, [1u8; ID_BYTES], prompt)
+            .unwrap();
+        writer.reply(Outcome::Completed).unwrap();
+        assert!(writer.sending().is_some());
+        assert!(matches!(
+            writer.reply(Outcome::Completed),
+            Err(WriterError::Sending)
+        ));
+
+        writer.cancel_sending().unwrap();
+        assert!(writer.sending().is_none());
+        assert!(!writer.pending().is_empty());
+        assert!(!matches!(writer.pending().last(), Some(Entry::Close(_))));
+
+        let encoded = writer.reply(Outcome::Completed).unwrap();
+        assert_eq!(encoded.header.seq, 1);
+        let head = Head {
+            epoch: 1,
+            last: 1,
+            root: 0,
+            deferred_base: 0,
+        };
+        writer.committed(head).unwrap();
+        assert_eq!(writer.live().head().last, 1);
+    }
+
+    #[test]
+    fn reconciling_allows_direct_reply_on_cancel_or_failure() {
+        assert!(TurnGate::Reconciling.next(TurnGate::Replied).is_ok());
+        assert!(TurnGate::Reconciling.next(TurnGate::Pending).is_ok());
     }
 }

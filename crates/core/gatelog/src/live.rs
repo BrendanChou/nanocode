@@ -243,6 +243,10 @@ impl From<WireError> for LiveError {
 
 const KEPT_CHUNK: usize = 64 * 1024;
 
+mod sections;
+
+pub use sections::LiveSections;
+
 #[derive(Clone, Debug, Default)]
 pub struct LiveContext {
     head: Head,

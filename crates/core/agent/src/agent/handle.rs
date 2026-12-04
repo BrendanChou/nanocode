@@ -149,6 +149,15 @@ impl Resumption {
     }
 }
 
+/// What admitting a request holds: its claim, its backend key, whether it resumes an
+/// interrupted turn, and the resumption it holds until it reaches the backend.
+type Admission<'a> = (
+    Option<RequestClaim>,
+    BackendTurnKey,
+    bool,
+    Option<ResumptionClaim<'a>>,
+);
+
 struct ResumptionClaim<'a> {
     interrupted: &'a Interrupted,
     resumption: Arc<Resumption>,
@@ -845,7 +854,10 @@ impl Agent {
         self.backend.is_stopped()
     }
 
-    async fn resume_interrupted(&self, request_id: Option<&str>) -> Result<bool> {
+    async fn resume_interrupted<'a>(
+        &'a self,
+        request_id: Option<&'a str>,
+    ) -> Result<(bool, Option<ResumptionClaim<'a>>)> {
         resume::resume_interrupted(self, request_id).await
     }
 
@@ -866,10 +878,7 @@ impl Agent {
         BackendTurnKey(self.next_turn.fetch_add(1, Ordering::Relaxed))
     }
 
-    async fn admit(
-        &self,
-        id: Option<&str>,
-    ) -> Result<(Option<RequestClaim>, BackendTurnKey, bool)> {
+    async fn admit<'a>(&'a self, id: Option<&'a str>) -> Result<Admission<'a>> {
         resume::admit(self, id).await
     }
 
@@ -991,7 +1000,8 @@ impl Agent {
             .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
         validate_carried_steers(&carried_steers)?;
         let request_id = self.durable_request_id(request_id);
-        let (request, key, _) = self.admit(request_id.as_deref()).await?;
+        let admitted_id = request_id.clone();
+        let (request, key, _, resuming) = self.admit(admitted_id.as_deref()).await?;
         let durable = match (&self.turns, &request_id) {
             (Some(turns), Some(id)) => match begun(turns, id, &prompt, false).await? {
                 Begun::Run(turns, id) => Some((turns, id)),
@@ -1039,6 +1049,7 @@ impl Agent {
                 events,
             })
             .await;
+        drop(resuming);
         let BackendTurn { request_id, result } = match submitted {
             Ok(turn) => turn,
             Err(error) => return Err(refused(durable.as_ref(), error).await),
@@ -1130,7 +1141,8 @@ impl Agent {
             ));
         }
         let request_id = self.durable_request_id(request_id);
-        let (request, key, interrupted) = self.admit(request_id.as_deref()).await?;
+        let admitted_id = request_id.clone();
+        let (request, key, interrupted, resuming) = self.admit(admitted_id.as_deref()).await?;
         let durable = match (&self.turns, &request_id) {
             (Some(_), Some(_))
                 if !interrupted
@@ -1166,6 +1178,7 @@ impl Agent {
         } else {
             self.backend.route(prompt).await
         };
+        drop(resuming);
         match routed {
             Ok(BackendPromptRoute::Started(BackendTurn { request_id, result })) => {
                 if let Some(((turns, id), true)) = &durable {

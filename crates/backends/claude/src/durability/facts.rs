@@ -31,6 +31,7 @@ struct Owner {
     inline_outputs: bool,
     synced_stamp: Option<crate::WireStamp>,
     wire_seed: Option<Arc<[u8]>>,
+    wire_body: Option<nanocode_backend_claude_client::WireBodySection>,
 }
 
 fn store_error(error: nanocode_durability::StoreError) -> NanocodeError {
@@ -82,6 +83,51 @@ pub(crate) fn decided(
 struct Deferred {
     folded: Folded<ClaudeFold>,
     packing: super::fold::Packing,
+    sections: Option<Sections>,
+}
+
+struct Sections {
+    fold_cold: Arc<super::fold::FoldCold>,
+    wire_body: Option<Arc<WireBody>>,
+}
+
+struct WireBody(nanocode_backend_claude_client::WireBodySection);
+
+impl nanocode_durability::facts::SectionSource for WireBody {
+    fn section_len(&self) -> u64 {
+        self.0.len()
+    }
+
+    fn write_section(
+        &self,
+        write: &mut dyn FnMut(&[u8]) -> std::result::Result<(), FoldError>,
+    ) -> std::result::Result<(), FoldError> {
+        self.0.write_into(write)
+    }
+}
+
+impl Sections {
+    fn of(
+        fold: &ClaudeFold,
+        packing: &super::fold::Packing,
+        wire_body: Option<nanocode_backend_claude_client::WireBodySection>,
+    ) -> Result<Self> {
+        let fold_cold = fold
+            .fold_cold(packing)
+            .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
+        let [table, records, index, frames] = fold_cold.parts();
+        let wire = wire_body.as_ref().map_or(
+            [0; 4],
+            nanocode_backend_claude_client::WireBodySection::parts,
+        );
+        crate::sim::record_sections([
+            table, records, index, frames, wire[0], wire[1], wire[2], wire[3],
+        ]);
+        Ok(Self {
+            fold_cold: Arc::new(fold_cold),
+            wire_body: wire_body.map(|wire| Arc::new(WireBody(wire))),
+        })
+    }
 }
 
 impl PackSource for Deferred {
@@ -94,6 +140,21 @@ impl PackSource for Deferred {
         write: &mut dyn FnMut(&[u8]) -> std::result::Result<(), FoldError>,
     ) -> std::result::Result<(), FoldError> {
         self.folded.state().pack_with(&self.packing, write)
+    }
+
+    fn split(&self) -> std::result::Result<Option<nanocode_durability::facts::Split>, FoldError> {
+        let held = self.sections.as_ref();
+        let mut split = self
+            .folded
+            .state()
+            .pack_split(held.map(|held| Arc::clone(&held.fold_cold)))?;
+        if let Some(wire) = held.and_then(|held| held.wire_body.as_ref()) {
+            split.sections.push((
+                crate::durability::v7::WIRE_BODY_KIND,
+                Arc::clone(wire) as Arc<dyn nanocode_durability::facts::SectionSource>,
+            ));
+        }
+        Ok(Some(split))
     }
 }
 
@@ -225,7 +286,19 @@ impl Owner {
             .state()
             .measure()
             .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
-        let deferred = Arc::new(Deferred { folded, packing });
+        let sections = match crate::durability::v7::writes_sections() {
+            true => Some(Sections::of(
+                folded.state(),
+                &packing,
+                self.wire_body.take(),
+            )?),
+            false => None,
+        };
+        let deferred = Arc::new(Deferred {
+            folded,
+            packing,
+            sections,
+        });
         let snapshot = deferred
             .folded
             .packed_by(Arc::clone(&deferred) as Arc<dyn PackSource>);
@@ -288,6 +361,7 @@ impl ClaudeFacts {
             inline_outputs: false,
             synced_stamp: None,
             wire_seed: None,
+            wire_body: None,
         })?;
         Ok(Self {
             jobs,
@@ -464,6 +538,12 @@ impl ClaudeFacts {
             })
         })
         .await
+    }
+
+    pub(crate) fn keep_wire_body(&self, section: nanocode_backend_claude_client::WireBodySection) {
+        let job: Job =
+            Box::new(move |owner| Box::pin(async move { owner.wire_body = Some(section) }));
+        drop(self.jobs.send(job));
     }
 
     pub(crate) fn seed_wire(&self, seed: Vec<u8>) {

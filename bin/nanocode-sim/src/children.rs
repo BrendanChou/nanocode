@@ -61,6 +61,15 @@ pub enum ChildMutation {
     CancelUnretried,
     ConversationClaimed,
     ResumeMessaged,
+    TreeUnreopened,
+    RemoteCallsUnlogged,
+    RemoteSendsUnlogged,
+    QueuedSpawnUnlogged,
+    SettleUnlogged,
+    DispatchUnlogged,
+    DropUnlogged,
+    LastOutputDropped,
+    RemoteCallsUnread,
 }
 
 impl ChildMutation {
@@ -79,6 +88,15 @@ impl ChildMutation {
             "child-cancel-unretried" => Some(Self::CancelUnretried),
             "child-conversation-claimed" => Some(Self::ConversationClaimed),
             "child-resume-messaged" => Some(Self::ResumeMessaged),
+            "child-tree-unreopened" => Some(Self::TreeUnreopened),
+            "child-remote-calls-unlogged" => Some(Self::RemoteCallsUnlogged),
+            "child-remote-sends-unlogged" => Some(Self::RemoteSendsUnlogged),
+            "child-queued-spawn-unlogged" => Some(Self::QueuedSpawnUnlogged),
+            "child-settle-unlogged" => Some(Self::SettleUnlogged),
+            "child-dispatch-unlogged" => Some(Self::DispatchUnlogged),
+            "child-drop-unlogged" => Some(Self::DropUnlogged),
+            "child-last-output-dropped" => Some(Self::LastOutputDropped),
+            "child-remote-calls-unread" => Some(Self::RemoteCallsUnread),
             _ => None,
         }
     }
@@ -99,10 +117,19 @@ impl ChildMutation {
             Self::CancelUnretried => "child-cancel-unretried",
             Self::ConversationClaimed => "child-conversation-claimed",
             Self::ResumeMessaged => "child-resume-messaged",
+            Self::TreeUnreopened => "child-tree-unreopened",
+            Self::RemoteCallsUnlogged => "child-remote-calls-unlogged",
+            Self::RemoteSendsUnlogged => "child-remote-sends-unlogged",
+            Self::QueuedSpawnUnlogged => "child-queued-spawn-unlogged",
+            Self::SettleUnlogged => "child-settle-unlogged",
+            Self::DispatchUnlogged => "child-dispatch-unlogged",
+            Self::DropUnlogged => "child-drop-unlogged",
+            Self::LastOutputDropped => "child-last-output-dropped",
+            Self::RemoteCallsUnread => "child-remote-calls-unread",
         }
     }
 
-    pub const NAMES: &'static str = "child-acks-early|child-adopts-turn|child-cancel-unretried|child-conversation-claimed|child-delivery-fresh|child-forgets-notice|child-respawns-fresh|child-resume-messaged|child-settles-lazily|coordinator-forgets-spawns|cross-family-stays-native|region-keeps-stale|region-skips-clear";
+    pub const NAMES: &'static str = "child-acks-early|child-adopts-turn|child-cancel-unretried|child-conversation-claimed|child-delivery-fresh|child-dispatch-unlogged|child-drop-unlogged|child-forgets-notice|child-last-output-dropped|child-queued-spawn-unlogged|child-remote-calls-unlogged|child-remote-calls-unread|child-remote-sends-unlogged|child-respawns-fresh|child-resume-messaged|child-settle-unlogged|child-settles-lazily|child-tree-unreopened|coordinator-forgets-spawns|cross-family-stays-native|region-keeps-stale|region-skips-clear";
 }
 
 #[derive(Clone, Debug)]

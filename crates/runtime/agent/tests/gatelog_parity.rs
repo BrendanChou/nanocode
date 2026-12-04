@@ -388,9 +388,10 @@ fn sync_reopen_state_survives() {
     });
 }
 
-// 5. Trim check: release before ack, reopen.
+// 5. Starting a turn writes nothing of its own: its prompt waits for the
+// turn's first gate, unless the host acknowledges the turn.
 #[test]
-fn sync_trim_unacked_survives() {
+fn started_turn_waits_for_its_first_gate() {
     let rt = nanocode_executor::Builder::new_multi_thread()
         .worker_threads(2)
         .build()
@@ -408,13 +409,34 @@ fn sync_trim_unacked_survives() {
 
         let reopened = open_sync_durable(&store).await;
         let t1 = reopened.turn("t1").await.expect("t1");
+        assert!(t1.is_none(), "start() alone must not write the prompt");
+    });
+}
 
-        if t1.is_some() {
-            println!("sync_trim_unacked_survives: PASS - unacked turn survived");
-            assert_eq!(t1.unwrap().state, TurnState::Running);
-        } else {
-            println!("sync_trim_unacked_survives: unacked turn lost (matches production)");
+// 6. An acknowledging log writes a started turn's prompt in start(), so
+// the turn survives a reopen before its first gate.
+#[test]
+fn acknowledged_started_turn_survives_reopen() {
+    let rt = nanocode_executor::Builder::new_multi_thread()
+        .worker_threads(2)
+        .build()
+        .expect("a tokio runtime");
+
+    rt.block_on(async {
+        let store = make_store();
+
+        {
+            let log = open_sync_durable(&store).await.acknowledging(true);
+            log.submit(&submission("t1")).await.expect("submit t1");
+            log.start("t1").await.expect("start t1");
+            drop(log);
         }
+
+        let reopened = open_sync_durable(&store).await;
+        let t1 = reopened.turn("t1").await.expect("t1");
+        assert!(t1.is_some(), "an acknowledging log's started turn must survive reopen");
+        assert_eq!(t1.unwrap().state, TurnState::Running,
+            "an acknowledged started turn must still be Running after reopen");
     });
 }
 

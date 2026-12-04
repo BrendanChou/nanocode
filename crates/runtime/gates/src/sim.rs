@@ -54,11 +54,12 @@ pub enum Mutation {
     WaypointSkipped,
     PendingTemplateUnread,
     TurnStartPast,
+    CloseByPrompt,
     TurnIndexStale,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 48] = [
+    pub const ALL: [Self; 49] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -106,6 +107,7 @@ impl Mutation {
         Self::WaypointSkipped,
         Self::PendingTemplateUnread,
         Self::TurnStartPast,
+        Self::CloseByPrompt,
         Self::TurnIndexStale,
     ];
 
@@ -158,6 +160,7 @@ impl Mutation {
             Self::WaypointSkipped => "gates_waypoint_skipped",
             Self::PendingTemplateUnread => "gates_pending_template_unread",
             Self::TurnStartPast => "gates_turn_start_past",
+            Self::CloseByPrompt => "gates_close_by_prompt",
             Self::TurnIndexStale => "gates_turn_index_stale",
         }
     }
@@ -199,6 +202,16 @@ pub(crate) fn turn_index_used() {
 
 static WAYPOINT_CAP: AtomicU64 = AtomicU64::new(WAYPOINTS);
 static RELEASED_WALKS: AtomicU64 = AtomicU64::new(0);
+static SECTIONS_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+pub fn sections_refused() -> u64 {
+    SECTIONS_REFUSED.load(Ordering::Acquire)
+}
+
+pub(crate) fn refused_sections() {
+    SECTIONS_REFUSED.fetch_add(1, Ordering::AcqRel);
+}
+
 
 pub fn cap_waypoints(count: u64) {
     assert!(count > 0, "a session keeps at least one waypoint");

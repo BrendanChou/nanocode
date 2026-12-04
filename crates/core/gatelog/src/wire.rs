@@ -970,12 +970,20 @@ enum SnapshotSink {
 
 impl SnapshotWriter {
     fn new(codec: Codec) -> Result<Self, WireError> {
+        Self::opened(codec, vec![single_stream_version(), 0])
+    }
+
+    fn opened(codec: Codec, plain: Vec<u8>) -> Result<Self, WireError> {
         let sink = match codec {
-            Codec::Plain => SnapshotSink::Plain(vec![crate::formats::snapshot_writable(), 0]),
+            Codec::Plain => SnapshotSink::Plain(plain),
             Codec::Zstd { level, dictionary } => {
                 let tight = Level::new(LEVEL_MAX).unwrap_or(level);
-                let encoder = nanocode_zstd::StreamingEncoder::new(dictionary.bytes(), tight.get())
-                    .map_err(|error| WireError::Codec(error.to_string()))?;
+                let encoder = nanocode_zstd::StreamingEncoder::windowed(
+                    dictionary.bytes(),
+                    tight.get(),
+                    SNAPSHOT_WINDOW_LOG,
+                )
+                .map_err(|error| WireError::Codec(error.to_string()))?;
                 SnapshotSink::Zstd {
                     encoder,
                     dictionary,
@@ -1001,6 +1009,12 @@ impl SnapshotWriter {
     pub const fn written(&self) -> u64 {
         self.written
     }
+}
+
+const SNAPSHOT_WINDOW_LOG: u32 = 20;
+
+fn single_stream_version() -> u8 {
+    crate::formats::snapshot_writable().min(crate::formats::SECTIONED_SNAPSHOT - 1)
 }
 
 pub fn seal_snapshot(session_key: u64, codec: Codec, json: &[u8]) -> Result<Vec<u8>, WireError> {
@@ -1038,7 +1052,7 @@ pub fn seal_snapshot_with<E: From<WireError>>(
                 body
             } else {
                 let mut body = Vec::with_capacity(frame.len() + 16);
-                body.push(crate::formats::snapshot_writable());
+                body.push(single_stream_version());
                 body.push(COMPRESSED);
                 put_var(&mut body, dictionary.id());
                 body.extend_from_slice(&frame);
@@ -1053,6 +1067,40 @@ pub fn seal_snapshot_with<E: From<WireError>>(
         "a sealed snapshot holds its check"
     );
     Ok(body)
+}
+
+pub fn seal_stream_with<E: From<WireError>>(
+    codec: Codec,
+    mut produce: impl FnMut(&mut SnapshotWriter) -> Result<(), E>,
+) -> Result<(Option<u64>, Vec<u8>), E> {
+    let mut writer = SnapshotWriter::opened(codec, Vec::new())?;
+    produce(&mut writer)?;
+    let written = writer.written;
+    match writer.sink {
+        SnapshotSink::Plain(body) => Ok((None, body)),
+        SnapshotSink::Zstd {
+            encoder,
+            dictionary,
+        } => {
+            let frame = encoder
+                .finish()
+                .map_err(|error| WireError::Codec(error.to_string()))?;
+            if (frame.len() as u64) < written {
+                return Ok((Some(dictionary.id()), frame));
+            }
+            drop(frame);
+            let mut plain = SnapshotWriter::opened(Codec::Plain, Vec::new())?;
+            produce(&mut plain)?;
+            assert_eq!(
+                plain.written, written,
+                "a snapshot stream writes the same bytes each time"
+            );
+            let SnapshotSink::Plain(body) = plain.sink else {
+                unreachable!("a plain writer keeps its body")
+            };
+            Ok((None, body))
+        }
+    }
 }
 
 pub fn open_snapshot(session_key: u64, body: &[u8], verify: bool) -> Result<Vec<u8>, WireError> {
@@ -1070,7 +1118,7 @@ pub fn open_snapshot(session_key: u64, body: &[u8], verify: bool) -> Result<Vec<
     }
     let mut reader = Reader::new(sealed);
     let version = reader.u8()?;
-    if !crate::formats::snapshot_reads(version) {
+    if !crate::formats::snapshot_reads(version) || version >= crate::formats::SECTIONED_SNAPSHOT {
         return Err(WireError::Version(version));
     }
     let flags = reader.u8()?;
@@ -1125,7 +1173,8 @@ impl<'a> SnapshotReader<'a> {
         }
         let mut reader = Reader::new(sealed);
         let version = reader.u8()?;
-        if !crate::formats::snapshot_reads(version) {
+        if !crate::formats::snapshot_reads(version) || version >= crate::formats::SECTIONED_SNAPSHOT
+        {
             return Err(WireError::Version(version));
         }
         let flags = reader.u8()?;
@@ -1135,6 +1184,10 @@ impl<'a> SnapshotReader<'a> {
             _ => return Err(WireError::Flags(flags)),
         };
         let payload = reader.take(reader.rest() as u64)?;
+        Self::frame(payload, dictionary)
+    }
+
+    pub fn frame(payload: &'a [u8], dictionary: Option<u64>) -> Result<Self, WireError> {
         let Some(id) = dictionary else {
             return Ok(Self {
                 source: SnapshotSource::Plain(payload),

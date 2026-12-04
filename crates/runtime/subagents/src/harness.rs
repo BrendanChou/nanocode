@@ -159,7 +159,7 @@ impl Delivery<'_> {
         }
     }
 
-    fn carried(request_id: &str, session_id: &str) -> Vec<MessageId> {
+    pub(crate) fn carried(request_id: &str, session_id: &str) -> Vec<MessageId> {
         let Some(ids) = request_id
             .strip_prefix("subagent-messages:")
             .and_then(|rest| rest.strip_prefix(session_id))
@@ -175,6 +175,20 @@ impl Delivery<'_> {
 
 fn steer_id(session_id: &str, id: MessageId) -> String {
     format!("subagent-steer:{session_id}:{id}")
+}
+
+/// The messages a turn or steer request delivers to a child, by the request id the harness
+/// gave it.
+pub(crate) fn delivers(request_id: &str, session_id: &str) -> Vec<MessageId> {
+    let steered = request_id
+        .strip_prefix("subagent-steer:")
+        .and_then(|rest| rest.strip_prefix(session_id))
+        .and_then(|rest| rest.strip_prefix(':'))
+        .and_then(|id| id.parse().ok());
+    match steered {
+        Some(id) => vec![MessageId::new(id)],
+        None => Delivery::carried(request_id, session_id),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -910,8 +924,13 @@ impl Harness {
         if !command.restored
             && let Some(registry) = self.registry.upgrade()
         {
+            let to = self
+                .agent
+                .as_ref()
+                .map(|agent| agent.session_id().to_owned())
+                .unwrap_or_default();
             registry
-                .message_rejected(&self.root_session_id, command.message.id)
+                .message_rejected(&self.root_session_id, command.message.id, &to)
                 .await;
         }
         let _ = command.response.send(Err(std::io::Error::other(reason)));
@@ -919,6 +938,11 @@ impl Harness {
 
     async fn publish_message_failure(&self, id: MessageId, error: String) {
         if let Some(registry) = self.registry.upgrade() {
+            if let Some(agent) = &self.agent {
+                registry
+                    .facts_dropped(&self.root_session_id, id, agent.session_id())
+                    .await;
+            }
             registry
                 .message_failed(&self.root_session_id, id, error)
                 .await;

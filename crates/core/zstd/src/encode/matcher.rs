@@ -141,6 +141,7 @@ pub(crate) struct Matcher {
     long: Vec<u32>,
     short: Vec<u32>,
     distance_max: usize,
+    base: u32,
 }
 
 impl Matcher {
@@ -163,20 +164,25 @@ impl Matcher {
             long: vec![0; 1 << hash_log],
             short,
             distance_max,
+            base: 0,
         }
     }
 
     pub(crate) fn prime(&mut self, data: &[u8], end: usize) {
+        let base = self.base;
         let last = end.min(data.len().saturating_sub(HASH_READ_SIZE));
         for position in 0..last {
             let word = read64(data, position);
             match self.strategy {
                 Strategy::Fast => {
-                    self.long[hash(word, self.match_bytes, self.hash_log)] = position as u32;
+                    self.long[hash(word, self.match_bytes, self.hash_log)] =
+                        (position as u32).wrapping_add(base);
                 }
                 Strategy::DoubleFast => {
-                    self.long[hash(word, LONG_MATCH, self.hash_log)] = position as u32;
-                    self.short[hash(word, self.match_bytes, self.chain_log)] = position as u32;
+                    self.long[hash(word, LONG_MATCH, self.hash_log)] =
+                        (position as u32).wrapping_add(base);
+                    self.short[hash(word, self.match_bytes, self.chain_log)] =
+                        (position as u32).wrapping_add(base);
                 }
             }
         }
@@ -184,9 +190,7 @@ impl Matcher {
 
     pub(crate) fn rebase(&mut self, shift: usize) {
         let shift = u32::try_from(shift).expect("a rebase moves positions the hash tables hold");
-        for slot in self.long.iter_mut().chain(self.short.iter_mut()) {
-            *slot = slot.saturating_sub(shift);
-        }
+        self.base = self.base.wrapping_add(shift);
     }
 
     pub(crate) fn block(&mut self, data: &[u8], start: usize, end: usize, emitter: &mut Emitter) {
@@ -205,6 +209,7 @@ impl Matcher {
     }
 
     fn fast(&mut self, data: &[u8], start: usize, end: usize, emitter: &mut Emitter) {
+        let base = self.base;
         let limit = end - HASH_READ_SIZE;
         let (hash_log, bytes) = (self.hash_log, self.match_bytes);
         let long = &mut self.long[..];
@@ -214,8 +219,8 @@ impl Matcher {
         while position < limit {
             let searched = position;
             let slot = hash(read64(data, position), bytes, hash_log);
-            let candidate = long[slot & long_mask] as usize;
-            long[slot & long_mask] = position as u32;
+            let candidate = long[slot & long_mask].wrapping_sub(base) as usize;
+            long[slot & long_mask] = (position as u32).wrapping_add(base);
             let first = emitter.repeats[0];
             if repeat_at(self.distance_max, data, position + 1, first) {
                 let at = position + 1;
@@ -242,16 +247,18 @@ impl Matcher {
             anchor = position;
             if position <= limit {
                 let inserted = searched + 2;
-                long[hash(read64(data, inserted), bytes, hash_log) & long_mask] = inserted as u32;
+                long[hash(read64(data, inserted), bytes, hash_log) & long_mask] =
+                    (inserted as u32).wrapping_add(base);
                 let behind = position - 2;
-                long[hash(read64(data, behind), bytes, hash_log) & long_mask] = behind as u32;
+                long[hash(read64(data, behind), bytes, hash_log) & long_mask] =
+                    (behind as u32).wrapping_add(base);
                 while position <= limit
                     && repeat_at(self.distance_max, data, position, emitter.repeats[1])
                 {
                     let offset = emitter.repeats[1] as usize;
                     let length = 4 + common(data, position - offset + 4, position + 4, end);
                     long[hash(read64(data, position), bytes, hash_log) & long_mask] =
-                        position as u32;
+                        (position as u32).wrapping_add(base);
                     emitter.emit(data, anchor, position, offset, length);
                     position += length;
                     anchor = position;
@@ -262,6 +269,7 @@ impl Matcher {
     }
 
     fn double_fast(&mut self, data: &[u8], start: usize, end: usize, emitter: &mut Emitter) {
+        let base = self.base;
         let limit = end - HASH_READ_SIZE;
         let (mut position, mut anchor) = (start, start);
         let (long_log, short_log, bytes) = (self.hash_log, self.chain_log, self.match_bytes);
@@ -276,10 +284,10 @@ impl Matcher {
             let word = read64(data, position);
             let long_slot = hash(word, LONG_MATCH, long_log);
             let short_slot = hash(word, bytes, short_log);
-            let long_candidate = long[long_slot & long_mask] as usize;
-            let short_candidate = short[short_slot & short_mask] as usize;
-            long[long_slot & long_mask] = position as u32;
-            short[short_slot & short_mask] = position as u32;
+            let long_candidate = long[long_slot & long_mask].wrapping_sub(base) as usize;
+            let short_candidate = short[short_slot & short_mask].wrapping_sub(base) as usize;
+            long[long_slot & long_mask] = (position as u32).wrapping_add(base);
+            short[short_slot & short_mask] = (position as u32).wrapping_add(base);
             let first = emitter.repeats[0];
             let (at, earlier, length) = if repeat_at(distance_max, data, position + 1, first) {
                 let at = position + 1;
@@ -299,8 +307,8 @@ impl Matcher {
                 let next = position + 1;
                 let next_word = read64(data, next);
                 let next_slot = hash(next_word, LONG_MATCH, long_log);
-                let next_candidate = long[next_slot & long_mask] as usize;
-                long[next_slot & long_mask] = next as u32;
+                let next_candidate = long[next_slot & long_mask].wrapping_sub(base) as usize;
+                long[next_slot & long_mask] = (next as u32).wrapping_add(base);
                 if reaches(distance_max, next_candidate, next)
                     && read64(data, next_candidate) == next_word
                 {
@@ -332,22 +340,26 @@ impl Matcher {
             if position <= limit {
                 let inserted = searched + 2;
                 let inserted_word = read64(data, inserted);
-                long[(hash(inserted_word, LONG_MATCH, long_log)) & long_mask] = inserted as u32;
-                short[(hash(inserted_word, bytes, short_log)) & short_mask] = inserted as u32;
+                long[(hash(inserted_word, LONG_MATCH, long_log)) & long_mask] =
+                    (inserted as u32).wrapping_add(base);
+                short[(hash(inserted_word, bytes, short_log)) & short_mask] =
+                    (inserted as u32).wrapping_add(base);
                 let behind = position - 2;
                 long[(hash(read64(data, behind), LONG_MATCH, long_log)) & long_mask] =
-                    behind as u32;
+                    (behind as u32).wrapping_add(base);
                 let previous = position - 1;
                 short[(hash(read64(data, previous), bytes, short_log)) & short_mask] =
-                    previous as u32;
+                    (previous as u32).wrapping_add(base);
                 while position <= limit
                     && repeat_at(distance_max, data, position, emitter.repeats[1])
                 {
                     let offset = emitter.repeats[1] as usize;
                     let length = 4 + common(data, position - offset + 4, position + 4, end);
                     let word = read64(data, position);
-                    long[(hash(word, LONG_MATCH, long_log)) & long_mask] = position as u32;
-                    short[(hash(word, bytes, short_log)) & short_mask] = position as u32;
+                    long[(hash(word, LONG_MATCH, long_log)) & long_mask] =
+                        (position as u32).wrapping_add(base);
+                    short[(hash(word, bytes, short_log)) & short_mask] =
+                        (position as u32).wrapping_add(base);
                     emitter.emit(data, anchor, position, offset, length);
                     position += length;
                     anchor = position;

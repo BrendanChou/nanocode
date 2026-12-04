@@ -1834,7 +1834,7 @@ pub(super) fn run_rounds<'a>(
     })
 }
 
-fn round_effort(state: &State, pending: &mut Vec<HistoryMessage>, template: &MessagesRequest) {
+fn round_effort(state: &State, pending: &mut history::History, template: &MessagesRequest) {
     let Some(configured) = state.effort() else {
         return;
     };

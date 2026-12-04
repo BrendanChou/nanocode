@@ -595,6 +595,9 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
                     seed,
                     !crate::sim::mutated(crate::sim::Mutation::WireSeedUnverified),
                 );
+                if let Some(body) = builder.folded_wire_body.clone() {
+                    cache.plant_wire_body(body);
+                }
             }
             match (&builder.policy, &memory_budget) {
                 (Some(policy), Some(budget)) if policy.pages_messages() => cache.plan_bodies(Some(
