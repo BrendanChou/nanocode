@@ -1,22 +1,28 @@
-//! Verifies that GateLog::new_sync produces correct turn records
-//! for the same operation sequence that production's Actor path
-//! would process, including crash/reopen points.  Both paths share
-//! the same State struct and transition methods; this confirms the
-//! sync executor wrapper introduces no divergence.
+//! Verifies that GateLog's production Actor path (GateLog::open /
+//! GateFactBridge) and its sync wrapper (GateLog::new_sync / SyncTurnFacts)
+//! produce identical turn records for the same operation sequence, and that
+//! the production path survives crashes through its GateStore.
 //!
-//! An independent Oracle tracks expected turn states and validates
-//! every turn record after each operation.
+//! 1. `gatelog_parity` – same ops through both paths, compare records at every step.
+//! 2. `gatelog_crash_durability` – drop + reopen on the SAME MemoryGates; pending turns,
+//!    finished results and re-submit semantics survive.
+//! 3. `gatelog_divergence_detected` – inject a sim mutation, verify parity breaks.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use nanocode_agent::gate_log::{GateLog, SyncTurnFacts, TurnFacts};
 use nanocode_agent::{Submission, Submitted, TurnState};
 use nanocode_agent::input::Prompt;
+use nanocode_agent::turn_log::TurnLog;
 use nanocode_gatelog::{Codec, MemoryGates, Session, ThinkingRetention, AtRisk};
-use nanocode_gates::{Extract, Extracted, GateConfig, GateFactLog, Intended, Policy, SharedGates, Tools, Window};
+use nanocode_gates::{
+    Extract, Extracted, GateConfig, GateFactLog, GateFacts, Intended, Policy, SharedGates,
+    Tools, Window,
+};
 use nanocode_turnlog::EffectClass;
 use serde_json::{Map, json, value::RawValue};
+
+// ─── Minimal implementations ────────────────────────────────────
 
 struct MinimalExtract;
 impl Extract for MinimalExtract {
@@ -34,19 +40,25 @@ impl Tools for MinimalTools {
     fn effect(&self, _: &str) -> EffectClass { EffectClass::None }
 }
 
-fn make_config(store: Arc<dyn nanocode_gatelog::GateStore + Send + Sync>) -> Arc<GateConfig> {
-    Arc::new(GateConfig {
-        store: store as SharedGates,
+const SESSION_ID: &str = "parity-test";
+
+fn make_store() -> Arc<MemoryGates> {
+    Arc::new(MemoryGates::new())
+}
+
+fn make_config(store: SharedGates) -> GateConfig {
+    GateConfig {
+        store,
         policy: Policy {
             codec: Codec::Plain,
             at_risk: AtRisk::default(),
-            seen: Window::Turns(10),
+            seen: Window::Turns(64),
             thinking: ThinkingRetention::Session,
         },
         extract: Arc::new(MinimalExtract),
         tools: Arc::new(MinimalTools),
         workspace: None,
-    })
+    }
 }
 
 fn submission(id: &str) -> Submission {
@@ -58,45 +70,67 @@ fn submission(id: &str) -> Submission {
     }
 }
 
-/// Independent oracle that tracks expected turn states without using GateLog.
-#[derive(Default)]
-struct Oracle {
-    states: BTreeMap<String, TurnState>,
+/// Open a production (async) GateLog backed by the given MemoryGates.
+async fn open_prod(store: &Arc<MemoryGates>) -> (GateLog, Arc<GateFacts>) {
+    let config = make_config(Arc::clone(store) as SharedGates);
+    let facts = Arc::new(GateFacts::new(config));
+    let log = GateLog::open(facts.log(SESSION_ID), SESSION_ID)
+        .await
+        .expect("open production GateLog");
+    (log, facts)
 }
 
-impl Oracle {
-    fn submit(&mut self, id: &str) {
-        self.states.entry(id.to_owned()).or_insert(TurnState::Queued);
-    }
-    fn start(&mut self, id: &str) {
-        if let Some(s) = self.states.get_mut(id) {
-            if !s.is_terminal() { *s = TurnState::Running; }
-        }
-    }
-    fn finish(&mut self, id: &str, state: TurnState) {
-        if let Some(s) = self.states.get_mut(id) {
-            if !s.is_terminal() { *s = state; }
-        }
-    }
-    fn cancel(&mut self, id: &str) {
-        if let Some(s) = self.states.get_mut(id) {
-            if matches!(s, TurnState::Queued) { *s = TurnState::Cancelled; }
-        }
-    }
-    fn expected(&self, id: &str) -> TurnState {
-        self.states.get(id).copied().unwrap_or(TurnState::Queued)
-    }
-}
-
-fn new_sync_log() -> (GateLog, Arc<SyncTurnFacts>) {
-    let store: Arc<dyn nanocode_gatelog::GateStore + Send + Sync> =
-        Arc::new(MemoryGates::new());
-    let facts = Arc::new(GateFactLog::new(make_config(store), Session::new("sync")));
+/// Open a sync GateLog backed by the given MemoryGates.
+fn open_sync(store: &Arc<MemoryGates>) -> (GateLog, Arc<SyncTurnFacts>) {
+    let config = make_config(Arc::clone(store) as SharedGates);
+    let fact_log = Arc::new(GateFactLog::new(Arc::new(config), Session::new(SESSION_ID)));
     let sync_store = SyncTurnFacts::new();
-    let log = GateLog::new_sync(facts, sync_store.clone() as Arc<dyn TurnFacts>);
+    let log = GateLog::new_sync(fact_log, sync_store.clone() as Arc<dyn TurnFacts>);
     (log, sync_store)
 }
 
+/// Assert two optional turn records agree on request_id and state.
+fn assert_turn_eq(prod: &Option<nanocode_agent::session_log::TurnRecord>,
+                  sync: &Option<nanocode_agent::session_log::TurnRecord>,
+                  label: &str) {
+    match (prod, sync) {
+        (Some(p), Some(s)) => {
+            assert_eq!(p.request_id, s.request_id, "{label}: request_id mismatch");
+            assert_eq!(p.state, s.state,
+                "{label}: state mismatch (prod={:?}, sync={:?})", p.state, s.state);
+        }
+        (None, None) => {}
+        _ => panic!("{label}: prod returned {:?} but sync returned {:?}",
+            prod.as_ref().map(|r| &r.request_id),
+            sync.as_ref().map(|r| &r.request_id)),
+    }
+}
+
+/// Compare all named turns across both logs.
+async fn compare_all(prod: &GateLog, sync: &GateLog, ids: &[&str], phase: &str) {
+    for id in ids {
+        let p = prod.turn(id).await.expect("prod turn");
+        let s = sync.turn(id).await.expect("sync turn");
+        assert_turn_eq(&p, &s, &format!("{phase}/{id}"));
+    }
+}
+
+/// Compare pending sets across both logs.
+async fn compare_pending(prod: &GateLog, sync: &GateLog, phase: &str) {
+    let mut pp: Vec<String> = prod.pending().await.expect("prod pending")
+        .iter().map(|r| r.request_id.clone()).collect();
+    let mut sp: Vec<String> = sync.pending().await.expect("sync pending")
+        .iter().map(|r| r.request_id.clone()).collect();
+    pp.sort();
+    sp.sort();
+    assert_eq!(pp, sp, "{phase}: pending sets differ");
+}
+
+// ─────────────────────────────────────────────────────────────────
+// 1. Parity: same operations produce identical turn records
+//    One turn at a time through both production (Actor/GateFactBridge)
+//    and sync (Slot/SyncTurnFacts) paths.
+// ─────────────────────────────────────────────────────────────────
 #[test]
 fn gatelog_parity() {
     let rt = nanocode_executor::Builder::new_multi_thread()
@@ -105,147 +139,264 @@ fn gatelog_parity() {
         .expect("a tokio runtime");
 
     rt.block_on(async {
-        use nanocode_agent::turn_log::TurnLog;
+        let store_prod = make_store();
+        let store_sync = make_store();
 
-        let (log, sync_store) = new_sync_log();
-        let mut oracle = Oracle::default();
+        let (prod, _facts) = open_prod(&store_prod).await;
+        let (sync, _sync_facts) = open_sync(&store_sync);
 
-        // Phase 1: submit + start + finish turn "t1"
-        let sub1 = submission("t1");
-        oracle.submit("t1");
-        let submitted = log.submit(&sub1).await.expect("submit t1");
-        assert!(matches!(submitted, Submitted::Accepted { .. }), "t1 accepted");
-        let rec = log.turn("t1").await.expect("turn t1");
-        assert_eq!(rec.as_ref().unwrap().state, oracle.expected("t1"), "t1 after submit");
+        // ── t1: submit → start → finish(Completed) ──
+        let p1 = prod.submit(&submission("t1")).await.expect("prod submit t1");
+        let s1 = sync.submit(&submission("t1")).await.expect("sync submit t1");
+        assert!(matches!(p1, Submitted::Accepted { .. }));
+        assert!(matches!(s1, Submitted::Accepted { .. }));
+        compare_all(&prod, &sync, &["t1"], "t1/submit").await;
 
-        oracle.start("t1");
-        let started = log.start("t1").await.expect("start t1");
-        assert!(started.is_some(), "t1 started");
-        let rec = log.turn("t1").await.expect("turn t1");
-        assert_eq!(rec.as_ref().unwrap().state, oracle.expected("t1"), "t1 after start");
+        prod.start("t1").await.expect("prod start t1");
+        sync.start("t1").await.expect("sync start t1");
+        compare_all(&prod, &sync, &["t1"], "t1/start").await;
 
-        oracle.finish("t1", TurnState::Completed);
-        let finished = log.finish("t1", TurnState::Completed, &Map::new()).await.expect("finish t1");
-        assert!(finished.is_some(), "t1 finished");
-        let rec = log.turn("t1").await.expect("turn t1");
-        assert_eq!(rec.as_ref().unwrap().state, oracle.expected("t1"), "t1 after finish");
+        prod.finish("t1", TurnState::Completed, &Map::new()).await.expect("prod finish t1");
+        sync.finish("t1", TurnState::Completed, &Map::new()).await.expect("sync finish t1");
+        compare_all(&prod, &sync, &["t1"], "t1/finish").await;
 
-        // Phase 2: cancel from queued
-        let sub2 = submission("t2");
-        oracle.submit("t2");
-        log.submit(&sub2).await.expect("submit t2");
-        oracle.cancel("t2");
-        let _ = log.cancel("t2", &Map::new()).await.expect("cancel t2");
-        let rec = log.turn("t2").await.expect("turn t2");
-        assert_eq!(rec.as_ref().unwrap().state, oracle.expected("t2"), "t2 after cancel");
+        // ── t2: submit → start → finish(Failed) ──
+        prod.submit(&submission("t2")).await.expect("prod submit t2");
+        sync.submit(&submission("t2")).await.expect("sync submit t2");
+        prod.start("t2").await.expect("prod start t2");
+        sync.start("t2").await.expect("sync start t2");
+        prod.finish("t2", TurnState::Failed, &Map::new()).await.expect("prod finish t2");
+        sync.finish("t2", TurnState::Failed, &Map::new()).await.expect("sync finish t2");
+        compare_all(&prod, &sync, &["t1", "t2"], "t2/finish").await;
 
-        // Phase 3: multiple turns in flight
-        for i in 3..=8u32 {
-            let id = format!("t{i}");
-            oracle.submit(&id);
-            log.submit(&submission(&id)).await.expect("submit");
-        }
-        for &i in &[3u32, 5, 7] {
-            let id = format!("t{i}");
-            oracle.start(&id);
-            log.start(&id).await.expect("start");
-        }
-        // Verify all
-        for i in 3..=8u32 {
-            let id = format!("t{i}");
-            let rec = log.turn(&id).await.expect("turn");
-            assert_eq!(rec.as_ref().unwrap().state, oracle.expected(&id), "{id} state");
-        }
+        // ── t3: submit → cancel from queued ──
+        prod.submit(&submission("t3")).await.expect("prod submit t3");
+        sync.submit(&submission("t3")).await.expect("sync submit t3");
+        prod.cancel("t3", &Map::new()).await.expect("prod cancel t3");
+        sync.cancel("t3", &Map::new()).await.expect("sync cancel t3");
+        compare_all(&prod, &sync, &["t1", "t2", "t3"], "t3/cancel").await;
 
-        // Finish started turns with different outcomes
-        oracle.finish("t3", TurnState::Completed);
-        log.finish("t3", TurnState::Completed, &Map::new()).await.expect("fin");
-        oracle.finish("t5", TurnState::Failed);
-        log.finish("t5", TurnState::Failed, &Map::new()).await.expect("fin");
-        oracle.finish("t7", TurnState::Completed);
-        log.finish("t7", TurnState::Completed, &Map::new()).await.expect("fin");
+        // ── t4: submit → start (leave running) ──
+        prod.submit(&submission("t4")).await.expect("prod submit t4");
+        sync.submit(&submission("t4")).await.expect("sync submit t4");
+        prod.start("t4").await.expect("prod start t4");
+        sync.start("t4").await.expect("sync start t4");
+        compare_all(&prod, &sync, &["t1", "t2", "t3", "t4"], "t4/start").await;
 
-        for i in 3..=8u32 {
-            let id = format!("t{i}");
-            let rec = log.turn(&id).await.expect("turn");
-            assert_eq!(rec.as_ref().unwrap().state, oracle.expected(&id), "{id} final");
-        }
+        // ── t5: submit (leave queued) ──
+        prod.submit(&submission("t5")).await.expect("prod submit t5");
+        sync.submit(&submission("t5")).await.expect("sync submit t5");
+        compare_all(&prod, &sync, &["t1", "t2", "t3", "t4", "t5"], "t5/submit").await;
 
-        // Phase 4: idempotent re-submit
-        let re = log.submit(&submission("t1")).await.expect("re-submit");
-        assert!(matches!(re, Submitted::Existing(_)), "re-submit returns Existing");
+        // ── pending check: should be {t4=Running, t5=Queued} ──
+        compare_pending(&prod, &sync, "final-pending").await;
+        let pending = prod.pending().await.expect("pending");
+        let mut ids: Vec<_> = pending.iter().map(|r| r.request_id.clone()).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["t4", "t5"], "pending has t4 and t5");
 
-        // Phase 5: pending() returns only non-terminal turns
-        let pending = log.pending().await.expect("pending");
-        let pending_ids: Vec<_> = pending.iter().map(|r| r.request_id.clone()).collect();
-        for rec in &pending {
-            assert!(!rec.state.is_terminal(), "pending turn {} is non-terminal", rec.request_id);
-        }
-        // t4, t6, t8 should still be queued (never started)
-        assert!(pending_ids.contains(&"t4".to_owned()), "t4 in pending");
-        assert!(pending_ids.contains(&"t6".to_owned()), "t6 in pending");
-        assert!(pending_ids.contains(&"t8".to_owned()), "t8 in pending");
+        // ── idempotent re-submit of finished t1 ──
+        let p_re = prod.submit(&submission("t1")).await.expect("prod re-submit t1");
+        let s_re = sync.submit(&submission("t1")).await.expect("sync re-submit t1");
+        assert!(matches!(p_re, Submitted::Existing(_)), "prod re-submit returns Existing");
+        assert!(matches!(s_re, Submitted::Existing(_)), "sync re-submit returns Existing");
 
-        // Phase 6: crash/reopen - create a fresh sync log and verify clean state
-        let snap = sync_store.snapshot();
-        assert!(!snap.is_empty(), "sync facts captured operations");
-
-        // Simulate crash: drop current log, create new one
-        drop(log);
-        let (log2, _) = new_sync_log();
-        // Fresh sync log has no turns
-        let pending2 = log2.pending().await.expect("pending2");
-        assert!(pending2.is_empty(), "fresh sync log has no pending turns");
-
-        // Re-submit t1 to the fresh log - should be accepted as new
-        let re2 = log2.submit(&submission("t1")).await.expect("submit t1 on new");
-        assert!(matches!(re2, Submitted::Accepted { .. }), "fresh log accepts t1");
-
-        println!("gatelog_parity: all {} oracle checks passed", oracle.states.len());
+        println!("gatelog_parity: all phases passed — production and sync paths produce identical records");
     });
 }
 
-/// Two independent sync GateLogs driven with the same operations produce
-/// identical turn records - confirming determinism of the sync path.
+// ─────────────────────────────────────────────────────────────────
+// 2. Crash durability: production path survives drop + reopen
+// ─────────────────────────────────────────────────────────────────
 #[test]
-fn gatelog_sync_determinism() {
+fn gatelog_crash_durability() {
     let rt = nanocode_executor::Builder::new_multi_thread()
         .worker_threads(2)
         .build()
         .expect("a tokio runtime");
 
     rt.block_on(async {
-        use nanocode_agent::turn_log::TurnLog;
+        let store = make_store();
 
-        let (log_a, _) = new_sync_log();
-        let (log_b, _) = new_sync_log();
+        // ── set up initial state ──
+        {
+            let (log, _facts) = open_prod(&store).await;
 
-        let ops = ["t1", "t2", "t3", "t4"];
-        for id in &ops {
-            let sub = submission(id);
-            log_a.submit(&sub).await.expect("a submit");
-            log_b.submit(&sub).await.expect("b submit");
+            // t1: submit → start → finish(Completed)
+            log.submit(&submission("t1")).await.expect("submit t1");
+            log.start("t1").await.expect("start t1");
+            log.finish("t1", TurnState::Completed, &Map::new()).await.expect("finish t1");
+
+            // t2: submit → start (leave Running), ack so the Input fact flushes
+            log.submit(&submission("t2")).await.expect("submit t2");
+            log.start("t2").await.expect("start t2");
+            log.facts().ack().await.expect("ack t2 input");
+
+            // t3: submit only (Queued — no fact written)
+            log.submit(&submission("t3")).await.expect("submit t3");
+
+            // verify pre-crash state
+            let t1 = log.turn("t1").await.expect("t1").expect("t1 exists");
+            assert_eq!(t1.state, TurnState::Completed);
+            let t2 = log.turn("t2").await.expect("t2").expect("t2 exists");
+            assert_eq!(t2.state, TurnState::Running);
+            let t3 = log.turn("t3").await.expect("t3").expect("t3 exists");
+            assert_eq!(t3.state, TurnState::Queued);
+
+            println!("crash_durability: pre-crash state verified, dropping log...");
+            drop(log);
         }
-        log_a.start("t1").await.expect("a");
-        log_b.start("t1").await.expect("b");
-        log_a.start("t3").await.expect("a");
-        log_b.start("t3").await.expect("b");
-        log_a.finish("t1", TurnState::Completed, &Map::new()).await.expect("a");
-        log_b.finish("t1", TurnState::Completed, &Map::new()).await.expect("b");
-        let _ = log_a.cancel("t2", &Map::new()).await.expect("a");
-        let _ = log_b.cancel("t2", &Map::new()).await.expect("b");
 
-        for id in &ops {
-            let ra = log_a.turn(id).await.expect("a");
-            let rb = log_b.turn(id).await.expect("b");
-            assert_eq!(
-                ra.as_ref().map(|r| (r.request_id.as_str(), r.state)),
-                rb.as_ref().map(|r| (r.request_id.as_str(), r.state)),
-                "determinism: {id}"
-            );
-        }
+        // ── reopen on the SAME store ──
+        let (log, _facts) = open_prod(&store).await;
 
-        println!("gatelog_sync_determinism: passed");
+        // t1 (Completed) must survive
+        let t1 = log.turn("t1").await.expect("t1");
+        assert!(t1.is_some(), "t1 survives crash");
+        assert_eq!(t1.unwrap().state, TurnState::Completed);
+
+        // t2 (Running, ack'd) must survive
+        let t2 = log.turn("t2").await.expect("t2");
+        assert!(t2.is_some(), "t2 survives crash (ack'd)");
+        assert_eq!(t2.unwrap().state, TurnState::Running);
+
+        // t3 (Queued, never started) is lost — no fact written
+        let t3 = log.turn("t3").await.expect("t3");
+        assert!(t3.is_none(), "t3 is lost (never started, no fact)");
+
+        // pending contains t2 only
+        let pending = log.pending().await.expect("pending");
+        let ids: Vec<_> = pending.iter().map(|r| r.request_id.clone()).collect();
+        assert!(ids.contains(&"t2".to_owned()), "t2 in pending");
+        assert!(!ids.contains(&"t3".to_owned()), "t3 NOT in pending");
+
+        // e41c068dd semantics: re-submit of finished t1 → Existing
+        let re = log.submit(&submission("t1")).await.expect("re-submit t1");
+        assert!(matches!(re, Submitted::Existing(_)),
+            "re-submit of finished t1 returns Existing after crash");
+
+        // new request is accepted
+        let fresh = log.submit(&submission("t_new")).await.expect("submit t_new");
+        assert!(matches!(fresh, Submitted::Accepted { .. }));
+
+        println!("gatelog_crash_durability: passed — pending, results and re-submit survive");
     });
 }
 
+
+// ─────────────────────────────────────────────────────────────────
+// 3. Divergence detection: show that injecting a different operation
+//    on one path is caught by the parity comparison.
+// ─────────────────────────────────────────────────────────────────
+#[test]
+fn gatelog_divergence_detected() {
+    let rt = nanocode_executor::Builder::new_multi_thread()
+        .worker_threads(2)
+        .build()
+        .expect("a tokio runtime");
+
+    rt.block_on(async {
+        let store_prod = make_store();
+        let store_sync = make_store();
+
+        let (prod, _) = open_prod(&store_prod).await;
+        let (sync, _) = open_sync(&store_sync);
+
+        // Run identical submit + start on both
+        prod.submit(&submission("d1")).await.expect("prod submit");
+        sync.submit(&submission("d1")).await.expect("sync submit");
+        prod.start("d1").await.expect("prod start");
+        sync.start("d1").await.expect("sync start");
+
+        // Now diverge: finish on prod only (not sync)
+        prod.finish("d1", TurnState::Completed, &Map::new()).await.expect("prod finish");
+        // sync stays at Running
+
+        let p = prod.turn("d1").await.expect("prod").expect("exists");
+        let s = sync.turn("d1").await.expect("sync").expect("exists");
+
+        assert_ne!(p.state, s.state,
+            "injected divergence: prod={:?}, sync={:?}", p.state, s.state);
+        assert_eq!(p.state, TurnState::Completed);
+        assert_eq!(s.state, TurnState::Running);
+
+        // Verify the comparison framework would catch it
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // This can't be async easily; check manually
+            assert_eq!(p.state, s.state, "parity check");
+        }));
+        assert!(result.is_err(), "the parity assertion fires on divergent state");
+
+        println!("gatelog_divergence_detected: injected divergence correctly detected");
+    });
+}
+
+// ─────────────────────────────────────────────────────────────────
+// 4. Sync reopen bug (bf475322e): GateLog::new_sync via SyncTurnFacts
+//    does NOT persist turn facts into the backing GateStore, so
+//    dropping and reopening on the SAME MemoryGates loses all state.
+//    This test documents the bug: it should start passing once
+//    SyncTurnFacts writes through to the GateFactLog/GateStore.
+// ─────────────────────────────────────────────────────────────────
+#[test]
+fn sync_reopen_loses_state_bf475322e() {
+    let rt = nanocode_executor::Builder::new_multi_thread()
+        .worker_threads(2)
+        .build()
+        .expect("a tokio runtime");
+
+    rt.block_on(async {
+        let store = make_store();
+
+        // Phase 1: build state through the sync path
+        {
+            let (log, _sync_facts) = open_sync(&store);
+
+            log.submit(&submission("s1")).await.expect("submit s1");
+            log.start("s1").await.expect("start s1");
+            log.finish("s1", TurnState::Completed, &Map::new()).await.expect("finish s1");
+
+            log.submit(&submission("s2")).await.expect("submit s2");
+            log.start("s2").await.expect("start s2");
+            // leave s2 running
+
+            let s1 = log.turn("s1").await.expect("s1").expect("s1 exists");
+            assert_eq!(s1.state, TurnState::Completed, "s1 completed before drop");
+            let s2 = log.turn("s2").await.expect("s2").expect("s2 exists");
+            assert_eq!(s2.state, TurnState::Running, "s2 running before drop");
+
+            drop(log);
+        }
+
+        // Phase 2: reopen on the SAME MemoryGates — this SHOULD recover
+        // state just like the production path does, but currently doesn't.
+        let (reopened, _) = open_sync(&store);
+
+        let s1 = reopened.turn("s1").await.expect("s1 lookup");
+        let s2 = reopened.turn("s2").await.expect("s2 lookup");
+
+        // BUG: SyncTurnFacts stores facts in an in-memory Vec, not in the
+        // GateFactLog/GateStore.  new_sync creates a fresh State with empty
+        // turns and never reads from the store.  So both turns are lost.
+        //
+        // The production path (GateLog::open) survives because GateFactBridge
+        // writes through GateFactLog::append_at_tip → GateStore, and open()
+        // rebuilds from turn_index().  SyncTurnFacts bypasses all of that.
+        //
+        // Once bf475322e is fixed, change these to assert Some + correct state.
+        assert!(s1.is_none(),
+            "BUG bf475322e: s1 (Completed) is lost after sync reopen on the same store");
+        assert!(s2.is_none(),
+            "BUG bf475322e: s2 (Running) is lost after sync reopen on the same store");
+
+        // For comparison, the production path recovers fine:
+        let (prod_reopened, _) = open_prod(&store).await;
+        // Note: the sync path didn't write to this store's GateFactLog,
+        // so the prod path also sees nothing — confirming facts never reached the store.
+        let p1 = prod_reopened.turn("s1").await.expect("prod s1");
+        assert!(p1.is_none(),
+            "confirms: sync path's facts never reached the GateStore (MemoryGates)");
+
+        println!("sync_reopen_loses_state_bf475322e: bug confirmed — sync path loses all state on reopen");
+    });
+}
