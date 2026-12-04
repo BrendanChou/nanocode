@@ -22,8 +22,8 @@ pub use dictionary::{
     Codec, Dictionary, LEVEL_MAX, LEVEL_MIN, Level, NONE as NO_DICTIONARY, shipped,
 };
 pub use gate::{
-    Accepted, AtRisk, Call, Committed, Effect, Key, ThinkingRetention, Turn, TurnGate, Writer,
-    WriterError, key,
+    Accepted, AtRisk, Call, Committed, DEFAULT_AT_RISK_ROUNDS, DEFAULT_AT_RISK_TOKENS, Effect, Key,
+    ThinkingRetention, Turn, TurnGate, Writer, WriterError, key,
 };
 pub use live::{
     Cursor, Entries, GateMeta, LiveContext, LiveEntry, LiveError, LiveSections, Resume,

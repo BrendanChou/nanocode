@@ -23,7 +23,7 @@ pub(crate) const POLICY: Policy = Policy {
         level: LEVEL,
         dictionary: Dictionary::GATELOG_V1,
     },
-    at_risk: AtRisk { max: None },
+    at_risk: AtRisk::STANDARD,
     seen: Window::Turns(RESENT_TURNS),
     thinking: ThinkingRetention::Session,
 };

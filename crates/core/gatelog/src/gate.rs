@@ -51,9 +51,39 @@ pub struct Call {
     pub effect: Effect,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub const DEFAULT_AT_RISK_TOKENS: u64 = 25_000;
+
+pub const DEFAULT_AT_RISK_ROUNDS: u64 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AtRisk {
     pub max: Option<u64>,
+}
+
+impl Default for AtRisk {
+    fn default() -> Self {
+        Self::STANDARD
+    }
+}
+
+impl AtRisk {
+    pub const DISABLED: Self = Self { max: None };
+
+    pub const STANDARD: Self = Self {
+        max: Some(DEFAULT_AT_RISK_TOKENS),
+    };
+
+    #[must_use]
+    pub const fn exceeded(self, cost: u64, rounds: u64, retrievable: bool) -> bool {
+        let Some(max) = self.max else {
+            return false;
+        };
+        if max == 0 {
+            cost > 0 || !retrievable
+        } else {
+            cost > max || rounds >= DEFAULT_AT_RISK_ROUNDS
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -174,6 +204,7 @@ struct Pending {
     entries: Vec<Entry>,
     rows: Vec<ChunkRow>,
     cost: u64,
+    rounds: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -450,10 +481,10 @@ impl Writer {
         }
         self.pending.entries.push(Entry::Output { call, blocks });
         self.pending.cost = self.pending.cost.saturating_add(cost);
+        self.pending.rounds = self.pending.rounds.saturating_add(1);
         Ok(self
             .at_risk
-            .max
-            .is_some_and(|max| self.pending.cost > max || !retrievable))
+            .exceeded(self.pending.cost, self.pending.rounds, retrievable))
     }
 
     pub fn batch(&mut self, calls: Vec<Call>) -> Result<Option<&Encoded>, WriterError> {
@@ -661,6 +692,7 @@ impl Writer {
             entries,
             rows,
             cost: 0,
+            rounds: 0,
         };
         self.send(Kind::Compaction, then)
     }
@@ -813,6 +845,11 @@ impl Writer {
                 body: chunk_body(row, compressed)?,
             });
         }
+        let restored_rounds = entries
+            .iter()
+            .filter(|entry| matches!(entry, Entry::Output { .. }))
+            .count() as u64;
+        self.pending.rounds = self.pending.rounds.saturating_add(restored_rounds);
         self.pending.entries.splice(0..0, entries);
         self.pending.rows.splice(0..0, rows);
         Ok(())
