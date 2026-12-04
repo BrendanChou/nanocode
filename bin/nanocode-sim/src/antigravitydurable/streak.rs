@@ -9,6 +9,8 @@ const LONG: &str = "long";
 const SHORT_POLLS: u64 = 8;
 const LONG_POLLS: u64 = 40;
 const IDLE_REQUESTS: u64 = 4;
+const RESUMED_IDLE_REQUESTS: u64 = 3;
+const RESUMED_TURN: &str = "streak-resumed";
 const WAITING: &str = "waiting for the commands";
 const SLICE: Duration = Duration::from_millis(250);
 
@@ -16,6 +18,7 @@ const SLICE: Duration = Duration::from_millis(250);
 enum Shape {
     Rounds,
     Idle,
+    Resumed,
     Direct,
 }
 
@@ -131,40 +134,72 @@ fn last_result(body: &str) -> Option<String> {
     response.values().next()?.as_str().map(str::to_owned)
 }
 
+fn staged_tools() -> Result<Tools, String> {
+    nanocode::antigravity::host_tools(
+        std::env::temp_dir(),
+        std::env::temp_dir().join("nanocode-sim-antigravity"),
+        Arc::new(NoFiles),
+        Arc::new(StagedShell::default()),
+    )
+    .map_err(|error| error.to_string())
+}
+
 async fn turn(
     wire: &Arc<StreakWire>,
     media: &Media,
     tools: Tools,
     direct: bool,
-) -> Result<(), String> {
+    resumed: bool,
+    request_id: &str,
+) -> Result<u64, String> {
     let (store, _facts) = media.open(Store::Kv).await?;
     let sender = Arc::new(StreakSender(Arc::clone(wire)));
     let runtime = runtime(sender, store, None, tools, direct)?;
-    let (agent, events) = runtime
-        .spawn()
-        .session_id(SESSION)
-        .build()
-        .await
-        .map_err(|error| format!("open: {error}"))?;
+    let (agent, events) = match resumed {
+        false => runtime.spawn().session_id(SESSION).build().await,
+        true => runtime.open_session(SESSION).await,
+    }
+    .map_err(|error| format!("open: {error}"))?;
     drop(events);
     let done = agent
-        .prompt(PromptRequest::new(PROMPT).request_id(TURN))
+        .prompt(PromptRequest::new(PROMPT).request_id(request_id))
         .await
         .map_err(|error| format!("admit: {error}"))?
         .result()
         .await
         .map_err(|error| format!("turn: {error}"))?;
-    match done.final_message == DONE {
-        true => Ok(()),
-        false => Err(format!("the turn ended with {:?}", done.final_message)),
+    if done.final_message != DONE {
+        return Err(format!("the turn ended with {:?}", done.final_message));
     }
+    let checkpoint = agent
+        .checkpoint()
+        .await
+        .map_err(|error| format!("checkpoint: {error}"))?;
+    let payload: Value = checkpoint
+        .payload()
+        .decode()
+        .map_err(|error| format!("decode checkpoint: {error}"))?;
+    let streak = payload["streak"]
+        .as_u64()
+        .ok_or("the checkpoint lacks a streak count")?;
+    agent
+        .disconnect()
+        .await
+        .map_err(|error| format!("disconnect: {error}"))?;
+    Ok(streak)
 }
 
 async fn rounds(wire: &Arc<StreakWire>, media: &Media) -> Result<(), String> {
     wire.script
         .set((0..ROUNDS).map(|_| exec("text('ok');")).collect());
-    turn(wire, media, agy_tools(), false).await?;
-    quiet(wire, "single-call exec rounds")
+    let streak = turn(wire, media, agy_tools(), false, false, TURN).await?;
+    quiet(wire, "single-call exec rounds")?;
+    if streak != 0 {
+        return Err(format!(
+            "antigravity_code_mode_reminded: single-call exec rounds left streak={streak}, not 0"
+        ));
+    }
+    Ok(())
 }
 
 fn command(script: &str) -> String {
@@ -179,27 +214,56 @@ async fn idle(wire: &Arc<StreakWire>, media: &Media) -> Result<(), String> {
     let waiting = vec![json!({"text": WAITING})];
     wire.script
         .set(VecDeque::from([exec(&code), waiting.clone(), waiting]));
-    let tools = nanocode::antigravity::host_tools(
-        std::env::temp_dir(),
-        std::env::temp_dir().join("nanocode-sim-antigravity"),
-        Arc::new(NoFiles),
-        Arc::new(StagedShell::default()),
-    )
-    .map_err(|error| error.to_string())?;
-    turn(wire, media, tools, false).await?;
+    let streak = turn(wire, media, staged_tools()?, false, false, TURN).await?;
     let requests = wire.calls.load(Ordering::Acquire);
     if requests != IDLE_REQUESTS {
         return Err(format!(
             "the idle turn made {requests} requests, not {IDLE_REQUESTS} with two idle notices"
         ));
     }
-    quiet(wire, "two text replies and two idle notices")
+    quiet(wire, "two text replies and two idle notices")?;
+    if streak != 0 {
+        return Err(format!(
+            "antigravity_code_mode_reminded: idle replies left streak={streak}, not 0"
+        ));
+    }
+    Ok(())
+}
+
+async fn resumed(wire: &Arc<StreakWire>, media: &Media) -> Result<(), String> {
+    let list = vec![json!({"functionCall": {"name": "manage_task", "args": {"Action": "list"}}})];
+    wire.script.set(VecDeque::from([list]));
+    let seeded = turn(wire, media, agy_tools(), true, false, TURN).await?;
+    if seeded != 2 {
+        return Err(format!(
+            "the direct seed turn left streak={seeded}, not 2 before resuming in Code Mode"
+        ));
+    }
+    wire.bodies.update(Vec::clear);
+    let before = wire.calls.load(Ordering::Acquire);
+    let code = format!("{} text('started');", command(SHORT));
+    let waiting = vec![json!({"text": WAITING})];
+    wire.script.set(VecDeque::from([exec(&code), waiting]));
+    let streak = turn(wire, media, staged_tools()?, false, true, RESUMED_TURN).await?;
+    let requests = wire.calls.load(Ordering::Acquire) - before;
+    if requests != RESUMED_IDLE_REQUESTS {
+        return Err(format!(
+            "the resumed idle turn made {requests} requests, not {RESUMED_IDLE_REQUESTS}"
+        ));
+    }
+    quiet(wire, "an idle notice on a resumed session")?;
+    if streak != 2 {
+        return Err(format!(
+            "antigravity_code_mode_reminded: resumed idle turn changed streak from 2 to {streak}"
+        ));
+    }
+    Ok(())
 }
 
 async fn direct(wire: &Arc<StreakWire>, media: &Media) -> Result<(), String> {
     let list = vec![json!({"functionCall": {"name": "manage_task", "args": {"Action": "list"}}})];
     wire.script.set(VecDeque::from([list.clone(), list]));
-    turn(wire, media, agy_tools(), true).await?;
+    turn(wire, media, agy_tools(), true, false, TURN).await?;
     let bodies = wire.bodies.get();
     let first = bodies
         .get(1)
@@ -221,6 +285,7 @@ async fn run(shape: Shape, wire: Arc<StreakWire>, media: &Media) -> Result<(), S
     match shape {
         Shape::Rounds => rounds(&wire, media).await,
         Shape::Idle => idle(&wire, media).await,
+        Shape::Resumed => resumed(&wire, media).await,
         Shape::Direct => direct(&wire, media).await,
     }
 }
@@ -228,7 +293,7 @@ async fn run(shape: Shape, wire: Arc<StreakWire>, media: &Media) -> Result<(), S
 pub(super) fn simulate(seed: u64) -> (u64, Vec<String>) {
     let mut calls = 0;
     let mut wrong = Vec::new();
-    for shape in [Shape::Rounds, Shape::Idle, Shape::Direct] {
+    for shape in [Shape::Rounds, Shape::Idle, Shape::Resumed, Shape::Direct] {
         let clock = Clock::new();
         crate::host::enter(seed, &clock);
         let media = media(seed, &clock);

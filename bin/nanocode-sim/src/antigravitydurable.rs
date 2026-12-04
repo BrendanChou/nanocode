@@ -1376,8 +1376,8 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
     let (calls, errors) = streak::simulate(seed);
-    stats.cases += 3;
-    stats.epochs += 3;
+    stats.cases += 4;
+    stats.epochs += 4;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
