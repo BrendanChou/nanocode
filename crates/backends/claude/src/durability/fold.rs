@@ -1682,8 +1682,21 @@ impl ClaudeFold {
             self.settled = results;
         }
         self.indexed = true;
-        for kept in &mut self.messages {
-            *kept = Kept::Indexed(None);
+        let tail = self
+            .messages
+            .iter()
+            .rposition(|kept| {
+                kept.message()
+                    .is_none_or(|message| message.role == Role::Assistant)
+            })
+            .unwrap_or(self.messages.len());
+        let mut cache = None;
+        for (at, kept) in self.messages.iter_mut().enumerate() {
+            let digest = match at >= tail {
+                true => kept.digest(&mut cache).map(Box::new),
+                false => None,
+            };
+            *kept = Kept::Indexed(digest);
         }
         self.reset_cold();
         assert!(
