@@ -3612,12 +3612,28 @@ impl DurableSession {
         if spawned(&record) {
             store.spawned(&record.session_id).await?;
         }
-        described_facts(&store, &record).await?;
+        let seed = if store.facts_only() {
+            let mut probe = store.clone();
+            let peeked = probe.peek(&record.session_id).await?;
+            if reduce(peeked)?.session().is_some() {
+                return Err(Error::SessionExists {
+                    session_id: record.session_id,
+                });
+            }
+            described_facts(&store, &record).await?;
+            Seed::Described(record)
+        } else {
+            Seed::New(record)
+        };
+        let state_id = match &seed {
+            Seed::New(record) | Seed::Described(record) => record.session_id.clone(),
+            Seed::Existing => String::new(),
+        };
         Self::prepare(
             store,
-            record.session_id.clone(),
+            state_id,
             None,
-            Seed::New(record),
+            seed,
             Checkpoints::Stored,
         )
     }
