@@ -129,6 +129,10 @@ impl GateTask {
         owned!(self, |session| session.claim().await)
     }
 
+    pub async fn verify_fence(&self) -> Result<(), GatesError> {
+        owned!(self, |session| session.verify_fence().await)
+    }
+
     pub async fn flush(&self) -> Result<Committed, GatesError> {
         owned!(self, |session| session.flush().await)
     }

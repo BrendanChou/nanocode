@@ -743,6 +743,24 @@ impl GateSession {
         Ok(())
     }
 
+
+    /// Reads the current tip from SQL and returns a fencing error if the
+    /// epoch has advanced past this session's known epoch.
+    pub async fn verify_fence(&mut self) -> Result<(), GatesError> {
+        let epoch = match &self.lane {
+            Lane::Writing(writer) => writer.live().head().epoch,
+            Lane::Reading(writer) => writer.live().head().epoch,
+            Lane::Fenced(head) => return Err(GatesError::Fenced(*head)),
+        };
+        let Some(tip) = self.store.tip(&self.session).await? else {
+            return Ok(());
+        };
+        if tip.head.epoch != epoch {
+            self.lane = Lane::Fenced(tip.head);
+            return Err(GatesError::Fenced(tip.head));
+        }
+        Ok(())
+    }
     pub async fn flush(&mut self) -> Result<Committed, GatesError> {
         self.claim().await?;
         let writer = self.writer()?;

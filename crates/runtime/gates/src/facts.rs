@@ -1110,6 +1110,13 @@ impl GateFactLog {
         self.task().await?.claim().await
     }
 
+    /// Reads the tip from SQL and verifies the epoch matches, returning
+    /// a fencing error if another backend has claimed the session since
+    /// this one last wrote.
+    pub async fn verify_fence(&self) -> Result<(), GatesError> {
+        self.task().await?.verify_fence().await
+    }
+
     pub async fn ack(&self) -> Result<Option<Committed>, GatesError> {
         self.apply(None).await?;
         self.task().await?.ack().await
