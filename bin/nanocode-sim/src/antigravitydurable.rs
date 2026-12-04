@@ -7,6 +7,7 @@ mod notices;
 mod output;
 mod placement;
 mod steers;
+mod streak;
 mod workspace;
 
 use std::{
@@ -102,10 +103,11 @@ pub enum AntigravityMutation {
     CostDropped,
     ToolSteerWaits,
     ModelSteerWaits,
+    CodeModeReminded,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 39] = [
+    const ALL: [Self; 40] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -145,6 +147,7 @@ impl AntigravityMutation {
         Self::CostDropped,
         Self::ToolSteerWaits,
         Self::ModelSteerWaits,
+        Self::CodeModeReminded,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -194,6 +197,7 @@ impl AntigravityMutation {
             Self::CostDropped => "antigravity_cost_dropped",
             Self::ToolSteerWaits => "antigravity_tool_steer_waits",
             Self::ModelSteerWaits => "antigravity_model_steer_waits",
+            Self::CodeModeReminded => "antigravity_code_mode_reminded",
         }
     }
 
@@ -226,6 +230,7 @@ impl AntigravityMutation {
             Self::CostDropped => Production::CostDropped,
             Self::ToolSteerWaits => Production::ToolSteerWaits,
             Self::ModelSteerWaits => Production::ModelSteerWaits,
+            Self::CodeModeReminded => Production::CodeModeReminded,
             Self::Gemini4OffersNone
             | Self::Gemini4DefaultsHigh
             | Self::IgnorePlacementResolver
@@ -281,7 +286,8 @@ impl AntigravityMutation {
             | Self::EnvironmentDropped
             | Self::CostDropped
             | Self::ToolSteerWaits
-            | Self::ModelSteerWaits => Types::None,
+            | Self::ModelSteerWaits
+            | Self::CodeModeReminded => Types::None,
         }
     }
 
@@ -1347,6 +1353,12 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     let (calls, errors) = defaults::simulate(seed);
     stats.cases += 1;
     stats.epochs += 1;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
+    let (calls, errors) = streak::simulate(seed);
+    stats.cases += 3;
+    stats.epochs += 3;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);

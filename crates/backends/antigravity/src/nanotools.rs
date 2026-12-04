@@ -219,6 +219,14 @@ impl NanoTools {
         matches!(self.routes.get(name), Some(Route::Exec | Route::Wait))
     }
 
+    pub(crate) fn has_code_mode(&self) -> bool {
+        !crate::sim::mutated(crate::sim::Mutation::CodeModeReminded)
+            && self
+                .routes
+                .values()
+                .any(|route| matches!(route, Route::Exec))
+    }
+
     pub async fn call(
         &self,
         name: &str,
