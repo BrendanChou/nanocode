@@ -3778,7 +3778,7 @@ enum WireBytes {
 #[derive(Debug)]
 struct Joined {
     head: String,
-    sealed: Vec<Arc<str>>,
+    sealed: Arc<[Arc<str>]>,
     messages_tail: Arc<String>,
     messages_len: usize,
     tail: String,

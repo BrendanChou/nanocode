@@ -230,7 +230,7 @@ impl State {
                 facts.extend_synced(stamp, added).await?;
             }
         }
-        if facts.facts_only() {
+        if facts.facts_only() && self.memory_budget.is_some() {
             let start = known.min(self.facts_held.load(Ordering::Acquire));
             let held = messages[start..]
                 .iter()

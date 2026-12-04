@@ -127,12 +127,7 @@ impl Hashed {
         kept.extend(ids.map(pack_id));
         let mut marks = marks
             .into_iter()
-            .filter(|mark| {
-                mark.at < start.at
-                    && read_overrides
-                        .binary_search_by_key(&mark.at, |&(index, _)| index)
-                        .is_ok()
-            })
+            .filter(|mark| mark.at < start.at)
             .collect::<Vec<_>>();
         let Chain {
             at,
@@ -141,18 +136,22 @@ impl Hashed {
         } = start;
         let mut ov = read_overrides.partition_point(|&(index, _)| index < at);
         for (index, sent_hash) in sent_hashes.iter().enumerate().skip(at) {
+            let mut marked = false;
             let read_hash = if read_overrides.get(ov).is_some_and(|&(idx, _)| idx == index) {
                 let hash = &read_overrides[ov].1;
                 ov += 1;
+                marked = true;
+                hash
+            } else {
+                sent_hash
+            };
+            if marked || (index > 0 && index % 256 == 0) {
                 marks.push(Chain {
                     at: index,
                     read: read.clone(),
                     sent: sent.clone(),
                 });
-                hash
-            } else {
-                sent_hash
-            };
+            }
             read.update(read_hash);
             sent.update(sent_hash);
         }
@@ -175,11 +174,12 @@ struct Layouts {
     stamp: Option<WireStamp>,
 }
 
-const CHUNK_TARGET: usize = 128 * 1024;
+const CHUNK_TARGET: usize = 1024 * 1024;
 
 #[derive(Default)]
 pub(crate) struct CachedBody {
     sealed: Vec<Arc<str>>,
+    frozen: Option<Arc<[Arc<str>]>>,
     sealed_counts: Vec<usize>,
     sealed_bytes: usize,
     sealed_messages: usize,
@@ -246,6 +246,7 @@ impl CachedBody {
                 .expect("sealed counts match sealed chunks");
             self.sealed_messages -= count;
             self.sealed_bytes -= chunk.len() + usize::from(!self.sealed.is_empty());
+            self.frozen = None;
         }
         self.ids.truncate(self.sealed_messages);
         self.sealed_messages
@@ -289,6 +290,7 @@ impl CachedBody {
         self.sealed_bytes += owner.len();
         self.sealed_messages += count;
         self.sealed.push(Arc::clone(owner));
+        self.frozen = None;
         self.sealed_counts.push(count);
         self.ids.extend(
             messages[at..at + count]
@@ -335,6 +337,7 @@ impl CachedBody {
         self.sealed_bytes += chunk.len();
         self.sealed_messages += count;
         self.sealed.push(chunk);
+        self.frozen = None;
         self.sealed_counts.push(count);
     }
 
@@ -346,8 +349,12 @@ impl CachedBody {
         }
     }
 
-    pub(crate) fn snapshot(&self) -> (Vec<Arc<str>>, Arc<String>, usize) {
-        (self.sealed.clone(), Arc::clone(&self.tail), self.len())
+    pub(crate) fn snapshot(&mut self) -> (Arc<[Arc<str>]>, Arc<String>, usize) {
+        let sealed = self
+            .frozen
+            .get_or_insert_with(|| Arc::from(self.sealed.as_slice()))
+            .clone();
+        (sealed, Arc::clone(&self.tail), self.len())
     }
 
     pub(crate) fn push_into(&self, out: &mut String) {

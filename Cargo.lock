@@ -390,6 +390,7 @@ dependencies = [
  "nanocode-trace",
  "nanocode-types",
  "nanocode-url",
+ "nanocode-zstd",
  "serde",
  "serde_json",
 ]

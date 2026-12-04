@@ -2161,16 +2161,32 @@ impl WireMessage for HistoryMessage {
         let Some(current) = self.0.content() else {
             return;
         };
-        let Content::Wire(existing) = &*current else {
-            return;
-        };
-        if Arc::ptr_eq(existing.owner(), slice.owner()) && existing.range() == slice.range() {
-            return;
+        match &*current {
+            Content::Wire(existing) => {
+                if Arc::ptr_eq(existing.owner(), slice.owner()) && existing.range() == slice.range() {
+                    return;
+                }
+                debug_assert_eq!(existing.as_str(), slice.as_str());
+            }
+            Content::Full(full) if full.1.is_none() => {
+                if full.0.json().ok() != Some(slice.as_str()) {
+                    return;
+                }
+                if let Some(typed) = self.0.typed.load_full() {
+                    self.0.capture_metadata(&typed, slice.as_str());
+                }
+            }
+            _ => return,
         }
-        debug_assert_eq!(existing.as_str(), slice.as_str());
-        self.0
+        let previous = self
+            .0
             .content
             .compare_and_swap(&current, Some(Arc::new(Content::Wire(slice))));
+        if previous.as_ref().is_some_and(|prev| Arc::ptr_eq(prev, &current))
+            && !crate::sim::mutated(crate::sim::Mutation::WireTypedKept)
+        {
+            self.0.typed.store(None);
+        }
     }
 
     fn encoded<'a>(
