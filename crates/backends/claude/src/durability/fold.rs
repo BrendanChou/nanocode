@@ -995,7 +995,7 @@ impl ClaudeFold {
         }
     }
 
-    fn index(&mut self) {
+    pub(crate) fn index(&mut self) {
         self.indexed = true;
         for kept in &mut self.messages {
             if !matches!(kept, Kept::Indexed { .. }) {

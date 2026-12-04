@@ -176,6 +176,23 @@ impl<'a> Reader<'a> {
         String::from_utf8(bytes.to_vec()).map_err(|error| error.to_string())
     }
 
+    fn text_slice(&mut self) -> Result<&'a str, String> {
+        let len = self.var()?;
+        let bytes = self.take(len)?;
+        std::str::from_utf8(bytes).map_err(|error| error.to_string())
+    }
+
+    fn skip_maybe(&mut self) -> Result<(), String> {
+        match self.var()? {
+            ABSENT => Ok(()),
+            len => {
+                let bytes = self.take(len - 1)?;
+                std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
+                Ok(())
+            }
+        }
+    }
+
     fn maybe(&mut self) -> Result<Option<String>, String> {
         match self.var()? {
             ABSENT => Ok(None),
@@ -200,6 +217,26 @@ fn json(bytes: &[u8]) -> Result<Box<RawValue>, String> {
 
 pub fn framed_turn(bytes: &[u8]) -> Result<String, String> {
     Reader { bytes, at: 0 }.text()
+}
+
+pub fn unframed_slices(class: InputClass, bytes: &[u8]) -> Result<(&str, &[u8]), String> {
+    let mut reader = Reader { bytes, at: 0 };
+    let turn = reader.text_slice()?;
+    reader.skip_maybe()?;
+    let _ = reader.var()?;
+    match class {
+        InputClass::Prompt | InputClass::Harness => {}
+        InputClass::Steer => reader.skip_maybe()?,
+        InputClass::Edit => {
+            let _ = reader.text_slice()?;
+        }
+        InputClass::AgentMessage => {
+            let _ = reader.text_slice()?;
+            reader.skip_maybe()?;
+        }
+    }
+    let _ = reader.text_slice()?;
+    Ok((turn, reader.rest()))
 }
 
 pub fn unframed(

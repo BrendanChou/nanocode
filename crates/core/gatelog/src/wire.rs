@@ -500,16 +500,108 @@ fn put_payload(out: &mut Vec<u8>, entry: &Entry) -> u8 {
     }
 }
 
-pub fn put_entry(out: &mut Vec<u8>, scratch: &mut Vec<u8>, entry: &Entry) {
-    scratch.clear();
-    let kind = put_payload(scratch, entry);
+fn content_wire_len(content: &Content) -> usize {
+    1 + match content {
+        Content::Inline(bytes) => var_len(bytes.len() as u64) + bytes.len(),
+        Content::Chunks { total, chunks } => {
+            var_len(*total)
+                + var_len(chunks.len() as u64)
+                + chunks
+                    .iter()
+                    .map(|chunk| HASH_BYTES + var_len(chunk.len))
+                    .sum::<usize>()
+        }
+        Content::Same { seq, entry } => var_len(*seq) + var_len(*entry),
+        Content::Workspace { path, len, .. } => {
+            HASH_BYTES + var_len(path.len() as u64) + path.len() + HASH_BYTES + var_len(*len)
+        }
+    }
+}
+
+fn block_wire_len(block: &Block) -> usize {
+    1 + match block {
+        Block::Text(text) => var_len(text.len() as u64) + text.len(),
+        Block::ToolUse { id, tool, input } => {
+            var_len(id.len() as u64)
+                + id.len()
+                + var_len(*tool)
+                + var_len(input.len() as u64)
+                + input.len()
+        }
+        Block::Thinking { text, signature } => {
+            var_len(text.len() as u64)
+                + text.len()
+                + var_len(signature.len() as u64)
+                + signature.len()
+        }
+        Block::Redacted(bytes) | Block::Native(bytes) | Block::Retrieve(bytes) => {
+            var_len(bytes.len() as u64) + bytes.len()
+        }
+    }
+}
+
+fn entry_payload_wire_len(entry: &Entry) -> (u8, usize) {
+    match entry {
+        Entry::Input { content, .. } => (INPUT, 1 + ID_BYTES + content_wire_len(content)),
+        Entry::Output { call, blocks } => (
+            OUTPUT,
+            var_len(*call)
+                + var_len(blocks.len() as u64)
+                + blocks.iter().map(block_wire_len).sum::<usize>(),
+        ),
+        Entry::Result {
+            call,
+            block,
+            content,
+            ..
+        } => (
+            RESULT,
+            var_len(*call) + var_len(*block) + 1 + content_wire_len(content),
+        ),
+        Entry::Template(_) => (TEMPLATE, HASH_BYTES),
+        Entry::Value { bytes, .. } => (VALUE, 1 + var_len(bytes.len() as u64) + bytes.len()),
+        Entry::Summary(content) => (SUMMARY, content_wire_len(content)),
+        Entry::Seen(ids) => (
+            SEEN,
+            var_len(ids.len() as u64)
+                + ids
+                    .iter()
+                    .map(|(turn, _)| var_len(*turn) + ID_BYTES)
+                    .sum::<usize>(),
+        ),
+        Entry::Close(_) => (CLOSE, 1),
+        Entry::Tools(names) => (
+            TOOLS,
+            var_len(names.len() as u64)
+                + names
+                    .iter()
+                    .map(|name| var_len(name.len() as u64) + name.len())
+                    .sum::<usize>(),
+        ),
+    }
+}
+
+pub fn put_entry(out: &mut Vec<u8>, _scratch: &mut Vec<u8>, entry: &Entry) {
+    let (kind, len) = entry_payload_wire_len(entry);
+    out.reserve(1 + var_len(len as u64) + len);
     out.push(kind);
-    put_bytes(out, scratch);
+    put_var(out, len as u64);
+    let before = out.len();
+    let written_kind = put_payload(out, entry);
+    assert_eq!(written_kind, kind);
+    assert_eq!(out.len() - before, len);
 }
 
 #[must_use]
 pub fn entries_body(entries: &[Entry]) -> Vec<u8> {
-    let mut body = Vec::new();
+    let total = entries
+        .iter()
+        .map(|entry| {
+            let (_, len) = entry_payload_wire_len(entry);
+            1 + var_len(len as u64) + len
+        })
+        .sum();
+    let mut body = Vec::with_capacity(total);
     let mut scratch = Vec::new();
     for entry in entries {
         put_entry(&mut body, &mut scratch, entry);
@@ -537,6 +629,7 @@ pub fn encode(
             if chunks.is_empty() && frame.len() + var_len(dictionary.id()) >= plain_len {
                 (plain, None)
             } else {
+                drop(plain);
                 flags |= COMPRESSED;
                 (frame, Some(dictionary.id()))
             }
@@ -723,7 +816,7 @@ fn entry(kind: u8, reader: &mut Reader<'_>) -> Result<Entry, WireError> {
         OUTPUT => {
             let call = reader.var()?;
             let count = reader.var()?;
-            let mut blocks = Vec::new();
+            let mut blocks = Vec::with_capacity(usize::try_from(count).unwrap_or(0).min(64));
             for _ in 0..count {
                 blocks.push(block(reader)?);
             }
@@ -772,7 +865,7 @@ fn entry(kind: u8, reader: &mut Reader<'_>) -> Result<Entry, WireError> {
 
 pub fn decode_entries(body: &[u8]) -> Result<Vec<Entry>, WireError> {
     let mut reader = Reader::new(body);
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity(4);
     while reader.rest() > 0 {
         let kind = reader.u8()?;
         let mut payload = Reader::new(reader.bytes()?);
@@ -819,15 +912,17 @@ pub fn decode(session_key: u64, bytes: &[u8]) -> Result<Decoded, WireError> {
         }
         reader.done()?;
     }
-    let plain = match compressed {
-        None => body.to_vec(),
+    let plain: std::borrow::Cow<'_, [u8]> = match compressed {
+        None => std::borrow::Cow::Borrowed(body),
         Some(id) if torn => {
             let dictionary = dictionary::shipped(id).ok_or(WireError::Dictionary(id))?;
-            dictionary::decompress(body, dictionary, Some(plain_len)).unwrap_or_default()
+            std::borrow::Cow::Owned(
+                dictionary::decompress(body, dictionary, Some(plain_len)).unwrap_or_default(),
+            )
         }
         Some(id) => {
             let dictionary = dictionary::shipped(id).ok_or(WireError::Dictionary(id))?;
-            dictionary::decompress(body, dictionary, Some(plain_len))?
+            std::borrow::Cow::Owned(dictionary::decompress(body, dictionary, Some(plain_len))?)
         }
     };
     if plain.len() as u64 != plain_len && !torn {

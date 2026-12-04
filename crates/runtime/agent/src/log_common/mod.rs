@@ -19,6 +19,7 @@ use crate::{
     SessionEvent,
 };
 
+#[cfg(not(nanocode_gates_only))]
 pub(crate) mod shared;
 
 pub(crate) const TOOLS_MARK: &str = "$nanocode_tools";
@@ -252,6 +253,7 @@ pub(crate) struct FactScope {
 }
 
 pub(crate) fn in_scope(scope: &FactScope, held: Option<&str>, fact: &StoredFact) -> bool {
+    #[cfg(not(nanocode_gates_only))]
     if crate::one_log::facts_sim::mutated(crate::one_log::facts_sim::Mutation::ScopeLeaks) {
         return true;
     }

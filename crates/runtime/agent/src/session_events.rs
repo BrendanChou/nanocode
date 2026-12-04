@@ -9,7 +9,7 @@ use std::{
 use nanocode_platform::Instant;
 #[cfg(feature = "full")]
 use nanocode_subagents::{AgentUpdate, ScopedAgentUpdate};
-use nanocode_sync::future::{Either, select};
+use nanocode_sync::future::select;
 use nanocode_sync::{mpsc, oneshot};
 use nanocode_tool_host::embedded::HostFuture;
 use serde::{Serialize, Serializer, ser::SerializeMap};
@@ -445,27 +445,36 @@ async fn run(
 ) {
     let mut waiting = Vec::new();
     let mut flushed: Option<Instant> = None;
+    let mut tick = None;
     let result = loop {
+        let period = sink.tick();
+        if period.is_none() {
+            tick = None;
+        } else if let Some((armed, _)) = &tick
+            && Some(*armed) != period
+        {
+            tick = None;
+        }
         let polled = poll_fn(|context| {
             while let Poll::Ready(Some(drain)) = drains.poll_recv(context) {
                 waiting.push(drain);
             }
             match sources.poll_batch(context) {
-                Poll::Ready(Some(batch)) => Poll::Ready(Polled::Batch(batch)),
-                Poll::Ready(None) => Poll::Ready(Polled::Ended),
-                Poll::Pending if waiting.is_empty() => Poll::Pending,
-                Poll::Pending => Poll::Ready(Polled::Drained),
+                Poll::Ready(Some(batch)) => return Poll::Ready(Polled::Batch(batch)),
+                Poll::Ready(None) => return Poll::Ready(Polled::Ended),
+                Poll::Pending if !waiting.is_empty() => return Poll::Ready(Polled::Drained),
+                Poll::Pending => {}
             }
-        });
-        let polled = match sink.tick() {
-            Some(period) => {
-                match select(pin!(polled), pin!(nanocode_platform::sleep(period))).await {
-                    Either::Left((polled, _)) => polled,
-                    Either::Right(_) => Polled::Tick,
+            if let Some(period) = period {
+                let (_, timer) = tick.get_or_insert_with(|| (period, Box::pin(nanocode_platform::sleep(period))));
+                if timer.as_mut().poll(context).is_ready() {
+                    tick = None;
+                    return Poll::Ready(Polled::Tick);
                 }
             }
-            None => polled.await,
-        };
+            Poll::Pending
+        })
+        .await;
         let mut batch = match polled {
             Polled::Batch(batch) => batch,
             Polled::Ended => break Ok(()),

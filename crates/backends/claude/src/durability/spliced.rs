@@ -2,7 +2,7 @@ use std::{ops::Range, sync::Arc};
 
 use nanocode_agent_core::input::{Prompt, PromptInput};
 use nanocode_gatelog::{Block, Content, Entry, GateStore, InputClass, Outcome, Session, ValueKind};
-use nanocode_gates::{GateSession, Policy, prompt_id, unframed};
+use nanocode_gates::{GateSession, Policy, prompt_id, unframed_slices};
 use nanocode_http::types::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 
 use super::Resumed;
@@ -428,7 +428,9 @@ struct Queued {
 }
 
 struct Log<'a> {
-    messages: Vec<Vec<u8>>,
+    arena: Vec<u8>,
+    clearing: bool,
+    messages: Vec<Range<usize>>,
     speakers: Vec<Speaker>,
     names: &'a [String],
     open: Option<String>,
@@ -447,22 +449,26 @@ fn prompted(bytes: &[u8]) -> Option<Option<Vec<u8>>> {
     if keys(&prompt).any(|key| !matches!(key, b"instruction" | b"instruction_revision")) {
         return None;
     }
-    let Some(instruction) = text(bytes, field(&prompt, "instruction")?) else {
+    let range = field(&prompt, "instruction")?;
+    if bytes.get(range.start) != Some(&b'"') {
         return Some(None);
-    };
-    Some(Some(text_block(&instruction)?))
-}
-
-fn text_block(text: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(text.len() + 32);
+    }
+    let raw = &bytes[range];
+    let mut out = Vec::with_capacity(raw.len() + 24);
     out.extend_from_slice(br#"{"type":"text","text":"#);
-    quoted(&mut out, text)?;
+    out.extend_from_slice(raw);
     out.push(b'}');
-    Some(out)
+    Some(Some(out))
 }
 
 fn user_message<'a>(blocks: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
-    let mut out = br#"{"role":"user","content":["#.to_vec();
+    let mut out = Vec::new();
+    write_user_message(&mut out, blocks);
+    out
+}
+
+fn write_user_message<'a>(out: &mut Vec<u8>, blocks: impl Iterator<Item = &'a [u8]>) {
+    out.extend_from_slice(br#"{"role":"user","content":["#);
     for (index, block) in blocks.enumerate() {
         if index > 0 {
             out.push(b',');
@@ -470,22 +476,28 @@ fn user_message<'a>(blocks: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
         out.extend_from_slice(block);
     }
     out.extend_from_slice(b"]}");
-    out
-}
-
-fn user(text: &str) -> Option<Vec<u8>> {
-    let block = text_block(text)?;
-    Some(user_message(std::iter::once(block.as_slice())))
 }
 
 impl Log<'_> {
-    fn push(&mut self, message: Vec<u8>) -> Option<()> {
+    fn push_known(&mut self, range: Range<usize>, speaker: Speaker, thinking: bool) {
+        if thinking {
+            self.thinking = true;
+        }
+        self.messages.push(range);
+        self.speakers.push(speaker);
+    }
+
+    fn push(&mut self, message: &[u8]) -> Option<()> {
         let mut results = Vec::new();
-        let speaker = self::message(&message, 0..message.len(), &mut results, &mut self.thinking)?;
+        let speaker = self::message(message, 0..message.len(), &mut results, &mut self.thinking)?;
         let at = self.messages.len();
-        self.results
-            .extend(results.into_iter().map(|(range, tokens)| (at, range, tokens)));
-        self.messages.push(message);
+        if self.clearing {
+            self.results
+                .extend(results.into_iter().map(|(range, tokens)| (at, range, tokens)));
+        }
+        let start = self.arena.len();
+        self.arena.extend_from_slice(message);
+        self.messages.push(start..self.arena.len());
         self.speakers.push(speaker);
         assert_eq!(
             self.messages.len(),
@@ -515,7 +527,7 @@ impl Log<'_> {
         };
         match *tag {
             b"message" if matches!(self.phase, Phase::Ready) => {
-                self.push(value[inner.clone()].to_vec())?;
+                self.push(&value[inner.clone()])?;
             }
             b"admitted" if matches!(self.phase, Phase::Ready) => {
                 let admitted = fields(value, inner.clone())?;
@@ -527,7 +539,9 @@ impl Log<'_> {
                     return None;
                 }
                 let block = self.queued.remove(input).block?;
-                self.push(user_message(std::iter::once(block.as_slice())))?;
+                let start = self.arena.len();
+                write_user_message(&mut self.arena, std::iter::once(block.as_slice()));
+                self.push_known(start..self.arena.len(), Speaker::User, false);
             }
             b"admit" if matches!(self.phase, Phase::Ready) => self.admit(value, inner.clone())?,
             b"carried" => {
@@ -562,7 +576,7 @@ impl Log<'_> {
             .map(|range| &value[range])
             .chain(std::iter::once(block.as_slice()))
             .chain(after.into_iter().map(|range| &value[range]));
-        self.push(user_message(blocks))
+        self.push(&user_message(blocks))
     }
 
     fn summary(&mut self, bytes: &[u8]) -> Option<()> {
@@ -598,7 +612,7 @@ impl Log<'_> {
         self.messages.clear();
         self.speakers.clear();
         for message in messages {
-            self.push(message)?;
+            self.push(&message)?;
         }
         Some(())
     }
@@ -619,25 +633,27 @@ impl Log<'_> {
         if content.is_empty() {
             return None;
         }
-        let mut out = br#"{"role":"assistant","content":["#.to_vec();
+        let start = self.arena.len();
+        self.arena.extend_from_slice(br#"{"role":"assistant","content":["#);
         let mut calls = Vec::new();
+        let mut has_thinking = false;
         for (index, block) in content.iter().enumerate() {
             if index > 0 {
-                out.push(b',');
+                self.arena.push(b',');
             }
             match block {
                 Block::Text(text) => {
-                    out.extend_from_slice(br#"{"type":"text","text":"#);
-                    quoted(&mut out, text)?;
+                    self.arena.extend_from_slice(br#"{"type":"text","text":"#);
+                    quoted(&mut self.arena, text)?;
                 }
                 Block::ToolUse { id, tool, input } => {
                     let name = self.names.get(usize::try_from(*tool).ok()?)?;
-                    out.extend_from_slice(br#"{"type":"tool_use","id":"#);
-                    quoted(&mut out, id)?;
-                    out.extend_from_slice(br#","name":"#);
-                    quoted(&mut out, name)?;
-                    out.extend_from_slice(br#","input":"#);
-                    out.extend_from_slice(input);
+                    self.arena.extend_from_slice(br#"{"type":"tool_use","id":"#);
+                    quoted(&mut self.arena, id)?;
+                    self.arena.extend_from_slice(br#","name":"#);
+                    quoted(&mut self.arena, name)?;
+                    self.arena.extend_from_slice(br#","input":"#);
+                    self.arena.extend_from_slice(input);
                     calls.push(Call {
                         block: index as u64 + 1,
                         id: id.clone(),
@@ -646,21 +662,23 @@ impl Log<'_> {
                     });
                 }
                 Block::Thinking { text, signature } => {
-                    out.extend_from_slice(br#"{"type":"thinking","thinking":"#);
-                    quoted(&mut out, text)?;
-                    out.extend_from_slice(br#","signature":"#);
-                    quoted(&mut out, &String::from_utf8_lossy(signature))?;
+                    has_thinking = true;
+                    self.arena.extend_from_slice(br#"{"type":"thinking","thinking":"#);
+                    quoted(&mut self.arena, text)?;
+                    self.arena.extend_from_slice(br#","signature":"#);
+                    quoted(&mut self.arena, &String::from_utf8_lossy(signature))?;
                 }
                 Block::Redacted(data) => {
-                    out.extend_from_slice(br#"{"type":"redacted_thinking","data":"#);
-                    quoted(&mut out, &String::from_utf8_lossy(data))?;
+                    has_thinking = true;
+                    self.arena.extend_from_slice(br#"{"type":"redacted_thinking","data":"#);
+                    quoted(&mut self.arena, &String::from_utf8_lossy(data))?;
                 }
                 Block::Native(_) | Block::Retrieve(_) => return None,
             }
-            out.push(b'}');
+            self.arena.push(b'}');
         }
-        out.extend_from_slice(b"]}");
-        self.push(out)?;
+        self.arena.extend_from_slice(b"]}");
+        self.push_known(start..self.arena.len(), Speaker::Assistant, has_thinking);
         if !calls.is_empty() {
             self.phase = Phase::Tools { call, calls };
         }
@@ -687,7 +705,10 @@ impl Log<'_> {
         }) {
             return None;
         }
-        let output = text(bytes, field(&wire, "output")?)?;
+        let output_range = field(&wire, "output")?;
+        if bytes.get(output_range.start) != Some(&b'"') {
+            return None;
+        }
         let error = match &bytes[field(&wire, "success")?] {
             b"true" => false,
             b"false" => true,
@@ -698,17 +719,28 @@ impl Log<'_> {
             "exec" | "wait" => Some(self.tool_result_tokens),
             _ => Some(crate::agent::DIRECT_TOOL_RESULT_TOKEN_LIMIT),
         };
-        let content = match limit {
-            None => output,
-            Some(limit) => match crate::agent::bound_tool_result(ToolResultContent::Text(output), limit).0 {
-                ToolResultContent::Text(text) => text,
-                ToolResultContent::Blocks(_) => return None,
-            },
-        };
-        let mut out = br#"{"type":"tool_result","tool_use_id":"#.to_vec();
+        let raw_output = &bytes[output_range.clone()];
+        let fits_raw = !self.clearing
+            && limit.is_none_or(|limit| {
+                (raw_output.len().saturating_sub(2) as u64) <= limit.saturating_mul(4)
+            });
+        let mut out = Vec::with_capacity(raw_output.len() + target.id.len() + 64);
+        out.extend_from_slice(br#"{"type":"tool_result","tool_use_id":"#);
         quoted(&mut out, &target.id)?;
         out.extend_from_slice(br#","content":"#);
-        quoted(&mut out, &content)?;
+        if fits_raw {
+            out.extend_from_slice(raw_output);
+        } else {
+            let output = text(bytes, output_range)?;
+            let content = match limit {
+                None => output,
+                Some(limit) => match crate::agent::bound_tool_result(ToolResultContent::Text(output), limit).0 {
+                    ToolResultContent::Text(text) => text,
+                    ToolResultContent::Blocks(_) => return None,
+                },
+            };
+            quoted(&mut out, &content)?;
+        }
         if error || target.name == "Bash" {
             out.extend_from_slice(if error {
                 br#","is_error":true"#
@@ -724,15 +756,24 @@ impl Log<'_> {
         let Phase::Tools { calls, .. } = std::mem::replace(&mut self.phase, Phase::Ready) else {
             return None;
         };
-        let mut out = br#"{"role":"user","content":["#.to_vec();
+        let start = self.arena.len();
+        self.arena.extend_from_slice(br#"{"role":"user","content":["#);
         for (index, call) in calls.into_iter().enumerate() {
             if index > 0 {
-                out.push(b',');
+                self.arena.push(b',');
             }
-            out.extend_from_slice(&call.result?);
+            self.arena.extend_from_slice(&call.result?);
         }
-        out.extend_from_slice(b"]}");
-        self.push(out)
+        self.arena.extend_from_slice(b"]}");
+        let range = start..self.arena.len();
+        if self.clearing {
+            let msg = self.arena[range.clone()].to_vec();
+            self.arena.truncate(start);
+            self.push(&msg)
+        } else {
+            self.push_known(range, Speaker::User, false);
+            Some(())
+        }
     }
 
     fn cleared(&mut self, cleared: usize) -> Option<()> {
@@ -744,16 +785,18 @@ impl Log<'_> {
                     .iter()
                     .take_while(|result| result.0 == message)
                     .count();
-            let old = std::mem::take(&mut self.messages[message]);
-            let mut new = Vec::with_capacity(old.len());
+            let old_range = self.messages[message].clone();
+            let new_start = self.arena.len();
             let mut from = 0;
             for (_, range, _) in &self.results[at..end] {
-                new.extend_from_slice(&old[from..range.start]);
-                quoted(&mut new, CLEARED)?;
+                let seg_start = old_range.start + from;
+                let seg_end = old_range.start + range.start;
+                self.arena.extend_from_within(seg_start..seg_end);
+                quoted(&mut self.arena, CLEARED)?;
                 from = range.end;
             }
-            new.extend_from_slice(&old[from..]);
-            self.messages[message] = new;
+            self.arena.extend_from_within(old_range.start + from..old_range.end);
+            self.messages[message] = new_start..self.arena.len();
             at = end;
         }
         Some(())
@@ -798,10 +841,10 @@ async fn walk(
                     .bytes(content)
                     .await
                     .map_err(|error| format!("{error:?}"))?;
-                let (input, _) = unframed(*class, &bytes)?;
+                let (turn, value) = unframed_slices(*class, &bytes)?;
                 match class {
-                    InputClass::Prompt => log.prompt(input.turn, input.value.get().as_bytes()),
-                    InputClass::Harness => log.harness(input.value.get().as_bytes()),
+                    InputClass::Prompt => log.prompt(turn.to_owned(), value),
+                    InputClass::Harness => log.harness(value),
                     _ => None,
                 }
             }
@@ -853,6 +896,17 @@ pub async fn spliced_session(
     turn: &str,
     prompt: &Prompt,
 ) -> Result<Resumed, String> {
+    spliced_inner(gates, names, turn, prompt)
+        .await
+        .map(|(resumed, _)| resumed)
+}
+
+pub async fn spliced_resumable(
+    gates: GateSession,
+    names: Vec<String>,
+    turn: &str,
+    prompt: &Prompt,
+) -> Result<(Resumed, GateSession), String> {
     spliced_inner(gates, names, turn, prompt).await
 }
 
@@ -867,7 +921,9 @@ pub async fn spliced(
     let gates = GateSession::read(Arc::clone(&store), session, policy)
         .await
         .map_err(|error| format!("{error:?}"))?;
-    spliced_inner(gates, names, turn, prompt).await
+    spliced_inner(gates, names, turn, prompt)
+        .await
+        .map(|(resumed, _)| resumed)
 }
 
 async fn spliced_inner(
@@ -875,28 +931,28 @@ async fn spliced_inner(
     mut names: Vec<String>,
     turn: &str,
     prompt: &Prompt,
-) -> Result<Resumed, String> {
+) -> Result<(Resumed, GateSession), String> {
     let session_id = gates.session().id().to_owned();
     let store = Arc::clone(gates.store());
     let live = gates.live().map_err(|error| format!("{error:?}"))?;
     if live.seen(&prompt_id(turn)) {
-        return Ok(Resumed::Declined("the log already holds this prompt"));
+        return Ok((Resumed::Declined("the log already holds this prompt"), gates));
     }
     let Some(digest) = live.template() else {
-        return Ok(Resumed::Declined("the live context holds no template"));
+        return Ok((Resumed::Declined("the live context holds no template"), gates));
     };
     if !gates
         .unresolved()
         .map_err(|error| format!("{error:?}"))?
         .is_empty()
     {
-        return Ok(Resumed::Declined("the live context holds open effects"));
+        return Ok((Resumed::Declined("the live context holds open effects"), gates));
     }
     let PromptInput::Text(instruction) = &prompt.instruction else {
-        return Ok(Resumed::Declined(SHAPE));
+        return Ok((Resumed::Declined(SHAPE), gates));
     };
     if !prompt.transcript().is_empty() {
-        return Ok(Resumed::Declined(SHAPE));
+        return Ok((Resumed::Declined(SHAPE), gates));
     }
     let body = store
         .template(&digest)
@@ -904,7 +960,7 @@ async fn spliced_inner(
         .map_err(|error| error.to_string())?
         .ok_or("the live template is missing")?;
     let Some(template) = template(&body) else {
-        return Ok(Resumed::Declined(SHAPE));
+        return Ok((Resumed::Declined(SHAPE), gates));
     };
     for name in &template.tool_names {
         if !names.contains(name) {
@@ -914,9 +970,16 @@ async fn spliced_inner(
     gates
         .tool_table(&crate::durability::ClaudeExtract::new(names.clone()))
         .map_err(|error| format!("{error:?}"))?;
+    let entries = gates
+        .live()
+        .map_err(|error| format!("{error:?}"))?
+        .entries()
+        .len();
     let mut log = Log {
-        messages: Vec::new(),
-        speakers: Vec::new(),
+        arena: Vec::with_capacity(entries.saturating_mul(256)),
+        clearing: template.clearing,
+        messages: Vec::with_capacity(entries / 2 + 4),
+        speakers: Vec::with_capacity(entries / 2 + 4),
         names: &names,
         open: None,
         phase: Phase::Ready,
@@ -935,16 +998,16 @@ async fn spliced_inner(
         || !matches!(log.phase, Phase::Ready)
         || log.messages.is_empty()
     {
-        return Ok(Resumed::Declined(SHAPE));
+        return Ok((Resumed::Declined(SHAPE), gates));
     }
     if log.thinking && !template.thinking_kept {
-        return Ok(Resumed::Declined(SHAPE));
+        return Ok((Resumed::Declined(SHAPE), gates));
     }
     if template.clearing {
         let tokens = log.results.iter().map(|result| result.2).collect::<Vec<_>>();
         let (_, cleared) = cleared_through(&tokens, None);
         if cleared > 0 && template.clearing_floors {
-            return Ok(Resumed::Declined(SHAPE));
+            return Ok((Resumed::Declined(SHAPE), gates));
         }
         log.cleared(cleared).ok_or("a cleared tool result does not encode")?;
     }
@@ -977,15 +1040,18 @@ async fn spliced_inner(
         out.extend_from_slice(system);
     }
     if !crate::sim::mutated(crate::sim::Mutation::SplicedPromptDropped) {
-        log.push(user(instruction).ok_or("the prompt does not encode")?)
-            .ok_or("the prompt is not a user message")?;
+        let start = log.arena.len();
+        log.arena.extend_from_slice(br#"{"role":"user","content":[{"type":"text","text":"#);
+        quoted(&mut log.arena, instruction).ok_or("the prompt does not encode")?;
+        log.arena.extend_from_slice(b"}]}");
+        log.push_known(start..log.arena.len(), Speaker::User, false);
     }
     out.extend_from_slice(b",\"messages\":[");
     for (index, at) in wire_order(&log.speakers).into_iter().enumerate() {
         if index > 0 {
             out.push(b',');
         }
-        out.extend_from_slice(&log.messages[at]);
+        out.extend_from_slice(&log.arena[log.messages[at].clone()]);
     }
     out.extend_from_slice(b"],");
     if let Some(tools) = &template.tools {
@@ -998,7 +1064,7 @@ async fn spliced_inner(
     out.extend_from_slice(b"},\"stream\":true}");
     let body = String::from_utf8(out).map_err(|error| error.to_string())?;
     let wire = PreparedWire::spliced(
-        body,
+        String::new(),
         SplicedWire {
             agent: template.agent,
             context_management: template.context_management,
@@ -1015,8 +1081,5 @@ async fn spliced_inner(
         .entry("anthropic-version")
         .or_insert(HeaderValue::from_static(ANTHROPIC_VERSION));
     headers.append(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    Ok(Resumed::Rendered {
-        body: wire.body().to_owned(),
-        headers,
-    })
+    Ok((Resumed::Rendered { body, headers }, gates))
 }

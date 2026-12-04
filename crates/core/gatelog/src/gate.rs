@@ -321,6 +321,11 @@ impl Writer {
         &self.pending.entries
     }
 
+    #[must_use]
+    pub fn pending_chunks(&self) -> &[ChunkRow] {
+        &self.pending.rows
+    }
+
     const fn idle(&self) -> Result<(), WriterError> {
         if self.sending.is_some() {
             return Err(WriterError::Sending);

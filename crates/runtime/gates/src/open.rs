@@ -143,34 +143,40 @@ fn json(bytes: &[u8]) -> Result<Box<RawValue>, GatesError> {
 
 impl GateSession {
     pub(crate) async fn plain_chunks(&self, hashes: &[Hash]) -> Result<Vec<ChunkRow>, GatesError> {
-        let live = self.live()?;
-        let keys = hashes
-            .iter()
-            .map(|hash| {
-                live.chunk(hash).ok_or_else(|| {
-                    GatesError::Facts("a chunk is outside the live context".to_owned())
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut bodies = Bodies { rows: Vec::new() };
-        self.chunks(&keys, &mut bodies).await?;
-        let live = self.live()?;
-        bodies
-            .rows
-            .into_iter()
-            .map(|(key, body)| {
+        let writer = self.writer()?;
+        let live = writer.live();
+        let pending = writer.pending_chunks();
+        let mut out = Vec::with_capacity(hashes.len());
+        let mut keys = Vec::new();
+        for hash in hashes {
+            if let Some(row) = pending.iter().find(|row| row.hash == *hash) {
+                out.push(row.clone());
+            } else if let Some(key) = live.chunk(hash) {
+                keys.push(key);
+            } else {
+                return Err(GatesError::Facts(
+                    "a chunk is outside the live context".to_owned(),
+                ));
+            }
+        }
+        if !keys.is_empty() {
+            let mut bodies = Bodies { rows: Vec::new() };
+            self.chunks(&keys, &mut bodies).await?;
+            let live = self.live()?;
+            for (key, body) in bodies.rows {
                 let row = ChunkRow {
                     hash: key.hash,
                     body,
                 };
-                chunk_body(&row, live.compressed(key.seq))
-                    .map(|body| ChunkRow {
-                        hash: key.hash,
-                        body,
-                    })
-                    .map_err(|error| GatesError::Facts(error.to_string()))
-            })
-            .collect()
+                let body = chunk_body(&row, live.compressed(key.seq))
+                    .map_err(|error| GatesError::Facts(error.to_string()))?;
+                out.push(ChunkRow {
+                    hash: key.hash,
+                    body,
+                });
+            }
+        }
+        Ok(out)
     }
 
     pub async fn bytes(&self, content: &Content) -> Result<Vec<u8>, GatesError> {
@@ -429,7 +435,7 @@ impl GateSession {
                     } else {
                         base + facts.len() as u64
                     };
-                    state.output(call, blocks, extract);
+                    state.output(call, blocks, extract, tools, self.workspace.is_some());
                     let effect = at.is_some_and(|at| gated.contains(&at));
                     for index in 0..blocks.len() {
                         let Some(used) = used(extract, blocks, index) else {

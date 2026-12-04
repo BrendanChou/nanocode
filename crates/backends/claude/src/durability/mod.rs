@@ -46,7 +46,7 @@ pub(crate) use format::{Prefix, keep_prefix, prefix};
 pub use prefetch::{Prefetch, Prefetches};
 pub(crate) use referenced::{Referenced, content_ref};
 pub use resume::{Resumed, pending_wire, recovered, recovered_session, resumed, resumed_wire};
-pub use spliced::{spliced, spliced_session};
+pub use spliced::{spliced, spliced_resumable, spliced_session};
 
 pub use format::{ClaudeCheckpointFormat, forget_templates};
 
@@ -328,6 +328,7 @@ async fn import_payload(
 
 impl ClaudeBuilder {
     async fn folded(self, state: DurableSession) -> AgentResult<Self> {
+        let bounded = state.memory_budget().is_bounded();
         let log = state.facts().ok_or_else(|| {
             agent_error(nanocode_durability::Error::InvalidState(
                 "a facts-only durable session keeps a fact log".to_owned(),
@@ -342,6 +343,9 @@ impl ClaudeBuilder {
         let facts = ClaudeFacts::opened(log, true)?;
         let restored = facts.read(ClaudeFold::restored).await?;
         let standing = facts.read(ClaudeFold::standing).await?;
+        if bounded {
+            facts.index_live().await?;
+        }
         let journal = nanocode_agent_core::backend::ChildJournal::new(Arc::new(ScratchJournal(
             Arc::clone(&scratch),
         )));
@@ -372,6 +376,11 @@ impl ClaudeBuilder {
         if let Some(facts) = &execution.facts {
             facts.seed_synced(synced);
         }
+        let builder = if bounded {
+            builder.plan_request_bodies(true)
+        } else {
+            builder
+        };
         Ok(builder.folded_standing(standing))
     }
 

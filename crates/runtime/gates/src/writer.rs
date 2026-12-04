@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use nanocode_durability_core::StoreError;
 use nanocode_gatelog::{
-    Accepted, Block, Call, ChunkKey, ChunkSink, ClientId, Codec, Committed, Content, Encoded,
+    Accepted, Block, Call, ChunkKey, ChunkSink, ClientId, Codec, Committed, Content,
     Entry, GateError, GateStore, Hash, Head, InputClass, Key, Kind, LiveContext, LiveError,
     LiveSink, Outcome, Resolution, Resume, Session, Status, ValueKind, Writer, WriterError, check,
     decode, resolve,
@@ -763,43 +763,51 @@ impl GateSession {
     }
     pub async fn flush(&mut self) -> Result<Committed, GatesError> {
         self.claim().await?;
-        let writer = self.writer()?;
-        let gate: Encoded = writer
-            .sending()
-            .cloned()
-            .ok_or(GatesError::Writer(WriterError::NotSending))?;
-        let before = writer.live().head();
-        let templates = writer.sending_templates().to_vec();
-        let uploads: Vec<(Hash, &[u8])> = self
-            .uploads
-            .iter()
-            .filter(|(digest, _)| templates.contains(digest))
-            .map(|(digest, body)| (*digest, body.as_slice()))
-            .collect();
-        let appended = self
-            .store
-            .append_templated(&self.session, before, &gate, &templates, &uploads)
-            .await;
-        drop(uploads);
-        let resolution = match appended {
-            Ok(head) => Resolution::Committed(head),
-            Err(GateError::Fenced { head }) => Resolution::Fenced(head),
-            Err(GateError::Backend(StoreError::NotCommitted(_))) => Resolution::Retry,
-            Err(GateError::Uncertain | GateError::Backend(_)) => {
-                let Some(tip) = self.store.tip(&self.session).await? else {
-                    return Err(GatesError::Store(StoreError::NotCommitted(
-                        "the session has no head".to_owned(),
-                    )));
-                };
-                resolve(&gate, before, tip)
-            }
+        let (resolution, templates, kind, gate_len, gate_check) = {
+            let writer = match &self.lane {
+                Lane::Reading(writer) | Lane::Writing(writer) => writer,
+                Lane::Fenced(head) => return Err(GatesError::Fenced(*head)),
+            };
+            let gate = writer
+                .sending()
+                .ok_or(GatesError::Writer(WriterError::NotSending))?;
+            let before = writer.live().head();
+            let templates = writer.sending_templates().to_vec();
+            let kind = gate.header.kind;
+            let gate_len = gate.bytes.len() as u64;
+            let gate_check = self.store.keeps_snapshots().then(|| check(&gate.bytes));
+            let uploads: Vec<(Hash, &[u8])> = self
+                .uploads
+                .iter()
+                .filter(|(digest, _)| templates.contains(digest))
+                .map(|(digest, body)| (*digest, body.as_slice()))
+                .collect();
+            let appended = self
+                .store
+                .append_templated(&self.session, before, gate, &templates, &uploads)
+                .await;
+            drop(uploads);
+            let resolution = match appended {
+                Ok(head) => Resolution::Committed(head),
+                Err(GateError::Fenced { head }) => Resolution::Fenced(head),
+                Err(GateError::Backend(StoreError::NotCommitted(_))) => Resolution::Retry,
+                Err(GateError::Uncertain | GateError::Backend(_)) => {
+                    let Some(tip) = self.store.tip(&self.session).await? else {
+                        return Err(GatesError::Store(StoreError::NotCommitted(
+                            "the session has no head".to_owned(),
+                        )));
+                    };
+                    resolve(gate, before, tip)
+                }
+            };
+            (resolution, templates, kind, gate_len, gate_check)
         };
         match resolution {
             Resolution::Committed(head) => {
                 let committed = self.writing()?.committed(head)?;
                 self.uploads
                     .retain(|(digest, _)| !templates.contains(digest));
-                if gate.header.kind == Kind::Compaction
+                if kind == Kind::Compaction
                     && let Some(viewed) = &self.viewed
                     && !crate::sim::mutated(crate::sim::Mutation::RootsKept)
                 {
@@ -807,7 +815,7 @@ impl GateSession {
                 }
                 self.checkpoint_bytes = self
                     .checkpoint_bytes
-                    .saturating_add(gate.bytes.len() as u64);
+                    .saturating_add(gate_len);
                 let due_gates = self.checkpoint_every_gates > 0
                     && head.last.saturating_sub(self.checkpoint_seq) >= self.checkpoint_every_gates;
                 let due_bytes = self.checkpoint_every_bytes > 0
@@ -816,11 +824,12 @@ impl GateSession {
                     && head.last > 0
                     && head.deferred_base == 0
                     && (due_gates || due_bytes)
+                    && let Some(gate_check) = gate_check
                     && let Ok(writer) = self.writer()
                     && let Ok(Some(body)) = crate::kept::Kept::encode_live_only(
                         head.last,
                         head.root,
-                        check(&gate.bytes),
+                        gate_check,
                         self.session.key(),
                         self.policy.codec,
                         writer.live(),

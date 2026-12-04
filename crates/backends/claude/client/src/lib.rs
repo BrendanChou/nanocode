@@ -297,10 +297,14 @@ pub enum Role {
 /// Tool input JSON kept as raw bytes: serializes without a parsed-tree peak.
 /// Wire-identical to serde_json::Value for JSON objects. A restored input shares the bytes of the
 /// record it was read from rather than holding a copy.
+const RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
+
+#[derive(Clone)]
 pub struct RawInput(Repr);
 
+#[derive(Clone)]
 enum Repr {
-    Owned(Box<RawValue>),
+    Owned(Arc<Box<RawValue>>),
     Shared(nanocode_sync::SharedStr),
 }
 
@@ -335,13 +339,13 @@ impl RawInput {
         let mut bytes = Vec::with_capacity(counted.0);
         serde_json::to_writer(&mut bytes, v).expect("a Value serializes to JSON");
         let text = String::from_utf8(bytes).expect("JSON is UTF-8");
-        Self(Repr::Owned(
+        Self(Repr::Owned(Arc::new(
             RawValue::from_string(text).expect("a Value serializes to JSON"),
-        ))
+        )))
     }
 
     pub fn from_string(s: String) -> Result<Self, serde_json::Error> {
-        RawValue::from_string(s).map(|raw| Self(Repr::Owned(raw)))
+        RawValue::from_string(s).map(|raw| Self(Repr::Owned(Arc::new(raw))))
     }
 
     /// The input as bytes that another owner, such as a response record, already holds.
@@ -351,9 +355,9 @@ impl RawInput {
     }
 
     pub fn empty_object() -> Self {
-        Self(Repr::Owned(
+        Self(Repr::Owned(Arc::new(
             RawValue::from_string("{}".to_owned()).expect("valid JSON"),
-        ))
+        )))
     }
 
     pub fn is_object(&self) -> bool {
@@ -364,17 +368,6 @@ impl RawInput {
 impl std::fmt::Debug for RawInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("RawInput").field(&self.get()).finish()
-    }
-}
-
-impl Clone for RawInput {
-    fn clone(&self) -> Self {
-        match &self.0 {
-            Repr::Owned(raw) => Self(Repr::Owned(
-                RawValue::from_string(raw.get().to_owned()).expect("a RawInput holds valid JSON"),
-            )),
-            Repr::Shared(shared) => Self(Repr::Shared(shared.clone())),
-        }
     }
 }
 
@@ -398,20 +391,97 @@ impl std::fmt::Display for RawInput {
 
 impl Serialize for RawInput {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match &self.0 {
-            Repr::Owned(raw) => raw.serialize(serializer),
-            Repr::Shared(shared) => {
-                let raw: &RawValue =
-                    serde_json::from_str(shared.as_str()).map_err(serde::ser::Error::custom)?;
-                raw.serialize(serializer)
-            }
-        }
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct(RAW_VALUE_TOKEN, 1)?;
+        state.serialize_field(RAW_VALUE_TOKEN, self.get())?;
+        state.end()
     }
 }
 
 impl<'de> Deserialize<'de> for RawInput {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Value::deserialize(deserializer).map(|v| Self::from_value(&v))
+        struct RawInputVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for RawInputVisitor {
+            type Value = RawInput;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any valid JSON value")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(RawInput::from_value(&Value::Bool(value)))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(RawInput::from_value(&Value::Number(value.into())))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(RawInput::from_value(&Value::Number(value.into())))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                Ok(RawInput::from_value(
+                    &serde_json::Number::from_f64(value).map_or(Value::Null, Value::Number),
+                ))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(RawInput::from_value(&Value::String(value.to_owned())))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(RawInput::from_value(&Value::String(value)))
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawInput::from_value(&Value::Null))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawInput::from_value(&Value::Null))
+            }
+
+            fn visit_newtype_struct<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                Value::deserialize(deserializer).map(|v| RawInput::from_value(&v))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element::<Value>()? {
+                    items.push(item);
+                }
+                Ok(RawInput::from_value(&Value::Array(items)))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let Some(first_key) = map.next_key::<String>()? else {
+                    return Ok(RawInput::empty_object());
+                };
+                if first_key == RAW_VALUE_TOKEN {
+                    let raw: String = map.next_value()?;
+                    return RawInput::from_string(raw).map_err(serde::de::Error::custom);
+                }
+                let mut object = serde_json::Map::new();
+                object.insert(first_key, map.next_value::<Value>()?);
+                while let Some((key, value)) = map.next_entry::<String, Value>()? {
+                    object.insert(key, value);
+                }
+                Ok(RawInput::from_value(&Value::Object(object)))
+            }
+        }
+
+        deserializer.deserialize_newtype_struct(RAW_VALUE_TOKEN, RawInputVisitor)
     }
 }
 
@@ -423,7 +493,7 @@ impl From<Value> for RawInput {
 
 impl From<Box<RawValue>> for RawInput {
     fn from(raw: Box<RawValue>) -> Self {
-        Self(Repr::Owned(raw))
+        Self(Repr::Owned(Arc::new(raw)))
     }
 }
 
@@ -4224,10 +4294,36 @@ fn api_body<M: WireMessage>(
     }
     let previous = cache.and_then(WireCache::hashed).unwrap_or_default();
     let known = previous.known(messages);
-    let fresh = messages[known..]
-        .iter()
-        .map(|message| message.digests(&encode))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut cached = cache.and_then(WireCache::body).unwrap_or_default();
+    let body_known = cached.known(messages);
+    cached.truncate(body_known);
+    let fresh = if known == body_known {
+        let remaining = messages.len().saturating_sub(known);
+        if remaining > 1 {
+            cached.reserve(remaining.saturating_mul(256));
+        }
+        let mut fresh = Vec::with_capacity(remaining);
+        for message in &messages[known..] {
+            let json = message.encoded(false, &encode)?;
+            fresh.push(MessageDigests::of(&json));
+            cached.append(&json, message.wire_id());
+        }
+        fresh
+    } else {
+        let fresh = messages[known..]
+            .iter()
+            .map(|message| message.digests(&encode))
+            .collect::<Result<Vec<_>, _>>()?;
+        let remaining = messages.len().saturating_sub(body_known);
+        if remaining > 1 {
+            cached.reserve(remaining.saturating_mul(256));
+        }
+        for message in &messages[body_known..] {
+            let json = message.encoded(false, &encode)?;
+            cached.append(&json, message.wire_id());
+        }
+        fresh
+    };
     let shared = previous.shared(known, &fresh);
     let hashed = previous.resume(
         shared,
@@ -4235,13 +4331,6 @@ fn api_body<M: WireMessage>(
         messages[known..].iter().map(WireMessage::wire_id),
         fresh,
     );
-    let mut cached = cache.and_then(WireCache::body).unwrap_or_default();
-    let body_known = cached.known(messages);
-    cached.truncate(body_known);
-    for message in &messages[body_known..] {
-        let json = message.encoded(false, &encode)?;
-        cached.append(&json, message.wire_id());
-    }
     let tail_len = tail.iter().map(|part| part.len()).sum::<usize>() + "],".len();
     let mut head = String::with_capacity(start);
     opening.iter().for_each(|part| head.push_str(part));
@@ -4718,6 +4807,13 @@ impl BlockAccumulator {
     fn canonical_object(
         fragments: String,
     ) -> Result<RawInput, (String, Option<serde_json::Error>)> {
+        if is_canonical_flat_object(fragments.as_bytes())
+            && serde_json::from_str::<&RawValue>(&fragments).is_ok()
+        {
+            let input = RawInput::from_string(fragments).expect("validated JSON object");
+            assert!(input.is_object(), "a canonical tool input is a JSON object");
+            return Ok(input);
+        }
         match serde_json::from_str::<Value>(&fragments) {
             Ok(value) if value.is_object() => {
                 drop(fragments);
@@ -5238,4 +5334,124 @@ pub fn is_user_turn_start(message: &Message) -> bool {
             .content
             .iter()
             .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
+}
+
+fn is_canonical_flat_object(bytes: &[u8]) -> bool {
+    if bytes.len() < 2 || bytes[0] != b'{' || bytes[bytes.len() - 1] != b'}' {
+        return false;
+    }
+    if bytes.len() == 2 {
+        return true;
+    }
+    let mut i = 1;
+    let end = bytes.len() - 1;
+    let mut prev_key: Option<&[u8]> = None;
+    loop {
+        if i >= end || bytes[i] != b'"' {
+            return false;
+        }
+        i += 1;
+        let key_start = i;
+        while i < end {
+            let b = bytes[i];
+            if b == b'"' {
+                break;
+            }
+            if b == b'\\' || b < 0x20 {
+                return false;
+            }
+            i += 1;
+        }
+        if i >= end || bytes[i] != b'"' {
+            return false;
+        }
+        let key = &bytes[key_start..i];
+        if let Some(prev) = prev_key
+            && prev >= key
+        {
+            return false;
+        }
+        prev_key = Some(key);
+        i += 1;
+        if i >= end || bytes[i] != b':' {
+            return false;
+        }
+        i += 1;
+        if i >= end {
+            return false;
+        }
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < end {
+                    let b = bytes[i];
+                    if b == b'"' {
+                        break;
+                    }
+                    if b < 0x20 {
+                        return false;
+                    }
+                    if b == b'\\' {
+                        i += 1;
+                        if i >= end {
+                            return false;
+                        }
+                        if !matches!(bytes[i], b'"' | b'\\' | b'b' | b'f' | b'n' | b'r' | b't') {
+                            return false;
+                        }
+                    }
+                    i += 1;
+                }
+                if i >= end || bytes[i] != b'"' {
+                    return false;
+                }
+                i += 1;
+            }
+            b't' => {
+                if bytes.get(i..i + 4) != Some(b"true") {
+                    return false;
+                }
+                i += 4;
+            }
+            b'f' => {
+                if bytes.get(i..i + 5) != Some(b"false") {
+                    return false;
+                }
+                i += 5;
+            }
+            b'n' => {
+                if bytes.get(i..i + 4) != Some(b"null") {
+                    return false;
+                }
+                i += 4;
+            }
+            b'0' => {
+                i += 1;
+            }
+            b'-' => {
+                i += 1;
+                if i >= end || !matches!(bytes[i], b'1'..=b'9') {
+                    return false;
+                }
+                i += 1;
+                while i < end && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            b'1'..=b'9' => {
+                i += 1;
+                while i < end && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            _ => return false,
+        }
+        if i == end {
+            return true;
+        }
+        if bytes[i] != b',' {
+            return false;
+        }
+        i += 1;
+    }
 }

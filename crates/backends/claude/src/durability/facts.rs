@@ -27,6 +27,7 @@ struct Owner {
     log: Arc<dyn FactLog>,
     folded: Option<Folded<ClaudeFold>>,
     synced: Vec<u64>,
+    index_live: bool,
 }
 
 fn store_error(error: nanocode_durability::StoreError) -> NanocodeError {
@@ -114,9 +115,13 @@ impl Owner {
             ));
         }
         self.synced.clear();
-        fold_facts::<ClaudeFold>(&*self.log)
+        let mut folded = fold_facts::<ClaudeFold>(&*self.log)
             .await
-            .map_err(store_error)
+            .map_err(store_error)?;
+        if self.index_live {
+            folded.state_mut().index();
+        }
+        Ok(folded)
     }
 
     async fn read<R>(&mut self, read: impl FnOnce(&ClaudeFold) -> R) -> Result<R> {
@@ -158,9 +163,12 @@ impl Owner {
         {
             return Err(store_error(refused));
         }
-        let folded = fold_facts::<ClaudeFold>(&*self.log)
+        let mut folded = fold_facts::<ClaudeFold>(&*self.log)
             .await
             .map_err(store_error)?;
+        if self.index_live {
+            folded.state_mut().index();
+        }
         if folded.seq() == at {
             self.folded = Some(folded);
             return Err(store_error(refused));
@@ -196,11 +204,25 @@ impl Owner {
     }
 
     async fn refresh(&mut self) -> Result<()> {
-        let folded = fold_facts::<ClaudeFold>(&*self.log)
+        let mut folded = fold_facts::<ClaudeFold>(&*self.log)
             .await
             .map_err(store_error)?;
+        if self.index_live {
+            folded.state_mut().index();
+        }
         self.synced.clear();
         self.folded = Some(folded);
+        Ok(())
+    }
+
+    async fn index_live(&mut self) -> Result<()> {
+        if self.log.persists() || self.log.remembers() {
+            return Ok(());
+        }
+        self.index_live = true;
+        if let Some(folded) = self.folded.as_mut() {
+            folded.state_mut().index();
+        }
         Ok(())
     }
 }
@@ -217,6 +239,7 @@ impl ClaudeFacts {
             log,
             folded: None,
             synced: Vec::new(),
+            index_live: false,
         })?;
         Ok(Self {
             jobs,
@@ -231,6 +254,10 @@ impl ClaudeFacts {
 
     pub(crate) const fn reconciles(&self) -> bool {
         self.reconciles
+    }
+
+    pub(crate) async fn index_live(&self) -> Result<()> {
+        self.run(|owner| Box::pin(owner.index_live())).await?
     }
 
     pub(crate) async fn decide(&self, turn: &str, decision: super::ClaudeDecision) -> Result<u64> {

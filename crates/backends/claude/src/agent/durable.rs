@@ -1603,22 +1603,23 @@ impl State {
                 recorded: shared,
             },
         ) = call;
-        let input_value = input.to_value();
         let (writes, timing) = journal;
         let index = cursor.index;
         let step = format!("tool-{index}-{id}");
         let effect = cursor.effect(self, &step);
         let admitted = if let Some(effect) = &effect {
+            let payload = if self.pages_messages() {
+                serde_json::value::to_raw_value(&Call {
+                    id,
+                    input: &input,
+                    name,
+                })
+                .map_err(provider_error)?
+            } else {
+                serde_json::value::to_raw_value(&Value::Null).map_err(provider_error)?
+            };
             effect
-                .begin_tool(
-                    serde_json::value::to_raw_value(&Call {
-                        id,
-                        input: &input,
-                        name,
-                    })
-                    .map_err(provider_error)?,
-                    writes,
-                )
+                .begin_tool(payload, writes)
                 .await?
         } else {
             Step::Execute
@@ -1677,6 +1678,8 @@ impl State {
             _ => None,
         };
         let interrupted = interrupted && recovered.is_none() && !undispatched;
+        let input_value = input.to_value();
+        drop(input);
         let checked = handler
             .filter(|_| crate::upstream::tool_definition(name).is_some())
             .and_then(|_| {

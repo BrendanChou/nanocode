@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+use std::cell::RefCell;
+
 use nanocode_zstd::{DecoderOptions, FrameHeader, StreamingDecoder, parse_frame_header};
 
 use crate::wire::WireError;
@@ -133,13 +136,10 @@ pub fn decompress(
         single_frame: true,
         ..DecoderOptions::default()
     };
-    let mut decoder = if dictionary.bytes.is_empty() {
-        StreamingDecoder::new(options)
-    } else {
-        StreamingDecoder::with_dictionary(options, dictionary.bytes)
-    };
+    thread_local! {
+        static DECODER: RefCell<StreamingDecoder> = RefCell::new(StreamingDecoder::default());
+    }
+    let dict = (!dictionary.bytes.is_empty()).then_some(Cow::Borrowed(dictionary.bytes));
     let failed = |error: nanocode_zstd::Error| WireError::Codec(error.to_string());
-    decoder.push(frame).map_err(failed)?;
-    decoder.finish().map_err(failed)?;
-    Ok(decoder.take_output())
+    DECODER.with_borrow_mut(|decoder| decoder.decompress_reuse(frame, options, dict).map_err(failed))
 }

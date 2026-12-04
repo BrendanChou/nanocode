@@ -167,6 +167,11 @@ impl CachedBody {
         self.ids.push(id);
     }
 
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        let length = self.buffer.len();
+        self.owned(length).reserve(additional);
+    }
+
     pub(crate) const fn buffer(&self) -> &Arc<String> {
         &self.buffer
     }

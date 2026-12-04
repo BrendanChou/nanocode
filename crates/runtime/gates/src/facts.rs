@@ -85,7 +85,16 @@ impl FactState {
         };
     }
 
-    pub(crate) fn output(&mut self, call: u64, blocks: &[Block], extract: &dyn Extract) {
+    pub(crate) fn output(
+        &mut self,
+        call: u64,
+        blocks: &[Block],
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+        keep_reads: bool,
+    ) {
+        let mut kept_blocks = keep_reads.then(|| Vec::with_capacity(blocks.len()));
+        let mut any_read = false;
         for (block, kind) in blocks.iter().enumerate() {
             match kind {
                 Block::ToolUse { id, .. } => {
@@ -100,8 +109,22 @@ impl FactState {
                 }
                 _ => {}
             }
+            if let Some(out) = &mut kept_blocks {
+                let retain = matches!(kind, Block::ToolUse { .. })
+                    && extract
+                        .intended(blocks, block)
+                        .is_some_and(|intended| tools.reads(&intended.tool));
+                if retain {
+                    any_read = true;
+                    out.push(kind.clone());
+                } else {
+                    out.push(Block::Native(Vec::new()));
+                }
+            }
         }
-        self.outputs.insert(call, blocks.to_vec());
+        if any_read && let Some(out) = kept_blocks {
+            self.outputs.insert(call, out);
+        }
         self.calls = call + 1;
     }
 
@@ -116,7 +139,7 @@ impl FactState {
 pub(crate) struct Appended {
     first: u64,
     facts: Vec<StoredFact>,
-    blobs: Vec<(Digest, Box<RawValue>)>,
+    blobs: Vec<(Digest, Arc<RawValue>)>,
 }
 
 #[derive(Debug, Default)]
@@ -138,7 +161,7 @@ pub(crate) struct FactSeq {
     prefix: Vec<(u64, StoredFact)>,
     tail: Vec<(u64, StoredFact)>,
     digests: Vec<Digest>,
-    blobs: BTreeMap<Digest, Box<RawValue>>,
+    blobs: BTreeMap<Digest, Arc<RawValue>>,
     buffered: Vec<Appended>,
     readers: Vec<Weak<AtomicU64>>,
     trimmed: Option<u64>,
@@ -309,48 +332,149 @@ impl GateSession {
         keys: &AtomMap<String, Key>,
     ) -> Result<(), GatesError> {
         for appended in appended {
-            let blobs: BTreeMap<Digest, &RawValue> = appended
-                .blobs
-                .iter()
-                .map(|(digest, json)| (*digest, &**json))
-                .collect();
-            for (seq, fact) in (appended.first..).zip(&appended.facts) {
-                if let Fact::Marker(Marker::Blob { digest, .. }) = fact {
+            let blobs: BTreeMap<Digest, Arc<RawValue>> = appended.blobs.into_iter().collect();
+            for (seq, fact) in (appended.first..).zip(appended.facts) {
+                if let Fact::Marker(Marker::Blob { digest, .. }) = &fact {
                     self.facts.blobs.push(*digest);
                     continue;
                 }
-                if !kept(fact) {
+                if !kept(&fact) {
                     continue;
                 }
-                let owned = self.owned(fact, &blobs)?;
-                self.fact(seq, owned, extract, tools, keys).await?;
+                match fact {
+                    Fact::ModelOut(out) => {
+                        let response = self.resolve_ref(&out.response, &blobs)?;
+                        if let Some(decision) = self.facts.compacting.take()
+                            && !crate::sim::mutated(crate::sim::Mutation::CompactionIgnored)
+                        {
+                            self.compacted(&decision, response, extract).await?;
+                            self.facts.compacted = Some(seq);
+                            continue;
+                        }
+                        let extracted = extract.blocks(response).map_err(GatesError::Facts)?;
+                        let call = self.facts.calls;
+                        self.facts.output(
+                            call,
+                            &extracted.blocks,
+                            extract,
+                            tools,
+                            self.workspace.is_some(),
+                        );
+                        self.output(
+                            call,
+                            extracted.blocks,
+                            extracted.cost,
+                            extracted.retrievable,
+                        )
+                        .await?;
+                    }
+                    Fact::EffectResult(result) => {
+                        let Some(&(call, block)) = self.facts.uses.get(&result.call_id) else {
+                            continue;
+                        };
+                        if self.facts.resulted.contains(&(call, block)) {
+                            continue;
+                        }
+                        let output = self.resolve_ref(&result.output, &blobs)?;
+                        match self.view(call, block, output, extract, tools) {
+                            Some((status, view)) => self.reproduced(call, block, status, view)?,
+                            None => {
+                                let (status, bytes) =
+                                    extract.result(output).map_err(GatesError::Facts)?;
+                                self.result(call, block, status, &bytes)?;
+                            }
+                        }
+                        self.facts.resulted.insert((call, block));
+                    }
+                    other => {
+                        let owned = self.into_owned(other, &blobs)?;
+                        self.fact(seq, owned, extract, tools, keys).await?;
+                    }
+                }
             }
         }
         Ok(())
     }
 
-    fn owned(
+    fn resolve_ref<'a>(
         &self,
-        fact: &StoredFact,
-        blobs: &BTreeMap<Digest, &RawValue>,
+        value: &'a Value,
+        blobs: &'a BTreeMap<Digest, Arc<RawValue>>,
+    ) -> Result<&'a RawValue, GatesError> {
+        match value {
+            Value::Inline(json) => Ok(json),
+            Value::Blob(blob) => self
+                .facts
+                .blobs
+                .get(blob.index() as usize)
+                .and_then(|digest| blobs.get(digest))
+                .map(|raw| &**raw)
+                .ok_or_else(|| {
+                    GatesError::Facts(format!(
+                        "fact names blob {} without its value",
+                        blob.index()
+                    ))
+                }),
+        }
+    }
+
+    fn into_owned(
+        &self,
+        fact: StoredFact,
+        blobs: &BTreeMap<Digest, Arc<RawValue>>,
     ) -> Result<OwnedFact<Box<RawValue>>, GatesError> {
         let known = &self.facts.blobs;
-        fact.try_map(
-            |value| match value {
-                Value::Inline(json) => Ok(json.clone()),
-                Value::Blob(blob) => known
-                    .get(blob.index() as usize)
-                    .and_then(|digest| blobs.get(digest))
-                    .map(|json| (*json).to_owned())
-                    .ok_or_else(|| {
-                        GatesError::Facts(format!(
-                            "fact names blob {} without its value",
-                            blob.index()
-                        ))
-                    }),
-            },
-            |decision| Ok(decision.clone()),
-        )
+        let resolve = |value: Value| match value {
+            Value::Inline(json) => Ok(json),
+            Value::Blob(blob) => known
+                .get(blob.index() as usize)
+                .and_then(|digest| blobs.get(digest))
+                .map(|raw| (**raw).to_owned())
+                .ok_or_else(|| {
+                    GatesError::Facts(format!(
+                        "fact names blob {} without its value",
+                        blob.index()
+                    ))
+                }),
+        };
+        Ok(match fact {
+            Fact::Base(base) => Fact::Base(nanocode_durability_core::Base {
+                state: base.state,
+                revision: base.revision,
+                checkpoint: resolve(base.checkpoint)?,
+            }),
+            Fact::Input(input) => Fact::Input(nanocode_durability_core::Input {
+                turn: input.turn,
+                kind: input.kind,
+                value: resolve(input.value)?,
+                metadata: resolve(input.metadata)?,
+                hand: input.hand,
+                first: input.first,
+            }),
+            Fact::ModelOut(out) => Fact::ModelOut(nanocode_durability_core::ModelOut {
+                turn: out.turn,
+                response: resolve(out.response)?,
+                content: out.content,
+            }),
+            Fact::Intent(intent) => Fact::Intent(nanocode_durability_core::Intent {
+                turn: intent.turn,
+                call_id: intent.call_id,
+                tool: intent.tool,
+                target: match intent.target {
+                    IntentTarget::ToolUse(block) => IntentTarget::ToolUse(block),
+                    IntentTarget::Nested { parent, input } => IntentTarget::Nested {
+                        parent,
+                        input: resolve(input)?,
+                    },
+                },
+            }),
+            Fact::EffectResult(result) => Fact::EffectResult(nanocode_durability_core::EffectResult {
+                call_id: result.call_id,
+                output: resolve(result.output)?,
+            }),
+            Fact::Decision(decision) => Fact::Decision(decision),
+            Fact::Marker(marker) => Fact::Marker(marker),
+        })
     }
 
     async fn fact(
@@ -380,7 +504,13 @@ impl GateSession {
                 }
                 let extracted = extract.blocks(&out.response).map_err(GatesError::Facts)?;
                 let call = self.facts.calls;
-                self.facts.output(call, &extracted.blocks, extract);
+                self.facts.output(
+                    call,
+                    &extracted.blocks,
+                    extract,
+                    tools,
+                    self.workspace.is_some(),
+                );
                 self.output(
                     call,
                     extracted.blocks,
@@ -654,7 +784,12 @@ impl GateSession {
                 let replay = Replay {
                     snapshot: Some(snapshot),
                     facts: self.log.tail.clone(),
-                    blobs: self.log.blobs.clone(),
+                    blobs: self
+                        .log
+                        .blobs
+                        .iter()
+                        .map(|(digest, json)| (*digest, (**json).to_owned()))
+                        .collect(),
                 };
                 self.log.read_by(reader);
                 reader.store(self.log.last, Ordering::Release);
@@ -674,7 +809,12 @@ impl GateSession {
         let replay = Replay {
             snapshot: None,
             facts,
-            blobs: self.log.blobs.clone(),
+            blobs: self
+                .log
+                .blobs
+                .iter()
+                .map(|(digest, json)| (*digest, (**json).to_owned()))
+                .collect(),
         };
         self.log.read_by(reader);
         reader.store(self.log.last, Ordering::Release);
@@ -683,7 +823,7 @@ impl GateSession {
 
     pub(crate) async fn visited<R>(
         &mut self,
-        reader: &Frontier,
+        _reader: &Frontier,
         turns: bool,
         extract: &dyn Extract,
         tools: &dyn Tools,
@@ -706,8 +846,6 @@ impl GateSession {
                     .chain(self.log.tail.iter().map(|(_, fact)| fact))
                     .filter(|fact| names_turn(fact)),
             );
-            self.log.read_by(reader);
-            reader.store(self.log.last, Ordering::Release);
             return Ok((visited, self.log.last));
         }
         if !matches!(self.log.retained, Retained::Held) || self.log.trimmed.is_some() {
@@ -722,14 +860,12 @@ impl GateSession {
                 .map(|(_, fact)| fact)
                 .filter(|fact| !turns || names_turn(fact)),
         );
-        self.log.read_by(reader);
-        reader.store(self.log.last, Ordering::Release);
         Ok((visited, self.log.last))
     }
 
     pub(crate) async fn visited_sequenced<R>(
         &mut self,
-        reader: &Frontier,
+        _reader: &Frontier,
         extract: &dyn Extract,
         tools: &dyn Tools,
         keys: &AtomMap<String, Key>,
@@ -746,8 +882,6 @@ impl GateSession {
                 .chain(&self.log.tail)
                 .map(|(seq, fact)| (*seq, fact)),
         );
-        self.log.read_by(reader);
-        reader.store(self.log.last, Ordering::Release);
         Ok((visited, self.log.last))
     }
 
@@ -791,7 +925,7 @@ impl GateSession {
             .blobs
             .iter()
             .filter(|(digest, _)| named.contains(*digest))
-            .map(|(digest, json)| (*digest, json.clone()))
+            .map(|(digest, json)| (*digest, (**json).to_owned()))
             .collect();
         let first = self.log.last + 1;
         let mut sink = Collect {
@@ -828,6 +962,10 @@ impl GateSession {
         });
         if gate {
             self.drain(extract, tools, keys).await?;
+        }
+        if !crate::sim::mutated(crate::sim::Mutation::BlobsCopied) {
+            reader.store(self.log.last, Ordering::Release);
+            self.log.trim();
         }
         Ok((seq, self.log.last))
     }
@@ -925,7 +1063,13 @@ impl GateSession {
             .collect();
         calls.sort_by_key(|call| call.block);
         let copied = crate::sim::mutated(crate::sim::Mutation::BlobsCopied)
-            .then(|| self.log.blobs.clone());
+            .then(|| {
+                self.log
+                    .blobs
+                    .iter()
+                    .map(|(digest, json)| (*digest, (**json).to_owned()))
+                    .collect::<BTreeMap<_, _>>()
+            });
         if let Batch::Gated { keys: gated, .. } = self.batch(calls).await? {
             for (call, key) in gated {
                 if let Some(known) = self.facts.id_of(call.call, call.block) {
@@ -941,7 +1085,7 @@ impl GateSession {
 struct Collect {
     next: u64,
     facts: Vec<StoredFact>,
-    blobs: Vec<(Digest, Box<RawValue>)>,
+    blobs: Vec<(Digest, Arc<RawValue>)>,
 }
 
 impl FactSink for Collect {
@@ -950,7 +1094,7 @@ impl FactSink for Collect {
     }
 
     fn put_blob(&mut self, digest: &Digest, json: &RawValue) -> Result<(), FoldError> {
-        self.blobs.push((*digest, json.to_owned()));
+        self.blobs.push((*digest, Arc::from(json.to_owned())));
         Ok(())
     }
 
