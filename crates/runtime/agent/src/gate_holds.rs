@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-(blank line)
+
 use nanocode_gatelog::Session;
 use nanocode_gates::{GateFactLog, GatesError, SharedGates};
 use nanocode_sync::Atom;
@@ -13,22 +13,22 @@ use nanocode_tool_host::{
 use nanocode_turnlog::{EffectClass, Effects};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-(blank line)
+
 use crate::durability::StoreError;
-(blank line)
+
 const HOLD_RECORD_PREFIX: &str = "nanocode-holds:";
-(blank line)
+
 fn hold_session(session_id: &str) -> Session {
     Session::new(format!("{HOLD_RECORD_PREFIX}{session_id}"))
 }
-(blank line)
+
 fn stored(error: GatesError) -> StoreError {
     match error {
         GatesError::Store(error) => error,
         error => StoreError::NotCommitted(error.to_string()),
     }
 }
-(blank line)
+
 #[derive(Clone, Serialize, Deserialize)]
 struct HeldEntry {
     call_id: String,
@@ -38,12 +38,12 @@ struct HeldEntry {
     turn: Option<String>,
     resolved: bool,
 }
-(blank line)
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct HoldState {
     holds: BTreeMap<String, HeldEntry>,
 }
-(blank line)
+
 /// GateHolds manages hold state persisted as a gate-store record,
 /// fenced by the GateFactLog's owner claim.
 /// Implements HoldLedger and RemoteBarrier.
@@ -55,7 +55,7 @@ pub struct GateHolds {
     resolved: Atom<BTreeSet<String>>,
     effects: Arc<Atom<Effects>>,
 }
-(blank line)
+
 impl GateHolds {
     /// Open or create hold state for a session.
     pub async fn open(
@@ -83,12 +83,12 @@ impl GateHolds {
             effects: Arc::new(Atom::new(Effects::default())),
         })
     }
-(blank line)
+
     pub fn with_effects(mut self, effects: Effects) -> Self {
         self.effects = Arc::new(Atom::new(effects));
         self
     }
-(blank line)
+
     async fn persist(&self, state: &HoldState) -> Result<(), StoreError> {
         if !self.store.keeps_records() {
             return Ok(());
@@ -97,16 +97,16 @@ impl GateHolds {
             .map_err(|e| StoreError::NotCommitted(e.to_string()))?;
         self.store.put_record(&self.hold_session, &body).await
     }
-(blank line)
+
     pub fn declare(&self, tool: impl Into<String>, class: EffectClass) {
         let tool = tool.into();
         self.effects.update(|effects| effects.insert(tool.clone(), class));
     }
-(blank line)
+
     pub fn effect_of(&self, tool: &str) -> EffectClass {
         self.effects.read(|effects| effects.of(tool))
     }
-(blank line)
+
     pub fn uncertain_holds(&self) -> Vec<String> {
         let resolved = self.resolved.get();
         self.state.read(|state| {
@@ -119,7 +119,7 @@ impl GateHolds {
         })
     }
 }
-(blank line)
+
 impl HoldLedger for GateHolds {
     fn hold<'a>(
         &'a self,
@@ -132,14 +132,14 @@ impl HoldLedger for GateHolds {
                 .verify_fence()
                 .await
                 .map_err(|e| LedgerError::Journal(stored(e).to_string()))?;
-(blank line)
+
             let existing = self.state.read(|s| s.holds.contains_key(key));
             if existing {
                 return Err(LedgerError::Hold(HoldError::Answered {
                     key: key.to_owned(), answered: nanocode_turnlog::Answered::Approved,
                 }));
             }
-(blank line)
+
             let entry = HeldEntry {
                 call_id: call.call_id.to_owned(),
                 tool: call.tool.to_owned(),
@@ -149,19 +149,19 @@ impl HoldLedger for GateHolds {
                 turn: call.turn_id.map(str::to_owned),
                 resolved: false,
             };
-(blank line)
+
             let new_state = self.state.update(|state| {
                 state.holds.insert(key.to_owned(), entry.clone());
                 state.clone()
             });
-(blank line)
+
             self.persist(&new_state)
                 .await
                 .map_err(|e| LedgerError::Journal(e.to_string()))?;
             Ok(())
         })
     }
-(blank line)
+
     fn resolve<'a>(
         &'a self,
         key: &'a str,
@@ -172,14 +172,14 @@ impl HoldLedger for GateHolds {
                 .verify_fence()
                 .await
                 .map_err(|e| LedgerError::Journal(stored(e).to_string()))?;
-(blank line)
+
             let entry = self.state.read(|s| s.holds.get(key).cloned());
             let Some(entry) = entry else {
                 return Err(LedgerError::Hold(HoldError::Unknown {
                     key: key.to_owned(),
                 }));
             };
-(blank line)
+
             if entry.resolved {
                 return Ok(Resumption::Answered {
                     answer,
@@ -187,27 +187,27 @@ impl HoldLedger for GateHolds {
                     tool: entry.tool,
                 });
             }
-(blank line)
+
             let input = match &answer {
                 Answer::Edited { input } => input.clone(),
                 _ => entry.input.clone(),
             };
-(blank line)
+
             let new_state = self.state.update(|state| {
                 if let Some(held) = state.holds.get_mut(key) {
                     held.resolved = true;
                 }
                 state.clone()
             });
-(blank line)
+
             self.persist(&new_state)
                 .await
                 .map_err(|e| LedgerError::Journal(e.to_string()))?;
-(blank line)
+
             self.resolved.update(|resolved| {
                 resolved.insert(key.to_owned());
             });
-(blank line)
+
             Ok(Resumption::Run {
                 call_id: entry.call_id,
                 input,
@@ -215,7 +215,7 @@ impl HoldLedger for GateHolds {
             })
         })
     }
-(blank line)
+
     fn running<'a>(&'a self, call_id: &'a str) -> HostFuture<'a, Option<Running>> {
         let resolved = self.resolved.get();
         Box::pin(async move {
@@ -233,24 +233,24 @@ impl HoldLedger for GateHolds {
             })
         })
     }
-(blank line)
+
     fn claim<'a>(&'a self, key: &'a str) -> HostFuture<'a, bool> {
         Box::pin(async move {
             self.resolved.update(|resolved| resolved.remove(key))
         })
     }
-(blank line)
+
     fn release<'a>(&'a self, key: &'a str) -> HostFuture<'a, Result<(), LedgerError>> {
         Box::pin(async move {
             self.facts
                 .verify_fence()
                 .await
                 .map_err(|e| LedgerError::Journal(stored(e).to_string()))?;
-(blank line)
+
             let changed = self.state.read(|s| {
                 s.holds.get(key).is_some_and(|e| !e.resolved)
             });
-(blank line)
+
             if changed {
                 let new_state = self.state.update(|state| {
                     if let Some(held) = state.holds.get_mut(key) {
@@ -266,7 +266,7 @@ impl HoldLedger for GateHolds {
         })
     }
 }
-(blank line)
+
 impl RemoteBarrier for GateHolds {
     fn settle(&self) -> HostFuture<'_, Result<(), String>> {
         Box::pin(async move {
@@ -277,7 +277,7 @@ impl RemoteBarrier for GateHolds {
             Ok(())
         })
     }
-(blank line)
+
     fn carry(&self, _carried: Carried) -> HostFuture<'_, Result<bool, String>> {
         // The gate-store persists on every mutation, so there's nothing
         // extra to carry. Return false (not carried, but not needed).

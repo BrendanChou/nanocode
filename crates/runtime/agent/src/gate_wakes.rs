@@ -1,47 +1,47 @@
 use crate::turn_log::TurnLog;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-(blank line)
+
 use nanocode_gatelog::Session;
 use nanocode_gates::{GateFactLog, GatesError, SharedGates};
 use nanocode_sync::Atom;
 use nanocode_turnlog::{ArmedWake, Wake, WakeRider, WakeSummary};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, value::RawValue};
-(blank line)
+
 use crate::{
     durability::StoreError,
     log_common::{Fire, Heard, WakeError},
     session_log::{LoggedEvent, Submission, TurnRecord, now, submission_digest},
 };
-(blank line)
+
 const WAKE_RECORD_PREFIX: &str = "nanocode-wakes:";
-(blank line)
+
 fn wake_session(session_id: &str) -> Session {
     Session::new(format!("{WAKE_RECORD_PREFIX}{session_id}"))
 }
-(blank line)
+
 fn fenced(error: GatesError) -> WakeError {
     match error {
         GatesError::Store(error) => WakeError::Store(error),
         error => WakeError::Store(StoreError::NotCommitted(error.to_string())),
     }
 }
-(blank line)
+
 fn stored(error: GatesError) -> StoreError {
     match error {
         GatesError::Store(error) => error,
         error => StoreError::NotCommitted(error.to_string()),
     }
 }
-(blank line)
+
 #[derive(Clone, Serialize, Deserialize)]
 struct StoredWake {
     generation: u64,
     wake: Wake,
     heard: Vec<Box<RawValue>>,
 }
-(blank line)
+
 impl From<&ArmedWake> for StoredWake {
     fn from(armed: &ArmedWake) -> Self {
         Self {
@@ -51,7 +51,7 @@ impl From<&ArmedWake> for StoredWake {
         }
     }
 }
-(blank line)
+
 impl From<StoredWake> for ArmedWake {
     fn from(stored: StoredWake) -> Self {
         Self {
@@ -61,25 +61,25 @@ impl From<StoredWake> for ArmedWake {
         }
     }
 }
-(blank line)
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct WakeState {
     wakes: BTreeMap<String, StoredWake>,
     next_generation: u64,
 }
-(blank line)
+
 impl WakeState {
     fn armed(&self, key: &str) -> Option<ArmedWake> {
         self.wakes.get(key).map(|stored| ArmedWake::from(stored.clone()))
     }
-(blank line)
+
     fn all(&self) -> BTreeMap<String, ArmedWake> {
         self.wakes
             .iter()
             .map(|(key, stored)| (key.clone(), ArmedWake::from(stored.clone())))
             .collect()
     }
-(blank line)
+
     fn summary(&self) -> WakeSummary {
         let mut topics: Vec<String> = self
             .wakes
@@ -101,7 +101,7 @@ impl WakeState {
         }
     }
 }
-(blank line)
+
 /// GateWakes manages wake state persisted as a gate-store record,
 /// fenced by the GateFactLog's owner claim.
 pub struct GateWakes {
@@ -112,7 +112,7 @@ pub struct GateWakes {
     index: Atom<Option<Arc<dyn WakeRider>>>,
     wakes_max: Option<usize>,
 }
-(blank line)
+
 impl GateWakes {
     /// Open or create wake state for a session.
     pub async fn open(
@@ -142,7 +142,7 @@ impl GateWakes {
             wakes_max,
         })
     }
-(blank line)
+
     async fn persist(&self, state: &WakeState) -> Result<(), StoreError> {
         if !self.store.keeps_records() {
             return Ok(());
@@ -151,7 +151,7 @@ impl GateWakes {
             .map_err(|e| StoreError::NotCommitted(e.to_string()))?;
         self.store.put_record(&self.wake_session, &body).await
     }
-(blank line)
+
     async fn sync_index(&self, state: &WakeState) {
         if let Some(index) = self.index.read(Clone::clone) {
             let summary = state.summary();
@@ -163,7 +163,7 @@ impl GateWakes {
             }
         }
     }
-(blank line)
+
     pub async fn index_wakes(&self, index: Arc<dyn WakeRider>) -> Result<(), StoreError> {
         index.prepare().await?;
         let summary = self.state.read(|s| s.summary());
@@ -171,11 +171,11 @@ impl GateWakes {
         self.index.set(Some(index));
         Ok(())
     }
-(blank line)
+
     pub async fn arm(&self, key: &str, wake: Wake) -> Result<u64, WakeError> {
         wake.fit().map_err(WakeError::Unfit)?;
         self.facts.verify_fence().await.map_err(fenced)?;
-(blank line)
+
         let (generation, new_state) = self.state.update(|state| {
             let held = state.wakes.len();
             let prior = state.wakes.contains_key(key);
@@ -197,27 +197,27 @@ impl GateWakes {
             );
             Ok((generation, state.clone()))
         })?;
-(blank line)
+
         self.persist(&new_state).await?;
         self.sync_index(&new_state).await;
         Ok(generation)
     }
-(blank line)
+
     pub async fn disarm(&self, key: &str) -> Result<Option<u64>, StoreError> {
         self.facts.verify_fence().await.map_err(stored)?;
-(blank line)
+
         let (generation, changed, new_state) = self.state.update(|state| {
             let generation = state.wakes.remove(key).map(|w| w.generation);
             (generation, generation.is_some(), state.clone())
         });
-(blank line)
+
         if changed {
             self.persist(&new_state).await?;
             self.sync_index(&new_state).await;
         }
         Ok(generation)
     }
-(blank line)
+
     pub async fn hear(
         &self,
         topic: &str,
@@ -225,7 +225,7 @@ impl GateWakes {
         event: Box<RawValue>,
     ) -> Result<Heard, StoreError> {
         self.facts.verify_fence().await.map_err(stored)?;
-(blank line)
+
         let (heard, new_state) = self.state.update(|state| {
             let mut heard = Heard::default();
             for (key, stored) in state.wakes.iter_mut() {
@@ -244,18 +244,18 @@ impl GateWakes {
             }
             (heard, state.clone())
         });
-(blank line)
+
         if !heard.heard.is_empty() {
             self.persist(&new_state).await?;
             self.sync_index(&new_state).await;
         }
         Ok(heard)
     }
-(blank line)
+
     pub fn wake(&self, key: &str) -> Option<ArmedWake> {
         self.state.read(|s| s.armed(key))
     }
-(blank line)
+
     pub fn due_wakes(&self, now_ms: u64) -> Vec<(String, ArmedWake)> {
         self.state.read(|s| {
             s.all()
@@ -264,11 +264,11 @@ impl GateWakes {
                 .collect()
         })
     }
-(blank line)
+
     pub fn next_due(&self) -> Option<u64> {
         self.state.read(|s| s.summary().next_due)
     }
-(blank line)
+
     /// Fire a wake: disarm it, optionally rearm with 'next', and submit a turn.
     pub async fn fire(
         &self,
@@ -282,7 +282,7 @@ impl GateWakes {
         if let Some(next) = &next {
             next.fit().map_err(WakeError::Unfit)?;
         }
-(blank line)
+
         // Check if the wake is current and due
         let armed = match self.wake(key) {
             Some(armed) if armed.generation == generation => armed,
@@ -291,7 +291,7 @@ impl GateWakes {
         if !armed.due(now_ms) {
             return Ok(Fire::NotDue);
         }
-(blank line)
+
         // Try to submit the turn
         let submitted = gate_log.submit(submission).await?;
         match submitted {
@@ -329,7 +329,7 @@ impl GateWakes {
             }
         }
     }
-(blank line)
+
     async fn complete_fire(
         &self,
         key: &str,
