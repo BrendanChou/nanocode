@@ -163,6 +163,11 @@ impl Wrap {
         }
     }
 
+    pub(crate) fn cuts(&self, body: &str) -> bool {
+        self.cut
+            && self.prefix.len() + body.len() > nanocode_backend_antigravity_tools::TRUNCATE_LIMIT
+    }
+
     pub(crate) fn metadata(&self) -> Result<Box<RawValue>, serde_json::Error> {
         serde_json::value::to_raw_value(&Wrapped {
             antigravity: self.clone(),

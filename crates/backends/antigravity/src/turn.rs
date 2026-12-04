@@ -1063,11 +1063,11 @@ impl Inner {
             };
             self.fact_result(&call_id, (key, &body), wrapped.as_ref())
                 .await?;
-            emit(
-                events,
-                AgentEventKind::ToolResult,
-                json!({"call_id": call_id, "tool": call.name, "result": body, "status": if key == "error" { "failed" } else { "completed" }}),
-            );
+            let mut result = json!({"call_id": call_id, "tool": call.name, "result": body, "status": if key == "error" { "failed" } else { "completed" }});
+            if wrapped.as_ref().is_some_and(|(raw, wrap)| wrap.cuts(raw)) {
+                result["truncated"] = true.into();
+            }
+            emit(events, AgentEventKind::ToolResult, result);
             state.progress.responses.push(response(call, key, body));
             if index + 1 < calls.len()
                 && !crate::sim::mutated(crate::sim::Mutation::MovedForgetsResults)
