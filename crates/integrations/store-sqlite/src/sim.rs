@@ -7,6 +7,7 @@ pub enum Mutation {
     LargePages,
     OrderedSynced,
     CacheUnbounded,
+    ExclusiveLocking,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

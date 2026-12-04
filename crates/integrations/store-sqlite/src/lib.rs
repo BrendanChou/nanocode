@@ -32,6 +32,10 @@ const LARGE_PAGE_SIZE: &str = "PRAGMA page_size = 4096";
 
 const CACHE_LIMIT: &str = "PRAGMA cache_size = -256; PRAGMA mmap_size = 0;";
 
+pub const DEFAULT_BUSY: Duration = Duration::from_secs(5);
+
+const NORMAL_LOCKING: &str = "PRAGMA locking_mode = NORMAL";
+
 const EXCLUSIVE_LOCKING: &str = "PRAGMA locking_mode = EXCLUSIVE";
 
 const MEMORY_JOURNAL: &str = "PRAGMA journal_mode = MEMORY";
@@ -191,7 +195,7 @@ pub struct Sqlite {
 
 impl Sqlite {
     pub fn open(path: &Path, synchronous: Synchronous) -> Result<Self, StoreError> {
-        Self::waiting(path, synchronous, Duration::ZERO)
+        Self::waiting(path, synchronous, DEFAULT_BUSY)
     }
 
     pub fn waiting(
@@ -199,52 +203,27 @@ impl Sqlite {
         synchronous: Synchronous,
         busy: Duration,
     ) -> Result<Self, StoreError> {
+        Self::open_with(
+            path,
+            synchronous,
+            busy,
+            sim::mutated(sim::Mutation::ExclusiveLocking),
+        )
+    }
+
+    pub fn exclusive(path: &Path, synchronous: Synchronous) -> Result<Self, StoreError> {
+        Self::open_with(path, synchronous, Duration::ZERO, true)
+    }
+
+    fn open_with(
+        path: &Path,
+        synchronous: Synchronous,
+        busy: Duration,
+        exclusive: bool,
+    ) -> Result<Self, StoreError> {
         let fresh = !path.try_exists().map_err(io)?;
         let connection = Connection::open(path).map_err(backend)?;
-        connection.busy_timeout(busy).map_err(backend)?;
-        if !sim::mutated(sim::Mutation::CacheUnbounded) {
-            connection.execute_batch(CACHE_LIMIT).map_err(backend)?;
-        }
-        let initial = if fresh || synchronous == Synchronous::Normal {
-            Level::Off
-        } else {
-            Level::Normal
-        };
-        connection
-            .execute_batch(initial.pragma())
-            .map_err(backend)?;
-        if busy.is_zero() {
-            connection
-                .query_row(EXCLUSIVE_LOCKING, [], |_| Ok(()))
-                .map_err(backend)?;
-        }
-        if fresh {
-            connection
-                .query_row(MEMORY_JOURNAL, [], |_| Ok(()))
-                .map_err(backend)?;
-        }
-        let page_size = if sim::mutated(sim::Mutation::LargePages) {
-            LARGE_PAGE_SIZE
-        } else {
-            PAGE_SIZE
-        };
-        connection.execute_batch(page_size).map_err(backend)?;
-        connection.query_row(WAL, [], |_| Ok(())).map_err(backend)?;
-        connection
-            .execute_batch(WAL_AUTOCHECKPOINT_OFF)
-            .map_err(backend)?;
-        let mut current = initial;
-        if synchronous == Synchronous::Full
-            && (!fresh || sim::mutated(sim::Mutation::OrderedSynced))
-        {
-            let steady = if sim::mutated(sim::Mutation::OrderedSynced) {
-                Level::Full
-            } else {
-                Level::Normal
-            };
-            settled(&connection, &mut current, steady)?;
-        }
-        connection.wal_hook(Some(wal_frames));
+        let current = configure_connection(&connection, fresh, synchronous, busy, exclusive)?;
         let length = connection
             .limit(Limit::SQLITE_LIMIT_LENGTH)
             .map_err(backend)?;
@@ -339,6 +318,61 @@ impl Sqlite {
         self.jobs.close();
         closed.await.map_err(|_| stopped())?
     }
+}
+
+fn configure_connection(
+    connection: &Connection,
+    fresh: bool,
+    synchronous: Synchronous,
+    busy: Duration,
+    exclusive: bool,
+) -> Result<Level, StoreError> {
+    connection.busy_timeout(busy).map_err(backend)?;
+    if !sim::mutated(sim::Mutation::CacheUnbounded) {
+        connection.execute_batch(CACHE_LIMIT).map_err(backend)?;
+    }
+    let initial = if fresh || synchronous == Synchronous::Normal {
+        Level::Off
+    } else {
+        Level::Normal
+    };
+    connection
+        .execute_batch(initial.pragma())
+        .map_err(backend)?;
+    let locking = if exclusive {
+        EXCLUSIVE_LOCKING
+    } else {
+        NORMAL_LOCKING
+    };
+    connection
+        .query_row(locking, [], |_| Ok(()))
+        .map_err(backend)?;
+    if fresh {
+        connection
+            .query_row(MEMORY_JOURNAL, [], |_| Ok(()))
+            .map_err(backend)?;
+    }
+    let page_size = if sim::mutated(sim::Mutation::LargePages) {
+        LARGE_PAGE_SIZE
+    } else {
+        PAGE_SIZE
+    };
+    connection.execute_batch(page_size).map_err(backend)?;
+    connection.query_row(WAL, [], |_| Ok(())).map_err(backend)?;
+    connection
+        .execute_batch(WAL_AUTOCHECKPOINT_OFF)
+        .map_err(backend)?;
+    let mut current = initial;
+    if synchronous == Synchronous::Full && (!fresh || sim::mutated(sim::Mutation::OrderedSynced)) {
+        let steady = if sim::mutated(sim::Mutation::OrderedSynced) {
+            Level::Full
+        } else {
+            Level::Normal
+        };
+        settled(connection, &mut current, steady)?;
+    }
+    connection.wal_hook(Some(wal_frames));
+    Ok(current)
 }
 
 async fn drain(
