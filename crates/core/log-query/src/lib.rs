@@ -14,7 +14,7 @@ pub use fold::{
     bounded, field_of, fold_records, fold_stored_rows, text_of,
 };
 pub use memory::MemoryLogIndex;
-pub use select::{LogSource, LogTable, RowSink, Scan, Visibility, contains_ignore_ascii_case, select};
+pub use select::{LogSource, LogTable, Reach, RowSink, Scan, Visibility, contains_ignore_ascii_case, select};
 pub use schema::{SCHEMA, TABLES_SUMMARY, rls_migration_sql, trigram_migration_sql};
 pub use sql::{
     AllowAll, QueryBounds, QueryContext, QueryResult, ReadOnlySql, ReadPolicy, SessionSetup,

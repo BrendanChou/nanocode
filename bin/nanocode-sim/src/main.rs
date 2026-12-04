@@ -62,6 +62,7 @@ mod live;
 mod log;
 mod log_query;
 mod loggates;
+mod logwindows;
 mod longthread;
 mod machines;
 mod maxtokens;

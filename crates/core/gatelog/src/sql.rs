@@ -468,6 +468,24 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         })
     }
 
+    fn live_range<'a>(
+        &'a self,
+        session: &'a Session,
+        after: u64,
+        until: u64,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Head, StoreError>> {
+        Box::pin(async move {
+            match self.layout {
+                Layout::Log(_) => self.live_range_log(session, after, until, sink).await,
+                Layout::Sole(_) | Layout::Sqlite(_) => {
+                    self.live_range_sqlite(session, after, Some(until), sink)
+                        .await
+                }
+            }
+        })
+    }
+
     fn chunks<'a>(
         &'a self,
         session: &'a Session,

@@ -6,7 +6,7 @@ use nanocode_gatelog::{
 use nanocode_gates::{Extract, GateFacts};
 use nanocode_log_query::{
     DefaultClassifier, LogQueryError, LogSource, LogTable, MAX_PAYLOAD_BYTES, MAX_TEXT_BYTES,
-    QueryBounds, QueryResult, ReadOnlySql, RowSink, Scan, ScopeClassifier, ScopeMeta,
+    QueryBounds, QueryResult, Reach, ReadOnlySql, RowSink, Scan, ScopeClassifier, ScopeMeta,
     SessionSetup, Visibility, append_bounded, bounded, contains_ignore_ascii_case, field_of,
     select, sim, text_of,
 };
@@ -20,6 +20,7 @@ pub type SharedGateStore = Arc<dyn GateStore + Send + Sync>;
 
 const STOPPED: &str = "the query took every row it needs";
 const MAX_CHECKPOINTS: usize = 64;
+const WINDOW_GATES: u64 = 64;
 const MAX_INPUT_CACHE: usize = 256;
 
 const KIND_INPUT: usize = 0;
@@ -178,6 +179,7 @@ fn aligned(template: &[TemplateTool], observed: &Observed) -> Option<usize> {
 struct SeqCheckpoint {
     seq: u64,
     at_ms: i64,
+    tools: Option<Arc<Vec<String>>>,
 }
 
 #[derive(Clone)]
@@ -200,7 +202,6 @@ struct SessionCache {
     at_ms: i64,
     open_header_turn: Option<u64>,
     checkpoints: Vec<SeqCheckpoint>,
-    checkpoint_stride: u64,
 }
 
 impl Default for SessionCache {
@@ -227,29 +228,32 @@ impl Default for SessionCache {
             at_ms: 0,
             open_header_turn: None,
             checkpoints: Vec::new(),
-            checkpoint_stride: 0,
         }
     }
 }
 
 impl SessionCache {
     fn record_checkpoint(&mut self, seq: u64, at_ms: i64) {
-        let stride = self.checkpoint_stride.max(64);
-        let last = self.checkpoints.last().map_or(0, |ckpt| ckpt.seq);
-        if seq.saturating_sub(last) < stride {
+        let last = self.checkpoints.last();
+        if seq.saturating_sub(last.map_or(0, |ckpt| ckpt.seq)) < WINDOW_GATES {
             return;
         }
-        self.checkpoints.push(SeqCheckpoint { seq, at_ms });
+        let tools = match last {
+            Some(ckpt) if ckpt.tools.as_deref() == self.tools.as_ref() => ckpt.tools.clone(),
+            _ => self.tools.clone().map(Arc::new),
+        };
+        self.checkpoints.push(SeqCheckpoint { seq, at_ms, tools });
         if self.checkpoints.len() > MAX_CHECKPOINTS {
-            let mut thinned = Vec::with_capacity(MAX_CHECKPOINTS / 2 + 1);
-            for (idx, ckpt) in self.checkpoints.drain(..).enumerate() {
-                if idx % 2 == 0 {
-                    thinned.push(ckpt);
-                }
-            }
-            self.checkpoints = thinned;
-            self.checkpoint_stride = stride.saturating_mul(2);
+            let older = self.checkpoints.len() / 2;
+            let mut at = 0;
+            self.checkpoints.retain(|_| {
+                let kept = at >= older || at % 2 == 0;
+                at += 1;
+                kept
+            });
         }
+        debug_assert!(self.checkpoints.len() <= MAX_CHECKPOINTS);
+        debug_assert!(self.checkpoints.is_sorted_by_key(|ckpt| ckpt.seq));
     }
 
     fn checkpoint_before(&self, seq: u64) -> Option<&SeqCheckpoint> {
@@ -762,6 +766,13 @@ struct Read<'r> {
 
 impl Read<'_> {
     async fn rows(&self, sink: &mut dyn RowSink) -> Result<bool, LogQueryError> {
+        let reach = sink.reach();
+        if let Reach::Newest(rows) = reach
+            && self.scan.seq_max.is_none()
+        {
+            return self.newest(sink, rows).await;
+        }
+        let leading = reach == Reach::Leading;
         let checkpoint = if self.scan.table == LogTable::Events
             && let Some(after) = self.scan.seq_after
             && after > 0
@@ -771,8 +782,8 @@ impl Read<'_> {
             None
         };
         if let Some(ckpt) = checkpoint {
-            let mut pass = Pass::new(self, sink, ckpt.at_ms);
-            let read = self.store.live_after(self.session, ckpt.seq, &mut pass).await;
+            let mut pass = Pass::new(self, sink, Some(ckpt));
+            let read = self.forward(&mut pass, ckpt.seq, u64::MAX, leading).await;
             if let Some(error) = pass.failed.take() {
                 return Err(error);
             }
@@ -795,8 +806,17 @@ impl Read<'_> {
                 Err(_) => {}
             }
         }
-        let mut pass = Pass::new(self, sink, 0);
-        let read = self.store.live(self.session, &mut pass).await;
+        self.through(sink, u64::MAX, leading).await
+    }
+
+    async fn through(
+        &self,
+        sink: &mut dyn RowSink,
+        until: u64,
+        leading: bool,
+    ) -> Result<bool, LogQueryError> {
+        let mut pass = Pass::new(self, sink, None);
+        let read = self.forward(&mut pass, 0, until, leading).await;
         if let Some(error) = pass.failed.take() {
             return Err(error);
         }
@@ -812,6 +832,94 @@ impl Read<'_> {
             .await?;
         pass.flush(&resolved)?;
         Ok(pass.stopped)
+    }
+
+    async fn forward(
+        &self,
+        pass: &mut Pass<'_>,
+        after: u64,
+        until: u64,
+        leading: bool,
+    ) -> Result<Head, StoreError> {
+        if !leading && until == u64::MAX {
+            return self.store.live_after(self.session, after, pass).await;
+        }
+        if !leading {
+            return self
+                .store
+                .live_range(self.session, after, until, pass)
+                .await;
+        }
+        let mut from = after.max(self.cached.root.saturating_sub(1));
+        let mut span = WINDOW_GATES;
+        loop {
+            let end = from.saturating_add(span).min(until);
+            let head = self.store.live_range(self.session, from, end, pass).await?;
+            if end >= head.last.min(until) {
+                return Ok(head);
+            }
+            debug_assert!(end > from);
+            from = end.max(head.first().saturating_sub(1));
+            span = span.saturating_mul(2);
+        }
+    }
+
+    async fn newest(&self, sink: &mut dyn RowSink, rows: usize) -> Result<bool, LogQueryError> {
+        let base = sink.matched();
+        let floor = match self.scan.table {
+            LogTable::Events => self.scan.seq_after.unwrap_or(0),
+            _ => 0,
+        };
+        let mut until = u64::MAX;
+        let mut top = self.cached.last_seq;
+        let mut span = WINDOW_GATES;
+        loop {
+            let start = self.cached.checkpoint_before(top.saturating_sub(span));
+            let after = start.map_or(0, |ckpt| ckpt.seq);
+            debug_assert!(after < until);
+            let from = if sim::mutated(sim::Mutation::WindowGap) {
+                after + 1
+            } else {
+                after
+            };
+            let mut window = Window(Vec::new());
+            let mut pass = Pass::new(self, &mut window, start);
+            let read = self
+                .store
+                .live_range(self.session, from, until, &mut pass)
+                .await;
+            if let Some(error) = pass.failed.take() {
+                return Err(error);
+            }
+            let head = match read {
+                Ok(head) => head,
+                Err(StoreError::NotCommitted(_)) => return Ok(false),
+                Err(error) => return Err(error.into()),
+            };
+            pass.close_turn();
+            let Ok(resolved) = self
+                .resolve(&pass.pending, &pass.chunks, &pass.owners)
+                .await
+            else {
+                return self.through(sink, until, false).await;
+            };
+            pass.flush(&resolved)?;
+            for row in &window.0 {
+                let cells: Vec<Option<&str>> = row.iter().map(Option::as_deref).collect();
+                if !sink.row(&cells) {
+                    return Ok(true);
+                }
+            }
+            if after < head.first() || after <= floor {
+                return Ok(false);
+            }
+            if sink.matched().saturating_sub(base) > rows {
+                return Ok(false);
+            }
+            until = after;
+            top = after;
+            span = span.saturating_mul(2);
+        }
     }
 
     async fn resolve(
@@ -850,9 +958,10 @@ impl Read<'_> {
             failed: None,
         };
         if let Some(first) = fetched.wanted.keys().next().copied() {
+            let last = fetched.last;
             let read = self
                 .store
-                .live_after(self.session, first.saturating_sub(1), &mut fetched)
+                .live_range(self.session, first.saturating_sub(1), last, &mut fetched)
                 .await;
             if let Some(error) = fetched.failed.take() {
                 return Err(error);
@@ -906,6 +1015,16 @@ fn decoded(error: impl std::fmt::Display) -> LogQueryError {
 }
 
 struct Bodies(Vec<(ChunkKey, Vec<u8>)>);
+
+struct Window(Vec<Vec<Option<String>>>);
+
+impl RowSink for Window {
+    fn row(&mut self, cells: &[Option<&str>]) -> bool {
+        self.0
+            .push(cells.iter().map(|cell| cell.map(str::to_owned)).collect());
+        true
+    }
+}
 
 impl ChunkSink for Bodies {
     fn chunk(&mut self, key: ChunkKey, body: &[u8]) -> Result<(), StoreError> {
@@ -1262,7 +1381,11 @@ fn raw_can_match_needle(bytes: &[u8], needle_lower: &str) -> bool {
 }
 
 impl<'p> Pass<'p> {
-    fn new(read: &'p Read<'p>, sink: &'p mut dyn RowSink, start_at_ms: i64) -> Self {
+    fn new(
+        read: &'p Read<'p>,
+        sink: &'p mut dyn RowSink,
+        start: Option<&'p SeqCheckpoint>,
+    ) -> Self {
         let _ = read.excluded;
         Self {
             key: read.session.key(),
@@ -1275,14 +1398,17 @@ impl<'p> Pass<'p> {
                 .as_deref()
                 .zip(read.cached.template_offset)
                 .map(|(template, offset)| (template, offset, read.cached.template_from)),
-            cached_tools: read.cached.tools.as_deref(),
+            cached_tools: start
+                .and_then(|ckpt| ckpt.tools.as_deref())
+                .or(read.cached.tools.as_ref())
+                .map(Vec::as_slice),
             scan: read.scan,
             sink,
             stopped: false,
             failed: None,
             seq: 0,
             ordinal: 0,
-            at_ms: start_at_ms,
+            at_ms: start.map_or(0, |ckpt| ckpt.at_ms),
             tools: None,
             headers: HashMap::new(),
             current: known(""),

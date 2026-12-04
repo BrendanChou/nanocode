@@ -788,6 +788,10 @@ fn checked(
         let native = block_on(check_native_sqlite_worker(seed)).map_err(failed)?;
         digest = fnv(digest, &native.to_le_bytes());
     }
+    let windows = block_on(open(backend)).map_err(failed)?;
+    let windowed = block_on(crate::logwindows::check(seed, windows))
+        .map_err(|error| failed(format!("windows: {error}")))?;
+    digest = fnv(digest, &windowed.to_le_bytes());
     let cold_calls = block_on(query(
         &cold,
         &SessionSetup::default(),
