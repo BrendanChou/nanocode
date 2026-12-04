@@ -177,8 +177,24 @@ struct ColdRaw {
 const BASH: &str = "-bash-";
 const TOOL_USE_ID: &str = "\"tool_use_id\":\"";
 const FOLD_COLD_BYTES: usize = 64 * 1024;
+enum Frame {
+    Owned(Box<[u8]>),
+    Kept(Arc<[u8]>, std::ops::Range<usize>),
+}
+
+impl std::ops::Deref for Frame {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Kept(section, at) => &section[at.clone()],
+        }
+    }
+}
+
 pub(crate) struct Columns {
-    compressed: Box<[u8]>,
+    compressed: Frame,
     ends: Box<[u32]>,
     plain_len: u32,
     words: Box<[u32]>,
@@ -249,9 +265,11 @@ impl ColdBlock {
             buffer: Vec::new(),
             at: 0,
         };
-        let columns = reader.cold_columns().unwrap_or_else(|error| {
-            panic!("a kept cold block body reads as it was written: {error}")
-        });
+        let columns = reader
+            .cold_columns(Some((&body.section, body.at.start)))
+            .unwrap_or_else(|error| {
+                panic!("a kept cold block body reads as it was written: {error}")
+            });
         assert!(
             reader.remaining() == 0
                 && columns.ends.len() == usize::from(body.slots)
@@ -314,9 +332,11 @@ impl ColdBuilder {
     }
 
     fn finish(&mut self) -> Arc<ColdBlock> {
-        let compressed = nanocode_zstd::compress(&self.plain, 1)
-            .expect("cold block compresses with zstd")
-            .into_boxed_slice();
+        let compressed = Frame::Owned(
+            nanocode_zstd::compress(&self.plain, 1)
+                .expect("cold block compresses with zstd")
+                .into_boxed_slice(),
+        );
         let block = ColdBlock {
             columns: OnceLock::from(Columns {
                 compressed,
@@ -940,7 +960,7 @@ impl Unpacking<'_> {
 
     fn cold_block(&mut self) -> Result<ColdBlock, FoldError> {
         Ok(ColdBlock {
-            columns: OnceLock::from(self.cold_columns()?),
+            columns: OnceLock::from(self.cold_columns(None)?),
             body: None,
             indexes: Box::default(),
             index_ends: Box::default(),
@@ -951,14 +971,20 @@ impl Unpacking<'_> {
         })
     }
 
-    fn cold_columns(&mut self) -> Result<Columns, FoldError> {
+    fn cold_columns(&mut self, kept: Option<(&Arc<[u8]>, usize)>) -> Result<Columns, FoldError> {
         let entries = self.u32("cold block slots")? as usize;
         let plain_len = self.u32("cold block length")?;
         if entries == 0 || entries > usize::from(u16::MAX) || entries as u64 > self.remaining() {
             return Err(self.malformed("cold block slots"));
         }
         let length = self.length("cold block frame")?;
-        let compressed = self.take(length, "cold block frame")?.into_boxed_slice();
+        let compressed = match kept {
+            Some((section, start)) if self.buffered(length, "cold block frame")? => {
+                self.at += length;
+                Frame::Kept(Arc::clone(section), start + 16..start + 16 + length)
+            }
+            _ => Frame::Owned(self.take(length, "cold block frame")?.into_boxed_slice()),
+        };
         let ends = self.words32(entries, "cold block ends")?;
         if ends.windows(2).any(|pair| pair[0] > pair[1])
             || ends.last().is_some_and(|&end| end != plain_len)
