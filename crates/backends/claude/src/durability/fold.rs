@@ -171,6 +171,7 @@ struct ColdRaw {
     slot: u16,
 }
 
+const BASH: &str = "-bash-";
 const TOOL_USE_ID: &str = "\"tool_use_id\":\"";
 const FOLD_COLD_BYTES: usize = 64 * 1024;
 pub(crate) struct ColdBlock {
@@ -183,6 +184,9 @@ pub(crate) struct ColdBlock {
     units: Box<[u32]>,
     indexes: Box<[u8]>,
     index_ends: Box<[u32]>,
+    checks: Box<[u64]>,
+    pageds: Box<[Option<Arc<str>>]>,
+    bash: bool,
 }
 
 thread_local! {
@@ -210,11 +214,14 @@ struct ColdBuilder {
     units: Vec<u32>,
     indexes: Vec<u8>,
     index_ends: Vec<u32>,
+    checks: Vec<u64>,
+    pageds: Vec<Option<Arc<str>>>,
     places: Vec<usize>,
 }
 
 impl ColdBuilder {
-    fn close_slot(&mut self, words: u32, has_output_config: bool, results: Results) {
+    fn close_slot(&mut self, words: u32, has_output_config: bool, results: Results, check: u64) {
+        self.checks.push(check);
         let start = self.ends.last().map_or(0, |&end| end as usize);
         let units = units(&self.plain[start..]);
         self.units
@@ -229,10 +236,20 @@ impl ColdBuilder {
     }
 
     fn push(&mut self, raw: Raw) {
+        self.pageds.push(
+            raw.index
+                .as_deref()
+                .and_then(|index| crate::agent::unpacked_paged(&raw.json, index)),
+        );
         self.plain.extend_from_slice(raw.json.as_bytes());
         self.indexes
             .extend_from_slice(raw.index.as_deref().unwrap_or_default());
-        self.close_slot(raw.words, raw.has_output_config, raw.results);
+        self.close_slot(
+            raw.words,
+            raw.has_output_config,
+            raw.results,
+            nanocode_backend_claude_client::message_check(&raw.json),
+        );
     }
 
     fn is_full(&self) -> bool {
@@ -253,6 +270,9 @@ impl ColdBuilder {
             units: self.units.as_slice().into(),
             indexes: self.indexes.as_slice().into(),
             index_ends: self.index_ends.as_slice().into(),
+            checks: self.checks.as_slice().into(),
+            pageds: std::mem::take(&mut self.pageds).into_boxed_slice(),
+            bash: memchr::memmem::find(&self.plain, BASH.as_bytes()).is_some(),
         });
         self.plain.clear();
         self.ends.clear();
@@ -261,6 +281,7 @@ impl ColdBuilder {
         self.units.clear();
         self.indexes.clear();
         self.index_ends.clear();
+        self.checks.clear();
         block
     }
 
@@ -354,6 +375,15 @@ impl ColdBlock {
             .map_or(0, |prev| self.index_ends[prev] as usize);
         let index = &self.indexes[start..self.index_ends[idx] as usize];
         (!index.is_empty()).then_some(index)
+    }
+
+    pub(crate) fn unpacked(&self, slot: u16) -> Option<(u64, Option<Arc<str>>)> {
+        let slot = usize::from(slot);
+        Some((*self.checks.get(slot)?, self.pageds.get(slot)?.clone()))
+    }
+
+    pub(crate) fn may_hold(&self, needle: &[u8]) -> bool {
+        self.bash || memchr::memmem::find(needle, BASH.as_bytes()).is_none()
     }
 
     pub(crate) fn len_at(&self, slot: u16) -> usize {
@@ -634,7 +664,7 @@ impl Unpacking<'_> {
         Ok(())
     }
 
-    fn cold_message(&mut self, cold: &mut ColdBuilder) -> Result<(), FoldError> {
+    fn cold_message(&mut self, cold: &mut ColdBuilder) -> Result<Option<Raw>, FoldError> {
         let words = u32::from_le_bytes(self.array("message words")?);
         let length = self.length("message")?;
         let start = cold.plain.len();
@@ -649,10 +679,25 @@ impl Unpacking<'_> {
         let has_output_config =
             memchr::memmem::find(json.as_bytes(), OUTPUT_CONFIG.as_bytes()).is_some();
         let results = json_results(json);
+        let check = nanocode_backend_claude_client::message_check(json);
         let length = self.length("message index")?;
+        if length == 0 {
+            let json = Arc::from(json);
+            cold.plain.truncate(start);
+            return Ok(Some(Raw {
+                json,
+                words,
+                index: Some(Arc::from([])),
+                has_output_config,
+                results,
+            }));
+        }
+        let index_start = cold.indexes.len();
         self.take_into(length, "message index", &mut cold.indexes)?;
-        cold.close_slot(words, has_output_config, results);
-        Ok(())
+        let paged = crate::agent::unpacked_paged(json, &cold.indexes[index_start..]);
+        cold.pageds.push(paged);
+        cold.close_slot(words, has_output_config, results, check);
+        Ok(None)
     }
 
     fn u32(&mut self, what: &str) -> Result<u32, FoldError> {
@@ -724,6 +769,9 @@ impl Unpacking<'_> {
             units,
             indexes: Box::default(),
             index_ends: Box::default(),
+            checks: Box::default(),
+            pageds: Box::default(),
+            bash: true,
         })
     }
 
@@ -788,7 +836,7 @@ impl Unpacking<'_> {
                 Ok(Kept::Raw(Box::new(Raw {
                     json: Arc::clone(&json),
                     words,
-                    index: (!index.is_empty()).then(|| Arc::from(index)),
+                    index: Some(Arc::from(index)),
                     has_output_config: memchr::memmem::find(
                         json.as_bytes(),
                         OUTPUT_CONFIG.as_bytes(),
@@ -905,6 +953,7 @@ impl Kept {
             }
             Self::Raw(raw) => {
                 let message = match &raw.index {
+                    Some(index) if index.is_empty() => RestoredMessage::Typed(raw.parsed()),
                     Some(index) => RestoredMessage::Packed {
                         json: Arc::clone(&raw.json),
                         index: Arc::clone(index),
@@ -1522,15 +1571,17 @@ impl DurableFold for ClaudeFold {
             }
             let [tag] = reader.array("message tag")?;
             match tag {
-                PACKED_MESSAGE if at < tail => {
-                    reader.cold_message(&mut cold)?;
-                    cold.places.push(at);
-                    fold.messages.push(Kept::Indexed(None));
-                    if cold.is_full() {
-                        cold.seal_into(&mut fold.messages);
-                        fold.cold_sealed = at + 1;
+                PACKED_MESSAGE if at < tail => match reader.cold_message(&mut cold)? {
+                    Some(raw) => fold.messages.push(Kept::Raw(Box::new(raw))),
+                    None => {
+                        cold.places.push(at);
+                        fold.messages.push(Kept::Indexed(None));
+                        if cold.is_full() {
+                            cold.seal_into(&mut fold.messages);
+                            fold.cold_sealed = at + 1;
+                        }
                     }
-                }
+                },
                 PACKED_COLD_BLOCK | PACKED_COLD_SLOT => {
                     stored.read(&mut reader, tag, at)?;
                     fold.messages.push(Kept::Indexed(None));

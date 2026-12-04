@@ -587,6 +587,10 @@ impl ColdSlot {
     fn with_json<R>(&self, read: impl FnOnce(&str) -> R) -> R {
         self.block.with_json_at(self.slot, read)
     }
+
+    fn may_hold(&self, needle: &[u8]) -> bool {
+        self.block.may_hold(needle)
+    }
 }
 
 const RESIDENT: [&str; 9] = [
@@ -1775,9 +1779,16 @@ impl HistoryMessage {
             return finder.find(json.as_bytes()).is_some();
         }
         match &*content {
-            Content::Stored(stored) => stored
-                .resident()
-                .is_none_or(|owner| finder.find(owner.as_bytes()).is_some()),
+            Content::Stored(stored) => {
+                (stored.loaded.is_some()
+                    || stored
+                        .cold
+                        .as_ref()
+                        .is_none_or(|cold| cold.may_hold(finder.needle())))
+                    && stored
+                        .resident()
+                        .is_none_or(|owner| finder.find(owner.as_bytes()).is_some())
+            }
             Content::Zstd(bytes) => finder.find(decompress_wire(bytes).as_bytes()).is_some(),
             _ => true,
         }
@@ -2817,7 +2828,51 @@ pub(super) fn strip_thinking(messages: &mut Vec<HistoryMessage>) {
 
 struct IndexReader<'a>(&'a [u8]);
 
+struct IndexHead {
+    role: Role,
+    key: Option<Arc<str>>,
+    layout: MessageLayout,
+    stored_words: u16,
+    turn_start: bool,
+    compacted: bool,
+    companions: bool,
+    paged: bool,
+    splices: Vec<Splice>,
+}
+
+pub(crate) fn unpacked_paged(json: &str, index: &[u8]) -> Option<Arc<str>> {
+    let head = IndexReader(index).head(u32::try_from(json.len()).ok()?)?;
+    head.paged
+        .then(|| Arc::from(crate::spliced(json, &head.splices)))
+}
+
 impl<'a> IndexReader<'a> {
+    fn head(&mut self, length: u32) -> Option<IndexHead> {
+        let role = match self.array::<1>()? {
+            [0] => Role::User,
+            [1] => Role::Assistant,
+            _ => return None,
+        };
+        let key = self.key()?;
+        if key
+            .as_deref()
+            .is_some_and(|key| !EncodedPayload::is_key(key))
+        {
+            return None;
+        }
+        Some(IndexHead {
+            role,
+            key,
+            layout: MessageLayout::unpacked(self.array()?)?,
+            stored_words: u16::from_le_bytes(self.array()?),
+            turn_start: self.flag()?,
+            compacted: self.flag()?,
+            companions: self.flag()?,
+            paged: self.flag()?,
+            splices: self.splices(length)?,
+        })
+    }
+
     fn take(&mut self, count: usize) -> Option<&'a [u8]> {
         let (taken, rest) = self.0.split_at_checked(count)?;
         self.0 = rest;
@@ -2976,33 +3031,27 @@ impl HistoryMessage {
         words: u32,
         index: &[u8],
     ) -> Option<Self> {
-        let mut reader = IndexReader(index);
-        let role = match reader.array::<1>()? {
-            [0] => Role::User,
-            [1] => Role::Assistant,
-            _ => return None,
-        };
-        let key = reader.key()?;
-        if key
-            .as_deref()
-            .is_some_and(|key| !EncodedPayload::is_key(key))
-            || words & WORDS_KNOWN == 0
-        {
+        if words & WORDS_KNOWN == 0 {
             return None;
         }
-        let layout = MessageLayout::unpacked(reader.array()?)?;
-        let stored_words = u16::from_le_bytes(reader.array()?);
-        let turn_start = reader.flag()?;
-        let compacted = reader.flag()?;
-        let companions = reader.flag()?;
-        let paged = reader.flag()?;
         let length = match (&json, &cold) {
             (Some(json), _) => json.len(),
             (None, Some(cold)) => cold.block.len_at(cold.slot),
             (None, None) => return None,
         };
+        let mut reader = IndexReader(index);
+        let IndexHead {
+            role,
+            key,
+            layout,
+            stored_words,
+            turn_start,
+            compacted,
+            companions,
+            paged,
+            splices,
+        } = reader.head(u32::try_from(length).ok()?)?;
         let length = u32::try_from(length).ok()?;
-        let splices = reader.splices(length)?;
         let results = reader.results()?;
         let tool_uses = reader.tool_uses()?;
         if !reader.0.is_empty() || splices.len() != results.len() {
@@ -3016,12 +3065,15 @@ impl HistoryMessage {
             |owner: &str| paged.then(|| Arc::<str>::from(crate::spliced(owner, &splices)));
         let (paged, check) = match (&json, &cold) {
             (Some(json), _) => (spliced(json), OnceLock::new()),
-            (None, Some(cold)) => cold.with_json(|owner| {
-                (
-                    spliced(owner),
-                    OnceLock::from(nanocode_backend_claude_client::message_check(owner)),
-                )
-            }),
+            (None, Some(cold)) => match cold.block.unpacked(cold.slot) {
+                Some((check, paged)) => (paged, OnceLock::from(check)),
+                None => cold.with_json(|owner| {
+                    (
+                        spliced(owner),
+                        OnceLock::from(nanocode_backend_claude_client::message_check(owner)),
+                    )
+                }),
+            },
             (None, None) => return None,
         };
         let stored = Stored {
