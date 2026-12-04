@@ -84,6 +84,9 @@ default_table='
 1 canary_log_query_existing_refused canary --scenario log_query --mutation existing_refused
 1 canary_log_query_ties_unordered canary --scenario log_query --mutation ties_unordered
 1 canary_log_query_window_gap canary --scenario log_query --mutation window_gap
+4 page_parity pass --scenario page_parity
+2 page_parity_twice pass --scenario page_parity --twice
+1 canary_page_parity_results_unattributed canary:8 --scenario page_parity --mutation results_unattributed
 2 sync_twice pass --scenario sync --twice
 8 streams pass --scenario streams
 2 streams_twice pass --scenario streams --twice

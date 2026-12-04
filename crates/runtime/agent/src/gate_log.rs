@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -7,12 +8,13 @@ use nanocode_durability::facts::{
     EffectResult as FactEffectResult, Fact, FactLog, Input, InputKind, Intent as FactIntent,
     IntentTarget, Marker, ModelOut, Outcome as FactOutcome, StoredFact, TurnStatus, Value,
 };
-use nanocode_gates::{GateFactLog, GatesError, prompt_id};
+use nanocode_gatelog::Block;
 use nanocode_gates::cells::GateCells;
+use nanocode_gates::{Extract, GateFactLog, GatesError, prompt_id};
 use nanocode_sync::{Actor, OnceCell, Stopped};
-use nanocode_tool_host::embedded::HostFuture;
 use nanocode_tool_host::code_mode::{CellJournalSink, CellJournals};
-use serde::Serialize;
+use nanocode_tool_host::embedded::HostFuture;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json, value::RawValue};
 
 use crate::{
@@ -40,6 +42,7 @@ pub mod sim {
         TitleValueStale,
         TurnsUnread,
         PromptUnacked,
+        ResultsUnattributed,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -726,7 +729,7 @@ struct InputAcceptedPayload<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     session_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    input: Option<&'a str>,
+    input: Option<&'a RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     item_id: Option<&'a str>,
 }
@@ -1000,26 +1003,57 @@ fn extract_text(response: &RawValue) -> Option<String> {
     None
 }
 
-fn extract_prompt_text(value: &RawValue) -> Option<String> {
-    let parsed: Result<Json, _> = serde_json::from_str(value.get());
-    let obj = match &parsed {
-        Ok(Json::Object(obj)) => obj,
-        _ => return None,
-    };
-    if let Some(Json::String(text)) = obj.get("prompt") {
-        return Some(text.clone());
-    }
-    if let Some(Json::Array(messages)) = obj.get("messages") {
-        if let Some(last) = messages.last() {
-            if let Some(Json::String(text)) = last.get("content") {
-                return Some(text.clone());
-            }
-        }
-    }
-    None
+#[derive(Deserialize)]
+struct Instructed<'a> {
+    #[serde(borrow)]
+    instruction: &'a RawValue,
 }
 
-fn derive_events(seq: u64, fact: &StoredFact) -> Vec<Result<LoggedEvent, StoreError>> {
+fn instruction(value: &RawValue) -> Option<&RawValue> {
+    serde_json::from_str::<Instructed<'_>>(value.get())
+        .ok()
+        .map(|prompt| prompt.instruction)
+}
+
+fn arguments(
+    paging: &Paging,
+    extract: &dyn Extract,
+    call_id: &str,
+    model_out: u64,
+) -> Option<Box<RawValue>> {
+    let (_, response) = paging.outputs.iter().find(|(seq, _)| *seq == model_out)?;
+    let extracted = extract.blocks(response).ok()?;
+    let input = extracted.blocks.iter().find_map(|block| match block {
+        Block::ToolUse { id, input, .. } if id == call_id => Some(input),
+        _ => None,
+    })?;
+    let bytes = extract.arguments(input).ok()?;
+    RawValue::from_string(String::from_utf8(bytes).ok()?).ok()
+}
+
+#[derive(Deserialize)]
+struct Succeeded {
+    success: bool,
+}
+
+fn succeeded(output: &RawValue) -> Option<&'static str> {
+    serde_json::from_str::<Succeeded>(output.get())
+        .ok()
+        .map(|output| {
+            if output.success {
+                "completed"
+            } else {
+                "failed"
+            }
+        })
+}
+
+fn derive_events(
+    seq: u64,
+    fact: &StoredFact,
+    paging: &Paging,
+    extract: &dyn Extract,
+) -> Vec<Result<LoggedEvent, StoreError>> {
     let at = now();
     let base = seq.saturating_mul(SUB);
     match fact {
@@ -1031,17 +1065,16 @@ fn derive_events(seq: u64, fact: &StoredFact) -> Vec<Result<LoggedEvent, StoreEr
             let cursor0 = seq.saturating_mul(SUB);
             let cursor1 = cursor0.saturating_add(1);
             let mut events = Vec::with_capacity(2);
-            let input_text = match &input.value {
-                Value::Inline(v) => extract_prompt_text(v),
-                _ => None,
-            };
             let body = event_body(
                 "input.accepted",
                 &InputAcceptedPayload {
                     kind: "prompt",
                     request_id: turn,
                     session_id: input.session_id.as_deref(),
-                    input: input_text.as_deref(),
+                    input: match &input.value {
+                        Value::Inline(value) => instruction(value),
+                        Value::Blob(_) => None,
+                    },
                     item_id: input.item_id.as_deref(),
                 },
             );
@@ -1059,6 +1092,28 @@ fn derive_events(seq: u64, fact: &StoredFact) -> Vec<Result<LoggedEvent, StoreEr
             );
             events.push(started_body.map(|body| logged(cursor1, Some(turn), at, body)));
             events
+        }
+        Fact::Input(
+            input @ Input {
+                turn,
+                kind: InputKind::Steer { message_id },
+                ..
+            },
+        ) => {
+            let body = event_body(
+                "input.accepted",
+                &InputAcceptedPayload {
+                    kind: "steer",
+                    request_id: message_id.as_deref().unwrap_or(turn),
+                    session_id: input.session_id.as_deref(),
+                    input: match &input.value {
+                        Value::Inline(value) => instruction(value),
+                        Value::Blob(_) => None,
+                    },
+                    item_id: input.item_id.as_deref(),
+                },
+            );
+            vec![body.map(|body| logged(base, Some(turn), at, body))]
         }
         Fact::ModelOut(model_out @ ModelOut {
             turn, response, ..
@@ -1108,6 +1163,10 @@ fn derive_events(seq: u64, fact: &StoredFact) -> Vec<Result<LoggedEvent, StoreEr
             tool,
             target,
         }) => {
+            let used = match target {
+                IntentTarget::ToolUse(used) => arguments(paging, extract, call_id, used.model_out),
+                IntentTarget::Nested { .. } => None,
+            };
             let (input, parent_call_id) = match target {
                 IntentTarget::Nested { parent, input } => {
                     let v = match input {
@@ -1116,7 +1175,7 @@ fn derive_events(seq: u64, fact: &StoredFact) -> Vec<Result<LoggedEvent, StoreEr
                     };
                     (v, Some(parent.as_str()))
                 }
-                IntentTarget::ToolUse(_) => (None, None),
+                IntentTarget::ToolUse(_) => (used.as_deref(), None),
             };
             let body = event_body(
                 "tool.call",
@@ -1136,18 +1195,21 @@ fn derive_events(seq: u64, fact: &StoredFact) -> Vec<Result<LoggedEvent, StoreEr
                 Value::Inline(v) => v,
                 _ => return Vec::new(),
             };
+            let called = paging.calls.get(call_id);
             let body = event_body(
                 "tool.result",
                 &ToolResultPayload {
                     call_id,
                     result: output_value,
                     duration_ns: *duration_ns,
-                    status: status.as_deref(),
-                    tool: tool.as_deref(),
+                    status: status.as_deref().or_else(|| succeeded(output_value)),
+                    tool: tool
+                        .as_deref()
+                        .or_else(|| called.map(|called| called.tool.as_str())),
                     structured_result: structured_result.as_deref(),
                 },
             );
-            vec![body.map(|body| logged(base, None, at, body))]
+            vec![body.map(|body| logged(base, paging.turn_of(fact), at, body))]
         }
         Fact::Marker(Marker::Status {
             turn,
@@ -1246,40 +1308,18 @@ impl GateLog {
         limit: usize,
         max_bytes: Option<usize>,
     ) -> Result<LogPage, StoreError> {
-        let wanted = request_id.map(str::to_owned);
-        let through = (after.saturating_add(1) / SUB).saturating_sub(1);
+        let query = Query {
+            wanted: request_id.map(str::to_owned),
+            after,
+            through: (after.saturating_add(1) / SUB).saturating_sub(1),
+            limit,
+            max_bytes,
+        };
+        let extract = self.facts.extract();
         let paging = self
             .facts
-            .visit_from(through, Paging::default(), move |page, seq, fact| {
-                if let Some(wanted) = &wanted
-                    && turn_of(fact) != Some(wanted.as_str())
-                {
-                    return ControlFlow::Continue(());
-                }
-                for result in derive_events(seq, fact) {
-                    let Ok(event) = result else {
-                        continue;
-                    };
-                    if event.seq <= after {
-                        continue;
-                    }
-                    if let Some(wanted) = &wanted
-                        && event.request_id.as_deref() != Some(wanted.as_str())
-                    {
-                        continue;
-                    }
-                    let size = event.event.get().len();
-                    if page.events.len() == limit
-                        || max_bytes
-                            .is_some_and(|max| !page.events.is_empty() && page.bytes + size > max)
-                    {
-                        page.has_more = true;
-                        return ControlFlow::Break(());
-                    }
-                    page.bytes += size;
-                    page.events.push(event);
-                }
-                ControlFlow::Continue(())
+            .visit_from(query.through, Paging::default(), move |page, seq, fact| {
+                page.visited(&query, &*extract, seq, fact)
             })
             .await?;
         let next_cursor = paging.events.last().map_or(after, |event| event.seq);
@@ -1291,24 +1331,143 @@ impl GateLog {
     }
 }
 
+struct Query {
+    wanted: Option<String>,
+    after: u64,
+    through: u64,
+    limit: usize,
+    max_bytes: Option<usize>,
+}
+
 #[derive(Default)]
 struct Paging {
     events: Vec<LoggedEvent>,
     bytes: usize,
     has_more: bool,
+    calls: HashMap<String, Called>,
+    outputs: Vec<(u64, Box<RawValue>)>,
+    answering: Option<String>,
 }
 
-fn turn_of(fact: &StoredFact) -> Option<&str> {
+struct Called {
+    turn: Option<String>,
+    tool: String,
+}
+
+impl Paging {
+    fn visited(
+        &mut self,
+        query: &Query,
+        extract: &dyn Extract,
+        seq: u64,
+        fact: &StoredFact,
+    ) -> ControlFlow<()> {
+        let wanted = query.wanted.as_deref();
+        if wanted.is_some_and(|wanted| self.turn_of(fact) != Some(wanted)) {
+            return ControlFlow::Continue(());
+        }
+        self.track(seq, fact);
+        let derived = if reach(seq, fact) <= query.through {
+            Vec::new()
+        } else {
+            derive_events(seq, fact, self, extract)
+        };
+        self.settle(fact);
+        for result in derived {
+            let Ok(event) = result else {
+                continue;
+            };
+            if event.seq <= query.after
+                || wanted.is_some_and(|wanted| event.request_id.as_deref() != Some(wanted))
+            {
+                continue;
+            }
+            let size = event.event.get().len();
+            if self.events.len() == query.limit
+                || query
+                    .max_bytes
+                    .is_some_and(|max| !self.events.is_empty() && self.bytes + size > max)
+            {
+                self.has_more = true;
+                return ControlFlow::Break(());
+            }
+            self.bytes += size;
+            self.events.push(event);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn track(&mut self, seq: u64, fact: &StoredFact) {
+        match fact {
+            Fact::ModelOut(ModelOut {
+                turn,
+                response: Value::Inline(response),
+                ..
+            }) => {
+                if self.answering.as_deref() != Some(turn) {
+                    self.outputs.clear();
+                    self.answering = Some(turn.clone());
+                }
+                self.outputs.push((seq, response.clone()));
+            }
+            Fact::Intent(FactIntent {
+                turn,
+                call_id,
+                tool,
+                ..
+            }) => {
+                self.calls.insert(
+                    call_id.clone(),
+                    Called {
+                        turn: turn.clone(),
+                        tool: tool.clone(),
+                    },
+                );
+            }
+            Fact::Input(_)
+            | Fact::ModelOut(_)
+            | Fact::EffectResult(_)
+            | Fact::Decision(_)
+            | Fact::Base(_)
+            | Fact::Marker(_) => {}
+        }
+    }
+
+    fn settle(&mut self, fact: &StoredFact) {
+        if let Fact::EffectResult(FactEffectResult { call_id, .. }) = fact {
+            self.calls.remove(call_id);
+        }
+    }
+
+    fn turn_of<'a>(&'a self, fact: &'a StoredFact) -> Option<&'a str> {
+        match fact {
+            Fact::Input(Input { turn, .. })
+            | Fact::ModelOut(ModelOut { turn, .. })
+            | Fact::Marker(
+                Marker::Status { turn, .. }
+                | Marker::ContextNotice { turn, .. }
+                | Marker::RunConfig { turn, .. },
+            ) => Some(turn),
+            Fact::Intent(FactIntent { turn, .. }) => turn.as_deref(),
+            Fact::EffectResult(FactEffectResult { call_id, .. })
+                if !sim::mutated(sim::Mutation::ResultsUnattributed) =>
+            {
+                self.calls
+                    .get(call_id)
+                    .and_then(|called| called.turn.as_deref())
+            }
+            Fact::EffectResult(_) | Fact::Decision(_) | Fact::Base(_) | Fact::Marker(_) => None,
+        }
+    }
+}
+
+fn reach(seq: u64, fact: &StoredFact) -> u64 {
     match fact {
-        Fact::Input(Input { turn, .. })
-        | Fact::ModelOut(ModelOut { turn, .. })
-        | Fact::Marker(
-            Marker::Status { turn, .. }
-            | Marker::ContextNotice { turn, .. }
-            | Marker::RunConfig { turn, .. },
-        ) => Some(turn),
-        Fact::Intent(FactIntent { turn, .. }) => turn.as_deref(),
-        Fact::EffectResult(_) | Fact::Decision(_) | Fact::Base(_) | Fact::Marker(_) => None,
+        Fact::Marker(Marker::Status {
+            status: TurnStatus::Finished { last, .. },
+            ..
+        }) => seq.max(*last),
+        _ => seq,
     }
 }
 

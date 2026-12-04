@@ -1052,14 +1052,10 @@ impl GateSession {
                 .before(through, usize::MAX)
                 .map_or(0, |waypoint| waypoint.seq);
             let from = self.log.prefix.partition_point(|(seq, _)| *seq <= start);
-            visited(
-                self.log.prefix.get(from..).unwrap_or_default(),
-                through,
-                visit,
-            )
+            visited(self.log.prefix.get(from..).unwrap_or_default(), visit)
         };
         if walked.is_continue() {
-            let _ = visited(&self.log.tail, through, visit);
+            let _ = visited(&self.log.tail, visit);
         }
         Ok(self.log.last)
     }
@@ -1084,12 +1080,12 @@ impl GateSession {
         for index in start..released.entries {
             self.walked(&mut walk, index, false, extract, tools, &mut made)
                 .await?;
-            if drained(&mut made, &walk, through, visit).is_break() {
+            if drained(&mut made, &walk, visit).is_break() {
                 return Ok(ControlFlow::Break(()));
             }
         }
         walk.summarize(&mut made);
-        Ok(drained(&mut made, &walk, through, visit))
+        Ok(drained(&mut made, &walk, visit))
     }
 
     pub(crate) async fn appended(
@@ -1291,21 +1287,9 @@ impl GateSession {
 
 pub(crate) type Visit<'a> = dyn FnMut(u64, &StoredFact) -> ControlFlow<()> + Send + 'a;
 
-fn reach(seq: u64, fact: &StoredFact) -> u64 {
-    match fact {
-        Fact::Marker(Marker::Status {
-            status: TurnStatus::Finished { last, .. },
-            ..
-        }) => seq.max(*last),
-        _ => seq,
-    }
-}
-
-fn visited(facts: &[(u64, StoredFact)], through: u64, visit: &mut Visit<'_>) -> ControlFlow<()> {
+fn visited(facts: &[(u64, StoredFact)], visit: &mut Visit<'_>) -> ControlFlow<()> {
     for (seq, fact) in facts {
-        if reach(*seq, fact) > through {
-            visit(*seq, fact)?;
-        }
+        visit(*seq, fact)?;
     }
     ControlFlow::Continue(())
 }
@@ -1313,16 +1297,12 @@ fn visited(facts: &[(u64, StoredFact)], through: u64, visit: &mut Visit<'_>) -> 
 fn drained(
     made: &mut Vec<OwnedFact<Box<RawValue>>>,
     walk: &Walk,
-    through: u64,
     visit: &mut Visit<'_>,
 ) -> ControlFlow<()> {
     let first = walk.seq() + 1 - made.len() as u64;
     assert!(first > 0, "a walked fact takes a sequence past zero");
     for (seq, fact) in (first..).zip(made.drain(..)) {
-        let fact = inlined(fact);
-        if reach(seq, &fact) > through {
-            visit(seq, &fact)?;
-        }
+        visit(seq, &inlined(fact))?;
     }
     ControlFlow::Continue(())
 }
@@ -1392,7 +1372,8 @@ impl GateFactLog {
         }
     }
 
-    fn extract(&self) -> Arc<dyn Extract> {
+    #[must_use]
+    pub fn extract(&self) -> Arc<dyn Extract> {
         Arc::clone(self.bound.get().unwrap_or(&self.config.extract))
     }
 
