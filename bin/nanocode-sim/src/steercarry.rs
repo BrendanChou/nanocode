@@ -1334,7 +1334,6 @@ enum Stage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Store {
     Kv,
-    Log,
     PrunedKv,
     FactsLog,
     FactsStored,
@@ -1595,7 +1594,7 @@ impl Media {
                     None,
                 ))
             }
-            Store::Log | Store::FactsLog | Store::FactsStored | Store::FactsImaged => {
+            Store::FactsLog | Store::FactsStored | Store::FactsImaged => {
                 let host: Arc<dyn nanocode::turnlog::LogHost> =
                     Arc::new(SimHost::new(Arc::clone(&self.disk)));
                 let policy = nanocode::turnlog::Policy {
@@ -1613,12 +1612,9 @@ impl Media {
                     snapshot_rows: None,
                     wakes_max: None,
                 };
-                let parts = if store.facts_only() {
-                    facts_only_parts(host, policy, Arc::default()).await
-                } else {
-                    crate::onelog::parts(host, "sim", policy).await
-                }
-                .map_err(|error| format!("turn log: {error}"))?;
+                let parts = facts_only_parts(host, policy, Arc::default())
+                    .await
+                    .map_err(|error| format!("turn log: {error}"))?;
                 parts.log.settle_durably();
                 Ok((parts.store.clone(), Some(parts), None))
             }
@@ -1897,7 +1893,7 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
         ));
         return (run, calls);
     }
-    if (case.store == Store::Log || case.store.facts_only())
+    if case.store.facts_only()
         && case.store != Store::FactsGated
         && case.backend == Backend::Codex
     {
@@ -2297,17 +2293,15 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
             }
         }
     } else {
-    for store in [Store::Kv, Store::Log] {
-        for backend in BACKENDS {
-            for first in FIRSTS {
-                for crash in CRASHES {
-                    cases.push(Case {
-                        backend,
-                        first,
-                        crash,
-                        store,
-                    });
-                }
+    for backend in BACKENDS {
+        for first in FIRSTS {
+            for crash in CRASHES {
+                cases.push(Case {
+                    backend,
+                    first,
+                    crash,
+                    store: Store::Kv,
+                });
             }
         }
     }
