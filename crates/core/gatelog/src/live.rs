@@ -415,8 +415,6 @@ struct Tally {
     unordered: bool,
     /// One past the largest tool index an applied `ToolUse` names, so a
     /// restored context checks its table without reading cold gates back.
-    /// `u64::MAX` once a retable rewrites indexes, which sends the check
-    /// back to the full scan.
     tool_bound: u64,
 }
 
@@ -956,7 +954,20 @@ impl LiveContext {
             }
         }
         self.indexed = Some(names.to_vec());
-        self.tally.tool_bound = u64::MAX;
+        self.tally.tool_bound = self
+            .entries
+            .iter()
+            .filter_map(|live| match &live.entry {
+                Entry::Output { blocks, .. } => Some(blocks),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|block| match block {
+                Block::ToolUse { tool, .. } => Some(tool.saturating_add(1)),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
         self.settle();
         assert_eq!(
             self.indexed.as_deref(),
