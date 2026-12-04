@@ -1396,6 +1396,9 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
     if options.child_mutation == ChildMutation::QueuedSpawnUnlogged {
         nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsQueuedSpawnUnlogged);
     }
+    if options.child_mutation == ChildMutation::LastOutputDropped {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsLastOutputDropped);
+    }
     if options.child_mutation == ChildMutation::DropUnlogged {
         nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsDropUnlogged);
     }

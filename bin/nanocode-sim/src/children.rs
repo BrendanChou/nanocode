@@ -68,6 +68,7 @@ pub enum ChildMutation {
     SettleUnlogged,
     DispatchUnlogged,
     DropUnlogged,
+    LastOutputDropped,
     RemoteCallsUnread,
 }
 
@@ -94,6 +95,7 @@ impl ChildMutation {
             "child-settle-unlogged" => Some(Self::SettleUnlogged),
             "child-dispatch-unlogged" => Some(Self::DispatchUnlogged),
             "child-drop-unlogged" => Some(Self::DropUnlogged),
+            "child-last-output-dropped" => Some(Self::LastOutputDropped),
             "child-remote-calls-unread" => Some(Self::RemoteCallsUnread),
             _ => None,
         }
@@ -122,11 +124,12 @@ impl ChildMutation {
             Self::SettleUnlogged => "child-settle-unlogged",
             Self::DispatchUnlogged => "child-dispatch-unlogged",
             Self::DropUnlogged => "child-drop-unlogged",
+            Self::LastOutputDropped => "child-last-output-dropped",
             Self::RemoteCallsUnread => "child-remote-calls-unread",
         }
     }
 
-    pub const NAMES: &'static str = "child-acks-early|child-adopts-turn|child-cancel-unretried|child-conversation-claimed|child-delivery-fresh|child-dispatch-unlogged|child-drop-unlogged|child-forgets-notice|child-queued-spawn-unlogged|child-remote-calls-unlogged|child-remote-calls-unread|child-remote-sends-unlogged|child-respawns-fresh|child-resume-messaged|child-settle-unlogged|child-settles-lazily|child-tree-unreopened|coordinator-forgets-spawns|cross-family-stays-native|region-keeps-stale|region-skips-clear";
+    pub const NAMES: &'static str = "child-acks-early|child-adopts-turn|child-cancel-unretried|child-conversation-claimed|child-delivery-fresh|child-dispatch-unlogged|child-drop-unlogged|child-forgets-notice|child-last-output-dropped|child-queued-spawn-unlogged|child-remote-calls-unlogged|child-remote-calls-unread|child-remote-sends-unlogged|child-respawns-fresh|child-resume-messaged|child-settle-unlogged|child-settles-lazily|child-tree-unreopened|coordinator-forgets-spawns|cross-family-stays-native|region-keeps-stale|region-skips-clear";
 }
 
 #[derive(Clone, Debug)]

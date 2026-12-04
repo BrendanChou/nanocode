@@ -51,10 +51,11 @@ pub enum Mutation {
     FactsSettleUnlogged,
     FactsDispatchUnlogged,
     FactsDropUnlogged,
+    FactsLastOutputDropped,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 48] = [
+    pub const ALL: [Self; 49] = [
         Self::None,
         Self::WaitRepeatsIds,
         Self::WaitRepeatsUnread,
@@ -103,6 +104,7 @@ impl Mutation {
         Self::FactsSettleUnlogged,
         Self::FactsDispatchUnlogged,
         Self::FactsDropUnlogged,
+        Self::FactsLastOutputDropped,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -155,6 +157,7 @@ impl Mutation {
             Self::FactsSettleUnlogged => "subagents_facts_settle_unlogged",
             Self::FactsDispatchUnlogged => "subagents_facts_dispatch_unlogged",
             Self::FactsDropUnlogged => "subagents_facts_drop_unlogged",
+            Self::FactsLastOutputDropped => "subagents_facts_last_output_dropped",
         }
     }
 }

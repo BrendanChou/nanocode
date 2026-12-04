@@ -3961,9 +3961,19 @@ impl Registry {
                     });
                     let settled = match recorded {
                         Some((revision, status)) => {
-                            if let AgentStatus::Completed { output } = &status {
-                                session.last_output = Some(output.clone());
-                            }
+                            // An accepted result outlives a later turn that was interrupted,
+                            // as last_output did before the restart.
+                            session.last_output = match &status {
+                                AgentStatus::Completed { output } => Some(output.clone()),
+                                AgentStatus::Interrupted => submitted
+                                    .filter(|_| {
+                                        !crate::sim::mutated(
+                                            crate::sim::Mutation::FactsLastOutputDropped,
+                                        )
+                                    })
+                                    .map(|_| output.clone()),
+                                _ => None,
+                            };
                             session.status = status;
                             revision
                         }
