@@ -120,6 +120,7 @@ default_table='
 1 canary_http_coding_passthrough canary:40 --scenario runtime --store kv --wire http --mutation http-coding-passthrough
 1 canary_drop_cancelled_prompt canary:100 --scenario runtime --mutation drop-cancelled-prompt
 1 canary_runtime_prompt_unacked canary:16 --scenario runtime --store log --mutation prompt-unacked
+1 canary_runtime_resumed_order_lost canary:100 --scenario runtime --store log --children remote --mutation resumed-order-lost
 1 canary_websocket_corrupt_payload canary --scenario websocket --mutation corrupt_payload
 1 canary_websocket_drop_client_byte canary --scenario websocket --mutation drop_client_byte
 1 canary_websocket_hold_eof canary --scenario websocket --mutation hold_eof

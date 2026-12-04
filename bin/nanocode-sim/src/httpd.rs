@@ -87,6 +87,7 @@ pub enum WireMutation {
     CodingPassthrough,
     ReopenForgetsAgents,
     PromptUnacked,
+    ResumedOrderLost,
 }
 
 impl WireMutation {
@@ -105,6 +106,7 @@ impl WireMutation {
             "http-coding-passthrough" => Some(Self::CodingPassthrough),
             "reopen-forgets-agents" => Some(Self::ReopenForgetsAgents),
             "prompt-unacked" => Some(Self::PromptUnacked),
+            "resumed-order-lost" => Some(Self::ResumedOrderLost),
             _ => None,
         }
     }
@@ -125,10 +127,11 @@ impl WireMutation {
             Self::CodingPassthrough => "http-coding-passthrough",
             Self::ReopenForgetsAgents => "reopen-forgets-agents",
             Self::PromptUnacked => "prompt-unacked",
+            Self::ResumedOrderLost => "resumed-order-lost",
         }
     }
 
-    pub const NAMES: &'static str = "http-reuse-dirty|http-no-read-timeout|tool-result-twice|drop-cancelled-prompt|hedge-unmarked|http-real-elapsed|drop-acked-answer|drop-tool-result|rewrite-assistant|acks-unflushed|http-coding-passthrough|reopen-forgets-agents|prompt-unacked";
+    pub const NAMES: &'static str = "http-reuse-dirty|http-no-read-timeout|tool-result-twice|drop-cancelled-prompt|hedge-unmarked|http-real-elapsed|drop-acked-answer|drop-tool-result|rewrite-assistant|acks-unflushed|http-coding-passthrough|reopen-forgets-agents|prompt-unacked|resumed-order-lost";
 }
 
 #[derive(Clone, Copy, Debug)]
