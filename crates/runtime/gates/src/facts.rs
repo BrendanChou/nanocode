@@ -610,8 +610,8 @@ impl GateSession {
         else {
             return Ok(false);
         };
-        let live = writer.live().kept();
-        let stored = writer.live().stored();
+        let live = writer.live();
+        let stored = live.stored();
         let body = Kept {
             last: tip.head.last,
             root: tip.head.root,
@@ -619,9 +619,9 @@ impl GateSession {
             template: self.facts.template,
             route: self.facts.route.clone(),
             fold: snapshot,
-            live,
+            live: None,
         }
-        .encode(self.session().key(), self.policy().codec)
+        .encode(self.session().key(), self.policy().codec, live)
         .map_err(GatesError::Facts)?;
         if body.len() as u64 >= stored
             && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnpriced)
