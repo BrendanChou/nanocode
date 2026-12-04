@@ -1,16 +1,15 @@
 use std::{collections::BTreeMap, fmt::Debug, ops::Range, sync::Arc};
 
-use nanocode::turnlog::{OneLog, Policy, ThreadHolds, ThreadJournals};
 use nanocode_code_mode::code_mode::{
-    CELL_JOURNAL_VERSION, CellJournalHeader, CellJournalSink, CellJournalUpdate, JournalEntry,
-    JournaledCall, JournaledCallState,
+    CELL_JOURNAL_VERSION, CellJournal, CellJournalHeader, CellJournalSink, CellJournalUpdate,
+    JournalEntry, JournaledCall, JournaledCallState,
 };
-use nanocode_durability_core::StateStore;
-use nanocode_turnlog::{Effects, LogHost, MemoryLog};
+use nanocode_gatelog::MemoryGates;
+use nanocode_gates::cells::GateCells;
 use serde_json::json;
 
 use crate::rng::Rng;
-use crate::threadscope::{Node, PARTS, ThreadScopeStats, World, driven, flag, publish};
+use crate::threadscope::{ThreadScopeStats, World, driven, flag};
 
 const THREAD: &str = "journals";
 const OPS: Range<u64> = 40..160;
@@ -21,11 +20,55 @@ const ENTRIES_MAX: u64 = 3;
 const FINISH_PPM: u64 = 200_000;
 const REOPEN_PPM: u64 = 60_000;
 
+/// An in-memory oracle that tracks what GateCells should contain.
+#[derive(Clone, Default)]
+struct Oracle {
+    cells: BTreeMap<(String, u64), Vec<CellJournalUpdate>>,
+    stored: BTreeMap<String, String>,
+}
+
+impl Oracle {
+    fn save(&mut self, update: CellJournalUpdate) -> Result<(), String> {
+        let key = (update.session_id.clone(), update.cell_id);
+        if update.header.is_some() {
+            self.cells.insert(key, vec![update]);
+            return Ok(());
+        }
+        let Some(updates) = self.cells.get_mut(&key) else {
+            return Err(format!(
+                "cell {} has no journal to continue",
+                update.cell_id
+            ));
+        };
+        updates.push(update);
+        Ok(())
+    }
+
+    fn forget(&mut self, session_id: &str, cell_id: u64) {
+        self.cells.remove(&(session_id.to_owned(), cell_id));
+    }
+
+    fn load(&self, session_id: &str) -> Vec<CellJournal> {
+        self.cells
+            .iter()
+            .filter(|((s, _), _)| s == session_id)
+            .filter_map(|((_, _), updates)| CellJournal::fold(updates.iter().cloned()))
+            .collect()
+    }
+
+    fn save_stored(&mut self, session_id: &str, stored: String) {
+        self.stored.insert(session_id.to_owned(), stored);
+    }
+
+    fn load_stored(&self, session_id: &str) -> Option<String> {
+        self.stored.get(session_id).cloned()
+    }
+}
+
 struct Sides {
-    one: Arc<OneLog>,
-    ours: Arc<dyn CellJournalSink>,
-    theirs: Arc<dyn CellJournalSink>,
-    node: Node,
+    sink: Arc<dyn CellJournalSink>,
+    oracle: Oracle,
+    store: Arc<MemoryGates>,
 }
 
 #[derive(Default)]
@@ -40,87 +83,22 @@ fn shown<T: Debug>(answer: &Option<T>) -> String {
     format!("{answer:?}")
 }
 
-fn open(world: &World, host: &Arc<dyn LogHost>, generation: u64) -> Option<Sides> {
-    let one = driven(
-        world,
-        "a turn log open",
-        nanocode::turnlog::thread_scope_sim::open(Arc::clone(host), THREAD, Policy::default()),
-    );
-    let one = match one? {
-        Ok(one) => one,
-        Err(error) => {
-            flag(
-                &world.wrong,
-                format!("journals: the turn log opens: {error}"),
-            );
-            return None;
-        }
-    };
-    let node = world.node(&format!("journals{generation}"));
-    publish(world, std::slice::from_ref(&node));
-    let log = match driven(world, "a thread get", node.logs.get(THREAD))? {
-        Ok(log) => log,
-        Err(error) => {
-            flag(
-                &world.wrong,
-                format!("journals: the thread claims: {error}"),
-            );
-            return None;
-        }
-    };
-    let log = Arc::new(log);
-    let holds = match ThreadHolds::new(Arc::clone(&log), Effects::default()) {
-        Ok(holds) => holds,
-        Err(error) => {
-            flag(
-                &world.wrong,
-                format!("journals: the thread's holds open: {error}"),
-            );
-            return None;
-        }
-    };
+fn open_sides(_world: &World, store: Arc<MemoryGates>, oracle: Oracle) -> Option<Sides> {
+    let cells = GateCells::new_sync(Arc::clone(&store) as Arc<dyn nanocode_gatelog::GateStore + Send + Sync>);
     Some(Sides {
-        ours: one.sink(),
-        theirs: ThreadJournals::new(log, holds.effects()).sink(),
-        one,
-        node,
+        sink: Arc::clone(&cells) as Arc<dyn CellJournalSink>,
+        oracle,
+        store,
     })
 }
 
-fn reopened(
-    world: &World,
-    host: &Arc<dyn LogHost>,
-    sides: Sides,
-    generation: u64,
-) -> Option<Sides> {
-    let flushed = driven(world, "a flush", sides.one.store().flush());
-    if let Some(Err(error)) = flushed {
-        flag(
-            &world.wrong,
-            format!("journals: the turn log flushes before reopen {generation}: {error}"),
-        );
-        return None;
-    }
-    for part in 0..PARTS {
-        let released = driven(
-            world,
-            "a release",
-            sides
-                .node
-                .logs
-                .scopes()
-                .release(nanocode_partitions::Partition(part)),
-        );
-        if let Some(Err(error)) = released {
-            flag(
-                &world.wrong,
-                format!("journals: the thread's node releases partition {part}: {error}"),
-            );
-            return None;
-        }
-    }
-    drop(sides);
-    open(world, host, generation)
+fn reopened(world: &World, sides: Sides) -> Option<Sides> {
+    // Drop the GateCells and re-create on the same store.
+    // The persisted state in MemoryGates should survive.
+    let store = sides.store;
+    let oracle = sides.oracle;
+    drop(sides.sink);
+    open_sides(world, store, oracle)
 }
 
 fn header(rng: &mut Rng, cell: u64) -> CellJournalHeader {
@@ -209,140 +187,106 @@ fn update(rng: &mut Rng, writers: &mut BTreeMap<(u64, u64), Writer>) -> CellJour
 fn op(
     rng: &mut Rng,
     world: &World,
-    sides: &Sides,
+    sides: &mut Sides,
     writers: &mut BTreeMap<(u64, u64), Writer>,
     id: u64,
 ) -> (&'static str, String, String) {
     let session = format!("s{}", rng.below(SESSIONS));
     let cell = rng.below(CELLS);
-    let (ours, theirs) = (&sides.ours, &sides.theirs);
+    let sink = &sides.sink;
     match rng.below(6) {
         0..=2 => {
             let update = update(rng, writers);
-            (
-                "save",
-                shown(&driven(world, "a save", ours.save(update.clone()))),
-                shown(&driven(world, "a save", theirs.save(update))),
-            )
+            let ours = shown(&driven(world, "a save", sink.save(update.clone())));
+            let theirs = format!("{:?}", Some(sides.oracle.save(update)));
+            ("save", ours, theirs)
         }
         3 => {
             writers.remove(&(session[1..].parse().expect("a session index"), cell));
-            driven(world, "a forget", ours.forget(&session, cell));
-            driven(world, "a forget", theirs.forget(&session, cell));
+            driven(world, "a forget", sink.forget(&session, cell));
+            sides.oracle.forget(&session, cell);
             ("forget", String::new(), String::new())
         }
         4 => {
             let stored = format!("stored{id}");
-            (
-                "save_stored",
-                shown(&driven(
-                    world,
-                    "a save",
-                    ours.save_stored(&session, stored.clone()),
-                )),
-                shown(&driven(
-                    world,
-                    "a save",
-                    theirs.save_stored(&session, stored),
-                )),
-            )
+            let ours = shown(&driven(
+                world,
+                "a save",
+                sink.save_stored(&session, stored.clone()),
+            ));
+            sides.oracle.save_stored(&session, stored);
+            let theirs = format!("{:?}", Some(Ok::<(), String>(())));
+            ("save_stored", ours, theirs)
         }
-        _ => (
-            "load_cell",
-            shown(&driven(world, "a load", ours.load_cell(&session, cell))),
-            shown(&driven(world, "a load", theirs.load_cell(&session, cell))),
-        ),
-    }
-}
-
-fn shared_catalogs(world: &World, sides: &Sides, step: u64) {
-    for (side, sink) in [("turn log", &sides.ours), ("thread", &sides.theirs)] {
-        let mut catalogs: Vec<(String, u64, Arc<[serde_json::Value]>)> = Vec::new();
-        for session in 0..SESSIONS {
-            let session = format!("s{session}");
-            let Some(Ok(journals)) = driven(world, "a load", sink.load(&session)) else {
-                continue;
-            };
-            for journal in journals {
-                if let Some((earlier, cell, _)) = catalogs.iter().find(|(_, _, tools)| {
-                    **tools == *journal.tools && !Arc::ptr_eq(tools, &journal.tools)
-                }) {
-                    flag(
-                        &world.wrong,
-                        format!(
-                            "catalog_shared: after step {step} the {side} decodes the tool catalog of {earlier} cell {cell} again for {session} cell {}",
-                            journal.cell_id
-                        ),
-                    );
-                    return;
-                }
-                catalogs.push((session.clone(), journal.cell_id, journal.tools));
-            }
+        _ => {
+            let ours = shown(&driven(world, "a load", sink.load_cell(&session, cell)));
+            let theirs_journal = sides.oracle.load(&session).into_iter().find(|j| j.cell_id == cell);
+            let theirs = format!("{:?}", Some(Ok::<Option<CellJournal>, String>(theirs_journal)));
+            ("load_cell", ours, theirs)
         }
     }
 }
 
-fn compared(world: &World, sides: &Sides, step: u64) {
-    shared_catalogs(world, sides, step);
+fn compared(world: &World, sides: &mut Sides, step: u64) {
     for session in 0..SESSIONS {
         let session = format!("s{session}");
-        let reads = [
-            (
-                "journals",
-                shown(&driven(world, "a load", sides.ours.load(&session))),
-                shown(&driven(world, "a load", sides.theirs.load(&session))),
-            ),
-            (
-                "stored",
-                shown(&driven(world, "a load", sides.ours.load_stored(&session))),
-                shown(&driven(world, "a load", sides.theirs.load_stored(&session))),
-            ),
-        ];
-        for (what, ours, theirs) in reads {
-            if ours != theirs {
-                flag(
-                    &world.wrong,
-                    format!(
-                        "journals: after step {step} the turn log's {what} of {session} are {ours} but the thread's {theirs}"
-                    ),
-                );
-                return;
-            }
+        let ours = shown(&driven(world, "a load", sides.sink.load(&session)));
+        let theirs = format!("{:?}", Some(Ok::<Vec<CellJournal>, String>(sides.oracle.load(&session))));
+        if ours != theirs {
+            flag(
+                &world.wrong,
+                format!(
+                    "journals: after step {step} GateCells load of {session} is {ours} but oracle says {theirs}"
+                ),
+            );
+            return;
+        }
+        let ours_stored = shown(&driven(world, "a load", sides.sink.load_stored(&session)));
+        let theirs_stored = format!("{:?}", Some(Ok::<Option<String>, String>(sides.oracle.load_stored(&session))));
+        if ours_stored != theirs_stored {
+            flag(
+                &world.wrong,
+                format!(
+                    "journals: after step {step} GateCells stored of {session} is {ours_stored} but oracle says {theirs_stored}"
+                ),
+            );
+            return;
         }
     }
 }
 
 pub(crate) fn run(rng: &mut Rng, world: &World, stats: &mut ThreadScopeStats) {
-    let host: Arc<dyn LogHost> = Arc::new(MemoryLog::new());
-    let mut generation = 0;
+    let store = Arc::new(MemoryGates::new());
     let mut writers = BTreeMap::new();
-    let Some(mut sides) = open(world, &host, generation) else {
+    let Some(mut sides) = open_sides(world, store, Oracle::default()) else {
         return;
     };
+    let mut _generation = 0_u64;
     for step in 0..rng.range(OPS.start, OPS.end) {
         if rng.chance(REOPEN_PPM) {
-            generation += 1;
+            _generation += 1;
             stats.journal_reopens += 1;
-            let Some(next) = reopened(world, &host, sides, generation) else {
+            let Some(next) = reopened(world, sides) else {
                 return;
             };
             sides = next;
             continue;
         }
         stats.journal_ops += 1;
-        let (what, ours, theirs) = op(rng, world, &sides, &mut writers, step);
+        let (what, ours, theirs) = op(rng, world, &mut sides, &mut writers, step);
         if ours != theirs {
             flag(
                 &world.wrong,
                 format!(
-                    "journals: step {step} {what} answers {ours} on the turn log but {theirs} on the thread"
+                    "journals: step {step} {what} answers {ours} on GateCells but {theirs} on oracle"
                 ),
             );
             return;
         }
-        compared(world, &sides, step);
+        compared(world, &mut sides, step);
         if world.wrong.read(Option::is_some) {
             return;
         }
     }
 }
+

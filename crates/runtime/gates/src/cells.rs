@@ -149,6 +149,38 @@ enum Mode {
     Sync,
 }
 
+/// The shared job-processing logic that both Actor (async) and Slot (sync)
+/// paths run.  Keeping it in one function ensures sims exercising GateCells
+/// via new_sync test the same read/change/persist sequence that production
+/// exercises via the Actor in new().
+#[cfg(not(nanocode_gates_only))]
+async fn apply_change<R>(
+    store: Arc<dyn GateStore + Send + Sync>,
+    id: Session,
+    held: &mut Held,
+    change: impl FnOnce(&mut Cells) -> Result<(R, bool), String>,
+) -> Result<R, String> {
+    if let Held::Unread = held {
+        let read = store.cells(&id).await.map_err(|error| error.to_string())?;
+        *held = Held::Read(match read {
+            Some(body) => Cells::decode(&body)?,
+            None => Cells::default(),
+        });
+    }
+    let Held::Read(cells) = held else {
+        return Err("Code Mode cell journals were not read".to_owned());
+    };
+    let (answer, changed) = change(cells)?;
+    if changed {
+        let body = cells.encode()?;
+        if let Err(error) = store.put_cells(&id, &body).await {
+            *held = Held::Unread;
+            return Err(error.to_string());
+        }
+    }
+    Ok(answer)
+}
+
 #[cfg(not(nanocode_gates_only))]
 pub struct GateCells {
     store: Gates,
@@ -240,27 +272,7 @@ impl GateCells {
         let id = Session::new(session_id);
         Box::pin(async move {
             let ran = session?.run(move |held| {
-                Box::pin(async move {
-                    if let Held::Unread = held {
-                        let read = store.cells(&id).await.map_err(|error| error.to_string())?;
-                        *held = Held::Read(match read {
-                            Some(body) => Cells::decode(&body)?,
-                            None => Cells::default(),
-                        });
-                    }
-                    let Held::Read(cells) = held else {
-                        return Err("Code Mode cell journals were not read".to_owned());
-                    };
-                    let (answer, changed) = change(cells)?;
-                    if changed {
-                        let body = cells.encode()?;
-                        if let Err(error) = store.put_cells(&id, &body).await {
-                            *held = Held::Unread;
-                            return Err(error.to_string());
-                        }
-                    }
-                    Ok(answer)
-                })
+                Box::pin(apply_change(store, id, held, change))
             });
             ran.await.map_err(|stopped| stopped.to_string())?
         })
@@ -276,41 +288,10 @@ impl GateCells {
         let id = Session::new(session_id);
         Box::pin(async move {
             let mut held = slot.take().unwrap_or(Held::Unread);
-            if let Held::Unread = &held {
-                match store.cells(&id).await {
-                    Ok(read) => {
-                        held = Held::Read(match read {
-                            Some(body) => match Cells::decode(&body) {
-                                Ok(cells) => cells,
-                                Err(error) => { slot.put(Held::Unread); return Err(error); }
-                            },
-                            None => Cells::default(),
-                        });
-                    }
-                    Err(error) => { slot.put(Held::Unread); return Err(error.to_string()); }
-                }
+            match apply_change(store, id, &mut held, change).await {
+                Ok(answer) => { slot.put(held); Ok(answer) }
+                Err(error) => { slot.put(held); Err(error) }
             }
-            let Held::Read(ref mut cells) = held else {
-                slot.put(held);
-                return Err("Code Mode cell journals were not read".to_owned());
-            };
-            let (answer, changed) = match change(cells) {
-                Ok(pair) => pair,
-                Err(error) => { slot.put(held); return Err(error); }
-            };
-            if changed {
-                match cells.encode() {
-                    Ok(body) => {
-                        if let Err(error) = store.put_cells(&id, &body).await {
-                            slot.put(Held::Unread);
-                            return Err(error.to_string());
-                        }
-                    }
-                    Err(error) => { slot.put(held); return Err(error); }
-                }
-            }
-            slot.put(held);
-            Ok(answer)
         })
     }
 }
@@ -355,3 +336,4 @@ impl CellJournalSink for GateCells {
         self.with(session_id, |cells| Ok((cells.stored.clone(), false)))
     }
 }
+
