@@ -291,7 +291,6 @@ impl ColdRaw {
         serde_json::from_str(&self.json()).expect("a cold Claude message parses")
     }
 
-    /// This message's JSON, decompressing its block only when `cache` holds another block.
     fn json_cached(&self, cache: &mut Option<(Arc<ColdBlock>, Vec<u8>)>) -> Arc<str> {
         if !cache
             .as_ref()
@@ -497,8 +496,6 @@ impl Kept {
         }
     }
 
-    /// Restores this message packed when an index covers it, so resume holds history as
-    /// JSON rather than typed messages; `cache` decodes each cold block once.
     fn restored(
         &self,
         cache: &mut Option<(Arc<ColdBlock>, Vec<u8>)>,
