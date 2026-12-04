@@ -97,7 +97,7 @@ impl TurnFacts for SyncTurnFacts {
 }
 
 pub mod sim {
-    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     #[repr(u8)]
@@ -123,6 +123,19 @@ pub mod sim {
     #[must_use]
     pub fn mutated(mutation: Mutation) -> bool {
         MUTATION.load(Ordering::Relaxed) == mutation as u8
+    }
+
+    /// Milliseconds to sleep after start() returns Started, creating a
+    /// window where the sim's time-based crash can land between the
+    /// prompt ack and the first gate.  Zero (the default) disables it.
+    static CRASH_WINDOW_MS: AtomicU64 = AtomicU64::new(0);
+
+    pub fn set_crash_window(ms: u64) {
+        CRASH_WINDOW_MS.store(ms, Ordering::SeqCst);
+    }
+
+    pub fn crash_window_ms() -> u64 {
+        CRASH_WINDOW_MS.load(Ordering::Relaxed)
     }
 }
 
@@ -1716,6 +1729,10 @@ impl TurnLog for GateLog {
                 if result.as_ref().is_ok_and(|r| r.is_some()) && !sim::mutated(sim::Mutation::PromptUnacked) {
                     self.facts.ack().await.map_err(refused)?;
                 }
+                let window = sim::crash_window_ms();
+                if window > 0 && result.as_ref().is_ok_and(|r| r.is_some()) {
+                    nanocode_platform::sleep(std::time::Duration::from_millis(window)).await;
+                }
                 return result;
             }
             {
@@ -1725,6 +1742,10 @@ impl TurnLog for GateLog {
                     .map_err(stopped)?;
                 if result.as_ref().is_ok_and(|r| r.is_some()) && !sim::mutated(sim::Mutation::PromptUnacked) {
                     self.facts.ack().await.map_err(refused)?;
+                }
+                let window = sim::crash_window_ms();
+                if window > 0 && result.as_ref().is_ok_and(|r| r.is_some()) {
+                    nanocode_platform::sleep(std::time::Duration::from_millis(window)).await;
                 }
                 result
             }

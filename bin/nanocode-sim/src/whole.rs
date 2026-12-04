@@ -796,6 +796,16 @@ async fn check_acked(store: &SessionStore, root: u64, world: &World) {
             ));
         }
     }
+    for turn in world.started(&label) {
+        if !world.acked(&label).contains_key(&turn) {
+            let status = stored_status(store, &session, &format!("turn-{turn}")).await;
+            if status.is_none() {
+                world.wrong(format!(
+                    "acked_turn_lost: {label} turn {turn} was started but is not in the store after a restart"
+                ));
+            }
+        }
+    }
 }
 
 async fn submit(
@@ -808,6 +818,7 @@ async fn submit(
     world: &World,
 ) -> Result<String, String> {
     let request_id = format!("turn-{turn}");
+    world.start_turn(label, turn);
     let submitted = agent
         .prompt(PromptRequest::new(root_prompt(label, turn)).request_id(&request_id))
         .await;
@@ -1345,6 +1356,7 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
     if options.mutation == WireMutation::PromptUnacked {
         nanocode_agent::gate_log::sim::mutate(nanocode_agent::gate_log::sim::Mutation::PromptUnacked);
     }
+    nanocode_agent::gate_log::sim::set_crash_window(CRASH_HORIZON_MS / (ROOTS_MAX * TURNS_MAX));
     if options.mutation == WireMutation::ReopenForgetsAgents {
         nanocode_board::sim::mutate(nanocode_board::sim::Mutation::ReopenForgetsAgents);
     }
