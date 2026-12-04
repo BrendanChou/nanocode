@@ -945,7 +945,7 @@ impl Agent {
         let request_id = self.durable_request_id(request_id);
         let (request, key, _) = self.admit(request_id.as_deref()).await?;
         let durable = match (&self.turns, &request_id) {
-            (Some(turns), Some(id)) => Some(running(turns, id, &prompt, false).await?),
+            (Some(turns), Some(id)) => begun(turns, id, &prompt, false).await?,
             _ => None,
         };
         let (events, event_stream) = self.events.mirrored_channel();

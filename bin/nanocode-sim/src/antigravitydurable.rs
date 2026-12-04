@@ -28,7 +28,7 @@ use nanocode::{
     durability::SessionStore,
 };
 use nanocode_agent_types::sim::Mutation as Types;
-use nanocode_backend_antigravity::{AntigravityFold, sim::Mutation as Production};
+use nanocode_backend_antigravity::{AntigravityExtract, AntigravityFold, sim::Mutation as Production};
 use nanocode_backend_antigravity_tools::sim::Mutation as ToolsMutation;
 use nanocode_durability_core::{Digest, Fact, FoldError, Folded, KeyValueStore};
 use nanocode_gatelog::{Codec, MemoryGates};
@@ -883,9 +883,7 @@ impl Media {
                             seen: Window::Turns(8),
                             thinking: nanocode_gatelog::ThinkingRetention::Session,
                         },
-                        extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(
-                            Vec::new(),
-                        )),
+                        extract: Arc::new(AntigravityExtract::new(Vec::new())),
                         tools: Arc::new(NoEffects),
                         workspace: None,
                     })

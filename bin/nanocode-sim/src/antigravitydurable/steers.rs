@@ -122,13 +122,13 @@ async fn run(
     start: Start,
     resumed: bool,
 ) -> Result<(), String> {
-    let (session, _facts) = media.open(store).await?;
+    let (session, facts) = media.open(store).await?;
     let sender = SteerSender {
         wire: Arc::clone(&wire),
         start,
     };
     let tools = steer_tools(&wire)?;
-    let runtime = runtime(Arc::new(sender), session, None, tools, true)?;
+    let runtime = runtime(Arc::new(sender), session, facts, tools, true)?;
     let (agent, mut events) = match resumed {
         false => runtime.spawn().session_id(SESSION).build().await,
         true => runtime.open_session(SESSION).await,

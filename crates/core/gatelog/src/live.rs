@@ -113,15 +113,14 @@ impl LiveContext {
         self.head
     }
 
-    #[must_use]
-    pub fn kept(&self) -> Option<Vec<u8>> {
+    pub fn kept_into(&self, out: &mut Vec<u8>) -> bool {
         if let Some(names) = self.indexed.as_deref()
             && self
                 .entries
                 .iter()
                 .any(|live| matches!(&live.entry, Entry::Tools(logged) if logged.as_slice() != names))
         {
-            return None;
+            return false;
         }
         let mut gates = Vec::with_capacity(self.gates.len());
         let mut rest = self.entries.as_slice();
@@ -138,12 +137,11 @@ impl LiveContext {
             gates.push((header, gate.compressed, entries.iter().map(|live| &live.entry).collect()));
         }
         if !rest.is_empty() {
-            return None;
+            return false;
         }
         assert_eq!(gates.len(), self.gates.len(), "every live gate is kept");
-        let mut out = Vec::new();
-        put_kept(&mut out, self.indexed.as_deref(), &gates);
-        Some(out)
+        put_kept(out, self.indexed.as_deref(), &gates);
+        true
     }
 
     pub fn from_kept(head: Head, bytes: &[u8]) -> Result<Self, LiveError> {
