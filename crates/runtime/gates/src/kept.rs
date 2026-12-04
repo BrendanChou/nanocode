@@ -446,23 +446,22 @@ fn seal_sectioned(
         write_part(writer, &live.state)
     })
     .map_err(|error: WireError| error.to_string())?;
-    let cold = if chunked {
-        Section::raw(sections::GATELOG_COLD, live.cold).regions(cold_regions)
-    } else {
-        pack(sections::GATELOG_COLD, live.cold)?
-    };
-    let mut all = vec![first, cold, pack(sections::GATELOG_INDEX, live.index)?];
+    let cold_raw = (chunked && !context.stays_raw(sections::GATELOG_COLD, live.cold.len()))
+        .then(|| live.cold.clone());
+    let mut all = vec![
+        first,
+        pack(sections::GATELOG_COLD, live.cold)?,
+        pack(sections::GATELOG_INDEX, live.index)?,
+    ];
+    let mut sources = Vec::with_capacity(fold.len());
     for (kind, source) in fold {
         if kind < sections::FOLD_COLD || all.iter().any(|section| section.kind == kind) {
             return Err(format!(
                 "a fold keeps section kind {kind}, which it can't own"
             ));
         }
-        let appended = source
-            .appended_from()
-            .and_then(|front| usize::try_from(front).ok());
+        sources.push((kind, Arc::clone(&source)));
         let mut section = if kind == sections::FOLD_COLD
-            && !chunked
             && !context.stays_raw(
                 kind,
                 usize::try_from(source.section_len()).unwrap_or(usize::MAX),
@@ -476,12 +475,7 @@ fn seal_sectioned(
                 .map_err(|error| error.to_string())?;
             pack(kind, plain)?
         } else {
-            Section::sourced(kind, source).regions(
-                appended
-                    .filter(|_| chunked)
-                    .map(|start| vec![sections::Region { start, cut: None }])
-                    .unwrap_or_default(),
-            )
+            Section::sourced(kind, source)
         };
         if !sections::REQUIRED.contains(&kind) {
             section.flags = sections::OPTIONAL;
@@ -493,6 +487,27 @@ fn seal_sectioned(
         .any(|section| section.kind == sections::FOLD_COLD)
     {
         all.push(Section::raw(sections::FOLD_COLD, Vec::new()));
+    }
+    let total: usize = all.iter().map(Section::len).sum();
+    if chunked && sections::chunks_pay(total) {
+        let mut cold_raw = cold_raw;
+        for section in &mut all {
+            let flags = section.flags;
+            if section.kind == sections::GATELOG_COLD {
+                let raw = cold_raw
+                    .take()
+                    .unwrap_or_else(|| std::mem::take(&mut section.bytes));
+                *section = Section::raw(sections::GATELOG_COLD, raw).regions(cold_regions.clone());
+            } else if let Some((_, source)) = sources.iter().find(|(kind, _)| *kind == section.kind)
+                && let Some(start) = source
+                    .appended_from()
+                    .and_then(|front| usize::try_from(front).ok())
+            {
+                *section = Section::sourced(section.kind, Arc::clone(source))
+                    .regions(vec![sections::Region { start, cut: None }]);
+            }
+            section.flags = flags;
+        }
     }
     for section in &all {
         context.stored_section(

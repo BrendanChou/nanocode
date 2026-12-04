@@ -448,15 +448,17 @@ struct ChunkSizes {
     small: usize,
     merged: usize,
     area: usize,
+    inline_below: usize,
 }
 
 fn chunk_sizes() -> ChunkSizes {
-    if crate::sim::sections_verified() {
+    let sizes = if crate::sim::sections_verified() {
         ChunkSizes {
             max: 512,
             small: 128,
             merged: 3,
             area: 64,
+            inline_below: 2048,
         }
     } else {
         ChunkSizes {
@@ -464,8 +466,18 @@ fn chunk_sizes() -> ChunkSizes {
             small: 64 << 10,
             merged: 8,
             area: 16 << 10,
+            inline_below: 7 << 18,
         }
+    };
+    ChunkSizes {
+        inline_below: crate::sim::snapshots_inline_below().unwrap_or(sizes.inline_below),
+        ..sizes
     }
+}
+
+#[must_use]
+pub fn chunks_pay(total: usize) -> bool {
+    total >= chunk_sizes().inline_below
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -703,6 +715,7 @@ pub fn seal_chunked(
     let mut kinds = Vec::new();
     let mut inlines = Vec::with_capacity(sections.len());
     let mut logical = (2 + sections.len() * ENTRY_BYTES + CHECK_BYTES) as u64;
+    let pays = chunks_pay(sections.iter().map(Section::len).sum());
     for section in &sections {
         let len = section.len();
         logical += len as u64;
@@ -718,7 +731,7 @@ pub fn seal_chunked(
         });
         let regions = if declared {
             Some(section.regions.clone())
-        } else if len > sizes.max {
+        } else if pays && len > sizes.max {
             Some(vec![Region {
                 start: 0,
                 cut: None,

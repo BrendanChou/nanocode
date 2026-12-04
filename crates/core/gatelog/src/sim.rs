@@ -174,6 +174,22 @@ static SNAPSHOT_WRITTEN: std::sync::atomic::AtomicU8 = std::sync::atomic::Atomic
 
 static SNAPSHOT_UNREAD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+static SNAPSHOTS_INLINE_BELOW: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Sets the snapshot size under which a chunked snapshot keeps every section in its row, for
+/// simulators and benchmarks; production processes never call it.
+pub fn inline_snapshots_below(bytes: usize) {
+    SNAPSHOTS_INLINE_BELOW.store(bytes, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn snapshots_inline_below() -> Option<usize> {
+    match SNAPSHOTS_INLINE_BELOW.load(std::sync::atomic::Ordering::Acquire) {
+        0 => None,
+        bytes => Some(bytes),
+    }
+}
+
 pub fn write_snapshots_at(version: u8) {
     SNAPSHOT_WRITTEN.store(version, std::sync::atomic::Ordering::Release);
 }
