@@ -43,7 +43,7 @@ gatelog_snapshot 7 unreleased
 gatelog_snapshot_turns 1 read build-0fff251
 gatelog_template 1 unreleased
 gatelog_cells 1 read build-5716e5d
-gatelog_cells 2 unreleased
+gatelog_cells 2 read build-37c503f
 context_notice 1 unreleased
 run_config 1 unreleased
 gate_wakes 1 unreleased

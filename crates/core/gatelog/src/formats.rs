@@ -105,7 +105,7 @@ pub const CELLS_VERSION: u8 = 2;
 
 const CELLS_RELEASES: [(u8, Option<&str>); 2] = [
     (CELLS_INLINE_VERSION, Some("build-5716e5d")),
-    (CELLS_VERSION, None),
+    (CELLS_VERSION, Some("build-37c503f")),
 ];
 
 /// The Code Mode cell journal format writers emit: format 1 until a release
