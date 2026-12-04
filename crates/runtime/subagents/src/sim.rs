@@ -55,10 +55,18 @@ pub enum Mutation {
     DirectoryIgnoresIds,
     DirectoryIncludesOutput,
     DirectoryObservesStatus,
+    WaitNeedsRootWatch,
+    WaitKeepsRetiredClaim,
+    WaitIgnoresReturnedRevision,
+    WaitSharesAdmittedClaim,
+    WaitReadsCutCarrier,
+    WaitParksAnyCancel,
+    WaitReadsOmittedCarrier,
+    WaitDropsUnread,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 52] = [
+    pub const ALL: [Self; 60] = [
         Self::None,
         Self::WaitRepeatsIds,
         Self::WaitRepeatsUnread,
@@ -111,6 +119,14 @@ impl Mutation {
         Self::DirectoryIgnoresIds,
         Self::DirectoryIncludesOutput,
         Self::DirectoryObservesStatus,
+        Self::WaitNeedsRootWatch,
+        Self::WaitKeepsRetiredClaim,
+        Self::WaitIgnoresReturnedRevision,
+        Self::WaitSharesAdmittedClaim,
+        Self::WaitReadsCutCarrier,
+        Self::WaitParksAnyCancel,
+        Self::WaitReadsOmittedCarrier,
+        Self::WaitDropsUnread,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -167,6 +183,14 @@ impl Mutation {
             Self::DirectoryIgnoresIds => "subagents_directory_ignores_ids",
             Self::DirectoryIncludesOutput => "subagents_directory_includes_output",
             Self::DirectoryObservesStatus => "subagents_directory_observes_status",
+            Self::WaitNeedsRootWatch => "subagents_wait_needs_root_watch",
+            Self::WaitKeepsRetiredClaim => "subagents_wait_keeps_retired_claim",
+            Self::WaitIgnoresReturnedRevision => "subagents_wait_ignores_returned_revision",
+            Self::WaitSharesAdmittedClaim => "subagents_wait_shares_admitted_claim",
+            Self::WaitReadsCutCarrier => "subagents_wait_reads_cut_carrier",
+            Self::WaitParksAnyCancel => "subagents_wait_parks_any_cancel",
+            Self::WaitReadsOmittedCarrier => "subagents_wait_reads_omitted_carrier",
+            Self::WaitDropsUnread => "subagents_wait_drops_unread",
         }
     }
 }

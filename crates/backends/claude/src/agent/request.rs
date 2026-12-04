@@ -22,7 +22,8 @@ pub(super) fn request_response<'a>(
                          mut timing: telemetry::CallTiming,
                          thread: Option<ThreadMode>,
                          hedge: HedgeOutcome,
-                         speed: Option<crate::Speed>| {
+                         speed: Option<crate::Speed>,
+                         tool_results: &[String]| {
             let Some(events) = events else { return };
             let duration_ns = elapsed_ns();
             timing.total_ns = duration_ns;
@@ -80,6 +81,7 @@ pub(super) fn request_response<'a>(
                         create_reason: mode.create_reason().map(CreateReason::as_str),
                     }),
                     hedge,
+                    tool_results,
                 },
             );
         };
@@ -178,6 +180,7 @@ pub(super) fn request_response<'a>(
             ),
             Step::Replay(value) => {
                 let response = serde_json::from_value(value).map_err(durable::recovery_error)?;
+                let carried = intact_tool_results(&sent);
                 completed(
                     &response,
                     0,
@@ -191,6 +194,7 @@ pub(super) fn request_response<'a>(
                     None,
                     HedgeOutcome::Unneeded,
                     None,
+                    &carried,
                 );
                 return Ok(ResponseOutcome {
                     hedge: HedgeOutcome::Unneeded,
@@ -247,6 +251,7 @@ pub(super) fn request_response<'a>(
                 && let Step::Replay(value) = effect.begin_model(&wire, Vec::new()).await?
             {
                 let response = serde_json::from_value(value).map_err(durable::recovery_error)?;
+                let carried = intact_tool_results(&sent);
                 completed(
                     &response,
                     0,
@@ -260,6 +265,7 @@ pub(super) fn request_response<'a>(
                     None,
                     HedgeOutcome::Unneeded,
                     None,
+                    &carried,
                 );
                 return Ok(ResponseOutcome {
                     hedge: HedgeOutcome::Unneeded,
@@ -734,6 +740,7 @@ pub(super) fn request_response<'a>(
                         turn.as_ref().map(ThreadTurn::mode),
                         hedge,
                         request.speed,
+                        &intact_tool_results(outgoing),
                     );
                     let response_duration_ns = elapsed_ns();
                     return Ok(ResponseOutcome {
@@ -1102,5 +1109,41 @@ impl Render<'_> {
         self.profile
             .prepare_cached_wire_stamped(request, sent, true, Some(&fresh), None)
             .map_err(provider_error)
+    }
+}
+
+fn intact_tool_results(messages: &[HistoryMessage]) -> Vec<String> {
+    let mut ids = Vec::new();
+    for message in messages.iter().rev() {
+        if message.role() == Role::Assistant {
+            break;
+        }
+        if message.role() != Role::User || message.is_cleared() {
+            continue;
+        }
+        let view = message.view();
+        for block in &view.content {
+            if let ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+                ..
+            } = block
+                && *is_error != Some(true)
+                && !is_cleared_tool_result(content)
+            {
+                ids.push(tool_use_id.clone());
+            }
+        }
+    }
+    ids
+}
+
+fn is_cleared_tool_result(content: &ToolResultContent) -> bool {
+    match content {
+        ToolResultContent::Text(text) => text == clearing::CLEARED,
+        ToolResultContent::Blocks(blocks) => {
+            blocks.len() == 1 && blocks[0]["text"].as_str() == Some(clearing::CLEARED)
+        }
     }
 }

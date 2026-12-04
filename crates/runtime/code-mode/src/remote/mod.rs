@@ -1299,10 +1299,22 @@ impl TryFrom<RemoteFrame> for RemoteCatalog {
 }
 
 pub fn nested(call: &NestedToolCall) -> Value {
-    json!({"call_id":call.call_id,"name":call.name,"input":call.input,"output":call.output,"structured_result":call.structured_result,"success":call.success,"started_after_ns":call.started_after_ns,"duration_ns":call.duration_ns,"metadata":call.metadata})
+    let mut object = json!({"call_id":call.call_id,"name":call.name,"input":call.input,"output":call.output,"structured_result":call.structured_result,"success":call.success,"started_after_ns":call.started_after_ns,"duration_ns":call.duration_ns,"metadata":call.metadata});
+    if call.settled_after_script
+        && let Some(map) = object.as_object_mut()
+    {
+        map.insert("settled_after_script".into(), Value::Bool(true));
+    }
+    object
 }
 pub fn execution_to_wire(value: CodeModeExecution) -> Value {
-    json!({"cell":value.cell,"output":value.output,"success":value.success,"nested_calls":value.nested_calls.iter().map(nested).collect::<Vec<_>>(),"notifications":value.notifications.iter().map(|n| json!({"call_id":n.call_id,"text":n.text})).collect::<Vec<_>>()})
+    let mut object = json!({"cell":value.cell,"output":value.output,"success":value.success,"nested_calls":value.nested_calls.iter().map(nested).collect::<Vec<_>>(),"notifications":value.notifications.iter().map(|n| json!({"call_id":n.call_id,"text":n.text})).collect::<Vec<_>>()});
+    if value.truncated
+        && let Some(map) = object.as_object_mut()
+    {
+        map.insert("truncated".into(), Value::Bool(true));
+    }
+    object
 }
 pub fn deliver_update(
     observer: &mut dyn CodeModeObserver,

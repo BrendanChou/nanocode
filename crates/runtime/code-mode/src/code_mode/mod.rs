@@ -298,6 +298,7 @@ struct CellObservationState {
     content_seen: u64,
     running: Vec<RunningCall>,
     yielded: bool,
+    truncated: bool,
 }
 
 struct RunningCall {
@@ -570,6 +571,7 @@ impl Drop for PendingCallReceipts {
                 duration_ns: u64::try_from(nanocode_platform::elapsed(pending.started).as_nanos())
                     .unwrap_or(u64::MAX),
                 metadata: None,
+                settled_after_script: true,
             };
             let _ = self
                 .updates
@@ -1711,6 +1713,7 @@ impl LiveCell {
                 content_seen,
                 running: Vec::new(),
                 yielded: false,
+                truncated: false,
             },
             watches,
         ));
@@ -2111,6 +2114,7 @@ impl CodeModeObserver for Forward {
                 started_after_ns: call.started_after_ns,
                 duration_ns: call.duration_ns,
                 metadata: call.metadata.clone(),
+                settled_after_script: call.settled_after_script,
             }),
             CodeModeUpdate::Notification(notification) => Observed::Notification(
                 CodeModeNotification::new(&notification.call_id, notification.text.clone()),
@@ -2224,9 +2228,17 @@ async fn observe_cell(
     if let Some(record) = &cell.record {
         record.update(|status| status.content_returned = observation.content_seen);
     }
-    if !running && let Some((call_id, turn_id)) = carrier {
-        for receipt in observation.receipts.drain(..) {
-            receipt.carried_by_in_turn(call_id, turn_id);
+    observation.truncated |= execution.truncated;
+    if !running {
+        if execution.success
+            && !observation.truncated
+            && let Some((call_id, turn_id)) = carrier
+        {
+            for receipt in observation.receipts.drain(..) {
+                receipt.carried_by_in_turn(call_id, turn_id);
+            }
+        } else {
+            observation.receipts.clear();
         }
     }
     (execution, running)
@@ -2933,7 +2945,7 @@ fn observed_execution(
         })
         .collect::<Vec<_>>();
     tools.append_observation_content(&observations, &mut content);
-    let content = output::truncate_content(content, max_output_tokens);
+    let (content, truncated) = output::truncate_content(content, max_output_tokens);
     CodeModeExecution {
         cell: None,
         output: with_status(
@@ -2944,6 +2956,7 @@ fn observed_execution(
         success,
         nested_calls: ordered_calls(nested_calls),
         notifications,
+        truncated,
     }
 }
 
@@ -3545,6 +3558,12 @@ impl EmbeddedHost {
             .remove(&id)
             .is_none_or(|pending| pending.logged);
         call.input = Arc::unwrap_or_clone(input);
+        call.settled_after_script = !running;
+        let receipts = if running || crate::sim::mutated(crate::sim::Mutation::BindsPostCell) {
+            receipts
+        } else {
+            Vec::new()
+        };
         let encoded = match encoded {
             Some(encoded) => encoded,
             None => serde_json::to_string(&call.structured_result).map_err(|error| {
@@ -3977,6 +3996,7 @@ async fn execute_nested_call(
             started_after_ns,
             duration_ns,
             metadata: execution.metadata,
+            settled_after_script: false,
         },
     }
 }

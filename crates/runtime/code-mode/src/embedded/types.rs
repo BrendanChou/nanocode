@@ -154,6 +154,9 @@ pub struct CodeModeExecution {
 
     #[serde(default)]
     pub notifications: Vec<CodeModeNotification>,
+
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 impl CodeModeExecution {
@@ -166,6 +169,7 @@ impl CodeModeExecution {
             success: false,
             nested_calls,
             notifications: Vec::new(),
+            truncated: false,
         }
     }
 }
@@ -230,4 +234,7 @@ pub struct NestedToolCall {
 
     #[serde(default)]
     pub metadata: Option<Box<RawValue>>,
+
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settled_after_script: bool,
 }

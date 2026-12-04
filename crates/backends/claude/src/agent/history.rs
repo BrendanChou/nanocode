@@ -1280,7 +1280,7 @@ impl HistoryMessage {
         self.1 & CLEARED_WIRE != 0
     }
 
-    fn is_cleared(&self) -> bool {
+    pub(super) fn is_cleared(&self) -> bool {
         self.has_cleared_bit() && !self.0.has_original()
     }
 

@@ -5,9 +5,9 @@ const APPROX_BYTES_PER_TOKEN: usize = 4;
 pub(super) fn truncate_content(
     content: Vec<ToolOutputContent>,
     max_output_tokens: Option<usize>,
-) -> Vec<ToolOutputContent> {
+) -> (Vec<ToolOutputContent>, bool) {
     let Some(max_output_tokens) = max_output_tokens.filter(|budget| *budget != usize::MAX) else {
-        return content;
+        return (content, false);
     };
     if content
         .iter()
@@ -22,7 +22,7 @@ pub(super) fn truncate_content(
 fn truncate_text_only(
     content: Vec<ToolOutputContent>,
     max_output_tokens: usize,
-) -> Vec<ToolOutputContent> {
+) -> (Vec<ToolOutputContent>, bool) {
     let segments = content
         .iter()
         .filter_map(|item| match item {
@@ -43,27 +43,31 @@ fn truncate_text_only(
     }
     let byte_budget = max_output_tokens.saturating_mul(APPROX_BYTES_PER_TOKEN);
     if text.len() <= byte_budget {
-        return content;
+        return (content, false);
     }
 
     let original_token_count = approx_tokens(text.len());
     let total_lines = text.lines().count();
     let truncated = truncate_middle_tokens(&text, max_output_tokens);
-    vec![ToolOutputContent::InputText {
-        text: format!(
-            "Warning: truncated output (original token count: {original_token_count})\nTotal output lines: {total_lines}\n\n{truncated}"
-        ),
-    }]
+    (
+        vec![ToolOutputContent::InputText {
+            text: format!(
+                "Warning: truncated output (original token count: {original_token_count})\nTotal output lines: {total_lines}\n\n{truncated}"
+            ),
+        }],
+        true,
+    )
 }
 
 fn truncate_mixed(
     content: Vec<ToolOutputContent>,
     max_output_tokens: usize,
-) -> Vec<ToolOutputContent> {
+) -> (Vec<ToolOutputContent>, bool) {
     let mut output = Vec::with_capacity(content.len());
     let mut remaining = max_output_tokens;
     let mut omitted_text_items = 0_usize;
     let mut omitted_audio_items = 0_usize;
+    let mut truncated = false;
     for item in content {
         match item {
             ToolOutputContent::InputText { text } => {
@@ -79,6 +83,7 @@ fn truncate_mixed(
                     output.push(ToolOutputContent::InputText { text });
                     remaining = remaining.saturating_sub(cost);
                 } else {
+                    truncated = true;
                     let snippet = truncate_middle_tokens(&text, remaining);
                     if snippet.is_empty() {
                         omitted_text_items = omitted_text_items.saturating_add(1);
@@ -113,7 +118,10 @@ fn truncate_mixed(
             text: format!("[omitted {omitted_audio_items} audio items ...]"),
         });
     }
-    output
+    (
+        output,
+        truncated || omitted_text_items > 0 || omitted_audio_items > 0,
+    )
 }
 
 fn truncate_middle_tokens(text: &str, max_tokens: usize) -> String {

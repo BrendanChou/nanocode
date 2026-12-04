@@ -1129,9 +1129,9 @@ impl NoticeOutcome {
     async fn of_tool_output(
         mut events: AgentEvents,
         readers: &Readers,
-        watch_carrier: bool,
+        carriage: Carriage<'_>,
     ) -> Self {
-        let mut carried = None;
+        let mut carried: Vec<(String, Option<String>)> = Vec::new();
         let mut carrying_call = None;
         while let Some(event) = events.recv().await {
             match event.kind {
@@ -1139,60 +1139,60 @@ impl NoticeOutcome {
                     let Ok(result) = event.decode_payload::<ToolResultCall>() else {
                         continue;
                     };
-                    if readers.read(|readers| {
-                        readers.iter().any(|reader| {
-                            reader.read(|carrier| {
-                                carrier.as_ref().is_some_and(|carrier| {
-                                    carrier.call_id.as_ref() == result.call_id
-                                        && carrier
-                                            .turn_id
-                                            .as_deref()
-                                            .is_none_or(|id| Some(id) == result.turn_id.as_deref())
-                                })
-                            })
-                        })
+                    let turn = result.turn_id.as_deref();
+                    if !bound(readers, |carrier| {
+                        carrier.call_id.as_ref() == result.call_id
+                            && carrier.turn_id.as_deref().is_none_or(|id| Some(id) == turn)
                     }) {
-                        carried = Some(result.turn_id);
-                        carrying_call = None;
+                        continue;
                     }
+                    if !result.intact()
+                        && !crate::sim::mutated(crate::sim::Mutation::WaitReadsCutCarrier)
+                    {
+                        if !matches!(carriage, Carriage::Watched)
+                            || readers.read(|readers| readers.len() <= 1)
+                        {
+                            return Self::Undelivered;
+                        }
+                        continue;
+                    }
+                    carried.push((result.call_id, result.turn_id));
+                    carrying_call = None;
                 }
                 AgentEventKind::ModelCallStarted => {
                     if let Ok(call) = event.decode_payload::<ModelCall>()
-                        && carried.as_ref() == Some(&call.turn_id)
+                        && carried.iter().any(|(_, tid)| tid == &call.turn_id)
                     {
                         carrying_call = Some((call.call_index, call.turn_id));
                     }
                 }
                 AgentEventKind::ModelCallCompleted if carrying_call.is_some() => {
-                    if event
-                        .decode_payload::<ModelCall>()
-                        .is_ok_and(|call| Some((call.call_index, call.turn_id)) == carrying_call)
+                    if let Ok(call) = event.decode_payload::<ModelCallCompleted>()
+                        && carrying_call
+                            .as_ref()
+                            .is_some_and(|(idx, tid)| *idx == call.call_index && tid == &call.turn_id)
                     {
-                        return Self::Read;
+                        let received = carried.iter().any(|(cid, tid)| {
+                            tid == &call.turn_id && call.tool_results.iter().any(|id| id == cid)
+                        }) || crate::sim::mutated(crate::sim::Mutation::WaitReadsOmittedCarrier);
+                        if received {
+                            return Self::Read;
+                        }
+                        carrying_call = None;
                     }
                 }
                 AgentEventKind::RunCompleted | AgentEventKind::RunFailed => {
                     let run = event.decode_payload::<RootRunEvent>().ok();
-                    let turn_id = run.as_ref().and_then(|run| run.turn_id.as_deref());
-                    if watch_carrier
-                        && !readers.read(|readers| {
-                            readers.iter().any(|reader| {
-                                reader.read(|carrier| {
-                                    carrier.as_ref().is_some_and(|carrier| {
-                                        carrier
-                                            .turn_id
-                                            .as_deref()
-                                            .is_none_or(|id| Some(id) == turn_id)
-                                    })
-                                })
-                            })
-                        })
-                    {
+                    let turn = run.as_ref().and_then(|run| run.turn_id.as_deref());
+                    let own = carriage.owns(readers, turn);
+                    if matches!(carriage, Carriage::Carrier) && !own {
                         continue;
                     }
                     let cancelled = run.is_some_and(|run| run.status == Some(RunStatus::Cancelled));
-                    return if cancelled {
+                    return if cancelled && own {
                         Self::Cancelled
+                    } else if crate::sim::mutated(crate::sim::Mutation::WaitDropsUnread) {
+                        Self::Read
                     } else {
                         Self::Undelivered
                     };
@@ -1201,6 +1201,40 @@ impl NoticeOutcome {
             }
         }
         Self::Stopped
+    }
+
+    async fn of_admitted(
+        events: AgentEvents,
+        readers: &Readers,
+        parent: &WeakAgent,
+        origin: Option<Arc<str>>,
+    ) -> Self {
+        let retired = async {
+            while let Some(agent) = parent.upgrade() {
+                if agent.turn_controls().is_empty() {
+                    return;
+                }
+                let settled = agent.requests_settled();
+                drop(agent);
+                settled.await;
+            }
+        };
+        let carriage = Carriage::Admitted {
+            origin: origin.as_deref(),
+        };
+        nanocode_sync::select! {
+            outcome = Self::of_tool_output(events, readers, carriage) => match outcome {
+                Self::Stopped => Self::Undelivered,
+                outcome => outcome,
+            },
+            () = retired, if !crate::sim::mutated(crate::sim::Mutation::WaitKeepsRetiredClaim) => {
+                if crate::sim::mutated(crate::sim::Mutation::WaitDropsUnread) {
+                    Self::Read
+                } else {
+                    Self::Undelivered
+                }
+            }
+        }
     }
 }
 
@@ -1300,12 +1334,64 @@ impl Drop for ResultReceipt {
 struct ToolResultCall {
     call_id: String,
     turn_id: Option<String>,
+    status: Option<String>,
+    truncated: Option<bool>,
+}
+
+impl ToolResultCall {
+    fn intact(&self) -> bool {
+        self.truncated != Some(true)
+            && self
+                .status
+                .as_deref()
+                .is_none_or(|status| status == "completed")
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Carriage<'a> {
+    Watched,
+    Carrier,
+    Admitted { origin: Option<&'a str> },
+}
+
+impl Carriage<'_> {
+    fn owns(self, readers: &Readers, turn: Option<&str>) -> bool {
+        match self {
+            Self::Watched => true,
+            Self::Carrier => bound(readers, |carrier| {
+                carrier.turn_id.as_deref().is_none_or(|id| Some(id) == turn)
+            }),
+            Self::Admitted { origin } => {
+                turn.is_some_and(|turn| {
+                    origin == Some(turn)
+                        || bound(readers, |carrier| carrier.turn_id.as_deref() == Some(turn))
+                }) || crate::sim::mutated(crate::sim::Mutation::WaitParksAnyCancel)
+            }
+        }
+    }
+}
+
+fn bound(readers: &Readers, carries: impl Fn(&BoundResult) -> bool) -> bool {
+    readers.read(|readers| {
+        readers
+            .iter()
+            .any(|reader| reader.read(|carrier| carrier.as_ref().is_some_and(&carries)))
+    })
 }
 
 #[derive(serde::Deserialize)]
 struct ModelCall {
     call_index: u32,
     turn_id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ModelCallCompleted {
+    call_index: u32,
+    turn_id: Option<String>,
+    #[serde(default)]
+    tool_results: Vec<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -3398,17 +3484,25 @@ const AGENT_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 const IDLE_WAIT_LIMIT: u32 = 2;
 
-fn board_status(board: &crate::board::BoardAgents, id: AgentId, status: &mut AgentStatus) {
+fn board_status(board: &crate::board::BoardAgents, id: AgentId, status: &mut AgentStatus) -> bool {
     if matches!(
         status,
         AgentStatus::Completed { .. } | AgentStatus::Failed { .. }
     ) {
         match board.get(&id) {
             Some(Some(AgentStatus::Closed)) | None => {}
-            Some(Some(finished)) => finished.clone_into(status),
-            Some(None) => *status = AgentStatus::Running,
+            Some(Some(finished)) => {
+                let replaced = *finished != *status;
+                finished.clone_into(status);
+                return replaced;
+            }
+            Some(None) => {
+                *status = AgentStatus::Running;
+                return true;
+            }
         }
     }
+    false
 }
 
 fn distinct(ids: &[AgentId]) -> Vec<AgentId> {
@@ -7771,10 +7865,11 @@ impl Registry {
         self: &Arc<Self>,
         root_session_id: &str,
         ids: &[AgentId],
+        returned: &[(AgentId, u64)],
         call_id: &str,
         receipt: Option<Arc<ResultReceipt>>,
     ) -> Option<Arc<dyn ToolReceipt>> {
-        delivery::observe_completions(self, root_session_id, ids, call_id, receipt).await
+        delivery::observe_completions(self, root_session_id, ids, returned, call_id, receipt).await
     }
 
     pub(crate) async fn observe_listed(
@@ -7795,7 +7890,8 @@ impl Registry {
             .iter()
             .map(|entry| entry.agent_id)
             .collect::<Vec<_>>();
-        self.observe_completions(&root, &ids, call_id, None).await
+        self.observe_completions(&root, &ids, &[], call_id, None)
+            .await
     }
 
     async fn acknowledge_observed(&self, root_session_id: &str, ids: &[AgentId]) {
@@ -8552,7 +8648,7 @@ impl Registry {
         let readers: Readers = Arc::new(Atom::new(vec![Arc::clone(&receipt.reader)]));
         drop(platform::spawn(async move {
             nanocode_sync::select! {
-                outcome = NoticeOutcome::of_tool_output(events, &readers, true) => {
+                outcome = NoticeOutcome::of_tool_output(events, &readers, Carriage::Carrier) => {
                     if !matches!(outcome, NoticeOutcome::Read) {
                         observation.fire();
                     }
@@ -8626,9 +8722,12 @@ impl Registry {
                     Ok((snapshot, root, unread))
                 })
                 .await?;
+            let mut projected = Vec::new();
             if let Some(board) = self.board_agents(&root).await? {
                 for (summary, _) in &mut snapshot {
-                    board_status(&board, summary.agent_id, &mut summary.status);
+                    if board_status(&board, summary.agent_id, &mut summary.status) {
+                        projected.push(summary.agent_id);
+                    }
                 }
             }
 
@@ -8648,6 +8747,11 @@ impl Registry {
                 })
                 .collect::<Vec<_>>();
             let all_terminal = terminal.len() == snapshot.len();
+            let returned = snapshot
+                .iter()
+                .filter(|(summary, _)| !projected.contains(&summary.agent_id))
+                .map(|(summary, revision)| (summary.agent_id, *revision))
+                .collect::<Vec<_>>();
             let summaries = snapshot.into_iter().map(|(summary, _)| summary).collect();
 
             let already_reported =
@@ -8703,6 +8807,7 @@ impl Registry {
                     self.observe_completions(
                         &root,
                         &ids,
+                        &returned,
                         call.call_id,
                         carrier.map(|carrier| carrier.receipt),
                     )
@@ -8890,11 +8995,16 @@ impl Registry {
             }
             delivered
         });
+        let returned = snapshot
+            .iter()
+            .map(|(summary, revision)| (summary.agent_id, *revision))
+            .collect::<Vec<_>>();
         let summaries = snapshot.into_iter().map(|(summary, _)| summary).collect();
         let receipt = if root == session_id {
             self.observe_completions(
                 &root,
                 &answered,
+                &returned,
                 call.call_id,
                 carrier.map(|carrier| carrier.receipt),
             )

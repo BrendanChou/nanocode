@@ -1012,6 +1012,9 @@ fn code_reply(mut execution: CodeModeExecution, call_id: &str) -> ClaudeToolRepl
             .is_some_and(|cell| cell.running)
             .into(),
     );
+    if execution.truncated {
+        code.insert("truncated".into(), Value::Bool(true));
+    }
     let mut metadata = serde_json::Map::new();
     metadata.insert("_nanocode_code".into(), Value::Object(code));
     let mut reply = reply(

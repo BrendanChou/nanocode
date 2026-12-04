@@ -81,6 +81,8 @@ pub(super) struct ModelCallCompleted<'a> {
     pub(super) message_thread: Option<MessageThread>,
     #[serde(skip_serializing_if = "HedgeOutcome::unneeded")]
     pub(super) hedge: HedgeOutcome,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub(super) tool_results: &'a [String],
 }
 
 #[derive(Serialize)]
@@ -258,13 +260,14 @@ impl<'a> ToolResult<'a> {
         call: Call<'a>,
         content: &'a ToolResultContent,
         original_bytes: Option<usize>,
+        code_truncated: bool,
         structured_result: Option<&'a Value>,
         metadata: Option<&'a Value>,
     ) -> Self {
         let structured_len = encoded_len(structured_result);
         let large = structured_len > preview::RESULT_BYTES;
         Self {
-            truncated: original_bytes.map(|_| true),
+            truncated: (original_bytes.is_some() || code_truncated).then_some(true),
             original_bytes,
             result: match content {
                 ToolResultContent::Text(text) => Shown::Text(text),

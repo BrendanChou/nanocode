@@ -1145,6 +1145,7 @@ impl CodeModeExecutors {
             success: false,
             nested_calls: Vec::new(),
             notifications: Vec::new(),
+            truncated: false,
         }
     }
 

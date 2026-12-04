@@ -213,10 +213,10 @@ impl ModelRun {
         };
         let replayed = recovered.is_some();
         let mut images_omitted = false;
-        let (recorded_result, transport_continuation_valid) = if let Some(output) = recovered {
+        let (recorded_result, transport_continuation_valid, carried_results) = if let Some(output) = recovered {
             let continues = self.config.store_responses
                 && facts.is_some_and(crate::durability::CodexFacts::keeps_only_facts);
-            (output, continues)
+            (output, continues, intact_tool_results(&sent))
         } else {
             let mut current = sent.clone();
             let request = build(&inline_images(&self.images, current.clone()).await?)
@@ -292,7 +292,8 @@ impl ModelRun {
             if let Some(steps) = &execution_steps {
                 steps.complete_model(&step_id, &output).await?;
             }
-            (output, true)
+            let carried = intact_tool_results(&current);
+            (output, true, carried)
         };
         let RecordedModelResult {
             response,
@@ -365,6 +366,7 @@ impl ModelRun {
                     &response.timing,
                     &response.pipeline_stats,
                 ),
+                tool_results: &carried_results,
             },
         )?;
         Ok(ModelCallOutcome {
@@ -1060,4 +1062,55 @@ pub(super) const fn status(success: bool) -> &'static str {
 
 pub(super) const fn otel_status(success: bool) -> &'static str {
     if success { "OK" } else { "ERROR" }
+}
+
+fn intact_tool_results(history: &RequestHistory) -> Vec<String> {
+    let mut ids = Vec::new();
+    let start = history.incremental_start();
+    if start > 0 {
+        for item in history.full().iter_from(start) {
+            if let Some(id) = intact_output_call_id(item) {
+                ids.push(id.to_owned());
+            }
+        }
+        return ids;
+    }
+    let items = history.full().iter().collect::<Vec<_>>();
+    for item in items.into_iter().rev() {
+        match item {
+            ResponseItem::Message { role, .. }
+                if *role == nanocode_backend_codex_client::MessageRole::Assistant =>
+            {
+                break;
+            }
+            ResponseItem::FunctionCall { .. }
+            | ResponseItem::CustomToolCall { .. }
+            | ResponseItem::Compaction { .. } => break,
+            other => {
+                if let Some(id) = intact_output_call_id(other) {
+                    ids.push(id.to_owned());
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn intact_output_call_id(item: &ResponseItem) -> Option<&str> {
+    let trimmed = nanocode_backend_codex_client::session::CONTEXT_WINDOW_TRUNCATED_OUTPUT_MESSAGE;
+    match item {
+        ResponseItem::FunctionCallOutput {
+            call_id, output, ..
+        }
+        | ResponseItem::CustomToolCallOutput {
+            call_id, output, ..
+        } => {
+            if matches!(output, nanocode_backend_codex_client::FunctionOutputBody::Text(text) if text.as_ref() == trimmed) {
+                None
+            } else {
+                Some(call_id.as_ref())
+            }
+        }
+        _ => None,
+    }
 }

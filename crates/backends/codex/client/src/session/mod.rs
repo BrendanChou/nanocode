@@ -1,5 +1,6 @@
 #[doc(hidden)]
 pub(crate) mod compaction;
+pub use compaction::CONTEXT_WINDOW_TRUNCATED_OUTPUT_MESSAGE;
 #[doc(hidden)]
 pub(crate) mod context;
 

@@ -774,6 +774,7 @@ fn nested_call(start: u64, ticks: u64) -> NestedToolCall {
         started_after_ns: start * OVERLAP_TICK_NS,
         duration_ns: ticks * OVERLAP_TICK_NS,
         metadata: None,
+        settled_after_script: false,
     }
 }
 
@@ -968,6 +969,7 @@ fn severed_cell(seed: u64, mutation: CellCallsMutation) -> Result<(), String> {
             started_after_ns: 0,
             duration_ns: rng.below(OVERLAP_TICK_NS),
             metadata: None,
+            settled_after_script: false,
         })
         .collect::<Vec<_>>();
     let running = (0..rng.below(SEVERED_CALLS_MAX))

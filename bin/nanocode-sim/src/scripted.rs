@@ -178,6 +178,20 @@ impl Ledger {
         })
     }
 
+    pub fn redraw(&self, session_id: &str) {
+        self.steps_left.update(|left| left.remove(session_id));
+    }
+
+    pub fn requests(&self, session_id: &str) -> Vec<String> {
+        self.begun.read(|begun| {
+            begun
+                .keys()
+                .filter(|(session, _)| session == session_id)
+                .map(|(_, request)| request.clone())
+                .collect()
+        })
+    }
+
     pub fn pending_turn(&self, session_id: &str) -> Option<(String, Value)> {
         self.pending
             .read(|pending| pending.get(session_id).cloned())

@@ -180,7 +180,13 @@ enum Adoption {
 
 type Adoptions = HashMap<String, Adoption>;
 
-type HeldReceipts = Arc<Atom<Vec<Arc<dyn ToolReceipt>>>>;
+#[derive(Clone, Default)]
+struct CellReceipts {
+    receipts: Vec<(String, Arc<dyn ToolReceipt>)>,
+    truncated: bool,
+}
+
+type HeldReceipts = Arc<Atom<CellReceipts>>;
 type Receipts = HashMap<(String, String), HeldReceipts>;
 
 type Sending<'a> = (
@@ -1155,7 +1161,7 @@ impl Client {
                 origin_call_id,
             } => {
                 let key = (session_id, origin_call_id);
-                self.settle(key.0, key.1, None);
+                self.settle(key.0, key.1, None, None);
             }
             Frame::Callback {
                 id,
@@ -1249,6 +1255,7 @@ impl Client {
             .receipts
             .update(|receipts| Arc::downgrade(receipts.entry(key.clone()).or_default()));
         let max_frame_bytes = self.max_frame_bytes;
+        let nested_call_id = context.call_id.clone();
         Box::pin(async move {
             let hold = |output: &mut ToolOutput| {
                 let receipts = output.take_receipts();
@@ -1258,7 +1265,10 @@ impl Client {
                     for receipt in &receipts {
                         receipt.carried_by(None);
                     }
-                    held.update(|held| held.extend(receipts.iter().cloned()));
+                    held.update(|held| {
+                        held.receipts
+                            .extend(receipts.iter().cloned().map(|r| (nested_call_id.clone(), r)));
+                    });
                 }
                 if let Some(recorded) = &recorded {
                     answers.record(recorded.clone(), output);
@@ -1459,7 +1469,21 @@ impl Client {
         }
     }
 
-    fn settle(&self, session_id: String, origin: String, carrier: Option<(&str, Option<&str>)>) {
+    fn mark_truncated(&self, session_id: &str, origin: &str) {
+        let key = (session_id.to_owned(), origin.to_owned());
+        let held = self
+            .receipts
+            .update(|receipts| Arc::clone(receipts.entry(key.clone()).or_default()));
+        held.update(|held| held.truncated = true);
+    }
+
+    fn settle(
+        &self,
+        session_id: String,
+        origin: String,
+        carrier: Option<(&str, Option<&str>)>,
+        execution: Option<&CodeModeExecution>,
+    ) {
         self.answers
             .forget(&answer_key(&session_id, &format!("{origin}/")));
         let key = (session_id, origin);
@@ -1467,9 +1491,20 @@ impl Client {
             callbacks.remove(&key);
         });
         let held = self.receipts.update(|receipts| receipts.remove(&key));
-        if let (Some(held), Some((call_id, turn_id))) = (held, carrier) {
-            for receipt in held.update(std::mem::take) {
-                receipt.carried_by_in_turn(call_id, turn_id);
+        if let (Some(held), Some((call_id, turn_id)), Some(execution)) = (held, carrier, execution)
+        {
+            let state = held.update(std::mem::take);
+            if execution.success && !execution.truncated && !state.truncated {
+                let binds_post_cell = crate::sim::mutated(crate::sim::Mutation::BindsPostCell);
+                for (nested_id, receipt) in state.receipts {
+                    let post_cell = execution
+                        .nested_calls
+                        .iter()
+                        .any(|call| call.call_id == nested_id && call.settled_after_script);
+                    if !post_cell || binds_post_cell {
+                        receipt.carried_by_in_turn(call_id, turn_id);
+                    }
+                }
             }
         }
     }
@@ -1822,7 +1857,7 @@ impl Drop for Pending {
         let _ = self.client.outgoing.send(Outgoing::Forget(self.id));
         if !self.complete {
             if let Some(origin) = self.origin.take() {
-                self.client.settle(origin.0, origin.1, None);
+                self.client.settle(origin.0, origin.1, None, None);
             }
             if let Some(session_id) = self.session_id.take() {
                 let id = self.client.next.fetch_add(1, Ordering::Relaxed);
@@ -2008,6 +2043,13 @@ impl RemoteClient {
             });
         }
         if let Some(session_id) = session_id {
+            if let Ok(Some(execution)) = &result
+                && execution.truncated
+                && let Some(cell) = &execution.cell
+                && cell.running
+            {
+                client.mark_truncated(&session_id, &cell.origin_call_id);
+            }
             let completed = match &result {
                 Ok(Some(execution)) => match &execution.cell {
                     Some(cell) if cell.running => None,
@@ -2018,11 +2060,13 @@ impl RemoteClient {
                 Ok(None) => None,
             };
             if let Some(origin) = completed {
-                let carrier = match (&result, &carrier) {
-                    (Ok(Some(_)), Some((call, turn))) => Some((call.as_str(), turn.as_deref())),
-                    _ => None,
+                let (carrier, execution) = match (&result, &carrier) {
+                    (Ok(Some(execution)), Some((call, turn))) => {
+                        (Some((call.as_str(), turn.as_deref())), Some(execution))
+                    }
+                    _ => (None, None),
                 };
-                client.settle(session_id, origin, carrier);
+                client.settle(session_id, origin, carrier, execution);
             }
         }
         guard.complete = true;
@@ -2078,6 +2122,7 @@ impl RemoteTransport for RemoteClient {
             context.session_id.clone(),
             origin,
             Some((&context.call_id, context.turn_id.as_deref())),
+            Some(execution),
         );
     }
     fn request<'a>(

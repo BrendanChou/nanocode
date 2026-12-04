@@ -56,6 +56,7 @@ pub(super) struct CompletedToolCall {
     pub(super) structured_result: Value,
     pub(super) metadata: Option<Box<RawValue>>,
     pub(super) response_items: Vec<ResponseItem>,
+    pub(super) truncated: bool,
 }
 
 enum ToolStep {
@@ -82,6 +83,8 @@ struct CompletedToolCallRecord {
     structured_result: Option<Value>,
     metadata: Option<Box<RawValue>>,
     response_items: Vec<ResponseItem>,
+    #[serde(default)]
+    truncated: bool,
 }
 
 fn present_value<'de, D: serde::Deserializer<'de>>(
@@ -114,6 +117,7 @@ impl TryFrom<CompletedToolCallRecord> for CompletedToolCall {
             structured_result,
             metadata: record.metadata,
             response_items: record.response_items,
+            truncated: record.truncated,
         })
     }
 }
@@ -137,6 +141,8 @@ impl Serialize for CompletedToolCall {
             structured_result: Option<&'a Value>,
             metadata: &'a Option<Box<RawValue>>,
             response_items: &'a [ResponseItem],
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            truncated: bool,
         }
 
         let output_in_items = primary_output(&self.response_items)
@@ -157,6 +163,7 @@ impl Serialize for CompletedToolCall {
             structured_result: (!derived_structured_result).then_some(&self.structured_result),
             metadata: &self.metadata,
             response_items: &self.response_items,
+            truncated: self.truncated,
         }
         .serialize(serializer)
     }
@@ -1094,7 +1101,7 @@ impl ModelRun {
                     _ => completed.metadata.as_deref(),
                 },
                 cell: completed.cell.as_ref(),
-                truncated: logged.is_some(),
+                truncated: completed.truncated || logged.is_some(),
                 original_bytes: logged.as_ref().map(|logged| logged.original_bytes),
             },
         )?;
@@ -1173,6 +1180,7 @@ impl ModelRun {
             structured_result,
             metadata: None,
             response_items: vec![response_item],
+            truncated: false,
         }
     }
 
@@ -1191,6 +1199,7 @@ impl ModelRun {
             output,
             structured_result,
             metadata: None,
+            truncated: false,
         }
     }
 
@@ -1218,6 +1227,7 @@ impl ModelRun {
             structured_result: serde_json::json!({"outcome": "unknown", "outcome_unknown": true}),
             metadata: None,
             response_items: vec![response_item],
+            truncated: false,
         }
     }
 
@@ -1286,6 +1296,7 @@ impl ModelRun {
                 structured_result,
                 metadata: None,
                 response_items: vec![response_item],
+                truncated: false,
             });
         }
         let code_mode_entrypoint =
@@ -1376,6 +1387,7 @@ impl ModelRun {
                 output: execution.output,
                 structured_result,
                 metadata: execution.metadata,
+                truncated: false,
             });
         }
         if matches!(call.kind, CodeCallKind::ToolSearch) {
@@ -1436,6 +1448,7 @@ impl ModelRun {
                 output: execution.output,
                 structured_result,
                 metadata: execution.metadata,
+                truncated: false,
             });
         }
         let context = ToolContext::new(
@@ -1544,6 +1557,7 @@ impl ModelRun {
             structured_result,
             metadata: None,
             response_items: outputs,
+            truncated: execution.truncated,
         })
     }
 }

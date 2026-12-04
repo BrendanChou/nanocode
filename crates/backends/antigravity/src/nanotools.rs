@@ -231,7 +231,7 @@ impl NanoTools {
         context: ToolContext<'_>,
         events: &AgentEventPublisher,
         model_call_index: u64,
-    ) -> std::result::Result<String, String> {
+    ) -> std::result::Result<(String, bool), String> {
         let route = self
             .routes
             .get(name)
@@ -279,7 +279,7 @@ impl NanoTools {
                     .map_err(|error| error.to_string())?;
                 let text = body_text(&output.output);
                 match output.success {
-                    true => Ok(text),
+                    true => Ok((text, false)),
                     false => Err(text),
                 }
             }
@@ -377,7 +377,7 @@ impl NanoTools {
         &self,
         name: &str,
         context: ToolContext<'_>,
-    ) -> Option<std::result::Result<String, String>> {
+    ) -> Option<std::result::Result<(String, bool), String>> {
         match self.routes.get(name)? {
             Route::Exec | Route::Wait => {
                 let execution = self.runtime.recover_code(context).await.ok()??;
@@ -387,7 +387,7 @@ impl NanoTools {
                 let output = self.runtime.recover_tool(target, context).await?;
                 let text = body_text(&output.output);
                 Some(match output.success {
-                    true => Ok(text),
+                    true => Ok((text, false)),
                     false => Err(text),
                 })
             }
@@ -423,7 +423,8 @@ fn flatten(definitions: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
 
 fn rendered(
     execution: nanocode_tool_host::embedded::CodeModeExecution,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<(String, bool), String> {
+    let truncated = execution.truncated;
     let text = std::iter::once(body_text(&execution.output))
         .chain(
             execution
@@ -434,7 +435,7 @@ fn rendered(
         .collect::<Vec<_>>()
         .join("\n\n");
     match execution.success {
-        true => Ok(text),
+        true => Ok((text, truncated)),
         false => Err(text),
     }
 }

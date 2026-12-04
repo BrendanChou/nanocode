@@ -208,7 +208,12 @@ pub(crate) fn visible(parts: &[Part]) -> String {
         .join("\n")
 }
 
-type Ran = (&'static str, String, Option<(String, Wrap)>);
+type Ran = (&'static str, String, Option<(String, Wrap)>, bool);
+
+pub(crate) enum RequestKind<'a> {
+    Reply { turn_id: &'a str },
+    Extra(&'a Content),
+}
 
 pub(crate) fn append(part: &mut Part, text: &str) {
     if let Some(response) = part.function_response.as_mut()
@@ -364,7 +369,7 @@ impl Inner {
     pub(crate) async fn request(
         &self,
         state: &State,
-        extra: Option<&Content>,
+        kind: RequestKind<'_>,
         max_output_tokens: u32,
         call: u64,
         output: Output,
@@ -389,6 +394,16 @@ impl Inner {
         let contents = match profile.gemini {
             true => crate::clearing::clear_contents(&state.contents, config.tool_result_clearing),
             false => Arc::clone(&state.contents),
+        };
+        let extra = match kind {
+            RequestKind::Reply { .. } => None,
+            RequestKind::Extra(content) => Some(content),
+        };
+        let carried_results = match kind {
+            RequestKind::Reply { turn_id } => {
+                intact_tool_results(&contents, turn_id, call.saturating_sub(1))
+            }
+            RequestKind::Extra(_) => Vec::new(),
         };
         let request = Request {
             contents: &contents,
@@ -505,13 +520,16 @@ impl Inner {
                 "total_tokens": usage.total_token_count.max(usage.prompt_token_count + output_tokens),
             },
         });
-        if !crate::sim::mutated(crate::sim::Mutation::TimingDropped)
-            && let Some(object) = completed.as_object_mut()
-        {
-            object.insert(
-                "timing".to_owned(),
-                stream.timing(duration_ns, first_event_ns),
-            );
+        if let Some(object) = completed.as_object_mut() {
+            if !crate::sim::mutated(crate::sim::Mutation::TimingDropped) {
+                object.insert(
+                    "timing".to_owned(),
+                    stream.timing(duration_ns, first_event_ns),
+                );
+            }
+            if !carried_results.is_empty() {
+                object.insert("tool_results".to_owned(), json!(carried_results));
+            }
         }
         emit(events, AgentEventKind::ModelCallCompleted, completed);
         self.log_usage(call, &profile.model, usage);
@@ -621,7 +639,7 @@ impl Inner {
         let reply = self
             .request(
                 state,
-                Some(&extra),
+                RequestKind::Extra(&extra),
                 output_tokens,
                 state.calls,
                 output,
@@ -699,27 +717,31 @@ impl Inner {
                 "error",
                 format!("Encountered error in tool validation: tool {name:?} not found"),
                 None,
+                false,
             );
         }
         let own_format = nano.is_code_mode(name) || nano.is_builtin(name);
-        let (key, body, wrap) = match nano
+        let (key, body, wrap, cut_by_tool) = match nano
             .call(name, args, context, events, model_call_index)
             .await
         {
-            Ok(body) if own_format => return ("output", body, None),
-            Err(error) if own_format => return ("error", error, None),
-            Ok(body) => (
+            Ok((body, truncated)) if own_format => return ("output", body, None, truncated),
+            Err(error) if own_format => return ("error", error, None, false),
+            Ok((body, truncated)) => (
                 "output",
                 body,
                 Wrap::new(with_header(created, Self::now(), ""), true),
+                truncated,
             ),
             Err(error) => (
                 "error",
                 error,
                 Wrap::new("Encountered error in tool execution: ".to_owned(), false),
+                false,
             ),
         };
-        (key, wrap.render(&body), Some((body, wrap)))
+        let (rendered, cut_by_wrap) = wrap.render_checked(&body);
+        (key, rendered, Some((body, wrap)), cut_by_tool || cut_by_wrap)
     }
 
     pub(crate) fn formatted(
@@ -728,38 +750,43 @@ impl Inner {
         key: &'static str,
         body: String,
         created: std::time::SystemTime,
-    ) -> (&'static str, String) {
+    ) -> (&'static str, String, bool) {
         let nano = &self.config.nano;
         if nano.is_code_mode(name) || nano.is_builtin(name) {
-            return (key, body);
+            return (key, body, false);
         }
         match key {
             "error" => (
                 "error",
                 format!("Encountered error in tool execution: {body}"),
+                false,
             ),
-            _ => (
-                "output",
-                truncate(&with_header(created, Self::now(), &body), None),
-            ),
+            _ => {
+                let full = with_header(created, Self::now(), &body);
+                let truncated = full.len() > nanocode_backend_antigravity_tools::TRUNCATE_LIMIT;
+                ("output", truncate(&full, None), truncated)
+            }
         }
     }
 
-    async fn recover(&self, name: &str, context: ToolContext<'_>) -> (&'static str, String) {
+    async fn recover(&self, name: &str, context: ToolContext<'_>) -> (&'static str, String, bool) {
         let nano = &self.config.nano;
         if nano.handles(name)
             && let Some(recovered) = nano.recover(name, context).await
         {
             return match recovered {
-                Ok(body) => ("output", body),
-                Err(error) if nano.is_code_mode(name) || nano.is_builtin(name) => ("error", error),
+                Ok((body, truncated)) => ("output", body, truncated),
+                Err(error) if nano.is_code_mode(name) || nano.is_builtin(name) => {
+                    ("error", error, false)
+                }
                 Err(error) => (
                     "error",
                     format!("Encountered error in tool execution: {error}"),
+                    false,
                 ),
             };
         }
-        ("error", MOVED.to_owned())
+        ("error", MOVED.to_owned(), false)
     }
 
     fn finish_execution(&self, state: &mut State) {
@@ -1069,7 +1096,7 @@ impl Inner {
                 match self
                     .request(
                         state,
-                        None,
+                        RequestKind::Reply { turn_id: &turn.id },
                         max_output_tokens,
                         call_index,
                         Output::Published,
@@ -1168,15 +1195,16 @@ impl Inner {
             let unstarted =
                 recover && settled.is_none() && self.undispatched(&call_id, replayed).await?;
             let context = self.context(&call_id, turn, state.progress.instruction_revision);
-            let (key, body, wrapped) = match settled {
+            let (key, body, wrapped, truncated) = match settled {
                 Some((key, body, true)) if self.facts_only() => {
-                    let (key, body) = self.formatted(&call.name, key, body, Self::now());
-                    (key, body, None)
+                    let (key, body, truncated) =
+                        self.formatted(&call.name, key, body, Self::now());
+                    (key, body, None, truncated)
                 }
-                Some((key, body, _)) => (key, body, None),
+                Some((key, body, _)) => (key, body, None, false),
                 None if recover && !unstarted => {
-                    let (key, body) = self.recover(&call.name, context).await;
-                    (key, body, None)
+                    let (key, body, truncated) = self.recover(&call.name, context).await;
+                    (key, body, None, truncated)
                 }
                 None => {
                     emit(
@@ -1208,11 +1236,13 @@ impl Inner {
             };
             self.fact_result(&call_id, (key, &body), wrapped.as_ref(), Some(&call.name), None)
                 .await?;
-            emit(
-                events,
-                AgentEventKind::ToolResult,
-                json!({"call_id": call_id, "tool": call.name, "result": body, "status": if key == "error" { "failed" } else { "completed" }}),
-            );
+            let mut event = json!({"call_id": call_id, "tool": call.name, "result": body, "status": if key == "error" { "failed" } else { "completed" }});
+            if truncated
+                && let Some(object) = event.as_object_mut()
+            {
+                object.insert("truncated".to_owned(), Value::Bool(true));
+            }
+            emit(events, AgentEventKind::ToolResult, event);
             state.progress.responses.push(response(call, key, body));
             if index + 1 < calls.len()
                 && !crate::sim::mutated(crate::sim::Mutation::MovedForgetsResults)
@@ -1283,7 +1313,7 @@ impl Inner {
             .origin(None)
             .scope(self.request(
                 &state,
-                Some(&extra),
+                RequestKind::Extra(&extra),
                 max_output_tokens,
                 state.calls,
                 Output::Withheld,
@@ -1321,4 +1351,47 @@ impl Inner {
             )),
         ))
     }
+}
+
+fn intact_tool_results(contents: &[Content], turn_id: &str, prev_call: u64) -> Vec<String> {
+    let tail_start = contents
+        .iter()
+        .rposition(|content| content.role == "model")
+        .map_or(0, |idx| idx + 1);
+    let fallback = tail_start
+        .checked_sub(1)
+        .and_then(|idx| contents.get(idx))
+        .filter(|content| content.role == "model")
+        .map(|content| crate::record::call_ids(turn_id, prev_call, &content.parts))
+        .unwrap_or_default();
+    let mut ids = Vec::new();
+    let mut pos = 0usize;
+    for content in &contents[tail_start..] {
+        if content.role != "user" {
+            continue;
+        }
+        for resp in content
+            .parts
+            .iter()
+            .filter_map(|part| part.function_response.as_ref())
+        {
+            let index = pos;
+            pos += 1;
+            if resp.response.get("error").is_some()
+                || resp.response.as_str() == Some(crate::clearing::CLEARED)
+                || resp.response.get("output").and_then(Value::as_str)
+                    == Some(crate::clearing::CLEARED)
+            {
+                continue;
+            }
+            if let Some(id) = resp
+                .id
+                .as_deref()
+                .or_else(|| fallback.get(index).map(String::as_str))
+            {
+                ids.push(id.to_owned());
+            }
+        }
+    }
+    ids
 }

@@ -253,6 +253,12 @@ pub(super) fn call_tool<'a>(
             ),
             _ => bound_tool_result(content, DIRECT_TOOL_RESULT_TOKEN_LIMIT),
         };
+        let code_truncated = metadata
+            .as_ref()
+            .and_then(|value| value.get("_nanocode_code"))
+            .and_then(|code| code.get("truncated"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         state.emit(
             events,
             AgentEventKind::ToolResult,
@@ -273,6 +279,7 @@ pub(super) fn call_tool<'a>(
                 },
                 &content,
                 original_bytes,
+                code_truncated,
                 structured_result.as_ref(),
                 metadata.as_ref(),
             ),

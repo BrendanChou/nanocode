@@ -162,10 +162,20 @@ impl Wrap {
     }
 
     pub(crate) fn render(&self, body: &str) -> String {
+        self.render_checked(body).0
+    }
+
+    pub(crate) fn render_checked(&self, body: &str) -> (String, bool) {
         let joined = format!("{}{body}", self.prefix);
         match self.cut {
-            true => nanocode_backend_antigravity_tools::truncate(&joined, None),
-            false => joined,
+            true => {
+                let truncated = joined.len() > nanocode_backend_antigravity_tools::TRUNCATE_LIMIT;
+                (
+                    nanocode_backend_antigravity_tools::truncate(&joined, None),
+                    truncated,
+                )
+            }
+            false => (joined, false),
         }
     }
 

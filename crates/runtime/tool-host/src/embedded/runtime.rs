@@ -766,6 +766,7 @@ fn code_mode_unavailable(name: &str) -> CodeModeExecution {
         success: false,
         nested_calls: Vec::new(),
         notifications: Vec::new(),
+        truncated: false,
     }
 }
 

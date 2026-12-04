@@ -15,6 +15,7 @@ use nanocode_durability_core::{
     OwnedState, OwnerId, OwnerToken, StateStore, StoreError, StoreFuture, StoreRecord, StoredState,
 };
 use nanocode_subagents::{
+    BoardAgents,
     AgentDirectoryEntry, AgentId, AgentStartReport, AgentStatus, AgentTask, Coordination,
     DEFAULT_MAX_SUBAGENTS, DISPATCH_LABEL, DISPATCH_POLL_MS, DISPATCH_ROLE, HostedView,
     MessagePriority, MessagePurpose, Registry, ScopedAgentUpdate, SubagentControl, SubagentPool,
@@ -87,10 +88,19 @@ pub enum AgentsMutation {
     DirectoryIgnoresIds,
     DirectoryIncludesOutput,
     DirectoryObservesStatus,
+    WaitNeedsRootWatch,
+    WaitKeepsRetiredClaim,
+    WaitIgnoresReturnedRevision,
+    WaitSharesAdmittedClaim,
+    WaitReadsCutCarrier,
+    WaitParksAnyCancel,
+    WaitReadsOmittedCarrier,
+    WaitDropsUnread,
+    CodeModeBindsPostCell,
 }
 
 impl AgentsMutation {
-    const ALL: [Self; 26] = [
+    const ALL: [Self; 35] = [
         Self::None,
         Self::CancelIgnored,
         Self::ShutdownHangs,
@@ -117,6 +127,15 @@ impl AgentsMutation {
         Self::DirectoryIgnoresIds,
         Self::DirectoryIncludesOutput,
         Self::DirectoryObservesStatus,
+        Self::WaitNeedsRootWatch,
+        Self::WaitKeepsRetiredClaim,
+        Self::WaitIgnoresReturnedRevision,
+        Self::WaitSharesAdmittedClaim,
+        Self::WaitReadsCutCarrier,
+        Self::WaitParksAnyCancel,
+        Self::WaitReadsOmittedCarrier,
+        Self::WaitDropsUnread,
+        Self::CodeModeBindsPostCell,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -153,6 +172,15 @@ impl AgentsMutation {
             Self::DirectoryIgnoresIds => "directory_ignores_ids",
             Self::DirectoryIncludesOutput => "directory_includes_output",
             Self::DirectoryObservesStatus => "directory_observes_status",
+            Self::WaitNeedsRootWatch => "wait_needs_root_watch",
+            Self::WaitKeepsRetiredClaim => "wait_keeps_retired_claim",
+            Self::WaitIgnoresReturnedRevision => "wait_ignores_returned_revision",
+            Self::WaitSharesAdmittedClaim => "wait_shares_admitted_claim",
+            Self::WaitReadsCutCarrier => "wait_reads_cut_carrier",
+            Self::WaitParksAnyCancel => "wait_parks_any_cancel",
+            Self::WaitReadsOmittedCarrier => "wait_reads_omitted_carrier",
+            Self::WaitDropsUnread => "wait_drops_unread",
+            Self::CodeModeBindsPostCell => "code_mode_binds_post_cell",
         }
     }
 
@@ -1131,6 +1159,552 @@ fn raw_run(
     serde_json::value::to_raw_value(&serde_json::json!({"turn_id": turn, "status": status}))
         .map(Into::into)
         .map_err(shown)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitClaim {
+    Read,
+    Omitted,
+    Unread,
+    Listed,
+    Truncated,
+    Failed,
+    OwnCancelled,
+    OtherCancelled,
+    Superseded,
+    Drifted,
+    Projected,
+    Unclaimed,
+    CodeModeDelivered,
+    CodeModePostCell,
+    CodeModeTruncated,
+}
+
+impl WaitClaim {
+    const ALL: [Self; 15] = [
+        Self::Read,
+        Self::Omitted,
+        Self::Unread,
+        Self::Listed,
+        Self::Truncated,
+        Self::Failed,
+        Self::OwnCancelled,
+        Self::OtherCancelled,
+        Self::Superseded,
+        Self::Drifted,
+        Self::Projected,
+        Self::Unclaimed,
+        Self::CodeModeDelivered,
+        Self::CodeModePostCell,
+        Self::CodeModeTruncated,
+    ];
+
+    const fn expects(self) -> (&'static str, usize, usize) {
+        match self {
+            Self::Read => ("wait-read", 0, 0),
+            Self::Omitted => ("wait-omitted", 0, 1),
+            Self::Unread => ("wait-unread", 0, 1),
+            Self::Listed => ("wait-listed", 0, 1),
+            Self::Truncated => ("wait-truncated", 1, 1),
+            Self::Failed => ("wait-failed", 1, 1),
+            Self::OwnCancelled => ("wait-own-cancelled", 0, 0),
+            Self::OtherCancelled => ("wait-other-cancelled", 1, 1),
+            Self::Superseded => ("wait-superseded", 1, 1),
+            Self::Drifted => ("wait-drifted", 1, 1),
+            Self::Projected => ("wait-projected", 1, 1),
+            Self::Unclaimed => ("wait-unclaimed", 1, 1),
+            Self::CodeModeDelivered => ("wait-cm-delivered", 0, 0),
+            Self::CodeModePostCell => ("wait-cm-post-cell", 0, 1),
+            Self::CodeModeTruncated => ("wait-cm-truncated", 0, 1),
+        }
+    }
+}
+
+const ADMITTED_TURN: &str = "admitted";
+const ADMITTED_WAIT: &str = "wait";
+const ADMITTED_EXEC: &str = "exec";
+const ADMITTED_LIST: &str = "list";
+const ADMITTED_OTHER: &str = "other";
+const ADMITTED_RESULT: &str = "returned";
+const ADMITTED_STALE: &str = "stale";
+
+struct StaleBoard {
+    agents: BoardAgents,
+    read: nanocode_sync::Signal,
+    changes: nanocode_sync::watch::Sender<u64>,
+}
+
+impl Coordination for StaleBoard {
+    fn observe(&self, _: &str, _: &nanocode_subagents::AgentUpdate) {}
+
+    fn changes(&self) -> nanocode_sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    fn agents<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> nanocode_sync::future::BoxFuture<'a, Result<BoardAgents, String>> {
+        Box::pin(async move {
+            self.read.wait().await;
+            Ok(self.agents.clone())
+        })
+    }
+}
+
+struct Admitted {
+    session: &'static str,
+    registry: Arc<Registry>,
+    control: SubagentControl,
+    tools: Arc<WaitTools>,
+    id: AgentId,
+    revision: u64,
+    bound: Duration,
+}
+
+impl Admitted {
+    async fn open(
+        shape: &Shape,
+        ledger: &Arc<Ledger>,
+        session: &'static str,
+    ) -> Result<(Self, UnboundedReceiver<ScopedAgentUpdate>), String> {
+        let (registry, control, updates) = nanocode_subagents::channel(DEFAULT_MAX_SUBAGENTS);
+        let root = AgentHandle::new(
+            session,
+            simulated_model(),
+            Arc::new(ScriptedFactory::new(Arc::clone(ledger))),
+        );
+        let tools = Arc::new(
+            nanocode_subagents::install_tools(
+                WaitTools::default(),
+                root.clone(),
+                Arc::clone(&registry),
+            )
+            .map_err(shown)?,
+        );
+        let child = format!("child-{}", ledger.counts().spawned);
+        let id = nanocode_subagents::start_agent(&root, &registry, session, tasks(1).remove(0))
+            .await
+            .map_err(shown)?
+            .agent_id;
+        let bound = Duration::from_millis(STEP_LATENCY_MS_MIN) / 4;
+        let turn = Duration::from_millis(shape.script.steps_max * shape.script.step_latency_ms_max);
+        let mut this = Self {
+            session,
+            registry,
+            control,
+            tools,
+            id,
+            revision: 0,
+            bound,
+        };
+        nanocode_platform::sleep(turn + bound).await;
+        ledger.redraw(&child);
+        this.delegate().await?;
+        let (_, input) = ledger
+            .pending_turn(&child)
+            .ok_or("the re-delegated child has no running turn")?;
+        let context = ToolContext::new("sim", &child, "submit", &[], 1000)
+            .with_instruction_revision(input["instruction_revision"].as_u64());
+        let output = serde_json::json!({"output": ADMITTED_RESULT});
+        this.execute("submit_result", &output, context).await?;
+        nanocode_platform::sleep(turn).await;
+        let activity = this.control.activity(session).await;
+        let ([], [(_, revision)]) = (&activity.active[..], &activity.pending_completions[..])
+        else {
+            return Err(format!(
+                "the re-delegated child did not settle one result: {activity:?}"
+            ));
+        };
+        this.revision = *revision;
+        Ok((this, updates))
+    }
+
+    async fn execute(
+        &self,
+        name: &str,
+        input: &Value,
+        context: ToolContext<'_>,
+    ) -> Result<ToolOutput, String> {
+        let tool = self
+            .tools
+            .inner
+            .iter()
+            .find(|tool| tool.definition().name() == name)
+            .ok_or_else(|| format!("the subagent tools have no {name}"))?;
+        let input = serde_json::value::to_raw_value(input).map_err(shown)?;
+        tool.execute(ToolInput::Function(input), context)
+            .await
+            .map_err(|error| format!("{name} failed: {error:?}"))
+    }
+
+    async fn call(
+        &self,
+        name: &str,
+        call: &str,
+        input: &Value,
+        deferred: bool,
+    ) -> Result<ToolOutput, String> {
+        let context = ToolContext::new("sim", self.session, call, &[], 1000)
+            .with_turn_id(Some(ADMITTED_TURN));
+        let context = match deferred {
+            true => context.with_deferred_output(),
+            false => context,
+        };
+        self.execute(name, input, context).await
+    }
+
+    async fn delegate(&self) -> Result<(), String> {
+        self.registry
+            .send_message(
+                self.session,
+                None,
+                self.id,
+                MessagePriority::Deferred,
+                MessagePurpose::Delegate,
+                None,
+                "again".to_owned(),
+            )
+            .await
+            .map_err(shown)?;
+        nanocode_platform::sleep(self.bound).await;
+        Ok(())
+    }
+
+    async fn superseded(&self) -> Result<(), String> {
+        self.delegate().await?;
+        let activity = self.control.activity(self.session).await;
+        match (&activity.active[..], &activity.pending_completions[..]) {
+            ([], [(_, revision)]) if *revision > self.revision => Ok(()),
+            _ => Err(format!(
+                "the child did not settle a newer revision than {}: {activity:?}",
+                self.revision
+            )),
+        }
+    }
+
+    async fn waited(&self, scenario: WaitClaim) -> Result<Option<ToolOutput>, String> {
+        if scenario == WaitClaim::Unclaimed {
+            let (_, delivered, timed_out, _) = self
+                .registry
+                .wait(self.session, ADMITTED_WAIT, &[self.id], self.bound)
+                .await
+                .map_err(shown)?;
+            if timed_out || delivered.contains(&self.id) {
+                return Err("a wait with no turn did not return the result".into());
+            }
+            return Ok(None);
+        }
+        if matches!(
+            scenario,
+            WaitClaim::CodeModeDelivered
+                | WaitClaim::CodeModePostCell
+                | WaitClaim::CodeModeTruncated
+        ) {
+            let runtime = CodeModeRuntime::new_with_turn(Arc::new(
+                std::sync::atomic::AtomicU64::new(1),
+            ));
+            let wait_arg = serde_json::json!({
+                "agent_ids": [self.id],
+                "timeout_ms": self.bound.as_millis()
+            });
+            let source = match scenario {
+                WaitClaim::CodeModeDelivered => {
+                    self.tools.gate.fire();
+                    format!("text(JSON.stringify(await tools.wait_agent({wait_arg})));")
+                }
+                WaitClaim::CodeModePostCell => {
+                    format!("tools.wait_agent({wait_arg});")
+                }
+                WaitClaim::CodeModeTruncated => {
+                    self.tools.gate.fire();
+                    format!(
+                        "// @exec: {{\"max_output_tokens\": 1}}\nconst r = await tools.wait_agent({wait_arg}); text(\"x\".repeat(4000) + JSON.stringify(r));"
+                    )
+                }
+                _ => unreachable!(),
+            };
+            let context = OwnedToolContext::new(
+                "sim",
+                self.session,
+                ADMITTED_EXEC,
+                Arc::default(),
+                1000,
+            )
+            .with_turn_id(Some(Arc::from(ADMITTED_TURN)));
+            let execution = if scenario == WaitClaim::CodeModePostCell {
+                let release = async {
+                    nanocode_platform::sleep(self.bound / 4).await;
+                    self.tools.gate.fire();
+                };
+                let (execution, ()) = nanocode_sync::join!(
+                    runtime.execute(&source, self.tools.clone(), context),
+                    release
+                );
+                execution
+            } else {
+                runtime
+                    .execute(&source, self.tools.clone(), context)
+                    .await
+            };
+            if !execution.success {
+                return Err(format!(
+                    "{scenario:?}: Code Mode cell failed: {:?}",
+                    execution.output
+                ));
+            }
+            if scenario == WaitClaim::CodeModeTruncated && !execution.truncated {
+                return Err(format!(
+                    "{scenario:?}: Code Mode cell did not report truncated=true"
+                ));
+            }
+            if scenario == WaitClaim::CodeModePostCell
+                && !execution
+                    .nested_calls
+                    .iter()
+                    .any(|call| call.name == "wait_agent" && call.settled_after_script)
+            {
+                return Err(format!(
+                    "{scenario:?}: nested wait_agent did not settle after script ended"
+                ));
+            }
+            return Ok(None);
+        }
+        let input =
+            serde_json::json!({"agent_ids": [self.id], "timeout_ms": self.bound.as_millis()});
+        let deferred = matches!(
+            scenario,
+            WaitClaim::OwnCancelled | WaitClaim::OtherCancelled
+        );
+        let output = self
+            .call("wait_agent", ADMITTED_WAIT, &input, deferred)
+            .await?;
+        let report = output.structured_result();
+        let row = &report["agents"][0];
+        let body = match scenario {
+            WaitClaim::Projected => ADMITTED_STALE,
+            _ => ADMITTED_RESULT,
+        };
+        if report["timed_out"] != false
+            || row["status"]["output"] != body
+            || row["completion_revision"] != self.revision
+        {
+            return Err(format!(
+                "{scenario:?}: wait_agent did not return {body:?} at revision {}: {report}",
+                self.revision
+            ));
+        }
+        Ok(Some(output))
+    }
+
+    async fn claimed(
+        &self,
+        scenario: WaitClaim,
+        parent: &nanocode_agent_core::Agent,
+    ) -> Result<Option<ToolOutput>, String> {
+        let agents = match scenario {
+            WaitClaim::Projected => BoardAgents::from([(
+                self.id,
+                Some(AgentStatus::Completed {
+                    output: ADMITTED_STALE.into(),
+                }),
+            )]),
+            _ => BoardAgents::new(),
+        };
+        let board = Arc::new(StaleBoard {
+            agents,
+            read: nanocode_sync::Signal::new(),
+            changes: nanocode_sync::watch::channel(0).0,
+        });
+        if matches!(scenario, WaitClaim::Drifted | WaitClaim::Projected) {
+            self.control
+                .set_coordination(Some(Arc::clone(&board) as Arc<dyn Coordination>));
+        }
+        let (session, parent) = (self.session, parent.clone());
+        let observed = async {
+            if scenario == WaitClaim::Drifted {
+                nanocode_platform::sleep(self.bound).await;
+                self.superseded().await?;
+            }
+            self.registry.set_parent_resolver(Arc::new(move |root| {
+                (root == session).then(|| parent.clone())
+            }));
+            board.read.fire();
+            Ok::<(), String>(())
+        };
+        let (observed, output) = nanocode_sync::join!(observed, self.waited(scenario));
+        observed?;
+        output
+    }
+
+    async fn followed(
+        &self,
+        scenario: WaitClaim,
+        parent: &nanocode_agent_core::Agent,
+        publisher: &nanocode_agent_core::events::AgentEventPublisher,
+    ) -> Result<(), String> {
+        match scenario {
+            WaitClaim::Read => {
+                let routed = self
+                    .registry
+                    .deliver_completions(parent, self.session)
+                    .await;
+                if !matches!(&routed[..], [(id, Ok(false))] if *id == self.id) {
+                    return Err(format!(
+                        "a dispatcher did not skip the one completion that the wait claimed: {routed:?}"
+                    ));
+                }
+                read_by_model(publisher, ADMITTED_WAIT, "completed", false, true)
+            }
+            WaitClaim::Omitted => {
+                read_by_model(publisher, ADMITTED_WAIT, "completed", false, false)
+            }
+            WaitClaim::CodeModeDelivered => {
+                let routed = self
+                    .registry
+                    .deliver_completions(parent, self.session)
+                    .await;
+                if !matches!(&routed[..], [(id, Ok(false))] if *id == self.id) {
+                    return Err(format!(
+                        "a dispatcher did not skip the Code Mode claimed completion: {routed:?}"
+                    ));
+                }
+                read_by_model(publisher, ADMITTED_EXEC, "completed", false, true)
+            }
+            WaitClaim::CodeModePostCell => {
+                read_by_model(publisher, ADMITTED_EXEC, "completed", false, true)
+            }
+            WaitClaim::CodeModeTruncated => {
+                read_by_model(publisher, ADMITTED_EXEC, "completed", true, true)
+            }
+            WaitClaim::Listed => {
+                let input = serde_json::json!({"include_completed": true});
+                drop(
+                    self.call("list_agents", ADMITTED_LIST, &input, false)
+                        .await?,
+                );
+                read_by_model(publisher, ADMITTED_LIST, "completed", false, true)
+            }
+            WaitClaim::Truncated => {
+                read_by_model(publisher, ADMITTED_WAIT, "completed", true, true)
+            }
+            WaitClaim::Failed => read_by_model(publisher, ADMITTED_WAIT, "failed", false, true),
+            WaitClaim::OwnCancelled | WaitClaim::OtherCancelled => {
+                let turn = match scenario {
+                    WaitClaim::OwnCancelled => ADMITTED_TURN,
+                    _ => ADMITTED_OTHER,
+                };
+                let cancelled = serde_json::json!({"turn_id": turn, "status": "cancelled"});
+                publish(publisher, AgentEventKind::RunFailed, &cancelled)
+            }
+            WaitClaim::Superseded => self.superseded().await,
+            _ => Ok(()),
+        }
+    }
+}
+
+fn publish(
+    publisher: &nanocode_agent_core::events::AgentEventPublisher,
+    kind: AgentEventKind,
+    event: &Value,
+) -> Result<(), String> {
+    let payload = serde_json::value::to_raw_value(event).map_err(shown)?;
+    publisher
+        .publish_next(kind, payload.into())
+        .map(drop)
+        .map_err(shown)
+}
+
+fn read_by_model(
+    publisher: &nanocode_agent_core::events::AgentEventPublisher,
+    call: &str,
+    status: &str,
+    truncated: bool,
+    carried_in_request: bool,
+) -> Result<(), String> {
+    let mut result =
+        serde_json::json!({"call_id": call, "turn_id": ADMITTED_TURN, "status": status});
+    if truncated {
+        result["truncated"] = true.into();
+    }
+    let started = serde_json::json!({"call_index": 1, "turn_id": ADMITTED_TURN});
+    let completed = match carried_in_request {
+        true => serde_json::json!({"call_index": 1, "turn_id": ADMITTED_TURN, "tool_results": [call]}),
+        false => serde_json::json!({"call_index": 1, "turn_id": ADMITTED_TURN}),
+    };
+    publish(publisher, AgentEventKind::ToolResult, &result)?;
+    publish(publisher, AgentEventKind::ModelCallStarted, &started)?;
+    publish(publisher, AgentEventKind::ModelCallCompleted, &completed)
+}
+
+async fn waits_admitted(
+    shape: &Shape,
+    ledger: &Arc<Ledger>,
+    scenario: WaitClaim,
+) -> Result<(), String> {
+    let (session, held, ended) = scenario.expects();
+    let (fixture, updates) = Admitted::open(shape, ledger, session).await?;
+    let (parent, events, publisher) = ledger.agent_with_publisher(session, simulated_model());
+    let turn = parent
+        .prompt(nanocode_agent_core::PromptRequest::new("root turn").request_id(ADMITTED_TURN))
+        .await
+        .map_err(shown)?;
+    let output = fixture.claimed(scenario, &parent).await?;
+    fixture.followed(scenario, &parent, &publisher).await?;
+    let requests = || {
+        let mut begun = ledger.requests(session);
+        begun.retain(|request| request != ADMITTED_TURN);
+        begun
+    };
+    nanocode_platform::sleep(fixture.bound).await;
+    let routed = requests();
+    if routed.len() != held {
+        return Err(format!(
+            "{scenario:?}: {} completion requests reached the parent while its admitted turn ran, not {held}: {routed:?}",
+            routed.len()
+        ));
+    }
+    let pending = fixture.control.activity(session).await.pending_completions;
+    if matches!(scenario, WaitClaim::Read | WaitClaim::CodeModeDelivered)
+        && pending.contains(&(fixture.id, fixture.revision))
+    {
+        return Err(format!(
+            "{scenario:?}: a model call read the wait's output and its result is still pending: {pending:?}"
+        ));
+    }
+    if let [request] = &routed[..] {
+        if !pending
+            .iter()
+            .any(|(_, revision)| request.ends_with(&format!(":{revision}")))
+        {
+            return Err(format!(
+                "{scenario:?}: the parent was sent {request}, not the pending result {pending:?}"
+            ));
+        }
+        parent.shutdown().await.map_err(shown)?;
+    }
+    drop(turn.result().await);
+    nanocode_platform::sleep(fixture.bound).await;
+    let (routed, repeated) = (requests(), ledger.repeated_request(session));
+    if routed.len() != ended || repeated.is_some() {
+        return Err(format!(
+            "{scenario:?}: by the end of its admitted turn the parent began completion requests {routed:?} (repeated: {repeated:?}), not {ended}, each once"
+        ));
+    }
+    if scenario == WaitClaim::OwnCancelled {
+        let prompt = serde_json::json!({"turn_id": ADMITTED_OTHER, "kind": "prompt", "request_id": ADMITTED_OTHER});
+        publish(&publisher, AgentEventKind::InputAccepted, &prompt)?;
+        nanocode_platform::sleep(fixture.bound).await;
+        let routed = requests();
+        if routed.len() != 1 {
+            return Err(format!(
+                "{scenario:?}: the next user turn began {routed:?}, not the one parked completion request"
+            ));
+        }
+    }
+    fixture.control.close_all(session).await.map_err(shown)?;
+    drop((fixture, updates, output, events));
+    Ok(())
 }
 
 const REDELIVER_SESSION: &str = "redeliver";
@@ -2159,6 +2733,9 @@ async fn drive(shape: &Shape, ledger: &Arc<Ledger>, clock: &Arc<Clock>) -> Resul
     waits_once(ledger, WaitCarrier::Direct).await?;
     waits_once(ledger, WaitCarrier::Transferred).await?;
     waits_once(ledger, WaitCarrier::Discarded).await?;
+    for scenario in WaitClaim::ALL {
+        waits_admitted(shape, ledger, scenario).await?;
+    }
     redelivered(shape, ledger).await?;
     ledger.trace("redelivered");
     routed_once(shape, ledger).await?;
@@ -2246,6 +2823,35 @@ pub fn simulate(seed: u64, mutation: AgentsMutation) -> AgentOutcome {
     }
     if mutation == AgentsMutation::DirectoryObservesStatus {
         nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::DirectoryObservesStatus);
+    }
+    if mutation == AgentsMutation::WaitNeedsRootWatch {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::WaitNeedsRootWatch);
+    }
+    if mutation == AgentsMutation::WaitKeepsRetiredClaim {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::WaitKeepsRetiredClaim);
+    }
+    if mutation == AgentsMutation::WaitIgnoresReturnedRevision {
+        nanocode_subagents::sim::mutate(
+            nanocode_subagents::sim::Mutation::WaitIgnoresReturnedRevision,
+        );
+    }
+    if mutation == AgentsMutation::WaitSharesAdmittedClaim {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::WaitSharesAdmittedClaim);
+    }
+    if mutation == AgentsMutation::WaitReadsCutCarrier {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::WaitReadsCutCarrier);
+    }
+    if mutation == AgentsMutation::WaitParksAnyCancel {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::WaitParksAnyCancel);
+    }
+    if mutation == AgentsMutation::WaitReadsOmittedCarrier {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::WaitReadsOmittedCarrier);
+    }
+    if mutation == AgentsMutation::WaitDropsUnread {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::WaitDropsUnread);
+    }
+    if mutation == AgentsMutation::CodeModeBindsPostCell {
+        nanocode_code_mode::sim::mutate(nanocode_code_mode::sim::Mutation::BindsPostCell);
     }
     let shape = Shape::of(seed, mutation);
     let clock = Clock::new();

@@ -71,6 +71,8 @@ pub(super) struct ModelCallCompleted<'a> {
     pub(super) hedge: HedgeOutcome,
     pub(super) speed: &'static str,
     pub(super) timing: ModelCallTiming,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub(super) tool_results: &'a [String],
 }
 
 #[derive(Serialize)]
