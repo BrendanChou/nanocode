@@ -166,10 +166,7 @@ fn close(record: &mut TurnRecord, state: TurnState, body: Box<RawValue>, seq: u6
 
 async fn put(facts: &GateFactLog, fact: StoredFact) -> Result<u64, StoreError> {
     facts
-        .append(
-            facts.last(),
-            Box::new(move |_unseen, sink| sink.append(fact)),
-        )
+        .append_at_tip(Box::new(move |_unseen, sink| sink.append(fact)))
         .await
 }
 

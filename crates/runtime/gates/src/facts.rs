@@ -1095,7 +1095,7 @@ impl GateSession {
     pub(crate) async fn appended(
         &mut self,
         reader: &Frontier,
-        after: u64,
+        after: Option<u64>,
         write: Append,
         extract: &dyn Extract,
         tools: &dyn Tools,
@@ -1104,6 +1104,7 @@ impl GateSession {
         if matches!(self.log.retained, Retained::Unread) {
             self.reopened(extract, tools, keys).await?;
         }
+        let after = after.unwrap_or(self.log.last);
         let floor = self
             .log
             .trimmed
@@ -1641,10 +1642,14 @@ impl GateFactLog {
         Ok(visited)
     }
 
+    pub async fn append_at_tip(&self, write: Append) -> Result<u64, StoreError> {
+        self.appended(&self.frontier, None, write).await
+    }
+
     async fn appended(
         &self,
         reader: &Frontier,
-        after: u64,
+        after: Option<u64>,
         write: Append,
     ) -> Result<u64, StoreError> {
         let task = self.task().await.map_err(stored)?;
@@ -1707,7 +1712,7 @@ impl FactLog for GateFactLog {
     }
 
     fn append(&self, after: u64, write: Append) -> StoreFuture<'_, Result<u64, StoreError>> {
-        Box::pin(self.appended(&self.frontier, after, write))
+        Box::pin(self.appended(&self.frontier, Some(after), write))
     }
 
     fn logs_facts(&self) -> StoreFuture<'_, Result<bool, StoreError>> {
@@ -1765,7 +1770,7 @@ impl FactLog for GateReader {
     }
 
     fn append(&self, after: u64, write: Append) -> StoreFuture<'_, Result<u64, StoreError>> {
-        Box::pin(self.log.appended(&self.frontier, after, write))
+        Box::pin(self.log.appended(&self.frontier, Some(after), write))
     }
 
     fn logs_facts(&self) -> StoreFuture<'_, Result<bool, StoreError>> {

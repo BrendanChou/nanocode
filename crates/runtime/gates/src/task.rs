@@ -280,7 +280,7 @@ impl GateTask {
     pub(crate) async fn append(
         &self,
         reader: Frontier,
-        after: u64,
+        after: Option<u64>,
         write: Append,
         extract: Arc<dyn Extract>,
         tools: Arc<dyn Tools>,
