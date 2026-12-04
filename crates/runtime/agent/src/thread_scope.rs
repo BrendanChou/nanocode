@@ -30,11 +30,11 @@ use crate::{
 
 mod adopt;
 mod binding;
-mod export;
 mod facts;
 mod finished;
 pub mod history;
 mod holds;
+mod import;
 mod journals;
 mod parts;
 mod path;
@@ -832,7 +832,7 @@ pub struct ThreadLogs {
     policy: ThreadPolicy,
     fold: Arc<ThreadFold>,
     paths: Option<Arc<dyn ThreadPaths>>,
-    handles: Option<Arc<Handles>>,
+    handles: Arc<Handles>,
 }
 
 impl ThreadLogs {
@@ -873,7 +873,7 @@ impl ThreadLogs {
             fold,
             paths: None,
             scopes,
-            handles: Some(handles),
+            handles,
         }
     }
 
@@ -908,8 +908,8 @@ impl ThreadLogs {
         &self.scopes
     }
 
-    pub(crate) fn handles(&self) -> Option<&Arc<Handles>> {
-        self.handles.as_ref()
+    pub(crate) const fn handles(&self) -> &Arc<Handles> {
+        &self.handles
     }
 
     pub async fn get(&self, thread: &str) -> Result<ThreadLog, ScopeError> {

@@ -501,10 +501,6 @@ impl State {
         response: &crate::MessageResponse,
         record: Option<&nanocode_durability::EncodedPayload>,
         replayed: bool,
-        duration_ns: Option<u64>,
-        attempt: Option<u32>,
-        time_to_first_event_ns: Option<u64>,
-        time_to_first_output_ns: Option<u64>,
     ) -> Result<()> {
         let Some(facts) = self.facts() else {
             return Ok(());
@@ -533,21 +529,21 @@ impl State {
                 turn: turn.to_owned(),
                 response: raw(&crate::durability::Referenced::of(response))?,
                 content: Some(content),
-                duration_ns,
-                attempt: attempt.map(|a| format!("{a}")),
-                time_to_first_event_ns,
-                time_to_first_output_ns,
-                replayed,
+                duration_ns: None,
+                attempt: None,
+                time_to_first_event_ns: None,
+                time_to_first_output_ns: None,
+                replayed: false,
             }),
             None => Fact::ModelOut(ModelOut {
                 turn: turn.to_owned(),
                 response: raw(response)?,
                 content: None,
-                duration_ns,
-                attempt: attempt.map(|a| format!("{a}")),
-                time_to_first_event_ns,
-                time_to_first_output_ns,
-                replayed,
+                duration_ns: None,
+                attempt: None,
+                time_to_first_event_ns: None,
+                time_to_first_output_ns: None,
+                replayed: false,
             }),
         };
         facts.commit(fact).await.map(drop)
@@ -725,9 +721,6 @@ impl State {
         content: &ToolResultContent,
         is_error: bool,
         metadata: Option<&Value>,
-        tool_name: Option<&str>,
-        tool_duration_ns: Option<u64>,
-        tool_structured_result: Option<&Value>,
     ) -> Result<()> {
         let Some(facts) = self.facts() else {
             return Ok(());
@@ -746,17 +739,13 @@ impl State {
         }
         let output =
             crate::durability::tool_output(content, is_error, metadata).map_err(provider_error)?;
-        let status_str = if is_error { "failed" } else { "completed" };
-        let structured_raw = tool_structured_result
-            .map(|v| raw(v))
-            .transpose()?;
         let fact = Fact::EffectResult(EffectResult {
             call_id: id.to_owned(),
             output: raw(&output)?,
-            duration_ns: tool_duration_ns,
-            status: Some(status_str.to_owned()),
-            tool: tool_name.map(str::to_owned),
-            structured_result: structured_raw,
+            duration_ns: None,
+            status: None,
+            tool: None,
+            structured_result: None,
         });
         facts.commit(fact).await.map(drop)
     }

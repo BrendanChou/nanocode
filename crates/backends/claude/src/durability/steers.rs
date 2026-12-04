@@ -124,17 +124,21 @@ pub(super) async fn carry(
             carried.push(known.pop().flatten());
             continue;
         }
-        let accepted = owner
-            .accept_identified_steer_at(
+        let boundary = owner
+            .model_calls_started(operation_id.clone())
+            .await
+            .map_err(agent_error)?;
+        let index = owner
+            .accept_identified_steer(
                 operation_id.clone(),
                 message_id,
-                0,
+                boundary,
                 &identity,
                 &input,
             )
             .await
             .map_err(agent_error)?;
-        carried.push(accepted);
+        carried.push(index.map(|index| (index, boundary)));
     }
     Ok(carried)
 }

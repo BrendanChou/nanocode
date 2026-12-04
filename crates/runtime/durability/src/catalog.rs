@@ -1386,9 +1386,9 @@ mod store {
                     turn: turn.id.clone(),
                     status: Status::Finished {
                         last: 2,
-                        cost_usd: None,
                         outcome,
                         result,
+                        cost_usd: None,
                     },
                 }),
             ];

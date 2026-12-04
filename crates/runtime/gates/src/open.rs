@@ -1,13 +1,13 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, HashSet};
 
 use nanocode_durability_core::{
     BlockRef, Decision, EffectResult, Fact, InputKind, Intent, IntentTarget, Marker, ModelOut,
     Outcome as FactOutcome, OwnedFact, StoreError, TurnStatus,
 };
 use nanocode_gatelog::{
-    Block, ChunkKey, ChunkRow, ChunkSink, ClientId, Content, Cursor, Entry, GateStore, Hash,
-    InputClass, Key, Kind, LiveContext, Outcome, Session, Status, Turn, ValueKind, chunk_body,
+    Block, ChunkKey, ChunkRow, ChunkSink, ClientId, Content, Entry, GateStore, Hash, InputClass,
+    Key, Kind, LiveContext, Outcome, Session, Status, Turn, ValueKind, chunk_body,
 };
 use nanocode_sync::AtomMap;
 use nanocode_tool_host::effects::Recovered;
@@ -19,8 +19,6 @@ use crate::effects::Tools;
 use crate::extract::{Decided, Extract, Summarized, used};
 use crate::facts::FactState;
 use crate::input::unframed;
-use crate::turns::TurnCursor;
-use crate::waypoints::{Ungated, Waypoint, Waypoints};
 use crate::writer::{GateSession, GatesError};
 
 const MILLIS_BYTES: usize = std::mem::size_of::<u64>();
@@ -85,122 +83,24 @@ impl ChunkSink for Bodies {
     }
 }
 
-pub(crate) struct Walk {
-    base: u64,
-    made: u64,
-    reach: u64,
-    state: FactState,
-    started: Option<String>,
-    ungated: BTreeMap<(u64, u64), Intent<Box<RawValue>>>,
-    summarized: Option<Summarized>,
-    cursor: Cursor,
-    ahead: Cursor,
-}
-
-impl Walk {
-    pub(crate) fn new(base: u64) -> Self {
-        Self {
-            base,
-            made: 0,
-            reach: base,
-            state: FactState::default(),
-            started: None,
-            ungated: BTreeMap::new(),
-            summarized: None,
-            cursor: Cursor::default(),
-            ahead: Cursor::default(),
-        }
-    }
-
-    pub(crate) fn resumed(base: u64, waypoint: &Waypoint) -> Self {
-        assert!(waypoint.seq >= base, "a waypoint lies past its walk's base");
-        assert!(
-            waypoint.reach >= waypoint.seq,
-            "a waypoint reaches at least its own fact"
-        );
-        Self {
-            made: waypoint.seq - base,
-            reach: waypoint.reach,
-            ungated: waypoint.ungated.iter().cloned().collect(),
-            ..Self::new(base)
-        }
-    }
-
-    pub(crate) const fn seq(&self) -> u64 {
-        self.base + self.made
-    }
-
-    fn push(&mut self, out: &mut Vec<OwnedFact<Box<RawValue>>>, fact: OwnedFact<Box<RawValue>>) {
-        self.made += 1;
-        let named = match &fact {
-            Fact::Marker(Marker::Status {
-                status: TurnStatus::Finished { last, .. },
-                ..
-            }) => *last,
-            _ => 0,
-        };
-        self.reach = self.reach.max(self.seq()).max(named);
-        out.push(fact);
-    }
-
-    pub(crate) fn summarize(&mut self, out: &mut Vec<OwnedFact<Box<RawValue>>>) {
-        if let Some(summary) = self.summarized.take() {
-            let turn = self.state.turn.clone();
-            self.push(out, Fact::Decision(Decision::Backend(summary.decision)));
-            self.push(
-                out,
-                Fact::ModelOut(ModelOut {
-                    turn,
-                    response: summary.response,
-                    content: None,
-                    duration_ns: None,
-                    attempt: None,
-                    time_to_first_event_ns: None,
-                    time_to_first_output_ns: None,
-                    replayed: false,
-                }),
-            );
-        }
-    }
-
-    fn settled(&self) -> bool {
-        self.summarized.is_none() && self.started.is_none() && self.state.between_turns()
-    }
-
-    fn ungated(&self) -> Ungated {
-        self.ungated
-            .iter()
-            .map(|(at, intent)| (*at, intent.clone()))
-            .collect()
-    }
-}
-
-fn gated_at(live: &LiveContext, index: usize, ahead: &mut Cursor) -> bool {
-    let Some(output) = live.get(index, ahead) else {
-        return false;
-    };
-    assert!(
-        matches!(output.entry, Entry::Output { .. }),
-        "only a model output is gated"
-    );
-    let gates = live.gates();
-    let from = gates.partition_point(output.at.seq);
-    let mut next = index + 1;
-    for gate in gates.iter().skip(from) {
-        while let Some(later) = live
-            .get(next, ahead)
-            .filter(|later| later.at.seq <= gate.seq)
-        {
-            if matches!(later.entry, Entry::Output { .. }) {
-                return false;
+fn gated(live: &LiveContext) -> HashSet<(u64, u64)> {
+    let mut gated = HashSet::new();
+    let mut entries = live.iter().peekable();
+    let mut last: Option<(u64, u64, u64)> = None;
+    for gate in live.gates() {
+        while let Some(entry) = entries.next_if(|entry| entry.at.seq <= gate.seq) {
+            if matches!(entry.entry, Entry::Output { .. }) {
+                last = Some((entry.at.seq, entry.at.entry, entry.turn));
             }
-            next += 1;
         }
-        if gate.kind == Kind::Effect && gate.turn == output.turn {
-            return true;
+        if gate.kind == Kind::Effect
+            && let Some((seq, entry, turn)) = last
+            && turn == gate.turn
+        {
+            gated.insert((seq, entry));
         }
     }
-    false
+    gated
 }
 
 fn closed(turn: String, outcome: Outcome, last: u64) -> OwnedFact<Box<RawValue>> {
@@ -219,6 +119,20 @@ fn closed(turn: String, outcome: Outcome, last: u64) -> OwnedFact<Box<RawValue>>
         },
     };
     Fact::Marker(Marker::Status { turn, status })
+}
+
+fn summarize(facts: &mut Vec<OwnedFact<Box<RawValue>>>, turn: &str, summary: Summarized) {
+    facts.push(Fact::Decision(Decision::Backend(summary.decision)));
+    facts.push(Fact::ModelOut(ModelOut {
+        turn: turn.to_owned(),
+        response: summary.response,
+        content: None,
+        duration_ns: None,
+        attempt: None,
+        time_to_first_event_ns: None,
+        time_to_first_output_ns: None,
+        replayed: false,
+    }));
 }
 
 fn json(bytes: &[u8]) -> Result<Box<RawValue>, GatesError> {
@@ -409,109 +323,77 @@ impl GateSession {
         }
         self.rebuild(0, extract, tools, &AtomMap::new())
             .await
-            .map(|(facts, _)| Some(facts))
+            .map(Some)
     }
 
-    /// Hands each turn fact the first entries live entries name to each, one at a time, so a
-    /// fold over them holds one decoded input rather than all of them.
     pub(crate) async fn turn_facts(
         &self,
         entries: usize,
         extract: &dyn Extract,
-        each: &mut (dyn FnMut(OwnedFact<Box<RawValue>>) + Send),
-    ) -> Result<(), GatesError> {
-        let mut cursor = TurnCursor::default();
-        self.turn_facts_between(&mut cursor, 0, entries, extract, each)
-            .await
-    }
-
-    /// Hands each turn fact live entries from..to name to each, walking on from cursor, which ends
-    /// where the walk stopped: so a walk that resumes at to from that cursor names what one walk
-    /// from 0 would.
-    pub(crate) async fn turn_facts_between(
-        &self,
-        cursor: &mut TurnCursor,
-        from: usize,
-        to: usize,
-        extract: &dyn Extract,
-        each: &mut (dyn FnMut(OwnedFact<Box<RawValue>>) + Send),
-    ) -> Result<(), GatesError> {
-        let writer = self.writer()?;
-        let held = writer.live().len();
-        if to > held || from > to {
+    ) -> Result<Vec<OwnedFact<Box<RawValue>>>, GatesError> {
+        let mut turn = String::new();
+        let mut started: Option<String> = None;
+        let mut summarized = false;
+        let mut facts = Vec::new();
+        let held = self.writer()?.live().len();
+        if entries > held {
             return Err(GatesError::Facts(format!(
-                "a turn walk over live entries {from}..{to} passes the {held} the live context holds"
+                "a fold snapshot covers {entries} live entries but the live context holds {held}"
             )));
         }
-        if from == 0 {
-            for live in writer.live().iter().take(to) {
-                self.turn_fact(cursor, &live.entry, extract, each).await?;
+        let mut cursor = nanocode_gatelog::Cursor::default();
+        for index in 0..entries {
+            let writer = self.writer()?;
+            let Some(live) = writer.live().get(index, &mut cursor) else {
+                return Err(GatesError::Facts(format!(
+                    "a fold snapshot covers {entries} live entries but the live context holds {held}"
+                )));
+            };
+            let entry = &live.entry;
+            if summarized
+                && !matches!(
+                    entry,
+                    Entry::Seen(_) | Entry::Value { .. } | Entry::Close(_)
+                )
+                && !client(entry)
+            {
+                continue;
             }
-            return Ok(());
-        }
-        let mut at = Cursor::default();
-        for index in from..to {
-            let live = writer.live().get(index, &mut at).ok_or_else(|| {
-                GatesError::Facts(format!("the live context holds no entry {index}"))
-            })?;
-            self.turn_fact(cursor, &live.entry, extract, each).await?;
-        }
-        Ok(())
-    }
-
-    async fn turn_fact(
-        &self,
-        cursor: &mut TurnCursor,
-        entry: &Entry,
-        extract: &dyn Extract,
-        each: &mut (dyn FnMut(OwnedFact<Box<RawValue>>) + Send),
-    ) -> Result<(), GatesError> {
-        if cursor.summarized
-            && !matches!(
-                entry,
-                Entry::Seen(_) | Entry::Value { .. } | Entry::Close(_)
-            )
-            && !client(entry)
-        {
-            return Ok(());
-        }
-        match entry {
-            Entry::Input { class, content, .. } => {
-                let bytes = match self.inline_bytes(content)? {
-                    Some(bytes) => Cow::Borrowed(bytes),
-                    None => Cow::Owned(self.bytes(content).await?),
-                };
-                let (input, _) = unframed(*class, &bytes).map_err(GatesError::Facts)?;
-                cursor.turn.clone_from(&input.turn);
-                if input.kind == InputKind::Prompt {
-                    cursor.started = Some(input.turn.clone());
+            match entry {
+                Entry::Input { class, content, .. } => {
+                    let bytes = match self.inline_bytes(content)? {
+                        Some(bytes) => Cow::Borrowed(bytes),
+                        None => Cow::Owned(self.bytes(content).await?),
+                    };
+                    let (input, _) = unframed(*class, &bytes).map_err(GatesError::Facts)?;
+                    turn.clone_from(&input.turn);
+                    if input.kind == InputKind::Prompt {
+                        started = Some(input.turn.clone());
+                    }
+                    facts.push(Fact::Input(input));
                 }
-                each(Fact::Input(input));
+                Entry::Summary(content) => {
+                    let bytes = match self.inline_bytes(content)? {
+                        Some(bytes) => Cow::Borrowed(bytes),
+                        None => Cow::Owned(self.bytes(content).await?),
+                    };
+                    extract.summary(&bytes).map_err(GatesError::Facts)?;
+                    summarized = true;
+                }
+                Entry::Close(outcome) => {
+                    let closing = started.take().unwrap_or_else(|| std::mem::take(&mut turn));
+                    facts.push(closed(closing, *outcome, 0));
+                    turn.clear();
+                }
+                Entry::Seen(_) => summarized = false,
+                Entry::Output { .. }
+                | Entry::Result { .. }
+                | Entry::Template(_)
+                | Entry::Value { .. }
+                | Entry::Tools(_) => {}
             }
-            Entry::Summary(content) => {
-                let bytes = match self.inline_bytes(content)? {
-                    Some(bytes) => Cow::Borrowed(bytes),
-                    None => Cow::Owned(self.bytes(content).await?),
-                };
-                extract.summary(&bytes).map_err(GatesError::Facts)?;
-                cursor.summarized = true;
-            }
-            Entry::Close(outcome) => {
-                let closing = cursor
-                    .started
-                    .take()
-                    .unwrap_or_else(|| std::mem::take(&mut cursor.turn));
-                each(closed(closing, *outcome, 0));
-                cursor.turn.clear();
-            }
-            Entry::Seen(_) => cursor.summarized = false,
-            Entry::Output { .. }
-            | Entry::Result { .. }
-            | Entry::Template(_)
-            | Entry::Value { .. }
-            | Entry::Tools(_) => {}
         }
-        Ok(())
+        Ok(facts)
     }
 
     pub(crate) async fn rebuild(
@@ -520,13 +402,13 @@ impl GateSession {
         extract: &dyn Extract,
         tools: &dyn Tools,
         keys: &AtomMap<String, Key>,
-    ) -> Result<(Vec<OwnedFact<Box<RawValue>>>, Waypoints), GatesError> {
+    ) -> Result<Vec<OwnedFact<Box<RawValue>>>, GatesError> {
         self.reconcile(extract, tools, keys).await?;
         let writer = self.writer()?;
         let count = writer.live().len() + writer.pending().len();
-        let (facts, state, waypoints) = self.rebuild_entries(base, count, extract, tools).await?;
+        let (facts, state) = self.rebuild_entries(base, count, extract, tools).await?;
         self.facts = state;
-        Ok((facts, waypoints))
+        Ok(facts)
     }
 
     pub(crate) async fn rebuild_prefix(
@@ -536,7 +418,7 @@ impl GateSession {
         extract: &dyn Extract,
         tools: &dyn Tools,
     ) -> Result<Vec<OwnedFact<Box<RawValue>>>, GatesError> {
-        let (facts, _, _) = self.rebuild_entries(base, entries, extract, tools).await?;
+        let (facts, _) = self.rebuild_entries(base, entries, extract, tools).await?;
         Ok(facts)
     }
 
@@ -546,8 +428,9 @@ impl GateSession {
         count: usize,
         extract: &dyn Extract,
         tools: &dyn Tools,
-    ) -> Result<(Vec<OwnedFact<Box<RawValue>>>, FactState, Waypoints), GatesError> {
+    ) -> Result<(Vec<OwnedFact<Box<RawValue>>>, FactState), GatesError> {
         let writer = self.writer()?;
+        let gated = gated(writer.live());
         let held = writer.live().len();
         let pending_close = (held..count)
             .rev()
@@ -564,87 +447,56 @@ impl GateSession {
                 .last(),
             None => None,
         });
+        let mut cursor = nanocode_gatelog::Cursor::default();
         let track_outputs = self.workspace.is_some();
-        let mut walk = Walk::new(base);
-        let mut waypoints = Waypoints::default();
+        let mut state = FactState::default();
+        let mut started: Option<String> = None;
+        let mut ungated: HashMap<(u64, u64), Intent<Box<RawValue>>> = HashMap::new();
+        let mut summarized: Option<Summarized> = None;
         let mut facts: Vec<OwnedFact<Box<RawValue>>> = Vec::with_capacity(count);
         for index in 0..count {
-            let keep_reads = track_outputs && last_close.is_none_or(|close| index > close);
-            let made = facts.len();
-            let closed = self
-                .walked(&mut walk, index, keep_reads, extract, tools, &mut facts)
-                .await?;
-            for (seq, fact) in (base + made as u64 + 1..).zip(&facts[made..]) {
-                waypoints.made(seq, fact);
-            }
-            if closed && index < held && walk.settled() {
-                waypoints.passed(walk.seq(), walk.reach, index + 1, || walk.ungated());
-            }
-        }
-        let made = facts.len();
-        walk.summarize(&mut facts);
-        for (seq, fact) in (base + made as u64 + 1..).zip(&facts[made..]) {
-            waypoints.made(seq, fact);
-        }
-        assert_eq!(
-            facts.len() as u64,
-            walk.made,
-            "a rebuild counts every fact it makes"
-        );
-        Ok((facts, walk.state, waypoints))
-    }
-
-    pub(crate) async fn walked(
-        &mut self,
-        walk: &mut Walk,
-        index: usize,
-        keep_reads: bool,
-        extract: &dyn Extract,
-        tools: &dyn Tools,
-        out: &mut Vec<OwnedFact<Box<RawValue>>>,
-    ) -> Result<bool, GatesError> {
-        let writer = self.writer()?;
-        let held = writer.live().len();
-        let held_entry;
-        let (live, entry) = match writer.live().get(index, &mut walk.cursor) {
-            Some(found) => {
-                held_entry = found;
-                (true, &held_entry.entry)
-            }
-            None => (false, &writer.pending()[index - held]),
-        };
-        if walk.summarized.is_some()
-            && !matches!(
-                entry,
-                Entry::Seen(_) | Entry::Value { .. } | Entry::Close(_)
-            )
-            && !client(entry)
-        {
-            return Ok(false);
-        }
-        match entry {
-            Entry::Input { class, content, .. } => {
-                let bytes = match self.inline_bytes(content)? {
-                    Some(bytes) => Cow::Borrowed(bytes),
-                    None => Cow::Owned(self.bytes(content).await?),
-                };
-                let (input, keyed) = unframed(*class, &bytes).map_err(GatesError::Facts)?;
-                walk.state.turn.clone_from(&input.turn);
-                if !keyed {
-                    walk.state.unkeyed += 1;
+            let writer = self.writer()?;
+            let held_entry;
+            let (at, entry) = match writer.live().get(index, &mut cursor) {
+                Some(live) => {
+                    held_entry = live;
+                    (
+                        Some((held_entry.at.seq, held_entry.at.entry)),
+                        &held_entry.entry,
+                    )
                 }
-                if input.kind == InputKind::Prompt {
-                    walk.started = Some(input.turn.clone());
-                }
-                walk.push(out, Fact::Input(input));
+                None => (None, &writer.pending()[index - held]),
+            };
+            if summarized.is_some()
+                && !matches!(
+                    entry,
+                    Entry::Seen(_) | Entry::Value { .. } | Entry::Close(_)
+                )
+                && !client(entry)
+            {
+                continue;
             }
-            Entry::Output { call, blocks } => {
-                let call = *call;
-                let response = extract.response(blocks).map_err(GatesError::Facts)?;
-                walk.push(
-                    out,
-                    Fact::ModelOut(ModelOut {
-                        turn: walk.state.turn.clone(),
+            match entry {
+                Entry::Input { class, content, .. } => {
+                    let bytes = match self.inline_bytes(content)? {
+                        Some(bytes) => Cow::Borrowed(bytes),
+                        None => Cow::Owned(self.bytes(content).await?),
+                    };
+                    let (input, keyed) = unframed(*class, &bytes).map_err(GatesError::Facts)?;
+                    state.turn.clone_from(&input.turn);
+                    if !keyed {
+                        state.unkeyed += 1;
+                    }
+                    if input.kind == InputKind::Prompt {
+                        started = Some(input.turn.clone());
+                    }
+                    facts.push(Fact::Input(input));
+                }
+                Entry::Output { call, blocks } => {
+                    let call = *call;
+                    let response = extract.response(blocks).map_err(GatesError::Facts)?;
+                    facts.push(Fact::ModelOut(ModelOut {
+                        turn: state.turn.clone(),
                         response,
                         content: None,
                         duration_ns: None,
@@ -652,129 +504,127 @@ impl GateSession {
                         time_to_first_event_ns: None,
                         time_to_first_output_ns: None,
                         replayed: false,
-                    }),
-                );
-                let model_out = if crate::sim::mutated(crate::sim::Mutation::RebuildUnbased) {
-                    walk.made
-                } else {
-                    walk.seq()
-                };
-                walk.state.output(call, blocks, extract, tools, keep_reads);
-                let effect = live && gated_at(writer.live(), index, &mut walk.ahead);
-                for block in 0..blocks.len() {
-                    let Some(used) = used(extract, blocks, block) else {
-                        continue;
-                    };
-                    let intent = Intent {
-                        turn: Some(walk.state.turn.clone()),
-                        call_id: used.id,
-                        tool: used.tool,
-                        target: IntentTarget::ToolUse(BlockRef {
-                            model_out,
-                            block: used.block,
-                        }),
-                    };
-                    if effect && tools.effect(&intent.tool).needs_row() {
-                        walk.push(out, Fact::Intent(intent));
+                    }));
+                    let model_out = if crate::sim::mutated(crate::sim::Mutation::RebuildUnbased) {
+                        facts.len() as u64
                     } else {
-                        walk.ungated.insert((call, block as u64), intent);
-                    }
-                }
-            }
-            Entry::Result {
-                call,
-                block,
-                status,
-                content,
-            } => {
-                let (call, block, status) = (*call, *block, *status);
-                let Some(call_id) = walk.state.id_of(call, block).map(str::to_owned) else {
-                    return Err(GatesError::Facts(format!(
-                        "a result names call {call} block {block} without a tool use"
-                    )));
-                };
-                let bytes = match self.inline_bytes(content)? {
-                    Some(bytes) => Cow::Borrowed(bytes),
-                    None => Cow::Owned(self.bytes(content).await?),
-                };
-                let output = match content {
-                    Content::Workspace { .. } => extract.contained(status, &bytes),
-                    _ => extract.output(status, &bytes),
-                }
-                .map_err(GatesError::Facts)?;
-                if let Some(intent) = walk.ungated.remove(&(call, block)) {
-                    walk.push(out, Fact::Intent(intent));
-                }
-                walk.state.resulted.insert((call, block));
-                walk.push(
-                    out,
-                    Fact::EffectResult(EffectResult {
-                        call_id,
-                        output,
-                        duration_ns: None,
-                        status: None,
-                        tool: None,
-                        structured_result: None,
-                    }),
-                );
-            }
-            Entry::Template(digest) => {
-                let digest = *digest;
-                let body = self.template_body(&digest).await?;
-                let decision = json(&body)?;
-                if extract.decided(&decision) == Decided::Template {
-                    walk.state.template = Some(digest);
-                    walk.state.route = None;
-                }
-                walk.push(out, Fact::Decision(Decision::Backend(decision)));
-            }
-            Entry::Value { what, bytes } => {
-                let (what, bytes) = (*what, bytes.clone());
-                let decision = match what {
-                    ValueKind::Time => {
-                        let millis: [u8; MILLIS_BYTES] =
-                            bytes.as_slice().try_into().map_err(|_| {
-                                GatesError::Facts("a time value is not eight bytes".to_owned())
-                            })?;
-                        Decision::Time {
-                            unix_millis: u64::from_le_bytes(millis),
+                        base + facts.len() as u64
+                    };
+                    let keep_reads = track_outputs && last_close.is_none_or(|close| index > close);
+                    state.output(call, blocks, extract, tools, keep_reads);
+                    let effect = at.is_some_and(|at| gated.contains(&at));
+                    for index in 0..blocks.len() {
+                        let Some(used) = used(extract, blocks, index) else {
+                            continue;
+                        };
+                        let intent = Intent {
+                            turn: Some(state.turn.clone()),
+                            call_id: used.id,
+                            tool: used.tool,
+                            target: IntentTarget::ToolUse(BlockRef {
+                                model_out,
+                                block: used.block,
+                            }),
+                        };
+                        if effect && tools.effect(&intent.tool).needs_row() {
+                            facts.push(Fact::Intent(intent));
+                        } else {
+                            ungated.insert((call, index as u64), intent);
                         }
                     }
-                    ValueKind::Id => Decision::Id {
-                        id: String::from_utf8(bytes)
-                            .map_err(|error| GatesError::Facts(error.to_string()))?,
-                    },
-                    ValueKind::Route => {
-                        walk.state.route = Some(bytes.clone());
-                        Decision::Route {
-                            model: String::from_utf8(bytes)
+                }
+                Entry::Result {
+                    call,
+                    block,
+                    status,
+                    content,
+                } => {
+                    let (call, block, status) = (*call, *block, *status);
+                    let Some(call_id) = state.id_of(call, block).map(str::to_owned) else {
+                        return Err(GatesError::Facts(format!(
+                            "a result names call {call} block {block} without a tool use"
+                        )));
+                    };
+                    let bytes = match self.inline_bytes(content)? {
+                        Some(bytes) => Cow::Borrowed(bytes),
+                        None => Cow::Owned(self.bytes(content).await?),
+                    };
+                    let output = match content {
+                        Content::Workspace { .. } => extract.contained(status, &bytes),
+                        _ => extract.output(status, &bytes),
+                    }
+                    .map_err(GatesError::Facts)?;
+                    if let Some(intent) = ungated.remove(&(call, block)) {
+                        facts.push(Fact::Intent(intent));
+                    }
+                    state.resulted.insert((call, block));
+                    facts.push(Fact::EffectResult(EffectResult { call_id, output,
+            duration_ns: None,
+            status: None,
+            tool: None,
+            structured_result: None,
+        }));
+                }
+                Entry::Template(digest) => {
+                    let digest = *digest;
+                    let body = self.template_body(&digest).await?;
+                    let decision = json(&body)?;
+                    if extract.decided(&decision) == Decided::Template {
+                        state.template = Some(digest);
+                        state.route = None;
+                    }
+                    facts.push(Fact::Decision(Decision::Backend(decision)));
+                }
+                Entry::Value { what, bytes } => {
+                    let (what, bytes) = (*what, bytes.clone());
+                    let decision = match what {
+                        ValueKind::Time => {
+                            let millis: [u8; MILLIS_BYTES] =
+                                bytes.as_slice().try_into().map_err(|_| {
+                                    GatesError::Facts("a time value is not eight bytes".to_owned())
+                                })?;
+                            Decision::Time {
+                                unix_millis: u64::from_le_bytes(millis),
+                            }
+                        }
+                        ValueKind::Id => Decision::Id {
+                            id: String::from_utf8(bytes)
                                 .map_err(|error| GatesError::Facts(error.to_string()))?,
+                        },
+                        ValueKind::Route => {
+                            state.route = Some(bytes.clone());
+                            Decision::Route {
+                                model: String::from_utf8(bytes)
+                                    .map_err(|error| GatesError::Facts(error.to_string()))?,
+                            }
                         }
+                    };
+                    facts.push(Fact::Decision(decision));
+                }
+                Entry::Summary(content) => {
+                    let bytes = match self.inline_bytes(content)? {
+                        Some(bytes) => Cow::Borrowed(bytes),
+                        None => Cow::Owned(self.bytes(content).await?),
+                    };
+                    summarized = Some(extract.summary(&bytes).map_err(GatesError::Facts)?);
+                }
+                Entry::Close(outcome) => {
+                    let turn = started.take().unwrap_or_else(|| state.turn.clone());
+                    facts.push(closed(turn, *outcome, base + facts.len() as u64));
+                    state.closed();
+                }
+                Entry::Seen(_) => {
+                    if let Some(summary) = summarized.take() {
+                        summarize(&mut facts, &state.turn, summary);
                     }
-                };
-                walk.push(out, Fact::Decision(decision));
+                }
+                Entry::Tools(_) => {}
             }
-            Entry::Summary(content) => {
-                let bytes = match self.inline_bytes(content)? {
-                    Some(bytes) => Cow::Borrowed(bytes),
-                    None => Cow::Owned(self.bytes(content).await?),
-                };
-                walk.summarized = Some(extract.summary(&bytes).map_err(GatesError::Facts)?);
-            }
-            Entry::Close(outcome) => {
-                let turn = walk
-                    .started
-                    .take()
-                    .unwrap_or_else(|| walk.state.turn.clone());
-                let last = walk.seq();
-                walk.push(out, closed(turn, *outcome, last));
-                walk.state.closed();
-                return Ok(true);
-            }
-            Entry::Seen(_) => walk.summarize(out),
-            Entry::Tools(_) => {}
         }
-        Ok(false)
+        if let Some(summary) = summarized.take() {
+            summarize(&mut facts, &state.turn, summary);
+        }
+        Ok((facts, state))
     }
 }
 
@@ -836,7 +686,7 @@ pub(crate) async fn history(
     session: &Session,
     extract: &dyn Extract,
 ) -> Result<Option<serde_json::Value>, GatesError> {
-    let (mut live, prefetched) = if store.reads_snapshots()
+    let (mut live, prefetched) = if store.keeps_snapshots()
         && let Some((_, _, live, _, prefetched_chunks)) =
             GateSession::kept_live(store, session).await
     {
