@@ -46,7 +46,7 @@ const SWEPT: [&[&str]; 2] = [
 
 const BYTES: [&[&str]; 2] = [
     &[],
-    &["DO $$ BEGIN PERFORM 1 FROM pg_attribute WHERE attrelid = 'state_pages'::regclass AND attname = 'body' AND atttypid = 'text'::regtype; IF FOUND THEN ALTER TABLE state_pages ALTER COLUMN body TYPE BYTEA USING convert_to(body, 'UTF8'); END IF; END $$"],
+    &["ALTER TABLE state_pages ALTER COLUMN body TYPE BYTEA USING convert_to(body, 'UTF8')"],
 ];
 
 const LEASES: [&[&str]; 2] = [
