@@ -173,15 +173,48 @@ impl RemoteChildren {
             })?;
         let model = child.model.as_str().to_owned();
         let host_context = call.host_context.or(child.host_context.as_deref());
+        let registry = self.registry.upgrade();
+        if let Some(registry) = &registry {
+            registry
+                .facts_remote_call(
+                    session_id,
+                    call.call_id,
+                    call.name,
+                    call.input.function_raw().ok(),
+                    None,
+                    call.instruction_revision,
+                )
+                .await
+                .map_err(|error| NanocodeError::Backend {
+                    backend: "remote child",
+                    source: Arc::new(error),
+                })?;
+        }
         let context = ToolContext::new(&model, session_id, call.call_id, &[], call.output_budget)
             .with_root_session_id(Some(child.lineage.root_session_id.as_str()))
             .with_turn_id(call.turn_id)
             .with_instruction_revision(call.instruction_revision)
             .with_host_context(host_context);
-        Ok(match tool.execute(call.input, context).await {
+        let output = match tool.execute(call.input, context).await {
             Ok(output) => output,
             Err(error) => ToolOutput::error(error.to_string()),
-        })
+        };
+        if let Some(registry) = &registry
+            && let nanocode_tool_contracts::ToolOutputBody::Text(text) = &output.output
+            && let Err(error) = registry
+                .facts_remote_call(
+                    session_id,
+                    call.call_id,
+                    call.name,
+                    None,
+                    Some(text.clone()),
+                    call.instruction_revision,
+                )
+                .await
+        {
+            nanocode_trace::warn!(%error, session_id, call_id = call.call_id, "could not record a remote child's delegation result");
+        }
+        Ok(output)
     }
 
     fn parent_lineage(&self, parent: &AgentHandle) -> Lineage {
@@ -460,6 +493,13 @@ impl RemoteBackend {
                 }
             };
             conversation.store(true, Ordering::Release);
+            if let Some(registry) = children.registry.upgrade()
+                && let Err(error) = registry
+                    .facts_remote_dispatched(&session_id, &request_id)
+                    .await
+            {
+                nanocode_trace::warn!(%error, session_id = &*session_id, request_id, "could not record that a remote child took its turn");
+            }
             Ok(BackendTurn {
                 request_id: Some(request_id),
                 result: Box::pin(async move {
@@ -480,9 +520,22 @@ impl RemoteBackend {
         let Some(request_id) = self.requests.get(&key.0) else {
             return Box::pin(async { Err(NanocodeError::TurnNotSteerable) });
         };
-        self.children
-            .host
-            .steer(Arc::clone(&self.session_id), request_id, id, prompt)
+        let children = Arc::clone(&self.children);
+        let session_id = Arc::clone(&self.session_id);
+        Box::pin(async move {
+            let steer = id.clone();
+            children
+                .host
+                .steer(Arc::clone(&session_id), request_id, id, prompt)
+                .await?;
+            if let Some(steer) = steer
+                && let Some(registry) = children.registry.upgrade()
+                && let Err(error) = registry.facts_remote_dispatched(&session_id, &steer).await
+            {
+                nanocode_trace::warn!(%error, session_id = &*session_id, steer, "could not record that a remote child took a steer");
+            }
+            Ok(())
+        })
     }
 }
 

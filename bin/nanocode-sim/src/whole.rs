@@ -1378,6 +1378,30 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
     if options.child_mutation == ChildMutation::ResumeMessaged {
         nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::RemoteResumeMessaged);
     }
+    if options.child_mutation == ChildMutation::TreeUnreopened {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsTreeUnreopened);
+    }
+    if options.child_mutation == ChildMutation::RemoteCallsUnlogged {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsRemoteCallsUnlogged);
+    }
+    if options.child_mutation == ChildMutation::RemoteSendsUnlogged {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsRemoteSendsUnlogged);
+    }
+    if options.child_mutation == ChildMutation::QueuedSpawnUnlogged {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsQueuedSpawnUnlogged);
+    }
+    if options.child_mutation == ChildMutation::DropUnlogged {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsDropUnlogged);
+    }
+    if options.child_mutation == ChildMutation::RemoteCallsUnread {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsRemoteCallsUnread);
+    }
+    if options.child_mutation == ChildMutation::DispatchUnlogged {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsDispatchUnlogged);
+    }
+    if options.child_mutation == ChildMutation::SettleUnlogged {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsSettleUnlogged);
+    }
     let shape = Shape::of(seed, options);
     if std::env::var_os("NANOCODE_SIM_POLLS").is_some() {
         eprintln!("RUN seed {seed}");

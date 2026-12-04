@@ -834,7 +834,7 @@ pub async fn reopen_facts(
     registry: &Arc<Registry>,
     root_session_id: &str,
 ) -> AgentToolResult<crate::facts::Tree> {
-    reopened_facts(parent, registry, root_session_id, true).await
+    reopened_facts(parent, registry, root_session_id, true, &|| {}).await
 }
 
 #[doc(hidden)]
@@ -848,6 +848,7 @@ pub async fn list_facts(
         registry,
         root_session_id,
         crate::sim::mutated(crate::sim::Mutation::FactsListingResumes),
+        &|| {},
     )
     .await
 }
@@ -857,6 +858,7 @@ pub(crate) async fn reopened_facts(
     registry: &Arc<Registry>,
     root_session_id: &str,
     resume: bool,
+    listed: &(dyn Fn() + Send + Sync),
 ) -> AgentToolResult<crate::facts::Tree> {
     registry.register_handle(parent.clone());
     let host = registry
@@ -957,7 +959,14 @@ pub(crate) async fn reopened_facts(
         }
         if settled {
             registry
-                .facts_settled(root_session_id, child.of.agent_id, child.output.clone())
+                .facts_settled(
+                    root_session_id,
+                    child.of.agent_id,
+                    child.output.clone(),
+                    child.submitted,
+                    child.finished,
+                    child.settled.clone(),
+                )
                 .await;
         }
     }
@@ -987,6 +996,7 @@ pub(crate) async fn reopened_facts(
             )
             .await?;
     }
+    listed();
     Ok(tree)
 }
 
@@ -1306,6 +1316,7 @@ async fn enqueue_child(
     budget: Option<UsdAmount>,
     host_context: Option<Arc<str>>,
     call_id: &str,
+    nested: bool,
 ) -> AgentToolResult<AgentStartReport> {
     if let Some(budget) = budget {
         admit_budget(registry, session_id, budget).await?;
@@ -1327,17 +1338,45 @@ async fn enqueue_child(
         None => admit_options(&registry.spawn_policy(), &policy_parent, options.clone())?,
     };
     registry.admit_spawn(session_id).await?;
+    // A call nested in a Code Mode cell is in no model output a rebuild reads, so a facts-only
+    // root records the child in its spawns ledger, as start_child does.
+    let ledger = match nested
+        && !crate::sim::mutated(crate::sim::Mutation::FactsQueuedSpawnUnlogged)
+    {
+        true => registry.facts_spawns(session_id).await?,
+        false => None,
+    };
     let reservation = registry.reserve(session_id).await?;
     let id = reservation.id;
     let host_context = match host_context {
         Some(host_context) => Some(host_context),
         None => registry.host_context_for_session(session_id).await,
     };
+    if let Some(ledger) = &ledger {
+        record_one(
+            ledger,
+            crate::facts::Spawn {
+                call: ledger.call(0),
+                agent_id: id,
+                role: role.clone(),
+                task: task.clone(),
+                output_schema: output_schema.clone(),
+                fork: false,
+                budget_usd: budget,
+                options: super::durable::Unstarted::of(&options),
+                nested: Some(call_id.to_owned()),
+            },
+        )
+        .await?;
+    }
     let descriptor = AgentDescriptor {
         id,
-        session_id: registry
-            .facts_child(session_id, Some(call_id))
-            .unwrap_or_else(|| nanocode_platform::uuid_v7().to_string()),
+        session_id: match &ledger {
+            Some(ledger) => ledger.state(session_id, 0),
+            None => registry
+                .facts_child(session_id, Some(call_id))
+                .unwrap_or_else(|| nanocode_platform::uuid_v7().to_string()),
+        },
         role: role.clone(),
         task,
         parent: reservation.parent,
@@ -1693,6 +1732,7 @@ impl SpawnAgent {
                 budget,
                 host_context,
                 context.call_id(),
+                context.deferred_output(),
             )
             .await?;
             lineage

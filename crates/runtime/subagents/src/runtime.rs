@@ -705,6 +705,10 @@ enum RestorationState {
 
 type RestorationOutcome = watch::Receiver<RestorationState>;
 
+/// A facts-only root whose task tree rebuild waits for start_restore: its handle and the
+/// restoration its readers wait on.
+type PendingFacts = (AgentHandle, Arc<watch::Sender<RestorationState>>);
+
 type Reply = Box<dyn std::any::Any + Send>;
 type Job = Box<dyn FnOnce(&mut RegistryState) -> Reply + Send>;
 
@@ -777,6 +781,10 @@ pub struct Registry {
     deferred_restore: AtomicBool,
 
     pending_restores: Atom<HashMap<String, Arc<watch::Sender<RestorationState>>>>,
+
+    gate_facts: Atom<Option<Arc<crate::facts::Host>>>,
+
+    pending_facts: Atom<HashMap<String, PendingFacts>>,
 
     journal_version: std::sync::atomic::AtomicU32,
 
@@ -3495,6 +3503,8 @@ impl Registry {
             manual_resume: std::sync::atomic::AtomicBool::new(false),
             deferred_restore: AtomicBool::new(false),
             pending_restores: Atom::default(),
+            gate_facts: Atom::default(),
+            pending_facts: Atom::default(),
             journal_version: std::sync::atomic::AtomicU32::new(durable::JOURNAL_VERSION),
             deferred_resume: Atom::default(),
             deferred_work: Atom::default(),
@@ -3719,6 +3729,13 @@ impl Registry {
             .read(|claims| claims.facts.contains_key(root_session_id))
     }
 
+    /// Keep the task tree of every root this registry adopts in its gate log through host,
+    /// and rebuild it from there when the root opens, as a journal root restores from its
+    /// journal. A root whose host [Self::keep_facts] kept is left to that caller.
+    pub fn keep_gate_facts(&self, host: crate::facts::Host) {
+        self.gate_facts.set(Some(Arc::new(host)));
+    }
+
     pub fn keep_facts(&self, root_session_id: &str, host: crate::facts::Host) {
         let host = Arc::new(host);
         self.claims.update(|claims| {
@@ -3727,6 +3744,114 @@ impl Registry {
                 .hosts
                 .insert(root_session_id.to_owned(), Arc::clone(&host));
         });
+    }
+
+    /// Record a delegation call a remote child of a facts-only root made through this runtime:
+    /// its input before it runs (output None), then its output text. A rebuild reads them
+    /// beside the child's log, which holds none of its model's outputs.
+    pub async fn facts_remote_call(
+        &self,
+        session_id: &str,
+        call_id: &str,
+        tool: &str,
+        input: Option<Box<serde_json::value::RawValue>>,
+        output: Option<String>,
+        revision: Option<u64>,
+    ) -> std::io::Result<()> {
+        use crate::facts::{SEND, SPAWN, SUBMIT};
+        if !matches!(tool, SPAWN | SEND | SUBMIT)
+            || crate::sim::mutated(crate::sim::Mutation::FactsRemoteCallsUnlogged)
+            || (tool == SEND && crate::sim::mutated(crate::sim::Mutation::FactsRemoteSendsUnlogged))
+        {
+            return Ok(());
+        }
+        let root = self.root_of(session_id);
+        if !self.keeps_only_facts(&root) {
+            return Ok(());
+        }
+        let Some(host) = self.claims.read(|claims| claims.hosts.get(&root).cloned()) else {
+            return Ok(());
+        };
+        crate::facts::record_remote_call(
+            &*host.logs,
+            session_id,
+            call_id,
+            tool,
+            input,
+            output,
+            revision,
+        )
+        .await
+            .map_err(std::io::Error::other)
+    }
+
+    /// Record the status a child of a facts-only root settled at: the child's log holds its
+    /// turns, not what the runtime decided at their end.
+    async fn facts_record_settled(&self, root_session_id: &str, id: AgentId) {
+        if !self.keeps_only_facts(root_session_id)
+            || crate::sim::mutated(crate::sim::Mutation::FactsSettleUnlogged)
+        {
+            return;
+        }
+        let Some(host) = self
+            .claims
+            .read(|claims| claims.hosts.get(root_session_id).cloned())
+        else {
+            return;
+        };
+        let root = root_session_id.to_owned();
+        let Some((session_id, status, revision)) = self
+            .state
+            .call(move |state| {
+                let session = state.scopes.get(&root)?.sessions.get(&id)?;
+                matches!(
+                    session.status,
+                    AgentStatus::Completed { .. }
+                        | AgentStatus::Failed { .. }
+                        | AgentStatus::Interrupted
+                )
+                .then(|| {
+                    Some((
+                        session.descriptor.session_id.clone(),
+                        session.status.clone(),
+                        session.settled_revision?,
+                    ))
+                })
+                .flatten()
+            })
+            .await
+        else {
+            return;
+        };
+        if let Err(error) =
+            crate::facts::record_settled(&*host.logs, &session_id, revision, &status).await
+        {
+            nanocode_trace::warn!(%error, %root_session_id, "could not record a settled subagent's status");
+        }
+    }
+
+    /// Record that a remote child of a facts-only root took a turn or steer request, so a
+    /// rebuild does not redeliver the messages it carries.
+    pub async fn facts_remote_dispatched(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> std::io::Result<()> {
+        if crate::sim::mutated(crate::sim::Mutation::FactsDispatchUnlogged)
+            || crate::harness::delivers(request_id, session_id).is_empty()
+        {
+            return Ok(());
+        }
+        let root = self.root_of(session_id);
+        if !self.keeps_only_facts(&root) {
+            return Ok(());
+        }
+        let Some(host) = self.claims.read(|claims| claims.hosts.get(&root).cloned()) else {
+            return Ok(());
+        };
+        crate::facts::record_dispatched(&*host.logs, session_id, request_id)
+            .await
+            .map_err(std::io::Error::other)
     }
 
     pub(crate) fn facts_host(&self, session_id: &str) -> Option<Arc<crate::facts::Host>> {
@@ -3816,6 +3941,9 @@ impl Registry {
         root_session_id: &str,
         id: AgentId,
         output: serde_json::Value,
+        submitted: Option<u64>,
+        finished: u64,
+        recorded: Option<(u64, serde_json::Value)>,
     ) {
         let root = root_session_id.to_owned();
         self.state
@@ -3826,7 +3954,31 @@ impl Registry {
                     .and_then(|scope| scope.sessions.get_mut(&id))
                     .filter(|session| matches!(session.status, AgentStatus::Pending))
                 {
-                    session.status = AgentStatus::Completed { output };
+                    let recorded = recorded.and_then(|(revision, status)| {
+                        serde_json::from_value::<AgentStatus>(status)
+                            .ok()
+                            .map(|status| (revision, status))
+                    });
+                    let settled = match recorded {
+                        Some((revision, status)) => {
+                            if let AgentStatus::Completed { output } = &status {
+                                session.last_output = Some(output.clone());
+                            }
+                            session.status = status;
+                            revision
+                        }
+                        None => {
+                            // A child whose turns all finished without an accepted
+                            // submit_result failed, as it did before the restart.
+                            session.status = complete_session(session, submitted.map(|_| output));
+                            submitted.unwrap_or(finished)
+                        }
+                    };
+                    if settled > 0 {
+                        session.next_instruction_revision =
+                            session.next_instruction_revision.max(finished);
+                        session.settled_revision = Some(settled);
+                    }
                 }
             })
             .await;
@@ -3896,13 +4048,37 @@ impl Registry {
             return;
         };
         let root = handle.session_id().to_owned();
+        let host = Option::clone(&self.gate_facts.get())
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::FactsTreeUnreopened));
         if (journal.store().keeps_only_facts()
+            || host.is_some()
             || self.claims.read(|claims| claims.hosts.contains_key(&root)))
             && !crate::sim::mutated(crate::sim::Mutation::FactsJournaled)
         {
-            self.claims.update(|claims| {
+            let (ready, gate) = nanocode_sync::watch::channel(RestorationState::Loading);
+            let reopen = self.claims.update(|claims| {
                 claims.facts.insert(root.clone(), ());
+                let Some(host) = host
+                    .as_ref()
+                    .filter(|_| !claims.hosts.contains_key(&root))
+                    .filter(|_| !claims.restored.contains_key(&root))
+                else {
+                    return false;
+                };
+                claims.hosts.insert(root.clone(), Arc::clone(host));
+                claims.restored.insert(root.clone(), gate.clone());
+                true
             });
+            if reopen {
+                let ready = Arc::new(ready);
+                if self.deferred_restore.load(Ordering::SeqCst) {
+                    self.pending_facts.update(|pending| {
+                        pending.insert(root.clone(), (handle.clone(), Arc::clone(&ready)));
+                    });
+                } else {
+                    self.spawn_facts_reopen(handle.clone(), root, ready);
+                }
+            }
             return;
         }
         let (ready, gate) = nanocode_sync::watch::channel(RestorationState::Loading);
@@ -3937,6 +4113,22 @@ impl Registry {
 
     pub(crate) fn start_restore(&self, session_id: &str) {
         let root = self.root_of(session_id);
+        if self
+            .pending_facts
+            .read(|pending| pending.contains_key(&root))
+        {
+            let Some(registry) = self.shared() else {
+                return;
+            };
+            let mut taken = None;
+            self.pending_facts.update(|pending| {
+                taken = pending.remove(&root);
+            });
+            if let Some((parent, ready)) = taken {
+                registry.spawn_facts_reopen(parent, root, ready);
+            }
+            return;
+        }
         if !self
             .pending_restores
             .read(|pending| pending.contains_key(&root))
@@ -3953,6 +4145,52 @@ impl Registry {
         if let Some(ready) = ready {
             registry.spawn_restore(root, ready);
         }
+    }
+
+    /// The facts-only counterpart of spawn_restore: rebuild the root's task tree from its
+    /// gate log, resume the children whose turn was cut and redeliver unsent messages.
+    /// Readers of the tree wait until its children are back.
+    fn spawn_facts_reopen(
+        self: &Arc<Self>,
+        parent: AgentHandle,
+        root: String,
+        ready: Arc<watch::Sender<RestorationState>>,
+    ) {
+        ready.send_replace(RestorationState::Loading);
+        let registry = Arc::clone(self);
+        drop(platform::spawn(async move {
+            let listed = std::sync::atomic::AtomicBool::new(false);
+            let ready_once = || {
+                listed.store(true, Ordering::SeqCst);
+                let _ = ready.send(RestorationState::Ready);
+            };
+            match crate::tools::reopened_facts(&parent, &registry, &root, true, &ready_once).await
+            {
+                Ok(tree) if !tree.children.is_empty() => {
+                    nanocode_trace::info!(
+                        children = tree.children.len(),
+                        %root,
+                        "reopened facts-only subagent task tree from the gate log"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) if listed.load(Ordering::SeqCst) => {
+                    nanocode_trace::warn!(%error, %root, "a reopened facts-only task tree did not redeliver its messages");
+                }
+                Err(error) => {
+                    nanocode_trace::warn!(%error, %root, "could not reopen facts-only subagent task tree");
+                    registry.pending_facts.update(|pending| {
+                        pending.insert(root.clone(), (parent.clone(), Arc::clone(&ready)));
+                    });
+                    let _ = ready.send(RestorationState::Failed(format!(
+                        "could not reopen the subagent task tree of {root} from its gate log: {error}"
+                    )));
+                    return;
+                }
+            }
+            let _ = ready.send(RestorationState::Ready);
+            registry.restored_ready(&root).await;
+        }));
     }
 
     fn spawn_restore(self: &Arc<Self>, root: String, ready: Arc<watch::Sender<RestorationState>>) {
@@ -5815,6 +6053,7 @@ impl Registry {
                     self.finish_pending_checkpoint(root_session_id);
                 }
 
+                self.facts_record_settled(root_session_id, id).await;
                 match self.persist_durably(root_session_id).await {
                     Ok(()) => {}
                     Err(error) if is_fenced(&error) => nanocode_trace::debug!(
@@ -7895,7 +8134,8 @@ impl Registry {
         in_reply_to: Option<MessageId>,
         body: String,
     ) -> std::io::Result<MessageReceipt> {
-        self.await_restored(session_id).await?;
+        // A facts-only reopen redelivers while it holds the task tree's restoration, as a
+        // journal restore does, so this does not wait for it.
         delivery::deliver_message(
             self,
             session_id,
@@ -8167,8 +8407,24 @@ impl Registry {
         self.changed();
     }
 
-    pub(super) async fn message_rejected(&self, root_session_id: &str, id: MessageId) {
+    pub(super) async fn message_rejected(&self, root_session_id: &str, id: MessageId, to: &str) {
         self.rollback_message(root_session_id, id).await;
+        self.facts_dropped(root_session_id, id, to).await;
+    }
+
+    /// A facts-only root's log still holds a send whose delivery the runtime gave up (rejected
+    /// or failed): record that, so a rebuild does not deliver it after all.
+    pub(super) async fn facts_dropped(&self, root_session_id: &str, id: MessageId, to: &str) {
+        if self.keeps_only_facts(root_session_id)
+            && !crate::sim::mutated(crate::sim::Mutation::FactsDropUnlogged)
+            && let Some(host) = self
+                .claims
+                .read(|claims| claims.hosts.get(root_session_id).cloned())
+            && let Err(error) =
+                crate::facts::record_dropped(&*host.logs, to, id.value()).await
+        {
+            nanocode_trace::warn!(%error, root_session_id, %id, "could not record a dropped subagent message");
+        }
     }
 
     pub(super) async fn message_delivered(

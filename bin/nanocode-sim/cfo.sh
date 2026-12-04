@@ -201,6 +201,14 @@ default_table='
 1 runtime_kv_remote_cancel_unsent pass:16 --scenario runtime --store kv --children remote --child-cancel-unsent-once
 1 canary_child_cancel_unretried canary:16:16 --scenario runtime --store kv --children remote --child-cancel-unsent-once --mutation child-cancel-unretried
 4 runtime_log_remote pass --scenario runtime --store log --children remote
+1 canary_child_tree_unreopened canary:100 --scenario runtime --store log --children remote --mutation child-tree-unreopened
+1 canary_child_remote_calls_unlogged canary:100 --scenario runtime --store log --children remote --mutation child-remote-calls-unlogged
+1 canary_child_remote_calls_unread canary:100 --scenario runtime --store log --children remote --mutation child-remote-calls-unread
+1 canary_child_remote_sends_unlogged canary:200 --scenario runtime --store log --children remote --mutation child-remote-sends-unlogged
+1 canary_child_queued_spawn_unlogged canary:100 --scenario runtime --store log --children remote --mutation child-queued-spawn-unlogged
+1 canary_child_settle_unlogged canary:100 --scenario runtime --store log --children remote --mutation child-settle-unlogged
+1 canary_child_dispatch_unlogged canary:400 --scenario runtime --store log --children remote --mutation child-dispatch-unlogged
+1 canary_child_drop_unlogged canary:400 --scenario runtime --store log --children remote --mutation child-drop-unlogged
 1 canary_child_settles_lazily canary:100 --scenario runtime --children remote --mutation child-settles-lazily
 1 canary_hands_ack_before_store canary:100 --scenario hands --mutation ack_before_store
 1 canary_hands_skip_record canary:200 --scenario hands --mutation skip_record
