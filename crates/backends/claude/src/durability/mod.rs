@@ -343,9 +343,7 @@ impl ClaudeBuilder {
         let facts = ClaudeFacts::opened(log, true)?;
         let restored = facts.read(ClaudeFold::restored).await?;
         let standing = facts.read(ClaudeFold::standing).await?;
-        if bounded {
-            facts.index_live(bounded).await?;
-        }
+        facts.index_live(bounded).await?;
         let journal = nanocode_agent_core::backend::ChildJournal::new(Arc::new(ScratchJournal(
             Arc::clone(&scratch),
         )));
