@@ -965,6 +965,14 @@ impl<'de> Deserialize<'de> for Kept {
 }
 
 impl Kept {
+    fn own_index(&self) -> Option<&[u8]> {
+        match self {
+            Self::Raw(raw) => raw.index.as_deref(),
+            Self::Cold(cold) => cold.block.known_index(cold.slot),
+            Self::Message(_) | Self::Indexed(_) => None,
+        }
+    }
+
     fn of(message: Message) -> Self {
         Self::Raw(Box::new(Raw::of(&message)))
     }
@@ -1179,6 +1187,7 @@ pub(crate) struct Packing {
     skeleton: String,
     indexes: Vec<u8>,
     ends: Vec<usize>,
+    borrowed: Vec<bool>,
     cold: bool,
     pub(crate) len: u64,
 }
@@ -1946,16 +1955,17 @@ impl ClaudeFold {
             .map_err(|error| FoldError::Encode(error.to_string()))?;
         let mut indexes = Vec::new();
         let mut ends = Vec::with_capacity(self.messages.len());
+        let mut borrowed = Vec::with_capacity(self.messages.len());
         let mut len = (8 + skeleton.len() + 8) as u64;
         let mut cache = None;
         let cold = nanocode_gatelog::formats::snapshot_writable() >= COLD_SNAPSHOT;
         let mut blocks = HashMap::new();
         for kept in &self.messages {
+            let before = indexes.len();
             len += match (cold, kept) {
                 (true, Kept::Cold(slot)) => {
                     let fresh = blocks.len();
                     let ordinal = *blocks.entry(Arc::as_ptr(&slot.block)).or_insert(fresh);
-                    let before = indexes.len();
                     slot.index_into(&mut cache, &mut indexes);
                     let head = match ordinal == fresh {
                         true => 1 + slot.block.body_len(),
@@ -1965,6 +1975,11 @@ impl ClaudeFold {
                 }
                 _ => kept.measure(&mut cache, &mut indexes)?,
             };
+            let own = kept.own_index().is_some();
+            if own {
+                indexes.truncate(before);
+            }
+            borrowed.push(own);
             ends.push(indexes.len());
         }
         if let Some(seed) = &self.wire_seed {
@@ -1979,6 +1994,7 @@ impl ClaudeFold {
             skeleton,
             indexes,
             ends,
+            borrowed,
             cold,
             len,
         })
@@ -2000,8 +2016,18 @@ impl ClaudeFold {
         let mut cache = None;
         let mut start = 0;
         let mut blocks = HashMap::new();
-        for (kept, &end) in self.messages.iter().zip(&packing.ends) {
-            let index = &packing.indexes[start..end];
+        for ((kept, &end), &borrowed) in self
+            .messages
+            .iter()
+            .zip(&packing.ends)
+            .zip(&packing.borrowed)
+        {
+            let index = match borrowed {
+                true => kept
+                    .own_index()
+                    .expect("a borrowed index stays on its message"),
+                false => &packing.indexes[start..end],
+            };
             match (packing.cold, kept) {
                 (true, Kept::Cold(slot)) => {
                     let fresh = blocks.len();

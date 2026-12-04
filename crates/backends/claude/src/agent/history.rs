@@ -555,13 +555,13 @@ fn words(json: &str) -> u16 {
 struct Stored {
     key: OnceLock<Arc<str>>,
     length: u32,
-    digests: OnceLock<MessageDigests>,
+    digests: OnceLock<Box<MessageDigests>>,
     layout: MessageLayout,
     words: u16,
     turn_start: bool,
     compacted: bool,
     splices: Arc<[Splice]>,
-    cleared: OnceLock<Option<MessageDigests>>,
+    cleared: OnceLock<Option<Box<MessageDigests>>>,
     paged: Option<Arc<str>>,
     tool_uses: Arc<[String]>,
     loaded: Option<Arc<str>>,
@@ -618,17 +618,22 @@ static UNLOADED: LazyLock<Weak<str>> = LazyLock::new(|| Arc::downgrade(&Arc::fro
 
 impl Stored {
     fn digests(&self) -> MessageDigests {
-        *self
+        **self
             .digests
-            .get_or_init(|| self.with_owner(MessageDigests::of))
+            .get_or_init(|| Box::new(self.with_owner(MessageDigests::of)))
     }
 
     fn cleared(&self) -> Option<MessageDigests> {
-        *self.cleared.get_or_init(|| {
-            (!self.splices.is_empty()).then(|| {
-                self.with_owner(|owner| MessageDigests::of(&crate::spliced(owner, &self.splices)))
+        self.cleared
+            .get_or_init(|| {
+                (!self.splices.is_empty()).then(|| {
+                    Box::new(self.with_owner(|owner| {
+                        MessageDigests::of(&crate::spliced(owner, &self.splices))
+                    }))
+                })
             })
-        })
+            .as_deref()
+            .copied()
     }
 
     fn key(&self) -> Arc<str> {
@@ -922,13 +927,13 @@ impl Entry {
         Some(Stored {
             key: OnceLock::from(Arc::from(record.key())),
             length,
-            digests: OnceLock::from(MessageDigests::of(&owner)),
+            digests: OnceLock::from(Box::new(MessageDigests::of(&owner))),
             layout: <Message as WireMessage>::layout(typed),
             words: words(&owner),
             turn_start: crate::is_user_turn_start(typed),
             compacted: <Message as WireMessage>::compacted(typed),
             splices,
-            cleared: OnceLock::from(cleared),
+            cleared: OnceLock::from(cleared.map(Box::new)),
             paged,
             tool_uses: typed
                 .content
