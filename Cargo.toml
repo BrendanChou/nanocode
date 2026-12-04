@@ -104,7 +104,6 @@ members = [
     "crates/integrations/store-sql",
     "crates/integrations/store-jsonl",
     "crates/integrations/store-sqlite",
-    "crates/integrations/store-block",
     "crates/integrations/mpp",
     "crates/integrations/s3",
     "crates/integrations/kube",
@@ -165,7 +164,6 @@ nanocode-tools = { version = "0.7.0", path = "crates/core/tools" }
 nanocode-tool-contracts = { version = "0.7.0", path = "crates/core/tool-contracts" }
 nanocode-store-jsonl = { version = "0.7.0", path = "crates/integrations/store-jsonl" }
 nanocode-store-sqlite = { version = "0.7.0", path = "crates/integrations/store-sqlite" }
-nanocode-store-block = { version = "0.7.0", path = "crates/integrations/store-block" }
 memchr = "2.8.3"
 nanocode-backend-claude = { version = "0.7.0", path = "crates/backends/claude" }
 nanocode-backend-antigravity = { version = "0.7.0", path = "crates/backends/antigravity" }

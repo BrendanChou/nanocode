@@ -236,13 +236,6 @@ fn readers(root: &Path, text: &mut String) -> std::io::Result<()> {
             state(release)
         ));
     }
-    for (format, release) in nanocode_store_block::releases() {
-        text.push_str(&format!(
-            "{} {format} {}\n",
-            nanocode_store_block::FAMILY,
-            state(release)
-        ));
-    }
     for marker in &MARKER_FORMATS {
         text.push_str(&format!(
             "{} {} {}\n",

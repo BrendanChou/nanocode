@@ -1377,7 +1377,6 @@ dependencies = [
  "nanocode-sandbox",
  "nanocode-scope",
  "nanocode-shell",
- "nanocode-store-block",
  "nanocode-store-jsonl",
  "nanocode-store-sql",
  "nanocode-store-sqlite",
@@ -1397,16 +1396,6 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "nanocode-store-block"
-version = "0.7.0"
-dependencies = [
- "nanocode-digest",
- "nanocode-durability-core",
- "nanocode-gatelog",
- "nanocode-sync",
 ]
 
 [[package]]

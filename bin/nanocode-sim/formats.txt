@@ -40,7 +40,6 @@ gatelog_snapshot 4 read build-6207f41
 gatelog_snapshot 5 read build-5716e5d
 gatelog_template 1 unreleased
 gatelog_cells 1 unreleased
-gatelog_block 1 unreleased
 context_notice 1 unreleased
 run_config 1 unreleased
 session_checkpoint nanocode-session-checkpoint/1 read build-de300ce deployed 2026-11-28
