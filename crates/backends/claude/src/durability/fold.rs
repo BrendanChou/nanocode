@@ -1320,6 +1320,24 @@ impl ClaudeFold {
     }
 
     pub(crate) fn index(&mut self) {
+        if self.settled.is_empty()
+            && let Some(results) = self
+                .messages
+                .iter()
+                .rev()
+                .filter_map(Kept::message)
+                .find_map(|message| {
+                    (message.role == Role::User
+                        && !message.content.is_empty()
+                        && message
+                            .content
+                            .iter()
+                            .all(|block| matches!(block, ContentBlock::ToolResult { .. })))
+                    .then(|| message.content.clone())
+                })
+        {
+            self.settled = results;
+        }
         self.indexed = true;
         for kept in &mut self.messages {
             *kept = Kept::Indexed(None);
