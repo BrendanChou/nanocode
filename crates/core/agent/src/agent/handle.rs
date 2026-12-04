@@ -223,12 +223,9 @@ impl Drop for SeedClaim {
     }
 }
 
-/// Whether the durable turn should run or was already finished.
 pub(super) enum Begun {
-    /// The turn should proceed: the durable layer accepted it.
     Run(Arc<dyn super::backend::DurableTurns>, String),
-    /// The request ID already finished. Contains the stored report.
-    AlreadyFinished(TurnResult),
+    AlreadyFinished(Option<TurnResult>),
 }
 
 pub(super) async fn begun(
@@ -242,27 +239,44 @@ pub(super) async fn begun(
         false => turns.begin(id.to_owned(), prompt.clone()).await?,
     };
     Ok(match admission {
-        super::backend::TurnAdmission::Run => {
-            Begun::Run(Arc::clone(turns), id.to_owned())
-        }
+        super::backend::TurnAdmission::Run => Begun::Run(Arc::clone(turns), id.to_owned()),
         super::backend::TurnAdmission::Finished { report } => {
-            let final_message = report
-                .get("final_message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_owned();
-            let usage = report
-                .get("usage")
-                .and_then(|v| serde_json::from_value(v.clone()).ok());
-            Begun::AlreadyFinished(TurnResult {
-                request_id: Some(id.to_owned()),
-                turn_id: None,
-                final_message,
-                usage,
-                boundary: None,
-            })
+            Begun::AlreadyFinished(stored_result(id, &report)?)
         }
     })
+}
+
+fn stored_result(
+    id: &str,
+    report: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<TurnResult>> {
+    if report.get("status").and_then(serde_json::Value::as_str) != Some("completed") {
+        return Ok(None);
+    }
+    let Some(final_message) = report.get("final_message") else {
+        return Ok(None);
+    };
+    let final_message = final_message.as_str().ok_or_else(|| {
+        NanocodeError::InvalidCheckpoint(format!(
+            "request ID `{id}` stored a final message that is not text"
+        ))
+    })?;
+    let usage = report
+        .get("usage")
+        .map(|usage| serde_json::from_value(usage.clone()))
+        .transpose()
+        .map_err(|error| {
+            NanocodeError::InvalidCheckpoint(format!(
+                "request ID `{id}` stored usage that does not decode: {error}"
+            ))
+        })?;
+    Ok(Some(TurnResult {
+        request_id: Some(id.to_owned()),
+        turn_id: None,
+        final_message: final_message.to_owned(),
+        usage,
+        boundary: None,
+    }))
 }
 
 async fn running(
@@ -982,30 +996,30 @@ impl Agent {
             (Some(turns), Some(id)) => match begun(turns, id, &prompt, false).await? {
                 Begun::Run(turns, id) => Some((turns, id)),
                 Begun::AlreadyFinished(stored) => {
-                    // If the request ID already finished, return its stored
-                    // result without submitting to the backend or calling
-                    // the model.
-                    if !super::backend::sim::mutated(
-                        super::backend::sim::Mutation::FinishedRerun,
-                    ) {
-                        let turn_id = nanocode_platform::uuid_v7().to_string();
-                        let (events, event_stream) = self.events.mirrored_channel();
-                        drop(events);
-                        return Ok(Turn {
-                            result: Self::turn_result(
-                                &turn_id,
-                                Box::pin(async move { Ok(stored) }),
-                            ),
-                            turn_id,
-                            control: TurnControl {
-                                key,
-                                backend: Arc::clone(&self.backend),
-                            },
-                            request_id,
-                            events: event_stream,
-                        });
+                    let rerun =
+                        super::backend::sim::mutated(super::backend::sim::Mutation::FinishedRerun);
+                    match stored {
+                        Some(stored) if !rerun => {
+                            let turn_id = nanocode_platform::uuid_v7().to_string();
+                            let (events, event_stream) = self.events.mirrored_channel();
+                            drop(events);
+                            return Ok(Turn {
+                                result: Self::turn_result(
+                                    &turn_id,
+                                    Box::pin(async move { Ok(stored) }),
+                                ),
+                                turn_id,
+                                control: TurnControl {
+                                    key,
+                                    backend: Arc::clone(&self.backend),
+                                },
+                                request_id,
+                                events: event_stream,
+                            });
+                        }
+                        _ if rerun || self.backend.finished_request(id.clone()).await? => None,
+                        _ => return Err(finished(id)),
                     }
-                    None
                 }
             },
             _ => None,

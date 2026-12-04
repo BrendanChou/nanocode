@@ -1431,7 +1431,7 @@ async fn admitted(
         Submitted::Accepted { .. } => {}
         Submitted::Existing(record) if record.state.is_terminal() => {
             return Ok(TurnAdmission::Finished {
-                report: record.report().unwrap_or_default(),
+                report: record.report().map_err(turn_error)?,
             });
         }
         Submitted::Existing(_) => {}
