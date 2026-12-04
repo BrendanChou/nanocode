@@ -125,9 +125,10 @@ pub mod sim {
         MUTATION.load(Ordering::Relaxed) == mutation as u8
     }
 
-    /// Milliseconds to sleep after start() returns Started, creating a
-    /// window where the sim's time-based crash can land between the
-    /// prompt ack and the first gate.  Zero (the default) disables it.
+    /// Milliseconds an acknowledging `GateLog` sleeps after start() writes
+    /// a started turn's prompt, creating a window where the sim's time-based
+    /// crash can land between that write and the turn's first gate. Zero
+    /// (the default) disables it.
     static CRASH_WINDOW_MS: AtomicU64 = AtomicU64::new(0);
 
     pub fn set_crash_window(ms: u64) {
@@ -172,8 +173,9 @@ struct State {
 /// turn's end), so the prompt costs no write of its own. Until then a crash
 /// loses the turn. A host that tells a caller the turn was accepted or
 /// started before it ends, and keeps no durable copy of the prompt itself,
-/// calls [`GateFactLog::ack`] (or `Agent::acknowledge`) after starting it
-/// and before it replies, which writes the prompt as one gate.
+/// opens the log with [`GateLog::acknowledging`], or calls
+/// [`GateFactLog::ack`] (or `Agent::acknowledge`) after starting the turn
+/// and before it replies; either writes the prompt as one gate.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LogMode {
     Async,
@@ -187,6 +189,7 @@ pub struct GateLog {
     facts: Arc<GateFactLog>,
     session_id: Arc<str>,
     resumed: bool,
+    acknowledges: bool,
     #[cfg(not(nanocode_gates_only))]
     cells: Option<Arc<GateCells>>,
 }
@@ -534,6 +537,7 @@ impl GateLog {
             facts,
             session_id: Arc::from(session_id),
             resumed: false,
+            acknowledges: false,
             #[cfg(not(nanocode_gates_only))]
             cells: None,
         })
@@ -562,6 +566,7 @@ impl GateLog {
             facts,
             session_id: Arc::from(session_id),
             resumed: true,
+            acknowledges: false,
             #[cfg(not(nanocode_gates_only))]
             cells: None,
         })
@@ -580,6 +585,7 @@ impl GateLog {
             facts,
             session_id: Arc::from("sync"),
             resumed: false,
+            acknowledges: false,
             #[cfg(not(nanocode_gates_only))]
             cells: None,
         }
@@ -600,6 +606,7 @@ impl GateLog {
             facts,
             session_id: Arc::from(session_id),
             resumed: false,
+            acknowledges: false,
             #[cfg(not(nanocode_gates_only))]
             cells: None,
         })
@@ -632,6 +639,37 @@ impl GateLog {
     #[must_use]
     pub const fn facts(&self) -> &Arc<GateFactLog> {
         &self.facts
+    }
+
+    /// Has [`TurnLog::start`] write each started turn's prompt as a gate
+    /// before it returns, for a host that reports a turn accepted or running
+    /// before the turn ends and keeps no durable copy of the prompt itself.
+    ///
+    /// Off by default: a started turn's prompt then reaches storage with the
+    /// turn's first gate, so a host with a durable queue of the turns it
+    /// accepted pays no write per turn. A host can instead write the prompts
+    /// itself with [`GateFactLog::ack`] (or `Agent::acknowledge`).
+    #[must_use]
+    pub const fn acknowledging(mut self, acknowledges: bool) -> Self {
+        self.acknowledges = acknowledges;
+        self
+    }
+
+    async fn acknowledge_started(
+        &self,
+        started: &Result<Option<Started>, StoreError>,
+    ) -> Result<(), StoreError> {
+        if !self.acknowledges || !started.as_ref().is_ok_and(Option::is_some) {
+            return Ok(());
+        }
+        if !sim::mutated(sim::Mutation::PromptUnacked) {
+            self.facts.ack().await.map_err(refused)?;
+        }
+        let window = sim::crash_window_ms();
+        if window > 0 {
+            nanocode_platform::sleep(std::time::Duration::from_millis(window)).await;
+        }
+        Ok(())
     }
 
     /// Attach cell journal support backed by the gate store.
@@ -1726,29 +1764,17 @@ impl TurnLog for GateLog {
                 let mut sh = slot.take().expect("the sync state is available");
                 let result = sh.started(&id).await;
                 slot.put(sh);
-                if result.as_ref().is_ok_and(|r| r.is_some()) && !sim::mutated(sim::Mutation::PromptUnacked) {
-                    self.facts.ack().await.map_err(refused)?;
-                }
-                let window = sim::crash_window_ms();
-                if window > 0 && result.as_ref().is_ok_and(|r| r.is_some()) {
-                    nanocode_platform::sleep(std::time::Duration::from_millis(window)).await;
-                }
+                self.acknowledge_started(&result).await?;
                 return result;
             }
-            {
-                let result = self.state().await?
+            let result = self
+                .state()
+                .await?
                 .run(move |state| Box::pin(async move { state.started(&id).await }))
                 .await
-                    .map_err(stopped)?;
-                if result.as_ref().is_ok_and(|r| r.is_some()) && !sim::mutated(sim::Mutation::PromptUnacked) {
-                    self.facts.ack().await.map_err(refused)?;
-                }
-                let window = sim::crash_window_ms();
-                if window > 0 && result.as_ref().is_ok_and(|r| r.is_some()) {
-                    nanocode_platform::sleep(std::time::Duration::from_millis(window)).await;
-                }
-                result
-            }
+                .map_err(stopped)?;
+            self.acknowledge_started(&result).await?;
+            result
         })
     }
 
@@ -1842,6 +1868,16 @@ impl GateTurns {
     #[must_use]
     pub fn log(&self) -> &GateLog {
         &self.log
+    }
+
+    /// Has starting a turn write its prompt as a gate before it returns:
+    /// see [`GateLog::acknowledging`].
+    #[must_use]
+    pub fn acknowledging(self, acknowledges: bool) -> Self {
+        let log = Arc::try_unwrap(self.log)
+            .unwrap_or_else(|_arc| panic!("acknowledging called after the GateLog was shared"))
+            .acknowledging(acknowledges);
+        Self { log: Arc::new(log) }
     }
 
     pub async fn interrupted(&self) -> Result<Vec<(String, Prompt)>, StoreError> {

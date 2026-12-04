@@ -672,9 +672,13 @@ fn runtime(
         // The runtime has to own the very store the sim opens and reads sessions with:
         // gates() would build a second store over the same facts, and every
         // open_loaded_owned after a restart would be refused as a different store.
+        // The sim reports a turn running once prompt() returns and keeps no
+        // durable copy of its prompt, so it has each started turn's prompt
+        // written before prompt() returns.
         Some(parts) => builder
             .durability(store)
-            .gate_turns(Arc::clone(&parts.facts)),
+            .gate_turns(Arc::clone(&parts.facts))
+            .acknowledge_started_turns(),
         None => builder.durability(store),
     };
     let builder = match crate::boardagents::plane() {
