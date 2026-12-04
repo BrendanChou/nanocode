@@ -9,9 +9,11 @@ use nanocode_durability::facts::{
     IntentTarget, Marker, ModelOut, Outcome as FactOutcome, StoredFact, TurnStatus, Value,
 };
 use nanocode_gatelog::Block;
+#[cfg(not(nanocode_gates_only))]
 use nanocode_gates::cells::GateCells;
 use nanocode_gates::{Extract, GateFactLog, GatesError, prompt_id};
 use nanocode_sync::{Actor, OnceCell, Stopped};
+#[cfg(not(nanocode_gates_only))]
 use nanocode_tool_host::code_mode::{CellJournalSink, CellJournals};
 use nanocode_tool_host::embedded::HostFuture;
 use serde::{Deserialize, Serialize};
@@ -96,6 +98,7 @@ pub struct GateLog {
     facts: Arc<GateFactLog>,
     session_id: Arc<str>,
     resumed: bool,
+    #[cfg(not(nanocode_gates_only))]
     cells: Option<Arc<GateCells>>,
 }
 
@@ -517,6 +520,7 @@ impl GateLog {
             facts,
             session_id: Arc::from(session_id),
             resumed: false,
+            #[cfg(not(nanocode_gates_only))]
             cells: None,
         })
     }
@@ -542,6 +546,7 @@ impl GateLog {
             facts,
             session_id: Arc::from(session_id),
             resumed: true,
+            #[cfg(not(nanocode_gates_only))]
             cells: None,
         })
     }
@@ -579,6 +584,7 @@ impl GateLog {
     }
 
     /// Attach cell journal support backed by the gate store.
+    #[cfg(not(nanocode_gates_only))]
     #[must_use]
     pub fn with_cells(mut self, cells: Arc<GateCells>) -> Self {
         self.cells = Some(cells);
@@ -586,12 +592,14 @@ impl GateLog {
     }
 
     /// A CellJournalSink backed by the gate store, when the session keeps cells.
+    #[cfg(not(nanocode_gates_only))]
     #[must_use]
     pub fn sink(&self) -> Option<Arc<dyn CellJournalSink>> {
         self.cells.as_ref().map(|cells| Arc::clone(cells) as Arc<dyn CellJournalSink>)
     }
 
     /// CellJournals backed by the gate store, when the session keeps cells.
+    #[cfg(not(nanocode_gates_only))]
     #[must_use]
     pub fn journals(&self) -> Option<CellJournals> {
         self.sink().map(CellJournals::with_sink)
@@ -1600,6 +1608,7 @@ impl GateTurns {
     }
 
     /// Attach cell journal support to the underlying gate log.
+    #[cfg(not(nanocode_gates_only))]
     #[must_use]
     pub fn with_cells(mut self, cells: Arc<GateCells>) -> Self {
         let log = Arc::try_unwrap(self.log)
@@ -1613,6 +1622,7 @@ impl GateTurns {
     }
 
     /// A CellJournalSink backed by the gate store.
+    #[cfg(not(nanocode_gates_only))]
     #[must_use]
     pub fn sink(&self) -> Option<Arc<dyn CellJournalSink>> {
         self.log.sink()
