@@ -1683,6 +1683,11 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
         .into_iter()
         .find(|mutation| run.is(super::WriteSetMutation::Subagents(*mutation)));
     nanocode_subagents::sim::mutate(mutation.map_or(Crate::None, Mutation::crate_mutation));
+    nanocode_gates::sim::mutate(if mutation == Some(Mutation::ProbeSkipped) {
+        nanocode_gates::sim::Mutation::ReplayedUntipped
+    } else {
+        nanocode_gates::sim::Mutation::None
+    });
     nanocode_agent::gate_log_sim::mutate(
         mutation.map_or(nanocode_agent::gate_log_sim::Mutation::None, Mutation::gates),
     );
@@ -1700,6 +1705,7 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
         run.fail(Invariant::D1, format!("subagents: {error}"));
     }
     nanocode_subagents::sim::mutate(Crate::None);
+    nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
     nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
     nanocode_backend_codex::sim::mutate(nanocode_backend_codex::sim::Mutation::None);
     nanocode_backend_antigravity::sim::mutate(nanocode_backend_antigravity::sim::Mutation::None);

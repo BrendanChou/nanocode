@@ -58,10 +58,11 @@ pub enum Mutation {
     TurnIndexStale,
     SnapshotHeadMisread,
     StaleClaimed,
+    ReplayedUntipped,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 51] = [
+    pub const ALL: [Self; 52] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -113,6 +114,7 @@ impl Mutation {
         Self::TurnIndexStale,
         Self::SnapshotHeadMisread,
         Self::StaleClaimed,
+        Self::ReplayedUntipped,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -168,6 +170,7 @@ impl Mutation {
             Self::TurnIndexStale => "gates_turn_index_stale",
             Self::SnapshotHeadMisread => "gates_snapshot_head_misread",
             Self::StaleClaimed => "gates_stale_claimed",
+            Self::ReplayedUntipped => "gates_replayed_untipped",
         }
     }
 }

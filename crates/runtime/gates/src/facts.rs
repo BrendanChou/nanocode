@@ -1881,6 +1881,7 @@ impl GateFactLog {
         wanted: Option<(&str, u32)>,
     ) -> Result<(Replay, u64), StoreError> {
         if self.task.get().is_none()
+            && !crate::sim::mutated(crate::sim::Mutation::ReplayedUntipped)
             && self.config.store.tip(&self.session).await?.is_none()
             && self.task.get().is_none()
         {
