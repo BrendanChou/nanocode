@@ -752,9 +752,14 @@ pub struct WireBodySection {
 impl WireBodySection {
     #[must_use]
     pub fn regions(&self) -> Vec<(u64, Option<u64>)> {
-        let start = (self.head.len() + self.table.len() + self.ends.len() + self.seed.len()) as u64;
+        let table_at = self.head.len() as u64;
+        let start = table_at + (self.table.len() + self.ends.len() + self.seed.len()) as u64;
+        let held = match self.tail_len {
+            0 => self.table.len(),
+            _ => self.table.len().saturating_sub(WIRE_BODY_CHUNK),
+        };
         let cut = (self.tail_len > 0).then(|| start + self.frames_len - self.tail_len);
-        vec![(start, cut)]
+        vec![(table_at, Some(table_at + held as u64)), (start, cut)]
     }
 
     #[must_use]
