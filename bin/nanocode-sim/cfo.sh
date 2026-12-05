@@ -201,7 +201,7 @@ default_table='
 1 canary_board_failures_unread canary:100 --scenario agents --subagents-board --mutation board_failures_unread
 1 canary_fleet_swallow_unsent canary:250 --scenario hands --fleet 4 --mutation fleet_swallow_unsent
 1 canary_child_forgets_notice canary:100 --scenario runtime --children remote --mutation child-forgets-notice
-1 canary_child_conversation_claimed canary:300 --scenario runtime --children remote --mutation child-conversation-claimed
+1 canary_child_conversation_claimed canary:300 --scenario runtime --store kv --children remote --mutation child-conversation-claimed
 1 canary_child_respawns_fresh canary:400 --scenario runtime --children remote --mutation child-respawns-fresh
 1 canary_child_resume_messaged canary:16 --scenario runtime --store kv --children remote --mutation child-resume-messaged
 1 canary_child_delivery_fresh canary:1000 --scenario runtime --children remote --mutation child-delivery-fresh
