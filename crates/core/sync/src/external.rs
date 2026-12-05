@@ -6,6 +6,16 @@ pub trait ExternalStore: Send + Sync {
 
     fn get(&self, id: u64) -> Option<Vec<u8>>;
 
+    fn read_at(&self, id: u64, at: usize, out: &mut [u8]) -> bool {
+        self.get(id)
+            .and_then(|bytes| {
+                let end = at.checked_add(out.len())?;
+                out.copy_from_slice(bytes.get(at..end)?);
+                Some(())
+            })
+            .is_some()
+    }
+
     fn drop_blob(&self, id: u64);
 }
 
@@ -46,6 +56,12 @@ impl ExternalBlob {
     #[must_use]
     pub fn read(&self) -> Option<Vec<u8>> {
         self.store.get(self.id)
+    }
+
+    #[must_use]
+    pub fn read_at(&self, at: usize, out: &mut [u8]) -> bool {
+        at.checked_add(out.len()).is_some_and(|end| end <= self.len)
+            && self.store.read_at(self.id, at, out)
     }
 }
 
@@ -163,22 +179,29 @@ impl Pages {
         if range.start > range.end || range.end > self.len {
             return None;
         }
-        let mut out = Vec::with_capacity(range.len());
+        let mut out = vec![0; range.len()];
         let first = self
             .parts
             .partition_point(|(at, len, _)| at + len <= range.start);
+        let mut filled = 0;
         for (at, len, part) in &self.parts[first..] {
             if *at >= range.end {
                 break;
             }
             let from = range.start.max(*at) - at;
             let to = range.end.min(at + len) - at;
+            let into = out.get_mut(filled..filled + (to - from))?;
             match part {
-                Part::Held(bytes) => out.extend_from_slice(bytes.get(from..to)?),
-                Part::External(blob) => out.extend_from_slice(blob.read()?.get(from..to)?),
+                Part::Held(bytes) => into.copy_from_slice(bytes.get(from..to)?),
+                Part::External(blob) => {
+                    if !blob.read_at(from, into) {
+                        return None;
+                    }
+                }
             }
+            filled += to - from;
         }
-        (out.len() == range.len()).then_some(out)
+        (filled == range.len()).then_some(out)
     }
 }
 
