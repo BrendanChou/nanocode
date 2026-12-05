@@ -8209,7 +8209,7 @@ impl State {
         let unverified = crate::sim::mutated(crate::sim::Mutation::WireSeedUnverified);
         if let Some(facts) = self.facts()
             && crate::durability::v7::writes_sections()
-            && !self.wire_lineage.get().floor_edited
+            && !crate::sim::mutated(crate::sim::Mutation::WireBodyUnkept)
             && let Some(section) = self.wire_cache.harvest_wire_body(unverified)
         {
             facts.keep_wire_body(section);

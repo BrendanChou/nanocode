@@ -96,6 +96,7 @@ pub enum Mutation {
     ClearingCacheFloorsDisabled,
     FloorEditRebuildsWire,
     FloorLoadScansHistory,
+    WireBodyUnkept,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -315,7 +316,8 @@ pub fn release_sections(released: bool) {
     SECTIONS_RELEASED.store(released, Ordering::Release);
 }
 
-pub(crate) fn sections_released() -> bool {
+#[must_use]
+pub fn sections_released() -> bool {
     SECTIONS_RELEASED.load(Ordering::Acquire)
 }
 
@@ -330,6 +332,19 @@ pub(crate) fn record_sections(parts: [u64; 8]) {
 #[must_use]
 pub fn sections_written() -> [u64; 8] {
     SECTIONS.each_ref().map(|held| held.load(Ordering::Relaxed))
+}
+
+static RESTORED_WITHOUT_WIRE: AtomicU64 = AtomicU64::new(0);
+
+#[must_use]
+pub fn restored_without_wire_body() -> u64 {
+    RESTORED_WITHOUT_WIRE.load(Ordering::Acquire)
+}
+
+pub(crate) fn restored_wire_body(present: bool) {
+    if !present {
+        RESTORED_WITHOUT_WIRE.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 static WIRE_REBUILDS: AtomicU64 = AtomicU64::new(0);

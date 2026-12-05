@@ -2267,6 +2267,7 @@ impl DurableFold for ClaudeFold {
             return Err(reader.malformed("skeleton without messages"));
         }
         fold.wire_body = reader.reader.section(crate::durability::v7::WIRE_BODY_KIND);
+        crate::sim::restored_wire_body(fold.wire_body.is_some());
         let count = reader.length("message count")?;
         if count > 0
             && reader.buffered(1, "message tag")?

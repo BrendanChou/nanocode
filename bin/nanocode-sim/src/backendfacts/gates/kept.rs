@@ -358,6 +358,33 @@ impl Drop for Forced {
     }
 }
 
+fn resumed_reuses_wire(
+    seed: u64,
+    clock: &Arc<Clock>,
+    (gates, draws): (&MemoryGates, Draws),
+    shape: &str,
+) -> Result<(), String> {
+    if !nanocode::claude::sim::sections_released() {
+        return Ok(());
+    }
+    let copy = Arc::new(gates.copied());
+    let before = nanocode::claude::sim::restored_without_wire_body();
+    finished(
+        seed,
+        clock,
+        &copy,
+        &closed(draws, 1),
+        "the turn after a resume",
+    )?;
+    let missing = nanocode::claude::sim::restored_without_wire_body() - before;
+    if missing > 0 {
+        return Err(format!(
+            "claude_gates_resume_rerenders: a session resumed from its fold snapshot ({shape}) found no retained request body, so its first request renders the cold history again"
+        ));
+    }
+    Ok(())
+}
+
 fn paid(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
     nanocode::claude::sim::force_cold_section(seed % 2 == 1);
     let _forced = Forced;
@@ -391,6 +418,7 @@ fn paid(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
         (&gates, &plain),
         &format!("{shape}, closed"),
     )?;
+    resumed_reuses_wire(seed, clock, (&gates, draws), &shape)?;
     let _lenient = Lenient::new();
     for (what, damaged) in sectioned::damaged(&body, Session::new(SESSION).key(), codec(draws.bulk))
     {
