@@ -1,7 +1,7 @@
-use std::collections::BTreeSet;
 use nanocode_durability_core::{StoreError, StoreFuture};
 use nanocode_platform::{MaybeSend, MaybeSync};
 use nanocode_sync::Atom;
+use std::collections::BTreeSet;
 
 pub use crate::delta::PlainGate;
 use crate::wire::{CHECK_BYTES, Encoded, Hash, Kind, session_key};
@@ -342,6 +342,17 @@ pub trait GateStore: MaybeSend + MaybeSync {
         })
     }
 
+    fn snapshot_rows_and_tip<'a>(
+        &'a self,
+        session: &'a Session,
+        sink: &'a mut dyn SnapshotSink,
+    ) -> StoreFuture<'a, Result<Option<Tip>, StoreError>> {
+        Box::pin(async move {
+            self.snapshot_rows(session, sink).await?;
+            self.tip(session).await
+        })
+    }
+
     fn keeps_cells(&self) -> bool {
         false
     }
@@ -672,6 +683,14 @@ impl<S: GateStore> GateStore for NotifyingGates<S> {
         sink: &'a mut dyn SnapshotSink,
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         self.inner.snapshot_rows(session, sink)
+    }
+
+    fn snapshot_rows_and_tip<'a>(
+        &'a self,
+        session: &'a Session,
+        sink: &'a mut dyn SnapshotSink,
+    ) -> StoreFuture<'a, Result<Option<Tip>, StoreError>> {
+        self.inner.snapshot_rows_and_tip(session, sink)
     }
 
     fn keeps_cells(&self) -> bool {

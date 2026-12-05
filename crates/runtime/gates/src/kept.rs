@@ -58,6 +58,30 @@ pub(crate) async fn read_snapshot(
     Ok(assembled)
 }
 
+pub(crate) async fn read_snapshot_and_tip(
+    store: &dyn GateStore,
+    session: &Session,
+) -> Result<Option<(Assembled, Tip)>, StoreError> {
+    let mut assembler = Assembler::new(session.key());
+    let tip = if crate::sim::mutated(crate::sim::Mutation::SnapshotHeadMisread) {
+        let mut misread = Misread(&mut assembler);
+        store.snapshot_rows_and_tip(session, &mut misread).await?
+    } else {
+        store.snapshot_rows_and_tip(session, &mut assembler).await?
+    };
+    let opened = assembler.opened();
+    let refusal = if assembler.unread() {
+        Refusal::Version
+    } else {
+        Refusal::Broken
+    };
+    let assembled = assembler.finish();
+    if opened && assembled.is_none() {
+        crate::sim::refused_sections(refusal);
+    }
+    Ok(assembled.zip(tip))
+}
+
 type LiveDecoded = (Option<Kept>, u64, u64, LiveContext);
 
 struct Misread<'a>(&'a mut Assembler);

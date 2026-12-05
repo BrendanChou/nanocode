@@ -269,15 +269,8 @@ impl GateSession {
         Vec<(ChunkKey, Vec<u8>)>,
         nanocode_gatelog::sections::Chunks,
     )> {
-        let assembled = match crate::kept::read_snapshot(store, session).await {
-            Ok(assembled) => assembled?,
-            Err(error) => {
-                crate::sim::snapshot_read_failed(&error);
-                return None;
-            }
-        };
-        let tip = match store.tip(session).await {
-            Ok(tip) => tip?,
+        let (assembled, tip) = match crate::kept::read_snapshot_and_tip(store, session).await {
+            Ok(pair) => pair?,
             Err(error) => {
                 crate::sim::snapshot_read_failed(&error);
                 return None;

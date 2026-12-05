@@ -348,6 +348,21 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         })
     }
 
+    fn snapshot_rows_and_tip<'a>(
+        &'a self,
+        session: &'a Session,
+        sink: &'a mut dyn SnapshotSink,
+    ) -> StoreFuture<'a, Result<Option<Tip>, StoreError>> {
+        Box::pin(async move {
+            match self.layout {
+                Layout::Sole(_) | Layout::Sqlite(_) => {
+                    self.snapshot_rows_and_tip_sqlite(session, sink).await
+                }
+                Layout::Log(_) => self.snapshot_rows_and_tip_log(session, sink).await,
+            }
+        })
+    }
+
     fn keeps_cells(&self) -> bool {
         matches!(self.layout, Layout::Sole(_))
     }

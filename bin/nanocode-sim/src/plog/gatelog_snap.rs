@@ -174,9 +174,27 @@ impl SimLogPg {
         &self,
         operation: &str,
         statement: usize,
+        total: usize,
         params: &[SqlParam<'_>],
     ) -> Result<Vec<Vec<Cell>>, StoreError> {
+        let (operation, statement) = match (operation, total, statement) {
+            ("mws_log_snapshot_tip", 3, 0) => ("mws_log_read_format", 0),
+            ("mws_log_snapshot_tip", 3, 1) | ("mws_log_snapshot_tip", 2, 0) => {
+                ("mws_log_snapshot_rows", 0)
+            }
+            ("mws_log_snapshot_tip", 3, 2) | ("mws_log_snapshot_tip", 2, 1) => ("mws_log_tip", 0),
+            _ => (operation, statement),
+        };
         self.tables.modify(|tables| match (operation, statement) {
+            ("mws_log_read_format", 0) => {
+                let family = p_text(params, 0)?;
+                Ok(tables
+                    .formats
+                    .get(family)
+                    .map(|version| vec![Cell::Int(*version)])
+                    .into_iter()
+                    .collect())
+            }
             ("mws_log_claim" | "mws_log_open", 0) => {
                 let session = p_int(params, 0)?;
                 let id = p_text(params, 1)?;
@@ -571,7 +589,7 @@ impl Sql for SimLogPg {
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             for (at, statement) in statements.iter().enumerate() {
-                for row in self.answer(operation, at, &statement.params)? {
+                for row in self.answer(operation, at, statements.len(), &statement.params)? {
                     let encoded: Vec<Option<Vec<u8>>> =
                         row.iter().map(|cell| cell.encode(self.binary)).collect();
                     let columns: Vec<Option<&[u8]>> =

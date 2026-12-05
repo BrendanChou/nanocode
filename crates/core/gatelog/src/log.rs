@@ -72,6 +72,8 @@ const PUT_SNAPSHOT_ROWS: &str = "WITH d AS (DELETE FROM mws_log_template WHERE (
 
 const SNAPSHOT_ROWS: &str = "SELECT digest, body FROM mws_log_template WHERE digest >= $1::bytea AND digest < $2::bytea ORDER BY digest";
 
+const READ_FORMAT_LOG: &str = "SELECT version FROM nanocode_formats WHERE component = $1::text";
+
 const PUT_SNAPSHOT: &str = "INSERT INTO mws_log_template (digest, body) VALUES ($1::bytea, $2::bytea) ON CONFLICT (digest) DO UPDATE SET body = excluded.body";
 
 const RECLAIM: &str = "WITH r AS (SELECT coalesce(max(b.seq), 0) AS root FROM mws_log_base b WHERE b.session = $1::bigint), g AS (DELETE FROM mws_log x USING r WHERE x.session = $1::bigint AND x.seq < r.root RETURNING 1), c AS (DELETE FROM mws_log_chunk x USING r WHERE x.session = $1::bigint AND x.seq < r.root RETURNING 1), b AS (DELETE FROM mws_log_base x USING r WHERE x.session = $1::bigint AND x.seq < r.root RETURNING 1) SELECT (SELECT count(*) FROM g), (SELECT count(*) FROM c), (SELECT count(*) FROM b)";
@@ -255,24 +257,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             if read.is_some() {
                 return Err(invalid("mws_log_tip answered more than one row"));
             }
-            let head = rows.head(columns)?;
-            let check = match columns.get(3).copied().flatten() {
-                None => None,
-                Some(_) => {
-                    let tail = rows.bytes(columns, 3)?;
-                    if tail.len() != CHECK_BYTES {
-                        return Err(invalid(format!(
-                            "gate {} is shorter than its check",
-                            head.last
-                        )));
-                    }
-                    check(&tail)
-                }
-            };
-            if check.is_none() != (head.last == 0) {
-                return Err(invalid("a tip's check and last gate disagree"));
-            }
-            read = Some(Tip { head, check });
+            read = Some(Self::parse_tip_log(rows, columns)?);
             Ok(())
         };
         self.log_query(
@@ -285,6 +270,27 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         )
         .await?;
         Ok(read)
+    }
+
+    fn parse_tip_log(rows: Rows, columns: &[Option<&[u8]>]) -> Result<Tip, StoreError> {
+        let head = rows.head(columns)?;
+        let check = match columns.get(3).copied().flatten() {
+            None => None,
+            Some(_) => {
+                let tail = rows.bytes(columns, 3)?;
+                if tail.len() != CHECK_BYTES {
+                    return Err(invalid(format!(
+                        "gate {} is shorter than its check",
+                        head.last
+                    )));
+                }
+                check(&tail)
+            }
+        };
+        if check.is_none() != (head.last == 0) {
+            return Err(invalid("a tip's check and last gate disagree"));
+        }
+        Ok(Tip { head, check })
     }
 
     pub(crate) async fn append_log(
@@ -928,6 +934,131 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             &mut each,
         )
         .await
+    }
+
+    pub(crate) async fn snapshot_rows_and_tip_log(
+        &self,
+        session: &Session,
+        sink: &mut dyn SnapshotSink,
+    ) -> Result<Option<Tip>, StoreError> {
+        let (start, end) = snapshot_rows_range(session);
+        let prefix = start.len();
+        let key = signed(session.key());
+        let rows = self.log_rows()?;
+        let known = u64::from(LOG_VERSION);
+        if !self.checked.load(Ordering::Acquire) {
+            let statements = [
+                SqlQuery {
+                    sql: READ_FORMAT_LOG,
+                    params: vec![SqlParam::Text(LOG_FAMILY)],
+                },
+                SqlQuery {
+                    sql: SNAPSHOT_ROWS,
+                    params: vec![SqlParam::Bytes(&start), SqlParam::Bytes(&end)],
+                },
+                SqlQuery {
+                    sql: TIP,
+                    params: vec![SqlParam::Int(key)],
+                },
+            ];
+            let mut format_ok = false;
+            let mut read: Option<Tip> = None;
+            let mut each = |statement: usize, columns: &[Option<&[u8]>]| match statement {
+                0 => {
+                    let stored = unsigned(rows.int(columns, 0)?);
+                    if stored > known {
+                        return Err(StoreError::UnsupportedFormat {
+                            component: LOG_FAMILY,
+                            stored,
+                            known: u32::from(LOG_VERSION),
+                        });
+                    }
+                    if stored == known {
+                        format_ok = true;
+                    }
+                    Ok(())
+                }
+                1 => {
+                    if !format_ok {
+                        return Ok(());
+                    }
+                    let digest = rows.bytes(columns, 0)?;
+                    let suffix = digest.get(prefix..).ok_or_else(|| {
+                        invalid("a snapshot row's key is shorter than its session's")
+                    })?;
+                    sink.row(suffix, &rows.bytes(columns, 1)?)
+                }
+                2 => {
+                    if !format_ok {
+                        return Ok(());
+                    }
+                    if read.is_some() {
+                        return Err(invalid("mws_log_tip answered more than one row"));
+                    }
+                    read = Some(Self::parse_tip_log(rows, columns)?);
+                    Ok(())
+                }
+                _ => Ok(()),
+            };
+            match self
+                .host
+                .stream(
+                    SqlAccess::Read,
+                    Settle::Durable,
+                    "mws_log_snapshot_tip",
+                    &statements,
+                    &mut each,
+                )
+                .await
+            {
+                Ok(()) if format_ok => {
+                    self.checked.store(true, Ordering::Release);
+                    return Ok(read);
+                }
+                Err(error @ StoreError::UnsupportedFormat { .. }) => return Err(error),
+                Ok(()) | Err(_) => {
+                    self.ensure_log().await?;
+                }
+            }
+        }
+        let statements = [
+            SqlQuery {
+                sql: SNAPSHOT_ROWS,
+                params: vec![SqlParam::Bytes(&start), SqlParam::Bytes(&end)],
+            },
+            SqlQuery {
+                sql: TIP,
+                params: vec![SqlParam::Int(key)],
+            },
+        ];
+        let mut read: Option<Tip> = None;
+        let mut each = |statement: usize, columns: &[Option<&[u8]>]| match statement {
+            0 => {
+                let digest = rows.bytes(columns, 0)?;
+                let suffix = digest
+                    .get(prefix..)
+                    .ok_or_else(|| invalid("a snapshot row's key is shorter than its session's"))?;
+                sink.row(suffix, &rows.bytes(columns, 1)?)
+            }
+            1 => {
+                if read.is_some() {
+                    return Err(invalid("mws_log_tip answered more than one row"));
+                }
+                read = Some(Self::parse_tip_log(rows, columns)?);
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+        self.host
+            .stream(
+                SqlAccess::Read,
+                Settle::Durable,
+                "mws_log_snapshot_tip",
+                &statements,
+                &mut each,
+            )
+            .await?;
+        Ok(read)
     }
 
     pub(crate) async fn put_snapshot_log(

@@ -517,20 +517,19 @@ async fn migrate_once<H: Sql + ?Sized>(
         };
     let dialect = host.dialect();
     let known = u32::try_from(migrations.len()).unwrap_or(u32::MAX);
-    if dialect == SqlDialect::Sqlite {
-        if let Some(read) = read_current(host, component, known, probe).await? {
-            *probed = read;
-            return if then.is_empty() {
-                Ok(Vec::new())
-            } else {
-                schema_batch(host, then).await
-            };
-        }
-        if probe.is_empty()
-            && let Some(created) = create_fresh(host, component, migrations, then).await
-        {
-            return Ok(created);
-        }
+    if let Some(read) = read_current(host, component, known, probe).await? {
+        *probed = read;
+        return if then.is_empty() {
+            Ok(Vec::new())
+        } else {
+            schema_batch(host, then).await
+        };
+    }
+    if dialect == SqlDialect::Sqlite
+        && probe.is_empty()
+        && let Some(created) = create_fresh(host, component, migrations, then).await
+    {
+        return Ok(created);
     }
     let check: Vec<_> = [
         statement(dialect, &CREATE_FORMATS, Vec::new()),

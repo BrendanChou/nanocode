@@ -520,10 +520,17 @@ fn serve(
                     sim::record_synced_write();
                 }
                 let commits = WAL_COMMITS.get();
+                let Job {
+                    access,
+                    settle: _,
+                    statements,
+                    reply,
+                } = job;
                 let outcome = pre
                     .and_then(|()| settled(&connection, &mut current, wanted))
-                    .and_then(|()| run(&connection, &job));
-                if job.access != SqlAccess::Read {
+                    .and_then(|()| run(&connection, access, &statements, &reply));
+                drop(statements);
+                if access != SqlAccess::Read {
                     if durable_write {
                         if outcome.is_ok() && WAL_COMMITS.get() != commits {
                             wal_unsynced = false;
@@ -531,8 +538,23 @@ fn serve(
                     } else {
                         wal_unsynced = true;
                     }
+                    if outcome.is_ok()
+                        && WAL_FRAMES.get() >= WAL_INDEX_FIRST_BLOCK_FRAMES
+                        && matches!(
+                            passive_checkpoint(
+                                &connection,
+                                &path,
+                                &mut current,
+                                synchronous,
+                                wal_unsynced
+                            ),
+                            Ok(true)
+                        )
+                    {
+                        WAL_FRAMES.set(0);
+                    }
                 }
-                match job.reply {
+                match reply {
                     Reply::Once(reply) => {
                         let _ = reply.send(outcome);
                     }
@@ -543,20 +565,6 @@ fn serve(
                         };
                         let _ = reply.send(answer);
                     }
-                }
-                if WAL_FRAMES.get() >= WAL_INDEX_FIRST_BLOCK_FRAMES
-                    && matches!(
-                        passive_checkpoint(
-                            &connection,
-                            &path,
-                            &mut current,
-                            synchronous,
-                            wal_unsynced
-                        ),
-                        Ok(true)
-                    )
-                {
-                    WAL_FRAMES.set(0);
                 }
             }
             Request::Close(reply) => {
@@ -590,33 +598,33 @@ fn deliver(reply: &Reply, batch: RowBatch) -> Result<(), StoreError> {
     }
 }
 
-fn run(connection: &Connection, job: &Job) -> Result<RowBatch, StoreError> {
+fn run(
+    connection: &Connection,
+    access: SqlAccess,
+    statements: &[(&'static str, Vec<Value>)],
+    reply: &Reply,
+) -> Result<RowBatch, StoreError> {
     let mut batch = RowBatch::default();
-    let streamed = job.access == SqlAccess::Read;
-    let begin = match job.access {
-        SqlAccess::Read if job.statements.len() == 1 => None,
+    let streamed = access == SqlAccess::Read;
+    let begin = match access {
+        SqlAccess::Read if statements.len() == 1 => None,
         SqlAccess::Read => Some(BEGIN_READ),
-        SqlAccess::Write if job.statements.len() == 1 => None,
+        SqlAccess::Write if statements.len() == 1 => None,
         SqlAccess::Write | SqlAccess::Schema => Some(BEGIN_WRITE),
         SqlAccess::Autocommit => None,
     };
     let Some(begin) = begin else {
-        for (at, (sql, params)) in job.statements.iter().enumerate() {
-            step(
-                connection, at, sql, params, streamed, &job.reply, &mut batch,
-            )?;
+        for (at, (sql, params)) in statements.iter().enumerate() {
+            step(connection, at, sql, params, streamed, reply, &mut batch)?;
         }
         return Ok(batch);
     };
     execute(connection, begin)?;
-    let ran = job
-        .statements
+    let ran = statements
         .iter()
         .enumerate()
         .try_for_each(|(at, (sql, params))| {
-            step(
-                connection, at, sql, params, streamed, &job.reply, &mut batch,
-            )
+            step(connection, at, sql, params, streamed, reply, &mut batch)
         })
         .and_then(|()| execute(connection, COMMIT));
     if let Err(error) = ran {
@@ -680,7 +688,12 @@ fn step(
     let mut rows = statement
         .query(params_from_iter(params.iter()))
         .map_err(backend)?;
+    let mut pending: Option<RowBatch> = None;
+    let mut large_read = false;
     while let Some(row) = rows.next().map_err(backend)? {
+        if let Some(ready) = pending.take() {
+            deliver(reply, ready)?;
+        }
         let cell_start = batch.cells.len();
         batch.cells.reserve(columns);
         for column in 0..columns {
@@ -695,6 +708,10 @@ fn step(
                     batch.data.extend_from_slice(number.to_string().as_bytes());
                 }
                 ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
+                    if bytes.len() >= READ_BATCH_BYTES {
+                        batch.data.reserve_exact(bytes.len());
+                        large_read = true;
+                    }
                     batch.data.extend_from_slice(bytes)
                 }
             }
@@ -702,8 +719,16 @@ fn step(
         }
         batch.rows.push((at, cell_start..batch.cells.len()));
         if streamed && batch.should_flush() {
-            deliver(reply, std::mem::take(batch))?;
+            pending = Some(std::mem::take(batch));
         }
+    }
+    drop(rows);
+    drop(statement);
+    if large_read {
+        let _ = connection.execute_batch(SHRINK_MEMORY);
+    }
+    if let Some(ready) = pending.take() {
+        deliver(reply, ready)?;
     }
     Ok(())
 }

@@ -801,8 +801,13 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             tips.push((id, last));
             Ok(())
         };
-        self.batch(SqlAccess::Read, "mws_session_tips", &statements, &mut on_row)
-            .await?;
+        self.batch(
+            SqlAccess::Read,
+            "mws_session_tips",
+            &statements,
+            &mut on_row,
+        )
+        .await?;
         Ok(tips)
     }
 
@@ -1292,6 +1297,46 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         }];
         self.batch(SqlAccess::Read, "mws_snapshot", &statements, &mut each)
             .await
+    }
+
+    pub(crate) async fn snapshot_rows_and_tip_sqlite(
+        &self,
+        session: &Session,
+        sink: &mut dyn SnapshotSink,
+    ) -> Result<Option<Tip>, StoreError> {
+        let rows = self.sqlite_rows();
+        let (start, end) = snapshot_rows_range(session);
+        let prefix = start.len();
+        let statements = [
+            SqlQuery {
+                sql: statements(rows).records,
+                params: vec![SqlParam::Bytes(&start), SqlParam::Bytes(&end)],
+            },
+            self.head_query(session),
+        ];
+        let mut head_row: Option<Row> = None;
+        let mut each = |statement: usize, columns: &[Option<&[u8]>]| match statement {
+            0 => snapshot_row(rows, prefix, columns, sink),
+            1 => {
+                if head_row.is_some() {
+                    return Err(invalid("mws_tip answered more than one row"));
+                }
+                head_row = Some(Row::read(rows, columns)?);
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+        self.batch(SqlAccess::Read, "mws_snapshot_tip", &statements, &mut each)
+            .await?;
+        let Some(row) = head_row else {
+            return Ok(None);
+        };
+        let row = Self::owned(session, row)?;
+        let check = if row.last > 0 { row.check } else { None };
+        Ok(Some(Tip {
+            head: row.head(),
+            check,
+        }))
     }
 
     pub(crate) async fn records_sqlite(&self) -> Result<Vec<(String, Vec<u8>)>, StoreError> {
