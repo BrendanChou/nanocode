@@ -1076,9 +1076,11 @@ async fn run_async(seed: u64, defect: SnapDefect) -> Result<String, String> {
     host.tables.update(|t| {
         t.templates.insert(snap_key.clone(), corrupt.clone());
     });
-    let corrupt_resumed = GateSession::open(Arc::clone(&store), session.clone(), policy(codec))
-        .await
-        .map_err(|e| e.to_string())?;
+    let strict = nanocode_gates::sim::strict_snapshots(nanocode_gates::sim::Strict::Off);
+    let corrupt_resumed =
+        GateSession::open(Arc::clone(&store), session.clone(), policy(codec)).await;
+    nanocode_gates::sim::strict_snapshots(strict);
+    let corrupt_resumed = corrupt_resumed.map_err(|e| e.to_string())?;
     assert_parity("corrupt_snapshot_fallback", &corrupt_resumed, &partial_full).await?;
 
     let compact_session = Session::new(format!("pg-compact-{seed}"));

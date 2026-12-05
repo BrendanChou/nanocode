@@ -42,6 +42,44 @@ fn raw_slot(kind: u8) -> Option<usize> {
         .then(|| usize::from(kind - crate::sections::GATELOG_COLD))
 }
 
+const RUNS_VERSION: u8 = 3;
+const RUN_RECORD: usize = 20;
+const RUN_FANOUT: usize = 8;
+const RUN_BASE: u32 = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct IndexRun {
+    last: u64,
+    records: u32,
+}
+
+#[derive(Default)]
+pub(super) struct IndexRuns(nanocode_sync::Atom<Vec<IndexRun>>);
+
+impl Clone for IndexRuns {
+    fn clone(&self) -> Self {
+        Self(nanocode_sync::Atom::new(self.0.get().as_ref().clone()))
+    }
+}
+
+impl std::fmt::Debug for IndexRuns {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_tuple("IndexRuns")
+            .field(&self.0.get())
+            .finish()
+    }
+}
+
+const fn run_level(records: u32) -> u32 {
+    let (mut level, mut size) = (0, RUN_BASE);
+    while records > size {
+        level += 1;
+        size = size.saturating_mul(RUN_FANOUT as u32);
+    }
+    level
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LiveSections {
     pub state: Vec<u8>,
@@ -53,6 +91,30 @@ impl LiveSections {
     #[must_use]
     pub fn cold_regions(&self) -> Vec<crate::sections::Region> {
         self.regions().unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn index_regions(&self) -> Vec<crate::sections::Region> {
+        let index = &self.index;
+        let u32_at = |at: usize| {
+            index
+                .get(at..at + 4)
+                .and_then(|bytes| bytes.try_into().ok())
+                .map(|bytes: [u8; 4]| u32::from_le_bytes(bytes) as usize)
+        };
+        let front = (|| {
+            if index.first() != Some(&RUNS_VERSION) {
+                return None;
+            }
+            let front = INDEX_HEAD
+                .checked_add(u32_at(4)?.checked_mul(ID_BYTES)?)?
+                .checked_add(u32_at(8)?.checked_mul(HASH_BYTES)?)?
+                .checked_add(u32_at(12)?.checked_mul(RUN_RECORD)?)?;
+            (front <= index.len()).then_some(front)
+        })();
+        front
+            .map(|start| vec![crate::sections::Region { start, cut: None }])
+            .unwrap_or_default()
     }
 
     fn regions(&self) -> Option<Vec<crate::sections::Region>> {
@@ -431,6 +493,114 @@ impl LiveContext {
         Some(sections)
     }
 
+    fn planned_runs(&self, whole: &[(Hash, At)], keys: &[ChunkKey]) -> Vec<IndexRun> {
+        let seqs = || {
+            whole
+                .iter()
+                .map(|(_, at)| at.seq)
+                .chain(keys.iter().map(|key| key.seq))
+        };
+        let last = seqs().max().unwrap_or(0).max(self.head.last);
+        let mut runs = self.runs.0.get().as_ref().clone();
+        if runs.last().is_some_and(|run| run.last > last) {
+            runs.clear();
+        }
+        let bound = runs.last().map_or(0, |run| run.last);
+        let fresh = seqs().filter(|seq| *seq > bound).count();
+        if fresh > 0 {
+            runs.push(IndexRun {
+                last,
+                records: u32::try_from(fresh).unwrap_or(u32::MAX),
+            });
+        }
+        while runs.len() >= RUN_FANOUT {
+            let tail = &runs[runs.len() - RUN_FANOUT..];
+            let level = run_level(tail[0].records);
+            if !tail.iter().all(|run| run_level(run.records) == level) {
+                break;
+            }
+            let merged = IndexRun {
+                last: tail[RUN_FANOUT - 1].last,
+                records: tail
+                    .iter()
+                    .fold(0_u32, |sum, run| sum.saturating_add(run.records)),
+            };
+            runs.truncate(runs.len() - RUN_FANOUT);
+            runs.push(merged);
+        }
+        self.runs.0.set(runs.clone());
+        runs
+    }
+
+    fn index_runs(
+        &self,
+        seen: &[ClientId],
+        whole: &[(Hash, At)],
+        chunks: &[Hash],
+        keys: &[ChunkKey],
+    ) -> Vec<u8> {
+        let runs = self.planned_runs(whole, keys);
+        let bounds: Vec<u64> = runs.iter().map(|run| run.last).collect();
+        let place = |seq: u64| bounds.partition_point(|last| *last < seq);
+        let mut wholes: Vec<Vec<&(Hash, At)>> = vec![Vec::new(); runs.len()];
+        for record in whole {
+            wholes[place(record.1.seq)].push(record);
+        }
+        let mut placed: Vec<Vec<&ChunkKey>> = vec![Vec::new(); runs.len()];
+        for key in keys {
+            placed[place(key.seq)].push(key);
+        }
+        let mut bodies = Vec::with_capacity(runs.len());
+        for (wholes, keys) in wholes.iter().zip(&placed) {
+            let mut body =
+                Vec::with_capacity(wholes.len() * WHOLE_RECORD + keys.len() * KEY_RECORD);
+            for (hash, _) in wholes {
+                body.extend_from_slice(hash);
+            }
+            for key in keys {
+                body.extend_from_slice(&key.hash);
+            }
+            for (_, at) in wholes {
+                put_var(&mut body, at.seq);
+                put_var(&mut body, at.entry);
+            }
+            for key in keys {
+                put_var(&mut body, key.seq);
+                put_var(&mut body, u64::from(key.ord));
+            }
+            bodies.push(body);
+        }
+        let front = INDEX_HEAD
+            + seen.len() * ID_BYTES
+            + chunks.len() * HASH_BYTES
+            + runs.len() * RUN_RECORD;
+        let mut out = Vec::with_capacity(front + bodies.iter().map(Vec::len).sum::<usize>());
+        out.extend_from_slice(&[RUNS_VERSION, 0, 0, 0]);
+        put_u32(&mut out, seen.len());
+        put_u32(&mut out, chunks.len());
+        put_u32(&mut out, runs.len());
+        put_u32(&mut out, 0);
+        put_u32(&mut out, 0);
+        for id in seen {
+            out.extend_from_slice(id);
+        }
+        for hash in chunks {
+            out.extend_from_slice(hash);
+        }
+        for ((run, body), (wholes, keys)) in
+            runs.iter().zip(&bodies).zip(wholes.iter().zip(&placed))
+        {
+            put_u32(&mut out, wholes.len());
+            put_u32(&mut out, keys.len());
+            put_u32(&mut out, body.len());
+            put_u64(&mut out, run.last);
+        }
+        for body in &bodies {
+            out.extend_from_slice(body);
+        }
+        out
+    }
+
     fn restores_lookups(&self, sections: &LiveSections) {
         let mut probe = Self::new(self.head);
         if probe.restore_index(&sections.index).is_ok() {
@@ -452,6 +622,22 @@ impl LiveContext {
                     && restored.index.whole_sorted() == self.index.whole_sorted(),
                 "gates_snapshot_chunk_keys_unindexed: a sectioned snapshot restores another content index than it wrote"
             );
+            let runs = |index: Vec<u8>| {
+                let start = LiveSections {
+                    index: index.clone(),
+                    ..LiveSections::default()
+                }
+                .index_regions()
+                .first()
+                .map(|region| region.start);
+                start.map(|start| index[start..].to_vec())
+            };
+            if let Some(written) = runs(sections.index.clone()) {
+                assert!(
+                    runs(restored.index_section(&HashSet::new())) == Some(written),
+                    "gates_snapshot_index_runs_unstable: a restored context writes its index runs with other bytes than it read"
+                );
+            }
         }
     }
 
@@ -463,6 +649,9 @@ impl LiveContext {
             .chunks_sorted(|hash| !self.chunks.contains_key(hash));
         let mut keys: Vec<ChunkKey> = self.chunks.values().copied().collect();
         keys.sort_unstable_by_key(|key| crate::content::hash_order(&key.hash));
+        if crate::formats::snapshot_writable() >= crate::formats::CHUNKED_SNAPSHOT {
+            return self.index_runs(&seen, &whole, &chunks, &keys);
+        }
         let mut out = Vec::with_capacity(
             INDEX_HEAD
                 + seen.len() * ID_BYTES
@@ -505,6 +694,23 @@ impl LiveContext {
         cold: &[u8],
         index: &[u8],
     ) -> Result<Self, LiveError> {
+        for (section, bytes, reads) in [
+            ("live state", state, STATE_VERSION),
+            ("live cold", cold, COLD_VERSION),
+            ("live index", index, RUNS_VERSION),
+        ] {
+            match bytes.first() {
+                Some(&found) if found == INDEX_VERSION && reads == RUNS_VERSION => {}
+                Some(&found) if found != reads => {
+                    return Err(LiveError::Version {
+                        section,
+                        found,
+                        reads,
+                    });
+                }
+                _ => {}
+            }
+        }
         let mut fixed = Fixed::new(state);
         if fixed.u8()? != STATE_VERSION {
             return Err(WireError::Tag {
@@ -624,7 +830,100 @@ impl LiveContext {
         live.kept_from(head, indexed)
     }
 
+    fn restore_runs(&mut self, index: &[u8]) -> Result<(), WireError> {
+        let mut fixed = Fixed::new(index);
+        let [_, _, _, _] = fixed.array::<4>()?;
+        let seen = fixed.u32()? as usize;
+        let unplaced = fixed.u32()? as usize;
+        let runs = fixed.u32()? as usize;
+        let _reserved = (fixed.u32()?, fixed.u32()?);
+        let front = seen
+            .saturating_mul(ID_BYTES)
+            .saturating_add(unplaced.saturating_mul(HASH_BYTES))
+            .saturating_add(runs.saturating_mul(RUN_RECORD));
+        if front > fixed.rest() {
+            return Err(WireError::Length {
+                declared: front as u64,
+                actual: fixed.rest() as u64,
+            });
+        }
+        let stale = |what: &'static str| WireError::Tag { what, byte: 0 };
+        let mut ids = Vec::with_capacity(seen + 64);
+        if !crate::sim::mutated(crate::sim::Mutation::SnapshotLiftedIdsUnseen) {
+            self.cold.for_each_sealed_id(|id| ids.push(id));
+        }
+        let mut last: Option<ClientId> = None;
+        for _ in 0..seen {
+            let id = fixed.array::<ID_BYTES>()?;
+            if last.is_some_and(|last| last >= id) {
+                return Err(stale("live seen ids in order"));
+            }
+            last = Some(id);
+            ids.push(id);
+        }
+        let unplaced = sorted_hashes(&mut fixed, unplaced, "live chunk hashes in order")?;
+        let mut directory = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let whole = fixed.u32()? as usize;
+            let keys = fixed.u32()? as usize;
+            let bytes = fixed.u32()? as usize;
+            let last = fixed.u64()?;
+            if directory
+                .last()
+                .is_some_and(|(_, _, _, before): &(usize, usize, usize, u64)| *before >= last)
+            {
+                return Err(stale("live index runs in gate order"));
+            }
+            directory.push((whole, keys, bytes, last));
+        }
+        let mut wholes = HashMap::new();
+        let mut hashes: HashSet<Hash> = unplaced.into_iter().collect();
+        let mut placed = HashMap::new();
+        let mut kept = Vec::with_capacity(runs);
+        let mut floor = 0_u64;
+        for (whole, keys, bytes, last) in directory {
+            let mut run = Fixed::new(fixed.take(bytes)?);
+            let whole_hashes = sorted_hashes(&mut run, whole, "live whole contents in order")?;
+            let key_hashes = sorted_hashes(&mut run, keys, "live chunk keys in order")?;
+            let within = |seq: u64| seq > floor && seq <= last;
+            for hash in whole_hashes {
+                let at = At {
+                    seq: run.var()?,
+                    entry: run.var()?,
+                };
+                if !within(at.seq) || wholes.insert(hash, at).is_some() {
+                    return Err(stale("live index run records in its gates"));
+                }
+            }
+            for hash in key_hashes {
+                let seq = run.var()?;
+                let ord = u32::try_from(run.var()?).map_err(|_| stale("live chunk key ord"))?;
+                if !within(seq) || placed.insert(hash, ChunkKey { seq, ord, hash }).is_some() {
+                    return Err(stale("live index run records in its gates"));
+                }
+                if !crate::sim::mutated(crate::sim::Mutation::SnapshotChunkKeysUnindexed) {
+                    hashes.insert(hash);
+                }
+            }
+            run.end()?;
+            kept.push(IndexRun {
+                last,
+                records: u32::try_from(whole + keys).unwrap_or(u32::MAX),
+            });
+            floor = last;
+        }
+        fixed.end()?;
+        self.seen = super::SeenSet::from_unsorted(ids);
+        self.index = ContentIndex::restored(wholes, hashes);
+        self.chunks = placed;
+        self.runs.0.set(kept);
+        Ok(())
+    }
+
     fn restore_index(&mut self, index: &[u8]) -> Result<(), WireError> {
+        if index.first() == Some(&RUNS_VERSION) {
+            return self.restore_runs(index);
+        }
         let mut fixed = Fixed::new(index);
         let [version, _, _, _] = fixed.array::<4>()?;
         if version != INDEX_VERSION {

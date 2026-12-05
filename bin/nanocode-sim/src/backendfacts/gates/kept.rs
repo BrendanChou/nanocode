@@ -18,6 +18,22 @@ mod sectioned;
 
 const TEXT: &str = "\"text\":\"";
 
+struct Lenient(nanocode_gates::sim::Strict);
+
+impl Lenient {
+    fn new() -> Self {
+        Self(nanocode_gates::sim::strict_snapshots(
+            nanocode_gates::sim::Strict::Off,
+        ))
+    }
+}
+
+impl Drop for Lenient {
+    fn drop(&mut self) {
+        nanocode_gates::sim::strict_snapshots(self.0);
+    }
+}
+
 fn system_messages(body: &str) -> (usize, usize) {
     let body: Value = serde_json::from_str(body).unwrap_or_default();
     body["messages"].as_array().map_or((0, 0), |messages| {
@@ -306,6 +322,7 @@ fn paid(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
         (&gates, &plain),
         &format!("{shape}, closed"),
     )?;
+    let _lenient = Lenient::new();
     for (what, damaged) in sectioned::damaged(&body, Session::new(SESSION).key(), codec(draws.bulk))
     {
         let damaged = replaced(seed, clock, &gates, damaged)?;

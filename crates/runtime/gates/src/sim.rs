@@ -56,10 +56,11 @@ pub enum Mutation {
     TurnStartPast,
     CloseByPrompt,
     TurnIndexStale,
+    SnapshotHeadMisread,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 49] = [
+    pub const ALL: [Self; 50] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -109,6 +110,7 @@ impl Mutation {
         Self::TurnStartPast,
         Self::CloseByPrompt,
         Self::TurnIndexStale,
+        Self::SnapshotHeadMisread,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -162,6 +164,7 @@ impl Mutation {
             Self::TurnStartPast => "gates_turn_start_past",
             Self::CloseByPrompt => "gates_close_by_prompt",
             Self::TurnIndexStale => "gates_turn_index_stale",
+            Self::SnapshotHeadMisread => "gates_snapshot_head_misread",
         }
     }
 }
@@ -203,15 +206,72 @@ pub(crate) fn turn_index_used() {
 static WAYPOINT_CAP: AtomicU64 = AtomicU64::new(WAYPOINTS);
 static RELEASED_WALKS: AtomicU64 = AtomicU64::new(0);
 static SECTIONS_REFUSED: AtomicU64 = AtomicU64::new(0);
+static VERSIONS_REFUSED: AtomicU64 = AtomicU64::new(0);
+static READS_FAILED: AtomicU64 = AtomicU64::new(0);
+static STRICT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(Strict::Off as u8);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    Version,
+    Broken,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Strict {
+    Off,
+    Current,
+    OldVersions,
+}
+
+pub fn strict_snapshots(strict: Strict) -> Strict {
+    match STRICT.swap(strict as u8, Ordering::SeqCst) {
+        1 => Strict::Current,
+        2 => Strict::OldVersions,
+        _ => Strict::Off,
+    }
+}
+
+fn strict() -> Strict {
+    match STRICT.load(Ordering::SeqCst) {
+        1 => Strict::Current,
+        2 => Strict::OldVersions,
+        _ => Strict::Off,
+    }
+}
 
 pub fn sections_refused() -> u64 {
     SECTIONS_REFUSED.load(Ordering::Acquire)
 }
 
-pub(crate) fn refused_sections() {
-    SECTIONS_REFUSED.fetch_add(1, Ordering::AcqRel);
+pub fn versions_refused() -> u64 {
+    VERSIONS_REFUSED.load(Ordering::Acquire)
 }
 
+pub fn snapshot_reads_failed() -> u64 {
+    READS_FAILED.load(Ordering::Acquire)
+}
+
+pub(crate) fn refused_sections(refusal: Refusal) {
+    SECTIONS_REFUSED.fetch_add(1, Ordering::AcqRel);
+    if refusal == Refusal::Version {
+        VERSIONS_REFUSED.fetch_add(1, Ordering::AcqRel);
+    }
+    match (strict(), refusal) {
+        (Strict::Off, _) | (Strict::OldVersions, Refusal::Version) => {}
+        (_, refusal) => panic!(
+            "gates_snapshot_refused: a resume refused a stored snapshot ({refusal:?}) and folded the gate log instead"
+        ),
+    }
+}
+
+pub(crate) fn snapshot_read_failed(error: &dyn std::fmt::Display) {
+    READS_FAILED.fetch_add(1, Ordering::AcqRel);
+    assert!(
+        strict() == Strict::Off,
+        "gates_snapshot_read_failed: a resume could not read its stored snapshot ({error}) and folded the gate log instead"
+    );
+}
 
 pub fn cap_waypoints(count: u64) {
     assert!(count > 0, "a session keeps at least one waypoint");

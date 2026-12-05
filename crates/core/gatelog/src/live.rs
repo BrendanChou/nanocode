@@ -408,12 +408,29 @@ impl std::iter::FusedIterator for GatesIter<'_> {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LiveError {
     Wire(WireError),
-    Gap { expected: u64, got: u64 },
-    Dangling { seq: u64, entry: u64 },
+    Gap {
+        expected: u64,
+        got: u64,
+    },
+    Dangling {
+        seq: u64,
+        entry: u64,
+    },
     Unplaced(Hash),
-    Head { head: Head, last: u64 },
-    Untabled { seq: u64, tool: u64 },
+    Head {
+        head: Head,
+        last: u64,
+    },
+    Untabled {
+        seq: u64,
+        tool: u64,
+    },
     Unlisted(String),
+    Version {
+        section: &'static str,
+        found: u8,
+        reads: u8,
+    },
 }
 
 impl fmt::Display for LiveError {
@@ -446,6 +463,11 @@ impl fmt::Display for LiveError {
                 )
             }
             Self::Unlisted(reason) => f.write_str(reason),
+            Self::Version {
+                section,
+                found,
+                reads,
+            } => write!(f, "the {section} section is version {found}, not {reads}"),
         }
     }
 }
@@ -684,6 +706,7 @@ pub struct LiveContext {
     tools: Option<Vec<String>>,
     indexed: Option<Vec<String>>,
     raw: sections::RawKinds,
+    runs: sections::IndexRuns,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1827,6 +1850,7 @@ impl LiveContext {
         self.resident = 0;
         self.stored = 0;
         self.tools = None;
+        self.runs = sections::IndexRuns::default();
     }
 
     pub fn apply(&mut self, decoded: Decoded) -> Result<(), LiveError> {

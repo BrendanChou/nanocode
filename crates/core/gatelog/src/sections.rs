@@ -1,4 +1,3 @@
-
 use std::sync::Arc;
 
 use nanocode_digest::xxh64;
@@ -98,7 +97,8 @@ impl Section {
         if frame.len() + PACKED_HEAD >= plain.len() - plain.len() / 8 {
             return Ok(Self::raw(kind, plain));
         }
-        let id = u32::try_from(dictionary.id()).map_err(|_| WireError::Dictionary(dictionary.id()))?;
+        let id =
+            u32::try_from(dictionary.id()).map_err(|_| WireError::Dictionary(dictionary.id()))?;
         let mut bytes = Vec::with_capacity(PACKED_HEAD + frame.len());
         bytes.extend_from_slice(&(plain.len() as u64).to_le_bytes());
         bytes.extend_from_slice(&xxh64(&plain, packed_seed(session_key, id)).to_le_bytes());
@@ -925,6 +925,7 @@ enum Assembling {
         chunks: Chunks,
     },
     Refused,
+    Unread,
 }
 
 pub struct Assembler {
@@ -957,6 +958,7 @@ impl Assembler {
                         places,
                         chunks,
                     },
+                    Err(WireError::Version(_)) => Assembling::Unread,
                     Err(_) => Assembling::Refused,
                 }
             }
@@ -997,7 +999,7 @@ impl Assembler {
     #[must_use]
     pub fn finish(self) -> Option<Assembled> {
         match self.state {
-            Assembling::Empty | Assembling::Refused => None,
+            Assembling::Empty | Assembling::Refused | Assembling::Unread => None,
             Assembling::Plain(body) => Some(Assembled {
                 body,
                 chunks: Chunks::default(),
@@ -1026,7 +1028,12 @@ impl Assembler {
 
     #[must_use]
     pub const fn refused(&self) -> bool {
-        matches!(self.state, Assembling::Refused)
+        matches!(self.state, Assembling::Refused | Assembling::Unread)
+    }
+
+    #[must_use]
+    pub const fn unread(&self) -> bool {
+        matches!(self.state, Assembling::Unread)
     }
 }
 
