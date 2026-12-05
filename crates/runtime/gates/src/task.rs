@@ -172,6 +172,23 @@ impl GateTask {
         }))
     }
 
+    pub(crate) async fn steer_read(&self, id: ClientId) -> Result<Option<bool>, GatesError> {
+        owned!(self, |session| session.writer().map(|writer| {
+            let mut read = crate::open::SteerRead::new(id);
+            for entry in writer.live().iter() {
+                if let Some(answer) = read.feed(&entry.entry) {
+                    return answer;
+                }
+            }
+            for entry in writer.pending() {
+                if let Some(answer) = read.feed(entry) {
+                    return answer;
+                }
+            }
+            read.finish(writer.live().seen(&id))
+        }))
+    }
+
     pub(crate) async fn apply(
         &self,
         extract: Arc<dyn Extract>,

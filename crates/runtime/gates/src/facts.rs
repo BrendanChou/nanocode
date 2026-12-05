@@ -2312,6 +2312,16 @@ impl FactLogs for GateFacts {
             if crate::sim::mutated(crate::sim::Mutation::SteerReadFromOperations) {
                 return Ok(None);
             }
+            if let Some(log) = self.logs.get(&state)
+                && let Some(task) = log.task.get()
+            {
+                log.sync().await.map_err(stored)?;
+                return task
+                    .steer_read(crate::input::steer_id(&message_id))
+                    .await
+                    .map(Some)
+                    .map_err(stored);
+            }
             crate::open::steer_read(
                 &*self.config.store,
                 &Session::new(state),

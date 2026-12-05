@@ -889,20 +889,56 @@ pub(crate) async fn steer_read(
     let live = resume
         .finish(head)
         .map_err(|error| GatesError::Facts(error.to_string()))?;
-    let mut held = false;
+    let mut read = SteerRead::new(steer);
     for entry in live.iter() {
-        match &entry.entry {
+        if let Some(answer) = read.feed(&entry.entry) {
+            return Ok(answer);
+        }
+    }
+    Ok(read.finish(live.seen(&steer)))
+}
+
+pub(crate) struct SteerRead {
+    steer: ClientId,
+    held: bool,
+    open: bool,
+}
+
+impl SteerRead {
+    pub(crate) const fn new(steer: ClientId) -> Self {
+        Self {
+            steer,
+            held: false,
+            open: false,
+        }
+    }
+
+    pub(crate) fn feed(&mut self, entry: &Entry) -> Option<Option<bool>> {
+        match entry {
             Entry::Input {
                 class: InputClass::Steer,
                 id,
                 ..
-            } if *id == steer => held = true,
-            Entry::Output { .. } if held => return Ok(Some(true)),
-            Entry::Close(outcome) if held => return Ok(Some(*outcome == Outcome::Completed)),
+            } if *id == self.steer => self.held = true,
+            Entry::Input {
+                class: InputClass::Prompt | InputClass::Harness,
+                ..
+            } => self.open = true,
+            Entry::Output { .. } if self.held => return Some(Some(true)),
+            Entry::Close(outcome) if self.held => return Some(Some(*outcome == Outcome::Completed)),
+            Entry::Close(_) => self.open = false,
             _ => {}
         }
+        None
     }
-    Ok((!held).then(|| live.seen(&steer)))
+
+    pub(crate) fn finish(self, seen: bool) -> Option<bool> {
+        let open = self.open && !crate::sim::mutated(crate::sim::Mutation::SteerOpenUnread);
+        if self.held || (open && !seen) {
+            return None;
+        }
+        Some(seen)
+    }
 }
 
 pub(crate) async fn history(
