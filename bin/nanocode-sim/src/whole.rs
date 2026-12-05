@@ -142,10 +142,11 @@ pub struct WholeOptions {
 pub enum JournalMutation {
     None,
     SubagentJournalKeepsRevision,
+    CellJournalKeepsHead,
 }
 
 impl JournalMutation {
-    const ALL: [Self; 1] = [Self::SubagentJournalKeepsRevision];
+    const ALL: [Self; 2] = [Self::SubagentJournalKeepsRevision, Self::CellJournalKeepsHead];
 
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|mutation| mutation.name() == name)
@@ -155,6 +156,7 @@ impl JournalMutation {
         match self {
             Self::None => "none",
             Self::SubagentJournalKeepsRevision => "subagent_journal_keeps_revision",
+            Self::CellJournalKeepsHead => "cell_journal_keeps_head",
         }
     }
 
@@ -168,6 +170,7 @@ impl JournalMutation {
             Self::SubagentJournalKeepsRevision => {
                 nanocode_durability::sim::Mutation::SubagentJournalKeepsRevision
             }
+            Self::CellJournalKeepsHead => nanocode_durability::sim::Mutation::CellJournalKeepsHead,
         }
     }
 }

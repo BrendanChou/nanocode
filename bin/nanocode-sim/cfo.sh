@@ -582,6 +582,7 @@ default_table='
 1 canary_subagents_board_refresh_once canary:40 --scenario runtime --subagents-board-mutation refresh_once
 1 canary_board_fenced_unsettled canary:40 --scenario board --mutation fenced_unsettled
 1 canary_runtime_sql_subagent_journal_keeps_revision canary:100:20 --scenario runtime --store sql --mutation subagent_journal_keeps_revision
+1 canary_runtime_sql_cell_journal_keeps_head canary:200:20 --scenario runtime --store sql --mutation cell_journal_keeps_head
 1 canary_capture_redact_then_trim canary:4000 --scenario capture --mutation redact_then_trim
 8 cell_calls pass --scenario cell_calls
 2 cell_calls_twice pass --scenario cell_calls --twice

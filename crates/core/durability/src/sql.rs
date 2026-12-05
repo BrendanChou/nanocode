@@ -885,7 +885,7 @@ const RELEASE: Dialects = [
     "UPDATE owners SET owner = '', expires = NULL WHERE id = $1::text AND owner = $2::text AND fence = $3::text RETURNING fence",
 ];
 const HEAD_ONE: &str = "UPDATE owners SET revision = ?2, expires = CAST(NULLIF(?5, '') AS INTEGER) + CAST((julianday('now') - 2440587.5) * 86400000.0 AS INTEGER) WHERE id = ?1 AND owner = ?3 AND fence = ?4 AND revision = ?6 RETURNING revision";
-const STATE_ONE: &str = "INSERT INTO states (id, revision, payload) SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM owners WHERE id = ?1 AND owner = ?4 AND fence = ?5 AND revision = ?2) ON CONFLICT (id) DO UPDATE SET revision = excluded.revision, payload = excluded.payload RETURNING id, revision";
+const STATE_ONE: &str = "INSERT INTO states (id, revision, payload) SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM owners WHERE id = ?1 AND owner = ?4 AND fence = ?5 AND revision = ?6) ON CONFLICT (id) DO UPDATE SET revision = excluded.revision, payload = excluded.payload RETURNING id, revision";
 const REVIVE_ONE: &str = "UPDATE records SET orphaned = NULL WHERE key IN (SELECT value FROM json_each(?5)) AND orphaned IS NOT NULL AND EXISTS (SELECT 1 FROM owners WHERE id = ?1 AND owner = ?2 AND fence = ?3 AND revision = ?4)";
 const RECORD_ONE: &str = "INSERT INTO records (key, value, holder) SELECT ?5, ?6, ?1 WHERE EXISTS (SELECT 1 FROM owners WHERE id = ?1 AND owner = ?2 AND fence = ?3 AND revision = ?4) ON CONFLICT (key) DO NOTHING";
 const HOLD_ONE: &str = "INSERT INTO state_records (record, state_id) SELECT records.id, ?1 FROM json_each(?5) AS staged JOIN records ON records.key = staged.value WHERE records.holder IS NOT ?1 AND EXISTS (SELECT 1 FROM owners WHERE id = ?1 AND owner = ?2 AND fence = ?3 AND revision = ?4) ON CONFLICT DO NOTHING";
@@ -1186,8 +1186,34 @@ impl Replacement<'_> {
             self.state_id,
             owner,
             counters.fence.as_str(),
-            counters.revision.as_str(),
+            counters.expected.as_str(),
         ];
+        statements.push(SqlStatement {
+            sql: STATE_ONE,
+            params: vec![
+                self.state_id,
+                &counters.revision,
+                self.payload,
+                owner,
+                &counters.fence,
+                &counters.expected,
+            ],
+        });
+        let landed = statements.len() - 1;
+        if !self.records.is_empty() {
+            statements.push(SqlStatement {
+                sql: REVIVE_ONE,
+                params: [&gate[..], &[counters.staged.as_str()]].concat(),
+            });
+            statements.extend(self.values().into_iter().map(|record| SqlStatement {
+                sql: RECORD_ONE,
+                params: [&gate[..], &[record.key, record.value]].concat(),
+            }));
+            statements.push(SqlStatement {
+                sql: HOLD_ONE,
+                params: [&gate[..], &[counters.staged.as_str()]].concat(),
+            });
+        }
         statements.push(SqlStatement {
             sql: HEAD_ONE,
             params: vec![
@@ -1198,32 +1224,6 @@ impl Replacement<'_> {
                 ttl,
                 &counters.expected,
             ],
-        });
-        statements.push(SqlStatement {
-            sql: STATE_ONE,
-            params: vec![
-                self.state_id,
-                &counters.revision,
-                self.payload,
-                owner,
-                &counters.fence,
-            ],
-        });
-        let landed = statements.len() - 1;
-        if self.records.is_empty() {
-            return landed;
-        }
-        statements.push(SqlStatement {
-            sql: REVIVE_ONE,
-            params: [&gate[..], &[counters.staged.as_str()]].concat(),
-        });
-        statements.extend(self.values().into_iter().map(|record| SqlStatement {
-            sql: RECORD_ONE,
-            params: [&gate[..], &[record.key, record.value]].concat(),
-        }));
-        statements.push(SqlStatement {
-            sql: HOLD_ONE,
-            params: [&gate[..], &[counters.staged.as_str()]].concat(),
         });
         landed
     }
