@@ -323,6 +323,9 @@ default_table='
 2 write_set_sqlite_lazy_spill pass --scenario write_set --subject sqlite --lazy-spill
 1 write_set_native_lazy_spill pass --scenario write_set --subject native --lazy-spill
 1 canary_write_set_sqlite_spill_unprobed canary:32 --scenario write_set --subject sqlite --lazy-spill --mutation spill_unprobed
+2 backend_facts_turn_costs pass --scenario backend_facts --turn-costs
+1 canary_backend_facts_turn_cost_unread canary:20 --scenario backend_facts --turn-costs --mutation turn_cost_unread
+1 canary_backend_facts_turn_cost_unflagged canary:20 --scenario backend_facts --mutation turn_cost_unflagged
 1 write_set_native_lean pass --scenario write_set --subject native --templates --keyed-formats
 1 backend_facts_lean pass --scenario backend_facts --templates --keyed-formats
 1 migrated_lean pass --scenario migrated --templates --keyed-formats

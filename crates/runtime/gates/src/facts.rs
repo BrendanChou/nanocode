@@ -738,7 +738,10 @@ impl GateSession {
                 if self.facts.turn.is_empty() && self.facts.replied == turn {
                     return Ok(());
                 }
-                if let Some(cost) = cost_usd {
+                if let Some(cost) = cost_usd.filter(|_| {
+                    nanocode_gatelog::formats::turn_costs_written()
+                        || crate::sim::mutated(crate::sim::Mutation::TurnCostUnflagged)
+                }) {
                     self.value(ValueKind::TurnCost, cost.to_le_bytes().to_vec())?;
                 }
                 self.reply(closing(&outcome)).await?;

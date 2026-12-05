@@ -821,7 +821,9 @@ impl GateSession {
                                 bytes.len()
                             ))
                         })?;
-                        walk.pending_cost = Some(f64::from_le_bytes(bytes));
+                        walk.pending_cost =
+                            (!crate::sim::mutated(crate::sim::Mutation::TurnCostUnread))
+                                .then(|| f64::from_le_bytes(bytes));
                     }
                 }
             }

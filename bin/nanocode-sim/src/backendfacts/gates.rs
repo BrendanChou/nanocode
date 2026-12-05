@@ -86,6 +86,7 @@ const COMPACT_LIMIT: u64 = 2_048;
 const COMPACT_TOKENS: u64 = 2 * COMPACT_LIMIT;
 const CRASH_AFTER: Duration = Duration::from_secs(5);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+const TURN_COST: f64 = 0.125;
 
 struct Shared {
     rounds: u64,
@@ -637,7 +638,7 @@ async fn turn(gates: Arc<MemoryGates>, wire: Wire) -> Result<String, String> {
                 outcome: Outcome::Completed,
                 result: serde_json::value::to_raw_value(&Value::Null)
                     .map_err(|error| error.to_string())?,
-                cost_usd: None,
+                cost_usd: Some(TURN_COST),
             },
         });
         commit_fact(&*log, folded, finished)
@@ -1007,6 +1008,73 @@ async fn close_checked(gates: &MemoryGates, shared: Arc<Shared>) -> Result<(), S
     Ok(())
 }
 
+async fn costs_checked(gates: &MemoryGates, shared: Arc<Shared>) -> Result<(), String> {
+    let copy = Arc::new(gates.copied());
+    let facts = GateFacts::new(config(Arc::clone(&copy), shared));
+    let log = facts.log(SESSION);
+    let replay = log
+        .replay()
+        .await
+        .map_err(|error| format!("turn cost replay: {error}"))?;
+    let costs = replay
+        .facts
+        .iter()
+        .filter_map(|(_, fact)| match fact {
+            Fact::Marker(Marker::Status {
+                status: TurnStatus::Finished { cost_usd, .. },
+                ..
+            }) => Some(*cost_usd),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if costs.is_empty() {
+        return Err("claude_gates_turn_cost: the reopened gate log finished no turn".to_owned());
+    }
+    let written = nanocode_gatelog::formats::turn_costs_written();
+    let expected = written.then_some(TURN_COST).map(f64::to_bits);
+    match costs.iter().find(|cost| cost.map(f64::to_bits) != expected) {
+        None => Ok(()),
+        Some(cost) if written => Err(format!(
+            "claude_gates_turn_cost_lost: a finished turn's cost read back from the gate log as {cost:?}, not {TURN_COST}"
+        )),
+        Some(cost) => Err(format!(
+            "claude_gates_turn_cost_unflagged: with gatelog_turn_cost unwritten the gate log held a turn cost, read back as {cost:?}"
+        )),
+    }
+}
+
+fn turn_cost(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
+    let draws = Draws {
+        rounds: draws.rounds.min(MAX_ROUNDS),
+        compact: false,
+        between: true,
+        ..draws
+    };
+    let shared = Shared::new(draws);
+    let gates = gates_for(&shared);
+    let wire = Wire {
+        shared,
+        epoch: 0,
+        hold: None,
+    };
+    match epoch(seed, clock, &gates, wire, RESPONSE_TIMEOUT) {
+        (Ended::Finished, Some(Ok(text))) if text == DONE => {}
+        outcome => {
+            return Err(format!(
+                "claude_gates_turn_cost: the two-turn reference: {outcome:?}"
+            ));
+        }
+    }
+    let mut executor = Executor::new(Arc::clone(clock), Rng::derive(seed, SCOPE));
+    let out = RefCell::new(None);
+    let task: Task<'_> = Box::pin(async {
+        out.replace(Some(costs_checked(&gates, Shared::new(draws)).await));
+    });
+    executor.run(vec![task], None);
+    out.into_inner()
+        .ok_or("the turn cost check never finished")?
+}
+
 fn close_carried(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
     let shared = {
         let mut s = Shared::new(Draws {
@@ -1090,6 +1158,7 @@ pub(super) fn run(seed: u64) -> Result<u64, String> {
         if compact {
             close_carried(seed, &clock, draws)?;
         }
+        turn_cost(seed, &clock, draws)?;
         kept::check(seed, &clock, draws)?;
         pages::check(seed, &clock, draws)?;
         Ok(swept)

@@ -681,6 +681,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
             "--codex-turns" => nanocode_gatelog::sim::release_codex_turns(true),
             "--templates" => nanocode_gatelog::sim::release_templates(true),
             "--lazy-spill" => nanocode_gatelog::sim::release_lazy_spill(true),
+            "--turn-costs" => nanocode_gatelog::sim::release_turn_costs(true),
             "--keyed-formats" => nanocode_durability_core::sim::release_keyed_formats(true),
             "--seed-lines" => seed_lines = true,
             "--jobs" => jobs = rest.next()?.parse().ok().filter(|&jobs| jobs > 0)?,

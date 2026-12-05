@@ -184,6 +184,35 @@ pub fn lazy_spill_written() -> bool {
     lazy_spill_default().is_some() || crate::sim::lazy_spill_released()
 }
 
+pub const TURN_COST_FAMILY: &str = "gatelog_turn_cost";
+
+pub const TURN_COST_VERSION: u8 = 1;
+
+const TURN_COST_RELEASES: [(u8, Option<&str>); 1] = [(TURN_COST_VERSION, None)];
+
+pub const DEFAULT_TURN_COST: Option<u8> = None;
+
+#[must_use]
+pub fn turn_cost_releases() -> Vec<(u8, Option<&'static str>)> {
+    TURN_COST_RELEASES.to_vec()
+}
+
+#[must_use]
+pub fn turn_cost_default() -> Option<u8> {
+    assert!(
+        DEFAULT_TURN_COST.is_none_or(|default| TURN_COST_RELEASES
+            .iter()
+            .any(|(format, release)| *format == default && release.is_some())),
+        "a release reads the default turn cost value"
+    );
+    DEFAULT_TURN_COST
+}
+
+#[must_use]
+pub fn turn_costs_written() -> bool {
+    turn_cost_default().is_some() || crate::sim::turn_costs_released()
+}
+
 pub const TEMPLATE_FAMILY: &str = "gatelog_template";
 
 pub const TEMPLATE_VERSION: u8 = 1;

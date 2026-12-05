@@ -278,3 +278,14 @@ pub fn release_lazy_spill(released: bool) {
 pub(crate) fn lazy_spill_released() -> bool {
     LAZY_SPILL_RELEASED.load(std::sync::atomic::Ordering::Relaxed)
 }
+
+static TURN_COSTS_RELEASED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn release_turn_costs(released: bool) {
+    TURN_COSTS_RELEASED.store(released, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn turn_costs_released() -> bool {
+    TURN_COSTS_RELEASED.load(std::sync::atomic::Ordering::Relaxed)
+}
