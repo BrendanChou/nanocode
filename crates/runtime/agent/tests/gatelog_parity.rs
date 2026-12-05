@@ -816,3 +816,237 @@ fn nested_code_mode_calls_derived_from_effect_result_metadata() {
         assert_eq!(rest[2], "run.completed:");
     });
 }
+
+#[test]
+fn fallback_cost_derived_from_model_out_when_turn_cost_absent() {
+    use nanocode_agent::durability::facts::{Decision, Fact, ModelOut, Value};
+    use nanocode_gatelog::Block;
+
+    struct InlineExtract;
+    impl Extract for InlineExtract {
+        fn blocks(&self, body: &RawValue) -> Result<Extracted, String> {
+            Ok(Extracted {
+                blocks: vec![Block::Native(body.get().as_bytes().to_vec())],
+                cost: 0,
+                retrievable: false,
+            })
+        }
+        fn response(&self, blocks: &[Block]) -> Result<Box<RawValue>, String> {
+            let Some(Block::Native(bytes)) = blocks.first() else {
+                return Err("missing native block".into());
+            };
+            let text = String::from_utf8(bytes.clone()).map_err(|e| e.to_string())?;
+            RawValue::from_string(text).map_err(|e| e.to_string())
+        }
+        fn intended(&self, _: &[Block], _: usize) -> Option<Intended> {
+            None
+        }
+    }
+
+    let rt = nanocode_executor::Builder::new_multi_thread()
+        .worker_threads(2)
+        .build()
+        .expect("a tokio runtime");
+
+    rt.block_on(async {
+        let store = make_store();
+        let config = GateConfig {
+            store: Arc::clone(&store) as SharedGates,
+            policy: Policy {
+                codec: Codec::Plain,
+                at_risk: AtRisk::default(),
+                seen: Window::Turns(64),
+                thinking: ThinkingRetention::Session,
+            },
+            extract: Arc::new(InlineExtract),
+            tools: Arc::new(MinimalTools),
+            workspace: None,
+        };
+        let facts = Arc::new(GateFacts::new(config));
+        let log = GateLog::new_sync_durable(facts.log(SESSION_ID), SESSION_ID)
+            .await
+            .expect("open sync durable");
+
+        // 1. Failed Claude turn with one real ModelOut + one replayed ModelOut (replayed must not double-count).
+        log.submit(&submission("t-claude-fail")).await.expect("submit");
+        log.start("t-claude-fail").await.expect("start");
+        let claude_resp = serde_json::value::to_raw_value(&json!({
+            "model": "claude-sonnet-4-6",
+            "stop_reason": "tool_use",
+            "content": [{"type": "text", "text": "searching"}],
+            "usage": {"input_tokens": 8, "output_tokens": 4}
+        }))
+        .unwrap();
+        log.facts()
+            .append_at_tip(Box::new(move |_unseen, sink| {
+                sink.append(Fact::ModelOut(ModelOut {
+                    turn: "t-claude-fail".into(),
+                    response: Value::Inline(claude_resp),
+                    content: None,
+                    replayed: false,
+                    duration_ns: None,
+                    attempt: None,
+                    time_to_first_event_ns: None,
+                    time_to_first_output_ns: None,
+                }))
+            }))
+            .await
+            .expect("append claude");
+        log.finish("t-claude-fail", TurnState::Failed, &Map::new())
+            .await
+            .expect("finish");
+
+        // 2. Unpriced custom model must NOT emit 0.0.
+        log.submit(&submission("t-unpriced")).await.expect("submit");
+        log.start("t-unpriced").await.expect("start");
+        let unpriced_resp = serde_json::value::to_raw_value(&json!({
+            "model": "custom-unpriced-model",
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "ok"}],
+            "usage": {"input_tokens": 100, "output_tokens": 50}
+        }))
+        .unwrap();
+        log.facts()
+            .append_at_tip(Box::new(move |_unseen, sink| {
+                sink.append(Fact::ModelOut(ModelOut {
+                    turn: "t-unpriced".into(),
+                    response: Value::Inline(unpriced_resp),
+                    content: None,
+                    replayed: false,
+                    duration_ns: None,
+                    attempt: None,
+                    time_to_first_event_ns: None,
+                    time_to_first_output_ns: None,
+                }))
+            }))
+            .await
+            .expect("append unpriced");
+        log.finish("t-unpriced", TurnState::Completed, &Map::new())
+            .await
+            .expect("finish");
+
+        // 3. Gemini turn using persisted Antigravity Settings decision for model name.
+        log.submit(&submission("t-gemini")).await.expect("submit");
+        log.start("t-gemini").await.expect("start");
+        let settings_decision = serde_json::value::to_raw_value(&json!({
+            "settings": {
+                "model": {"backend": "antigravity", "model": "gemini-4-neon"},
+                "thinking": "medium"
+            }
+        }))
+        .unwrap();
+        let gemini_resp = serde_json::value::to_raw_value(&json!({
+            "counters": {"usage": {"input": 1000, "cached": 200, "output": 100, "reasoning": 50}}
+        }))
+        .unwrap();
+        log.facts()
+            .append_at_tip(Box::new(move |_unseen, sink| {
+                sink.append(Fact::Decision(Decision::Backend(settings_decision)))?;
+                sink.append(Fact::ModelOut(ModelOut {
+                    turn: "t-gemini".into(),
+                    response: Value::Inline(gemini_resp),
+                    content: None,
+                    replayed: false,
+                    duration_ns: None,
+                    attempt: None,
+                    time_to_first_event_ns: None,
+                    time_to_first_output_ns: None,
+                }))
+            }))
+            .await
+            .expect("append gemini");
+        log.finish("t-gemini", TurnState::Completed, &Map::new())
+            .await
+            .expect("finish");
+
+        // 4. Hedged Claude turn with stored usage.estimated_cost.
+        log.submit(&submission("t-hedged")).await.expect("submit");
+        log.start("t-hedged").await.expect("start");
+        let hedged_resp = serde_json::value::to_raw_value(&json!({
+            "model": "claude-sonnet-4-6",
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "hedged"}],
+            "usage": {
+                "input_tokens": 8,
+                "output_tokens": 4,
+                "hedge_input_tokens": 8,
+                "estimated_cost": {
+                    "usd": "0.000108",
+                    "input_usd": "0.000048",
+                    "cached_input_usd": "0",
+                    "cache_write_input_usd": "0",
+                    "output_usd": "0.00006"
+                }
+            }
+        }))
+        .unwrap();
+        log.facts()
+            .append_at_tip(Box::new(move |_unseen, sink| {
+                sink.append(Fact::ModelOut(ModelOut {
+                    turn: "t-hedged".into(),
+                    response: Value::Inline(hedged_resp),
+                    content: None,
+                    replayed: false,
+                    duration_ns: None,
+                    attempt: None,
+                    time_to_first_event_ns: None,
+                    time_to_first_output_ns: None,
+                }))
+            }))
+            .await
+            .expect("append hedged");
+        log.finish("t-hedged", TurnState::Completed, &Map::new())
+            .await
+            .expect("finish");
+
+        let page = log.page(0, 200).await.expect("page");
+        let mut by_turn: std::collections::HashMap<String, (String, Option<f64>)> =
+            std::collections::HashMap::new();
+        for ev in &page.events {
+            let parsed: serde_json::Value = serde_json::from_str(ev.event.get()).unwrap();
+            let ty = parsed["event"]["type"].as_str().unwrap_or("");
+            if ty == "run.completed" || ty == "run.failed" {
+                let payload = &parsed["event"]["payload"];
+                by_turn.insert(
+                    payload["request_id"].as_str().unwrap().to_owned(),
+                    (ty.to_owned(), payload["cost_usd"].as_f64()),
+                );
+            }
+        }
+
+        let (ty, cost) = by_turn.get("t-claude-fail").expect("t-claude-fail event");
+        assert_eq!(ty, "run.failed");
+        assert!((cost.expect("claude fallback cost") - 0.000084).abs() < 1e-12, "got {cost:?}");
+
+        let (ty, cost) = by_turn.get("t-unpriced").expect("t-unpriced event");
+        assert_eq!(ty, "run.completed");
+        assert_eq!(*cost, None, "unpriced model must not emit 0.0");
+
+        let (ty, cost) = by_turn.get("t-gemini").expect("t-gemini event");
+        assert_eq!(ty, "run.completed");
+        let expected_gemini = serde_json::to_value(
+            nanocode_agent::estimate_gemini_cost(
+                "gemini-4-neon",
+                nanocode_agent::GeminiTokens {
+                    input_tokens: 1000,
+                    cached_input_tokens: 200,
+                    output_tokens: 150,
+                },
+            )
+            .expect("gemini price"),
+        )
+        .unwrap()["usd"]
+            .as_str()
+            .unwrap()
+            .parse::<f64>()
+            .unwrap();
+        assert!(
+            (cost.expect("gemini fallback cost") - expected_gemini).abs() < 1e-12,
+            "got {cost:?}, expected {expected_gemini}"
+        );
+
+        let (ty, cost) = by_turn.get("t-hedged").expect("t-hedged event");
+        assert_eq!(ty, "run.completed");
+        assert!((cost.expect("hedged fallback cost") - 0.000108).abs() < 1e-12, "got {cost:?}");
+    });
+}

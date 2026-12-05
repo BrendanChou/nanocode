@@ -2,10 +2,13 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use nanocode_agent_core::NanocodeError;
+use nanocode_agent_core::{
+    ClaudeModel, ClaudeTokens, EstimatedUsdCost, GeminiTokens, Model, NanocodeError, ReportedCost,
+    ServiceTier, UsdAmount, estimate_gemini_cost, estimate_tokens,
+};
 use nanocode_agent_core::backend::{BackendFuture, DurableTurns, TurnAdmission, TurnEnding};
 use nanocode_durability::facts::{
-    EffectResult as FactEffectResult, Fact, FactLog, Input, InputKind, Intent as FactIntent,
+    Decision, EffectResult as FactEffectResult, Fact, FactLog, Input, InputKind, Intent as FactIntent,
     IntentTarget, Marker, ModelOut, Outcome as FactOutcome, StoredFact, TurnStatus, Value,
 };
 use nanocode_gatelog::Block;
@@ -1307,6 +1310,171 @@ fn parse_usage(response: &RawValue) -> ParsedUsage {
     }
 }
 
+fn extract_backend_decision_model(raw: &RawValue) -> Option<String> {
+    let parsed: Json = serde_json::from_str(raw.get()).ok()?;
+    let model = parsed.get("settings")?.get("model")?;
+    if let Some(name) = model.as_str() {
+        return (!name.is_empty()).then(|| name.to_owned());
+    }
+    let name = model.get("model")?.as_str()?;
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+fn estimate_model_out_cost(response: &RawValue, fallback_model: Option<&str>) -> Option<UsdAmount> {
+    let obj: Json = serde_json::from_str(response.get()).ok()?;
+    let model_str = obj
+        .get("model")
+        .and_then(Json::as_str)
+        .or(fallback_model);
+
+    if let Some(usage) = obj.get("usage") {
+        if let Some(cost) = usage
+            .get("estimated_cost")
+            .and_then(|v| serde_json::from_value::<EstimatedUsdCost>(v.clone()).ok())
+        {
+            return Some(cost.amount());
+        }
+        if let Some(cost) = usage
+            .get("reported_cost")
+            .and_then(|v| serde_json::from_value::<ReportedCost>(v.clone()).ok())
+        {
+            return Some(cost.usd);
+        }
+        if let Some(usd) = usage
+            .get("cost")
+            .and_then(Json::as_f64)
+            .filter(|usd| usd.is_finite() && *usd >= 0.0)
+        {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let nano_usd = (usd * 1e9).round() as u64;
+            return Some(UsdAmount::from_nano_usd(nano_usd));
+        }
+
+        let model_str = model_str?;
+        if let Ok(claude_model) = model_str.parse::<ClaudeModel>() {
+            let input_tokens = usage.get("input_tokens").and_then(Json::as_u64).unwrap_or(0);
+            let cache_read_input_tokens = usage
+                .get("cache_read_input_tokens")
+                .and_then(Json::as_u64)
+                .unwrap_or(0);
+            let output_tokens = usage
+                .get("output_tokens")
+                .and_then(Json::as_u64)
+                .unwrap_or(0);
+            let (cache_write_5m_input_tokens, cache_write_1h_input_tokens) =
+                if let Some(created) = usage.get("cache_creation") {
+                    (
+                        created
+                            .get("ephemeral_5m_input_tokens")
+                            .and_then(Json::as_u64)
+                            .unwrap_or(0),
+                        created
+                            .get("ephemeral_1h_input_tokens")
+                            .and_then(Json::as_u64)
+                            .unwrap_or(0),
+                    )
+                } else {
+                    (
+                        usage
+                            .get("cache_creation_input_tokens")
+                            .and_then(Json::as_u64)
+                            .unwrap_or(0),
+                        0,
+                    )
+                };
+            let fast_mode = obj.get("service_tier").and_then(Json::as_str) == Some("fast");
+            return claude_model
+                .estimate_cost(
+                    ClaudeTokens {
+                        input_tokens,
+                        cache_read_input_tokens,
+                        cache_write_5m_input_tokens,
+                        cache_write_1h_input_tokens,
+                        output_tokens,
+                    },
+                    fast_mode,
+                )
+                .map(|c| c.amount());
+        }
+
+        if let Some(codex_model) = Model::known(model_str) {
+            if matches!(codex_model, Model::Custom(_) | Model::DaybreakBlue) {
+                return None;
+            }
+            let input_tokens = usage.get("input_tokens").and_then(Json::as_u64).unwrap_or(0);
+            let output_tokens = usage
+                .get("output_tokens")
+                .and_then(Json::as_u64)
+                .unwrap_or(0);
+            let cached_tokens = usage
+                .get("input_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(Json::as_u64)
+                .unwrap_or(0);
+            let cache_write_tokens = usage
+                .get("input_tokens_details")
+                .and_then(|d| d.get("cache_write_tokens"))
+                .and_then(Json::as_u64)
+                .unwrap_or(0);
+            let service_tier = match obj.get("service_tier").and_then(Json::as_str) {
+                Some("priority") => ServiceTier::Priority,
+                Some("fast") => ServiceTier::Fast,
+                Some("ultrafast") => ServiceTier::Ultrafast,
+                _ => ServiceTier::Standard,
+            };
+            return Some(
+                estimate_tokens(
+                    input_tokens,
+                    cached_tokens,
+                    cache_write_tokens,
+                    output_tokens,
+                    codex_model,
+                    service_tier,
+                )
+                .amount(),
+            );
+        }
+
+        if let Some(cost) = estimate_gemini_cost(
+            model_str,
+            GeminiTokens {
+                input_tokens: usage.get("input_tokens").and_then(Json::as_u64).unwrap_or(0),
+                cached_input_tokens: usage
+                    .get("input_tokens_details")
+                    .and_then(|d| d.get("cached_tokens"))
+                    .and_then(Json::as_u64)
+                    .unwrap_or(0),
+                output_tokens: usage
+                    .get("output_tokens")
+                    .and_then(Json::as_u64)
+                    .unwrap_or(0),
+            },
+        ) {
+            return Some(cost.amount());
+        }
+        return None;
+    }
+
+    if let Some(usage) = obj.get("counters").and_then(|c| c.get("usage")) {
+        let model_str = model_str?;
+        let input = usage.get("input").and_then(Json::as_u64).unwrap_or(0);
+        let cached = usage.get("cached").and_then(Json::as_u64).unwrap_or(0);
+        let output = usage.get("output").and_then(Json::as_u64).unwrap_or(0);
+        let reasoning = usage.get("reasoning").and_then(Json::as_u64).unwrap_or(0);
+        return estimate_gemini_cost(
+            model_str,
+            GeminiTokens {
+                input_tokens: input,
+                cached_input_tokens: cached,
+                output_tokens: output.saturating_add(reasoning),
+            },
+        )
+        .map(|c| c.amount());
+    }
+
+    None
+}
+
 fn extract_text(response: &RawValue) -> Option<String> {
     let parsed: Json = serde_json::from_str(response.get()).ok()?;
 
@@ -1661,7 +1829,7 @@ fn derive_events(
                 &RunCompletedPayload {
                     request_id: turn,
                     status: status_str,
-                    cost_usd: *cost_usd,
+                    cost_usd: (*cost_usd).or_else(|| paging.estimated_cost(turn)),
                 },
             );
             vec![body.map(|body| logged(event_cursor, Some(turn), at, body))]
@@ -1888,6 +2056,13 @@ struct Query {
 }
 
 #[derive(Default)]
+struct TurnCost {
+    nano_usd: u64,
+    calls: usize,
+    unpriced: bool,
+}
+
+#[derive(Default)]
 struct Paging {
     events: Vec<LoggedEvent>,
     bytes: usize,
@@ -1895,6 +2070,9 @@ struct Paging {
     calls: HashMap<String, Called>,
     outputs: Vec<(u64, Box<RawValue>)>,
     answering: Option<String>,
+    session_model: Option<String>,
+    turn_models: HashMap<String, String>,
+    costs: HashMap<String, TurnCost>,
 }
 
 struct Called {
@@ -1910,6 +2088,7 @@ impl Paging {
         seq: u64,
         fact: &StoredFact,
     ) -> ControlFlow<()> {
+        self.track_session_model(fact);
         let wanted = query.wanted.as_deref();
         if wanted.is_some_and(|wanted| self.turn_of(fact) != Some(wanted)) {
             return ControlFlow::Continue(());
@@ -1945,11 +2124,33 @@ impl Paging {
         ControlFlow::Continue(())
     }
 
+    fn track_session_model(&mut self, fact: &StoredFact) {
+        match fact {
+            Fact::Decision(Decision::Route { model }) => {
+                self.session_model = Some(model.clone());
+            }
+            Fact::Decision(Decision::Backend(raw)) => {
+                if let Some(model) = extract_backend_decision_model(raw) {
+                    self.session_model = Some(model);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn track(&mut self, seq: u64, fact: &StoredFact) {
         match fact {
+            Fact::Marker(Marker::RunConfig {
+                turn,
+                model: Some(model),
+                ..
+            }) => {
+                self.turn_models.insert(turn.clone(), model.clone());
+            }
             Fact::ModelOut(ModelOut {
                 turn,
                 response: Value::Inline(response),
+                replayed,
                 ..
             }) => {
                 if self.answering.as_deref() != Some(turn) {
@@ -1957,6 +2158,30 @@ impl Paging {
                     self.answering = Some(turn.clone());
                 }
                 self.outputs.push((seq, response.clone()));
+                if !*replayed {
+                    let entry = self.costs.entry(turn.clone()).or_default();
+                    entry.calls += 1;
+                    let fallback_model = self
+                        .turn_models
+                        .get(turn)
+                        .or(self.session_model.as_ref())
+                        .map(String::as_str);
+                    match estimate_model_out_cost(response, fallback_model) {
+                        Some(amount) => {
+                            entry.nano_usd = entry.nano_usd.saturating_add(amount.nano_usd());
+                        }
+                        None => entry.unpriced = true,
+                    }
+                }
+            }
+            Fact::ModelOut(ModelOut {
+                turn,
+                replayed: false,
+                ..
+            }) => {
+                let entry = self.costs.entry(turn.clone()).or_default();
+                entry.calls += 1;
+                entry.unpriced = true;
             }
             Fact::Intent(FactIntent {
                 turn,
@@ -1981,9 +2206,25 @@ impl Paging {
         }
     }
 
+    fn estimated_cost(&self, turn: &str) -> Option<f64> {
+        let cost = self.costs.get(turn)?;
+        (cost.calls > 0 && !cost.unpriced)
+            .then(|| UsdAmount::from_nano_usd(cost.nano_usd).as_f64())
+    }
+
     fn settle(&mut self, fact: &StoredFact) {
-        if let Fact::EffectResult(FactEffectResult { call_id, .. }) = fact {
-            self.calls.remove(call_id);
+        match fact {
+            Fact::EffectResult(FactEffectResult { call_id, .. }) => {
+                self.calls.remove(call_id);
+            }
+            Fact::Marker(Marker::Status {
+                turn,
+                status: TurnStatus::Finished { .. },
+            }) => {
+                self.costs.remove(turn);
+                self.turn_models.remove(turn);
+            }
+            _ => {}
         }
     }
 

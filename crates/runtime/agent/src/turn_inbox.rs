@@ -311,6 +311,7 @@ struct Requests {
     requests: HashMap<String, Request>,
     turns: HashMap<String, String>,
     usage: HashMap<String, nanocode_agent_core::TurnUsage>,
+    cost_usd: HashMap<String, f64>,
     holder: Option<String>,
 }
 
@@ -347,11 +348,78 @@ impl Requests {
 
     fn finished(&mut self, id: &str) {
         self.usage.remove(id);
+        self.cost_usd.remove(id);
         self.turns.retain(|_, request| request != id);
         if let Some(request) = self.requests.get_mut(id) {
             request.cancelled = false;
         }
         self.tidy(id);
+    }
+
+    fn resolve_owner(&self, attributed: Option<&str>, event_request_id: &str) -> Option<String> {
+        if let Some(id) = attributed {
+            return Some(id.to_owned());
+        }
+        if !event_request_id.is_empty() {
+            let mapped = self
+                .turns
+                .get(event_request_id)
+                .cloned()
+                .unwrap_or_else(|| self.owner(event_request_id));
+            if self.requests.contains_key(&mapped) {
+                return Some(mapped);
+            }
+        }
+        let mut running = self
+            .requests
+            .iter()
+            .filter(|(_, request)| request.running.is_some())
+            .map(|(id, _)| id);
+        if let Some(only) = running.next() {
+            if running.next().is_none() {
+                return Some(only.clone());
+            }
+        }
+        (!event_request_id.is_empty()).then(|| self.owner(event_request_id))
+    }
+
+    fn record_run_costs(&mut self, events: &[SessionEvent], request_ids: &[Option<String>]) {
+        for (event, request_id) in events.iter().zip(request_ids) {
+            #[allow(irrefutable_let_patterns)]
+        let SessionEvent::Agent { event, .. } = event else {
+                continue;
+            };
+            if !matches!(
+                event.kind,
+                AgentEventKind::RunCompleted | AgentEventKind::RunFailed
+            ) {
+                continue;
+            }
+            let Ok(payload) = serde_json::from_str::<RunCost>(event.payload.get()) else {
+                continue;
+            };
+            let Some(cost_usd) = payload.cost_usd.filter(|cost| cost.is_finite()) else {
+                continue;
+            };
+            if let Some(owner) = self.resolve_owner(request_id.as_deref(), &event.request_id) {
+                self.cost_usd.insert(owner, cost_usd);
+            }
+        }
+    }
+
+    fn attach_run_cost(&self, id: &str, state: TurnState, outcome: &mut Map<String, Value>) {
+        let has_estimated_cost = outcome
+            .get("ok")
+            .and_then(|ok| ok.get("usage"))
+            .and_then(|usage| usage.get("estimated_cost"))
+            .is_some();
+        if !outcome.contains_key("cost_usd")
+            && (!matches!(state, TurnState::Completed) || !has_estimated_cost)
+        {
+            if let Some(cost_usd) = self.cost_usd.get(id).copied() {
+                outcome.insert("cost_usd".into(), serde_json::json!(cost_usd));
+            }
+        }
     }
 }
 
@@ -813,6 +881,12 @@ struct Identifiers {
     request_id: Option<String>,
 }
 
+#[derive(Default, Deserialize)]
+struct RunCost {
+    #[serde(default)]
+    cost_usd: Option<f64>,
+}
+
 #[derive(Serialize)]
 pub(crate) struct Envelope<'a> {
     #[serde(flatten)]
@@ -938,6 +1012,9 @@ impl<L: EventLog + ?Sized> LogSink<L> {
         }
         let annotation = self.0.host.annotate();
         let request_ids: Vec<_> = events.iter().map(|event| self.0.attribute(event)).collect();
+        self.0
+            .state
+            .update(|state| state.record_run_costs(&events, &request_ids));
         let boundary = self.0.log.tick().is_none()
             || events
                 .iter()
@@ -1922,6 +1999,9 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
         state: TurnState,
         mut outcome: Map<String, Value>,
     ) -> Result<Driven, InboxError> {
+        self.shared
+            .state
+            .read(|requests| requests.attach_run_cost(id, state, &mut outcome));
         outcome.extend(self.shared.host.finishing(id).await);
         let finished = self.shared.log.finish(id, state, &outcome).await?;
         self.shared.state.update(|state| state.finished(id));
@@ -1986,5 +2066,102 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
         let message = result.into_final_message();
         self.agent.flush().await?;
         Ok(message)
+    }
+}
+
+#[cfg(test)]
+mod run_cost_tests {
+    use super::*;
+
+    fn run_event(kind: AgentEventKind, request_id: &str, payload: Value) -> SessionEvent {
+        SessionEvent::Agent {
+            event: AgentEvent {
+                protocol_version: AGENT_EVENT_PROTOCOL_VERSION,
+                request_id: request_id.into(),
+                seq: 1,
+                kind,
+                payload: serde_json::value::to_raw_value(&payload).unwrap().into(),
+            },
+            timing: AgentEventTiming {
+                emitted_ns: 0,
+                source_received_ns: None,
+            },
+            received_ns: 0,
+        }
+    }
+
+    #[test]
+    fn failed_and_cancelled_turns_attach_recorded_run_cost() {
+        let mut state = Requests::default();
+        state.requests.insert(
+            "attempt-1".into(),
+            Request {
+                running: Some(Run::Inbox),
+                cancelled: false,
+            },
+        );
+        let events = vec![run_event(
+            AgentEventKind::RunFailed,
+            "internal-turn-id",
+            serde_json::json!({"status": "failed", "cost_usd": 0.00425}),
+        )];
+        state.record_run_costs(&events, &[None]);
+
+        let mut failed_outcome = fields(serde_json::json!({"error": "budget"}));
+        state.attach_run_cost("attempt-1", TurnState::Failed, &mut failed_outcome);
+        assert_eq!(
+            failed_outcome.get("cost_usd").and_then(Value::as_f64),
+            Some(0.00425)
+        );
+
+        let mut cancelled_outcome = fields(serde_json::json!({"cancelled": true}));
+        state.attach_run_cost("attempt-1", TurnState::Cancelled, &mut cancelled_outcome);
+        assert_eq!(
+            cancelled_outcome.get("cost_usd").and_then(Value::as_f64),
+            Some(0.00425)
+        );
+
+        let mut completed_with_usage = fields(serde_json::json!({
+            "ok": {
+                "usage": {
+                    "estimated_cost": {"usd": 0.01}
+                }
+            }
+        }));
+        state.attach_run_cost("attempt-1", TurnState::Completed, &mut completed_with_usage);
+        assert!(!completed_with_usage.contains_key("cost_usd"));
+
+        state.finished("attempt-1");
+        assert!(!state.cost_usd.contains_key("attempt-1"));
+    }
+
+    #[test]
+    fn attributed_or_mapped_request_id_wins_with_concurrent_requests() {
+        let mut state = Requests::default();
+        for id in ["req-a", "req-b"] {
+            state.requests.insert(
+                id.into(),
+                Request {
+                    running: Some(Run::Inbox),
+                    cancelled: false,
+                },
+            );
+        }
+        state.turns.insert("turn-b".into(), "req-b".into());
+        let events = vec![
+            run_event(
+                AgentEventKind::RunFailed,
+                "turn-b",
+                serde_json::json!({"status": "failed", "cost_usd": 0.12}),
+            ),
+            run_event(
+                AgentEventKind::RunCompleted,
+                "other",
+                serde_json::json!({"status": "completed", "cost_usd": 0.34}),
+            ),
+        ];
+        state.record_run_costs(&events, &[None, Some("req-a".into())]);
+        assert_eq!(state.cost_usd.get("req-b").copied(), Some(0.12));
+        assert_eq!(state.cost_usd.get("req-a").copied(), Some(0.34));
     }
 }
