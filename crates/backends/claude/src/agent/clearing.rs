@@ -133,7 +133,10 @@ pub(super) fn clear_tool_results_cached(
             }
             settled = end;
         } else {
-            clear(&mut messages[message].make_mut().content, &results[at - base..end - base]);
+            clear(
+                &mut messages[message].make_mut().content,
+                &results[at - base..end - base],
+            );
             updated_ids.push((message, messages[message].wire_id()));
         }
         at = end;

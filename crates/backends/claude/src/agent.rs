@@ -976,7 +976,7 @@ pub struct ClaudeBuilder {
     restored: Option<Box<Snapshot>>,
     folded_route: Option<(String, Option<crate::Effort>)>,
     folded_wire_seed: Option<Arc<[u8]>>,
-    folded_wire_body: Option<Arc<[u8]>>,
+    folded_wire_body: Option<nanocode_sync::SectionBytes>,
     folded_system: Option<Arc<Value>>,
     lineage: Option<Lineage>,
     conversation_id: Option<String>,
@@ -6212,7 +6212,11 @@ impl State {
                 )
             ))
         .then(|| {
-            let display = if self.headless { "omitted" } else { "summarized" };
+            let display = if self.headless {
+                "omitted"
+            } else {
+                "summarized"
+            };
             json!({
                 "type":"adaptive",
                 "display":display,
@@ -8484,18 +8488,17 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         .unwrap_or_default();
     let policy = crate::code_mode_policy::claude_tool_policy();
     let float_timeout_returns_within_ms = policy
-        .returns_within("Bash", &json!({"command": "echo ok", "timeout": timeout_float}))
+        .returns_within(
+            "Bash",
+            &json!({"command": "echo ok", "timeout": timeout_float}),
+        )
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     let text_20k = "x".repeat(20_000 * 4);
-    let (_, dropped_20k) = bound_tool_result(
-        ToolResultContent::Text(text_20k),
-        TOOL_RESULT_TOKEN_LIMIT,
-    );
+    let (_, dropped_20k) =
+        bound_tool_result(ToolResultContent::Text(text_20k), TOOL_RESULT_TOKEN_LIMIT);
     let text_30k = "x".repeat(30_000 * 4);
-    let (bounded_30k, dropped_30k) = bound_tool_result(
-        ToolResultContent::Text(text_30k),
-        TOOL_RESULT_TOKEN_LIMIT,
-    );
+    let (bounded_30k, dropped_30k) =
+        bound_tool_result(ToolResultContent::Text(text_30k), TOOL_RESULT_TOKEN_LIMIT);
     let code_mode_30k_truncated = dropped_30k.is_some()
         && matches!(bounded_30k, ToolResultContent::Text(ref s) if s.contains("tokens truncated"));
     Ok(ClaudeParityProbe {
@@ -8514,7 +8517,6 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         code_mode_limit_tokens: TOOL_RESULT_TOKEN_LIMIT,
     })
 }
-
 
 fn decode_claude_durable_prompt(input: Value) -> Result<Prompt> {
     let value = match input.get("prompt").cloned() {
@@ -8539,13 +8541,22 @@ mod durable_prompt_tests {
         let prompt = Prompt::new("hello child");
         let envelope = serde_json::json!({ "prompt": prompt });
         let decoded_env = decode_claude_durable_prompt(envelope).unwrap();
-        assert_eq!(serde_json::to_value(&decoded_env).unwrap(), serde_json::to_value(&prompt).unwrap());
+        assert_eq!(
+            serde_json::to_value(&decoded_env).unwrap(),
+            serde_json::to_value(&prompt).unwrap()
+        );
 
         let raw = serde_json::to_value(&prompt).unwrap();
         let decoded_raw = decode_claude_durable_prompt(raw).unwrap();
-        assert_eq!(serde_json::to_value(&decoded_raw).unwrap(), serde_json::to_value(&prompt).unwrap());
+        assert_eq!(
+            serde_json::to_value(&decoded_raw).unwrap(),
+            serde_json::to_value(&prompt).unwrap()
+        );
 
         let err = decode_claude_durable_prompt(serde_json::json!({})).unwrap_err();
-        assert!(err.to_string().contains("durable Claude prompt envelope is missing its prompt"));
+        assert!(
+            err.to_string()
+                .contains("durable Claude prompt envelope is missing its prompt")
+        );
     }
 }

@@ -37,7 +37,10 @@ async fn append_admitted(
     prefix: Option<String>,
 ) -> Result<Noticed> {
     loop {
-        let seen = state.session.get().map_or(0, crate::session::Session::revision);
+        let seen = state
+            .session
+            .get()
+            .map_or(0, crate::session::Session::revision);
         if state.life.stopped() {
             return Err(NanocodeError::AgentStopped);
         }

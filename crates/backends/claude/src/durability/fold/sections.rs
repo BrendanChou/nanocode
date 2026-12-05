@@ -170,14 +170,38 @@ struct Entry {
 
 pub(super) fn restore(
     seq: u64,
-    section: &Arc<[u8]>,
+    section: &nanocode_sync::SectionBytes,
     count: usize,
-    wire: Option<&Arc<[u8]>>,
+    wire: Option<&nanocode_sync::SectionBytes>,
 ) -> Result<Vec<Kept>, FoldError> {
-    let bytes: &[u8] = section;
-    if bytes.len() < HEAD {
+    if section.len() < HEAD {
         return Err(malformed(seq, "head"));
     }
+    let front: Arc<[u8]> = match section.whole() {
+        Some(whole) => Arc::clone(whole),
+        None => {
+            let head = section
+                .read(0..HEAD)
+                .ok_or_else(|| malformed(seq, "head"))?;
+            let block_count = u32::from_le_bytes(word(&head, 4)) as usize;
+            let records_len = u32::from_le_bytes(word(&head, 12)) as usize;
+            let index_len = u32::from_le_bytes(word(&head, 16)) as usize;
+            let frames_at = block_count
+                .checked_mul(BLOCK)
+                .and_then(|table| table.checked_add(HEAD))
+                .and_then(|at| at.checked_add(records_len))
+                .and_then(|at| at.checked_add(index_len))
+                .filter(|&at| at <= section.len())
+                .ok_or_else(|| malformed(seq, "length its head gives"))?;
+            Arc::from(
+                section
+                    .read(0..frames_at)
+                    .ok_or_else(|| malformed(seq, "length its head gives"))?
+                    .as_ref(),
+            )
+        }
+    };
+    let bytes: &[u8] = &front;
     let [version, flags] = word::<2>(bytes, 0);
     let reserved = u16::from_le_bytes(word(bytes, 2));
     if version > VERSION {
@@ -213,7 +237,7 @@ pub(super) fn restore(
     let frames_at = index_at
         .checked_add(index_len)
         .ok_or_else(|| malformed(seq, "index area"))?;
-    if frames_at.checked_add(frames_len) != Some(bytes.len()) {
+    if frames_at.checked_add(frames_len) != Some(section.len()) {
         return Err(malformed(seq, "length its head gives"));
     }
     if message_count != count {
@@ -334,7 +358,7 @@ pub(super) fn restore(
         return Err(malformed(seq, "indexes filling the index area"));
     }
     let index = Arc::new(FoldIndex {
-        section: Arc::clone(section),
+        section: Arc::clone(&front),
         frames: frames.into_boxed_slice(),
         plain: index_plain,
         dictionary,
@@ -375,10 +399,7 @@ pub(super) fn restore(
             let start = frames_at + entry.frame_at;
             Arc::new(ColdBlock::kept(
                 KeptBody {
-                    source: KeptSource::Section(
-                        Arc::clone(section),
-                        start..start + entry.frame_len,
-                    ),
+                    source: KeptSource::Section(section.clone(), start..start + entry.frame_len),
                     slots: entry.slots,
                     plain_len: entry.plain_len,
                     bash: entry.bash,

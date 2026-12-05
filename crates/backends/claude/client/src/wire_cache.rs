@@ -970,11 +970,21 @@ impl CachedBody {
     }
 
     fn planted<M: WireMessage>(
-        bytes: &[u8],
+        section: &nanocode_sync::SectionBytes,
         seed: &[u8],
         messages: &[M],
         chunk_store: Option<&Arc<dyn WireChunkStore>>,
     ) -> Option<Self> {
+        let head = section.read(0..WIRE_BODY_HEAD.min(section.len()))?;
+        let head_word = |at: usize| -> Option<usize> {
+            usize::try_from(u32::from_le_bytes(head.get(at..at + 4)?.try_into().ok()?)).ok()
+        };
+        let front_len = WIRE_BODY_HEAD
+            .checked_add(head_word(4)?.checked_mul(WIRE_BODY_CHUNK)?)?
+            .checked_add(head_word(12)?)?
+            .checked_add(head_word(16)?)?;
+        let front = section.read(0..front_len.min(section.len()))?;
+        let bytes: &[u8] = &front;
         let word = |at: usize| -> Option<usize> {
             usize::try_from(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?)).ok()
         };
@@ -989,7 +999,7 @@ impl CachedBody {
         let lengths_at = WIRE_BODY_HEAD.checked_add(chunks.checked_mul(WIRE_BODY_CHUNK)?)?;
         let seed_at = lengths_at.checked_add(word(12)?)?;
         let frames_at = seed_at.checked_add(word(16)?)?;
-        if frames_at.checked_add(wide(20)?)? != bytes.len()
+        if frames_at.checked_add(wide(20)?)? != section.len()
             || bytes.get(seed_at..frames_at)? != seed
         {
             return None;
@@ -1007,9 +1017,9 @@ impl CachedBody {
                 break;
             }
             let frame_at = frames_at.checked_add(wide(entry)?)?;
-            let frame = bytes.get(frame_at..frame_at.checked_add(word(entry + 8)?)?)?;
+            let frame = section.read(frame_at..frame_at.checked_add(word(entry + 8)?)?)?;
             let plain: Arc<str> =
-                Arc::from(String::from_utf8(inflate(frame, word(entry + 12)?)?).ok()?);
+                Arc::from(String::from_utf8(inflate(&frame, word(entry + 12)?)?).ok()?);
             let mut ranges = Vec::with_capacity(count);
             let mut end = 0;
             for length in lengths
@@ -1064,7 +1074,7 @@ impl CachedBody {
             body.sealed_messages += count;
             body.sealed_counts.push(count);
             body.frames.push(match &sealed {
-                SealedChunk::Plain(_, _) => Some(Arc::from(frame)),
+                SealedChunk::Plain(_, _) => Some(Arc::from(frame.as_ref())),
                 SealedChunk::External(_) => None,
             });
             body.ids.extend(
@@ -1711,7 +1721,7 @@ pub struct WireCache {
     system: Atom<Option<Arc<Encoded<Arc<Value>>>>>,
     hashed: Slot<Hashed>,
     seed: Slot<(Arc<[u8]>, bool)>,
-    planted: Slot<Arc<[u8]>>,
+    planted: Slot<nanocode_sync::SectionBytes>,
     seeded: Slot<(Arc<[u8]>, usize)>,
     layouts: Slot<Layouts>,
     planning: std::sync::OnceLock<Option<Arc<dyn RecordSource>>>,
@@ -1813,7 +1823,7 @@ impl WireCache {
         self.seed.put((seed, verify));
     }
 
-    pub fn plant_wire_body(&self, body: Arc<[u8]>) {
+    pub fn plant_wire_body(&self, body: nanocode_sync::SectionBytes) {
         self.planted.put(body);
     }
 

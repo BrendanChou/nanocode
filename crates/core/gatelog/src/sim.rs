@@ -43,10 +43,11 @@ pub enum Mutation {
     SpillUnprobed,
     ColdSealTakesAll,
     TemplateDictUnshipped,
+    SectionsUnpaged,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 40] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -86,6 +87,7 @@ impl Mutation {
         Self::SpillUnprobed,
         Self::ColdSealTakesAll,
         Self::TemplateDictUnshipped,
+        Self::SectionsUnpaged,
     ];
 
     #[must_use]
@@ -131,6 +133,7 @@ impl Mutation {
             Self::SpillUnprobed => "spill_unprobed",
             Self::TemplateDictUnshipped => "template_dict_unshipped",
             Self::ColdSealTakesAll => "cold_seal_takes_all",
+            Self::SectionsUnpaged => "sections_unpaged",
         }
     }
 
@@ -143,6 +146,16 @@ impl Mutation {
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
+
+static PAGED_SECTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn paged_section() {
+    PAGED_SECTIONS.fetch_add(1, Ordering::AcqRel);
+}
+
+pub fn paged_sections() -> u64 {
+    PAGED_SECTIONS.load(Ordering::Acquire)
+}
 
 pub fn mutate(mutation: Mutation) {
     MUTATION.store(mutation as u8, Ordering::SeqCst);

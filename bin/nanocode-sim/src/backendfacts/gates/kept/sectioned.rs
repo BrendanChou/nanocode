@@ -1,4 +1,3 @@
-
 use nanocode_digest::xxh64;
 use nanocode_gatelog::sections::{self, Section, seal_sections, stored_sections};
 
@@ -364,9 +363,18 @@ pub(super) fn damaged(
     }
     [
         ("torn head section", torn_head(body, key, codec)),
-        ("compressed live section frame cut short", packed_frame_cut(body, key)),
-        ("compressed live section plain length off by one", packed_plain_len(body, key)),
-        ("compressed live section under another dictionary", packed_dictionary(body, key)),
+        (
+            "compressed live section frame cut short",
+            packed_frame_cut(body, key),
+        ),
+        (
+            "compressed live section plain length off by one",
+            packed_plain_len(body, key),
+        ),
+        (
+            "compressed live section under another dictionary",
+            packed_dictionary(body, key),
+        ),
         ("stale fold block frame", stale_frame(body, key)),
         (
             "fold record past its block's slots",

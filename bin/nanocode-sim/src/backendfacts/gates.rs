@@ -658,10 +658,7 @@ async fn turn(gates: Arc<MemoryGates>, wire: Wire) -> Result<String, String> {
                 .set_auto_compact_token_limit(Some(COMPACT_LIMIT))
                 .await
                 .map_err(|error| error.to_string())?;
-            agent
-                .compact()
-                .await
-                .map_err(|error| error.to_string())?;
+            agent.compact().await.map_err(|error| error.to_string())?;
             agent
                 .set_auto_compact_token_limit(None)
                 .await
@@ -991,12 +988,21 @@ async fn close_checked(gates: &MemoryGates, shared: Arc<Shared>) -> Result<(), S
     let copy = Arc::new(gates.copied());
     let facts = GateFacts::new(config(Arc::clone(&copy), shared));
     let log = facts.log(SESSION);
-    let replay = log.replay().await.map_err(|error| format!("close replay: {error}"))?;
+    let replay = log
+        .replay()
+        .await
+        .map_err(|error| format!("close replay: {error}"))?;
     let close_count = replay
         .facts
         .iter()
         .filter(|(_, fact)| {
-            matches!(fact, Fact::Marker(Marker::Status { status: TurnStatus::Finished { .. }, .. }))
+            matches!(
+                fact,
+                Fact::Marker(Marker::Status {
+                    status: TurnStatus::Finished { .. },
+                    ..
+                })
+            )
         })
         .count();
     if close_count < 2 {
@@ -1098,7 +1104,7 @@ fn close_carried(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), Stri
         outcome => {
             return Err(format!(
                 "claude_gates_close_carried: the between-turns compact reference: {outcome:?}"
-            ))
+            ));
         }
     }
     let check_shared = Shared::new(Draws {

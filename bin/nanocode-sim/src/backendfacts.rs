@@ -123,6 +123,7 @@ pub enum BackendFactsMutation {
     SnapshotHeadMisread,
     SnapshotTailsUnplaced,
     ColdSealTakesAll,
+    SectionsUnpaged,
     FloorLoadScansHistory,
     WireBodyUnkept,
     SnapshotWireUnchecked,
@@ -131,7 +132,7 @@ pub enum BackendFactsMutation {
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 67] = [
+    pub const ALL: [Self; 68] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -194,6 +195,7 @@ impl BackendFactsMutation {
         Self::SnapshotHeadMisread,
         Self::SnapshotTailsUnplaced,
         Self::ColdSealTakesAll,
+        Self::SectionsUnpaged,
         Self::FloorLoadScansHistory,
         Self::WireBodyUnkept,
         Self::SnapshotWireUnchecked,
@@ -266,6 +268,7 @@ impl BackendFactsMutation {
             Self::SnapshotHeadMisread => "snapshot_head_misread",
             Self::SnapshotTailsUnplaced => "snapshot_tails_unplaced",
             Self::ColdSealTakesAll => "cold_seal_takes_all",
+            Self::SectionsUnpaged => "sections_unpaged",
             Self::FloorLoadScansHistory => "floor_load_scans_history",
             Self::WireBodyUnkept => "wire_body_unkept",
             Self::SnapshotWireUnchecked => "snapshot_wire_unchecked",
@@ -1334,6 +1337,7 @@ fn owned_mutation(mutation: BackendFactsMutation) {
             nanocode_gatelog::sim::Mutation::SnapshotTailsUnplaced
         }
         BackendFactsMutation::ColdSealTakesAll => nanocode_gatelog::sim::Mutation::ColdSealTakesAll,
+        BackendFactsMutation::SectionsUnpaged => nanocode_gatelog::sim::Mutation::SectionsUnpaged,
         _ => nanocode_gatelog::sim::Mutation::None,
     });
     nanocode_gates::sim::mutate(match mutation {

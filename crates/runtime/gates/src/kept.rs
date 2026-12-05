@@ -1,3 +1,4 @@
+use nanocode_sync::{Pages, SectionBytes};
 use std::sync::Arc;
 
 use nanocode_durability_core::{
@@ -303,7 +304,12 @@ impl Kept {
         .map_err(String::from)
     }
 
-    pub(crate) fn decode(session_key: u64, body: &[u8], verified: bool) -> Option<Self> {
+    pub(crate) fn decode(
+        session_key: u64,
+        body: &[u8],
+        verified: bool,
+        pages: &[(u8, Arc<Pages>)],
+    ) -> Option<Self> {
         let verify = !verified && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnchecked);
         if sections::sectioned(body) {
             let opened = Sections::open(session_key, body, verify).ok()?;
@@ -318,6 +324,7 @@ impl Kept {
                 kind,
                 state_len,
                 false,
+                pages,
             )?;
             return Some(Self::of(head, state, packed));
         }
@@ -333,10 +340,18 @@ impl Kept {
         tip: Tip,
         unvalidated: bool,
         verified: bool,
+        pages: &[(u8, Arc<Pages>)],
     ) -> Option<(Option<Self>, u64, u64, LiveContext)> {
         let verify = !verified && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnchecked);
         if sections::sectioned(body) {
-            return match Self::decode_sectioned_live(session_key, body, tip, unvalidated, verify) {
+            return match Self::decode_sectioned_live(
+                session_key,
+                body,
+                tip,
+                unvalidated,
+                verify,
+                pages,
+            ) {
                 Ok(decoded) => decoded,
                 Err(refusal) => {
                     crate::sim::refused_sections(refusal);
@@ -387,6 +402,7 @@ impl Kept {
         tip: Tip,
         unvalidated: bool,
         verify: bool,
+        pages: &[(u8, Arc<Pages>)],
     ) -> Result<Option<LiveDecoded>, Refusal> {
         let broken = Refusal::Broken;
         let opened = Sections::open(session_key, body, verify).map_err(|_| broken)?;
@@ -415,6 +431,7 @@ impl Kept {
                     kind,
                     state_len,
                     true,
+                    pages,
                 )
                 .ok_or(broken)?,
             )
@@ -650,6 +667,7 @@ fn read_sectioned_state(
     kind: u8,
     state_len: u64,
     past: bool,
+    pages: &[(u8, Arc<Pages>)],
 ) -> Option<(Box<RawValue>, Option<Packed>)> {
     match kind {
         JSON_STATE => read_state(reader, session_key, body, kind, state_len, past),
@@ -657,8 +675,14 @@ fn read_sectioned_state(
             let mut kept = Vec::new();
             for entry in opened.entries() {
                 if entry.kind >= sections::FOLD_COLD && entry.kind != sections::VALUES {
-                    let bytes = opened.unpacked(entry.kind, session_key).ok()??;
-                    kept.push((entry.kind, Arc::<[u8]>::from(bytes.as_ref())));
+                    let held = match pages.iter().find(|(kind, _)| *kind == entry.kind) {
+                        Some((_, pages)) => SectionBytes::Paged(Arc::clone(pages)),
+                        None => {
+                            let bytes = opened.unpacked(entry.kind, session_key).ok()??;
+                            SectionBytes::Whole(Arc::<[u8]>::from(bytes.as_ref()))
+                        }
+                    };
+                    kept.push((entry.kind, held));
                 }
             }
             let (body_box, state_bytes, at) = if past {
@@ -755,7 +779,7 @@ struct SealedState {
     session_key: u64,
     at: u64,
     len: u64,
-    sections: Option<Vec<(u8, Arc<[u8]>)>>,
+    sections: Option<Vec<(u8, SectionBytes)>>,
 }
 
 impl SealedState {
@@ -831,7 +855,7 @@ impl PackSource for SealedState {
             head,
             sections: kept
                 .iter()
-                .map(|(kind, bytes)| (*kind, Arc::new(Arc::clone(bytes)) as Arc<dyn SectionSource>))
+                .map(|(kind, bytes)| (*kind, Arc::new(bytes.clone()) as Arc<dyn SectionSource>))
                 .collect(),
         }))
     }
@@ -839,7 +863,7 @@ impl PackSource for SealedState {
 
 struct SliceRead<'a> {
     bytes: &'a [u8],
-    sections: &'a [(u8, Arc<[u8]>)],
+    sections: &'a [(u8, SectionBytes)],
 }
 
 impl PackRead for SliceRead<'_> {
@@ -856,18 +880,18 @@ impl PackRead for SliceRead<'_> {
         Ok(())
     }
 
-    fn section(&self, kind: u8) -> Option<Arc<[u8]>> {
+    fn section(&self, kind: u8) -> Option<SectionBytes> {
         self.sections
             .iter()
             .find(|(kept, _)| *kept == kind)
-            .map(|(_, bytes)| Arc::clone(bytes))
+            .map(|(_, bytes)| bytes.clone())
     }
 }
 
 struct SealedRead<'a> {
     reader: SnapshotReader<'a>,
     left: u64,
-    sections: &'a [(u8, Arc<[u8]>)],
+    sections: &'a [(u8, SectionBytes)],
 }
 
 impl PackRead for SealedRead<'_> {
@@ -875,11 +899,11 @@ impl PackRead for SealedRead<'_> {
         self.left
     }
 
-    fn section(&self, kind: u8) -> Option<Arc<[u8]>> {
+    fn section(&self, kind: u8) -> Option<SectionBytes> {
         self.sections
             .iter()
             .find(|(held, _)| *held == kind)
-            .map(|(_, bytes)| Arc::clone(bytes))
+            .map(|(_, bytes)| bytes.clone())
     }
 
     fn read_exact(&mut self, out: &mut [u8]) -> Result<(), FoldError> {

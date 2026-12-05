@@ -10,7 +10,7 @@ struct Chunk {
 }
 
 pub(crate) struct WireText {
-    section: Arc<[u8]>,
+    section: nanocode_sync::SectionBytes,
     chunks: Box<[Chunk]>,
     places: Box<[(u32, u32, u32)]>,
     last: Mutex<Option<(usize, Arc<[u8]>)>>,
@@ -37,20 +37,22 @@ fn inflate(frame: &[u8], size: usize) -> Option<Vec<u8>> {
 }
 
 impl WireText {
-    pub(crate) fn parse(section: &Arc<[u8]>) -> Option<Self> {
-        let bytes: &[u8] = section;
-        if bytes.first() != Some(&VERSION) {
+    pub(crate) fn parse(section: &nanocode_sync::SectionBytes) -> Option<Self> {
+        let head = section.read(0..HEAD.min(section.len()))?;
+        if head.first() != Some(&VERSION) {
             return None;
         }
-        let count = word(bytes, 4)?;
-        let total = word(bytes, 8)?;
+        let count = word(&head, 4)?;
+        let total = word(&head, 8)?;
         let lengths_at = HEAD.checked_add(count.checked_mul(CHUNK)?)?;
-        let seed_at = lengths_at.checked_add(word(bytes, 12)?)?;
-        let frames_at = seed_at.checked_add(word(bytes, 16)?)?;
-        let frames_len = wide(bytes, 20)?;
-        if frames_at.checked_add(frames_len)? != bytes.len() {
+        let seed_at = lengths_at.checked_add(word(&head, 12)?)?;
+        let frames_at = seed_at.checked_add(word(&head, 16)?)?;
+        let frames_len = wide(&head, 20)?;
+        if frames_at.checked_add(frames_len)? != section.len() {
             return None;
         }
+        let front = section.read(0..frames_at)?;
+        let bytes: &[u8] = &front;
         let lengths = inflate(bytes.get(lengths_at..seed_at)?, total.checked_mul(4)?)?;
         let mut chunks = Vec::with_capacity(count);
         let mut places = Vec::with_capacity(total);
@@ -62,7 +64,7 @@ impl WireText {
             let plain_len = word(bytes, entry + 12)?;
             let first = word(bytes, entry + 16)?;
             let messages = word(bytes, entry + 20)?;
-            if first != next || messages == 0 || frame_end > bytes.len() {
+            if first != next || messages == 0 || frame_end > section.len() {
                 return None;
             }
             next = first.checked_add(messages)?;
@@ -93,7 +95,7 @@ impl WireText {
             return None;
         }
         Some(Self {
-            section: Arc::clone(section),
+            section: section.clone(),
             chunks: chunks.into_boxed_slice(),
             places: places.into_boxed_slice(),
             last: Mutex::new(None),
@@ -118,7 +120,7 @@ impl WireText {
         }
         let entry = self.chunks.get(chunk)?;
         let plain: Arc<[u8]> =
-            inflate(self.section.get(entry.frame.clone())?, entry.plain_len)?.into();
+            inflate(&self.section.read(entry.frame.clone())?, entry.plain_len)?.into();
         *last = Some((chunk, Arc::clone(&plain)));
         Some(plain)
     }

@@ -944,6 +944,7 @@ struct Place {
     len: u64,
     check: u64,
     filled: bool,
+    paged: Option<usize>,
 }
 
 enum Assembling {
@@ -953,6 +954,7 @@ enum Assembling {
         body: Vec<u8>,
         places: Vec<Place>,
         chunks: Chunks,
+        pages: Vec<(u8, nanocode_sync::Pages)>,
     },
     Refused,
     Unread,
@@ -961,6 +963,7 @@ enum Assembling {
 pub struct Assembler {
     session_key: u64,
     state: Assembling,
+    paging: bool,
 }
 
 #[derive(Debug)]
@@ -968,25 +971,37 @@ pub struct Assembled {
     pub body: Vec<u8>,
     pub chunks: Chunks,
     pub verified: bool,
+    pub pages: Vec<(u8, std::sync::Arc<nanocode_sync::Pages>)>,
 }
 
 impl Assembler {
     #[must_use]
-    pub const fn new(session_key: u64) -> Self {
+    pub fn new(session_key: u64) -> Self {
         Self {
             session_key,
             state: Assembling::Empty,
+            paging: pages_sections(),
+        }
+    }
+
+    #[must_use]
+    pub const fn whole(session_key: u64) -> Self {
+        Self {
+            session_key,
+            state: Assembling::Empty,
+            paging: false,
         }
     }
 
     fn head(&mut self, head: &[u8]) {
         self.state = match head.first() {
             Some(&version) if version == crate::formats::CHUNKED_SNAPSHOT => {
-                match open_chunked(self.session_key, head) {
-                    Ok((body, places, chunks)) => Assembling::Chunked {
+                match open_chunked(self.session_key, head, self.paging) {
+                    Ok((body, places, chunks, pages)) => Assembling::Chunked {
                         body,
                         places,
                         chunks,
+                        pages,
                     },
                     Err(WireError::Version(_)) => Assembling::Unread,
                     Err(_) => Assembling::Refused,
@@ -997,7 +1012,13 @@ impl Assembler {
     }
 
     fn chunk(&mut self, key: &[u8], bytes: &[u8]) {
-        let Assembling::Chunked { body, places, .. } = &mut self.state else {
+        let Assembling::Chunked {
+            body,
+            places,
+            pages,
+            ..
+        } = &mut self.state
+        else {
             return;
         };
         let Some((kind, generation, seq)) = parse_chunk_key(key) else {
@@ -1022,7 +1043,10 @@ impl Assembler {
         let len = usize::try_from(place.len)
             .unwrap_or(usize::MAX)
             .min(bytes.len());
-        body[place.at..place.at + len].copy_from_slice(&bytes[..len]);
+        match place.paged {
+            Some(page) => pages[page].1.page(place.at, &bytes[..len]),
+            None => body[place.at..place.at + len].copy_from_slice(&bytes[..len]),
+        }
         place.filled = true;
     }
 
@@ -1034,18 +1058,35 @@ impl Assembler {
                 body,
                 chunks: Chunks::default(),
                 verified: false,
+                pages: Vec::new(),
             }),
             Assembling::Chunked {
                 body,
                 places,
                 chunks,
+                pages,
             } => {
                 let missing_ignored =
                     crate::sim::mutated(crate::sim::Mutation::SnapshotChunkMissing);
-                (missing_ignored || places.iter().all(|place| place.filled)).then_some(Assembled {
+                if !missing_ignored && !places.iter().all(|place| place.filled) {
+                    return None;
+                }
+                let pages = pages
+                    .into_iter()
+                    .map(|(kind, pages)| {
+                        pages
+                            .finished()
+                            .map(|pages| (kind, std::sync::Arc::new(pages)))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                for _ in &pages {
+                    crate::sim::paged_section();
+                }
+                Some(Assembled {
                     body,
                     chunks,
                     verified: true,
+                    pages,
                 })
             }
         }
@@ -1078,7 +1119,15 @@ impl SnapshotSink for Assembler {
     }
 }
 
-fn open_chunked(session_key: u64, head: &[u8]) -> Result<(Vec<u8>, Vec<Place>, Chunks), WireError> {
+#[must_use]
+pub fn pages_sections() -> bool {
+    nanocode_sync::external_store().is_some()
+        && !crate::sim::mutated(crate::sim::Mutation::SectionsUnpaged)
+}
+
+type Opened = (Vec<u8>, Vec<Place>, Chunks, Vec<(u8, nanocode_sync::Pages)>);
+
+fn open_chunked(session_key: u64, head: &[u8], paging: bool) -> Result<Opened, WireError> {
     if !crate::formats::snapshot_reads(crate::formats::CHUNKED_SNAPSHOT) {
         return Err(WireError::Version(crate::formats::CHUNKED_SNAPSHOT));
     }
@@ -1204,8 +1253,12 @@ fn open_chunked(session_key: u64, head: &[u8]) -> Result<(Vec<u8>, Vec<Place>, C
         ));
     }
     let generation = generation_seen.unwrap_or(0);
+    let pageable = |kind: u8, flags: u8, codec: u8| {
+        paging && codec == RAW && matches!(kind, FOLD_COLD | WIRE_BODY) && flags & CHUNKED != 0
+    };
     let total = parts
         .iter()
+        .filter(|part| !pageable(part.0, part.1, part.2))
         .try_fold(directory + CHECK_BYTES, |sum, part| sum.checked_add(part.6))
         .ok_or(WireError::Truncated)?;
     let mut body = Vec::with_capacity(total);
@@ -1213,17 +1266,28 @@ fn open_chunked(session_key: u64, head: &[u8]) -> Result<(Vec<u8>, Vec<Place>, C
     body.push(u8::try_from(count).expect("a snapshot's section count fits u8"));
     body.resize(directory + CHECK_BYTES, 0);
     let mut places = Vec::new();
+    let mut pages = Vec::new();
     for (index, (kind, flags, codec, dictionary, front, chunks, logical, mut tail_area)) in
         parts.into_iter().enumerate()
     {
+        let paged = pageable(kind, flags, codec).then(|| {
+            pages.push((kind, nanocode_sync::Pages::new(logical)));
+            pages.len() - 1
+        });
         let entry = &mut body[2 + index * ENTRY_BYTES..2 + (index + 1) * ENTRY_BYTES];
         entry[0] = kind;
         entry[1] = flags & OPTIONAL;
         entry[2] = codec;
         entry[3] = 0;
         entry[4..8].copy_from_slice(&dictionary);
-        entry[8..16].copy_from_slice(&(logical as u64).to_le_bytes());
-        body.extend_from_slice(front);
+        let kept = if paged.is_some() { 0 } else { logical };
+        entry[8..16].copy_from_slice(&(kept as u64).to_le_bytes());
+        let mut at = 0_usize;
+        match paged {
+            Some(page) => pages[page].1.hold(0, front),
+            None => body.extend_from_slice(front),
+        }
+        at += front.len();
         for chunk in chunks {
             if chunk.seq == TAIL_SEQ {
                 let len = usize::try_from(chunk.len).map_err(|_| WireError::Truncated)?;
@@ -1236,23 +1300,29 @@ fn open_chunked(session_key: u64, head: &[u8]) -> Result<(Vec<u8>, Vec<Place>, C
                         computed: xxh64(tail, session_key),
                     });
                 }
-                body.extend_from_slice(tail);
+                match paged {
+                    Some(page) => pages[page].1.hold(at, tail),
+                    None => body.extend_from_slice(tail),
+                }
+                at += len;
                 tail_area = rest;
                 continue;
             }
+            let len = usize::try_from(chunk.len).map_err(|_| WireError::Truncated)?;
             places.push(Place {
                 kind,
                 generation,
                 seq: chunk.seq,
-                at: body.len(),
+                at: if paged.is_some() { at } else { body.len() },
                 len: chunk.len,
                 check: chunk.check,
                 filled: false,
+                paged,
             });
-            body.resize(
-                body.len() + usize::try_from(chunk.len).map_err(|_| WireError::Truncated)?,
-                0,
-            );
+            if paged.is_none() {
+                body.resize(body.len() + len, 0);
+            }
+            at += len;
         }
         if !tail_area.is_empty() {
             return Err(WireError::Trailing(tail_area.len()));
@@ -1267,16 +1337,41 @@ fn open_chunked(session_key: u64, head: &[u8]) -> Result<(Vec<u8>, Vec<Place>, C
             kinds,
             known: true,
         },
+        pages,
     ))
 }
 
 fn assembled_from(session_key: u64, head: &[u8], rows: &[(Vec<u8>, Vec<u8>)]) -> Option<Vec<u8>> {
-    let mut assembler = Assembler::new(session_key);
+    let mut assembler = Assembler::whole(session_key);
     assembler.row(&[], head).ok()?;
     for (key, body) in rows {
         assembler.row(key, body).ok()?;
     }
     assembler.finish().map(|assembled| assembled.body)
+}
+
+fn pages_read_back(session_key: u64, head: &[u8], rows: &[(Vec<u8>, Vec<u8>)], expected: &[u8]) {
+    if !pages_sections() {
+        return;
+    }
+    let mut assembler = Assembler::new(session_key);
+    assembler.row(&[], head).expect("a sealed head opens");
+    for (key, body) in rows {
+        assembler.row(key, body).expect("a sealed chunk reads");
+    }
+    let assembled = assembler.finish().expect("a paged snapshot assembles");
+    let opened = Sections::open(session_key, expected, false).expect("the sealed sections open");
+    for (kind, pages) in &assembled.pages {
+        let section = opened
+            .raw(*kind)
+            .expect("a paged section is listed")
+            .expect("a paged section is present");
+        assert_eq!(
+            pages.read(0..pages.len()).as_deref(),
+            Some(section),
+            "a paged snapshot section reads back as the section it sealed"
+        );
+    }
 }
 
 fn refuses_broken_chunks(session_key: u64, sections: &[Section], sealed: &Sealed, prior: &Chunks) {
@@ -1311,8 +1406,8 @@ fn refuses_broken_chunks(session_key: u64, sections: &[Section], sealed: &Sealed
         plain[directory..directory + CHECK_BYTES].fill(0);
         plain
     };
-    let (_, places, _) =
-        open_chunked(session_key, &sealed.head).expect("a sealed chunked snapshot opens");
+    let (_, places, _, _) =
+        open_chunked(session_key, &sealed.head, false).expect("a sealed chunked snapshot opens");
     let rows: Vec<(Vec<u8>, Vec<u8>)> = places
         .iter()
         .map(|place| {
@@ -1347,6 +1442,7 @@ fn refuses_broken_chunks(session_key: u64, sections: &[Section], sealed: &Sealed
         Some(expected.as_slice()),
         "a chunked snapshot reads back as the sections it sealed"
     );
+    pages_read_back(session_key, &sealed.head, &rows, &expected);
     let Some(last) = rows.len().checked_sub(1) else {
         return;
     };

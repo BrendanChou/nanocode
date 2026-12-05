@@ -438,7 +438,6 @@ fn read_external(chunk: &crate::ExternalChunk, start: u32, end: u32) -> String {
     whole[start as usize..end as usize].to_owned()
 }
 
-
 fn compress_wire(bytes: &[u8]) -> Arc<[u8]> {
     Arc::from(
         nanocode_zstd::compress(bytes, nanocode_gatelog::LEVEL_MIN)
@@ -676,10 +675,7 @@ impl WireChecks {
 
     pub(super) fn checked_stamped(&mut self, sent: &History, clean: usize) {
         let known = self.len;
-        assert!(
-            known <= clean,
-            "checked messages extend the known ones"
-        );
+        assert!(known <= clean, "checked messages extend the known ones");
         self.stamp = Some(sent.wire_stamp());
         self.len = clean;
     }
@@ -1060,31 +1056,37 @@ impl Entry {
             }
             _ => RESULTS_TAG_HOT,
         };
-        let _ = self.flags.try_update(Ordering::AcqRel, Ordering::Acquire, |f| {
-            if f & RESULTS_MASK != 0 {
-                return None;
-            }
-            Some(f | bits)
-        });
+        let _ = self
+            .flags
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |f| {
+                if f & RESULTS_MASK != 0 {
+                    return None;
+                }
+                Some(f | bits)
+            });
     }
 
     fn record_images_meta(&self, count: u32) {
         if count == 0 {
-            let _ = self.flags.try_update(Ordering::AcqRel, Ordering::Acquire, |f| {
-                if f & IMAGES_MASK != 0 {
-                    return None;
-                }
-                Some(f | IMAGES_TAG_ZERO)
-            });
+            let _ = self
+                .flags
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |f| {
+                    if f & IMAGES_MASK != 0 {
+                        return None;
+                    }
+                    Some(f | IMAGES_TAG_ZERO)
+                });
         } else {
             let hot = self.ensure_hot();
             hot.images.store(count, Ordering::Release);
-            let _ = self.flags.try_update(Ordering::AcqRel, Ordering::Acquire, |f| {
-                if f & IMAGES_MASK != 0 {
-                    return None;
-                }
-                Some(f | IMAGES_TAG_HOT)
-            });
+            let _ = self
+                .flags
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |f| {
+                    if f & IMAGES_MASK != 0 {
+                        return None;
+                    }
+                    Some(f | IMAGES_TAG_HOT)
+                });
         }
     }
 
@@ -1092,7 +1094,9 @@ impl Entry {
         let f = self.flags.load(Ordering::Acquire);
         match f & RESULTS_MASK {
             RESULTS_TAG_EMPTY => Some(Vec::new()),
-            RESULTS_TAG_SINGLE => Some(vec![((f & SINGLE_BLOCK_MASK) >> SINGLE_BLOCK_SHIFT) as usize]),
+            RESULTS_TAG_SINGLE => Some(vec![
+                ((f & SINGLE_BLOCK_MASK) >> SINGLE_BLOCK_SHIFT) as usize,
+            ]),
             _ => self
                 .hot()?
                 .results
@@ -1401,9 +1405,7 @@ impl Entry {
 
     fn paged(&self, content: &Arc<Content>, paged: Content) {
         let hot = self.ensure_hot();
-        let previous = hot
-            .content
-            .compare_and_swap(content, Some(Arc::new(paged)));
+        let previous = hot.content.compare_and_swap(content, Some(Arc::new(paged)));
         if previous
             .as_ref()
             .is_some_and(|previous| Arc::ptr_eq(previous, content))
@@ -1636,11 +1638,12 @@ impl HistoryMessage {
             EncodedPayload::from_json(json.into()),
         ))))));
         entry.record_results_meta(&results);
-        hot
-            .results
+        hot.results
             .set(results)
             .expect("a new entry has no results yet");
-        entry.flags.fetch_or(STORED | WIRE_CLEARED, Ordering::AcqRel);
+        entry
+            .flags
+            .fetch_or(STORED | WIRE_CLEARED, Ordering::AcqRel);
         Ok(Self(Arc::new(entry), wire_id()))
     }
 
@@ -1969,9 +1972,7 @@ impl HistoryMessage {
         self.0.capture_metadata(&typed, &json);
         let wire = Arc::new(Content::Wire(SharedStr::new(Arc::from(json))));
         let hot = self.0.ensure_hot();
-        let previous = hot
-            .content
-            .compare_and_swap(&None, Some(Arc::clone(&wire)));
+        let previous = hot.content.compare_and_swap(&None, Some(Arc::clone(&wire)));
         if previous.is_none() {
             if !crate::sim::mutated(crate::sim::Mutation::WireTypedKept) {
                 hot.typed.store(None);
@@ -2048,8 +2049,7 @@ impl HistoryMessage {
             return;
         }
         let Some(stored) = precomputed.or_else(|| {
-            if self.0.flags.load(Ordering::Acquire) & INDEXED_AT_RECORD != 0
-                && !self.0.has_typed()
+            if self.0.flags.load(Ordering::Acquire) & INDEXED_AT_RECORD != 0 && !self.0.has_typed()
             {
                 crate::sim::reparsed();
             }
@@ -2949,7 +2949,8 @@ impl WireMessage for HistoryMessage {
         if self.0.marks.load(Ordering::Acquire) & WORDS_KNOWN == 0 {
             let words = escaped_words(json);
             self.0.marks.fetch_or(words | WORDS_KNOWN, Ordering::AcqRel);
-            if words & (1 << 4) == 0 && self.0.flags.load(Ordering::Acquire) & COMPACTED_KNOWN == 0 {
+            if words & (1 << 4) == 0 && self.0.flags.load(Ordering::Acquire) & COMPACTED_KNOWN == 0
+            {
                 self.0.flags.fetch_or(COMPACTED_KNOWN, Ordering::AcqRel);
             }
         }

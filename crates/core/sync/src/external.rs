@@ -83,3 +83,163 @@ pub fn external_put_raw(bytes: &[u8]) -> Option<ExternalBlob> {
 pub fn external_put(bytes: &[u8]) -> Option<Arc<ExternalBlob>> {
     external_put_raw(bytes).map(Arc::new)
 }
+
+enum Part {
+    Held(Arc<[u8]>),
+    External(ExternalBlob),
+}
+
+pub struct Pages {
+    len: usize,
+    parts: Vec<(usize, usize, Part)>,
+}
+
+impl Pages {
+    #[must_use]
+    pub const fn new(len: usize) -> Self {
+        Self {
+            len,
+            parts: Vec::new(),
+        }
+    }
+
+    pub fn hold(&mut self, at: usize, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            self.parts
+                .push((at, bytes.len(), Part::Held(Arc::from(bytes))));
+        }
+    }
+
+    pub fn page(&mut self, at: usize, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let part = match external_put_raw(bytes) {
+            Some(blob) => Part::External(blob),
+            None => Part::Held(Arc::from(bytes)),
+        };
+        self.parts.push((at, bytes.len(), part));
+    }
+
+    #[must_use]
+    pub fn finished(mut self) -> Option<Self> {
+        self.parts.sort_by_key(|(at, _, _)| *at);
+        let mut next = 0;
+        for (at, len, _) in &self.parts {
+            if *at != next {
+                return None;
+            }
+            next = at.checked_add(*len)?;
+        }
+        (next == self.len).then_some(self)
+    }
+
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn each<E>(
+        &self,
+        write: &mut dyn FnMut(&[u8]) -> Result<(), E>,
+        missing: impl Fn() -> E,
+    ) -> Result<(), E> {
+        for (_, _, part) in &self.parts {
+            match part {
+                Part::Held(bytes) => write(bytes)?,
+                Part::External(blob) => write(&blob.read().ok_or_else(&missing)?)?,
+            }
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn read(&self, range: std::ops::Range<usize>) -> Option<Vec<u8>> {
+        if range.start > range.end || range.end > self.len {
+            return None;
+        }
+        let mut out = Vec::with_capacity(range.len());
+        let first = self
+            .parts
+            .partition_point(|(at, len, _)| at + len <= range.start);
+        for (at, len, part) in &self.parts[first..] {
+            if *at >= range.end {
+                break;
+            }
+            let from = range.start.max(*at) - at;
+            let to = range.end.min(at + len) - at;
+            match part {
+                Part::Held(bytes) => out.extend_from_slice(bytes.get(from..to)?),
+                Part::External(blob) => out.extend_from_slice(blob.read()?.get(from..to)?),
+            }
+        }
+        (out.len() == range.len()).then_some(out)
+    }
+}
+
+impl std::fmt::Debug for Pages {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Pages")
+            .field("len", &self.len)
+            .field("parts", &self.parts.len())
+            .finish()
+    }
+}
+
+#[derive(Clone)]
+pub enum SectionBytes {
+    Whole(Arc<[u8]>),
+    Paged(Arc<Pages>),
+}
+
+impl SectionBytes {
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Whole(bytes) => bytes.len(),
+            Self::Paged(pages) => pages.len(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[must_use]
+    pub fn read(&self, range: std::ops::Range<usize>) -> Option<std::borrow::Cow<'_, [u8]>> {
+        match self {
+            Self::Whole(bytes) => bytes.get(range).map(std::borrow::Cow::Borrowed),
+            Self::Paged(pages) => pages.read(range).map(std::borrow::Cow::Owned),
+        }
+    }
+
+    #[must_use]
+    pub const fn whole(&self) -> Option<&Arc<[u8]>> {
+        match self {
+            Self::Whole(bytes) => Some(bytes),
+            Self::Paged(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Debug for SectionBytes {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Whole(bytes) => formatter.debug_tuple("Whole").field(&bytes.len()).finish(),
+            Self::Paged(pages) => formatter.debug_tuple("Paged").field(&pages.len()).finish(),
+        }
+    }
+}
+
+impl From<Arc<[u8]>> for SectionBytes {
+    fn from(bytes: Arc<[u8]>) -> Self {
+        Self::Whole(bytes)
+    }
+}

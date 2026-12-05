@@ -58,6 +58,7 @@ pub(crate) struct Statements {
     drop_record: &'static str,
     drop_records: &'static str,
     records: &'static str,
+    records_page: &'static str,
     sole_gate: &'static str,
     sole_spill: &'static str,
     spill: &'static str,
@@ -81,6 +82,7 @@ pub(crate) const HEX: Statements = Statements {
     drop_record: "DELETE FROM mws_template WHERE digest = unhex(?1)",
     drop_records: "DELETE FROM mws_template WHERE digest >= unhex(?1) AND digest < unhex(?2)",
     records: "SELECT hex(digest), hex(body) FROM mws_template WHERE digest >= unhex(?1) AND digest < unhex(?2) ORDER BY digest",
+    records_page: "SELECT hex(digest), hex(body) FROM mws_template WHERE digest >= unhex(?1) AND digest < unhex(?2) ORDER BY digest LIMIT CAST(?3 AS INTEGER)",
     sole_gate: "INSERT INTO mws_gate (id, body, chunks) VALUES (CAST(?1 AS INTEGER), unhex(?2), nullif(unhex(?3), x''))",
     sole_spill: "INSERT INTO mws_spill (gate, piece, body) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), unhex(?3))",
     spill: "INSERT INTO mws_spill (gate, piece, body) SELECT m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER), CAST(?4 AS INTEGER), unhex(?5) FROM mws_root m WHERE m.session = CAST(?1 AS INTEGER) AND coalesce((SELECT g.id FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1), m.slot * CAST(?2 AS INTEGER)) = m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER) - 1",
@@ -104,6 +106,7 @@ pub(crate) const RAW: Statements = Statements {
     drop_record: "DELETE FROM mws_template WHERE digest = ?1",
     drop_records: "DELETE FROM mws_template WHERE digest >= ?1 AND digest < ?2",
     records: "SELECT digest, body FROM mws_template WHERE digest >= ?1 AND digest < ?2 ORDER BY digest",
+    records_page: "SELECT digest, body FROM mws_template WHERE digest >= ?1 AND digest < ?2 ORDER BY digest LIMIT CAST(?3 AS INTEGER)",
     sole_gate: "INSERT INTO mws_gate (id, body, chunks) VALUES (CAST(?1 AS INTEGER), ?2, nullif(?3, x''))",
     sole_spill: "INSERT INTO mws_spill (gate, piece, body) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), ?3)",
     spill: "INSERT INTO mws_spill (gate, piece, body) SELECT m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER), CAST(?4 AS INTEGER), ?5 FROM mws_root m WHERE m.session = CAST(?1 AS INTEGER) AND coalesce((SELECT g.id FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1), m.slot * CAST(?2 AS INTEGER)) = m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER) - 1",
@@ -246,6 +249,8 @@ impl SnapshotKeys {
         queries
     }
 }
+
+const SNAPSHOT_PAGE_ROWS: i64 = 4;
 
 pub(crate) fn snapshot_row(
     rows: Rows,
@@ -1340,11 +1345,76 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         Ok(true)
     }
 
+    async fn snapshot_pages(
+        &self,
+        session: &Session,
+        sink: &mut dyn SnapshotSink,
+        tip: bool,
+    ) -> Result<Option<Row>, StoreError> {
+        let rows = self.sqlite_rows();
+        let (start, end) = snapshot_rows_range(session);
+        let prefix = start.len();
+        let mut from = start.clone();
+        let mut head_row: Option<Row> = None;
+        let mut first = true;
+        loop {
+            let mut seen = 0_i64;
+            let mut last: Option<Vec<u8>> = None;
+            {
+                let mut statements_now = vec![SqlQuery {
+                    sql: statements(rows).records_page,
+                    params: vec![
+                        SqlParam::Bytes(&from),
+                        SqlParam::Bytes(&end),
+                        SqlParam::Int(SNAPSHOT_PAGE_ROWS),
+                    ],
+                }];
+                if first && tip {
+                    statements_now.push(self.head_query(session));
+                }
+                let mut each = |statement: usize, columns: &[Option<&[u8]>]| match statement {
+                    0 => {
+                        seen += 1;
+                        last = Some(blob(rows, columns, 0)?.into_owned());
+                        snapshot_row(rows, prefix, columns, sink)
+                    }
+                    1 => {
+                        if head_row.is_some() {
+                            return Err(invalid("mws_tip answered more than one row"));
+                        }
+                        head_row = Some(Row::read(rows, columns)?);
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                };
+                self.batch(
+                    SqlAccess::Read,
+                    "mws_snapshot_page",
+                    &statements_now,
+                    &mut each,
+                )
+                .await?;
+            }
+            first = false;
+            match last {
+                Some(mut key) if seen == SNAPSHOT_PAGE_ROWS => {
+                    key.push(0);
+                    from = key;
+                }
+                _ => return Ok(head_row),
+            }
+        }
+    }
+
     pub(crate) async fn snapshot_rows_sqlite(
         &self,
         session: &Session,
         sink: &mut dyn SnapshotSink,
     ) -> Result<(), StoreError> {
+        if crate::sections::pages_sections() {
+            self.snapshot_pages(session, sink, false).await?;
+            return Ok(());
+        }
         let rows = self.sqlite_rows();
         let (start, end) = snapshot_rows_range(session);
         let prefix = start.len();
@@ -1363,6 +1433,17 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         session: &Session,
         sink: &mut dyn SnapshotSink,
     ) -> Result<Option<Tip>, StoreError> {
+        if crate::sections::pages_sections() {
+            let Some(row) = self.snapshot_pages(session, sink, true).await? else {
+                return Ok(None);
+            };
+            let row = Self::owned(session, row)?;
+            let check = if row.last > 0 { row.check } else { None };
+            return Ok(Some(Tip {
+                head: row.head(),
+                check,
+            }));
+        }
         let rows = self.sqlite_rows();
         let (start, end) = snapshot_rows_range(session);
         let prefix = start.len();

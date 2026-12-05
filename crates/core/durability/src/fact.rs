@@ -696,6 +696,24 @@ impl SectionSource for std::sync::Arc<[u8]> {
     }
 }
 
+impl SectionSource for nanocode_sync::SectionBytes {
+    fn section_len(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn write_section(
+        &self,
+        write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,
+    ) -> Result<(), FoldError> {
+        match self {
+            Self::Whole(bytes) => write(bytes),
+            Self::Paged(pages) => pages.each(write, || {
+                FoldError::Encode("a paged snapshot section lost a page".to_owned())
+            }),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Split {
     pub head: Vec<u8>,
@@ -707,7 +725,7 @@ pub trait PackRead {
 
     fn read_exact(&mut self, out: &mut [u8]) -> Result<(), FoldError>;
 
-    fn section(&self, _kind: u8) -> Option<std::sync::Arc<[u8]>> {
+    fn section(&self, _kind: u8) -> Option<nanocode_sync::SectionBytes> {
         None
     }
 

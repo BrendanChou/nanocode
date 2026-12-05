@@ -219,17 +219,31 @@ const FOLD_COLD_BYTES: usize = 64 * 1024;
 enum Frame {
     Owned(Box<[u8]>),
     Kept(Arc<[u8]>, std::ops::Range<usize>),
+    Paged(nanocode_sync::SectionBytes, std::ops::Range<usize>),
 }
 
-impl std::ops::Deref for Frame {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
+impl Frame {
+    fn bytes(&self) -> std::borrow::Cow<'_, [u8]> {
         match self {
-            Self::Owned(bytes) => bytes,
-            Self::Kept(section, at) => &section[at.clone()],
+            Self::Owned(bytes) => std::borrow::Cow::Borrowed(bytes),
+            Self::Kept(section, at) => std::borrow::Cow::Borrowed(&section[at.clone()]),
+            Self::Paged(section, at) => section
+                .read(at.clone())
+                .expect("a paged cold block frame is readable"),
         }
     }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned(bytes) => bytes.len(),
+            Self::Kept(_, at) | Self::Paged(_, at) => at.len(),
+        }
+    }
+}
+
+enum KeptFrame<'a> {
+    Whole(&'a Arc<[u8]>, usize),
+    Paged(&'a nanocode_sync::SectionBytes, usize),
 }
 
 pub(crate) struct Columns {
@@ -243,7 +257,7 @@ pub(crate) struct Columns {
 }
 
 enum KeptSource {
-    Section(Arc<[u8]>, std::ops::Range<usize>),
+    Section(nanocode_sync::SectionBytes, std::ops::Range<usize>),
     External(Arc<nanocode_sync::ExternalBlob>),
 }
 
@@ -257,7 +271,10 @@ impl KeptSource {
 
     fn read(&self) -> Vec<u8> {
         match self {
-            Self::Section(section, at) => section[at.clone()].to_vec(),
+            Self::Section(section, at) => section
+                .read(at.clone())
+                .expect("a kept cold block body is readable")
+                .into_owned(),
             Self::External(blob) => blob
                 .read()
                 .expect("an external cold block body is readable"),
@@ -304,7 +321,7 @@ impl std::ops::Deref for ColdBlock {
 }
 
 fn pack_columns(columns: &Columns) -> Vec<u8> {
-    pack_columns_framed(columns, &columns.compressed)
+    pack_columns_framed(columns, &columns.compressed.bytes())
 }
 
 fn pack_columns_framed(columns: &Columns, frame: &[u8]) -> Vec<u8> {
@@ -413,7 +430,33 @@ impl ColdBlock {
             .expect("a cold block without its columns keeps its body");
         let owned;
         let mut bytes: &[u8] = match &body.source {
-            KeptSource::Section(section, at) => &section[at.clone()],
+            KeptSource::Section(section, at) => match section.whole() {
+                Some(whole) => &whole[at.clone()],
+                None if body.wire.is_none() => {
+                    let head = section
+                        .read(at.start..at.start + 16)
+                        .expect("a kept cold block body is readable");
+                    let length = usize::try_from(u64::from_le_bytes(
+                        head[8..16].try_into().expect("a cold block frame length"),
+                    ))
+                    .expect("a cold block frame fits memory");
+                    let mut joined = head.into_owned();
+                    joined.extend_from_slice(
+                        &section
+                            .read(at.start + 16 + length..at.end)
+                            .expect("a kept cold block body is readable"),
+                    );
+                    owned = joined;
+                    &owned
+                }
+                None => {
+                    owned = section
+                        .read(at.clone())
+                        .expect("a kept cold block body is readable")
+                        .into_owned();
+                    &owned
+                }
+            },
             KeptSource::External(blob) => {
                 owned = blob
                     .read()
@@ -428,7 +471,12 @@ impl ColdBlock {
             at: 0,
         };
         let section = match &body.source {
-            KeptSource::Section(section, at) if body.wire.is_none() => Some((section, at.start)),
+            KeptSource::Section(section, at) if body.wire.is_none() => {
+                Some(match section.whole() {
+                    Some(whole) => KeptFrame::Whole(whole, at.start),
+                    None => KeptFrame::Paged(section, at.start),
+                })
+            }
             KeptSource::Section(..) | KeptSource::External(_) => None,
         };
         let columns = reader.cold_columns(section).unwrap_or_else(|error| {
@@ -442,7 +490,7 @@ impl ColdBlock {
         );
         if body.wire.is_some() {
             assert!(
-                wire_check(&columns.compressed).is_some(),
+                wire_check(&columns.compressed.bytes()).is_some(),
                 "a wire cold block body holds its messages' check"
             );
         }
@@ -469,7 +517,7 @@ impl ColdBlock {
             );
         }
         assert!(
-            wire_check(&self.compressed) == Some(combined_check(&checks)),
+            wire_check(&self.compressed.bytes()) == Some(combined_check(&checks)),
             "a wire cold block's messages are the request body's"
         );
         drop(self.checks.set(checks.into_boxed_slice()));
@@ -908,7 +956,7 @@ impl ColdBlock {
             ),
         };
         decoder
-            .push(&self.compressed)
+            .push(&self.compressed.bytes())
             .expect("cold block frame decodes");
         decoder.finish().expect("cold block frame finishes");
         decoder.take_output()
@@ -1273,7 +1321,7 @@ impl Unpacking<'_> {
         })
     }
 
-    fn cold_columns(&mut self, kept: Option<(&Arc<[u8]>, usize)>) -> Result<Columns, FoldError> {
+    fn cold_columns(&mut self, kept: Option<KeptFrame<'_>>) -> Result<Columns, FoldError> {
         let entries = self.u32("cold block slots")? as usize;
         let plain_len = self.u32("cold block length")?;
         if entries == 0 || entries > usize::from(u16::MAX) || entries as u64 > self.remaining() {
@@ -1281,9 +1329,14 @@ impl Unpacking<'_> {
         }
         let length = self.length("cold block frame")?;
         let compressed = match kept {
-            Some((section, start)) if self.buffered(length, "cold block frame")? => {
+            Some(KeptFrame::Whole(section, start))
+                if self.buffered(length, "cold block frame")? =>
+            {
                 self.at += length;
                 Frame::Kept(Arc::clone(section), start + 16..start + 16 + length)
+            }
+            Some(KeptFrame::Paged(section, start)) => {
+                Frame::Paged(section.clone(), start + 16..start + 16 + length)
             }
             _ => Frame::Owned(self.take(length, "cold block frame")?.into_boxed_slice()),
         };
@@ -2068,7 +2121,7 @@ pub struct ClaudeFold {
     #[serde(skip)]
     wire_seed: Option<Arc<[u8]>>,
     #[serde(skip)]
-    wire_body: Option<Arc<[u8]>>,
+    wire_body: Option<nanocode_sync::SectionBytes>,
     #[serde(skip)]
     digests_from: usize,
 }
@@ -2142,7 +2195,7 @@ pub(crate) struct Restored {
     pub(crate) settled: bool,
     pub(crate) answer: Option<(StopReason, Option<Value>)>,
     pub(crate) wire_seed: Option<Arc<[u8]>>,
-    pub(crate) wire_body: Option<Arc<[u8]>>,
+    pub(crate) wire_body: Option<nanocode_sync::SectionBytes>,
     pub(crate) system: Option<Arc<Value>>,
 }
 
@@ -3133,19 +3186,22 @@ impl ClaudeFold {
     }
 
     fn append_wire_body_bytes(
-        bytes: &[u8],
+        section: &nanocode_sync::SectionBytes,
         expected_messages: usize,
         thinking_kept: bool,
         out: &mut Vec<u8>,
     ) -> bool {
-        if bytes.len() < 32 || bytes[0] != 1 {
+        let Some(head) = section.read(0..32.min(section.len())) else {
+            return false;
+        };
+        if head.len() < 32 || head[0] != 1 {
             return false;
         }
-        let chunk_count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
-        let message_count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-        let ends_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
-        let seed_len = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
-        let Ok(frames_len) = usize::try_from(u64::from_le_bytes(bytes[20..28].try_into().unwrap()))
+        let chunk_count = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
+        let message_count = u32::from_le_bytes(head[8..12].try_into().unwrap()) as usize;
+        let ends_len = u32::from_le_bytes(head[12..16].try_into().unwrap()) as usize;
+        let seed_len = u32::from_le_bytes(head[16..20].try_into().unwrap()) as usize;
+        let Ok(frames_len) = usize::try_from(u64::from_le_bytes(head[20..28].try_into().unwrap()))
         else {
             return false;
         };
@@ -3162,10 +3218,13 @@ impl ClaudeFold {
         let Some(frames_at) = seed_at.checked_add(seed_len) else {
             return false;
         };
-        if frames_at.checked_add(frames_len) != Some(bytes.len()) {
+        if frames_at.checked_add(frames_len) != Some(section.len()) {
             return false;
         }
-        let frames_area = &bytes[frames_at..];
+        let Some(front) = section.read(0..frames_at) else {
+            return false;
+        };
+        let bytes: &[u8] = &front;
         let mut total_plain = 0usize;
         for chunk_idx in 0..chunk_count {
             let base = 32 + chunk_idx * 24;
@@ -3187,7 +3246,7 @@ impl ClaudeFold {
                 u32::from_le_bytes(bytes[base + 12..base + 16].try_into().unwrap()) as usize;
             let Some(frame) = frame_at
                 .checked_add(frame_len)
-                .and_then(|end| frames_area.get(frame_at..end))
+                .and_then(|end| section.read(frames_at + frame_at..frames_at + end))
             else {
                 return false;
             };
@@ -3197,7 +3256,7 @@ impl ClaudeFold {
                 ..nanocode_zstd::DecoderOptions::default()
             };
             let mut decoder = nanocode_zstd::StreamingDecoder::new(options);
-            if decoder.push(frame).is_err() || decoder.finish().is_err() {
+            if decoder.push(&frame).is_err() || decoder.finish().is_err() {
                 return false;
             }
             let plain = decoder.take_output();
@@ -4475,6 +4534,7 @@ pub fn check_spliced_wire_body_literal(literal: &str) -> Result<String, String> 
         })
         .map_err(|error| format!("wire_body encode: {error}"))?;
     let mut out = Vec::new();
+    let encoded = nanocode_sync::SectionBytes::Whole(Arc::from(encoded));
     if !ClaudeFold::append_wire_body_bytes(&encoded, messages.len(), true, &mut out) {
         return Err("append_wire_body_bytes rejected canonical wire_body".to_owned());
     }
@@ -4595,8 +4655,8 @@ pub fn fold_cold_reading_for_sim(fixture: &[u8]) -> Result<String, String> {
     let cold: Arc<[u8]> = Arc::from(take(cold_len)?);
     let wire_len = word(take(8)?)?;
     let wire: Arc<[u8]> = Arc::from(take(wire_len)?);
-    let kept =
-        sections::restore(0, &cold, count, Some(&wire)).map_err(|error| error.to_string())?;
+    let kept = sections::restore(0, &cold.clone().into(), count, Some(&wire.into()))
+        .map_err(|error| error.to_string())?;
     let mut blocks: Vec<*const ColdBlock> = Vec::new();
     let mut wired = 0_usize;
     let mut lines = String::new();

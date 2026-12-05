@@ -733,7 +733,10 @@ impl GateSession {
             },
             Fact::Marker(Marker::Status {
                 turn,
-                status: TurnStatus::Finished { outcome, cost_usd, .. },
+                status:
+                    TurnStatus::Finished {
+                        outcome, cost_usd, ..
+                    },
             }) => {
                 if self.facts.turn.is_empty() && self.facts.replied == turn {
                     return Ok(());
@@ -851,9 +854,12 @@ impl GateSession {
                 else {
                     return Ok(());
                 };
-                let Some(kept) =
-                    Kept::decode(self.session().key(), &assembled.body, assembled.verified)
-                else {
+                let Some(kept) = Kept::decode(
+                    self.session().key(),
+                    &assembled.body,
+                    assembled.verified,
+                    &assembled.pages,
+                ) else {
                     return Ok(());
                 };
                 (kept, false)

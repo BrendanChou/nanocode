@@ -283,6 +283,7 @@ impl GateSession {
             tip,
             unvalidated,
             assembled.verified,
+            &assembled.pages,
         )?;
         let chunks = assembled.chunks;
         if kept.is_some() {
