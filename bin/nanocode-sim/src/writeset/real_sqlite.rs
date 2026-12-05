@@ -33,9 +33,10 @@ pub enum Mutation {
     DeltaCheckSkipped,
     DeltaKeyframeSkipped,
     DeltaCompactionChained,
+    SpillUnprobed,
 }
 
-pub const ALL: [Mutation; 15] = [
+pub const ALL: [Mutation; 16] = [
     Mutation::DuplicateCommitted,
     Mutation::FenceUnchecked,
     Mutation::UncertainRetried,
@@ -51,6 +52,7 @@ pub const ALL: [Mutation; 15] = [
     Mutation::DeltaCheckSkipped,
     Mutation::DeltaKeyframeSkipped,
     Mutation::DeltaCompactionChained,
+    Mutation::SpillUnprobed,
 ];
 
 pub const COVERAGE: &[&str] = &[
@@ -108,7 +110,8 @@ impl Mutation {
             | Self::AtRiskCancelDropsCost
             | Self::DeltaCheckSkipped
             | Self::DeltaKeyframeSkipped
-            | Self::DeltaCompactionChained => Invariant::D1,
+            | Self::DeltaCompactionChained
+            | Self::SpillUnprobed => Invariant::D1,
             Self::FenceUnchecked | Self::ClaimUnchecked | Self::StaleClaimed => Invariant::D4,
             Self::UncertainRetried => Invariant::D3,
             Self::RootWrittenEveryGate => Invariant::D6,
@@ -128,6 +131,7 @@ impl Mutation {
             Self::DeltaCheckSkipped => gatelog::sim::Mutation::DeltaCheckSkipped,
             Self::DeltaKeyframeSkipped => gatelog::sim::Mutation::DeltaKeyframeSkipped,
             Self::DeltaCompactionChained => gatelog::sim::Mutation::DeltaCompactionChained,
+            Self::SpillUnprobed => gatelog::sim::Mutation::SpillUnprobed,
             Self::LiveErrorMasked
             | Self::ClaimUnchecked
             | Self::StaleClaimed
@@ -227,6 +231,7 @@ struct Tables {
     roots: BTreeMap<i64, Root>,
     gates: BTreeMap<i64, GateRow>,
     spill: BTreeMap<(i64, i64), Arc<[u8]>>,
+    spill_table: bool,
     templates: BTreeMap<Vec<u8>, Arc<[u8]>>,
 }
 
@@ -347,6 +352,8 @@ impl Params<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Statement {
     Create,
+    CreateSpill,
+    SpillPresent,
     ReadFormat,
     FormatAbsent,
     WriteFormat,
@@ -371,8 +378,12 @@ enum Statement {
 
 impl Statement {
     fn of(sql: &str) -> Self {
-        let kind = if sql.starts_with("CREATE TABLE") {
+        let kind = if sql.starts_with("CREATE TABLE") && sql.contains("mws_spill") {
+            Self::CreateSpill
+        } else if sql.starts_with("CREATE TABLE") {
             Self::Create
+        } else if sql.contains("FROM sqlite_master") {
+            Self::SpillPresent
         } else if sql.starts_with("SELECT CAST(version AS TEXT) FROM nanocode_formats") {
             Self::ReadFormat
         } else if sql.starts_with("SELECT json(CASE WHEN EXISTS (SELECT 1 FROM nanocode_formats") {
@@ -520,6 +531,16 @@ impl Tables {
         };
         match kind {
             Statement::Create => Ok(Vec::new()),
+            Statement::CreateSpill => {
+                self.spill_table = true;
+                Ok(Vec::new())
+            }
+            Statement::SpillPresent => Ok(vec![vec![Cell::Text(
+                u8::from(self.spill_table).to_string(),
+            )]]),
+            Statement::Spill | Statement::SoleSpill | Statement::Spilled if !self.spill_table => {
+                Err(StoreError::Backend("no such table: mws_spill".to_owned()))
+            }
             Statement::ReadFormat => Ok(self
                 .formats
                 .get(&params.text(0))
@@ -1921,7 +1942,13 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     sim.drive(writers);
     let (acked, fenced, restarts) = (sim.acked.len() as u64, sim.fenced, sim.restarts);
     drop(sim);
-    templated(run, &db, layout, binary, gatelog::formats::template_writable().is_some());
+    templated(
+        run,
+        &db,
+        layout,
+        binary,
+        gatelog::formats::template_writable().is_some(),
+    );
     gatelog::sim::release_formats(false);
     if let Err(error) = block_on(check_at_risk_and_busy_dst(run)) {
         run.fail(Invariant::D1, error);

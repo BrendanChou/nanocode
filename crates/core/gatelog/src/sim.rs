@@ -40,10 +40,11 @@ pub enum Mutation {
     DeltaKeyframeSkipped,
     DeltaCompactionChained,
     SnapshotTailsUnplaced,
+    SpillUnprobed,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 37] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -80,6 +81,7 @@ impl Mutation {
         Self::DeltaKeyframeSkipped,
         Self::DeltaCompactionChained,
         Self::SnapshotTailsUnplaced,
+        Self::SpillUnprobed,
     ];
 
     #[must_use]
@@ -122,6 +124,7 @@ impl Mutation {
             Self::DeltaKeyframeSkipped => "delta_keyframe_skipped",
             Self::DeltaCompactionChained => "delta_compaction_chained",
             Self::SnapshotTailsUnplaced => "snapshot_tails_unplaced",
+            Self::SpillUnprobed => "spill_unprobed",
         }
     }
 
@@ -263,4 +266,15 @@ pub fn release_templates(released: bool) {
 
 pub(crate) fn templates_released() -> bool {
     TEMPLATES_RELEASED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static LAZY_SPILL_RELEASED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn release_lazy_spill(released: bool) {
+    LAZY_SPILL_RELEASED.store(released, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn lazy_spill_released() -> bool {
+    LAZY_SPILL_RELEASED.load(std::sync::atomic::Ordering::Relaxed)
 }

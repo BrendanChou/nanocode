@@ -320,6 +320,9 @@ default_table='
 1 canary_steer_carry_codex_extract_unshifted canary:20 --scenario steer_carry --mutation codex_extract_unshifted
 2 steer_carry_codex_turns pass --scenario steer_carry --codex-turns
 2 write_set_sqlite_lean pass --scenario write_set --subject sqlite --templates --keyed-formats
+2 write_set_sqlite_lazy_spill pass --scenario write_set --subject sqlite --lazy-spill
+1 write_set_native_lazy_spill pass --scenario write_set --subject native --lazy-spill
+1 canary_write_set_sqlite_spill_unprobed canary:32 --scenario write_set --subject sqlite --lazy-spill --mutation spill_unprobed
 1 write_set_native_lean pass --scenario write_set --subject native --templates --keyed-formats
 1 backend_facts_lean pass --scenario backend_facts --templates --keyed-formats
 1 migrated_lean pass --scenario migrated --templates --keyed-formats

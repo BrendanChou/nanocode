@@ -30,6 +30,11 @@ const MIGRATIONS: [Migration; 1] = [Migration {
     adopt: None,
 }];
 
+const LAZY_MIGRATIONS: [Migration; 1] = [Migration {
+    statements: [crate::sqlite::LAZY_SCHEMA, SCHEMA_PG],
+    adopt: None,
+}];
+
 const HEX_PREFIX: &[u8] = b"\\x";
 
 fn nibble(digit: u8) -> Result<u8, StoreError> {
@@ -133,6 +138,7 @@ pub struct SqlGates<H: ?Sized> {
     pub(crate) legacy: Option<Arc<dyn LegacyMigrator + Send + Sync>>,
     snapshots: bool,
     pub(crate) deltas: AtomMap<u64, (u64, Arc<[u8]>)>,
+    pub(crate) spill: AtomicBool,
 }
 
 impl<H: ?Sized> SqlGates<H> {
@@ -152,7 +158,12 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         if host.dialect() != SqlDialect::Sqlite {
             return Err(invalid("a sole writer's gate layout runs only on SQLite"));
         }
-        migrate_format(host.as_ref(), FAMILY, &MIGRATIONS).await?;
+        let migrations = if crate::formats::lazy_spill_written() {
+            &LAZY_MIGRATIONS
+        } else {
+            &MIGRATIONS
+        };
+        migrate_format(host.as_ref(), FAMILY, migrations).await?;
         let rows = if host.binary_rows() {
             Rows::Binary
         } else {
@@ -166,6 +177,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             legacy: None,
             snapshots: snapshot_default().is_some(),
             deltas: AtomMap::new(),
+            spill: AtomicBool::new(false),
         })
     }
 
@@ -188,6 +200,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             legacy: None,
             snapshots: snapshot_default().is_some(),
             deltas: AtomMap::new(),
+            spill: AtomicBool::new(false),
         })
     }
 
@@ -210,6 +223,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             legacy: None,
             snapshots: false,
             deltas: AtomMap::new(),
+            spill: AtomicBool::new(false),
         })
     }
 

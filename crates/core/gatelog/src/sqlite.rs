@@ -17,6 +17,17 @@ use crate::wire::{
     CHECK_BYTES, Encoded, Hash, Kind, open_template, pack_chunks, seal_template, unpack_chunks,
 };
 
+pub(crate) const CREATE_SPILL: &str = "CREATE TABLE IF NOT EXISTS mws_spill (gate INTEGER NOT NULL, piece INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (gate, piece)) WITHOUT ROWID";
+
+const SPILL_PRESENT: &str =
+    "SELECT CAST(count(*) AS TEXT) FROM sqlite_master WHERE type = 'table' AND name = 'mws_spill'";
+
+pub(crate) const LAZY_SCHEMA: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS mws_root (session INTEGER PRIMARY KEY, slot INTEGER NOT NULL, root INTEGER NOT NULL, id TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS mws_gate (id INTEGER PRIMARY KEY, body BLOB NOT NULL, chunks BLOB)",
+    "CREATE TABLE IF NOT EXISTS mws_template (digest BLOB PRIMARY KEY, body BLOB NOT NULL) WITHOUT ROWID",
+];
+
 pub(crate) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS mws_root (session INTEGER PRIMARY KEY, slot INTEGER NOT NULL, root INTEGER NOT NULL, id TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS mws_gate (id INTEGER PRIMARY KEY, body BLOB NOT NULL, chunks BLOB)",
@@ -564,6 +575,15 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                     },
                 });
             }
+            let creates = !pieces.is_empty()
+                && !self.spill.load(std::sync::atomic::Ordering::Acquire)
+                && !crate::sim::mutated(crate::sim::Mutation::SpillUnprobed);
+            if creates {
+                statements.push(SqlQuery {
+                    sql: CREATE_SPILL,
+                    params: Vec::new(),
+                });
+            }
             for (index, piece) in pieces.iter().enumerate() {
                 let number = i64::try_from(index).unwrap_or(i64::MAX);
                 statements.push(match sole {
@@ -595,8 +615,13 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 }
                 Ok(())
             };
-            self.batch(SqlAccess::Write, "mws_gate", &statements, &mut sink)
-                .await
+            let written = self
+                .batch(SqlAccess::Write, "mws_gate", &statements, &mut sink)
+                .await;
+            if written.is_ok() && !pieces.is_empty() {
+                self.spill.store(true, std::sync::atomic::Ordering::Release);
+            }
+            written
         };
         match (&outcome, delta) {
             (
@@ -1048,6 +1073,16 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         let key = signed(session.key());
         let rows = self.sqlite_rows();
         let sql = statements(rows);
+        let spilled = SqlQuery {
+            sql: sql.spilled,
+            params: vec![
+                SqlParam::Int(key),
+                SqlParam::Int(SPAN),
+                SqlParam::Text(&list),
+            ],
+        };
+        let known = self.spill.load(std::sync::atomic::Ordering::Acquire)
+            || crate::sim::mutated(crate::sim::Mutation::SpillUnprobed);
         let statements = [
             SqlQuery {
                 sql: sql.chunked,
@@ -1057,17 +1092,23 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                     SqlParam::Text(&list),
                 ],
             },
-            SqlQuery {
-                sql: sql.spilled,
-                params: vec![
-                    SqlParam::Int(key),
-                    SqlParam::Int(SPAN),
-                    SqlParam::Text(&list),
-                ],
+            if known {
+                spilled.clone()
+            } else {
+                SqlQuery {
+                    sql: SPILL_PRESENT,
+                    params: Vec::new(),
+                }
             },
         ];
+        let rows_kind = self.sqlite_rows();
+        let mut present = known;
         let mut packed: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
-        let mut rows = |_: usize, columns: &[Option<&[u8]>]| {
+        let mut rows = |statement: usize, columns: &[Option<&[u8]>]| {
+            if statement == 1 && !known {
+                present = int(columns, 0)? > 0;
+                return Ok(());
+            }
             let seq = unsigned(int(columns, 0)?);
             packed
                 .entry(seq)
@@ -1077,6 +1118,24 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         };
         self.batch(SqlAccess::Read, "mws_chunks", &statements, &mut rows)
             .await?;
+        if present && !known {
+            self.spill.store(true, std::sync::atomic::Ordering::Release);
+            let mut spilled_rows = |_: usize, columns: &[Option<&[u8]>]| {
+                let seq = unsigned(int(columns, 0)?);
+                packed
+                    .entry(seq)
+                    .or_default()
+                    .extend_from_slice(&blob(rows_kind, columns, 1)?);
+                Ok(())
+            };
+            self.batch(
+                SqlAccess::Read,
+                "mws_chunks",
+                std::slice::from_ref(&spilled),
+                &mut spilled_rows,
+            )
+            .await?;
+        }
         let mut framed: BTreeMap<u64, Vec<(Hash, &[u8])>> = BTreeMap::new();
         for (seq, bytes) in &packed {
             framed.insert(

@@ -245,16 +245,21 @@ fn readers(root: &Path, text: &mut String) -> std::io::Result<()> {
     }
     for (format, release) in nanocode_durability_core::formats_table_releases() {
         text.push_str(&format!(
-            "{} {format} {}
-",
+            "{} {format} {}\n",
             nanocode_durability_core::FORMATS_TABLE_FAMILY,
+            state(release)
+        ));
+    }
+    for (format, release) in nanocode_gatelog::formats::lazy_spill_releases() {
+        text.push_str(&format!(
+            "{} {format} {}\n",
+            nanocode_gatelog::formats::LAZY_SPILL_FAMILY,
             state(release)
         ));
     }
     for (format, release) in nanocode_gatelog::formats::codex_turn_releases() {
         text.push_str(&format!(
-            "{} {format} {}
-",
+            "{} {format} {}\n",
             nanocode_gatelog::formats::CODEX_TURN_FAMILY,
             state(release)
         ));
@@ -347,15 +352,19 @@ fn defaults(root: &Path, text: &mut String) -> std::io::Result<()> {
             .map_or_else(|| UNWRITTEN.to_owned(), |format| format.to_string())
     ));
     text.push_str(&format!(
-        "{DEFAULT} {} {}
-",
+        "{DEFAULT} {} {}\n",
         nanocode_durability_core::FORMATS_TABLE_FAMILY,
         nanocode_durability_core::formats_table_default()
             .map_or_else(|| "1".to_owned(), |format| format.to_string())
     ));
     text.push_str(&format!(
-        "{DEFAULT} {} {}
-",
+        "{DEFAULT} {} {}\n",
+        nanocode_gatelog::formats::LAZY_SPILL_FAMILY,
+        nanocode_gatelog::formats::lazy_spill_default()
+            .map_or_else(|| UNWRITTEN.to_owned(), |format| format.to_string())
+    ));
+    text.push_str(&format!(
+        "{DEFAULT} {} {}\n",
         nanocode_gatelog::formats::CODEX_TURN_FAMILY,
         nanocode_gatelog::formats::codex_turn_default()
             .map_or_else(|| UNWRITTEN.to_owned(), |format| format.to_string())

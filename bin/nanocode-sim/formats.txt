@@ -46,6 +46,7 @@ gatelog_snapshot_turns 1 read build-0fff251
 gatelog_delta 1 unreleased
 nanocode_formats_table 1 read build-de300ce deployed 2026-11-28
 nanocode_formats_table 2 read build-de300ce
+gatelog_lazy_spill 1 unreleased
 gatelog_codex_turn 1 unreleased
 gatelog_template 1 read build-e60586f
 gatelog_cells 1 read build-5716e5d
@@ -73,6 +74,7 @@ default gatelog_snapshot unwritten
 default gatelog_snapshot_turns unwritten
 default gatelog_delta unwritten
 default nanocode_formats_table 1
+default gatelog_lazy_spill unwritten
 default gatelog_codex_turn unwritten
 default session_checkpoint nanocode-session-checkpoint/1
 default jsonl_archive 2

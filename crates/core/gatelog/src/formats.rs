@@ -153,6 +153,37 @@ pub fn codex_turns_written() -> bool {
     codex_turn_default().is_some() || crate::sim::codex_turns_released()
 }
 
+/// A sole SQLite gate store whose fresh schema leaves out `mws_spill`: a writer creates the table the
+/// first time it spills a gate, and a reader reads spilled pieces only after finding the table.
+pub const LAZY_SPILL_FAMILY: &str = "gatelog_lazy_spill";
+
+pub const LAZY_SPILL_VERSION: u8 = 1;
+
+const LAZY_SPILL_RELEASES: [(u8, Option<&str>); 1] = [(LAZY_SPILL_VERSION, None)];
+
+pub const DEFAULT_LAZY_SPILL: Option<u8> = None;
+
+#[must_use]
+pub fn lazy_spill_releases() -> Vec<(u8, Option<&'static str>)> {
+    LAZY_SPILL_RELEASES.to_vec()
+}
+
+#[must_use]
+pub fn lazy_spill_default() -> Option<u8> {
+    assert!(
+        DEFAULT_LAZY_SPILL.is_none_or(|default| LAZY_SPILL_RELEASES
+            .iter()
+            .any(|(format, release)| *format == default && release.is_some())),
+        "a release reads the default lazy spill schema"
+    );
+    DEFAULT_LAZY_SPILL
+}
+
+#[must_use]
+pub fn lazy_spill_written() -> bool {
+    lazy_spill_default().is_some() || crate::sim::lazy_spill_released()
+}
+
 pub const TEMPLATE_FAMILY: &str = "gatelog_template";
 
 pub const TEMPLATE_VERSION: u8 = 1;
