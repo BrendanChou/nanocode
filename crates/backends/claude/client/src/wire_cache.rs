@@ -79,10 +79,7 @@ struct Chain {
 
 #[derive(Clone)]
 enum CompactMarkData {
-    Inline {
-        read: Box<[u8]>,
-        sent: Box<[u8]>,
-    },
+    Inline { read: Box<[u8]>, sent: Box<[u8]> },
     External(Arc<nanocode_sync::ExternalBlob>),
 }
 
@@ -134,7 +131,8 @@ impl CompactMark {
                 let rlen = u32::from_le_bytes(bytes[0..4].try_into().expect("read len")) as usize;
                 let read = bytes[4..4 + rlen].to_vec();
                 let off = 4 + rlen;
-                let slen = u32::from_le_bytes(bytes[off..off + 4].try_into().expect("sent len")) as usize;
+                let slen =
+                    u32::from_le_bytes(bytes[off..off + 4].try_into().expect("sent len")) as usize;
                 let sent = bytes[off + 4..off + 4 + slen].to_vec();
                 (read, sent)
             }
@@ -178,7 +176,10 @@ const CHAIN_MARK_EVERY: usize = 256;
 
 fn pack_id(id: Option<u64>) -> usize {
     match id {
-        Some(id) => usize::try_from(id).ok().filter(|&v| v != NO_WIRE_ID).unwrap_or(NO_WIRE_ID),
+        Some(id) => usize::try_from(id)
+            .ok()
+            .filter(|&v| v != NO_WIRE_ID)
+            .unwrap_or(NO_WIRE_ID),
         _ => NO_WIRE_ID,
     }
 }
@@ -186,7 +187,9 @@ fn pack_id(id: Option<u64>) -> usize {
 fn known_packed<M: WireMessage>(ids: &[usize], messages: &[M]) -> usize {
     ids.iter()
         .zip(messages)
-        .take_while(|(kept, message)| **kept != NO_WIRE_ID && Some(**kept as u64) == message.wire_id())
+        .take_while(|(kept, message)| {
+            **kept != NO_WIRE_ID && Some(**kept as u64) == message.wire_id()
+        })
         .count()
 }
 
@@ -743,9 +746,17 @@ pub struct WireBodySection {
     seed: Vec<u8>,
     frames: Vec<Arc<[u8]>>,
     frames_len: u64,
+    tail_len: u64,
 }
 
 impl WireBodySection {
+    #[must_use]
+    pub fn regions(&self) -> Vec<(u64, Option<u64>)> {
+        let start = (self.head.len() + self.table.len() + self.ends.len() + self.seed.len()) as u64;
+        let cut = (self.tail_len > 0).then(|| start + self.frames_len - self.tail_len);
+        vec![(start, cut)]
+    }
+
     #[must_use]
     pub fn len(&self) -> u64 {
         (self.head.len() + self.table.len() + self.ends.len() + self.seed.len()) as u64
@@ -1082,7 +1093,8 @@ impl CachedBody {
         }
         self.sealed_bytes += owner.len();
         self.sealed_messages += count;
-        self.sealed.push(SealedChunk::Plain(next_sealed_id(), Arc::clone(owner)));
+        self.sealed
+            .push(SealedChunk::Plain(next_sealed_id(), Arc::clone(owner)));
         self.frozen = None;
         self.sealed_counts.push(count);
         self.sealed_ends.push(SealedEnds::from_ends(&ends));
@@ -1103,19 +1115,18 @@ impl CachedBody {
             .zip(&self.sealed_counts)
             .zip(&self.sealed_ends)
             .flat_map(|((chunk, &count), chunk_ends)| {
-                let iter: Box<dyn Iterator<Item = Option<&str>> + '_> =
-                    match (chunk, chunk_ends) {
-                        (SealedChunk::Plain(_, text), SealedEnds::Inline(ends)) => {
-                            let mut start = 0;
-                            Box::new(ends.iter().map(move |&end| {
-                                let end = end as usize;
-                                let slice = text.get(start..end);
-                                start = end + 1;
-                                slice
-                            }))
-                        }
-                        _ => Box::new(std::iter::repeat_n(None, count)),
-                    };
+                let iter: Box<dyn Iterator<Item = Option<&str>> + '_> = match (chunk, chunk_ends) {
+                    (SealedChunk::Plain(_, text), SealedEnds::Inline(ends)) => {
+                        let mut start = 0;
+                        Box::new(ends.iter().map(move |&end| {
+                            let end = end as usize;
+                            let slice = text.get(start..end);
+                            start = end + 1;
+                            slice
+                        }))
+                    }
+                    _ => Box::new(std::iter::repeat_n(None, count)),
+                };
                 iter
             })
             .chain(
@@ -1247,6 +1258,7 @@ impl CachedBody {
         let mut table = Vec::with_capacity(chunk_count * WIRE_BODY_CHUNK);
         let mut frames = Vec::with_capacity(chunk_count);
         let mut frames_len: u64 = 0;
+        let mut tail_len: u64 = 0;
         let mut first: u32 = 0;
         for ((chunk, held), &count) in self
             .sealed
@@ -1290,6 +1302,7 @@ impl CachedBody {
             table.extend_from_slice(&first.to_le_bytes());
             table.extend_from_slice(&count.to_le_bytes());
             frames_len += frame.len() as u64;
+            tail_len = frame.len() as u64;
             first += count;
             frames.push(frame);
         }
@@ -1317,6 +1330,7 @@ impl CachedBody {
             seed,
             frames,
             frames_len,
+            tail_len,
         })
     }
 
@@ -1698,16 +1712,15 @@ impl WireCache {
         stamp: Option<WireStamp>,
     ) -> MessageLayout {
         let mut layouts = self.layouts.take().unwrap_or_default();
-        let known =
-            if let (Some(mine), Some(theirs)) = (layouts.stamp, stamp)
-                && let Some(upto) = theirs.shares(mine)
-            {
-                layouts.len.min(upto).min(messages.len())
-            } else if layouts.ids.is_empty() {
-                0
-            } else {
-                known_packed(&layouts.ids, messages)
-            };
+        let known = if let (Some(mine), Some(theirs)) = (layouts.stamp, stamp)
+            && let Some(upto) = theirs.shares(mine)
+        {
+            layouts.len.min(upto).min(messages.len())
+        } else if layouts.ids.is_empty() {
+            0
+        } else {
+            known_packed(&layouts.ids, messages)
+        };
         layouts.ids.truncate(known);
         let keep_runs = layouts.runs.partition_point(|&(at, _)| at < known);
         layouts.runs.truncate(keep_runs);
@@ -1743,7 +1756,6 @@ impl WireCache {
     pub fn plant_wire_body(&self, body: Arc<[u8]>) {
         self.planted.put(body);
     }
-
 
     pub fn harvest_wire_body(&self, claims_short: bool) -> Option<WireBodySection> {
         let seed = self.harvest_seed(claims_short)?;

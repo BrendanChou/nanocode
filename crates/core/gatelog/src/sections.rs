@@ -12,6 +12,7 @@ pub const GATELOG_COLD: u8 = 1;
 pub const GATELOG_INDEX: u8 = 2;
 pub const FOLD_COLD: u8 = 3;
 pub const WIRE_BODY: u8 = 4;
+pub const VALUES: u8 = 5;
 
 pub const REQUIRED: [u8; 4] = [HEAD, GATELOG_COLD, GATELOG_INDEX, FOLD_COLD];
 
@@ -316,7 +317,7 @@ impl<'a> Sections<'a> {
                     });
                 }
             }
-            let known = kind <= WIRE_BODY;
+            let known = kind <= VALUES;
             if known {
                 entries.push(Entry {
                     kind,
@@ -439,6 +440,7 @@ pub fn stored_sections(body: &[u8]) -> Result<Vec<Section>, WireError> {
 pub const CHUNKED: u8 = 2;
 
 const CHUNK_HEAD: usize = 8;
+const TAIL_SEQ: u32 = u32::MAX;
 const CHUNK_ENTRY: usize = 24;
 const CHUNK_KEY: usize = 10;
 
@@ -449,6 +451,7 @@ struct ChunkSizes {
     merged: usize,
     area: usize,
     inline_below: usize,
+    tail: usize,
 }
 
 fn chunk_sizes() -> ChunkSizes {
@@ -459,6 +462,7 @@ fn chunk_sizes() -> ChunkSizes {
             merged: 3,
             area: 64,
             inline_below: 2048,
+            tail: 96,
         }
     } else {
         ChunkSizes {
@@ -467,6 +471,7 @@ fn chunk_sizes() -> ChunkSizes {
             merged: 8,
             area: 16 << 10,
             inline_below: 7 << 18,
+            tail: 8 << 10,
         }
     };
     ChunkSizes {
@@ -818,6 +823,7 @@ pub fn seal_chunked(
             });
         }
         let mut chunks = Vec::new();
+        let mut tails = Vec::new();
         for (index, (chunker, held)) in chunkers.into_iter().zip(&held).enumerate() {
             let (kept, fresh) = chunker.finish();
             dropped.extend(
@@ -826,19 +832,36 @@ pub fn seal_chunked(
                     .map(|chunk| chunk_key(section.kind, generation, chunk.seq)),
             );
             chunks.extend_from_slice(&held[..kept]);
-            for body in fresh {
+            let region = u32::try_from(index).map_err(|_| WireError::Truncated)?;
+            let mut tail_bytes = 0_usize;
+            let tail_from = fresh.len()
+                - fresh
+                    .iter()
+                    .rev()
+                    .take_while(|body| {
+                        tail_bytes += body.len();
+                        tail_bytes < sizes.tail
+                    })
+                    .count();
+            for (at, body) in fresh.into_iter().enumerate() {
+                let tail = at >= tail_from;
                 let chunk = Chunk {
-                    seq: next,
-                    region: u32::try_from(index).map_err(|_| WireError::Truncated)?,
+                    seq: if tail { TAIL_SEQ } else { next },
+                    region,
                     len: body.len() as u64,
                     check: xxh64(&body, session_key),
                 };
-                next = next.checked_add(1).ok_or(WireError::Truncated)?;
-                rows.push((chunk_key(section.kind, generation, chunk.seq), body));
+                if tail {
+                    tails.extend_from_slice(&body);
+                } else {
+                    next = next.checked_add(1).ok_or(WireError::Truncated)?;
+                    rows.push((chunk_key(section.kind, generation, chunk.seq), body));
+                }
                 chunks.push(chunk);
             }
         }
-        let mut inline = Vec::with_capacity(CHUNK_HEAD + chunks.len() * CHUNK_ENTRY + head.len());
+        let mut inline =
+            Vec::with_capacity(CHUNK_HEAD + chunks.len() * CHUNK_ENTRY + head.len() + tails.len());
         inline.extend_from_slice(&generation.to_le_bytes());
         inline.extend_from_slice(
             &u32::try_from(chunks.len())
@@ -852,7 +875,9 @@ pub fn seal_chunked(
             inline.extend_from_slice(&chunk.check.to_le_bytes());
         }
         inline.extend_from_slice(&head);
+        inline.extend_from_slice(&tails);
         inlines.push((section.flags | CHUNKED, inline));
+        chunks.retain(|chunk| chunk.seq != TAIL_SEQ);
         kinds.push((section.kind, chunks));
     }
     for (kind, chunks) in prior.kinds.iter().filter(|_| prior.known) {
@@ -1107,6 +1132,7 @@ fn open_chunked(session_key: u64, head: &[u8]) -> Result<(Vec<u8>, Vec<Place>, C
                 inline,
                 Vec::new(),
                 inline.len(),
+                &[][..],
             ));
             continue;
         }
@@ -1123,25 +1149,29 @@ fn open_chunked(session_key: u64, head: &[u8]) -> Result<(Vec<u8>, Vec<Place>, C
             .checked_mul(CHUNK_ENTRY)
             .and_then(|table| table.checked_add(CHUNK_HEAD))
             .ok_or(WireError::Truncated)?;
-        let front = inline.get(table_end..).ok_or(WireError::Truncated)?;
+        let area = inline.get(table_end..).ok_or(WireError::Truncated)?;
         let mut chunks = Vec::with_capacity(chunks_count);
-        let mut logical = front.len();
+        let mut logical = 0_usize;
+        let mut tails = 0_usize;
         for index in 0..chunks_count {
             let base = CHUNK_HEAD + index * CHUNK_ENTRY;
             let seq = u32::from_le_bytes(word::<4>(inline, base)?);
             let region = u32::from_le_bytes(word::<4>(inline, base + 4)?);
             let len = u64::from_le_bytes(word::<8>(inline, base + 8)?);
             let check = u64::from_le_bytes(word::<8>(inline, base + 16)?);
-            if chunks.iter().any(|chunk: &Chunk| chunk.seq == seq) {
+            if seq != TAIL_SEQ && chunks.iter().any(|chunk: &Chunk| chunk.seq == seq) {
                 return Err(WireError::Tag {
                     what: "snapshot chunk listed twice",
                     byte: kind,
                 });
             }
-            logical = logical
-                .checked_add(usize::try_from(len).map_err(|_| WireError::Truncated)?)
-                .ok_or(WireError::Truncated)?;
-            next = next.max(seq.saturating_add(1));
+            let bytes = usize::try_from(len).map_err(|_| WireError::Truncated)?;
+            logical = logical.checked_add(bytes).ok_or(WireError::Truncated)?;
+            if seq == TAIL_SEQ {
+                tails = tails.checked_add(bytes).ok_or(WireError::Truncated)?;
+            } else {
+                next = next.max(seq.saturating_add(1));
+            }
             chunks.push(Chunk {
                 seq,
                 region,
@@ -1149,8 +1179,24 @@ fn open_chunked(session_key: u64, head: &[u8]) -> Result<(Vec<u8>, Vec<Place>, C
                 check,
             });
         }
-        kinds.push((kind, chunks.clone()));
-        parts.push((kind, flags, codec, dictionary, front, chunks, logical));
+        let tails = match crate::sim::mutated(crate::sim::Mutation::SnapshotTailsUnplaced) {
+            true => 0,
+            false => tails,
+        };
+        let front_len = area.len().checked_sub(tails).ok_or(WireError::Truncated)?;
+        let (front, tail_area) = area.split_at(front_len);
+        logical = logical.checked_add(front_len).ok_or(WireError::Truncated)?;
+        kinds.push((
+            kind,
+            chunks
+                .iter()
+                .filter(|chunk| chunk.seq != TAIL_SEQ)
+                .copied()
+                .collect(),
+        ));
+        parts.push((
+            kind, flags, codec, dictionary, front, chunks, logical, tail_area,
+        ));
     }
     let generation = generation_seen.unwrap_or(0);
     let total = parts
@@ -1162,7 +1208,7 @@ fn open_chunked(session_key: u64, head: &[u8]) -> Result<(Vec<u8>, Vec<Place>, C
     body.push(u8::try_from(count).expect("a snapshot's section count fits u8"));
     body.resize(directory + CHECK_BYTES, 0);
     let mut places = Vec::new();
-    for (index, (kind, flags, codec, dictionary, front, chunks, logical)) in
+    for (index, (kind, flags, codec, dictionary, front, chunks, logical, mut tail_area)) in
         parts.into_iter().enumerate()
     {
         let entry = &mut body[2 + index * ENTRY_BYTES..2 + (index + 1) * ENTRY_BYTES];
@@ -1174,6 +1220,21 @@ fn open_chunked(session_key: u64, head: &[u8]) -> Result<(Vec<u8>, Vec<Place>, C
         entry[8..16].copy_from_slice(&(logical as u64).to_le_bytes());
         body.extend_from_slice(front);
         for chunk in chunks {
+            if chunk.seq == TAIL_SEQ {
+                let len = usize::try_from(chunk.len).map_err(|_| WireError::Truncated)?;
+                let (tail, rest) = tail_area
+                    .split_at_checked(len)
+                    .ok_or(WireError::Truncated)?;
+                if xxh64(tail, session_key) != chunk.check {
+                    return Err(WireError::Checksum {
+                        stored: chunk.check,
+                        computed: xxh64(tail, session_key),
+                    });
+                }
+                body.extend_from_slice(tail);
+                tail_area = rest;
+                continue;
+            }
             places.push(Place {
                 kind,
                 generation,
@@ -1187,6 +1248,9 @@ fn open_chunked(session_key: u64, head: &[u8]) -> Result<(Vec<u8>, Vec<Place>, C
                 body.len() + usize::try_from(chunk.len).map_err(|_| WireError::Truncated)?,
                 0,
             );
+        }
+        if !tail_area.is_empty() {
+            return Err(WireError::Trailing(tail_area.len()));
         }
     }
     Ok((
@@ -1218,24 +1282,6 @@ fn refuses_broken_chunks(session_key: u64, sections: &[Section], sealed: &Sealed
             .expect("a verified snapshot's sections write twice");
         held.push((section.kind, bytes));
     }
-    let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    for (kind, chunks) in &sealed.chunks.kinds {
-        let bytes = &held
-            .iter()
-            .find(|(held_kind, _)| held_kind == kind)
-            .expect("a chunked kind is a section")
-            .1;
-        let area: u64 = chunks.iter().map(|chunk| chunk.len).sum();
-        let mut at = bytes.len() - usize::try_from(area).expect("an area fits usize");
-        for chunk in chunks {
-            let len = usize::try_from(chunk.len).expect("a chunk fits usize");
-            rows.push((
-                chunk_key(*kind, sealed.chunks.generation, chunk.seq),
-                bytes[at..at + len].to_vec(),
-            ));
-            at += len;
-        }
-    }
     let expected = {
         let mut plain = seal_sections(
             session_key,
@@ -1260,6 +1306,18 @@ fn refuses_broken_chunks(session_key: u64, sections: &[Section], sealed: &Sealed
         plain[directory..directory + CHECK_BYTES].fill(0);
         plain
     };
+    let (_, places, _) =
+        open_chunked(session_key, &sealed.head).expect("a sealed chunked snapshot opens");
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = places
+        .iter()
+        .map(|place| {
+            let len = usize::try_from(place.len).expect("a chunk fits usize");
+            (
+                chunk_key(place.kind, place.generation, place.seq),
+                expected[place.at..place.at + len].to_vec(),
+            )
+        })
+        .collect();
     let new_keys: Vec<&Vec<u8>> = sealed.rows.iter().map(|(key, _)| key).collect();
     for (key, body) in &rows {
         if new_keys.contains(&key) {

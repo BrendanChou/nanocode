@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use nanocode_durability_core::{
-    FoldError, PackRead, PackSource, Packed, SectionSource, Snapshot, Split, StoreError, Values,
+    DIGEST_BYTES, Digest, FoldError, PackRead, PackSource, Packed, SectionSource, Snapshot, Split,
+    StoreError, Values,
 };
 use nanocode_gatelog::sections::{self, Assembled, Assembler, Chunks, Section, Sections};
 use nanocode_gatelog::{
@@ -182,7 +183,7 @@ impl Kept {
             return seal_sectioned(
                 session_key,
                 codec,
-                &head,
+                (&head, Vec::new()),
                 &state,
                 Some(parts),
                 Vec::new(),
@@ -211,6 +212,14 @@ impl Kept {
         live: &LiveContext,
         chunks: &Chunks,
     ) -> Result<Sealed, String> {
+        let values = match chunked_written() {
+            true => std::mem::take(&mut self.fold.values)
+                .digests()
+                .iter()
+                .flat_map(|digest| *digest.as_bytes())
+                .collect(),
+            false => Vec::new(),
+        };
         let head = Head {
             last: self.last,
             root: self.root,
@@ -248,7 +257,7 @@ impl Kept {
             return seal_sectioned(
                 session_key,
                 codec,
-                &head,
+                (&head, values),
                 &state,
                 live.sections(),
                 sections,
@@ -299,7 +308,8 @@ impl Kept {
         if sections::sectioned(body) {
             let opened = Sections::open(session_key, body, verify).ok()?;
             let mut reader = opened.reader(sections::HEAD).ok()??;
-            let (head, kind, state_len) = read_head(&mut reader)?;
+            let (mut head, kind, state_len) = read_head(&mut reader)?;
+            sectioned_values(&mut head, &opened)?;
             let (state, packed) = read_sectioned_state(
                 &mut reader,
                 &opened,
@@ -384,7 +394,8 @@ impl Kept {
             .reader(sections::HEAD)
             .map_err(|_| broken)?
             .ok_or(broken)?;
-        let (head, kind, state_len) = read_head(&mut reader).ok_or(broken)?;
+        let (mut head, kind, state_len) = read_head(&mut reader).ok_or(broken)?;
+        sectioned_values(&mut head, &opened).ok_or(broken)?;
         let exact =
             tip.head.last == head.last && tip.head.root == head.root && tip.check == head.check;
         let partial = !(head.last == 0
@@ -479,6 +490,19 @@ impl Kept {
     }
 }
 
+fn source_regions(source: &dyn SectionSource) -> Vec<sections::Region> {
+    source
+        .regions()
+        .into_iter()
+        .filter_map(|(start, cut)| {
+            Some(sections::Region {
+                start: usize::try_from(start).ok()?,
+                cut: cut.and_then(|cut| usize::try_from(cut).ok()),
+            })
+        })
+        .collect()
+}
+
 fn sectioned_written() -> bool {
     nanocode_gatelog::formats::snapshot_writable() >= nanocode_gatelog::formats::SECTIONED_SNAPSHOT
 }
@@ -495,7 +519,7 @@ enum State {
 fn seal_sectioned(
     session_key: u64,
     codec: Codec,
-    head: &[u8],
+    (head, values): (&[u8], Vec<u8>),
     state: &State,
     live: Option<LiveSections>,
     fold: Vec<(u8, Arc<dyn SectionSource>)>,
@@ -568,6 +592,9 @@ fn seal_sectioned(
     {
         all.push(Section::raw(sections::FOLD_COLD, Vec::new()));
     }
+    if !values.is_empty() {
+        all.push(Section::raw(sections::VALUES, values));
+    }
     let total: usize = all.iter().map(Section::len).sum();
     if chunked && sections::chunks_pay(total) {
         let (mut cold_raw, mut index_raw) = (cold_raw, index_raw);
@@ -578,6 +605,12 @@ fn seal_sectioned(
                     .take()
                     .unwrap_or_else(|| std::mem::take(&mut section.bytes));
                 *section = Section::raw(sections::GATELOG_COLD, raw).regions(cold_regions.clone());
+            } else if section.kind == sections::VALUES {
+                let raw = std::mem::take(&mut section.bytes);
+                *section = Section::raw(sections::VALUES, raw).regions(vec![sections::Region {
+                    start: 0,
+                    cut: None,
+                }]);
             } else if section.kind == sections::GATELOG_INDEX && !index_regions.is_empty() {
                 let raw = index_raw
                     .take()
@@ -585,12 +618,10 @@ fn seal_sectioned(
                 *section =
                     Section::raw(sections::GATELOG_INDEX, raw).regions(index_regions.clone());
             } else if let Some((_, source)) = sources.iter().find(|(kind, _)| *kind == section.kind)
-                && let Some(start) = source
-                    .appended_from()
-                    .and_then(|front| usize::try_from(front).ok())
+                && let regions = source_regions(source.as_ref())
+                && !regions.is_empty()
             {
-                *section = Section::sourced(section.kind, Arc::clone(source))
-                    .regions(vec![sections::Region { start, cut: None }]);
+                *section = Section::sourced(section.kind, Arc::clone(source)).regions(regions);
             }
             section.flags = flags;
         }
@@ -625,7 +656,7 @@ fn read_sectioned_state(
         PACKED_STATE => {
             let mut kept = Vec::new();
             for entry in opened.entries() {
-                if entry.kind >= sections::FOLD_COLD {
+                if entry.kind >= sections::FOLD_COLD && entry.kind != sections::VALUES {
                     let bytes = opened.unpacked(entry.kind, session_key).ok()??;
                     kept.push((entry.kind, Arc::<[u8]>::from(bytes.as_ref())));
                 }
@@ -652,6 +683,22 @@ fn read_sectioned_state(
         }
         _ => None,
     }
+}
+
+fn sectioned_values(head: &mut Head, opened: &Sections<'_>) -> Option<()> {
+    let Some(bytes) = opened.raw(sections::VALUES).ok()? else {
+        return Some(());
+    };
+    if !head.values.is_empty() || bytes.len() % DIGEST_BYTES != 0 {
+        return None;
+    }
+    head.values = Values::of(
+        bytes
+            .chunks_exact(DIGEST_BYTES)
+            .map(|digest| Digest::from_bytes(digest.try_into().expect("a digest chunk")))
+            .collect(),
+    );
+    Some(())
 }
 
 fn read_head(reader: &mut SnapshotReader<'_>) -> Option<(Head, u8, u64)> {

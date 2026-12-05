@@ -178,6 +178,10 @@ impl nanocode_durability::facts::SectionSource for WireBody {
         self.0.len()
     }
 
+    fn regions(&self) -> Vec<(u64, Option<u64>)> {
+        self.0.regions()
+    }
+
     fn write_section(
         &self,
         write: &mut dyn FnMut(&[u8]) -> std::result::Result<(), FoldError>,

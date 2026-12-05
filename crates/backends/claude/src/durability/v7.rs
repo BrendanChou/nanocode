@@ -2,7 +2,9 @@ pub(crate) const FOLD_COLD_KIND: u8 = 3;
 pub(crate) const WIRE_BODY_KIND: u8 = 4;
 pub(crate) const SNAPSHOT_SECTIONS: u8 = 7;
 
-pub(crate) const FOLD_COLD_VERSION: u8 = 1;
+pub(crate) const FOLD_COLD_VERSION: u8 = 2;
+pub(crate) const FOLD_COLD_GROUPED: u8 = 2;
+pub(crate) const FOLD_COLD_INDEX_GROUP: usize = 256;
 pub(crate) const FOLD_COLD_HEAD: usize = 32;
 pub(crate) const FOLD_COLD_BLOCK: usize = 24;
 pub(crate) const FOLD_COLD_RECORD: usize = 12;

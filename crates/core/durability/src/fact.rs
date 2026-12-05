@@ -658,6 +658,12 @@ pub trait SectionSource: Send + Sync {
         None
     }
 
+    fn regions(&self) -> Vec<(u64, Option<u64>)> {
+        self.appended_from()
+            .map(|start| vec![(start, None)])
+            .unwrap_or_default()
+    }
+
     fn write_section(
         &self,
         write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,

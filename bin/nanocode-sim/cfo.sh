@@ -1193,6 +1193,7 @@ default_table='
 1 canary_backend_facts_snapshot_lifted_ids_unseen canary:20 --scenario backend_facts --sections --snapshot-write 7 --mutation snapshot_lifted_ids_unseen
 1 canary_backend_facts_snapshot_chunk_keys_unindexed canary:32 --scenario backend_facts --sections --snapshot-write 7 --mutation snapshot_chunk_keys_unindexed
 1 canary_backend_facts_snapshot_head_misread canary:16 --scenario backend_facts --sections --snapshot-write 8 --mutation snapshot_head_misread
+1 canary_backend_facts_snapshot_tails_unplaced canary:16 --scenario backend_facts --sections --snapshot-write 8 --mutation snapshot_tails_unplaced
 2 backend_facts_snapshot_v8 pass --scenario backend_facts --snapshot-write 8 --sections
 2 backend_facts_snapshot_v8_unread pass --scenario backend_facts --snapshot-write 8 --sections --snapshot-unread 8
 1 canary_backend_facts_result_without_intent canary:20 --scenario backend_facts --mutation result_without_intent

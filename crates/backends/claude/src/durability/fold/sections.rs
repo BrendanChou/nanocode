@@ -7,6 +7,7 @@ use crate::durability::v7;
 
 pub(super) const KIND: u8 = v7::FOLD_COLD_KIND;
 const VERSION: u8 = v7::FOLD_COLD_VERSION;
+const GROUPED: u8 = v7::FOLD_COLD_GROUPED;
 const HEAD: usize = v7::FOLD_COLD_HEAD;
 const BLOCK: usize = v7::FOLD_COLD_BLOCK;
 const RECORD: usize = v7::FOLD_COLD_RECORD;
@@ -72,8 +73,7 @@ fn inflate_any(frame: &[u8], dictionary: &'static [u8], size: usize) -> Option<V
 
 pub(crate) struct FoldIndex {
     section: Arc<[u8]>,
-    at: usize,
-    len: usize,
+    frames: Box<[(usize, usize, usize)]>,
     plain: usize,
     dictionary: &'static [u8],
     records: Box<[(u8, u32)]>,
@@ -111,14 +111,14 @@ impl FoldIndex {
     }
 
     fn decode(&self) -> Option<Decoded> {
-        let plain = match self.len {
-            0 => Vec::new(),
-            len => inflate(
-                &self.section[self.at..self.at + len],
+        let mut plain = Vec::with_capacity(self.plain);
+        for &(at, len, size) in &self.frames {
+            plain.extend_from_slice(&inflate(
+                &self.section[at..at + len],
                 self.dictionary,
-                self.plain,
-            )?,
-        };
+                size,
+            )?);
+        }
         let mut starts = Vec::with_capacity(self.records.len());
         let mut at = 0_u64;
         for (_, len) in &self.records {
@@ -137,6 +137,26 @@ impl FoldIndex {
     }
 }
 
+fn index_frames(area: &[u8], version: u8) -> Option<Vec<(usize, usize)>> {
+    if area.is_empty() {
+        return Some(Vec::new());
+    }
+    if version != GROUPED {
+        return Some(vec![(0, area.len())]);
+    }
+    let count_at = area.len().checked_sub(4)?;
+    let count = u32::from_le_bytes(word(area, count_at)) as usize;
+    let lens_at = count_at.checked_sub(count.checked_mul(4)?)?;
+    let mut frames = Vec::with_capacity(count);
+    let mut at = 0_usize;
+    for frame in 0..count {
+        let len = u32::from_le_bytes(word(area, lens_at + frame * 4)) as usize;
+        frames.push((at, len));
+        at = at.checked_add(len)?;
+    }
+    (at == lens_at).then_some(frames)
+}
+
 struct Entry {
     frame_at: usize,
     frame_len: usize,
@@ -152,7 +172,7 @@ pub(super) fn restore(seq: u64, section: &Arc<[u8]>, count: usize) -> Result<Vec
     }
     let [version, flags] = word::<2>(bytes, 0);
     let reserved = u16::from_le_bytes(word(bytes, 2));
-    if version != VERSION || flags != 0 || reserved != 0 {
+    if !(1..=VERSION).contains(&version) || flags != 0 || reserved != 0 {
         return Err(malformed(seq, "known version or flags"));
     }
     let block_count = u32::from_le_bytes(word(bytes, 4)) as usize;
@@ -238,12 +258,19 @@ pub(super) fn restore(seq: u64, section: &Arc<[u8]>, count: usize) -> Result<Vec
         let start = at * n + record * width;
         &records[start..start + width]
     };
-    let index_plain = match index_len {
-        0 => 0,
-        len => content_size(&bytes[index_at..index_at + len])
+    let index_frames = index_frames(&bytes[index_at..index_at + index_len], version)
+        .ok_or_else(|| malformed(seq, "index frames tiling the index area"))?;
+    let mut frames = Vec::with_capacity(index_frames.len());
+    let mut index_plain = 0_usize;
+    for (at, len) in index_frames {
+        let size = content_size(&bytes[index_at + at..index_at + at + len])
             .and_then(|size| usize::try_from(size).ok())
-            .ok_or_else(|| malformed(seq, "index frame size"))?,
-    };
+            .ok_or_else(|| malformed(seq, "index frame size"))?;
+        index_plain = index_plain
+            .checked_add(size)
+            .ok_or_else(|| malformed(seq, "index frame size"))?;
+        frames.push((index_at + at, len, size));
+    }
     let mut names: Vec<Vec<u32>> = table
         .iter()
         .map(|entry| vec![UNNAMED; usize::from(entry.slots)])
@@ -287,8 +314,7 @@ pub(super) fn restore(seq: u64, section: &Arc<[u8]>, count: usize) -> Result<Vec
     }
     let index = Arc::new(FoldIndex {
         section: Arc::clone(section),
-        at: index_at,
-        len: index_len,
+        frames: frames.into_boxed_slice(),
         plain: index_plain,
         dictionary,
         records: lens.into_boxed_slice(),
@@ -301,7 +327,10 @@ pub(super) fn restore(seq: u64, section: &Arc<[u8]>, count: usize) -> Result<Vec
             let start = frames_at + entry.frame_at;
             Arc::new(ColdBlock::kept(
                 KeptBody {
-                    source: KeptSource::Section(Arc::clone(section), start..start + entry.frame_len),
+                    source: KeptSource::Section(
+                        Arc::clone(section),
+                        start..start + entry.frame_len,
+                    ),
                     slots: entry.slots,
                     plain_len: entry.plain_len,
                     bash: entry.bash,

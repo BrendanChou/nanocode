@@ -119,10 +119,11 @@ pub enum BackendFactsMutation {
     SnapshotChunkMissing,
     SnapshotChunkKeysUnindexed,
     SnapshotHeadMisread,
+    SnapshotTailsUnplaced,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 59] = [
+    pub const ALL: [Self; 60] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -182,6 +183,7 @@ impl BackendFactsMutation {
         Self::SnapshotChunkMissing,
         Self::SnapshotChunkKeysUnindexed,
         Self::SnapshotHeadMisread,
+        Self::SnapshotTailsUnplaced,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -246,6 +248,7 @@ impl BackendFactsMutation {
             Self::SnapshotChunkMissing => "snapshot_chunk_missing",
             Self::SnapshotChunkKeysUnindexed => "snapshot_chunk_keys_unindexed",
             Self::SnapshotHeadMisread => "snapshot_head_misread",
+            Self::SnapshotTailsUnplaced => "snapshot_tails_unplaced",
         }
     }
 
@@ -1288,6 +1291,9 @@ fn owned_mutation(mutation: BackendFactsMutation) {
         }
         BackendFactsMutation::SnapshotChunkKeysUnindexed => {
             nanocode_gatelog::sim::Mutation::SnapshotChunkKeysUnindexed
+        }
+        BackendFactsMutation::SnapshotTailsUnplaced => {
+            nanocode_gatelog::sim::Mutation::SnapshotTailsUnplaced
         }
         _ => nanocode_gatelog::sim::Mutation::None,
     });

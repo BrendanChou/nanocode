@@ -39,10 +39,11 @@ pub enum Mutation {
     DeltaCheckSkipped,
     DeltaKeyframeSkipped,
     DeltaCompactionChained,
+    SnapshotTailsUnplaced,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 36] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -78,6 +79,7 @@ impl Mutation {
         Self::DeltaCheckSkipped,
         Self::DeltaKeyframeSkipped,
         Self::DeltaCompactionChained,
+        Self::SnapshotTailsUnplaced,
     ];
 
     #[must_use]
@@ -119,6 +121,7 @@ impl Mutation {
             Self::DeltaCheckSkipped => "delta_check_skipped",
             Self::DeltaKeyframeSkipped => "delta_keyframe_skipped",
             Self::DeltaCompactionChained => "delta_compaction_chained",
+            Self::SnapshotTailsUnplaced => "snapshot_tails_unplaced",
         }
     }
 

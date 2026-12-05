@@ -9,6 +9,7 @@ pub(crate) struct FoldCold {
     table: Vec<u8>,
     records: Vec<u8>,
     index: Vec<u8>,
+    index_cut: usize,
     blocks: Vec<Arc<ColdBlock>>,
     frames_len: u64,
 }
@@ -20,6 +21,7 @@ struct Writing {
     last: Option<(*const ColdBlock, u32)>,
     records: Records,
     index: Vec<u8>,
+    marks: Vec<usize>,
     loose: Vec<Raw>,
     loose_bytes: usize,
     loose_block: Option<u32>,
@@ -77,6 +79,9 @@ impl Writing {
         self.records
             .push(kind, flags, slot, block, len32(entry.len())?);
         self.index.extend_from_slice(entry);
+        if self.records.at % v7::FOLD_COLD_INDEX_GROUP == 0 {
+            self.marks.push(self.index.len());
+        }
         Ok(())
     }
 
@@ -135,9 +140,16 @@ impl nanocode_durability_core::SectionSource for FoldCold {
         self.len()
     }
 
-    fn appended_from(&self) -> Option<u64> {
+    fn regions(&self) -> Vec<(u64, Option<u64>)> {
         let [front, records, index, _] = self.parts();
-        Some(front + records + index)
+        let table_at = self.head.len() as u64;
+        let index_at = front + records;
+        vec![
+            (table_at, None),
+            (front, None),
+            (index_at, Some(index_at + self.index_cut as u64)),
+            (index_at + index, None),
+        ]
     }
 
     fn write_section(
@@ -183,7 +195,7 @@ impl FoldCold {
             .map(|block| block.expect("every writer block is sealed"))
             .collect::<Vec<_>>();
         let records = frame(&writing.records.finish())?;
-        let index = frame(&writing.index)?;
+        let (index, index_cut) = grouped(&writing.index, &writing.marks)?;
         let mut table = Vec::with_capacity(blocks.len() * v7::FOLD_COLD_BLOCK);
         let mut frames_len: u64 = 0;
         for block in &blocks {
@@ -223,6 +235,7 @@ impl FoldCold {
             table,
             records,
             index,
+            index_cut,
             blocks,
             frames_len,
         })
@@ -259,6 +272,30 @@ impl FoldCold {
 
 const fn flags(clearable: bool) -> u8 {
     v7::RECORD_INDEX_KNOWN | if clearable { v7::RECORD_CLEARABLE } else { 0 }
+}
+
+fn grouped(index: &[u8], marks: &[usize]) -> Result<(Vec<u8>, usize), FoldError> {
+    if index.is_empty() && marks.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let mut ends = marks.to_vec();
+    if ends.last() != Some(&index.len()) {
+        ends.push(index.len());
+    }
+    let mut area = Vec::new();
+    let mut lens = Vec::with_capacity(ends.len() * 4 + 4);
+    let (mut start, mut cut) = (0, 0);
+    for end in ends {
+        let frame = frame(&index[start..end])?;
+        cut = area.len();
+        lens.extend_from_slice(&len32(frame.len())?.to_le_bytes());
+        area.extend_from_slice(&frame);
+        start = end;
+    }
+    let count = lens.len() / 4;
+    area.extend_from_slice(&lens);
+    area.extend_from_slice(&len32(count)?.to_le_bytes());
+    Ok((area, cut))
 }
 
 fn frame(bytes: &[u8]) -> Result<Vec<u8>, FoldError> {
