@@ -548,7 +548,20 @@ fn twin(run: &mut Run, store: &dyn Store, landed: &[Request]) {
         }
     }
     run.checked(Invariant::D11);
-    match (gates(store), gates(twin.as_ref())) {
+    let rebuilt = |read: Option<(Head, Vec<(u64, Vec<u8>)>)>| {
+        read.map(|(head, gates)| {
+            let bodies: Vec<(u64, &[u8])> =
+                gates.iter().map(|(seq, body)| (*seq, &body[..])).collect();
+            let records = nanocode_gatelog::rebuild_gate_rows(run.key, &bodies);
+            let gates = gates
+                .iter()
+                .zip(records)
+                .map(|((seq, body), record)| (*seq, record.unwrap_or_else(|_| body.clone())))
+                .collect::<Vec<_>>();
+            (head, gates)
+        })
+    };
+    match (rebuilt(gates(store)), rebuilt(gates(twin.as_ref()))) {
         (Some((mine, ours)), Some((theirs, twins)))
             if (mine.last, mine.root) == (theirs.last, theirs.root) && ours == twins =>
         {

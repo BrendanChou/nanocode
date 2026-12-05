@@ -204,6 +204,7 @@ pub struct PgStore {
     toasted: bool,
     compacted: u64,
     mutation: WriteSetMutation,
+    key: Option<u64>,
 }
 
 fn land(
@@ -288,7 +289,14 @@ impl PgStore {
             toasted: false,
             compacted: 0,
             mutation,
+            key: None,
         }
+    }
+
+    #[must_use]
+    pub const fn keyed(mut self, key: u64) -> Self {
+        self.key = Some(key);
+        self
     }
 
     pub fn append_log(
@@ -407,12 +415,27 @@ impl Store for PgStore {
         self.ops.meter.statements += 1;
         let head = read_head(&self.disk).unwrap_or_default();
         let from = resume::read_from(self.mutation, head.root);
+        let mut rows = Vec::new();
         for (key, body) in self.disk.table(GATE, from) {
             if key.a > head.last {
                 break;
             }
             self.ops.meter.read += body.len() as u64;
-            sink(key.a, body);
+            rows.push((key.a, body.to_vec()));
+        }
+        let Some(session) = self.key else {
+            for (seq, body) in &rows {
+                sink(*seq, body);
+            }
+            return Ok(head);
+        };
+        let bodies: Vec<(u64, &[u8])> = rows.iter().map(|(seq, body)| (*seq, &body[..])).collect();
+        let rebuilt = nanocode_gatelog::rebuild_gate_rows(session, &bodies);
+        for ((seq, body), rebuilt) in rows.iter().zip(rebuilt) {
+            match rebuilt {
+                Ok(record) => sink(*seq, &record),
+                Err(_) => sink(*seq, body),
+            }
         }
         Ok(head)
     }
@@ -465,6 +488,7 @@ impl Store for PgStore {
             toasted: self.toasted,
             compacted: self.compacted,
             mutation: self.mutation,
+            key: self.key,
         })
     }
 }
