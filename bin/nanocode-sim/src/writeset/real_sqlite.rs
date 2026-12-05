@@ -29,9 +29,12 @@ pub enum Mutation {
     RootWrittenEveryGate,
     AtRiskRoundsIgnored,
     AtRiskCancelDropsCost,
+    DeltaCheckSkipped,
+    DeltaKeyframeSkipped,
+    DeltaCompactionChained,
 }
 
-pub const ALL: [Mutation; 11] = [
+pub const ALL: [Mutation; 14] = [
     Mutation::DuplicateCommitted,
     Mutation::FenceUnchecked,
     Mutation::UncertainRetried,
@@ -43,6 +46,9 @@ pub const ALL: [Mutation; 11] = [
     Mutation::RootWrittenEveryGate,
     Mutation::AtRiskRoundsIgnored,
     Mutation::AtRiskCancelDropsCost,
+    Mutation::DeltaCheckSkipped,
+    Mutation::DeltaKeyframeSkipped,
+    Mutation::DeltaCompactionChained,
 ];
 
 pub const COVERAGE: &[&str] = &[
@@ -95,7 +101,10 @@ impl Mutation {
             | Self::TemplateMarkIgnored
             | Self::SnapshotBeforeRelease
             | Self::AtRiskRoundsIgnored
-            | Self::AtRiskCancelDropsCost => Invariant::D1,
+            | Self::AtRiskCancelDropsCost
+            | Self::DeltaCheckSkipped
+            | Self::DeltaKeyframeSkipped
+            | Self::DeltaCompactionChained => Invariant::D1,
             Self::FenceUnchecked | Self::ClaimUnchecked => Invariant::D4,
             Self::UncertainRetried => Invariant::D3,
             Self::RootWrittenEveryGate => Invariant::D6,
@@ -112,6 +121,9 @@ impl Mutation {
             Self::SnapshotBeforeRelease => gatelog::sim::Mutation::SnapshotBeforeRelease,
             Self::AtRiskRoundsIgnored => gatelog::sim::Mutation::AtRiskRoundsIgnored,
             Self::AtRiskCancelDropsCost => gatelog::sim::Mutation::AtRiskCancelDropsCost,
+            Self::DeltaCheckSkipped => gatelog::sim::Mutation::DeltaCheckSkipped,
+            Self::DeltaKeyframeSkipped => gatelog::sim::Mutation::DeltaKeyframeSkipped,
+            Self::DeltaCompactionChained => gatelog::sim::Mutation::DeltaCompactionChained,
             Self::LiveErrorMasked | Self::ClaimUnchecked | Self::RootWrittenEveryGate => {
                 gatelog::sim::Mutation::None
             }
@@ -133,6 +145,8 @@ const CHECK_TAIL: i64 = -(gatelog::CHECK_BYTES as i64);
 const SEEN_TURNS: u64 = 4;
 const TURNS_MIN: u64 = 8;
 const TURNS_MAX: u64 = 20;
+const DELTA_TURNS_MIN: u64 = 40;
+const DELTA_TURNS_MAX: u64 = 90;
 const WRITERS: usize = 2;
 const LAYOUT_ODDS: u64 = 2;
 const BINARY_ODDS: u64 = 2;
@@ -1339,6 +1353,33 @@ impl Sim<'_> {
             );
             return;
         }
+        if gatelog::formats::gate_deltas_written() && tip > 0 {
+            let after = self.rng.below(tip);
+            let limit = 1 + self.rng.below(2 * gatelog::KEYFRAME_EVERY);
+            let mut history = Collect(Vec::new(), None);
+            let mut later = Collect(Vec::new(), None);
+            let read = block_on(store.gates_after(&session, after, limit, &mut history))
+                .and_then(|_| block_on(store.live_after(&session, after, &mut later)));
+            let same = |got: &[(u64, Vec<u8>)]| {
+                got.iter().all(|(seq, bytes)| {
+                    *seq > after
+                        && rows
+                            .get(usize::try_from(*seq).expect("a seq fits") - 1)
+                            .is_some_and(|(_, gate)| *gate.body == bytes[..])
+                })
+            };
+            if read.is_err() || history.0.is_empty() || !same(&history.0) || !same(&later.0) {
+                self.run.fail(
+                    Invariant::D1,
+                    format!(
+                        "the gates after {after} read {} history and {} live gates over {tip} stored: {read:?}",
+                        history.0.len(),
+                        later.0.len()
+                    ),
+                );
+                return;
+            }
+        }
         if head.root > 0 {
             let root = rows
                 .get(usize::try_from(head.root).expect("a seq fits") - 1)
@@ -1646,7 +1687,11 @@ impl Sim<'_> {
                 return;
             }
         }
-        let turns = self.rng.range(TURNS_MIN, TURNS_MAX);
+        let turns = if gatelog::formats::gate_deltas_written() {
+            self.rng.range(DELTA_TURNS_MIN, DELTA_TURNS_MAX)
+        } else {
+            self.rng.range(TURNS_MIN, TURNS_MAX)
+        };
         let mut w = 0;
         for turn in 0..turns {
             let plan = Plan::new(&mut self.rng, turn);
@@ -1815,7 +1860,7 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
         Mutation::gates_mutation,
     );
     let mut rng = Rng::derive(run.seed, "write_set_sqlite");
-    let layout = if rng.below(LAYOUT_ODDS) == 0 {
+    let layout = if rng.below(LAYOUT_ODDS) == 0 && !gatelog::formats::gate_deltas_written() {
         Layout::Fenced
     } else {
         Layout::Sole

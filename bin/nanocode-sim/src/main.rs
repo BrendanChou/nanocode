@@ -664,6 +664,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                 nanocode_gatelog::sim::read_snapshots_without(rest.next()?.parse().ok()?);
             }
             "--sections" => nanocode::claude::sim::release_sections(true),
+            "--delta-gates" => nanocode_gatelog::sim::release_gate_deltas(true),
             "--seed-lines" => seed_lines = true,
             "--jobs" => jobs = rest.next()?.parse().ok().filter(|&jobs| jobs > 0)?,
             "--trace-dir" => live::trace_to(rest.next()?),

@@ -132,6 +132,7 @@ pub struct SqlGates<H: ?Sized> {
     pub(crate) checked: AtomicBool,
     pub(crate) legacy: Option<Arc<dyn LegacyMigrator + Send + Sync>>,
     snapshots: bool,
+    pub(crate) deltas: AtomMap<u64, (u64, Arc<[u8]>)>,
 }
 
 impl<H: ?Sized> SqlGates<H> {
@@ -164,6 +165,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             checked: AtomicBool::new(true),
             legacy: None,
             snapshots: snapshot_default().is_some(),
+            deltas: AtomMap::new(),
         })
     }
 
@@ -185,6 +187,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             checked: AtomicBool::new(false),
             legacy: None,
             snapshots: snapshot_default().is_some(),
+            deltas: AtomMap::new(),
         })
     }
 
@@ -206,6 +209,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             checked: AtomicBool::new(true),
             legacy: None,
             snapshots: false,
+            deltas: AtomMap::new(),
         })
     }
 

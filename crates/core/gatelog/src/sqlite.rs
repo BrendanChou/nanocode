@@ -1,9 +1,10 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use nanocode_durability_core::{Settle, Sql, SqlAccess, SqlParam, SqlQuery, SqlSink, StoreError};
 
-use crate::delta::{DELTA_MARK, Undelta, keyframe_floor};
+use crate::delta::{DELTA_MARK, Undelta, keyframe_floor, keyframed};
 use crate::dictionary::Level;
 use crate::formats::template_writable;
 use crate::sql::{Rows, SqlGates, invalid, present, signed, unhex, unsigned};
@@ -490,12 +491,31 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             _ => Vec::new(),
         };
         let inline: &[u8] = if spilled { &[] } else { &packed };
+        let delta = (sole.is_some() && crate::formats::gate_deltas_written()).then(|| {
+            let whole = (keyframed(seq)
+                && !crate::sim::mutated(crate::sim::Mutation::DeltaKeyframeSkipped))
+                || (gate.header.kind == Kind::Compaction
+                    && !crate::sim::mutated(crate::sim::Mutation::DeltaCompactionChained));
+            let previous = self
+                .deltas
+                .get(&session.key())
+                .filter(|(at, _)| !whole && at.checked_add(1) == Some(seq));
+            crate::delta::encode(
+                session.key(),
+                &gate.bytes,
+                previous.as_ref().map(|(_, plain)| &**plain),
+            )
+        });
+        let stored: &[u8] = delta
+            .as_ref()
+            .and_then(|delta| delta.row.as_deref())
+            .unwrap_or(&gate.bytes);
         let gate_query = match sole {
             Some(id) => SqlQuery {
                 sql: sql.sole_gate,
                 params: vec![
                     SqlParam::Int(id),
-                    SqlParam::Bytes(&gate.bytes),
+                    SqlParam::Bytes(stored),
                     SqlParam::Bytes(inline),
                 ],
             },
@@ -578,6 +598,20 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             self.batch(SqlAccess::Write, "mws_gate", &statements, &mut sink)
                 .await
         };
+        match (&outcome, delta) {
+            (
+                Ok(()),
+                Some(crate::delta::Delta {
+                    plain: Some(plain), ..
+                }),
+            ) => {
+                self.deltas.insert(session.key(), (seq, Arc::from(plain)));
+            }
+            (Ok(()), None) => {}
+            _ => {
+                self.deltas.remove_if(&session.key(), |_| true);
+            }
+        }
         match outcome {
             Ok(()) => {}
             Err(StoreError::Unadmitted { .. } | StoreError::Queued { .. }) => {

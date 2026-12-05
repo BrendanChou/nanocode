@@ -2,11 +2,11 @@ use std::borrow::Cow;
 
 use nanocode_durability_core::StoreError;
 
-use crate::dictionary;
+use crate::dictionary::{self, LEVEL_MAX};
 use crate::sql::invalid;
 use crate::wire::{
-    CHECK_BYTES, Kind, UnwrappedGate, WireError, flags_kind, record_plain, rewrap_compressed_gate,
-    rewrap_plain_gate, take_var,
+    CHECK_BYTES, Kind, UnwrappedGate, WireError, flags_kind, put_var, record_plain,
+    rewrap_compressed_gate, rewrap_plain_gate, take_var, unwrap_compressed_gate, unwrap_plain_gate,
 };
 
 pub(crate) const DELTA_MARK: u8 = 0x44;
@@ -24,9 +24,80 @@ pub(crate) const fn keyframe_floor(seq: u64) -> u64 {
     }
 }
 
+#[must_use]
+pub(crate) const fn keyframed(seq: u64) -> bool {
+    seq % KEYFRAME_EVERY == 1
+}
+
 fn joined(dictionary: u64, previous: &[u8]) -> Result<Vec<u8>, WireError> {
     let dictionary = dictionary::shipped(dictionary).ok_or(WireError::Dictionary(dictionary))?;
     Ok([dictionary.bytes(), previous].concat())
+}
+
+pub(crate) struct Delta {
+    pub(crate) row: Option<Vec<u8>>,
+    pub(crate) plain: Option<Vec<u8>>,
+}
+
+pub(crate) fn encode(session_key: u64, record: &[u8], previous: Option<&[u8]>) -> Delta {
+    let Some(previous) = previous else {
+        return Delta {
+            row: None,
+            plain: record_plain(session_key, record),
+        };
+    };
+    let Some(gate) = unwrap_compressed_gate(session_key, record)
+        .or_else(|| unwrap_plain_gate(session_key, record))
+    else {
+        return Delta {
+            row: None,
+            plain: record_plain(session_key, record),
+        };
+    };
+    let row = joined(gate.dictionary, previous)
+        .ok()
+        .and_then(|dictionary| {
+            nanocode_zstd::compress_with_dictionary(&gate.plain, &dictionary, LEVEL_MAX).ok()
+        })
+        .map(|frame| {
+            let mut row = Vec::with_capacity(frame.len() + 48);
+            row.extend_from_slice(&[DELTA_MARK, gate.version, gate.flags, gate.level]);
+            put_var(&mut row, gate.epoch);
+            put_var(&mut row, gate.seq);
+            put_var(&mut row, gate.turn);
+            put_var(&mut row, gate.dictionary);
+            put_var(&mut row, gate.plain.len() as u64);
+            put_var(&mut row, frame.len() as u64);
+            row.extend_from_slice(&frame);
+            row.extend_from_slice(&record[record.len() - CHECK_BYTES..]);
+            row
+        })
+        .filter(|row| row.len() < record.len());
+    if crate::sim::sections_verified()
+        && let Some(row) = &row
+    {
+        refuses_stale(session_key, record, row, previous, &gate.plain);
+    }
+    Delta {
+        row,
+        plain: Some(gate.plain),
+    }
+}
+
+fn refuses_stale(session_key: u64, record: &[u8], row: &[u8], previous: &[u8], plain: &[u8]) {
+    let rebuilt = decode(session_key, row, previous).map(|(rebuilt, _)| rebuilt);
+    assert_eq!(
+        rebuilt.as_deref().ok(),
+        Some(record),
+        "gates_delta_roundtrip: a delta gate row rebuilds its record"
+    );
+    let stale: Vec<u8> = previous.iter().map(|byte| !byte).collect();
+    if let Ok((_, misread)) = decode(session_key, row, &stale) {
+        assert_eq!(
+            misread, plain,
+            "gates_delta_check_skipped: a delta gate row read against another predecessor rebuilds other bytes"
+        );
+    }
 }
 
 pub(crate) fn decode(

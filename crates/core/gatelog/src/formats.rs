@@ -116,6 +116,11 @@ pub fn gate_delta_default() -> Option<u8> {
     DEFAULT_GATE_DELTA
 }
 
+#[must_use]
+pub fn gate_deltas_written() -> bool {
+    gate_delta_default().is_some() || crate::sim::gate_deltas_released()
+}
+
 pub const TEMPLATE_FAMILY: &str = "gatelog_template";
 
 pub const TEMPLATE_VERSION: u8 = 1;
