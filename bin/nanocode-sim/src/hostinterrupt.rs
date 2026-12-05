@@ -21,7 +21,7 @@ use nanocode::{
     durability::{SessionRecord, SessionStore},
     http::{BoxFuture, Error, Request, Response, Sender},
     session_host::{
-        Delivery, Driven, EventLog, InboxHost, LoggedEvent, Next, PassEnd, Submission, TurnInbox,
+        Delivery, Driven, InboxHost, LoggedEvent, Next, PassEnd, Submission, TurnInbox,
         TurnLog, TurnRecord, TurnState,
     },
 };
@@ -278,6 +278,17 @@ impl Backend {
         }
     }
 
+    fn extract(self) -> Arc<dyn nanocode_gates::Extract> {
+        let tools = vec![TOOL.to_owned()];
+        match self {
+            Self::Claude => Arc::new(nanocode::claude::durability::ClaudeExtract::new(tools)),
+            Self::Codex => Arc::new(nanocode_backend_codex::durability::CodexExtract::new(
+                false, tools,
+            )),
+            Self::Gemini => Arc::new(nanocode_backend_antigravity::AntigravityExtract::new(tools)),
+        }
+    }
+
     fn conversation(self, body: &str) -> Vec<Value> {
         let key = match self {
             Self::Claude => "messages",
@@ -369,8 +380,6 @@ struct Wire {
     cut: AtomicBool,
     sent: Atom<Vec<(Step, String)>>,
     lookups: AtomicU64,
-    facts_only: bool,
-    writes: Arc<AtomicU64>,
 }
 
 enum Reply {
@@ -638,6 +647,7 @@ impl InboxHost for Inbox {
 struct GateProcess {
     inbox: TurnInbox<GateLog>,
     pump: nanocode::HostFuture<'static, ()>,
+    facts: Arc<GateFacts>,
 }
 
 struct NoEffects;
@@ -654,6 +664,7 @@ fn assembled_gatelog<M>(
     model: M,
     lookup: Arc<dyn nanocode::FunctionHandler>,
     store: SessionStore,
+    facts: Arc<GateFacts>,
 ) -> Result<Nanocode, String>
 where
     M: Sender + HostTransport + Clone + 'static,
@@ -666,6 +677,7 @@ where
             json!({"type": "object", "properties": {}}),
             lookup,
         ))
+        .effect_gate(Arc::clone(&facts) as Arc<dyn nanocode_tool_host::effects::EffectGate>)
         .build()
         .map_err(|error| format!("tools: {error}"))?;
     let builder = Nanocode::builder()
@@ -731,9 +743,7 @@ async fn open_gatelog(gates: &Arc<MemoryGates>, wire: &Arc<Wire>) -> Result<Gate
                 seen: Window::Turns(8),
                 thinking: nanocode_gatelog::ThinkingRetention::Session,
             },
-            extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(vec![
-                TOOL.to_owned(),
-            ])),
+            extract: wire.backend.extract(),
             tools: Arc::new(NoEffects),
             workspace: None,
         })
@@ -750,6 +760,7 @@ async fn open_gatelog(gates: &Arc<MemoryGates>, wire: &Arc<Wire>) -> Result<Gate
         Model(Arc::clone(wire)),
         Arc::new(Lookup(Arc::clone(wire))),
         store.clone(),
+        Arc::clone(&facts),
     )?;
     let record = SessionRecord::root(SESSION, wire.backend.selection(), None);
     let gate_log = Arc::new(gate_log);
@@ -763,7 +774,7 @@ async fn open_gatelog(gates: &Arc<MemoryGates>, wire: &Arc<Wire>) -> Result<Gate
     )
     .await
     .map_err(|error| format!("open inbox: {error}"))?;
-    Ok(GateProcess { inbox, pump })
+    Ok(GateProcess { inbox, pump, facts })
 }
 
 async fn gate_submit(process: &GateProcess) -> Result<(), String> {
@@ -845,7 +856,7 @@ struct Run {
 }
 
 fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
-    if case.facts_only || case.backend != Backend::Claude || case.reopen {
+    if case.delegated {
         return (Run::default(), 0);
     }
     let clock = Clock::new();
@@ -861,8 +872,6 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
         cut: AtomicBool::new(false),
         sent: Atom::new(Vec::new()),
         lookups: AtomicU64::new(0),
-        facts_only: false,
-        writes: Arc::default(),
     });
     let mut run = Run::default();
     let mut record = None;
@@ -887,11 +896,10 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
                         seen += 1;
                         if case.reopen {
                             process
-                                .inbox
-                                .log()
-                                .flush()
+                                .facts
+                                .ack()
                                 .await
-                                .map_err(|error| format!("flush: {error}"))?;
+                                .map_err(|error| format!("ack: {error}"))?;
                             return Ok((seen, None));
                         }
                     }
@@ -984,6 +992,14 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
             shown(cut.get(at))
         ));
     }
+    if case.facts_only {
+        let prompts = body(rerun).matches(PROMPT).count();
+        if prompts != 1 {
+            run.wrong.push(format!(
+                "the facts-only call after the pause holds the prompt {prompts} times instead of once"
+            ));
+        }
+    }
     (run, calls)
 }
 
@@ -1002,9 +1018,6 @@ fn simulate(seed: u64) -> Outcome {
         .into_iter()
         .chain([Case::of(seed, Backend::Gemini, true)]);
     for case in cases {
-        if case.facts_only {
-            continue;
-        }
         let (run, calls) = simulate_case(seed, case);
         stats.cases += 1;
         stats.epochs += run.epochs;
@@ -1012,6 +1025,10 @@ fn simulate(seed: u64) -> Outcome {
         stats.failures += case.failures;
         stats.model_calls += calls;
         digest = fnv(digest, format!("{case:?} {} {calls}", run.epochs).as_bytes());
+        if case.facts_only {
+            stats.facts_only += 1;
+            stats.facts_only_epochs += run.epochs;
+        }
         if !run.wrong.is_empty() {
             wrong.push(format!("{case:?}: {}", run.wrong.join("; ")));
         }
