@@ -29,7 +29,7 @@ use crate::{
 
 mod extract;
 mod facts;
-mod fold;
+pub(crate) mod fold;
 mod format;
 mod prefetch;
 mod referenced;

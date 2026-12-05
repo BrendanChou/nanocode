@@ -1,0 +1,860 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    process::ExitCode,
+    sync::Arc,
+};
+
+use nanocode::claude::{
+    CacheControl, CacheTtl, ClaudeToolSpec, ContentBlock, FrozenWireProfile, Message,
+    MessageLayout, MessagesRequest, Role, ToolDefinition as ClaudeToolDef, ToolResultContent,
+    WireCache, messages_headers, sim as claude_sim,
+};
+use nanocode_backend_codex::{
+    client::{
+        __private::{ManagedSessionState as ConversationState, shared_request_prefix},
+        ContentItem, MessageRole, Model, ModelConfig, ResponseItem, ToolDefinition as CodexToolDef,
+        responses::{Continuation, RequestProfile, ResponsesInput, render_json_for_sim},
+        transport::translate_for_sim,
+    },
+    sim as codex_sim,
+};
+use nanocode_http::types::header::HeaderMap;
+use serde_json::{Value, json};
+
+use crate::{
+    executor::Clock,
+    host,
+    rng::{FNV_OFFSET, Rng, fnv},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WireParityMutation {
+    None,
+    MutatePrefixByte,
+    ReorderTools,
+    StealImageBreakpoint,
+    StaleTtlOrdering,
+    DropTopLevelTools,
+    EmptyIncrementalNotice,
+    OrphanToolOutput,
+    DropThinkingSignature,
+    DropEncryptedReasoning,
+    CollidePrefixKey,
+    CompactionForgetsState,
+}
+
+impl WireParityMutation {
+    const ALL: &[Self] = &[
+        Self::MutatePrefixByte,
+        Self::ReorderTools,
+        Self::StealImageBreakpoint,
+        Self::StaleTtlOrdering,
+        Self::DropTopLevelTools,
+        Self::EmptyIncrementalNotice,
+        Self::OrphanToolOutput,
+        Self::DropThinkingSignature,
+        Self::DropEncryptedReasoning,
+        Self::CollidePrefixKey,
+        Self::CompactionForgetsState,
+    ];
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "none" => Some(Self::None),
+            "mutate_prefix_byte" => Some(Self::MutatePrefixByte),
+            "reorder_tools" => Some(Self::ReorderTools),
+            "steal_image_breakpoint" => Some(Self::StealImageBreakpoint),
+            "stale_ttl_ordering" => Some(Self::StaleTtlOrdering),
+            "drop_top_level_tools" => Some(Self::DropTopLevelTools),
+            "empty_incremental_notice" => Some(Self::EmptyIncrementalNotice),
+            "orphan_tool_output" => Some(Self::OrphanToolOutput),
+            "drop_thinking_signature" => Some(Self::DropThinkingSignature),
+            "drop_encrypted_reasoning" => Some(Self::DropEncryptedReasoning),
+            "collide_prefix_key" => Some(Self::CollidePrefixKey),
+            "compaction_forgets_state" => Some(Self::CompactionForgetsState),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::MutatePrefixByte => "mutate_prefix_byte",
+            Self::ReorderTools => "reorder_tools",
+            Self::StealImageBreakpoint => "steal_image_breakpoint",
+            Self::StaleTtlOrdering => "stale_ttl_ordering",
+            Self::DropTopLevelTools => "drop_top_level_tools",
+            Self::EmptyIncrementalNotice => "empty_incremental_notice",
+            Self::OrphanToolOutput => "orphan_tool_output",
+            Self::DropThinkingSignature => "drop_thinking_signature",
+            Self::DropEncryptedReasoning => "drop_encrypted_reasoning",
+            Self::CollidePrefixKey => "collide_prefix_key",
+            Self::CompactionForgetsState => "compaction_forgets_state",
+        }
+    }
+
+    pub fn names() -> String {
+        Self::ALL
+            .iter()
+            .map(|mutation| mutation.name())
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WireParityStats {
+    pub seeds: u64,
+    pub claude_turns: u64,
+    pub codex_turns: u64,
+    pub compactions: u64,
+    pub evictions: u64,
+    pub prefix_checks: u64,
+}
+
+impl WireParityStats {
+    pub fn add(&mut self, other: &Self) {
+        self.seeds += other.seeds;
+        self.claude_turns += other.claude_turns;
+        self.codex_turns += other.codex_turns;
+        self.compactions += other.compactions;
+        self.evictions += other.evictions;
+        self.prefix_checks += other.prefix_checks;
+    }
+}
+
+struct Outcome {
+    digest: u64,
+    wrong: Option<String>,
+    stats: WireParityStats,
+    shape: String,
+}
+
+fn claude_tools(count: usize) -> Vec<ClaudeToolSpec> {
+    let base = ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "Monitor"];
+    (0..count)
+        .map(|index| {
+            let name = base[index % base.len()];
+            ClaudeToolSpec::Client(ClaudeToolDef {
+                name: if index < base.len() {
+                    name.to_owned()
+                } else {
+                    format!("{name}_{index}")
+                },
+                description: format!("Deterministic tool {name} #{index}").into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "timeout": {"type": "number"}
+                    },
+                    "required": ["command"]
+                })
+                .into(),
+                defer_loading: false,
+                strict: Some(false),
+                cache_control: None,
+            })
+        })
+        .collect()
+}
+
+fn codex_tools(count: usize) -> Vec<CodexToolDef> {
+    let base = [
+        "exec",
+        "exec_command",
+        "write_stdin",
+        "apply_patch",
+        "view_image",
+    ];
+    (0..count)
+        .map(|index| {
+            let name = base[index % base.len()];
+            let tool_name = if index < base.len() {
+                name.to_owned()
+            } else {
+                format!("{name}_{index}")
+            };
+            serde_json::from_value(json!({
+                "type": "function",
+                "name": tool_name,
+                "description": format!("Run {name} with functions.exec support #{index}\n- notify(x)"),
+                "strict": false,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "cmd": {"type": "string"},
+                        "justification": {"type": "string"},
+                        "timeout_ms": {"type": "number"}
+                    },
+                    "required": ["cmd"],
+                    "additionalProperties": false
+                }
+            }))
+            .expect("codex tool def")
+        })
+        .collect()
+}
+
+fn common_prefix_ratio(a: &[u8], b: &[u8]) -> usize {
+    if a.is_empty() {
+        return 100;
+    }
+    let matched = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
+    matched.saturating_mul(100) / a.len()
+}
+
+fn response_item(value: Value) -> ResponseItem {
+    serde_json::from_value(value).expect("valid response item json")
+}
+
+fn check_claude(
+    seed: u64,
+    rng: &mut Rng,
+    mutation: WireParityMutation,
+    stats: &mut WireParityStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let tool_count = 3 + (rng.draw() % 4) as usize;
+    let turns = 3 + (rng.draw() % 5) as usize;
+    let subscription = rng.draw() % 2 == 0;
+    let session = format!("sim-claude-{seed}");
+    let profile = FrozenWireProfile::for_sim(subscription, session.clone());
+    let cache = WireCache::default();
+
+    let mut request = MessagesRequest {
+        model: "claude-opus-5-5".to_owned(),
+        max_tokens: 4096,
+        cache_control: Some(CacheControl {
+            ttl: Some(CacheTtl::OneHour),
+            ..CacheControl::ephemeral()
+        }),
+        output_config: None,
+        speed: None,
+        tool_choice: None,
+        thinking: Some(json!({"type": "enabled", "budget_tokens": 2048})),
+        context_management: None,
+        compaction: None,
+        diagnostics: None,
+        system: Some(Arc::new(json!([
+            {
+                "type": "text",
+                "text": format!("Stable static prompt for seed {seed}"),
+                "cache_control": {"type": "ephemeral", "ttl": "5m"}
+            },
+            {
+                "type": "text",
+                "text": "Stable project rules"
+            }
+        ]))),
+        messages: Vec::new(),
+        container: None,
+        tools: claude_tools(tool_count),
+        effort_updates: false,
+    };
+
+    if mutation != WireParityMutation::StaleTtlOrdering {
+        request.apply_cache_ttl();
+    }
+    request
+        .cache_prefix_with(MessageLayout::default(), subscription)
+        .map_err(|error| format!("claude cache_prefix_with failed: {error}"))?;
+    request.validate_cache_control().map_err(|error| {
+        format!("claude validate_cache_control failed after TTL upgrade: {error}")
+    })?;
+
+    let mut messages: Vec<Message> = Vec::new();
+    let mut prev_prefix: Option<Vec<u8>> = None;
+    let mut prev_tool_names: Option<Vec<String>> = None;
+    let mut expected_signatures: BTreeSet<String> = BTreeSet::new();
+
+    for turn in 0..turns {
+        stats.claude_turns += 1;
+        let call_id = format!("toolu_{seed}_{turn}");
+        let sig = format!("sig_{seed}_{turn}");
+        expected_signatures.insert(sig.clone());
+
+        messages.push(Message::text(Role::User, format!("Turn {turn} prompt")));
+        if turn == 0 || rng.draw() % 3 == 0 {
+            let mut img_msg = Message::text(Role::User, "inspect image");
+            img_msg.content.push(ContentBlock::Image {
+                source: json!({"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}),
+                extra: Default::default(),
+            });
+            let (kept, total) = claude_sim::evict_images_for_sim(vec![img_msg]);
+            let kept = if mutation == WireParityMutation::StealImageBreakpoint {
+                [None, Some(0)]
+            } else {
+                kept
+            };
+            if total <= 8 && kept.iter().any(Option::is_some) {
+                return Err(format!(
+                    "claude zero-eviction image returned non-empty breakpoint floor {kept:?}"
+                ));
+            }
+        }
+
+        let mut assistant_blocks = vec![
+            ContentBlock::Thinking {
+                thinking: format!("reasoning {turn}"),
+                signature: if mutation == WireParityMutation::DropThinkingSignature && turn == 1 {
+                    String::new()
+                } else {
+                    sig.clone()
+                },
+                extra: Default::default(),
+            },
+            ContentBlock::ToolUse {
+                id: call_id.clone(),
+                name: "Bash".to_owned(),
+                input: json!({"command": "echo hi", "timeout": 1500.5}).into(),
+                extra: Default::default(),
+            },
+        ];
+        if rng.draw() % 2 == 0 {
+            assistant_blocks.push(ContentBlock::RedactedThinking {
+                data: format!("redacted_{seed}_{turn}"),
+                extra: Default::default(),
+            });
+        }
+        messages.push(Message {
+            role: Role::Assistant,
+            content: assistant_blocks,
+            output_config: None,
+        });
+
+        let mut timeout_fields = serde_json::Map::new();
+        timeout_fields.insert("timeout".to_owned(), json!(1500.5 + (turn as f64)));
+        nanocode::claude::tools::parse_timeout_ms(&timeout_fields, 120_000)
+            .map_err(|error| format!("claude Bash float timeout rejected: {error}"))?;
+
+        let result_id = if mutation == WireParityMutation::OrphanToolOutput && turn == turns - 1 {
+            format!("toolu_orphan_{seed}")
+        } else {
+            call_id.clone()
+        };
+        messages.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: result_id,
+                content: ToolResultContent::Text(format!("ok {turn}")),
+                is_error: None,
+                extra: Default::default(),
+            }],
+            output_config: None,
+        });
+
+        if mutation == WireParityMutation::ReorderTools && turn == 1 && request.tools.len() >= 2 {
+            request.tools.swap(0, 1);
+        }
+        if mutation == WireParityMutation::MutatePrefixByte && turn == 1 {
+            request.system = Some(Arc::new(json!([
+                {
+                    "type": "text",
+                    "text": format!("MUTATED static prompt for seed {seed} turn {turn}"),
+                    "cache_control": {"type": "ephemeral", "ttl": "1h"}
+                }
+            ])));
+        }
+
+        let wire = profile
+            .view()
+            .prepare_cached_wire(&request, &messages, true, Some(&cache))
+            .map_err(|error| format!("claude prepare_cached_wire failed: {error}"))?;
+        let _headers = messages_headers(HeaderMap::new(), &wire, None, &session, false)
+            .map_err(|error| format!("claude messages_headers failed: {error}"))?;
+
+        let body_value: Value = serde_json::from_str(wire.body())
+            .map_err(|error| format!("claude wire body invalid json: {error}"))?;
+
+        let cached_system = match body_value.get("system").and_then(Value::as_array) {
+            Some(blocks) if subscription => {
+                let billing = blocks
+                    .first()
+                    .and_then(|block| block.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !billing.starts_with("x-anthropic-billing-header:")
+                    || billing.contains("cch=00000")
+                {
+                    return Err(format!(
+                        "claude subscription billing header invalid: {billing:?}"
+                    ));
+                }
+                Value::Array(blocks[1..].to_vec())
+            }
+            Some(blocks) => Value::Array(blocks.clone()),
+            None => Value::Null,
+        };
+        let prefix_bytes = serde_json::to_vec(&(&cached_system, body_value.get("tools")))
+            .map_err(|error| format!("prefix encode failed: {error}"))?;
+        stats.prefix_checks += 1;
+        if let Some(prev) = &prev_prefix {
+            let ratio = common_prefix_ratio(prev, &prefix_bytes);
+            if ratio < 95 || prev != &prefix_bytes {
+                return Err(format!(
+                    "claude prefix bytes mutated on turn {turn}: match={ratio}%"
+                ));
+            }
+        }
+        prev_prefix = Some(prefix_bytes);
+
+        let names: Vec<String> = body_value
+            .get("tools")
+            .and_then(Value::as_array)
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(prev) = &prev_tool_names
+            && prev != &names
+        {
+            return Err(format!(
+                "claude tool order drifted on turn {turn}: {prev:?} -> {names:?}"
+            ));
+        }
+        prev_tool_names = Some(names);
+
+        let wire_messages = body_value
+            .get("messages")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "claude body missing messages".to_owned())?;
+        let mut seen_uses: BTreeSet<String> = BTreeSet::new();
+        let mut seen_sigs: BTreeSet<String> = BTreeSet::new();
+        for msg in wire_messages {
+            let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
+                continue;
+            };
+            for block in blocks {
+                match block.get("type").and_then(Value::as_str) {
+                    Some("tool_use") => {
+                        if let Some(id) = block.get("id").and_then(Value::as_str) {
+                            seen_uses.insert(id.to_owned());
+                        }
+                    }
+                    Some("tool_result") => {
+                        let id = block
+                            .get("tool_use_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        if !seen_uses.contains(id) {
+                            return Err(format!("claude orphaned tool_result {id} on turn {turn}"));
+                        }
+                    }
+                    Some("thinking") => {
+                        let signature = block
+                            .get("signature")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        if signature.is_empty() {
+                            return Err(format!(
+                                "claude empty/dropped thinking signature on turn {turn}"
+                            ));
+                        }
+                        seen_sigs.insert(signature.to_owned());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for sig in &expected_signatures {
+            if !seen_sigs.contains(sig) {
+                return Err(format!(
+                    "claude thinking signature {sig} dropped on turn {turn}"
+                ));
+            }
+        }
+        *digest = fnv(*digest, wire.body().as_bytes());
+    }
+
+    request.cache_control = Some(CacheControl::ephemeral());
+    request.apply_cache_ttl();
+    request
+        .validate_cache_control()
+        .map_err(|error| format!("claude TTL downgrade validation failed: {error}"))?;
+
+    stats.compactions += 1;
+    stats.evictions += 1;
+    let (has_summary, suppressed, rounds) =
+        if mutation == WireParityMutation::CompactionForgetsState {
+            (false, false, 3)
+        } else {
+            claude_sim::check_compaction_fold_for_sim(seed)?
+        };
+    if !has_summary || !suppressed || rounds != 0 {
+        return Err(format!(
+            "claude fold post-compaction state invalid: has_summary={has_summary} suppressed={suppressed} rounds={rounds}"
+        ));
+    }
+    Ok(())
+}
+
+fn check_codex(
+    seed: u64,
+    rng: &mut Rng,
+    mutation: WireParityMutation,
+    stats: &mut WireParityStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let tool_count = 3 + (rng.draw() % 3) as usize;
+    let tools = codex_tools(tool_count);
+    let sys_prompt = format!("Codex base prompt {seed}\nUse functions.exec when available.");
+
+    let (key_plain, prefix_plain) =
+        codex_sim::prefix_key_for_sim(Model::Sol62, tools.clone(), &sys_prompt, false, false)
+            .map_err(|error| format!("codex prefix_key plain failed: {error}"))?;
+    let (mut key_headless, prefix_headless) =
+        codex_sim::prefix_key_for_sim(Model::Sol62, tools.clone(), &sys_prompt, false, true)
+            .map_err(|error| format!("codex prefix_key headless failed: {error}"))?;
+    if mutation == WireParityMutation::CollidePrefixKey {
+        key_headless = key_plain.clone();
+    }
+    let plain_bytes = serde_json::to_vec(&prefix_plain).expect("plain prefix bytes");
+    let headless_bytes = serde_json::to_vec(&prefix_headless).expect("headless prefix bytes");
+    if plain_bytes != headless_bytes && key_plain == key_headless {
+        return Err(format!(
+            "codex PromptCacheKey::Prefix collision across headless transform: key={key_plain}"
+        ));
+    }
+
+    let custom_model: Model = "gpt-5.4".parse().expect("custom model");
+    let custom_prefix = shared_request_prefix("custom-cache-key", tools, &sys_prompt)
+        .map_err(|error| format!("codex shared_request_prefix failed: {error}"))?;
+    let profile = RequestProfile::new(
+        format!("sim-codex-{seed}"),
+        "custom-cache-key",
+        custom_prefix,
+    );
+    let config = ModelConfig::for_sim(custom_model);
+
+    let mut conv = ConversationState::new(vec![ResponseItem::message(
+        MessageRole::User,
+        [ContentItem::InputText {
+            text: format!("Task for seed {seed}").into_boxed_str(),
+        }],
+    )]);
+
+    let turns = 3 + (rng.draw() % 4) as usize;
+    let mut prev_tools_json: Option<Value> = None;
+    let mut prev_prefix_bytes: Option<Vec<u8>> = None;
+
+    for turn in 0..turns {
+        stats.codex_turns += 1;
+        let req_hist = conv.generation_request();
+        let canonical = ResponsesInput::history(profile.prefix(), req_hist.full(), None);
+        let cont = req_hist.previous_response_id().map(|id| Continuation {
+            previous_response_id: id,
+            sent: profile.prefix().len() + req_hist.incremental_start(),
+        });
+        let mut wire = render_json_for_sim(&config, custom_model, canonical, cont, &profile)
+            .map_err(|error| format!("codex render_json_for_sim failed: {error}"))?;
+
+        if mutation == WireParityMutation::DropTopLevelTools && turn >= 1 {
+            if let Some(obj) = wire.as_object_mut() {
+                obj.remove("tools");
+            }
+        }
+        let Some(wire_tools) = wire.get("tools") else {
+            return Err(format!(
+                "codex non-lite model dropped top-level tools on turn {turn}"
+            ));
+        };
+        if !wire_tools.as_array().is_some_and(|arr| !arr.is_empty()) {
+            return Err(format!(
+                "codex non-lite model emitted empty top-level tools on turn {turn}"
+            ));
+        }
+        if let Some(prev) = &prev_tools_json
+            && prev != wire_tools
+        {
+            return Err(format!("codex top-level tools drifted on turn {turn}"));
+        }
+        prev_tools_json = Some(wire_tools.clone());
+
+        let prefix_bytes = serde_json::to_vec(&profile.prefix())
+            .map_err(|error| format!("codex prefix encode: {error}"))?;
+        stats.prefix_checks += 1;
+        if let Some(prev) = &prev_prefix_bytes {
+            let ratio = common_prefix_ratio(prev, &prefix_bytes);
+            if ratio < 95 || prev != &prefix_bytes {
+                return Err(format!("codex prefix mutated on turn {turn}: {ratio}%"));
+            }
+        }
+        prev_prefix_bytes = Some(prefix_bytes);
+
+        if turn >= 1 {
+            let input_items = wire
+                .get("input")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "codex incremental wire missing input".to_owned())?;
+            if input_items.is_empty() {
+                return Err(format!(
+                    "codex incremental previous_response_id request sent empty input on turn {turn}"
+                ));
+            }
+        }
+
+        let call_id = format!("call_{seed}_{turn}");
+        let resp_id = format!("resp_{seed}_{turn}");
+        let output = vec![
+            response_item(json!({
+                "type": "reasoning",
+                "id": format!("rs_{seed}_{turn}"),
+                "summary": [],
+                "encrypted_content": format!("enc_{seed}_{turn}")
+            })),
+            response_item(json!({
+                "type": "function_call",
+                "name": "exec_command",
+                "arguments": "{\"cmd\":\"echo ok\"}",
+                "call_id": call_id
+            })),
+        ];
+        conv.complete_generation(req_hist, Some(resp_id), output, None, true)
+            .map_err(|error| format!("codex complete_generation failed: {error}"))?;
+
+        if turn % 2 == 0 {
+            conv.clear_delta();
+            conv.append([response_item(json!({
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": format!("out {turn}")
+            }))]);
+        } else if mutation == WireParityMutation::EmptyIncrementalNotice {
+            conv.append([
+                response_item(json!({
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": format!("out {turn}")
+                })),
+                response_item(json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "continue"}]
+                })),
+            ]);
+            conv.clear_delta();
+        } else {
+            conv.clear_delta();
+            conv.append([
+                response_item(json!({
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": format!("out {turn}")
+                })),
+                response_item(json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "finish check notice"}]
+                })),
+            ]);
+        }
+        *digest = fnv(*digest, wire.to_string().as_bytes());
+    }
+
+    let chat_body = json!({
+        "model": "kimi-k3",
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "solve"}]},
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "step 1"}], "content": []},
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "step 2"}], "content": []},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]}
+        ]
+    });
+    let mut translated = translate_for_sim(&chat_body, Model::Kimi)
+        .map_err(|error| format!("codex chat translate failed: {error}"))?;
+    if mutation == WireParityMutation::DropEncryptedReasoning {
+        if let Some(arr) = translated.get_mut("messages").and_then(Value::as_array_mut) {
+            for msg in arr {
+                if msg["role"] == "assistant" {
+                    msg["reasoning_content"] = json!("step 2");
+                }
+            }
+        }
+    }
+    let assistant_reasoning = translated
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|msgs| msgs.iter().find(|m| m["role"] == "assistant"))
+        .and_then(|m| m.get("reasoning_content"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !assistant_reasoning.contains("step 1") || !assistant_reasoning.contains("step 2") {
+        return Err(format!(
+            "codex ChatGateway::translate dropped reasoning_content: {assistant_reasoning:?}"
+        ));
+    }
+
+    let trim_state = ConversationState::new(vec![
+        response_item(json!({
+            "type": "tool_search_call",
+            "call_id": "ts_1",
+            "execution": "client",
+            "arguments": {"query": "read"}
+        })),
+        response_item(json!({
+            "type": "tool_search_output",
+            "call_id": "ts_1",
+            "status": "completed",
+            "execution": "client",
+            "tools": []
+        })),
+        response_item(json!({
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "keep me"}]
+        })),
+    ]);
+    let mut trim_req = trim_state.compaction_request();
+    let _ = trim_req.remove_first_item();
+    stats.compactions += 1;
+    let remaining: Vec<ResponseItem> = if mutation == WireParityMutation::OrphanToolOutput {
+        vec![response_item(json!({
+            "type": "tool_search_output",
+            "call_id": "ts_1",
+            "status": "completed",
+            "execution": "client",
+            "tools": []
+        }))]
+    } else {
+        trim_req.full().iter().cloned().collect()
+    };
+    let mut open_calls: BTreeMap<String, usize> = BTreeMap::new();
+    for item in &remaining {
+        match item {
+            ResponseItem::FunctionCall { call_id, .. }
+            | ResponseItem::CustomToolCall { call_id, .. } => {
+                *open_calls.entry(call_id.to_string()).or_default() += 1;
+            }
+            ResponseItem::ToolSearchCall {
+                call_id: Some(call_id),
+                ..
+            }
+            | ResponseItem::LocalShellCall {
+                call_id: Some(call_id),
+                ..
+            } => {
+                *open_calls.entry(call_id.to_string()).or_default() += 1;
+            }
+            ResponseItem::FunctionCallOutput { call_id, .. }
+            | ResponseItem::CustomToolCallOutput { call_id, .. } => {
+                if !open_calls.contains_key(call_id.as_ref()) {
+                    return Err(format!(
+                        "codex orphaned tool output {call_id} after remove_first_item"
+                    ));
+                }
+            }
+            ResponseItem::ToolSearchOutput {
+                call_id: Some(call_id),
+                ..
+            } => {
+                if !open_calls.contains_key(call_id.as_ref()) {
+                    return Err(format!(
+                        "codex orphaned ToolSearchOutput {call_id} after remove_first_item"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn run_seed(seed: u64, mutation: WireParityMutation) -> Outcome {
+    let clock = Arc::new(Clock::new());
+    host::entered(seed, &clock, || run_seed_inner(seed, mutation))
+}
+
+fn run_seed_inner(seed: u64, mutation: WireParityMutation) -> Outcome {
+    let mut rng = Rng::derive(seed, "wire_parity");
+    let mut stats = WireParityStats {
+        seeds: 1,
+        ..WireParityStats::default()
+    };
+    let mut digest = fnv(FNV_OFFSET, &seed.to_le_bytes());
+
+    let wrong = check_claude(seed, &mut rng, mutation, &mut stats, &mut digest)
+        .and_then(|()| check_codex(seed, &mut rng, mutation, &mut stats, &mut digest))
+        .err();
+
+    let shape = format!(
+        "claude_turns={} codex_turns={} compactions={} prefix_checks={}",
+        stats.claude_turns, stats.codex_turns, stats.compactions, stats.prefix_checks
+    );
+    Outcome {
+        digest,
+        wrong,
+        stats,
+        shape,
+    }
+}
+
+pub fn judge(
+    seed: u64,
+    mutation: WireParityMutation,
+    twice: bool,
+    verbose: bool,
+    totals: &mut WireParityStats,
+) -> Option<String> {
+    let first = run_seed(seed, mutation);
+    totals.add(&first.stats);
+    if verbose {
+        println!(
+            "seed {seed} digest {:016x} {} stats={:?}",
+            first.digest, first.shape, first.stats
+        );
+    }
+    if first.wrong.is_some() || !twice {
+        return first
+            .wrong
+            .map(|message| format!("{} :: {message}", first.shape));
+    }
+    let second = run_seed(seed, mutation);
+    (second.digest != first.digest || second.wrong.is_some()).then(|| {
+        format!(
+            "{} :: nondeterminism: digest {:016x} then {:016x}",
+            first.shape, first.digest, second.digest
+        )
+    })
+}
+
+pub fn replay(seed: u64, mutation: WireParityMutation) -> String {
+    let mut command = format!("nanocode-sim --scenario wire_parity --seed {seed}");
+    if mutation != WireParityMutation::None {
+        command.push_str(" --mutation ");
+        command.push_str(mutation.name());
+    }
+    command
+}
+
+pub fn report(
+    seeds: &Range<u64>,
+    passed: u64,
+    failed: u64,
+    twice: bool,
+    mutation: WireParityMutation,
+    totals: &WireParityStats,
+) -> ExitCode {
+    println!(
+        "RESULT seeds={}..{} scenario=wire_parity mutation={} passed={passed} failed={failed} twice={twice} stats={totals:?}",
+        seeds.start,
+        seeds.end,
+        mutation.name()
+    );
+    match mutation {
+        WireParityMutation::None if failed == 0 => ExitCode::SUCCESS,
+        WireParityMutation::None => ExitCode::FAILURE,
+        _ if failed > 0 => {
+            println!("MUTATION {} caught by {failed} seeds", mutation.name());
+            ExitCode::SUCCESS
+        }
+        _ => {
+            println!("MUTATION {} NOT caught", mutation.name());
+            ExitCode::FAILURE
+        }
+    }
+}

@@ -427,6 +427,14 @@ impl Default for ModelConfig {
 }
 
 impl ModelConfig {
+    #[doc(hidden)]
+    #[must_use]
+    pub fn for_sim(model: Model) -> Self {
+        let mut config = Self::api_key_defaults();
+        config.model = model;
+        config
+    }
+
     fn api_key_defaults() -> Self {
         Self {
             model: Model::default(),

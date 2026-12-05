@@ -211,6 +211,15 @@ pub(super) fn omit_documents(messages: &mut [HistoryMessage]) -> bool {
 
 const DOCUMENT_OMITTED: &str = "[document omitted after the provider returned an empty reply]";
 
+#[doc(hidden)]
+pub fn evict_images_for_sim(
+    messages: Vec<nanocode_backend_claude_client::Message>,
+) -> ([Option<usize>; 2], usize) {
+    let history: History = messages.into_iter().map(HistoryMessage::from).collect();
+    let (_, kept, evicted) = evict_images_cached(ImageWindow::WORKERS_AI, history, None);
+    (kept, evicted)
+}
+
 pub(super) fn evict_images_cached(
     window: ImageWindow,
     mut messages: History,
@@ -245,7 +254,7 @@ pub(super) fn evict_images_cached(
         (earlier < evicted)
             .then(|| counted.holder(earlier))
             .flatten(),
-        counted.holder(evicted),
+        (evicted > 0).then(|| counted.holder(evicted)).flatten(),
     ];
     if evicted > 0 {
         let mut ordinal = 0;

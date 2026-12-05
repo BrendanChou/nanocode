@@ -450,7 +450,13 @@ async fn start_monitor(
     let timeout_ms = match input.get("timeout_ms") {
         Some(timeout) => timeout
             .as_u64()
-            .ok_or("`timeout_ms` must be a whole number of milliseconds.")?,
+            .or_else(|| {
+                timeout
+                    .as_f64()
+                    .filter(|number| number.is_finite() && *number >= 1.0)
+                    .map(|number| number.round().min(u64::MAX as f64) as u64)
+            })
+            .ok_or("`timeout_ms` must be a positive number of milliseconds.")?,
         None => {
             let schema = nanocode_backend_claude_tools::upstream::tool("Monitor").input_schema();
             schema
@@ -836,13 +842,9 @@ impl Call {
                 // The tool decodes its input from the response record's own bytes when they are
                 // the input, and else from one copy: either way the value goes first, so a large
                 // input is held at most once beside its record while the tool decodes and runs.
-                let recorded = invocation
-                    .recorded_input
-                    .as_ref()
-                    .and_then(|recorded| {
-                        nanocode_tools::SharedJson::new(recorded.owner().clone(), recorded.range())
-                            .ok()
-                    });
+                let recorded = invocation.recorded_input.as_ref().and_then(|recorded| {
+                    nanocode_tools::SharedJson::new(recorded.owner().clone(), recorded.range()).ok()
+                });
                 let input = match recorded {
                     Some(recorded) => {
                         drop(input);

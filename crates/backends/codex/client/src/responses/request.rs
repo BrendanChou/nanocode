@@ -573,9 +573,10 @@ impl<'a> Iterator for ResponseHistoryRevIter<'a> {
 impl ExactSizeIterator for ResponseHistoryRevIter<'_> {}
 
 #[derive(Clone, Copy)]
-pub(crate) struct Continuation<'a> {
-    pub(crate) previous_response_id: &'a str,
-    pub(crate) sent: usize,
+#[doc(hidden)]
+pub struct Continuation<'a> {
+    pub previous_response_id: &'a str,
+    pub sent: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -971,15 +972,16 @@ fn has_image_detail(item: &ResponseItem) -> bool {
     }
 }
 
-fn top_level_tools(input: &RequestInput<'_>) -> Option<Box<RawValue>> {
-    let item = input
-        .input
+fn top_level_tools(
+    canonical: ResponsesInput<'_>,
+    custom_tools_as_functions: bool,
+) -> Option<Box<RawValue>> {
+    let item = canonical
         .first
         .iter()
-        .chain(input.input.second)
+        .chain(canonical.second)
         .find(|item| matches!(item, ResponseItem::AdditionalTools { .. }))?;
-    let converted = input
-        .custom_tools_as_functions
+    let converted = custom_tools_as_functions
         .then(|| crate::client::transport::freeform::function_item(item))
         .flatten();
     let ResponseItem::AdditionalTools { tools, .. } = converted.as_ref().unwrap_or(item) else {
@@ -1107,7 +1109,11 @@ impl RenderTemplate {
                 .then(|| reasoning_mode.request_value())
                 .flatten()
                 .map(str::to_owned),
-            effort: policy.model.wire_thinking(policy.thinking).as_str().to_owned(),
+            effort: policy
+                .model
+                .wire_thinking(policy.thinking)
+                .as_str()
+                .to_owned(),
             summary: policy
                 .model
                 .requests_reasoning_summary()
@@ -1116,10 +1122,7 @@ impl RenderTemplate {
             store: retained.map_or(config.store_responses, |retained| retained.store_responses),
             max_output_tokens: config.max_output_tokens,
             prompt_cache_key: profile.prompt_cache_key().to_owned(),
-            verbosity: policy
-                .model
-                .supports_verbosity()
-                .then(|| "low".to_owned()),
+            verbosity: policy.model.supports_verbosity().then(|| "low".to_owned()),
             format: config
                 .strict_json_schema
                 .as_ref()
@@ -1432,7 +1435,7 @@ impl<'a> ResponseCreate<'a> {
         request_input.prefix = profile.and_then(|profile| profile.encoded_prefix(&request_input));
         let tools = request_input
             .top_level_tools
-            .then(|| top_level_tools(&request_input))
+            .then(|| top_level_tools(canonical, request_input.custom_tools_as_functions))
             .flatten();
         let parallel_tool_calls = !template.lite;
         Self {
@@ -1562,4 +1565,23 @@ impl Serialize for SerializedTurnMetadata<'_> {
         let value = serde_json::to_string(&self.0).map_err(serde::ser::Error::custom)?;
         serializer.serialize_str(&value)
     }
+}
+
+#[doc(hidden)]
+pub fn render_json_for_sim(
+    config: &ModelConfig,
+    model: crate::client::Model,
+    canonical: ResponsesInput<'_>,
+    continuation: Option<Continuation<'_>>,
+    profile: &RequestProfile,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let policy = CreatePolicy::new(
+        crate::client::ResponsesTransport::Https,
+        model,
+        Thinking::Medium,
+        ServiceTier::default(),
+    );
+    let create = ResponseCreate::render(config, policy, canonical, continuation, profile, None)?;
+    let body = create.encode()?;
+    serde_json::from_str(&body)
 }

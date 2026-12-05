@@ -3,7 +3,7 @@ mod continuation;
 pub(crate) mod facts;
 mod images;
 mod lifecycle;
-mod responses;
+pub(crate) mod responses;
 mod side;
 mod state;
 mod tool_calls;
@@ -32,8 +32,8 @@ use crate::client::{
     events::AgentEventKind,
     pricing::{ServiceTier, estimate_for_model},
     responses::{
-        ContentItem, FunctionOutputBody, MessageRole, RenderTemplate, RequestProfile, ResponseHistory,
-        ResponseItem, ToolDefinition, Usage,
+        ContentItem, FunctionOutputBody, MessageRole, RenderTemplate, RequestProfile,
+        ResponseHistory, ResponseItem, ToolDefinition, Usage,
     },
     tower::{
         CodeCall, CodeCallKind, GenerationOutput as TurnResult, ResponsesOutput, STREAM_MAX_RETRIES,
@@ -848,17 +848,19 @@ pub(crate) fn prepare_resumed_checkpoint(
         config,
         tools,
     );
-    let tool_specs = model_tools(&runtime, config, config.model, session_id);
-    checkpoint.request_prefix = request_profile(
-        session_id,
-        checkpoint.prompt_cache_key(),
-        tool_specs,
-        &config.base_system_prompt(),
-        config.model,
-        config.lean_custom_tool_arguments,
-        config.headless_tuning(),
-    )?
-    .shared_prefix();
+    if checkpoint.request_prefix.is_empty() {
+        let tool_specs = model_tools(&runtime, config, config.model, session_id);
+        checkpoint.request_prefix = request_profile(
+            session_id,
+            checkpoint.prompt_cache_key(),
+            tool_specs,
+            &config.base_system_prompt(),
+            config.model,
+            config.lean_custom_tool_arguments,
+            config.headless_tuning(),
+        )?
+        .shared_prefix();
+    }
     let selected_agents_md = context_source
         .project_instructions(checkpoint.workspace())
         .map(Arc::from);

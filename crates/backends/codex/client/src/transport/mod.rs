@@ -33,6 +33,8 @@ use std::{fmt, str::FromStr};
 pub use crate::client::tower::attempt::{
     TransportStats, TransportStatsDelta, TransportStatsSnapshot,
 };
+#[doc(hidden)]
+pub use chat::translate_for_sim;
 pub use chat::{
     ChatGateway, DEFAULT_STALL_TIMEOUT, OPENCODE_GO_API_BASE_URL, OPENCODE_SESSION,
     OPENROUTER_API_BASE_URL,

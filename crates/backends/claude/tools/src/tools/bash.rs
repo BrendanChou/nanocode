@@ -24,6 +24,28 @@ pub const KILLED_LINE: &str = "[killed]";
 
 const EXITED_PREFIX: &str = "[exited with code ";
 
+#[doc(hidden)]
+pub fn parse_timeout_ms(
+    fields: &serde_json::Map<String, Value>,
+    default: u64,
+) -> std::result::Result<u64, String> {
+    let requested = fields
+        .get("timeout")
+        .map_or(Some(default), |value| {
+            value.as_u64().or_else(|| {
+                value
+                    .as_f64()
+                    .filter(|number| number.is_finite() && *number >= 0.0)
+                    .map(|number| number.round().min(u64::MAX as f64) as u64)
+            })
+        })
+        .ok_or_else(|| "invalid timeout".to_owned())?;
+    if requested == 0 {
+        return Err("timeout must be at least 1 millisecond".to_owned());
+    }
+    Ok(requested.min(MAX_TIMEOUT_MS))
+}
+
 #[must_use]
 pub fn exited_line(code: &str) -> String {
     format!("{EXITED_PREFIX}{code}]")
@@ -250,7 +272,14 @@ impl<E: BashExecutor> ClaudeBash<E> {
         };
         let requested = fields
             .get("timeout")
-            .map_or(Some(default), Value::as_u64)
+            .map_or(Some(default), |value| {
+                value.as_u64().or_else(|| {
+                    value
+                        .as_f64()
+                        .filter(|number| number.is_finite() && *number >= 0.0)
+                        .map(|number| number.round().min(u64::MAX as f64) as u64)
+                })
+            })
             .ok_or("invalid timeout")?;
         if requested == 0 {
             return Err("timeout must be at least 1 millisecond".into());

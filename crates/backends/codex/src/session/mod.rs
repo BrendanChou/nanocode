@@ -418,7 +418,10 @@ impl SessionSnapshot {
                     "client_metadata": {"session_id": self.lineage_id},
                 }))
                 .expect("a model name and cache key encode as JSON"),
-                tool_output_tokens: crate::client::session::TOOL_OUTPUT_TOKEN_LIMIT,
+                tool_output_tokens: self.model.parse::<crate::client::Model>().map_or(
+                    crate::client::session::TOOL_OUTPUT_TOKEN_LIMIT,
+                    crate::model::run::spawned_tool_output_tokens,
+                ),
             },
             CodexDecision::Context {
                 workspace: self.workspace.clone(),

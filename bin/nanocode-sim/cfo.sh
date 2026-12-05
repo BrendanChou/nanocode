@@ -995,6 +995,19 @@ default_table='
 1 canary_scope_routes_past_expiry canary:16 --scenario scope --mutation routes_past_expiry
 1 canary_scope_chain_in_store_order canary:16 --scenario scope --mutation chain_in_store_order
 1 canary_scope_release_stops_at_drain canary:16 --scenario scope --mutation release_stops_at_drain
+4 wire_parity pass --scenario wire_parity
+1 wire_parity_twice pass --scenario wire_parity --twice
+1 canary_wire_parity_mutate_prefix_byte canary:8 --scenario wire_parity --mutation mutate_prefix_byte
+1 canary_wire_parity_reorder_tools canary:8 --scenario wire_parity --mutation reorder_tools
+1 canary_wire_parity_steal_image_breakpoint canary:8 --scenario wire_parity --mutation steal_image_breakpoint
+1 canary_wire_parity_stale_ttl_ordering canary:8 --scenario wire_parity --mutation stale_ttl_ordering
+1 canary_wire_parity_drop_top_level_tools canary:8 --scenario wire_parity --mutation drop_top_level_tools
+1 canary_wire_parity_empty_incremental_notice canary:8 --scenario wire_parity --mutation empty_incremental_notice
+1 canary_wire_parity_orphan_tool_output canary:8 --scenario wire_parity --mutation orphan_tool_output
+1 canary_wire_parity_drop_thinking_signature canary:8 --scenario wire_parity --mutation drop_thinking_signature
+1 canary_wire_parity_drop_encrypted_reasoning canary:8 --scenario wire_parity --mutation drop_encrypted_reasoning
+1 canary_wire_parity_collide_prefix_key canary:8 --scenario wire_parity --mutation collide_prefix_key
+1 canary_wire_parity_compaction_forgets_state canary:8 --scenario wire_parity --mutation compaction_forgets_state
 4 admission pass --scenario admission
 1 admission_twice pass --scenario admission --twice
 1 canary_admission_admission_unbounded canary:8 --scenario admission --mutation admission_unbounded

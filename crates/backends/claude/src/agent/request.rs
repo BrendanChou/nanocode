@@ -286,7 +286,7 @@ pub(super) fn request_response<'a>(
             false => None,
         };
         if let Some(inlined) = &inlined {
-            wire = render.body(&request, inlined, None)?;
+            wire = render.body_fresh(&request, inlined)?;
         }
         if crate::sim::request_bodies_verified() {
             let outgoing = inlined.as_deref().unwrap_or(&sent);

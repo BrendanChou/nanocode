@@ -1127,22 +1127,22 @@ impl ModelRun {
                         model_call_index = call_index,
                         "headless turn ended with a message that admits incomplete work; continuing once"
                     );
+                    session.conversation.clear_delta();
                     self.append_notice(
                         &mut session.conversation,
                         call_index,
                         nanocode_tool_host::deadline::PERSISTENCE_NUDGE,
                     )?;
-                    session.conversation.clear_delta();
                     continue;
                 }
                 if message.is_none() && !reprompted {
                     reprompted = true;
+                    session.conversation.clear_delta();
                     self.append_notice(
                         &mut session.conversation,
                         call_index,
                         empty_response(&self.tools),
                     )?;
-                    session.conversation.clear_delta();
                     continue;
                 }
                 if self.config.headless_tuning()
@@ -1156,6 +1156,7 @@ impl ModelRun {
                         .is_some_and(|reminders| !reminders.last_passed())
                 {
                     finish_check = FinishCheck::Asked(message);
+                    session.conversation.clear_delta();
                     self.append_notice(
                         &mut session.conversation,
                         call_index,
@@ -1171,7 +1172,6 @@ impl ModelRun {
                             )
                         },
                     )?;
-                    session.conversation.clear_delta();
                     continue;
                 }
                 if message.is_none() {

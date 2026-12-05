@@ -172,14 +172,17 @@ impl ModelRun {
                         )
                     }),
                     settings: self.defaults.filter(|_| facts.keeps_only_facts()),
-                    continued: (facts.keeps_only_facts() && self.config.store_responses).then(|| {
-                        sent.previous_response_id().map(|id| {
-                            (
-                                id.to_owned(),
-                                sent.incremental_start() + factory.profile().shared_prefix().len(),
-                            )
-                        })
-                    }),
+                    continued: (facts.keeps_only_facts() && self.config.store_responses).then(
+                        || {
+                            sent.previous_response_id().map(|id| {
+                                (
+                                    id.to_owned(),
+                                    sent.incremental_start()
+                                        + factory.profile().shared_prefix().len(),
+                                )
+                            })
+                        },
+                    ),
                     reasoning: facts
                         .keeps_only_facts()
                         .then(|| conversation.reasoning.clone()),
@@ -213,7 +216,9 @@ impl ModelRun {
         };
         let replayed = recovered.is_some();
         let mut images_omitted = false;
-        let (recorded_result, transport_continuation_valid, carried_results) = if let Some(output) = recovered {
+        let (recorded_result, transport_continuation_valid, carried_results) = if let Some(output) =
+            recovered
+        {
             let continues = self.config.store_responses
                 && facts.is_some_and(crate::durability::CodexFacts::keeps_only_facts);
             (output, continues, intact_tool_results(&sent))
@@ -279,7 +284,10 @@ impl ModelRun {
                     detail: "generation returned a non-generation response",
                 });
             };
-            response.output_items.splice(0..0, cut);
+            if !cut.is_empty() {
+                response.output_items.splice(0..0, cut);
+                response.restore_derived_fields();
+            }
             let output = RecordedModelResult {
                 response,
                 attempt,
@@ -788,15 +796,30 @@ pub(super) fn model_tools(
     tool_specs
 }
 
-pub(super) fn request_profile(
-    session_id: &str,
-    prompt_cache_key: &str,
+#[doc(hidden)]
+pub fn prefix_key_for_sim(
+    model: Model,
     tool_specs: Vec<ToolDefinition>,
     system_prompt: &str,
+    lean_arguments: bool,
+    headless: bool,
+) -> Result<(String, Vec<ResponseItem>)> {
+    let (tool_specs, system_prompt) =
+        transformed_prefix(tool_specs, system_prompt, model, lean_arguments, headless);
+    let cache = ModelPromptCache::new(None, Arc::from("sim-seed"), None);
+    let key = cache.key(model, &tool_specs, &system_prompt)?;
+    let prefix = shared_request_prefix(&key, tool_specs, &system_prompt)
+        .map_err(NanocodeError::SerializePromptPrefix)?;
+    Ok((key.to_string(), prefix.to_vec()))
+}
+
+fn transformed_prefix<'a>(
+    tool_specs: Vec<ToolDefinition>,
+    system_prompt: &'a str,
     model: Model,
     lean_arguments: bool,
     headless: bool,
-) -> Result<RequestProfile> {
+) -> (Vec<ToolDefinition>, Cow<'a, str>) {
     let tool_specs = match model {
         Model::Custom(_) => unknown_model_tools(tool_specs, lean_arguments),
         _ => tool_specs,
@@ -813,6 +836,20 @@ pub(super) fn request_profile(
             line.contains("functions.exec")
         }))
     };
+    (tool_specs, system_prompt)
+}
+
+pub(super) fn request_profile(
+    session_id: &str,
+    prompt_cache_key: &str,
+    tool_specs: Vec<ToolDefinition>,
+    system_prompt: &str,
+    model: Model,
+    lean_arguments: bool,
+    headless: bool,
+) -> Result<RequestProfile> {
+    let (tool_specs, system_prompt) =
+        transformed_prefix(tool_specs, system_prompt, model, lean_arguments, headless);
     let prefix = shared_request_prefix(prompt_cache_key, tool_specs, &system_prompt)
         .map_err(NanocodeError::SerializePromptPrefix)?;
     Ok(RequestProfile::new(session_id, prompt_cache_key, prefix))
@@ -1039,18 +1076,19 @@ pub(super) fn attempt_factory(
 ) -> Result<ResponsesAttemptFactory> {
     let system_prompt = config.base_system_prompt();
     let tool_specs = model_tools(tools, config, model, events.request_id());
+    let (tool_specs, system_prompt) = transformed_prefix(
+        tool_specs,
+        &system_prompt,
+        model,
+        config.lean_custom_tool_arguments,
+        config.headless_tuning(),
+    );
     let prompt_cache_key = prompt_cache.key(model, &tool_specs, &system_prompt)?;
+    let prefix = shared_request_prefix(&prompt_cache_key, tool_specs, &system_prompt)
+        .map_err(NanocodeError::SerializePromptPrefix)?;
     Ok(ResponsesAttemptFactory::new(
-        request_profile(
-            provider_session_id,
-            &prompt_cache_key,
-            tool_specs,
-            &system_prompt,
-            model,
-            config.lean_custom_tool_arguments,
-            config.headless_tuning(),
-        )?
-        .with_thread_id(events.request_id()),
+        RequestProfile::new(provider_session_id, &*prompt_cache_key, prefix)
+            .with_thread_id(events.request_id()),
         events.clone(),
         Arc::clone(transport_stats),
     ))
@@ -1105,7 +1143,8 @@ fn intact_output_call_id(item: &ResponseItem) -> Option<&str> {
         | ResponseItem::CustomToolCallOutput {
             call_id, output, ..
         } => {
-            if matches!(output, nanocode_backend_codex_client::FunctionOutputBody::Text(text) if text.as_ref() == trimmed) {
+            if matches!(output, nanocode_backend_codex_client::FunctionOutputBody::Text(text) if text.as_ref() == trimmed)
+            {
                 None
             } else {
                 Some(call_id.as_ref())

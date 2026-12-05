@@ -97,6 +97,24 @@ pub enum Mutation {
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
 
+#[doc(hidden)]
+pub use crate::agent::images::evict_images_for_sim;
+
+#[doc(hidden)]
+#[doc(hidden)]
+pub use crate::durability::fold::check_compaction_fold_for_sim;
+
+pub fn claude_fold_compacted_state_for_sim(
+    fold: &crate::durability::ClaudeFold,
+) -> (bool, bool, u32) {
+    let standing = fold.standing();
+    (
+        fold.summary().is_some(),
+        standing.suppressed,
+        standing.rounds_since_compaction.into(),
+    )
+}
+
 pub fn mutate(mutation: Mutation) {
     MUTATION.store(mutation as u8, Ordering::SeqCst);
 }

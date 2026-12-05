@@ -119,6 +119,18 @@ fn paired_call_id(item: &ResponseItem) -> Option<&str> {
         | ResponseItem::FunctionCallOutput { call_id, .. }
         | ResponseItem::CustomToolCall { call_id, .. }
         | ResponseItem::CustomToolCallOutput { call_id, .. } => Some(call_id),
+        ResponseItem::ToolSearchCall {
+            call_id: Some(call_id),
+            ..
+        }
+        | ResponseItem::ToolSearchOutput {
+            call_id: Some(call_id),
+            ..
+        }
+        | ResponseItem::LocalShellCall {
+            call_id: Some(call_id),
+            ..
+        } => Some(call_id),
         _ => None,
     }
 }

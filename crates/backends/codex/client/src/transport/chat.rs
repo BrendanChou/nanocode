@@ -849,6 +849,11 @@ fn effort(model: Model, value: Option<&Value>) -> Result<Option<String>, Respons
     Ok(Some(value.to_owned()))
 }
 
+#[doc(hidden)]
+pub fn translate_for_sim(body: &Value, model: Model) -> Result<Value, ResponsesError> {
+    translate(body, model).map(|translation| Value::Object(translation.chat))
+}
+
 #[allow(clippy::too_many_lines)]
 fn translate(body: &Value, model: Model) -> Result<Translation, ResponsesError> {
     let body = body
@@ -1013,8 +1018,41 @@ fn translate(body: &Value, model: Model) -> Result<Translation, ResponsesError> 
                         fields.insert("reasoning_details".to_owned(), details);
                     }
                     match messages.last_mut() {
-                        Some(previous) if previous["role"] == "assistant" => {
+                        Some(previous)
+                            if previous["role"] == "assistant"
+                                && previous["content"].is_null()
+                                && previous.get("tool_calls").is_none() =>
+                        {
                             if let Some(previous) = previous.as_object_mut() {
+                                if let Some(Value::String(next)) =
+                                    fields.remove("reasoning_content")
+                                {
+                                    match previous.get_mut("reasoning_content") {
+                                        Some(Value::String(existing)) => {
+                                            existing.push('\n');
+                                            existing.push_str(&next);
+                                        }
+                                        _ => {
+                                            previous.insert(
+                                                "reasoning_content".to_owned(),
+                                                Value::String(next),
+                                            );
+                                        }
+                                    }
+                                }
+                                if let Some(next_details) = fields.remove("reasoning_details") {
+                                    match (previous.get_mut("reasoning_details"), next_details) {
+                                        (Some(Value::Array(existing)), Value::Array(mut next)) => {
+                                            existing.append(&mut next);
+                                        }
+                                        (_, next_details) => {
+                                            previous.insert(
+                                                "reasoning_details".to_owned(),
+                                                next_details,
+                                            );
+                                        }
+                                    }
+                                }
                                 previous.extend(fields);
                             }
                         }

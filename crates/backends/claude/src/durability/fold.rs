@@ -2972,6 +2972,7 @@ impl ClaudeFold {
             let plain = decoder.take_output();
             if plain.len() != plain_len
                 || memchr::memmem::find(&plain, br#""role":"system""#).is_some()
+                || memchr::memmem::find(&plain, br#""cache_control""#).is_some()
                 || (!thinking_kept
                     && (memchr::memmem::find(&plain, br#""type":"thinking""#).is_some()
                         || memchr::memmem::find(&plain, br#""type":"redacted_thinking""#)
@@ -3088,7 +3089,7 @@ impl ClaudeFold {
                 || self.final_answer().is_some())
     }
 
-    fn summary(&self) -> Option<String> {
+    pub(crate) fn summary(&self) -> Option<String> {
         if !self.continuing {
             return None;
         }
@@ -3603,6 +3604,9 @@ impl ClaudeFold {
             ));
         }
         let kept = self.messages.split_off(start);
+        self.continuing = true;
+        self.answered = None;
+        self.rounds = 0;
         if !self.indexed {
             self.messages = FoldMessages::from_vec(
                 summarized(
@@ -4188,4 +4192,66 @@ impl ClaudeFold {
     pub(crate) const fn code_rounds_total(&self) -> u64 {
         self.code_calls.total
     }
+}
+
+#[doc(hidden)]
+pub fn check_compaction_fold_for_sim(seed: u64) -> std::result::Result<(bool, bool, u32), String> {
+    let mut fold = ClaudeFold::default();
+    let template = MessagesRequest {
+        model: "claude-opus-5-5".to_owned(),
+        max_tokens: 4096,
+        cache_control: None,
+        output_config: None,
+        speed: None,
+        tool_choice: None,
+        thinking: None,
+        context_management: None,
+        compaction: None,
+        diagnostics: None,
+        system: Some(std::sync::Arc::new(
+            serde_json::json!([{"type": "text", "text": "sys"}]),
+        )),
+        messages: Vec::new(),
+        container: None,
+        tools: Vec::new(),
+        effort_updates: false,
+    };
+    let decision = ClaudeDecision::Template {
+        request: template,
+        tool_result_tokens: 10_000,
+    };
+    fold.apply(1, Fact::Decision(Decision::Backend(&decision)))
+        .map_err(|error| error.to_string())?;
+    let prompt_json = serde_json::value::to_raw_value(&serde_json::json!({
+        "instruction": format!("prompt {seed}")
+    }))
+    .map_err(|error| error.to_string())?;
+    let empty_meta = serde_json::value::to_raw_value(&serde_json::json!({}))
+        .map_err(|error| error.to_string())?;
+    fold.apply(
+        2,
+        Fact::Input(Input {
+            turn: "t1".to_owned(),
+            kind: InputKind::Prompt,
+            value: prompt_json.as_ref(),
+            metadata: empty_meta.as_ref(),
+            hand: None,
+            first: Some(1),
+            session_id: None,
+            item_id: None,
+        }),
+    )
+    .map_err(|error| error.to_string())?;
+    fold.compacted(
+        0,
+        0,
+        &[ContentBlock::text(format!("summary for seed {seed}"))],
+    )
+    .map_err(|error| error.to_string())?;
+    let standing = fold.standing();
+    Ok((
+        fold.summary().is_some(),
+        standing.suppressed,
+        standing.rounds_since_compaction.into(),
+    ))
 }

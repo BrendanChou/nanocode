@@ -40,3 +40,6 @@ pub mod contract {
 
 #[doc(hidden)]
 pub use nanocode_tools::__private;
+
+#[doc(hidden)]
+pub use bash::parse_timeout_ms;

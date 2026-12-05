@@ -1750,31 +1750,58 @@ impl MessagesRequest {
     }
 
     pub fn apply_cache_ttl(&mut self) {
-        let Some(ttl) = self.cache_control.as_ref().and_then(|control| control.ttl) else {
-            return;
-        };
-        let Some(Value::Array(blocks)) = self.system.as_deref() else {
-            return;
-        };
-        if blocks
-            .iter()
-            .filter_map(|block| block.get("cache_control"))
-            .filter_map(Value::as_object)
-            .all(|control| control.contains_key("ttl"))
-        {
-            return;
+        let ttl = self.cache_control.as_ref().and_then(|control| control.ttl);
+        let ttl_value = ttl.map(|ttl| serde_json::to_value(ttl).expect("cache TTL serializes"));
+        if let Some(Value::Array(blocks)) = self.system.as_deref() {
+            let stale = blocks
+                .iter()
+                .filter_map(|block| block.get("cache_control"))
+                .filter_map(Value::as_object)
+                .any(|control| control.get("ttl") != ttl_value.as_ref());
+            if stale
+                && let Some(Value::Array(blocks)) =
+                    self.system.as_mut().map(std::sync::Arc::make_mut)
+            {
+                for control in blocks
+                    .iter_mut()
+                    .filter_map(|block| block.get_mut("cache_control"))
+                    .filter_map(Value::as_object_mut)
+                {
+                    match &ttl_value {
+                        Some(value) => {
+                            control.insert("ttl".to_owned(), value.clone());
+                        }
+                        None => {
+                            control.remove("ttl");
+                        }
+                    }
+                }
+            }
         }
-        let Some(Value::Array(blocks)) = self.system.as_mut().map(std::sync::Arc::make_mut) else {
-            return;
-        };
-        for control in blocks
-            .iter_mut()
-            .filter_map(|block| block.get_mut("cache_control"))
-            .filter_map(Value::as_object_mut)
-        {
-            control
-                .entry("ttl")
-                .or_insert_with(|| serde_json::to_value(ttl).expect("cache TTL serializes"));
+        for tool in &mut self.tools {
+            match tool {
+                ClaudeToolSpec::Client(tool) => {
+                    if let Some(control) = tool.cache_control.as_mut() {
+                        control.ttl = ttl;
+                    }
+                }
+                ClaudeToolSpec::Server(tool) => {
+                    if let Some(control) = tool
+                        .options
+                        .get_mut("cache_control")
+                        .and_then(Value::as_object_mut)
+                    {
+                        match &ttl_value {
+                            Some(value) => {
+                                control.insert("ttl".to_owned(), value.clone());
+                            }
+                            None => {
+                                control.remove("ttl");
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2538,6 +2565,17 @@ impl std::fmt::Debug for FrozenWireProfile {
 }
 
 impl FrozenWireProfile {
+    #[doc(hidden)]
+    #[must_use]
+    pub fn for_sim(enabled: bool, session: String) -> Self {
+        Self {
+            enabled,
+            identity: SubscriptionIdentity::default(),
+            session,
+            cache_tail: true,
+        }
+    }
+
     #[doc(hidden)]
     #[must_use]
     pub fn view(&self) -> WireProfile<'_> {

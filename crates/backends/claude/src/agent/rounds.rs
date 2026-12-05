@@ -820,10 +820,10 @@ pub(super) fn run_rounds<'a>(
                         }
                         .into(),
                     );
-                    pending.push(Message::text(Role::User, REFUSAL_RECOVERY).into());
+                    push_user_continuation(&mut pending, REFUSAL_RECOVERY);
                 }
                 if continuing {
-                    pending.push(Message::text(Role::User, REFUSAL_CONTINUATION).into());
+                    push_user_continuation(&mut pending, REFUSAL_CONTINUATION);
                 }
                 conversation.messages.clone_from(&pending);
                 cursor.index = index + 1;

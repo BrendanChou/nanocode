@@ -31,7 +31,7 @@ mod factory;
 mod facts;
 mod history;
 pub(crate) use history::{json_words, packed_index};
-mod images;
+pub(crate) mod images;
 mod keep;
 mod owner;
 mod parked;
