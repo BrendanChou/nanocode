@@ -8,6 +8,16 @@
 //! Models call their tools from Code Mode cells, or directly with NANOCODE_EXAMPLE_DIRECT=1: Codex as the CLI's
 //! --codex-orchestration direct, Claude with only Claude's own hand tools (it installs freeform tools only in Code
 //! Mode), as a host that gives Claude function tools runs it.
+//! With NANOCODE_EXAMPLE_SDK=1 (BACKEND claude) it runs the session as a host on the Claude SDK does, as hosted
+//! sessions on the Postgres gate log run: Claude::builder over a DurableSession on the gate store, the host's own
+//! function tool, and the gate log as the turn intake (submit, start and finish around the prompt). That path reopens
+//! sessions on Postgres too.
+//!
+//! It allocates through nanocode_sys::alloc::Heap, the global allocator nanocode's binaries ship with.
+
+#[cfg(not(target_family = "wasm"))]
+#[global_allocator]
+static ALLOCATOR: nanocode_sys::alloc::Heap = nanocode_sys::alloc::Heap;
 
 #[cfg(not(target_family = "wasm"))]
 #[path = "support/agents.rs"]
@@ -66,6 +76,9 @@ async fn run() -> support::Result<()> {
     if args.len() < 4 {
         return Err("expected BACKEND STORE SESSION|- PROMPT...".into());
     }
+    if std::env::var_os("NANOCODE_EXAMPLE_SDK").is_some() {
+        return sdk(&args).await;
+    }
     let (store, logs) = gates::gate_sessions(
         gates(&args[1]).await?,
         std::sync::Arc::new(gates::ClaudeExtract::new(Vec::new())),
@@ -97,6 +110,101 @@ async fn run() -> support::Result<()> {
     let shutdown = runtime.shutdown().await;
     outcome?;
     shutdown?;
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn sdk(args: &[String]) -> support::Result<()> {
+    use nanocode::{
+        Claude, ClaudeClient, DurableAgentExt, PromptRequest,
+        claude::{ClaudeToolReply, ClaudeTools, ToolDefinition, ToolResultContent},
+        durability::DurableSession,
+        gates,
+        session_host::{Submission, Submitted, TurnLog, TurnState},
+    };
+    use std::sync::Arc;
+
+    if args[0] != "claude" {
+        return Err("NANOCODE_EXAMPLE_SDK runs BACKEND claude".into());
+    }
+    let base = std::env::var("NANOCODE_EXAMPLE_API_BASE")?;
+    let client = ClaudeClient::with_api_key(
+        format!("{}/messages", base.trim_end_matches('/')),
+        std::env::var("ANTHROPIC_API_KEY")?,
+    );
+    let (store, logs) = gates::gate_sessions(
+        gates(&args[1]).await?,
+        Arc::new(gates::ClaudeExtract::new(Vec::new())),
+    );
+    let session = if args[2] == "-" {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+        let millis = u64::try_from(now.as_millis())?;
+        format!(
+            "{:08x}-{:04x}-7000-8000-{:012x}",
+            millis >> 16,
+            millis & 0xffff,
+            ((u64::from(now.subsec_nanos()) << 16) ^ u64::from(std::process::id())) & 0xffff_ffff_ffff
+        )
+    } else {
+        args[2].clone()
+    };
+    let state = DurableSession::open(store, session.clone()).await?;
+    let read = ToolDefinition {
+        name: "Read".into(),
+        description: "Read a text file".into(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {"file_path": {"type": "string"}},
+            "required": ["file_path"]
+        })
+        .into(),
+        strict: None,
+        defer_loading: false,
+        cache_control: None,
+    };
+    let (agent, _) = Claude::builder(client, "claude-haiku-5-5")
+        .session_id(session.clone())
+        .tools_factory(move |_| {
+            Ok(ClaudeTools::new().tool_with_context(
+                read.clone(),
+                |input: serde_json::Value, _| async move {
+                    let path = input
+                        .get("file_path")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    std::fs::read_to_string(path)
+                        .map(|text| ClaudeToolReply::success(ToolResultContent::Text(text)))
+                        .map_err(|error| error.to_string())
+                },
+            ))
+        })
+        .durability(state)
+        .await?
+        .build()?;
+    eprintln!("session {session}");
+    let log = gates::GateLog::open(logs.facts().log(&session), &session).await?;
+    let request = format!("request-{}", std::process::id());
+    let prompt = args[3..].join(" ");
+    let submission = Submission {
+        request_id: request.clone(),
+        prompt: nanocode::backend::Prompt::new(prompt.clone()),
+        hand: None,
+        metadata: serde_json::value::to_raw_value(&serde_json::json!({}))?,
+    };
+    match log.submit(&submission).await? {
+        Submitted::Accepted { .. } => {}
+        other => return Err(format!("the gate log did not accept the turn: {other:?}").into()),
+    }
+    log.start(&request).await?;
+    agent
+        .prompt(PromptRequest::new(prompt).request_id(&request))
+        .await?
+        .result()
+        .await?;
+    log.finish(&request, TurnState::Completed, &serde_json::Map::new())
+        .await?;
+    agent.flush().await?;
+    agent.shutdown().await?;
     Ok(())
 }
 
