@@ -39,6 +39,8 @@ mod steers;
 pub(crate) mod v7;
 pub use extract::ClaudeExtract;
 pub use facts::ClaudeFacts;
+#[cfg(not(target_family = "wasm"))]
+pub use fold::check_spliced_wire_body_literal;
 pub use fold::{ClaudeCourse, ClaudeDecision, ClaudeFold};
 pub(crate) use fold::{ColdBlock, Rendering, Restored, RestoredMessage, Standing};
 pub(crate) use fold::{tool_output, tool_output_raw};
@@ -47,6 +49,7 @@ pub(crate) use format::{Prefix, keep_prefix, prefix};
 pub use prefetch::{Prefetch, Prefetches};
 pub(crate) use referenced::{Referenced, content_ref};
 pub use resume::{Resumed, pending_wire, recovered, recovered_session, resumed, resumed_wire};
+pub use spliced::check_spliced_clearing_floors;
 pub use spliced::{spliced, spliced_resumable, spliced_session};
 
 pub use format::{ClaudeCheckpointFormat, forget_templates};

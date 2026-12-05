@@ -135,6 +135,46 @@ pub(crate) fn opus_5_5_prompt(model: &str, codesign: bool) -> bool {
 
 const GIT_STATUS_LIMIT: usize = 2000;
 
+#[must_use]
+pub fn format_git_status(
+    branch: &str,
+    main: &str,
+    user: Option<&str>,
+    status: &str,
+    log: &str,
+) -> String {
+    let status = match status.char_indices().nth(GIT_STATUS_LIMIT) {
+        Some((at, _)) => format!(
+            "{}\n... (truncated because it exceeds 2k characters. If you need more information, run \"git status\" using Bash)",
+            &status[..at]
+        ),
+        None if status.is_empty() => "(clean)".to_owned(),
+        None => status.to_owned(),
+    };
+    let log = if log.trim().is_empty() {
+        "(no commits yet)"
+    } else {
+        log
+    };
+    let user = user
+        .filter(|name| !name.is_empty())
+        .map_or_else(String::new, |name| format!("Git user: {name}\n\n"));
+    format!(
+        "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# gitStatus\nThis is the git status at the start of the conversation. Note that this status is a snapshot in time, and will not update during the conversation.\n\nCurrent branch: {branch}\n\nMain branch (you will usually use this for PRs): {main}\n\n{user}Status:\n{status}\n\nRecent commits:\n{log}\n\nClaude Code attached this context automatically; it isn't part of the user's message. It describes the user's own account and workspace, so they don't need it reported back.\n</system-reminder>"
+    )
+}
+
+pub(crate) fn wrap_git_status(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("<system-reminder>") {
+        trimmed.to_owned()
+    } else {
+        format!(
+            "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# gitStatus\nThis is the git status at the start of the conversation. Note that this status is a snapshot in time, and will not update during the conversation.\n\n{trimmed}\n\nClaude Code attached this context automatically; it isn't part of the user's message. It describes the user's own account and workspace, so they don't need it reported back.\n</system-reminder>"
+        )
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 pub(crate) async fn git_status(workspace: String) -> Option<String> {
     if workspace.is_empty() || !is_git_repository(&workspace) {
@@ -143,6 +183,7 @@ pub(crate) async fn git_status(workspace: String) -> Option<String> {
     nanocode_platform::spawn_blocking(move || {
         let start = |arguments: &[&str]| {
             std::process::Command::new("git")
+                .args(["-c", "safe.directory=*"])
                 .args(arguments)
                 .current_dir(&workspace)
                 .stdin(std::process::Stdio::null())
@@ -164,32 +205,36 @@ pub(crate) async fn git_status(workspace: String) -> Option<String> {
         let status = start(&["--no-optional-locks", "status", "--short"]);
         let log = start(&["--no-optional-locks", "log", "--oneline", "-n", "5"]);
         let user = start(&["config", "user.name"]);
-        let (branch, head, status, log, user) =
-            (finish(branch), finish(head), finish(status), finish(log), finish(user));
-        let branch = branch?;
+        let (branch, head, status, log, user) = (
+            finish(branch),
+            finish(head),
+            finish(status),
+            finish(log),
+            finish(user),
+        );
+        let branch = branch.or_else(|| git(&["symbolic-ref", "--short", "HEAD"]))?;
         let main = head
             .and_then(|head| head.strip_prefix("refs/remotes/origin/").map(str::to_owned))
             .or_else(|| {
                 ["main", "master"].into_iter().find_map(|name| {
-                    git(&["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{name}")])
-                        .map(|_| name.to_owned())
+                    git(&[
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        &format!("refs/remotes/origin/{name}"),
+                    ])
+                    .map(|_| name.to_owned())
                 })
             })
             .unwrap_or_else(|| "main".to_owned());
         let status = status?;
-        let log = log?;
-        let user = user.filter(|name| !name.is_empty());
-        let status = match status.char_indices().nth(GIT_STATUS_LIMIT) {
-            Some((at, _)) => format!(
-                "{}\n... (truncated because it exceeds 2k characters. If you need more information, run \"git status\" using Bash)",
-                &status[..at]
-            ),
-            None if status.is_empty() => "(clean)".to_owned(),
-            None => status,
-        };
-        let user = user.map_or_else(String::new, |name| format!("Git user: {name}\n\n"));
-        Some(format!(
-            "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# gitStatus\nThis is the git status at the start of the conversation. Note that this status is a snapshot in time, and will not update during the conversation.\n\nCurrent branch: {branch}\n\nMain branch (you will usually use this for PRs): {main}\n\n{user}Status:\n{status}\n\nRecent commits:\n{log}\n\nClaude Code attached this context automatically; it isn't part of the user's message. It describes the user's own account and workspace, so they don't need it reported back.\n</system-reminder>"
+        let log = log.unwrap_or_default();
+        Some(format_git_status(
+            &branch,
+            &main,
+            user.as_deref(),
+            &status,
+            &log,
         ))
     })
     .await
@@ -252,6 +297,7 @@ pub(crate) fn dated(environment: &str, date: &str) -> String {
 pub struct ClaudeEnvironment {
     working_directory: Option<String>,
     git_repository: Option<bool>,
+    git_status: Option<String>,
     platform: Option<String>,
     shell: Option<String>,
     os_version: Option<String>,
@@ -275,6 +321,19 @@ impl ClaudeEnvironment {
     pub const fn git_repository(mut self, repository: bool) -> Self {
         self.git_repository = Some(repository);
         self
+    }
+
+    #[must_use]
+    pub fn git_status(mut self, status: impl Into<String>) -> Self {
+        self.git_status = Some(status.into());
+        self
+    }
+
+    pub(crate) fn git_status_block(&self) -> Option<String> {
+        self.git_status
+            .as_deref()
+            .filter(|status| !status.trim().is_empty())
+            .map(wrap_git_status)
     }
 
     #[must_use]
@@ -319,6 +378,7 @@ impl ClaudeEnvironment {
         Self {
             working_directory: Some(directory),
             git_repository: facts.git_repository,
+            git_status: facts.git_status,
             platform: facts.platform,
             shell: facts.shell,
             os_version: facts.os_version,
@@ -331,6 +391,7 @@ impl ClaudeEnvironment {
             Some(hand) => Self {
                 working_directory: hand.working_directory,
                 git_repository: hand.git_repository,
+                git_status: hand.git_status.or(self.git_status),
                 platform: hand.platform,
                 shell: hand.shell,
                 os_version: hand.os_version,

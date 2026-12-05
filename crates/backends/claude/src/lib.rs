@@ -9,7 +9,9 @@ pub mod __private {
 pub use nanocode_backend_claude_client::*;
 
 mod environment;
-pub use environment::ClaudeEnvironment;
+#[cfg(not(target_family = "wasm"))]
+pub use agent::check_default_clearing_and_ttl;
+pub use environment::{ClaudeEnvironment, format_git_status};
 mod hooks;
 mod instructions;
 mod prompt;

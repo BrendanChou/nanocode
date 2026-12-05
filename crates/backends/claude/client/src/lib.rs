@@ -1299,6 +1299,7 @@ pub const LAYOUT_BYTES: usize = 6;
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct MessageLayout {
     cache: CacheLayout,
+    system_message: bool,
 }
 
 impl MessageLayout {
@@ -1309,11 +1310,16 @@ impl MessageLayout {
                 breakpoints: 0,
                 bits: CACHE_LAST_UNMARKED,
             },
+            system_message: false,
         }
     }
 
     const fn tool_changes(self) -> bool {
         self.cache.bits & CACHE_TOOL_CHANGES != 0
+    }
+
+    const fn has_system_message(self) -> bool {
+        self.system_message
     }
 
     #[must_use]
@@ -1347,13 +1353,19 @@ impl MessageLayout {
         {
             cache.bits |= CACHE_TOOL_CHANGES;
         }
-        Self { cache }
+        Self {
+            cache,
+            system_message: message.role == Role::System,
+        }
     }
 
     pub(crate) const fn then(self, next: Self) -> Self {
         let mut cache = self.cache.then(next.cache);
         cache.bits |= (self.cache.bits | next.cache.bits) & CACHE_TOOL_CHANGES;
-        Self { cache }
+        Self {
+            cache,
+            system_message: self.system_message || next.system_message,
+        }
     }
 
     #[must_use]
@@ -1371,7 +1383,8 @@ impl MessageLayout {
         let flags = u8::from(self.cache.bits & CACHE_SHORT_TTL != 0)
             | u8::from(self.cache.bits & CACHE_LONG_TTL != 0) << 1
             | u8::from(self.cache.bits & CACHE_LONG_AFTER_SHORT != 0) << 2
-            | u8::from(self.tool_changes()) << 3;
+            | u8::from(self.tool_changes()) << 3
+            | u8::from(self.system_message) << 4;
         let mut packed = [0; LAYOUT_BYTES];
         packed[..4].copy_from_slice(&breakpoints.to_le_bytes());
         packed[4] = last;
@@ -1389,7 +1402,7 @@ impl MessageLayout {
             3 => CACHE_LAST_ONE_HOUR,
             _ => return None,
         };
-        if flags >> 4 != 0 {
+        if flags >> 5 != 0 {
             return None;
         }
         let breakpoints = u16::try_from(u32::from_le_bytes([b0, b1, b2, b3])).ok()?;
@@ -1407,7 +1420,10 @@ impl MessageLayout {
             bits |= CACHE_TOOL_CHANGES;
         }
         let cache = CacheLayout { breakpoints, bits };
-        Some(Self { cache })
+        Some(Self {
+            cache,
+            system_message: flags & 16 != 0,
+        })
     }
 
     #[must_use]
@@ -2679,6 +2695,7 @@ impl WireProfile<'_> {
             compaction: head.compaction.is_some()
                 || messages.first().is_some_and(WireMessage::compacted),
             tool_changes: layout.tool_changes(),
+            mid_conversation_system: layout.has_system_message(),
             speed: head.speed.is_some(),
             effort_updates: head.effort_updates,
             structured_outputs: head
@@ -3187,6 +3204,7 @@ impl ClaudeClient {
             context_management: false,
             compaction: false,
             tool_changes: false,
+            mid_conversation_system: false,
             speed: false,
             effort_updates: false,
             structured_outputs: false,
@@ -3795,6 +3813,10 @@ pub fn messages_headers(
     if wire.tool_changes && !betas.contains(&INLINE_TOOLS_BETA) {
         betas.push(INLINE_TOOLS_BETA);
     }
+    const MID_CONVERSATION_SYSTEM_BETA: &str = "mid-conversation-system-2026-04-07";
+    if wire.mid_conversation_system && !betas.contains(&MID_CONVERSATION_SYSTEM_BETA) {
+        betas.push(MID_CONVERSATION_SYSTEM_BETA);
+    }
     if wire.structured_outputs && !betas.contains(&STRUCTURED_OUTPUTS_BETA) {
         betas.push(STRUCTURED_OUTPUTS_BETA);
     }
@@ -3864,6 +3886,7 @@ pub struct SplicedWire {
     pub agent: bool,
     pub context_management: bool,
     pub effort_updates: bool,
+    pub mid_conversation_system: bool,
     pub structured_outputs: bool,
     pub thinking: bool,
     pub thinking_binding: bool,
@@ -3887,6 +3910,7 @@ pub struct PreparedWire {
     context_management: bool,
     compaction: bool,
     tool_changes: bool,
+    mid_conversation_system: bool,
     speed: bool,
     effort_updates: bool,
     structured_outputs: bool,
@@ -4199,6 +4223,7 @@ impl PreparedWire {
             context_management: flags.context_management,
             compaction: false,
             tool_changes: false,
+            mid_conversation_system: flags.mid_conversation_system,
             speed: false,
             effort_updates: flags.effort_updates,
             structured_outputs: flags.structured_outputs,

@@ -154,12 +154,13 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
                 settings: settings.is_some() && fold.settings() != settings,
                 reasoning: reasoning.is_some() && fold.reasoning() != reasoning.as_ref(),
                 continued: continued.as_ref().is_some_and(|continued| {
-                    fold.continued()
-                        != continued.as_ref().map(|(id, sent)| (id.as_str(), *sent))
+                    fold.continued() != continued.as_ref().map(|(id, sent)| (id.as_str(), *sent))
                 }),
             };
             drop(items);
-            (synced, template, prefix, sent, render, context, reasoning, continued)
+            (
+                synced, template, prefix, sent, render, context, reasoning, continued,
+            )
         })
         .await?;
     if synced.template {
@@ -235,10 +236,7 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
         return Ok(());
     };
     if crate::sim::mutated(crate::sim::Mutation::HistoryDiffedStale) {
-        return facts
-            .commit(decided(facts, &turn, stale)?)
-            .await
-            .map(drop);
+        return facts.commit(decided(facts, &turn, stale)?).await.map(drop);
     }
     drop(stale);
     let only = facts.keeps_only_facts();
@@ -390,9 +388,9 @@ pub(super) async fn fact_result(
                 tokens,
             )
             .and_then(|truncated| match truncated {
-                crate::client::FunctionOutputBody::Text(text) => {
-                    Some(nanocode_code_mode::contract::ToolOutputBody::Text(text.into()))
-                }
+                crate::client::FunctionOutputBody::Text(text) => Some(
+                    nanocode_code_mode::contract::ToolOutputBody::Text(text.into()),
+                ),
                 crate::client::FunctionOutputBody::Content(_) => None,
             })
             .unwrap_or_else(|| completed.output.clone())
@@ -406,7 +404,11 @@ pub(super) async fn fact_result(
         metadata: completed.metadata.clone(),
         process_trace: None,
     };
-    let status_str = if completed.success { "completed" } else { "failed" };
+    let status_str = if completed.success {
+        "completed"
+    } else {
+        "failed"
+    };
     let structured_raw = match &completed.structured_result {
         serde_json::Value::Null => None,
         value => Some(raw(value)?),
@@ -419,6 +421,22 @@ pub(super) async fn fact_result(
         tool: Some(completed.tool.clone()),
         structured_result: structured_raw,
     });
+    facts.commit(fact).await.map(drop)
+}
+
+pub(super) async fn fact_rendered(
+    steps: &ExecutionSteps,
+    call_id: &str,
+    items: &[ResponseItem],
+) -> Result<()> {
+    let Some(facts) = steps.facts() else {
+        return Ok(());
+    };
+    let decision = CodexDecision::Rendered {
+        call_id: call_id.to_owned(),
+        items: items.to_vec(),
+    };
+    let fact = decided(facts, steps.operation_id(), decision)?;
     facts.commit(fact).await.map(drop)
 }
 

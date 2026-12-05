@@ -919,6 +919,16 @@ impl ModelRun {
                         Ok(mut completed) => {
                             if persist_result && let Some(steps) = &execution_steps {
                                 super::facts::fact_result(steps, &completed).await?;
+                                if matches!(active.kind, CodeCallKind::ToolSearch)
+                                    || completed.response_items.len() > 1
+                                {
+                                    super::facts::fact_rendered(
+                                        steps,
+                                        &completed.call_id,
+                                        &completed.response_items,
+                                    )
+                                    .await?;
+                                }
                             }
                             if persist_result {
                                 completed.work_duration_ns =

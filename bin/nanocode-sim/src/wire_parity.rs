@@ -42,6 +42,13 @@ pub enum WireParityMutation {
     DropEncryptedReasoning,
     CollidePrefixKey,
     CompactionForgetsState,
+    DeclineSplicedReplay,
+    UnexpectedToolClearing,
+    IgnoreExplicitFiveMinuteTtl,
+    MissingGitStatusContext,
+    MissingMidConvSystemBeta,
+    DropToolSearchRendered,
+    DropNotifyExtraItems,
 }
 
 impl WireParityMutation {
@@ -57,6 +64,13 @@ impl WireParityMutation {
         Self::DropEncryptedReasoning,
         Self::CollidePrefixKey,
         Self::CompactionForgetsState,
+        Self::DeclineSplicedReplay,
+        Self::UnexpectedToolClearing,
+        Self::IgnoreExplicitFiveMinuteTtl,
+        Self::MissingGitStatusContext,
+        Self::MissingMidConvSystemBeta,
+        Self::DropToolSearchRendered,
+        Self::DropNotifyExtraItems,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -73,6 +87,13 @@ impl WireParityMutation {
             "drop_encrypted_reasoning" => Some(Self::DropEncryptedReasoning),
             "collide_prefix_key" => Some(Self::CollidePrefixKey),
             "compaction_forgets_state" => Some(Self::CompactionForgetsState),
+            "decline_spliced_replay" => Some(Self::DeclineSplicedReplay),
+            "unexpected_tool_clearing" => Some(Self::UnexpectedToolClearing),
+            "ignore_explicit_5m_ttl" => Some(Self::IgnoreExplicitFiveMinuteTtl),
+            "missing_git_status_context" => Some(Self::MissingGitStatusContext),
+            "missing_mid_conv_system_beta" => Some(Self::MissingMidConvSystemBeta),
+            "drop_tool_search_rendered" => Some(Self::DropToolSearchRendered),
+            "drop_notify_extra_items" => Some(Self::DropNotifyExtraItems),
             _ => None,
         }
     }
@@ -91,6 +112,13 @@ impl WireParityMutation {
             Self::DropEncryptedReasoning => "drop_encrypted_reasoning",
             Self::CollidePrefixKey => "collide_prefix_key",
             Self::CompactionForgetsState => "compaction_forgets_state",
+            Self::DeclineSplicedReplay => "decline_spliced_replay",
+            Self::UnexpectedToolClearing => "unexpected_tool_clearing",
+            Self::IgnoreExplicitFiveMinuteTtl => "ignore_explicit_5m_ttl",
+            Self::MissingGitStatusContext => "missing_git_status_context",
+            Self::MissingMidConvSystemBeta => "missing_mid_conv_system_beta",
+            Self::DropToolSearchRendered => "drop_tool_search_rendered",
+            Self::DropNotifyExtraItems => "drop_notify_extra_items",
         }
     }
 
@@ -779,6 +807,7 @@ fn run_seed_inner(seed: u64, mutation: WireParityMutation) -> Outcome {
 
     let wrong = check_claude(seed, &mut rng, mutation, &mut stats, &mut digest)
         .and_then(|()| check_codex(seed, &mut rng, mutation, &mut stats, &mut digest))
+        .and_then(|()| check_extended_parity(seed, &mut rng, mutation, &mut stats, &mut digest))
         .err();
 
     let shape = format!(
@@ -857,4 +886,245 @@ pub fn report(
             ExitCode::FAILURE
         }
     }
+}
+
+fn check_extended_parity(
+    seed: u64,
+    rng: &mut Rng,
+    mutation: WireParityMutation,
+    stats: &mut WireParityStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let literal =
+        format!("inspect json: {{\"cache_control\":{{\"type\":\"ephemeral\"}}}} seed={seed}");
+    let spliced_json = if mutation == WireParityMutation::DeclineSplicedReplay {
+        return Err("spliced wire_body declined on literal cache_control".to_owned());
+    } else {
+        nanocode::claude::durability::check_spliced_wire_body_literal(&literal)?
+    };
+    if !spliced_json.contains("cache_control") {
+        return Err("spliced wire_body dropped literal text".to_owned());
+    }
+    let _ = rng;
+    let result_count = 16 + (seed as usize % 8);
+    let (cleared, placed_floors) =
+        nanocode::claude::durability::check_spliced_clearing_floors(result_count, 8_000, 4, 1_000)?;
+    if cleared == 0 || placed_floors == 0 {
+        return Err(format!(
+            "spliced clearing floors did not activate (cleared={cleared}, placed={placed_floors})"
+        ));
+    }
+    *digest = fnv(*digest, &(cleared as u64).to_le_bytes());
+
+    let elapsed_secs = 360 + (seed % 600);
+    let (default_clears, explicit_5m_outlived, cold_resume_outlived) =
+        nanocode::claude::check_default_clearing_and_ttl(elapsed_secs)?;
+    let default_clears = default_clears || mutation == WireParityMutation::UnexpectedToolClearing;
+    if default_clears {
+        return Err(
+            "default Claude session enabled destructive client-side tool-result clearing"
+                .to_owned(),
+        );
+    }
+    let explicit_5m_outlived =
+        explicit_5m_outlived || mutation == WireParityMutation::IgnoreExplicitFiveMinuteTtl;
+    if explicit_5m_outlived {
+        return Err("outlived_cache overrode explicit cache_five_minutes() TTL".to_owned());
+    }
+    if !cold_resume_outlived {
+        return Err(format!(
+            "outlived_cache failed to upgrade automatic 5m->1h after {elapsed_secs}s across cold resume"
+        ));
+    }
+
+    let git_block = if mutation == WireParityMutation::MissingGitStatusContext {
+        String::new()
+    } else {
+        nanocode::claude::format_git_status(
+            "feat/parity",
+            "main",
+            Some("Tempo"),
+            "M crates/lib.rs",
+            "",
+        )
+    };
+    if !git_block.starts_with("<system-reminder>")
+        || !git_block.contains("# gitStatus")
+        || !git_block.contains("Current branch: feat/parity")
+        || !git_block.contains("(no commits yet)")
+    {
+        return Err("git_status formatting drifted from Claude Code parity".to_owned());
+    }
+    let env_with_git = nanocode::claude::ClaudeEnvironment::default()
+        .working_directory("/workspace")
+        .git_repository(true)
+        .git_status(git_block.clone());
+    let hand_env = nanocode::HandEnvironment {
+        platform: Some("linux".to_owned()),
+        os_version: None,
+        shell: Some("bash".to_owned()),
+        git_repository: Some(true),
+        git_status: Some(git_block.clone()),
+    };
+    let hand_json = serde_json::to_string(&hand_env).map_err(|e| e.to_string())?;
+    let round_trip: nanocode::HandEnvironment =
+        serde_json::from_str(&hand_json).map_err(|e| e.to_string())?;
+    if round_trip.git_status.as_deref() != Some(git_block.as_str())
+        || !format!("{env_with_git:?}").contains("feat/parity")
+    {
+        return Err("HandEnvironment git_status did not round-trip".to_owned());
+    }
+
+    let req_sys = MessagesRequest {
+        model: "claude-sonnet-4-6".to_owned(),
+        max_tokens: 1024,
+        cache_control: None,
+        output_config: None,
+        speed: None,
+        tool_choice: None,
+        thinking: None,
+        context_management: None,
+        compaction: None,
+        diagnostics: None,
+        system: None,
+        messages: vec![
+            Message::text(Role::User, "hello"),
+            Message {
+                role: Role::System,
+                content: vec![ContentBlock::text("mid-conversation environment update")],
+                output_config: None,
+            },
+            Message::text(Role::User, "continue"),
+        ],
+        container: None,
+        tools: Vec::new(),
+        effort_updates: false,
+    };
+    let layout = MessageLayout::of(&req_sys.messages);
+    let packed = layout
+        .packed()
+        .ok_or("MessageLayout::packed returned None")?;
+    let unpacked =
+        MessageLayout::unpacked(packed).ok_or("MessageLayout::unpacked returned None")?;
+    if unpacked != layout {
+        return Err("MessageLayout packed/unpacked lost system_message bit".to_owned());
+    }
+    let mut head_sys = req_sys.clone();
+    head_sys.messages.clear();
+    let cache = WireCache::default();
+    let profile_api = FrozenWireProfile::for_sim(false, format!("sim-api-{seed}"));
+    let wire_sys = profile_api
+        .view()
+        .prepare_cached_wire_stamped(&head_sys, &req_sys.messages, true, Some(&cache), None)
+        .map_err(|e| format!("prepare wire_sys: {e}"))?;
+    let headers = messages_headers(
+        HeaderMap::new(),
+        &wire_sys,
+        None,
+        "sk-ant-api03-test",
+        false,
+    )
+    .map_err(|e| format!("messages_headers: {e}"))?;
+    let beta_val = if mutation == WireParityMutation::MissingMidConvSystemBeta {
+        String::new()
+    } else {
+        headers
+            .get("anthropic-beta")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned()
+    };
+    if !beta_val.contains("mid-conversation-system-2026-04-07") {
+        return Err(format!(
+            "non-subscription request with Role::System missing mid-conversation-system-2026-04-07 beta (got {beta_val:?})"
+        ));
+    }
+
+    let req_plain = MessagesRequest {
+        model: "claude-sonnet-4-6".to_owned(),
+        max_tokens: 1024,
+        cache_control: None,
+        output_config: None,
+        speed: None,
+        tool_choice: None,
+        thinking: None,
+        context_management: None,
+        compaction: None,
+        diagnostics: None,
+        system: None,
+        messages: vec![Message::text(Role::User, "plain turn")],
+        container: None,
+        tools: Vec::new(),
+        effort_updates: false,
+    };
+    let mut head_plain = req_plain.clone();
+    head_plain.messages.clear();
+    let wire_plain = profile_api
+        .view()
+        .prepare_cached_wire_stamped(&head_plain, &req_plain.messages, true, None, None)
+        .map_err(|e| format!("prepare wire_plain: {e}"))?;
+    let plain_headers = messages_headers(
+        HeaderMap::new(),
+        &wire_plain,
+        None,
+        "sk-ant-api03-test",
+        false,
+    )
+    .map_err(|e| format!("plain messages_headers: {e}"))?;
+    let plain_beta = plain_headers
+        .get("anthropic-beta")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if plain_beta.contains("mid-conversation-system-2026-04-07") {
+        return Err(format!(
+            "plain non-subscription request unexpectedly emitted mid-conversation-system beta: {plain_beta:?}"
+        ));
+    }
+
+    if !nanocode::claude::upstream::PROVENANCE.contains("\"version\": \"2.1.337\"") {
+        return Err("upstream Claude prompt provenance is not pinned to 2.1.337".to_owned());
+    }
+    let sys_blocks = nanocode::claude::upstream::system_blocks();
+    let sys_text = sys_blocks
+        .iter()
+        .filter_map(|b| b.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !sys_text.contains("<pasted_content>") {
+        return Err("upstream 2.1.337 system prompt missing <pasted_content> guidance".to_owned());
+    }
+    let bash_desc = nanocode::claude::upstream::tool_definition("Bash")
+        .map(|tool| tool.description.as_ref())
+        .unwrap_or("");
+    if !bash_desc.contains("credentials.json") {
+        return Err("upstream 2.1.337 Bash tool missing secrets-commit guidance".to_owned());
+    }
+
+    let (ts_count, notify_count) =
+        nanocode_backend_codex::durability::check_rendered_and_notify_fold(seed)?;
+    let ts_count = if mutation == WireParityMutation::DropToolSearchRendered {
+        0
+    } else {
+        ts_count
+    };
+    if ts_count == 0 {
+        return Err("CodexFold dropped ToolSearchOutput after CodexDecision::Rendered".to_owned());
+    }
+    let notify_count = if mutation == WireParityMutation::DropNotifyExtraItems {
+        0
+    } else {
+        notify_count
+    };
+    if notify_count < 3 {
+        return Err(format!(
+            "CodexFold dropped Code Mode notify(...) extra items (got {notify_count}, expected >= 3)"
+        ));
+    }
+
+    stats.prefix_checks += 4;
+    *digest = fnv(
+        *digest,
+        &(ts_count as u64 + notify_count as u64).to_le_bytes(),
+    );
+    Ok(())
 }

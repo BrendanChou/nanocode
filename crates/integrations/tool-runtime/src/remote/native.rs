@@ -107,6 +107,7 @@ pub fn local_environment() -> HandEnvironment {
             })
             .or_else(|| Some(nanocode_home::shell::default_shell_name().to_owned())),
         git_repository: None,
+        git_status: None,
     }
 }
 

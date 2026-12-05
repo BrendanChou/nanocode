@@ -3013,11 +3013,24 @@ pub(crate) fn claude_runtime(
         .map_err(|error| format!("claude client: {error}"))?
         .with_transport(ClaudeWire(Arc::clone(model)));
     let threads = THREADS.load(Ordering::Acquire);
+    let clearing = nanocode::claude::sim::mutated(
+        nanocode::claude::sim::Mutation::ClearingCacheFloorsDisabled,
+    ) || nanocode::claude::sim::mutated(nanocode::claude::sim::Mutation::WireStampStale)
+        || nanocode::claude::sim::mutated(
+            nanocode::claude::sim::Mutation::FloorEditRebuildsWire,
+        );
     builder(store, tools)
         .claude(
             nanocode::ClaudeHarness::new(client)
                 .direct_tools_for(|_| true)
-                .configure(move |claude| Ok(claude.message_threads(threads))),
+                .configure(move |claude| {
+                    let claude = claude.message_threads(threads);
+                    Ok(if clearing {
+                        claude.tool_result_clearing(12, 20_000)
+                    } else {
+                        claude
+                    })
+                }),
         )
         .build()
         .map_err(|error| format!("runtime build: {error}"))

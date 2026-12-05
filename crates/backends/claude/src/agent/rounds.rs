@@ -245,11 +245,15 @@ pub(super) fn run_rounds<'a>(
                     pending.push(Message::effort(effort).into());
                 }
             }
-            let first = state.upstream_context
-                && !pending.iter().any(|message| message.role() == Role::User);
-            if first && let Some(message) = prompt.last_mut() {
-                message.content.insert(0, ContentBlock::text(ATTRIBUTION));
-                if let Some(status) = crate::environment::git_status(state.workspace()).await {
+            let is_first_user = !pending.iter().any(|message| message.role() == Role::User);
+            let first = state.upstream_context && is_first_user;
+            if is_first_user && let Some(message) = prompt.last_mut() {
+                if first {
+                    message.content.insert(0, ContentBlock::text(ATTRIBUTION));
+                    if let Some(status) = state.git_status().await {
+                        message.content.insert(0, ContentBlock::text(status));
+                    }
+                } else if let Some(status) = state.explicit_git_status() {
                     message.content.insert(0, ContentBlock::text(status));
                 }
             }
@@ -1564,7 +1568,7 @@ pub(super) fn run_rounds<'a>(
                 );
                 let mut brief = prompt_messages(&request.prompt)?;
                 if let Some(message) = brief.last_mut() {
-                    if let Some(status) = crate::environment::git_status(state.workspace()).await {
+                    if let Some(status) = state.git_status().await {
                         message.content.insert(0, ContentBlock::text(status));
                     }
                     message.content.push(ContentBlock::text(notice));

@@ -1178,8 +1178,7 @@ impl ExecutionPolicy for LazyExecution {
     }
 
     fn facts_store(&self) -> Option<SharedStore> {
-        (self.facts_only
-            && !crate::sim::mutated(crate::sim::Mutation::FactsDeferredChildInMemory))
+        (self.facts_only && !crate::sim::mutated(crate::sim::Mutation::FactsDeferredChildInMemory))
             .then(|| self.store.clone())
     }
 
@@ -1678,3 +1677,6 @@ async fn import_payload(
 fn raw(json: String) -> AgentResult<Box<RawValue>> {
     RawValue::from_string(json).map_err(NanocodeError::ExecutionPayload)
 }
+
+#[doc(hidden)]
+pub use fold::check_rendered_and_notify_fold;

@@ -4036,6 +4036,7 @@ struct State {
     effort: Atom<Option<crate::Effort>>,
     automatic_cache: bool,
     cache_one_hour: AtomicBool,
+    cache_one_hour_explicit: bool,
     requested: Atom<Option<Instant>>,
     requested_at: AtomicU64,
     parking: parked::Parking,
@@ -5475,6 +5476,21 @@ impl State {
             .as_ref()
             .and_then(|resolve| resolve(&self.session_id))
     }
+    pub(super) fn explicit_git_status(&self) -> Option<String> {
+        self.hand()
+            .and_then(|hand| hand.git_status_block())
+            .or_else(|| {
+                self.environment
+                    .as_ref()
+                    .and_then(crate::ClaudeEnvironment::git_status_block)
+            })
+    }
+    pub(super) async fn git_status(&self) -> Option<String> {
+        if let Some(status) = self.explicit_git_status() {
+            return Some(status);
+        }
+        crate::environment::git_status(self.workspace()).await
+    }
     fn resolve_context(&self) -> SystemText {
         let (environment, instructions) = match (&self.given_context, &self.environment) {
             (Some(context), _) => context.clone(),
@@ -5963,9 +5979,16 @@ impl State {
     fn outlived_cache(&self) -> bool {
         let outlived = self.automatic_cache
             && self.client.uses_subscription()
+            && !self.cache_one_hour_explicit
             && self.cache_ttl().is_none()
-            && self.requested.read(|requested| {
-                requested.is_some_and(|at| nanocode_platform::elapsed(at) > CACHE_LIFETIME)
+            && self.requested.read(|requested| match requested {
+                Some(at) => nanocode_platform::elapsed(*at) > CACHE_LIFETIME,
+                None => {
+                    let recorded = self.requested_at.load(Ordering::SeqCst);
+                    recorded > 0
+                        && (nanocode_platform::unix_millis() / 1000).saturating_sub(recorded)
+                            > CACHE_LIFETIME.as_secs()
+                }
             });
         if outlived {
             self.cache_one_hour.store(true, Ordering::SeqCst);
@@ -6525,7 +6548,7 @@ impl State {
         request::RenderPolicy {
             model: self.model(),
             context_window_tokens: self.context_window_tokens,
-            clears: self.message_thread.is_none(),
+            clears: self.message_thread.is_none() && self.tool_result_clearing.is_some(),
             clearing: self.tool_result_clearing,
             clearing_cache_floors: self.clearing_cache_floors
                 && !crate::sim::mutated(crate::sim::Mutation::ClearingCacheFloorsDisabled),
@@ -8167,6 +8190,7 @@ impl State {
         let unverified = crate::sim::mutated(crate::sim::Mutation::WireSeedUnverified);
         if let Some(facts) = self.facts()
             && crate::durability::v7::writes_sections()
+            && !self.wire_lineage.get().floor_edited
             && let Some(section) = self.wire_cache.harvest_wire_body(unverified)
         {
             facts.keep_wire_body(section);
@@ -8316,4 +8340,46 @@ fn upstream_tool_defaults(content: &mut [ContentBlock]) {
             }
         }
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[doc(hidden)]
+pub fn check_default_clearing_and_ttl(
+    elapsed_secs: u64,
+) -> std::result::Result<(bool, bool, bool), String> {
+    let client = nanocode_backend_claude_client::ClaudeClient::messages_api(
+        "https://api.anthropic.com",
+        "sk-ant-sim",
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    )
+    .map_err(|error| error.to_string())?
+    .subscription_compatibility();
+    let default_state = assemble::build_inner(ClaudeBuilder::new(Claude::new(
+        client.clone(),
+        "claude-sonnet-4-6",
+    )))
+    .map_err(|error| error.to_string())?
+    .0;
+    let default_clears = default_state.render_policy().clears;
+
+    let now_secs = nanocode_platform::unix_millis() / 1000;
+    let recorded = now_secs.saturating_sub(elapsed_secs);
+
+    let explicit_5m = assemble::build_inner(
+        ClaudeBuilder::new(Claude::new(client.clone(), "claude-sonnet-4-6")).cache_five_minutes(),
+    )
+    .map_err(|error| error.to_string())?
+    .0;
+    explicit_5m.requested_at.store(recorded, Ordering::SeqCst);
+    let explicit_5m_outlived = explicit_5m.outlived_cache();
+
+    let auto_sub =
+        assemble::build_inner(ClaudeBuilder::new(Claude::new(client, "claude-sonnet-4-6")))
+            .map_err(|error| error.to_string())?
+            .0;
+    auto_sub.requested_at.store(recorded, Ordering::SeqCst);
+    let cold_resume_outlived = auto_sub.outlived_cache();
+
+    Ok((default_clears, explicit_5m_outlived, cold_resume_outlived))
 }

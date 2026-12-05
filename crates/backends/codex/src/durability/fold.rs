@@ -1100,16 +1100,62 @@ impl CodexFold {
         call_id: &str,
         items: &[ResponseItem],
     ) -> Result<(), FoldError> {
-        let (_, call) = self.call(seq, call_id)?;
-        if call.kind != Kind::Rendered || !call.output || call.items.is_some() {
+        if let Ok((_, call)) = self.call(seq, call_id) {
+            if !call.output {
+                return Err(rejected(
+                    seq,
+                    "a rendered Codex tool output arrived before its result",
+                ));
+            }
+            if call.kind == Kind::Rendered {
+                if call.items.is_some() {
+                    return Err(rejected(
+                        seq,
+                        "a rendered Codex tool output has no unrendered call",
+                    ));
+                }
+                call.items = Some(items.to_vec());
+                self.settle();
+                return Ok(());
+            }
+            if items.len() > 1 {
+                call.items = Some(items.to_vec());
+                self.settle();
+                return Ok(());
+            }
             return Err(rejected(
                 seq,
                 "a rendered Codex tool output has no unrendered call",
             ));
         }
-        call.items = Some(items.to_vec());
-        self.settle();
-        Ok(())
+        if items.len() > 1
+            && let Some(pos) = self.history.iter().rposition(|item| match item {
+                ResponseItem::FunctionCallOutput { call_id: id, .. }
+                | ResponseItem::CustomToolCallOutput { call_id: id, .. } => id.as_ref() == call_id,
+                _ => false,
+            })
+        {
+            let tokens = self.tokens();
+            let replacement = items
+                .iter()
+                .cloned()
+                .enumerate()
+                .filter_map(|(index, item)| {
+                    folded_item(item, tokens, &format!("{call_id}:{index}"))
+                })
+                .collect::<Vec<_>>();
+            self.history.splice(pos..=pos, replacement);
+            if let Phase::Tools { round, .. } = &mut self.phase
+                && let Some(settled) = round.settled.iter_mut().find(|call| call.id == call_id)
+            {
+                settled.items = Some(items.to_vec());
+            }
+            return Ok(());
+        }
+        Err(rejected(
+            seq,
+            "a rendered Codex tool output has no unrendered call",
+        ))
     }
 
     fn compacted(
@@ -1189,4 +1235,258 @@ pub(crate) fn text_content(instruction: &PromptInput) -> Option<Vec<ContentItem>
             })
             .collect(),
     }
+}
+
+#[doc(hidden)]
+pub fn check_rendered_and_notify_fold(seed: u64) -> Result<(usize, usize), String> {
+    let mut fold = CodexFold::default();
+    let mut seq = 1u64;
+    let next = |seq: &mut u64| -> u64 {
+        let current = *seq;
+        *seq += 1;
+        current
+    };
+
+    let make_out =
+        |turn: &str, body: serde_json::Value| -> Result<ModelOut<Box<RawValue>>, String> {
+            Ok(ModelOut {
+                turn: turn.to_owned(),
+                response: serde_json::value::to_raw_value(&body).map_err(|e| e.to_string())?,
+                content: None,
+                duration_ns: None,
+                attempt: None,
+                time_to_first_event_ns: None,
+                time_to_first_output_ns: None,
+                replayed: false,
+            })
+        };
+    let make_res = |call_id: &str, text: &str| -> Result<EffectResult<Box<RawValue>>, String> {
+        Ok(EffectResult {
+            call_id: call_id.to_owned(),
+            output: serde_json::value::to_raw_value(&serde_json::json!({
+                "success": true,
+                "output": text
+            }))
+            .map_err(|e| e.to_string())?,
+            duration_ns: None,
+            status: None,
+            tool: None,
+            structured_result: None,
+        })
+    };
+    let intent_for = |fold: &mut CodexFold, seq: u64, call_id: &str| -> Result<(), String> {
+        let (_, call) = fold.call(seq, call_id).map_err(|e| e.to_string())?;
+        call.intended = true;
+        Ok(())
+    };
+
+    let ts_id = format!("ts_{seed}");
+    let out = make_out(
+        "t1",
+        serde_json::json!({
+            "id": format!("resp_ts_{seed}"),
+            "output": [{
+                "type": "tool_search_call",
+                "call_id": ts_id,
+                "execution": "client",
+                "arguments": {"query": "git"}
+            }]
+        }),
+    )?;
+    let s = next(&mut seq);
+    fold.model_out(
+        s,
+        &ModelOut {
+            turn: out.turn,
+            response: out.response.as_ref(),
+            content: None,
+            duration_ns: None,
+            attempt: None,
+            time_to_first_event_ns: None,
+            time_to_first_output_ns: None,
+            replayed: false,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let s = next(&mut seq);
+    intent_for(&mut fold, s, &ts_id)?;
+    let res = make_res(&ts_id, "ok")?;
+    let s = next(&mut seq);
+    fold.effect_result(
+        s,
+        &EffectResult {
+            call_id: res.call_id,
+            output: res.output.as_ref(),
+            duration_ns: None,
+            status: None,
+            tool: None,
+            structured_result: None,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let ts_output: ResponseItem = serde_json::from_value(serde_json::json!({
+        "type": "tool_search_output",
+        "call_id": ts_id,
+        "status": "completed",
+        "execution": "client",
+        "tools": []
+    }))
+    .map_err(|e| e.to_string())?;
+    let s = next(&mut seq);
+    fold.rendered(s, &ts_id, &[ts_output])
+        .map_err(|e| e.to_string())?;
+    if !matches!(fold.phase, Phase::Ready) {
+        return Err("ToolSearchCall did not settle to Phase::Ready after Rendered".to_owned());
+    }
+    let ts_count = fold
+        .history
+        .iter()
+        .filter(|item| matches!(item, ResponseItem::ToolSearchOutput { .. }))
+        .count();
+
+    let c1 = format!("exec_single_{seed}");
+    let out = make_out(
+        "t2",
+        serde_json::json!({
+            "id": format!("resp_c1_{seed}"),
+            "output": [{
+                "type": "custom_tool_call",
+                "call_id": c1,
+                "name": "exec",
+                "input": "notify('n1'); text('done');"
+            }]
+        }),
+    )?;
+    let s = next(&mut seq);
+    fold.model_out(
+        s,
+        &ModelOut {
+            turn: out.turn,
+            response: out.response.as_ref(),
+            content: None,
+            duration_ns: None,
+            attempt: None,
+            time_to_first_event_ns: None,
+            time_to_first_output_ns: None,
+            replayed: false,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let s = next(&mut seq);
+    intent_for(&mut fold, s, &c1)?;
+    let res = make_res(&c1, "done")?;
+    let s = next(&mut seq);
+    fold.effect_result(
+        s,
+        &EffectResult {
+            call_id: res.call_id,
+            output: res.output.as_ref(),
+            duration_ns: None,
+            status: None,
+            tool: None,
+            structured_result: None,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let c1_items: Vec<ResponseItem> = serde_json::from_value(serde_json::json!([
+        {"type": "custom_tool_call_output", "call_id": c1, "output": "done"},
+        {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "notify-single-1"}]},
+        {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "notify-single-2"}]}
+    ]))
+    .map_err(|e| e.to_string())?;
+    let s = next(&mut seq);
+    fold.rendered(s, &c1, &c1_items)
+        .map_err(|e| e.to_string())?;
+
+    let ca = format!("exec_a_{seed}");
+    let cb = format!("exec_b_{seed}");
+    let out = make_out(
+        "t3",
+        serde_json::json!({
+            "id": format!("resp_par_{seed}"),
+            "output": [
+                {"type": "custom_tool_call", "call_id": ca, "name": "exec", "input": "text('a')"},
+                {"type": "custom_tool_call", "call_id": cb, "name": "exec", "input": "notify('nb'); text('b')"}
+            ]
+        }),
+    )?;
+    let s = next(&mut seq);
+    fold.model_out(
+        s,
+        &ModelOut {
+            turn: out.turn,
+            response: out.response.as_ref(),
+            content: None,
+            duration_ns: None,
+            attempt: None,
+            time_to_first_event_ns: None,
+            time_to_first_output_ns: None,
+            replayed: false,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let s = next(&mut seq);
+    intent_for(&mut fold, s, &ca)?;
+    let s = next(&mut seq);
+    intent_for(&mut fold, s, &cb)?;
+    let res_b = make_res(&cb, "b")?;
+    let s = next(&mut seq);
+    fold.effect_result(
+        s,
+        &EffectResult {
+            call_id: res_b.call_id,
+            output: res_b.output.as_ref(),
+            duration_ns: None,
+            status: None,
+            tool: None,
+            structured_result: None,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let cb_items: Vec<ResponseItem> = serde_json::from_value(serde_json::json!([
+        {"type": "custom_tool_call_output", "call_id": cb, "output": "b"},
+        {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "notify-par-b"}]}
+    ]))
+    .map_err(|e| e.to_string())?;
+    let s = next(&mut seq);
+    fold.rendered(s, &cb, &cb_items)
+        .map_err(|e| e.to_string())?;
+    let res_a = make_res(&ca, "a")?;
+    let s = next(&mut seq);
+    fold.effect_result(
+        s,
+        &EffectResult {
+            call_id: res_a.call_id,
+            output: res_a.output.as_ref(),
+            duration_ns: None,
+            status: None,
+            tool: None,
+            structured_result: None,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    if !matches!(fold.phase, Phase::Ready) {
+        return Err("parallel notify calls did not settle to Phase::Ready".to_owned());
+    }
+    let json = serde_json::to_string(&fold.history).map_err(|e| e.to_string())?;
+    for marker in ["notify-single-1", "notify-single-2", "notify-par-b"] {
+        if !json.contains(marker) {
+            return Err(format!("missing notify marker {marker} in folded history"));
+        }
+    }
+    let pos_a = json
+        .find(&format!("\"call_id\":\"{ca}\""))
+        .ok_or("missing ca in history")?;
+    let pos_nb = json
+        .find("notify-par-b")
+        .ok_or("missing notify-par-b in history")?;
+    if pos_nb < pos_a {
+        return Err("parallel notify-par-b reordered before exec_a".to_owned());
+    }
+    let notify_count = fold
+        .history
+        .iter()
+        .filter(|item| matches!(item, ResponseItem::Message { .. }))
+        .count();
+    Ok((ts_count, notify_count))
 }

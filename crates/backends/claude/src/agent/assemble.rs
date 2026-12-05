@@ -1,7 +1,11 @@
 use super::*;
 use serde_json::json;
 
-pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> {
+pub(super) fn build(builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> {
+    build_inner(builder).map(|(_, agent, events)| (agent, events))
+}
+
+pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Agent, AgentEvents)> {
     if let Ok(model) = builder
         .claude
         .model
@@ -571,6 +575,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         effort: Atom::new(builder.effort),
         automatic_cache: builder.automatic_cache,
         cache_one_hour: AtomicBool::new(builder.cache_one_hour),
+        cache_one_hour_explicit: builder.cache_one_hour_explicit,
         requested: Atom::default(),
         requested_at: AtomicU64::new(requested_at),
         parking: parked::Parking::default(),
@@ -790,10 +795,13 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         let client = state.client.clone();
         spawn_task(Box::pin(async move { drop(client.preconnect().await) }));
     }
-    let driver = Driver { state, handle };
+    let driver = Driver {
+        state: Arc::clone(&state),
+        handle,
+    };
     let agent = runtime.bind(driver);
     for bound in &agent_bound {
         bound(&agent, &steer);
     }
-    Ok((agent, events))
+    Ok((state, agent, events))
 }
