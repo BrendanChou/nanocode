@@ -3429,11 +3429,7 @@ impl WireTraits {
             }
             self.len += 1;
         }
-        assert_eq!(
-            self.ids.len(),
-            self.len,
-            "each read message has its traits"
-        );
+        assert_eq!(self.ids.len(), self.len, "each read message has its traits");
         self.len
     }
 
@@ -3442,10 +3438,7 @@ impl WireTraits {
         messages: &[HistoryMessage],
         stamp: Option<crate::WireStamp>,
     ) -> usize {
-        let known = if stamp.is_some()
-            && self.stamp == stamp
-            && self.len <= messages.len()
-        {
+        let known = if stamp.is_some() && self.stamp == stamp && self.len <= messages.len() {
             self.len
         } else if self.ids.is_empty() {
             0
@@ -3517,12 +3510,7 @@ impl WireScratch {
         self.dirty = true;
     }
 
-    fn record_floor_edit(
-        &mut self,
-        control: Option<&crate::CacheControl>,
-        dirty: bool,
-        at: usize,
-    ) {
+    fn record_floor_edit(&mut self, control: Option<&crate::CacheControl>, dirty: bool, at: usize) {
         self.floor_edited = true;
         self.floor_edit_at = Some(self.floor_edit_at.map_or(at, |prev| prev.min(at)));
         self.floor_control = control.cloned();
@@ -4083,6 +4071,7 @@ struct State {
     paging: Slot<durable::Paging>,
     words: Slot<history::Words>,
     facts_held: std::sync::atomic::AtomicUsize,
+    facts_head: Slot<facts::SyncedHead>,
     wire_sent: Slot<Vec<Arc<WireScratch>>>,
     wire_lineage: Atom<WireLineage>,
     wire_traits: Slot<WireTraits>,
@@ -6218,10 +6207,7 @@ impl State {
             let mut traits = self.wire_traits.take().unwrap_or_default();
             let _ = traits.read_stamped(messages, source_stamp);
             let mut changes_any = false;
-            for (offset, message) in messages[prev_source_len..]
-                .iter()
-                .enumerate()
-            {
+            for (offset, message) in messages[prev_source_len..].iter().enumerate() {
                 let kind = traits.at(prev_source_len + offset);
                 if !effort_updates && kind & WireTraits::EFFORT_UPDATE != 0 {
                     continue;
@@ -6317,8 +6303,7 @@ impl State {
         {
             sent_history.set_stamp(clearing_stamp);
         }
-        let (mut sent, floors, settled) =
-            policy.cleared(sent_history, Some(&self.wire_cache), 0);
+        let (mut sent, floors, settled) = policy.cleared(sent_history, Some(&self.wire_cache), 0);
         let mut checks = self.wire_checks.take().unwrap_or_default();
         let known = checks.known_stamped(&sent);
         let uncleared = sent
@@ -7110,16 +7095,17 @@ impl State {
         mentioned
     }
 
-    fn output_config_in_effect(
-        &self,
-        messages: &[HistoryMessage],
-    ) -> Option<crate::OutputConfig> {
+    fn output_config_in_effect(&self, messages: &[HistoryMessage]) -> Option<crate::OutputConfig> {
         let mut seen = self.words.take().unwrap_or_default();
         let configured = seen.configured(messages);
         self.words.put(seen);
         let found = configured.and_then(|at| messages[at].output_config());
         debug_assert!(
-            found == messages.iter().rev().find_map(HistoryMessage::output_config),
+            found
+                == messages
+                    .iter()
+                    .rev()
+                    .find_map(HistoryMessage::output_config),
             "the word summary finds the latest output config"
         );
         found
@@ -7134,7 +7120,11 @@ impl State {
         self.words.put(seen);
         let found = configured.and_then(|at| messages[at].output_config());
         debug_assert!(
-            found == messages.iter().rev().find_map(HistoryMessage::output_config),
+            found
+                == messages
+                    .iter()
+                    .rev()
+                    .find_map(HistoryMessage::output_config),
             "the word summary finds the latest output config"
         );
         found

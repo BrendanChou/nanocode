@@ -39,9 +39,9 @@ mod steers;
 pub(crate) mod v7;
 pub use extract::ClaudeExtract;
 pub use facts::ClaudeFacts;
-pub(crate) use fold::{tool_output, tool_output_raw};
 pub use fold::{ClaudeCourse, ClaudeDecision, ClaudeFold};
 pub(crate) use fold::{ColdBlock, Rendering, Restored, RestoredMessage, Standing};
+pub(crate) use fold::{tool_output, tool_output_raw};
 pub(crate) use format::{Prefix, keep_prefix, prefix};
 #[doc(hidden)]
 pub use prefetch::{Prefetch, Prefetches};
@@ -341,10 +341,14 @@ impl ClaudeBuilder {
             state_id: state_id.clone(),
             opened: nanocode_sync::OnceCell::new(),
         });
-        let facts = ClaudeFacts::opened(log, true)?;
-        let restored = facts.read(ClaudeFold::restored).await?;
-        let standing = facts.read(ClaudeFold::standing).await?;
-        facts.index_live(bounded).await?;
+        let folded = nanocode_durability::facts::fold_facts::<ClaudeFold>(&*log)
+            .await
+            .map_err(nanocode_durability::agent_store_error)?;
+        let restored = folded.state().restored();
+        let standing = folded.state().standing();
+        let empty = folded.seq() == 0;
+        let kept = (!empty).then_some(folded);
+        let facts = ClaudeFacts::opened_folded(log, true, bounded, kept, empty)?;
         let journal = nanocode_agent_core::backend::ChildJournal::new(Arc::new(ScratchJournal(
             Arc::clone(&scratch),
         )));

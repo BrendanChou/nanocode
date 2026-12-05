@@ -108,7 +108,8 @@ enum Desked<S> {
 }
 
 pub(super) struct Desk<S> {
-    messages: mpsc::UnboundedSender<Desked<S>>,
+    initial: nanocode_sync::Slot<Box<S>>,
+    messages: std::sync::OnceLock<mpsc::UnboundedSender<Desked<S>>>,
     idle: Arc<AtomicBool>,
 }
 
@@ -204,15 +205,27 @@ async fn keep<S>(mut kept: Kept<S>, mut messages: mpsc::UnboundedReceiver<Desked
 
 impl<S: MaybeSend + 'static> Desk<S> {
     pub(super) fn spawn(state: S) -> Result<Self> {
+        #[cfg(not(target_family = "wasm"))]
+        nanocode_platform::Handle::try_current().map_err(super::provider_error)?;
+        Ok(Self {
+            initial: nanocode_sync::Slot::new(Some(Box::new(state))),
+            messages: std::sync::OnceLock::new(),
+            idle: Arc::new(AtomicBool::new(true)),
+        })
+    }
+
+    fn channel(&self) -> Result<&mpsc::UnboundedSender<Desked<S>>> {
+        if let Some(messages) = self.messages.get() {
+            return Ok(messages);
+        }
         let (messages, received) = mpsc::unbounded_channel();
-        let idle = Arc::new(AtomicBool::new(true));
         let kept = Kept {
-            here: Some(Box::new(state)),
+            here: self.initial.take(),
             waiting: VecDeque::new(),
-            idle: Arc::clone(&idle),
+            idle: Arc::clone(&self.idle),
         };
         start(keep(kept, received))?;
-        Ok(Self { messages, idle })
+        Ok(self.messages.get_or_init(|| messages))
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -220,32 +233,34 @@ impl<S: MaybeSend + 'static> Desk<S> {
     }
 
     pub(super) async fn lend(&self) -> Result<Lent<S>> {
+        let messages = self.channel()?;
         let (sender, receiver) = oneshot::channel();
-        self.messages
+        messages
             .send(Desked::Lend(sender))
             .map_err(|_| NanocodeError::AgentStopped)?;
         let mut lending = Lending {
             receiver,
-            back: self.messages.clone(),
+            back: messages.clone(),
         };
         let value = (&mut lending.receiver)
             .await
             .map_err(|_| NanocodeError::AgentStopped)?;
         Ok(Lent {
             value: Some(value),
-            back: self.messages.clone(),
+            back: messages.clone(),
         })
     }
 
     pub(super) async fn try_lend(&self) -> Result<Option<Lent<S>>> {
+        let messages = self.channel()?;
         let (sender, receiver) = oneshot::channel();
-        self.messages
+        messages
             .send(Desked::TryLend(sender))
             .map_err(|_| NanocodeError::AgentStopped)?;
         let value = receiver.await.map_err(|_| NanocodeError::AgentStopped)?;
         Ok(value.map(|value| Lent {
             value: Some(value),
-            back: self.messages.clone(),
+            back: messages.clone(),
         }))
     }
 }

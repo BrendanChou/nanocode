@@ -3452,6 +3452,13 @@ impl ClaudeClient {
                 .is_ok_and(|endpoint| endpoint.host_str() == Some(FIRST_PARTY_HOST))
     }
 
+    pub fn can_preconnect(&self) -> bool {
+        matches!(
+            (&self.http, &self.http_layer),
+            (HttpConnection::Client(_), None)
+        )
+    }
+
     pub async fn preconnect(&self) -> Result<(), ClaudeError> {
         match (&self.http, &self.http_layer) {
             (HttpConnection::Client(client), None) => transport::preconnect(client, &self.endpoint)
@@ -4012,9 +4019,9 @@ impl transport::layer::BodySource for JoinedSource {
                     ext.read().expect("an external wire chunk is readable")
                 }
             };
-            parts.push(Ok(nanocode_bytes::Bytes::from_owner(
-                JoinedChunk::Sealed(text),
-            )));
+            parts.push(Ok(nanocode_bytes::Bytes::from_owner(JoinedChunk::Sealed(
+                text,
+            ))));
         }
         if !self.0.messages_tail.is_empty() {
             if !self.0.sealed.is_empty() {

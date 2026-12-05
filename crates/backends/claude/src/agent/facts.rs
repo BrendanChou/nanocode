@@ -14,6 +14,13 @@ fn tool_results(message: &Message) -> impl Iterator<Item = (&str, &ContentBlock)
     })
 }
 
+pub(super) struct SyncedHead {
+    generation: u64,
+    template: MessagesRequest,
+    tokens: u64,
+    rendering: Option<crate::durability::Rendering>,
+}
+
 fn folded_template(template: &MessagesRequest) -> MessagesRequest {
     let mut template = template.clone();
     template.messages.clear();
@@ -119,20 +126,57 @@ impl State {
         (template, wire_profile): (&MessagesRequest, Option<&crate::FrozenWireProfile>),
         carried: (Option<&str>, Option<&str>),
         messages: &history::History,
+        conversation: &Conversation,
     ) -> Result<()> {
         let Some(facts) = self.facts() else {
             return Ok(());
         };
+        let standing_input = if facts.facts_only() {
+            if conversation.code_call_pages.is_some() {
+                return Err(provider_error(
+                    "a facts-only Claude session keeps every code round in memory",
+                ));
+            }
+            Some((self.course(conversation), self.standing_tasks()?))
+        } else {
+            None
+        };
         let tokens = self.tool_result_tokens_bound();
-        let template = folded_template(template);
-        let rendering = match facts.facts_only() {
-            true => Some(crate::durability::Rendering {
-                policy: self.render_policy(),
-                wire_profile: wire_profile.cloned().ok_or_else(|| {
-                    provider_error("a facts-only Claude session renders from a frozen wire profile")
-                })?,
-            }),
-            false => None,
+        let policy = self.render_policy();
+        let generation = facts.generation();
+        let cached = self.facts_head.take();
+        let head_matches = cached.as_ref().is_some_and(|head| {
+            head.generation == generation
+                && head.tokens == tokens
+                && template.messages.is_empty()
+                && template.container.is_none()
+                && template.tool_choice.is_none()
+                && template.diagnostics.is_none()
+                && head.template == *template
+                && match (&head.rendering, facts.facts_only()) {
+                    (Some(kept), true) => {
+                        kept.policy == policy && wire_profile == Some(&kept.wire_profile)
+                    }
+                    (None, false) => true,
+                    _ => false,
+                }
+        });
+        let (check_head, cached_keep) = if head_matches {
+            (None, cached)
+        } else {
+            let folded = folded_template(template);
+            let rendering = match facts.facts_only() {
+                true => Some(crate::durability::Rendering {
+                    policy,
+                    wire_profile: wire_profile.cloned().ok_or_else(|| {
+                        provider_error(
+                            "a facts-only Claude session renders from a frozen wire profile",
+                        )
+                    })?,
+                }),
+                false => None,
+            };
+            (Some((folded, rendering)), None)
         };
         let (container, previous_message_id) = carried;
         let diagnosed = template.diagnostics.is_some();
@@ -140,41 +184,79 @@ impl State {
             container.map(str::to_owned),
             previous_message_id.map(str::to_owned),
         );
-        let (stale, uncarried, template, indexed, rendering) = facts
-            .read(move |fold| {
-                let (container, previous_message_id) = carried;
-                (
-                    fold.template() != Some((&template, tokens))
-                        || fold.rendering() != rendering.as_ref(),
-                    fold.container() != container.as_deref()
-                        || (diagnosed
-                            && fold.previous_message_id() != previous_message_id.as_deref()),
-                    template,
-                    fold.indexed(),
-                    rendering,
-                )
-            })
-            .await?;
+        let stamp = messages.wire_stamp();
+        let ((stale, uncarried, checked_head, indexed, unrendered, at, standing_out), stamped) =
+            facts
+                .sync_probe(stamp, messages.len(), move |fold| {
+                    let (container, previous_message_id) = carried;
+                    let stale = match &check_head {
+                        Some((template, rendering)) => {
+                            fold.template() != Some((template, tokens))
+                                || fold.rendering() != rendering.as_ref()
+                        }
+                        None => false,
+                    };
+                    let standing_out = standing_input.map(|(course, tasks)| {
+                        let tasks = tasks.and_then(|(fresh, tasks)| {
+                            let changed = fold.tasks().map_or(!fresh, |kept| *kept != tasks);
+                            changed.then_some(tasks)
+                        });
+                        (
+                            (*fold.course() != course).then_some(course),
+                            tasks,
+                            fold.code_rounds_total(),
+                        )
+                    });
+                    (
+                        stale,
+                        fold.container() != container.as_deref()
+                            || (diagnosed
+                                && fold.previous_message_id() != previous_message_id.as_deref()),
+                        check_head,
+                        fold.indexed(),
+                        fold.unrendered(),
+                        fold.messages_len(),
+                        standing_out,
+                    )
+                })
+                .await?;
         let indexes = !facts.facts_only()
             && self.memory_budget.is_some()
             && crate::formats::writes(crate::formats::INDEXED_FOLD);
+        let mut mutated = false;
         if indexes && !indexed {
             facts.decide(turn, ClaudeDecision::Indexed).await?;
+            mutated = true;
         }
-        if stale {
-            let decision = match rendering {
-                Some(rendering) => ClaudeDecision::Rendering {
-                    request: template,
-                    tool_result_tokens: tokens,
-                    policy: rendering.policy,
-                    wire_profile: rendering.wire_profile,
-                },
-                None => ClaudeDecision::Template {
-                    request: template,
-                    tool_result_tokens: tokens,
-                },
-            };
-            facts.decide(turn, decision).await?;
+        if let Some((template, rendering)) = checked_head {
+            let mut synced_head = Some(SyncedHead {
+                generation: facts.generation(),
+                template: template.clone(),
+                tokens,
+                rendering: rendering.clone(),
+            });
+            if stale {
+                let decision = match rendering {
+                    Some(rendering) => ClaudeDecision::Rendering {
+                        request: template,
+                        tool_result_tokens: tokens,
+                        policy: rendering.policy,
+                        wire_profile: rendering.wire_profile,
+                    },
+                    None => ClaudeDecision::Template {
+                        request: template,
+                        tool_result_tokens: tokens,
+                    },
+                };
+                facts.decide(turn, decision).await?;
+                if let Some(head) = synced_head.as_mut() {
+                    head.generation = facts.generation();
+                }
+                mutated = true;
+            }
+            self.facts_head.put(synced_head.expect("present"));
+        } else if let Some(head) = cached_keep {
+            self.facts_head.put(head);
         }
         if uncarried {
             let decision = ClaudeDecision::Carried {
@@ -182,10 +264,67 @@ impl State {
                 previous_message_id: previous_message_id.map(str::to_owned),
             };
             facts.decide(turn, decision).await?;
+            mutated = true;
         }
-        self.render_facts(turn, facts, messages).await?;
-        let stamp = messages.wire_stamp();
-        let stamped = facts.synced_known(stamp, messages.len()).await?;
+        if let Some((course, tasks, written)) = standing_out {
+            if let Some(course) = course {
+                facts.decide(turn, ClaudeDecision::Course(course)).await?;
+                mutated = true;
+            }
+            if let Some(tasks) = tasks {
+                facts.decide(turn, ClaudeDecision::Tasks(tasks)).await?;
+                mutated = true;
+            }
+            let held = conversation.code_calls.len();
+            let omitted = conversation.code_calls_omitted_rounds;
+            let total = omitted + held as u64;
+            if total != written {
+                let added = total
+                    .checked_sub(written)
+                    .ok_or_else(|| provider_error("Claude code rounds count backwards"))?;
+                let carried = usize::try_from(added).map_or(held, |added| added.min(held));
+                let rounds = conversation.code_calls[held - carried..]
+                    .iter()
+                    .map(serde_json::to_value)
+                    .collect::<serde_json::Result<Vec<_>>>()
+                    .map_err(provider_error)?;
+                facts
+                    .decide(
+                        turn,
+                        ClaudeDecision::CodeCalls {
+                            total,
+                            omitted,
+                            rounds,
+                        },
+                    )
+                    .await?;
+                mutated = true;
+            }
+        }
+        if mutated {
+            self.render_facts(turn, facts, messages).await?;
+        } else if !unrendered.is_empty()
+            && let Some(message) = messages.get(at)
+        {
+            let loaded = match message.is_unloaded() {
+                true => self.load_stored(std::slice::from_ref(message)).await?,
+                false => Vec::new(),
+            };
+            let results = message.view();
+            Self::unload_stored(loaded);
+            for id in unrendered {
+                if let Some((_, block)) = tool_results(&results).find(|(result, _)| *result == id) {
+                    facts
+                        .decide(turn, ClaudeDecision::Rendered(block.clone()))
+                        .await?;
+                }
+            }
+        }
+        let stamped = if mutated {
+            facts.synced_known(stamp, messages.len()).await?
+        } else {
+            stamped
+        };
         let (known, wires) = match stamped {
             Some(known) => (known, None),
             None => {
@@ -747,9 +886,7 @@ impl State {
         let output = crate::durability::tool_output_raw(content, is_error, metadata)
             .map_err(provider_error)?;
         let status_str = if is_error { "failed" } else { "completed" };
-        let structured_raw = tool_structured_result
-            .map(|v| raw(v))
-            .transpose()?;
+        let structured_raw = tool_structured_result.map(|v| raw(v)).transpose()?;
         let fact = Fact::EffectResult(EffectResult {
             call_id: id.to_owned(),
             output,

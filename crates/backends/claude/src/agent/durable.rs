@@ -1668,9 +1668,7 @@ impl State {
             } else {
                 serde_json::value::to_raw_value(&Value::Null).map_err(provider_error)?
             };
-            effect
-                .begin_tool(payload, writes)
-                .await?
+            effect.begin_tool(payload, writes).await?
         } else {
             Step::Execute
         };
@@ -1781,7 +1779,8 @@ impl State {
         } else if interrupted {
             let content = ToolResultContent::Text(HOST_CRASHED.into());
             if self.facts().is_some_and(|facts| facts.facts_only()) {
-                self.fact_result(id, &content, true, None, None, None, None).await?;
+                self.fact_result(id, &content, true, None, None, None, None)
+                    .await?;
             }
             ContentBlock::tool_result_content(id, content, true)
         } else if cancel.is_cancelled() {
@@ -3810,72 +3809,6 @@ impl State {
         Ok(self
             .task_snapshot()?
             .map(|tasks| (fresh_tasks(&tasks), tasks)))
-    }
-
-    pub(super) async fn sync_standing(
-        &self,
-        turn: &str,
-        conversation: &Conversation,
-    ) -> Result<()> {
-        let Some(facts) = self.facts().filter(|facts| facts.facts_only()) else {
-            return Ok(());
-        };
-        if conversation.code_call_pages.is_some() {
-            return Err(provider_error(
-                "a facts-only Claude session keeps every code round in memory",
-            ));
-        }
-        let course = self.course(conversation);
-        let tasks = self.standing_tasks()?;
-        let (course, tasks, written) = facts
-            .read(move |fold| {
-                let tasks = tasks.and_then(|(fresh, tasks)| {
-                    let changed = fold.tasks().map_or(!fresh, |kept| *kept != tasks);
-                    changed.then_some(tasks)
-                });
-                (
-                    (*fold.course() != course).then_some(course),
-                    tasks,
-                    fold.code_rounds_total(),
-                )
-            })
-            .await?;
-        if let Some(course) = course {
-            facts
-                .decide(turn, crate::durability::ClaudeDecision::Course(course))
-                .await?;
-        }
-        if let Some(tasks) = tasks {
-            facts
-                .decide(turn, crate::durability::ClaudeDecision::Tasks(tasks))
-                .await?;
-        }
-        let held = conversation.code_calls.len();
-        let omitted = conversation.code_calls_omitted_rounds;
-        let total = omitted + held as u64;
-        if total == written {
-            return Ok(());
-        }
-        let added = total
-            .checked_sub(written)
-            .ok_or_else(|| provider_error("Claude code rounds count backwards"))?;
-        let carried = usize::try_from(added).map_or(held, |added| added.min(held));
-        let rounds = conversation.code_calls[held - carried..]
-            .iter()
-            .map(serde_json::to_value)
-            .collect::<serde_json::Result<Vec<_>>>()
-            .map_err(provider_error)?;
-        facts
-            .decide(
-                turn,
-                crate::durability::ClaudeDecision::CodeCalls {
-                    total,
-                    omitted,
-                    rounds,
-                },
-            )
-            .await
-            .map(drop)
     }
 }
 

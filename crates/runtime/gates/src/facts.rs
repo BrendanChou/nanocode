@@ -108,7 +108,9 @@ impl DigestLog {
             return false;
         }
         for (page, blob) in self.pages.iter().enumerate() {
-            let Some(bytes) = blob.read() else { return false; };
+            let Some(bytes) = blob.read() else {
+                return false;
+            };
             let base = page * DIGEST_PAGE;
             for (slot, digest) in other[base..base + DIGEST_PAGE].iter().enumerate() {
                 if bytes.get(slot * 32..slot * 32 + 32) != Some(digest.as_bytes().as_slice()) {
@@ -686,8 +688,9 @@ impl GateSession {
                 match self.view(call, block, &result.output, extract, tools) {
                     Some((status, view)) => self.reproduced(call, block, status, view)?,
                     None => {
-                        let (status, bytes) =
-                            extract.result_bytes(&result.output).map_err(GatesError::Facts)?;
+                        let (status, bytes) = extract
+                            .result_bytes(&result.output)
+                            .map_err(GatesError::Facts)?;
                         self.result(call, block, status, &bytes)?;
                     }
                 }
@@ -1847,6 +1850,21 @@ impl GateFactLog {
         reader: &Frontier,
         wanted: Option<(&str, u32)>,
     ) -> Result<(Replay, u64), StoreError> {
+        if self.task.get().is_none()
+            && self.config.store.tip(&self.session).await?.is_none()
+            && self.task.get().is_none()
+        {
+            reader.store(0, Ordering::Release);
+            self.last.store(0, Ordering::Release);
+            return Ok((
+                Replay {
+                    snapshot: None,
+                    facts: Vec::new(),
+                    blobs: BTreeMap::new(),
+                },
+                0,
+            ));
+        }
         let task = self.task().await.map_err(stored)?;
         let (replay, last) = task
             .replay(

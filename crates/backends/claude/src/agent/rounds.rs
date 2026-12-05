@@ -431,11 +431,6 @@ pub(super) fn run_rounds<'a>(
                             previous_message_id.as_deref(),
                         ),
                         &pending,
-                    )
-                    .await?;
-                state
-                    .sync_standing(
-                        cursor.operation.as_deref().unwrap_or_default(),
                         conversation,
                     )
                     .await?;
