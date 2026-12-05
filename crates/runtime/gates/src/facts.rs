@@ -2238,6 +2238,16 @@ impl GateFacts {
         Arc::clone(&self.config.extract)
     }
 
+    pub async fn ack(&self) -> Result<(), GatesError> {
+        let logs: Vec<Arc<GateFactLog>> = self.logs.update(|logs| logs.values().cloned().collect());
+        for log in logs {
+            if log.task.get().is_some() {
+                log.ack().await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn holds(&self, state: &str) -> Result<bool, StoreError> {
         Ok(self.config.store.tip(&Session::new(state)).await?.is_some())
     }
