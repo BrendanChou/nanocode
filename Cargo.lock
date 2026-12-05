@@ -192,7 +192,10 @@ dependencies = [
  "nanocode-mcp-events",
  "nanocode-platform",
  "nanocode-process-contracts",
+ "nanocode-psh",
+ "nanocode-psh-embedded",
  "nanocode-scope",
+ "nanocode-store-sql",
  "nanocode-subagents",
  "nanocode-sync",
  "nanocode-sys",
@@ -200,6 +203,7 @@ dependencies = [
  "nanocode-tool-runtime",
  "nanocode-tools",
  "nanocode-turnlog",
+ "psh",
  "serde_json",
 ]
 

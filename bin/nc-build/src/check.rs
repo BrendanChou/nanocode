@@ -236,6 +236,28 @@ impl Ui {
         }
     }
 
+    /// Never fails the check: says when crates/core/sys/text.order, the hot-function layout of dist builds, may no
+    /// longer match the code (scripts/text-order --check measures it, scripts/text-order regenerates it).
+    fn text_order(&self, root: &Path) {
+        let started = Instant::now();
+        let detail = Command::new("python3")
+            .arg("-I")
+            .arg(root.join("scripts/text-order"))
+            .arg("--stale")
+            .current_dir(root)
+            .output()
+            .map_or_else(
+                |error| format!("scripts/text-order: {error}"),
+                |out| String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            );
+        self.line(
+            Status::Info,
+            "text-order",
+            started.elapsed().as_secs_f64(),
+            &detail,
+        );
+    }
+
     fn downstreams(&mut self, root: &Path, target: &Path, jobs: usize) {
         let Some(list) = std::env::var_os(downstream::LIST) else {
             let why = format!("{} names no consumer list", downstream::LIST);
@@ -1030,6 +1052,7 @@ pub fn main(args: &[String]) -> u8 {
                 Ui::print(&["     this clang can't build python-capi's wasm32 libc++: set NANOCODE_CC to the clang docs/RELEASE-CHAIN.md uses".to_owned()]);
             }
         }
+        ui.text_order(&root);
         if options.full {
             let mut test = cargo(options.jobs);
             test.env("CARGO_TARGET_DIR", target)

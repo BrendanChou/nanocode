@@ -44,6 +44,12 @@ serde_json.workspace = true
 nanocode-home.workspace = true
 nanocode-sync.workspace = true
 nanocode-executor.workspace = true
+nanocode-store-sql = { path = "../integrations/store-sql" }
+
+[target.'cfg(all(unix, not(target_family = "wasm")))'.dev-dependencies]
+nanocode-psh.workspace = true
+nanocode-psh-embedded.workspace = true
+psh.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 nanocode-sys.workspace = true
