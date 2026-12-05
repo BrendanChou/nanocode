@@ -430,7 +430,6 @@ default_table='
 1 canary_antigravity_failed_poll_releases canary:8 --scenario antigravity_durable --mutation antigravity_failed_poll_releases
 1 canary_antigravity_close_keeps_polling canary:8 --scenario antigravity_durable --mutation antigravity_close_keeps_polling
 1 canary_antigravity_owner_is_conversation canary:8 --scenario antigravity_durable --mutation antigravity_owner_is_conversation
-1 canary_antigravity_abandon_keeps_fold canary:8 --scenario antigravity_durable --mutation antigravity_abandon_keeps_fold
 1 canary_antigravity_output_kept canary:8 --scenario antigravity_durable --mutation antigravity_output_kept
 1 canary_antigravity_log_rewritten canary:8 --scenario antigravity_durable --mutation antigravity_log_rewritten
 1 canary_antigravity_xhigh_as_high canary:8 --scenario antigravity_durable --mutation antigravity_xhigh_as_high

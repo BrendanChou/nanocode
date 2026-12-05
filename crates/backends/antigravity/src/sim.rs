@@ -17,7 +17,6 @@ pub enum Mutation {
     XhighAsHigh,
     HarnessDefaultsHigh,
     SteerJoinsResponses,
-    AbandonKeepsFold,
     IgnoreWorkspaceOverride,
     DirectToolsIgnored,
     NestedResultUnparented,

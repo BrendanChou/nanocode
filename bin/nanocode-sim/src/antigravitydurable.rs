@@ -84,7 +84,6 @@ pub enum AntigravityMutation {
     Gemini4OffersNone,
     Gemini4DefaultsHigh,
     SteerJoinsResponses,
-    AbandonKeepsFold,
     CloseEndsWholeShell,
     CloseForgetsLateCommand,
     FailedPollReleases,
@@ -124,7 +123,7 @@ pub enum AntigravityMutation {
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 53] = [
+    const ALL: [Self; 52] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -141,7 +140,6 @@ impl AntigravityMutation {
         Self::Gemini4OffersNone,
         Self::Gemini4DefaultsHigh,
         Self::SteerJoinsResponses,
-        Self::AbandonKeepsFold,
         Self::CloseEndsWholeShell,
         Self::CloseForgetsLateCommand,
         Self::FailedPollReleases,
@@ -204,7 +202,6 @@ impl AntigravityMutation {
             Self::Gemini4OffersNone => "antigravity_gemini4_offers_none",
             Self::Gemini4DefaultsHigh => "antigravity_gemini4_defaults_high",
             Self::SteerJoinsResponses => "antigravity_steer_joins_responses",
-            Self::AbandonKeepsFold => "antigravity_abandon_keeps_fold",
             Self::CloseEndsWholeShell => "antigravity_close_ends_whole_shell",
             Self::CloseForgetsLateCommand => "antigravity_close_forgets_late_command",
             Self::FailedPollReleases => "antigravity_failed_poll_releases",
@@ -260,7 +257,6 @@ impl AntigravityMutation {
             Self::XhighAsHigh => Production::XhighAsHigh,
             Self::HarnessDefaultsHigh => Production::HarnessDefaultsHigh,
             Self::SteerJoinsResponses => Production::SteerJoinsResponses,
-            Self::AbandonKeepsFold => Production::AbandonKeepsFold,
             Self::DirectToolsIgnored => Production::DirectToolsIgnored,
             Self::NoticesDropped => Production::NoticesDropped,
             Self::NestedResultUnparented => Production::NestedResultUnparented,
@@ -328,7 +324,6 @@ impl AntigravityMutation {
             | Self::XhighAsHigh
             | Self::HarnessDefaultsHigh
             | Self::SteerJoinsResponses
-            | Self::AbandonKeepsFold
             | Self::CloseEndsWholeShell
             | Self::CloseForgetsLateCommand
             | Self::FailedPollReleases

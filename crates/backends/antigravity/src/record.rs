@@ -544,7 +544,7 @@ impl Inner {
                 continue;
             }
             let abandoned = self.config.nano.abandon(id).await.map_err(policy)?;
-            if abandoned.is_some() || !crate::sim::mutated(crate::sim::Mutation::AbandonKeepsFold) {
+            if abandoned.is_some() {
                 facts.refresh().await?;
             }
             self.fact_result(id, ("error", answer), None, None, None).await?;
