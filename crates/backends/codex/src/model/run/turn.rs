@@ -1015,6 +1015,25 @@ impl ModelRun {
                 usage,
                 ..
             } = response;
+            let has_commentary = output_items.iter().any(|item| {
+                matches!(
+                    item,
+                    ResponseItem::Message {
+                        role: MessageRole::Assistant,
+                        phase: Some(crate::client::MessagePhase::Commentary),
+                        ..
+                    }
+                )
+            });
+            let end_turn = if code_calls.is_empty()
+                && end_turn.is_none()
+                && final_message.is_none()
+                && has_commentary
+            {
+                Some(false)
+            } else {
+                end_turn
+            };
             let previous_history = session.conversation.shared_history();
             session
                 .conversation

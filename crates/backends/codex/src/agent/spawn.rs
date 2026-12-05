@@ -29,7 +29,7 @@ pub(super) fn build_agent(
         let model = resume.model;
         let lineage_id = Arc::clone(&resume.lineage_id);
         let restored_cache_key = Arc::clone(&resume.prompt_cache_key);
-        Arc::make_mut(&mut config).model = model;
+        Arc::make_mut(&mut config).retarget(model);
         validate_model_thinking(config.model, config.thinking)?;
         validate_model_reasoning_mode(config.model, config.reasoning_mode)?;
         if let Some(maximum) = model.context_window_limit()

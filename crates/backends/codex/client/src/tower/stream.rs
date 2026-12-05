@@ -422,10 +422,18 @@ struct CompletedResponse<'a> {
     status: String,
     #[serde(default)]
     end_turn: Option<bool>,
+    #[serde(default)]
+    incomplete_details: Option<IncompleteDetails>,
     #[serde(default, borrow)]
     output: Option<&'a RawValue>,
     #[serde(default)]
     usage: Option<Usage>,
+}
+
+#[derive(Deserialize)]
+struct IncompleteDetails {
+    #[serde(default)]
+    reason: Option<Box<str>>,
 }
 
 #[derive(Deserialize)]
@@ -670,7 +678,29 @@ fn decode_wire_event(raw: &str, responses: bool) -> Result<DecodedEvent<'_>, ser
             StreamEvent::Other,
             responses.then_some(ResponseEvent::Created),
         ),
-        "response.failed" | "response.incomplete" | "error" => (StreamEvent::Failure, None),
+        "response.incomplete" => {
+            let interrupted = event
+                .response
+                .and_then(|raw| serde_json::from_str::<CompletedResponse<'_>>(raw.get()).ok())
+                .filter(|completed| {
+                    completed
+                        .incomplete_details
+                        .as_ref()
+                        .and_then(|details| details.reason.as_deref())
+                        == Some("interrupted")
+                });
+            if let Some(mut completed) = interrupted {
+                completed.end_turn = Some(false);
+                let response = responses.then(|| ResponseEvent::Completed {
+                    usage: completed.usage.clone(),
+                    end_turn: completed.end_turn,
+                });
+                (StreamEvent::Completed(completed), response)
+            } else {
+                (StreamEvent::Failure, None)
+            }
+        }
+        "response.failed" | "error" => (StreamEvent::Failure, None),
         _ => (StreamEvent::Other, None),
     })
 }
@@ -1382,6 +1412,7 @@ where
         {
             StreamEvent::ItemDone { item, .. } => done_items.push(item),
             StreamEvent::Completed(response) => {
+                let done_items = completed_output(response.output, done_items)?;
                 let item = if local {
                     crate::client::session::compaction::summary_message(last_output_text(
                         &done_items,
@@ -1498,13 +1529,31 @@ fn final_message(items: &[ResponseItem]) -> Option<String> {
         let ResponseItem::Message {
             role: MessageRole::Assistant,
             content,
+            phase,
             ..
         } = item
         else {
             return None;
         };
+        if *phase == Some(crate::client::MessagePhase::Commentary) {
+            return None;
+        }
         Some(output_text(content).into_owned())
     })
+}
+
+#[doc(hidden)]
+pub fn final_message_for_sim(items: &[ResponseItem]) -> Option<String> {
+    final_message(items)
+}
+
+#[doc(hidden)]
+pub fn decode_incomplete_end_turn_for_sim(raw: &str) -> Result<Option<bool>, String> {
+    let (event, _) = decode_wire_event(raw, false).map_err(|error| error.to_string())?;
+    match event {
+        StreamEvent::Completed(completed) => Ok(completed.end_turn),
+        _ => Ok(None),
+    }
 }
 
 fn output_text(content: &[ContentItem]) -> Cow<'_, str> {

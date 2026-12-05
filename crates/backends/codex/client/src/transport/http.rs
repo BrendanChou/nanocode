@@ -183,6 +183,10 @@ impl ResponsesHttp {
             );
         if request.responses_lite() {
             builder = builder.header(RESPONSES_LITE_HEADER, "true");
+            builder = builder.header(
+                super::BETA_FEATURES_HEADER,
+                super::REMOTE_COMPACTION_V2_FEATURE,
+            );
         }
         if let Some(session) = self
             .gateway

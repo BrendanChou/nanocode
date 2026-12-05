@@ -1024,6 +1024,12 @@ default_table='
 1 canary_wire_parity_drop_encrypted_reasoning canary:8 --scenario wire_parity --mutation drop_encrypted_reasoning
 1 canary_wire_parity_collide_prefix_key canary:8 --scenario wire_parity --mutation collide_prefix_key
 1 canary_wire_parity_compaction_forgets_state canary:8 --scenario wire_parity --mutation compaction_forgets_state
+1 canary_wire_parity_sol_default_window_272k canary:8 --scenario wire_parity --mutation sol_default_window_272k
+1 canary_wire_parity_drop_transient_transport_retry canary:8 --scenario wire_parity --mutation drop_transient_transport_retry
+1 canary_wire_parity_drop_ws_error_status_retry canary:8 --scenario wire_parity --mutation drop_ws_error_status_retry
+1 canary_wire_parity_commentary_ends_turn canary:8 --scenario wire_parity --mutation commentary_ends_turn
+1 canary_wire_parity_drop_remote_compaction_header canary:8 --scenario wire_parity --mutation drop_remote_compaction_header
+1 canary_wire_parity_drop_crlf_and_shell_parity canary:8 --scenario wire_parity --mutation drop_crlf_and_shell_parity
 4 admission pass --scenario admission
 1 admission_twice pass --scenario admission --twice
 1 canary_admission_admission_unbounded canary:8 --scenario admission --mutation admission_unbounded

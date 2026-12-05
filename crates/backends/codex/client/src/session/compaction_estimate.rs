@@ -8,7 +8,7 @@ pub(super) fn model_visible_len(item: &ResponseItem) -> usize {
                     text.len()
                 }
                 ContentItem::InputImage { image_url, detail } => image_bytes(image_url, *detail),
-                ContentItem::InputImageFile { .. } => RESIZED_IMAGE_BYTES_ESTIMATE,
+                ContentItem::InputImageFile { detail, .. } => image_file_bytes(*detail),
                 ContentItem::InputAudio { audio_url } => audio_bytes(audio_url),
             })
             .fold(0, usize::saturating_add),
@@ -123,13 +123,21 @@ fn output_bytes(output: &FunctionOutputBody) -> usize {
                 FunctionOutputContent::InputImage { image_url, detail } => {
                     image_bytes(image_url, *detail)
                 }
-                FunctionOutputContent::InputImageFile { .. } => RESIZED_IMAGE_BYTES_ESTIMATE,
+                FunctionOutputContent::InputImageFile { detail, .. } => image_file_bytes(*detail),
                 FunctionOutputContent::InputAudio { audio_url } => audio_bytes(audio_url),
                 FunctionOutputContent::EncryptedContent { encrypted_content } => {
                     encrypted_content.len().saturating_mul(9).div_ceil(16)
                 }
             })
             .fold(0, usize::saturating_add),
+    }
+}
+
+fn image_file_bytes(detail: Option<ImageDetail>) -> usize {
+    if detail == Some(ImageDetail::Original) {
+        ORIGINAL_IMAGE_MAX_PATCHES.saturating_mul(APPROX_BYTES_PER_TOKEN)
+    } else {
+        RESIZED_IMAGE_BYTES_ESTIMATE
     }
 }
 

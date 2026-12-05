@@ -291,11 +291,17 @@ impl ResponsesError {
                 reconnectable: true,
                 ..
             } => ("send_transport", None),
+            Self::Send { detail, .. } if is_transient_transport_detail(detail) => {
+                ("send_transport", None)
+            }
             Self::UnexpectedEnd | Self::Closed { .. } => ("premature_close", None),
             Self::Receive {
                 reconnectable: true,
                 ..
             } => ("receive_transport", None),
+            Self::Receive { detail, .. } if is_transient_transport_detail(detail) => {
+                ("receive_transport", None)
+            }
             Self::ReceiveTimeout { .. } => ("receive_timeout", None),
             Self::Api { event, retry_after } => (retryable_api_error(event)?.0, *retry_after),
 
@@ -304,6 +310,9 @@ impl ResponsesError {
             Self::HttpRequest {
                 retryable: true, ..
             } => ("https_transport", None),
+            Self::HttpRequest { detail, .. } if is_transient_transport_detail(detail) => {
+                ("https_transport", None)
+            }
             Self::HttpRejected {
                 status,
                 body,
@@ -762,6 +771,16 @@ fn invalid_provider_stream(detail: &str) -> bool {
             "Responses: invalid provider stream" | "Error: Responses: invalid provider stream"
         )
     })
+}
+
+fn is_transient_transport_detail(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("network connection lost")
+        || lower.contains("connection closed: this durable object instance is no longer active")
+        || lower.contains("container port connection closed unexpectedly")
+        || lower.contains("connection reset by peer")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
 }
 
 #[derive(Clone, Copy, Debug)]

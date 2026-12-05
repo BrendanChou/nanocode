@@ -293,6 +293,14 @@ impl Model {
     }
 
     #[must_use]
+    pub const fn default_context_window_tokens(self) -> u64 {
+        match self {
+            Self::Sol62 | Self::Sol | Self::Terra => SOL_CONTEXT_WINDOW_TOKENS,
+            _ => CONTEXT_WINDOW_TOKENS,
+        }
+    }
+
+    #[must_use]
     pub const fn context_window_limit(self) -> Option<u64> {
         match self {
             Self::Custom(_) => None,
@@ -338,6 +346,8 @@ impl FromStr for Model {
 }
 
 pub const CONTEXT_WINDOW_TOKENS: u64 = 272_000;
+
+pub const SOL_CONTEXT_WINDOW_TOKENS: u64 = 500_000;
 
 pub const MAX_CONTEXT_WINDOW_TOKENS: u64 = 872_000;
 

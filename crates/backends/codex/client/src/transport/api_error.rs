@@ -20,9 +20,14 @@ pub(super) fn retryable_api_error_received(
     if event.is_terminal() {
         return None;
     }
+    if event.event_type.as_deref() == Some("response.incomplete") && event.has_resumable_max_output() {
+        return None;
+    }
     let class = match (event.event_type.as_deref(), discriminator) {
         (Some("response.incomplete"), _) => "api_incomplete",
-        (_, Some("server_is_overloaded" | "slow_down")) => "api_overload",
+        (_, Some("server_is_overloaded" | "slow_down" | "policy_capacity_unavailable")) => {
+            "api_overload"
+        }
         (_, Some("rate_limit_exceeded")) => "api_rate_limit",
         (_, Some("turn_rate_limit_exceeded"))
             if !crate::sim::mutated(crate::sim::Mutation::TurnRateLimitUnclassified) =>
@@ -30,6 +35,13 @@ pub(super) fn retryable_api_error_received(
             "api_rate_limit"
         }
         (_, Some("server_error" | "websocket_connection_limit_reached")) => "api_server",
+        (Some("error"), _) if event.status.is_some_and(retry::retryable_status) => {
+            match event.status {
+                Some(429) => "api_rate_limit",
+                Some(500..=599) => "api_server",
+                _ => "api_error",
+            }
+        }
         (Some("response.failed"), _) => "api_failed",
         _ => return None,
     };
@@ -38,7 +50,13 @@ pub(super) fn retryable_api_error_received(
         .and_then(|error| error.retry_after)
         .and_then(|seconds| std::time::Duration::try_from_secs_f64(seconds).ok())
         .and_then(|delay| RetryAfter::from_delay_received(delay, received))
-        .or_else(|| retry_after_header(&event.headers, received));
+        .or_else(|| retry_after_header(&event.headers, received))
+        .or_else(|| {
+            error
+                .and_then(|error| error.message.as_deref())
+                .and_then(parse_try_again_delay)
+                .and_then(|delay| RetryAfter::from_delay_received(delay, received))
+        });
     Some((class, server_delay))
 }
 
@@ -113,6 +131,19 @@ pub(super) fn is_terminal_response_failure(code: &str) -> bool {
         "context_length_exceeded"
             | "insufficient_quota"
             | "usage_not_included"
+            | "usage_limit_reached"
+            | "credit_balance_exhausted"
+            | "api_key_spend_limit_exceeded"
+            | "project_spend_limit_exceeded"
+            | "organization_spend_limit_exceeded"
+            | "flex_unavailable"
+            | "content_policy_violation"
+            | "inference_hook_denied"
+            | "budget_reached"
+            | "model_not_found"
+            | "invalid_access_program"
+            | "unsupported_access_program"
+            | "access_program_not_enabled"
             | "cyber_policy"
             | "misalignment_policy_violation"
             | "invalid_prompt"
@@ -151,10 +182,38 @@ fn retry_after_header(
         })
 }
 
+fn parse_try_again_delay(message: &str) -> Option<std::time::Duration> {
+    let lower = message.to_ascii_lowercase();
+    let (_, rest) = lower.split_once("try again in ")?;
+    let rest = rest.trim_start();
+    let end = rest
+        .find(|ch: char| !(ch.is_ascii_digit() || ch == '.'))
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    let amount: f64 = rest[..end].parse().ok()?;
+    if !amount.is_finite() || amount < 0.0 {
+        return None;
+    }
+    let unit = rest[end..].trim_start();
+    if unit.starts_with("ms") || unit.starts_with("millisecond") {
+        std::time::Duration::try_from_secs_f64(amount / 1000.0).ok()
+    } else if unit.starts_with("min") {
+        std::time::Duration::try_from_secs_f64(amount * 60.0).ok()
+    } else if unit.starts_with('s') {
+        std::time::Duration::try_from_secs_f64(amount).ok()
+    } else {
+        None
+    }
+}
+
 #[derive(Deserialize)]
 struct ApiErrorEnvelope {
     #[serde(default, rename = "type")]
     event_type: Option<Box<str>>,
+    #[serde(default, alias = "status_code")]
+    status: Option<u16>,
     #[serde(default)]
     code: Option<Box<str>>,
     #[serde(default)]
@@ -213,12 +272,42 @@ impl ApiErrorEnvelope {
             .as_deref()
             .or_else(|| self.error().and_then(|error| error.code.as_deref()))
     }
+
+    fn has_resumable_max_output(&self) -> bool {
+        let Some(response) = self.response.as_ref() else {
+            return false;
+        };
+        let reason = response
+            .incomplete_details
+            .as_ref()
+            .and_then(|details| details.reason.as_deref());
+        if reason != Some("max_output_tokens") {
+            return false;
+        }
+        let Some(items) = response.output.as_ref() else {
+            return false;
+        };
+        !items.is_empty()
+            && items.iter().all(|item| {
+                matches!(item["type"].as_str(), Some("reasoning" | "message"))
+            })
+    }
 }
 
 #[derive(Deserialize)]
 struct ApiErrorResponse {
     #[serde(default)]
     error: Option<ApiErrorDetail>,
+    #[serde(default)]
+    incomplete_details: Option<ApiIncompleteDetails>,
+    #[serde(default)]
+    output: Option<Vec<serde_json::Value>>,
+}
+
+#[derive(Deserialize)]
+struct ApiIncompleteDetails {
+    #[serde(default)]
+    reason: Option<Box<str>>,
 }
 
 #[derive(Deserialize)]

@@ -61,13 +61,15 @@ pub const fn default_shell_path() -> &'static str {
 
 #[cfg(unix)]
 pub fn requested(shell: &str, search: Option<&std::ffi::OsStr>) -> Option<Shell> {
-    let name = match Path::new(shell).file_stem().and_then(|name| name.to_str()) {
-        Some("bash") => return None,
-        Some(name @ ("sh" | "zsh")) => name,
-        _ => {
-            return Some(Shell::psh(PathBuf::from("/bin/sh"), Vec::new()));
-        }
-    };
+    let trimmed = shell.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    if path.components().count() > 1 && path.is_file() {
+        return Some(Shell::psh(path.to_path_buf(), Vec::new()));
+    }
+    let name = path.file_name().and_then(|name| name.to_str())?;
     let program = user_shell_path()
         .filter(|path| path.file_stem().and_then(|stem| stem.to_str()) == Some(name))
         .or_else(|| {
@@ -78,6 +80,7 @@ pub fn requested(shell: &str, search: Option<&std::ffi::OsStr>) -> Option<Shell>
             })
         })
         .or_else(|| Some(Path::new("/bin").join(name)).filter(|path| path.is_file()))
+        .or_else(|| Some(Path::new("/usr/bin").join(name)).filter(|path| path.is_file()))
         .unwrap_or_else(|| PathBuf::from("/bin/sh"));
     Some(Shell::psh(program, Vec::new()))
 }

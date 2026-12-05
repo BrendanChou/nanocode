@@ -251,6 +251,7 @@ impl<F> OpenAiBuilder<F> {
             Some(maximum) if tokens > maximum => maximum,
             _ => tokens,
         };
+        self.config.context_window_explicit = true;
         self
     }
 

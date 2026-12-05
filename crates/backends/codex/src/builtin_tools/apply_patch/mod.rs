@@ -240,6 +240,10 @@ fn parse_heredoc(script: &str) -> Option<(String, Option<String>, String, bool)>
         .trim_start_matches([' ', '\t'])
         .strip_prefix("<<")?
         .trim_start_matches([' ', '\t']);
+    let (strip_tabs, redirect) = match redirect.strip_prefix('-') {
+        Some(rest) => (true, rest.trim_start_matches([' ', '\t'])),
+        None => (false, redirect),
+    };
     let (header, body) = redirect.split_once('\n')?;
     let delimiter = heredoc_delimiter(header.trim_end_matches([' ', '\t']))?;
     let quoted = header.starts_with(['\'', '"']);
@@ -247,15 +251,28 @@ fn parse_heredoc(script: &str) -> Option<(String, Option<String>, String, bool)>
     let mut patch = Vec::new();
     loop {
         let line = lines.next()?;
-        if line == delimiter {
+        let candidate = if strip_tabs {
+            line.trim_start_matches('\t')
+        } else {
+            line
+        };
+        if candidate == delimiter {
             break;
         }
-        patch.push(line);
+        patch.push(candidate);
+    }
+    let rest = lines.collect::<Vec<_>>().join("\n").trim().to_owned();
+    if rest.starts_with("&&")
+        || rest.starts_with("||")
+        || rest.starts_with(';')
+        || rest.starts_with('|')
+    {
+        return None;
     }
     Some((
         patch.join("\n").trim_end_matches('\n').to_owned(),
         directory,
-        lines.collect::<Vec<_>>().join("\n").trim().to_owned(),
+        rest,
         quoted,
     ))
 }
@@ -616,20 +633,82 @@ fn normalize_path(path: &Path) -> PathBuf {
     normalized
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum LineEnding {
+    Lf,
+    CrLf,
+    Cr,
+}
+
+impl LineEnding {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lf => "\n",
+            Self::CrLf => "\r\n",
+            Self::Cr => "\r",
+        }
+    }
+}
+
+fn split_lines_with_endings(text: &str) -> (Vec<String>, Vec<Option<LineEnding>>, LineEnding) {
+    let mut lines = Vec::new();
+    let mut endings = Vec::new();
+    let bytes = text.as_bytes();
+    let mut lf = 0usize;
+    let mut crlf = 0usize;
+    let mut cr = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                lines.push(text[start..i].to_owned());
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    endings.push(Some(LineEnding::CrLf));
+                    crlf += 1;
+                    i += 2;
+                } else {
+                    endings.push(Some(LineEnding::Cr));
+                    cr += 1;
+                    i += 1;
+                }
+                start = i;
+            }
+            b'\n' => {
+                lines.push(text[start..i].to_owned());
+                endings.push(Some(LineEnding::Lf));
+                lf += 1;
+                i += 1;
+                start = i;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    if start < text.len() {
+        lines.push(text[start..].to_owned());
+        endings.push(None);
+    }
+    let preferred = if crlf > lf && crlf >= cr {
+        LineEnding::CrLf
+    } else if cr > lf && cr > crlf {
+        LineEnding::Cr
+    } else {
+        LineEnding::Lf
+    };
+    (lines, endings, preferred)
+}
+
 fn apply_chunks(
     original: &str,
     chunks: &[UpdateFileChunk],
     path: &Path,
     lenient: bool,
 ) -> Result<String, String> {
-    let trailing_newline = original.ends_with('\n');
-    let mut original_lines = original
-        .split('\n')
-        .map(ToOwned::to_owned)
-        .collect::<Vec<_>>();
-    if original_lines.last().is_some_and(String::is_empty) {
-        original_lines.pop();
-    }
+    let trailing_newline = original.ends_with('\n') || original.ends_with('\r');
+    let (mut original_lines, mut line_endings, preferred_ending) =
+        split_lines_with_endings(original);
 
     let mut lenient_error = None;
     let mut replacements = Vec::new();
@@ -698,12 +777,50 @@ fn apply_chunks(
         return Err(error);
     }
     for (start, old_len, new_lines) in replacements.into_iter().rev() {
+        let inserted_endings = vec![Some(preferred_ending); new_lines.len()];
         original_lines.splice(start..start + old_len, new_lines);
+        line_endings.splice(start..start + old_len, inserted_endings);
     }
-    if trailing_newline {
-        original_lines.push(String::new());
+    let mut rendered = String::new();
+    let last = original_lines.len().saturating_sub(1);
+    for (index, (line, ending)) in original_lines.into_iter().zip(line_endings).enumerate() {
+        rendered.push_str(&line);
+        if index < last {
+            rendered.push_str(ending.unwrap_or(preferred_ending).as_str());
+        } else if trailing_newline {
+            rendered.push_str(ending.unwrap_or(preferred_ending).as_str());
+        }
     }
-    Ok(original_lines.join("\n"))
+    Ok(rendered)
+}
+
+#[doc(hidden)]
+pub fn check_patch_parity_for_sim() -> Result<(), String> {
+    let crlf_patch = "*** Begin Patch\n*** Update File: a.txt\n@@\n-two\n+TWO\n*** End Patch";
+    let parsed = parser::parse_patch(crlf_patch).map_err(|error| error.to_string())?;
+    let Hunk::UpdateFile { chunks, .. } = &parsed.hunks[0] else {
+        return Err("expected update hunk".to_owned());
+    };
+    let crlf = apply_chunks("one\r\ntwo\r\nthree\r\n", chunks, Path::new("a.txt"), false)?;
+    if crlf != "one\r\nTWO\r\nthree\r\n" {
+        return Err(format!("CRLF corrupted: {crlf:?}"));
+    }
+    let cr = apply_chunks("one\rtwo\rthree\r", chunks, Path::new("a.txt"), false)?;
+    if cr != "one\rTWO\rthree\r" {
+        return Err(format!("CR corrupted: {cr:?}"));
+    }
+    let compound = "apply_patch <<'EOF'\n*** Begin Patch\n*** End Patch\nEOF\n&& pytest";
+    if heredoc(compound)?.is_some() {
+        return Err("heredoc split compound && command".to_owned());
+    }
+    let tab_heredoc = "apply_patch <<-'EOF'\n\t*** Begin Patch\n\t*** End Patch\n\tEOF\n";
+    let Some((body, _, rest)) = heredoc(tab_heredoc)? else {
+        return Err("tab-stripped <<- heredoc not recognized".to_owned());
+    };
+    if !body.contains("*** Begin Patch") || !rest.is_empty() {
+        return Err(format!("unexpected tab-stripped heredoc: body={body:?} rest={rest:?}"));
+    }
+    Ok(())
 }
 
 type Seek = fn(&[String], &[String], usize, bool) -> Option<usize>;

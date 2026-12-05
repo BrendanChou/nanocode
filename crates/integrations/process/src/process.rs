@@ -23,19 +23,7 @@ use std::os::unix::process::ExitStatusExt;
 
 use super::selection::Shell;
 
-const SENSITIVE_ENV_PARTS: [&str; 11] = [
-    "AUTH",
-    "AUTHORIZATION",
-    "COOKIE",
-    "CREDENTIAL",
-    "CREDENTIALS",
-    "KEY",
-    "PASS",
-    "PASSWD",
-    "PASSWORD",
-    "SECRET",
-    "TOKEN",
-];
+const SENSITIVE_ENV_PARTS: [&str; 3] = ["KEY", "SECRET", "TOKEN"];
 
 const NORMALIZED_ENVIRONMENT: [(&str, &str); 10] = [
     ("NO_COLOR", "1"),
@@ -533,7 +521,7 @@ fn spawn_pty(
     let child = ProcessChild::new(
         move || {
             child.try_wait().map(|status| {
-                status.map(|status| Completion::native(status, status.code().unwrap_or(1)))
+                status.map(|status| Completion::native(status, exit_code(status)))
             })
         },
         pid,

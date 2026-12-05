@@ -244,6 +244,10 @@ impl<'a> HostConnectRequest<'a> {
         }
         if self.responses_lite {
             headers.insert(RESPONSES_LITE_HEADER, HeaderValue::from_static("true"));
+            headers.insert(
+                super::BETA_FEATURES_HEADER,
+                HeaderValue::from_static(super::REMOTE_COMPACTION_V2_FEATURE),
+            );
         }
         headers.insert("session-id", header_value("session-id", self.session_id)?);
         let thread = header_value("thread-id", self.thread_id)?;

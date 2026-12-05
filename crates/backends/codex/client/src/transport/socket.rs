@@ -141,6 +141,10 @@ impl ResponsesSocket {
             .headers_mut()
             .insert(RESPONSES_LITE_HEADER, HeaderValue::from_static("true"));
         request.headers_mut().insert(
+            super::BETA_FEATURES_HEADER,
+            HeaderValue::from_static(super::REMOTE_COMPACTION_V2_FEATURE),
+        );
+        request.headers_mut().insert(
             "session-id",
             HeaderValue::from_str(session_id).map_err(|error| {
                 ResponsesError::InvalidSessionId {

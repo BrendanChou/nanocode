@@ -545,8 +545,7 @@ impl ModelRun {
                             let Some(source) = error.responses_error() else {
                                 return Err(error);
                             };
-                            if local
-                                && source.is_context_window_exceeded()
+                            if source.is_context_window_exceeded()
                                 && history.remove_first_item()
                             {
                                 continue;

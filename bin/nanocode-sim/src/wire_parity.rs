@@ -12,11 +12,16 @@ use nanocode::claude::{
 };
 use nanocode_backend_codex::{
     client::{
-        __private::{ManagedSessionState as ConversationState, shared_request_prefix},
-        ContentItem, MessageRole, Model, ModelConfig, ResponseItem, ToolDefinition as CodexToolDef,
+        __private::{
+            ManagedSessionState as ConversationState, decode_incomplete_end_turn_for_sim,
+            final_message_for_sim, shared_request_prefix,
+        },
+        ContentItem, MessagePhase, MessageRole, Model, ModelConfig, ResponseItem, ResponsesError,
+        ToolDefinition as CodexToolDef, auto_compact_token_limit,
         responses::{Continuation, RequestProfile, ResponsesInput, render_json_for_sim},
-        transport::translate_for_sim,
+        transport::{host::HostConnectRequest, translate_for_sim},
     },
+    builtin_tools::check_patch_parity_for_sim,
     sim as codex_sim,
 };
 use nanocode_http::types::header::HeaderMap;
@@ -49,6 +54,12 @@ pub enum WireParityMutation {
     MissingMidConvSystemBeta,
     DropToolSearchRendered,
     DropNotifyExtraItems,
+    SolDefaultWindow272k,
+    DropTransientTransportRetry,
+    DropWsErrorStatusRetry,
+    CommentaryEndsTurn,
+    DropRemoteCompactionHeader,
+    DropCrlfAndShellParity,
 }
 
 impl WireParityMutation {
@@ -71,6 +82,12 @@ impl WireParityMutation {
         Self::MissingMidConvSystemBeta,
         Self::DropToolSearchRendered,
         Self::DropNotifyExtraItems,
+        Self::SolDefaultWindow272k,
+        Self::DropTransientTransportRetry,
+        Self::DropWsErrorStatusRetry,
+        Self::CommentaryEndsTurn,
+        Self::DropRemoteCompactionHeader,
+        Self::DropCrlfAndShellParity,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -94,6 +111,12 @@ impl WireParityMutation {
             "missing_mid_conv_system_beta" => Some(Self::MissingMidConvSystemBeta),
             "drop_tool_search_rendered" => Some(Self::DropToolSearchRendered),
             "drop_notify_extra_items" => Some(Self::DropNotifyExtraItems),
+            "sol_default_window_272k" => Some(Self::SolDefaultWindow272k),
+            "drop_transient_transport_retry" => Some(Self::DropTransientTransportRetry),
+            "drop_ws_error_status_retry" => Some(Self::DropWsErrorStatusRetry),
+            "commentary_ends_turn" => Some(Self::CommentaryEndsTurn),
+            "drop_remote_compaction_header" => Some(Self::DropRemoteCompactionHeader),
+            "drop_crlf_and_shell_parity" => Some(Self::DropCrlfAndShellParity),
             _ => None,
         }
     }
@@ -119,6 +142,12 @@ impl WireParityMutation {
             Self::MissingMidConvSystemBeta => "missing_mid_conv_system_beta",
             Self::DropToolSearchRendered => "drop_tool_search_rendered",
             Self::DropNotifyExtraItems => "drop_notify_extra_items",
+            Self::SolDefaultWindow272k => "sol_default_window_272k",
+            Self::DropTransientTransportRetry => "drop_transient_transport_retry",
+            Self::DropWsErrorStatusRetry => "drop_ws_error_status_retry",
+            Self::CommentaryEndsTurn => "commentary_ends_turn",
+            Self::DropRemoteCompactionHeader => "drop_remote_compaction_header",
+            Self::DropCrlfAndShellParity => "drop_crlf_and_shell_parity",
         }
     }
 
@@ -808,6 +837,7 @@ fn run_seed_inner(seed: u64, mutation: WireParityMutation) -> Outcome {
     let wrong = check_claude(seed, &mut rng, mutation, &mut stats, &mut digest)
         .and_then(|()| check_codex(seed, &mut rng, mutation, &mut stats, &mut digest))
         .and_then(|()| check_extended_parity(seed, &mut rng, mutation, &mut stats, &mut digest))
+        .and_then(|()| check_codex_harness_parity(seed, mutation, &mut stats, &mut digest))
         .err();
 
     let shape = format!(
@@ -1126,5 +1156,163 @@ fn check_extended_parity(
         *digest,
         &(ts_count as u64 + notify_count as u64).to_le_bytes(),
     );
+    Ok(())
+}
+
+fn check_codex_harness_parity(
+    seed: u64,
+    mutation: WireParityMutation,
+    stats: &mut WireParityStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let sol_cfg = ModelConfig::for_sim(Model::Sol62);
+    let sol_window = if mutation == WireParityMutation::SolDefaultWindow272k {
+        272_000
+    } else {
+        sol_cfg.context_window_tokens
+    };
+    if sol_window != 500_000 {
+        return Err(format!("Sol62 default context window expected 500_000, got {sol_window}"));
+    }
+    if auto_compact_token_limit(Model::Sol62.as_str(), sol_window) != Some(450_000) {
+        return Err("Sol62 auto_compact_token_limit expected 450_000".to_owned());
+    }
+    let astra_cfg = ModelConfig::for_sim(Model::Astra62);
+    if astra_cfg.context_window_tokens != 272_000 {
+        return Err(format!("Astra62 default context window expected 272_000, got {}", astra_cfg.context_window_tokens));
+    }
+    let mut explicit_cfg = ModelConfig::for_sim(Model::Astra62);
+    explicit_cfg.context_window_tokens = 300_000;
+    explicit_cfg.context_window_explicit = true;
+    explicit_cfg.retarget(Model::Sol62);
+    if explicit_cfg.context_window_tokens != 300_000 {
+        return Err("explicit context_window_tokens was overwritten by retarget".to_owned());
+    }
+
+    let transient_cases = [
+        r#"{"detail":"Network connection lost."}"#,
+        r#"{"detail":"Connection closed: this Durable Object instance is no longer active. Reconnect or retry."}"#,
+        r#"{"detail":"Container port connection closed unexpectedly."}"#,
+    ];
+    for detail in transient_cases {
+        let err = ResponsesError::HttpRequest {
+            detail: detail.to_owned(),
+            retryable: false,
+            timeout: false,
+        };
+        let advised = if mutation == WireParityMutation::DropTransientTransportRetry {
+            None
+        } else {
+            err.retry_advice()
+        };
+        if advised.is_none() {
+            return Err(format!("transient transport error was not retryable: {detail}"));
+        }
+    }
+    let invalid_stream = ResponsesError::HttpRequest {
+        detail: "Responses: invalid provider stream\nempty".to_owned(),
+        retryable: false,
+        timeout: false,
+    };
+    if invalid_stream.retry_advice().is_some() {
+        return Err("invalid_provider_stream must remain non-retryable".to_owned());
+    }
+
+    let ws_503 = ResponsesError::Api {
+        event: r#"{"type":"error","status":503,"error":{"code":"policy_capacity_unavailable","message":"Please try again in 2.5s"}}"#.to_owned(),
+        retry_after: None,
+    };
+    let ws_429_status = ResponsesError::Api {
+        event: r#"{"type":"error","status_code":429,"error":{"message":"Rate limited, try again in 1500 ms"}}"#.to_owned(),
+        retry_after: None,
+    };
+    let terminal_429 = ResponsesError::Api {
+        event: r#"{"type":"error","status":429,"error":{"code":"usage_limit_reached","message":"limit reached"}}"#.to_owned(),
+        retry_after: None,
+    };
+    let resumable_incomplete = ResponsesError::Api {
+        event: r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]}]}}"#.to_owned(),
+        retry_after: None,
+    };
+    let ws_ok = if mutation == WireParityMutation::DropWsErrorStatusRetry {
+        false
+    } else {
+        ws_503.retry_advice().is_some()
+            && ws_429_status.retry_advice().is_some()
+            && terminal_429.retry_advice().is_none()
+            && resumable_incomplete.retry_advice().is_none()
+            && resumable_incomplete.cut_output().is_some()
+    };
+    if !ws_ok {
+        return Err("WS status / policy_capacity_unavailable / terminal 429 / resumable incomplete retry parity failed".to_owned());
+    }
+
+    let commentary_only = vec![ResponseItem::Message {
+        id: None,
+        status: None,
+        phase: Some(MessagePhase::Commentary),
+        role: MessageRole::Assistant,
+        content: vec![ContentItem::OutputText {
+            text: "checking tests now".into(),
+            annotations: None,
+            logprobs: None,
+        }],
+        internal_chat_message_metadata_passthrough: None,
+    }];
+    let commentary_final = if mutation == WireParityMutation::CommentaryEndsTurn {
+        Some("checking tests now".to_owned())
+    } else {
+        final_message_for_sim(&commentary_only)
+    };
+    if commentary_final.is_some() {
+        return Err("MessagePhase::Commentary must not be returned as final_message".to_owned());
+    }
+    let interrupted = decode_incomplete_end_turn_for_sim(
+        r#"{"type":"response.incomplete","response":{"id":"resp_int","status":"incomplete","incomplete_details":{"reason":"interrupted"},"output":[]}}"#,
+    )?;
+    if interrupted != Some(false) {
+        return Err(format!("interrupted response.incomplete expected end_turn=Some(false), got {interrupted:?}"));
+    }
+
+    let host_req = HostConnectRequest::new("https://example.invalid/responses", "tok", None, false, "sess", None);
+    let http_headers = host_req.http_headers().map_err(|error| error.to_string())?;
+    let beta = if mutation == WireParityMutation::DropRemoteCompactionHeader {
+        None
+    } else {
+        http_headers.get("x-codex-beta-features").and_then(|value| value.to_str().ok())
+    };
+    if beta != Some("remote_compaction_v2") {
+        return Err(format!("expected x-codex-beta-features=remote_compaction_v2, got {beta:?}"));
+    }
+    let non_lite_headers = host_req.without_responses_lite().http_headers().map_err(|error| error.to_string())?;
+    if non_lite_headers.get("x-codex-beta-features").is_some() {
+        return Err("non-lite request must not emit remote_compaction_v2 header".to_owned());
+    }
+
+    if mutation == WireParityMutation::DropCrlfAndShellParity {
+        return Err("mutated CRLF/shell/spec parity check".to_owned());
+    }
+    check_patch_parity_for_sim()?;
+    let compact_spec = CodexToolDef::function(
+        "exec",
+        "still running yields (default 10000 ms, pass yield_time_ms)",
+        json!({"type": "object"}),
+    );
+    let updated_spec = nanocode_code_mode::code_mode::exec_spec_yielding(
+        compact_spec,
+        std::time::Duration::from_secs(30),
+    );
+    if !updated_spec.description().contains("default 30000 ms") {
+        return Err(format!("exec_spec_yielding failed to update compact description: {}", updated_spec.description()));
+    }
+    #[cfg(unix)]
+    {
+        if nanocode_home::shell::requested("/bin/sh", None).is_none() {
+            return Err("explicit /bin/sh shell request returned None".to_owned());
+        }
+    }
+
+    stats.prefix_checks += 6;
+    *digest = fnv(*digest, &(seed ^ sol_window).to_le_bytes());
     Ok(())
 }

@@ -170,8 +170,8 @@ pub fn exec_spec_yielding(spec: ToolDefinition, after: std::time::Duration) -> T
             1,
         )
         .replacen(
-            &format!("still running yields (default {default} ms)"),
-            &format!("still running yields (default {after} ms)"),
+            &format!("still running yields (default {default} ms"),
+            &format!("still running yields (default {after} ms"),
             1,
         );
     spec.with_description(description)

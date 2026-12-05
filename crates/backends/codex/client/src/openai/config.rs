@@ -65,6 +65,9 @@ pub struct ModelConfig {
 
     pub context_window_tokens: u64,
 
+    #[doc(hidden)]
+    pub context_window_explicit: bool,
+
     pub auto_compact_token_limit: Option<u64>,
 
     pub max_output_tokens: Option<u64>,
@@ -254,6 +257,9 @@ impl ModelConfig {
             self.model_id_prefix = gateway.model_id_prefix_for(model).map(Arc::from);
         }
         self.model = model;
+        if !self.context_window_explicit {
+            self.context_window_tokens = model.default_context_window_tokens();
+        }
     }
 
     #[must_use]
@@ -431,7 +437,7 @@ impl ModelConfig {
     #[must_use]
     pub fn for_sim(model: Model) -> Self {
         let mut config = Self::api_key_defaults();
-        config.model = model;
+        config.retarget(model);
         config
     }
 
@@ -446,6 +452,7 @@ impl ModelConfig {
             service_tier: ServiceTier::Standard,
             cyber_access_program: None,
             context_window_tokens: CONTEXT_WINDOW_TOKENS,
+            context_window_explicit: false,
             auto_compact_token_limit: None,
             max_output_tokens: None,
             omit_custom_model_reasoning: false,

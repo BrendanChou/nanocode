@@ -24,8 +24,8 @@ pub(crate) mod socket;
 pub(crate) mod telemetry;
 mod wire;
 pub(crate) use wire::{
-    EXCLUDE_HEADER, EXCLUDE_STREAM_FIELDS_HEADER, EXCLUDED_FIELDS, EXCLUDED_STREAM_FIELDS,
-    OutgoingRequest,
+    BETA_FEATURES_HEADER, EXCLUDE_HEADER, EXCLUDE_STREAM_FIELDS_HEADER, EXCLUDED_FIELDS,
+    EXCLUDED_STREAM_FIELDS, OutgoingRequest, REMOTE_COMPACTION_V2_FEATURE,
 };
 
 use std::{fmt, str::FromStr};

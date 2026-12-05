@@ -210,6 +210,8 @@ pub(crate) const EXCLUDED_FIELDS: &str = "tools,usage.attribution";
 pub(crate) const EXCLUDE_STREAM_FIELDS_HEADER: &str = "x-codex-exclude-stream-fields";
 pub(crate) const EXCLUDED_STREAM_FIELDS: &str =
     "delta.sequence_number,reasoning.added.encrypted_content";
+pub(crate) const BETA_FEATURES_HEADER: &str = "x-codex-beta-features";
+pub(crate) const REMOTE_COMPACTION_V2_FEATURE: &str = "remote_compaction_v2";
 
 #[derive(Deserialize)]
 #[serde(tag = "type")]

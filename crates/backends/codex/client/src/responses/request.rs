@@ -1281,7 +1281,7 @@ impl Serialize for ResponseCreate<'_> {
             client_metadata: ClientMetadata {
                 session_id: &template.session_id,
                 thread_id: &template.thread_id,
-                responses_lite: template.websocket.then_some("true"),
+                responses_lite: (template.websocket && template.lite).then_some("true"),
                 turn_state: template.websocket.then_some(self.turn_state).flatten(),
                 turn_metadata: Some(SerializedTurnMetadata(TurnMetadata {
                     session_id: &template.session_id,

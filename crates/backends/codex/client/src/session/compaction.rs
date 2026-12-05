@@ -324,7 +324,8 @@ fn is_retained_agent_message(item: &ResponseItem) -> bool {
     let descendant_progress = author
         .strip_prefix(recipient.as_ref())
         .is_some_and(|suffix| suffix.starts_with('/'))
-        && first_text.starts_with("Message Type: MESSAGE\n");
+        && (first_text.starts_with("Message Type: MESSAGE\n")
+            || first_text.starts_with("Message Type: CHANNEL_POST\n"));
     !descendant_progress
         && !first_text.starts_with("Message Type: FINAL_ANSWER\n")
         && estimate_item_tokens(item) <= MAX_RETAINED_AGENT_MESSAGE_TOKENS

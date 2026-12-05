@@ -10,7 +10,7 @@ use super::{
 
 use nanocode_process_contracts::{
     DEFAULT_MAX_OUTPUT_TOKENS, ExecCommand, ExecCommandResult, OutputUnit, ShellExecutor,
-    WriteStdin,
+    WriteStdin, effective_token_limit, redact_and_limit_in,
 };
 use nanocode_types::Model;
 
@@ -83,25 +83,29 @@ impl Tool for ExecCommandHandler {
                         Err(error) => return Ok(ToolOutput::error(error)),
                     };
                     if rest.is_empty() {
-                        return Ok(shell_execution(&ExecCommandResult {
-                            chunk_id: None,
-                            error: None,
-                            exit_code: None,
-                            original_token_count: None,
-                            output: format!(
-                                "Exit code: 0\nWall time: 0 seconds\nOutput:\n{summary}"
-                            ),
-                            session_id: None,
-                            time_left_seconds: None,
-                            wall_time_seconds: 0.0,
-                        }));
+                        let (direct_limit, output_unit) =
+                            output_limit(arguments.max_output_tokens, context);
+                        return Ok(shell_execution(
+                            &ExecCommandResult {
+                                chunk_id: None,
+                                error: None,
+                                exit_code: Some(0),
+                                original_token_count: None,
+                                output: summary,
+                                session_id: None,
+                                time_left_seconds: None,
+                                wall_time_seconds: 0.0,
+                            },
+                            direct_limit,
+                            output_unit,
+                        ));
                     }
                     if cd.is_some() {
                         arguments.workdir = Some(directory.to_string_lossy().into_owned());
                     }
                     arguments.cmd = rest;
                 }
-                let (max_output_tokens, output_unit) =
+                let (direct_limit, output_unit) =
                     output_limit(arguments.max_output_tokens, context);
                 let command = ExecCommand::new(
                     arguments.cmd,
@@ -110,15 +114,14 @@ impl Tool for ExecCommandHandler {
                     arguments.login,
                     arguments.tty,
                     arguments.yield_time_ms,
-                    Some(max_output_tokens),
+                    arguments.max_output_tokens,
                 )
                 .with_output_unit(output_unit)
-                .with_output_token_budget(context.output_token_budget())
                 .with_min_wait_ms(context.tool_settings().min_wait_ms)
                 .from_caller(context.session_id());
                 let mut result = self.sessions.execute(command, &self.workspace).await;
                 result.output.insert_str(0, &summary);
-                Ok(shell_execution(&result))
+                Ok(shell_execution(&result, direct_limit, output_unit))
             };
             output
         })
@@ -157,19 +160,19 @@ impl Tool for WriteStdinHandler {
         Box::pin(async move {
             let output: ToolResult = {
                 let arguments = input.decode_json::<WriteStdinArguments>()?;
-                let (max_output_tokens, output_unit) =
+                let (direct_limit, output_unit) =
                     output_limit(arguments.max_output_tokens, context);
                 let request = WriteStdin::new(
                     arguments.session_id,
                     arguments.chars,
                     arguments.yield_time_ms,
-                    Some(max_output_tokens),
+                    arguments.max_output_tokens,
                 )
                 .with_output_unit(output_unit)
                 .with_min_wait_ms(context.tool_settings().min_wait_ms)
                 .from_caller(context.session_id());
                 let result = self.sessions.write_stdin(request).await;
-                Ok(shell_execution(&result))
+                Ok(shell_execution(&result, direct_limit, output_unit))
             };
             output
         })
@@ -192,7 +195,11 @@ pub(crate) fn output_limit(
     }
 }
 
-fn shell_execution(result: &ExecCommandResult) -> ToolOutput {
+fn shell_execution(
+    result: &ExecCommandResult,
+    direct_limit: usize,
+    output_unit: OutputUnit,
+) -> ToolOutput {
     if let Some(error) = &result.error {
         return ToolOutput::error(error);
     }
@@ -202,7 +209,7 @@ fn shell_execution(result: &ExecCommandResult) -> ToolOutput {
             return ToolOutput::error(format!("failed to encode tool result: {error}"));
         }
     };
-    ToolOutput::text(shell_response_text(result))
+    ToolOutput::text(shell_response_text(result, direct_limit, output_unit))
         .with_structured_result(structured_result)
         .with_process_trace(
             result.exit_code,
@@ -213,7 +220,11 @@ fn shell_execution(result: &ExecCommandResult) -> ToolOutput {
         )
 }
 
-fn shell_response_text(result: &ExecCommandResult) -> String {
+fn shell_response_text(
+    result: &ExecCommandResult,
+    direct_limit: usize,
+    output_unit: OutputUnit,
+) -> String {
     let mut sections = Vec::new();
     if let Some(chunk_id) = result
         .chunk_id
@@ -239,7 +250,13 @@ fn shell_response_text(result: &ExecCommandResult) -> String {
         sections.push(format!("Original token count: {original_token_count}"));
     }
     sections.push("Output:".to_owned());
-    sections.push(result.output.clone());
+    let (direct_output, _) = redact_and_limit_in(
+        result.output.clone(),
+        &[],
+        effective_token_limit(Some(direct_limit)),
+        output_unit,
+    );
+    sections.push(direct_output);
     sections.join("\n")
 }
 

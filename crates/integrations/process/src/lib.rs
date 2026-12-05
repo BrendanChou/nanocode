@@ -437,25 +437,20 @@ impl ShellSessions {
             #[cfg(unix)]
             if login && let Some(login_shell) = self.login_shell.get_or_init(selection::login_shell)
             {
+                let login_timeout = Duration::from_secs(10).max(yield_time);
                 let reported = timeout(
-                    yield_time,
+                    login_timeout,
                     login::environment(login_shell, &workdir, &environment, &host_secrets),
                 )
                 .await
                 .unwrap_or_else(|_| {
                     Err(format!(
-                        "the login shell {} did not report its environment within {yield_time:?}",
+                        "the login shell {} did not report its environment within {login_timeout:?}",
                         login_shell.display()
                     ))
                 });
-                match reported {
-                    Ok(reported) => environment = reported,
-                    Err(error) => {
-                        return ExecCommandResult::failed(
-                            started_at.elapsed(),
-                            format!("exec_command failed for `{}`: {error}", command.script),
-                        );
-                    }
+                if let Ok(reported) = reported {
+                    environment = reported;
                 }
             }
             let search = environment
@@ -639,10 +634,20 @@ impl ShellSessions {
                                 state.process_group.interrupt().await
                             };
                             if let Err(error) = written {
-                                return ExecCommandResult::failed(
-                                    started_at.elapsed(),
-                                    format!("write_stdin failed: {error}"),
-                                );
+                                let exited = state.tty
+                                    && matches!(
+                                        timeout(Duration::from_millis(20), state.child.wait())
+                                            .await,
+                                        Ok(Ok(_))
+                                    );
+                                if !exited {
+                                    return ExecCommandResult::failed(
+                                        started_at.elapsed(),
+                                        format!("write_stdin failed: {error}"),
+                                    );
+                                }
+                            } else if state.tty {
+                                nanocode_platform::sleep(Duration::from_millis(100)).await;
                             }
                         }
                         state
@@ -811,7 +816,10 @@ impl Session {
         let tty = matches!(spawned.stdin.as_ref(), Some(process::ProcessStdin::Pty(_)));
         let output_bound = match secrets.forms().next() {
             Some(_) => usize::MAX,
-            None => output::effective_token_limit(output_token_budget),
+            None => match output_token_budget {
+                Some(tokens) => output::effective_token_limit(Some(tokens)),
+                None => output_limit,
+            },
         };
         let output = output::Capture::new(output_limit, output_bound)?;
         let chunks = output::Sender::Captured(output.clone());

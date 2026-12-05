@@ -44,6 +44,9 @@ pub use nanocode_tools::tool;
 #[doc(hidden)]
 pub use nanocode_tools::__private;
 
+#[doc(hidden)]
+pub use apply_patch::check_patch_parity_for_sim;
+
 /// codex-cli's `DEFAULT_CODE_MODE_EXEC_YIELD_TIME_MS` (core/src/config/mod.rs): an `exec`
 /// cell without `yield_time_ms` first yields after 30 s, while `wait` keeps 10 s.
 const CODE_MODE_EXEC_YIELD: std::time::Duration = std::time::Duration::from_secs(30);
