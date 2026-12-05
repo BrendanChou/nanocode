@@ -836,6 +836,18 @@ impl SealedEnds {
         Self::Inline(ends.into())
     }
 
+    fn ends(&self) -> Option<Vec<u32>> {
+        match self {
+            Self::Inline(ends) => Some(ends.to_vec()),
+            Self::External(blob) => {
+                let bytes = blob.read()?;
+                let (words, rest) = bytes.as_chunks::<4>();
+                rest.is_empty()
+                    .then(|| words.iter().map(|word| u32::from_le_bytes(*word)).collect())
+            }
+        }
+    }
+
     fn write_lengths(&self, out: &mut Vec<u8>) -> Option<()> {
         let mut start = 0_u32;
         match self {
@@ -1260,7 +1272,39 @@ impl CachedBody {
         self.sealed_counts.push(count);
     }
 
-    fn wire_body(&mut self, seed: Vec<u8>, hashed: Option<&[u64]>) -> Option<WireBodySection> {
+    fn fill_checks(&mut self) -> Option<()> {
+        let mut first = 0;
+        for ((chunk, &count), ends) in self
+            .sealed
+            .iter()
+            .zip(&self.sealed_counts)
+            .zip(&self.sealed_ends)
+        {
+            if first + count <= self.checks.len() {
+                first += count;
+                continue;
+            }
+            let text = chunk.read()?;
+            let mut start = 0;
+            for (at, end) in ends.ends()?.into_iter().enumerate() {
+                let end = end as usize;
+                if first + at == self.checks.len() {
+                    self.checks
+                        .push(crate::message_check(text.get(start..end)?));
+                }
+                start = end + 1;
+            }
+            first += count;
+        }
+        let known = self.checks.len().checked_sub(self.sealed_messages)?;
+        for range in self.tail_ranges.iter().skip(known) {
+            self.checks
+                .push(crate::message_check(self.tail.get(range.clone())?));
+        }
+        Some(())
+    }
+
+    fn wire_body(&mut self, seed: Vec<u8>) -> Option<WireBodySection> {
         let has_tail = !self.tail.is_empty() && !self.tail_ranges.is_empty();
         if self.sealed.is_empty() && !has_tail {
             return None;
@@ -1327,11 +1371,10 @@ impl CachedBody {
             }
         }
         let ends = nanocode_zstd::compress(&ends, WIRE_BODY_FRAME_LEVEL).ok()?;
-        let checks = match hashed {
-            _ if self.checks.len() == first as usize => Some(self.checks.as_slice().into()),
-            Some(hashed) if hashed.len() == first as usize => Some(hashed.into()),
-            _ => None,
-        };
+        if self.checks.len() < first as usize && self.fill_checks().is_none() {
+            self.checks.clear();
+        }
+        let checks = (self.checks.len() == first as usize).then(|| self.checks.as_slice().into());
         let mut head = [0_u8; WIRE_BODY_HEAD];
         head[0] = WIRE_BODY_VERSION;
         head[4..8].copy_from_slice(&u32::try_from(chunk_count).ok()?.to_le_bytes());
@@ -1775,13 +1818,9 @@ impl WireCache {
     }
 
     pub fn harvest_wire_body(&self, claims_short: bool) -> Option<WireBodySection> {
-        let hashed = self.hashed.take()?;
-        let seed = hashed.seed(claims_short);
-        let hashed_checks = (hashed.checks_from == 0).then(|| hashed.checks.clone());
-        self.hashed.put(hashed);
-        let seed = seed?;
+        let seed = self.harvest_seed(claims_short)?;
         let mut body = self.body.take()?;
-        let section = body.wire_body(seed, hashed_checks.as_deref());
+        let section = body.wire_body(seed);
         self.body.put(body);
         section
     }
