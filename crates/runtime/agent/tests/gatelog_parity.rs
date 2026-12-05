@@ -440,3 +440,183 @@ fn acknowledged_started_turn_survives_reopen() {
     });
 }
 
+
+
+// 7. ContextNotice events recorded through EventLog::record persist across reopen
+// in GateLog and derive context.notice with after_model_call_index mapped from the
+// 1-based model call ordinal to the matching model.call.completed call_index.
+#[test]
+fn context_notice_persists_and_aligns_after_model_call_index() {
+    use nanocode_agent::durability::facts::{Fact, ModelOut, Value};
+    use nanocode_agent::events::{
+        AGENT_EVENT_PROTOCOL_VERSION, AgentEvent, AgentEventKind, AgentEventTiming, EventPayload,
+    };
+    use nanocode_agent::turn_log::{EventLog, Recording};
+    use nanocode_agent::SessionEvent;
+    use nanocode_gatelog::Block;
+
+    struct TextExtract;
+    impl Extract for TextExtract {
+        fn blocks(&self, body: &RawValue) -> Result<Extracted, String> {
+            let parsed: serde_json::Value =
+                serde_json::from_str(body.get()).map_err(|e| e.to_string())?;
+            let text = parsed["content"][0]["text"].as_str().unwrap_or("").to_owned();
+            Ok(Extracted {
+                blocks: vec![Block::Text(text)],
+                cost: 0,
+                retrievable: false,
+            })
+        }
+        fn response(&self, blocks: &[Block]) -> Result<Box<RawValue>, String> {
+            let text = blocks
+                .iter()
+                .find_map(|b| match b {
+                    Block::Text(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .unwrap_or("");
+            serde_json::value::to_raw_value(&json!({
+                "model": "claude-test",
+                "stop_reason": "end_turn",
+                "content": [{ "type": "text", "text": text }],
+                "usage": { "input_tokens": 10, "output_tokens": 5 }
+            }))
+            .map_err(|e| e.to_string())
+        }
+        fn intended(&self, _: &[Block], _: usize) -> Option<Intended> {
+            None
+        }
+    }
+
+    let rt = nanocode_executor::Builder::new_multi_thread()
+        .worker_threads(2)
+        .build()
+        .expect("a tokio runtime");
+
+    rt.block_on(async {
+        let store = make_store();
+        let make_log = |store: &Arc<MemoryGates>| {
+            let config = GateConfig {
+                store: Arc::clone(store) as SharedGates,
+                policy: Policy {
+                    codec: Codec::Plain,
+                    at_risk: AtRisk::default(),
+                    seen: Window::Turns(64),
+                    thinking: ThinkingRetention::Session,
+                },
+                extract: Arc::new(TextExtract),
+                tools: Arc::new(MinimalTools),
+                workspace: None,
+            };
+            let facts = Arc::new(GateFacts::new(config));
+            facts.log(SESSION_ID)
+        };
+
+        {
+            let log = GateLog::new_sync_durable(make_log(&store), SESSION_ID)
+                .await
+                .expect("open sync durable");
+            log.submit(&submission("t1")).await.expect("submit");
+            log.start("t1").await.expect("start");
+
+            // Append two model outputs before recording the notice (simulating
+            // async SessionEvents coalescing after the follow-up model call).
+            for (idx, text) in [(1, "first"), (2, "second")] {
+                let raw = serde_json::value::to_raw_value(&json!({
+                    "model": "claude-test",
+                    "stop_reason": "end_turn",
+                    "content": [{ "type": "text", "text": text }],
+                    "usage": { "input_tokens": 10, "output_tokens": 5 }
+                }))
+                .expect("raw");
+                log.facts()
+                    .append_at_tip(Box::new(move |_unseen, sink| {
+                        sink.append(Fact::ModelOut(ModelOut {
+                            turn: "t1".to_owned(),
+                            response: Value::Inline(raw),
+                            content: None,
+                            replayed: false,
+                            duration_ns: Some(idx * 1000),
+                            attempt: None,
+                            time_to_first_event_ns: None,
+                            time_to_first_output_ns: None,
+                        }))
+                    }))
+                    .await
+                    .expect("append model_out");
+            }
+
+            let notice_payload = EventPayload::encode(&json!({
+                "after_model_call_index": 1,
+                "role": "user",
+                "text": "finish check"
+            }))
+            .expect("payload");
+            let notice_event = SessionEvent::Agent {
+                event: AgentEvent {
+                    protocol_version: AGENT_EVENT_PROTOCOL_VERSION,
+                    request_id: Arc::from("t1"),
+                    seq: 1,
+                    kind: AgentEventKind::ContextNotice,
+                    payload: notice_payload,
+                },
+                timing: AgentEventTiming { emitted_ns: 0, source_received_ns: None },
+                received_ns: 0,
+            };
+            let annotation = Map::new();
+            let request_ids = vec![Some("t1".to_owned())];
+            let read = |_: &str| false;
+            log.record(Recording {
+                session_id: SESSION_ID,
+                annotation: &annotation,
+                events: &[notice_event],
+                request_ids: &request_ids,
+                read: &read,
+            })
+            .await
+            .expect("record context.notice");
+
+            let mut outcome = Map::new();
+            outcome.insert("ok".to_owned(), json!("done"));
+            log.finish("t1", TurnState::Completed, &outcome)
+                .await
+                .expect("finish");
+        }
+
+        // Reopen on the same MemoryGates to prove durability across restart.
+        let reopened = GateLog::new_sync_durable(make_log(&store), SESSION_ID)
+            .await
+            .expect("reopen sync durable");
+        let page = reopened
+            .page(0, 100)
+            .await
+            .expect("page");
+
+        let mut model_call_indices = Vec::new();
+        let mut notices = Vec::new();
+        for ev in &page.events {
+            let parsed: serde_json::Value =
+                serde_json::from_str(ev.event.get()).expect("json event");
+            let ty = parsed["event"]["type"].as_str().unwrap_or("");
+            if ty == "model.call.completed" {
+                model_call_indices.push(
+                    parsed["event"]["payload"]["call_index"]
+                        .as_u64()
+                        .expect("call_index"),
+                );
+            } else if ty == "context.notice" {
+                notices.push(parsed["event"]["payload"].clone());
+            }
+        }
+
+        assert_eq!(model_call_indices.len(), 2, "expected 2 model calls: {model_call_indices:?}");
+        assert_eq!(notices.len(), 1, "expected 1 persisted context.notice: {notices:?}");
+        assert_eq!(notices[0]["role"], "user");
+        assert_eq!(notices[0]["text"], "finish check");
+        assert_eq!(
+            notices[0]["after_model_call_index"].as_u64(),
+            Some(model_call_indices[0]),
+            "after_model_call_index must match first model.call.completed call_index"
+        );
+    });
+}

@@ -1028,7 +1028,7 @@ async fn walk(
                 ValueKind::Route => String::from_utf8(bytes.clone()).ok().map(|model| {
                     log.route = Some(model);
                 }),
-                ValueKind::Time | ValueKind::Id => Some(()),
+                ValueKind::Time | ValueKind::Id | ValueKind::ContextNotice => Some(()),
             },
             Entry::Summary(content) => {
                 let bytes = gates

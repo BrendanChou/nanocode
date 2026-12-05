@@ -16,6 +16,7 @@ use nanocode_gatelog::{
 };
 use nanocode_sync::{Atom, AtomMap, OnceCell, OrdMap, Slot};
 use nanocode_workspace_fs::{Digest as WorkspaceDigest, Manifest};
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use crate::compact::Window;
@@ -421,6 +422,16 @@ fn covers(
         && last_entry(live, covered) == turns.last
 }
 
+#[derive(Serialize, Deserialize)]
+pub(crate) struct StoredContextNotice {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) turn: String,
+    pub(crate) role: String,
+    pub(crate) text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) after_model_call_index: Option<u64>,
+}
+
 const fn kept(fact: &StoredFact) -> bool {
     match fact {
         Fact::Input(_) | Fact::ModelOut(_) | Fact::Intent(_) | Fact::EffectResult(_) => true,
@@ -428,7 +439,7 @@ const fn kept(fact: &StoredFact) -> bool {
         Fact::Marker(Marker::Status { status, .. }) => {
             matches!(status, TurnStatus::Finished { .. })
         }
-        Fact::Marker(Marker::Blob { .. }) => true,
+        Fact::Marker(Marker::Blob { .. } | Marker::ContextNotice { .. }) => true,
         Fact::Base(_) | Fact::Marker(_) => false,
     }
 }
@@ -736,6 +747,21 @@ impl GateSession {
                 }
                 self.facts.closed();
                 keys.update(nanocode_sync::Map::clear);
+            }
+            Fact::Marker(Marker::ContextNotice {
+                turn,
+                role,
+                text,
+                after_model_call_index,
+            }) => {
+                let bytes = serde_json::to_vec(&StoredContextNotice {
+                    turn,
+                    role,
+                    text,
+                    after_model_call_index,
+                })
+                .map_err(|error| GatesError::Facts(error.to_string()))?;
+                self.value(ValueKind::ContextNotice, bytes)?;
             }
             Fact::Intent(_) | Fact::Base(_) | Fact::Marker(_) => {}
         }

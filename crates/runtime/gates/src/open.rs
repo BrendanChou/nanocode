@@ -633,7 +633,12 @@ impl GateSession {
         if walk.summarized.is_some()
             && !matches!(
                 entry,
-                Entry::Seen(_) | Entry::Value { .. } | Entry::Close(_)
+                Entry::Seen(_)
+                    | Entry::Value {
+                        what: ValueKind::Time | ValueKind::Id | ValueKind::Route,
+                        ..
+                    }
+                    | Entry::Close(_)
             )
             && !client(entry)
         {
@@ -751,29 +756,58 @@ impl GateSession {
             }
             Entry::Value { what, bytes } => {
                 let (what, bytes) = (*what, bytes.clone());
-                let decision = match what {
+                match what {
                     ValueKind::Time => {
                         let millis: [u8; MILLIS_BYTES] =
                             bytes.as_slice().try_into().map_err(|_| {
                                 GatesError::Facts("a time value is not eight bytes".to_owned())
                             })?;
-                        Decision::Time {
-                            unix_millis: u64::from_le_bytes(millis),
-                        }
+                        walk.push(
+                            out,
+                            Fact::Decision(Decision::Time {
+                                unix_millis: u64::from_le_bytes(millis),
+                            }),
+                        );
                     }
-                    ValueKind::Id => Decision::Id {
-                        id: String::from_utf8(bytes)
-                            .map_err(|error| GatesError::Facts(error.to_string()))?,
-                    },
+                    ValueKind::Id => {
+                        walk.push(
+                            out,
+                            Fact::Decision(Decision::Id {
+                                id: String::from_utf8(bytes)
+                                    .map_err(|error| GatesError::Facts(error.to_string()))?,
+                            }),
+                        );
+                    }
                     ValueKind::Route => {
                         walk.state.route = Some(bytes.clone());
-                        Decision::Route {
-                            model: String::from_utf8(bytes)
-                                .map_err(|error| GatesError::Facts(error.to_string()))?,
-                        }
+                        walk.push(
+                            out,
+                            Fact::Decision(Decision::Route {
+                                model: String::from_utf8(bytes)
+                                    .map_err(|error| GatesError::Facts(error.to_string()))?,
+                            }),
+                        );
                     }
-                };
-                walk.push(out, Fact::Decision(decision));
+                    ValueKind::ContextNotice => {
+                        let notice: crate::facts::StoredContextNotice =
+                            serde_json::from_slice(&bytes)
+                                .map_err(|error| GatesError::Facts(error.to_string()))?;
+                        let turn = if notice.turn.is_empty() {
+                            walk.state.turn.clone()
+                        } else {
+                            notice.turn
+                        };
+                        walk.push(
+                            out,
+                            Fact::Marker(Marker::ContextNotice {
+                                turn,
+                                role: notice.role,
+                                text: notice.text,
+                                after_model_call_index: notice.after_model_call_index,
+                            }),
+                        );
+                    }
+                }
             }
             Entry::Summary(content) => {
                 let bytes = match self.inline_bytes(content)? {

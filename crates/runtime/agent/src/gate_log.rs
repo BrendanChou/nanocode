@@ -20,7 +20,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json, value::RawValue};
 
 use crate::{
+    SessionEvent,
     durability::StoreError,
+    events::AgentEventKind,
     input::Prompt,
     log_common::{encoded, logged, raw},
     session_log::{
@@ -792,19 +794,65 @@ impl GateLog {
     }
 
     async fn recorded(&self, recording: Recording<'_>) -> Result<Vec<LoggedEvent>, String> {
+        #[derive(Deserialize)]
+        struct RecordedContextNotice {
+            role: String,
+            text: String,
+            #[serde(default)]
+            after_model_call_index: Option<u64>,
+        }
+
         let encoded = encoded(&recording)?;
+        let mut notices: Vec<(Option<String>, RecordedContextNotice)> = Vec::new();
+        for (event, request_id) in recording.events.iter().zip(recording.request_ids) {
+            if let SessionEvent::Agent { event, .. } = event
+                && event.kind == AgentEventKind::ContextNotice
+                && let Ok(notice) = event.decode_payload::<RecordedContextNotice>()
+            {
+                let turn = request_id.clone().or_else(|| {
+                    (!event.request_id.is_empty()).then(|| event.request_id.to_string())
+                });
+                notices.push((turn, notice));
+            }
+        }
         let at = now();
         let state = self.state().await.map_err(|error| error.to_string())?;
-        let (first, encoded) = state
+        let need_fallback = notices.iter().any(|(turn, _)| turn.is_none());
+        let (first, encoded, fallback_turn) = state
             .run(move |state| {
                 Box::pin(async move {
                     let first = state.seq + 1;
                     state.seq += encoded.len() as u64;
-                    (first, encoded)
+                    let fallback_turn = if need_fallback {
+                        state
+                            .turns
+                            .iter()
+                            .rev()
+                            .find(|turn| turn.state == TurnState::Running)
+                            .map(|turn| turn.request_id.clone())
+                    } else {
+                        None
+                    };
+                    (first, encoded, fallback_turn)
                 })
             })
             .await
             .map_err(|error| stopped(error).to_string())?;
+        for (turn, notice) in notices {
+            let Some(turn) = turn.or_else(|| fallback_turn.clone()) else {
+                continue;
+            };
+            let fact = Fact::Marker(Marker::ContextNotice {
+                turn,
+                role: notice.role,
+                text: notice.text,
+                after_model_call_index: notice.after_model_call_index,
+            });
+            self.facts
+                .append_at_tip(Box::new(move |_unseen, sink| sink.append(fact)))
+                .await
+                .map_err(|error| error.to_string())?;
+        }
         Ok(encoded
             .into_iter()
             .zip(first..)
@@ -1433,11 +1481,22 @@ fn derive_events(
         Fact::Marker(Marker::ContextNotice {
             turn, role, text, after_model_call_index,
         }) => {
+            let mapped_after = after_model_call_index.map(|index| {
+                if paging.answering.as_deref() == Some(turn.as_str()) {
+                    usize::try_from(index)
+                        .ok()
+                        .and_then(|ordinal| ordinal.checked_sub(1))
+                        .and_then(|ordinal| paging.outputs.get(ordinal))
+                        .map_or(index, |(model_seq, _)| *model_seq)
+                } else {
+                    index
+                }
+            });
             let body = event_body(
                 "context.notice",
                 &ContextNoticePayload {
                     role, text,
-                    after_model_call_index: *after_model_call_index,
+                    after_model_call_index: mapped_after,
                 },
             );
             vec![body.map(|body| logged(base, Some(turn), at, body))]

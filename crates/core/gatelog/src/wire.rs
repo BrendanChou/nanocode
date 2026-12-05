@@ -72,7 +72,7 @@ tags!(Status {
     Unknown,
     NotRun
 });
-tags!(ValueKind { Time, Id, Route });
+tags!(ValueKind { Time, Id, Route, ContextNotice });
 tags!(Outcome {
     Completed,
     Failed,
