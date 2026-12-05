@@ -1030,6 +1030,11 @@ default_table='
 1 canary_wire_parity_commentary_ends_turn canary:8 --scenario wire_parity --mutation commentary_ends_turn
 1 canary_wire_parity_drop_remote_compaction_header canary:8 --scenario wire_parity --mutation drop_remote_compaction_header
 1 canary_wire_parity_drop_crlf_and_shell_parity canary:8 --scenario wire_parity --mutation drop_crlf_and_shell_parity
+1 canary_wire_parity_headless_summarized_thinking canary:8 --scenario wire_parity --mutation headless_summarized_thinking
+1 canary_wire_parity_drop_system_tail_on_floor_release canary:8 --scenario wire_parity --mutation drop_system_tail_on_floor_release
+1 canary_wire_parity_reject_float_bash_timeout canary:8 --scenario wire_parity --mutation reject_float_bash_timeout
+1 canary_wire_parity_stale_effort_updates_beta canary:8 --scenario wire_parity --mutation stale_effort_updates_beta
+1 canary_wire_parity_fable_parity_drift canary:8 --scenario wire_parity --mutation fable_parity_drift
 4 admission pass --scenario admission
 1 admission_twice pass --scenario admission --twice
 1 canary_admission_admission_unbounded canary:8 --scenario admission --mutation admission_unbounded

@@ -424,6 +424,7 @@ pub(super) fn summarize_locked<'a>(
                 let forced = format!("{step}-text");
                 let mut response = None;
                 let mut stripped_thinking = false;
+                let mut stripped_binding = false;
                 for (force_text, step) in [(false, step), (true, forced.as_str())] {
                     let outcome = loop {
                         let effect = cursor.effect(state, step);
@@ -444,6 +445,8 @@ pub(super) fn summarize_locked<'a>(
                                     wire_profile: cursor.wire_profile.as_ref(),
                                     effect: if stripped_thinking {
                                         effect.map(|effect| effect.scoped("unsigned-thinking"))
+                                    } else if stripped_binding {
+                                        effect.map(|effect| effect.scoped("no-thinking-binding"))
                                     } else {
                                         effect
                                     },
@@ -465,6 +468,13 @@ pub(super) fn summarize_locked<'a>(
                                 retained = held.into_vec();
                                 history::strip_thinking(&mut context.messages);
                                 stripped_thinking = true;
+                            }
+                            Err(failure)
+                                if !stripped_binding
+                                    && refused_thinking_binding(&failure.error)
+                                    && strip_thinking_binding(&mut template.thinking) =>
+                            {
+                                stripped_binding = true;
                             }
                             outcome => break outcome.map_err(|failure| failure.error)?,
                         }

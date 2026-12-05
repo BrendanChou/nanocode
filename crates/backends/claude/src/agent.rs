@@ -4801,6 +4801,22 @@ fn unsigned_thinking(error: &NanocodeError) -> bool {
             .to_string()
             .contains("Invalid `signature` in `thinking` block")
 }
+fn refused_thinking_binding(error: &NanocodeError) -> bool {
+    if !matches!(error, NanocodeError::Response(_)) {
+        return false;
+    }
+    let text = error.to_string();
+    text.contains("thinking-binding-controls-2026-08-01")
+        || (text.contains("block_binding")
+            && (text.contains("Extra inputs are not permitted")
+                || text.contains("invalid_request_error")))
+}
+fn strip_thinking_binding(thinking: &mut Option<Value>) -> bool {
+    thinking
+        .as_mut()
+        .and_then(Value::as_object_mut)
+        .is_some_and(|map| map.remove("block_binding").is_some())
+}
 pub(crate) fn provider_error(error: impl std::fmt::Display) -> NanocodeError {
     unsupported(&format!("Claude Messages: {error}"))
 }
@@ -6102,6 +6118,8 @@ impl State {
         let reasoning_mode = if matches!(
             self.model().as_str(),
             "claude-opus-5-5"
+                | "claude-sonnet-5-5"
+                | "claude-haiku-5-5"
                 | "claude-fable-5-5"
                 | "claude-fable-5-2"
                 | "claude-mythos-5-2"
@@ -6194,9 +6212,10 @@ impl State {
                 )
             ))
         .then(|| {
+            let display = if self.headless { "omitted" } else { "summarized" };
             json!({
                 "type":"adaptive",
-                "display":"summarized",
+                "display":display,
                 "block_binding":{"prefix_mismatch_behavior":"drop_block"},
             })
         })
@@ -8382,4 +8401,103 @@ pub fn check_default_clearing_and_ttl(
     let cold_resume_outlived = auto_sub.outlived_cache();
 
     Ok((default_clears, explicit_5m_outlived, cold_resume_outlived))
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct ClaudeParityProbe {
+    pub headless_display: Option<String>,
+    pub interactive_display: Option<String>,
+    pub binding_refused_detected: bool,
+    pub binding_stripped: bool,
+    pub fable_finish_check: bool,
+    pub fable_has_finishing_prompt: bool,
+    pub fable_has_games_prompt: bool,
+    pub sonnet_55_adaptive_label: bool,
+    pub float_timeout_returns_within_ms: Option<u64>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[doc(hidden)]
+pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudeParityProbe, String> {
+    let client = nanocode_backend_claude_client::ClaudeClient::messages_api(
+        "https://api.anthropic.com",
+        "sk-ant-sim",
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    )
+    .map_err(|error| error.to_string())?;
+    let headless_state = assemble::build_inner(
+        ClaudeBuilder::new(Claude::new(client.clone(), "claude-opus-5-5")).headless(true),
+    )
+    .map_err(|error| error.to_string())?
+    .0;
+    let interactive_state = assemble::build_inner(
+        ClaudeBuilder::new(Claude::new(client.clone(), "claude-opus-5-5")).headless(false),
+    )
+    .map_err(|error| error.to_string())?
+    .0;
+    let fable_state = assemble::build_inner(
+        ClaudeBuilder::new(Claude::new(client.clone(), "claude-fable-5-2")).headless(true),
+    )
+    .map_err(|error| error.to_string())?
+    .0;
+    let sonnet_state = assemble::build_inner(
+        ClaudeBuilder::new(Claude::new(client, "claude-sonnet-5-5")).headless(true),
+    )
+    .map_err(|error| error.to_string())?
+    .0;
+    let mut thinking = headless_state.thinking_config();
+    let headless_display = thinking
+        .as_ref()
+        .and_then(|v| v.get("display"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let interactive_display = interactive_state
+        .thinking_config()
+        .as_ref()
+        .and_then(|v| v.get("display"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let sample_err = NanocodeError::Response(nanocode_agent_core::BackendError(Box::new(
+        crate::ClaudeError::Protocol(
+            "thinking.adaptive.block_binding.prefix_mismatch_behavior: Extra inputs are not permitted"
+                .into(),
+        ),
+    )));
+    let binding_refused_detected = refused_thinking_binding(&sample_err);
+    let binding_stripped = strip_thinking_binding(&mut thinking)
+        && thinking
+            .as_ref()
+            .and_then(|v| v.get("block_binding"))
+            .is_none();
+    let fable_sys = fable_state
+        .current_system()
+        .as_deref()
+        .and_then(Value::as_array)
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    let policy = crate::code_mode_policy::claude_tool_policy();
+    let float_timeout_returns_within_ms = policy
+        .returns_within("Bash", &json!({"command": "echo ok", "timeout": timeout_float}))
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    Ok(ClaudeParityProbe {
+        headless_display,
+        interactive_display,
+        binding_refused_detected,
+        binding_stripped,
+        fable_finish_check: fable_state.finish_check,
+        fable_has_finishing_prompt: fable_sys.contains("# Finishing work")
+            && fable_sys.contains("Edit works there without a prior Read"),
+        fable_has_games_prompt: fable_sys.contains("Do build original games,"),
+        sonnet_55_adaptive_label: sonnet_state.run_labels().0 == "adaptive",
+        float_timeout_returns_within_ms,
+    })
 }

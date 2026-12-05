@@ -25,20 +25,23 @@ pub const KILLED_LINE: &str = "[killed]";
 const EXITED_PREFIX: &str = "[exited with code ";
 
 #[doc(hidden)]
+pub fn timeout_ms(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        value
+            .as_f64()
+            .filter(|number| number.is_finite() && *number >= 0.0)
+            .map(|number| number.round().min(u64::MAX as f64) as u64)
+    })
+}
+
+#[doc(hidden)]
 pub fn parse_timeout_ms(
     fields: &serde_json::Map<String, Value>,
     default: u64,
 ) -> std::result::Result<u64, String> {
     let requested = fields
         .get("timeout")
-        .map_or(Some(default), |value| {
-            value.as_u64().or_else(|| {
-                value
-                    .as_f64()
-                    .filter(|number| number.is_finite() && *number >= 0.0)
-                    .map(|number| number.round().min(u64::MAX as f64) as u64)
-            })
-        })
+        .map_or(Some(default), timeout_ms)
         .ok_or_else(|| "invalid timeout".to_owned())?;
     if requested == 0 {
         return Err("timeout must be at least 1 millisecond".to_owned());
@@ -65,7 +68,8 @@ pub fn direct_run_time(input: &Value) -> std::time::Duration {
         Some(true) => 0,
         _ => input
             .get("timeout")
-            .and_then(Value::as_u64)
+            .and_then(timeout_ms)
+            .filter(|timeout| *timeout > 0)
             .map_or(DEFAULT_TIMEOUT_MS, |timeout| timeout.min(MAX_TIMEOUT_MS)),
     };
     std::time::Duration::from_millis(milliseconds)

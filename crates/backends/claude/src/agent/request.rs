@@ -865,6 +865,7 @@ pub(super) fn request_response<'a>(
                 let error =
                     NanocodeError::Response(nanocode_agent_core::BackendError(Box::new(error)));
                 if (unsigned_thinking(&error)
+                    || refused_thinking_binding(&error)
                     || request_too_large(&error)
                     || (refused_summary(&error)
                         && (request.compaction.is_some()
@@ -1060,7 +1061,7 @@ impl Render<'_> {
             && kept == cleared.cleared_floors
             && kept.iter().any(Option::is_some);
         if cleared.released_system {
-            request.release_system_marker();
+            request.release_system_marker_for(subscription);
         }
         if !already_marked && kept.iter().any(Option::is_some) {
             let layout = self

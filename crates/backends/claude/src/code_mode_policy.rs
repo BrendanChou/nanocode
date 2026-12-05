@@ -3,7 +3,7 @@ use std::sync::{Arc, LazyLock};
 use nanocode_tool_host::{CodeModeToolPolicy, FileAccess, WorkspaceToolRouting};
 use serde_json::Value;
 
-use crate::tools::bash::{DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS};
+use crate::tools::bash::{DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, timeout_ms};
 
 pub const HAND_TOOLS: [&str; 6] = ["Bash", "Edit", "Read", "TaskOutput", "TaskStop", "Write"];
 
@@ -47,7 +47,7 @@ impl CodeModeToolPolicy for ClaudeToolPolicy {
         }
         let timeout = match input.get("timeout") {
             None => DEFAULT_TIMEOUT_MS,
-            Some(timeout) => timeout.as_u64()?.min(MAX_TIMEOUT_MS),
+            Some(timeout) => timeout_ms(timeout).filter(|ms| *ms > 0)?.min(MAX_TIMEOUT_MS),
         };
         Some(std::time::Duration::from_millis(timeout))
     }

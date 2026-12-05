@@ -943,11 +943,22 @@ impl Log<'_> {
 fn release_system_marker(system: &[u8]) -> Option<Vec<u8>> {
     let mut parsed: serde_json::Value = serde_json::from_slice(system).ok()?;
     let blocks = parsed.as_array_mut()?;
-    let block = blocks
-        .iter_mut()
-        .rev()
-        .filter_map(serde_json::Value::as_object_mut)
-        .find(|block| block.contains_key("cache_control"))?;
+    let marked = blocks
+        .iter()
+        .filter(|block| block.get("cache_control").is_some())
+        .count();
+    let block = if marked >= 2 {
+        blocks
+            .iter_mut()
+            .filter_map(serde_json::Value::as_object_mut)
+            .find(|block| block.contains_key("cache_control"))?
+    } else {
+        blocks
+            .iter_mut()
+            .rev()
+            .filter_map(serde_json::Value::as_object_mut)
+            .find(|block| block.contains_key("cache_control"))?
+    };
     block.remove("cache_control");
     serde_json::to_vec(&parsed).ok()
 }

@@ -556,7 +556,8 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         || !(builder.skip_finish_check
             || (builder.codesign
                 && (builder.claude.model.starts_with("claude-opus-")
-                    || builder.claude.model.starts_with("claude-sonnet-"))
+                    || builder.claude.model.starts_with("claude-sonnet-")
+                    || builder.claude.model.starts_with("claude-fable-"))
                 && builder.late_finish_check.is_none()
                 && builder.finish_check_min_requests.is_none()));
     let memory_budget = builder

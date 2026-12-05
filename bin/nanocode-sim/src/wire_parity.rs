@@ -60,6 +60,11 @@ pub enum WireParityMutation {
     CommentaryEndsTurn,
     DropRemoteCompactionHeader,
     DropCrlfAndShellParity,
+    HeadlessSummarizedThinking,
+    DropSystemTailOnFloorRelease,
+    RejectFloatBashTimeout,
+    StaleEffortUpdatesBeta,
+    FableParityDrift,
 }
 
 impl WireParityMutation {
@@ -88,6 +93,11 @@ impl WireParityMutation {
         Self::CommentaryEndsTurn,
         Self::DropRemoteCompactionHeader,
         Self::DropCrlfAndShellParity,
+        Self::HeadlessSummarizedThinking,
+        Self::DropSystemTailOnFloorRelease,
+        Self::RejectFloatBashTimeout,
+        Self::StaleEffortUpdatesBeta,
+        Self::FableParityDrift,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -117,6 +127,11 @@ impl WireParityMutation {
             "commentary_ends_turn" => Some(Self::CommentaryEndsTurn),
             "drop_remote_compaction_header" => Some(Self::DropRemoteCompactionHeader),
             "drop_crlf_and_shell_parity" => Some(Self::DropCrlfAndShellParity),
+            "headless_summarized_thinking" => Some(Self::HeadlessSummarizedThinking),
+            "drop_system_tail_on_floor_release" => Some(Self::DropSystemTailOnFloorRelease),
+            "reject_float_bash_timeout" => Some(Self::RejectFloatBashTimeout),
+            "stale_effort_updates_beta" => Some(Self::StaleEffortUpdatesBeta),
+            "fable_parity_drift" => Some(Self::FableParityDrift),
             _ => None,
         }
     }
@@ -148,6 +163,11 @@ impl WireParityMutation {
             Self::CommentaryEndsTurn => "commentary_ends_turn",
             Self::DropRemoteCompactionHeader => "drop_remote_compaction_header",
             Self::DropCrlfAndShellParity => "drop_crlf_and_shell_parity",
+            Self::HeadlessSummarizedThinking => "headless_summarized_thinking",
+            Self::DropSystemTailOnFloorRelease => "drop_system_tail_on_floor_release",
+            Self::RejectFloatBashTimeout => "reject_float_bash_timeout",
+            Self::StaleEffortUpdatesBeta => "stale_effort_updates_beta",
+            Self::FableParityDrift => "fable_parity_drift",
         }
     }
 
@@ -1151,10 +1171,150 @@ fn check_extended_parity(
         ));
     }
 
+    let timeout_float = 1500.5 + (seed % 5000) as f64;
+    let expected_timeout_ms = timeout_float.round() as u64;
+    let probe = nanocode::claude::check_claude_parity(timeout_float)?;
+    let headless_display = if mutation == WireParityMutation::HeadlessSummarizedThinking {
+        Some("summarized".to_owned())
+    } else {
+        probe.headless_display.clone()
+    };
+    if headless_display.as_deref() != Some("omitted") {
+        return Err(format!(
+            "headless Claude adaptive thinking must use display=omitted, got {headless_display:?}"
+        ));
+    }
+    if probe.interactive_display.as_deref() != Some("summarized") {
+        return Err(format!(
+            "interactive Claude adaptive thinking lost display=summarized, got {:?}",
+            probe.interactive_display
+        ));
+    }
+    if !probe.binding_refused_detected || !probe.binding_stripped {
+        return Err("Claude thinking-binding-controls 400 fallback did not detect/strip block_binding".to_owned());
+    }
+
+    let returns_ms = if mutation == WireParityMutation::RejectFloatBashTimeout {
+        None
+    } else {
+        probe.float_timeout_returns_within_ms
+    };
+    if returns_ms != Some(expected_timeout_ms) {
+        return Err(format!(
+            "Claude CodeMode returns_within rejected float Bash timeout {timeout_float} (got {returns_ms:?}, expected Some({expected_timeout_ms}))"
+        ));
+    }
+    let direct_ms = nanocode::claude::tools::bash::direct_run_time(&json!({
+        "command": "echo hi",
+        "timeout": timeout_float
+    }))
+    .as_millis() as u64;
+    if direct_ms != expected_timeout_ms {
+        return Err(format!(
+            "Claude Bash direct_run_time rejected float timeout {timeout_float} (got {direct_ms}, expected {expected_timeout_ms})"
+        ));
+    }
+
+    let mut req_release = MessagesRequest {
+        model: "claude-opus-5-5".to_owned(),
+        max_tokens: 1024,
+        cache_control: Some(CacheControl::ephemeral()),
+        output_config: None,
+        speed: None,
+        tool_choice: None,
+        thinking: None,
+        context_management: None,
+        compaction: None,
+        diagnostics: None,
+        system: Some(Arc::new(json!([
+            {
+                "type": "text",
+                "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+                "cache_control": {"type": "ephemeral"}
+            },
+            {
+                "type": "text",
+                "text": format!("Full system prompt for seed {seed}"),
+                "cache_control": {"type": "ephemeral"}
+            }
+        ]))),
+        messages: Vec::new(),
+        container: None,
+        tools: claude_tools(2),
+        effort_updates: true,
+    };
+    if mutation == WireParityMutation::DropSystemTailOnFloorRelease {
+        req_release.release_system_marker_for(true);
+    } else {
+        req_release.release_system_marker_for(false);
+    }
+    let sys_arr = req_release
+        .system
+        .as_deref()
+        .and_then(Value::as_array)
+        .ok_or("release_system_marker_for lost system array")?;
+    if sys_arr[0].get("cache_control").is_some() || sys_arr[1].get("cache_control").is_none() {
+        return Err(
+            "non-subscription release_system_marker dropped sys[last] instead of sys[0] identity"
+                .to_owned(),
+        );
+    }
+
+    let wire_effort = profile_api
+        .view()
+        .prepare_cached_wire_stamped(
+            &req_release,
+            &[Message::text(Role::User, format!("effort seed {seed}"))],
+            true,
+            None,
+            None,
+        )
+        .map_err(|e| format!("prepare wire_effort: {e}"))?;
+    let effort_headers = messages_headers(
+        HeaderMap::new(),
+        &wire_effort,
+        None,
+        "sk-ant-api03-test",
+        false,
+    )
+    .map_err(|e| format!("effort messages_headers: {e}"))?;
+    let effort_beta = if mutation == WireParityMutation::StaleEffortUpdatesBeta {
+        "mid-conversation-output-config-2026-07-01"
+    } else {
+        effort_headers
+            .get("anthropic-beta")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+    };
+    if !effort_beta.contains("per-turn-control-2026-07-01")
+        || effort_beta.contains("mid-conversation-output-config-2026-07-01")
+    {
+        return Err(format!(
+            "Claude effort_updates beta drifted from upstream per-turn-control-2026-07-01 (got {effort_beta:?})"
+        ));
+    }
+    if nanocode::claude::upstream::VERSION != "2.1.337"
+        || nanocode::claude::subscription_wire::CLAUDE_CODE_VERSION != "2.1.337"
+        || nanocode::claude::subscription_wire::CLAUDE_CODE_SDK_VERSION != "0.128.0"
+    {
+        return Err("Claude upstream/subscription version constants drifted from 2.1.337 / 0.128.0".to_owned());
+    }
+
+    let fable_ok = mutation != WireParityMutation::FableParityDrift
+        && !probe.fable_finish_check
+        && probe.fable_has_finishing_prompt
+        && probe.fable_has_games_prompt
+        && probe.sonnet_55_adaptive_label;
+    if !fable_ok {
+        return Err(format!(
+            "Claude Fable 5.2 / Sonnet 5.5 parity check failed: {probe:?}"
+        ));
+    }
+
     stats.prefix_checks += 4;
     *digest = fnv(
         *digest,
-        &(ts_count as u64 + notify_count as u64).to_le_bytes(),
+        &(ts_count as u64 + notify_count as u64 + expected_timeout_ms).to_le_bytes(),
     );
     Ok(())
 }

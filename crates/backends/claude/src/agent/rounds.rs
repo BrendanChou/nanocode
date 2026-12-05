@@ -407,6 +407,7 @@ pub(super) fn run_rounds<'a>(
             let step = format!("model-{}", index.saturating_add(cursor.model_step_offset));
             let mut stripped_thinking = false;
             let mut plain_summary = false;
+            let mut stripped_binding = false;
             let mut fresh_tools = false;
             let mut compacted = false;
             let mut attempted_scope = String::new();
@@ -442,6 +443,7 @@ pub(super) fn run_rounds<'a>(
                 let effect = cursor.effect(state, &step);
                 let scope = [
                     (stripped_thinking, "unsigned-thinking"),
+                    (stripped_binding, "no-thinking-binding"),
                     (plain_summary, "plain-summary"),
                     (fresh_tools, "fresh-tools"),
                     (compacted, "request-too-large"),
@@ -507,6 +509,21 @@ pub(super) fn run_rounds<'a>(
                         history::strip_thinking(&mut pending);
                         history::strip_thinking(&mut conversation.messages);
                         stripped_thinking = true;
+                    }
+                    Err(failure)
+                        if !stripped_binding
+                            && failure.recovery.is_none()
+                            && refused_thinking_binding(&failure.error)
+                            && strip_thinking_binding(&mut cursor.template.thinking) =>
+                    {
+                        nanocode_trace::warn!(
+                            target: "nanocode_claude",
+                            session_id = %state.session_id,
+                            model_call_index = index.saturating_add(1),
+                            error = %failure.error,
+                            "Claude refused thinking-binding-controls; dropping block_binding and retrying once"
+                        );
+                        stripped_binding = true;
                     }
                     Err(failure)
                         if !plain_summary

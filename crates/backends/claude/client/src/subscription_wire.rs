@@ -3,8 +3,8 @@ use nanocode_digest::Sha256;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub const CLAUDE_CODE_VERSION: &str = "2.1.304";
-pub const CLAUDE_CODE_SDK_VERSION: &str = "0.112.1";
+pub const CLAUDE_CODE_VERSION: &str = "2.1.337";
+pub const CLAUDE_CODE_SDK_VERSION: &str = "0.128.0";
 pub const IDENTITY: &str = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
 const LEGACY_IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
 const BILLING: &str = "x-anthropic-billing-header:";

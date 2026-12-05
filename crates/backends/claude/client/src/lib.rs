@@ -69,7 +69,7 @@ pub const MESSAGES_HEAD_TIMEOUT: Duration = Duration::from_secs(600);
 
 const FAST_MODE_BETA: &str = "fast-mode-2026-02-01";
 const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
-const EFFORT_UPDATES_BETA: &str = "mid-conversation-output-config-2026-07-01";
+const EFFORT_UPDATES_BETA: &str = "per-turn-control-2026-07-01";
 const COMPACTION_BETA: &str = "compact-2026-09-04";
 const INLINE_TOOLS_BETA: &str = "inline-tools-2026-09-15";
 const STRUCTURED_OUTPUTS_BETA: &str = "structured-outputs-2025-12-15";
@@ -2017,7 +2017,7 @@ impl MessagesRequest {
             Ok(spare) => spare,
             Err(err) => {
                 let system = self.system.clone();
-                if self.release_system_marker() {
+                if self.release_system_marker_for(subscription) {
                     room(self)?
                 } else {
                     self.system = system;
@@ -2027,7 +2027,7 @@ impl MessagesRequest {
         };
         if blocks.len() > spare {
             let system = self.system.clone();
-            if self.release_system_marker() && room(self)? > spare {
+            if self.release_system_marker_for(subscription) && room(self)? > spare {
                 spare += 1;
             } else {
                 self.system = system;
@@ -2043,24 +2043,39 @@ impl MessagesRequest {
 
     #[doc(hidden)]
     pub fn release_system_marker(&mut self) -> bool {
-        let marked = matches!(
-            self.system.as_deref(),
-            Some(Value::Array(blocks)) if blocks.iter().any(|block| block.get("cache_control").is_some())
-        );
-        if let Some(Value::Array(blocks)) = self
-            .system
-            .as_mut()
-            .filter(|_| marked)
-            .map(std::sync::Arc::make_mut)
-            && let Some(block) = blocks
-                .iter_mut()
-                .rev()
-                .filter_map(Value::as_object_mut)
-                .find(|block| block.contains_key("cache_control"))
-        {
-            block.remove("cache_control");
+        self.release_system_marker_for(true)
+    }
+
+    #[doc(hidden)]
+    pub fn release_system_marker_for(&mut self, subscription: bool) -> bool {
+        let marked = match self.system.as_deref() {
+            Some(Value::Array(blocks)) => blocks
+                .iter()
+                .filter(|block| block.get("cache_control").is_some())
+                .count(),
+            _ => 0,
+        };
+        if marked == 0 {
+            return false;
         }
-        marked
+        if let Some(Value::Array(blocks)) = self.system.as_mut().map(std::sync::Arc::make_mut) {
+            let block = if !subscription && marked >= 2 {
+                blocks
+                    .iter_mut()
+                    .filter_map(Value::as_object_mut)
+                    .find(|block| block.contains_key("cache_control"))
+            } else {
+                blocks
+                    .iter_mut()
+                    .rev()
+                    .filter_map(Value::as_object_mut)
+                    .find(|block| block.contains_key("cache_control"))
+            };
+            if let Some(block) = block {
+                block.remove("cache_control");
+            }
+        }
+        true
     }
 
     pub fn explicit_cache_tail(&mut self) -> Result<(), ClaudeError> {
@@ -3838,7 +3853,7 @@ pub fn messages_headers(
             ("x-app", "cli".into()),
             ("x-stainless-lang", "js".into()),
             ("x-stainless-runtime", "node".into()),
-            ("x-stainless-runtime-version", "v26.3.0".into()),
+            ("x-stainless-runtime-version", "v26.12.1".into()),
             (
                 "x-stainless-package-version",
                 subscription_wire::CLAUDE_CODE_SDK_VERSION.into(),
