@@ -620,3 +620,199 @@ fn context_notice_persists_and_aligns_after_model_call_index() {
         );
     });
 }
+
+#[test]
+fn nested_code_mode_calls_derived_from_effect_result_metadata() {
+    use nanocode_durability::facts::{EffectResult as FactEffectResult, Fact, ModelOut, Value};
+    use nanocode_gatelog::Block;
+
+    struct ToolUseExtract;
+    impl Extract for ToolUseExtract {
+        fn blocks(&self, _: &RawValue) -> Result<Extracted, String> {
+            Ok(Extracted {
+                blocks: vec![Block::ToolUse {
+                    id: "toolu_exec_1".to_owned(),
+                    tool: 0,
+                    input: br#"{"code":"await tools.Bash({ command: 'echo hi' })"}"#.to_vec(),
+                }],
+                cost: 0,
+                retrievable: false,
+            })
+        }
+        fn response(&self, _: &[Block]) -> Result<Box<RawValue>, String> {
+            serde_json::value::to_raw_value(&json!({
+                "model": "claude-test",
+                "stop_reason": "tool_use",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_exec_1",
+                    "name": "exec",
+                    "input": { "code": "await tools.Bash({ command: 'echo hi' })" }
+                }],
+                "usage": { "input_tokens": 10, "output_tokens": 5 }
+            }))
+            .map_err(|e| e.to_string())
+        }
+        fn intended(&self, _: &[Block], _: usize) -> Option<Intended> {
+            None
+        }
+    }
+
+    let rt = nanocode_executor::Builder::new_multi_thread()
+        .worker_threads(2)
+        .build()
+        .expect("a tokio runtime");
+
+    rt.block_on(async {
+        let store = make_store();
+        let make_log = |store: &Arc<MemoryGates>| {
+            let config = GateConfig {
+                store: Arc::clone(store) as SharedGates,
+                policy: Policy {
+                    codec: Codec::Plain,
+                    at_risk: AtRisk::default(),
+                    seen: Window::Turns(64),
+                    thinking: ThinkingRetention::Session,
+                },
+                extract: Arc::new(ToolUseExtract),
+                tools: Arc::new(MinimalTools),
+                workspace: None,
+            };
+            let facts = Arc::new(GateFacts::new(config));
+            facts.log(SESSION_ID)
+        };
+
+        let log = GateLog::new_sync_durable(make_log(&store), SESSION_ID)
+            .await
+            .expect("open sync durable");
+        log.submit(&submission("t1")).await.expect("submit");
+        log.start("t1").await.expect("start");
+
+        let model_out = serde_json::value::to_raw_value(&json!({
+            "model": "claude-test",
+            "stop_reason": "tool_use",
+            "content": [{
+                "type": "tool_use",
+                "id": "toolu_exec_1",
+                "name": "exec",
+                "input": { "code": "await tools.Bash({ command: 'echo hi' })" }
+            }],
+            "usage": { "input_tokens": 10, "output_tokens": 5 }
+        }))
+        .expect("model_out");
+        log.facts()
+            .append_at_tip(Box::new(move |_unseen, sink| {
+                sink.append(Fact::ModelOut(ModelOut {
+                    turn: "t1".to_owned(),
+                    response: Value::Inline(model_out),
+                    content: None,
+                    replayed: false,
+                    duration_ns: Some(1000),
+                    attempt: None,
+                    time_to_first_event_ns: None,
+                    time_to_first_output_ns: None,
+                }))
+            }))
+            .await
+            .expect("append model_out");
+
+        let effect_output = serde_json::value::to_raw_value(&json!({
+            "success": true,
+            "output": "Script completed",
+            "metadata": {
+                "_nanocode_code": {
+                    "origin_call_id": "toolu_exec_1",
+                    "running": false,
+                    "calls": [
+                        {
+                            "call_id": "toolu_exec_1/code-1",
+                            "name": "Bash",
+                            "input": { "command": "echo hi" },
+                            "output": "hi\n",
+                            "structured_result": { "stdout": "hi\n", "exit_code": 0 },
+                            "metadata": null,
+                            "success": true,
+                            "started_after_ns": 100,
+                            "duration_ns": 200
+                        }
+                    ]
+                }
+            }
+        }))
+        .expect("effect output");
+
+        log.facts()
+            .append_at_tip(Box::new(move |_unseen, sink| {
+                sink.append(Fact::EffectResult(FactEffectResult {
+                    call_id: "toolu_exec_1".to_owned(),
+                    output: Value::Inline(effect_output),
+                    duration_ns: Some(500),
+                    status: Some("completed".to_owned()),
+                    tool: Some("exec".to_owned()),
+                    structured_result: None,
+                }))
+            }))
+            .await
+            .expect("append effect result");
+
+        let mut outcome = Map::new();
+        outcome.insert("ok".to_owned(), json!("done"));
+        log.finish("t1", TurnState::Completed, &outcome)
+            .await
+            .expect("finish");
+
+        let page = log.page(0, 100).await.expect("page");
+        let mut tool_calls = Vec::new();
+        let mut tool_results = Vec::new();
+        let mut nested_call_seq = None;
+        for ev in &page.events {
+            let parsed: serde_json::Value = serde_json::from_str(ev.event.get()).unwrap();
+            let ty = parsed["event"]["type"].as_str().unwrap_or("");
+            let payload = &parsed["event"]["payload"];
+            if ty == "tool.call" {
+                if payload["call_id"] == "toolu_exec_1/code-1" {
+                    nested_call_seq = Some(ev.seq);
+                    assert_eq!(payload["parent_call_id"], "toolu_exec_1");
+                    assert_eq!(payload["tool"], "Bash");
+                    assert_eq!(payload["arguments"]["command"], "echo hi");
+                }
+                tool_calls.push(payload["call_id"].as_str().unwrap().to_owned());
+            } else if ty == "tool.result" {
+                if payload["call_id"] == "toolu_exec_1/code-1" {
+                    assert_eq!(payload["parent_call_id"], "toolu_exec_1");
+                    assert_eq!(payload["tool"], "Bash");
+                    assert_eq!(payload["result"]["text"], "hi\n");
+                    assert_eq!(payload["structured_result"]["exit_code"], 0);
+                    assert_eq!(payload["status"], "completed");
+                }
+                tool_results.push(payload["call_id"].as_str().unwrap().to_owned());
+            }
+        }
+        assert!(
+            tool_calls.contains(&"toolu_exec_1/code-1".to_owned()),
+            "missing nested tool.call: {tool_calls:?}, events={:?}",
+            page.events.iter().map(|e| (e.seq, e.event.get())).collect::<Vec<_>>()
+        );
+        assert_eq!(tool_results, vec!["toolu_exec_1/code-1", "toolu_exec_1"]);
+
+        let after_nested = log
+            .page(nested_call_seq.unwrap(), 100)
+            .await
+            .expect("page after nested");
+        let rest: Vec<String> = after_nested
+            .events
+            .iter()
+            .map(|ev| {
+                let parsed: serde_json::Value = serde_json::from_str(ev.event.get()).unwrap();
+                format!(
+                    "{}:{}",
+                    parsed["event"]["type"].as_str().unwrap(),
+                    parsed["event"]["payload"]["call_id"].as_str().unwrap_or("")
+                )
+            })
+            .collect();
+        assert_eq!(rest[0], "tool.result:toolu_exec_1/code-1");
+        assert_eq!(rest[1], "tool.result:toolu_exec_1");
+        assert_eq!(rest[2], "run.completed:");
+    });
+}

@@ -886,7 +886,7 @@ impl EventLog for GateLog {
 // (i in 0..SUB-1). This gives every derived event its own stable cursor that
 // survives compaction and pagination at any page boundary.
 
-const SUB: u64 = 4;
+const SUB: u64 = 1 << 16;
 
 #[derive(Serialize)]
 struct StoredAgentEvent<'a> {
@@ -992,11 +992,58 @@ struct ToolResultPayload<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     duration_ns: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    started_after_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     structured_result: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_call_id: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct OutputCodeMetadata {
+    #[serde(default)]
+    metadata: Option<CodeMetadataField>,
+}
+
+#[derive(Deserialize)]
+struct CodeMetadataField {
+    #[serde(default, rename = "_nanocode_code")]
+    code: Option<NestedCodeBlock>,
+}
+
+#[derive(Deserialize)]
+struct NestedCodeBlock {
+    #[serde(default)]
+    origin_call_id: Option<String>,
+    #[serde(default)]
+    calls: Vec<NestedCodeCall>,
+}
+
+#[derive(Deserialize)]
+struct NestedCodeCall {
+    call_id: String,
+    name: String,
+    #[serde(default)]
+    input: Option<Box<RawValue>>,
+    #[serde(default)]
+    output: Option<Box<RawValue>>,
+    #[serde(default)]
+    structured_result: Option<Box<RawValue>>,
+    #[serde(default)]
+    success: Option<bool>,
+    #[serde(default)]
+    started_after_ns: Option<u64>,
+    #[serde(default)]
+    duration_ns: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct TextResult<'a> {
+    text: Option<&'a RawValue>,
 }
 
 #[derive(Serialize)]
@@ -1439,20 +1486,82 @@ fn derive_events(
                 _ => return Vec::new(),
             };
             let called = paging.calls.get(call_id);
+            let turn = paging.turn_of(fact);
+            let mut events = Vec::new();
+            let mut offset: u64 = 0;
+            if output_value.get().contains("_nanocode_code")
+                && let Ok(parsed) = serde_json::from_str::<OutputCodeMetadata>(output_value.get())
+                && let Some(code) = parsed.metadata.and_then(|meta| meta.code)
+            {
+                let parent_id = code.origin_call_id.as_deref().unwrap_or(call_id.as_str());
+                // Reserve SUB - 1 for run.completed when this fact is the turn's last fact.
+                let max_nested = usize::try_from((SUB - 2) / 2).unwrap_or(0);
+                for nested in code.calls.iter().take(max_nested) {
+                    if paging.calls.contains_key(nested.call_id.as_str()) {
+                        continue;
+                    }
+                    let call_body = event_body(
+                        "tool.call",
+                        &ToolCallPayload {
+                            call_id: nested.call_id.as_str(),
+                            tool: nested.name.as_str(),
+                            arguments: nested.input.as_deref(),
+                            parent_call_id: Some(parent_id),
+                        },
+                    );
+                    events.push(
+                        call_body
+                            .map(|body| logged(base.saturating_add(offset), turn, at, body)),
+                    );
+                    let result_body = raw(&TextResult {
+                        text: nested.output.as_deref(),
+                    })
+                    .and_then(|result_raw| {
+                        event_body(
+                            "tool.result",
+                            &ToolResultPayload {
+                                call_id: nested.call_id.as_str(),
+                                result: &result_raw,
+                                duration_ns: nested.duration_ns,
+                                started_after_ns: nested.started_after_ns,
+                                status: nested
+                                    .success
+                                    .map(|ok| if ok { "completed" } else { "failed" }),
+                                tool: Some(nested.name.as_str()),
+                                structured_result: nested
+                                    .structured_result
+                                    .as_deref()
+                                    .filter(|v| v.get() != "null"),
+                                parent_call_id: Some(parent_id),
+                            },
+                        )
+                    });
+                    events.push(
+                        result_body
+                            .map(|body| logged(base.saturating_add(offset + 1), turn, at, body)),
+                    );
+                    offset = offset.saturating_add(2);
+                }
+            }
             let body = event_body(
                 "tool.result",
                 &ToolResultPayload {
                     call_id,
                     result: output_value,
                     duration_ns: *duration_ns,
+                    started_after_ns: None,
                     status: status.as_deref().or_else(|| succeeded(output_value)),
                     tool: tool
                         .as_deref()
                         .or_else(|| called.map(|called| called.tool.as_str())),
                     structured_result: structured_result.as_deref(),
+                    parent_call_id: None,
                 },
             );
-            vec![body.map(|body| logged(base, paging.turn_of(fact), at, body))]
+            events.push(
+                body.map(|body| logged(base.saturating_add(offset), turn, at, body)),
+            );
+            events
         }
         Fact::Marker(Marker::Status {
             turn,
