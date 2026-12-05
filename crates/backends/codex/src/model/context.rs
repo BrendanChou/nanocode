@@ -158,6 +158,10 @@ impl ContextState {
 
 fn canonical_host_instructions(text: &str) -> Option<&str> {
     let tail = text.strip_prefix(&permissions_instructions())?;
+    let tail = super::input::MULTI_AGENT_MODES
+        .iter()
+        .find_map(|mode| tail.strip_suffix(mode)?.strip_suffix("\n\n"))
+        .unwrap_or(tail);
     if tail.is_empty() {
         Some(tail)
     } else {

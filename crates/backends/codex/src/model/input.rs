@@ -100,6 +100,9 @@ const PROACTIVE_MULTI_AGENT_MODE: &str = concat!(
     "</multi_agent_mode>"
 );
 
+pub(in crate::model) const MULTI_AGENT_MODES: [&str; 2] =
+    [EXPLICIT_REQUEST_ONLY_MULTI_AGENT_MODE, PROACTIVE_MULTI_AGENT_MODE];
+
 pub(in crate::model) fn developer_context(
     config: &ModelConfig,
     has_subagents: bool,
