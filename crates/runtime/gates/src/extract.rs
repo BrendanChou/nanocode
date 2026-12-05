@@ -5,7 +5,7 @@ use nanocode_tool_contracts::ToolOutput;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::value::RawValue;
-use serde_json::{json, Value};
+use serde_json::{Map, Value, json};
 
 pub struct Extracted {
     pub blocks: Vec<Block>,
@@ -118,6 +118,14 @@ const CONTENT: &str = "content";
 const USAGE: &str = "usage";
 const OUTPUT_TOKENS: &str = "output_tokens";
 const INPUT_TOKENS: &str = "input_tokens";
+const COUNTED: [&str; 4] = [
+    INPUT_TOKENS,
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+    OUTPUT_TOKENS,
+];
+const CACHE_CREATION: &str = "cache_creation";
+const CREATED: [&str; 2] = ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"];
 const KIND: &str = "type";
 const TEXT_FIELDS: usize = 2;
 const COMPACTING: &str = "compacting";
@@ -285,9 +293,30 @@ fn usage_cost(raw: Option<&RawValue>) -> u64 {
         .unwrap_or_default()
 }
 
+fn counted(raw: &RawValue, names: &[&str], nested: bool) -> Map<String, Value> {
+    let mut kept = Map::new();
+    let Ok(fields) = serde_json::from_str::<Fields<'_>>(raw.get()) else {
+        return kept;
+    };
+    for (name, value) in fields.0 {
+        if nested && name == CACHE_CREATION {
+            let created = counted(value, &CREATED, false);
+            if !created.is_empty() {
+                kept.insert(name.into_owned(), Value::Object(created));
+            }
+        } else if names.contains(&name.as_ref())
+            && let Ok(tokens) = serde_json::from_str::<u64>(value.get())
+            && tokens > 0
+        {
+            kept.insert(name.into_owned(), tokens.into());
+        }
+    }
+    kept
+}
+
 struct Envelope<'a> {
     fields: &'a [(String, &'a RawValue)],
-    usage: Option<&'a RawValue>,
+    usage: Option<&'a Map<String, Value>>,
 }
 
 impl Serialize for Envelope<'_> {
@@ -530,13 +559,16 @@ impl Extract for Messages {
         let content_raw =
             content_raw.ok_or_else(|| "a model response has no content array".to_owned())?;
         let cost = usage_cost(usage_raw);
+        let usage = usage_raw
+            .map(|raw| counted(raw, &COUNTED, true))
+            .filter(|usage| !usage.is_empty());
         let content_blocks: Vec<&RawValue> =
             serde_json::from_str(content_raw.get()).map_err(|error| error.to_string())?;
         let mut blocks = Vec::with_capacity(content_blocks.len() + 1);
         blocks.push(Block::Native(
             serde_json::to_vec(&Envelope {
                 fields: &rest,
-                usage: usage_raw,
+                usage: usage.as_ref(),
             })
             .map_err(|error| error.to_string())?,
         ));
