@@ -5,6 +5,10 @@
 //! .text, and links it into every binary that links this crate: a cargo:rustc-link-lib of a library reaches each
 //! final link, and lld (or GNU ld) reads an input that is not an object as a linker script. NANOCODE_TEXT_ORDER=0
 //! turns it off; BOLT builds (scripts/build-cli.sh links them with --emit-relocs) lay text out themselves.
+//!
+//! The script also marks where .text.hot starts and ends, and sets cfg nanocode_text_order, under which
+//! entry::split_cold_segments runs before main: it keeps the kernel's fault-around from mapping whole 64 KiB windows
+//! of the cold text and read-only data around the few functions and constants a session touches there.
 
 use std::{env, fmt::Write as _, fs, path::Path};
 
@@ -14,6 +18,7 @@ const PROFILES: [&str; 2] = ["dist", "lite"];
 fn main() {
     println!("cargo:rerun-if-changed=text.order");
     println!("cargo:rerun-if-env-changed=NANOCODE_TEXT_ORDER");
+    println!("cargo::rustc-check-cfg=cfg(nanocode_text_order)");
     let var = |key: &str| env::var(key).unwrap_or_default();
     if var("CARGO_CFG_TARGET_OS") != "linux"
         || var("CARGO_CFG_TARGET_ENV") != "gnu"
@@ -38,7 +43,8 @@ fn main() {
     }
     let order = fs::read_to_string(Path::new(&var("CARGO_MANIFEST_DIR")).join("text.order"))
         .expect("crates/core/sys/text.order");
-    let mut script = String::from("SECTIONS {\n  .text.hot : {\n");
+    let mut script =
+        String::from("SECTIONS {\n  .text.hot : {\n    HIDDEN(__nanocode_text_hot_start = .);\n");
     for name in order
         .lines()
         .map(str::trim)
@@ -46,8 +52,9 @@ fn main() {
     {
         let _ = writeln!(script, "    *(.text.{name} .text.unlikely.{name})");
     }
-    script.push_str("  }\n} INSERT BEFORE .text;\n");
+    script.push_str("    HIDDEN(__nanocode_text_hot_end = .);\n  }\n} INSERT BEFORE .text;\n");
     fs::write(Path::new(&out).join(SCRIPT), script).expect("write the text order linker script");
     println!("cargo:rustc-link-search=native={out}");
     println!("cargo:rustc-link-lib=dylib:+verbatim={SCRIPT}");
+    println!("cargo:rustc-cfg=nanocode_text_order");
 }
