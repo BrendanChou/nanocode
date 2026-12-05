@@ -308,10 +308,11 @@ async fn serve(
     rng: &mut Rng,
     migrated: &[Migrated; 2],
     stats: &mut MigratedStats,
-) {
+) -> Option<String> {
     let log = SqlLog::new(Arc::clone(host), &migrated[0]);
     let index = WakeIndex::new(Arc::clone(host), &migrated[1]);
     let parts = SqlParts::new(Arc::clone(host)).with_notify(false);
+    let mut migrating = None;
     for _ in 0..rng.range(OPS.start, OPS.end) {
         stats.serving_calls += 1;
         let scope = format!("scope-{}", rng.below(SCOPES));
@@ -339,11 +340,22 @@ async fn serve(
                 )
                 .await
             }
-            5 => index.prepare().await,
+            5 => {
+                let before = host.database.read(|database| database.issued.len());
+                let prepared = index.prepare().await;
+                let issued = host.database.read(|database| database.issued[before..].to_vec());
+                if let Some((_, sql)) = issued.first() {
+                    migrating.get_or_insert_with(|| {
+                        format!("preparing a migrated wake index issued {}: {sql}", issued.len())
+                    });
+                }
+                prepared
+            }
             6 => parts.prepare(PARTS).await,
             _ => index.write(&scope, &summary).await,
         };
     }
+    migrating
 }
 
 fn run_seed(seed: u64, mutation: MigratedMutation) -> Outcome {
@@ -434,8 +446,8 @@ fn run_seed(seed: u64, mutation: MigratedMutation) -> Outcome {
             }
         };
         host.phase.set(Phase::Serve);
-        serve(&host, &mut rng, &migrated, &mut stats).await;
-        ddl_in(&host.database.get(), Phase::Serve)
+        let migrating = serve(&host, &mut rng, &migrated, &mut stats).await;
+        ddl_in(&host.database.get(), Phase::Serve).or(migrating)
     });
     log_sim::mutate(Rule::None);
     durability_sim::mutate(DurabilityRule::None);
