@@ -473,6 +473,7 @@ impl ModelRun {
                 CompactionContext {
                     snapshot: session.context.snapshot(),
                     phase: CompactionPhase::PreTurn,
+                    has_subagents: session.tools.contains("spawn_agent"),
                 },
             );
             let mut compaction = std::pin::pin!(compaction);
@@ -511,7 +512,10 @@ impl ModelRun {
             if update.full {
                 session
                     .conversation
-                    .append_canonical_context(developer_context(&self.config), update.item);
+                    .append_canonical_context(
+                        developer_context(&self.config, session.tools.contains("spawn_agent")),
+                        update.item,
+                    );
                 session
                     .context
                     .observe_host_instructions(&host_instructions);
@@ -610,7 +614,13 @@ impl ModelRun {
                 &tools.context_shell(),
                 self.context_source.execution_environment(),
             );
-            let mut history = task_input(&self.config, &task, user_content, &context_snapshot);
+            let mut history = task_input(
+                &self.config,
+                &task,
+                user_content,
+                &context_snapshot,
+                tools.contains("spawn_agent"),
+            );
             let mut pending = std::mem::take(&mut self.pending_developer_messages);
             for item in &mut pending {
                 assign_missing_response_item_id(item);
@@ -1074,6 +1084,7 @@ impl ModelRun {
                         CompactionContext {
                             snapshot: session.context.snapshot(),
                             phase: CompactionPhase::MidTurn,
+                            has_subagents: session.tools.contains("spawn_agent"),
                         },
                     )
                     .await?;
@@ -1104,6 +1115,7 @@ impl ModelRun {
                         CompactionContext {
                             snapshot: session.context.snapshot(),
                             phase: CompactionPhase::MidTurn,
+                            has_subagents: session.tools.contains("spawn_agent"),
                         },
                     )
                     .await?;
@@ -1270,6 +1282,7 @@ impl ModelRun {
                 CompactionContext {
                     snapshot: session.context.snapshot(),
                     phase: CompactionPhase::MidTurn,
+                    has_subagents: session.tools.contains("spawn_agent"),
                 },
             )
             .await?;

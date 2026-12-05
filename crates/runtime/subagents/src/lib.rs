@@ -44,6 +44,7 @@ pub use runtime::{
     Registry, Restoration, RunningSubagents, SessionReleased, SubagentActivity, SubagentCompletion,
     SubagentControl, channel, completion_continuation_prompt, completion_retry_delay,
     parse_completion_prompt, resumable_sessions,
+    completion_coalesce_delay_for_sim,
 };
 pub use tools::{
     AgentStartReport, AgentTask, AgentToolResult, install_tools, list_facts, reopen_facts, start_agent,

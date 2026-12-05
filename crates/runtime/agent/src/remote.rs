@@ -19,6 +19,8 @@ use nanocode_sync::{Atom, AtomMap};
 use nanocode_tool_contracts::{Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput};
 use serde_json::{Value, json};
 
+pub const MAX_REMOTE_DISPATCH_ATTEMPTS: u32 = 12;
+
 const REMOTE_MARKER: &str = "remote_child";
 
 pub type ChildTurn = BackendFuture<Result<TurnResult>>;
@@ -492,7 +494,8 @@ impl RemoteBackend {
                 {
                     Ok(turn) => break turn,
                     Err(error @ NanocodeError::Backend { .. })
-                        if children.contains(&session_id) =>
+                        if children.contains(&session_id)
+                            && attempt < MAX_REMOTE_DISPATCH_ATTEMPTS =>
                     {
                         attempt = attempt.saturating_add(1);
                         let delay = nanocode_subagents::completion_retry_delay(attempt);
@@ -615,6 +618,7 @@ impl LifecycleBackend for RemoteBackend {
                     }
                     Err(error @ NanocodeError::Backend { .. })
                         if children.contains(&session_id)
+                            && attempt < MAX_REMOTE_DISPATCH_ATTEMPTS
                             && !mutated(Mutation::CancelUnretried) =>
                     {
                         attempt = attempt.saturating_add(1);

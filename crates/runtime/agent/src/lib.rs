@@ -42,7 +42,9 @@ pub use one_log::{
 };
 pub use record_formats::{RECORD_FORMATS, RecordFormat};
 #[cfg(feature = "full")]
-pub use remote::{ChildHost, ChildSpec, ChildToolCall, ChildTurn, RemoteChildren};
+pub use remote::{
+    ChildHost, ChildSpec, ChildToolCall, ChildTurn, MAX_REMOTE_DISPATCH_ATTEMPTS, RemoteChildren,
+};
 pub use router::{
     CheckpointFormats, Harness, HarnessBuilder, HarnessRequest, NoFormats, session_store,
 };

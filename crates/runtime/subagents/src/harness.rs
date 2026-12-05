@@ -1057,7 +1057,12 @@ impl Harness {
         let Some(mut active) = self.take_active() else {
             return;
         };
-        let result = (&mut active.result).await;
+        let result = nanocode_platform::timeout(
+            crate::runtime::AGENT_STOP_TIMEOUT,
+            &mut active.result,
+        )
+        .await
+        .unwrap_or(Ok(Err(NanocodeError::TurnStopped)));
         self.log_finished(active.request.as_deref(), &result).await;
         self.publish_turn_result(result).await;
     }

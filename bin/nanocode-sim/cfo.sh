@@ -1037,6 +1037,9 @@ default_table='
 1 canary_wire_parity_stale_effort_updates_beta canary:8 --scenario wire_parity --mutation stale_effort_updates_beta
 1 canary_wire_parity_fable_parity_drift canary:8 --scenario wire_parity --mutation fable_parity_drift
 1 canary_wire_parity_truncate_code_mode_below_25k canary:8 --scenario wire_parity --mutation truncate_code_mode_below_25k
+1 canary_wire_parity_codex_multi_agent_mode_missing canary:8 --scenario wire_parity --mutation codex_multi_agent_mode_missing
+1 canary_wire_parity_unbounded_completion_coalesce canary:8 --scenario wire_parity --mutation unbounded_completion_coalesce
+1 canary_wire_parity_unbounded_remote_dispatch_retry canary:8 --scenario wire_parity --mutation unbounded_remote_dispatch_retry
 4 admission pass --scenario admission
 1 admission_twice pass --scenario admission --twice
 1 canary_admission_admission_unbounded canary:8 --scenario admission --mutation admission_unbounded

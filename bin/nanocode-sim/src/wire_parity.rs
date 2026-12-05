@@ -22,6 +22,7 @@ use nanocode_backend_codex::{
         transport::{host::HostConnectRequest, translate_for_sim},
     },
     builtin_tools::check_patch_parity_for_sim,
+    developer_context_for_sim,
     sim as codex_sim,
 };
 use nanocode_http::types::header::HeaderMap;
@@ -66,6 +67,9 @@ pub enum WireParityMutation {
     StaleEffortUpdatesBeta,
     FableParityDrift,
     TruncateCodeModeBelow25k,
+    CodexMultiAgentModeMissing,
+    UnboundedCompletionCoalesce,
+    UnboundedRemoteDispatchRetry,
 }
 
 impl WireParityMutation {
@@ -100,6 +104,9 @@ impl WireParityMutation {
         Self::StaleEffortUpdatesBeta,
         Self::FableParityDrift,
         Self::TruncateCodeModeBelow25k,
+        Self::CodexMultiAgentModeMissing,
+        Self::UnboundedCompletionCoalesce,
+        Self::UnboundedRemoteDispatchRetry,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -135,6 +142,9 @@ impl WireParityMutation {
             "stale_effort_updates_beta" => Some(Self::StaleEffortUpdatesBeta),
             "fable_parity_drift" => Some(Self::FableParityDrift),
             "truncate_code_mode_below_25k" => Some(Self::TruncateCodeModeBelow25k),
+            "codex_multi_agent_mode_missing" => Some(Self::CodexMultiAgentModeMissing),
+            "unbounded_completion_coalesce" => Some(Self::UnboundedCompletionCoalesce),
+            "unbounded_remote_dispatch_retry" => Some(Self::UnboundedRemoteDispatchRetry),
             _ => None,
         }
     }
@@ -172,6 +182,9 @@ impl WireParityMutation {
             Self::StaleEffortUpdatesBeta => "stale_effort_updates_beta",
             Self::FableParityDrift => "fable_parity_drift",
             Self::TruncateCodeModeBelow25k => "truncate_code_mode_below_25k",
+            Self::CodexMultiAgentModeMissing => "codex_multi_agent_mode_missing",
+            Self::UnboundedCompletionCoalesce => "unbounded_completion_coalesce",
+            Self::UnboundedRemoteDispatchRetry => "unbounded_remote_dispatch_retry",
         }
     }
 
@@ -1488,5 +1501,52 @@ fn check_codex_harness_parity(
 
     stats.prefix_checks += 6;
     *digest = fnv(*digest, &(seed ^ sol_window).to_le_bytes());
+
+    let mut max_cfg = ModelConfig::for_sim(Model::Sol62);
+    max_cfg.thinking = nanocode_backend_codex::client::Thinking::Max;
+    let dev_max = if mutation == WireParityMutation::CodexMultiAgentModeMissing {
+        developer_context_for_sim(&max_cfg, false)
+    } else {
+        developer_context_for_sim(&max_cfg, true)
+    };
+    let dev_max_json = serde_json::to_string(&dev_max).map_err(|error| error.to_string())?;
+    if !dev_max_json.contains("<multi_agent_mode>")
+        || !dev_max_json.contains("Do not spawn sub-agents unless the user")
+    {
+        return Err("Codex effort=max with subagents must emit ExplicitRequestOnly <multi_agent_mode>".to_owned());
+    }
+    let mut ultra_cfg = ModelConfig::for_sim(Model::Sol62);
+    ultra_cfg.thinking = nanocode_backend_codex::client::Thinking::Ultra;
+    let dev_ultra_json = serde_json::to_string(&developer_context_for_sim(&ultra_cfg, true))
+        .map_err(|error| error.to_string())?;
+    if !dev_ultra_json.contains("Proactive multi-agent delegation is active.") {
+        return Err("Codex effort=ultra with subagents must emit Proactive <multi_agent_mode>".to_owned());
+    }
+    let dev_no_sub_json = serde_json::to_string(&developer_context_for_sim(&max_cfg, false))
+        .map_err(|error| error.to_string())?;
+    if dev_no_sub_json.contains("<multi_agent_mode>") {
+        return Err("Codex without subagents must not emit <multi_agent_mode>".to_owned());
+    }
+
+    let coalesced = if mutation == WireParityMutation::UnboundedCompletionCoalesce {
+        std::time::Duration::from_secs(3600)
+    } else {
+        nanocode_subagents::completion_coalesce_delay_for_sim(std::time::Duration::from_secs(3600))
+    };
+    if coalesced > std::time::Duration::from_secs(15) {
+        return Err(format!("completion_coalesce_delay exceeded 15s cap: {coalesced:?}"));
+    }
+
+    let max_attempts = if mutation == WireParityMutation::UnboundedRemoteDispatchRetry {
+        u32::MAX
+    } else {
+        nanocode_agent::MAX_REMOTE_DISPATCH_ATTEMPTS
+    };
+    if !(4..=16).contains(&max_attempts) {
+        return Err(format!("MAX_REMOTE_DISPATCH_ATTEMPTS out of safe bounds: {max_attempts}"));
+    }
+
+    stats.prefix_checks += 3;
+    *digest = fnv(*digest, &(coalesced.as_secs() ^ u64::from(max_attempts)).to_le_bytes());
     Ok(())
 }

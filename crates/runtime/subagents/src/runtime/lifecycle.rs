@@ -334,8 +334,25 @@ pub(super) fn stop_and_close<'a>(
                 )
                 .await;
         }
-        reg.wait_until_inactive(&root_session_id, &ids, deadline)
-            .await?;
+        if reg
+            .wait_until_inactive(&root_session_id, &ids, deadline)
+            .await
+            .is_err()
+        {
+            let root = root_session_id.clone();
+            let closing = ids.clone();
+            reg.state
+                .call(move |state| {
+                    if let Some(scope) = state.scopes.get_mut(&root) {
+                        for id in &closing {
+                            if let Some(session) = scope.sessions.get_mut(id) {
+                                session.turn = None;
+                            }
+                        }
+                    }
+                })
+                .await;
+        }
 
         drop(closing_result);
         let (

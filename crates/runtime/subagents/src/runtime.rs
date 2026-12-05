@@ -3483,7 +3483,14 @@ pub type AgentWait = (
     Option<Arc<dyn ToolReceipt>>,
 );
 
-const AGENT_STOP_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const AGENT_STOP_TIMEOUT: Duration = Duration::from_secs(30);
+
+const MAX_COMPLETION_COALESCE: Duration = Duration::from_secs(15);
+
+#[doc(hidden)]
+pub fn completion_coalesce_delay_for_sim(elapsed: Duration) -> Duration {
+    elapsed.min(MAX_COMPLETION_COALESCE)
+}
 
 const IDLE_WAIT_LIMIT: u32 = 2;
 
@@ -7094,24 +7101,45 @@ impl Registry {
         error: String,
     ) {
         let root = root_session_id.to_owned();
-        let status = self
+        let settled = self
             .state
             .call(move |state| {
                 let session = state
                     .scopes
                     .get_mut(&root)
                     .and_then(|scope| scope.sessions.get_mut(&id))?;
-                session.turn = None;
+                let turn_revision = session.turn.take().map(|turn| turn.revision);
                 if !matches!(session.status, AgentStatus::Closing | AgentStatus::Closed) {
                     session.status = AgentStatus::Failed { error };
                 }
-                Some((session.status.clone(), Arc::clone(&session.marks)))
+                let settled = turn_revision.unwrap_or_else(|| {
+                    let next = session.next_instruction_revision.saturating_add(1);
+                    session.next_instruction_revision = next;
+                    next
+                });
+                session.settled_revision = Some(settled);
+                let completion = (session.status.wakes_parent()
+                    && session.descriptor.parent.is_none())
+                .then_some(settled);
+                if let Some(revision) = completion {
+                    session.settle_completion(revision);
+                }
+                Some((session.status.clone(), completion, Arc::clone(&session.marks)))
             })
             .await;
-        let Some((status, lane)) = status else {
+        let Some((status, completion, lane)) = settled else {
             return;
         };
-        self.enqueue_status(root_session_id, id, lane, OrderedJob::Status(status));
+        self.enqueue_status(
+            root_session_id,
+            id,
+            lane,
+            OrderedJob::Settle {
+                status,
+                completion,
+                harness: None,
+            },
+        );
         self.changed();
     }
 
@@ -7360,7 +7388,10 @@ impl Registry {
         let (first, last) = self
             .completion_wakes
             .read(|wakes| wakes.get(root_session_id).copied())?;
-        let deadline = last + last.saturating_duration_since(first);
+        let delay = last
+            .saturating_duration_since(first)
+            .min(MAX_COMPLETION_COALESCE);
+        let deadline = last + delay;
         (nanocode_platform::now() < deadline).then_some(deadline)
     }
 
@@ -9972,6 +10003,7 @@ fn continue_root<'a>(
     Box::pin(async move {
         while let Some(first) = completions.recv().await {
             let mut batch = vec![first];
+            let mut revision = registry.revision.subscribe();
             loop {
                 while let Ok(completion) = completions.try_recv() {
                     batch.push(completion);
@@ -9983,6 +10015,11 @@ fn continue_root<'a>(
                     completion = completions.recv() => match completion {
                         Some(completion) => batch.push(completion),
                         None => break,
+                    },
+                    changed = revision.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
                     },
                     () = platform::sleep(deadline.saturating_duration_since(nanocode_platform::now())) => {}
                 }

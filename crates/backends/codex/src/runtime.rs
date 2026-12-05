@@ -183,8 +183,8 @@ impl RuntimeBackend for CodexHarness {
                 .tools
                 .as_ref()
                 .is_some_and(AgentTools::has_code_mode_host);
-            let subagents = subagents
-                .filter(|_| !direct || remote || direct_subagents || spec.parent.is_some());
+            let subagents =
+                subagents.filter(|_| !direct || direct_subagents || spec.parent.is_some());
             let fold_notice = !remote
                 && configure.is_none()
                 && spec.checkpoint.is_none()

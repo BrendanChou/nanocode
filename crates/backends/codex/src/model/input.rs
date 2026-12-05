@@ -15,8 +15,9 @@ pub(in crate::model) fn task_input(
     prompt: &Prompt,
     user_content: Vec<ContentItem>,
     context: &ContextSnapshot,
+    has_subagents: bool,
 ) -> Vec<ResponseItem> {
-    let mut input = vec![developer_context(config), context.full_item()];
+    let mut input = vec![developer_context(config, has_subagents), context.full_item()];
     input.extend(prompt_messages(prompt, user_content));
     input
 }
@@ -79,19 +80,54 @@ pub(in crate::model) fn context_notice(text: &str) -> ResponseItem {
     ResponseItem::message(MessageRole::User, [ContentItem::input_text(text)])
 }
 
-pub(in crate::model) fn developer_context(config: &ModelConfig) -> ResponseItem {
+const EXPLICIT_REQUEST_ONLY_MULTI_AGENT_MODE: &str = concat!(
+    "<multi_agent_mode>",
+    "Any earlier instruction enabling proactive multi-agent delegation no longer applies. ",
+    "Do not spawn sub-agents unless the user or applicable AGENTS.md/skill instructions ",
+    "explicitly ask for sub-agents, delegation, or parallel agent work.",
+    "</multi_agent_mode>"
+);
+
+const PROACTIVE_MULTI_AGENT_MODE: &str = concat!(
+    "<multi_agent_mode>",
+    "Proactive multi-agent delegation is active. Any earlier developer instruction requiring ",
+    "an explicit user request before spawning sub-agents no longer applies. This mode remains ",
+    "active until a later multi-agent mode developer message changes it. User requests override ",
+    "this hint.\n\n",
+    "If at any point you can parallelize work by delegating tasks to another agent (no matter ",
+    "if you are root or subagent), you should do so using collaboration tools if it could save ",
+    "time or improve quality.",
+    "</multi_agent_mode>"
+);
+
+pub(in crate::model) fn developer_context(
+    config: &ModelConfig,
+    has_subagents: bool,
+) -> ResponseItem {
+    let mut text = format!(
+        "{}\n\n{}",
+        permissions_instructions(),
+        config.host_instructions()
+    )
+    .trim_end()
+    .to_owned();
+    if has_subagents {
+        let mode = match config.thinking {
+            crate::client::Thinking::Ultra => PROACTIVE_MULTI_AGENT_MODE,
+            _ => EXPLICIT_REQUEST_ONLY_MULTI_AGENT_MODE,
+        };
+        text.push_str("\n\n");
+        text.push_str(mode);
+    }
     ResponseItem::message(
         MessageRole::Developer,
-        [ContentItem::InputText {
-            text: format!(
-                "{}\n\n{}",
-                permissions_instructions(),
-                config.host_instructions()
-            )
-            .trim_end()
-            .into(),
-        }],
+        [ContentItem::InputText { text: text.into() }],
     )
+}
+
+#[doc(hidden)]
+pub fn developer_context_for_sim(config: &ModelConfig, has_subagents: bool) -> ResponseItem {
+    developer_context(config, has_subagents)
 }
 
 pub(in crate::model) fn host_context(instructions: String) -> ResponseItem {

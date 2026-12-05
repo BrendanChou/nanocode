@@ -43,6 +43,9 @@ pub mod backend {
 pub use crate::client::{Model, ReasoningMode, Thinking, events::AgentEvents};
 
 pub use crate::client::{OpenAi, ResponseError, ResponseErrorKind};
+
+#[doc(hidden)]
+pub use model::developer_context_for_sim;
 pub use agent::{
     Agent, AgentHandle, AgentSessionContext, BuilderBackend, PromptRequest, PromptRoute,
     SpawnOptions, Turn, TurnControl, TurnResult, WeakAgent,

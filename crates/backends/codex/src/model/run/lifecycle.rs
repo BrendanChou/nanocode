@@ -104,6 +104,7 @@ pub(super) struct CompactionEffort {
 pub(super) struct CompactionContext<'a> {
     pub(super) snapshot: Option<&'a ContextSnapshot>,
     pub(super) phase: CompactionPhase,
+    pub(super) has_subagents: bool,
 }
 
 impl ModelRun {
@@ -140,7 +141,11 @@ impl ModelRun {
         factory: &ResponsesAttemptFactory,
         context: CompactionContext<'_>,
     ) -> Result<bool> {
-        let CompactionContext { snapshot, phase } = context;
+        let CompactionContext {
+            snapshot,
+            phase,
+            has_subagents,
+        } = context;
         if let Some(policy) = self.config.working_state {
             conversation.managed.apply_working_state(policy);
         }
@@ -173,7 +178,7 @@ impl ModelRun {
                 let canonical_context = snapshot.full_item();
                 conversation.install_mid_turn_compaction(
                     item,
-                    developer_context(&self.config),
+                    developer_context(&self.config, has_subagents),
                     canonical_context,
                     factory.profile().prefix(),
                 );
