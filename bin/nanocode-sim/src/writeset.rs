@@ -581,7 +581,10 @@ pub fn judge(
     verbose: bool,
     totals: &mut WriteSetStats,
 ) -> Option<String> {
-    let first = run_seed(seed, args);
+    let first = match std::panic::catch_unwind(|| run_seed(seed, args)) {
+        Ok(first) => first,
+        Err(panic) => return Some(format!("panic: {}", panicked(&*panic))),
+    };
     totals.add(&first.stats);
     if verbose {
         println!(
@@ -595,13 +598,24 @@ pub fn judge(
     if verdict.is_some() || !twice {
         return verdict;
     }
-    let second = run_seed(seed, args);
+    let second = match std::panic::catch_unwind(|| run_seed(seed, args)) {
+        Ok(second) => second,
+        Err(panic) => return Some(format!("panic on the second run: {}", panicked(&*panic))),
+    };
     (second.digest != first.digest || second.verdict().is_some()).then(|| {
         format!(
             "nondeterminism: digest {:016x} then {:016x}",
             first.digest, second.digest
         )
     })
+}
+
+fn panicked(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+        .unwrap_or_default()
 }
 
 pub fn replay(seed: u64, args: WriteSetArgs) -> String {
