@@ -18,6 +18,7 @@ pub enum Mutation {
     UnsharedToolMetadata,
     FailureDropsDelivered,
     BindsPostCell,
+    ForceRemote10sYield,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

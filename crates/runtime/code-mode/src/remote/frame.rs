@@ -62,6 +62,8 @@ struct Request {
     asks: bool,
     #[serde(default)]
     shared_images: bool,
+    #[serde(default)]
+    extend_yield: bool,
 }
 
 #[derive(Deserialize)]
@@ -191,6 +193,7 @@ fn body<'de, D: Deserializer<'de>>(tag: &str, body: D) -> Result<RemoteFrame, D:
                 answers,
                 asks,
                 shared_images,
+                extend_yield,
             } = Request::deserialize(body)?;
             RemoteFrame::Request {
                 id,
@@ -202,6 +205,7 @@ fn body<'de, D: Deserializer<'de>>(tag: &str, body: D) -> Result<RemoteFrame, D:
                 answers,
                 asks,
                 shared_images,
+                extend_yield,
             }
         }
         "reply" => {

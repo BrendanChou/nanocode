@@ -40,6 +40,8 @@ pub const PEER_CLOSED: &str = "runner disconnected";
 pub const LOCAL_CLOSED: &str = "remote connection closed";
 
 const ACK_DELAY: Duration = Duration::from_millis(10);
+const MAX_AWAIT_EXTEND_MS: u64 = 600_000;
+const FALLBACK_BASH_TIMEOUT_MS: u64 = 120_000;
 
 pub type ResumedReply = HostFuture<'static, Result<Option<Value>, CodeModeHostError>>;
 
@@ -556,29 +558,25 @@ const fn delivery(operation: &RemoteOperation) -> RemoteDelivery {
     }
 }
 
-fn name_yield(operation: &mut RemoteOperation) {
-    match operation {
-        RemoteOperation::Execute { source, .. } => {
-            if let Cow::Owned(named) = source_yielding(source, DEFAULT_YIELD) {
-                *source = named;
-            }
-        }
-        RemoteOperation::Wait { input, .. } => {
-            if let Cow::Owned(named) = wait_yielding(input, DEFAULT_YIELD) {
-                *input = named;
-            }
-        }
-        _ => {}
-    }
+fn yield_value_ms(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        value
+            .as_f64()
+            .filter(|number| number.is_finite() && *number >= 0.0)
+            .map(|number| number.round().min(u64::MAX as f64) as u64)
+    })
 }
 
-fn requested_yield(operation: &RemoteOperation) -> Duration {
+fn requested_yield(operation: &RemoteOperation) -> (Duration, bool) {
     if let RemoteOperation::Call {
         run_time_ms: Some(run_time),
         ..
     } = operation
     {
-        return Duration::from_millis(*run_time);
+        return (Duration::from_millis(*run_time), false);
+    }
+    if let RemoteOperation::Notices { yield_time_ms, .. } = operation {
+        return (Duration::from_millis(*yield_time_ms), false);
     }
     let requested = match operation {
         RemoteOperation::Execute { source, .. } => source
@@ -588,14 +586,83 @@ fn requested_yield(operation: &RemoteOperation) -> Duration {
             .and_then(|pragma| serde_json::from_str::<Value>(pragma).ok()),
         RemoteOperation::Wait { input, .. } => serde_json::from_str::<Value>(input).ok(),
         RemoteOperation::Call { input, .. } => Some(input.clone()),
-        RemoteOperation::Notices { yield_time_ms, .. } => {
-            return Duration::from_millis(*yield_time_ms);
-        }
         _ => None,
     };
-    requested
-        .and_then(|value| value.get("yield_time_ms")?.as_u64())
-        .map_or(Duration::ZERO, Duration::from_millis)
+    if matches!(operation, RemoteOperation::Wait { .. })
+        && requested
+            .as_ref()
+            .and_then(|value| value.get("terminate"))
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        return (Duration::ZERO, false);
+    }
+    if let Some(ms) = requested
+        .as_ref()
+        .and_then(|value| value.get("yield_time_ms"))
+        .and_then(yield_value_ms)
+    {
+        return (Duration::from_millis(ms), false);
+    }
+    if matches!(
+        operation,
+        RemoteOperation::Execute { .. } | RemoteOperation::Wait { .. }
+    ) {
+        return (DEFAULT_YIELD, true);
+    }
+    (Duration::ZERO, false)
+}
+
+fn fallback_bash_extend_ms(update: &Value) -> Option<u64> {
+    if update.get("completed").is_some() || update.get("notification").is_some() {
+        return None;
+    }
+    if update.get("name").and_then(Value::as_str) != Some("Bash") {
+        return None;
+    }
+    let input = update.get("input")?;
+    if input.get("run_in_background").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let ms = match input.get("timeout") {
+        None => FALLBACK_BASH_TIMEOUT_MS,
+        Some(timeout) => yield_value_ms(timeout)
+            .filter(|ms| *ms > 0)?
+            .min(MAX_AWAIT_EXTEND_MS),
+    };
+    Some(ms)
+}
+
+fn extend_deadline(
+    deadline_at: &mut Option<nanocode_platform::Instant>,
+    timeout: Option<Duration>,
+    extra: Duration,
+) {
+    if let Some(timeout) = timeout
+        && let Some(candidate) = nanocode_platform::now().checked_add(timeout.saturating_add(extra))
+    {
+        *deadline_at = Some(match *deadline_at {
+            Some(current) => current.max(candidate),
+            None => candidate,
+        });
+    }
+}
+
+async fn recv_within(
+    replies: &mut mpsc::UnboundedReceiver<(Frame, bool)>,
+    deadline_at: Option<nanocode_platform::Instant>,
+    elapsed: &str,
+) -> Result<Option<(Frame, bool)>, CodeModeHostError> {
+    let Some(until) = deadline_at else {
+        return Ok(replies.recv().await);
+    };
+    let Some(remaining) = until.checked_duration_since(nanocode_platform::now()) else {
+        return Err(error(elapsed));
+    };
+    match select(pin!(replies.recv()), pin!(nanocode_platform::sleep(remaining))).await {
+        Either::Left((frame, _)) => Ok(frame),
+        Either::Right(_) => Err(error(elapsed)),
+    }
 }
 
 impl RemoteActivity {
@@ -861,7 +928,7 @@ fn prepare_call(
             .client
             .deadline(
                 reply,
-                requested,
+                requested.0,
                 "remote operation deadline elapsed; outcome unknown; no retry",
             )
             .await?
@@ -1589,6 +1656,7 @@ impl Client {
             answers: true,
             asks: true,
             shared_images: true,
+            extend_yield: self.operation_timeout.is_some(),
         }
     }
 
@@ -1886,8 +1954,22 @@ impl RemoteClient {
     ) -> Result<Option<CodeModeExecution>, CodeModeHostError> {
         let client = &self.client;
         client.not_dispatched()?;
-        if client.operation_timeout.is_some() {
-            name_yield(&mut operation);
+        if client.operation_timeout.is_some()
+            && crate::sim::mutated(crate::sim::Mutation::ForceRemote10sYield)
+        {
+            match &mut operation {
+                RemoteOperation::Execute { source, .. } => {
+                    if let Cow::Owned(named) = source_yielding(source, DEFAULT_YIELD) {
+                        *source = named;
+                    }
+                }
+                RemoteOperation::Wait { input, .. } => {
+                    if let Cow::Owned(named) = wait_yielding(input, DEFAULT_YIELD) {
+                        *input = named;
+                    }
+                }
+                _ => {}
+            }
         }
         let executed = match &operation {
             RemoteOperation::Execute { context, .. } => Some(context.clone()),
@@ -1906,7 +1988,7 @@ impl RemoteClient {
             }
             _ => None,
         };
-        let requested = requested_yield(&operation);
+        let (requested, default_yield) = requested_yield(&operation);
         let delivery = delivery(&operation);
         let recorded = recorded(&operation);
         let (operation, mut full) = client.elide_local_tools(operation);
@@ -1946,7 +2028,11 @@ impl RemoteClient {
         client
             .dispatch((frame, text), delivery, Some((id, registered)))
             .map_err(|_| error("remote connection closed; the operation was not dispatched"))?;
-        let reply = async {
+        let elapsed = "remote operation deadline elapsed; outcome unknown; cancellation requested; no retry";
+        let mut deadline_at = client.operation_timeout.and_then(|timeout| {
+            nanocode_platform::now().checked_add(timeout.saturating_add(requested))
+        });
+        let result: Result<Option<CodeModeExecution>, CodeModeHostError> = async {
             let mut received = match &session_id {
                 Some(session_id) => {
                     ReceivedCalls::default().answered(Arc::clone(&client.answers), session_id)
@@ -1954,7 +2040,9 @@ impl RemoteClient {
                 None => ReceivedCalls::default(),
             };
             let mut undelivered = None;
-            while let Some((frame, from_hand)) = replies.recv().await {
+            while let Some((frame, from_hand)) =
+                recv_within(&mut replies, deadline_at, elapsed).await?
+            {
                 match frame {
                     Frame::Reply {
                         result: Err(message),
@@ -2008,6 +2096,23 @@ impl RemoteClient {
                             .transpose();
                     }
                     Frame::Update { update, .. } => {
+                        if let Some(ms) = update.get("await_ms").and_then(Value::as_u64) {
+                            extend_deadline(
+                                &mut deadline_at,
+                                client.operation_timeout,
+                                Duration::from_millis(ms.min(MAX_AWAIT_EXTEND_MS)),
+                            );
+                            continue;
+                        }
+                        if default_yield
+                            && let Some(ms) = fallback_bash_extend_ms(&update)
+                        {
+                            extend_deadline(
+                                &mut deadline_at,
+                                client.operation_timeout,
+                                Duration::from_millis(ms),
+                            );
+                        }
                         if undelivered.is_none()
                             && let Err(issue) = received.deliver(observer.as_deref_mut(), update)
                         {
@@ -2020,14 +2125,8 @@ impl RemoteClient {
             Err(error(
                 "remote reply channel closed; operation outcome unknown",
             ))
-        };
-        let result = client
-            .deadline(
-                reply,
-                requested,
-                "remote operation deadline elapsed; outcome unknown; cancellation requested; no retry",
-            )
-            .await?;
+        }
+        .await;
         if let (Some(session), Ok(Some(execution))) = (&session_id, &result)
             && let Some(cell) = execution.cell.as_ref().filter(|cell| cell.running)
         {

@@ -561,6 +561,9 @@ impl ReceivedCalls {
         observer: Option<&mut (dyn CodeModeObserver + 'o)>,
         mut update: Value,
     ) -> Result<(), CodeModeHostError> {
+        if update.get("await_ms").is_some() {
+            return Ok(());
+        }
         if let Some(call) = update.get_mut("completed") {
             self.expand(call)?;
             if let Some(observer) = observer {

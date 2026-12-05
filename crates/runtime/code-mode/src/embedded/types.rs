@@ -211,6 +211,8 @@ pub trait CodeModeObserver: Send {
     fn completed(&mut self) {}
 
     fn cell_terminated(&mut self, _origin_call_id: &str, _output: &str) {}
+
+    fn yield_extended(&mut self, _remaining: std::time::Duration) {}
 }
 
 #[derive(Debug, Deserialize)]

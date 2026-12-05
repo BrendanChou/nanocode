@@ -1107,6 +1107,8 @@ pub enum RemoteFrame {
         asks: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         shared_images: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        extend_yield: bool,
     },
     Reply {
         id: u64,
@@ -1322,6 +1324,9 @@ pub fn deliver_update(
     observer: &mut dyn CodeModeObserver,
     value: Value,
 ) -> Result<(), CodeModeHostError> {
+    if value.get("await_ms").is_some() {
+        return Ok(());
+    }
     if let Some(call) = value.get("completed") {
         let call: NestedToolCall = serde_json::from_value(call.clone())
             .map_err(|error| CodeModeHostError::new(error.to_string()))?;

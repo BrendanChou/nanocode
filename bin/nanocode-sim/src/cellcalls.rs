@@ -4,13 +4,14 @@ use std::{
     process::ExitCode,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll, Waker},
+    time::Duration,
 };
 
 use nanocode_code_mode::{
-    CodeModeToolset, ToolContext, ToolOutput, ToolOutputBody,
+    CodeModeToolset, ToolContext, ToolDefinition, ToolOutput, ToolOutputBody,
     code_mode::{
         CELL_JOURNAL_VERSION, CellJournal, CellJournalSink, CellJournalUpdate, CellJournals,
         CodeModeRuntime,
@@ -19,7 +20,11 @@ use nanocode_code_mode::{
         CodeModeExecution, CodeModeHost, CodeModeHostError, CodeModeNotification,
         CodeModeObserver, CodeModeUpdate, HostFuture, NestedToolCall, OwnedToolContext,
     },
-    remote::{CodeModeExecutors, HandRoute},
+    remote::{
+        CodeModeExecutors, ExecutorOptions, HandActivity, HandBrain, HandHost, HandRoute,
+        HandCore, HandSession, RemoteClient, RemoteDelivery, RemoteFrame,
+        RemoteLink, RemoteOperation,
+    },
     sim::{Mutation as CodeModeMutation, mutate as mutate_code_mode, nested_overlap},
 };
 use nanocode_code_mode_engine::{
@@ -27,6 +32,7 @@ use nanocode_code_mode_engine::{
     sim::{Mutation as EngineMutation, mutate as mutate_engine},
 };
 use nanocode_sync::watch;
+use nanocode_sync::mpsc;
 use nanocode_tool_runtime::{SessionEnvironment, Tools, runtime::ToolRuntime};
 use serde_json::{Value, json};
 
@@ -65,10 +71,11 @@ pub enum CellCallsMutation {
     HeldSkipsTools,
     UnsharedToolMetadata,
     FailureDropsDelivered,
+    ForceRemote10sYield,
 }
 
 impl CellCallsMutation {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::None,
         Self::CrossResults,
         Self::RootRecoveryUnbound,
@@ -84,6 +91,7 @@ impl CellCallsMutation {
         Self::HeldSkipsTools,
         Self::UnsharedToolMetadata,
         Self::FailureDropsDelivered,
+        Self::ForceRemote10sYield,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -109,6 +117,7 @@ impl CellCallsMutation {
             Self::HeldSkipsTools => "held_skips_tools",
             Self::UnsharedToolMetadata => "unshared_tool_metadata",
             Self::FailureDropsDelivered => "failure_drops_delivered",
+            Self::ForceRemote10sYield => "force_remote_10s_yield",
         }
     }
 
@@ -312,6 +321,7 @@ const fn code_mode_mutation(mutation: CellCallsMutation) -> CodeModeMutation {
         CellCallsMutation::HeldSkipsTools => CodeModeMutation::HeldSkipsTools,
         CellCallsMutation::UnsharedToolMetadata => CodeModeMutation::UnsharedToolMetadata,
         CellCallsMutation::FailureDropsDelivered => CodeModeMutation::FailureDropsDelivered,
+        CellCallsMutation::ForceRemote10sYield => CodeModeMutation::ForceRemote10sYield,
         _ => CodeModeMutation::None,
     }
 }
@@ -720,6 +730,485 @@ fn shared_registry(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Res
     Ok(())
 }
 
+struct TimedBashToolset {
+    sleep_ms: u64,
+    started: Arc<AtomicU64>,
+    finished: Arc<AtomicU64>,
+}
+
+impl CodeModeToolset for TimedBashToolset {
+    fn nested_tool_metadata(&self) -> Vec<Value> {
+        vec![
+            json!({
+                "kind": "function",
+                "name": "Bash",
+                "tool_name": "Bash",
+                "description": "Timed Bash tool for remote yield DST"
+            }),
+            json!({
+                "kind": "function",
+                "name": "SlowOther",
+                "tool_name": "SlowOther",
+                "description": "Unbounded tool without returns_within"
+            }),
+        ]
+    }
+
+    fn returns_within(&self, name: &str, input: &Value) -> Option<Duration> {
+        if name != "Bash" || input.get("run_in_background").and_then(Value::as_bool) == Some(true) {
+            return None;
+        }
+        let ms = match input.get("timeout") {
+            None => 120_000,
+            Some(v) => v
+                .as_u64()
+                .or_else(|| {
+                    v.as_f64()
+                        .filter(|n| n.is_finite() && *n >= 0.0)
+                        .map(|n| n.round() as u64)
+                })
+                .filter(|ms| *ms > 0)?
+                .min(600_000),
+        };
+        Some(Duration::from_millis(ms))
+    }
+
+    fn execute_nested<'a>(
+        &'a self,
+        name: &'a str,
+        input: Value,
+        _context: ToolContext<'a>,
+    ) -> HostFuture<'a, ToolOutput> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        if name == "SlowOther" {
+            return Box::pin(std::future::pending());
+        }
+        let sleep_ms = input
+            .get("sleep_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(self.sleep_ms);
+        let tag = name.to_owned();
+        let finished = Arc::clone(&self.finished);
+        Box::pin(async move {
+            nanocode_platform::sleep(Duration::from_millis(sleep_ms)).await;
+            finished.fetch_add(1, Ordering::SeqCst);
+            ToolOutput::text(format!("{tag}-done-{sleep_ms}ms"))
+        })
+    }
+}
+
+struct RemoteYieldSession {
+    runtime: Arc<CodeModeRuntime>,
+    tools: Arc<TimedBashToolset>,
+}
+
+impl HandSession for RemoteYieldSession {
+    fn execute<'a>(
+        &'a self,
+        source: &'a str,
+        context: OwnedToolContext,
+        observer: &'a mut dyn CodeModeObserver,
+    ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
+        Box::pin(async move {
+            Ok(self
+                .runtime
+                .execute_with_updates(
+                    source,
+                    Arc::clone(&self.tools) as Arc<dyn CodeModeToolset>,
+                    context,
+                    observer,
+                )
+                .await)
+        })
+    }
+
+    fn wait<'a>(
+        &'a self,
+        input: &'a str,
+        context: OwnedToolContext,
+        observer: &'a mut dyn CodeModeObserver,
+    ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
+        Box::pin(async move {
+            Ok(self
+                .runtime
+                .wait_with_updates(input, context.as_context(), observer)
+                .await)
+        })
+    }
+
+    fn call<'a>(
+        &'a self,
+        _name: &'a str,
+        _input: Value,
+        _context: OwnedToolContext,
+    ) -> HostFuture<'a, ToolOutput> {
+        Box::pin(async { ToolOutput::text("unused") })
+    }
+
+    fn cancel<'a>(&'a self, observer: &'a mut dyn CodeModeObserver) -> HostFuture<'a, ()> {
+        let _ = observer;
+        Box::pin(async {})
+    }
+
+    fn cancel_turn<'a>(&'a self, observer: &'a mut dyn CodeModeObserver) -> HostFuture<'a, ()> {
+        let _ = observer;
+        Box::pin(async {})
+    }
+
+    fn detach_turn<'a>(
+        &'a self,
+        _observers: nanocode_code_mode::remote::DetachedObservers<'a>,
+    ) -> HostFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn begin_turn(&self) {}
+
+    fn preempt(&self) -> HostFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
+    fn settle_preempt(&self) {}
+
+    fn close(&self) -> HostFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+struct RemoteYieldHandHost {
+    tools: Arc<TimedBashToolset>,
+}
+
+impl HandHost for RemoteYieldHandHost {
+    fn definitions(&self) -> HostFuture<'_, Vec<ToolDefinition>> {
+        Box::pin(async {
+            vec![
+                ToolDefinition::function(
+                    "Bash",
+                    "Timed Bash",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "command": { "type": "string" },
+                            "timeout": { "type": "number" },
+                            "sleep_ms": { "type": "number" }
+                        }
+                    }),
+                ),
+                ToolDefinition::function(
+                    "SlowOther",
+                    "Unbounded tool",
+                    json!({ "type": "object", "properties": {} }),
+                ),
+            ]
+        })
+    }
+
+    fn workspace(&self) -> Option<String> {
+        None
+    }
+
+    fn selects_tools(&self) -> bool {
+        false
+    }
+
+    fn open(
+        &self,
+        _session_id: &str,
+        _excluded: Vec<String>,
+        _brain: HandBrain,
+    ) -> Result<Arc<dyn HandSession>, CodeModeHostError> {
+        Ok(Arc::new(RemoteYieldSession {
+            runtime: Arc::new(CodeModeRuntime::new_with_turn(Arc::new(AtomicU64::new(1)))),
+            tools: Arc::clone(&self.tools),
+        }))
+    }
+
+    fn end_turn<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _turn_id: &'a str,
+        _hook_event_name: &'a str,
+    ) -> HostFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn spawn(&self, task: HostFuture<'static, ()>) {
+        nanocode_platform::spawn(task);
+    }
+}
+
+struct InMemoryRemoteLink {
+    executor: HandCore,
+    connection: u64,
+    from_hand: nanocode_sync::Slot<mpsc::UnboundedReceiver<String>>,
+    blackhole: Arc<AtomicBool>,
+    injected_pragma_seen: Arc<AtomicBool>,
+    await_ms_seen: Arc<AtomicU64>,
+    extend_yield_seen: Arc<AtomicBool>,
+}
+
+impl RemoteLink for InMemoryRemoteLink {
+    fn send(
+        &self,
+        frames: Vec<RemoteFrame>,
+        _delivery: RemoteDelivery,
+    ) -> HostFuture<'_, Result<(), CodeModeHostError>> {
+        for frame in frames {
+            if let RemoteFrame::Request {
+                ref operation,
+                extend_yield,
+                ..
+            } = frame
+            {
+                if extend_yield {
+                    self.extend_yield_seen.store(true, Ordering::SeqCst);
+                }
+                match operation {
+                    RemoteOperation::Execute { source, .. }
+                        if source.starts_with("// @exec: {\"yield_time_ms\":10000}") =>
+                    {
+                        self.injected_pragma_seen.store(true, Ordering::SeqCst);
+                    }
+                    RemoteOperation::Wait { input, .. }
+                        if input.contains("\"yield_time_ms\":10000") =>
+                    {
+                        self.injected_pragma_seen.store(true, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+            }
+            if !self.blackhole.load(Ordering::SeqCst) {
+                self.executor.receive(self.connection, frame);
+            }
+        }
+        Box::pin(async { Ok(()) })
+    }
+
+    fn receive(&self) -> HostFuture<'_, Result<Vec<RemoteFrame>, CodeModeHostError>> {
+        Box::pin(async {
+            let mut rx = self
+                .from_hand
+                .take()
+                .ok_or_else(|| CodeModeHostError::new("remote receive already taken"))?;
+            let next = rx.recv().await;
+            let _ = self.from_hand.put(rx);
+            let Some(text) = next else {
+                return Err(CodeModeHostError::new("remote link closed"));
+            };
+            let frame: RemoteFrame = serde_json::from_str(&text)
+                .map_err(|error| CodeModeHostError::new(error.to_string()))?;
+            if let RemoteFrame::Update { ref update, .. } = frame
+                && let Some(ms) = update.get("await_ms").and_then(Value::as_u64)
+            {
+                self.await_ms_seen.fetch_add(ms.max(1), Ordering::SeqCst);
+            }
+            Ok(vec![frame])
+        })
+    }
+
+    fn close<'a>(&'a self, _reason: &'a str) -> HostFuture<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
+struct NullObserver;
+
+impl CodeModeObserver for NullObserver {
+    fn update(&mut self, _update: CodeModeUpdate<'_>) {}
+}
+
+fn spin_remote<T>(
+    future: &mut (impl Future<Output = T> + Unpin),
+    spawned: &mut Vec<nanocode_platform::HostFuture>,
+    clock: &Clock,
+    wait_for_start: Option<(&AtomicU64, u64)>,
+    hold_after_finish: Option<(&AtomicU64, u64)>,
+) -> Option<T> {
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..OBSERVER_SPINS_MAX {
+        for _ in 0..8 {
+            if let Poll::Ready(value) = std::pin::Pin::new(&mut *future).poll(&mut cx) {
+                return Some(value);
+            }
+            spawned.extend(crate::host::spawned().into_iter().map(|(future, _)| future));
+            spawned.retain_mut(|future| future.as_mut().poll(&mut cx).is_pending());
+        }
+        let waiting_start =
+            wait_for_start.is_some_and(|(counter, target)| counter.load(Ordering::SeqCst) < target);
+        let finishing = hold_after_finish
+            .is_some_and(|(counter, target)| counter.load(Ordering::SeqCst) >= target);
+        if waiting_start || finishing || !clock.advance_to_next() {
+            std::thread::yield_now();
+        }
+    }
+    None
+}
+
+fn remote_default_yield(
+    seed: u64,
+    mutation: CellCallsMutation,
+    clock: &Clock,
+) -> Result<(), String> {
+    mutate_code_mode(code_mode_mutation(mutation));
+    let bash_ms = 45_000 + (seed % 5) * 1_000;
+    let long_bash_ms = 180_000 + (seed % 3) * 1_000;
+    let started = Arc::new(AtomicU64::new(0));
+    let finished = Arc::new(AtomicU64::new(0));
+    let tools = Arc::new(TimedBashToolset {
+        sleep_ms: bash_ms,
+        started: Arc::clone(&started),
+        finished: Arc::clone(&finished),
+    });
+    let host = Arc::new(RemoteYieldHandHost {
+        tools: Arc::clone(&tools),
+    });
+    let (executor, hand_driver) = HandCore::new(
+        host,
+        ExecutorOptions::default(),
+        HandActivity::new(Vec::new()),
+    );
+    let (to_client, from_hand) = mpsc::unbounded_channel();
+    let connection = executor.connect(to_client, 1_048_576);
+    let connection_id = connection.id;
+    let blackhole = Arc::new(AtomicBool::new(false));
+    let injected_pragma_seen = Arc::new(AtomicBool::new(false));
+    let await_ms_seen = Arc::new(AtomicU64::new(0));
+    let extend_yield_seen = Arc::new(AtomicBool::new(false));
+    let link = InMemoryRemoteLink {
+        executor: executor.clone(),
+        connection: connection_id,
+        from_hand: nanocode_sync::Slot::new(Some(from_hand)),
+        blackhole: Arc::clone(&blackhole),
+        injected_pragma_seen: Arc::clone(&injected_pragma_seen),
+        await_ms_seen: Arc::clone(&await_ms_seen),
+        extend_yield_seen: Arc::clone(&extend_yield_seen),
+    };
+    let (client, client_driver) = RemoteClient::new(link, Some(Duration::from_secs(30)));
+    let mut spawned: Vec<nanocode_platform::HostFuture> = vec![
+        hand_driver,
+        Box::pin(async move {
+            let _ = client_driver.await;
+        }),
+    ];
+    let remote_host = client.into_host(Vec::new());
+    let session = format!("remote-yield-{seed}");
+    let _keep_connection = connection;
+
+    let run_result = (|| -> Result<(), String> {
+        let exec1 = {
+            let mut obs = NullObserver;
+            let code = format!("const r = await tools.Bash({{ command: 'pytest', sleep_ms: {bash_ms} }}); text(r);");
+            let ctx = cell_context(&session, "call-fg-default");
+            let mut f = remote_host.execute_with_updates(&code, ctx.as_context(), &mut obs);
+            spin_remote(&mut f, &mut spawned, clock, Some((&started, 1)), Some((&finished, 1)))
+                .ok_or_else(|| "fg default Bash did not settle".to_owned())?
+                .map_err(|e| format!("fg default Bash failed: {e}"))?
+        };
+        if exec1.cell.as_ref().is_some_and(|c| c.running) || !exec1.success {
+            return Err(format!(
+                "fg default Bash yielded prematurely or failed: success={} cell={:?} output={:?}",
+                exec1.success, exec1.cell, exec1.output
+            ));
+        }
+        if injected_pragma_seen.load(Ordering::SeqCst) {
+            return Err("RemoteClient injected yield_time_ms:10000 on default Execute".to_owned());
+        }
+        if !extend_yield_seen.load(Ordering::SeqCst) || await_ms_seen.load(Ordering::SeqCst) == 0 {
+            return Err("Remote hand did not send await_ms yield extension".to_owned());
+        }
+
+        let exec2 = {
+            let mut obs = NullObserver;
+            let code = format!("const r = await tools.Bash({{ command: 'cargo test', timeout: 240000.0, sleep_ms: {long_bash_ms} }}); text(r);");
+            let ctx = cell_context(&session, "call-fg-float");
+            let mut f = remote_host.execute_with_updates(&code, ctx.as_context(), &mut obs);
+            spin_remote(&mut f, &mut spawned, clock, Some((&started, 2)), Some((&finished, 2)))
+                .ok_or_else(|| "fg float-timeout Bash did not settle".to_owned())?
+                .map_err(|e| format!("fg float-timeout Bash failed: {e}"))?
+        };
+        if exec2.cell.as_ref().is_some_and(|c| c.running) || !exec2.success {
+            return Err(format!(
+                "fg float-timeout Bash yielded prematurely or failed: success={} cell={:?}",
+                exec2.success, exec2.cell
+            ));
+        }
+
+        let exec3 = {
+            let mut obs = NullObserver;
+            let code = format!("// @exec: {{\"yield_time_ms\": 5000}}\nconst r = await tools.Bash({{ command: 'slow', sleep_ms: {bash_ms} }}); text(r);");
+            let ctx = cell_context(&session, "call-explicit-5s");
+            let mut f = remote_host.execute_with_updates(&code, ctx.as_context(), &mut obs);
+            spin_remote(&mut f, &mut spawned, clock, Some((&started, 3)), None)
+                .ok_or_else(|| "explicit 5s yield did not settle".to_owned())?
+                .map_err(|e| format!("explicit 5s yield failed: {e}"))?
+        };
+        if !exec3.cell.as_ref().is_some_and(|c| c.running) {
+            return Err(format!("explicit 5s pragma did not yield: {:?}", exec3.cell));
+        }
+        let exec3_text = format!("{:?}", exec3.output);
+        let cell_id = exec3_text
+            .split("cell ID ")
+            .nth(1)
+            .and_then(|rest| rest.split(|ch: char| !ch.is_ascii_alphanumeric()).next())
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| format!("explicit 5s yield missing cell ID in {:?}", exec3.output))?
+            .to_owned();
+
+        let wait_input = json!({ "cell_id": cell_id }).to_string();
+        let waited = {
+            let mut obs = NullObserver;
+            let ctx = cell_context(&session, "call-wait-default");
+            let mut f = remote_host.wait_with_updates(&wait_input, ctx.as_context(), &mut obs);
+            spin_remote(&mut f, &mut spawned, clock, None, Some((&finished, 3)))
+                .ok_or_else(|| "default wait did not settle".to_owned())?
+                .map_err(|e| format!("default wait failed: {e}"))?
+        };
+        if waited.cell.as_ref().is_some_and(|c| c.running) || !waited.success {
+            return Err(format!(
+                "default wait yielded prematurely instead of awaiting foreground Bash: {:?}",
+                waited.cell
+            ));
+        }
+        if injected_pragma_seen.load(Ordering::SeqCst) {
+            return Err("RemoteClient injected yield_time_ms:10000 on default Wait".to_owned());
+        }
+
+        let exec4 = {
+            let mut obs = NullObserver;
+            let ctx = cell_context(&session, "call-unbounded");
+            let mut f = remote_host.execute_with_updates(
+                "await tools.SlowOther({}); text('late');",
+                ctx.as_context(),
+                &mut obs,
+            );
+            spin_remote(&mut f, &mut spawned, clock, Some((&started, 4)), None)
+                .ok_or_else(|| "unbounded SlowOther did not settle".to_owned())?
+                .map_err(|e| format!("unbounded SlowOther failed: {e}"))?
+        };
+        if !exec4.cell.as_ref().is_some_and(|c| c.running) {
+            return Err("unbounded SlowOther script did not yield at default 10s".to_owned());
+        }
+
+        blackhole.store(true, Ordering::SeqCst);
+        let stalled = {
+            let mut obs = NullObserver;
+            let ctx = cell_context(&session, "call-stalled");
+            let mut f = remote_host.execute_with_updates("text('stalled');", ctx.as_context(), &mut obs);
+            spin_remote(&mut f, &mut spawned, clock, None, None)
+                .ok_or_else(|| "stalled hand did not time out".to_owned())?
+        };
+        match stalled {
+            Err(err) if err.to_string().contains("remote operation deadline elapsed") => Ok(()),
+            other => Err(format!(
+                "stalled hand should fail with remote operation deadline elapsed, got {other:?}"
+            )),
+        }
+    })();
+    mutate_code_mode(CodeModeMutation::None);
+    run_result
+}
+
 fn idle_registry(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Result<(), String> {
     nanocode_tool_runtime::sim::mutate(if mutation == CellCallsMutation::TurnKeepsMetadata {
         nanocode_tool_runtime::sim::Mutation::TurnKeepsMetadata
@@ -1068,6 +1557,10 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
         let clock = Clock::new();
         crate::host::entered(seed, &clock, || shared_registry(seed, mutation, &clock))
     };
+    let remote_yield = {
+        let clock = Clock::new();
+        crate::host::entered(seed, &clock, || remote_default_yield(seed, mutation, &clock))
+    };
     crate::host::enter(seed, &Clock::new());
     let mut host = EmbeddedHost::spawn().expect("the embedded host starts");
     let mut digest = fnv(FNV_OFFSET, shape.as_bytes());
@@ -1079,6 +1572,7 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
         .and_then(|()| idle)
         .and_then(|()| registry)
         .and_then(|()| shared)
+        .and_then(|()| remote_yield)
         .and_then(|()| root_recovery(seed, mutation))
         .and_then(|()| held_journals(seed, mutation))
         .and_then(|()| severed_cell(seed, mutation))

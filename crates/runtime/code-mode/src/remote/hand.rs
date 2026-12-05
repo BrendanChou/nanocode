@@ -834,6 +834,7 @@ struct Observer {
     outgoing: Outgoing,
     catalog: CallbackCatalog,
     calls: SentCalls,
+    extend_yield: bool,
 }
 
 impl CodeModeObserver for Observer {
@@ -854,6 +855,17 @@ impl CodeModeObserver for Observer {
         if matches!(sent, Ok(true)) {
             self.calls.sent(&update);
         }
+    }
+
+    fn yield_extended(&mut self, remaining: Duration) {
+        if !self.extend_yield {
+            return;
+        }
+        let ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+        let _ = self.outgoing.send(&Frame::Update {
+            id: self.id,
+            update: json!({ "await_ms": ms }),
+        });
     }
 }
 
@@ -2241,6 +2253,7 @@ impl State {
                 answers,
                 asks,
                 shared_images,
+                extend_yield,
             } => {
                 self.bus.answering.store(answers, Ordering::SeqCst);
                 self.bus.asking.store(asks, Ordering::SeqCst);
@@ -2253,6 +2266,7 @@ impl State {
                     resumable,
                     answers,
                     shared_images,
+                    extend_yield,
                 )
                 .await?;
             }
@@ -2272,6 +2286,7 @@ impl State {
         resumable: bool,
         answers: bool,
         shared_images: bool,
+        extend_yield: bool,
     ) -> Result<(), CodeModeHostError> {
         let outgoing = self.outgoing.clone();
         if let Some(bytes) = max_frame_bytes {
@@ -2541,6 +2556,7 @@ impl State {
                             outgoing: outgoing.clone(),
                             catalog: catalog.clone(),
                             calls: SentCalls::new(compact),
+                            extend_yield: false,
                         })
                         .await;
                     catalog.finish_turn(Some(*turn));
@@ -2592,6 +2608,7 @@ impl State {
                     resumable,
                     answers,
                     shared_images,
+                    extend_yield,
                     &cancelled,
                     &mut status,
                     &mut full,
@@ -2621,6 +2638,7 @@ async fn run(
     resumable: bool,
     answers: bool,
     shared_images: bool,
+    extend_yield: bool,
     cancelled: &Cancel,
     status: &mut Option<String>,
     full: &mut Option<Value>,
@@ -2662,6 +2680,7 @@ async fn run(
             .shared_images(shared_images)
             .answers(answered.clone())
             .asks(asks),
+        extend_yield,
     };
     match operation {
         RemoteOperation::Execute {

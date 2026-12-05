@@ -2058,6 +2058,7 @@ enum Observed {
     },
     Completed(NestedToolCall),
     Notification(CodeModeNotification),
+    YieldExtended(Duration),
     Finished,
     Terminated {
         origin_call_id: String,
@@ -2081,6 +2082,7 @@ impl Observed {
             Self::Notification(notification) => {
                 observer.update(CodeModeUpdate::Notification(&notification));
             }
+            Self::YieldExtended(remaining) => observer.yield_extended(remaining),
             Self::Finished => observer.completed(),
             Self::Terminated {
                 origin_call_id,
@@ -2132,6 +2134,10 @@ impl CodeModeObserver for Forward {
             origin_call_id: origin_call_id.to_owned(),
             output: output.to_owned(),
         });
+    }
+
+    fn yield_extended(&mut self, remaining: Duration) {
+        let _ = self.0.send(Observed::YieldExtended(remaining));
     }
 }
 
@@ -2334,6 +2340,7 @@ async fn observe_updates(
             yield_timer = Some(Box::pin(nanocode_platform::sleep(remaining)));
             yield_fired = false;
             yield_deadline_elapsed = false;
+            observer.yield_extended(remaining);
         }
         if yield_deadline_elapsed
             && preempt_remaining.is_none()
