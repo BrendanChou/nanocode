@@ -4277,8 +4277,9 @@ pub(crate) fn tool_output(
 struct ToolOutputWireRef<'a> {
     output: &'a str,
     success: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    structured_result: Option<Box<RawValue>>,
     metadata: Option<Box<RawValue>>,
+    process_trace: Option<Box<RawValue>>,
 }
 
 pub(crate) fn tool_output_raw(
@@ -4290,7 +4291,9 @@ pub(crate) fn tool_output_raw(
         let wire = ToolOutputWireRef {
             output: text,
             success: !is_error,
+            structured_result: None,
             metadata: metadata.map(serde_json::value::to_raw_value).transpose()?,
+            process_trace: None,
         };
         return serde_json::value::to_raw_value(&wire);
     }
