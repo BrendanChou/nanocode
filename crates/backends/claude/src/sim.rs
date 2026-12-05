@@ -92,6 +92,7 @@ pub enum Mutation {
     SnapshotSlotsUnchecked,
     SnapshotIndexUnchecked,
     SnapshotColumnsUnchecked,
+    ClearingCacheFloorsDisabled,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

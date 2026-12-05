@@ -52,9 +52,10 @@ pub(super) struct PromptCacheConfig {
 
 #[derive(Clone, Default)]
 pub(super) enum PromptCacheKey {
-    #[default]
     Prefix,
+    #[default]
     PerSession,
+    Default(String),
     Explicit(String),
 }
 
@@ -62,7 +63,7 @@ impl PromptCacheKey {
     pub(super) fn explicit(&self) -> Option<&str> {
         match self {
             Self::Explicit(key) => Some(key),
-            Self::Prefix | Self::PerSession => None,
+            Self::Prefix | Self::PerSession | Self::Default(_) => None,
         }
     }
 }
@@ -400,13 +401,16 @@ impl<F> CodexBuilder<F> {
     #[must_use]
     pub fn default_prompt_cache_key(mut self, prompt_cache_key: impl Into<String>) -> Self {
         if matches!(self.prompt_cache.key, PromptCacheKey::PerSession) {
-            self.prompt_cache.key = PromptCacheKey::Explicit(prompt_cache_key.into());
+            self.prompt_cache.key = PromptCacheKey::Default(prompt_cache_key.into());
         }
         self
     }
 
     #[must_use]
     pub fn shared_prompt_cache(mut self) -> Self {
+        if matches!(self.prompt_cache.key, PromptCacheKey::PerSession) {
+            self.prompt_cache.key = PromptCacheKey::Prefix;
+        }
         self.prompt_cache.shared = Some(SharedPromptCache::default());
         self
     }

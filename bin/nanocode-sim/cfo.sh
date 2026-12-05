@@ -744,6 +744,8 @@ default_table='
 1 canary_memory_estimated_declines_unmeasured canary:2:2 --scenario memory --mutation estimated_declines_unmeasured
 1 canary_memory_estimated_decline_measured_once canary:2:2 --scenario memory --mutation estimated_decline_measured_once
 1 canary_memory_facts_unsealed canary:1:1 --scenario memory --mutation facts_unsealed
+1 canary_memory_shared_prefix_cache_key canary:1:1 --scenario memory --mutation shared_prefix_cache_key
+1 canary_memory_clearing_cache_floors_disabled canary:1:1 --scenario memory --mutation clearing_cache_floors_disabled
 1 retention_seed_0 pass --scenario retention --seed 0
 1 retention_seed_1 pass --scenario retention --seed 1
 1 retention_seed_2 pass --scenario retention --seed 2

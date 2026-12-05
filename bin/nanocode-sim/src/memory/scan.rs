@@ -5,6 +5,7 @@ const CACHE_MARKS: &[&[u8]] = &[
     b",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"5m\"}",
     b",\"cache_control\":{\"type\":\"ephemeral\"}",
 ];
+const SHARED_PREFIX_CACHE_KEY: &[u8] = b"\"prompt_cache_key\":\"nanocode-prefix-";
 const MARK_BYTES_MAX: usize = longest(CACHE_MARKS);
 const HASH_BYTES: usize = 8;
 
@@ -26,6 +27,8 @@ pub(super) struct Scan {
     pub(super) edited: Vec<bool>,
     pub(super) lengths: Vec<usize>,
     pub(super) largest: usize,
+    pub(super) shared_prefix_cache_key: bool,
+    pub(super) item_cache_mark: bool,
 }
 
 struct Item {
@@ -59,6 +62,7 @@ pub(super) struct Scanner<'a> {
     span_start: usize,
     span_target: Target,
     carry: Vec<u8>,
+    shared_prefix_matched: usize,
     scan: Scan,
 }
 
@@ -101,12 +105,15 @@ impl<'a> Scanner<'a> {
             span_start: 0,
             span_target: Target::Neither,
             carry: Vec::with_capacity(2 * MARK_BYTES_MAX),
+            shared_prefix_matched: 0,
             scan: Scan {
                 head: 0,
                 items: Vec::new(),
                 edited: Vec::new(),
                 lengths: Vec::new(),
                 largest: 0,
+                shared_prefix_cache_key: false,
+                item_cache_mark: false,
             },
         }
     }
@@ -158,7 +165,6 @@ impl<'a> Scanner<'a> {
         self.span_start = 0;
         while at < buffer.len() && (last || buffer.len() - at >= MARK_BYTES_MAX) {
             if !self.quoted
-                && self.item.is_some()
                 && let Some(mark) = CACHE_MARKS
                     .iter()
                     .find(|mark| buffer[at..].starts_with(mark))
@@ -166,12 +172,22 @@ impl<'a> Scanner<'a> {
                 self.flush(&buffer[self.span_start..at]);
                 if let Some(item) = self.item.as_mut() {
                     item.length += mark.len();
+                    self.scan.item_cache_mark = true;
                 }
                 at += mark.len();
                 self.span_start = at;
                 continue;
             }
             let byte = buffer[at];
+            if SHARED_PREFIX_CACHE_KEY.get(self.shared_prefix_matched) == Some(&byte) {
+                self.shared_prefix_matched += 1;
+                if self.shared_prefix_matched == SHARED_PREFIX_CACHE_KEY.len() {
+                    self.scan.shared_prefix_cache_key = true;
+                    self.shared_prefix_matched = 0;
+                }
+            } else {
+                self.shared_prefix_matched = usize::from(SHARED_PREFIX_CACHE_KEY[0] == byte);
+            }
             self.target(buffer, at);
             if let Some(item) = self.item.as_mut() {
                 item.length += 1;

@@ -1080,7 +1080,7 @@ impl ClaudeBuilder {
             stop_at_target: false,
             tool_result_tokens: None,
             tool_result_clearing: None,
-            clearing_cache_floors: false,
+            clearing_cache_floors: true,
             spawn_factory: None,
             child_journal: None,
             host_context: None,
@@ -6466,7 +6466,8 @@ impl State {
             context_window_tokens: self.context_window_tokens,
             clears: self.message_thread.is_none(),
             clearing: self.tool_result_clearing,
-            clearing_cache_floors: self.clearing_cache_floors,
+            clearing_cache_floors: self.clearing_cache_floors
+                && !crate::sim::mutated(crate::sim::Mutation::ClearingCacheFloorsDisabled),
             omit_custom_model_thinking: self.omit_custom_model_thinking,
             thinking: self.thinking_retention,
         }

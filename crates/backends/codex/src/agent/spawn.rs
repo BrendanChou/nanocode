@@ -50,10 +50,16 @@ pub(super) fn build_agent(
     } else {
         (
             Arc::<str>::from(session_id_text.as_str()),
-            match key {
-                PromptCacheKey::Explicit(key) => Some(Arc::from(key)),
-                PromptCacheKey::PerSession => Some(Arc::from(session_id_text.as_str())),
-                PromptCacheKey::Prefix => None,
+            if crate::sim::mutated(crate::sim::Mutation::SharedPrefixCacheKey) {
+                None
+            } else {
+                match key {
+                    PromptCacheKey::Explicit(key) | PromptCacheKey::Default(key) => {
+                        Some(Arc::from(key))
+                    }
+                    PromptCacheKey::PerSession => Some(Arc::from(session_id_text.as_str())),
+                    PromptCacheKey::Prefix => None,
+                }
             },
             None,
         )

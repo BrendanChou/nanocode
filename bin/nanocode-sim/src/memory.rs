@@ -61,14 +61,14 @@ const PLATEAU_GROWTH_DENOMINATOR: usize = 4;
 const RESTART_GROWTH_NUMERATOR: u64 = 5;
 const RESTART_GROWTH_DENOMINATOR: u64 = 4;
 const RESTART_POLL: Duration = Duration::from_millis(1);
-const HOST_LIMITS: [&str; 13] = [
-    "PREFIX", "REPLAY", "BUDGET", "WRITE", "REOPEN", "FLAT", "BUILD", "READS", "SLOPE", "TAIL",
+const HOST_LIMITS: [&str; 15] = [
+    "PREFIX", "CACHE_KEY", "CACHE_FLOOR", "REPLAY", "BUDGET", "WRITE", "REOPEN", "FLAT", "BUILD", "READS", "SLOPE", "TAIL",
     "REPARSE", "REREAD", "LEAK",
 ];
-const READ_LIMITS: [&str; 7] = [
-    "PREFIX", "REPLAY", "WRITE", "REOPEN", "READS", "REREAD", "TAIL",
+const READ_LIMITS: [&str; 9] = [
+    "PREFIX", "CACHE_KEY", "CACHE_FLOOR", "REPLAY", "WRITE", "REOPEN", "READS", "REREAD", "TAIL",
 ];
-const COLD_LIMITS: [&str; 3] = ["PREFIX", "REPLAY", "COLD"];
+const COLD_LIMITS: [&str; 5] = ["PREFIX", "CACHE_KEY", "CACHE_FLOOR", "REPLAY", "COLD"];
 const REREAD_ROWS_PER_MESSAGE: u64 = 2;
 const REBUILT_FIELD: &str = "rebuilt=on";
 
@@ -854,10 +854,12 @@ pub enum MemoryMutation {
     WireStampStale,
     WireTypedKept,
     GatesCrashRehydrates,
+    SharedPrefixCacheKey,
+    ClearingCacheFloorsDisabled,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 50] = [
+    const ALL: [Self; 52] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -908,6 +910,8 @@ impl MemoryMutation {
         Self::WireStampStale,
         Self::WireTypedKept,
         Self::GatesCrashRehydrates,
+        Self::SharedPrefixCacheKey,
+        Self::ClearingCacheFloorsDisabled,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -968,6 +972,8 @@ impl MemoryMutation {
             Self::WireStampStale => "wire_stamp_stale",
             Self::WireTypedKept => "wire_typed_kept",
             Self::GatesCrashRehydrates => "gates_crash_rehydrates",
+            Self::SharedPrefixCacheKey => "shared_prefix_cache_key",
+            Self::ClearingCacheFloorsDisabled => "clearing_cache_floors_disabled",
         }
     }
 
@@ -1109,6 +1115,12 @@ impl MemoryMutation {
             Self::GatesCrashRehydrates => {
                 !entry.thinking() && entry.combo == "claude/gates_reopen" && entry.gated()
             }
+            Self::SharedPrefixCacheKey => {
+                entry.combo == "codex/paged" && entry.gated()
+            }
+            Self::ClearingCacheFloorsDisabled => {
+                !entry.thinking() && entry.combo == "claude/paged" && entry.case.budget.is_none() && entry.gated()
+            }
         }
     }
 
@@ -1176,6 +1188,8 @@ impl MemoryMutation {
             Self::ResumableReadsHistory => &["TRANSIENT", "PEAK"],
             Self::RecordsUnkept | Self::BatchReadsDropped => &["READS"],
             Self::RestoreReadsHistory | Self::BlobOwnersSought => &["REREAD"],
+            Self::SharedPrefixCacheKey => &["CACHE_KEY"],
+            Self::ClearingCacheFloorsDisabled => &["CACHE_FLOOR"],
         }
     }
 
@@ -1228,7 +1242,11 @@ impl MemoryMutation {
             Self::KeepTaskOutlivesState => ClaudeMutation::KeepTaskOutlivesState,
             Self::WireStampStale => ClaudeMutation::WireStampStale,
             Self::WireTypedKept => ClaudeMutation::WireTypedKept,
-            Self::ReadRowsHeld | Self::PlainsUnshared | Self::ChunksCopied => ClaudeMutation::None,
+            Self::ClearingCacheFloorsDisabled => ClaudeMutation::ClearingCacheFloorsDisabled,
+            Self::SharedPrefixCacheKey
+            | Self::ReadRowsHeld
+            | Self::PlainsUnshared
+            | Self::ChunksCopied => ClaudeMutation::None,
         }
     }
 
@@ -1281,7 +1299,11 @@ impl MemoryMutation {
             Self::HeldChainsUnbounded => LogMutation::HeldChainsUnbounded,
             Self::LeavesResident => LogMutation::LeavesResident,
             Self::FactsUnsealed => LogMutation::FactsUnsealed,
-            Self::WireStampStale | Self::WireTypedKept | Self::GatesCrashRehydrates => LogMutation::None,
+            Self::WireStampStale
+            | Self::WireTypedKept
+            | Self::GatesCrashRehydrates
+            | Self::SharedPrefixCacheKey
+            | Self::ClearingCacheFloorsDisabled => LogMutation::None,
         }
     }
 
@@ -1296,6 +1318,13 @@ impl MemoryMutation {
         match self {
             Self::GatesInputCopied => nanocode_gates::sim::Mutation::BlobsCopied,
             _ => nanocode_gates::sim::Mutation::None,
+        }
+    }
+
+    const fn codex(self) -> nanocode_backend_codex::sim::Mutation {
+        match self {
+            Self::SharedPrefixCacheKey => nanocode_backend_codex::sim::Mutation::SharedPrefixCacheKey,
+            _ => nanocode_backend_codex::sim::Mutation::None,
         }
     }
 
@@ -1506,6 +1535,8 @@ struct Report {
     body: usize,
     requests: u64,
     unstable: u64,
+    shared_cache_key: u64,
+    unfloored_clear: u64,
     replayed_calls: u64,
     references: Option<References>,
     written: u64,
@@ -1666,6 +1697,12 @@ impl Report {
         if self.unstable > 0 {
             breaches.push("PREFIX");
         }
+        if self.shared_cache_key > 0 {
+            breaches.push("CACHE_KEY");
+        }
+        if self.unfloored_clear > 0 {
+            breaches.push("CACHE_FLOOR");
+        }
         if self.replayed_calls > 0 {
             breaches.push("REPLAY");
         }
@@ -1820,6 +1857,7 @@ async fn session(
     STEP_TRANSIENT_BYTES.store(transient, Ordering::Release);
     THREADS.store(options.threads, Ordering::Release);
     nanocode::claude::sim::mutate(options.claude);
+    nanocode_backend_codex::sim::mutate(options.mutation.codex());
     nanocode::claude::sim::verify_request_bodies(
         options.mutation == MemoryMutation::None
             && backend.name == "claude"
@@ -1849,6 +1887,7 @@ async fn session(
     release_formats(false, false);
     nanocode_turnlog::sim::release_blob_runs(false);
     nanocode::claude::sim::mutate(ClaudeMutation::None);
+    nanocode_backend_codex::sim::mutate(nanocode_backend_codex::sim::Mutation::None);
     nanocode::claude::sim::verify_request_bodies(false);
     nanocode_turnlog::sim::mutate(LogMutation::None);
     nanocode_durability::sim::mutate(DurabilityMutation::None);
@@ -2098,6 +2137,8 @@ async fn run(
     report.reparsed = nanocode::claude::sim::records_reparsed() - reparsed;
     report.requests = model.requests.load(Ordering::Acquire);
     report.unstable = model.unstable.load(Ordering::Acquire);
+    report.shared_cache_key = model.shared_cache_key.load(Ordering::Acquire);
+    report.unfloored_clear = model.unfloored_clear.load(Ordering::Acquire);
     report.replayed_calls = model.replayed.load(Ordering::Acquire);
     close(agent.take()).await;
     drop(runtime.shutdown().await);
@@ -2307,6 +2348,8 @@ pub struct Model {
     round: AtomicU64,
     requests: AtomicU64,
     unstable: AtomicU64,
+    shared_cache_key: AtomicU64,
+    unfloored_clear: AtomicU64,
     replayed: AtomicU64,
     replaying: AtomicBool,
     compacted: AtomicBool,
@@ -2368,6 +2411,8 @@ impl Model {
             round: AtomicU64::new(0),
             requests: AtomicU64::new(0),
             unstable: AtomicU64::new(0),
+            shared_cache_key: AtomicU64::new(0),
+            unfloored_clear: AtomicU64::new(0),
             replayed: AtomicU64::new(0),
             replaying: AtomicBool::new(false),
             compacted: AtomicBool::new(false),
@@ -2634,6 +2679,12 @@ impl Model {
         });
         if !stable {
             self.unstable.fetch_add(1, Ordering::AcqRel);
+        }
+        if scan.shared_prefix_cache_key {
+            self.shared_cache_key.fetch_add(1, Ordering::AcqRel);
+        }
+        if scan.edited.iter().any(|&edited| edited) && !scan.item_cache_mark {
+            self.unfloored_clear.fetch_add(1, Ordering::AcqRel);
         }
         self.prefix.set((scan.head, scan.items));
     }
