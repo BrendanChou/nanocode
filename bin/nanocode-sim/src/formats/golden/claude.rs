@@ -43,6 +43,7 @@ const SCOPES: &str = "scopes";
 const CHECKPOINTS: &str = "checkpoints";
 const TEMP: &str = "$TMPDIR";
 const READER_REQUESTS: u64 = 1 << 20;
+const INSTRUCTIONS_UPDATED: &str = "A section of your instructions was updated:";
 
 pub(super) fn versions() -> Vec<String> {
     nanocode::claude::formats::releases()
@@ -156,6 +157,13 @@ pub(super) fn imaged(bytes: &[u8]) -> Result<MemoryLog, String> {
     Ok(MemoryLog::imaged(scopes, checkpoints))
 }
 
+pub(super) fn unupdated(mut messages: Value) -> Value {
+    if let Value::Array(listed) = &mut messages {
+        listed.retain(|message| !message.to_string().contains(INSTRUCTIONS_UPDATED));
+    }
+    messages
+}
+
 fn digest(bytes: &[u8]) -> String {
     blake3(bytes).to_hex().as_str().to_owned()
 }
@@ -214,7 +222,7 @@ async fn seen(bytes: &[u8]) -> Result<String, String> {
     let temp = std::env::temp_dir().display().to_string();
     let text = String::from_utf8_lossy(first).replace(&temp, TEMP);
     let body: Value = serde_json::from_str(&text).map_err(failed)?;
-    let messages = crate::claudefacts::normalized(body["messages"].clone());
+    let messages = unupdated(crate::claudefacts::normalized(body["messages"].clone()));
     let listed = messages.as_array().ok_or("the request has no messages")?;
     let mut lines = vec![
         format!("facts {facts}"),

@@ -338,7 +338,7 @@ async fn seen(bytes: &[u8]) -> Result<String, String> {
     let temp = std::env::temp_dir().display().to_string();
     let body: Value =
         serde_json::from_str(&first.replace(&temp, TEMP)).map_err(|error| error.to_string())?;
-    let messages = crate::claudefacts::normalized(unchurned(&body));
+    let messages = super::claude::unupdated(crate::claudefacts::normalized(unchurned(&body)));
     let listed = messages.as_array().ok_or("the request has no messages")?;
     lines.push(format!("requests {}", bodies.len()));
     for (at, message) in listed.iter().enumerate() {
