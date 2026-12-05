@@ -124,10 +124,11 @@ pub enum BackendFactsMutation {
     SnapshotTailsUnplaced,
     FloorLoadScansHistory,
     WireBodyUnkept,
+    SnapshotWireUnchecked,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 63] = [
+    pub const ALL: [Self; 64] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -191,6 +192,7 @@ impl BackendFactsMutation {
         Self::SnapshotTailsUnplaced,
         Self::FloorLoadScansHistory,
         Self::WireBodyUnkept,
+        Self::SnapshotWireUnchecked,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -259,6 +261,7 @@ impl BackendFactsMutation {
             Self::SnapshotTailsUnplaced => "snapshot_tails_unplaced",
             Self::FloorLoadScansHistory => "floor_load_scans_history",
             Self::WireBodyUnkept => "wire_body_unkept",
+            Self::SnapshotWireUnchecked => "snapshot_wire_unchecked",
         }
     }
 
@@ -1258,6 +1261,10 @@ fn owned_mutation(mutation: BackendFactsMutation) {
         ),
         BackendFactsMutation::WireBodyUnkept => (
             nanocode::claude::sim::Mutation::WireBodyUnkept,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::SnapshotWireUnchecked => (
+            nanocode::claude::sim::Mutation::SnapshotWireUnchecked,
             nanocode_backend_codex::sim::Mutation::None,
         ),
         BackendFactsMutation::SnapshotColumnsUnchecked => (

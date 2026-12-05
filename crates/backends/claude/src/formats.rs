@@ -56,3 +56,20 @@ pub(crate) fn writes(format: u8) -> bool {
     );
     writable() >= format
 }
+
+pub const FOLD_COLD_FAMILY: &str = "claude_fold_cold";
+
+const FOLD_COLD_RELEASES: [(u8, Option<&str>); 1] =
+    [(crate::durability::v7::FOLD_COLD_WIRE_VERSION, None)];
+
+const FOLD_COLD_DEFAULT: Option<u8> = None;
+
+#[must_use]
+pub fn fold_cold_releases() -> Vec<(u8, Option<&'static str>)> {
+    FOLD_COLD_RELEASES.to_vec()
+}
+
+#[must_use]
+pub fn fold_cold_default() -> Option<u8> {
+    FOLD_COLD_DEFAULT
+}

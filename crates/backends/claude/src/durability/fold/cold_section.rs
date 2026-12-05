@@ -4,6 +4,8 @@ use std::sync::Arc;
 use super::{ColdBlock, FOLD_COLD_BYTES, FoldError, Kept, Packing, Raw, Results};
 use crate::durability::v7;
 
+const SMALL_LOOSE_BYTES: usize = 256;
+
 pub(crate) struct FoldCold {
     head: [u8; v7::FOLD_COLD_HEAD],
     table: Vec<u8>,
@@ -11,7 +13,9 @@ pub(crate) struct FoldCold {
     index: Vec<u8>,
     index_cut: usize,
     blocks: Vec<Arc<ColdBlock>>,
+    wired: Vec<Option<Vec<u8>>>,
     frames_len: u64,
+    settled: Option<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -25,6 +29,8 @@ struct Writing {
     loose: Vec<Raw>,
     loose_bytes: usize,
     loose_block: Option<u32>,
+    loose_from: Option<usize>,
+    places: Vec<(u32, u16)>,
 }
 
 #[derive(Default)]
@@ -78,6 +84,9 @@ impl Writing {
     ) -> Result<(), FoldError> {
         self.records
             .push(kind, flags, slot, block, len32(entry.len())?);
+        if kind == v7::RECORD_COLD {
+            self.places.push((block, slot));
+        }
         self.index.extend_from_slice(entry);
         if self.records.at % v7::FOLD_COLD_INDEX_GROUP == 0 {
             self.marks.push(self.index.len());
@@ -110,6 +119,7 @@ impl Writing {
             Some(block) => block,
             None => {
                 let block = len32(self.blocks.len())?;
+                self.loose_from.get_or_insert(self.blocks.len());
                 self.blocks.push(None);
                 self.loose_block = Some(block);
                 block
@@ -120,7 +130,11 @@ impl Writing {
         self.record(v7::RECORD_COLD, flags(clearable), slot, block, &entry)?;
         self.loose_bytes += raw.json.len();
         self.loose.push(raw);
-        if self.loose_bytes >= FOLD_COLD_BYTES || self.loose.len() >= usize::from(u16::MAX) {
+        let full = match crate::sim::loose_blocks_small() {
+            true => SMALL_LOOSE_BYTES,
+            false => FOLD_COLD_BYTES,
+        };
+        if self.loose_bytes >= full || self.loose.len() >= usize::from(u16::MAX) {
             self.flush();
         }
         Ok(())
@@ -144,11 +158,16 @@ impl nanocode_durability_core::SectionSource for FoldCold {
         let [front, records, index, _] = self.parts();
         let table_at = self.head.len() as u64;
         let index_at = front + records;
+        let frames_at = index_at + index;
+        let (table_cut, frames_cut) = match self.settled {
+            Some((table, frames)) => (Some(table_at + table), Some(frames_at + frames)),
+            None => (None, None),
+        };
         vec![
-            (table_at, None),
+            (table_at, table_cut),
             (front, None),
             (index_at, Some(index_at + self.index_cut as u64)),
-            (index_at + index, None),
+            (frames_at, frames_cut),
         ]
     }
 
@@ -161,7 +180,11 @@ impl nanocode_durability_core::SectionSource for FoldCold {
 }
 
 impl FoldCold {
-    pub(super) fn of(messages: &super::FoldMessages, packing: &Packing) -> Result<Self, FoldError> {
+    pub(super) fn of(
+        messages: &super::FoldMessages,
+        packing: &Packing,
+        wire: Option<&[u64]>,
+    ) -> Result<Self, FoldError> {
         assert_eq!(
             packing.ends.len(),
             messages.len(),
@@ -194,12 +217,18 @@ impl FoldCold {
             .into_iter()
             .map(|block| block.expect("every writer block is sealed"))
             .collect::<Vec<_>>();
+        let wired = match wire {
+            Some(checks) => wired(&blocks, &writing.places, &writing.records, checks),
+            _ => vec![None; blocks.len()],
+        };
         let records = frame(&writing.records.finish())?;
         let (index, index_cut) = grouped(&writing.index, &writing.marks)?;
         let mut table = Vec::with_capacity(blocks.len() * v7::FOLD_COLD_BLOCK);
         let mut frames_len: u64 = 0;
-        for block in &blocks {
-            let body_len = block.body_len();
+        for (block, wire) in blocks.iter().zip(&wired) {
+            let body_len = wire
+                .as_ref()
+                .map_or_else(|| block.body_len(), |body| body.len() as u64);
             table.extend_from_slice(&frames_len.to_le_bytes());
             table.extend_from_slice(
                 &u32::try_from(body_len)
@@ -216,13 +245,26 @@ impl FoldCold {
                 v7::BLOCK_BASH
             } else {
                 0
-            };
+            } | if wire.is_some() { v7::BLOCK_WIRE } else { 0 };
             table.extend_from_slice(&bash.to_le_bytes());
             table.extend_from_slice(&0_u32.to_le_bytes());
             frames_len += body_len;
         }
+        let settled = wired.iter().any(Option::is_some).then(|| {
+            let trailing = wired.iter().rev().take_while(|wire| wire.is_none()).count();
+            let settled = (blocks.len() - trailing).min(writing.loose_from.unwrap_or(usize::MAX));
+            let frames = table
+                .get(settled * v7::FOLD_COLD_BLOCK..settled * v7::FOLD_COLD_BLOCK + 8)
+                .map_or(frames_len, |at| {
+                    u64::from_le_bytes(at.try_into().expect("a block entry starts with its offset"))
+                });
+            ((settled * v7::FOLD_COLD_BLOCK) as u64, frames)
+        });
         let mut head = [0_u8; v7::FOLD_COLD_HEAD];
-        head[0] = v7::FOLD_COLD_VERSION;
+        head[0] = match wired.iter().any(Option::is_some) {
+            true => v7::FOLD_COLD_WIRE_VERSION,
+            false => v7::FOLD_COLD_VERSION,
+        };
         head[4..8].copy_from_slice(&len32(blocks.len())?.to_le_bytes());
         head[8..12].copy_from_slice(&len32(messages.len())?.to_le_bytes());
         head[12..16].copy_from_slice(&len32(records.len())?.to_le_bytes());
@@ -237,7 +279,9 @@ impl FoldCold {
             index,
             index_cut,
             blocks,
+            wired,
             frames_len,
+            settled,
         })
     }
 
@@ -263,11 +307,59 @@ impl FoldCold {
         write(&self.table)?;
         write(&self.records)?;
         write(&self.index)?;
-        for block in &self.blocks {
-            write(&block.body())?;
+        for (block, wire) in self.blocks.iter().zip(&self.wired) {
+            match wire {
+                Some(body) => write(body)?,
+                None => write(&block.body())?,
+            }
         }
         Ok(())
     }
+}
+
+fn wired(
+    blocks: &[Arc<ColdBlock>],
+    places: &[(u32, u16)],
+    records: &Records,
+    checks: &[u64],
+) -> Vec<Option<Vec<u8>>> {
+    let mut named: Vec<Vec<u32>> = blocks
+        .iter()
+        .map(|block| vec![u32::MAX; block.slots()])
+        .collect();
+    let mut message = 0_u32;
+    let mut place = places.iter();
+    for at in 0..records.count {
+        if records.bytes[at] == v7::RECORD_COLD
+            && let Some(&(block, slot)) = place.next()
+            && let Some(name) = named
+                .get_mut(block as usize)
+                .and_then(|slots| slots.get_mut(usize::from(slot)))
+        {
+            *name = message;
+        }
+        message += 1;
+    }
+    let unchecked = crate::sim::mutated(crate::sim::Mutation::SnapshotWireUnchecked);
+    let wired: Vec<Option<Vec<u8>>> = blocks
+        .iter()
+        .zip(named)
+        .map(|(block, named)| {
+            if unchecked {
+                return Some(block.wire_body());
+            }
+            if named.contains(&u32::MAX) {
+                return None;
+            }
+            let mut wired = Vec::with_capacity(named.len());
+            for &message in &named {
+                wired.push(*checks.get(message as usize)?);
+            }
+            (super::combined_check(&wired) == block.wire_check()).then(|| block.wire_body())
+        })
+        .collect();
+    crate::sim::record_wired(wired.iter().filter(|wire| wire.is_some()).count());
+    wired
 }
 
 const fn flags(clearable: bool) -> u8 {

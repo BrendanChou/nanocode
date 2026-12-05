@@ -97,6 +97,7 @@ pub enum Mutation {
     FloorEditRebuildsWire,
     FloorLoadScansHistory,
     WireBodyUnkept,
+    SnapshotWireUnchecked,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -107,6 +108,13 @@ pub use crate::agent::images::evict_images_for_sim;
 #[doc(hidden)]
 #[doc(hidden)]
 pub use crate::durability::fold::check_compaction_fold_for_sim;
+
+#[cfg(not(target_family = "wasm"))]
+#[doc(hidden)]
+pub use crate::durability::fold::fold_cold_fixture_for_sim;
+
+#[doc(hidden)]
+pub use crate::durability::fold::fold_cold_reading_for_sim;
 
 pub fn claude_fold_compacted_state_for_sim(
     fold: &crate::durability::ClaudeFold,
@@ -311,6 +319,40 @@ impl Drop for KeepTask {
 }
 
 static SECTIONS_RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+static FOLD_COLD_WIRE_RELEASED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+static WIRED_BLOCKS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn record_wired(blocks: usize) {
+    WIRED_BLOCKS.fetch_add(blocks as u64, Ordering::AcqRel);
+}
+
+#[must_use]
+pub fn wired_blocks() -> u64 {
+    WIRED_BLOCKS.load(Ordering::Acquire)
+}
+
+static SMALL_LOOSE_BLOCKS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn small_loose_blocks(small: bool) {
+    SMALL_LOOSE_BLOCKS.store(small, Ordering::Release);
+}
+
+pub(crate) fn loose_blocks_small() -> bool {
+    SMALL_LOOSE_BLOCKS.load(Ordering::Acquire)
+}
+
+pub fn release_fold_cold_wire(released: bool) {
+    FOLD_COLD_WIRE_RELEASED.store(released, Ordering::Release);
+}
+
+#[must_use]
+pub fn fold_cold_wire_released() -> bool {
+    FOLD_COLD_WIRE_RELEASED.load(Ordering::Acquire)
+}
 
 pub fn release_sections(released: bool) {
     SECTIONS_RELEASED.store(released, Ordering::Release);

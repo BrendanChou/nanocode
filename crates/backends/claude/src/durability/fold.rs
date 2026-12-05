@@ -16,6 +16,7 @@ use serde_json::{Value, value::RawValue};
 use super::Referenced;
 
 mod cold_section;
+mod wire_text;
 use crate::agent::RenderPolicy;
 use crate::{
     ContentBlock, FrozenWireProfile, Message, MessageResponse, MessagesRequest, Role, StopReason,
@@ -269,6 +270,7 @@ struct KeptBody {
     slots: u16,
     plain_len: u32,
     bash: bool,
+    wire: Option<Arc<wire_text::WireText>>,
 }
 
 struct ColdIndexes {
@@ -278,6 +280,7 @@ struct ColdIndexes {
 
 pub(crate) struct ColdBlock {
     columns: OnceLock<Columns>,
+    checks: OnceLock<Box<[u64]>>,
     body: Option<KeptBody>,
     indexes: OnceLock<ColdIndexes>,
     external_indexes: Option<Arc<nanocode_sync::ExternalBlob>>,
@@ -301,9 +304,13 @@ impl std::ops::Deref for ColdBlock {
 }
 
 fn pack_columns(columns: &Columns) -> Vec<u8> {
+    pack_columns_framed(columns, &columns.compressed)
+}
+
+fn pack_columns_framed(columns: &Columns, frame: &[u8]) -> Vec<u8> {
     let entries = columns.ends.len();
     let results: usize = columns.results.iter().map(Results::packed_len).sum();
-    let len = 4 + 4 + 8 + columns.compressed.len() + entries * (4 + 4 + 1 + 4) + results;
+    let len = 4 + 4 + 8 + frame.len() + entries * (4 + 4 + 1 + 4) + results;
     let mut body = Vec::with_capacity(len);
     body.extend_from_slice(
         &u32::try_from(entries)
@@ -311,8 +318,8 @@ fn pack_columns(columns: &Columns) -> Vec<u8> {
             .to_le_bytes(),
     );
     body.extend_from_slice(&columns.plain_len.to_le_bytes());
-    body.extend_from_slice(&(columns.compressed.len() as u64).to_le_bytes());
-    body.extend_from_slice(&columns.compressed);
+    body.extend_from_slice(&(frame.len() as u64).to_le_bytes());
+    body.extend_from_slice(frame);
     for end in columns.ends.iter() {
         body.extend_from_slice(&end.to_le_bytes());
     }
@@ -371,6 +378,7 @@ impl ColdBlock {
     ) -> Self {
         Self {
             columns: OnceLock::new(),
+            checks: OnceLock::new(),
             body: Some(body),
             indexes: OnceLock::from(ColdIndexes {
                 indexes: Box::default(),
@@ -420,8 +428,8 @@ impl ColdBlock {
             at: 0,
         };
         let section = match &body.source {
-            KeptSource::Section(section, at) => Some((section, at.start)),
-            KeptSource::External(_) => None,
+            KeptSource::Section(section, at) if body.wire.is_none() => Some((section, at.start)),
+            KeptSource::Section(..) | KeptSource::External(_) => None,
         };
         let columns = reader.cold_columns(section).unwrap_or_else(|error| {
             panic!("a kept cold block body reads as it was written: {error}")
@@ -432,7 +440,94 @@ impl ColdBlock {
                 && columns.plain_len == body.plain_len,
             "a kept cold block body holds the slots and length its entry gives"
         );
+        if body.wire.is_some() {
+            assert!(
+                wire_check(&columns.compressed).is_some(),
+                "a wire cold block body holds its messages' check"
+            );
+        }
         columns
+    }
+
+    fn wired_plain(&self, wire: &wire_text::WireText) -> Vec<u8> {
+        let (_, names) = self
+            .shared
+            .as_ref()
+            .expect("a wire cold block names its messages");
+        let mut plain = Vec::with_capacity(self.plain_len as usize);
+        let mut checks = Vec::with_capacity(names.len());
+        for (slot, &message) in names.iter().enumerate() {
+            let start = plain.len();
+            wire.append(message, &mut plain)
+                .expect("a wire cold block's request body holds its messages");
+            let json = std::str::from_utf8(&plain[start..])
+                .expect("a wire cold block's messages are UTF-8");
+            checks.push(nanocode_backend_claude_client::message_check(json));
+            assert!(
+                plain.len() == self.ends[slot] as usize,
+                "a wire cold block's messages are as long as its slots"
+            );
+        }
+        assert!(
+            wire_check(&self.compressed) == Some(combined_check(&checks)),
+            "a wire cold block's messages are the request body's"
+        );
+        drop(self.checks.set(checks.into_boxed_slice()));
+        plain
+    }
+
+    fn refilled(&self) -> Vec<u8> {
+        let plain = self.decompress();
+        let frame = nanocode_zstd::compress(&plain, 1).expect("cold block compresses with zstd");
+        pack_columns_framed(self, &frame)
+    }
+
+    pub(crate) fn wire_check(self: &Arc<Self>) -> u64 {
+        if let Some(kept) = &self.body
+            && kept.wire.is_some()
+        {
+            let bytes = kept.source.read();
+            return bytes
+                .get(16..24)
+                .and_then(wire_check)
+                .expect("a wire cold block body holds its messages' check");
+        }
+        combined_check(self.slot_checks())
+    }
+
+    pub(crate) fn slots(&self) -> usize {
+        match &self.body {
+            Some(kept) => usize::from(kept.slots),
+            None => self.ends.len(),
+        }
+    }
+
+    pub(crate) fn slot_checks(self: &Arc<Self>) -> &[u64] {
+        self.checks.get_or_init(|| {
+            self.with_plain(|plain| {
+                let mut start = 0;
+                self.ends
+                    .iter()
+                    .map(|&end| {
+                        let check = nanocode_backend_claude_client::message_check(
+                            std::str::from_utf8(&plain[start..end as usize])
+                                .expect("cold block entries are UTF-8"),
+                        );
+                        start = end as usize;
+                        check
+                    })
+                    .collect()
+            })
+        })
+    }
+
+    pub(crate) fn wire_body(self: &Arc<Self>) -> Vec<u8> {
+        if let Some(kept) = &self.body
+            && kept.wire.is_some()
+        {
+            return kept.source.read();
+        }
+        pack_columns_framed(self, &combined_check(self.slot_checks()).to_le_bytes())
     }
 }
 
@@ -521,11 +616,13 @@ impl ColdBuilder {
                 };
             ColdBlock {
                 columns: OnceLock::new(),
+                checks: OnceLock::new(),
                 body: Some(KeptBody {
                     source: KeptSource::External(blob),
                     slots,
                     plain_len,
                     bash,
+                    wire: None,
                 }),
                 indexes,
                 external_indexes,
@@ -537,6 +634,7 @@ impl ColdBuilder {
         } else {
             ColdBlock {
                 columns: OnceLock::from(columns),
+                checks: OnceLock::new(),
                 body: None,
                 indexes: OnceLock::from(ColdIndexes {
                     indexes: self.indexes.as_slice().into(),
@@ -613,7 +711,10 @@ impl ColdBlock {
 
     fn body_len(&self) -> u64 {
         if let Some(kept) = &self.body {
-            return kept.source.len() as u64;
+            return match kept.wire {
+                None => kept.source.len() as u64,
+                Some(_) => self.refilled().len() as u64,
+            };
         }
         let entries = self.ends.len();
         let results: usize = self.results.iter().map(Results::packed_len).sum();
@@ -622,7 +723,10 @@ impl ColdBlock {
 
     fn body(&self) -> Vec<u8> {
         if let Some(kept) = &self.body {
-            return kept.source.read();
+            return match kept.wire {
+                None => kept.source.read(),
+                Some(_) => self.refilled(),
+            };
         }
         let body = pack_columns(self);
         assert_eq!(
@@ -784,6 +888,9 @@ impl ColdBlock {
     }
 
     fn decompress(&self) -> Vec<u8> {
+        if let Some(wire) = self.body.as_ref().and_then(|kept| kept.wire.as_ref()) {
+            return self.wired_plain(wire);
+        }
         let options = nanocode_zstd::DecoderOptions {
             max_output_size: Some(self.plain_len as usize),
             single_frame: true,
@@ -816,6 +923,18 @@ impl ColdBlock {
         let plain = self.decompress();
         self.slice(&plain, slot).to_owned()
     }
+}
+
+fn wire_check(frame: &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(frame.try_into().ok()?))
+}
+
+pub(crate) fn combined_check(checks: &[u64]) -> u64 {
+    let mut bytes = Vec::with_capacity(checks.len() * 8);
+    for check in checks {
+        bytes.extend_from_slice(&check.to_le_bytes());
+    }
+    nanocode_backend_claude_client::message_check_bytes(&bytes)
 }
 
 const FOLD_KEEP_TAIL: usize = 16;
@@ -1139,6 +1258,7 @@ impl Unpacking<'_> {
     fn cold_block(&mut self) -> Result<ColdBlock, FoldError> {
         Ok(ColdBlock {
             columns: OnceLock::from(self.cold_columns(None)?),
+            checks: OnceLock::new(),
             body: None,
             indexes: OnceLock::new(),
             external_indexes: None,
@@ -2278,7 +2398,12 @@ impl DurableFold for ClaudeFold {
                 .reader
                 .section(sections::KIND)
                 .ok_or_else(|| reader.malformed("cold section"))?;
-            fold.messages = FoldMessages::from_vec(sections::restore(seq, &section, count)?);
+            fold.messages = FoldMessages::from_vec(sections::restore(
+                seq,
+                &section,
+                count,
+                fold.wire_body.as_ref(),
+            )?);
             return reader.finish(fold, count);
         }
         if count as u64 > reader.remaining() {
@@ -2724,7 +2849,7 @@ impl ClaudeFold {
                         !crate::durability::v7::writes_sections(),
                         "a close that builds its fold cold section hands it to the snapshot"
                     );
-                    Arc::new(FoldCold::of(&self.messages, &self.measure()?)?)
+                    Arc::new(FoldCold::of(&self.messages, &self.measure()?, None)?)
                 }
             };
             sections.push((
@@ -2753,8 +2878,12 @@ impl ClaudeFold {
         self.digests_from = self.messages.len();
     }
 
-    pub(crate) fn fold_cold(&self, packing: &Packing) -> Result<FoldCold, FoldError> {
-        FoldCold::of(&self.messages, packing)
+    pub(crate) fn fold_cold(
+        &self,
+        packing: &Packing,
+        wire: Option<&[u64]>,
+    ) -> Result<FoldCold, FoldError> {
+        FoldCold::of(&self.messages, packing, wire)
     }
 
     pub(crate) fn seed_wire(&mut self, seed: Option<Arc<[u8]>>) {
@@ -4333,6 +4462,141 @@ pub fn check_spliced_wire_body_literal(literal: &str) -> Result<String, String> 
     Ok(json)
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[doc(hidden)]
+pub fn fold_cold_fixture_for_sim() -> Result<Vec<u8>, String> {
+    let messages: Vec<Message> = (0..24_usize)
+        .map(|at| {
+            let role = if at % 2 == 0 {
+                Role::User
+            } else {
+                Role::Assistant
+            };
+            Message::text(
+                role,
+                format!("golden message {at}: {}", "settlement ".repeat(8 + at % 5)),
+            )
+        })
+        .collect();
+    let cache = nanocode_backend_claude_client::WireCache::default();
+    let head = nanocode_backend_claude_client::MessagesRequest {
+        model: "claude-sonnet-4-6".to_owned(),
+        max_tokens: 1024,
+        cache_control: None,
+        output_config: None,
+        speed: None,
+        tool_choice: None,
+        thinking: None,
+        context_management: None,
+        compaction: None,
+        diagnostics: None,
+        system: None,
+        messages: Vec::new(),
+        container: None,
+        tools: Vec::new(),
+        effort_updates: false,
+    };
+    let client = nanocode_backend_claude_client::ClaudeClient::messages_api(
+        "https://api.anthropic.com",
+        "sk-ant-test",
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(5),
+    )
+    .map_err(|error| format!("client: {error}"))?;
+    client
+        .prepare_cached_wire(&head, &messages, true, Some(&cache))
+        .map_err(|error| format!("wire prepare: {error}"))?;
+    let section = cache
+        .harvest_wire_body(false)
+        .ok_or_else(|| "no request body was harvested".to_owned())?;
+    let checks = section
+        .message_checks()
+        .ok_or_else(|| "the request body holds no message checks".to_owned())?
+        .to_vec();
+    let mut wire = Vec::new();
+    section
+        .write_into(&mut |chunk: &[u8]| {
+            wire.extend_from_slice(chunk);
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .map_err(|error| format!("request body: {error}"))?;
+    let mut fold = ClaudeFold::default();
+    for message in &messages {
+        fold.messages.push(Kept::Raw(Box::new(Raw::of(message))));
+    }
+    let packing = fold.measure().map_err(|error| error.to_string())?;
+    let small = crate::sim::loose_blocks_small();
+    crate::sim::small_loose_blocks(true);
+    let cold = FoldCold::of(&fold.messages, &packing, Some(&checks));
+    crate::sim::small_loose_blocks(small);
+    let cold = cold.map_err(|error| error.to_string())?;
+    let mut fixture = Vec::new();
+    fixture.extend_from_slice(&(messages.len() as u64).to_le_bytes());
+    fixture.extend_from_slice(&cold.len().to_le_bytes());
+    cold.write_into(&mut |chunk| {
+        fixture.extend_from_slice(chunk);
+        Ok(())
+    })
+    .map_err(|error| error.to_string())?;
+    fixture.extend_from_slice(&(wire.len() as u64).to_le_bytes());
+    fixture.extend_from_slice(&wire);
+    Ok(fixture)
+}
+
+#[doc(hidden)]
+pub fn fold_cold_reading_for_sim(fixture: &[u8]) -> Result<String, String> {
+    let mut at = 0_usize;
+    let mut take = |len: usize| -> Result<&[u8], String> {
+        let bytes = fixture
+            .get(at..at + len)
+            .ok_or_else(|| "the fixture ends early".to_owned())?;
+        at += len;
+        Ok(bytes)
+    };
+    let word = |bytes: &[u8]| -> Result<usize, String> {
+        usize::try_from(u64::from_le_bytes(
+            bytes
+                .try_into()
+                .map_err(|_| "a length is eight bytes".to_owned())?,
+        ))
+        .map_err(|error| error.to_string())
+    };
+    let count = word(take(8)?)?;
+    let cold_len = word(take(8)?)?;
+    let cold: Arc<[u8]> = Arc::from(take(cold_len)?);
+    let wire_len = word(take(8)?)?;
+    let wire: Arc<[u8]> = Arc::from(take(wire_len)?);
+    let kept =
+        sections::restore(0, &cold, count, Some(&wire)).map_err(|error| error.to_string())?;
+    let mut blocks: Vec<*const ColdBlock> = Vec::new();
+    let mut wired = 0_usize;
+    let mut lines = String::new();
+    for (index, kept) in kept.iter().enumerate() {
+        match kept {
+            Kept::Cold(block, slot) => {
+                let held = block.body.as_ref().is_some_and(|body| body.wire.is_some());
+                if !blocks.contains(&Arc::as_ptr(block)) {
+                    blocks.push(Arc::as_ptr(block));
+                    wired += usize::from(held);
+                }
+                let json = block.json_at(*slot);
+                lines.push_str(&format!(
+                    "{index} {} {} {:016x}\n",
+                    if held { "request-body" } else { "own" },
+                    json.len(),
+                    nanocode_backend_claude_client::message_check(&json)
+                ));
+            }
+            _ => lines.push_str(&format!("{index} indexed\n")),
+        }
+    }
+    Ok(format!(
+        "version {} blocks {} wired {wired}\n{lines}",
+        cold.first().copied().unwrap_or_default(),
+        blocks.len()
+    ))
+}
+
 #[doc(hidden)]
 pub fn check_compaction_fold_for_sim(seed: u64) -> std::result::Result<(bool, bool, u32), String> {
     let mut fold = ClaudeFold::default();
@@ -4402,6 +4666,7 @@ mod fold_messages_iter_tests {
     fn dummy_block() -> Arc<ColdBlock> {
         Arc::new(ColdBlock {
             columns: OnceLock::new(),
+            checks: OnceLock::new(),
             body: None,
             indexes: OnceLock::new(),
             external_indexes: None,

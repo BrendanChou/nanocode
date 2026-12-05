@@ -2,11 +2,12 @@ use std::sync::{Arc, OnceLock};
 
 use nanocode_durability_core::FoldError;
 
-use super::{ColdBlock, Kept, KeptBody, KeptSource};
+use super::{ColdBlock, Kept, KeptBody, KeptSource, wire_text::WireText};
 use crate::durability::v7;
 
 pub(super) const KIND: u8 = v7::FOLD_COLD_KIND;
-const VERSION: u8 = v7::FOLD_COLD_VERSION;
+const VERSION: u8 = v7::FOLD_COLD_WIRE_VERSION;
+const WIRED: u8 = v7::FOLD_COLD_WIRE_VERSION;
 const GROUPED: u8 = v7::FOLD_COLD_GROUPED;
 const HEAD: usize = v7::FOLD_COLD_HEAD;
 const BLOCK: usize = v7::FOLD_COLD_BLOCK;
@@ -17,6 +18,7 @@ const INDEXED: u8 = v7::RECORD_INDEXED;
 const KNOWN: u8 = v7::RECORD_INDEX_KNOWN;
 const CLEARABLE: u8 = v7::RECORD_CLEARABLE;
 const BASH: u16 = v7::BLOCK_BASH;
+const WIRE: u16 = v7::BLOCK_WIRE;
 const UNNAMED: u32 = u32::MAX;
 
 fn malformed(seq: u64, what: &str) -> FoldError {
@@ -141,7 +143,7 @@ fn index_frames(area: &[u8], version: u8) -> Option<Vec<(usize, usize)>> {
     if area.is_empty() {
         return Some(Vec::new());
     }
-    if version != GROUPED {
+    if version < GROUPED {
         return Some(vec![(0, area.len())]);
     }
     let count_at = area.len().checked_sub(4)?;
@@ -163,9 +165,15 @@ struct Entry {
     plain_len: u32,
     slots: u16,
     bash: bool,
+    wire: bool,
 }
 
-pub(super) fn restore(seq: u64, section: &Arc<[u8]>, count: usize) -> Result<Vec<Kept>, FoldError> {
+pub(super) fn restore(
+    seq: u64,
+    section: &Arc<[u8]>,
+    count: usize,
+    wire: Option<&Arc<[u8]>>,
+) -> Result<Vec<Kept>, FoldError> {
     let bytes: &[u8] = section;
     if bytes.len() < HEAD {
         return Err(malformed(seq, "head"));
@@ -225,7 +233,8 @@ pub(super) fn restore(seq: u64, section: &Arc<[u8]>, count: usize) -> Result<Vec
         let slots = u16::from_le_bytes(word(bytes, base + 16));
         let flags = u16::from_le_bytes(word(bytes, base + 18));
         let reserved = u32::from_le_bytes(word(bytes, base + 20));
-        if flags & !BASH != 0 || reserved != 0 || slots == 0 {
+        let known = if version >= WIRED { BASH | WIRE } else { BASH };
+        if flags & !known != 0 || reserved != 0 || slots == 0 {
             return Err(malformed(seq, "known block entry"));
         }
         if frames_checked && frame_at != next {
@@ -244,6 +253,7 @@ pub(super) fn restore(seq: u64, section: &Arc<[u8]>, count: usize) -> Result<Vec
             plain_len,
             slots,
             bash: flags & BASH != 0,
+            wire: flags & WIRE != 0,
         });
     }
     if frames_checked && next != frames_len {
@@ -299,15 +309,18 @@ pub(super) fn restore(seq: u64, section: &Arc<[u8]>, count: usize) -> Result<Vec
                 kept.push(Kept::Indexed(None));
             }
             COLD_SLOT if flags & !(KNOWN | CLEARABLE) == 0 && (flags & KNOWN != 0 || len == 0) => {
-                if slots_checked {
-                    let named = names
-                        .get_mut(block)
-                        .and_then(|slots| slots.get_mut(usize::from(slot)))
-                        .ok_or_else(|| malformed(seq, "record inside its block's slots"))?;
-                    if *named != UNNAMED {
+                let named = names
+                    .get_mut(block)
+                    .and_then(|slots| slots.get_mut(usize::from(slot)));
+                match named {
+                    Some(named) if *named != UNNAMED && slots_checked => {
                         return Err(malformed(seq, "slot named once"));
                     }
-                    *named = message;
+                    Some(named) => *named = message,
+                    None if slots_checked => {
+                        return Err(malformed(seq, "record inside its block's slots"));
+                    }
+                    None => {}
                 }
                 places.push((message, block, slot));
                 kept.push(Kept::Indexed(None));
@@ -328,6 +341,33 @@ pub(super) fn restore(seq: u64, section: &Arc<[u8]>, count: usize) -> Result<Vec
         records: lens.into_boxed_slice(),
         decoded: OnceLock::new(),
     });
+    let wire = match table.iter().any(|entry| entry.wire) {
+        true => Some(Arc::new(
+            wire.and_then(WireText::parse)
+                .ok_or_else(|| malformed(seq, "request body its blocks name"))?,
+        )),
+        false => None,
+    };
+    if let Some(text) = &wire {
+        for (entry, named) in table.iter().zip(&names) {
+            if !entry.wire {
+                continue;
+            }
+            let mut len = 0_u64;
+            for &message in named {
+                len += text
+                    .len(message)
+                    .ok_or_else(|| malformed(seq, "request body message for each slot"))?
+                    as u64;
+            }
+            if len != u64::from(entry.plain_len) {
+                return Err(malformed(
+                    seq,
+                    "request body messages as long as their block",
+                ));
+            }
+        }
+    }
     let blocks: Vec<Arc<ColdBlock>> = table
         .iter()
         .zip(names)
@@ -342,6 +382,9 @@ pub(super) fn restore(seq: u64, section: &Arc<[u8]>, count: usize) -> Result<Vec
                     slots: entry.slots,
                     plain_len: entry.plain_len,
                     bash: entry.bash,
+                    wire: entry.wire.then(|| {
+                        Arc::clone(wire.as_ref().expect("a wire block has its request body"))
+                    }),
                 },
                 dictionary,
                 (Arc::clone(&index), named.into_boxed_slice()),

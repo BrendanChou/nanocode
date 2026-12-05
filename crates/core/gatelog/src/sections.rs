@@ -619,6 +619,11 @@ impl<'p> Chunker<'p> {
             self.verifying = self.kept < self.eligible;
         } else {
             self.verifying = false;
+            let start = self.at - self.buffer.len();
+            if let Some(cut) = self.cut.filter(|&cut| cut > start && cut <= self.at) {
+                let rest = self.buffer.split_off(cut - start);
+                self.fresh.push(std::mem::replace(&mut self.buffer, rest));
+            }
         }
     }
 
@@ -631,9 +636,9 @@ impl<'p> Chunker<'p> {
                     if !matched {
                         self.buffer.extend_from_slice(&bytes[..want]);
                     }
+                    self.at += want;
                     self.settle(matched);
                     bytes = &bytes[want..];
-                    self.at += want;
                     continue;
                 }
                 let take = (want - self.buffer.len()).min(bytes.len());

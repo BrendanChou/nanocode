@@ -196,8 +196,12 @@ impl Sections {
         packing: &super::fold::Packing,
         wire_body: Option<nanocode_backend_claude_client::WireBodySection>,
     ) -> Result<Self> {
+        let wire = wire_body
+            .as_ref()
+            .filter(|_| crate::durability::v7::writes_fold_cold_wire())
+            .and_then(nanocode_backend_claude_client::WireBodySection::message_checks);
         let fold_cold = fold
-            .fold_cold(packing)
+            .fold_cold(packing, wire)
             .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
         let [table, records, index, frames] = fold_cold.parts();
         let wire = wire_body.as_ref().map_or(

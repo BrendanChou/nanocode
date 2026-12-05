@@ -194,6 +194,13 @@ fn readers(root: &Path, text: &mut String) -> std::io::Result<()> {
             state(release)
         ));
     }
+    for (format, release) in nanocode::claude::formats::fold_cold_releases() {
+        text.push_str(&format!(
+            "{} {format} {}\n",
+            nanocode::claude::formats::FOLD_COLD_FAMILY,
+            state(release)
+        ));
+    }
     for (format, release) in nanocode_gatelog::formats::releases() {
         text.push_str(&format!(
             "{} {format} {}\n",
@@ -306,6 +313,12 @@ fn defaults(root: &Path, text: &mut String) -> std::io::Result<()> {
         "{DEFAULT} {} {}\n",
         nanocode::claude::formats::FAMILY,
         nanocode::claude::formats::writable()
+    ));
+    text.push_str(&format!(
+        "{DEFAULT} {} {}\n",
+        nanocode::claude::formats::FOLD_COLD_FAMILY,
+        nanocode::claude::formats::fold_cold_default()
+            .map_or_else(|| UNWRITTEN.to_owned(), |format| format.to_string())
     ));
     text.push_str(&format!(
         "{DEFAULT} {} {}\n",

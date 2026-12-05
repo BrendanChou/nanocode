@@ -4900,7 +4900,12 @@ fn planned_body<M: WireMessage>(
 
 #[must_use]
 pub fn message_check(json: &str) -> u64 {
-    nanocode_digest::xxh64(json.as_bytes(), 0)
+    message_check_bytes(json.as_bytes())
+}
+
+#[must_use]
+pub fn message_check_bytes(bytes: &[u8]) -> u64 {
+    nanocode_digest::xxh64(bytes, 0)
 }
 
 fn cache_marker(json: &str) -> Option<(&str, &str)> {

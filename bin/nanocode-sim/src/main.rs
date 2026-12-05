@@ -673,6 +673,10 @@ fn parse_args(args: &[String]) -> Option<Args> {
                 nanocode_gates::sim::strict_snapshots(nanocode_gates::sim::Strict::OldVersions);
             }
             "--sections" => nanocode::claude::sim::release_sections(true),
+            "--fold-wire" => {
+                nanocode::claude::sim::release_fold_cold_wire(true);
+                nanocode::claude::sim::small_loose_blocks(true);
+            }
             "--delta-gates" => nanocode_gatelog::sim::release_gate_deltas(true),
             "--codex-turns" => nanocode_gatelog::sim::release_codex_turns(true),
             "--seed-lines" => seed_lines = true,

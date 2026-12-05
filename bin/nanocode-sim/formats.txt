@@ -29,6 +29,7 @@ row_tail 1 read build-b9cf33f deployed 2026-11-28
 claude_state 1 read build-db12e71 deployed 2026-11-28
 claude_state 2 read build-eebf5b4
 claude_state 3 read build-432b8bf deployed 2026-12-02
+claude_fold_cold 3 unreleased
 gatelog 1 read build-8afb98b
 gatelog 2 read build-a648294
 gatelog_log 1 read build-8afb98b
@@ -65,6 +66,7 @@ default blob_runs written
 default durability_state 11
 default row_tail 1
 default claude_state 3
+default claude_fold_cold unwritten
 default gatelog_snapshot unwritten
 default gatelog_snapshot_turns unwritten
 default gatelog_delta unwritten

@@ -1219,6 +1219,8 @@ default_table='
 1 canary_backend_facts_wire_body_unkept canary:16 --scenario backend_facts --sections --snapshot-write 8 --mutation wire_body_unkept
 2 backend_facts_snapshot_v8 pass --scenario backend_facts --snapshot-write 8 --sections
 2 backend_facts_snapshot_v8_unread pass --scenario backend_facts --snapshot-write 8 --sections --snapshot-unread 8
+2 backend_facts_snapshot_v8_fold_wire pass --scenario backend_facts --snapshot-write 8 --sections --fold-wire
+1 canary_backend_facts_snapshot_wire_unchecked canary:16 --scenario backend_facts --sections --snapshot-write 8 --fold-wire --mutation snapshot_wire_unchecked
 1 canary_backend_facts_result_without_intent canary:20 --scenario backend_facts --mutation result_without_intent
 1 canary_backend_facts_media_unrendered canary:20 --scenario backend_facts --mutation media_unrendered
 1 canary_backend_facts_undecided_notice canary:20 --scenario backend_facts --mutation undecided_notice

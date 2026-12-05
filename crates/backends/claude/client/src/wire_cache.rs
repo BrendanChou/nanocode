@@ -747,9 +747,15 @@ pub struct WireBodySection {
     frames: Vec<Arc<[u8]>>,
     frames_len: u64,
     tail_len: u64,
+    checks: Option<Box<[u64]>>,
 }
 
 impl WireBodySection {
+    #[must_use]
+    pub fn message_checks(&self) -> Option<&[u64]> {
+        self.checks.as_deref()
+    }
+
     #[must_use]
     pub fn regions(&self) -> Vec<(u64, Option<u64>)> {
         let table_at = self.head.len() as u64;
@@ -1254,7 +1260,7 @@ impl CachedBody {
         self.sealed_counts.push(count);
     }
 
-    fn wire_body(&mut self, seed: Vec<u8>) -> Option<WireBodySection> {
+    fn wire_body(&mut self, seed: Vec<u8>, hashed: Option<&[u64]>) -> Option<WireBodySection> {
         let has_tail = !self.tail.is_empty() && !self.tail_ranges.is_empty();
         if self.sealed.is_empty() && !has_tail {
             return None;
@@ -1321,6 +1327,11 @@ impl CachedBody {
             }
         }
         let ends = nanocode_zstd::compress(&ends, WIRE_BODY_FRAME_LEVEL).ok()?;
+        let checks = match hashed {
+            _ if self.checks.len() == first as usize => Some(self.checks.as_slice().into()),
+            Some(hashed) if hashed.len() == first as usize => Some(hashed.into()),
+            _ => None,
+        };
         let mut head = [0_u8; WIRE_BODY_HEAD];
         head[0] = WIRE_BODY_VERSION;
         head[4..8].copy_from_slice(&u32::try_from(chunk_count).ok()?.to_le_bytes());
@@ -1336,6 +1347,7 @@ impl CachedBody {
             frames,
             frames_len,
             tail_len,
+            checks,
         })
     }
 
@@ -1763,9 +1775,13 @@ impl WireCache {
     }
 
     pub fn harvest_wire_body(&self, claims_short: bool) -> Option<WireBodySection> {
-        let seed = self.harvest_seed(claims_short)?;
+        let hashed = self.hashed.take()?;
+        let seed = hashed.seed(claims_short);
+        let hashed_checks = (hashed.checks_from == 0).then(|| hashed.checks.clone());
+        self.hashed.put(hashed);
+        let seed = seed?;
         let mut body = self.body.take()?;
-        let section = body.wire_body(seed);
+        let section = body.wire_body(seed, hashed_checks.as_deref());
         self.body.put(body);
         section
     }

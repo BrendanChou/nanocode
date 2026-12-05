@@ -369,6 +369,8 @@ fn resumed_reuses_wire(
     }
     let copy = Arc::new(gates.copied());
     let before = nanocode::claude::sim::restored_without_wire_body();
+    let refused = nanocode_durability_core::sim::snapshots_refused();
+    let wired = nanocode::claude::sim::wired_blocks();
     finished(
         seed,
         clock,
@@ -376,6 +378,18 @@ fn resumed_reuses_wire(
         &closed(draws, 1),
         "the turn after a resume",
     )?;
+    if nanocode_durability_core::sim::snapshots_refused() > refused {
+        return Err(format!(
+            "claude_gates_resume_refused: a session resumed from the fold snapshot its writer stored ({shape}) refused it and folded its gate log"
+        ));
+    }
+    if nanocode::claude::sim::fold_cold_wire_released()
+        && nanocode::claude::sim::wired_blocks() == wired
+    {
+        return Err(format!(
+            "claude_gates_fold_wire_unused: a session resumed with its retained request body ({shape}) closed without keeping any fold cold block as request body messages"
+        ));
+    }
     let missing = nanocode::claude::sim::restored_without_wire_body() - before;
     if missing > 0 {
         return Err(format!(

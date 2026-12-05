@@ -1,6 +1,7 @@
 mod antigravity;
 mod claude;
 mod code_calls;
+mod fold_cold;
 mod gatelog;
 
 pub(crate) use gatelog::{log_gates, shard_gates};
@@ -38,7 +39,7 @@ pub(super) struct Family {
     pub read: fn(&str, &[u8]) -> Result<String, String>,
 }
 
-const FAMILIES: [Family; 14] = [
+const FAMILIES: [Family; 15] = [
     state::FAMILY,
     rows::FAMILY,
     row_sessions::FAMILY,
@@ -48,6 +49,7 @@ const FAMILIES: [Family; 14] = [
     schema::FAMILY,
     claude::FAMILY,
     claude::REFS,
+    fold_cold::FAMILY,
     code_calls::FAMILY,
     code_calls::REOPENED,
     gatelog::FAMILY,
