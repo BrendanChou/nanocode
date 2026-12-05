@@ -786,6 +786,31 @@ impl State {
         Ok(())
     }
 
+    pub(super) async fn load_floor_stored(
+        &self,
+        messages: &[HistoryMessage],
+        floors: [Option<usize>; 2],
+    ) -> Result<Vec<HistoryMessage>> {
+        let mut to_load = Vec::new();
+        for floor in floors.into_iter().flatten() {
+            let mut idx = floor.min(messages.len());
+            while idx > 0 {
+                idx -= 1;
+                if messages[idx].is_unloaded() {
+                    to_load.push(messages[idx].clone());
+                    break;
+                }
+                if !messages[idx].is_stored() {
+                    break;
+                }
+            }
+        }
+        if to_load.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.load_stored(&to_load).await
+    }
+
     pub(super) fn unload_stored(loaded: Vec<HistoryMessage>) {
         loaded.iter().for_each(|message| message.load(None));
     }

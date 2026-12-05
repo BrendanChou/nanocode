@@ -455,6 +455,7 @@ fn compress_wire(bytes: &[u8]) -> Arc<[u8]> {
 }
 
 fn decompress_wire(bytes: &[u8]) -> String {
+    crate::sim::record_zstd_decompress();
     let raw =
         nanocode_gatelog::open_snapshot(0, bytes, false).expect("a compressed wire decompresses");
     String::from_utf8(raw).expect("a compressed wire holds UTF-8 JSON")

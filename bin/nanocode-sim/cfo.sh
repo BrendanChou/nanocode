@@ -749,6 +749,7 @@ default_table='
 1 canary_memory_facts_unsealed canary:1:1 --scenario memory --mutation facts_unsealed
 1 canary_memory_shared_prefix_cache_key canary:1:1 --scenario memory --mutation shared_prefix_cache_key
 1 canary_memory_clearing_cache_floors_disabled canary:1:1 --scenario memory --mutation clearing_cache_floors_disabled
+1 canary_memory_floor_edit_rebuilds_wire canary:1:1 --scenario memory --mutation floor_edit_rebuilds_wire
 1 canary_memory_wire_stamp_stale canary:1:1 --scenario memory --mutation wire_stamp_stale
 1 canary_memory_wire_typed_kept canary:1:1 --scenario memory --mutation wire_typed_kept
 1 canary_memory_gates_crash_rehydrates canary:1:1 --scenario memory --mutation gates_crash_rehydrates

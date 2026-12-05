@@ -61,14 +61,14 @@ const PLATEAU_GROWTH_DENOMINATOR: usize = 4;
 const RESTART_GROWTH_NUMERATOR: u64 = 5;
 const RESTART_GROWTH_DENOMINATOR: u64 = 4;
 const RESTART_POLL: Duration = Duration::from_millis(1);
-const HOST_LIMITS: [&str; 15] = [
-    "PREFIX", "CACHE_KEY", "CACHE_FLOOR", "REPLAY", "BUDGET", "WRITE", "REOPEN", "FLAT", "BUILD", "READS", "SLOPE", "TAIL",
+const HOST_LIMITS: [&str; 16] = [
+    "PREFIX", "CACHE_KEY", "CACHE_FLOOR", "WIRE_REBUILD", "REPLAY", "BUDGET", "WRITE", "REOPEN", "FLAT", "BUILD", "READS", "SLOPE", "TAIL",
     "REPARSE", "REREAD", "LEAK",
 ];
-const READ_LIMITS: [&str; 9] = [
-    "PREFIX", "CACHE_KEY", "CACHE_FLOOR", "REPLAY", "WRITE", "REOPEN", "READS", "REREAD", "TAIL",
+const READ_LIMITS: [&str; 10] = [
+    "PREFIX", "CACHE_KEY", "CACHE_FLOOR", "WIRE_REBUILD", "REPLAY", "WRITE", "REOPEN", "READS", "REREAD", "TAIL",
 ];
-const COLD_LIMITS: [&str; 5] = ["PREFIX", "CACHE_KEY", "CACHE_FLOOR", "REPLAY", "COLD"];
+const COLD_LIMITS: [&str; 6] = ["PREFIX", "CACHE_KEY", "CACHE_FLOOR", "WIRE_REBUILD", "REPLAY", "COLD"];
 const REREAD_ROWS_PER_MESSAGE: u64 = 2;
 const REBUILT_FIELD: &str = "rebuilt=on";
 
@@ -861,10 +861,11 @@ pub enum MemoryMutation {
     GatesCrashRehydrates,
     SharedPrefixCacheKey,
     ClearingCacheFloorsDisabled,
+    FloorEditRebuildsWire,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 52] = [
+    const ALL: [Self; 53] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -917,6 +918,7 @@ impl MemoryMutation {
         Self::GatesCrashRehydrates,
         Self::SharedPrefixCacheKey,
         Self::ClearingCacheFloorsDisabled,
+        Self::FloorEditRebuildsWire,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -979,6 +981,7 @@ impl MemoryMutation {
             Self::GatesCrashRehydrates => "gates_crash_rehydrates",
             Self::SharedPrefixCacheKey => "shared_prefix_cache_key",
             Self::ClearingCacheFloorsDisabled => "clearing_cache_floors_disabled",
+            Self::FloorEditRebuildsWire => "floor_edit_rebuilds_wire",
         }
     }
 
@@ -1126,6 +1129,12 @@ impl MemoryMutation {
             Self::ClearingCacheFloorsDisabled => {
                 !entry.thinking() && entry.combo == "claude/paged" && entry.case.budget.is_none() && entry.gated()
             }
+            Self::FloorEditRebuildsWire => {
+                !entry.thinking()
+                    && entry.combo == "claude/paged"
+                    && entry.case.budget.is_none()
+                    && entry.gated()
+            }
         }
     }
 
@@ -1195,6 +1204,7 @@ impl MemoryMutation {
             Self::RestoreReadsHistory | Self::BlobOwnersSought => &["REREAD"],
             Self::SharedPrefixCacheKey => &["CACHE_KEY"],
             Self::ClearingCacheFloorsDisabled => &["CACHE_FLOOR"],
+            Self::FloorEditRebuildsWire => &["WIRE_REBUILD"],
         }
     }
 
@@ -1248,6 +1258,7 @@ impl MemoryMutation {
             Self::WireStampStale => ClaudeMutation::WireStampStale,
             Self::WireTypedKept => ClaudeMutation::WireTypedKept,
             Self::ClearingCacheFloorsDisabled => ClaudeMutation::ClearingCacheFloorsDisabled,
+            Self::FloorEditRebuildsWire => ClaudeMutation::FloorEditRebuildsWire,
             Self::SharedPrefixCacheKey
             | Self::ReadRowsHeld
             | Self::PlainsUnshared
@@ -1308,7 +1319,8 @@ impl MemoryMutation {
             | Self::WireTypedKept
             | Self::GatesCrashRehydrates
             | Self::SharedPrefixCacheKey
-            | Self::ClearingCacheFloorsDisabled => LogMutation::None,
+            | Self::ClearingCacheFloorsDisabled
+            | Self::FloorEditRebuildsWire => LogMutation::None,
         }
     }
 
@@ -1542,6 +1554,8 @@ struct Report {
     unstable: u64,
     shared_cache_key: u64,
     unfloored_clear: u64,
+    wire_rebuilds: u64,
+    wire_rebuild_limit: Option<u64>,
     replayed_calls: u64,
     references: Option<References>,
     written: u64,
@@ -1707,6 +1721,12 @@ impl Report {
         }
         if self.unfloored_clear > 0 {
             breaches.push("CACHE_FLOOR");
+        }
+        if self
+            .wire_rebuild_limit
+            .is_some_and(|limit| self.wire_rebuilds > limit)
+        {
+            breaches.push("WIRE_REBUILD");
         }
         if self.replayed_calls > 0 {
             breaches.push("REPLAY");
@@ -2083,6 +2103,7 @@ async fn run(
         ..Report::default()
     };
     let reparsed = nanocode::claude::sim::records_reparsed();
+    let wire_rebuilds_before = nanocode::claude::sim::wire_rebuilds();
     let marks = marks(mode, options.turns, options.compact, options.seed);
     let total = options.turns
         + u64::from(matches!(
@@ -2144,6 +2165,9 @@ async fn run(
     report.unstable = model.unstable.load(Ordering::Acquire);
     report.shared_cache_key = model.shared_cache_key.load(Ordering::Acquire);
     report.unfloored_clear = model.unfloored_clear.load(Ordering::Acquire);
+    report.wire_rebuilds =
+        nanocode::claude::sim::wire_rebuilds().saturating_sub(wire_rebuilds_before);
+    report.wire_rebuild_limit = (backend.name == "claude").then_some(0);
     report.replayed_calls = model.replayed.load(Ordering::Acquire);
     close(agent.take()).await;
     drop(runtime.shutdown().await);

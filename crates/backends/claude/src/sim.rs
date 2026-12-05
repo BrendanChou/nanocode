@@ -93,6 +93,7 @@ pub enum Mutation {
     SnapshotIndexUnchecked,
     SnapshotColumnsUnchecked,
     ClearingCacheFloorsDisabled,
+    FloorEditRebuildsWire,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -327,4 +328,26 @@ pub(crate) fn record_sections(parts: [u64; 8]) {
 #[must_use]
 pub fn sections_written() -> [u64; 8] {
     SECTIONS.each_ref().map(|held| held.load(Ordering::Relaxed))
+}
+
+static WIRE_REBUILDS: AtomicU64 = AtomicU64::new(0);
+
+#[must_use]
+pub fn wire_rebuilds() -> u64 {
+    WIRE_REBUILDS.load(Ordering::Acquire)
+}
+
+pub(crate) fn wire_rebuilt() {
+    WIRE_REBUILDS.fetch_add(1, Ordering::AcqRel);
+}
+
+static ZSTD_DECOMPRESSED: AtomicU64 = AtomicU64::new(0);
+
+#[must_use]
+pub fn zstd_decompressed() -> u64 {
+    ZSTD_DECOMPRESSED.load(Ordering::Acquire)
+}
+
+pub(crate) fn record_zstd_decompress() {
+    ZSTD_DECOMPRESSED.fetch_add(1, Ordering::AcqRel);
 }

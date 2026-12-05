@@ -138,10 +138,14 @@ pub(super) fn clear_tool_results_cached(
         }
         at = end;
     }
-    let floors = [
-        previous.map(|at| results[at - base].0),
-        results.get(cleared - base).map(|result| result.0),
-    ];
+    let floors = if cleared == 0 {
+        [None; 2]
+    } else {
+        [
+            previous.map(|at| results[at - base].0),
+            results.get(cleared - base).map(|result| result.0),
+        ]
+    };
     if let Some(prev) = previous {
         cached.prune_before(prev.min(settled));
     }

@@ -1997,7 +1997,18 @@ impl MessagesRequest {
                 ClaudeError::Protocol("at most four cache breakpoints are allowed".into())
             })
         };
-        let mut spare = room(self)?;
+        let mut spare = match room(self) {
+            Ok(spare) => spare,
+            Err(err) => {
+                let system = self.system.clone();
+                if self.release_system_marker() {
+                    room(self)?
+                } else {
+                    self.system = system;
+                    return Err(err);
+                }
+            }
+        };
         if blocks.len() > spare {
             let system = self.system.clone();
             if self.release_system_marker() && room(self)? > spare {
@@ -2014,7 +2025,8 @@ impl MessagesRequest {
         Ok(())
     }
 
-    fn release_system_marker(&mut self) -> bool {
+    #[doc(hidden)]
+    pub fn release_system_marker(&mut self) -> bool {
         let marked = matches!(
             self.system.as_deref(),
             Some(Value::Array(blocks)) if blocks.iter().any(|block| block.get("cache_control").is_some())
@@ -2060,6 +2072,17 @@ impl ContentBlock {
         self.extra_mut()
             .insert("cache_control".to_owned(), serde_json::to_value(control)?);
         Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn clear_cache_control(&mut self) -> bool {
+        self.extra_mut().remove("cache_control").is_some()
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_cache_control(&self) -> bool {
+        self.cache_slot().0.is_some()
     }
 
     fn cache_slot(&self) -> (Option<&Value>, bool) {

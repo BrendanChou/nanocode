@@ -124,7 +124,10 @@ pub(super) fn request_response<'a>(
                 .wire_profile
                 .map_or_else(|| client.wire_profile(), crate::FrozenWireProfile::view),
         );
-        let (mut sent, mut wire, mut imaged) = render.wire(&mut request, cleared, floors, true)?;
+        let floor_loaded = state.load_floor_stored(&cleared.sent, floors).await?;
+        let rendered = render.wire(&mut request, cleared, floors, true);
+        State::unload_stored(floor_loaded);
+        let (mut sent, mut wire, mut imaged) = rendered?;
         state.sync_wire_lineage(&sent);
         telemetry::record_prompt(
             &nanocode_trace::Span::current(),
@@ -240,7 +243,10 @@ pub(super) fn request_response<'a>(
                     request.cache_control.as_ref(),
                 )
                 .await?;
-            (sent, wire, imaged) = render.wire(&mut request, cleared, floors, false)?;
+            let floor_loaded = state.load_floor_stored(&cleared.sent, floors).await?;
+            let rendered = render.wire(&mut request, cleared, floors, false);
+            State::unload_stored(floor_loaded);
+            (sent, wire, imaged) = rendered?;
             state.sync_wire_lineage(&sent);
 
             recovery = Some(ServerRecovery {
@@ -1048,40 +1054,69 @@ impl Render<'_> {
         } else {
             floors
         };
-        let layout = self
-            .cache
-            .layout_stamped(&cleared.sent, Some(cleared.sent.wire_stamp()));
-        let system_before = request.system.as_ref().map(Arc::as_ptr);
-        let floor_edited = std::cell::Cell::new(false);
-        let first_edited = std::cell::Cell::new(usize::MAX);
-        cleared
-            .sent
-            .edit_in_place_tracked(|messages, changed| {
-                let base = messages.as_ptr() as usize;
-                let result = request.cache_floors_editing(
-                    layout,
-                    messages,
-                    kept,
-                    subscription,
-                    |message: &mut HistoryMessage, edit| {
-                        floor_edited.set(true);
-                        let idx = (std::ptr::from_ref(message) as usize - base)
-                            / std::mem::size_of::<HistoryMessage>();
-                        first_edited.set(first_edited.get().min(idx));
-                        edit(&mut message.make_mut())
-                    },
+        let rebuild_bug = crate::sim::mutated(crate::sim::Mutation::FloorEditRebuildsWire);
+        let already_marked = !rebuild_bug
+            && cleared.floor_edited
+            && kept == cleared.cleared_floors
+            && kept.iter().any(Option::is_some);
+        if cleared.released_system {
+            request.release_system_marker();
+        }
+        if !already_marked && kept.iter().any(Option::is_some) {
+            let layout = self
+                .cache
+                .layout_stamped(&cleared.sent, Some(cleared.sent.wire_stamp()));
+            let system_before = request.system.as_ref().map(Arc::as_ptr);
+            let floor_edited = std::cell::Cell::new(false);
+            let first_edited = std::cell::Cell::new(usize::MAX);
+            let marked = std::cell::RefCell::new(Vec::new());
+            cleared
+                .sent
+                .edit_in_place_tracked(|messages, changed| {
+                    let base = messages.as_ptr() as usize;
+                    let result = request.cache_floors_editing(
+                        layout,
+                        messages,
+                        kept,
+                        subscription,
+                        |message: &mut HistoryMessage, edit| {
+                            floor_edited.set(true);
+                            let idx = (std::ptr::from_ref(message) as usize - base)
+                                / std::mem::size_of::<HistoryMessage>();
+                            first_edited.set(first_edited.get().min(idx));
+                            let mut edited = message.make_mut();
+                            let before: Vec<bool> = edited
+                                .content
+                                .iter()
+                                .map(crate::ContentBlock::has_cache_control)
+                                .collect();
+                            let res = edit(&mut edited);
+                            if res.is_ok() {
+                                for (block_idx, block) in edited.content.iter().enumerate() {
+                                    if block.has_cache_control()
+                                        && !before.get(block_idx).copied().unwrap_or(false)
+                                    {
+                                        marked.borrow_mut().push((idx, block_idx));
+                                    }
+                                }
+                            }
+                            res
+                        },
+                    );
+                    *changed = floor_edited.get();
+                    (result, first_edited.get())
+                })
+                .map_err(provider_error)?;
+            if floor_edited.get() {
+                let released_system = request.system.as_ref().map(Arc::as_ptr) != system_before;
+                cleared.record_floor_edit(
+                    request.cache_control.as_ref(),
+                    released_system,
+                    kept != floors || (rebuild_bug && released_system),
+                    first_edited.get(),
+                    marked.into_inner(),
                 );
-                *changed = floor_edited.get();
-                (result, first_edited.get())
-            })
-            .map_err(provider_error)?;
-        if floor_edited.get() {
-            let released_system = request.system.as_ref().map(Arc::as_ptr) != system_before;
-            cleared.record_floor_edit(
-                request.cache_control.as_ref(),
-                released_system || kept != floors,
-                first_edited.get(),
-            );
+            }
         }
         if prefix {
             let layout = self

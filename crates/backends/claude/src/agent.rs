@@ -3483,6 +3483,9 @@ struct WireScratch {
     floor_edited: bool,
     floor_edit_at: Option<usize>,
     floor_control: Option<crate::CacheControl>,
+    floor_marked: Vec<(usize, usize)>,
+    released_system: bool,
+    floor_dirty: bool,
     any_paged: bool,
     dirty: bool,
 }
@@ -3510,12 +3513,26 @@ impl WireScratch {
         self.dirty = true;
     }
 
-    fn record_floor_edit(&mut self, control: Option<&crate::CacheControl>, dirty: bool, at: usize) {
+    fn record_floor_edit(
+        &mut self,
+        control: Option<&crate::CacheControl>,
+        released_system: bool,
+        dirty: bool,
+        at: usize,
+        marked: Vec<(usize, usize)>,
+    ) {
         self.floor_edited = true;
         self.floor_edit_at = Some(self.floor_edit_at.map_or(at, |prev| prev.min(at)));
         self.floor_control = control.cloned();
+        self.released_system |= released_system;
+        for slot in marked {
+            if !self.floor_marked.contains(&slot) {
+                self.floor_marked.push(slot);
+            }
+        }
         if dirty {
             self.dirty = true;
+            self.floor_dirty = true;
         }
     }
 }
@@ -6177,13 +6194,16 @@ impl State {
         effort_updates: bool,
         cache_control: Option<&crate::CacheControl>,
     ) -> Result<(WireScratch, [Option<usize>; 2])> {
-        let mut scratch = self.wire_scratch();
         let policy = self.render_policy();
         let lineage = *self.wire_lineage.get();
         let current_stamp = crate::WireStamp::new(lineage.list, lineage.edits);
+        let mut scratch = self.wire_scratch(current_stamp);
         let prev_floors = scratch.cleared_floors;
         let prev_floor_edit = scratch.floor_edit_at;
         let prev_sent_len_before = scratch.sent.len();
+        if scratch.floor_dirty {
+            crate::sim::wire_rebuilt();
+        }
         let prev_stamp_matched = !scratch.dirty && scratch.sent.wire_stamp() == current_stamp;
         let incremental = !scratch.dirty
             && scratch.sent.wire_stamp() == current_stamp
@@ -6230,6 +6250,40 @@ impl State {
                     policy.cleared(scratch.sent, Some(&self.wire_cache), prev_cleared);
                 scratch.sent = sent;
                 clearing_stamp = scratch.sent.wire_stamp();
+                if scratch.floor_edited
+                    && floors != scratch.cleared_floors
+                    && !crate::sim::mutated(crate::sim::Mutation::WireStampStale)
+                    && !crate::sim::mutated(crate::sim::Mutation::FloorEditRebuildsWire)
+                    && !scratch.floor_marked.is_empty()
+                {
+                    let stale = std::mem::take(&mut scratch.floor_marked);
+                    scratch.sent.edit_in_place_tracked(|messages, changed| {
+                        let mut first = usize::MAX;
+                        for (msg_idx, block_idx) in stale {
+                            if let Some(entry) = messages.get_mut(msg_idx)
+                                && !entry.is_unloaded()
+                                && entry
+                                    .view()
+                                    .content
+                                    .get(block_idx)
+                                    .is_some_and(crate::ContentBlock::has_cache_control)
+                            {
+                                let mut edited = entry.make_mut();
+                                if let Some(block) = edited.content.get_mut(block_idx)
+                                    && block.clear_cache_control()
+                                {
+                                    *changed = true;
+                                    first = first.min(msg_idx);
+                                }
+                            }
+                        }
+                        ((), first)
+                    });
+                    scratch.floor_edited = false;
+                    scratch.floor_edit_at = None;
+                    scratch.floor_control = None;
+                    scratch.released_system = false;
+                }
                 if !scratch.floor_edited
                     || floors == scratch.cleared_floors
                     || crate::sim::mutated(crate::sim::Mutation::WireStampStale)
@@ -6282,6 +6336,7 @@ impl State {
                     });
                     return Ok((scratch, floors));
                 }
+                crate::sim::wire_rebuilt();
             }
         }
         let mut sent = scratch.sent.into_vec();
@@ -6395,18 +6450,39 @@ impl State {
             floor_edited: false,
             floor_edit_at: None,
             floor_control: None,
+            floor_marked: Vec::new(),
+            released_system: false,
+            floor_dirty: false,
             any_paged,
             dirty: !reusable,
         };
         Ok((scratch, floors))
     }
-    fn wire_scratch(&self) -> WireScratch {
+    fn wire_scratch(&self, current_stamp: crate::WireStamp) -> WireScratch {
         let mut kept = self.wire_sent.take().unwrap_or_default();
         let scratch = kept
             .iter()
-            .position(|sent| Arc::strong_count(sent) == 1)
+            .rposition(|sent| {
+                Arc::strong_count(sent) == 1 && sent.sent.wire_stamp() == current_stamp
+            })
             .map(|at| kept.swap_remove(at))
             .and_then(|sent| Arc::try_unwrap(sent).ok())
+            .or_else(|| {
+                kept.iter()
+                    .rev()
+                    .find(|sent| sent.sent.wire_stamp() == current_stamp)
+                    .map(|sent| {
+                        let mut cloned = WireScratch::clone(sent);
+                        cloned.sent.set_stamp(sent.sent.wire_stamp());
+                        cloned
+                    })
+            })
+            .or_else(|| {
+                kept.iter()
+                    .rposition(|sent| Arc::strong_count(sent) == 1)
+                    .map(|at| kept.swap_remove(at))
+                    .and_then(|sent| Arc::try_unwrap(sent).ok())
+            })
             .or_else(|| {
                 kept.last().map(|sent| {
                     let mut cloned = WireScratch::clone(sent);
