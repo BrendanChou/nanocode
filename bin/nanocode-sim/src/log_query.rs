@@ -271,13 +271,14 @@ async fn run_seed_async(
 
     check_readonly_guard()?;
     check_sql_replay_and_catchup().await?;
-    check_gate_log_projector_dst(seed, mutation).await?;
+    let gate_digest = check_gate_log_projector_dst(seed, mutation).await?;
 
     let mut digest = FNV_OFFSET;
     digest = fnv(digest, &(actual_events as u64).to_le_bytes());
     digest = fnv(digest, &stats.appended.to_le_bytes());
     digest = fnv(digest, &stats.projected.to_le_bytes());
     digest = fnv(digest, &search_digest.to_le_bytes());
+    digest = fnv(digest, &gate_digest.to_le_bytes());
     Ok(digest)
 }
 
@@ -864,10 +865,42 @@ impl LogSink for FaultySqlSink {
     }
 }
 
+fn put_var(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push(((value as u8) & 0x7f) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+/// Encodes a binary input frame matching `GateLogProjector::parse_input_frame`:
+/// `var(turn_len) || turn_id || var(0) || var(0) || var(meta_len) || meta_json || val_json`.
+fn encode_gate_input_frame(turn_id: &str, actor: &str, prompt: &str) -> Vec<u8> {
+    let meta = json!({ "actor": actor }).to_string();
+    let val = json!({ "prompt": prompt }).to_string();
+    let mut out = Vec::with_capacity(turn_id.len() + meta.len() + val.len() + 16);
+    put_var(&mut out, turn_id.len() as u64);
+    out.extend_from_slice(turn_id.as_bytes());
+    put_var(&mut out, 0);
+    put_var(&mut out, 0);
+    put_var(&mut out, meta.len() as u64);
+    out.extend_from_slice(meta.as_bytes());
+    out.extend_from_slice(val.as_bytes());
+    out
+}
+
+struct ExpectedGateSession {
+    scope: String,
+    tenant: String,
+    excluded: bool,
+    turns: u64,
+    events: u64,
+}
+
 async fn check_gate_log_projector_dst(
     seed: u64,
     mutation: LogQueryMutation,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let mut rng = Rng::derive(seed, "gate_log_projector_dst");
     let notifying = Arc::new(nanocode_gatelog::NotifyingGates::new(
         nanocode_gatelog::MemoryGates::new(),
@@ -886,10 +919,15 @@ async fn check_gate_log_projector_dst(
     let batch_size = 1 + rng.below(2);
     let max_text = 4_096usize;
 
+    let classifier = Arc::new(
+        nanocode_log_query::PrefixClassifier::new(ScopeMeta::default())
+            .rule("excluded-", ScopeMeta::excluded("", "thread"))
+            .rule("tenant-a/", ScopeMeta::included("tenant-a", "thread")),
+    );
     let mut projector = GateLogProjector::with_sink(
         faulty_store.clone(),
         faulty_sink.clone(),
-        Arc::new(DefaultClassifier),
+        classifier.clone(),
     )
     .with_dirty(notifying.clone())
     .with_batch_size(batch_size)
@@ -898,6 +936,14 @@ async fn check_gate_log_projector_dst(
     let mut sessions = Vec::with_capacity(session_count);
     let mut writers = Vec::with_capacity(session_count);
     let mut expected_chunk_tokens: Vec<(String, String)> = Vec::new();
+    let mut expected_sessions: Vec<ExpectedGateSession> = Vec::with_capacity(session_count);
+    // Independent ground-truth expectations built directly from writer inputs (never GateLogProjector).
+    let mut expected_turns: std::collections::BTreeMap<(String, String), (String, String, String)> =
+        std::collections::BTreeMap::new();
+    let mut expected_events: std::collections::BTreeMap<
+        (String, String, String, String, String),
+        u64,
+    > = std::collections::BTreeMap::new();
     let tools = vec!["bash".to_owned(), "read".to_owned(), "grep".to_owned()];
 
     for s_idx in 0..session_count {
@@ -926,6 +972,19 @@ async fn check_gate_log_projector_dst(
             .map_err(|e| format!("retable: {e:?}"))?;
         sessions.push(name);
         writers.push((writer, head, 0u64));
+        let excluded = s_idx == session_count - 1;
+        let tenant = if excluded {
+            String::new()
+        } else {
+            "tenant-a".to_owned()
+        };
+        expected_sessions.push(ExpectedGateSession {
+            scope: sessions[s_idx].clone(),
+            tenant,
+            excluded,
+            turns: 0,
+            events: 0,
+        });
     }
 
     let mut now_ms = 1_700_000_000_000_u64 + (seed % 10_000) * 1000;
@@ -939,13 +998,36 @@ async fn check_gate_log_projector_dst(
             let (writer, head, call_seq) = &mut writers[s_idx];
             let turn_id = format!("gt-{seed}-{s_idx}-{turn_round}");
             let tool_idx = ((rng.below(100) as usize) + turn_round) % tools.len();
+            let tool_name = format!("tool_{tool_idx}");
             let call_id = format!("call-{s_idx}-{turn_round}");
-            let prompt_frame = json!({
-                "turn_id": turn_id,
-                "actor": "user",
-                "prompt": format!("gate prompt {s_idx}-{turn_round}"),
-            })
-            .to_string();
+            let prompt_text = format!("gate prompt {s_idx}-{turn_round}");
+            let reply_text = format!("reply {s_idx}-{turn_round}");
+            let prompt_frame = encode_gate_input_frame(&turn_id, "user", &prompt_text);
+
+            expected_sessions[s_idx].turns += 1;
+            expected_sessions[s_idx].events += 2; // tool_call + tool_result (prompt/reply live in turns)
+            expected_turns.insert(
+                (sess_name.clone(), turn_id.clone()),
+                ("user".to_owned(), prompt_text.clone(), reply_text.clone()),
+            );
+            for key in [
+                (
+                    sess_name.clone(),
+                    turn_id.clone(),
+                    "tool_call".to_owned(),
+                    tool_name.clone(),
+                    call_id.clone(),
+                ),
+                (
+                    sess_name.clone(),
+                    turn_id.clone(),
+                    "tool_result".to_owned(),
+                    tool_name.clone(),
+                    call_id.clone(),
+                ),
+            ] {
+                *expected_events.entry(key).or_insert(0) += 1;
+            }
 
             now_ms += 100;
             writer
@@ -956,7 +1038,7 @@ async fn check_gate_log_projector_dst(
                 .input(
                     nanocode_gatelog::InputClass::Prompt,
                     id_counter.to_le_bytes(),
-                    prompt_frame.as_bytes(),
+                    &prompt_frame,
                 )
                 .map_err(|e| format!("input: {e:?}"))?;
             let call_a = *call_seq;
@@ -987,7 +1069,9 @@ async fn check_gate_log_projector_dst(
             .await
             .map_err(|err| format!("append gate A failed: {err:?}"))?;
             *head = head_a;
-            let _ = writer.committed(head_a);
+            writer
+                .committed(head_a)
+                .map_err(|err| format!("commit gate A failed: {err:?}"))?;
 
             if rng.below(3) == 0 {
                 let _ = projector.drain_dirty().await;
@@ -996,7 +1080,7 @@ async fn check_gate_log_projector_dst(
                 projector = GateLogProjector::with_sink(
                     faulty_store.clone(),
                     faulty_sink.clone(),
-                    Arc::new(DefaultClassifier),
+                    classifier.clone(),
                 )
                 .with_dirty(notifying.clone())
                 .with_batch_size(batch_size)
@@ -1025,9 +1109,7 @@ async fn check_gate_log_projector_dst(
             let _ = writer
                 .output(
                     call_b,
-                    vec![nanocode_gatelog::Block::Text(format!(
-                        "reply {s_idx}-{turn_round}"
-                    ))],
+                    vec![nanocode_gatelog::Block::Text(reply_text)],
                     500,
                     true,
                 )
@@ -1044,8 +1126,12 @@ async fn check_gate_log_projector_dst(
             .await
             .map_err(|err| format!("append gate B failed: {err:?}"))?;
             *head = head_b;
-            let _ = writer.committed(head_b);
-            let _ = writer.published();
+            writer
+                .committed(head_b)
+                .map_err(|err| format!("commit gate B failed: {err:?}"))?;
+            writer
+                .published()
+                .map_err(|err| format!("publish gate B failed: {err:?}"))?;
 
             if turn_round == 1 && (s_idx == 0 || rng.below(2) == 0) {
                 now_ms += 25;
@@ -1062,7 +1148,19 @@ async fn check_gate_log_projector_dst(
                 .await
                 .map_err(|err| format!("append compact failed: {err:?}"))?;
                 *head = head_c;
-                let _ = writer.committed(head_c);
+                writer
+                    .committed(head_c)
+                    .map_err(|err| format!("commit compact failed: {err:?}"))?;
+                expected_sessions[s_idx].events += 1;
+                *expected_events
+                    .entry((
+                        sess_name.clone(),
+                        String::new(),
+                        "summary".to_owned(),
+                        String::new(),
+                        String::new(),
+                    ))
+                    .or_insert(0) += 1;
             }
 
             if rng.below(5) == 0 {
@@ -1074,7 +1172,7 @@ async fn check_gate_log_projector_dst(
                 projector = GateLogProjector::with_sink(
                     faulty_store.clone(),
                     faulty_sink.clone(),
-                    Arc::new(DefaultClassifier),
+                    classifier.clone(),
                 )
                 .with_dirty(notifying.clone())
                 .with_batch_size(batch_size)
@@ -1088,7 +1186,7 @@ async fn check_gate_log_projector_dst(
     let recovery = GateLogProjector::with_sink(
         faulty_store.clone(),
         faulty_sink.clone(),
-        Arc::new(DefaultClassifier),
+        classifier.clone(),
     )
     .with_batch_size(batch_size)
     .with_max_text_bytes(max_text);
@@ -1105,7 +1203,8 @@ async fn check_gate_log_projector_dst(
         .map_err(|e| format!("migrate ref log_query: {e}"))?;
     let prev_gate_mut = to_gate_mutation(mutation);
     gate_sim::set_mutation(GateMutation::None);
-    let oracle = GateLogProjector::sql(notifying.clone(), ref_sql.clone())
+    let ref_sink = Arc::new(SqlLogSink::new(ref_sql.clone()));
+    let oracle = GateLogProjector::with_sink(notifying.clone(), ref_sink, classifier.clone())
         .with_batch_size(2048)
         .with_max_text_bytes(max_text);
     let oracle_res = oracle.reconcile_all().await;
@@ -1131,9 +1230,10 @@ async fn check_gate_log_projector_dst(
         ),
     ];
 
+    let mut gate_digest = FNV_OFFSET;
     for (label, sql) in tables {
-        let live_rows = dump_sql_rows(live_sql.as_ref(), sql).await;
-        let ref_rows = dump_sql_rows(ref_sql.as_ref(), sql).await;
+        let live_rows = dump_sql_rows(live_sql.as_ref(), sql).await?;
+        let ref_rows = dump_sql_rows(ref_sql.as_ref(), sql).await?;
         if live_rows != ref_rows {
             let diff_idx = live_rows
                 .iter()
@@ -1146,6 +1246,111 @@ async fn check_gate_log_projector_dst(
                 ref_rows.len()
             ));
         }
+        gate_digest = fnv(gate_digest, label.as_bytes());
+        gate_digest = fnv(gate_digest, &(live_rows.len() as u64).to_le_bytes());
+        for row in &live_rows {
+            for col in row {
+                gate_digest = fnv(gate_digest, &(col.len() as u64).to_le_bytes());
+                gate_digest = fnv(gate_digest, col.as_bytes());
+            }
+        }
+    }
+
+    // Independent ground-truth verification against ExpectedGateSession / expected_turns /
+    // expected_events so bugs shared by both live and oracle GateLogProjector instances
+    // (such as dropped or duplicated events or broken input-frame parsing) cannot slip past.
+    let session_rows = dump_sql_rows(
+        live_sql.as_ref(),
+        "SELECT scope, tenant, CAST(excluded AS TEXT), CAST(turn_count AS TEXT), CAST(event_count AS TEXT) FROM nanocode_log_sessions ORDER BY scope",
+    )
+    .await?;
+    if session_rows.len() != expected_sessions.len() {
+        return Err(format!(
+            "gate_projector_truth: expected {} sessions, got {}",
+            expected_sessions.len(),
+            session_rows.len()
+        ));
+    }
+    let mut expected_sessions_sorted: Vec<&ExpectedGateSession> =
+        expected_sessions.iter().collect();
+    expected_sessions_sorted.sort_by(|a, b| a.scope.cmp(&b.scope));
+    for (row, exp) in session_rows.iter().zip(expected_sessions_sorted.iter()) {
+        let exp_row = vec![
+            exp.scope.clone(),
+            exp.tenant.clone(),
+            if exp.excluded { "1" } else { "0" }.to_owned(),
+            exp.turns.to_string(),
+            exp.events.to_string(),
+        ];
+        if *row != exp_row {
+            return Err(format!(
+                "gate_projector_truth: session {} mismatch: got {row:?}, expected {exp_row:?}",
+                exp.scope
+            ));
+        }
+    }
+
+    let turn_rows = dump_sql_rows(
+        live_sql.as_ref(),
+        "SELECT scope, turn_id, actor, prompt, response, outcome FROM nanocode_log_turns ORDER BY scope, turn_id",
+    )
+    .await?;
+    if turn_rows.len() != expected_turns.len() {
+        return Err(format!(
+            "gate_projector_truth: expected {} turns, got {}",
+            expected_turns.len(),
+            turn_rows.len()
+        ));
+    }
+    for (row, ((exp_scope, exp_turn_id), (exp_actor, exp_prompt, exp_reply))) in
+        turn_rows.iter().zip(expected_turns.iter())
+    {
+        let exp_row = vec![
+            exp_scope.clone(),
+            exp_turn_id.clone(),
+            exp_actor.clone(),
+            exp_prompt.clone(),
+            exp_reply.clone(),
+            "completed".to_owned(),
+        ];
+        if *row != exp_row {
+            return Err(format!(
+                "gate_projector_truth: turn ({exp_scope}, {exp_turn_id}) mismatch: got {row:?}, expected {exp_row:?}"
+            ));
+        }
+    }
+
+    let event_rows = dump_sql_rows(
+        live_sql.as_ref(),
+        "SELECT scope, turn_id, kind, tool, call_id FROM nanocode_log_events ORDER BY scope, seq, ordinal",
+    )
+    .await?;
+    let mut actual_event_counts: std::collections::BTreeMap<
+        (String, String, String, String, String),
+        u64,
+    > = std::collections::BTreeMap::new();
+    for row in &event_rows {
+        if row.len() != 5 {
+            return Err(format!(
+                "gate_projector_truth: unexpected event column count: {row:?}"
+            ));
+        }
+        let key = (
+            row[0].clone(),
+            row[1].clone(),
+            row[2].clone(),
+            row[3].clone(),
+            row[4].clone(),
+        );
+        *actual_event_counts.entry(key).or_insert(0) += 1;
+    }
+    if actual_event_counts != expected_events {
+        return Err(format!(
+            "gate_projector_truth: event multiset mismatch: got {} rows ({} distinct), expected {} distinct (missing or duplicated event)",
+            event_rows.len(),
+            actual_event_counts.len(),
+            expected_events.len()
+        ));
     }
 
     let non_empty_payload = query_scalar_u64(
@@ -1153,7 +1358,7 @@ async fn check_gate_log_projector_dst(
         "SELECT CAST(COUNT(*) AS TEXT) FROM nanocode_log_events WHERE payload <> ''",
         &[],
     )
-    .await;
+    .await?;
     if non_empty_payload != 0 {
         return Err(format!(
             "gate_projector: expected 0 non-empty payloads, got {non_empty_payload}"
@@ -1166,7 +1371,7 @@ async fn check_gate_log_projector_dst(
         "SELECT CAST(COUNT(*) AS TEXT) FROM nanocode_log_events WHERE LENGTH(CAST(text AS BLOB)) > CAST(?1 AS INTEGER)",
         &[max_text_s.as_str()],
     )
-    .await;
+    .await?;
     if oversized_text != 0 {
         return Err(format!(
             "gate_projector: expected 0 oversized event texts, got {oversized_text}"
@@ -1180,7 +1385,7 @@ async fn check_gate_log_projector_dst(
             "SELECT CAST(COUNT(*) AS TEXT) FROM nanocode_log_events WHERE scope = ?1 AND kind = 'tool_result' AND text LIKE ?2",
             &[scope.as_str(), pat.as_str()],
         )
-        .await;
+        .await?;
         if found != 1 {
             return Err(format!(
                 "gate_projector_chunks: expected decompressed chunk prefix {marker} in {scope}, got {found}"
@@ -1193,39 +1398,48 @@ async fn check_gate_log_projector_dst(
         .catch_up(Some(first_scope.as_str()))
         .await
         .map_err(|err| format!("gate_projector catch_up barrier failed: {err}"))?;
-    Ok(())
+    Ok(gate_digest)
 }
 
-async fn query_scalar_u64(sql: &dyn Sql, query: &'static str, params: &[&str]) -> u64 {
+async fn query_scalar_u64(
+    sql: &dyn Sql,
+    query: &'static str,
+    params: &[&str],
+) -> Result<u64, String> {
     let stmt = SqlStatement {
         sql: query,
         params: params.to_vec(),
     };
-    let Ok(res) = sql.transaction("sim_gate_scalar", &[stmt]).await else {
-        return 0;
-    };
-    res.first()
+    let res = sql
+        .transaction("sim_gate_scalar", &[stmt])
+        .await
+        .map_err(|err| format!("sim_gate_scalar query failed: {err}"))?;
+    let raw = res
+        .first()
         .and_then(|rows| rows.first())
         .and_then(|cols| cols.first())
         .and_then(|v| v.as_deref())
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0)
+        .ok_or_else(|| "sim_gate_scalar returned no scalar cell".to_owned())?;
+    raw.parse::<u64>()
+        .map_err(|err| format!("sim_gate_scalar parse {raw:?}: {err}"))
 }
 
-async fn dump_sql_rows(sql: &dyn Sql, query: &'static str) -> Vec<Vec<String>> {
+async fn dump_sql_rows(sql: &dyn Sql, query: &'static str) -> Result<Vec<Vec<String>>, String> {
     let stmt = SqlStatement {
         sql: query,
         params: Vec::new(),
     };
-    let Ok(res) = sql.transaction("sim_gate_dump", &[stmt]).await else {
-        return Vec::new();
-    };
-    res.into_iter()
+    let res = sql
+        .transaction("sim_gate_dump", &[stmt])
+        .await
+        .map_err(|err| format!("sim_gate_dump query failed: {err}"))?;
+    Ok(res
+        .into_iter()
         .next()
         .unwrap_or_default()
         .into_iter()
         .map(|cols| cols.into_iter().map(|c| c.unwrap_or_default()).collect())
-        .collect()
+        .collect())
 }
 fn encode_records(seq: u64, at: u64, turn: &str, marker: &str) -> Result<String, String> {
     let raw = |value: serde_json::Value| -> Result<Box<RawValue>, String> {
@@ -1272,6 +1486,7 @@ fn encode_records(seq: u64, at: u64, turn: &str, marker: &str) -> Result<String,
 pub fn run_seed(seed: u64, mutation: LogQueryMutation) -> LogQueryOutcome {
     std::panic::catch_unwind(|| simulate(seed, mutation)).unwrap_or_else(|panic| {
         log_sim::set_mutation(LogQueryMutation::None);
+        gate_sim::set_mutation(GateMutation::None);
         let message = panic
             .downcast_ref::<String>()
             .cloned()

@@ -2029,7 +2029,7 @@ impl nanocode_durability::Sql for BusyGateSql {
 }
 
 struct GateCountingSink {
-    gates: Vec<(u64, gatelog::Kind)>,
+    gates: Vec<(u64, gatelog::Kind, usize)>,
     key: u64,
 }
 
@@ -2039,9 +2039,10 @@ impl gatelog::LiveSink for GateCountingSink {
     }
 
     fn gate(&mut self, seq: u64, record: &[u8]) -> Result<(), nanocode_durability::StoreError> {
-        if let Ok(decoded) = gatelog::decode(self.key, record) {
-            self.gates.push((seq, decoded.header.kind));
-        }
+        let decoded = gatelog::decode(self.key, record).map_err(|err| {
+            nanocode_durability::StoreError::Backend(format!("decode gate seq {seq}: {err}"))
+        })?;
+        self.gates.push((seq, decoded.header.kind, decoded.entries.len()));
         Ok(())
     }
 
@@ -2147,14 +2148,18 @@ async fn check_at_risk_and_busy_dst(run: &mut Run) -> Result<(), String> {
                 {
                     Ok(head) => {
                         head_rounds = head;
-                        let _ = writer.committed(head);
+                        writer
+                            .committed(head)
+                            .map_err(|e| format!("commit at_risk head: {e:?}"))?;
                         seq_before_crash = head.last;
                         committed = true;
                         break;
                     }
                     Err(_) => {
                         run.cover("sqlite_at_risk_busy");
-                        let _ = writer.cancel_sending();
+                        writer
+                            .cancel_sending()
+                            .map_err(|e| format!("cancel_sending after SQLITE_BUSY: {e:?}"))?;
                     }
                 }
             }
@@ -2176,6 +2181,19 @@ async fn check_at_risk_and_busy_dst(run: &mut Run) -> Result<(), String> {
                     seq_before_crash
                 ));
             }
+            let Some(&(last_seq, last_kind, last_entries)) = reader.gates.last() else {
+                return Err("concurrent reader saw no gates after at_risk commit".to_owned());
+            };
+            if last_seq != seq_before_crash || last_kind != gatelog::Kind::AtRisk {
+                return Err(format!(
+                    "expected Kind::AtRisk at seq {seq_before_crash}, got seq={last_seq} kind={last_kind:?}"
+                ));
+            }
+            if last_entries < 2 {
+                return Err(format!(
+                    "at_risk gate seq {seq_before_crash} lost entries: got {last_entries}"
+                ));
+            }
         }
     }
 
@@ -2193,14 +2211,40 @@ async fn check_at_risk_and_busy_dst(run: &mut Run) -> Result<(), String> {
     let final_head = gatelog::GateStore::append(&gates, &session_rounds, head_rounds, reply)
         .await
         .map_err(|e| format!("append reply: {e:?}"))?;
-    let _ = writer.committed(final_head);
-    let _ = writer.published();
+    writer
+        .committed(final_head)
+        .map_err(|e| format!("commit final reply: {e:?}"))?;
+    writer
+        .published()
+        .map_err(|e| format!("publish final reply: {e:?}"))?;
 
     let expected_flushes = total_rounds / gatelog::DEFAULT_AT_RISK_ROUNDS;
     if at_risk_flushes != expected_flushes || final_head.last != expected_flushes + 1 {
         return Err(format!(
             "at_risk flush count mismatch: flushes={at_risk_flushes} expected={expected_flushes} last={}",
             final_head.last
+        ));
+    }
+    let mut full_reader = GateCountingSink {
+        gates: Vec::new(),
+        key: session_rounds.key(),
+    };
+    gatelog::GateStore::gates_after(&gates, &session_rounds, 0, 64, &mut full_reader)
+        .await
+        .map_err(|e| format!("post-reply gates_after failed: {e}"))?;
+    let recovered_at_risk = full_reader
+        .gates
+        .iter()
+        .filter(|(_, kind, _)| *kind == gatelog::Kind::AtRisk)
+        .count() as u64;
+    let recovered_reply = full_reader
+        .gates
+        .iter()
+        .filter(|(_, kind, _)| *kind == gatelog::Kind::Reply)
+        .count() as u64;
+    if recovered_at_risk != expected_flushes || recovered_reply != 1 {
+        return Err(format!(
+            "recovered gate kind mismatch: at_risk={recovered_at_risk} (expected {expected_flushes}), reply={recovered_reply} (expected 1)"
         ));
     }
     run.cover("sqlite_at_risk_rounds");
@@ -2240,7 +2284,9 @@ async fn check_at_risk_and_busy_dst(run: &mut Run) -> Result<(), String> {
     {
         return Err("expected injected SQLITE_BUSY on cost checkpoint".to_owned());
     }
-    let _ = cost_writer.cancel_sending();
+    cost_writer
+        .cancel_sending()
+        .map_err(|e| format!("cancel_sending cost checkpoint: {e:?}"))?;
     let still_exceeded = cost_writer
         .output(
             1,
@@ -2251,6 +2297,28 @@ async fn check_at_risk_and_busy_dst(run: &mut Run) -> Result<(), String> {
         .map_err(|e| format!("output followup: {e:?}"))?;
     if !still_exceeded {
         return Err("cancel_sending lost pending token cost for at_risk checkpoint".to_owned());
+    }
+    let cost_encoded = cost_writer
+        .at_risk()
+        .map_err(|e| format!("encode retried cost at_risk: {e:?}"))?;
+    let cost_committed_head = gatelog::GateStore::append(&gates, &session_cost, head_cost, cost_encoded)
+        .await
+        .map_err(|e| format!("append retried cost at_risk: {e:?}"))?;
+    cost_writer
+        .committed(cost_committed_head)
+        .map_err(|e| format!("commit retried cost at_risk: {e:?}"))?;
+    let mut cost_reader = GateCountingSink {
+        gates: Vec::new(),
+        key: session_cost.key(),
+    };
+    gatelog::GateStore::gates_after(&gates, &session_cost, 0, 16, &mut cost_reader)
+        .await
+        .map_err(|e| format!("read back cost at_risk: {e}"))?;
+    if cost_reader.gates.len() != 1 || cost_reader.gates[0].1 != gatelog::Kind::AtRisk {
+        return Err(format!(
+            "expected 1 Kind::AtRisk gate for cost session, got {:?}",
+            cost_reader.gates
+        ));
     }
 
     let sess_disabled = format!("sqlite-at-risk-disabled-{seed}");

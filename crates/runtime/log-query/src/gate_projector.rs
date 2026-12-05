@@ -246,7 +246,10 @@ where
                                         let mut sink = PrefixChunkSink {
                                             out: &mut raw_chunks,
                                         };
-                                        let _ = self.store.chunks(session, &missing, &mut sink).await;
+                                        self.store
+                                            .chunks(session, &missing, &mut sink)
+                                            .await
+                                            .map_err(LogQueryError::Store)?;
                                     }
                                     for r in refs {
                                         if out.len() >= self.max_text_bytes {
@@ -824,21 +827,20 @@ impl SessionFoldState<'_> {
                     ordinal += 1;
                 }
                 Entry::Close(outcome) => {
-                    let turn_id = self
-                        .current_turn
-                        .clone()
-                        .unwrap_or_else(|| format!("seq-{seq}"));
-                    let turn = self.ensure_turn(batch, &turn_id, seq_i, gate_at);
-                    turn.status = "finished".to_owned();
-                    turn.outcome = match outcome {
-                        Outcome::Completed => "completed",
-                        Outcome::Failed => "failed",
-                        Outcome::Interrupted => "interrupted",
-                        Outcome::Cancelled => "cancelled",
+                    // Only close an active turn; compaction gates carry forward the previous
+                    // turn's Close entry when no turn is open and must not fabricate phantom turns.
+                    if let Some(turn_id) = self.current_turn.take() {
+                        let turn = self.ensure_turn(batch, &turn_id, seq_i, gate_at);
+                        turn.status = "finished".to_owned();
+                        turn.outcome = match outcome {
+                            Outcome::Completed => "completed",
+                            Outcome::Failed => "failed",
+                            Outcome::Interrupted => "interrupted",
+                            Outcome::Cancelled => "cancelled",
+                        }
+                        .to_owned();
+                        turn.ended_at_ms = turn.ended_at_ms.max(gate_at);
                     }
-                    .to_owned();
-                    turn.ended_at_ms = turn.ended_at_ms.max(gate_at);
-                    self.current_turn = None;
                     self.carried_turn = None;
                     self.calls.clear();
                 }
@@ -1037,7 +1039,7 @@ fn bounded_str(s: &str, max_bytes: usize) -> String {
     }
     let slice = &s[..end];
     if slice.as_bytes().contains(&0) {
-        slice.replace(' ', "")
+        slice.replace('\0', "")
     } else {
         slice.to_owned()
     }
@@ -1047,7 +1049,7 @@ fn bounded_utf8(bytes: &[u8], max_bytes: usize) -> String {
     let slice = &bytes[..bytes.len().min(max_bytes)];
     let text = String::from_utf8_lossy(slice);
     if text.as_bytes().contains(&0) {
-        text.replace(' ', "")
+        text.replace('\0', "")
     } else {
         text.into_owned()
     }

@@ -86,6 +86,9 @@ default_table='
 1 canary_log_query_window_gap canary --scenario log_query --mutation window_gap
 1 canary_log_query_compaction_race canary --scenario log_query --mutation compaction_race
 1 canary_log_query_replay_non_idempotent canary --scenario log_query --mutation replay_non_idempotent
+1 canary_log_query_gate_cross_batch_state_lost canary --scenario log_query --mutation gate_cross_batch_state_lost
+1 canary_log_query_gate_seq_unordered canary --scenario log_query --mutation gate_seq_unordered
+1 canary_log_query_gate_chunk_unbounded canary --scenario log_query --mutation gate_chunk_unbounded
 4 page_parity pass --scenario page_parity
 2 page_parity_twice pass --scenario page_parity --twice
 1 canary_page_parity_results_unattributed canary:8 --scenario page_parity --mutation results_unattributed
@@ -746,6 +749,9 @@ default_table='
 1 canary_memory_facts_unsealed canary:1:1 --scenario memory --mutation facts_unsealed
 1 canary_memory_shared_prefix_cache_key canary:1:1 --scenario memory --mutation shared_prefix_cache_key
 1 canary_memory_clearing_cache_floors_disabled canary:1:1 --scenario memory --mutation clearing_cache_floors_disabled
+1 canary_memory_wire_stamp_stale canary:1:1 --scenario memory --mutation wire_stamp_stale
+1 canary_memory_wire_typed_kept canary:1:1 --scenario memory --mutation wire_typed_kept
+1 canary_memory_gates_crash_rehydrates canary:1:1 --scenario memory --mutation gates_crash_rehydrates
 1 retention_seed_0 pass --scenario retention --seed 0
 1 retention_seed_1 pass --scenario retention --seed 1
 1 retention_seed_2 pass --scenario retention --seed 2
@@ -838,6 +844,8 @@ default_table='
 1 canary_write_set_sqlite_delta_check_skipped canary:16 --scenario write_set --subject sqlite --delta-gates --mutation delta_check_skipped
 1 canary_write_set_sqlite_delta_keyframe_skipped canary:64 --scenario write_set --subject sqlite --delta-gates --mutation delta_keyframe_skipped
 1 canary_write_set_sqlite_delta_compaction_chained canary:32 --scenario write_set --subject sqlite --delta-gates --mutation delta_compaction_chained
+1 canary_write_set_sqlite_at_risk_rounds_ignored canary:16 --scenario write_set --subject sqlite --mutation at_risk_rounds_ignored
+1 canary_write_set_sqlite_at_risk_cancel_drops_cost canary:16 --scenario write_set --subject sqlite --mutation at_risk_cancel_drops_cost
 1 write_set_native pass:128 --scenario write_set --subject native
 1 canary_write_set_native_ordered_acknowledged canary:64 --scenario write_set --subject native --mutation native_ordered_acknowledged
 1 canary_write_set_native_wal_discarded canary:16 --scenario write_set --subject native --mutation native_wal_discarded
@@ -846,6 +854,9 @@ default_table='
 1 canary_write_set_native_entry_rewritten canary:16 --scenario write_set --subject native --mutation native_entry_rewritten
 1 canary_write_set_native_finished_rerun canary:16 --scenario write_set --subject native --mutation native_finished_rerun
 1 canary_write_set_native_exclusive_locking canary:16 --scenario write_set --subject native --mutation native_exclusive_locking
+1 canary_write_set_native_at_risk_rounds_ignored canary:16 --scenario write_set --subject native --mutation native_at_risk_rounds_ignored
+1 canary_write_set_native_dump_skips_decompress canary:16 --scenario write_set --subject native --mutation native_dump_skips_decompress
+1 canary_write_set_native_dump_skips_precompaction canary:16 --scenario write_set --subject native --mutation native_dump_skips_precompaction
 1 write_set_sessions pass --scenario write_set --subject sessions
 1 canary_write_set_gates_session_unindexed canary:16 --scenario write_set --subject sessions --mutation gates_session_unindexed
 1 canary_write_set_gates_preview_forgotten canary:16 --scenario write_set --subject sessions --mutation gates_preview_forgotten

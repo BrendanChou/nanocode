@@ -638,7 +638,12 @@ impl Options {
                 combos
                     .iter()
                     .filter(|(backend, mode)| {
-                        format!("{}/{}", backend.name, mode.name).contains(only.combo.as_str())
+                        let full = format!("{}/{}", backend.name, mode.name);
+                        if only.combo.contains('/') {
+                            full == only.combo
+                        } else {
+                            full.contains(only.combo.as_str())
+                        }
                     })
                     .map(move |(backend, mode)| (*backend, *mode, Some(only)))
             })
@@ -2078,7 +2083,7 @@ async fn run(
         ..Report::default()
     };
     let reparsed = nanocode::claude::sim::records_reparsed();
-    let marks = marks(mode, options.turns, options.seed);
+    let marks = marks(mode, options.turns, options.compact, options.seed);
     let total = options.turns
         + u64::from(matches!(
             mode.reopen,
@@ -2146,17 +2151,42 @@ async fn run(
     Ok(report)
 }
 
-fn marks(mode: &Mode, turns: u64, seed: u64) -> Vec<u64> {
+fn marks(mode: &Mode, turns: u64, compact: Option<u64>, seed: u64) -> Vec<u64> {
     if mode.store == Store::Gates && mode.reopen == Reopen::Marks && turns >= 8 {
         if seed != Options::defaults().seed {
             let mut rng = Rng::derive(seed, "gates_reopen_marks");
-            let count = 2 + rng.below(3) as usize;
             let mut chosen = std::collections::BTreeSet::new();
-            for _ in 0..count {
-                let m = (turns / 4).max(2) + rng.below((turns - (turns / 4).max(2)).max(1));
-                chosen.insert(m.min(turns));
+            if let Some(period) = compact.filter(|&p| p >= 2 && turns >= p * 2) {
+                // Sample at a consistent seeded phase across compaction cycles so earlier and
+                // later reopens compare like-for-like live history windows instead of comparing
+                // a turn right after compaction against a full pre-compaction window.
+                let cycles = turns / period;
+                let half = (period / 2).max(1);
+                let phase = half + rng.below(period - half + 1);
+                let slots = cycles.min(4);
+                for slot in 0..slots {
+                    let cycle = if slots <= 1 {
+                        0
+                    } else {
+                        (slot * (cycles - 1)) / (slots - 1)
+                    };
+                    let mark = (cycle * period + phase).min(turns);
+                    if mark > 0 {
+                        chosen.insert(mark);
+                    }
+                }
+                if chosen.len() < 2 {
+                    chosen.insert(period.min(turns));
+                    chosen.insert(turns);
+                }
+            } else {
+                let count = 2 + rng.below(3) as usize;
+                for _ in 0..count {
+                    let m = (turns / 4).max(2) + rng.below((turns - (turns / 4).max(2)).max(1));
+                    chosen.insert(m.min(turns));
+                }
+                chosen.insert(turns);
             }
-            chosen.insert(turns);
             return chosen.into_iter().collect();
         }
         let mut marks: Vec<u64> = [turns / 4, turns / 2, (turns * 3) / 4, turns]

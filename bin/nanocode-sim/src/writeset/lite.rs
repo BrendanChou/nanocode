@@ -24,8 +24,12 @@ impl Lite {
     pub(crate) fn open_at(path: &std::path::Path) -> Result<Arc<Self>, String> {
         let connection = Connection::open(path)
             .map_err(|error| format!("open the sim SQLite at {}: {error}", path.display()))?;
+        // Use DELETE journal mode rather than WAL so on-disk database bytes are deterministic
+        // across identical seeds (SQLite WAL headers contain OS-random 64-bit salts).
         connection
-            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=OFF; PRAGMA cache_size=-1024;")
+            .execute_batch(
+                "PRAGMA journal_mode=DELETE; PRAGMA synchronous=OFF; PRAGMA cache_size=-1024;",
+            )
             .map_err(|error| format!("configure sim SQLite: {error}"))?;
         Ok(Arc::new(Self(Slot::new(Some(connection)))))
     }

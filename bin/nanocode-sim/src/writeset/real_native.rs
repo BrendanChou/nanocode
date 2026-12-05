@@ -914,18 +914,58 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
         let stop_r2 = stop.clone();
         let err_r2 = reader_error.clone();
         let r2 = std::thread::spawn(move || {
-            let Ok(conn) = rusqlite::Connection::open(&db_r2) else {
-                return;
+            let conn = match rusqlite::Connection::open(&db_r2) {
+                Ok(conn) => conn,
+                Err(err) => {
+                    err_r2.update(|slot| {
+                        if slot.is_none() {
+                            *slot = Some(format!("concurrent sql reader open failed: {err}"));
+                        }
+                    });
+                    return;
+                }
             };
-            let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+            if let Err(err) = conn.busy_timeout(std::time::Duration::from_secs(5)) {
+                err_r2.update(|slot| {
+                    if slot.is_none() {
+                        *slot = Some(format!("concurrent sql reader busy_timeout failed: {err}"));
+                    }
+                });
+                return;
+            }
             let mut ticks = 0u32;
             while !stop_r2.load(std::sync::atomic::Ordering::Acquire) {
                 ticks = ticks.wrapping_add(1);
                 if ticks.is_multiple_of(4) {
-                    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                    if let Err(err) = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);") {
+                        let is_busy = matches!(
+                            err,
+                            rusqlite::Error::SqliteFailure(f, _)
+                                if matches!(
+                                    f.code,
+                                    rusqlite::ErrorCode::DatabaseBusy
+                                        | rusqlite::ErrorCode::DatabaseLocked
+                                )
+                        );
+                        if !is_busy {
+                            err_r2.update(|slot| {
+                                if slot.is_none() {
+                                    *slot = Some(format!("wal_checkpoint failed: {err}"));
+                                }
+                            });
+                            return;
+                        }
+                    }
                 } else if conn.execute_batch("BEGIN IMMEDIATE;").is_ok() {
                     std::thread::sleep(std::time::Duration::from_millis(2));
-                    let _ = conn.execute_batch("COMMIT;");
+                    if let Err(err) = conn.execute_batch("COMMIT;") {
+                        err_r2.update(|slot| {
+                            if slot.is_none() {
+                                *slot = Some(format!("contending COMMIT failed: {err}"));
+                            }
+                        });
+                        return;
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(3));
                 }
                 if let Err(err) = conn.query_row("SELECT COUNT(*) FROM mws_gate", [], |row| {
@@ -982,7 +1022,8 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
                 head_a = nanocode_gatelog::GateStore::append(&gates, &session_a, head_a, enc)
                     .await
                     .map_err(|e| format!("wa append at_risk: {e:?}"))?;
-                let _ = wa.committed(head_a);
+                wa.committed(head_a)
+                    .map_err(|e| format!("wa commit at_risk: {e:?}"))?;
             }
         }
         if at_risk_count != 1 {
@@ -1008,8 +1049,10 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
         head_a = nanocode_gatelog::GateStore::append(&gates, &session_a, head_a, reply1)
             .await
             .map_err(|e| format!("wa append reply1: {e:?}"))?;
-        let _ = wa.committed(head_a);
-        let _ = wa.published();
+        wa.committed(head_a)
+            .map_err(|e| format!("wa commit reply1: {e:?}"))?;
+        wa.published()
+            .map_err(|e| format!("wa publish reply1: {e:?}"))?;
 
         let comp = wa
             .compact([0u8; 32], b"compacted after turn 1", Vec::new(), Vec::new(), &[])
@@ -1017,7 +1060,8 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
         head_a = nanocode_gatelog::GateStore::append(&gates, &session_a, head_a, comp)
             .await
             .map_err(|e| format!("wa append compact: {e:?}"))?;
-        let _ = wa.committed(head_a);
+        wa.committed(head_a)
+            .map_err(|e| format!("wa commit compact: {e:?}"))?;
 
         wa.input(nanocode_gatelog::InputClass::Prompt, [11u8; 16], b"post-compact turn")
             .map_err(|e| format!("wa input2: {e:?}"))?;
@@ -1035,8 +1079,10 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
         head_a = nanocode_gatelog::GateStore::append(&gates, &session_a, head_a, reply2)
             .await
             .map_err(|e| format!("wa append reply2: {e:?}"))?;
-        let _ = wa.committed(head_a);
-        let _ = wa.published();
+        wa.committed(head_a)
+            .map_err(|e| format!("wa commit reply2: {e:?}"))?;
+        wa.published()
+            .map_err(|e| format!("wa publish reply2: {e:?}"))?;
 
         let session_b = nanocode_gatelog::Session::new(&sess_b);
         let mut head_b = nanocode_gatelog::GateStore::claim(&gates, &session_b)
@@ -1073,12 +1119,14 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
         head_b = nanocode_gatelog::GateStore::append(&gates, &session_b, head_b, rb)
             .await
             .map_err(|e| format!("wb append reply: {e:?}"))?;
-        let _ = wb.committed(head_b);
-        let _ = wb.published();
+        wb.committed(head_b)
+            .map_err(|e| format!("wb commit reply: {e:?}"))?;
+        wb.published()
+            .map_err(|e| format!("wb publish reply: {e:?}"))?;
 
         stop.store(true, std::sync::atomic::Ordering::Release);
-        let _ = r1.join();
-        let _ = r2.join();
+        r1.join().map_err(|_| "r1 WAL reader thread panicked".to_owned())?;
+        r2.join().map_err(|_| "r2 WAL contender thread panicked".to_owned())?;
         let _ = writer_sql.close().await;
         Ok::<(u64, u64), String>((head_a.last, head_b.last))
     })?;
