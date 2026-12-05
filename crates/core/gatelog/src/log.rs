@@ -6,7 +6,7 @@ use nanocode_durability_core::{
 
 use std::sync::atomic::Ordering;
 
-use crate::delta::{DELTA_MARK, Undelta, Undone, keyframe_floor};
+use crate::delta::{DELTA_MARK, Undelta, Undone, keyframe_floor, keyframed};
 use crate::formats::{LOG_FAMILY, LOG_VERSION};
 use crate::sql::{Rows, SqlGates, invalid, signed, unsigned};
 use crate::store::{
@@ -308,6 +308,25 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             signed(head.deferred_base)
         };
         let rows = self.log_rows().map_err(GateError::Backend)?;
+        let delta = crate::formats::gate_deltas_written().then(|| {
+            let whole = (keyframed(seq)
+                && !crate::sim::mutated(crate::sim::Mutation::DeltaKeyframeSkipped))
+                || (gate.header.kind == Kind::Compaction
+                    && !crate::sim::mutated(crate::sim::Mutation::DeltaCompactionChained));
+            let previous = self
+                .deltas
+                .get(&session.key())
+                .filter(|(at, _)| !whole && at.checked_add(1) == Some(seq));
+            crate::delta::encode(
+                session.key(),
+                &gate.bytes,
+                previous.as_ref().map(|(_, plain)| &**plain),
+            )
+        });
+        let stored: &[u8] = delta
+            .as_ref()
+            .and_then(|delta| delta.row.as_deref())
+            .unwrap_or(&gate.bytes);
         let mut answer = None;
         let simple =
             gate.chunks.is_empty() && templates.is_empty() && uploads.is_empty() && deferred == 0;
@@ -316,7 +335,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 SqlParam::Int(signed(session.key())),
                 SqlParam::Int(signed(head.epoch)),
                 SqlParam::Int(signed(seq)),
-                SqlParam::Bytes(&gate.bytes),
+                SqlParam::Bytes(stored),
             ];
             let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
                 answer = Some([unsigned(rows.int(columns, 0)?), 0, 0]);
@@ -345,7 +364,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 SqlParam::Int(signed(head.epoch)),
                 SqlParam::Int(signed(seq)),
                 SqlParam::Int(deferred),
-                SqlParam::Bytes(&gate.bytes),
+                SqlParam::Bytes(stored),
                 SqlParam::BytesArray(&hashes),
                 SqlParam::BytesArray(&bodies),
                 SqlParam::BytesArray(&named),
@@ -370,6 +389,22 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             )
             .await
         };
+        match (&ran, answer.map(|[gates, _, _]| gates), delta) {
+            (
+                Ok(()),
+                Some(1),
+                Some(crate::delta::Delta {
+                    plain: Some(plain), ..
+                }),
+            ) => {
+                self.deltas
+                    .insert(session.key(), (seq, std::sync::Arc::from(plain)));
+            }
+            (_, _, None) => {}
+            _ => {
+                self.deltas.remove_if(&session.key(), |_| true);
+            }
+        }
         match ran {
             Ok(()) => {}
             Err(StoreError::Unadmitted { .. } | StoreError::Queued { .. }) => {

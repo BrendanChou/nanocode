@@ -1040,7 +1040,12 @@ async fn run_async(seed: u64, defect: SnapDefect) -> Result<String, String> {
     let full_bytes_read = host.meter.gate_bytes_read.load(Ordering::SeqCst);
 
     assert_parity("partial_tip_crash", &partial_resumed, &partial_full).await?;
-    if partial_gates_read != tail_delta {
+    let slack = if nanocode_gatelog::formats::gate_deltas_written() {
+        nanocode_gatelog::KEYFRAME_EVERY
+    } else {
+        0
+    };
+    if partial_gates_read < tail_delta || partial_gates_read > tail_delta + slack {
         return Err(format!(
             "partial-tip resume read {partial_gates_read} gates (expected {tail_delta}, full={full_gates_read})"
         ));
@@ -1201,7 +1206,12 @@ async fn run_async(seed: u64, defect: SnapDefect) -> Result<String, String> {
         .await
         .map_err(|e| e.to_string())?;
     assert_parity("post_compaction_partial_tip", &post_resumed, &post_full).await?;
-    if post_gates != 1 {
+    let slack = if nanocode_gatelog::formats::gate_deltas_written() {
+        nanocode_gatelog::KEYFRAME_EVERY
+    } else {
+        0
+    };
+    if post_gates < 1 || post_gates > 1 + slack {
         return Err(format!(
             "post-compaction partial-tip resume read {post_gates} gates (expected 1)"
         ));

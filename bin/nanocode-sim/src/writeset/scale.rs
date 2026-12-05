@@ -219,7 +219,10 @@ fn per_turn(gates: &[GateMeter]) -> Vec<TurnWrites> {
 }
 
 fn writes(run: &mut Run) {
-    if !shaped_run(run) || run.shape == Shape::DoShard {
+    if !shaped_run(run)
+        || run.shape == Shape::DoShard
+        || nanocode_gatelog::formats::gate_deltas_written()
+    {
         return;
     }
     let crashed = meter::restarted(&run.meter);

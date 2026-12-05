@@ -312,9 +312,10 @@ impl SimPg {
                         params.bytes_array(6),
                     )
                 };
-                let compaction = body
-                    .get(1)
-                    .is_some_and(|b| b & 0b11 == gatelog::Kind::Compaction.byte());
+                let compaction = body.first() != Some(&0x44)
+                    && body
+                        .get(1)
+                        .is_some_and(|b| b & 0b11 == gatelog::Kind::Compaction.byte());
                 let gate = Gate {
                     epoch: params.int(1),
                     seq: params.int(2),
