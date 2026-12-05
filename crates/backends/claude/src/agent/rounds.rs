@@ -415,11 +415,9 @@ pub(super) fn run_rounds<'a>(
                 if let Some((_, message)) =
                     cursor.unresolved.as_ref().filter(|(at, _)| *at == index)
                 {
-                    let mut message = message.clone();
-                    if message.usage.estimated_cost.is_none() {
-                        message.usage.estimated_cost =
-                            state.estimate_cost(Some(&cursor.template), &message.usage);
-                    }
+                    let message = replayed(message, |usage| {
+                        state.estimate_cost(Some(&cursor.template), usage)
+                    });
                     break Ok(ResponseOutcome {
                         hedge: HedgeOutcome::Unneeded,
                         message,
@@ -1996,4 +1994,78 @@ fn earlier_yield(text: &str, before: &[HistoryMessage]) -> Option<String> {
                 _ => None,
             })
     })
+}
+
+fn replayed(
+    message: &crate::MessageResponse,
+    estimate: impl FnOnce(&crate::Usage) -> Option<EstimatedUsdCost>,
+) -> crate::MessageResponse {
+    let mut message = message.clone();
+    if message.usage.estimated_cost.is_none() {
+        message.usage.estimated_cost = estimate(&message.usage);
+    }
+    message
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nanocode_gates::Extract;
+
+    fn cost(usd: &str) -> EstimatedUsdCost {
+        serde_json::from_value(json!({
+            "usd": usd,
+            "input_usd": usd,
+            "cached_input_usd": "0",
+            "cache_write_input_usd": "0",
+            "output_usd": "0",
+            "service_tier": "standard"
+        }))
+        .unwrap()
+    }
+
+    fn restored(usage: Value) -> crate::MessageResponse {
+        let extract = crate::durability::ClaudeExtract::new(Vec::new());
+        let response = serde_json::value::to_raw_value(&json!({
+            "id": "msg_1",
+            "role": "assistant",
+            "model": "claude-sonnet-4-6",
+            "stop_reason": "end_turn",
+            "usage": usage,
+            "content": [{"type": "text", "text": "ok"}]
+        }))
+        .unwrap();
+        let blocks = extract.blocks(&response).unwrap().blocks;
+        let rebuilt = extract.response(&blocks).unwrap();
+        serde_json::from_str(rebuilt.get()).unwrap()
+    }
+
+    #[test]
+    fn replayed_hedged_response_reports_its_stored_cost() {
+        let message = restored(json!({
+            "input_tokens": 1000,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "output_tokens": 64,
+            "hedge_input_tokens": 1000,
+            "estimated_cost": cost("0.0002")
+        }));
+        let replayed = replayed(&message, |_| Some(cost("0.0001")));
+        assert_eq!(replayed.usage.estimated_cost, Some(cost("0.0002")));
+        assert_eq!(replayed.usage.hedge_input_tokens, 1000);
+    }
+
+    #[test]
+    fn replayed_unhedged_response_recomputes_its_cost() {
+        let message = restored(json!({
+            "input_tokens": 1000,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "output_tokens": 64,
+            "estimated_cost": cost("0.0002")
+        }));
+        assert_eq!(message.usage.estimated_cost, None);
+        let replayed = replayed(&message, |_| Some(cost("0.0001")));
+        assert_eq!(replayed.usage.estimated_cost, Some(cost("0.0001")));
+    }
 }

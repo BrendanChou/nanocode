@@ -118,13 +118,16 @@ const CONTENT: &str = "content";
 const USAGE: &str = "usage";
 const OUTPUT_TOKENS: &str = "output_tokens";
 const INPUT_TOKENS: &str = "input_tokens";
-const COUNTED: [&str; 4] = [
+const HEDGE_INPUT_TOKENS: &str = "hedge_input_tokens";
+const COUNTED: [&str; 5] = [
     INPUT_TOKENS,
     "cache_read_input_tokens",
     "cache_creation_input_tokens",
     OUTPUT_TOKENS,
+    HEDGE_INPUT_TOKENS,
 ];
 const CACHE_CREATION: &str = "cache_creation";
+const ESTIMATED_COST: &str = "estimated_cost";
 const CREATED: [&str; 2] = ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"];
 const KIND: &str = "type";
 const TEXT_FIELDS: usize = 2;
@@ -293,25 +296,53 @@ fn usage_cost(raw: Option<&RawValue>) -> u64 {
         .unwrap_or_default()
 }
 
-fn counted(raw: &RawValue, names: &[&str], nested: bool) -> Map<String, Value> {
+fn tokens(raw: &RawValue) -> Option<u64> {
+    serde_json::from_str::<u64>(raw.get())
+        .ok()
+        .filter(|tokens| *tokens > 0)
+}
+
+fn created(raw: &RawValue) -> Map<String, Value> {
     let mut kept = Map::new();
     let Ok(fields) = serde_json::from_str::<Fields<'_>>(raw.get()) else {
         return kept;
     };
     for (name, value) in fields.0 {
-        if nested && name == CACHE_CREATION {
-            let created = counted(value, &CREATED, false);
-            if !created.is_empty() {
-                kept.insert(name.into_owned(), Value::Object(created));
-            }
-        } else if names.contains(&name.as_ref())
-            && let Ok(tokens) = serde_json::from_str::<u64>(value.get())
-            && tokens > 0
+        if CREATED.contains(&name.as_ref())
+            && let Some(tokens) = tokens(value)
         {
             kept.insert(name.into_owned(), tokens.into());
         }
     }
     kept
+}
+
+fn counted(raw: &RawValue) -> Option<Map<String, Value>> {
+    let fields = serde_json::from_str::<Fields<'_>>(raw.get()).ok()?;
+    let mut kept = Map::new();
+    let mut cost = None;
+    for (name, value) in fields.0 {
+        if name == CACHE_CREATION {
+            let created = created(value);
+            if !created.is_empty() {
+                kept.insert(name.into_owned(), Value::Object(created));
+            }
+        } else if name == ESTIMATED_COST {
+            cost = serde_json::from_str::<Value>(value.get())
+                .ok()
+                .filter(|cost| !cost.is_null());
+        } else if COUNTED.contains(&name.as_ref())
+            && let Some(tokens) = tokens(value)
+        {
+            kept.insert(name.into_owned(), tokens.into());
+        }
+    }
+    if kept.contains_key(HEDGE_INPUT_TOKENS)
+        && let Some(cost) = cost
+    {
+        kept.insert(ESTIMATED_COST.to_owned(), cost);
+    }
+    (!kept.is_empty()).then_some(kept)
 }
 
 struct Envelope<'a> {
@@ -559,9 +590,7 @@ impl Extract for Messages {
         let content_raw =
             content_raw.ok_or_else(|| "a model response has no content array".to_owned())?;
         let cost = usage_cost(usage_raw);
-        let usage = usage_raw
-            .map(|raw| counted(raw, &COUNTED, true))
-            .filter(|usage| !usage.is_empty());
+        let usage = usage_raw.and_then(counted);
         let content_blocks: Vec<&RawValue> =
             serde_json::from_str(content_raw.get()).map_err(|error| error.to_string())?;
         let mut blocks = Vec::with_capacity(content_blocks.len() + 1);
