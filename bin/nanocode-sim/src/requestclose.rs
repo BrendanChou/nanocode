@@ -57,15 +57,17 @@ pub enum RequestCloseMutation {
     CancelHoldKept,
     LatePassReplacesAnswer,
     HoldSubscribesFirst,
+    AnswersUnread,
 }
 
 impl RequestCloseMutation {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::OwnedRequestHeld,
         Self::OwnedCancelCloses,
         Self::CancelHoldKept,
         Self::LatePassReplacesAnswer,
         Self::HoldSubscribesFirst,
+        Self::AnswersUnread,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -76,6 +78,7 @@ impl RequestCloseMutation {
             Self::CancelHoldKept => SubagentMutation::CancelHoldKept.name(),
             Self::LatePassReplacesAnswer => "late_pass_replaces_answer",
             Self::HoldSubscribesFirst => "hold_subscribes_first",
+            Self::AnswersUnread => nanocode_gates::sim::Mutation::AnswersUnread.name(),
         }
     }
 
@@ -90,7 +93,7 @@ impl RequestCloseMutation {
             Self::OwnedRequestHeld => inbox_sim::Mutation::OwnedRequestHeld,
             Self::OwnedCancelCloses => inbox_sim::Mutation::OwnedCancelCloses,
             Self::LatePassReplacesAnswer => inbox_sim::Mutation::LatePassReplacesAnswer,
-            Self::None | Self::CancelHoldKept | Self::HoldSubscribesFirst => {
+            Self::None | Self::CancelHoldKept | Self::HoldSubscribesFirst | Self::AnswersUnread => {
                 inbox_sim::Mutation::None
             }
         });
@@ -98,6 +101,11 @@ impl RequestCloseMutation {
             nanocode::claude::sim::Mutation::HoldSubscribesFirst
         } else {
             nanocode::claude::sim::Mutation::None
+        });
+        nanocode_gates::sim::mutate(if self == Self::AnswersUnread {
+            nanocode_gates::sim::Mutation::AnswersUnread
+        } else {
+            nanocode_gates::sim::Mutation::None
         });
         nanocode_subagents::sim::mutate(if self == Self::CancelHoldKept {
             SubagentMutation::CancelHoldKept
@@ -140,6 +148,7 @@ enum Case {
     CrashWhileAwaitingChild,
     CrashInContinuation,
     CrashWhileClosing,
+    CrashBeforeClose,
     CancelWhileAwaitingChild,
     HostOwned,
     HostOwnedCancel,
@@ -147,11 +156,12 @@ enum Case {
     WaitRead,
 }
 
-const CASES: [Case; 9] = [
+const CASES: [Case; 10] = [
     Case::NoCrash,
     Case::CrashWhileAwaitingChild,
     Case::CrashInContinuation,
     Case::CrashWhileClosing,
+    Case::CrashBeforeClose,
     Case::CancelWhileAwaitingChild,
     Case::HostOwned,
     Case::HostOwnedCancel,
@@ -321,12 +331,24 @@ impl HttpTransport for WireTransport {
 #[derive(Default)]
 struct Inbox {
     hang_result: AtomicBool,
+    hang_finishing: AtomicBool,
     owns: AtomicBool,
+    answer: Atom<Option<String>>,
 }
 
 impl InboxHost for Inbox {
     fn owns_completion_turns(&self) -> bool {
         self.owns.load(Ordering::Acquire)
+    }
+
+    fn finishing(&self, request_id: &str) -> HostFuture<'_, serde_json::Map<String, Value>> {
+        let hangs = request_id == REQUEST && self.hang_finishing.swap(false, Ordering::AcqRel);
+        Box::pin(async move {
+            if hangs {
+                std::future::pending::<()>().await;
+            }
+            serde_json::Map::new()
+        })
     }
 
     fn publish(&self, events: Vec<LoggedEvent>) -> HostFuture<'_, Result<(), String>> {
@@ -335,6 +357,18 @@ impl InboxHost for Inbox {
                 event.request_id.as_deref() == Some(REQUEST)
                     && event.event.get().contains("\"type\":\"result\"")
             });
+            for event in &events {
+                if event.request_id.as_deref() == Some(REQUEST)
+                    && let Ok(body) = serde_json::from_str::<Value>(event.event.get())
+                    && body["type"] == "result"
+                {
+                    let message = body
+                        .pointer("/ok/message")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    self.answer.set(message);
+                }
+            }
             if closing && self.hang_result.swap(false, Ordering::AcqRel) {
                 std::future::pending::<()>().await;
             }
@@ -615,6 +649,7 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
                 .set(Some((PROMPT.to_owned(), RESULT_B.to_owned())));
         }
         Case::CrashWhileClosing => inbox.hang_result.store(true, Ordering::Release),
+        Case::CrashBeforeClose => inbox.hang_finishing.store(true, Ordering::Release),
         Case::CancelWhileAwaitingChild => wire.held.store(true, Ordering::Release),
         Case::HostOwned => {
             inbox.owns.store(true, Ordering::Release);
@@ -667,7 +702,10 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
     }
     if matches!(
         case,
-        Case::CrashWhileAwaitingChild | Case::CrashInContinuation | Case::CrashWhileClosing
+        Case::CrashWhileAwaitingChild
+            | Case::CrashInContinuation
+            | Case::CrashWhileClosing
+            | Case::CrashBeforeClose
     ) {
         run.wrong
             .extend((run.crashes == 0).then(|| "the crash never happened".to_owned()));
@@ -697,6 +735,7 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
         }
     };
     let state = record.as_ref().map(|record| record.state);
+    let message = inbox.answer.read(Clone::clone).unwrap_or_default();
     let root_calls = wire.root_calls.get();
     let root_calls: &Vec<String> = &root_calls;
     let delivered = |result: &str| {
@@ -730,6 +769,11 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
                     "a request whose host owns completion turns ended {state:?}"
                 ));
             }
+            if case == Case::HostOwned && (message.is_empty() || message.contains(RESULT_B)) {
+                run.wrong.push(format!(
+                    "the request closed with {message:?} instead of its first pass's answer while child B ran"
+                ));
+            }
             let woke = delivered(RESULT_B);
             if woke != 1 {
                 run.wrong.push(format!(
@@ -738,15 +782,23 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
             }
         }
         Case::WaitRead => {
-            if state != Some(TurnState::Completed) {
+            if state != Some(TurnState::Completed)
+                || !message.contains(RESULT_A)
+                || !message.contains(RESULT_B)
+            {
                 run.wrong.push(format!(
-                    "a request whose root answered after reading both results ended {state:?}"
+                    "a request whose root answered after reading both results through wait_agent ended {state:?} with {message:?} instead of that answer"
                 ));
             }
         }
         _ => {
             if state != Some(TurnState::Completed) {
                 run.wrong.push(format!("the request ended {state:?}"));
+            }
+            if !message.contains(RESULT_B) {
+                run.wrong.push(format!(
+                    "the request closed with {message:?}, before the root read child B's result"
+                ));
             }
             for result in [RESULT_A, RESULT_B] {
                 let count = delivered(result);
