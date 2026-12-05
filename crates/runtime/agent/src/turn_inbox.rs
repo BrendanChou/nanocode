@@ -1762,7 +1762,12 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
             outcome => outcome,
         };
         let closes = !owned || sim::mutated(sim::Mutation::OwnedCancelCloses);
-        if closes && matches!(outcome, DurableOutcome::Cancelled) {
+        let cancelled = match outcome {
+            DurableOutcome::Cancelled => true,
+            DurableOutcome::Interrupted => self.shared.state.read(|state| state.cancelled(id)),
+            _ => false,
+        };
+        if closes && cancelled {
             self.abandon_children().await?;
         }
         match outcome {
