@@ -32,9 +32,11 @@ const LARGE_PAGE_SIZE: &str = "PRAGMA page_size = 4096";
 
 const CACHE_LIMIT: &str = "PRAGMA cache_size = -256; PRAGMA mmap_size = 0;";
 
-pub const DEFAULT_BUSY: Duration = Duration::from_secs(5);
+const COLD_OPEN_NORMAL: &str = "PRAGMA cache_size = -256; PRAGMA mmap_size = 0; PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 0;";
 
-const NORMAL_LOCKING: &str = "PRAGMA locking_mode = NORMAL";
+const COLD_OPEN_OFF: &str = "PRAGMA cache_size = -256; PRAGMA mmap_size = 0; PRAGMA synchronous = OFF; PRAGMA wal_autocheckpoint = 0;";
+
+pub const DEFAULT_BUSY: Duration = Duration::from_secs(5);
 
 const EXCLUSIVE_LOCKING: &str = "PRAGMA locking_mode = EXCLUSIVE";
 
@@ -328,41 +330,48 @@ fn configure_connection(
     exclusive: bool,
 ) -> Result<Level, StoreError> {
     connection.busy_timeout(busy).map_err(backend)?;
-    if !sim::mutated(sim::Mutation::CacheUnbounded) {
-        connection.execute_batch(CACHE_LIMIT).map_err(backend)?;
-    }
     let initial = if fresh || synchronous == Synchronous::Normal {
         Level::Off
     } else {
         Level::Normal
     };
-    connection
-        .execute_batch(initial.pragma())
-        .map_err(backend)?;
-    let locking = if exclusive {
-        EXCLUSIVE_LOCKING
+    let mut current = initial;
+    if !fresh && !exclusive && !sim::mutated(sim::Mutation::CacheUnbounded) {
+        let batch = match initial {
+            Level::Off => COLD_OPEN_OFF,
+            Level::Normal => COLD_OPEN_NORMAL,
+            Level::Full => unreachable!("cold open starts at Off or Normal"),
+        };
+        connection.execute_batch(batch).map_err(backend)?;
+        connection.query_row(WAL, [], |_| Ok(())).map_err(backend)?;
     } else {
-        NORMAL_LOCKING
-    };
-    connection
-        .query_row(locking, [], |_| Ok(()))
-        .map_err(backend)?;
-    if fresh {
+        if !sim::mutated(sim::Mutation::CacheUnbounded) {
+            connection.execute_batch(CACHE_LIMIT).map_err(backend)?;
+        }
         connection
-            .query_row(MEMORY_JOURNAL, [], |_| Ok(()))
+            .execute_batch(initial.pragma())
+            .map_err(backend)?;
+        if exclusive {
+            connection
+                .query_row(EXCLUSIVE_LOCKING, [], |_| Ok(()))
+                .map_err(backend)?;
+        }
+        if fresh {
+            connection
+                .query_row(MEMORY_JOURNAL, [], |_| Ok(()))
+                .map_err(backend)?;
+            let page_size = if sim::mutated(sim::Mutation::LargePages) {
+                LARGE_PAGE_SIZE
+            } else {
+                PAGE_SIZE
+            };
+            connection.execute_batch(page_size).map_err(backend)?;
+        }
+        connection.query_row(WAL, [], |_| Ok(())).map_err(backend)?;
+        connection
+            .execute_batch(WAL_AUTOCHECKPOINT_OFF)
             .map_err(backend)?;
     }
-    let page_size = if sim::mutated(sim::Mutation::LargePages) {
-        LARGE_PAGE_SIZE
-    } else {
-        PAGE_SIZE
-    };
-    connection.execute_batch(page_size).map_err(backend)?;
-    connection.query_row(WAL, [], |_| Ok(())).map_err(backend)?;
-    connection
-        .execute_batch(WAL_AUTOCHECKPOINT_OFF)
-        .map_err(backend)?;
-    let mut current = initial;
     if synchronous == Synchronous::Full && (!fresh || sim::mutated(sim::Mutation::OrderedSynced)) {
         let steady = if sim::mutated(sim::Mutation::OrderedSynced) {
             Level::Full
@@ -397,6 +406,7 @@ async fn drain(
 
 fn settled(connection: &Connection, current: &mut Level, wanted: Level) -> Result<(), StoreError> {
     if *current != wanted {
+        sim::record_sync_switch();
         connection.execute_batch(wanted.pragma()).map_err(backend)?;
         *current = wanted;
     }
@@ -503,11 +513,17 @@ fn serve(
                     && job.access != SqlAccess::Read
                     && (sim::mutated(sim::Mutation::OrderedSynced)
                         || (job.access != SqlAccess::Schema && job.settle == Settle::Durable));
-                let wanted = match (synchronous, durable_write, unsynced_header) {
-                    (Synchronous::Full, true, _) => Level::Full,
-                    (Synchronous::Full, false, true) => Level::Off,
-                    (Synchronous::Full, false, false) => Level::Normal,
-                    (Synchronous::Normal, _, _) => Level::Off,
+                let wanted = if job.access == SqlAccess::Read
+                    && !sim::mutated(sim::Mutation::ReadSwitchesSync)
+                {
+                    current
+                } else {
+                    match (synchronous, durable_write, unsynced_header) {
+                        (Synchronous::Full, true, _) => Level::Full,
+                        (Synchronous::Full, false, true) => Level::Off,
+                        (Synchronous::Full, false, false) => Level::Normal,
+                        (Synchronous::Normal, _, _) => Level::Off,
+                    }
                 };
                 let pre = if durable_write && unsynced_header {
                     sync_header(&path).map(|()| {

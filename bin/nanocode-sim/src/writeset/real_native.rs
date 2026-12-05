@@ -35,12 +35,13 @@ pub enum Mutation {
     OrderedSynced,
     CacheUnbounded,
     ExclusiveLocking,
+    ReadSwitchesSync,
     AtRiskRoundsIgnored,
     DumpSkipsDecompress,
     DumpSkipsPrecompaction,
 }
 
-pub const ALL: [Mutation; 13] = [
+pub const ALL: [Mutation; 14] = [
     Mutation::OrderedAcknowledged,
     Mutation::WalDiscarded,
     Mutation::ReplyBeforeGate,
@@ -51,6 +52,7 @@ pub const ALL: [Mutation; 13] = [
     Mutation::OrderedSynced,
     Mutation::CacheUnbounded,
     Mutation::ExclusiveLocking,
+    Mutation::ReadSwitchesSync,
     Mutation::AtRiskRoundsIgnored,
     Mutation::DumpSkipsDecompress,
     Mutation::DumpSkipsPrecompaction,
@@ -96,6 +98,7 @@ impl Mutation {
             Self::OrderedSynced => "native_ordered_synced",
             Self::CacheUnbounded => "native_cache_unbounded",
             Self::ExclusiveLocking => "native_exclusive_locking",
+            Self::ReadSwitchesSync => "native_read_switches_sync",
             Self::AtRiskRoundsIgnored => "native_at_risk_rounds_ignored",
             Self::DumpSkipsDecompress => "native_dump_skips_decompress",
             Self::DumpSkipsPrecompaction => "native_dump_skips_precompaction",
@@ -118,6 +121,7 @@ impl Mutation {
             | Self::OrderedSynced
             | Self::CacheUnbounded
             | Self::ExclusiveLocking
+            | Self::ReadSwitchesSync
             | Self::AtRiskRoundsIgnored
             | Self::DumpSkipsDecompress
             | Self::DumpSkipsPrecompaction => Invariant::D6,
@@ -416,6 +420,7 @@ fn check_n1_budget(run: &mut Run, dir: &Path, mutation: Option<Mutation>) {
         Some(Mutation::OrderedSynced) => sqlite_sim::Mutation::OrderedSynced,
         Some(Mutation::CacheUnbounded) => sqlite_sim::Mutation::CacheUnbounded,
         Some(Mutation::ExclusiveLocking) => sqlite_sim::Mutation::ExclusiveLocking,
+        Some(Mutation::ReadSwitchesSync) => sqlite_sim::Mutation::ReadSwitchesSync,
         _ => sqlite_sim::Mutation::None,
     };
     sqlite_sim::mutate(sim_mutation);
@@ -468,6 +473,7 @@ fn check_n1_budget(run: &mut Run, dir: &Path, mutation: Option<Mutation>) {
             .map_err(|error| format!("output 2: {error}"))?;
         let before_gate = pragma_int(&host, "SELECT total_changes()")?;
         block_on(session.reply(Outcome::Completed)).map_err(|error| format!("reply 2: {error}"))?;
+        sqlite_sim::reset_sync_switches();
         let after_gate = pragma_int(&host, "SELECT total_changes()")?;
         session
             .published()
@@ -476,6 +482,7 @@ fn check_n1_budget(run: &mut Run, dir: &Path, mutation: Option<Mutation>) {
         let cache_size = pragma_int(&host, "PRAGMA cache_size")?;
         let mmap_size = pragma_int(&host, "PRAGMA mmap_size")?;
         let locking_mode = pragma_text(&host, "PRAGMA locking_mode")?;
+        let read_sync_switches = sqlite_sim::sync_switches();
         let mut dumped = Vec::new();
         let stats = block_on(nanocode_agent_host::dump_jsonl(
             &nanocode_agent_host::DumpOptions {
@@ -491,6 +498,14 @@ fn check_n1_budget(run: &mut Run, dir: &Path, mutation: Option<Mutation>) {
             run.fail(
                 Invariant::D6,
                 format!("SQLite locking_mode is {locking_mode}, expected normal"),
+            );
+        }
+        if read_sync_switches != 0 {
+            run.fail(
+                Invariant::D6,
+                format!(
+                    "SQLite read-only jobs switched PRAGMA synchronous {read_sync_switches} times, expected 0"
+                ),
             );
         }
         if stats.gates < 2 || stats.entries < 4 {
