@@ -46,6 +46,7 @@ pub mod sim {
         PassEndSkipsSteerRead,
         LatePassReplacesAnswer,
         BlindRestart,
+        RejectedTurnRetries,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

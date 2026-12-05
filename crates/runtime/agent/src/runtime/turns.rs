@@ -113,6 +113,14 @@ impl AgentRuntime {
             Ok(Some(TurnStatus::Failed)) => DurableOutcome::Failed(error.to_string()),
             Ok(Some(TurnStatus::Cancelled)) => DurableOutcome::Cancelled,
             Ok(Some(TurnStatus::Pending) | None) if blocked => DurableOutcome::Waiting,
+            Ok(Some(TurnStatus::Pending) | None)
+                if error.rejected()
+                    && !crate::turn_inbox::sim::mutated(
+                        crate::turn_inbox::sim::Mutation::RejectedTurnRetries,
+                    ) =>
+            {
+                DurableOutcome::Failed(error.to_string())
+            }
             Ok(None) if matches!(error, NanocodeError::InvalidRequest(_)) => {
                 DurableOutcome::Failed(error.to_string())
             }

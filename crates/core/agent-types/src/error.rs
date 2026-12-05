@@ -358,6 +358,15 @@ impl NanocodeError {
             _ => false,
         }
     }
+
+    #[must_use]
+    pub fn rejected(&self) -> bool {
+        match self {
+            Self::Shutdown(source) => source.rejected(),
+            Self::Response(error) => error.rejected(),
+            _ => false,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, NanocodeError>;
@@ -368,6 +377,10 @@ pub trait BackendFailure: std::error::Error + Send + Sync + 'static {
     }
 
     fn retryable(&self) -> bool {
+        false
+    }
+
+    fn rejected(&self) -> bool {
         false
     }
 

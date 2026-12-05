@@ -204,6 +204,17 @@ impl nanocode_agent_types::BackendFailure for ClaudeError {
             )
     }
 
+    fn rejected(&self) -> bool {
+        !self.retryable()
+            && match self {
+                Self::Http { status, .. } => {
+                    (400..500).contains(status) && !matches!(status, 408 | 409 | 425 | 429)
+                }
+                Self::StreamError { kind, .. } => kind == "invalid_request_error",
+                _ => false,
+            }
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
