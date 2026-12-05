@@ -406,7 +406,6 @@ struct Durable {
     folded: Arc<nanocode_sync::Atom<Option<Vec<u8>>>>,
     keeps_stale: bool,
     region: Arc<nanocode_sync::Atom<Option<Vec<u8>>>>,
-    settle_durably: bool,
     skips_clear: bool,
     deferred_start: bool,
     lost_acks: LostAcks,
@@ -1462,7 +1461,6 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
         world: Arc::clone(&world),
         disk: Disk::new(),
         gates: Arc::new(MemoryGates::new()),
-        settle_durably: remote.is_some() && options.child_mutation != ChildMutation::SettlesLazily,
         skips_clear: options.child_mutation == ChildMutation::RegionSkipsClear,
         deferred_start: options.deferred_start,
         lost_acks: LostAcks {
