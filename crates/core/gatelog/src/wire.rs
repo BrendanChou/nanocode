@@ -1356,11 +1356,14 @@ impl<'a> SnapshotReader<'a> {
 }
 
 pub fn seal_template(body: &[u8], level: Level) -> Result<Option<Vec<u8>>, WireError> {
+    let dictionary = match crate::formats::template_dict_written() {
+        true => Dictionary::TEMPLATE_V1,
+        false => Dictionary::NONE,
+    };
     let mut sealed = vec![TEMPLATE_MARK, crate::formats::TEMPLATE_VERSION];
-    put_var(&mut sealed, Dictionary::NONE.id());
-    let frame =
-        nanocode_zstd::compress_with_dictionary(body, Dictionary::NONE.bytes(), level.get())
-            .map_err(|error| WireError::Codec(error.to_string()))?;
+    put_var(&mut sealed, dictionary.id());
+    let frame = nanocode_zstd::compress_with_dictionary(body, dictionary.bytes(), level.get())
+        .map_err(|error| WireError::Codec(error.to_string()))?;
     sealed.extend_from_slice(&frame);
     assert!(
         sealed.len() > frame.len(),

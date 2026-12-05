@@ -34,9 +34,10 @@ pub enum Mutation {
     DeltaKeyframeSkipped,
     DeltaCompactionChained,
     SpillUnprobed,
+    TemplateDictUnshipped,
 }
 
-pub const ALL: [Mutation; 16] = [
+pub const ALL: [Mutation; 17] = [
     Mutation::DuplicateCommitted,
     Mutation::FenceUnchecked,
     Mutation::UncertainRetried,
@@ -53,6 +54,7 @@ pub const ALL: [Mutation; 16] = [
     Mutation::DeltaKeyframeSkipped,
     Mutation::DeltaCompactionChained,
     Mutation::SpillUnprobed,
+    Mutation::TemplateDictUnshipped,
 ];
 
 pub const COVERAGE: &[&str] = &[
@@ -111,7 +113,8 @@ impl Mutation {
             | Self::DeltaCheckSkipped
             | Self::DeltaKeyframeSkipped
             | Self::DeltaCompactionChained
-            | Self::SpillUnprobed => Invariant::D1,
+            | Self::SpillUnprobed
+            | Self::TemplateDictUnshipped => Invariant::D1,
             Self::FenceUnchecked | Self::ClaimUnchecked | Self::StaleClaimed => Invariant::D4,
             Self::UncertainRetried => Invariant::D3,
             Self::RootWrittenEveryGate => Invariant::D6,
@@ -132,6 +135,7 @@ impl Mutation {
             Self::DeltaKeyframeSkipped => gatelog::sim::Mutation::DeltaKeyframeSkipped,
             Self::DeltaCompactionChained => gatelog::sim::Mutation::DeltaCompactionChained,
             Self::SpillUnprobed => gatelog::sim::Mutation::SpillUnprobed,
+            Self::TemplateDictUnshipped => gatelog::sim::Mutation::TemplateDictUnshipped,
             Self::LiveErrorMasked
             | Self::ClaimUnchecked
             | Self::StaleClaimed

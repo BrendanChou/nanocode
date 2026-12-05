@@ -7,6 +7,7 @@ use crate::wire::WireError;
 
 pub const NONE: u64 = 0;
 pub const GATELOG_V1: u64 = 1;
+pub const TEMPLATE_V1: u64 = 2;
 pub const LEVEL_MIN: i32 = 1;
 pub const LEVEL_MAX: i32 = 3;
 
@@ -75,6 +76,11 @@ impl Dictionary {
         bytes: DICT_GATELOG_V1,
     };
 
+    pub const TEMPLATE_V1: Self = Self {
+        id: TEMPLATE_V1,
+        bytes: include_bytes!("../dict/template-v1.json"),
+    };
+
     #[must_use]
     pub const fn id(self) -> u64 {
         self.id
@@ -86,10 +92,17 @@ impl Dictionary {
     }
 }
 
-const SHIPPED: [Dictionary; 2] = [Dictionary::NONE, Dictionary::GATELOG_V1];
+const SHIPPED: [Dictionary; 3] = [
+    Dictionary::NONE,
+    Dictionary::GATELOG_V1,
+    Dictionary::TEMPLATE_V1,
+];
 
 #[must_use]
 pub fn shipped(id: u64) -> Option<Dictionary> {
+    if id == TEMPLATE_V1 && crate::sim::mutated(crate::sim::Mutation::TemplateDictUnshipped) {
+        return None;
+    }
     SHIPPED
         .iter()
         .copied()

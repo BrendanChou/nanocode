@@ -42,10 +42,11 @@ pub enum Mutation {
     SnapshotTailsUnplaced,
     SpillUnprobed,
     ColdSealTakesAll,
+    TemplateDictUnshipped,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 38] = [
+    pub const ALL: [Self; 39] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -84,6 +85,7 @@ impl Mutation {
         Self::SnapshotTailsUnplaced,
         Self::SpillUnprobed,
         Self::ColdSealTakesAll,
+        Self::TemplateDictUnshipped,
     ];
 
     #[must_use]
@@ -127,6 +129,7 @@ impl Mutation {
             Self::DeltaCompactionChained => "delta_compaction_chained",
             Self::SnapshotTailsUnplaced => "snapshot_tails_unplaced",
             Self::SpillUnprobed => "spill_unprobed",
+            Self::TemplateDictUnshipped => "template_dict_unshipped",
             Self::ColdSealTakesAll => "cold_seal_takes_all",
         }
     }
@@ -291,4 +294,15 @@ pub fn release_turn_costs(released: bool) {
 
 pub(crate) fn turn_costs_released() -> bool {
     TURN_COSTS_RELEASED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static TEMPLATE_DICT_RELEASED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn release_template_dict(released: bool) {
+    TEMPLATE_DICT_RELEASED.store(released, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn template_dict_released() -> bool {
+    TEMPLATE_DICT_RELEASED.load(std::sync::atomic::Ordering::Relaxed)
 }

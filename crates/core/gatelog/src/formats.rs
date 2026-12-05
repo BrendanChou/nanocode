@@ -213,6 +213,35 @@ pub fn turn_costs_written() -> bool {
     turn_cost_default().is_some() || crate::sim::turn_costs_released()
 }
 
+pub const TEMPLATE_DICT_FAMILY: &str = "gatelog_template_dict";
+
+pub const TEMPLATE_DICT_VERSION: u8 = 1;
+
+const TEMPLATE_DICT_RELEASES: [(u8, Option<&str>); 1] = [(TEMPLATE_DICT_VERSION, None)];
+
+pub const DEFAULT_TEMPLATE_DICT: Option<u8> = None;
+
+#[must_use]
+pub fn template_dict_releases() -> Vec<(u8, Option<&'static str>)> {
+    TEMPLATE_DICT_RELEASES.to_vec()
+}
+
+#[must_use]
+pub fn template_dict_default() -> Option<u8> {
+    assert!(
+        DEFAULT_TEMPLATE_DICT.is_none_or(|default| TEMPLATE_DICT_RELEASES
+            .iter()
+            .any(|(format, release)| *format == default && release.is_some())),
+        "a release reads the default template dictionary"
+    );
+    DEFAULT_TEMPLATE_DICT
+}
+
+#[must_use]
+pub fn template_dict_written() -> bool {
+    template_dict_default().is_some() || crate::sim::template_dict_released()
+}
+
 pub const TEMPLATE_FAMILY: &str = "gatelog_template";
 
 pub const TEMPLATE_VERSION: u8 = 1;
