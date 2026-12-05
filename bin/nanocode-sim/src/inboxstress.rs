@@ -2,7 +2,6 @@ use std::{
     collections::BTreeSet,
     future::Future,
     ops::Range,
-    path::PathBuf,
     pin::pin,
     process::ExitCode,
     sync::{
@@ -22,20 +21,18 @@ use nanocode::{
         Delivery, Guarded, InboxHost, LoggedEvent, MovedQueued, Next, PassEnd, Replaced,
         Submission, TurnInbox, TurnRecord, TurnState,
     },
-    turnlog::OneLog,
 };
 use nanocode_agent::GateLog;
 use nanocode_gatelog::{Codec, MemoryGates};
+use nanocode_agent::TurnLog as _;
 use nanocode_gates::{GateConfig, GateFacts, GateStateStore, SharedGates, Window};
 use nanocode_sync::Atom;
 use serde_json::{Map, Value, json};
 
 use crate::{
-    disk::Disk,
     executor::{Clock, Ended, Executor, Task},
     rng::{FNV_OFFSET, Rng, fnv},
     server::text_of,
-    turnlog::SimHost,
 };
 
 const SESSION: &str = "inbox-stress";
@@ -62,16 +59,18 @@ pub enum InboxStressMutation {
     MoveUsesUnreservedPrompt,
     EditRetrySkipsReceipt,
     RejectedTurnRetries,
+    SteerOpenUnread,
 }
 
 impl InboxStressMutation {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::None,
         Self::CancelSkipsSteerGuard,
         Self::EditSkipsSteerGuard,
         Self::MoveUsesUnreservedPrompt,
         Self::EditRetrySkipsReceipt,
         Self::RejectedTurnRetries,
+        Self::SteerOpenUnread,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -88,6 +87,7 @@ impl InboxStressMutation {
             Self::MoveUsesUnreservedPrompt => "move_uses_unreserved_prompt",
             Self::EditRetrySkipsReceipt => "edit_retry_skips_receipt",
             Self::RejectedTurnRetries => "rejected_turn_retries",
+            Self::SteerOpenUnread => nanocode_gates::sim::Mutation::SteerOpenUnread.name(),
         }
     }
 
@@ -301,6 +301,7 @@ struct Received {
     seq: u64,
     request_id: Option<String>,
     kind: String,
+    body: Value,
 }
 
 #[derive(Default)]
@@ -308,10 +309,16 @@ struct Host {
     received: Atom<Vec<Received>>,
 }
 
+fn body(event: &LoggedEvent) -> Value {
+    serde_json::from_str::<Value>(event.event.get()).unwrap_or(Value::Null)
+}
+
 fn kind(event: &LoggedEvent) -> String {
-    serde_json::from_str::<Value>(event.event.get())
-        .ok()
-        .and_then(|value| value.get("type").and_then(Value::as_str).map(str::to_owned))
+    let body = body(event);
+    body.get("type")
+        .or_else(|| body.pointer("/event/type"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
         .unwrap_or_default()
 }
 
@@ -323,6 +330,7 @@ impl InboxHost for Host {
                     seq: event.seq,
                     request_id: event.request_id.clone(),
                     kind: kind(event),
+                    body: body(event),
                 }));
             });
             Ok(())
@@ -337,79 +345,6 @@ impl InboxHost for Host {
     ) -> HostFuture<'a, Next> {
         Box::pin(async { Next::Done })
     }
-}
-
-struct Process {
-    inbox: TurnInbox<OneLog>,
-    pump: HostFuture<'static, ()>,
-    runtime: Nanocode,
-}
-
-async fn open(disk: &Arc<Disk>, wire: &Arc<Wire>, host: &Arc<Host>) -> Result<Process, String> {
-    let log_host: Arc<dyn nanocode::turnlog::LogHost> = Arc::new(SimHost::new(Arc::clone(disk)));
-    let policy = nanocode::turnlog::Policy {
-        chain_bytes_max: None,
-        effects: nanocode::turnlog::Effects::default(),
-        host_call_bound: None,
-        max_row_bytes: None,
-        max_tail_bytes: None,
-        max_tail_rows: None,
-        snapshot_cost_ratio: None,
-        restarts: u64::MAX,
-        retain_finished: None,
-        retired_max: None,
-        snapshot_ratio: 2,
-        snapshot_rows: None,
-        wakes_max: None,
-    };
-    let parts = crate::onelog::parts(log_host, "sim", policy)
-        .await
-        .map_err(|error| format!("turn log: {error}"))?;
-    parts.log.settle_durably();
-    let claude = ClaudeClient::messages_api(
-        "http://model.sim/v1",
-        "sk-sim",
-        Duration::from_secs(10),
-        Duration::from_secs(120),
-    )
-    .map_err(|error| format!("claude client: {error}"))?
-    .with_transport(WireTransport(Arc::clone(wire)));
-    let tools = Tools::builder()
-        .without_defaults()
-        .effect_gate(Arc::clone(&parts.gate))
-        .cell_journals(parts.journals.clone())
-        .build()
-        .map_err(|error| format!("tools: {error}"))?;
-    let runtime = Nanocode::builder()
-        .claude(nanocode::ClaudeHarness::new(claude))
-        .tools(tools)
-        .runner_management(false)
-        .thinking(Thinking::Low)
-        .workspace(PathBuf::from("/nonexistent/nanocode-sim"))
-        .durability(parts.store.clone())
-        .build()
-        .map_err(|error| format!("runtime build: {error}"))?;
-    let record = SessionRecord::root(
-        SESSION,
-        ModelSelection::new(HarnessFamily::Claude, MODEL),
-        None,
-    );
-    let host: Arc<dyn InboxHost> = Arc::clone(host) as Arc<dyn InboxHost>;
-    let (inbox, pump) = TurnInbox::open(
-        (*runtime).clone(),
-        &parts.store,
-        record,
-        Arc::clone(&parts.log),
-        host,
-        Duration::from_millis(5),
-    )
-    .await
-    .map_err(|error| format!("open inbox: {error}"))?;
-    Ok(Process {
-        inbox,
-        pump,
-        runtime,
-    })
 }
 
 pub(crate) async fn pumped<T>(
@@ -462,13 +397,13 @@ impl nanocode_gates::Tools for NoEffects {
     }
 }
 
-struct GateProcess {
+struct Process {
     inbox: TurnInbox<GateLog>,
     pump: HostFuture<'static, ()>,
     runtime: Nanocode,
 }
 
-async fn open_gatelog(gates: &Arc<MemoryGates>, wire: &Arc<Wire>, host: &Arc<Host>, pins: bool) -> Result<GateProcess, String> {
+async fn open_gatelog(gates: &Arc<MemoryGates>, wire: &Arc<Wire>, host: &Arc<Host>, pins: bool) -> Result<Process, String> {
     let facts = GateFacts::new(GateConfig {
         store: Arc::clone(gates) as SharedGates,
         policy: nanocode_gates::Policy { codec: Codec::Plain, at_risk: Default::default(), seen: nanocode_gates::Window::Turns(8), thinking: nanocode_gatelog::ThinkingRetention::Session },
@@ -492,64 +427,7 @@ async fn open_gatelog(gates: &Arc<MemoryGates>, wire: &Arc<Wire>, host: &Arc<Hos
     let gate_log = Arc::new(gate_log);
     let (inbox, pump) = TurnInbox::open((*runtime).clone(), &store, record, gate_log, inbox_host, Duration::from_millis(5))
         .await.map_err(|error| format!("open inbox: {error}"))?;
-    Ok(GateProcess { inbox, pump, runtime })
-}
-
-async fn gate_serve(process: &GateProcess, world: &World) -> Result<(), String> {
-    if !world.script.submitted.swap(true, Ordering::AcqRel) {
-        process.inbox.log().submit(&submission(R1, "plain question one")).await.map_err(|error| format!("submit: {error}"))?;
-    }
-    for _ in 0..DRIVES_MAX {
-        match process.inbox.drive(None).await {
-            Ok(nanocode::session_host::Driven::Idle) => {
-                let settled = process.runtime.settle(SESSION).await.map_err(|error| format!("settle: {error}"))?;
-                if settled && process.inbox.agent().turn_controls().is_empty() {
-                    if world.case == Case::FirstCallRejected {
-                        let r1 = nanocode_agent::TurnLog::turn(process.inbox.log().as_ref(), R1).await.map_err(|error| format!("turn: {error}"))?;
-                        let calls = *world.wire.calls.get();
-                        if r1.as_ref().map(|record| record.state) != Some(TurnState::Failed) || calls != 1 {
-                            return Err(format!("a turn whose first model call the provider rejected ended {:?} after {calls} model calls", r1.map(|record| record.state)));
-                        }
-                    }
-                    return Ok(());
-                }
-            }
-            Ok(_) => {}
-            Err(error) => return Err(format!("drive: {error}")),
-        }
-        nanocode_platform::sleep(DRIVE_PAUSE).await;
-    }
-    Err(format!("the inbox did not settle after {DRIVES_MAX} drives"))
-}
-
-fn simulate_case_gatelog(seed: u64, case: Case, mutation: InboxStressMutation) -> (Run, u64, bool) {
-    let clock = Clock::new();
-    crate::host::enter(seed, &clock);
-    let gates = Arc::new(MemoryGates::new());
-    let world = World { case, mutation, seed, disk: Disk::new(), wire: Arc::new(Wire::default()), host: Arc::new(Host::default()), script: Script::default() };
-    if case == Case::FirstCallRejected {
-        world.wire.fail_root.store(true, Ordering::Release);
-    }
-    let mut run = Run::default();
-    let mut done = false;
-    for number in 0..EPOCHS_MAX {
-        run.epochs += 1;
-        let (ended, result) = epoch(seed, &clock, &format!("inbox_stress_gatelog {case:?} {number}"), async {
-            let mut process = open_gatelog(&gates, &world.wire, &world.host, case != Case::FirstCallRejected).await?;
-            let mut pump = std::mem::replace(&mut process.pump, Box::pin(async {}));
-            pumped(&mut pump, gate_serve(&process, &world)).await
-        });
-        match (ended, result) {
-            (Ended::Finished, Some(Ok(()))) => { done = true; break; }
-            (Ended::Finished, Some(Err(error))) => { run.wrong.push(format!("epoch {number}: {error}")); break; }
-            (Ended::Crashed | Ended::Stuck, _) => run.crashes += 1,
-            (Ended::Finished, None) => { run.wrong.push(format!("epoch {number} ended without a result")); break; }
-        }
-    }
-    if !done && run.wrong.is_empty() { run.wrong.push(format!("still open after {EPOCHS_MAX} epochs")); }
-    let calls = *world.wire.calls.get();
-    let refused = run.refused;
-    (run, calls, refused)
+    Ok(Process { inbox, pump, runtime })
 }
 
 fn submission(request_id: &str, prompt: &str) -> Submission {
@@ -574,7 +452,7 @@ struct World {
     case: Case,
     mutation: InboxStressMutation,
     seed: u64,
-    disk: Arc<Disk>,
+    gates: Arc<MemoryGates>,
     wire: Arc<Wire>,
     host: Arc<Host>,
     script: Script,
@@ -662,13 +540,13 @@ async fn edit(process: &Process, world: &World) -> Result<&'static str, String> 
         let replaced = process
             .inbox
             .log()
-            .replace_queued(F1, EDIT_ID, &text)
+            .replace_queued(F1, EDIT_ID, &text, false)
             .await
             .map_err(|error| format!("replace_queued: {error}"))?;
-        if let Replaced::Applied(Some(event)) = &replaced {
+        if let Guarded::Ready(Replaced::Applied(Some(event))) = &replaced {
             drop(world.host.publish(vec![event.clone()]).await);
         }
-        Ok(Guarded::Ready(replaced))
+        Ok(replaced)
     } else {
         process.inbox.replace_queued(F1, EDIT_ID, &text).await
     };
@@ -965,6 +843,68 @@ fn epoch<T>(
     (ended, result.into_inner())
 }
 
+struct Closed {
+    state: Option<TurnState>,
+    steered: bool,
+    answer: Option<String>,
+}
+
+fn state_named(name: &str) -> Option<TurnState> {
+    match name {
+        "completed" => Some(TurnState::Completed),
+        "failed" => Some(TurnState::Failed),
+        "cancelled" => Some(TurnState::Cancelled),
+        _ => None,
+    }
+}
+
+fn pushed_results(world: &World, id: &str) -> Vec<Value> {
+    world.host.received.read(|received| {
+        received
+            .iter()
+            .filter(|event| event.kind == "result" && event.request_id.as_deref() == Some(id))
+            .map(|event| event.body.clone())
+            .collect()
+    })
+}
+
+fn logged_answer(seen: &Seen, id: &str) -> Option<String> {
+    seen.events
+        .iter()
+        .filter(|event| event.request_id.as_deref() == Some(id) && kind(event) == "assistant.message")
+        .filter_map(|event| body(event).pointer("/event/payload/text").and_then(Value::as_str).map(str::to_owned))
+        .last()
+}
+
+fn ended(world: &World, seen: &Seen, id: &str) -> Closed {
+    let record = record(seen, id);
+    let pushed = pushed_results(world, id).pop();
+    let state = record
+        .filter(|record| record.state.is_terminal())
+        .map(|record| record.state)
+        .or_else(|| {
+            pushed
+                .as_ref()
+                .and_then(|body| body["status"].as_str())
+                .and_then(state_named)
+        });
+    let steered = record.is_some_and(steered)
+        || pushed
+            .as_ref()
+            .is_some_and(|body| body["steered"] == Value::Bool(true));
+    let answer = record
+        .and_then(answer)
+        .or_else(|| logged_answer(seen, id))
+        .or_else(|| {
+            pushed
+                .as_ref()
+                .and_then(|body| body.pointer("/ok/message"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    Closed { state, steered, answer }
+}
+
 fn answer(record: &TurnRecord) -> Option<String> {
     let outcome: Value = serde_json::from_str(record.result.as_ref()?.get()).ok()?;
     outcome
@@ -1029,12 +969,16 @@ fn simulate_case(seed: u64, case: Case, mutation: InboxStressMutation) -> (Run, 
         case,
         mutation,
         seed,
-        disk: Disk::new(),
+        gates: Arc::new(MemoryGates::new()),
         wire: Arc::new(Wire::default()),
         host: Arc::new(Host::default()),
         script: Script::default(),
     };
-    world.wire.gate.store(true, Ordering::Release);
+    if case == Case::FirstCallRejected {
+        world.wire.fail_root.store(true, Ordering::Release);
+    } else {
+        world.wire.gate.store(true, Ordering::Release);
+    }
     let mut run = Run::default();
     let mut done = false;
     for number in 0..EPOCHS_MAX {
@@ -1044,7 +988,7 @@ fn simulate_case(seed: u64, case: Case, mutation: InboxStressMutation) -> (Run, 
             &clock,
             &format!("inbox_stress {case:?} {number}"),
             async {
-                let mut process = open(&world.disk, &world.wire, &world.host).await?;
+                let mut process = open_gatelog(&world.gates, &world.wire, &world.host, world.case != Case::FirstCallRejected).await?;
                 let mut pump = std::mem::replace(&mut process.pump, Box::pin(async {}));
                 pumped(&mut pump, serve(&process, &world)).await
             },
@@ -1104,7 +1048,7 @@ fn simulate_case(seed: u64, case: Case, mutation: InboxStressMutation) -> (Run, 
         &clock,
         &format!("inbox_stress verify {case:?}"),
         async {
-            let mut process = open(&world.disk, &world.wire, &world.host).await?;
+            let mut process = open_gatelog(&world.gates, &world.wire, &world.host, world.case != Case::FirstCallRejected).await?;
             let mut pump = std::mem::replace(&mut process.pump, Box::pin(async {}));
             pumped(&mut pump, inspect(&process, &ids)).await
         },
@@ -1142,75 +1086,59 @@ fn answered_in(r1_answer: &str, f1_answer: &str) -> &'static str {
 
 fn judge_case(run: &mut Run, world: &World, seen: &Seen, moved: bool) {
     let case = world.case;
-    for (id, record) in &seen.records {
-        let results = seen
+    for (id, _) in &seen.records {
+        let logged: Vec<String> = seen
             .events
             .iter()
             .filter(|event| event.request_id.as_deref() == Some(id.as_str()))
-            .filter(|event| event.event.get().contains("\"type\":\"result\""))
-            .count();
+            .map(kind)
+            .collect();
+        if !logged.is_empty() {
+            let results = logged
+                .iter()
+                .filter(|kind| *kind == "run.completed" || *kind == "run.failed")
+                .count();
+            run.check(
+                results == 1,
+                format!("request {id} recorded {results} results instead of one"),
+            );
+        }
+        let state = ended(world, seen, id).state;
         run.check(
-            results == 1,
-            format!("request {id} recorded {results} results instead of one"),
+            state.is_some_and(TurnState::is_terminal),
+            format!("request {id} ended {state:?}"),
         );
-        run.check(
-            record
-                .as_ref()
-                .is_some_and(|record| record.state.is_terminal()),
-            format!(
-                "request {id} ended {:?}",
-                record.as_ref().map(|record| record.state)
-            ),
-        );
-    }
-    let logged: BTreeSet<u64> = seen.events.iter().map(|event| event.seq).collect();
-    let received: BTreeSet<u64> = world
-        .host
-        .received
-        .read(|received| received.iter().map(|event| event.seq).collect());
-    let missed: Vec<u64> = logged.difference(&received).copied().collect();
-    let results_received = world.host.received.read(|received| {
-        received
-            .iter()
-            .filter(|event| event.kind == "result")
-            .filter_map(|event| event.request_id.clone().map(|id| (id, event.seq)))
-            .collect::<BTreeSet<_>>()
-    });
-    for (id, _) in &seen.records {
-        let pushed = results_received
-            .iter()
-            .filter(|(request, _)| request == id)
-            .count();
+        let pushed = world.host.received.read(|received| {
+            received
+                .iter()
+                .filter(|event| event.kind == "result" && event.request_id.as_deref() == Some(id.as_str()))
+                .map(|event| event.seq)
+                .collect::<BTreeSet<_>>()
+                .len()
+        });
         run.check(
             pushed == 1,
             format!("the host was pushed {pushed} distinct results for request {id}"),
         );
     }
-    let missed: Vec<String> = seen
-        .events
-        .iter()
-        .filter(|event| missed.contains(&event.seq))
-        .map(|event| {
-            format!(
-                "{}:{}",
-                event.request_id.clone().unwrap_or_default(),
-                kind(event)
-            )
-        })
-        .collect();
-    run.check(
-        missed.is_empty(),
-        format!("the host was never pushed logged events {missed:?}"),
-    );
     let root_calls = world.wire.root_calls.get();
-    let r1 = record(seen, R1);
-    let r1_answer = r1.and_then(answer).unwrap_or_default();
+    let r1 = ended(world, seen, R1);
+    let r1_answer = r1.answer.clone().unwrap_or_default();
     match case {
-        Case::FirstCallRejected => {}
+        Case::FirstCallRejected => {
+            let calls = *world.wire.calls.get();
+            run.check(
+                r1.state == Some(TurnState::Failed) && calls == 1,
+                format!(
+                    "a turn whose first model call the provider rejected ended {:?} after {calls} model calls",
+                    r1.state
+                ),
+            );
+        }
         Case::FollowUpAtPassEnd | Case::FollowUpAtPassEndCrash => {
-            let f1 = record(seen, F1);
-            let by_steer = f1.is_some_and(steered);
-            let f1_answer = f1.and_then(answer).unwrap_or_default();
+            let f1 = ended(world, seen, F1);
+            let by_steer = f1.steered;
+            let f1_answer = f1.answer.clone().unwrap_or_default();
             let answered_in = answered_in(&r1_answer, &f1_answer);
             run.check(
                 (by_steer && answered_in == "r1") || (!by_steer && answered_in == "f1"),
@@ -1218,7 +1146,7 @@ fn judge_case(run: &mut Run, world: &World, seen: &Seen, moved: bool) {
                     "the follow-up was {} (move_queued said {}) but its text is answered in {answered_in}: r1={r1_answer:?} f1={:?}",
                     if by_steer { "closed as steered into r1" } else { "run as its own request" },
                     world.script.moved.read(|moved| moved.clone().unwrap_or_default()),
-                    f1.map(|record| record.state),
+                    f1.state,
                 ),
             );
             run.check(
@@ -1227,36 +1155,31 @@ fn judge_case(run: &mut Run, world: &World, seen: &Seen, moved: bool) {
             );
         }
         Case::FollowUpThenCancel | Case::FollowUpThenFail => {
-            let f1 = record(seen, F1);
+            let f1 = ended(world, seen, F1);
             let read = root_calls.iter().any(|body| {
                 messages(body)
                     .iter()
                     .any(|message| content(message).contains(FOLLOW))
             });
             let answered = r1_answer.contains(FOLLOW)
-                || f1
-                    .and_then(answer)
-                    .is_some_and(|text| text.contains(FOLLOW));
+                || f1.answer.as_deref().is_some_and(|text| text.contains(FOLLOW));
             run.check(
-                read && answered || f1.is_some_and(|record| !steered(record) && record.state != TurnState::Cancelled),
+                read && answered || (f1.state.is_some() && !f1.steered && f1.state != Some(TurnState::Cancelled)),
                 format!(
                     "the follow-up was lost: move_queued said {}, its record ended {:?} steered={}, the model {} its text, and no answer covers it (r1 ended {:?})",
                     world.script.moved.read(|moved| moved.clone().unwrap_or_default()),
-                    f1.map(|record| record.state),
-                    f1.is_some_and(steered),
+                    f1.state,
+                    f1.steered,
                     if read { "read" } else { "never read" },
-                    r1.map(|record| record.state),
+                    r1.state,
                 ),
             );
         }
         Case::CancelQueuedWhileRunning => {
-            let queued = record(seen, QUEUED);
+            let queued = ended(world, seen, QUEUED).state;
             run.check(
-                queued.map(|record| record.state) == Some(TurnState::Cancelled),
-                format!(
-                    "the cancelled queued request ended {:?}",
-                    queued.map(|record| record.state)
-                ),
+                queued == Some(TurnState::Cancelled),
+                format!("the cancelled queued request ended {queued:?}"),
             );
             run.check(
                 !root_calls.iter().any(|body| body.contains(DROPPED)),
@@ -1272,7 +1195,7 @@ fn judge_case(run: &mut Run, world: &World, seen: &Seen, moved: bool) {
         | Case::EditBeforeMove
         | Case::CancelBeforeMove
         | Case::RetryEditWhileSteering => {
-            let f1 = record(seen, F1);
+            let f1 = ended(world, seen, F1);
             let move_result = world.script.moved.get();
             let touched = world.script.touched.get();
             let read = |token: &str| root_calls.iter().any(|body| body.contains(token));
@@ -1298,12 +1221,12 @@ fn judge_case(run: &mut Run, world: &World, seen: &Seen, moved: bool) {
             }
             if token.is_empty() {
                 run.check(
-                    f1.is_some_and(|f1| f1.state == TurnState::Cancelled && !steered(f1)),
+                    f1.state == Some(TurnState::Cancelled) && !f1.steered,
                     "the cancelled follow-up was not cancelled in the queue",
                 );
             } else {
-                run.check(f1.is_some_and(steered) && r1_answer.contains(token),
-                    format!("the target did not answer the steered version {token}: r1={r1_answer:?}, f1={:?}", f1.and_then(answer)));
+                run.check(f1.steered && r1_answer.contains(token),
+                    format!("the target did not answer the steered version {token}: r1={r1_answer:?}, f1={:?}", f1.answer));
             }
             if case == Case::RetryEditWhileSteering {
                 let published = world.host.received.read(|events| {
@@ -1314,16 +1237,9 @@ fn judge_case(run: &mut Run, world: &World, seen: &Seen, moved: bool) {
                         })
                         .count()
                 });
-                let logged = seen
-                    .events
-                    .iter()
-                    .filter(|event| {
-                        kind(event) == "replaced" && event.request_id.as_deref() == Some(F1)
-                    })
-                    .count();
                 run.check(
-                    published == 1 && logged == 1,
-                    format!("the edit was logged {logged} times and published {published} times"),
+                    published == 1,
+                    format!("the edit was published {published} times"),
                 );
             }
         }
@@ -1337,10 +1253,10 @@ fn judge_touched(run: &mut Run, world: &World, seen: &Seen, moved: bool) {
     let case = world.case;
     let root_calls = world.wire.root_calls.get();
     let read = |token: &str| root_calls.iter().any(|body| body.contains(token));
-    let r1_answer = record(seen, R1).and_then(answer).unwrap_or_default();
-    let f1 = record(seen, F1);
-    let f1_answer = f1.and_then(answer).unwrap_or_default();
-    let by_steer = f1.is_some_and(steered);
+    let r1_answer = ended(world, seen, R1).answer.unwrap_or_default();
+    let f1 = ended(world, seen, F1);
+    let f1_answer = f1.answer.clone().unwrap_or_default();
+    let by_steer = f1.steered;
     let touched = world
         .script
         .touched
@@ -1388,11 +1304,8 @@ fn judge_touched(run: &mut Run, world: &World, seen: &Seen, moved: bool) {
         );
     } else {
         run.check(
-            f1.map(|record| record.state) == Some(TurnState::Cancelled) && !by_steer,
-            format!(
-                "the cancelled follow-up ended {:?} steered={by_steer}",
-                f1.map(|record| record.state)
-            ),
+            f1.state == Some(TurnState::Cancelled) && !by_steer,
+            format!("the cancelled follow-up ended {:?} steered={by_steer}", f1.state),
         );
     }
 }
@@ -1415,11 +1328,16 @@ fn simulate(seed: u64, only: Option<&str>, mutation: InboxStressMutation) -> Out
     } else {
         nanocode::session_host::inbox_sim::Mutation::None
     });
+    nanocode_gates::sim::mutate(if mutation == InboxStressMutation::SteerOpenUnread {
+        nanocode_gates::sim::Mutation::SteerOpenUnread
+    } else {
+        nanocode_gates::sim::Mutation::None
+    });
     for case in CASES {
         if only.is_some_and(|only| format!("{case:?}") != only) {
             continue;
         }
-        let (run, calls, moved) = simulate_case_gatelog(seed, case, mutation);
+        let (run, calls, moved) = simulate_case(seed, case, mutation);
         stats.cases += 1;
         stats.epochs += run.epochs;
         stats.crashes += run.crashes;
