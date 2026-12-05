@@ -1721,6 +1721,44 @@ pub(crate) struct UnwrappedGate {
 
 const PROBE_LEVELS: [i32; 3] = [3, 1, 2];
 
+pub(crate) fn decode_plain(
+    version: u8,
+    flags: u8,
+    epoch: u64,
+    seq: u64,
+    turn: u64,
+    dictionary: u64,
+    plain: &[u8],
+) -> Result<Decoded, WireError> {
+    if (version != BASE_VERSION && version != VERSION)
+        || sim::mutated(Mutation::GateVersionForgotten)
+    {
+        return Err(WireError::Version(version));
+    }
+    if flags & !FLAGS_KNOWN != 0 {
+        return Err(WireError::Flags(flags));
+    }
+    let kind = Kind::from_byte(flags & KIND_BITS).ok_or(WireError::Flags(flags))?;
+    let entries = decode_entries(plain)?;
+    if version == BASE_VERSION && entries.iter().any(|entry| matches!(entry, Entry::Tools(_))) {
+        return Err(WireError::Tag {
+            what: "entry",
+            byte: TOOLS,
+        });
+    }
+    Ok(Decoded {
+        header: Header {
+            kind,
+            epoch,
+            seq,
+            turn,
+        },
+        entries,
+        compressed: (flags & COMPRESSED != 0).then_some(dictionary),
+        chunked: flags & CHUNKED != 0,
+    })
+}
+
 pub(crate) fn flags_kind(flags: u8) -> Option<Kind> {
     Kind::from_byte(flags & KIND_BITS)
 }

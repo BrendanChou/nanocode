@@ -940,6 +940,24 @@ impl TailResume {
     }
 }
 
+impl TailResume {
+    fn tail(&mut self, decoded: nanocode_gatelog::Decoded) -> Result<(), StoreError> {
+        if let Some(indexed) = self.live.indexed()
+            && (decoded.header.kind == Kind::Compaction
+                || decoded.entries.iter().any(
+                    |entry| matches!(entry, Entry::Tools(logged) if logged.as_slice() != indexed),
+                ))
+        {
+            return Err(StoreError::Backend(
+                "tail gates change the indexed tool table".to_owned(),
+            ));
+        }
+        self.live
+            .apply(decoded)
+            .map_err(|error| StoreError::Backend(error.to_string()))
+    }
+}
+
 impl LiveSink for TailResume {
     fn head(&mut self, head: Head) -> Result<(), StoreError> {
         if head.root != self.expected_root || head.last < self.after {
@@ -956,19 +974,21 @@ impl LiveSink for TailResume {
         }
         let decoded = decode(self.session_key, record)
             .map_err(|error| StoreError::Backend(error.to_string()))?;
-        if let Some(indexed) = self.live.indexed()
-            && (decoded.header.kind == Kind::Compaction
-                || decoded.entries.iter().any(
-                    |entry| matches!(entry, Entry::Tools(logged) if logged.as_slice() != indexed),
-                ))
-        {
-            return Err(StoreError::Backend(
-                "tail gates change the indexed tool table".to_owned(),
-            ));
+        self.tail(decoded)
+    }
+
+    fn gate_plain(
+        &mut self,
+        seq: u64,
+        gate: &nanocode_gatelog::PlainGate,
+    ) -> Result<(), StoreError> {
+        if seq <= self.after {
+            return Ok(());
         }
-        self.live
-            .apply(decoded)
-            .map_err(|error| StoreError::Backend(error.to_string()))
+        let decoded = gate
+            .decoded()
+            .map_err(|error| StoreError::Backend(error.to_string()))?;
+        self.tail(decoded)
     }
 
     fn template(&mut self, digest: Hash, body: &[u8]) -> Result<(), StoreError> {

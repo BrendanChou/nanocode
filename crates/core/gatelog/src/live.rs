@@ -2060,6 +2060,25 @@ impl LiveSink for Resume {
         Ok(())
     }
 
+    fn gate_plain(&mut self, _seq: u64, gate: &crate::delta::PlainGate) -> Result<(), StoreError> {
+        self.read += gate.len();
+        let Some(live) = self.live.as_mut() else {
+            return Err(StoreError::Backend(
+                "a gate arrived before the head".to_owned(),
+            ));
+        };
+        let applied = gate
+            .decoded()
+            .map_err(LiveError::from)
+            .and_then(|decoded| live.apply_stored(decoded, gate.len()));
+        if let Err(error) = applied {
+            let text = error.to_string();
+            self.failed = Some(error);
+            return Err(StoreError::Backend(text));
+        }
+        Ok(())
+    }
+
     fn template(&mut self, digest: Hash, body: &[u8]) -> Result<(), StoreError> {
         self.templates.push((digest, body.to_vec()));
         Ok(())

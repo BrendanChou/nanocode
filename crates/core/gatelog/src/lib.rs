@@ -4,7 +4,7 @@ pub mod sim;
 
 mod content;
 mod delta;
-pub use delta::{KEYFRAME_EVERY, rebuild_gate_rows};
+pub use delta::{KEYFRAME_EVERY, PlainGate, rebuild_gate_rows};
 mod dictionary;
 mod gate;
 mod live;
