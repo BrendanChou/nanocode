@@ -94,6 +94,7 @@ pub(crate) struct Walk {
     ran: bool,
     ungated: BTreeMap<(u64, u64), Intent<Box<RawValue>>>,
     summarized: Option<Summarized>,
+    pending_cost: Option<f64>,
     cursor: Cursor,
     ahead: Cursor,
 }
@@ -109,6 +110,7 @@ impl Walk {
             ran: false,
             ungated: BTreeMap::new(),
             summarized: None,
+            pending_cost: None,
             cursor: Cursor::default(),
             ahead: Cursor::default(),
         }
@@ -220,12 +222,17 @@ fn starts(
     }
 }
 
-fn closed(turn: String, outcome: Outcome, last: u64) -> OwnedFact<Box<RawValue>> {
+fn closed(
+    turn: String,
+    outcome: Outcome,
+    last: u64,
+    cost_usd: Option<f64>,
+) -> OwnedFact<Box<RawValue>> {
     let finished = |outcome| TurnStatus::Finished {
         last,
         outcome,
         result: RawValue::NULL.to_owned(),
-        cost_usd: None,
+        cost_usd,
     };
     let status = match outcome {
         Outcome::Completed => finished(FactOutcome::Completed),
@@ -518,7 +525,7 @@ impl GateSession {
                     .started
                     .take()
                     .unwrap_or_else(|| std::mem::take(&mut cursor.turn));
-                each(closed(closing, *outcome, 0));
+                each(closed(closing, *outcome, 0, None));
                 cursor.turn.clear();
             }
             Entry::Seen(_) => cursor.summarized = false,
@@ -635,7 +642,7 @@ impl GateSession {
                 entry,
                 Entry::Seen(_)
                     | Entry::Value {
-                        what: ValueKind::Time | ValueKind::Id | ValueKind::Route,
+                        what: ValueKind::Time | ValueKind::Id | ValueKind::Route | ValueKind::TurnCost,
                         ..
                     }
                     | Entry::Close(_)
@@ -807,6 +814,15 @@ impl GateSession {
                             }),
                         );
                     }
+                    ValueKind::TurnCost => {
+                        let bytes: [u8; 8] = bytes.as_slice().try_into().map_err(|_| {
+                            GatesError::Facts(format!(
+                                "stored turn cost has {} bytes, expected 8",
+                                bytes.len()
+                            ))
+                        })?;
+                        walk.pending_cost = Some(f64::from_le_bytes(bytes));
+                    }
                 }
             }
             Entry::Summary(content) => {
@@ -822,7 +838,8 @@ impl GateSession {
                     .take()
                     .unwrap_or_else(|| walk.state.turn.clone());
                 let last = walk.seq();
-                walk.push(out, closed(turn, *outcome, last));
+                let cost = walk.pending_cost.take();
+                walk.push(out, closed(turn, *outcome, last, cost));
                 walk.state.closed();
                 return Ok(true);
             }

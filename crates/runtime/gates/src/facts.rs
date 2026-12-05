@@ -733,10 +733,13 @@ impl GateSession {
             },
             Fact::Marker(Marker::Status {
                 turn,
-                status: TurnStatus::Finished { outcome, .. },
+                status: TurnStatus::Finished { outcome, cost_usd, .. },
             }) => {
                 if self.facts.turn.is_empty() && self.facts.replied == turn {
                     return Ok(());
+                }
+                if let Some(cost) = cost_usd {
+                    self.value(ValueKind::TurnCost, cost.to_le_bytes().to_vec())?;
                 }
                 self.reply(closing(&outcome)).await?;
                 self.published()?;

@@ -501,6 +501,7 @@ const fn value_kind_name(kind: ValueKind) -> &'static str {
         ValueKind::Id => "id",
         ValueKind::Route => "route",
         ValueKind::ContextNotice => "context_notice",
+        ValueKind::TurnCost => "turn_cost",
     }
 }
 

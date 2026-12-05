@@ -7726,12 +7726,7 @@ impl Driver {
 
 impl LifecycleBackend for Driver {
     fn decode_durable_prompt(&self, input: Value) -> Result<Prompt> {
-        serde_json::from_value(input.get("prompt").cloned().ok_or_else(|| {
-            NanocodeError::InvalidCheckpoint(
-                "durable Claude prompt envelope is missing its prompt".into(),
-            )
-        })?)
-        .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))
+        decode_claude_durable_prompt(input)
     }
 
     fn encode_durable_prompt(&self, prompt: &Prompt) -> Result<Value> {
@@ -8518,4 +8513,39 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         code_mode_30k_truncated,
         code_mode_limit_tokens: TOOL_RESULT_TOKEN_LIMIT,
     })
+}
+
+
+fn decode_claude_durable_prompt(input: Value) -> Result<Prompt> {
+    let value = match input.get("prompt").cloned() {
+        Some(prompt) => prompt,
+        None if input.get("instruction").is_some() => input,
+        None => {
+            return Err(NanocodeError::InvalidCheckpoint(
+                "durable Claude prompt envelope is missing its prompt".into(),
+            ));
+        }
+    };
+    serde_json::from_value(value)
+        .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))
+}
+
+#[cfg(test)]
+mod durable_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn decode_claude_durable_prompt_accepts_envelope_and_raw_prompt() {
+        let prompt = Prompt::new("hello child");
+        let envelope = serde_json::json!({ "prompt": prompt });
+        let decoded_env = decode_claude_durable_prompt(envelope).unwrap();
+        assert_eq!(serde_json::to_value(&decoded_env).unwrap(), serde_json::to_value(&prompt).unwrap());
+
+        let raw = serde_json::to_value(&prompt).unwrap();
+        let decoded_raw = decode_claude_durable_prompt(raw).unwrap();
+        assert_eq!(serde_json::to_value(&decoded_raw).unwrap(), serde_json::to_value(&prompt).unwrap());
+
+        let err = decode_claude_durable_prompt(serde_json::json!({})).unwrap_err();
+        assert!(err.to_string().contains("durable Claude prompt envelope is missing its prompt"));
+    }
 }

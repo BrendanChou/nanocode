@@ -1549,6 +1549,47 @@ impl ModelRun {
                 unreachable!("native tool_search returned through Code Mode")
             }
         };
+        let calls = execution
+            .nested_calls
+            .into_iter()
+            .map(|nested| {
+                let mut fields = serde_json::Map::new();
+                fields.insert("call_id".into(), nested.call_id.into());
+                fields.insert("name".into(), nested.name.into());
+                fields.insert("input".into(), nested.input);
+                fields.insert("output".into(), serde_json::json!(nested.output));
+                fields.insert("structured_result".into(), nested.structured_result);
+                fields.insert("metadata".into(), serde_json::json!(nested.metadata));
+                fields.insert("success".into(), nested.success.into());
+                fields.insert("started_after_ns".into(), nested.started_after_ns.into());
+                fields.insert("duration_ns".into(), nested.duration_ns.into());
+                Value::Object(fields)
+            })
+            .collect();
+        let mut code = serde_json::Map::new();
+        code.insert("calls".into(), Value::Array(calls));
+        code.insert(
+            "origin_call_id".into(),
+            execution
+                .cell
+                .as_ref()
+                .map_or(call.call_id.as_str(), |cell| cell.origin_call_id.as_str())
+                .into(),
+        );
+        code.insert(
+            "running".into(),
+            execution
+                .cell
+                .as_ref()
+                .is_some_and(|cell| cell.running)
+                .into(),
+        );
+        if execution.truncated {
+            code.insert("truncated".into(), Value::Bool(true));
+        }
+        let mut meta = serde_json::Map::new();
+        meta.insert("_nanocode_code".into(), Value::Object(code));
+        let metadata = serde_json::value::to_raw_value(&Value::Object(meta)).ok();
         let mut outputs = Vec::with_capacity(execution.notifications.len() + 1);
         outputs.push(output);
         outputs.extend(
@@ -1565,7 +1606,7 @@ impl ModelRun {
             work_duration_ns: 0,
             output: execution.output,
             structured_result,
-            metadata: None,
+            metadata,
             response_items: outputs,
             truncated: execution.truncated,
         })

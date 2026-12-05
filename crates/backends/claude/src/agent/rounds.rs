@@ -415,9 +415,14 @@ pub(super) fn run_rounds<'a>(
                 if let Some((_, message)) =
                     cursor.unresolved.as_ref().filter(|(at, _)| *at == index)
                 {
+                    let mut message = message.clone();
+                    if message.usage.estimated_cost.is_none() {
+                        message.usage.estimated_cost =
+                            state.estimate_cost(Some(&cursor.template), &message.usage);
+                    }
                     break Ok(ResponseOutcome {
                         hedge: HedgeOutcome::Unneeded,
-                        message: message.clone(),
+                        message,
                         record: None,
                         upgrade: None,
                         replayed: true,

@@ -449,7 +449,7 @@ impl State {
         let body = result_body(&self.turns[index], state, fields)?;
         let seq = self.next();
         if self.turns[index].state == TurnState::Running {
-            let cost_usd = fields.get("cost_usd").and_then(|v| v.as_f64());
+            let cost_usd = finished_cost_usd(fields);
             let fact = Fact::Marker(Marker::Status {
                 turn: self.turns[index].request_id.clone(),
                 status: TurnStatus::Finished {
@@ -2263,6 +2263,21 @@ impl DurableTurns for GateTurns {
 }
 
 
+
+fn finished_cost_usd(fields: &Map<String, Json>) -> Option<f64> {
+    fields
+        .get("cost_usd")
+        .and_then(Json::as_f64)
+        .or_else(|| {
+            fields
+                .get("ok")
+                .and_then(|ok| ok.get("usage"))
+                .and_then(|usage| usage.get("estimated_cost"))
+                .and_then(|cost| cost.get("usd"))
+                .and_then(|usd| usd.as_f64().or_else(|| usd.as_str()?.parse::<f64>().ok()))
+        })
+}
+
 #[cfg(test)]
 mod usage_tests {
     use super::*;
@@ -2318,5 +2333,34 @@ mod usage_tests {
         assert_eq!(json["output_tokens"], 7);
         assert_eq!(json["output_tokens_details"]["reasoning_tokens"], 3);
         assert_eq!(json["total_tokens"], 107);
+    }
+
+    #[test]
+    fn finished_cost_usd_reads_direct_or_nested_ok_usage_cost() {
+        let direct: Map<String, Json> = serde_json::from_value(serde_json::json!({
+            "cost_usd": 0.125
+        }))
+        .unwrap();
+        assert_eq!(finished_cost_usd(&direct), Some(0.125));
+
+        let nested_str: Map<String, Json> = serde_json::from_value(serde_json::json!({
+            "ok": {
+                "usage": {
+                    "estimated_cost": { "usd": "0.00001836" }
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(finished_cost_usd(&nested_str), Some(0.00001836));
+
+        let nested_num: Map<String, Json> = serde_json::from_value(serde_json::json!({
+            "ok": {
+                "usage": {
+                    "estimated_cost": { "usd": 0.5 }
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(finished_cost_usd(&nested_num), Some(0.5));
     }
 }
