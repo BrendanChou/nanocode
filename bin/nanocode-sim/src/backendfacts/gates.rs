@@ -97,6 +97,8 @@ struct Shared {
     between: bool,
     close_compact: bool,
     shutdown: bool,
+    snapshot: bool,
+    snapshots: AtomicU64,
     tasks: bool,
     upstream: bool,
     bulk: bool,
@@ -134,6 +136,8 @@ impl Shared {
             between,
             close_compact: false,
             shutdown: false,
+            snapshot: false,
+            snapshots: AtomicU64::new(0),
             tasks,
             upstream,
             bulk,
@@ -640,6 +644,14 @@ async fn turn(gates: Arc<MemoryGates>, wire: Wire) -> Result<String, String> {
             .await
             .map_err(|error| format!("claude_gates_close_failed: {error}"))?;
         shared.turns.fetch_add(1, Ordering::AcqRel);
+        if shared.snapshot
+            && agent
+                .snapshot(0, 0)
+                .await
+                .map_err(|error| format!("claude_gates_snapshot_now: {error}"))?
+        {
+            shared.snapshots.fetch_add(1, Ordering::AcqRel);
+        }
         if shared.close_compact && index == 0 {
             agent
                 .set_auto_compact_token_limit(Some(COMPACT_LIMIT))

@@ -229,6 +229,10 @@ impl GateTask {
             .await)
     }
 
+    pub(crate) async fn snapshot_due(&self, gates: u64, bytes: u64) -> Result<bool, GatesError> {
+        owned!(self, |session| session.snapshot_due(gates, bytes))
+    }
+
     pub(crate) async fn visit<R: Send + 'static>(
         &self,
         extract: Arc<dyn Extract>,

@@ -566,6 +566,9 @@ impl LifecycleBackend for Owned {
             result
         })
     }
+    fn snapshot(&self, gates: u64, bytes: u64) -> BackendFuture<Result<bool>> {
+        self.0.backend().snapshot(gates, bytes)
+    }
     fn set_parking(&self, parking: bool) {
         self.0.backend().set_parking(parking);
     }

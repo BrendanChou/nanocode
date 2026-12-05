@@ -86,6 +86,7 @@ pub enum Mutation {
     WireStampStale,
     WireTypedKept,
     WireSeedUnverified,
+    SnapshotNowUnwritten,
     FoldIndexedMidTurn,
     HistoryMirrorShared,
     SnapshotFrameUnchecked,

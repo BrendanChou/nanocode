@@ -663,6 +663,10 @@ pub trait LifecycleBackend: Send + Sync + 'static {
 
     fn shutdown(&self) -> BackendFuture<Result<()>>;
 
+    fn snapshot(&self, _gates: u64, _bytes: u64) -> BackendFuture<Result<bool>> {
+        Box::pin(async { Ok(false) })
+    }
+
     fn set_parking(&self, _parking: bool) {}
 
     fn parked(&self, _after: u64) -> BackendFuture<u64> {

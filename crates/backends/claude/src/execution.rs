@@ -419,6 +419,14 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
     fn shutdown(&self) -> PolicyFuture<'_, ()>;
     fn checkpoint(&self, state: Value) -> PolicyFuture<'_, ()>;
 
+    fn snapshot_due(&self, _gates: u64, _bytes: u64) -> PolicyFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn snapshot(&self) -> PolicyFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
     fn developer_notices(&self, _id: String) -> PolicyFuture<'_, Vec<(String, String)>> {
         Box::pin(async { Ok(Vec::new()) })
     }

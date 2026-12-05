@@ -250,14 +250,83 @@ pub(super) fn check(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), S
             ..draws
         },
     )?;
-    paid(
+    let paying = Draws {
+        bulk: true,
+        rounds: COMPACTED_MAX_ROUNDS,
+        ..draws
+    };
+    paid(seed, clock, paying)?;
+    now(seed, clock, paying)
+}
+
+fn now(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
+    let draws = Draws {
+        between: true,
+        ..draws
+    };
+    let shape = shape(draws);
+    let gates = Arc::new(MemoryGates::new());
+    let mut snapped = Shared::new(draws);
+    Arc::get_mut(&mut snapped)
+        .expect("one reference to the shared state")
+        .snapshot = true;
+    finished(
         seed,
         clock,
-        Draws {
-            bulk: true,
-            rounds: COMPACTED_MAX_ROUNDS,
-            ..draws
-        },
+        &gates,
+        &snapped,
+        "two turns, each followed by a snapshot without a shutdown",
+    )?;
+    let plain = Shared::new(draws);
+    finished(
+        seed,
+        clock,
+        &Arc::new(MemoryGates::new()),
+        &plain,
+        "two turns without a snapshot",
+    )?;
+    let (with, without) = (
+        snapped.bodies.read(Clone::clone),
+        plain.bodies.read(Clone::clone),
+    );
+    if let Some((index, (with, without))) = with
+        .iter()
+        .zip(&without)
+        .enumerate()
+        .find(|(_, (with, without))| with != without)
+    {
+        let at = first_difference(with.as_bytes(), without.as_bytes());
+        return Err(format!(
+            "claude_gates_snapshot_now_requests: request {index} of a session that took a snapshot between turns without a shutdown ({shape}) differs from the same session's without it at byte {at}"
+        ));
+    }
+    if with.len() != without.len() {
+        return Err(format!(
+            "claude_gates_snapshot_now_requests: a session that took a snapshot between turns without a shutdown ({shape}) sent {} requests where the same session without it sent {}",
+            with.len(),
+            without.len()
+        ));
+    }
+    let compacted = run_in(seed, clock, refolded(&gates, Arc::clone(&snapped)))??
+        .request
+        .as_deref()
+        .is_some_and(super::compacted);
+    let written = snapped.snapshots.load(std::sync::atomic::Ordering::Acquire);
+    if written == 0 || stored(seed, clock, &gates)?.is_none() {
+        if compacted {
+            return Ok(());
+        }
+        return Err(format!(
+            "claude_gates_snapshot_now_written: a session that took a snapshot between turns without a shutdown ({shape}) kept none ({written} reported written)"
+        ));
+    }
+    let full = replaced(seed, clock, &gates, Vec::new())?;
+    same(
+        seed,
+        clock,
+        &snapped,
+        (&gates, &full),
+        &format!("{shape}, snapshot without a shutdown"),
     )
 }
 

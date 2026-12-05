@@ -382,6 +382,21 @@ impl GateSession {
         Ok(true)
     }
 
+    pub(crate) fn snapshot_due(&self, gates: u64, bytes: u64) -> Result<bool, GatesError> {
+        let head = self.writer()?.live().head();
+        let since = head.last.saturating_sub(self.checkpoint_seq.max(head.root));
+        let by_gates = gates > 0 && since >= gates;
+        let by_bytes = bytes > 0 && self.checkpoint_bytes >= bytes;
+        Ok(since > 0
+            && head.deferred_base == 0
+            && (by_gates || by_bytes || (gates == 0 && bytes == 0)))
+    }
+
+    pub(crate) const fn kept_at(&mut self, last: u64) {
+        self.checkpoint_seq = last;
+        self.checkpoint_bytes = 0;
+    }
+
     fn referenced(&self) -> Vec<Digest> {
         let Ok(writer) = self.writer() else {
             return Vec::new();

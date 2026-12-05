@@ -1204,6 +1204,24 @@ impl ClaudeExecutionPolicy for LazyClaudeExecution {
         })
     }
 
+    fn snapshot_due(&self, gates: u64, bytes: u64) -> PolicyFuture<'_, bool> {
+        Box::pin(async move {
+            match self.acquired() {
+                Some(policy) => policy.snapshot_due(gates, bytes).await,
+                None => Ok(false),
+            }
+        })
+    }
+
+    fn snapshot(&self) -> PolicyFuture<'_, bool> {
+        Box::pin(async move {
+            match self.acquired() {
+                Some(policy) => policy.snapshot().await,
+                None => Ok(false),
+            }
+        })
+    }
+
     fn checkpoint(&self, state: Value) -> PolicyFuture<'_, ()> {
         Box::pin(async move { self.get().await?.checkpoint(state).await })
     }
@@ -2242,6 +2260,24 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
             match self.durable.opened() {
                 Some(owner) => owner.shutdown().await.map_err(agent_error),
                 None => Ok(()),
+            }
+        })
+    }
+
+    fn snapshot_due(&self, gates: u64, bytes: u64) -> PolicyFuture<'_, bool> {
+        Box::pin(async move {
+            match &self.facts {
+                Some(facts) => facts.snapshot_due(gates, bytes).await,
+                None => Ok(false),
+            }
+        })
+    }
+
+    fn snapshot(&self) -> PolicyFuture<'_, bool> {
+        Box::pin(async move {
+            match &self.facts {
+                Some(facts) => facts.snapshot().await,
+                None => Ok(false),
             }
         })
     }

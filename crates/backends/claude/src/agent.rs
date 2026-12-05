@@ -8103,6 +8103,10 @@ impl LifecycleBackend for Driver {
     fn shutdown(&self) -> BackendFuture<Result<()>> {
         driver::shutdown(self)
     }
+    fn snapshot(&self, gates: u64, bytes: u64) -> BackendFuture<Result<bool>> {
+        let state = self.state.clone();
+        Box::pin(async move { state.keep_snapshot(gates, bytes).await })
+    }
 }
 
 impl State {
@@ -8131,10 +8135,35 @@ impl State {
         }
     }
 
+    async fn keep_snapshot(&self, gates: u64, bytes: u64) -> Result<bool> {
+        if self.life.stopped() {
+            return Err(NanocodeError::AgentStopped);
+        }
+        let Some(policy) = &self.policy else {
+            return Ok(false);
+        };
+        if !policy.snapshot_due(gates, bytes).await? {
+            return Ok(false);
+        }
+        if crate::sim::mutated(crate::sim::Mutation::SnapshotNowUnwritten) {
+            return Ok(true);
+        }
+        self.harvest_wire();
+        policy.snapshot().await
+    }
+
     async fn release_local(&self) -> Result<()> {
         for shutdown in &self.adapter_shutdown {
             shutdown().await;
         }
+        self.harvest_wire();
+        if let Some(policy) = &self.policy {
+            policy.shutdown().await?;
+        }
+        Ok(())
+    }
+
+    fn harvest_wire(&self) {
         let unverified = crate::sim::mutated(crate::sim::Mutation::WireSeedUnverified);
         if let Some(facts) = self.facts()
             && crate::durability::v7::writes_sections()
@@ -8146,10 +8175,6 @@ impl State {
         {
             facts.seed_wire(seed);
         }
-        if let Some(policy) = &self.policy {
-            policy.shutdown().await?;
-        }
-        Ok(())
     }
 }
 

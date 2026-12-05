@@ -962,6 +962,10 @@ impl Agent {
         self.backend.shutdown().await
     }
 
+    pub async fn snapshot(&self, gates: u64, bytes: u64) -> Result<bool> {
+        self.backend.snapshot(gates, bytes).await
+    }
+
     pub fn set_parking(&self, parking: bool) {
         self.backend.set_parking(parking);
     }

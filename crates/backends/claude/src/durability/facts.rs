@@ -372,6 +372,24 @@ impl Owner {
         Ok(seq)
     }
 
+    async fn snapshot_due(&mut self, gates: u64, bytes: u64) -> Result<bool> {
+        if !self.log.persists() {
+            return Ok(false);
+        }
+        self.log
+            .snapshot_due(gates, bytes)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn snapshot(&mut self) -> Result<bool> {
+        if !self.log.persists() {
+            return Ok(false);
+        }
+        self.close().await?;
+        Ok(!self.log.snapshot_due(0, 0).await.map_err(store_error)?)
+    }
+
     async fn close(&mut self) -> Result<()> {
         if !self.log.persists() {
             return Ok(());
@@ -639,6 +657,21 @@ impl ClaudeFacts {
             return Ok(());
         }
         self.run(|owner| Box::pin(owner.close())).await?
+    }
+
+    pub(crate) async fn snapshot_due(&self, gates: u64, bytes: u64) -> Result<bool> {
+        if self.jobs.get().is_none() {
+            return Ok(false);
+        }
+        self.run(move |owner| Box::pin(owner.snapshot_due(gates, bytes)))
+            .await?
+    }
+
+    pub(crate) async fn snapshot(&self) -> Result<bool> {
+        if self.jobs.get().is_none() {
+            return Ok(false);
+        }
+        self.run(|owner| Box::pin(owner.snapshot())).await?
     }
 
     pub(crate) async fn take_synced(&self) -> Result<Vec<u64>> {

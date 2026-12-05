@@ -939,6 +939,7 @@ impl GateSession {
         if !self.put_sealed(sealed).await? {
             return Ok(false);
         }
+        self.kept_at(head_last);
         if turns.is_some() {
             self.turns = turns;
         }
@@ -2061,6 +2062,16 @@ impl FactLog for GateFactLog {
         Box::pin(self.persisted(snapshot))
     }
 
+    fn snapshot_due(&self, gates: u64, bytes: u64) -> StoreFuture<'_, Result<bool, StoreError>> {
+        Box::pin(async move {
+            if !self.config.store.keeps_snapshots() {
+                return Ok(false);
+            }
+            let task = self.task().await.map_err(stored)?;
+            task.snapshot_due(gates, bytes).await.map_err(stored)
+        })
+    }
+
     fn append(&self, after: u64, write: Append) -> StoreFuture<'_, Result<u64, StoreError>> {
         Box::pin(self.appended(&self.frontier, Some(after), write))
     }
@@ -2117,6 +2128,10 @@ impl FactLog for GateReader {
 
     fn persist(&self, snapshot: Snapshot) -> StoreFuture<'_, Result<(), StoreError>> {
         self.log.persist(snapshot)
+    }
+
+    fn snapshot_due(&self, gates: u64, bytes: u64) -> StoreFuture<'_, Result<bool, StoreError>> {
+        self.log.snapshot_due(gates, bytes)
     }
 
     fn append(&self, after: u64, write: Append) -> StoreFuture<'_, Result<u64, StoreError>> {
