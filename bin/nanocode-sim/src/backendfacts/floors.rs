@@ -234,9 +234,6 @@ fn in_seed<T>(
 }
 
 pub(super) fn run(seed: u64) -> Result<u64, String> {
-    if nanocode_gatelog::sim::written_snapshot_unread() {
-        return Ok(FNV_OFFSET);
-    }
     let clock = Clock::new();
     let mut rng = Rng::derive(seed, SCOPE);
     let first = MIN_TURNS + rng.below(MORE_TURNS);

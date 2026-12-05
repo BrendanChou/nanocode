@@ -440,25 +440,27 @@ fn read_external(chunk: &crate::ExternalChunk, start: u32, end: u32) -> String {
 
 
 fn compress_wire(bytes: &[u8]) -> Arc<[u8]> {
-    let level = nanocode_gatelog::Level::new(nanocode_gatelog::LEVEL_MIN)
-        .expect("minimum zstd level is valid");
-    let sealed = nanocode_gatelog::seal_snapshot(
-        0,
-        nanocode_gatelog::Codec::Zstd {
-            level,
-            dictionary: nanocode_gatelog::Dictionary::NONE,
-        },
-        bytes,
+    Arc::from(
+        nanocode_zstd::compress(bytes, nanocode_gatelog::LEVEL_MIN)
+            .expect("a wire message compresses"),
     )
-    .expect("a wire message compresses");
-    Arc::from(sealed)
 }
 
 fn decompress_wire(bytes: &[u8]) -> String {
     crate::sim::record_zstd_decompress();
-    let raw =
-        nanocode_gatelog::open_snapshot(0, bytes, false).expect("a compressed wire decompresses");
-    String::from_utf8(raw).expect("a compressed wire holds UTF-8 JSON")
+    let size = match nanocode_zstd::parse_frame_header(bytes) {
+        Ok(nanocode_zstd::FrameHeader::Zstandard(header)) => header.content_size,
+        _ => None,
+    }
+    .expect("a compressed wire frame records its size");
+    let mut decoder = nanocode_zstd::StreamingDecoder::new(nanocode_zstd::DecoderOptions {
+        max_output_size: Some(usize::try_from(size).expect("a wire message fits memory")),
+        single_frame: true,
+        ..nanocode_zstd::DecoderOptions::default()
+    });
+    decoder.push(bytes).expect("a compressed wire decompresses");
+    decoder.finish().expect("a compressed wire frame finishes");
+    String::from_utf8(decoder.take_output()).expect("a compressed wire holds UTF-8 JSON")
 }
 
 const WORDS: [&str; 14] = [
