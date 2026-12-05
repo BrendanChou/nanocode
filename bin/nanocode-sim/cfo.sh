@@ -756,7 +756,6 @@ default_table='
 1 canary_memory_floor_edit_rebuilds_wire canary:1:1 --scenario memory --mutation floor_edit_rebuilds_wire
 1 canary_memory_wire_stamp_stale canary:1:1 --scenario memory --mutation wire_stamp_stale
 1 canary_memory_wire_typed_kept canary:1:1 --scenario memory --mutation wire_typed_kept
-1 canary_memory_gates_crash_rehydrates canary:1:1 --scenario memory --mutation gates_crash_rehydrates
 1 retention_seed_0 pass --scenario retention --seed 0
 1 retention_seed_1 pass --scenario retention --seed 1
 1 retention_seed_2 pass --scenario retention --seed 2

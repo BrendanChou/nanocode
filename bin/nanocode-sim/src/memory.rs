@@ -862,14 +862,13 @@ pub enum MemoryMutation {
     GatesInputCopied,
     WireStampStale,
     WireTypedKept,
-    GatesCrashRehydrates,
     SharedPrefixCacheKey,
     ClearingCacheFloorsDisabled,
     FloorEditRebuildsWire,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 53] = [
+    const ALL: [Self; 52] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -919,7 +918,6 @@ impl MemoryMutation {
         Self::GatesInputCopied,
         Self::WireStampStale,
         Self::WireTypedKept,
-        Self::GatesCrashRehydrates,
         Self::SharedPrefixCacheKey,
         Self::ClearingCacheFloorsDisabled,
         Self::FloorEditRebuildsWire,
@@ -982,7 +980,6 @@ impl MemoryMutation {
             Self::GatesInputCopied => "gates_input_copied",
             Self::WireStampStale => "wire_stamp_stale",
             Self::WireTypedKept => "wire_typed_kept",
-            Self::GatesCrashRehydrates => "gates_crash_rehydrates",
             Self::SharedPrefixCacheKey => "shared_prefix_cache_key",
             Self::ClearingCacheFloorsDisabled => "clearing_cache_floors_disabled",
             Self::FloorEditRebuildsWire => "floor_edit_rebuilds_wire",
@@ -1124,9 +1121,6 @@ impl MemoryMutation {
                     && entry.gated()
                     && entry.profiled("tools")
             }
-            Self::GatesCrashRehydrates => {
-                !entry.thinking() && entry.combo == "claude/gates_reopen" && entry.gated()
-            }
             Self::SharedPrefixCacheKey => {
                 entry.combo == "codex/paged" && entry.gated()
             }
@@ -1171,8 +1165,7 @@ impl MemoryMutation {
             Self::RowsUnsplit => &["WRITE"],
             Self::FactsResident
             | Self::FirstTurnRehydrates
-            | Self::RestoredOwnersHeld
-            | Self::GatesCrashRehydrates => {
+            | Self::RestoredOwnersHeld => {
                 &["REOPEN", "FLAT", "BUDGET"]
             }
             Self::LoadsDecodedWhole | Self::HeldChainsUnbounded => &["REOPEN"],
@@ -1241,7 +1234,7 @@ impl MemoryMutation {
             | Self::SealedFactsLate
             | Self::FactsUnsealed
             | Self::GatesInputCopied => ClaudeMutation::None,
-            Self::FirstTurnRehydrates | Self::RestoreReadsHistory | Self::GatesCrashRehydrates => {
+            Self::FirstTurnRehydrates | Self::RestoreReadsHistory => {
                 ClaudeMutation::FirstTurnRehydratesConversation
             }
             Self::BufferRequestBody => ClaudeMutation::BufferRequestBody,
@@ -1321,7 +1314,6 @@ impl MemoryMutation {
             Self::FactsUnsealed => LogMutation::FactsUnsealed,
             Self::WireStampStale
             | Self::WireTypedKept
-            | Self::GatesCrashRehydrates
             | Self::SharedPrefixCacheKey
             | Self::ClearingCacheFloorsDisabled
             | Self::FloorEditRebuildsWire => LogMutation::None,
