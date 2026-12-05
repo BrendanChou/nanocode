@@ -791,24 +791,43 @@ impl State {
         messages: &[HistoryMessage],
         floors: [Option<usize>; 2],
     ) -> Result<Vec<HistoryMessage>> {
-        let mut to_load = Vec::new();
+        if crate::sim::mutated(crate::sim::Mutation::FloorLoadScansHistory) {
+            let mut to_load = Vec::new();
+            for floor in floors.into_iter().flatten() {
+                let mut idx = floor.min(messages.len());
+                while idx > 0 {
+                    idx -= 1;
+                    crate::sim::floor_scanned(1);
+                    if messages[idx].is_unloaded() {
+                        to_load.push(messages[idx].clone());
+                        break;
+                    }
+                    if !messages[idx].is_stored() {
+                        break;
+                    }
+                }
+            }
+            return self.load_stored(&to_load).await;
+        }
+        let mut loaded = Vec::new();
         for floor in floors.into_iter().flatten() {
             let mut idx = floor.min(messages.len());
             while idx > 0 {
                 idx -= 1;
-                if messages[idx].is_unloaded() {
-                    to_load.push(messages[idx].clone());
+                crate::sim::floor_scanned(1);
+                let message = &messages[idx];
+                if !message.is_stored() {
                     break;
                 }
-                if !messages[idx].is_stored() {
+                if message.is_unloaded() {
+                    loaded.extend(self.load_stored(std::slice::from_ref(message)).await?);
+                }
+                if crate::cache_tail(std::slice::from_ref(message)).is_some() {
                     break;
                 }
             }
         }
-        if to_load.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.load_stored(&to_load).await
+        Ok(loaded)
     }
 
     pub(super) fn unload_stored(loaded: Vec<HistoryMessage>) {

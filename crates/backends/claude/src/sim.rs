@@ -95,6 +95,7 @@ pub enum Mutation {
     SnapshotColumnsUnchecked,
     ClearingCacheFloorsDisabled,
     FloorEditRebuildsWire,
+    FloorLoadScansHistory,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -351,4 +352,17 @@ pub fn zstd_decompressed() -> u64 {
 
 pub(crate) fn record_zstd_decompress() {
     ZSTD_DECOMPRESSED.fetch_add(1, Ordering::AcqRel);
+}
+
+std::thread_local! {
+    static FLOOR_SCANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[must_use]
+pub fn floor_scanned_messages() -> u64 {
+    FLOOR_SCANNED.get()
+}
+
+pub(crate) fn floor_scanned(messages: u64) {
+    FLOOR_SCANNED.set(FLOOR_SCANNED.get() + messages);
 }

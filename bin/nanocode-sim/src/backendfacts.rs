@@ -27,6 +27,7 @@ use crate::rng::{FNV_OFFSET, Rng, fnv};
 
 mod abandoned;
 mod cursor_tools;
+mod floors;
 mod gates;
 mod prefetch;
 mod resend;
@@ -121,10 +122,11 @@ pub enum BackendFactsMutation {
     SnapshotChunkKeysUnindexed,
     SnapshotHeadMisread,
     SnapshotTailsUnplaced,
+    FloorLoadScansHistory,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 61] = [
+    pub const ALL: [Self; 62] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -186,6 +188,7 @@ impl BackendFactsMutation {
         Self::SnapshotChunkKeysUnindexed,
         Self::SnapshotHeadMisread,
         Self::SnapshotTailsUnplaced,
+        Self::FloorLoadScansHistory,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -252,6 +255,7 @@ impl BackendFactsMutation {
             Self::SnapshotChunkKeysUnindexed => "snapshot_chunk_keys_unindexed",
             Self::SnapshotHeadMisread => "snapshot_head_misread",
             Self::SnapshotTailsUnplaced => "snapshot_tails_unplaced",
+            Self::FloorLoadScansHistory => "floor_load_scans_history",
         }
     }
 
@@ -1257,6 +1261,10 @@ fn owned_mutation(mutation: BackendFactsMutation) {
             nanocode::claude::sim::Mutation::FoldIndexedMidTurn,
             nanocode_backend_codex::sim::Mutation::None,
         ),
+        BackendFactsMutation::FloorLoadScansHistory => (
+            nanocode::claude::sim::Mutation::FloorLoadScansHistory,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
         _ => (
             nanocode::claude::sim::Mutation::None,
             nanocode_backend_codex::sim::Mutation::None,
@@ -1349,6 +1357,7 @@ fn run_seed(seed: u64, mutation: BackendFactsMutation) -> Result<u64, String> {
         let standing = standing::run(seed)?;
         let resent = resend::run(seed)?;
         let indexed = turnindex::run(seed)?;
+        let floored = floors::run(seed)?;
         Ok([
             antigravity.to_le_bytes(),
             owned.to_le_bytes(),
@@ -1362,6 +1371,7 @@ fn run_seed(seed: u64, mutation: BackendFactsMutation) -> Result<u64, String> {
             standing.to_le_bytes(),
             resent.to_le_bytes(),
             indexed.to_le_bytes(),
+            floored.to_le_bytes(),
         ]
         .iter()
         .fold(digest, |digest, bytes| fnv(digest, bytes)))
