@@ -1069,7 +1069,7 @@ default_table='
 1 canary_thread_scope_part_dropped canary:16:1:2 --scenario thread_scope --mutation part_dropped
 1 canary_thread_scope_listing_skips_dropped canary:16:1:2 --scenario thread_scope --mutation listing_skips_dropped
 1 canary_thread_scope_adoption_keeps_history canary:16:1:2 --scenario thread_scope --mutation adoption_keeps_history
-1 canary_thread_scope_catalogs_decoded_per_load canary:16:1:2 --scenario thread_scope --mutation catalogs_decoded_per_load
+# catalogs_decoded_per_load: OneLog-only: log_common::shared::shared_catalog, reached from OneLog and the OneLog thread scope's ThreadJournals; GateCells keeps no shared catalog.
 1 canary_thread_scope_adoption_skips_retired canary:16:1:2 --scenario thread_scope --mutation adoption_skips_retired
 1 canary_thread_scope_adoption_skips_blobs canary:16:1:2 --scenario thread_scope --mutation adoption_skips_blobs
 1 canary_thread_scope_resident_drops_blob canary:16:1:2 --scenario thread_scope --mutation resident_drops_blob
@@ -1098,7 +1098,7 @@ default_table='
 1 canary_thread_scope_scope_starts_at_row_zero canary:16:1:2 --scenario thread_scope --mutation scope_starts_at_row_zero
 1 canary_thread_scope_reservation_skipped canary:16:1:2 --scenario thread_scope --mutation reservation_skipped
 1 canary_thread_scope_store_skips_fence canary:16:1:2 --scenario thread_scope --mutation store_skips_fence
-1 canary_thread_scope_journal_loads_finished canary:16:1:2 --scenario thread_scope --mutation journal_loads_finished
+# journal_loads_finished: OneLog-only: the OneLog thread scope's ThreadJournals load; GateCells loads a session's cells row whole.
 1 canary_thread_scope_tail_unbounded canary:16:1:2 --scenario thread_scope --mutation tail_unbounded
 1 canary_thread_scope_tail_rows_unbounded canary:16:1:2 --scenario thread_scope --mutation tail_rows_unbounded
 1 canary_thread_scope_default_unbounded canary:16:1:2 --scenario thread_scope --mutation default_unbounded
