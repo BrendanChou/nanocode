@@ -36,7 +36,7 @@ use nanocode_backend_antigravity::{
     AntigravityExtract, AntigravityFold, sim::Mutation as Production,
 };
 use nanocode_backend_antigravity_tools::sim::Mutation as ToolsMutation;
-use nanocode_durability_core::{Digest, Fact, FoldError, Folded, KeyValueStore};
+use nanocode_durability_core::{Digest, Fact, FoldError, Folded};
 use nanocode_gatelog::{Codec, Key, MemoryGates};
 use nanocode_gates::{GateConfig, GateFacts, GateStateStore, SharedGates, Window};
 use nanocode_sync::{Atom, Signal};
@@ -45,10 +45,9 @@ use serde_json::{Value, json};
 
 use crate::{
     executor::{Clock, Ended},
-    faults::{Durability, Profile},
     rng::{FNV_OFFSET, Rng, fnv},
     steercarry::{epoch, event_stream},
-    store::{Mutation as StoreMutation, SimKv},
+    sqlstore::SimSql,
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000000a6d01";
@@ -857,12 +856,12 @@ fn runtime(
 }
 
 async fn level_sent(
-    kv: SimKv,
+    kv: SimSql,
     model: &'static str,
     thinking: Option<Thinking>,
 ) -> Result<String, String> {
     let wire = Arc::new(Wire::default());
-    let store = nanocode::session_store(KeyValueStore::new(kv))
+    let store = nanocode::session_store(kv.store())
         .map_err(|error| format!("session store: {error}"))?;
     let runtime = Nanocode::builder()
         .tools(tools(&wire, None))
@@ -968,7 +967,7 @@ impl nanocode_gates::Tools for WireEffects {
 }
 
 struct Media {
-    kv: SimKv,
+    kv: SimSql,
     gates: Arc<MemoryGates>,
 }
 
@@ -984,7 +983,7 @@ impl Media {
     ) -> Result<(SessionStore, Option<Arc<GateFacts>>), String> {
         match store {
             Store::Kv => {
-                let store = nanocode::session_store(KeyValueStore::new(self.kv.clone()))
+                let store = nanocode::session_store(self.kv.store())
                     .map_err(|error| format!("session store: {error}"))?;
                 Ok((store, None))
             }
@@ -1221,14 +1220,8 @@ async fn refolds(
 }
 
 fn media(seed: u64, clock: &Arc<Clock>) -> Media {
-    let mut profile = Profile::of(seed);
-    profile.before_ppm = 0;
-    profile.after_ppm = 0;
-    profile.torn_ppm = 0;
-    profile.read_ppm = 0;
-    profile.durability = Durability::OnAck;
     Media {
-        kv: SimKv::new(seed, profile, StoreMutation::None, false, Arc::clone(clock)),
+        kv: SimSql::open(seed, clock),
         gates: Arc::new(MemoryGates::new()),
     }
 }

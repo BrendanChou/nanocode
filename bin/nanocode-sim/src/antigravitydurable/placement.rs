@@ -561,22 +561,8 @@ async fn run(
 pub(super) fn simulate(seed: u64, mutation: AntigravityMutation) -> (u64, Vec<String>) {
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
-    let profile = Profile {
-        before_ppm: 0,
-        after_ppm: 0,
-        torn_ppm: 0,
-        read_ppm: 0,
-        durability: Durability::OnAck,
-        ..Profile::of(seed)
-    };
     let media = Media {
-        kv: SimKv::new(
-            seed,
-            profile,
-            StoreMutation::None,
-            false,
-            Arc::clone(&clock),
-        ),
+        kv: SimSql::open(seed, &clock),
         gates: Arc::new(nanocode_gatelog::MemoryGates::new()),
     };
     let model = Arc::new(ProbeModel::default());

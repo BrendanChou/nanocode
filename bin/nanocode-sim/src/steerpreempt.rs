@@ -7,16 +7,14 @@ use std::{
 };
 
 use nanocode::{Nanocode, PromptRequest, Thinking, Tools, backend::Prompt};
-use nanocode_durability_core::KeyValueStore;
 use nanocode_sync::Atom;
 use serde_json::{Value, json};
 
 use crate::{
     executor::{Clock, Ended},
-    faults::{Durability, Profile},
     rng::Rng,
     steercarry::{epoch, event_stream},
-    store::{Mutation as StoreMutation, SimKv},
+    sqlstore::SimSql,
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000005ee7c0";
@@ -137,7 +135,7 @@ impl nanocode::http::Layer for CodexWire {
     }
 }
 
-fn runtime(wire: &Arc<Wire>, kv: SimKv) -> Result<Nanocode, String> {
+fn runtime(wire: &Arc<Wire>, kv: SimSql) -> Result<Nanocode, String> {
     let tools = Tools::builder()
         .without_defaults()
         .tool(nanocode::FunctionTool::new(
@@ -155,7 +153,7 @@ fn runtime(wire: &Arc<Wire>, kv: SimKv) -> Result<Nanocode, String> {
         .model(nanocode::codex::Model::Luna)
         .build()
         .map_err(|error| format!("openai client: {error}"))?;
-    let store = nanocode::session_store(KeyValueStore::new(kv))
+    let store = nanocode::session_store(kv.store())
         .map_err(|error| format!("session store: {error}"))?;
     Nanocode::builder()
         .tools(tools)
@@ -168,7 +166,7 @@ fn runtime(wire: &Arc<Wire>, kv: SimKv) -> Result<Nanocode, String> {
         .map_err(|error| format!("runtime build: {error}"))
 }
 
-async fn turn(wire: &Arc<Wire>, kv: SimKv, delay: Duration) -> Result<(), String> {
+async fn turn(wire: &Arc<Wire>, kv: SimSql, delay: Duration) -> Result<(), String> {
     let runtime = runtime(wire, kv)?;
     let (agent, events) = runtime
         .spawn()
@@ -268,13 +266,7 @@ fn case(seed: u64, clock: &Arc<Clock>, arrival: Arrival) -> Result<u64, String> 
         entered: Atom::new(None),
         bodies: Atom::new(Vec::new()),
     });
-    let mut profile = Profile::of(seed);
-    profile.before_ppm = 0;
-    profile.after_ppm = 0;
-    profile.torn_ppm = 0;
-    profile.read_ppm = 0;
-    profile.durability = Durability::OnAck;
-    let kv = SimKv::new(seed, profile, StoreMutation::None, false, Arc::clone(clock));
+    let kv = SimSql::open(seed, clock);
     let label = format!(
         "steer_preempt {arrival:?} hold={}ms delay={}ms",
         hold.as_millis(),

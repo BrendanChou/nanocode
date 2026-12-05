@@ -57,7 +57,6 @@ mod httpserver;
 mod imports;
 mod inboxstress;
 mod interpdrop;
-mod kvlease;
 mod lease;
 mod live;
 mod log;
@@ -70,7 +69,6 @@ mod maxtokens;
 mod mcp_events;
 mod memory;
 mod migrated;
-mod model;
 mod mpp;
 mod nestedmeta;
 mod network;
@@ -94,16 +92,15 @@ mod server;
 mod shard_pack;
 #[cfg(unix)]
 mod shellstop;
-mod simulate;
 mod slog;
 mod socket;
 mod spawnburst;
 mod stall;
+mod sqlstore;
 mod steercarry;
 mod steerorder;
 mod steerpreempt;
 mod steerread;
-mod store;
 mod streams;
 mod sync;
 mod tasks;
@@ -139,7 +136,6 @@ mod websocket;
 mod whole;
 mod wire_parity;
 mod wiring;
-mod workload;
 mod workspacecrash;
 mod workspacefs;
 mod workspacehost;
@@ -184,7 +180,6 @@ use crate::{
     imports::{ImportsMutation, ImportsStats},
     inboxstress::{InboxStressMutation, InboxStressStats},
     interpdrop::{InterpDropMutation, InterpDropStats},
-    kvlease::{KvLeaseMutation, KvLeaseStats},
     lease::{LeaseMutation, LeaseStats},
     live::{LiveMutation, LiveStats},
     log_query::{LogQueryMutation, LogQueryStats},
@@ -192,7 +187,6 @@ use crate::{
     mcp_events::{McpEventsSimMutation, McpEventsStats},
     memory::{MemoryMutation, MemoryStats},
     migrated::{MigratedMutation, MigratedStats},
-    model::Stats,
     mpp::{MppMutation, MppStats},
     nestedmeta::{NestedMetaMutation, NestedMetaStats},
     pageparity::{PageParityMutation, PageParityStats},
@@ -206,11 +200,9 @@ use crate::{
     scope::{ScopeMutation, ScopeStats},
     secrets::{SecretsMutation, SecretsStats},
     shard_pack::{ShardPackMutation, ShardPackStats},
-    simulate::{Options, run_seed},
     slog::{SlogMutation, SlogStats},
     spawnburst::{SpawnBurstArgs, SpawnBurstStats},
     steercarry::{CarryMutation, CarryStats},
-    store::Mutation,
     streams::{StreamsMutation, StreamsStats},
     sync::{SyncMutation, SyncStats},
     tasks::{TasksMutation, TasksStats},
@@ -218,7 +210,7 @@ use crate::{
     turns::{Invariant, PolicyKind, TurnMutation, TurnOptions, TurnStats},
     wakes::{WakesMutation, WakesStats},
     websocket::{WebSocketMutation, WebSocketStats},
-    whole::{ChildMode, StoreKind, WholeOptions, WholeStats, WireKind},
+    whole::{ChildMode, JournalMutation, StoreKind, WholeOptions, WholeStats, WireKind},
     wire_parity::{WireParityMutation, WireParityStats},
     workspacecrash::{WorkspaceCrashMutation, WorkspaceCrashStats},
     workspacefs::{WorkspaceFsMutation, WorkspaceFsStats},
@@ -229,11 +221,16 @@ use crate::{
 };
 
 const DEFAULT_OPS: u64 = 1000;
+
+#[derive(Clone, Copy)]
+struct Options {
+    ops: u64,
+    verbose: bool,
+}
 const CAUGHT_SHOWN_MAX: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scenario {
-    Store,
     Agents,
     Turns,
     Runtime,
@@ -295,7 +292,6 @@ enum Scenario {
     Append,
     SpawnBurst,
     Migrated,
-    KvLease,
     WriteSet,
     Scope,
     ThreadScope,
@@ -383,7 +379,6 @@ struct Args {
     append: AppendMutation,
     spawn_burst: SpawnBurstArgs,
     migrated: MigratedMutation,
-    kv_lease: KvLeaseMutation,
     write_set: WriteSetArgs,
     scope: ScopeMutation,
     thread_scope: ThreadScopeMutation,
@@ -408,7 +403,7 @@ type Caught = BTreeMap<Invariant, (u64, u64, (u64, u64))>;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario store|agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|executor|dns|board|board_shards|controlplane|cost|plog|secrets|wakes|mcp_events|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|held_await|holds|slog|append|spawn_burst|migrated|kv_lease|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory|wire_parity] [--ops N] [--twice] [--seed-lines] [--jobs N] [--mutation {}] [--records content|slots] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|kv|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
+        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|executor|dns|board|board_shards|controlplane|cost|plog|secrets|wakes|mcp_events|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|held_await|holds|slog|append|spawn_burst|migrated|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory|wire_parity] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
        websocket: [--mutation {}]
        http_server: [--mutation {}]
        alloc: [--mutation overstate_size|forget_free|scribble]
@@ -459,7 +454,6 @@ fn usage() -> ExitCode {
        append: [--mutation {}]
        spawn_burst: [--mutation {}] [--invariant {}] [--known-red] [--wiring served|plain]
        migrated: [--mutation {}]
-       kv_lease: [--mutation {}]
        write_set: [--mutation {}] [--store pg|do|do_shard] [--layout mws|current] [--subject model] [--scale TURNS]
        scope: [--mutation {}]
        thread_scope: [--mutation {}]
@@ -471,7 +465,6 @@ fn usage() -> ExitCode {
        memory: [--mutation {}]
        shard_pack: [--mutation {}]
        --formats-corpus: write the format corpus and formats.txt",
-        Mutation::names(),
         TurnMutation::names(),
         dlog::PROTECTIONS.join("|"),
         WireMutation::NAMES,
@@ -524,7 +517,6 @@ fn usage() -> ExitCode {
         spawnburst::names(),
         spawnburst::invariants(),
         MigratedMutation::names(),
-        KvLeaseMutation::names(),
         WriteSetMutation::names(),
         ScopeMutation::names(),
         ThreadScopeMutation::names(),
@@ -551,14 +543,12 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut seeds = None;
     let mut options = Options {
         ops: DEFAULT_OPS,
-        mutation: Mutation::None,
-        slots: false,
         verbose: false,
     };
     let mut twice = false;
     let mut jobs = 1_usize;
     let mut seed_lines = false;
-    let mut scenario = Scenario::Store;
+    let mut scenario = Scenario::Agents;
     let mut mutation = None;
     let mut turns = TurnOptions {
         calm: false,
@@ -641,7 +631,6 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut append = AppendMutation::None;
     let mut spawn_burst = SpawnBurstArgs::default();
     let mut migrated = MigratedMutation::None;
-    let mut kv_lease = KvLeaseMutation::None;
     let mut write_set = WriteSetArgs::default();
     let mut scope = ScopeMutation::NONE;
     let mut thread_scope = ThreadScopeMutation::NONE;
@@ -754,7 +743,6 @@ fn parse_args(args: &[String]) -> Option<Args> {
             "--ops" => options.ops = rest.next()?.parse().ok()?,
             "--scenario" => {
                 scenario = match rest.next()?.as_str() {
-                    "store" => Scenario::Store,
                     "agents" => Scenario::Agents,
                     "turns" => Scenario::Turns,
                     "runtime" => Scenario::Runtime,
@@ -820,7 +808,6 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "append" => Scenario::Append,
                     "spawn_burst" => Scenario::SpawnBurst,
                     "migrated" => Scenario::Migrated,
-                    "kv_lease" => Scenario::KvLease,
                     "write_set" => Scenario::WriteSet,
                     "scope" => Scenario::Scope,
                     "thread_scope" => Scenario::ThreadScope,
@@ -836,13 +823,6 @@ fn parse_args(args: &[String]) -> Option<Args> {
                 };
             }
             "--mutation" => mutation = Some(rest.next()?.as_str()),
-            "--records" => {
-                options.slots = match rest.next()?.as_str() {
-                    "content" => false,
-                    "slots" => true,
-                    _ => return None,
-                };
-            }
             _ => return None,
         }
     }
@@ -852,13 +832,12 @@ fn parse_args(args: &[String]) -> Option<Args> {
     }
     match (scenario, mutation) {
         (_, None) => {}
-        (Scenario::Store, Some(name)) => options.mutation = Mutation::parse(name)?,
         (Scenario::Turns, Some(name)) => turns.mutation = TurnMutation::parse(name)?,
         (Scenario::Runtime, Some(name)) => match WireMutation::parse(name) {
             Some(mutation) => whole.mutation = mutation,
             None => match ChildMutation::parse(name) {
                 Some(mutation) => whole.child_mutation = mutation,
-                None => whole.store_mutation = Mutation::parse(name)?,
+                None => whole.store_mutation = JournalMutation::parse(name)?,
             },
         },
         (Scenario::Websocket, Some(name)) => websocket = WebSocketMutation::parse(name)?,
@@ -929,7 +908,6 @@ fn parse_args(args: &[String]) -> Option<Args> {
         (Scenario::HeldAwait, Some(name)) => held_await = HeldAwaitMutation::parse(name)?,
         (Scenario::Holds, Some(name)) => holds = HoldsMutation::parse(name)?,
         (Scenario::Migrated, Some(name)) => migrated = MigratedMutation::parse(name)?,
-        (Scenario::KvLease, Some(name)) => kv_lease = KvLeaseMutation::parse(name)?,
         (Scenario::WriteSet, Some(name)) => write_set.mutation = WriteSetMutation::parse(name)?,
         (Scenario::Scope, Some(name)) => scope = ScopeMutation::parse(name)?,
         (Scenario::ThreadScope, Some(name)) => {
@@ -963,7 +941,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         (Scenario::Egress, Some(_)) => return None,
         (Scenario::Agents, Some(name)) => agents = AgentsMutation::parse(name)?,
     }
-    if whole.store_mutation != Mutation::None && whole.store != Some(StoreKind::Kv) {
+    if whole.store_mutation != JournalMutation::None && whole.store != Some(StoreKind::Sql) {
         return None;
     }
     if jobs > 1 && options.verbose {
@@ -1042,7 +1020,6 @@ fn parse_args(args: &[String]) -> Option<Args> {
         append,
         spawn_burst,
         migrated,
-        kv_lease,
         write_set,
         scope,
         thread_scope,
@@ -1227,9 +1204,6 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     if args.scenario == Scenario::Migrated {
         return migrated::replay(seed, args.migrated);
     }
-    if args.scenario == Scenario::KvLease {
-        return kvlease::replay(seed, args.kv_lease);
-    }
     if args.scenario == Scenario::WriteSet {
         return writeset::replay(seed, args.write_set);
     }
@@ -1337,7 +1311,7 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
             command.push_str(" --mutation ");
             command.push_str(args.whole.child_mutation.name());
         }
-        if args.whole.store_mutation != Mutation::None {
+        if args.whole.store_mutation != JournalMutation::None {
             command.push_str(" --mutation ");
             command.push_str(args.whole.store_mutation.name());
         }
@@ -1399,39 +1373,7 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
         }
         return command;
     }
-    let mut command = format!("nanocode-sim --seed {seed} --ops {}", options.ops);
-    if options.mutation != Mutation::None {
-        command.push_str(" --mutation ");
-        command.push_str(options.mutation.name());
-    }
-    if options.slots {
-        command.push_str(" --records slots");
-    }
-    command
-}
-
-fn judge(seed: u64, args: &Args, totals: &mut Stats) -> Option<String> {
-    let first = run_seed(seed, args.options);
-    totals.add(&first.stats);
-    if args.options.verbose {
-        println!("seed {seed} digest {:016x} {}", first.digest, first.shape);
-    }
-    if first.wrong.is_some() || !args.twice {
-        return first
-            .wrong
-            .map(|message| format!("{} :: {message}", first.shape));
-    }
-    let quiet = Options {
-        verbose: false,
-        ..args.options
-    };
-    let second = crate::host::second_pass(|| run_seed(seed, quiet));
-    (second.digest != first.digest || second.wrong.is_some()).then(|| {
-        format!(
-            "{} :: nondeterminism: trace digest {:016x} then {:016x}",
-            first.shape, first.digest, second.digest
-        )
-    })
+    format!("nanocode-sim --seed {seed} --ops {}", options.ops)
 }
 
 fn judge_agents(seed: u64, args: &Args, totals: &mut AgentStats) -> Option<String> {
@@ -1598,7 +1540,7 @@ const fn alloc_experiment(_args: &Args) -> bool {
 
 const fn mutation_name(whole: &WholeOptions) -> &'static str {
     match (whole.child_mutation, whole.store_mutation) {
-        (ChildMutation::None, Mutation::None) => whole.mutation.name(),
+        (ChildMutation::None, JournalMutation::None) => whole.mutation.name(),
         (ChildMutation::None, mutation) => mutation.name(),
         (mutation, _) => mutation.name(),
     }
@@ -1614,11 +1556,10 @@ fn mutations() -> ExitCode {
             lines.push(format!("MUTATION scenario={scenario} mutation={name}"));
         }
     };
-    add("store", Mutation::store_names());
     add("turns", TurnMutation::names());
     add("runtime", WireMutation::NAMES.to_owned());
     add("runtime", ChildMutation::NAMES.to_owned());
-    add("runtime", Mutation::runtime_names());
+    add("runtime", JournalMutation::names());
     add("agents", AgentsMutation::names());
     add("websocket", WebSocketMutation::names());
     add("http_server", HttpServerMutation::names());
@@ -1675,7 +1616,6 @@ fn mutations() -> ExitCode {
     add("append", AppendMutation::names());
     add("spawn_burst", spawnburst::names());
     add("migrated", MigratedMutation::names());
-    add("kv_lease", KvLeaseMutation::names());
     add("write_set", WriteSetMutation::names());
     add("scope", ScopeMutation::names());
     add("thread_scope", ThreadScopeMutation::names());
@@ -1722,7 +1662,6 @@ fn tidy() -> ExitCode {
 
 #[derive(Default)]
 struct Totals {
-    totals: Stats,
     agent_totals: AgentStats,
     turn_totals: TurnStats,
     whole_totals: WholeStats,
@@ -1779,7 +1718,6 @@ struct Totals {
     append_totals: AppendStats,
     spawn_burst_totals: SpawnBurstStats,
     migrated_totals: MigratedStats,
-    kv_lease_totals: KvLeaseStats,
     write_set_totals: WriteSetStats,
     scope_totals: ScopeStats,
     thread_scope_totals: ThreadScopeStats,
@@ -1802,7 +1740,6 @@ struct Totals {
 
 impl Totals {
     fn add(&mut self, other: &Self) {
-        self.totals.add(&other.totals);
         self.agent_totals.add(&other.agent_totals);
         self.turn_totals.add(&other.turn_totals);
         self.whole_totals.add(&other.whole_totals);
@@ -1862,7 +1799,6 @@ impl Totals {
         self.append_totals.add(&other.append_totals);
         self.spawn_burst_totals.add(&other.spawn_burst_totals);
         self.migrated_totals.add(&other.migrated_totals);
-        self.kv_lease_totals.add(&other.kv_lease_totals);
         self.write_set_totals.add(&other.write_set_totals);
         self.scope_totals.add(&other.scope_totals);
         self.thread_scope_totals.add(&other.thread_scope_totals);
@@ -1897,7 +1833,6 @@ fn merge_caught(caught: &mut Caught, seed: &Caught) {
 /// Judges one seed of the chosen scenario, adding its stats to totals.
 fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -> Option<String> {
     match args.scenario {
-        Scenario::Store => judge(seed, args, &mut totals.totals),
         Scenario::Agents => judge_agents(seed, args, &mut totals.agent_totals),
         Scenario::Turns => judge_turns(seed, args, &mut totals.turn_totals, caught),
         Scenario::Runtime => judge_whole(seed, args, &mut totals.whole_totals),
@@ -2226,13 +2161,6 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.options.verbose,
             &mut totals.nested_meta_totals,
         ),
-        Scenario::KvLease => kvlease::judge(
-            seed,
-            args.kv_lease,
-            args.twice,
-            args.options.verbose,
-            &mut totals.kv_lease_totals,
-        ),
         Scenario::WriteSet => writeset::judge(
             seed,
             args.write_set,
@@ -2547,14 +2475,13 @@ fn main() -> ExitCode {
     let Some(args) = parse_args(&args) else {
         return usage();
     };
-    let mutation = args.options.mutation;
     let experiment = (args.scenario == Scenario::Turns
         && (args.turns.mutation != TurnMutation::None
             || args.turns.protections != Protections::ALL))
         || (args.scenario == Scenario::Runtime
             && (args.whole.mutation != WireMutation::None
                 || args.whole.child_mutation != ChildMutation::None
-                || args.whole.store_mutation != Mutation::None))
+                || args.whole.store_mutation != JournalMutation::None))
         || (args.scenario == Scenario::Agents && args.agents != AgentsMutation::None)
         || (args.scenario == Scenario::Websocket && args.websocket != WebSocketMutation::None)
         || (args.scenario == Scenario::HttpServer && args.http_server != HttpServerMutation::None)
@@ -2619,7 +2546,6 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::HeldAwait && args.held_await != HeldAwaitMutation::None)
         || (args.scenario == Scenario::Holds && args.holds != HoldsMutation::None)
         || (args.scenario == Scenario::Migrated && args.migrated != MigratedMutation::None)
-        || (args.scenario == Scenario::KvLease && args.kv_lease != KvLeaseMutation::None)
         || (args.scenario == Scenario::WriteSet && args.write_set.experiment())
         || (args.scenario == Scenario::Scope && args.scope != ScopeMutation::NONE)
         || (args.scenario == Scenario::ThreadScope
@@ -2638,8 +2564,7 @@ fn main() -> ExitCode {
     let (mut passed, mut failed) = (0_u64, 0_u64);
     let mut all = Totals::default();
     let mut caught = Caught::new();
-    let jobs = if mutation != Mutation::None
-        || experiment
+    let jobs = if experiment
         || (args.scenario == Scenario::WriteSet && args.write_set.single_seed())
         || matches!(
             args.scenario,
@@ -2678,14 +2603,13 @@ fn main() -> ExitCode {
         if args.twice && !replay.contains("--twice") {
             replay.push_str(" --twice");
         }
-        if mutation == Mutation::None && !experiment {
+        if !experiment {
             println!("FAIL seed={seed} Wrong {message} :: replay: {replay}");
         } else if failed <= u64::try_from(CAUGHT_SHOWN_MAX).expect("a small count fits in u64") {
             println!("CAUGHT seed={seed} {message} :: replay: {replay}");
         }
     });
     let Totals {
-        totals,
         agent_totals,
         turn_totals,
         whole_totals,
@@ -2742,7 +2666,6 @@ fn main() -> ExitCode {
         append_totals,
         spawn_burst_totals,
         migrated_totals,
-        kv_lease_totals,
         write_set_totals,
         scope_totals,
         thread_scope_totals,
@@ -3214,16 +3137,6 @@ fn main() -> ExitCode {
             &write_set_totals,
         );
     }
-    if args.scenario == Scenario::KvLease {
-        return kvlease::report(
-            &args.seeds,
-            passed,
-            failed,
-            args.twice,
-            args.kv_lease,
-            &kv_lease_totals,
-        );
-    }
     if args.scenario == Scenario::Migrated {
         return migrated::report(
             &args.seeds,
@@ -3481,7 +3394,7 @@ fn main() -> ExitCode {
         }
         if args.whole.mutation != WireMutation::None
             || args.whole.child_mutation != ChildMutation::None
-            || args.whole.store_mutation != Mutation::None
+            || args.whole.store_mutation != JournalMutation::None
         {
             if failed > 0 {
                 println!(
@@ -3530,22 +3443,12 @@ fn main() -> ExitCode {
         };
     }
     println!(
-        "RESULT seeds={}..{} mutation={} passed={passed} failed={failed} twice={} stats={totals:?}",
-        args.seeds.start,
-        args.seeds.end,
-        mutation.name(),
-        args.twice
+        "RESULT seeds={}..{} passed={passed} failed={failed} twice={}",
+        args.seeds.start, args.seeds.end, args.twice
     );
-    match mutation {
-        Mutation::None if failed == 0 => ExitCode::SUCCESS,
-        Mutation::None => ExitCode::FAILURE,
-        _ if failed > 0 => {
-            println!("MUTATION {} caught by {failed} seeds", mutation.name());
-            ExitCode::SUCCESS
-        }
-        _ => {
-            println!("MUTATION {} NOT caught", mutation.name());
-            ExitCode::FAILURE
-        }
+    if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }

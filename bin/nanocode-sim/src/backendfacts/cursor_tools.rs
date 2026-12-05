@@ -15,14 +15,12 @@ use nanocode::{
     },
     durability::{DurableSession, EncodedPayload},
 };
-use nanocode_durability_core::KeyValueStore;
 use serde_json::{Value, json};
 
 use crate::{
     executor::{Clock, Ended, Executor, Task},
-    faults::{Durability, Profile},
     rng::{FNV_OFFSET, Rng, fnv},
-    store::{Mutation, SimKv},
+    sqlstore::SimSql,
 };
 
 const SCOPE: &str = "backend-facts-cursor-tools";
@@ -188,8 +186,8 @@ async fn check_old_cursor(state: &DurableSession) -> Result<(), String> {
     Ok(())
 }
 
-async fn turn(kv: SimKv, wire: Wire) -> Result<String, String> {
-    let state = DurableSession::open(KeyValueStore::new(kv), SESSION)
+async fn turn(kv: SimSql, wire: Wire) -> Result<String, String> {
+    let state = DurableSession::open(kv.store(), SESSION)
         .await
         .map_err(|error| error.to_string())?;
     if matches!(wire, Wire::Current) {
@@ -209,7 +207,7 @@ async fn turn(kv: SimKv, wire: Wire) -> Result<String, String> {
 fn epoch(
     seed: u64,
     clock: &Arc<Clock>,
-    kv: SimKv,
+    kv: SimSql,
     wire: Wire,
     limit: Duration,
 ) -> (Ended, Option<Result<String, String>>) {
@@ -228,16 +226,8 @@ fn epoch(
 
 pub(super) fn run(seed: u64) -> Result<u64, String> {
     let clock = Clock::new();
-    let profile = Profile {
-        before_ppm: 0,
-        after_ppm: 0,
-        torn_ppm: 0,
-        read_ppm: 0,
-        durability: Durability::OnAck,
-        ..Profile::of(seed)
-    };
     crate::host::entered(seed, &clock, || {
-        let kv = SimKv::new(seed, profile, Mutation::None, false, Arc::clone(&clock));
+        let kv = SimSql::open(seed, &clock);
         let held = Arc::new(AtomicBool::new(false));
         let first = epoch(
             seed,

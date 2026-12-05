@@ -19,7 +19,6 @@ use nanocode::{
     },
 };
 use nanocode_agent::GateLog;
-use nanocode_durability_core::KeyValueStore;
 use nanocode_gatelog::{Codec, MemoryGates};
 use nanocode_gates::{GateConfig, GateFacts, GateStateStore, SharedGates, Window};
 use nanocode_sync::Atom;
@@ -28,10 +27,9 @@ use serde_json::json;
 use crate::{
     disk::Disk,
     executor::{Clock, Ended},
-    faults::{Durability, Profile},
     rng::{FNV_OFFSET, fnv},
     steercarry::{epoch, event_stream},
-    store::{Mutation as StoreMutation, SimKv},
+    sqlstore::SimSql,
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-00000057ee14";
@@ -218,7 +216,7 @@ impl InboxHost for Host {
 }
 
 struct Media {
-    kv: SimKv,
+    kv: SimSql,
     disk: Arc<Disk>,
     sql: Arc<crate::slog::Store>,
 }
@@ -305,7 +303,7 @@ async fn session_log(media: &Media, wire: &Arc<Wire>, host: &Arc<Host>) -> Resul
         .await
         .map_err(|error| format!("migrate the session log: {error}"))?;
     let log = Arc::new(SessionLog::new(Arc::clone(&media.sql), SCOPE, &migrated));
-    let store = nanocode::session_store(KeyValueStore::new(media.kv.clone()))
+    let store = nanocode::session_store(media.kv.store())
         .map_err(|error| format!("session store: {error}"))?;
     let runtime = runtime(wire, store.clone(), None)?;
     turned(runtime, store, log, host).await
@@ -390,14 +388,8 @@ fn judged(
 }
 
 fn media(seed: u64, clock: &Arc<Clock>) -> Media {
-    let mut profile = Profile::of(seed);
-    profile.before_ppm = 0;
-    profile.after_ppm = 0;
-    profile.torn_ppm = 0;
-    profile.read_ppm = 0;
-    profile.durability = Durability::OnAck;
     Media {
-        kv: SimKv::new(seed, profile, StoreMutation::None, false, Arc::clone(clock)),
+        kv: SimSql::open(seed, clock),
         disk: Disk::new(),
         sql: Arc::new(crate::slog::Store::default()),
     }

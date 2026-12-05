@@ -1,7 +1,6 @@
 mod blob;
 mod fact;
 mod fact_log;
-mod kv;
 mod migrated;
 mod payload;
 mod row;
@@ -24,7 +23,6 @@ pub use fact::{
 pub use fact_log::{
     Append, FactLog, FactLogs, Opening, Replay, commit_fact, commit_fact_with, fold_facts,
 };
-pub use kv::{KeyValue, KeyValueStore, Versioned};
 pub use payload::EncodedPayload;
 pub use text::Text;
 pub use row::{Examined, PageCodec, RowStore};

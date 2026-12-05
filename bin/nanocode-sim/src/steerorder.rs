@@ -13,16 +13,14 @@ use nanocode::{
     claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
 };
 use nanocode_agent_core::events::AgentEventKind;
-use nanocode_durability_core::KeyValueStore;
 use nanocode_sync::Atom;
 use serde_json::{Value, json};
 
 use crate::{
     executor::{Clock, Ended},
-    faults::{Durability, Profile},
     rng::Rng,
     steercarry::{epoch, event_stream},
-    store::{Mutation as StoreMutation, SimKv},
+    sqlstore::SimSql,
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-00000057ee13";
@@ -129,7 +127,7 @@ fn tool_response(number: u64, calls: usize) -> String {
         .collect()
 }
 
-fn runtime(wire: &Arc<Wire>, kv: SimKv) -> Result<Nanocode, String> {
+fn runtime(wire: &Arc<Wire>, kv: SimSql) -> Result<Nanocode, String> {
     let tools = Tools::builder()
         .without_defaults()
         .tool(nanocode::FunctionTool::new(
@@ -148,7 +146,7 @@ fn runtime(wire: &Arc<Wire>, kv: SimKv) -> Result<Nanocode, String> {
     )
     .map_err(|error| format!("claude client: {error}"))?
     .with_transport(ClaudeWire(Arc::clone(wire)));
-    let store = nanocode::session_store(KeyValueStore::new(kv))
+    let store = nanocode::session_store(kv.store())
         .map_err(|error| format!("session store: {error}"))?;
     Nanocode::builder()
         .tools(tools)
@@ -166,7 +164,7 @@ struct Seen {
     payload: Value,
 }
 
-async fn turn(wire: &Arc<Wire>, kv: SimKv, steer_at: usize) -> Result<Vec<Seen>, String> {
+async fn turn(wire: &Arc<Wire>, kv: SimSql, steer_at: usize) -> Result<Vec<Seen>, String> {
     let runtime = runtime(wire, kv)?;
     let (agent, mut events) = runtime
         .spawn()
@@ -268,13 +266,7 @@ pub fn check(seed: u64, clock: &Arc<Clock>) -> Result<u64, String> {
     let steer_at = rng.pick(calls);
     let wire = Arc::new(Wire::default());
     wire.tool_calls.store(calls, Ordering::Release);
-    let mut profile = Profile::of(seed);
-    profile.before_ppm = 0;
-    profile.after_ppm = 0;
-    profile.torn_ppm = 0;
-    profile.read_ppm = 0;
-    profile.durability = Durability::OnAck;
-    let kv = SimKv::new(seed, profile, StoreMutation::None, false, Arc::clone(clock));
+    let kv = SimSql::open(seed, clock);
     let label = format!("steer_order calls={calls} steer_at={steer_at}");
     let (ended, result) = epoch(seed, clock, &label, turn(&wire, kv, steer_at));
     let seen = match (ended, result) {

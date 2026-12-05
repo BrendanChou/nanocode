@@ -22,8 +22,8 @@ use nanocode::{
 use nanocode_backend_antigravity::sim::Mutation as GeminiMutation;
 use nanocode_durability::sim::Mutation as DurabilityMutation;
 use nanocode_durability_core::{
-    KeyValue, KeyValueStore, StoreError, StoreFuture,
-    Versioned,
+    Settle, Sql, SqlAccess, SqlParam, SqlQuery, SqlRow, SqlSink, SqlStatement, SqlStore,
+    StoreError, StoreFuture,
 };
 use nanocode_sync::{Atom, Budget, StreamExt};
 use nanocode_turnlog::sim::Mutation as LogMutation;
@@ -2041,8 +2041,15 @@ impl Stores {
                 store
             }
             Store::Pages | Store::Memo => {
-                let kv = FileKv::new(disk.0.clone(), Arc::clone(&largest));
-                let store = nanocode::session_store(KeyValueStore::new(kv))
+                let lite = crate::writeset::Lite::open_at(&disk.0.join("records.sqlite"))?;
+                let mut sql = SqlStore::new(Measured {
+                    lite,
+                    largest: Arc::clone(&largest),
+                });
+                sql.migrate()
+                    .await
+                    .map_err(|error| format!("records schema: {error}"))?;
+                let store = nanocode::session_store(sql)
                     .map_err(|error| format!("session store: {error}"))?;
                 store
             }
@@ -3203,112 +3210,57 @@ impl Disk {
     }
 }
 
-#[derive(Clone)]
-struct FileKv {
-    root: Arc<PathBuf>,
-    versions: Arc<AtomicU64>,
+struct Measured {
+    lite: Arc<crate::writeset::Lite>,
     largest: Arc<AtomicU64>,
 }
 
-impl FileKv {
-    fn new(root: Arc<PathBuf>, largest: Arc<AtomicU64>) -> Self {
-        Self {
-            root,
-            versions: Arc::new(AtomicU64::new(0)),
-            largest,
-        }
-    }
-
-    fn path(&self, key: &str) -> PathBuf {
-        let name: String = key.bytes().map(|byte| format!("{byte:02x}")).collect();
-        self.root.join(name)
-    }
-
-    fn read(&self, key: &str) -> Result<Option<Versioned>, StoreError> {
-        match std::fs::read_to_string(self.path(key)) {
-            Ok(mut text) => {
-                let split = text.find('\n').unwrap_or(text.len());
-                let value = text.split_off((split + 1).min(text.len()));
-                text.truncate(split);
-                Ok(Some(Versioned {
-                    version: text,
-                    value,
-                }))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(StoreError::Backend(format!("read {key}: {error}"))),
-        }
-    }
-
-    fn write(&self, key: &str, version: &str, value: &str) -> Result<(), StoreError> {
-        self.largest.fetch_max(value.len() as u64, Ordering::AcqRel);
-        let mut text = String::with_capacity(version.len() + 1 + value.len());
-        text.push_str(version);
-        text.push('\n');
-        text.push_str(value);
-        std::fs::write(self.path(key), text)
-            .map_err(|error| StoreError::Backend(format!("write {key}: {error}")))
+impl Measured {
+    fn saw(&self, bytes: usize) {
+        self.largest.fetch_max(bytes as u64, Ordering::AcqRel);
     }
 }
 
-impl KeyValue for FileKv {
-    fn get<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Result<Option<Versioned>, StoreError>> {
-        Box::pin(async move { self.read(key) })
+impl Sql for Measured {
+    fn transaction<'a>(
+        &'a self,
+        operation: &'static str,
+        statements: &'a [SqlStatement<'a>],
+    ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
+        for statement in statements {
+            for param in statement.params.iter() {
+                self.saw(param.len());
+            }
+        }
+        self.lite.transaction(operation, statements)
     }
 
-    fn put_values<'a>(
+    fn call_bound(&self) -> Option<Duration> {
+        self.lite.call_bound()
+    }
+
+    fn binary_rows(&self) -> bool {
+        self.lite.binary_rows()
+    }
+
+    fn stream<'a>(
         &'a self,
-        entries: &'a [(String, String)],
+        access: SqlAccess,
+        settle: Settle,
+        operation: &'static str,
+        statements: &'a [SqlQuery<'a>],
+        sink: &'a mut dyn SqlSink,
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(async move {
-            for (key, value) in entries {
-                let version = self.versions.fetch_add(1, Ordering::AcqRel).to_string();
-                self.write(key, &version, value)?;
+        for statement in statements {
+            for param in statement.params.iter() {
+                self.saw(match param {
+                    SqlParam::Text(text) => text.len(),
+                    SqlParam::Bytes(bytes) => bytes.len(),
+                    SqlParam::BytesArray(values) => values.iter().map(|value| value.len()).sum(),
+                    SqlParam::Int(_) => 0,
+                });
             }
-            Ok(())
-        })
-    }
-
-    fn compare_and_swap<'a>(
-        &'a self,
-        key: &'a str,
-        expected_version: Option<&'a str>,
-        version: &'a str,
-        value: &'a str,
-    ) -> StoreFuture<'a, Result<bool, StoreError>> {
-        Box::pin(async move {
-            let current = self.read(key)?.map(|entry| entry.version);
-            if current.as_deref() != expected_version {
-                return Ok(false);
-            }
-            self.write(key, version, value)?;
-            Ok(true)
-        })
-    }
-
-    fn list_keys<'a>(
-        &'a self,
-        prefix: &'a str,
-    ) -> StoreFuture<'a, Result<Vec<String>, StoreError>> {
-        Box::pin(async move {
-            let entries = std::fs::read_dir(self.root.as_path())
-                .map_err(|error| StoreError::Backend(format!("list: {error}")))?;
-            let mut keys = Vec::new();
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else { continue };
-                let bytes: Option<Vec<u8>> = (0..name.len())
-                    .step_by(2)
-                    .map(|at| u8::from_str_radix(name.get(at..at + 2)?, 16).ok())
-                    .collect();
-                if let Some(key) = bytes.and_then(|bytes| String::from_utf8(bytes).ok())
-                    && key.starts_with(prefix)
-                {
-                    keys.push(key);
-                }
-            }
-            keys.sort();
-            Ok(keys)
-        })
+        }
+        self.lite.stream(access, settle, operation, statements, sink)
     }
 }

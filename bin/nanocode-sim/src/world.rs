@@ -40,8 +40,6 @@ struct State {
     receipts: BTreeSet<String>,
     durable_receipts: BTreeMap<String, u64>,
     epoch: u64,
-    holds_receipts: bool,
-    crash_pending: bool,
     violations: Vec<String>,
     requests: BTreeMap<String, Value>,
     counts: WorldCounts,
@@ -256,18 +254,6 @@ impl World {
 
     pub fn receipted(&self, label: &str) -> bool {
         self.with(|state| state.receipts.contains(label))
-    }
-
-    pub fn hold_receipts(&self) {
-        self.with(|state| state.holds_receipts = true);
-    }
-
-    pub fn crash_pending(&self, pending: bool) {
-        self.with(|state| state.crash_pending = pending);
-    }
-
-    pub fn holds_receipt(&self) -> bool {
-        self.with(|state| state.holds_receipts && state.crash_pending)
     }
 
     pub fn first_violation(&self) -> Option<String> {

@@ -36,7 +36,7 @@ How nanocode applies [TigerBeetle's TigerStyle](https://github.com/tigerbeetle/t
 The simulator replays a seed exactly only if the code under it is deterministic. In the durability, runtime and store crates:
 
 - Read time, randomness and identifiers only through nanocode-platform (`system_time`, `unix_millis`, `Instant`, `sleep`, `timeout`, `fill_random`, `uuid_v4`, `uuid_v7`, `build`), never `std::time::SystemTime::now`, `std::time::Instant::now`, `tokio::time`, `getrandom`, `std::env::current_exe` or environment variables directly.
-- Reach storage only through the durability traits (`StateStore`, `KeyValue`, `Sql`, `BlobStore`), so a simulated store with faults can stand in.
+- Reach storage only through the durability traits (`StateStore`, `Sql`, `BlobStore`), so a simulated store with faults can stand in.
 - Iterate in an order that does not depend on a random hasher wherever the order reaches persisted bytes, the wire or a decision: `BTreeMap`, a sorted `Vec`, or a fixed-seed hasher.
 - Spawn tasks through the runtime and keep blocking I/O on owning workers behind channels (AGENTS.md), so the simulator can run them on one thread in virtual time.
 - An error carries no addresses, timestamps or other values that differ between two runs of the same seed.

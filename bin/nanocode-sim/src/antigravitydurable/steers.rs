@@ -333,7 +333,7 @@ impl nanocode_http::layer::Sender for ModelPreemptSender {
     }
 }
 
-async fn run_tool_preempt(wire: Arc<PreemptWire>, kv: SimKv) -> Result<(), String> {
+async fn run_tool_preempt(wire: Arc<PreemptWire>, kv: SimSql) -> Result<(), String> {
     let tools = Tools::builder()
         .without_defaults()
         .tool(nanocode::FunctionTool::new(
@@ -344,7 +344,7 @@ async fn run_tool_preempt(wire: Arc<PreemptWire>, kv: SimKv) -> Result<(), Strin
         ))
         .build()
         .map_err(|error| format!("tools: {error}"))?;
-    let store = nanocode::session_store(KeyValueStore::new(kv))
+    let store = nanocode::session_store(kv.store())
         .map_err(|error| format!("session store: {error}"))?;
     let runtime = runtime(
         Arc::new(ToolPreemptSender(Arc::clone(&wire))),
@@ -384,7 +384,7 @@ async fn run_tool_preempt(wire: Arc<PreemptWire>, kv: SimKv) -> Result<(), Strin
     Ok(())
 }
 
-async fn run_model_preempt(wire: Arc<PreemptWire>, kv: SimKv) -> Result<(), String> {
+async fn run_model_preempt(wire: Arc<PreemptWire>, kv: SimSql) -> Result<(), String> {
     let tools = Tools::builder()
         .without_defaults()
         .tool(nanocode::FunctionTool::new(
@@ -395,7 +395,7 @@ async fn run_model_preempt(wire: Arc<PreemptWire>, kv: SimKv) -> Result<(), Stri
         ))
         .build()
         .map_err(|error| format!("tools: {error}"))?;
-    let store = nanocode::session_store(KeyValueStore::new(kv))
+    let store = nanocode::session_store(kv.store())
         .map_err(|error| format!("session store: {error}"))?;
     let runtime = Nanocode::builder()
         .tools(tools)
@@ -443,19 +443,7 @@ async fn run_model_preempt(wire: Arc<PreemptWire>, kv: SimKv) -> Result<(), Stri
 fn simulate_tool_preempt(seed: u64) -> (u64, Vec<String>) {
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
-    let mut profile = Profile::of(seed);
-    profile.before_ppm = 0;
-    profile.after_ppm = 0;
-    profile.torn_ppm = 0;
-    profile.read_ppm = 0;
-    profile.durability = Durability::OnAck;
-    let kv = SimKv::new(
-        seed,
-        profile,
-        StoreMutation::None,
-        false,
-        Arc::clone(&clock),
-    );
+    let kv = SimSql::open(seed, &clock);
     let wire = Arc::new(PreemptWire {
         clock: Arc::clone(&clock),
         calls: AtomicU64::new(0),
@@ -513,19 +501,7 @@ fn simulate_tool_preempt(seed: u64) -> (u64, Vec<String>) {
 fn simulate_model_preempt(seed: u64) -> (u64, Vec<String>) {
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
-    let mut profile = Profile::of(seed);
-    profile.before_ppm = 0;
-    profile.after_ppm = 0;
-    profile.torn_ppm = 0;
-    profile.read_ppm = 0;
-    profile.durability = Durability::OnAck;
-    let kv = SimKv::new(
-        seed,
-        profile,
-        StoreMutation::None,
-        false,
-        Arc::clone(&clock),
-    );
+    let kv = SimSql::open(seed, &clock);
     let wire = Arc::new(PreemptWire {
         clock: Arc::clone(&clock),
         calls: AtomicU64::new(0),
@@ -606,12 +582,12 @@ impl nanocode_http::layer::Sender for RaceSender {
     }
 }
 
-async fn run_boundary_race(wire: Arc<RaceSender>, kv: SimKv) -> Result<(), String> {
+async fn run_boundary_race(wire: Arc<RaceSender>, kv: SimSql) -> Result<(), String> {
     let tools = Tools::builder()
         .without_defaults()
         .build()
         .map_err(|error| format!("tools: {error}"))?;
-    let store = nanocode::session_store(KeyValueStore::new(kv))
+    let store = nanocode::session_store(kv.store())
         .map_err(|error| format!("session store: {error}"))?;
     let runtime = runtime(wire, store, None, tools, true)?;
     let (agent, mut events) = runtime
@@ -653,19 +629,7 @@ async fn run_boundary_race(wire: Arc<RaceSender>, kv: SimKv) -> Result<(), Strin
 fn simulate_boundary_race(seed: u64) -> (u64, Vec<String>) {
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
-    let mut profile = Profile::of(seed);
-    profile.before_ppm = 0;
-    profile.after_ppm = 0;
-    profile.torn_ppm = 0;
-    profile.read_ppm = 0;
-    profile.durability = Durability::OnAck;
-    let kv = SimKv::new(
-        seed,
-        profile,
-        StoreMutation::None,
-        false,
-        Arc::clone(&clock),
-    );
+    let kv = SimSql::open(seed, &clock);
     let wire = Arc::new(RaceSender {
         calls: AtomicU64::new(0),
         bodies: Atom::new(Vec::new()),
@@ -919,12 +883,12 @@ impl nanocode_http::layer::Sender for ConcurrentSender {
     }
 }
 
-async fn run_concurrent_steers(wire: Arc<ConcurrentWire>, kv: SimKv) -> Result<(), String> {
+async fn run_concurrent_steers(wire: Arc<ConcurrentWire>, kv: SimSql) -> Result<(), String> {
     let tools = Tools::builder()
         .without_defaults()
         .build()
         .map_err(|error| format!("tools: {error}"))?;
-    let store = nanocode::session_store(KeyValueStore::new(kv))
+    let store = nanocode::session_store(kv.store())
         .map_err(|error| format!("session store: {error}"))?;
     let runtime = runtime(Arc::new(ConcurrentSender(Arc::clone(&wire))), store, None, tools, true)?;
     let (agent, _events) = runtime
@@ -968,19 +932,7 @@ async fn run_concurrent_steers(wire: Arc<ConcurrentWire>, kv: SimKv) -> Result<(
 fn simulate_concurrent_steers(seed: u64) -> (u64, Vec<String>) {
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
-    let mut profile = Profile::of(seed);
-    profile.before_ppm = 0;
-    profile.after_ppm = 0;
-    profile.torn_ppm = 0;
-    profile.read_ppm = 0;
-    profile.durability = Durability::OnAck;
-    let kv = SimKv::new(
-        seed,
-        profile,
-        StoreMutation::None,
-        false,
-        Arc::clone(&clock),
-    );
+    let kv = SimSql::open(seed, &clock);
     let wire = Arc::new(ConcurrentWire::default());
     let mut wrong = Vec::new();
     match epoch(

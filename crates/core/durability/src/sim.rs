@@ -14,8 +14,6 @@ pub fn refused_snapshot() {
 #[repr(u8)]
 pub enum Mutation {
     None,
-    KvClaimStealsLive,
-    KvClaimSkipsGrace,
     CheckMissesFormats,
     ConcurrentSkipsLockTimeout,
     PurgeUnbatched,

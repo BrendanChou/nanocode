@@ -10,16 +10,14 @@ use nanocode::{
     ClaudeClient, Nanocode, PromptRequest, Thinking, Tools,
     claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
 };
-use nanocode_durability_core::KeyValueStore;
 use nanocode_sync::Atom;
 use serde_json::{Value, json};
 
 use crate::{
     executor::{Clock, Ended},
-    faults::{Durability, Profile},
     rng::Rng,
     steercarry::{epoch, event_stream},
-    store::{Mutation as StoreMutation, SimKv},
+    sqlstore::SimSql,
 };
 
 const SESSION_RECOVER: &str = "0190f5a2-7c1e-7000-8000-0000007a4101";
@@ -158,7 +156,7 @@ fn refusal_response(number: u64) -> String {
     ])
 }
 
-fn runtime(wire: &Arc<Wire>, kv: SimKv) -> Result<Nanocode, String> {
+fn runtime(wire: &Arc<Wire>, kv: SimSql) -> Result<Nanocode, String> {
     let tools = Tools::builder()
         .without_defaults()
         .tool(nanocode::FunctionTool::new(
@@ -177,7 +175,7 @@ fn runtime(wire: &Arc<Wire>, kv: SimKv) -> Result<Nanocode, String> {
     )
     .map_err(|error| format!("claude client: {error}"))?
     .with_transport(ClaudeWire(Arc::clone(wire)));
-    let store = nanocode::session_store(KeyValueStore::new(kv))
+    let store = nanocode::session_store(kv.store())
         .map_err(|error| format!("session store: {error}"))?;
     Nanocode::builder()
         .tools(tools)
@@ -190,7 +188,7 @@ fn runtime(wire: &Arc<Wire>, kv: SimKv) -> Result<Nanocode, String> {
         .map_err(|error| format!("runtime: {error}"))
 }
 
-async fn run_turn(wire: &Arc<Wire>, kv: SimKv, session: &str) -> Result<String, String> {
+async fn run_turn(wire: &Arc<Wire>, kv: SimSql, session: &str) -> Result<String, String> {
     let nanocode = runtime(wire, kv)?;
     let (agent, _events) = nanocode
         .spawn()
@@ -261,14 +259,8 @@ fn check_requests(bodies: &[String]) -> Vec<String> {
     wrong
 }
 
-fn clean_kv(seed: u64, clock: &Arc<Clock>) -> SimKv {
-    let mut profile = Profile::of(seed);
-    profile.before_ppm = 0;
-    profile.after_ppm = 0;
-    profile.torn_ppm = 0;
-    profile.read_ppm = 0;
-    profile.durability = Durability::OnAck;
-    SimKv::new(seed, profile, StoreMutation::None, false, Arc::clone(clock))
+fn clean_kv(seed: u64, clock: &Arc<Clock>) -> SimSql {
+    SimSql::open(seed, clock)
 }
 
 pub fn check(seed: u64, clock: &Arc<Clock>) -> Result<u64, String> {

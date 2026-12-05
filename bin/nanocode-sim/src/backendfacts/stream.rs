@@ -12,15 +12,13 @@ use nanocode::{
     backend::Prompt,
     claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
 };
-use nanocode_durability_core::KeyValueStore;
 use nanocode_sync::Atom;
 use serde_json::json;
 
 use crate::{
     executor::{Clock, Ended, Executor, Task},
-    faults::{Durability, Profile},
     rng::{FNV_OFFSET, Rng, fnv},
-    store::{Mutation as StoreMutation, SimKv},
+    sqlstore::SimSql,
 };
 
 const SCOPE: &str = "backend-facts-stream";
@@ -88,7 +86,7 @@ pub(super) fn event_stream() -> nanocode_http::types::HeaderMap {
     headers
 }
 
-fn runtime(wire: &Arc<Wire>, kv: SimKv) -> Result<Nanocode, String> {
+fn runtime(wire: &Arc<Wire>, kv: SimSql) -> Result<Nanocode, String> {
     let client = ClaudeClient::messages_api(
         BASE_URL,
         "sk-sim",
@@ -101,7 +99,7 @@ fn runtime(wire: &Arc<Wire>, kv: SimKv) -> Result<Nanocode, String> {
         .without_defaults()
         .build()
         .map_err(|error| format!("tools: {error}"))?;
-    let store = nanocode::session_store(KeyValueStore::new(kv))
+    let store = nanocode::session_store(kv.store())
         .map_err(|error| format!("session store: {error}"))?;
     Nanocode::builder()
         .tools(tools)
@@ -152,7 +150,7 @@ async fn held(
     Ok(())
 }
 
-async fn check(wire: &Arc<Wire>, kv: SimKv, cancel: bool) -> Result<u64, String> {
+async fn check(wire: &Arc<Wire>, kv: SimSql, cancel: bool) -> Result<u64, String> {
     let runtime = runtime(wire, kv)?;
     let (agent, events) = runtime
         .spawn()
@@ -190,20 +188,8 @@ pub(super) fn run(seed: u64) -> Result<u64, String> {
     let clock = Clock::new();
     let wire = Arc::new(Wire::default());
     let result = RefCell::new(None);
-    let mut profile = Profile::of(seed);
-    profile.before_ppm = 0;
-    profile.after_ppm = 0;
-    profile.torn_ppm = 0;
-    profile.read_ppm = 0;
-    profile.durability = Durability::OnAck;
     let ended = crate::host::entered(seed, &clock, || {
-        let kv = SimKv::new(
-            seed,
-            profile,
-            StoreMutation::None,
-            false,
-            Arc::clone(&clock),
-        );
+        let kv = SimSql::open(seed, &clock);
         let mut executor = Executor::new(Arc::clone(&clock), Rng::derive(seed, SCOPE));
         let task: Task<'_> = Box::pin(async {
             result.replace(Some(check(&wire, kv, cancel).await));

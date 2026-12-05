@@ -17,16 +17,14 @@ use nanocode::{
     claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     durability::SessionStore,
 };
-use nanocode_durability_core::KeyValueStore;
 use nanocode_sync::Atom;
 use serde_json::{Value, json};
 
 use crate::{
     disk::Disk,
     executor::{Clock, Ended, Executor, Task},
-    faults::{Durability, Profile},
     rng::{FNV_OFFSET, Rng, fnv},
-    store::{Mutation as StoreMutation, SimKv},
+    sqlstore::SimSql,
     turnlog::SimHost,
 };
 
@@ -1554,7 +1552,7 @@ struct Case {
 }
 
 struct Media {
-    kv: SimKv,
+    kv: SimSql,
     disk: Arc<Disk>,
     blobs: nanocode::SharedBlobStore,
     gates: Arc<nanocode_gatelog::MemoryGates>,
@@ -1607,7 +1605,7 @@ impl Media {
                 Ok((opened, None, Some(facts)))
             }
             Store::Kv | Store::PrunedKv => {
-                let opened = nanocode::session_store(KeyValueStore::new(self.kv.clone()))
+                let opened = nanocode::session_store(self.kv.store())
                     .map_err(|error| format!("session store: {error}"))?;
                 Ok((
                     if store == Store::PrunedKv {
@@ -1848,20 +1846,8 @@ pub(crate) fn epoch<T>(
 fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) {
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
-    let mut profile = Profile::of(seed);
-    profile.before_ppm = 0;
-    profile.after_ppm = 0;
-    profile.torn_ppm = 0;
-    profile.read_ppm = 0;
-    profile.durability = Durability::OnAck;
     let media = Media {
-        kv: SimKv::new(
-            seed,
-            profile,
-            StoreMutation::None,
-            false,
-            Arc::clone(&clock),
-        ),
+        kv: SimSql::open(seed, &clock),
         disk: Disk::new(),
         blobs: Arc::new(nanocode_durability::MemoryBlobStore::new()),
         gates: Arc::new(nanocode_gatelog::MemoryGates::new()),

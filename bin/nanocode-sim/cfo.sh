@@ -45,10 +45,6 @@ workers=${NANOCODE_CFO_WORKERS:-$(cpu_count "$fuzz_cpus")}
 results=$root/results.jsonl
 logs=$root/failures
 default_table='
-16 store_content pass --scenario store
-4 store_content_twice pass --scenario store --twice
-16 store_slots pass --scenario store --records slots
-4 store_slots_twice pass --scenario store --records slots --twice
 16 agents pass --scenario agents
 4 agents_twice pass --scenario agents --twice
 8 turns_turnlog pass --scenario turns --policy turnlog
@@ -58,13 +54,13 @@ default_table='
 2 turns_gatelog_twice pass --scenario turns --policy gatelog --twice
 2 turns_gatelog_calm pass --scenario turns --policy gatelog --calm
 8 runtime_memory pass --scenario runtime --store memory
-8 runtime_kv pass --scenario runtime --store kv
+8 runtime_sql pass --scenario runtime --store sql
 2 runtime_memory_twice pass --scenario runtime --store memory --twice
-2 runtime_kv_twice pass --scenario runtime --store kv --twice
-2 runtime_kv_calm pass --scenario runtime --store kv --calm
-8 runtime_kv_http pass --scenario runtime --store kv --wire http
+2 runtime_sql_twice pass --scenario runtime --store sql --twice
+2 runtime_sql_calm pass --scenario runtime --store sql --calm
+8 runtime_sql_http pass --scenario runtime --store sql --wire http
 4 runtime_memory_http pass --scenario runtime --store memory --wire http
-2 runtime_kv_http_twice pass --scenario runtime --store kv --wire http --twice
+2 runtime_sql_http_twice pass --scenario runtime --store sql --wire http --twice
 8 websocket pass --scenario websocket
 2 websocket_twice pass --scenario websocket --twice
 8 http_server pass --scenario http_server
@@ -106,12 +102,6 @@ default_table='
 1 canary_streams_tls_cache_by_capacity canary --scenario streams --mutation tls_cache_by_capacity
 1 canary_streams_tls_encrypted_ccs canary --scenario streams --mutation tls_encrypted_ccs
 1 canary_streams_tls_late_key_update canary --scenario streams --mutation tls_late_key_update
-1 canary_cas_ignores_expected canary --scenario store --mutation cas_ignores_expected
-1 canary_record_insert_drops canary --scenario store --mutation record_insert_drops
-1 canary_power_loss_drops_acked canary --scenario store --mutation power_loss_drops_acked
-1 canary_record_insert_overwrites canary --scenario store --records slots --mutation record_insert_overwrites
-1 canary_cache_keeps_blank canary --scenario store --mutation cache_keeps_blank
-1 canary_staged_refuses_rewrite canary --scenario store --mutation staged_refuses_rewrite
 1 canary_durable_seq_before_commit canary --scenario turns --mutation durable_seq_before_commit
 1 canary_finish_before_row canary --scenario turns --mutation finish_before_row
 1 canary_gate_releases_early canary --scenario turns --mutation gate_releases_early
@@ -119,10 +109,10 @@ default_table='
 1 canary_recovery_skips_clientless canary --scenario turns --mutation recovery_skips_clientless
 1 canary_tick_not_atomic canary --scenario turns --mutation tick_not_atomic
 1 canary_seal_skipped canary:250 --scenario turns --live-seqs floor --mutation seal_skipped
-1 canary_http_reuse_dirty canary:100 --scenario runtime --store kv --wire http --mutation http-reuse-dirty
-1 canary_http_no_read_timeout canary:200 --scenario runtime --store kv --wire http --mutation http-no-read-timeout
-1 canary_tool_result_twice canary:40 --scenario runtime --store kv --wire http --mutation tool-result-twice
-1 canary_http_coding_passthrough canary:40 --scenario runtime --store kv --wire http --mutation http-coding-passthrough
+1 canary_http_reuse_dirty canary:100 --scenario runtime --store sql --wire http --mutation http-reuse-dirty
+1 canary_http_no_read_timeout canary:200 --scenario runtime --store sql --wire http --mutation http-no-read-timeout
+1 canary_tool_result_twice canary:40 --scenario runtime --store sql --wire http --mutation tool-result-twice
+1 canary_http_coding_passthrough canary:40 --scenario runtime --store sql --wire http --mutation http-coding-passthrough
 1 canary_drop_cancelled_prompt canary:100 --scenario runtime --mutation drop-cancelled-prompt
 1 canary_runtime_prompt_unacked canary:16 --scenario runtime --store log --mutation prompt-unacked
 1 canary_runtime_resumed_order_lost canary:100 --scenario runtime --store log --children remote --mutation resumed-order-lost
@@ -164,8 +154,8 @@ default_table='
 # turns_turnlog_takeover: TurnLog-only (--policy turnlog); GateLog is the only durability design.
 4 turns_turnlog_chain_bytes pass --scenario turns --policy turnlog --chain-bytes 32768 --state-bytes 131072
 # turns_turnlog_chain_bytes_snapshots: TurnLog-only (--policy turnlog); GateLog is the only durability design.
-4 runtime_kv_remote pass --scenario runtime --store kv --children remote
-1 runtime_kv_remote_twice pass --scenario runtime --store kv --children remote --twice
+4 runtime_sql_remote pass --scenario runtime --store sql --children remote
+1 runtime_sql_remote_twice pass --scenario runtime --store sql --children remote --twice
 8 hands pass --scenario hands
 2 hands_twice pass --scenario hands --twice
 8 executor pass --scenario executor
@@ -183,7 +173,7 @@ default_table='
 1 canary_retire_skipped canary --scenario turns --policy turnlog --retain 1 --mutation retire_skipped
 1 canary_takeover_opens canary --scenario turns --policy turnlog --snapshot-rows 4 --takeover --mutation takeover_opens
 1 canary_hedge_unmarked canary:200 --scenario runtime --mutation hedge-unmarked
-1 canary_http_real_elapsed canary:40 --scenario runtime --store kv --wire http --twice --mutation http-real-elapsed
+1 canary_http_real_elapsed canary:40 --scenario runtime --store sql --wire http --twice --mutation http-real-elapsed
 1 canary_child_acks_early canary:1000 --scenario runtime --children remote --mutation child-acks-early
 1 canary_child_adopts_turn canary:400 --scenario runtime --children remote --mutation child-adopts-turn
 1 canary_cross_family_stays_native canary:100 --scenario runtime --children remote --mutation cross-family-stays-native
@@ -191,9 +181,9 @@ default_table='
 1 runtime_log_pinned_lost_snapshot_answer pass --scenario runtime --store log --seed 48
 4 runtime_log_board pass --scenario runtime --store log --subagents-board
 1 runtime_board_pinned_claim_terminal pass --scenario runtime --subagents-board --seed 1795172135120000028
-1 runtime_kv_remote_pinned_close_message pass --scenario runtime --store kv --children remote --seed 559288643416904524
-1 runtime_kv_remote_pinned_close_cancel pass --scenario runtime --store kv --children remote --seed 557886671430719270
-1 runtime_kv_remote_pinned_close_start pass --scenario runtime --store kv --children remote --seed 7300000000000016081
+1 runtime_sql_remote_pinned_close_message pass --scenario runtime --store sql --children remote --seed 559288643416904524
+1 runtime_sql_remote_pinned_close_cancel pass --scenario runtime --store sql --children remote --seed 557886671430719270
+1 runtime_sql_remote_pinned_close_start pass --scenario runtime --store sql --children remote --seed 7300000000000016081
 4 agents_board pass --scenario agents --subagents-board
 4 hands_fleet pass --scenario hands --fleet 4
 1 canary_coordinator_forgets_spawns canary:200 --scenario runtime --children remote --mutation coordinator-forgets-spawns
@@ -201,12 +191,12 @@ default_table='
 1 canary_board_failures_unread canary:100 --scenario agents --subagents-board --mutation board_failures_unread
 1 canary_fleet_swallow_unsent canary:250 --scenario hands --fleet 4 --mutation fleet_swallow_unsent
 1 canary_child_forgets_notice canary:100 --scenario runtime --children remote --mutation child-forgets-notice
-1 canary_child_conversation_claimed canary:300 --scenario runtime --store kv --children remote --mutation child-conversation-claimed
+1 canary_child_conversation_claimed canary:300 --scenario runtime --store sql --children remote --mutation child-conversation-claimed
 1 canary_child_respawns_fresh canary:400 --scenario runtime --children remote --mutation child-respawns-fresh
-1 canary_child_resume_messaged canary:16 --scenario runtime --store kv --children remote --mutation child-resume-messaged
+1 canary_child_resume_messaged canary:16 --scenario runtime --store sql --children remote --mutation child-resume-messaged
 1 canary_child_delivery_fresh canary:1000 --scenario runtime --children remote --mutation child-delivery-fresh
-1 runtime_kv_remote_cancel_unsent pass:16 --scenario runtime --store kv --children remote --child-cancel-unsent-once
-1 canary_child_cancel_unretried canary:16:16 --scenario runtime --store kv --children remote --child-cancel-unsent-once --mutation child-cancel-unretried
+1 runtime_sql_remote_cancel_unsent pass:16 --scenario runtime --store sql --children remote --child-cancel-unsent-once
+1 canary_child_cancel_unretried canary:16:16 --scenario runtime --store sql --children remote --child-cancel-unsent-once --mutation child-cancel-unretried
 4 runtime_log_remote pass --scenario runtime --store log --children remote
 1 canary_child_tree_unreopened canary:100 --scenario runtime --store log --children remote --mutation child-tree-unreopened
 1 canary_child_remote_calls_unlogged canary:100 --scenario runtime --store log --children remote --mutation child-remote-calls-unlogged
@@ -591,11 +581,7 @@ default_table='
 1 canary_subagents_board_steers_never_delivered canary:40 --scenario agents --subagents-board-mutation steers_never_delivered
 1 canary_subagents_board_refresh_once canary:40 --scenario runtime --subagents-board-mutation refresh_once
 1 canary_board_fenced_unsettled canary:40 --scenario board --mutation fenced_unsettled
-1 canary_runtime_kv_power_loss_drops_acked canary:100 --scenario runtime --store kv --mutation power_loss_drops_acked
-1 canary_runtime_kv_power_loss_drops_acceptance canary:100 --scenario runtime --store kv --mutation power_loss_drops_acceptance
-1 canary_runtime_kv_subagent_journal_keeps_revision canary:100:31 --scenario runtime --store kv --mutation subagent_journal_keeps_revision
-1 canary_runtime_kv_cell_journal_keeps_head canary:200:17 --scenario runtime --store kv --mutation cell_journal_keeps_head
-1 canary_runtime_kv_record_insert_drops canary:100 --scenario runtime --store kv --mutation record_insert_drops
+1 canary_runtime_sql_subagent_journal_keeps_revision canary:100:20 --scenario runtime --store sql --mutation subagent_journal_keeps_revision
 1 canary_capture_redact_then_trim canary:4000 --scenario capture --mutation redact_then_trim
 8 cell_calls pass --scenario cell_calls
 2 cell_calls_twice pass --scenario cell_calls --twice
@@ -791,10 +777,6 @@ default_table='
 1 canary_migrated_prepare_migrates canary:32 --scenario migrated --mutation prepare_migrates
 1 canary_migrated_concurrent_skips_lock_timeout canary:32 --scenario migrated --mutation concurrent_skips_lock_timeout
 1 canary_migrated_read_serves_ahead canary:32 --scenario migrated --mutation read_serves_ahead
-4 kv_lease pass --scenario kv_lease
-1 kv_lease_twice pass --scenario kv_lease --twice
-1 canary_kv_lease_claim_steals_live canary:16 --scenario kv_lease --mutation claim_steals_live
-1 canary_kv_lease_claim_skips_grace canary:16 --scenario kv_lease --mutation claim_skips_grace
 4 write_set pass --scenario write_set
 1 write_set_twice pass --scenario write_set --twice
 1 write_set_do pass --scenario write_set --store do

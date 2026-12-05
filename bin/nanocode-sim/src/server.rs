@@ -307,7 +307,6 @@ pub(crate) fn events_after(
 pub struct Reply {
     pub body: String,
     pub label: String,
-    pub held: bool,
 }
 
 pub struct ModelServer {
@@ -564,19 +563,6 @@ impl ModelServer {
                 "durable_receipt_rewound: the model saw {label}'s submit_result receipt marked durable in epoch {epoch}, then after a restart got a request for {label} without it"
             ));
         }
-        let held = receipted
-            && self.world.holds_receipt()
-            && accepted_receipt(
-                messages
-                    .last()
-                    .map(std::slice::from_ref)
-                    .unwrap_or_default(),
-            );
-        if held {
-            self.world.trace(&format!(
-                "model holds {label}'s answer to its receipt until the crash"
-            ));
-        }
         if let Agent::Root { turn, .. } = conversation.agent {
             self.world.see(&label, turn);
             self.check_root(&label, turn, &messages);
@@ -598,7 +584,6 @@ impl ModelServer {
         Ok(Reply {
             body: events(&model, &id, &block, delta, stop),
             label,
-            held,
         })
     }
 

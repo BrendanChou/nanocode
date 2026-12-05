@@ -12,7 +12,6 @@ use nanocode::{
     ClaudeClient, Nanocode, PromptRequest, Thinking, Tools,
     durability::{MemoryStore, SessionStore, TurnStatus},
 };
-use nanocode_durability_core::KeyValueStore;
 use nanocode_gatelog::{Codec, MemoryGates};
 use nanocode_gates::{GateConfig, GateFacts, GateStateStore, SharedGates, Window};
 use serde_json::{Value, json};
@@ -21,12 +20,11 @@ use crate::{
     children::{ChildDisk, ChildFaults, ChildMutation, Host, SimChildren},
     disk::Disk,
     executor::{Clock, Ended, Executor, Task},
-    faults::Profile,
     httpd::{Connector, HttpFaults, HttpServer, WireMutation},
     network::{Network, NetworkFaults, Transport},
     rng::Rng,
     server::{CHILD_MARK, EFFECT_TOOL, final_text, root_prompt, word_after},
-    store::{Mutation, SimKv},
+    sqlstore::SimSql,
     turnlog::SimHost,
     world::{World, WorldCounts},
 };
@@ -55,7 +53,7 @@ const EPOCHS_MAX: u64 = CRASHES_MAX + 1;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreKind {
     Memory,
-    Kv,
+    Sql,
     GateLog,
 }
 
@@ -63,7 +61,7 @@ impl StoreKind {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "memory" => Some(Self::Memory),
-            "kv" => Some(Self::Kv),
+            "sql" => Some(Self::Sql),
             "log" | "gatelog" => Some(Self::GateLog),
             _ => None,
         }
@@ -72,7 +70,7 @@ impl StoreKind {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Memory => "memory",
-            Self::Kv => "kv",
+            Self::Sql => "sql",
             Self::GateLog => "log",
         }
     }
@@ -135,9 +133,43 @@ pub struct WholeOptions {
     pub mutation: WireMutation,
     pub children: ChildMode,
     pub child_mutation: ChildMutation,
-    pub store_mutation: Mutation,
+    pub store_mutation: JournalMutation,
     pub deferred_start: bool,
     pub child_cancel_unsent_once: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JournalMutation {
+    None,
+    SubagentJournalKeepsRevision,
+}
+
+impl JournalMutation {
+    const ALL: [Self; 1] = [Self::SubagentJournalKeepsRevision];
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mutation| mutation.name() == name)
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::SubagentJournalKeepsRevision => "subagent_journal_keeps_revision",
+        }
+    }
+
+    pub fn names() -> String {
+        Self::ALL.map(Self::name).join("|")
+    }
+
+    const fn journal(self) -> nanocode_durability::sim::Mutation {
+        match self {
+            Self::None => nanocode_durability::sim::Mutation::None,
+            Self::SubagentJournalKeepsRevision => {
+                nanocode_durability::sim::Mutation::SubagentJournalKeepsRevision
+            }
+        }
+    }
 }
 
 impl Default for WholeOptions {
@@ -150,7 +182,7 @@ impl Default for WholeOptions {
             mutation: WireMutation::None,
             children: ChildMode::Local,
             child_mutation: ChildMutation::None,
-            store_mutation: Mutation::None,
+            store_mutation: JournalMutation::None,
             deferred_start: false,
             child_cancel_unsent_once: false,
         }
@@ -205,11 +237,11 @@ impl Shape {
         let store = options.store.unwrap_or_else(|| match options.children {
             ChildMode::Remote => StoreKind::GateLog,
             ChildMode::Local if rng.chance(crate::rng::PPM / 2) => StoreKind::Memory,
-            ChildMode::Local => StoreKind::Kv,
+            ChildMode::Local => StoreKind::Sql,
         });
         let crashes = match store {
             StoreKind::Memory => Vec::new(),
-            StoreKind::Kv | StoreKind::GateLog => {
+            StoreKind::Sql | StoreKind::GateLog => {
                 let count = rng.range(0, CRASHES_MAX);
                 let mut crashes: Vec<u64> = (0..count)
                     .map(|_| rng.range(0, CRASH_HORIZON_MS) * 1_000_000)
@@ -400,7 +432,7 @@ impl nanocode_gates::Tools for NoEffects {
 
 struct Durable {
     kind: StoreKind,
-    kv: Option<SimKv>,
+    sql: Option<SimSql>,
     disk: Arc<Disk>,
     gates: Arc<MemoryGates>,
     folded: Arc<nanocode_sync::Atom<Option<Vec<u8>>>>,
@@ -450,9 +482,7 @@ impl Durable {
                     nanocode::session_store(store)
                         .map_err(|error| format!("session store: {error}"))
                 }),
-            StoreKind::Kv => nanocode::session_store(KeyValueStore::new(
-                self.kv.clone().expect("a kv seed has a kv"),
-            ))
+            StoreKind::Sql => nanocode::session_store(self.sql.as_ref().expect("a sql seed has a sql store").store())
             .map_err(|error| format!("session store: {error}")),
             StoreKind::GateLog => {
                 let facts = Arc::new(GateFacts::new(GateConfig {
@@ -1010,11 +1040,8 @@ async fn settle(
     Ok(())
 }
 
-/// Whether a call that failed may run again because a journal write landed
-/// while the store reported it lost. Retries are bounded, so a writer that
-/// never reads the head back still fails.
 fn lost_before(retries: &mut u32) -> bool {
-    if crate::store::journal_losses() == 0 || *retries >= LOST_JOURNAL_RETRIES {
+    if crate::sqlstore::journal_losses() == 0 || *retries >= LOST_JOURNAL_RETRIES {
         return false;
     }
     *retries += 1;
@@ -1350,10 +1377,6 @@ fn drop_spawned() {
     }
 }
 
-/// The most a seed loses of its journal head writes (each lands while its writer sees an
-/// error). Drawn per seed from 0 up to every write: a lost cell or subagent head followed by a
-/// crash is what the journal canaries need, and failed turns barely move with it (1328 to 1334
-/// of 14376 over 4800 seeds against a 6% cap).
 const JOURNAL_LOST_PPM_MAX: u64 = 1_000_000;
 
 pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
@@ -1427,11 +1450,8 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
     if shape.child_faults.cancel_unsent_once {
         world.target_cancel(format!("{}.t0.", label_of(0)));
     }
-    if options.store_mutation == Mutation::PowerLossDropsAcceptance {
-        world.hold_receipts();
-    }
     nanocode_durability::sim::mutate(options.store_mutation.journal());
-    crate::store::forget_journal_losses();
+    crate::sqlstore::forget_journal_losses();
     let wire = match shape.wire {
         WireKind::Transport => Wire::Transport(Arc::new(Network::new(
             seed,
@@ -1469,25 +1489,9 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
             rolls: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         },
         kind: shape.store,
-        kv: (shape.store == StoreKind::Kv).then(|| {
-            let mut profile = Profile::of(seed);
-            profile.before_ppm = 0;
-            profile.after_ppm = 0;
-            profile.torn_ppm = 0;
-            profile.read_ppm = 0;
-            profile.durability = crate::faults::Durability::OnAck;
-            let kv = SimKv::new(
-                seed,
-                profile,
-                options.store_mutation,
-                false,
-                Arc::clone(&clock),
-            );
-            // Journal heads that land while their writer sees an error are the
-            // only store fault here: the runtime must read the head back.
+        sql: (shape.store == StoreKind::Sql).then(|| {
             let lost = Rng::derive(seed, "whole journal lost").range(0, JOURNAL_LOST_PPM_MAX);
-            kv.with(|kv| kv.journal_lost_ppm = lost);
-            kv
+            SimSql::losing(seed, lost, &clock)
         }),
     };
     let client = Client {
@@ -1526,7 +1530,6 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
         });
         let crash_at = crashes.pop_front();
         world.begin_epoch(number);
-        world.crash_pending(crash_at.is_some());
         let ended = executor.run(vec![task], crash_at);
         drop(executor);
         drop_spawned();
@@ -1534,13 +1537,6 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
             (Ended::Crashed, _) => {
                 stats.crashes += 1;
                 world.trace(&format!("crash in epoch {number}"));
-                if let Some(kv) = &durable.kv {
-                    let lost = kv.with(crate::store::Kv::power_loss);
-                    world.trace(&format!(
-                        "power loss reverted {} writes, survived through #{}",
-                        lost.reverted, lost.survived_seq
-                    ));
-                }
             }
             (_, Some(outcome)) => {
                 verdict = Some(outcome);
@@ -1561,9 +1557,6 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
     let verdict = match verdict {
         Some(Ok(Some(before))) => {
             stats.epochs += 1;
-            if let Some(kv) = &durable.kv {
-                kv.with(crate::store::Kv::power_loss);
-            }
             let result = RefCell::new(None);
             world.begin_epoch(EPOCHS_MAX);
             let mut executor =
