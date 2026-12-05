@@ -1123,7 +1123,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
     pub(crate) fn sealed_template(body: &[u8]) -> Result<Vec<u8>, StoreError> {
         let sealed = match template_writable() {
             Some(_) => {
-                seal_template(body, Level::MAX).map_err(|error| invalid(error.to_string()))?
+                seal_template(body, Level::MIN).map_err(|error| invalid(error.to_string()))?
             }
             None => None,
         };

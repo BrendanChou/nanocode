@@ -159,7 +159,7 @@ pub const TEMPLATE_VERSION: u8 = 1;
 
 pub const DEFAULT_TEMPLATE: Option<u8> = None;
 
-const TEMPLATE_RELEASES: [(u8, Option<&str>); 1] = [(TEMPLATE_VERSION, None)];
+const TEMPLATE_RELEASES: [(u8, Option<&str>); 1] = [(TEMPLATE_VERSION, Some("build-e60586f"))];
 
 pub const CELLS_FAMILY: &str = "gatelog_cells";
 
@@ -315,7 +315,7 @@ pub fn template_releases() -> Vec<(u8, Option<&'static str>)> {
 
 #[must_use]
 pub fn template_writable() -> Option<u8> {
-    if crate::sim::formats_released() {
+    if crate::sim::formats_released() || crate::sim::templates_released() {
         return Some(TEMPLATE_VERSION);
     }
     assert!(

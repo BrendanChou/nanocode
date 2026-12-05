@@ -253,3 +253,14 @@ pub fn release_codex_turns(released: bool) {
 pub(crate) fn codex_turns_released() -> bool {
     CODEX_TURNS_RELEASED.load(std::sync::atomic::Ordering::Relaxed)
 }
+
+static TEMPLATES_RELEASED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn release_templates(released: bool) {
+    TEMPLATES_RELEASED.store(released, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn templates_released() -> bool {
+    TEMPLATES_RELEASED.load(std::sync::atomic::Ordering::Relaxed)
+}

@@ -1921,7 +1921,7 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     sim.drive(writers);
     let (acked, fenced, restarts) = (sim.acked.len() as u64, sim.fenced, sim.restarts);
     drop(sim);
-    templated(run, &db, layout, binary, released);
+    templated(run, &db, layout, binary, gatelog::formats::template_writable().is_some());
     gatelog::sim::release_formats(false);
     if let Err(error) = block_on(check_at_risk_and_busy_dst(run)) {
         run.fail(Invariant::D1, error);
