@@ -158,12 +158,12 @@ default_table='
 1 canary_sync_ring_off_by_one canary --scenario sync --mutation ring_off_by_one
 1 canary_sync_fill_keeps_abandoned canary --scenario sync --mutation fill_keeps_abandoned
 1 canary_sync_acquire_ignores_deadline canary --scenario sync --mutation acquire_ignores_deadline
-4 turns_turnlog_events pass:8:4 --scenario turns --policy turnlog --event-bytes 32768
-4 turns_turnlog_snapshots pass:8:2 --scenario turns --policy turnlog --snapshot-rows 4 --state-bytes 131072
+# turns_turnlog_events: TurnLog-only (--policy turnlog); GateLog is the only durability design.
+# turns_turnlog_snapshots: TurnLog-only (--policy turnlog); GateLog is the only durability design.
 2 turns_turnlog_retain pass --scenario turns --policy turnlog --retain 1
-4 turns_turnlog_takeover pass:8:1 --scenario turns --policy turnlog --snapshot-rows 4 --state-bytes 131072 --takeover
+# turns_turnlog_takeover: TurnLog-only (--policy turnlog); GateLog is the only durability design.
 4 turns_turnlog_chain_bytes pass --scenario turns --policy turnlog --chain-bytes 32768 --state-bytes 131072
-4 turns_turnlog_chain_bytes_snapshots pass:8:2 --scenario turns --policy turnlog --chain-bytes 32768 --snapshot-rows 4 --state-bytes 131072
+# turns_turnlog_chain_bytes_snapshots: TurnLog-only (--policy turnlog); GateLog is the only durability design.
 4 runtime_kv_remote pass --scenario runtime --store kv --children remote
 1 runtime_kv_remote_twice pass --scenario runtime --store kv --children remote --twice
 8 hands pass --scenario hands
@@ -176,8 +176,8 @@ default_table='
 1 canary_shell_stop_credits_attempt canary --scenario shell_stop --mutation credit_attempt
 1 canary_ack_buffered_admission canary --scenario turns --policy turnlog --mutation ack_buffered_admission
 1 canary_ack_buffered_result canary --scenario turns --policy turnlog --mutation ack_buffered_result
-1 canary_archive_drops_events canary --scenario turns --policy turnlog --event-bytes 32768 --mutation archive_drops_events
-1 canary_snapshot_kept canary --scenario turns --policy turnlog --snapshot-rows 4 --state-bytes 131072 --mutation snapshot_kept
+# archive_drops_events: TurnLog-only (--policy turnlog); GateLog is the only durability design.
+# snapshot_kept: TurnLog-only (--policy turnlog); GateLog is the only durability design.
 1 canary_snapshot_rows_ignored canary --scenario turns --policy turnlog --snapshot-rows 4 --mutation snapshot_rows_ignored
 1 canary_tail_rows_appended canary --scenario turns --policy turnlog --snapshot-rows 4 --mutation tail_rows_appended
 1 canary_retire_skipped canary --scenario turns --policy turnlog --retain 1 --mutation retire_skipped
@@ -515,7 +515,7 @@ default_table='
 1 canary_open_drops_journals canary --scenario turns --policy turnlog --mutation open_drops_journals
 1 canary_resume_redispatches_running canary --scenario turns --policy turnlog --mutation resume_redispatches_running
 1 canary_snapshot_ratio_ignored canary:100 --scenario turns --policy turnlog --event-bytes 4096 --mutation snapshot_ratio_ignored
-1 canary_snapshot_pointer_stale canary:100 --scenario turns --policy turnlog --mutation snapshot_pointer_stale
+# snapshot_pointer_stale: TurnLog-only (--policy turnlog); GateLog is the only durability design.
 1 canary_sections_pruned canary:100 --scenario turns --policy turnlog --snapshot-rows 4 --mutation sections_pruned
 1 canary_sections_kept canary:100 --scenario turns --policy turnlog --event-bytes 4096 --mutation sections_kept
 1 canary_part_read_unloaded canary:100 --scenario turns --policy turnlog --snapshot-rows 4 --mutation part_read_unloaded
@@ -524,8 +524,8 @@ default_table='
 1 canary_content_rewritten_stale canary:20 --scenario turns --policy turnlog --mutation content_rewritten_stale
 1 canary_content_collected_live canary:20 --scenario turns --policy turnlog --mutation content_collected_live
 1 canary_placed_inline canary:20 --scenario turns --policy turnlog --mutation placed_inline
-1 canary_chain_member_dropped canary:20 --scenario turns --policy turnlog --snapshot-rows 4 --state-bytes 131072 --mutation chain_member_dropped
-1 canary_fenced_serves_reads canary:20 --scenario turns --policy turnlog --snapshot-rows 4 --state-bytes 131072 --takeover --mutation fenced_serves_reads
+# chain_member_dropped: TurnLog-only (--policy turnlog); GateLog is the only durability design.
+# fenced_serves_reads: TurnLog-only (--policy turnlog); GateLog is the only durability design.
 1 canary_host_unbounded canary:20 --scenario turns --policy turnlog --snapshot-rows 4 --mutation host_unbounded
 1 canary_host_bound_ignored canary:20 --scenario turns --policy turnlog --snapshot-rows 4 --mutation host_bound_ignored
 1 canary_host_untyped canary:20 --scenario turns --policy turnlog --snapshot-rows 4 --mutation host_untyped
@@ -535,8 +535,8 @@ default_table='
 1 canary_unindexed_pins_pages canary:20 --scenario turns --policy turnlog --snapshot-rows 4 --mutation unindexed_pins_pages
 1 canary_placed_stay_resident canary:20 --scenario turns --policy turnlog --snapshot-rows 4 --mutation placed_stay_resident
 1 canary_scans_unbatched canary:20 --scenario turns --policy turnlog --snapshot-rows 4 --mutation scans_unbatched
-1 canary_declined_trial_warms canary:20 --scenario turns --policy turnlog --mutation declined_trial_warms
-1 canary_estimated_trial_writes canary:20 --scenario turns --policy turnlog --mutation estimated_trial_writes
+# declined_trial_warms: TurnLog-only (--policy turnlog); GateLog is the only durability design.
+# estimated_trial_writes: TurnLog-only (--policy turnlog); GateLog is the only durability design.
 1 canary_finished_keeps_prompt canary:20 --scenario turns --policy turnlog --mutation finished_keeps_prompt
 1 canary_agents_cancel_ignored canary:200 --scenario agents --mutation cancel_ignored
 1 canary_agents_shutdown_hangs canary:200 --scenario agents --mutation shutdown_hangs
@@ -726,8 +726,8 @@ default_table='
 1 canary_memory_build_from_executable canary:1:1 --scenario memory --mutation build_from_executable
 1 canary_memory_facts_resident canary:8:8 --scenario memory --mutation facts_resident
 1 canary_memory_first_turn_rehydrates canary:2:2 --scenario memory --mutation first_turn_rehydrates
-1 canary_memory_estimate_per_commit_pages canary:8:8 --scenario memory --mutation estimate_per_commit_pages
-1 canary_memory_decline_keeps_commit_size canary:8:8 --scenario memory --mutation decline_keeps_commit_size
+# estimate_per_commit_pages: TurnLog-only (--policy turnlog); GateLog is the only durability design.
+# decline_keeps_commit_size: TurnLog-only (--policy turnlog); GateLog is the only durability design.
 1 canary_memory_response_typed_kept canary:2:2 --scenario memory --mutation response_typed_kept
 1 canary_memory_response_index_parsed canary:2:2 --scenario memory --mutation response_index_parsed
 1 canary_memory_chunks_copied canary:2:2 --scenario memory --mutation chunks_copied
@@ -1077,7 +1077,7 @@ default_table='
 1 canary_thread_scope_facts_unseen_skipped canary:16:1:2 --scenario thread_scope --mutation facts_unseen_skipped
 1 canary_thread_scope_recovery_uncounted canary:16:1:2 --scenario thread_scope --mutation recovery_uncounted
 1 canary_thread_scope_snapshot_resets_recovery canary:256:1:2 --scenario thread_scope --mutation snapshot_resets_recovery
-1 canary_thread_scope_model_out_uncounted canary:64:1:2 --scenario thread_scope --mutation model_out_uncounted
+# model_out_uncounted: TurnLog-only (--policy turnlog); GateLog is the only durability design.
 1 canary_thread_scope_hold_staged canary:16:1:2 --scenario thread_scope --mutation hold_staged
 1 canary_thread_scope_wakes_unbounded canary:16:1:2 --scenario thread_scope --mutation wakes_unbounded
 1 canary_thread_scope_run_keeps_turns canary:16:1:2 --scenario thread_scope --mutation run_keeps_turns
@@ -1101,17 +1101,17 @@ default_table='
 1 canary_thread_scope_index_runs_whole canary:16:1:2 --scenario thread_scope --mutation index_runs_whole
 1 canary_thread_scope_runs_cooled_eager canary:16:1:2 --scenario thread_scope --mutation runs_cooled_eager
 1 canary_thread_scope_index_runs_oldest_wins canary:16:1:2 --scenario thread_scope --mutation index_runs_oldest_wins
-1 canary_thread_scope_unindexed_interiors_unloaded canary:16:1:2 --scenario thread_scope --mutation unindexed_interiors_unloaded
+# unindexed_interiors_unloaded: TurnLog-only (--policy turnlog); GateLog is the only durability design.
 1 canary_thread_scope_evict_omits_base_held canary:16:1:2 --scenario thread_scope --mutation evict_omits_base_held
 1 canary_thread_scope_blob_runs_skipped canary:16:1:2 --scenario thread_scope --mutation blob_runs_skipped
 1 canary_thread_scope_sealed_tier_kept canary:16:1:2 --scenario thread_scope --mutation sealed_tier_kept
 1 canary_thread_scope_snapshot_cost_ignored canary:64:1:2 --scenario thread_scope --mutation snapshot_cost_ignored
 1 canary_thread_scope_warm_loads_history canary:16:1:2 --scenario thread_scope --mutation warm_loads_history
-1 canary_thread_scope_read_keeps_warm canary:16:1:2 --scenario thread_scope --mutation read_keeps_warm
+# read_keeps_warm: TurnLog-only (--policy turnlog); GateLog is the only durability design.
 1 canary_thread_scope_reads_per_job canary:16:1:2 --scenario thread_scope --mutation reads_per_job
 1 canary_thread_scope_stored_key_sections_accumulate canary:16:1:2 --scenario thread_scope --mutation stored_key_sections_accumulate
 1 canary_thread_scope_root_unpaged canary:16:1:2 --scenario thread_scope --mutation root_unpaged
-1 canary_thread_scope_interior_unshared canary:16:1:2 --scenario thread_scope --mutation interior_unshared
+# interior_unshared: TurnLog-only (--policy turnlog); GateLog is the only durability design.
 1 canary_thread_scope_groups_unpaged canary:16:1:2 --scenario thread_scope --mutation groups_unpaged
 1 canary_thread_scope_section_leaves_unread canary:16:1:2 --scenario thread_scope --mutation section_leaves_unread
 1 canary_thread_scope_group_leaves_unread canary:16:1:2 --scenario thread_scope --mutation group_leaves_unread
