@@ -26,10 +26,10 @@ use crate::{
     input::Prompt,
     log_common::{encoded, logged, raw},
     session_log::{
-        LogPage, LoggedEvent, Started, Submission, Submitted, TurnRecord, TurnState, now,
-        submission_digest,
+        LogPage, LoggedEvent, Replaced, Started, Submission, Submitted, TurnRecord, TurnState,
+        edited, now, submission_digest,
     },
-    turn_log::{EventLog, Logged, Recording, TurnLog},
+    turn_log::{EventLog, Guarded, Logged, Recording, TurnLog},
 };
 
 
@@ -178,6 +178,16 @@ struct State {
     store: Arc<dyn TurnFacts>,
     turns: Vec<TurnRecord>,
     seq: u64,
+    edits: HashMap<String, HashMap<String, String>>,
+}
+
+#[derive(Serialize)]
+struct Replacement<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    request_id: &'a str,
+    edit_id: &'a str,
+    digest: &'a str,
 }
 
 /// A session's turn log kept as facts in its gate log.
@@ -383,6 +393,68 @@ impl State {
         let event = logged(seq, Some(&record.request_id), now(), body);
         self.turns.push(record.clone());
         Ok(Submitted::Accepted { record, event })
+    }
+
+    fn replaced(
+        &mut self,
+        request_id: &str,
+        edit_id: &str,
+        text: &str,
+        steering: bool,
+    ) -> Result<Guarded<Replaced>, StoreError> {
+        if edit_id.is_empty() {
+            return Err(StoreError::NotCommitted(
+                "an edit ID must not be empty".into(),
+            ));
+        }
+        let edit = submission_digest(&Prompt::new(text), None)?;
+        let Some(index) = self.position(request_id) else {
+            return Ok(Guarded::Ready(Replaced::NotQueued));
+        };
+        if let Some(applied) = self
+            .edits
+            .get(request_id)
+            .and_then(|edits| edits.get(edit_id))
+        {
+            return Ok(Guarded::Ready(if *applied == edit {
+                Replaced::Applied(None)
+            } else {
+                Replaced::Conflict
+            }));
+        }
+        if steering {
+            return Ok(Guarded::Steering);
+        }
+        let record = &self.turns[index];
+        let Some(prompt) = record
+            .prompt
+            .as_ref()
+            .filter(|_| record.state == TurnState::Queued)
+        else {
+            return Ok(Guarded::Ready(Replaced::NotQueued));
+        };
+        let prompt = edited(prompt, text)?;
+        let digest = submission_digest(&prompt, record.hand.as_deref())?;
+        let body = raw(&Replacement {
+            kind: "replaced",
+            request_id,
+            edit_id,
+            digest: &edit,
+        })?;
+        let seq = self.next();
+        let record = &mut self.turns[index];
+        record.prompt = Some(prompt);
+        record.digest = digest;
+        self.edits
+            .entry(request_id.to_owned())
+            .or_default()
+            .insert(edit_id.to_owned(), edit);
+        Ok(Guarded::Ready(Replaced::Applied(Some(logged(
+            seq,
+            Some(request_id),
+            now(),
+            body,
+        )))))
     }
 
     fn adopted(&mut self, request_id: &str) {
@@ -597,6 +669,7 @@ impl GateLog {
             store: sync_store,
             turns: Vec::new(),
             seq: 0,
+            edits: HashMap::new(),
         };
         Self {
             mode: LogMode::Sync,
@@ -618,7 +691,12 @@ impl GateLog {
     pub async fn new_sync_durable(facts: Arc<GateFactLog>, session_id: &str) -> Result<Self, StoreError> {
         let (turns, seq) = rebuilt(facts.turn_index().await?)?;
         let store: Arc<dyn TurnFacts> = Arc::new(GateFactBridge(Arc::clone(&facts)));
-        let state = State { store, turns, seq };
+        let state = State {
+            store,
+            turns,
+            seq,
+            edits: HashMap::new(),
+        };
         Ok(Self {
             mode: LogMode::Sync,
             state: OnceCell::new(),
@@ -644,6 +722,7 @@ impl GateLog {
                     store: Arc::new(GateFactBridge(Arc::clone(&self.facts))),
                     turns,
                     seq,
+                    edits: HashMap::new(),
                 };
                 Actor::spawn(state)
                     .map_err(|error| StoreError::NotCommitted(error.to_string()))
@@ -2046,6 +2125,30 @@ impl TurnLog for GateLog {
             }
             self.state().await?
                 .run(move |state| Box::pin(async move { state.cancelled(&id, &fields).await }))
+                .await
+                .map_err(stopped)?
+        })
+    }
+
+    fn replace_queued<'a>(
+        &'a self,
+        request_id: &'a str,
+        edit_id: &'a str,
+        text: &'a str,
+        steering: bool,
+    ) -> Logged<'a, Guarded<Replaced>> {
+        let (id, edit, text) = (request_id.to_owned(), edit_id.to_owned(), text.to_owned());
+        Box::pin(async move {
+            if self.mode == LogMode::Sync {
+                return self
+                    .with_sync(|state| state.replaced(&id, &edit, &text, steering))
+                    .await;
+            }
+            self.state()
+                .await?
+                .run(move |state| {
+                    Box::pin(async move { state.replaced(&id, &edit, &text, steering) })
+                })
                 .await
                 .map_err(stopped)?
         })
