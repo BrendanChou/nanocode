@@ -43,6 +43,7 @@ gatelog_snapshot 7 read build-531f44a
 gatelog_snapshot 8 read build-531f44a
 gatelog_snapshot_turns 1 read build-0fff251
 gatelog_delta 1 unreleased
+gatelog_codex_turn 1 unreleased
 gatelog_template 1 unreleased
 gatelog_cells 1 read build-5716e5d
 gatelog_cells 2 read build-37c503f
@@ -67,6 +68,7 @@ default claude_state 3
 default gatelog_snapshot unwritten
 default gatelog_snapshot_turns unwritten
 default gatelog_delta unwritten
+default gatelog_codex_turn unwritten
 default session_checkpoint nanocode-session-checkpoint/1
 default jsonl_archive 2
 default antigravity_state antigravity.v2

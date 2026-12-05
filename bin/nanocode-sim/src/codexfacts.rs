@@ -140,6 +140,93 @@ impl LiveSink for Weighed {
     }
 }
 
+fn envelopes<'a>(
+    facts: impl Iterator<Item = &'a StoredFact>,
+    digests: &[Digest],
+    blobs: &std::collections::BTreeMap<Digest, Box<RawValue>>,
+) -> Result<std::collections::BTreeMap<String, Value>, String> {
+    let mut kept = std::collections::BTreeMap::new();
+    for fact in facts {
+        let Fact::ModelOut(out) = fact else {
+            continue;
+        };
+        let response = crate::claudefacts::json(&out.response, digests, blobs)
+            .ok_or("codex_gates_blob_missing: a model output names a blob the log lacks")?;
+        let Ok(Value::Object(mut fields)) = serde_json::from_str::<Value>(response.get()) else {
+            continue;
+        };
+        let Some(Value::String(id)) = fields.remove("id") else {
+            continue;
+        };
+        let envelope = ["model", "status", "usage"]
+            .into_iter()
+            .filter_map(|name| Some((name.to_owned(), fields.remove(name)?)))
+            .collect::<serde_json::Map<_, _>>();
+        if !envelope.is_empty() {
+            kept.insert(id, Value::Object(envelope));
+        }
+    }
+    Ok(kept)
+}
+
+async fn turns_kept(
+    config: &Arc<GateConfig>,
+    state: &str,
+    facts: &[(u64, StoredFact)],
+    digests: &[Digest],
+    blobs: &std::collections::BTreeMap<Digest, Box<RawValue>>,
+) -> Result<(), String> {
+    let written = envelopes(facts.iter().map(|(_, fact)| fact), digests, blobs)?;
+    let log = GateFactLog::new(Arc::clone(config), Session::new(state));
+    let replay = nanocode_durability_core::FactLog::replay(&log)
+        .await
+        .map_err(|error| format!("codex_gates_turns_unreadable: {error}"))?;
+    let replayed = replay
+        .facts
+        .iter()
+        .filter_map(|(_, fact)| match fact {
+            Fact::Marker(Marker::Blob { digest, .. }) => Some(*digest),
+            _ => None,
+        })
+        .collect::<Vec<Digest>>();
+    let mut compared = 0_usize;
+    for (_, fact) in &replay.facts {
+        let Fact::ModelOut(out) = fact else {
+            continue;
+        };
+        let response = crate::claudefacts::json(&out.response, &replayed, &replay.blobs).ok_or(
+            "codex_gates_blob_missing: a replayed model output names a blob the log lacks",
+        )?;
+        let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(response.get()) else {
+            continue;
+        };
+        let Some(id) = fields.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(envelope) = written.get(id) else {
+            continue;
+        };
+        compared += 1;
+        for (name, value) in envelope.as_object().into_iter().flatten() {
+            if fields.get(name) != Some(value) {
+                return Err(format!(
+                    "codex_gates_turn_envelope_lost: response {id} reads back {name} {} from its gates where the session wrote {value}",
+                    fields
+                        .get(name)
+                        .map_or_else(|| "nothing".to_owned(), ToString::to_string)
+                ));
+            }
+        }
+    }
+    if compared == 0 && !written.is_empty() {
+        return Err(format!(
+            "codex_gates_turn_envelope_lost: none of {} written responses with a model, status or usage reads back from the gates",
+            written.len()
+        ));
+    }
+    Ok(())
+}
+
 async fn gated(
     state: &str,
     facts: &[(u64, StoredFact)],
@@ -280,6 +367,9 @@ async fn gated(
             tip.head.root, tip.head.last
         ));
     }
+    if nanocode_gatelog::formats::codex_turns_written() {
+        turns_kept(&config, state, facts, digests, blobs).await?;
+    }
     let snapshot = folded
         .snapshot()
         .map_err(|error| format!("codex_gates_snapshot_unencoded: {error}"))?;
@@ -361,6 +451,72 @@ fn input(value: &Value) -> Value {
     input
 }
 
+fn unenveloped(response: &RawValue) -> Result<std::borrow::Cow<'_, RawValue>, String> {
+    if nanocode_gatelog::formats::codex_turns_written() {
+        return Ok(std::borrow::Cow::Borrowed(response));
+    }
+    let Value::Object(mut fields) = serde_json::from_str::<Value>(response.get())
+        .map_err(|error| format!("codex_extract_unreadable: {error}"))?
+    else {
+        return Ok(std::borrow::Cow::Borrowed(response));
+    };
+    if ["model", "status", "usage"]
+        .into_iter()
+        .all(|name| !fields.contains_key(name))
+    {
+        return Ok(std::borrow::Cow::Borrowed(response));
+    }
+    for name in ["model", "status", "usage"] {
+        fields.remove(name);
+    }
+    serde_json::value::to_raw_value(&fields)
+        .map(std::borrow::Cow::Owned)
+        .map_err(|error| error.to_string())
+}
+
+fn keyed_reads(
+    extract: &nanocode_backend_codex::durability::CodexExtract,
+    response: &RawValue,
+    blocks: &[nanocode_gatelog::Block],
+) -> Result<(), String> {
+    use nanocode_gates::Extract as _;
+    let Value::Object(mut fields) = serde_json::from_str::<Value>(response.get())
+        .map_err(|error| format!("codex_extract_unreadable: {error}"))?
+    else {
+        return Ok(());
+    };
+    fields.remove("output");
+    let head = serde_json::to_vec(&fields).map_err(|error| error.to_string())?;
+    let mut keyed = blocks.to_vec();
+    keyed[0] = nanocode_gatelog::Block::Retrieve(head);
+    let read = extract
+        .response(&keyed)
+        .map_err(|error| format!("codex_extract_keyed_unread: {error}"))?;
+    let read: Value = serde_json::from_str(read.get()).map_err(|error| error.to_string())?;
+    let written: Value = serde_json::from_str(response.get()).map_err(|error| error.to_string())?;
+    if read != written {
+        return Err(format!(
+            "codex_extract_keyed_differs: a keyed gate head reads back {read} where the response was {written}"
+        ));
+    }
+    Ok(())
+}
+
+fn widened(response: &RawValue) -> Result<Option<Box<RawValue>>, String> {
+    if !nanocode_gatelog::formats::codex_turns_written() {
+        return Ok(None);
+    }
+    let text = response.get();
+    let Some(at) = text.find(r#""usage":{"#) else {
+        return Ok(None);
+    };
+    let at = at + r#""usage":{"#.len();
+    let widened = format!(r#"{}"sim_unknown":1,{}"#, &text[..at], &text[at..]);
+    RawValue::from_string(widened)
+        .map(Some)
+        .map_err(|error| format!("codex_extract_unwidened: {error}"))
+}
+
 fn extracted(
     facts: &[(u64, StoredFact)],
     digests: &[Digest],
@@ -397,12 +553,29 @@ fn extracted(
                 let again = extract
                     .response(&extracted.blocks)
                     .map_err(|error| format!("codex_extract_unrendered at fact {seq}: {error}"))?;
-                if again.get() != response.get() {
+                if again.get() != unenveloped(response)?.get() {
                     return Err(format!(
                         "codex_extract_differs: fact {seq} holds {} and its blocks render {}",
                         response.get(),
                         again.get()
                     ));
+                }
+                keyed_reads(&extract, response, &extracted.blocks)
+                    .map_err(|error| format!("{error} at fact {seq}"))?;
+                if let Some(widened) = widened(response)? {
+                    let blocks = extract.blocks(&widened).map_err(|error| {
+                        format!("codex_extract_unreadable at fact {seq} widened: {error}")
+                    })?;
+                    let again = extract.response(&blocks.blocks).map_err(|error| {
+                        format!("codex_extract_unrendered at fact {seq} widened: {error}")
+                    })?;
+                    if again.get() != widened.get() {
+                        return Err(format!(
+                            "codex_extract_differs: fact {seq} with an unknown usage field holds {} and its blocks render {}",
+                            widened.get(),
+                            again.get()
+                        ));
+                    }
                 }
                 outputs.insert(*seq, extracted.blocks);
             }

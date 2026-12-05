@@ -318,6 +318,8 @@ default_table='
 1 canary_steer_carry_codex_fact_dropped canary:20 --scenario steer_carry --mutation codex_fact_dropped
 1 canary_steer_carry_codex_render_turn_dropped canary:20 --scenario steer_carry --mutation codex_render_turn_dropped
 1 canary_steer_carry_codex_extract_unshifted canary:20 --scenario steer_carry --mutation codex_extract_unshifted
+2 steer_carry_codex_turns pass --scenario steer_carry --codex-turns
+1 canary_steer_carry_codex_turn_envelope_dropped canary:20 --scenario steer_carry --codex-turns --mutation codex_turn_envelope_dropped
 1 canary_steer_carry_gate_dropped canary:8 --scenario steer_carry --mutation carry_gate_dropped
 1 canary_runtime_gates_unhooked canary:4 --scenario steer_carry --mutation runtime_gates_unhooked
 1 canary_runtime_effects_ungated canary:4 --scenario steer_carry --mutation runtime_effects_ungated

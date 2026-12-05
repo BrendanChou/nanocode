@@ -121,6 +121,38 @@ pub fn gate_deltas_written() -> bool {
     gate_delta_default().is_some() || crate::sim::gate_deltas_released()
 }
 
+/// A Codex model output's gate keeps the response's model, status and usage after its id in the
+/// retrieve block, split from it by a zero byte, so a reopened session reads its turns' usage back.
+pub const CODEX_TURN_FAMILY: &str = "gatelog_codex_turn";
+
+pub const CODEX_TURN_VERSION: u8 = 1;
+
+const CODEX_TURN_RELEASES: [(u8, Option<&str>); 1] = [(CODEX_TURN_VERSION, None)];
+
+/// Whether Codex gates keep the envelope by default: not until every consumer reads it.
+pub const DEFAULT_CODEX_TURN: Option<u8> = None;
+
+#[must_use]
+pub fn codex_turn_releases() -> Vec<(u8, Option<&'static str>)> {
+    CODEX_TURN_RELEASES.to_vec()
+}
+
+#[must_use]
+pub fn codex_turn_default() -> Option<u8> {
+    assert!(
+        DEFAULT_CODEX_TURN.is_none_or(|default| CODEX_TURN_RELEASES
+            .iter()
+            .any(|(format, release)| *format == default && release.is_some())),
+        "a release reads the default Codex turn envelope"
+    );
+    DEFAULT_CODEX_TURN
+}
+
+#[must_use]
+pub fn codex_turns_written() -> bool {
+    codex_turn_default().is_some() || crate::sim::codex_turns_released()
+}
+
 pub const TEMPLATE_FAMILY: &str = "gatelog_template";
 
 pub const TEMPLATE_VERSION: u8 = 1;

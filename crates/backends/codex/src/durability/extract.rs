@@ -1,14 +1,10 @@
-use std::borrow::Cow;
-
 use nanocode_gatelog::{Block, Status};
 use nanocode_gates::{Decided, Extract, Extracted, Intended, Summarized, Used};
 use nanocode_tool_host::{
-    contract::{ToolOutputBody, ToolOutputWire},
     ToolOutput,
+    contract::{ToolOutputBody, ToolOutputWire},
 };
-use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
-use serde::ser::{SerializeMap, Serializer};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use crate::client::responses::ResponseItem;
@@ -35,64 +31,153 @@ impl CodexExtract {
     }
 }
 
-struct Fields<'a>(Vec<(Cow<'a, str>, &'a RawValue)>);
+const ENVELOPE_AT: u8 = 0;
 
-impl<'de> Deserialize<'de> for Fields<'de> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct FieldsVisitor;
-        impl<'de> Visitor<'de> for FieldsVisitor {
-            type Value = Fields<'de>;
+#[derive(Deserialize)]
+struct Read {
+    id: String,
+    #[serde(default)]
+    model: Option<Box<RawValue>>,
+    #[serde(default)]
+    status: Option<Box<RawValue>>,
+    output: Vec<Box<RawValue>>,
+    #[serde(default)]
+    usage: Option<Box<RawValue>>,
+}
 
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a JSON object")
-            }
+#[derive(Deserialize, Serialize)]
+struct Canonical {
+    input_tokens: u64,
+    input_tokens_details: Option<InputDetails>,
+    output_tokens: u64,
+    output_tokens_details: Option<OutputDetails>,
+    total_tokens: u64,
+}
 
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut fields = Vec::new();
-                while let Some((name, value)) = map.next_entry::<Cow<'de, str>, &'de RawValue>()? {
-                    fields.push((name, value));
-                }
-                Ok(Fields(fields))
-            }
-        }
-        deserializer.deserialize_map(FieldsVisitor)
+#[derive(Deserialize, Serialize)]
+struct InputDetails {
+    cached_tokens: u64,
+    cache_write_tokens: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+struct OutputDetails {
+    reasoning_tokens: u64,
+}
+
+type Packed = (u64, Option<u64>, Option<u64>, u64, Option<u64>, u64);
+
+impl Canonical {
+    fn packed(usage: &RawValue) -> Option<Packed> {
+        let canonical: Self = serde_json::from_str(usage.get()).ok()?;
+        (serde_json::to_string(&canonical).ok()? == usage.get()).then(|| {
+            (
+                canonical.input_tokens,
+                canonical
+                    .input_tokens_details
+                    .as_ref()
+                    .map(|d| d.cached_tokens),
+                canonical
+                    .input_tokens_details
+                    .as_ref()
+                    .map(|d| d.cache_write_tokens),
+                canonical.output_tokens,
+                canonical
+                    .output_tokens_details
+                    .as_ref()
+                    .map(|d| d.reasoning_tokens),
+                canonical.total_tokens,
+            )
+        })
+    }
+
+    fn unpacked(packed: Packed) -> Result<Box<RawValue>, String> {
+        let (input, cached, written, output, reasoning, total) = packed;
+        let input_tokens_details = match (cached, written) {
+            (Some(cached_tokens), Some(cache_write_tokens)) => Some(InputDetails {
+                cached_tokens,
+                cache_write_tokens,
+            }),
+            (None, None) => None,
+            _ => return Err("a Codex turn envelope's input token details are half written".into()),
+        };
+        serde_json::value::to_raw_value(&Self {
+            input_tokens: input,
+            input_tokens_details,
+            output_tokens: output,
+            output_tokens_details: reasoning
+                .map(|reasoning_tokens| OutputDetails { reasoning_tokens }),
+            total_tokens: total,
+        })
+        .map_err(|error| error.to_string())
     }
 }
 
-struct Envelope<'a>(&'a [(Cow<'a, str>, &'a RawValue)]);
-
-impl Serialize for Envelope<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(self.0.len()))?;
-        for (name, value) in self.0 {
-            map.serialize_entry(name.as_ref(), value)?;
-        }
-        map.end()
-    }
-}
-
-struct WrittenEnvelope<'a> {
-    envelope: Fields<'a>,
-    output: Vec<&'a RawValue>,
-}
-
-impl Serialize for WrittenEnvelope<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(self.envelope.0.len() + 1))?;
-        for (name, value) in &self.envelope.0 {
-            if name.as_ref() != "output" {
-                map.serialize_entry(name.as_ref(), value)?;
-            }
-        }
-        map.serialize_entry("output", &self.output)?;
-        map.end()
-    }
-}
+type Envelope<'a> = (
+    Option<&'a RawValue>,
+    Option<&'a RawValue>,
+    Option<&'a RawValue>,
+);
 
 #[derive(Serialize)]
 struct Written<'a> {
     id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<&'a RawValue>,
     output: Vec<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<&'a RawValue>,
+}
+
+fn keyed(head: &[u8], output: &[Block]) -> Result<Box<RawValue>, String> {
+    let head = std::str::from_utf8(head).map_err(|error| error.to_string())?;
+    let fields: serde_json::Map<String, serde_json::Value> = serde_json::from_str(head)
+        .map_err(|error| format!("a keyed Codex response head does not decode: {error}"))?;
+    let output = output
+        .iter()
+        .map(|block| match block {
+            Block::Native(bytes) | Block::ToolUse { input: bytes, .. } => raw(bytes),
+            _ => Err("a Codex response holds only output items".to_owned()),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let output = serde_json::to_string(&output).map_err(|error| error.to_string())?;
+    let open = head
+        .strip_suffix('}')
+        .ok_or("a keyed Codex response head is not an object")?;
+    let joined = if fields.is_empty() {
+        format!("{{\"output\":{output}}}")
+    } else {
+        format!("{open},\"output\":{output}}}")
+    };
+    RawValue::from_string(joined).map_err(|error| error.to_string())
+}
+
+fn retrieved(read: &Read) -> Result<Vec<u8>, String> {
+    let mut bytes = read.id.clone().into_bytes();
+    if !nanocode_gatelog::formats::codex_turns_written()
+        || crate::sim::mutated(crate::sim::Mutation::TurnEnvelopeDropped)
+    {
+        return Ok(bytes);
+    }
+    let packed = match read.usage.as_deref() {
+        Some(usage) => match Canonical::packed(usage) {
+            Some(packed) => {
+                Some(serde_json::value::to_raw_value(&packed).map_err(|error| error.to_string())?)
+            }
+            None => Some(usage.to_owned()),
+        },
+        None => None,
+    };
+    let usage = packed.as_deref();
+    let envelope: Envelope<'_> = (read.model.as_deref(), read.status.as_deref(), usage);
+    if envelope.0.is_none() && envelope.1.is_none() && envelope.2.is_none() {
+        return Ok(bytes);
+    }
+    bytes.push(ENVELOPE_AT);
+    serde_json::to_writer(&mut bytes, &envelope).map_err(|error| error.to_string())?;
+    Ok(bytes)
 }
 
 fn item(raw: &[u8]) -> Result<ResponseItem, String> {
@@ -141,11 +226,7 @@ fn wire(output: ToolOutputBody, success: bool) -> Result<Box<RawValue>, String> 
 }
 
 const fn status(success: bool) -> Status {
-    if success {
-        Status::Ok
-    } else {
-        Status::Error
-    }
+    if success { Status::Ok } else { Status::Error }
 }
 
 fn raw(bytes: &[u8]) -> Result<&RawValue, String> {
@@ -156,35 +237,12 @@ fn raw(bytes: &[u8]) -> Result<&RawValue, String> {
 
 impl Extract for CodexExtract {
     fn blocks(&self, response: &RawValue) -> Result<Extracted, String> {
-        let fields: Fields<'_> = serde_json::from_str(response.get())
-            .map_err(|error| format!("a Codex response does not decode: {error}"))?;
-        let mut id_raw: Option<&RawValue> = None;
-        let mut output_raw: Option<&RawValue> = None;
-        let mut envelope = Vec::with_capacity(fields.0.len());
-        for (name, value) in fields.0 {
-            match name.as_ref() {
-                "output" => output_raw = Some(value),
-                "id" => {
-                    id_raw = Some(value);
-                    envelope.push((name, value));
-                }
-                _ => envelope.push((name, value)),
-            }
-        }
-        let id_raw = id_raw
-            .ok_or_else(|| "a Codex response does not decode: missing field `id`".to_owned())?;
-        let _: Cow<'_, str> = serde_json::from_str(id_raw.get())
-            .map_err(|error| format!("a Codex response does not decode: {error}"))?;
-        let output_raw = output_raw
-            .ok_or_else(|| "a Codex response does not decode: missing field `output`".to_owned())?;
-        let outputs: Vec<&RawValue> = serde_json::from_str(output_raw.get())
+        let read: Read = serde_json::from_str(response.get())
             .map_err(|error| format!("a Codex response does not decode: {error}"))?;
         let mut cost = 0_u64;
-        let mut blocks = Vec::with_capacity(outputs.len() + 1);
-        blocks.push(Block::Retrieve(
-            serde_json::to_vec(&Envelope(&envelope)).map_err(|error| error.to_string())?,
-        ));
-        for output in outputs {
+        let mut blocks = Vec::with_capacity(read.output.len() + 1);
+        blocks.push(Block::Retrieve(retrieved(&read)?));
+        for output in read.output {
             let bytes = output.get().as_bytes();
             let decoded = item(bytes)?;
             cost = cost.saturating_add(crate::client::session::estimate_item_tokens(&decoded));
@@ -207,8 +265,34 @@ impl Extract for CodexExtract {
     }
 
     fn response(&self, blocks: &[Block]) -> Result<Box<RawValue>, String> {
-        let Some((Block::Retrieve(head), output)) = blocks.split_first() else {
+        let Some((Block::Retrieve(id), output)) = blocks.split_first() else {
             return Err("a Codex response starts with its response id".to_owned());
+        };
+        if id.first() == Some(&b'{') {
+            return keyed(id, output);
+        }
+        let (id, envelope) = match id.iter().position(|&byte| byte == ENVELOPE_AT) {
+            Some(at) => (&id[..at], Some(&id[at + 1..])),
+            None => (&id[..], None),
+        };
+        let id = std::str::from_utf8(id).map_err(|error| error.to_string())?;
+        let (model, status, usage): Envelope<'_> = match envelope {
+            Some(bytes) => {
+                let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
+                serde_json::from_str(text)
+                    .map_err(|error| format!("a Codex turn envelope does not decode: {error}"))?
+            }
+            None => (None, None, None),
+        };
+        let usage = match usage {
+            Some(usage) if usage.get().starts_with('[') => {
+                let packed = serde_json::from_str(usage.get()).map_err(|error| {
+                    format!("a Codex turn envelope's usage does not decode: {error}")
+                })?;
+                Some(Canonical::unpacked(packed)?)
+            }
+            Some(usage) => Some(usage.to_owned()),
+            None => None,
         };
         let output = output
             .iter()
@@ -217,14 +301,14 @@ impl Extract for CodexExtract {
                 _ => Err("a Codex response holds only output items".to_owned()),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if head.first() == Some(&b'{') {
-            let envelope: Fields<'_> =
-                serde_json::from_slice(head).map_err(|error| error.to_string())?;
-            return serde_json::value::to_raw_value(&WrittenEnvelope { envelope, output })
-                .map_err(|error| error.to_string());
-        }
-        let id = std::str::from_utf8(head).map_err(|error| error.to_string())?;
-        serde_json::value::to_raw_value(&Written { id, output }).map_err(|error| error.to_string())
+        serde_json::value::to_raw_value(&Written {
+            id,
+            model,
+            status,
+            output,
+            usage: usage.as_deref(),
+        })
+        .map_err(|error| error.to_string())
     }
 
     fn intended(&self, blocks: &[Block], block: usize) -> Option<Intended> {
@@ -333,72 +417,5 @@ impl Extract for CodexExtract {
         let (decision, response): (Box<RawValue>, Box<RawValue>) =
             serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
         Ok(Summarized { decision, response })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn round_trip_preserves_usage_model_and_status() {
-        let extract = CodexExtract::new(false, vec!["exec".to_owned()]);
-        let input = serde_json::json!({
-            "id": "resp_123",
-            "model": "gpt-5.4",
-            "status": "completed",
-            "usage": {
-                "input_tokens": 1200,
-                "output_tokens": 85,
-                "total_tokens": 1285,
-                "input_tokens_details": { "cached_tokens": 400 },
-                "output_tokens_details": { "reasoning_tokens": 20 }
-            },
-            "output": [
-                {
-                    "type": "function_call",
-                    "call_id": "call_1",
-                    "name": "exec",
-                    "arguments": r#"{"code":"1+1"}"#
-                }
-            ]
-        });
-        let raw_in = serde_json::value::to_raw_value(&input).expect("raw json");
-        let extracted = extract.blocks(&raw_in).expect("blocks");
-        assert_eq!(extracted.blocks.len(), 2);
-        let intended = extract.intended(&extracted.blocks, 1).expect("intended");
-        assert_eq!(intended.tool, "exec");
-        assert_eq!(intended.block, 0);
-
-        let rebuilt = extract.response(&extracted.blocks).expect("response");
-        let parsed: serde_json::Value = serde_json::from_str(rebuilt.get()).expect("json");
-        assert_eq!(parsed["id"], "resp_123");
-        assert_eq!(parsed["model"], "gpt-5.4");
-        assert_eq!(parsed["status"], "completed");
-        assert_eq!(parsed["usage"]["input_tokens"], 1200);
-        assert_eq!(parsed["usage"]["output_tokens"], 85);
-        assert_eq!(
-            parsed["usage"]["input_tokens_details"]["cached_tokens"],
-            400
-        );
-        assert_eq!(
-            parsed["usage"]["output_tokens_details"]["reasoning_tokens"],
-            20
-        );
-        assert_eq!(parsed["output"][0]["call_id"], "call_1");
-    }
-
-    #[test]
-    fn legacy_plain_id_retrieve_block_still_decodes() {
-        let extract = CodexExtract::new(false, vec![]);
-        let item_bytes = br#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}"#.to_vec();
-        let blocks = vec![
-            Block::Retrieve(b"resp_legacy".to_vec()),
-            Block::Native(item_bytes),
-        ];
-        let rebuilt = extract.response(&blocks).expect("legacy response");
-        let parsed: serde_json::Value = serde_json::from_str(rebuilt.get()).expect("json");
-        assert_eq!(parsed["id"], "resp_legacy");
-        assert_eq!(parsed["output"][0]["role"], "assistant");
     }
 }

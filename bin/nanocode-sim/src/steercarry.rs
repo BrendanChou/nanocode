@@ -75,6 +75,7 @@ pub enum CarryMutation {
     CodexFactDropped,
     CodexRenderTurnDropped,
     CodexExtractUnshifted,
+    CodexTurnEnvelopeDropped,
     GateDropped,
     SteerWaitsRound,
     PassEndSkipsSteerRead,
@@ -130,7 +131,7 @@ pub enum CarryMutation {
 }
 
 impl CarryMutation {
-    const ALL: [Self; 59] = [
+    const ALL: [Self; 60] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -138,6 +139,7 @@ impl CarryMutation {
         Self::CodexFactDropped,
         Self::CodexRenderTurnDropped,
         Self::CodexExtractUnshifted,
+        Self::CodexTurnEnvelopeDropped,
         Self::GateDropped,
         Self::SteerWaitsRound,
         Self::PassEndSkipsSteerRead,
@@ -207,6 +209,7 @@ impl CarryMutation {
             Self::CodexFactDropped => "codex_fact_dropped",
             Self::CodexRenderTurnDropped => "codex_render_turn_dropped",
             Self::CodexExtractUnshifted => "codex_extract_unshifted",
+            Self::CodexTurnEnvelopeDropped => "codex_turn_envelope_dropped",
             Self::GateDropped => "carry_gate_dropped",
             Self::SteerWaitsRound => "steer_waits_round",
             Self::PassEndSkipsSteerRead => "pass_end_skips_steer_read",
@@ -288,6 +291,7 @@ impl CarryMutation {
             | Self::CodexFactDropped
             | Self::CodexRenderTurnDropped
             | Self::CodexExtractUnshifted
+            | Self::CodexTurnEnvelopeDropped
             | Self::GateDropped
             | Self::SteerWaitsRound
             | Self::PassEndSkipsSteerRead
@@ -419,6 +423,9 @@ impl CarryMutation {
             }
             Self::CodexToolSteerWaits => nanocode_backend_codex::sim::Mutation::ToolSteerWaits,
             Self::CodexExtractUnshifted => nanocode_backend_codex::sim::Mutation::ExtractUnshifted,
+            Self::CodexTurnEnvelopeDropped => {
+                nanocode_backend_codex::sim::Mutation::TurnEnvelopeDropped
+            }
             Self::CodexFactsResumeExecutes => {
                 nanocode_backend_codex::sim::Mutation::FactsResumeExecutes
             }
@@ -1223,6 +1230,7 @@ async fn carry_turn(
         | CarryMutation::CodexFactDropped
         | CarryMutation::CodexRenderTurnDropped
         | CarryMutation::CodexExtractUnshifted
+        | CarryMutation::CodexTurnEnvelopeDropped
         | CarryMutation::GateDropped
         | CarryMutation::SteerWaitsRound
         | CarryMutation::PassEndSkipsSteerRead
