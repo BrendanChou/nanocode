@@ -57,10 +57,11 @@ pub enum Mutation {
     CloseByPrompt,
     TurnIndexStale,
     SnapshotHeadMisread,
+    StaleClaimed,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 50] = [
+    pub const ALL: [Self; 51] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -111,6 +112,7 @@ impl Mutation {
         Self::CloseByPrompt,
         Self::TurnIndexStale,
         Self::SnapshotHeadMisread,
+        Self::StaleClaimed,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -165,6 +167,7 @@ impl Mutation {
             Self::CloseByPrompt => "gates_close_by_prompt",
             Self::TurnIndexStale => "gates_turn_index_stale",
             Self::SnapshotHeadMisread => "gates_snapshot_head_misread",
+            Self::StaleClaimed => "gates_stale_claimed",
         }
     }
 }

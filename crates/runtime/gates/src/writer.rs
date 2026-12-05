@@ -764,11 +764,25 @@ impl GateSession {
     }
 
     pub(crate) async fn claim(&mut self) -> Result<(), GatesError> {
-        let read = match &self.lane {
-            Lane::Reading(writer) => writer.live().head(),
+        let (read, idle) = match &self.lane {
+            Lane::Reading(writer) => (
+                writer.live().head(),
+                writer.pending().is_empty() && writer.sending().is_none(),
+            ),
             Lane::Writing(_) => return Ok(()),
             Lane::Fenced(head) => return Err(GatesError::Fenced(*head)),
         };
+        if !idle
+            && !crate::sim::mutated(crate::sim::Mutation::StaleClaimed)
+            && !crate::sim::mutated(crate::sim::Mutation::ClaimUnchecked)
+            && let Some(tip) = self.store.tip(&self.session).await?
+            && (tip.head.epoch != read.epoch
+                || tip.head.last != read.last
+                || tip.head.root != read.root)
+        {
+            self.lane = Lane::Fenced(tip.head);
+            return Err(GatesError::Fenced(tip.head));
+        }
         let claimed = self.store.claim(&self.session).await?;
         if (claimed.last != read.last || claimed.root != read.root)
             && !crate::sim::mutated(crate::sim::Mutation::ClaimUnchecked)
@@ -779,10 +793,6 @@ impl GateSession {
             // entries the previous owner committed, then continue as the
             // new writer.  This is safe only when the Writer has no
             // pending or sending entries that would be lost.
-            let idle = match &self.lane {
-                Lane::Reading(writer) => writer.pending().is_empty() && writer.sending().is_none(),
-                _ => false,
-            };
             if !idle {
                 self.lane = Lane::Fenced(claimed);
                 return Err(GatesError::Fenced(claimed));

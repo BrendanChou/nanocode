@@ -23,6 +23,7 @@ pub enum Mutation {
     UncertainRetried,
     LiveErrorMasked,
     ClaimUnchecked,
+    StaleClaimed,
     SoleLiveTip,
     TemplateMarkIgnored,
     SnapshotBeforeRelease,
@@ -34,12 +35,13 @@ pub enum Mutation {
     DeltaCompactionChained,
 }
 
-pub const ALL: [Mutation; 14] = [
+pub const ALL: [Mutation; 15] = [
     Mutation::DuplicateCommitted,
     Mutation::FenceUnchecked,
     Mutation::UncertainRetried,
     Mutation::LiveErrorMasked,
     Mutation::ClaimUnchecked,
+    Mutation::StaleClaimed,
     Mutation::SoleLiveTip,
     Mutation::TemplateMarkIgnored,
     Mutation::SnapshotBeforeRelease,
@@ -87,7 +89,9 @@ pub const COVERAGE: &[&str] = &[
 impl Mutation {
     pub const fn name(self) -> &'static str {
         match self {
-            Self::LiveErrorMasked | Self::ClaimUnchecked => self.gates_mutation().name(),
+            Self::LiveErrorMasked | Self::ClaimUnchecked | Self::StaleClaimed => {
+                self.gates_mutation().name()
+            }
             Self::RootWrittenEveryGate => "sqlite_root_written_every_gate",
             _ => self.crate_mutation().name(),
         }
@@ -105,7 +109,7 @@ impl Mutation {
             | Self::DeltaCheckSkipped
             | Self::DeltaKeyframeSkipped
             | Self::DeltaCompactionChained => Invariant::D1,
-            Self::FenceUnchecked | Self::ClaimUnchecked => Invariant::D4,
+            Self::FenceUnchecked | Self::ClaimUnchecked | Self::StaleClaimed => Invariant::D4,
             Self::UncertainRetried => Invariant::D3,
             Self::RootWrittenEveryGate => Invariant::D6,
         }
@@ -124,9 +128,10 @@ impl Mutation {
             Self::DeltaCheckSkipped => gatelog::sim::Mutation::DeltaCheckSkipped,
             Self::DeltaKeyframeSkipped => gatelog::sim::Mutation::DeltaKeyframeSkipped,
             Self::DeltaCompactionChained => gatelog::sim::Mutation::DeltaCompactionChained,
-            Self::LiveErrorMasked | Self::ClaimUnchecked | Self::RootWrittenEveryGate => {
-                gatelog::sim::Mutation::None
-            }
+            Self::LiveErrorMasked
+            | Self::ClaimUnchecked
+            | Self::StaleClaimed
+            | Self::RootWrittenEveryGate => gatelog::sim::Mutation::None,
         }
     }
 
@@ -134,6 +139,7 @@ impl Mutation {
         match self {
             Self::LiveErrorMasked => nanocode_gates::sim::Mutation::LiveErrorMasked,
             Self::ClaimUnchecked => nanocode_gates::sim::Mutation::ClaimUnchecked,
+            Self::StaleClaimed => nanocode_gates::sim::Mutation::StaleClaimed,
             _ => nanocode_gates::sim::Mutation::None,
         }
     }

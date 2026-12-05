@@ -23,6 +23,7 @@ pub const COVERAGE: &[&str] = &[
     "claims_race_crossed",
     "claims_race_serial",
     "claims_stale_refused",
+    "claims_owner_kept",
 ];
 
 const SEEDED_MIN: u64 = 1;
@@ -253,7 +254,7 @@ impl Harness<'_> {
         true
     }
 
-    fn race(&self, run: &mut Run, mut racers: Vec<GateSession>) -> Option<u64> {
+    fn race(&self, run: &mut Run, mut racers: Vec<GateSession>) -> Option<(u64, GateSession)> {
         self.steps.update(Vec::clear);
         let answers: Vec<RefCell<Option<Result<Committed, GatesError>>>> =
             (0..RACERS).map(|_| RefCell::new(None)).collect();
@@ -281,7 +282,11 @@ impl Harness<'_> {
             "claims_race_serial"
         });
         let answers: Vec<_> = answers.into_iter().map(RefCell::into_inner).collect();
-        self.judge(run, &racers, answers, crossed)
+        let winner = answers
+            .iter()
+            .position(|answer| matches!(answer, Some(Ok(_))));
+        let last = self.judge(run, &racers, answers, crossed)?;
+        Some((last, racers.swap_remove(winner?)))
     }
 
     fn judge(
@@ -340,7 +345,7 @@ impl Harness<'_> {
         Some(last)
     }
 
-    fn stale(&self, run: &mut Run, mut stale: GateSession, last: u64) {
+    fn stale(&self, run: &mut Run, mut stale: GateSession, last: u64, mut owner: GateSession) {
         let before = self.gates();
         let answer = block_on(turn(&mut stale, client(STALE, 0)));
         let after = self.gates();
@@ -360,10 +365,23 @@ impl Harness<'_> {
             Err(GatesError::Fenced(_)) if stale.fenced().is_some() => {
                 run.cover("claims_stale_refused")
             }
-            other => run.fail(
+            other => {
+                run.fail(
+                    Invariant::D4,
+                    format!(
+                        "{}: a writer that opened at an older head answered {other:?}",
+                        self.label
+                    ),
+                );
+                return;
+            }
+        }
+        match block_on(turn(&mut owner, client(STALE, 1))) {
+            Ok(_) => run.cover("claims_owner_kept"),
+            Err(error) => run.fail(
                 Invariant::D4,
                 format!(
-                    "{}: a writer that opened at an older head answered {other:?}",
+                    "{}: the writer that won the log failed its next turn after a writer that opened at an older head was refused: {error}",
                     self.label
                 ),
             ),
@@ -411,7 +429,7 @@ pub fn check(
     }
     harness.read_only(run, before, "opening and reading a session");
     let stale = opened.pop().expect("the stale writer opened");
-    if let Some(last) = harness.race(run, opened) {
-        harness.stale(run, stale, last);
+    if let Some((last, owner)) = harness.race(run, opened) {
+        harness.stale(run, stale, last, owner);
     }
 }
