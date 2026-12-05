@@ -29,16 +29,16 @@
 # nc-build runs the lines in this order, so peak_bytes holds for a line only in its place here.
 # A combo=report line is not run by nc-build check; run it with --memory --only '<line>'.
 # A combo=measure line runs only under --memory --only: a long case, neither nc-build nor --scenario memory.
-claude/paged peak_bytes=6282500 margin_bytes=6518
-claude/memo peak_bytes=7014020 margin_bytes=6518
-claude/reload peak_bytes=6916761 margin_bytes=6518
-claude/replay peak_bytes=6916505 margin_bytes=6518
+claude/paged peak_bytes=13750000 margin_bytes=6518
+claude/memo peak_bytes=14120000 margin_bytes=6518
+claude/reload peak_bytes=14120000 margin_bytes=6518
+claude/replay peak_bytes=14120000 margin_bytes=6518
 codex/paged peak_bytes=22536513 margin_bytes=6518
 codex/memo peak_bytes=22447768 margin_bytes=6518
 codex/reload peak_bytes=22447514 margin_bytes=6518
 codex/replay peak_bytes=22667000 margin_bytes=6518
-claude/paged budget=67108864 peak_bytes=16720520 margin_bytes=6518
-claude/memo turns=192 rounds=2 profile=tools compact=32 peak_bytes=2598454 margin_bytes=6518
+claude/paged budget=67108864 peak_bytes=19650000 margin_bytes=6518
+claude/memo turns=192 rounds=2 profile=tools compact=32 peak_bytes=3520000 margin_bytes=6518
 gemini/paged=peak peak_bytes=18423075 margin_bytes=1048576
 # The input line on a gate log session store (agent-host gate_sessions over the sole-writer SQLite gate log), both formats.
 claude/gates=report profile=input turns=1 rounds=1 budget=8388608 formats=default peak_bytes=42635340 margin_bytes=6518

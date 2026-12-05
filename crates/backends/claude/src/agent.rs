@@ -84,7 +84,7 @@ pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
     (units as u64).div_ceil(4)
 }
 
-pub(crate) const TOOL_RESULT_TOKEN_LIMIT: u64 = 12_000;
+pub(crate) const TOOL_RESULT_TOKEN_LIMIT: u64 = 25_000;
 pub(crate) const DIRECT_TOOL_RESULT_TOKEN_LIMIT: u64 = 25_000;
 const RETRY_BASE_MS: u64 = 500;
 const RETRY_CAP_MS: u64 = 32_000;
@@ -8416,6 +8416,9 @@ pub struct ClaudeParityProbe {
     pub fable_has_games_prompt: bool,
     pub sonnet_55_adaptive_label: bool,
     pub float_timeout_returns_within_ms: Option<u64>,
+    pub code_mode_20k_preserved: bool,
+    pub code_mode_30k_truncated: bool,
+    pub code_mode_limit_tokens: u64,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -8488,6 +8491,18 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
     let float_timeout_returns_within_ms = policy
         .returns_within("Bash", &json!({"command": "echo ok", "timeout": timeout_float}))
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let text_20k = "x".repeat(20_000 * 4);
+    let (_, dropped_20k) = bound_tool_result(
+        ToolResultContent::Text(text_20k),
+        TOOL_RESULT_TOKEN_LIMIT,
+    );
+    let text_30k = "x".repeat(30_000 * 4);
+    let (bounded_30k, dropped_30k) = bound_tool_result(
+        ToolResultContent::Text(text_30k),
+        TOOL_RESULT_TOKEN_LIMIT,
+    );
+    let code_mode_30k_truncated = dropped_30k.is_some()
+        && matches!(bounded_30k, ToolResultContent::Text(ref s) if s.contains("tokens truncated"));
     Ok(ClaudeParityProbe {
         headless_display,
         interactive_display,
@@ -8499,5 +8514,8 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         fable_has_games_prompt: fable_sys.contains("Do build original games,"),
         sonnet_55_adaptive_label: sonnet_state.run_labels().0 == "adaptive",
         float_timeout_returns_within_ms,
+        code_mode_20k_preserved: dropped_20k.is_none(),
+        code_mode_30k_truncated,
+        code_mode_limit_tokens: TOOL_RESULT_TOKEN_LIMIT,
     })
 }

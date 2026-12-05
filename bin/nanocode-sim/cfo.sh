@@ -1036,6 +1036,7 @@ default_table='
 1 canary_wire_parity_reject_float_bash_timeout canary:8 --scenario wire_parity --mutation reject_float_bash_timeout
 1 canary_wire_parity_stale_effort_updates_beta canary:8 --scenario wire_parity --mutation stale_effort_updates_beta
 1 canary_wire_parity_fable_parity_drift canary:8 --scenario wire_parity --mutation fable_parity_drift
+1 canary_wire_parity_truncate_code_mode_below_25k canary:8 --scenario wire_parity --mutation truncate_code_mode_below_25k
 4 admission pass --scenario admission
 1 admission_twice pass --scenario admission --twice
 1 canary_admission_admission_unbounded canary:8 --scenario admission --mutation admission_unbounded

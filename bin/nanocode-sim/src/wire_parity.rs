@@ -65,6 +65,7 @@ pub enum WireParityMutation {
     RejectFloatBashTimeout,
     StaleEffortUpdatesBeta,
     FableParityDrift,
+    TruncateCodeModeBelow25k,
 }
 
 impl WireParityMutation {
@@ -98,6 +99,7 @@ impl WireParityMutation {
         Self::RejectFloatBashTimeout,
         Self::StaleEffortUpdatesBeta,
         Self::FableParityDrift,
+        Self::TruncateCodeModeBelow25k,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -132,6 +134,7 @@ impl WireParityMutation {
             "reject_float_bash_timeout" => Some(Self::RejectFloatBashTimeout),
             "stale_effort_updates_beta" => Some(Self::StaleEffortUpdatesBeta),
             "fable_parity_drift" => Some(Self::FableParityDrift),
+            "truncate_code_mode_below_25k" => Some(Self::TruncateCodeModeBelow25k),
             _ => None,
         }
     }
@@ -168,6 +171,7 @@ impl WireParityMutation {
             Self::RejectFloatBashTimeout => "reject_float_bash_timeout",
             Self::StaleEffortUpdatesBeta => "stale_effort_updates_beta",
             Self::FableParityDrift => "fable_parity_drift",
+            Self::TruncateCodeModeBelow25k => "truncate_code_mode_below_25k",
         }
     }
 
@@ -1308,6 +1312,16 @@ fn check_extended_parity(
     if !fable_ok {
         return Err(format!(
             "Claude Fable 5.2 / Sonnet 5.5 parity check failed: {probe:?}"
+        ));
+    }
+
+    let code_mode_25k_ok = mutation != WireParityMutation::TruncateCodeModeBelow25k
+        && probe.code_mode_limit_tokens == 25_000
+        && probe.code_mode_20k_preserved
+        && probe.code_mode_30k_truncated;
+    if !code_mode_25k_ok {
+        return Err(format!(
+            "Claude Code Mode tool result limit must preserve 20k tokens and cap at 25_000 matching direct Read/Bash: {probe:?}"
         ));
     }
 
