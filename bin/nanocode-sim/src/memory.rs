@@ -162,6 +162,7 @@ pub struct Backend {
     pub array: &'static [u8],
     pub volatile: &'static [&'static [u8]],
     pub edits: &'static [&'static [u8]],
+    pub floored: bool,
     pub runtime: Build,
     pub spawn: for<'a> fn(&'a Nanocode, bool) -> Opened<'a>,
     pub extract: fn() -> Arc<dyn nanocode_gates::Extract>,
@@ -210,6 +211,7 @@ pub const BACKENDS: &[Backend] = &[
         array: b"messages",
         volatile: &[],
         edits: &[b"[Old tool result content cleared]"],
+        floored: true,
         runtime: claude_runtime,
         spawn: claude_spawn,
         extract: || Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new())),
@@ -219,6 +221,7 @@ pub const BACKENDS: &[Backend] = &[
         array: b"input",
         volatile: &[b"client_metadata"],
         edits: &[],
+        floored: false,
         runtime: codex_runtime,
         spawn: codex_spawn,
         extract: || {
@@ -233,7 +236,8 @@ pub const BACKENDS: &[Backend] = &[
         array: b"contents",
         // The trajectory step in each request's labels.
         volatile: &[b"labels"],
-        edits: &[],
+        edits: &[b"[Old tool result content cleared]"],
+        floored: false,
         runtime: gemini_runtime,
         spawn: gemini_spawn,
         extract: || {
@@ -2392,6 +2396,7 @@ pub struct Model {
     array: &'static [u8],
     volatile: &'static [&'static [u8]],
     edits: &'static [&'static [u8]],
+    floored: bool,
     rounds: u64,
     min: usize,
     max: usize,
@@ -2455,6 +2460,7 @@ impl Model {
             array: backend.array,
             volatile: backend.volatile,
             edits: backend.edits,
+            floored: backend.floored,
             rounds: options.rounds,
             min: options.min,
             max: options.max,
@@ -2737,7 +2743,7 @@ impl Model {
         if scan.shared_prefix_cache_key {
             self.shared_cache_key.fetch_add(1, Ordering::AcqRel);
         }
-        if scan.edited.iter().any(|&edited| edited) && !scan.item_cache_mark {
+        if self.floored && scan.edited.iter().any(|&edited| edited) && !scan.item_cache_mark {
             self.unfloored_clear.fetch_add(1, Ordering::AcqRel);
         }
         self.prefix.set((scan.head, scan.items));
