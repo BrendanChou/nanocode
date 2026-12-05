@@ -1777,6 +1777,7 @@ impl FoldMessages {
             messages: self,
             front: 0,
             back: self.len(),
+            front_run: 0,
         }
     }
 }
@@ -1785,6 +1786,40 @@ pub(super) struct FoldMessagesIter<'a> {
     messages: &'a FoldMessages,
     front: usize,
     back: usize,
+    front_run: usize,
+}
+
+impl FoldMessagesIter<'_> {
+    fn get_front(&mut self, index: usize) -> Option<Kept> {
+        if index >= self.messages.cold_len {
+            return self
+                .messages
+                .tail
+                .get(index - self.messages.cold_len)
+                .cloned();
+        }
+        let cold = &self.messages.cold;
+        if let Some(run) = cold.get(self.front_run) {
+            let end = run.start + usize::from(run.len);
+            if index >= run.start && index < end {
+                let slot = u16::try_from(index - run.start).ok()?;
+                return Some(Kept::Cold(Arc::clone(&run.block), slot));
+            }
+            if index == end
+                && let Some(next_run) = cold.get(self.front_run + 1)
+                && index < next_run.start + usize::from(next_run.len)
+            {
+                self.front_run += 1;
+                let slot = u16::try_from(index - next_run.start).ok()?;
+                return Some(Kept::Cold(Arc::clone(&next_run.block), slot));
+            }
+        }
+        let pos = cold.partition_point(|run| run.start + usize::from(run.len) <= index);
+        self.front_run = pos;
+        let run = cold.get(pos)?;
+        let slot = u16::try_from(index - run.start).ok()?;
+        Some(Kept::Cold(Arc::clone(&run.block), slot))
+    }
 }
 
 impl Iterator for FoldMessagesIter<'_> {
@@ -1796,7 +1831,12 @@ impl Iterator for FoldMessagesIter<'_> {
         }
         let idx = self.front;
         self.front += 1;
-        self.messages.get(idx)
+        self.get_front(idx)
+    }
+
+    fn nth(&mut self, n: usize) -> Option<Kept> {
+        self.front = self.front.saturating_add(n).min(self.back);
+        self.next()
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -1813,9 +1853,16 @@ impl DoubleEndedIterator for FoldMessagesIter<'_> {
         self.back -= 1;
         self.messages.get(self.back)
     }
+
+    fn nth_back(&mut self, n: usize) -> Option<Kept> {
+        self.back = self.back.saturating_sub(n).max(self.front);
+        self.next_back()
+    }
 }
 
 impl ExactSizeIterator for FoldMessagesIter<'_> {}
+
+impl std::iter::FusedIterator for FoldMessagesIter<'_> {}
 
 impl Serialize for FoldMessages {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -4345,4 +4392,72 @@ pub fn check_compaction_fold_for_sim(seed: u64) -> std::result::Result<(bool, bo
         standing.suppressed,
         standing.rounds_since_compaction.into(),
     ))
+}
+
+#[cfg(test)]
+mod fold_messages_iter_tests {
+    use super::*;
+
+    fn dummy_block() -> Arc<ColdBlock> {
+        Arc::new(ColdBlock {
+            columns: OnceLock::new(),
+            body: None,
+            indexes: OnceLock::new(),
+            external_indexes: None,
+            known: false,
+            bash: OnceLock::new(),
+            dictionary: &[],
+            shared: None,
+        })
+    }
+
+    fn sample_messages() -> FoldMessages {
+        let mut msgs = FoldMessages::default();
+        for _ in 0..3 {
+            let block = dummy_block();
+            for _ in 0..5 {
+                msgs.push(Kept::Indexed(None));
+            }
+            msgs.seal_front(block, 5);
+        }
+        let tail_block = dummy_block();
+        for slot in 0..4u16 {
+            msgs.push(Kept::Cold(Arc::clone(&tail_block), slot));
+        }
+        msgs
+    }
+
+    fn tag(kept: &Kept) -> (usize, Option<u16>) {
+        match kept {
+            Kept::Cold(block, slot) => (Arc::as_ptr(block) as usize, Some(*slot)),
+            Kept::Indexed(_) => (0, None),
+            _ => (1, None),
+        }
+    }
+
+    #[test]
+    fn fold_messages_iter_skip_nth_and_rev_match_to_vec() {
+        let msgs = sample_messages();
+        let expected: Vec<_> = msgs.to_vec().iter().map(tag).collect();
+        assert_eq!(msgs.len(), 19);
+        assert_eq!(msgs.iter().count(), 19);
+
+        let forward: Vec<_> = msgs.iter().map(|k| tag(&k)).collect();
+        assert_eq!(forward, expected);
+
+        for skip in [0, 1, 4, 5, 6, 14, 15, 16, 18, 19, 25] {
+            let got: Vec<_> = msgs.iter().skip(skip).map(|k| tag(&k)).collect();
+            let want: Vec<_> = expected.iter().skip(skip).copied().collect();
+            assert_eq!(got, want, "skip({skip}) mismatch");
+
+            let got_rev: Vec<_> = msgs.iter().skip(skip).rev().map(|k| tag(&k)).collect();
+            let want_rev: Vec<_> = expected.iter().skip(skip).rev().copied().collect();
+            assert_eq!(got_rev, want_rev, "skip({skip}).rev() mismatch");
+        }
+
+        let mut it = msgs.iter();
+        assert_eq!(it.nth(7).as_ref().map(tag), expected.get(7).copied());
+        assert_eq!(it.nth_back(3).as_ref().map(tag), expected.get(15).copied());
+        assert_eq!(it.nth(0).as_ref().map(tag), expected.get(8).copied());
+    }
 }
