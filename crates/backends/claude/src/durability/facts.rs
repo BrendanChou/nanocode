@@ -220,7 +220,7 @@ impl Sections {
 
 impl PackSource for Deferred {
     fn packed_len(&self) -> u64 {
-        self.packing.len
+        self.packing.len()
     }
 
     fn pack_into(
@@ -234,7 +234,7 @@ impl PackSource for Deferred {
         let held = self.sections.as_ref();
         let mut split = match held {
             _ if !self.folded.state().holds_cold() && !crate::sim::cold_section_forced() => {
-                let mut head = Vec::with_capacity(usize::try_from(self.packing.len).unwrap_or(0));
+                let mut head = Vec::with_capacity(usize::try_from(self.packing.len()).unwrap_or(0));
                 self.folded.state().pack_with(&self.packing, &mut |chunk| {
                     head.extend_from_slice(chunk);
                     Ok(())

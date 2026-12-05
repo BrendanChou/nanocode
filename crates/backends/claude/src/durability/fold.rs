@@ -495,6 +495,10 @@ impl ColdBlock {
         combined_check(self.slot_checks())
     }
 
+    fn wire_kept(&self) -> bool {
+        self.body.as_ref().is_some_and(|kept| kept.wire.is_some())
+    }
+
     pub(crate) fn slots(&self) -> usize {
         match &self.body {
             Some(kept) => usize::from(kept.slots),
@@ -1666,7 +1670,22 @@ pub(crate) struct Packing {
     ends: Vec<usize>,
     borrowed: Vec<bool>,
     cold: bool,
-    pub(crate) len: u64,
+    known: u64,
+    wired: Vec<Arc<ColdBlock>>,
+    full: OnceLock<u64>,
+}
+
+impl Packing {
+    pub(crate) fn len(&self) -> u64 {
+        *self.full.get_or_init(|| {
+            self.known
+                + self
+                    .wired
+                    .iter()
+                    .map(|block| 1 + block.body_len())
+                    .sum::<u64>()
+        })
+    }
 }
 
 #[derive(Default)]
@@ -2344,14 +2363,14 @@ impl DurableFold for ClaudeFold {
 
     fn pack(&self) -> Result<Option<Vec<u8>>, FoldError> {
         let packing = self.measure()?;
-        let mut packed = Vec::with_capacity(usize::try_from(packing.len).unwrap_or(0));
+        let mut packed = Vec::with_capacity(usize::try_from(packing.len()).unwrap_or(0));
         self.pack_with(&packing, &mut |bytes| {
             packed.extend_from_slice(bytes);
             Ok(())
         })?;
         assert_eq!(
             packed.len() as u64,
-            packing.len,
+            packing.len(),
             "a packed fold is as long as its measure"
         );
         Ok(Some(packed))
@@ -2710,6 +2729,7 @@ impl ClaudeFold {
         let cold = nanocode_gatelog::formats::snapshot_writable() >= COLD_SNAPSHOT;
         let mut blocks = HashMap::new();
         let mut last = None;
+        let mut wired = Vec::new();
         for kept in self.messages.iter() {
             let before = indexes.len();
             len += match (cold, &kept) {
@@ -2723,6 +2743,10 @@ impl ClaudeFold {
                     last = Some((at, ordinal));
                     cold_raw(block, *slot).index_into(&mut cache, &mut indexes);
                     let head = match ordinal == fresh {
+                        true if block.wire_kept() => {
+                            wired.push(Arc::clone(block));
+                            0
+                        }
                         true => 1 + block.body_len(),
                         false => 1 + 4,
                     };
@@ -2741,7 +2765,7 @@ impl ClaudeFold {
             len += (1 + 8 + seed.len()) as u64;
         }
         assert!(
-            len > (skeleton.len() + self.messages.len()) as u64,
+            len + wired.len() as u64 > (skeleton.len() + self.messages.len()) as u64,
             "a packed fold holds its skeleton and a tag per message"
         );
         indexes.shrink_to_fit();
@@ -2751,7 +2775,9 @@ impl ClaudeFold {
             ends,
             borrowed,
             cold,
-            len,
+            known: len,
+            wired,
+            full: OnceLock::new(),
         })
     }
 
