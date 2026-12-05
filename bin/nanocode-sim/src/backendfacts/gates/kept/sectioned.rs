@@ -317,6 +317,14 @@ fn stale_cold(body: &[u8], key: u64) -> Option<Vec<u8>> {
     })
 }
 
+fn future_version(body: &[u8], key: u64, kind: u8) -> Option<Vec<u8>> {
+    with_section(body, key, kind, |bytes| {
+        let mut bytes = bytes.to_vec();
+        *bytes.first_mut()? = u8::MAX;
+        Some(bytes)
+    })
+}
+
 fn torn_head(body: &[u8], key: u64, codec: nanocode_gatelog::Codec) -> Option<Vec<u8>> {
     let mut all = stored_sections(body).ok()?;
     let at = all
@@ -343,6 +351,9 @@ fn torn_head(body: &[u8], key: u64, codec: nanocode_gatelog::Codec) -> Option<Ve
     Some(sealed)
 }
 
+pub(super) const FUTURE_GATE_INDEX: &str = "gate log index at a future version";
+pub(super) const FUTURE_GATE_COLD: &str = "gate log cold section at a future version";
+
 pub(super) fn damaged(
     body: &[u8],
     key: u64,
@@ -364,6 +375,18 @@ pub(super) fn damaged(
         ("fold index past its area", index_past(body, key)),
         ("fold record column cut short", column_short(body, key)),
         ("stale cold gate range", stale_cold(body, key)),
+        (
+            FUTURE_GATE_INDEX,
+            future_version(body, key, sections::GATELOG_INDEX),
+        ),
+        (
+            FUTURE_GATE_COLD,
+            future_version(body, key, sections::GATELOG_COLD),
+        ),
+        (
+            "fold cold section at a future version",
+            future_version(body, key, sections::FOLD_COLD),
+        ),
     ]
     .into_iter()
     .filter_map(|(what, body)| body.map(|body| (what, body)))

@@ -172,7 +172,15 @@ pub(super) fn restore(seq: u64, section: &Arc<[u8]>, count: usize) -> Result<Vec
     }
     let [version, flags] = word::<2>(bytes, 0);
     let reserved = u16::from_le_bytes(word(bytes, 2));
-    if !(1..=VERSION).contains(&version) || flags != 0 || reserved != 0 {
+    if version > VERSION {
+        return Err(FoldError::Decode {
+            seq,
+            reason: format!(
+                "a Claude fold's cold section is at version {version}, past the {VERSION} this reader reads"
+            ),
+        });
+    }
+    if version == 0 || flags != 0 || reserved != 0 {
         return Err(malformed(seq, "known version or flags"));
     }
     let block_count = u32::from_le_bytes(word(bytes, 4)) as usize;

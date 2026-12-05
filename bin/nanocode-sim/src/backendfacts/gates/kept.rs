@@ -425,6 +425,7 @@ fn paid(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
         let damaged = replaced(seed, clock, &gates, damaged)?;
         let refused = nanocode_durability_core::sim::snapshots_refused()
             + nanocode_gates::sim::sections_refused();
+        let versions = nanocode_gates::sim::versions_refused();
         same(
             seed,
             clock,
@@ -438,6 +439,14 @@ fn paid(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
         {
             return Err(format!(
                 "claude_gates_snapshot_refused: a session resumed from a {what} ({shape}) read it instead of folding its gate log"
+            ));
+        }
+        if [sectioned::FUTURE_GATE_INDEX, sectioned::FUTURE_GATE_COLD].contains(&what)
+            && !nanocode_gatelog::sim::written_snapshot_unread()
+            && nanocode_gates::sim::versions_refused() == versions
+        {
+            return Err(format!(
+                "claude_gates_future_version_untyped: a session resumed from a {what} ({shape}) refused it as broken, not as a version it does not read"
             ));
         }
         finished(
