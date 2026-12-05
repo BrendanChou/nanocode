@@ -403,6 +403,7 @@ pub(super) fn restore(
                     slots: entry.slots,
                     plain_len: entry.plain_len,
                     bash: entry.bash,
+                    clearable: Box::new([]),
                     wire: entry.wire.then(|| {
                         Arc::clone(wire.as_ref().expect("a wire block has its request body"))
                     }),

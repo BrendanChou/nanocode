@@ -971,7 +971,9 @@ impl GateSession {
             &self.chunks,
         )
         .map_err(GatesError::Facts)?;
-        if sealed.len() >= stored && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnpriced) {
+        if sealed.required_len() >= stored
+            && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnpriced)
+        {
             return Ok(false);
         }
         if !self.put_sealed(sealed).await? {

@@ -105,7 +105,7 @@ impl Writing {
         if ordinal == fresh {
             self.blocks.push(Some(Arc::clone(block)));
         }
-        let clearable = !matches!(block.results[usize::from(slot)], Results::None);
+        let clearable = block.slot_clearable(slot);
         self.record(v7::RECORD_COLD, flags(clearable), slot, ordinal, entry)
     }
 
@@ -235,9 +235,9 @@ impl FoldCold {
                     .map_err(|_| encode("a cold block body fits u32"))?
                     .to_le_bytes(),
             );
-            table.extend_from_slice(&block.plain_len.to_le_bytes());
+            table.extend_from_slice(&block.plain_len_bytes().to_le_bytes());
             table.extend_from_slice(
-                &u16::try_from(block.ends.len())
+                &u16::try_from(block.slots())
                     .expect("a cold block's slots fit u16")
                     .to_le_bytes(),
             );

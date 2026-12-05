@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use nanocode_durability_core::{
-    Migration, Schema, Settle, Sql, SqlAccess, SqlDialect, SqlParam, SqlQuery, SqlSink,
-    StoreError, StoreFuture, migrate_format,
+    Migration, Schema, Settle, Sql, SqlAccess, SqlDialect, SqlParam, SqlQuery, SqlSink, StoreError,
+    StoreFuture, migrate_format,
 };
 use nanocode_platform::{MaybeSend, MaybeSync};
 use nanocode_sync::{Atom, Notify, OrdMap, OrdSet, Vector};
@@ -234,7 +234,8 @@ const PUT_PACK: &str = "INSERT INTO mws_shard_pack (first, last, seg, name, at, 
 
 const PACK: &str = "SELECT name, CAST(at AS TEXT), CAST(length AS TEXT), CAST(last AS TEXT) FROM mws_shard_pack WHERE first <= CAST(?1 AS INTEGER) ORDER BY first DESC LIMIT 1";
 
-const PACKS: &str = "SELECT name FROM mws_shard_pack WHERE seg = CAST(?1 AS INTEGER) ORDER BY first";
+const PACKS: &str =
+    "SELECT name FROM mws_shard_pack WHERE seg = CAST(?1 AS INTEGER) ORDER BY first";
 
 const FORGET: &str = "DELETE FROM mws_shard_pack WHERE seg = CAST(?1 AS INTEGER)";
 
@@ -1029,7 +1030,9 @@ fn decode_session_inner(
     let gate_bodies = take_slice(inner, &mut at, gates_len).ok_or_else(truncated)?;
     let chunk_bodies = take_slice(inner, &mut at, chunks_len).ok_or_else(truncated)?;
     if at != inner.len() {
-        return Err(invalid("trailing bytes follow a compressed shard pack slice"));
+        return Err(invalid(
+            "trailing bytes follow a compressed shard pack slice",
+        ));
     }
     let mut meta_at = 0;
     let mut gate_at = 0;
@@ -1054,12 +1057,14 @@ fn decode_session_inner(
                 let level = take_u8(meta, &mut meta_at).ok_or_else(truncated)?;
                 let epoch = prev_epoch ^ take_var(meta, &mut meta_at).ok_or_else(truncated)?;
                 prev_epoch = epoch;
-                let turn = prev_turn.wrapping_add(take_var(meta, &mut meta_at).ok_or_else(truncated)?);
+                let turn =
+                    prev_turn.wrapping_add(take_var(meta, &mut meta_at).ok_or_else(truncated)?);
                 prev_turn = turn;
                 let dictionary = prev_dict ^ take_var(meta, &mut meta_at).ok_or_else(truncated)?;
                 prev_dict = dictionary;
                 let plain_len = take_var(meta, &mut meta_at).ok_or_else(truncated)?;
-                let plain = take_slice(gate_bodies, &mut gate_at, plain_len).ok_or_else(truncated)?;
+                let plain =
+                    take_slice(gate_bodies, &mut gate_at, plain_len).ok_or_else(truncated)?;
                 let unwrapped = UnwrappedGate {
                     version,
                     flags,
@@ -1097,13 +1102,15 @@ fn decode_session_inner(
                     .ok_or_else(|| invalid(format!("unknown chunk dictionary {dict_id}")))?;
                 let level = Level::new(i32::from(level_byte))
                     .ok_or_else(|| invalid(format!("unknown chunk zstd level {level_byte}")))?;
-                let chunk_count = usize::try_from(take_var(meta, &mut meta_at).ok_or_else(truncated)?)
-                    .map_err(|_| truncated())?;
+                let chunk_count =
+                    usize::try_from(take_var(meta, &mut meta_at).ok_or_else(truncated)?)
+                        .map_err(|_| truncated())?;
                 let mut plain_rows = Vec::with_capacity(chunk_count);
                 for _ in 0..chunk_count {
                     let digest = take_hash(meta, &mut meta_at).ok_or_else(truncated)?;
                     let len = take_var(meta, &mut meta_at).ok_or_else(truncated)?;
-                    let body = take_slice(chunk_bodies, &mut chunk_at, len).ok_or_else(truncated)?;
+                    let body =
+                        take_slice(chunk_bodies, &mut chunk_at, len).ok_or_else(truncated)?;
                     plain_rows.push((digest, body));
                 }
                 rewrap_chunks(&plain_rows, dictionary, level)
@@ -1545,8 +1552,13 @@ impl<H: Sql + ?Sized> ShardGates<H> {
             sql: SEGMENTS,
             params: Vec::new(),
         }];
-        self.stream(SqlAccess::Read, "mws_shard_segments", &statements, &mut sink)
-            .await?;
+        self.stream(
+            SqlAccess::Read,
+            "mws_shard_segments",
+            &statements,
+            &mut sink,
+        )
+        .await?;
         Ok(segments)
     }
 
@@ -2141,7 +2153,9 @@ impl<H: Sql + ?Sized> ShardGates<H> {
                     return Ok(false);
                 };
                 let (seg, _) = warm.current()?;
-                if let Some(prior) = seg.checked_sub(1).and_then(|prior| warm.segments.get(&prior))
+                if let Some(prior) = seg
+                    .checked_sub(1)
+                    .and_then(|prior| warm.segments.get(&prior))
                     && prior.stage == Stage::Live
                 {
                     return Err(invalid(format!(
@@ -2214,22 +2228,36 @@ impl<H: Sql + ?Sized> ShardGates<H> {
             })
             .await?;
         let spilled = self.spill_now(seg, segment.first, pack_bytes.get()).await;
-        self.settle_layout(seg, Stage::Packed, spilled.is_ok()).await;
+        self.settle_layout(seg, Stage::Packed, spilled.is_ok())
+            .await;
         spilled
     }
 
-    async fn bound(&self, seg: u64, after: u64, pack_bytes: u64) -> Result<Option<u64>, StoreError> {
+    async fn bound(
+        &self,
+        seg: u64,
+        after: u64,
+        pack_bytes: u64,
+    ) -> Result<Option<u64>, StoreError> {
         let statements = [SqlQuery {
             sql: self.table(seg).bound,
-            params: vec![SqlParam::Int(signed(after)), SqlParam::Int(signed(pack_bytes))],
+            params: vec![
+                SqlParam::Int(signed(after)),
+                SqlParam::Int(signed(pack_bytes)),
+            ],
         }];
         let mut last = None;
         let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
             last = Some(unsigned(int(columns, 0)?));
             Ok(())
         };
-        self.stream(SqlAccess::Read, "mws_shard_pack_bound", &statements, &mut sink)
-            .await?;
+        self.stream(
+            SqlAccess::Read,
+            "mws_shard_pack_bound",
+            &statements,
+            &mut sink,
+        )
+        .await?;
         Ok(last)
     }
 
@@ -2277,8 +2305,13 @@ impl<H: Sql + ?Sized> ShardGates<H> {
             }
             Ok(())
         };
-        self.stream(SqlAccess::Read, "mws_shard_pack_read", &statements, &mut sink)
-            .await?;
+        self.stream(
+            SqlAccess::Read,
+            "mws_shard_pack_read",
+            &statements,
+            &mut sink,
+        )
+        .await?;
         let mut frames: BTreeMap<i64, Vec<SpillFrame>> = BTreeMap::new();
         for (key, row, mut frame, spilled) in read {
             if let Some(clen) = spilled {
@@ -2346,7 +2379,12 @@ impl<H: Sql + ?Sized> ShardGates<H> {
             .await
     }
 
-    async fn spill_now(&self, seg: u64, first: u64, pack_bytes: u64) -> Result<Spilled, StoreError> {
+    async fn spill_now(
+        &self,
+        seg: u64,
+        first: u64,
+        pack_bytes: u64,
+    ) -> Result<Spilled, StoreError> {
         let early = sim::mutated(Mutation::SpillDropsBeforePut);
         let mut packs: Vec<Pack> = Vec::new();
         let mut spilled = Spilled::default();
@@ -2493,7 +2531,13 @@ impl<H: Sql + ?Sized> ShardGates<H> {
         Ok(Slice { entry, name })
     }
 
-    async fn step(&self, seg: u64, key: u64, row: u64, first: u64) -> Result<(u64, u64), StoreError> {
+    async fn step(
+        &self,
+        seg: u64,
+        key: u64,
+        row: u64,
+        first: u64,
+    ) -> Result<(u64, u64), StoreError> {
         let path = path(key);
         let statements = [SqlQuery {
             sql: self.table(seg).steps,
@@ -2675,7 +2719,15 @@ impl<H: Sql + ?Sized> ShardGates<H> {
                 Stage::Live if hops.is_empty() => {
                     let crossed = self
                         .walk_live(
-                            seg, key, row, first, true, &mut expected, sink, &mut spots, emitted,
+                            seg,
+                            key,
+                            row,
+                            first,
+                            true,
+                            &mut expected,
+                            sink,
+                            &mut spots,
+                            emitted,
                         )
                         .await?;
                     let Some((seq, prev)) = crossed else {
@@ -2722,7 +2774,15 @@ impl<H: Sql + ?Sized> ShardGates<H> {
                 }
                 Hop::Live { seg, row } => {
                     self.walk_live(
-                        *seg, key, *row, first, false, &mut expected, sink, &mut spots, emitted,
+                        *seg,
+                        key,
+                        *row,
+                        first,
+                        false,
+                        &mut expected,
+                        sink,
+                        &mut spots,
+                        emitted,
                     )
                     .await?;
                 }
@@ -2798,9 +2858,7 @@ impl<H: Sql + ?Sized> ShardGates<H> {
                 Err(_) if emitted == 0 && self.layout() != layout => {}
                 Err(error) => return Err(error),
                 Ok(spots) => {
-                    if full
-                        && let Some(spots) = spots
-                    {
+                    if full && let Some(spots) = spots {
                         self.state.update(|state| {
                             if let Loaded::Warm(warm) = &mut state.loaded
                                 && warm.tips.get(&key).is_some_and(|now| now.last == head.last)
@@ -3056,7 +3114,8 @@ impl<H: Sql + ?Sized> ShardGates<H> {
             drop_one: statements.drop_snapshot_row,
             drop_range: statements.drop_snapshot_rows,
         };
-        let queries = keys.queries(write, &sql);
+        let bodies: Vec<_> = write.rows.iter().map(|(_, body)| body.read()).collect();
+        let queries = keys.queries(write, &bodies, &sql);
         let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
         self.stream(
             SqlAccess::Write,
@@ -3106,8 +3165,13 @@ impl<H: Sql + ?Sized> ShardGates<H> {
             sql: self.statements().template,
             params: vec![SqlParam::Bytes(&key)],
         }];
-        self.stream(SqlAccess::Read, "mws_shard_snapshot", &statements, &mut sink)
-            .await?;
+        self.stream(
+            SqlAccess::Read,
+            "mws_shard_snapshot",
+            &statements,
+            &mut sink,
+        )
+        .await?;
         Ok(body)
     }
 }

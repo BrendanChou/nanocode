@@ -23,15 +23,22 @@ const JSON_STATE: u8 = 0;
 const PACKED_STATE: u8 = 1;
 
 pub(crate) enum Sealed {
-    Body(Vec<u8>),
+    Body { bytes: Vec<u8>, required_len: u64 },
     Chunked(sections::Sealed),
 }
 
 impl Sealed {
     pub(crate) const fn len(&self) -> u64 {
         match self {
-            Self::Body(body) => body.len() as u64,
+            Self::Body { bytes, .. } => bytes.len() as u64,
             Self::Chunked(sealed) => sealed.len,
+        }
+    }
+
+    pub(crate) const fn required_len(&self) -> u64 {
+        match self {
+            Self::Body { required_len, .. } => *required_len,
+            Self::Chunked(sealed) => sealed.required_len,
         }
     }
 }
@@ -202,7 +209,12 @@ impl Kept {
             live.kept_each(|bytes| writer.write(bytes))?;
             Ok::<(), Sealing>(())
         })
-        .map(|body| Some(Sealed::Body(body)))
+        .map(|body| {
+            Some(Sealed::Body {
+                required_len: body.len() as u64,
+                bytes: body,
+            })
+        })
         .map_err(String::from)
     }
 
@@ -300,7 +312,10 @@ impl Kept {
             }
             Ok::<(), Sealing>(())
         })
-        .map(Sealed::Body)
+        .map(|bytes| Sealed::Body {
+            required_len: bytes.len() as u64,
+            bytes,
+        })
         .map_err(String::from)
     }
 
@@ -563,16 +578,38 @@ fn seal_sectioned(
         write_part(writer, &live.state)
     })
     .map_err(|error: WireError| error.to_string())?;
-    let cold_raw = (chunked && !context.stays_raw(sections::GATELOG_COLD, live.cold.len()))
-        .then(|| live.cold.clone());
-    let index_raw = (chunked
+    let pre_chunk = chunked && {
+        let mut raw_total = first
+            .len()
+            .saturating_add(live.cold.len())
+            .saturating_add(live.index.len())
+            .saturating_add(values.len());
+        for (_, source) in &fold {
+            raw_total = raw_total
+                .saturating_add(usize::try_from(source.section_len()).unwrap_or(usize::MAX));
+        }
+        sections::chunks_pay(raw_total)
+    };
+    let cold_raw =
+        (!pre_chunk && chunked && !context.stays_raw(sections::GATELOG_COLD, live.cold.len()))
+            .then(|| live.cold.clone());
+    let index_raw = (!pre_chunk
+        && chunked
         && !index_regions.is_empty()
         && !context.stays_raw(sections::GATELOG_INDEX, live.index.len()))
     .then(|| live.index.clone());
     let mut all = vec![
         first,
-        pack(sections::GATELOG_COLD, live.cold)?,
-        pack(sections::GATELOG_INDEX, live.index)?,
+        if pre_chunk {
+            Section::raw(sections::GATELOG_COLD, live.cold)
+        } else {
+            pack(sections::GATELOG_COLD, live.cold)?
+        },
+        if pre_chunk && !index_regions.is_empty() {
+            Section::raw(sections::GATELOG_INDEX, live.index)
+        } else {
+            pack(sections::GATELOG_INDEX, live.index)?
+        },
     ];
     let mut sources = Vec::with_capacity(fold.len());
     for (kind, source) in fold {
@@ -582,7 +619,8 @@ fn seal_sectioned(
             ));
         }
         sources.push((kind, Arc::clone(&source)));
-        let mut section = if kind == sections::FOLD_COLD
+        let mut section = if !pre_chunk
+            && kind == sections::FOLD_COLD
             && !context.stays_raw(
                 kind,
                 usize::try_from(source.section_len()).unwrap_or(usize::MAX),
@@ -649,13 +687,22 @@ fn seal_sectioned(
             (section.codec == sections::RAW).then(|| section.len()),
         );
     }
+    let required_len: u64 = (2 + all.len() * 24 + 8) as u64
+        + all
+            .iter()
+            .filter(|section| section.flags & sections::OPTIONAL == 0)
+            .map(|section| section.len() as u64)
+            .sum::<u64>();
     if chunked {
         return sections::seal_chunked(session_key, all, chunks)
             .map(Sealed::Chunked)
             .map_err(|error| error.to_string());
     }
     sections::seal_sections(session_key, all)
-        .map(Sealed::Body)
+        .map(|bytes| Sealed::Body {
+            bytes,
+            required_len,
+        })
         .map_err(|error| error.to_string())
 }
 

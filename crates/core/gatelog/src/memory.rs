@@ -280,7 +280,11 @@ impl GateStore for MemoryGates {
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             let current_epoch = self.memory.read(|memory| {
-                memory.heads.get(&session.key()).map(|h| h.head.epoch).unwrap_or(0)
+                memory
+                    .heads
+                    .get(&session.key())
+                    .map(|h| h.head.epoch)
+                    .unwrap_or(0)
             });
             if current_epoch != 0 && current_epoch != epoch {
                 return Err(StoreError::NotCommitted(format!(
@@ -288,7 +292,9 @@ impl GateStore for MemoryGates {
                 )));
             }
             self.memory.update(|memory| {
-                memory.records.insert(session.id().to_owned(), Arc::from(body));
+                memory
+                    .records
+                    .insert(session.id().to_owned(), Arc::from(body));
             });
             Ok(())
         })
@@ -363,9 +369,10 @@ impl GateStore for MemoryGates {
                 }
                 memory.snapshots.insert(id.clone(), Arc::from(write.head));
                 for (suffix, body) in write.rows {
-                    memory
-                        .snapshot_rows
-                        .insert((id.clone(), suffix.clone()), Arc::from(body.as_slice()));
+                    memory.snapshot_rows.insert(
+                        (id.clone(), suffix.clone()),
+                        Arc::from(body.read().as_ref()),
+                    );
                 }
             });
             Ok(true)
@@ -479,7 +486,6 @@ impl GateStore for MemoryGates {
         Box::pin(async move { self.live_now(session, after, until, true, sink) })
     }
 
-
     fn session_tips(&self) -> StoreFuture<'_, Result<Option<Vec<(String, u64)>>, StoreError>> {
         Box::pin(async move {
             let tips = self.memory.read(|memory| {
@@ -487,10 +493,7 @@ impl GateStore for MemoryGates {
                     .heads
                     .iter()
                     .filter_map(|(key, tip)| {
-                        memory
-                            .names
-                            .get(key)
-                            .map(|id| (id.clone(), tip.head.last))
+                        memory.names.get(key).map(|id| (id.clone(), tip.head.last))
                     })
                     .collect()
             });

@@ -758,6 +758,14 @@ opt-level = 3
 
 [profile.dist.package.nanocode-digest]
 opt-level = 3
+[profile.dist.package.nanocode-zstd]
+opt-level = 3
+[profile.dist.package.nanocode-gatelog]
+opt-level = 3
+[profile.dist.package.nanocode-store-sqlite]
+opt-level = 3
+[profile.dist.package.libsqlite3-sys]
+opt-level = 3
 
 [profile.dist.package.nanocode-types-core]
 opt-level = 3

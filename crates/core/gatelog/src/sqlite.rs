@@ -220,9 +220,10 @@ impl SnapshotKeys {
     pub(crate) fn queries<'q>(
         &'q self,
         write: SnapshotRows<'q>,
+        bodies: &'q [std::borrow::Cow<'q, [u8]>],
         sql: &SnapshotSql,
     ) -> Vec<SqlQuery<'q>> {
-        let mut queries = Vec::with_capacity(2 + self.dropped.len() + self.rows.len());
+        let mut queries = Vec::with_capacity(2 + self.dropped.len() + bodies.len());
         if write.cleared {
             queries.push(SqlQuery {
                 sql: sql.drop_range,
@@ -237,20 +238,16 @@ impl SnapshotKeys {
             sql: sql.put,
             params: vec![SqlParam::Bytes(&self.key), SqlParam::Bytes(write.head)],
         });
-        queries.extend(
-            self.rows
-                .iter()
-                .zip(write.rows)
-                .map(|(key, (_, body))| SqlQuery {
-                    sql: sql.put,
-                    params: vec![SqlParam::Bytes(key), SqlParam::Bytes(body)],
-                }),
-        );
+        queries.extend(self.rows.iter().zip(bodies).map(|(key, body)| SqlQuery {
+            sql: sql.put,
+            params: vec![SqlParam::Bytes(key), SqlParam::Bytes(body.as_ref())],
+        }));
         queries
     }
 }
 
-const SNAPSHOT_PAGE_ROWS: i64 = 4;
+const SNAPSHOT_PAGE_ROWS: i64 = 16;
+const SNAPSHOT_WRITE_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 pub(crate) fn snapshot_row(
     rows: Rows,
@@ -1322,23 +1319,120 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         session: &Session,
         write: SnapshotRows<'_>,
     ) -> Result<bool, StoreError> {
-        let statements = statements(self.sqlite_rows());
-        let keys = SnapshotKeys::new(session, &write);
-        if !write.fits(keys.key(), statements.per_byte, self.host.row_bytes_max()) {
+        let key = snapshot_key(session);
+        if !write.fits(&key, 1, self.host.row_bytes_max()) {
             return Ok(false);
         }
+        let rows = self.sqlite_rows();
+        let statements = statements(rows);
         let sql = SnapshotSql {
             put: statements.put_snapshot,
             drop_one: statements.drop_record,
             drop_range: statements.drop_records,
         };
-        let queries = keys.queries(write, &sql);
+        let total_row_bytes: usize = write.rows.iter().map(|(_, body)| body.len()).sum();
+        if total_row_bytes <= SNAPSHOT_WRITE_BATCH_BYTES || write.rows.len() <= 1 {
+            let keys = SnapshotKeys::new(session, &write);
+            let bodies: Vec<_> = write.rows.iter().map(|(_, body)| body.read()).collect();
+            let queries = keys.queries(write, &bodies, &sql);
+            let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
+            self.batch_settled(
+                SqlAccess::Write,
+                Settle::Ordered,
+                "mws_put_snapshot",
+                &queries,
+                &mut sink,
+            )
+            .await?;
+            return Ok(true);
+        }
+        let mut start_idx = 0;
+        let mut generation: Option<[u8; 4]> = None;
+        while start_idx < write.rows.len() {
+            let mut batch_bytes = 0usize;
+            let mut end_idx = start_idx;
+            while end_idx < write.rows.len()
+                && (end_idx == start_idx
+                    || batch_bytes + write.rows[end_idx].1.len() <= SNAPSHOT_WRITE_BATCH_BYTES)
+            {
+                if generation.is_none()
+                    && write.rows[end_idx].0.len() >= 6
+                    && write.rows[end_idx].0[0] == 0
+                {
+                    generation = write.rows[end_idx].0[2..6].try_into().ok();
+                }
+                batch_bytes += write.rows[end_idx].1.len();
+                end_idx += 1;
+            }
+            let batch_keys: Vec<Vec<u8>> = write.rows[start_idx..end_idx]
+                .iter()
+                .map(|(suffix, _)| [key.as_slice(), suffix].concat())
+                .collect();
+            let batch_bodies: Vec<_> = write.rows[start_idx..end_idx]
+                .iter()
+                .map(|(_, body)| body.read())
+                .collect();
+            let queries: Vec<SqlQuery<'_>> = batch_keys
+                .iter()
+                .zip(&batch_bodies)
+                .map(|(k, body)| SqlQuery {
+                    sql: sql.put,
+                    params: vec![SqlParam::Bytes(k), SqlParam::Bytes(body.as_ref())],
+                })
+                .collect();
+            let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
+            self.batch_settled(
+                SqlAccess::Write,
+                Settle::Ordered,
+                "mws_put_snapshot",
+                &queries,
+                &mut sink,
+            )
+            .await?;
+            start_idx = end_idx;
+        }
+        let (range_start, range_end) = snapshot_chunks_range(session);
+        let dropped: Vec<Vec<u8>> = write
+            .dropped
+            .iter()
+            .map(|suffix| [key.as_slice(), suffix].concat())
+            .collect();
+        let mut final_queries = Vec::with_capacity(dropped.len() + 2);
+        if write.cleared {
+            if let Some(gen_bytes) = generation.as_ref() {
+                final_queries.push(SqlQuery {
+                    sql: "DELETE FROM mws_template WHERE digest >= ?1 AND digest < ?2 AND substr(digest, ?3, 4) != ?4",
+                    params: vec![
+                        SqlParam::Bytes(&range_start),
+                        SqlParam::Bytes(&range_end),
+                        SqlParam::Int((key.len() + 3) as i64),
+                        SqlParam::Bytes(gen_bytes),
+                    ],
+                });
+            } else {
+                final_queries.push(SqlQuery {
+                    sql: sql.drop_range,
+                    params: vec![SqlParam::Bytes(&range_start), SqlParam::Bytes(&range_end)],
+                });
+            }
+        } else {
+            for k in &dropped {
+                final_queries.push(SqlQuery {
+                    sql: sql.drop_one,
+                    params: vec![SqlParam::Bytes(k)],
+                });
+            }
+        }
+        final_queries.push(SqlQuery {
+            sql: sql.put,
+            params: vec![SqlParam::Bytes(&key), SqlParam::Bytes(write.head)],
+        });
         let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
         self.batch_settled(
             SqlAccess::Write,
             Settle::Ordered,
             "mws_put_snapshot",
-            &queries,
+            &final_queries,
             &mut sink,
         )
         .await?;

@@ -415,11 +415,11 @@ impl GateSession {
         sealed: crate::kept::Sealed,
     ) -> Result<bool, StoreError> {
         match sealed {
-            crate::kept::Sealed::Body(body) if !self.chunks.holds() => {
+            crate::kept::Sealed::Body { bytes: body, .. } if !self.chunks.holds() => {
                 self.store.put_snapshot(&self.session, &body).await?;
                 Ok(true)
             }
-            crate::kept::Sealed::Body(body) => {
+            crate::kept::Sealed::Body { bytes: body, .. } => {
                 let written = self
                     .store
                     .put_snapshot_rows(

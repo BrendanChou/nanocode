@@ -155,6 +155,7 @@ impl<H: ?Sized> SqlGates<H> {
 
 impl<H: Sql + ?Sized> SqlGates<H> {
     pub async fn sole(host: Arc<H>) -> Result<Self, StoreError> {
+        crate::install_native_external_store();
         if host.dialect() != SqlDialect::Sqlite {
             return Err(invalid("a sole writer's gate layout runs only on SQLite"));
         }
@@ -182,6 +183,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
     }
 
     pub async fn log(host: Arc<H>) -> Result<Self, StoreError> {
+        crate::install_native_external_store();
         if host.dialect() != SqlDialect::Postgres {
             return Err(invalid(
                 "the append-only gate log layout runs only on Postgres",

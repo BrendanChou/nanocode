@@ -287,7 +287,19 @@ struct KeptBody {
     slots: u16,
     plain_len: u32,
     bash: bool,
+    clearable: Box<[u64]>,
     wire: Option<Arc<wire_text::WireText>>,
+}
+
+fn clearable_bits(results: &[Results]) -> Box<[u64]> {
+    let words = results.len().div_ceil(64);
+    let mut bits = vec![0_u64; words];
+    for (i, r) in results.iter().enumerate() {
+        if !matches!(r, Results::None) {
+            bits[i / 64] |= 1_u64 << (i % 64);
+        }
+    }
+    bits.into_boxed_slice()
 }
 
 struct ColdIndexes {
@@ -547,6 +559,25 @@ impl ColdBlock {
         self.body.as_ref().is_some_and(|kept| kept.wire.is_some())
     }
 
+    pub(super) fn plain_len_bytes(&self) -> u32 {
+        self.body
+            .as_ref()
+            .map_or_else(|| self.plain_len, |body| body.plain_len)
+    }
+
+    pub(super) fn slot_clearable(&self, slot: u16) -> bool {
+        if let Some(body) = &self.body
+            && !body.clearable.is_empty()
+        {
+            let i = usize::from(slot);
+            return body
+                .clearable
+                .get(i / 64)
+                .is_some_and(|w| (w & (1_u64 << (i % 64))) != 0);
+        }
+        !matches!(self.results[usize::from(slot)], Results::None)
+    }
+
     pub(crate) fn slots(&self) -> usize {
         match &self.body {
             Some(kept) => usize::from(kept.slots),
@@ -653,7 +684,8 @@ impl ColdBuilder {
             units: self.units.as_slice().into(),
         };
         let block = if nanocode_sync::external_store().is_some()
-            && let Some(blob) = nanocode_sync::external_put(&pack_columns(&columns))
+            && let Some(blob) =
+                nanocode_sync::external_put_raw(&pack_columns(&columns)).map(Arc::new)
         {
             let (indexes, external_indexes) =
                 match nanocode_sync::external_put(&pack_indexes(&self.indexes, &self.index_ends)) {
@@ -674,6 +706,7 @@ impl ColdBuilder {
                     slots,
                     plain_len,
                     bash,
+                    clearable: clearable_bits(&columns.results),
                     wire: None,
                 }),
                 indexes,

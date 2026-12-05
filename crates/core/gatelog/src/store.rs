@@ -191,10 +191,51 @@ pub trait SnapshotSink: MaybeSend {
     fn row(&mut self, key: &[u8], body: &[u8]) -> Result<(), StoreError>;
 }
 
+#[derive(Debug)]
+pub enum SnapshotBytes {
+    Inline(Vec<u8>),
+    Spilled(crate::spill::SpilledChunk),
+}
+
+impl SnapshotBytes {
+    #[must_use]
+    pub fn from_vec(bytes: Vec<u8>) -> Self {
+        if bytes.len() >= 64 * 1024
+            && let Some(spilled) = crate::spill::spill_snapshot_chunk(&bytes)
+        {
+            return Self::Spilled(spilled);
+        }
+        Self::Inline(bytes)
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Inline(bytes) => bytes.len(),
+            Self::Spilled(spilled) => spilled.len(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[must_use]
+    pub fn read(&self) -> std::borrow::Cow<'_, [u8]> {
+        match self {
+            Self::Inline(bytes) => std::borrow::Cow::Borrowed(bytes),
+            Self::Spilled(spilled) => {
+                std::borrow::Cow::Owned(spilled.read().expect("spilled snapshot row is readable"))
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SnapshotRows<'a> {
     pub head: &'a [u8],
-    pub rows: &'a [(Vec<u8>, Vec<u8>)],
+    pub rows: &'a [(Vec<u8>, SnapshotBytes)],
     pub dropped: &'a [Vec<u8>],
     pub cleared: bool,
 }
@@ -205,10 +246,12 @@ impl SnapshotRows<'_> {
         let Some(limit) = limit else {
             return true;
         };
-        std::iter::once(self.head)
-            .chain(self.rows.iter().map(|(_, body)| body.as_slice()))
+        std::iter::once(self.head.len())
+            .chain(self.rows.iter().map(|(_, body)| body.len()))
             .zip(std::iter::once(0).chain(self.rows.iter().map(|(suffix, _)| suffix.len())))
-            .all(|(body, suffix)| per_byte * (key.len() + suffix + body.len()) as u64 + 64 < limit)
+            .all(|(body_len, suffix)| {
+                per_byte * (key.len() + suffix + body_len) as u64 + 64 < limit
+            })
     }
 }
 

@@ -867,46 +867,156 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         session: &Session,
         write: SnapshotRows<'_>,
     ) -> Result<bool, StoreError> {
+        const BATCH_BYTES: usize = 4 * 1024 * 1024;
         let key = snapshot_key(session);
         if !write.fits(&key, 1, self.host.row_bytes_max()) {
             return Ok(false);
         }
-        let (start, end) = snapshot_chunks_range(session);
-        let named: Vec<Vec<u8>> = std::iter::once(key.clone())
-            .chain(
-                write
-                    .rows
-                    .iter()
-                    .map(|(suffix, _)| [key.as_slice(), suffix].concat()),
-            )
-            .collect();
+        let total_row_bytes: usize = write.rows.iter().map(|(_, body)| body.len()).sum();
+        if total_row_bytes <= BATCH_BYTES || write.rows.len() <= 1 {
+            let (start, end) = snapshot_chunks_range(session);
+            let dropped: Vec<Vec<u8>> = write
+                .dropped
+                .iter()
+                .map(|suffix| [key.as_slice(), suffix].concat())
+                .collect();
+            let dropped_refs: Vec<&[u8]> = dropped.iter().map(Vec::as_slice).collect();
+            let row_keys: Vec<Vec<u8>> = write
+                .rows
+                .iter()
+                .map(|(suffix, _)| [key.as_slice(), suffix].concat())
+                .collect();
+            let keys: Vec<&[u8]> = std::iter::once(key.as_slice())
+                .chain(row_keys.iter().map(Vec::as_slice))
+                .collect();
+            let owned_bodies: Vec<_> = write.rows.iter().map(|(_, body)| body.read()).collect();
+            let bodies: Vec<&[u8]> = std::iter::once(write.head)
+                .chain(owned_bodies.iter().map(|body| body.as_ref()))
+                .collect();
+            let mut queries = Vec::with_capacity(3);
+            if write.cleared {
+                queries.push(SqlQuery {
+                    sql: "DELETE FROM mws_log_template WHERE digest >= $1 AND digest < $2",
+                    params: vec![SqlParam::Bytes(&start), SqlParam::Bytes(&end)],
+                });
+            }
+            if !dropped_refs.is_empty() {
+                queries.push(SqlQuery {
+                    sql: "DELETE FROM mws_log_template WHERE digest = ANY($1)",
+                    params: vec![SqlParam::BytesArray(&dropped_refs)],
+                });
+            }
+            queries.push(SqlQuery {
+                sql: "INSERT INTO mws_log_template (digest, body) SELECT * FROM UNNEST($1::bytea[], $2::bytea[]) ON CONFLICT (digest) DO UPDATE SET body = EXCLUDED.body",
+                params: vec![SqlParam::BytesArray(&keys), SqlParam::BytesArray(&bodies)],
+            });
+            let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
+            self.host
+                .stream(
+                    SqlAccess::Write,
+                    Settle::Ordered,
+                    "mws_put_snapshot",
+                    &queries,
+                    &mut sink,
+                )
+                .await?;
+            return Ok(true);
+        }
+        let mut start_idx = 0;
+        let mut generation: Option<[u8; 4]> = None;
+        while start_idx < write.rows.len() {
+            let mut batch_bytes = 0usize;
+            let mut end_idx = start_idx;
+            while end_idx < write.rows.len()
+                && (end_idx == start_idx
+                    || batch_bytes + write.rows[end_idx].1.len() <= BATCH_BYTES)
+            {
+                if generation.is_none()
+                    && write.rows[end_idx].0.len() >= 6
+                    && write.rows[end_idx].0[0] == 0
+                {
+                    generation = write.rows[end_idx].0[2..6].try_into().ok();
+                }
+                batch_bytes += write.rows[end_idx].1.len();
+                end_idx += 1;
+            }
+            let row_keys: Vec<Vec<u8>> = write.rows[start_idx..end_idx]
+                .iter()
+                .map(|(suffix, _)| [key.as_slice(), suffix].concat())
+                .collect();
+            let keys: Vec<&[u8]> = row_keys.iter().map(Vec::as_slice).collect();
+            let owned_bodies: Vec<_> = write.rows[start_idx..end_idx]
+                .iter()
+                .map(|(_, body)| body.read())
+                .collect();
+            let bodies: Vec<&[u8]> = owned_bodies.iter().map(|body| body.as_ref()).collect();
+            let queries = [SqlQuery {
+                sql: "INSERT INTO mws_log_template (digest, body) SELECT * FROM UNNEST($1::bytea[], $2::bytea[]) ON CONFLICT (digest) DO UPDATE SET body = EXCLUDED.body",
+                params: vec![SqlParam::BytesArray(&keys), SqlParam::BytesArray(&bodies)],
+            }];
+            let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
+            self.host
+                .stream(
+                    SqlAccess::Write,
+                    Settle::Ordered,
+                    "mws_put_snapshot",
+                    &queries,
+                    &mut sink,
+                )
+                .await?;
+            start_idx = end_idx;
+        }
+        let (range_start, range_end) = snapshot_chunks_range(session);
         let dropped: Vec<Vec<u8>> = write
             .dropped
             .iter()
             .map(|suffix| [key.as_slice(), suffix].concat())
             .collect();
-        let names: Vec<&[u8]> = named.iter().map(Vec::as_slice).collect();
-        let bodies: Vec<&[u8]> = std::iter::once(write.head)
-            .chain(write.rows.iter().map(|(_, body)| body.as_slice()))
-            .collect();
-        let drops: Vec<&[u8]> = dropped.iter().map(Vec::as_slice).collect();
-        let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
-        self.log_query(
-            SqlAccess::Write,
-            Settle::Ordered,
-            "mws_log_put_snapshot_rows",
-            PUT_SNAPSHOT_ROWS,
-            vec![
-                SqlParam::BytesArray(&names),
-                SqlParam::BytesArray(&bodies),
-                SqlParam::Int(i64::from(write.cleared)),
-                SqlParam::Bytes(&start),
-                SqlParam::Bytes(&end),
-                SqlParam::BytesArray(&drops),
+        let dropped_refs: Vec<&[u8]> = dropped.iter().map(Vec::as_slice).collect();
+        let mut final_queries = Vec::with_capacity(3);
+        if write.cleared {
+            if let Some(gen_bytes) = generation.as_ref() {
+                final_queries.push(SqlQuery {
+                    sql: "DELETE FROM mws_log_template WHERE digest >= $1 AND digest < $2 AND substring(digest from $3::int for 4) <> $4",
+                    params: vec![
+                        SqlParam::Bytes(&range_start),
+                        SqlParam::Bytes(&range_end),
+                        SqlParam::Int((key.len() + 3) as i64),
+                        SqlParam::Bytes(gen_bytes),
+                    ],
+                });
+            } else {
+                final_queries.push(SqlQuery {
+                    sql: "DELETE FROM mws_log_template WHERE digest >= $1 AND digest < $2",
+                    params: vec![SqlParam::Bytes(&range_start), SqlParam::Bytes(&range_end)],
+                });
+            }
+        }
+        if !dropped_refs.is_empty() {
+            final_queries.push(SqlQuery {
+                sql: "DELETE FROM mws_log_template WHERE digest = ANY($1)",
+                params: vec![SqlParam::BytesArray(&dropped_refs)],
+            });
+        }
+        let head_keys = [key.as_slice()];
+        let head_bodies = [write.head];
+        final_queries.push(SqlQuery {
+            sql: "INSERT INTO mws_log_template (digest, body) SELECT * FROM UNNEST($1::bytea[], $2::bytea[]) ON CONFLICT (digest) DO UPDATE SET body = EXCLUDED.body",
+            params: vec![
+                SqlParam::BytesArray(&head_keys),
+                SqlParam::BytesArray(&head_bodies),
             ],
-            &mut sink,
-        )
-        .await?;
+        });
+        let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
+        self.host
+            .stream(
+                SqlAccess::Write,
+                Settle::Ordered,
+                "mws_put_snapshot",
+                &final_queries,
+                &mut sink,
+            )
+            .await?;
         Ok(true)
     }
 

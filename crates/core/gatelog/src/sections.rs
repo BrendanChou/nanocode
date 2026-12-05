@@ -550,11 +550,12 @@ fn parse_chunk_key(key: &[u8]) -> Option<(u8, u32, u32)> {
 #[derive(Debug)]
 pub struct Sealed {
     pub head: Vec<u8>,
-    pub rows: Vec<(Vec<u8>, Vec<u8>)>,
+    pub rows: Vec<(Vec<u8>, crate::SnapshotBytes)>,
     pub dropped: Vec<Vec<u8>>,
     pub cleared: bool,
     pub chunks: Chunks,
     pub len: u64,
+    pub required_len: u64,
 }
 
 impl Sealed {
@@ -575,7 +576,7 @@ struct Chunker<'p> {
     kept: usize,
     verifying: bool,
     buffer: Vec<u8>,
-    fresh: Vec<Vec<u8>>,
+    fresh: Vec<(u64, u64, crate::SnapshotBytes)>,
     max: usize,
     seed: u64,
     at: usize,
@@ -612,6 +613,13 @@ impl<'p> Chunker<'p> {
         xxh64(bytes, self.seed) == self.previous[self.kept].check
     }
 
+    fn emit(&mut self, bytes: Vec<u8>) {
+        let len = bytes.len() as u64;
+        let check = xxh64(&bytes, self.seed);
+        self.fresh
+            .push((len, check, crate::SnapshotBytes::from_vec(bytes)));
+    }
+
     fn settle(&mut self, matched: bool) {
         if matched {
             self.kept += 1;
@@ -622,7 +630,8 @@ impl<'p> Chunker<'p> {
             let start = self.at - self.buffer.len();
             if let Some(cut) = self.cut.filter(|&cut| cut > start && cut <= self.at) {
                 let rest = self.buffer.split_off(cut - start);
-                self.fresh.push(std::mem::replace(&mut self.buffer, rest));
+                let out = std::mem::replace(&mut self.buffer, rest);
+                self.emit(out);
             }
         }
     }
@@ -661,7 +670,8 @@ impl<'p> Chunker<'p> {
             self.at += take;
             self.split();
             if self.cut == Some(self.at) && !self.buffer.is_empty() {
-                self.fresh.push(std::mem::take(&mut self.buffer));
+                let out = std::mem::take(&mut self.buffer);
+                self.emit(out);
             }
         }
     }
@@ -669,15 +679,17 @@ impl<'p> Chunker<'p> {
     fn split(&mut self) {
         while self.buffer.len() >= self.max {
             let rest = self.buffer.split_off(self.max);
-            self.fresh.push(std::mem::replace(&mut self.buffer, rest));
+            let out = std::mem::replace(&mut self.buffer, rest);
+            self.emit(out);
         }
     }
 
-    fn finish(mut self) -> (usize, Vec<Vec<u8>>) {
+    fn finish(mut self) -> (usize, Vec<(u64, u64, crate::SnapshotBytes)>) {
         self.verifying = false;
         self.split();
         if !self.buffer.is_empty() {
-            self.fresh.push(std::mem::take(&mut self.buffer));
+            let out = std::mem::take(&mut self.buffer);
+            self.emit(out);
         }
         (self.kept, self.fresh)
     }
@@ -725,10 +737,14 @@ pub fn seal_chunked(
     let mut kinds = Vec::new();
     let mut inlines = Vec::with_capacity(sections.len());
     let mut logical = (2 + sections.len() * ENTRY_BYTES + CHECK_BYTES) as u64;
+    let mut required_len = logical;
     let pays = chunks_pay(sections.iter().map(Section::len).sum());
     for section in &sections {
         let len = section.len();
         logical += len as u64;
+        if section.flags & OPTIONAL == 0 {
+            required_len += len as u64;
+        }
         let previous = prior.of(section.kind);
         let declared = section.regions.first().is_some_and(|first| {
             first.start <= len
@@ -843,21 +859,21 @@ pub fn seal_chunked(
                 - fresh
                     .iter()
                     .rev()
-                    .take_while(|body| {
-                        tail_bytes += body.len();
+                    .take_while(|(body_len, _, _)| {
+                        tail_bytes += usize::try_from(*body_len).unwrap_or(usize::MAX);
                         tail_bytes < sizes.tail
                     })
                     .count();
-            for (at, body) in fresh.into_iter().enumerate() {
+            for (at, (body_len, check, body)) in fresh.into_iter().enumerate() {
                 let tail = at >= tail_from;
                 let chunk = Chunk {
                     seq: if tail { TAIL_SEQ } else { next },
                     region,
-                    len: body.len() as u64,
-                    check: xxh64(&body, session_key),
+                    len: body_len,
+                    check,
                 };
                 if tail {
-                    tails.extend_from_slice(&body);
+                    tails.extend_from_slice(body.read().as_ref());
                 } else {
                     next = next.checked_add(1).ok_or(WireError::Truncated)?;
                     rows.push((chunk_key(section.kind, generation, chunk.seq), body));
@@ -927,6 +943,7 @@ pub fn seal_chunked(
             known: true,
         },
         len: logical,
+        required_len,
     };
     if crate::sim::sections_verified()
         && crate::formats::snapshot_reads(crate::formats::CHUNKED_SNAPSHOT)
@@ -1428,7 +1445,8 @@ fn refuses_broken_chunks(session_key: u64, sections: &[Section], sealed: &Sealed
                 .expect("listed")
                 .1;
             assert_eq!(
-                written, body,
+                written.read().as_ref(),
+                body.as_slice(),
                 "a written snapshot chunk holds its section's bytes"
             );
         }

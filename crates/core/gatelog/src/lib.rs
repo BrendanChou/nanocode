@@ -11,9 +11,11 @@ mod live;
 mod log;
 mod memory;
 mod shard;
+mod spill;
 mod sql;
 mod sqlite;
 mod store;
+pub use spill::install_native_external_store;
 mod wire;
 
 pub use content::{
@@ -36,8 +38,8 @@ pub use shard::{Flushed, PackStore, ShardGates, ShardPolicy, Spilled};
 pub use sql::SqlGates;
 pub use store::{
     CELLS_PREFIX, ChunkKey, ChunkSink, GateError, GateStore, Head, LegacyMigrator, LiveSink,
-    NotifyingGates, Opened, RECORD_PREFIX, Resolution, Session, SnapshotRows, SnapshotSink, Tip,
-    cells_key, check, record_key, resolve, snapshot_chunks_range, snapshot_key,
+    NotifyingGates, Opened, RECORD_PREFIX, Resolution, Session, SnapshotBytes, SnapshotRows,
+    SnapshotSink, Tip, cells_key, check, record_key, resolve, snapshot_chunks_range, snapshot_key,
     snapshot_rows_range,
 };
 pub use wire::{

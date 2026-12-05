@@ -433,9 +433,9 @@ impl Owner {
             .folded
             .packed_by(Arc::clone(&deferred) as Arc<dyn PackSource>);
         let persisted = self.log.persist(snapshot).await;
-        self.folded = Arc::try_unwrap(deferred)
-            .ok()
-            .map(|deferred| deferred.folded);
+        drop(deferred);
+        self.synced = SyncedLog::default();
+        self.synced_stamp = None;
         persisted.map_err(store_error)
     }
 

@@ -46,3 +46,5 @@ claude/gates=report profile=input turns=1 rounds=1 budget=8388608 formats=releas
 claude/gates turns=48 rounds=3 profile=tools compact=16 budget=8388608 slope_ppm=900000 peak_bytes=3150000 margin_bytes=6518
 claude/gates_reopen turns=48 rounds=3 profile=tools compact=16 budget=8388608 reopen_bytes=3750000 peak_bytes=3750000 margin_bytes=6518
 claude/gates_reopen turns=96 rounds=1 compact=12 budget=8388608 flat=plateau reopen_bytes=1650000 peak_bytes=2200000 margin_bytes=6518
+claude/gates turns=96 rounds=3 profile=tools compact=16 budget=8388608 flat=plateau slope_ppm=500000 peak_bytes=3400000 margin_bytes=6518
+claude/gates_reopen turns=96 rounds=3 profile=tools compact=16 budget=8388608 flat=plateau reopen_bytes=3650000 peak_bytes=3650000 margin_bytes=6518
