@@ -1411,6 +1411,14 @@ mod store {
             self.stored_turns(id, operations, true).await
         }
 
+        pub async fn answers_after(
+            &self,
+            id: &str,
+            request_id: &str,
+        ) -> Result<Option<Vec<(String, String)>>> {
+            loading::facts_answers_after(self, id, request_id).await
+        }
+
         pub async fn completed_after(&self, id: &str, request_id: &str) -> Result<Vec<String>> {
             let state = if crate::sim::mutated(crate::sim::Mutation::TurnRereadsSession) {
                 self.peek(id).await?

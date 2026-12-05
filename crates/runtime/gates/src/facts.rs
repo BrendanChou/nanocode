@@ -2303,6 +2303,54 @@ impl FactLogs for GateFacts {
         })
     }
 
+    fn answers_after(
+        &self,
+        state: String,
+        request_id: String,
+    ) -> StoreFuture<'_, Result<Option<Vec<(String, String)>>, StoreError>> {
+        Box::pin(async move {
+            if crate::sim::mutated(crate::sim::Mutation::AnswersUnread) {
+                return Ok(None);
+            }
+            let log = self.log(&state);
+            let extract = log.extract();
+            let passes = log
+                .visit(move |facts| {
+                    let mut passes: Vec<(String, Option<String>)> = Vec::new();
+                    for fact in facts {
+                        match fact {
+                            Fact::Input(input)
+                                if matches!(input.kind, InputKind::Prompt | InputKind::Harness) =>
+                            {
+                                if passes.last().is_none_or(|(turn, _)| *turn != input.turn) {
+                                    passes.push((input.turn.clone(), None));
+                                }
+                            }
+                            Fact::ModelOut(out) => {
+                                if let (Some((_, answer)), Value::Inline(response)) =
+                                    (passes.last_mut(), &out.response)
+                                {
+                                    *answer = final_text(&*extract, response);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    passes
+                })
+                .await?;
+            let Some(at) = passes.iter().position(|(turn, _)| *turn == request_id) else {
+                return Ok(Some(Vec::new()));
+            };
+            Ok(Some(
+                passes[at + 1..]
+                    .iter()
+                    .filter_map(|(turn, answer)| Some((turn.clone(), answer.clone()?)))
+                    .collect(),
+            ))
+        })
+    }
+
     fn steer_read(
         &self,
         state: String,
@@ -2332,6 +2380,23 @@ impl FactLogs for GateFacts {
             .map_err(stored)
         })
     }
+}
+
+fn final_text(extract: &dyn Extract, response: &RawValue) -> Option<String> {
+    let blocks = extract.blocks(response).ok()?.blocks;
+    let calls = blocks.iter().enumerate().any(|(at, block)| match block {
+        Block::ToolUse { .. } => true,
+        Block::Native(_) => extract.native(&blocks, at).is_some(),
+        _ => false,
+    });
+    let text: String = blocks
+        .iter()
+        .filter_map(|block| match block {
+            Block::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    (!calls && !text.is_empty()).then_some(text)
 }
 
 #[derive(Clone)]

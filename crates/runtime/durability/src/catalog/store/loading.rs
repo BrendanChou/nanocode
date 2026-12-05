@@ -1,6 +1,20 @@
 use super::*;
 use crate::format::FormatFuture;
 
+pub(super) async fn facts_answers_after(
+    this: &SessionStore,
+    id: &str,
+    request_id: &str,
+) -> Result<Option<Vec<(String, String)>>> {
+    if !this.store.facts_only() {
+        return Ok(None);
+    }
+    let Some(facts) = this.store.facts() else {
+        return Ok(None);
+    };
+    Ok(facts.answers_after(id.to_owned(), request_id.to_owned()).await?)
+}
+
 async fn facts_history(
     this: &SessionStore,
     id: &str,

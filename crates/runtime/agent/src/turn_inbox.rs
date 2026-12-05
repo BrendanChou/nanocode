@@ -1921,6 +1921,15 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
                 }
                 delegates.activity_after(root, activity.revision).await;
             }
+            let replaces = !answered || sim::mutated(sim::Mutation::LatePassReplacesAnswer);
+            if replaces && let Ok(Some(answers)) = self.runtime.answers_after(root, id).await {
+                return DurableOutcome::Completed(
+                    answers
+                        .into_iter()
+                        .rfind(|(pass, _)| pass.starts_with(COMPLETION_REQUEST_PREFIX))
+                        .map_or(message, |(_, text)| text),
+                );
+            }
             let Ok(completed) = self.runtime.completed_after(root, id).await else {
                 return DurableOutcome::Interrupted;
             };

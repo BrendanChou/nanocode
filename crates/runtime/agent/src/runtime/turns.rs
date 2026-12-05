@@ -222,6 +222,17 @@ impl AgentRuntime {
             .map_err(catalog_error)
     }
 
+    pub(crate) async fn answers_after(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> Result<Option<Vec<(String, String)>>, NanocodeError> {
+        self.durable_store()?
+            .answers_after(session_id, request_id)
+            .await
+            .map_err(catalog_error)
+    }
+
     pub(crate) async fn steer_read(
         &self,
         session_id: &str,

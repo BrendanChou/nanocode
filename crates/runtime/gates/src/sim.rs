@@ -59,13 +59,14 @@ pub enum Mutation {
     SnapshotHeadMisread,
     StaleClaimed,
     SteerOpenUnread,
+    AnswersUnread,
     ReplayedUntipped,
     TurnCostUnflagged,
     TurnCostUnread,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 55] = [
+    pub const ALL: [Self; 56] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -118,6 +119,7 @@ impl Mutation {
         Self::SnapshotHeadMisread,
         Self::StaleClaimed,
         Self::SteerOpenUnread,
+        Self::AnswersUnread,
         Self::ReplayedUntipped,
         Self::TurnCostUnflagged,
         Self::TurnCostUnread,
@@ -177,6 +179,7 @@ impl Mutation {
             Self::SnapshotHeadMisread => "gates_snapshot_head_misread",
             Self::StaleClaimed => "gates_stale_claimed",
             Self::SteerOpenUnread => "gates_steer_open_unread",
+            Self::AnswersUnread => "gates_answers_unread",
             Self::ReplayedUntipped => "gates_replayed_untipped",
             Self::TurnCostUnflagged => "gates_turn_cost_unflagged",
             Self::TurnCostUnread => "gates_turn_cost_unread",

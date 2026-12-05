@@ -49,6 +49,14 @@ pub trait FactLogs: Send + Sync {
     ) -> StoreFuture<'_, Result<Option<Option<bool>>, StoreError>> {
         Box::pin(async { Ok(None) })
     }
+
+    fn answers_after(
+        &self,
+        _state: String,
+        _request_id: String,
+    ) -> StoreFuture<'_, Result<Option<Vec<(String, String)>>, StoreError>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 pub trait FactLog: Send + Sync {
