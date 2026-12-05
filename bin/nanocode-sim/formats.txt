@@ -39,8 +39,8 @@ gatelog_snapshot 3 unreleased
 gatelog_snapshot 4 read build-6207f41
 gatelog_snapshot 5 read build-5716e5d
 gatelog_snapshot 6 read build-0fff251
-gatelog_snapshot 7 unreleased
-gatelog_snapshot 8 unreleased
+gatelog_snapshot 7 read build-531f44a
+gatelog_snapshot 8 read build-531f44a
 gatelog_snapshot_turns 1 read build-0fff251
 gatelog_delta 1 unreleased
 gatelog_template 1 unreleased

@@ -37,8 +37,8 @@ const SNAPSHOT_RELEASES: [(u8, Option<&str>); 8] = [
     (4, Some("build-6207f41")),
     (5, Some("build-5716e5d")),
     (6, Some("build-0fff251")),
-    (SECTIONED_SNAPSHOT, None),
-    (SNAPSHOT_VERSION, None),
+    (SECTIONED_SNAPSHOT, Some("build-531f44a")),
+    (SNAPSHOT_VERSION, Some("build-531f44a")),
 ];
 
 pub const DEFAULT_SNAPSHOT: Option<u8> = None;
