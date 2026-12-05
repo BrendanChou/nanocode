@@ -1721,6 +1721,90 @@ pub(crate) struct UnwrappedGate {
 
 const PROBE_LEVELS: [i32; 3] = [3, 1, 2];
 
+pub(crate) fn flags_kind(flags: u8) -> Option<Kind> {
+    Kind::from_byte(flags & KIND_BITS)
+}
+
+pub(crate) fn unwrap_plain_gate(session_key: u64, bytes: &[u8]) -> Option<UnwrappedGate> {
+    let mut reader = Reader::new(bytes);
+    let version = reader.u8().ok()?;
+    if version != BASE_VERSION && version != VERSION {
+        return None;
+    }
+    let flags = reader.u8().ok()?;
+    if flags & !FLAGS_KNOWN != 0 || flags & COMPRESSED != 0 {
+        return None;
+    }
+    let epoch = reader.var().ok()?;
+    let seq = reader.var().ok()?;
+    let turn = reader.var().ok()?;
+    let plain_len = reader.var().ok()?;
+    let body_len = reader.var().ok()?;
+    let body = reader.take(body_len).ok()?;
+    let computed = xxh64(&bytes[..reader.at], session_key);
+    let stored = u64::from_le_bytes(reader.array().ok()?);
+    if stored != computed || reader.done().is_err() || plain_len != body_len {
+        return None;
+    }
+    let gate = UnwrappedGate {
+        version,
+        flags,
+        level: 0,
+        epoch,
+        seq,
+        turn,
+        dictionary: 0,
+        plain: body.to_vec(),
+    };
+    (rewrap_plain_gate(session_key, &gate) == bytes).then_some(gate)
+}
+
+pub(crate) fn rewrap_plain_gate(session_key: u64, unwrapped: &UnwrappedGate) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(GATE_ENVELOPE_MAX + unwrapped.plain.len());
+    bytes.push(unwrapped.version);
+    bytes.push(unwrapped.flags);
+    put_var(&mut bytes, unwrapped.epoch);
+    put_var(&mut bytes, unwrapped.seq);
+    put_var(&mut bytes, unwrapped.turn);
+    put_var(&mut bytes, unwrapped.plain.len() as u64);
+    put_var(&mut bytes, unwrapped.plain.len() as u64);
+    bytes.extend_from_slice(&unwrapped.plain);
+    let check = xxh64(&bytes, session_key);
+    bytes.extend_from_slice(&check.to_le_bytes());
+    bytes
+}
+
+pub(crate) fn record_plain(session_key: u64, bytes: &[u8]) -> Option<Vec<u8>> {
+    compressed_plain(session_key, bytes)
+        .or_else(|| unwrap_plain_gate(session_key, bytes).map(|gate| gate.plain))
+}
+
+pub(crate) fn compressed_plain(session_key: u64, bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut reader = Reader::new(bytes);
+    let version = reader.u8().ok()?;
+    if version != BASE_VERSION && version != VERSION {
+        return None;
+    }
+    let flags = reader.u8().ok()?;
+    if flags & !FLAGS_KNOWN != 0 || flags & COMPRESSED == 0 {
+        return None;
+    }
+    let _epoch = reader.var().ok()?;
+    let _seq = reader.var().ok()?;
+    let _turn = reader.var().ok()?;
+    let dictionary_id = reader.var().ok()?;
+    let plain_len = reader.var().ok()?;
+    let body_len = reader.var().ok()?;
+    let body = reader.take(body_len).ok()?;
+    let computed = xxh64(&bytes[..reader.at], session_key);
+    let stored = u64::from_le_bytes(reader.array().ok()?);
+    if stored != computed || reader.done().is_err() {
+        return None;
+    }
+    let dictionary = dictionary::shipped(dictionary_id)?;
+    dictionary::decompress(body, dictionary, Some(plain_len)).ok()
+}
+
 pub(crate) fn unwrap_compressed_gate(session_key: u64, bytes: &[u8]) -> Option<UnwrappedGate> {
     let mut reader = Reader::new(bytes);
     let version = reader.u8().ok()?;

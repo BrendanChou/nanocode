@@ -88,6 +88,34 @@ pub fn snapshot_turns_written() -> bool {
     snapshot_turns_default().is_some() || crate::sim::snapshot_turns_released()
 }
 
+/// A sole SQLite gate store may keep a gate as a delta row: its zstd frame against the shipped
+/// dictionary followed by the previous gate's plain bytes, rebuilt to the gate's own record bytes
+/// on read. Gates whose sequence is 1 modulo 32 and compaction gates stay whole.
+pub const GATE_DELTA_FAMILY: &str = "gatelog_delta";
+
+pub const GATE_DELTA_VERSION: u8 = 1;
+
+const GATE_DELTA_RELEASES: [(u8, Option<&str>); 1] = [(GATE_DELTA_VERSION, None)];
+
+/// Whether sole SQLite stores write delta rows by default: not until a release reads them.
+pub const DEFAULT_GATE_DELTA: Option<u8> = None;
+
+#[must_use]
+pub fn gate_delta_releases() -> Vec<(u8, Option<&'static str>)> {
+    GATE_DELTA_RELEASES.to_vec()
+}
+
+#[must_use]
+pub fn gate_delta_default() -> Option<u8> {
+    assert!(
+        DEFAULT_GATE_DELTA.is_none_or(|default| GATE_DELTA_RELEASES
+            .iter()
+            .any(|(format, release)| *format == default && release.is_some())),
+        "a release reads the default gate delta rows"
+    );
+    DEFAULT_GATE_DELTA
+}
+
 pub const TEMPLATE_FAMILY: &str = "gatelog_template";
 
 pub const TEMPLATE_VERSION: u8 = 1;

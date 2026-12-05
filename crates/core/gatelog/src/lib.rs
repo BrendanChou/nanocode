@@ -3,6 +3,8 @@ pub mod sections;
 pub mod sim;
 
 mod content;
+mod delta;
+pub use delta::{KEYFRAME_EVERY, rebuild_gate_rows};
 mod dictionary;
 mod gate;
 mod live;

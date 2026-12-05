@@ -341,6 +341,10 @@ enum Statement {
     Chunked,
     Spilled,
     Live,
+    LiveAfter,
+    LiveRange,
+    GatesAfter,
+    LiveTip,
     Template,
     PutTemplate,
 }
@@ -375,6 +379,18 @@ impl Statement {
             Self::Spilled
         } else if sql.contains("json_each") && sql.contains("g.chunks") {
             Self::Chunked
+        } else if sql.starts_with("SELECT CAST(g.id - m.slot") && sql.contains("DESC LIMIT 1") {
+            Self::LiveTip
+        } else if sql.starts_with("SELECT CAST(g.id - m.slot")
+            && sql.contains("max(m.root, CAST(?3")
+        {
+            if sql.contains("?4") {
+                Self::LiveRange
+            } else {
+                Self::LiveAfter
+            }
+        } else if sql.starts_with("SELECT CAST(g.id - m.slot") && sql.contains("?4") {
+            Self::GatesAfter
         } else if sql.starts_with("SELECT CAST(g.id - m.slot") {
             Self::Live
         } else if sql.contains("FROM mws_template WHERE digest") {
@@ -398,6 +414,10 @@ impl Statement {
                 | Self::Chunked
                 | Self::Spilled
                 | Self::Live
+                | Self::LiveAfter
+                | Self::LiveRange
+                | Self::GatesAfter
+                | Self::LiveTip
                 | Self::Template
                 | Self::PutTemplate
         )
@@ -578,17 +598,32 @@ impl Tables {
                     Cell::Int(root.slot),
                 ]])
             }
-            Statement::Live => {
+            Statement::Live
+            | Statement::LiveAfter
+            | Statement::LiveRange
+            | Statement::GatesAfter
+            | Statement::LiveTip => {
                 span(1);
                 let Some(root) = self.roots.get(&params.int(0)) else {
                     return Ok(Vec::new());
                 };
                 let base = root.slot * SPAN;
-                Ok(self
+                let floor = root.root.max(1);
+                let (from, until) = match kind {
+                    Statement::LiveAfter => (floor.max(params.int(2) + 1), SPAN - 1),
+                    Statement::LiveRange => (floor.max(params.int(2) + 1), params.int(3)),
+                    Statement::GatesAfter => (params.int(2) + 1, params.int(3)),
+                    _ => (floor, SPAN - 1),
+                };
+                let rows = self
                     .gates
-                    .range(base + root.root.max(1)..base + SPAN)
-                    .map(|(id, gate)| vec![Cell::Int(id - base), Cell::Blob(gate.body.clone())])
-                    .collect())
+                    .range(base + from..=base + until.min(SPAN - 1))
+                    .map(|(id, gate)| vec![Cell::Int(id - base), Cell::Blob(gate.body.clone())]);
+                Ok(if kind == Statement::LiveTip {
+                    rows.last().into_iter().collect()
+                } else {
+                    rows.collect()
+                })
             }
             Statement::Chunked => {
                 span(1);
@@ -664,6 +699,7 @@ impl State {
         let mut body = None;
         let mut inline = Vec::new();
         let mut pieces = Vec::new();
+        let mut sole = None;
         for (sql, params) in statements {
             match Statement::of(sql) {
                 Statement::Gate => {
@@ -671,6 +707,7 @@ impl State {
                     inline = params.blob(4);
                 }
                 Statement::SoleGate => {
+                    sole = Some(params.int(0));
                     body = Some(params.blob(1));
                     inline = params.blob(2);
                 }
@@ -679,7 +716,23 @@ impl State {
                 _ => {}
             }
         }
-        let body = body.expect("a gate batch inserts its gate");
+        let mut body = body.expect("a gate batch inserts its gate");
+        if let Some(id) = sole
+            && gatelog::decode(self.key, &body).is_err()
+        {
+            let base = id - id.rem_euclid(SPAN);
+            let seq = |at: i64| u64::try_from(at - base).expect("a positive seq");
+            let held: Vec<(u64, &[u8])> = self
+                .tables
+                .gates
+                .range(base..id)
+                .map(|(at, gate)| (seq(*at), &*gate.body))
+                .chain(std::iter::once((seq(id), body.as_slice())))
+                .collect();
+            if let Some(Ok(rebuilt)) = gatelog::rebuild_gate_rows(self.key, &held).pop() {
+                body = rebuilt;
+            }
+        }
         pieces.sort_by_key(|(piece, _)| *piece);
         let packed = if inline.is_empty() {
             pieces.into_iter().flat_map(|(_, piece)| piece).collect()
@@ -1152,7 +1205,7 @@ impl Sim<'_> {
                 return Vec::new();
             };
             let base = root.slot * SPAN;
-            state
+            let raw: Vec<(u64, GateRow)> = state
                 .tables
                 .gates
                 .range(base..base + SPAN)
@@ -1160,6 +1213,22 @@ impl Sim<'_> {
                     (
                         u64::try_from(id - base).expect("a positive seq"),
                         gate.clone(),
+                    )
+                })
+                .collect();
+            let bodies: Vec<(u64, &[u8])> =
+                raw.iter().map(|(seq, gate)| (*seq, &*gate.body)).collect();
+            let rebuilt = gatelog::rebuild_gate_rows(self.session.key(), &bodies);
+            raw.iter()
+                .zip(rebuilt)
+                .map(|((seq, gate), rebuilt)| {
+                    let body = rebuilt.map_or_else(|_| Arc::clone(&gate.body), Arc::from);
+                    (
+                        *seq,
+                        GateRow {
+                            body,
+                            chunks: gate.chunks.clone(),
+                        },
                     )
                 })
                 .collect()

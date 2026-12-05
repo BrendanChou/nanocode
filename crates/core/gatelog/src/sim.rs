@@ -36,10 +36,11 @@ pub enum Mutation {
     AtRiskRoundsIgnored,
     AtRiskCancelDropsCost,
     SnapshotChunkKeysUnindexed,
+    DeltaCheckSkipped,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 33] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -72,6 +73,7 @@ impl Mutation {
         Self::AtRiskRoundsIgnored,
         Self::AtRiskCancelDropsCost,
         Self::SnapshotChunkKeysUnindexed,
+        Self::DeltaCheckSkipped,
     ];
 
     #[must_use]
@@ -110,6 +112,7 @@ impl Mutation {
             Self::AtRiskRoundsIgnored => "at_risk_rounds_ignored",
             Self::AtRiskCancelDropsCost => "at_risk_cancel_drops_cost",
             Self::SnapshotChunkKeysUnindexed => "snapshot_chunk_keys_unindexed",
+            Self::DeltaCheckSkipped => "delta_check_skipped",
         }
     }
 

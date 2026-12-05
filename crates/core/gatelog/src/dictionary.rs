@@ -132,6 +132,14 @@ pub fn decompress(
     dictionary: Dictionary,
     expected: Option<u64>,
 ) -> Result<Vec<u8>, WireError> {
+    decompress_bytes(frame, Cow::Borrowed(dictionary.bytes), expected)
+}
+
+pub(crate) fn decompress_bytes(
+    frame: &[u8],
+    dictionary: Cow<'static, [u8]>,
+    expected: Option<u64>,
+) -> Result<Vec<u8>, WireError> {
     let size = match parse_frame_header(frame) {
         Ok(FrameHeader::Zstandard(header)) => header.content_size,
         Ok(_) => None,
@@ -153,7 +161,7 @@ pub fn decompress(
     thread_local! {
         static DECODER: RefCell<StreamingDecoder> = RefCell::new(StreamingDecoder::default());
     }
-    let dict = (!dictionary.bytes.is_empty()).then_some(Cow::Borrowed(dictionary.bytes));
+    let dict = (!dictionary.is_empty()).then_some(dictionary);
     let failed = |error: nanocode_zstd::Error| WireError::Codec(error.to_string());
     DECODER.with_borrow_mut(|decoder| decoder.decompress_reuse(frame, options, dict).map_err(failed))
 }
