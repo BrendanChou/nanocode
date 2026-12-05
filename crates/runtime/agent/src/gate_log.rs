@@ -884,6 +884,8 @@ struct ModelCallUsage {
     input_tokens: u64,
     input_tokens_details: InputTokensDetails,
     output_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_tokens_details: Option<OutputTokensDetails>,
     total_tokens: u64,
 }
 
@@ -891,6 +893,11 @@ struct ModelCallUsage {
 struct InputTokensDetails {
     cached_tokens: u64,
     cache_write_tokens: u64,
+}
+
+#[derive(Serialize)]
+struct OutputTokensDetails {
+    reasoning_tokens: u64,
 }
 
 #[derive(Serialize)]
@@ -996,6 +1003,7 @@ fn parse_usage(response: &RawValue) -> ParsedUsage {
                         cache_write_tokens: 0,
                     },
                     output_tokens: 0,
+                    output_tokens_details: None,
                     total_tokens: 0,
                 },
                 model: None,
@@ -1005,8 +1013,10 @@ fn parse_usage(response: &RawValue) -> ParsedUsage {
     };
 
     // Claude: { usage: { input_tokens, output_tokens, cache_read_input_tokens, ... }, model, stop_reason }
-    // Codex/OpenAI Responses: the fact carries no top-level usage; check if the
-    // event-level shape carried usage inline (input_tokens in an inner object).
+    //   where input_tokens excludes cache_read_input_tokens and cache_creation_input_tokens.
+    // Codex/OpenAI Responses: { usage: { input_tokens, input_tokens_details: { cached_tokens, ... },
+    //   output_tokens, output_tokens_details: { reasoning_tokens }, total_tokens }, model, status }
+    //   where input_tokens already includes cached_tokens.
     if let Some(usage) = obj.get("usage") {
         let input = usage
             .get("input_tokens")
@@ -1016,6 +1026,8 @@ fn parse_usage(response: &RawValue) -> ParsedUsage {
             .get("output_tokens")
             .and_then(Json::as_u64)
             .unwrap_or(0);
+        let claude_cache = usage.get("cache_read_input_tokens").is_some()
+            || usage.get("cache_creation_input_tokens").is_some();
         let cached = usage
             .get("cache_read_input_tokens")
             .or_else(|| {
@@ -1034,7 +1046,16 @@ fn parse_usage(response: &RawValue) -> ParsedUsage {
             })
             .and_then(Json::as_u64)
             .unwrap_or(0);
-        let total_input = input.saturating_add(cached).saturating_add(cache_write);
+        let total_input = if claude_cache {
+            input.saturating_add(cached).saturating_add(cache_write)
+        } else {
+            input
+        };
+        let output_tokens_details = usage
+            .get("output_tokens_details")
+            .and_then(|d| d.get("reasoning_tokens"))
+            .and_then(Json::as_u64)
+            .map(|reasoning_tokens| OutputTokensDetails { reasoning_tokens });
         let model = obj
             .get("model")
             .and_then(Json::as_str)
@@ -1052,6 +1073,7 @@ fn parse_usage(response: &RawValue) -> ParsedUsage {
                     cache_write_tokens: cache_write,
                 },
                 output_tokens: output,
+                output_tokens_details,
                 total_tokens: total_input.saturating_add(output),
             },
             model,
@@ -1087,6 +1109,7 @@ fn parse_usage(response: &RawValue) -> ParsedUsage {
                     cache_write_tokens: 0,
                 },
                 output_tokens: total_output,
+                output_tokens_details: None,
                 total_tokens: input.saturating_add(total_output),
             },
             model: None,
@@ -1102,6 +1125,7 @@ fn parse_usage(response: &RawValue) -> ParsedUsage {
                 cache_write_tokens: 0,
             },
             output_tokens: 0,
+            output_tokens_details: None,
             total_tokens: 0,
         },
         model: obj.get("model").and_then(Json::as_str).map(str::to_owned),
@@ -2067,5 +2091,64 @@ impl DurableTurns for GateTurns {
                 .map(drop)
                 .map_err(|error| turn_error(refused(error)))
         })
+    }
+}
+
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn parse_usage_claude_sums_cache_tokens_and_omits_reasoning() {
+        let raw = serde_json::value::to_raw_value(&serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 60,
+                "cache_read_input_tokens": 30,
+                "cache_creation_input_tokens": 10,
+                "output_tokens": 12
+            }
+        }))
+        .unwrap();
+        let parsed = parse_usage(&raw);
+        let json = serde_json::to_value(&parsed.usage).unwrap();
+        assert_eq!(parsed.model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(parsed.stop_reason.as_deref(), Some("end_turn"));
+        assert_eq!(json["input_tokens"], 100);
+        assert_eq!(json["input_tokens_details"]["cached_tokens"], 30);
+        assert_eq!(json["input_tokens_details"]["cache_write_tokens"], 10);
+        assert_eq!(json["output_tokens"], 12);
+        assert_eq!(json["total_tokens"], 112);
+        assert!(json.get("output_tokens_details").is_none());
+    }
+
+    #[test]
+    fn parse_usage_codex_keeps_inclusive_input_and_reasoning_tokens() {
+        let raw = serde_json::value::to_raw_value(&serde_json::json!({
+            "id": "resp_1",
+            "model": "gpt-5.4",
+            "status": "completed",
+            "output": [],
+            "usage": {
+                "input_tokens": 100,
+                "input_tokens_details": { "cached_tokens": 40 },
+                "output_tokens": 7,
+                "output_tokens_details": { "reasoning_tokens": 3 },
+                "total_tokens": 107
+            }
+        }))
+        .unwrap();
+        let parsed = parse_usage(&raw);
+        let json = serde_json::to_value(&parsed.usage).unwrap();
+        assert_eq!(parsed.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(parsed.stop_reason.as_deref(), Some("completed"));
+        assert_eq!(json["input_tokens"], 100);
+        assert_eq!(json["input_tokens_details"]["cached_tokens"], 40);
+        assert_eq!(json["input_tokens_details"]["cache_write_tokens"], 0);
+        assert_eq!(json["output_tokens"], 7);
+        assert_eq!(json["output_tokens_details"]["reasoning_tokens"], 3);
+        assert_eq!(json["total_tokens"], 107);
     }
 }

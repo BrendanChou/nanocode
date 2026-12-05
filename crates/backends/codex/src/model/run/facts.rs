@@ -293,11 +293,15 @@ pub(super) async fn fact_compaction(
     facts.commit(fact).await.map(drop)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn fact_model(
     facts: &CodexFacts,
     turn: &str,
     id: &str,
+    model: Option<&str>,
+    status: Option<&str>,
     output: &[ResponseItem],
+    usage: Option<&Usage>,
     replayed: bool,
     duration_ns: Option<u64>,
     attempt: Option<u32>,
@@ -314,9 +318,39 @@ pub(super) async fn fact_model(
     {
         return Ok(());
     }
+    let mut response = serde_json::Map::new();
+    response.insert("id".to_owned(), serde_json::Value::String(id.to_owned()));
+    if let Some(model) = model {
+        response.insert(
+            "model".to_owned(),
+            serde_json::Value::String(model.to_owned()),
+        );
+    }
+    if let Some(status) = status.filter(|s| !s.is_empty()) {
+        response.insert(
+            "status".to_owned(),
+            serde_json::Value::String(status.to_owned()),
+        );
+    }
+    response.insert(
+        "output".to_owned(),
+        serde_json::to_value(output).map_err(|error| {
+            NanocodeError::InvalidExecutionPolicy(format!("a Codex fact does not encode: {error}"))
+        })?,
+    );
+    if let Some(usage) = usage {
+        response.insert(
+            "usage".to_owned(),
+            serde_json::to_value(usage).map_err(|error| {
+                NanocodeError::InvalidExecutionPolicy(format!(
+                    "a Codex fact does not encode: {error}"
+                ))
+            })?,
+        );
+    }
     let fact = Fact::ModelOut(ModelOut {
         turn: turn.to_owned(),
-        response: raw(&serde_json::json!({"id": id, "output": output}))?,
+        response: raw(&serde_json::Value::Object(response))?,
         content: None,
         duration_ns,
         attempt: attempt.map(|a| format!("{a}")),
