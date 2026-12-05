@@ -419,6 +419,47 @@ impl SimLogPg {
                     .into_iter()
                     .collect())
             }
+            ("mws_log_snapshot_rows", 0) => {
+                let start = p_bytes(params, 0)?;
+                let end = p_bytes(params, 1)?;
+                self.meter.snapshot_reads.fetch_add(1, Ordering::SeqCst);
+                if self.skip_snapshots.load(Ordering::SeqCst)
+                    || self.defect == SnapDefect::SnapshotSkipped
+                {
+                    return Ok(Vec::new());
+                }
+                Ok(tables
+                    .templates
+                    .range(start..end)
+                    .map(|(digest, body)| {
+                        vec![Cell::Bytes(digest.clone()), Cell::Bytes(body.clone())]
+                    })
+                    .collect())
+            }
+            ("mws_log_put_snapshot_rows", 0) => {
+                let names = p_array(params, 0)?;
+                let bodies = p_array(params, 1)?;
+                let cleared = p_int(params, 2)? == 1;
+                let start = p_bytes(params, 3)?;
+                let end = p_bytes(params, 4)?;
+                let drops = p_array(params, 5)?;
+                self.meter.snapshot_writes.fetch_add(1, Ordering::SeqCst);
+                let held: Vec<Vec<u8>> = tables
+                    .templates
+                    .keys()
+                    .filter(|digest| {
+                        (cleared && **digest >= start && **digest < end) || drops.contains(digest)
+                    })
+                    .cloned()
+                    .collect();
+                for digest in held {
+                    tables.templates.remove(&digest);
+                }
+                for (digest, body) in names.into_iter().zip(bodies) {
+                    tables.templates.insert(digest, body);
+                }
+                Ok(Vec::new())
+            }
             ("mws_log_put_template", 0) => {
                 let digest = p_bytes(params, 0)?;
                 let body = p_bytes(params, 1)?;

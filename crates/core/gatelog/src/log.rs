@@ -8,10 +8,9 @@ use std::sync::atomic::Ordering;
 
 use crate::formats::{LOG_FAMILY, LOG_VERSION};
 use crate::sql::{Rows, SqlGates, invalid, signed, unsigned};
-use crate::sqlite::{SnapshotKeys, SnapshotSql};
 use crate::store::{
     ChunkKey, ChunkSink, GateError, Head, LiveSink, Opened, Resolution, Session, SnapshotRows,
-    SnapshotSink, Tip, check, resolve, snapshot_key, snapshot_rows_range,
+    SnapshotSink, Tip, check, resolve, snapshot_chunks_range, snapshot_key, snapshot_rows_range,
 };
 use crate::wire::{CHECK_BYTES, Encoded, HASH_BYTES, Hash, Kind};
 
@@ -68,10 +67,7 @@ const TEMPLATE: &str = "SELECT body FROM mws_log_template WHERE digest = $1::byt
 
 const PUT_TEMPLATE: &str = "INSERT INTO mws_log_template (digest, body) VALUES ($1::bytea, $2::bytea) ON CONFLICT (digest) DO NOTHING";
 
-const DROP_SNAPSHOT_ROW: &str = "DELETE FROM mws_log_template WHERE digest = $1::bytea";
-
-const DROP_SNAPSHOT_ROWS: &str =
-    "DELETE FROM mws_log_template WHERE digest >= $1::bytea AND digest < $2::bytea";
+const PUT_SNAPSHOT_ROWS: &str = "WITH d AS (DELETE FROM mws_log_template WHERE ($3::bigint = 1 AND digest >= $4::bytea AND digest < $5::bytea) OR digest = ANY($6::bytea[]) RETURNING 1), p AS (INSERT INTO mws_log_template (digest, body) SELECT u.digest, u.body FROM unnest($1::bytea[], $2::bytea[]) AS u (digest, body) ON CONFLICT (digest) DO UPDATE SET body = excluded.body RETURNING 1) SELECT (SELECT count(*) FROM d), (SELECT count(*) FROM p)";
 
 const SNAPSHOT_ROWS: &str = "SELECT digest, body FROM mws_log_template WHERE digest >= $1::bytea AND digest < $2::bytea ORDER BY digest";
 
@@ -787,27 +783,46 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         session: &Session,
         write: SnapshotRows<'_>,
     ) -> Result<bool, StoreError> {
-        let keys = SnapshotKeys::new(session, &write);
-        if !write.fits(keys.key(), 1, self.host.row_bytes_max()) {
+        let key = snapshot_key(session);
+        if !write.fits(&key, 1, self.host.row_bytes_max()) {
             return Ok(false);
         }
-        self.ensure_log().await?;
-        let sql = SnapshotSql {
-            put: PUT_SNAPSHOT,
-            drop_one: DROP_SNAPSHOT_ROW,
-            drop_range: DROP_SNAPSHOT_ROWS,
-        };
-        let queries = keys.queries(write, &sql);
-        let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
-        self.host
-            .stream(
-                SqlAccess::Write,
-                Settle::Ordered,
-                "mws_log_put_snapshot",
-                &queries,
-                &mut sink,
+        let (start, end) = snapshot_chunks_range(session);
+        let named: Vec<Vec<u8>> = std::iter::once(key.clone())
+            .chain(
+                write
+                    .rows
+                    .iter()
+                    .map(|(suffix, _)| [key.as_slice(), suffix].concat()),
             )
-            .await?;
+            .collect();
+        let dropped: Vec<Vec<u8>> = write
+            .dropped
+            .iter()
+            .map(|suffix| [key.as_slice(), suffix].concat())
+            .collect();
+        let names: Vec<&[u8]> = named.iter().map(Vec::as_slice).collect();
+        let bodies: Vec<&[u8]> = std::iter::once(write.head)
+            .chain(write.rows.iter().map(|(_, body)| body.as_slice()))
+            .collect();
+        let drops: Vec<&[u8]> = dropped.iter().map(Vec::as_slice).collect();
+        let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
+        self.log_query(
+            SqlAccess::Write,
+            Settle::Ordered,
+            "mws_log_put_snapshot_rows",
+            PUT_SNAPSHOT_ROWS,
+            vec![
+                SqlParam::BytesArray(&names),
+                SqlParam::BytesArray(&bodies),
+                SqlParam::Int(i64::from(write.cleared)),
+                SqlParam::Bytes(&start),
+                SqlParam::Bytes(&end),
+                SqlParam::BytesArray(&drops),
+            ],
+            &mut sink,
+        )
+        .await?;
         Ok(true)
     }
 
@@ -829,7 +844,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         self.log_query(
             SqlAccess::Read,
             Settle::Durable,
-            "mws_log_template",
+            "mws_log_snapshot_rows",
             SNAPSHOT_ROWS,
             vec![SqlParam::Bytes(&start), SqlParam::Bytes(&end)],
             &mut each,
