@@ -310,8 +310,8 @@ default_table='
 1 canary_board_steer_kept_on_cancel canary:40 --scenario board_steer --mutation steer_kept_on_cancel
 1 canary_board_step_takes_steers_twice canary:40 --scenario board_steer --mutation step_takes_steers_twice
 1 canary_board_step_heeds_unseen_steers canary:40 --scenario board_steer --mutation step_heeds_unseen_steers
-4 steer_carry pass --scenario steer_carry
-2 steer_carry_twice pass --scenario steer_carry --twice
+4 steer_carry pass:8:8:240 --scenario steer_carry
+2 steer_carry_twice pass:8:8:240 --scenario steer_carry --twice
 1 canary_steer_carry_as_text canary:40 --scenario steer_carry --mutation carry_steer_as_text
 1 canary_steer_carry_ignores_earlier_read canary:40 --scenario steer_carry --mutation carry_ignores_earlier_read
 1 canary_steer_carry_ignores_pruned_receipts canary:40 --scenario steer_carry --mutation carry_ignores_pruned_receipts
