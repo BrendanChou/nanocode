@@ -41,10 +41,11 @@ pub enum Mutation {
     DeltaCompactionChained,
     SnapshotTailsUnplaced,
     SpillUnprobed,
+    ColdSealTakesAll,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 38] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -82,6 +83,7 @@ impl Mutation {
         Self::DeltaCompactionChained,
         Self::SnapshotTailsUnplaced,
         Self::SpillUnprobed,
+        Self::ColdSealTakesAll,
     ];
 
     #[must_use]
@@ -125,6 +127,7 @@ impl Mutation {
             Self::DeltaCompactionChained => "delta_compaction_chained",
             Self::SnapshotTailsUnplaced => "snapshot_tails_unplaced",
             Self::SpillUnprobed => "spill_unprobed",
+            Self::ColdSealTakesAll => "cold_seal_takes_all",
         }
     }
 

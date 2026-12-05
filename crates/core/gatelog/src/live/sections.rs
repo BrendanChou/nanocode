@@ -1405,7 +1405,9 @@ impl Cold {
                 gate_cursor += 1;
             }
             let seg_gates = &cold_gates[seg_start..gate_cursor];
-            if index < last && can_externalize {
+            let sealed_last =
+                plain != 0 && !crate::sim::mutated(crate::sim::Mutation::ColdSealTakesAll);
+            if (index < last || sealed_last) && can_externalize {
                 let packed = super::pack_external_segment(seg_gates, seg_ids, frame);
                 if let Some(blob) = nanocode_sync::external_put(&packed) {
                     let compressed = plain != 0;
@@ -1427,7 +1429,7 @@ impl Cold {
             segments.push(match plain {
                 0 => {
                     let mut open = Vec::with_capacity(if index == last {
-                        super::SEGMENT.max(len)
+                        super::segment_bytes().max(len)
                     } else {
                         len
                     });

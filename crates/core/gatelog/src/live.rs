@@ -835,6 +835,14 @@ fn unpack_external_gates(raw: &[u8], count: usize) -> Vec<ColdGate> {
 }
 
 const SEGMENT: usize = 64 * 1024;
+const SIM_SEGMENT: usize = 1024;
+
+fn segment_bytes() -> usize {
+    match crate::sim::sections_verified() && nanocode_sync::external_store().is_some() {
+        true => SIM_SEGMENT,
+        false => SEGMENT,
+    }
+}
 const SEGMENT_DICTIONARY: Dictionary = Dictionary::GATELOG_V1;
 
 const fn holds_inline(entry: &Entry) -> bool {
@@ -862,8 +870,9 @@ impl Cold {
         );
         if !fits {
             self.seal_last();
-            self.segments
-                .push(Segment::Open(Vec::with_capacity(SEGMENT.max(body.len()))));
+            self.segments.push(Segment::Open(Vec::with_capacity(
+                segment_bytes().max(body.len()),
+            )));
         }
         let segment = self.segments.len() - 1;
         let Some(Segment::Open(bytes)) = self.segments.last_mut() else {
@@ -883,6 +892,12 @@ impl Cold {
     }
 
     fn seal_last(&mut self) {
+        let sealing = self.segments.len().saturating_sub(1);
+        let own = crate::sim::mutated(crate::sim::Mutation::ColdSealTakesAll)
+            || self
+                .gates
+                .first()
+                .is_none_or(|gate| gate.segment as usize == sealing);
         let Some(last) = self.segments.last_mut() else {
             return;
         };
@@ -892,7 +907,7 @@ impl Cold {
         if bytes.is_empty() {
             return;
         }
-        let can_externalize = nanocode_sync::external_store().is_some();
+        let can_externalize = own && nanocode_sync::external_store().is_some();
         let first_gate = u32::try_from(self.external_gates).expect("gates fit u32");
         let gate_count = u32::try_from(self.gates.len()).expect("segment gates fit u32");
         let first_entry = self.gates.first().map_or(0, |g| g.first);

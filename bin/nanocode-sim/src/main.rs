@@ -32,6 +32,7 @@ mod durable;
 #[cfg(unix)]
 mod egress;
 mod executor;
+mod external;
 mod facts;
 mod factscopes;
 mod factsreads;
@@ -673,6 +674,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                 nanocode_gates::sim::strict_snapshots(nanocode_gates::sim::Strict::OldVersions);
             }
             "--sections" => nanocode::claude::sim::release_sections(true),
+            "--external" => crate::external::install(),
             "--fold-wire" => {
                 nanocode::claude::sim::release_fold_cold_wire(true);
                 nanocode::claude::sim::small_loose_blocks(true);
