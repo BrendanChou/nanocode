@@ -662,14 +662,6 @@ fn parse_args(args: &[String]) -> Option<Args> {
     while let Some(flag) = rest.next() {
         match flag.as_str() {
             "--twice" => twice = true,
-            "--snapshot-write" => {
-                nanocode_gatelog::sim::write_snapshots_at(rest.next()?.parse().ok()?);
-            }
-            "--snapshot-unread" => {
-                nanocode_gatelog::sim::read_snapshots_without(rest.next()?.parse().ok()?);
-                nanocode_gates::sim::strict_snapshots(nanocode_gates::sim::Strict::OldVersions);
-            }
-            "--sections" => nanocode::claude::sim::release_sections(true),
             "--external" => crate::external::install(),
             "--small-loose-blocks" => nanocode::claude::sim::small_loose_blocks(true),
             "--delta-gates" => nanocode_gatelog::sim::release_gate_deltas(true),

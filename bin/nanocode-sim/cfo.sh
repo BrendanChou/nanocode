@@ -692,7 +692,6 @@ default_table='
 1 canary_formats_migrate_tool_table_ungated canary:8 --scenario formats --mutation migrate_tool_table_ungated
 1 canary_formats_migrate_record_first canary:8 --scenario formats --mutation migrate_record_first
 1 canary_formats_migrate_reseeded canary:8 --scenario formats --mutation migrate_reseeded
-1 canary_formats_default_read_only_format canary:8 --scenario formats --mutation default_read_only_format
 1 canary_formats_opt_in_ignored canary:8 --scenario formats --mutation opt_in_ignored
 1 canary_formats_unwritten_layout_accepted canary:8 --scenario formats --mutation unwritten_layout_accepted
 1 canary_formats_responded_unsnapshotted canary:32 --scenario formats --mutation responded_unsnapshotted
@@ -745,8 +744,6 @@ default_table='
 4 write_set pass --scenario write_set
 1 write_set_twice pass --scenario write_set --twice
 1 write_set_do pass --scenario write_set --store do
-1 write_set_do_snapshot_v6 pass --scenario write_set --store do --snapshot-write 6
-1 write_set_do_snapshot_v8 pass --scenario write_set --store do --snapshot-write 8 --sections
 1 write_set_scale pass:8:1:30 --scenario write_set --scale 1600
 1 write_set_core pass --scenario write_set --subject core
 1 write_set_core_do pass --scenario write_set --subject core --store do
@@ -794,7 +791,6 @@ default_table='
 1 canary_write_set_sql_fence_unchecked canary:16 --scenario write_set --subject sql --mutation sql_fence_unchecked
 1 canary_write_set_sql_gate_split canary:16 --scenario write_set --subject sql --mutation sql_gate_split
 1 canary_write_set_sql_log_deferred_base_dropped canary:16 --scenario write_set --subject sql --mutation sql_log_deferred_base_dropped
-1 canary_write_set_sql_log_snapshot_before_release canary:16 --scenario write_set --subject sql --mutation sql_log_snapshot_before_release
 1 write_set_sqlite pass --scenario write_set --subject sqlite
 1 canary_write_set_sqlite_duplicate_committed canary:16 --scenario write_set --subject sqlite --mutation sqlite_duplicate_committed
 1 canary_write_set_sqlite_fence_unchecked canary:16 --scenario write_set --subject sqlite --mutation sqlite_fence_unchecked
@@ -804,7 +800,6 @@ default_table='
 1 canary_write_set_sqlite_stale_claimed canary:16 --scenario write_set --subject sqlite --mutation gates_stale_claimed
 1 canary_write_set_sqlite_sole_live_tip canary:16 --scenario write_set --subject sqlite --mutation sole_live_tip
 1 canary_write_set_sqlite_template_mark_ignored canary:16 --scenario write_set --subject sqlite --mutation template_mark_ignored
-1 canary_write_set_sqlite_snapshot_before_release canary:16 --scenario write_set --subject sqlite --mutation snapshot_before_release
 2 write_set_sqlite_delta_gates pass --scenario write_set --subject sqlite --delta-gates
 1 write_set_do_delta_gates pass --scenario write_set --store do --delta-gates
 1 write_set_sql_delta_gates pass --scenario write_set --subject sql --delta-gates
@@ -1162,29 +1157,24 @@ default_table='
 1 canary_facts_released_blobs_empty canary:20 --scenario facts --mutation released_blobs_empty
 8 backend_facts pass --scenario backend_facts
 2 backend_facts_twice pass --scenario backend_facts --twice
-2 backend_facts_snapshot_v6 pass --scenario backend_facts --snapshot-write 6
-2 backend_facts_snapshot_v6_unread pass --scenario backend_facts --snapshot-write 6 --snapshot-unread 6
-2 backend_facts_sections_v7 pass --scenario backend_facts --sections --snapshot-write 7
 1 canary_backend_facts_compaction_close_dropped canary:20 --scenario backend_facts --mutation compaction_close_dropped
-1 canary_backend_facts_snapshot_frame_unchecked canary:20 --scenario backend_facts --sections --snapshot-write 7 --mutation snapshot_frame_unchecked
-1 canary_backend_facts_snapshot_slots_unchecked canary:20 --scenario backend_facts --sections --snapshot-write 7 --mutation snapshot_slots_unchecked
-1 canary_backend_facts_snapshot_index_unchecked canary:20 --scenario backend_facts --sections --snapshot-write 7 --mutation snapshot_index_unchecked
-1 canary_backend_facts_snapshot_cold_unchecked canary:20 --scenario backend_facts --sections --snapshot-write 7 --mutation snapshot_cold_unchecked
-1 canary_backend_facts_snapshot_columns_unchecked canary:20 --scenario backend_facts --sections --snapshot-write 7 --mutation snapshot_columns_unchecked
-1 canary_backend_facts_snapshot_plain_unchecked canary:20 --scenario backend_facts --sections --snapshot-write 7 --mutation snapshot_plain_unchecked
-1 canary_backend_facts_snapshot_lifted_ids_unseen canary:20 --scenario backend_facts --sections --snapshot-write 7 --mutation snapshot_lifted_ids_unseen
-1 canary_backend_facts_snapshot_chunk_keys_unindexed canary:32 --scenario backend_facts --sections --snapshot-write 7 --mutation snapshot_chunk_keys_unindexed
-1 canary_backend_facts_snapshot_head_misread canary:16 --scenario backend_facts --sections --snapshot-write 8 --mutation snapshot_head_misread
-1 canary_backend_facts_snapshot_tails_unplaced canary:16 --scenario backend_facts --sections --snapshot-write 8 --mutation snapshot_tails_unplaced
-1 canary_backend_facts_wire_body_unkept canary:16 --scenario backend_facts --sections --snapshot-write 8 --mutation wire_body_unkept
-2 backend_facts_snapshot_v8 pass --scenario backend_facts --snapshot-write 8 --sections
-2 backend_facts_snapshot_v8_small_blocks pass --scenario backend_facts --snapshot-write 8 --sections --small-loose-blocks
-2 backend_facts_snapshot_v8_unread pass --scenario backend_facts --snapshot-write 8 --sections --snapshot-unread 8
-1 canary_backend_facts_snapshot_wire_unchecked canary:16 --scenario backend_facts --sections --snapshot-write 8 --small-loose-blocks --mutation snapshot_wire_unchecked
-1 canary_backend_facts_cold_seal_takes_all canary:16 --scenario backend_facts --external --sections --snapshot-write 8 --mutation cold_seal_takes_all
-1 canary_backend_facts_sections_unpaged canary:16 --scenario backend_facts --external --sections --snapshot-write 8 --mutation sections_unpaged
-1 canary_backend_facts_rows_unretired canary:16 --scenario backend_facts --external --sections --snapshot-write 8 --mutation rows_unretired
-1 canary_backend_facts_rows_copied canary:16 --scenario backend_facts --external --sections --snapshot-write 8 --mutation rows_copied
+1 canary_backend_facts_snapshot_frame_unchecked canary:20 --scenario backend_facts --mutation snapshot_frame_unchecked
+1 canary_backend_facts_snapshot_slots_unchecked canary:20 --scenario backend_facts --mutation snapshot_slots_unchecked
+1 canary_backend_facts_snapshot_index_unchecked canary:20 --scenario backend_facts --mutation snapshot_index_unchecked
+1 canary_backend_facts_snapshot_cold_unchecked canary:20 --scenario backend_facts --mutation snapshot_cold_unchecked
+1 canary_backend_facts_snapshot_columns_unchecked canary:20 --scenario backend_facts --mutation snapshot_columns_unchecked
+1 canary_backend_facts_snapshot_plain_unchecked canary:20 --scenario backend_facts --mutation snapshot_plain_unchecked
+1 canary_backend_facts_snapshot_lifted_ids_unseen canary:20 --scenario backend_facts --mutation snapshot_lifted_ids_unseen
+1 canary_backend_facts_snapshot_chunk_keys_unindexed canary:32 --scenario backend_facts --mutation snapshot_chunk_keys_unindexed
+1 canary_backend_facts_snapshot_head_misread canary:16 --scenario backend_facts --mutation snapshot_head_misread
+1 canary_backend_facts_snapshot_tails_unplaced canary:16 --scenario backend_facts --mutation snapshot_tails_unplaced
+1 canary_backend_facts_wire_body_unkept canary:16 --scenario backend_facts --mutation wire_body_unkept
+2 backend_facts_small_loose_blocks pass --scenario backend_facts --small-loose-blocks
+1 canary_backend_facts_snapshot_wire_unchecked canary:16 --scenario backend_facts --small-loose-blocks --mutation snapshot_wire_unchecked
+1 canary_backend_facts_cold_seal_takes_all canary:16 --scenario backend_facts --external --mutation cold_seal_takes_all
+1 canary_backend_facts_sections_unpaged canary:16 --scenario backend_facts --external --mutation sections_unpaged
+1 canary_backend_facts_rows_unretired canary:16 --scenario backend_facts --external --mutation rows_unretired
+1 canary_backend_facts_rows_copied canary:16 --scenario backend_facts --external --mutation rows_copied
 1 canary_backend_facts_result_without_intent canary:20 --scenario backend_facts --mutation result_without_intent
 1 canary_backend_facts_media_unrendered canary:20 --scenario backend_facts --mutation media_unrendered
 1 canary_backend_facts_undecided_notice canary:20 --scenario backend_facts --mutation undecided_notice
@@ -1227,9 +1217,9 @@ default_table='
 1 canary_backend_facts_history_mirror_shared canary:8 --scenario backend_facts --mutation history_mirror_shared
 1 canary_backend_facts_wire_seed_unverified canary:8 --scenario backend_facts --mutation wire_seed_unverified
 1 canary_backend_facts_snapshot_now_unwritten canary:8 --scenario backend_facts --mutation snapshot_now_unwritten
-1 canary_backend_facts_snapshot_chunk_unchecked canary:8 --scenario backend_facts --mutation snapshot_chunk_unchecked --snapshot-write 8 --sections
-1 canary_backend_facts_snapshot_chunk_generation canary:8 --scenario backend_facts --mutation snapshot_chunk_generation --snapshot-write 8 --sections
-1 canary_backend_facts_snapshot_chunk_missing canary:8 --scenario backend_facts --mutation snapshot_chunk_missing --snapshot-write 8 --sections
+1 canary_backend_facts_snapshot_chunk_unchecked canary:8 --scenario backend_facts --mutation snapshot_chunk_unchecked
+1 canary_backend_facts_snapshot_chunk_generation canary:8 --scenario backend_facts --mutation snapshot_chunk_generation
+1 canary_backend_facts_snapshot_chunk_missing canary:8 --scenario backend_facts --mutation snapshot_chunk_missing
 1 canary_backend_facts_fold_indexed_mid_turn canary:64 --scenario backend_facts --mutation fold_indexed_mid_turn
 1 canary_backend_facts_snapshot_index_stale canary:20 --scenario backend_facts --mutation snapshot_index_stale
 1 canary_backend_facts_waypoint_skipped canary:20 --scenario backend_facts --mutation waypoint_skipped

@@ -1172,6 +1172,16 @@ impl LogHost {
                 Self::live_from(tables, params, param_int(params, 1)?, param_int(params, 2)?)
             }
             ("mws_log_tip", 0) => Self::tip(tables, params),
+            ("mws_log_snapshot_tip", _) => match params.first() {
+                Some(SqlParam::Text(family)) => Ok(tables
+                    .formats
+                    .get(*family)
+                    .map(|version| vec![int(*version)])
+                    .into_iter()
+                    .collect()),
+                Some(SqlParam::Bytes(_)) => Ok(Vec::new()),
+                _ => Self::tip(tables, params),
+            },
             ("mws_log_gate", 0) => Self::gate(tables, params),
             ("mws_log_chunks", 0) => Self::chunks(tables, params),
             ("mws_log_template", 0) => Ok(tables
@@ -1397,9 +1407,19 @@ fn shard_write(version: &str) -> Result<Vec<u8>, String> {
         shard: Arc::clone(&shard),
     });
     let [(first, first_coding), (second, second_coding)] = SESSIONS;
-    block_on(session_written(Arc::clone(&store), first, first_coding, false))?;
+    block_on(session_written(
+        Arc::clone(&store),
+        first,
+        first_coding,
+        false,
+    ))?;
     block_on(shard.roll(ROLLED_AT)).map_err(failed)?;
-    block_on(session_written(Arc::clone(&store), second, second_coding, false))?;
+    block_on(session_written(
+        Arc::clone(&store),
+        second,
+        second_coding,
+        false,
+    ))?;
     block_on(shard.spill(
         SPILLED_SEGMENT,
         NonZeroU64::new(PACK_BYTES).ok_or("a pack holds 4 KiB")?,

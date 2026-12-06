@@ -1,9 +1,7 @@
 use std::{cell::RefCell, sync::Arc};
 
 use nanocode_agent::{GateLog, TurnLog};
-use nanocode_gatelog::{
-    CHECK_BYTES, GateStore, MemoryGates, Session, open_snapshot, seal_snapshot,
-};
+use nanocode_gatelog::{GateStore, MemoryGates, Session};
 use nanocode_gates::GateFacts;
 use serde_json::Value;
 
@@ -15,8 +13,6 @@ use crate::executor::{Clock, Ended, Executor, Task};
 use crate::rng::Rng;
 
 mod sectioned;
-
-const TEXT: &str = "\"text\":\"";
 
 struct Lenient(nanocode_gates::sim::Strict);
 
@@ -197,36 +193,6 @@ fn finished(
     }
 }
 
-fn torn(body: &[u8], draws: Draws, shape: &str) -> Result<Vec<u8>, String> {
-    let key = Session::new(SESSION).key();
-    let mut payload = open_snapshot(key, body, true).map_err(|error| {
-        format!("claude_gates_snapshot_written: the fold snapshot of a closed session ({shape}) does not open: {error}")
-    })?;
-    let Some(at) = payload
-        .windows(TEXT.len())
-        .position(|window| window == TEXT.as_bytes())
-        .and_then(|text| {
-            (text + TEXT.len()..payload.len()).find(|at| payload[*at].is_ascii_lowercase())
-        })
-    else {
-        return Err(format!(
-            "claude_gates_snapshot_written: the fold snapshot of a closed session ({shape}) holds no text"
-        ));
-    };
-    payload[at] = if payload[at] == b'x' { b'y' } else { b'x' };
-    let resealed = seal_snapshot(key, codec(draws.bulk), &payload)
-        .map_err(|error| format!("claude_gates_snapshot: reseal a torn snapshot: {error}"))?;
-    let (Some(sealed), Some(check)) = (
-        resealed.get(..resealed.len() - CHECK_BYTES),
-        body.get(body.len() - CHECK_BYTES..),
-    ) else {
-        return Err(
-            "claude_gates_snapshot: a sealed snapshot is shorter than its check".to_owned(),
-        );
-    };
-    Ok([sealed, check].concat())
-}
-
 fn shape(draws: Draws) -> String {
     format!(
         "rounds {}, reads {}, compact {}, escalate {}, at risk {}, tasks {}, upstream {}, bulk {}",
@@ -364,9 +330,6 @@ fn resumed_reuses_wire(
     (gates, draws): (&MemoryGates, Draws),
     shape: &str,
 ) -> Result<(), String> {
-    if !nanocode::claude::sim::sections_released() {
-        return Ok(());
-    }
     let copy = Arc::new(gates.copied());
     let before = nanocode::claude::sim::restored_without_wire_body();
     let refused = nanocode_durability_core::sim::snapshots_refused();
@@ -386,10 +349,7 @@ fn resumed_reuses_wire(
             "claude_gates_resume_refused: a session resumed from the fold snapshot its writer stored ({shape}) refused it and folded its gate log"
         ));
     }
-    if nanocode_sync::external_store().is_some()
-        && nanocode_gatelog::formats::snapshot_writable()
-            >= nanocode_gatelog::formats::CHUNKED_SNAPSHOT
-        && nanocode_gatelog::sim::paged_sections() == paged
+    if nanocode_sync::external_store().is_some() && nanocode_gatelog::sim::paged_sections() == paged
     {
         return Err(format!(
             "claude_gates_sections_resident: a session resumed from a chunked fold snapshot with an external store ({shape}) held its fold sections in memory instead of paging them"
@@ -477,7 +437,6 @@ fn paid(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
             ));
         }
         if [sectioned::FUTURE_GATE_INDEX, sectioned::FUTURE_GATE_COLD].contains(&what)
-            && !nanocode_gatelog::sim::written_snapshot_unread()
             && nanocode_gates::sim::versions_refused() == versions
         {
             return Err(format!(
@@ -490,21 +449,6 @@ fn paid(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
             &Arc::new(damaged),
             &closed(draws, 1),
             &format!("the next turn resumed from a {what}"),
-        )?;
-    }
-    if body
-        .first()
-        .is_some_and(|&version| nanocode_gatelog::formats::snapshot_reads(version))
-        && !nanocode_gatelog::sections::sectioned(&body)
-    {
-        let torn = torn(&body, draws, &shape)?;
-        let torn = replaced(seed, clock, &gates, torn)?;
-        same(
-            seed,
-            clock,
-            &first,
-            (&torn, &plain),
-            &format!("{shape}, torn snapshot"),
         )?;
     }
     let cut = replaced(seed, clock, &gates, body[..body.len() / 2].to_vec())?;

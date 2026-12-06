@@ -649,43 +649,7 @@ impl LiveContext {
             .chunks_sorted(|hash| !self.chunks.contains_key(hash));
         let mut keys: Vec<ChunkKey> = self.chunks.values().copied().collect();
         keys.sort_unstable_by_key(|key| crate::content::hash_order(&key.hash));
-        if crate::formats::snapshot_writable() >= crate::formats::CHUNKED_SNAPSHOT {
-            return self.index_runs(&seen, &whole, &chunks, &keys);
-        }
-        let mut out = Vec::with_capacity(
-            INDEX_HEAD
-                + seen.len() * ID_BYTES
-                + whole.len() * WHOLE_RECORD
-                + chunks.len() * HASH_BYTES
-                + keys.len() * KEY_RECORD,
-        );
-        out.extend_from_slice(&[INDEX_VERSION, 0, 0, 0]);
-        put_u32(&mut out, seen.len());
-        put_u32(&mut out, whole.len());
-        put_u32(&mut out, chunks.len());
-        put_u32(&mut out, keys.len());
-        put_u32(&mut out, 0);
-        for id in &seen {
-            out.extend_from_slice(id);
-        }
-        for (hash, _) in &whole {
-            out.extend_from_slice(hash);
-        }
-        for (_, at) in &whole {
-            put_var(&mut out, at.seq);
-            put_var(&mut out, at.entry);
-        }
-        for hash in &chunks {
-            out.extend_from_slice(hash);
-        }
-        for key in &keys {
-            out.extend_from_slice(&key.hash);
-        }
-        for key in &keys {
-            put_var(&mut out, key.seq);
-            put_var(&mut out, u64::from(key.ord));
-        }
-        out
+        self.index_runs(&seen, &whole, &chunks, &keys)
     }
 
     pub fn from_sections(
@@ -1414,8 +1378,7 @@ impl Cold {
                     segments.push(Segment::External {
                         blob,
                         first_gate: u32::try_from(seg_start).expect("gates fit u32"),
-                        gate_count: u32::try_from(seg_gates.len())
-                            .expect("segment gates fit u32"),
+                        gate_count: u32::try_from(seg_gates.len()).expect("segment gates fit u32"),
                         first_entry: seg_gates.first().map_or(0, |g| g.first),
                         id_count: u32::try_from(seg_ids.len()).expect("segment ids fit u32"),
                         frame_len: u32::try_from(frame.len()).expect("frame fits u32"),

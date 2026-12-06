@@ -28,8 +28,6 @@ pub const CHUNKED_SNAPSHOT: u8 = 8;
 
 pub const SNAPSHOT_READS: [u8; 5] = [4, 5, 6, SECTIONED_SNAPSHOT, SNAPSHOT_VERSION];
 
-pub const SNAPSHOT_WRITE: u8 = 5;
-
 const SNAPSHOT_RELEASES: [(u8, Option<&str>); 8] = [
     (1, None),
     (2, None),
@@ -40,8 +38,6 @@ const SNAPSHOT_RELEASES: [(u8, Option<&str>); 8] = [
     (SECTIONED_SNAPSHOT, Some("build-531f44a")),
     (SNAPSHOT_VERSION, Some("build-1d16897")),
 ];
-
-pub const DEFAULT_SNAPSHOT: Option<u8> = None;
 
 /// A sole SQLite gate store may keep a gate as a delta row: its zstd frame against the shipped
 /// dictionary followed by the previous gate's plain bytes, rebuilt to the gate's own record bytes
@@ -183,34 +179,8 @@ pub fn snapshot_releases() -> Vec<(u8, Option<&'static str>)> {
 }
 
 #[must_use]
-pub fn snapshot_writable() -> u8 {
-    if let Some(version) = crate::sim::snapshot_written() {
-        return version;
-    }
-    assert!(
-        SNAPSHOT_RELEASES
-            .iter()
-            .any(|(format, release)| *format == SNAPSHOT_WRITE && release.is_some()),
-        "a release reads the fold snapshot version sessions write"
-    );
-    SNAPSHOT_WRITE
-}
-
-#[must_use]
 pub fn snapshot_reads(version: u8) -> bool {
-    SNAPSHOT_READS.contains(&version) && !crate::sim::snapshot_unread(version)
-}
-
-#[must_use]
-pub fn snapshot_default() -> Option<u8> {
-    assert!(
-        DEFAULT_SNAPSHOT.is_none_or(|default| default == SNAPSHOT_VERSION
-            && SNAPSHOT_RELEASES
-                .iter()
-                .any(|(format, release)| *format == default && release.is_some())),
-        "a release reads the default fold snapshot format"
-    );
-    DEFAULT_SNAPSHOT
+    SNAPSHOT_READS.contains(&version)
 }
 
 #[must_use]

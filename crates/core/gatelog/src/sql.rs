@@ -6,7 +6,7 @@ use nanocode_durability_core::{
 };
 use nanocode_sync::AtomMap;
 
-use crate::formats::{FAMILY, LOG_FAMILY, snapshot_default};
+use crate::formats::{FAMILY, LOG_FAMILY};
 use crate::store::{
     ChunkKey, ChunkSink, GateError, GateStore, Head, LegacyMigrator, LiveSink, Opened, Session,
     SnapshotRows, SnapshotSink, Tip, cells_key,
@@ -136,7 +136,6 @@ pub struct SqlGates<H: ?Sized> {
     pub(crate) slots: AtomMap<u64, i64>,
     pub(crate) checked: AtomicBool,
     pub(crate) legacy: Option<Arc<dyn LegacyMigrator + Send + Sync>>,
-    snapshots: bool,
     pub(crate) deltas: AtomMap<u64, (u64, Arc<[u8]>)>,
     pub(crate) spill: AtomicBool,
 }
@@ -171,7 +170,6 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             slots: AtomMap::new(),
             checked: AtomicBool::new(true),
             legacy: None,
-            snapshots: snapshot_default().is_some(),
             deltas: AtomMap::new(),
             spill: AtomicBool::new(false),
         })
@@ -195,7 +193,6 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             slots: AtomMap::new(),
             checked: AtomicBool::new(false),
             legacy: None,
-            snapshots: snapshot_default().is_some(),
             deltas: AtomMap::new(),
             spill: AtomicBool::new(false),
         })
@@ -218,7 +215,6 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             slots: AtomMap::new(),
             checked: AtomicBool::new(true),
             legacy: None,
-            snapshots: false,
             deltas: AtomMap::new(),
             spill: AtomicBool::new(false),
         })
@@ -226,12 +222,6 @@ impl<H: Sql + ?Sized> SqlGates<H> {
 
     pub fn with_legacy(mut self, migrator: Arc<dyn LegacyMigrator + Send + Sync>) -> Self {
         self.legacy = Some(migrator);
-        self
-    }
-
-    #[must_use]
-    pub fn with_snapshots(mut self) -> Self {
-        self.snapshots = true;
         self
     }
 
@@ -297,11 +287,10 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
 
     fn keeps_snapshots(&self) -> bool {
         matches!(self.layout, Layout::Sole(_) | Layout::Log(_))
-            && (self.snapshots || crate::sim::mutated(crate::sim::Mutation::SnapshotBeforeRelease))
     }
 
     fn reads_snapshots(&self) -> bool {
-        self.snapshots || crate::sim::mutated(crate::sim::Mutation::SnapshotBeforeRelease)
+        true
     }
 
     fn put_snapshot<'a>(

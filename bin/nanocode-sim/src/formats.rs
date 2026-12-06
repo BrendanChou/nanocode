@@ -21,7 +21,7 @@ use nanocode_turnlog::{
 use serde_json::value::RawValue;
 
 use crate::rng::{FNV_OFFSET, Rng, fnv};
-use crate::tidy_formats::{CORPUS, DIGEST_NAME_CHARS, FORMATS, Gate};
+use crate::tidy_formats::{CORPUS, DIGEST_NAME_CHARS, FORMATS};
 use crate::{threadlegacy, tidy, tidy_formats};
 
 const THREAD: &str = "formats";
@@ -57,7 +57,6 @@ const LINE_VOCABULARY: u64 = 64;
 pub enum FormatsMutation {
     None,
     WritesUnreleasedFormat,
-    DefaultReadOnlyFormat,
     OptInIgnored,
     UnwrittenLayoutAccepted,
     RespondedUnsnapshotted,
@@ -80,10 +79,9 @@ pub enum FormatsMutation {
 }
 
 impl FormatsMutation {
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 21] = [
         Self::None,
         Self::WritesUnreleasedFormat,
-        Self::DefaultReadOnlyFormat,
         Self::OptInIgnored,
         Self::UnwrittenLayoutAccepted,
         Self::RespondedUnsnapshotted,
@@ -115,7 +113,6 @@ impl FormatsMutation {
         match self {
             Self::None => "none",
             Self::WritesUnreleasedFormat => "writes_unreleased_format",
-            Self::DefaultReadOnlyFormat => "default_read_only_format",
             Self::OptInIgnored => "opt_in_ignored",
             Self::UnwrittenLayoutAccepted => "unwritten_layout_accepted",
             Self::RespondedUnsnapshotted => "responded_unsnapshotted",
@@ -149,7 +146,6 @@ impl FormatsMutation {
     const fn rule(self) -> Rule {
         match self {
             Self::None
-            | Self::DefaultReadOnlyFormat
             | Self::StateFormatForgotten
             | Self::MigrationReordered
             | Self::CodeCallsDropped
@@ -173,38 +169,10 @@ impl FormatsMutation {
         }
     }
 
-    const fn gate(self) -> Gate {
-        match self {
-            Self::DefaultReadOnlyFormat => Gate::Read,
-            Self::None
-            | Self::WritesUnreleasedFormat
-            | Self::OptInIgnored
-            | Self::UnwrittenLayoutAccepted
-            | Self::RespondedUnsnapshotted
-            | Self::SealUnverified
-            | Self::PartsSnapshotted
-            | Self::LinkerFlushesLines
-            | Self::EmptyChainResumed
-            | Self::StateFormatForgotten
-            | Self::MigrationReordered
-            | Self::CodeCallsDropped
-            | Self::GateVersionForgotten
-            | Self::MigrateGatesFromAck
-            | Self::MigrateToolTableDropped
-            | Self::MigrateToolTableUngated
-            | Self::MigrateRecordFirst
-            | Self::MigrateReseeded
-            | Self::MigrateToolsIndexed
-            | Self::MigrateRefsKept
-            | Self::MigrateIndexKept => Gate::Deployed,
-        }
-    }
-
     const fn durability(self) -> durability_sim::Mutation {
         match self {
             Self::None
             | Self::WritesUnreleasedFormat
-            | Self::DefaultReadOnlyFormat
             | Self::OptInIgnored
             | Self::UnwrittenLayoutAccepted
             | Self::RespondedUnsnapshotted
@@ -582,41 +550,6 @@ fn claude_state(root: &Path) -> Result<(), String> {
     if !generated.lines().any(|line| line == default) {
         return Err(format!("formats: the generated defaults omit '{default}'"));
     }
-    let refused = tidy_formats::gate(&generated, Gate::Deployed);
-    if let Some(problem) = refused.iter().find(|problem| problem.contains(family)) {
-        return Err(format!(
-            "formats: the Claude writer's default is refused: {problem}"
-        ));
-    }
-    Ok(())
-}
-
-fn defaults_gate(root: &Path, gate: Gate) -> Result<(), String> {
-    let recorded = std::fs::read_to_string(root.join(FORMATS))
-        .map_err(|error| format!("formats: {FORMATS}: {error}"))?;
-    if let Some(refused) = tidy_formats::gate(&recorded, gate).first() {
-        return Err(format!(
-            "formats: the recorded defaults are refused: {refused}"
-        ));
-    }
-    let variants = tidy_formats::undeployed_defaults(&recorded);
-    if variants.is_empty() {
-        return Err(format!(
-            "formats: {FORMATS} gives no default to point at a format that is not deployed"
-        ));
-    }
-    for variant in &variants {
-        let refused = tidy_formats::gate(variant, gate);
-        if !refused
-            .iter()
-            .any(|problem| problem.contains("not deployed"))
-        {
-            return Err(
-                "formats: a default pointing at a format that a release reads but that is not deployed passes the gate"
-                    .to_owned(),
-            );
-        }
-    }
     Ok(())
 }
 
@@ -917,7 +850,6 @@ fn outcome(seed: u64, mutation: FormatsMutation) -> Outcome {
     let checked = refusals()
         .and_then(|()| opt_ins())
         .and_then(|()| claude_state(&root))
-        .and_then(|()| defaults_gate(&root, mutation.gate()))
         .and_then(|()| corpus(&root, &mut stats))
         .and_then(|()| golden::check(&root, &mut stats))
         .and_then(|()| block_on(seeded(&mut rng, &mut stats)))

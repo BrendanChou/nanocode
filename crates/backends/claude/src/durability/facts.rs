@@ -163,7 +163,7 @@ pub(crate) fn decided(
 struct Deferred {
     folded: Folded<ClaudeFold>,
     packing: super::fold::Packing,
-    sections: Option<Sections>,
+    sections: Sections,
 }
 
 struct Sections {
@@ -230,7 +230,7 @@ impl PackSource for Deferred {
     }
 
     fn split(&self) -> std::result::Result<Option<nanocode_durability::facts::Split>, FoldError> {
-        let held = self.sections.as_ref();
+        let held = &self.sections;
         let mut split = match held {
             _ if !self.folded.state().holds_cold() && !crate::sim::cold_section_forced() => {
                 let mut head = Vec::with_capacity(usize::try_from(self.packing.len()).unwrap_or(0));
@@ -246,9 +246,9 @@ impl PackSource for Deferred {
             _ => self
                 .folded
                 .state()
-                .pack_split(held.map(|held| Arc::clone(&held.fold_cold)))?,
+                .pack_split(Arc::clone(&held.fold_cold))?,
         };
-        if let Some(wire) = held.and_then(|held| held.wire_body.as_ref()) {
+        if let Some(wire) = held.wire_body.as_ref() {
             split.sections.push((
                 crate::durability::v7::WIRE_BODY_KIND,
                 Arc::clone(wire) as Arc<dyn nanocode_durability::facts::SectionSource>,
@@ -415,14 +415,7 @@ impl Owner {
             .state()
             .measure()
             .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
-        let sections = match crate::durability::v7::writes_sections() {
-            true => Some(Sections::of(
-                folded.state(),
-                &packing,
-                self.wire_body.take(),
-            )?),
-            false => None,
-        };
+        let sections = Sections::of(folded.state(), &packing, self.wire_body.take())?;
         let deferred = Arc::new(Deferred {
             folded,
             packing,

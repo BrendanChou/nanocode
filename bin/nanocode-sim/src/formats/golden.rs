@@ -10,6 +10,7 @@ mod row_sessions;
 mod rows;
 mod schema;
 mod session;
+mod snapshot;
 mod state;
 
 use std::{
@@ -39,7 +40,7 @@ pub(super) struct Family {
     pub read: fn(&str, &[u8]) -> Result<String, String>,
 }
 
-const FAMILIES: [Family; 15] = [
+const FAMILIES: [Family; 16] = [
     state::FAMILY,
     rows::FAMILY,
     row_sessions::FAMILY,
@@ -55,6 +56,7 @@ const FAMILIES: [Family; 15] = [
     gatelog::FAMILY,
     gatelog::LOG,
     gatelog::SHARD,
+    snapshot::FAMILY,
 ];
 
 fn run<T>(label: &str, future: impl Future<Output = Result<T, String>>) -> Result<T, String> {

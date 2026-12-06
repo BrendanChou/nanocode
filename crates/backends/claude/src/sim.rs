@@ -103,6 +103,9 @@ pub use crate::durability::fold::fold_cold_fixture_for_sim;
 #[doc(hidden)]
 pub use crate::durability::fold::fold_cold_reading_for_sim;
 
+#[doc(hidden)]
+pub use crate::durability::fold::packed_reading_for_sim;
+
 pub fn claude_fold_compacted_state_for_sim(
     fold: &crate::durability::ClaudeFold,
 ) -> (bool, bool, u32) {
@@ -305,8 +308,6 @@ impl Drop for KeepTask {
     }
 }
 
-static SECTIONS_RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 static WIRED_BLOCKS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn record_wired(blocks: usize) {
@@ -328,15 +329,6 @@ pub fn small_loose_blocks(small: bool) {
 #[must_use]
 pub fn loose_blocks_small() -> bool {
     SMALL_LOOSE_BLOCKS.load(Ordering::Acquire)
-}
-
-pub fn release_sections(released: bool) {
-    SECTIONS_RELEASED.store(released, Ordering::Release);
-}
-
-#[must_use]
-pub fn sections_released() -> bool {
-    SECTIONS_RELEASED.load(Ordering::Acquire)
 }
 
 static SECTIONS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];

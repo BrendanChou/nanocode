@@ -8201,7 +8201,6 @@ impl State {
     fn harvest_wire(&self) {
         let unverified = crate::sim::mutated(crate::sim::Mutation::WireSeedUnverified);
         if let Some(facts) = self.facts()
-            && crate::durability::v7::writes_sections()
             && !crate::sim::mutated(crate::sim::Mutation::WireBodyUnkept)
             && let Some(section) = self.wire_cache.harvest_wire_body(unverified)
         {

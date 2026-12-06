@@ -110,9 +110,7 @@ fn wal_frames(_wal: &Wal, frames: c_int) -> rusqlite::Result<()> {
 }
 
 pub async fn open(path: &Path, synchronous: Synchronous) -> Result<SqlGates<Sqlite>, StoreError> {
-    SqlGates::sole(Arc::new(Sqlite::open(path, synchronous)?))
-        .await
-        .map(SqlGates::with_snapshots)
+    SqlGates::sole(Arc::new(Sqlite::open(path, synchronous)?)).await
 }
 
 const READ_BATCH_BYTES: usize = 64 * 1024;

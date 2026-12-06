@@ -170,6 +170,48 @@ impl SimLogPg {
         }
     }
 
+    fn put_snapshot_rows(&self, sql: &str, params: &[SqlParam<'_>]) -> Result<(), StoreError> {
+        self.tables.modify(|tables| {
+            if sql.starts_with("INSERT INTO mws_log_template") {
+                for (digest, body) in p_array(params, 0)?.into_iter().zip(p_array(params, 1)?) {
+                    tables.templates.insert(digest, body);
+                }
+            } else if sql.starts_with("DELETE FROM mws_log_template WHERE digest = ANY") {
+                for digest in p_array(params, 0)? {
+                    tables.templates.remove(&digest);
+                }
+            } else if sql.starts_with("DELETE FROM mws_log_template WHERE digest >= $1") {
+                let start = p_bytes(params, 0)?;
+                let end = p_bytes(params, 1)?;
+                let kept = if params.len() == 4 {
+                    let at = usize::try_from(p_int(params, 2)? - 1).unwrap_or(usize::MAX);
+                    Some((at, p_bytes(params, 3)?))
+                } else {
+                    None
+                };
+                let held: Vec<Vec<u8>> = tables
+                    .templates
+                    .range(start..end)
+                    .map(|(digest, _)| digest)
+                    .filter(|digest| {
+                        kept.as_ref().is_none_or(|(at, generation)| {
+                            digest.get(*at..at.saturating_add(4)) != Some(generation.as_slice())
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                for digest in held {
+                    tables.templates.remove(&digest);
+                }
+            } else {
+                return Err(StoreError::Backend(format!(
+                    "sim log pg does not support {sql}"
+                )));
+            }
+            Ok(())
+        })
+    }
+
     fn answer(
         &self,
         operation: &str,
@@ -454,30 +496,6 @@ impl SimLogPg {
                     })
                     .collect())
             }
-            ("mws_log_put_snapshot_rows", 0) => {
-                let names = p_array(params, 0)?;
-                let bodies = p_array(params, 1)?;
-                let cleared = p_int(params, 2)? == 1;
-                let start = p_bytes(params, 3)?;
-                let end = p_bytes(params, 4)?;
-                let drops = p_array(params, 5)?;
-                self.meter.snapshot_writes.fetch_add(1, Ordering::SeqCst);
-                let held: Vec<Vec<u8>> = tables
-                    .templates
-                    .keys()
-                    .filter(|digest| {
-                        (cleared && **digest >= start && **digest < end) || drops.contains(digest)
-                    })
-                    .cloned()
-                    .collect();
-                for digest in held {
-                    tables.templates.remove(&digest);
-                }
-                for (digest, body) in names.into_iter().zip(bodies) {
-                    tables.templates.insert(digest, body);
-                }
-                Ok(Vec::new())
-            }
             ("mws_log_put_template", 0) => {
                 let digest = p_bytes(params, 0)?;
                 let body = p_bytes(params, 1)?;
@@ -588,6 +606,13 @@ impl Sql for SimLogPg {
         sink: &'a mut dyn SqlSink,
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
+            if operation == "mws_put_snapshot" {
+                self.meter.snapshot_writes.fetch_add(1, Ordering::SeqCst);
+                for statement in statements {
+                    self.put_snapshot_rows(statement.sql, &statement.params)?;
+                }
+                return Ok(());
+            }
             for (at, statement) in statements.iter().enumerate() {
                 for row in self.answer(operation, at, statements.len(), &statement.params)? {
                     let encoded: Vec<Option<Vec<u8>>> =
@@ -877,7 +902,6 @@ async fn run_async(seed: u64, defect: SnapDefect) -> Result<String, String> {
     let store_raw = Arc::new(
         SqlGates::log(Arc::clone(&host) as Arc<dyn Sql>)
             .await
-            .map(SqlGates::with_snapshots)
             .map_err(|e| e.to_string())?,
     );
     assert!(store_raw.keeps_snapshots(), "SqlGates::log keeps snapshots");

@@ -26,7 +26,6 @@ pub enum Mutation {
     TableBeforeRelease,
     SoleLiveTip,
     TemplateMarkIgnored,
-    SnapshotBeforeRelease,
     SnapshotColdUnchecked,
     SnapshotPlainUnchecked,
     SnapshotLiftedIdsUnseen,
@@ -49,7 +48,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Self; 42] = [
+    pub const ALL: [Self; 41] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -72,7 +71,6 @@ impl Mutation {
         Self::TableBeforeRelease,
         Self::SoleLiveTip,
         Self::TemplateMarkIgnored,
-        Self::SnapshotBeforeRelease,
         Self::SnapshotColdUnchecked,
         Self::SnapshotPlainUnchecked,
         Self::SnapshotLiftedIdsUnseen,
@@ -120,7 +118,6 @@ impl Mutation {
             Self::TableBeforeRelease => "table_before_release",
             Self::SoleLiveTip => "sole_live_tip",
             Self::TemplateMarkIgnored => "template_mark_ignored",
-            Self::SnapshotBeforeRelease => "snapshot_before_release",
             Self::SnapshotColdUnchecked => "snapshot_cold_unchecked",
             Self::SnapshotPlainUnchecked => "snapshot_plain_unchecked",
             Self::SnapshotLiftedIdsUnseen => "snapshot_lifted_ids_unseen",
@@ -214,10 +211,6 @@ pub(crate) fn formats_released() -> bool {
     FORMATS_RELEASED.get()
 }
 
-static SNAPSHOT_WRITTEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-static SNAPSHOT_UNREAD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
 static SNAPSHOTS_INLINE_BELOW: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
@@ -232,31 +225,6 @@ pub(crate) fn snapshots_inline_below() -> Option<usize> {
         0 => None,
         bytes => Some(bytes),
     }
-}
-
-pub fn write_snapshots_at(version: u8) {
-    SNAPSHOT_WRITTEN.store(version, std::sync::atomic::Ordering::Release);
-}
-
-pub fn read_snapshots_without(version: u8) {
-    SNAPSHOT_UNREAD.store(version, std::sync::atomic::Ordering::Release);
-}
-
-pub(crate) fn snapshot_written() -> Option<u8> {
-    match SNAPSHOT_WRITTEN.load(std::sync::atomic::Ordering::Acquire) {
-        0 => None,
-        version => Some(version),
-    }
-}
-
-pub(crate) fn snapshot_unread(version: u8) -> bool {
-    SNAPSHOT_UNREAD.load(std::sync::atomic::Ordering::Acquire) == version
-}
-
-/// Whether this process's sessions write a fold snapshot version their readers skip, so a reopen
-/// replays its gates instead of folding from the snapshot.
-pub fn written_snapshot_unread() -> bool {
-    snapshot_written().is_some_and(snapshot_unread)
 }
 
 static GATE_DELTAS_RELEASED: std::sync::atomic::AtomicBool =

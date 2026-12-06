@@ -1535,8 +1535,7 @@ impl Stores {
                 let gates: nanocode_gates::SharedGates = Arc::new(
                     nanocode_gatelog::SqlGates::sole(sqlite)
                         .await
-                        .map_err(|error| format!("gate log: {error}"))?
-                        .with_snapshots(),
+                        .map_err(|error| format!("gate log: {error}"))?,
                 );
                 let (store, logs) = nanocode_agent_host::gate_sessions(gates, (backend.extract)());
                 GATE_FACTS.set(Some(Arc::clone(logs.facts())));

@@ -236,13 +236,11 @@ pub enum Refusal {
 pub enum Strict {
     Off,
     Current,
-    OldVersions,
 }
 
 pub fn strict_snapshots(strict: Strict) -> Strict {
     match STRICT.swap(strict as u8, Ordering::SeqCst) {
         1 => Strict::Current,
-        2 => Strict::OldVersions,
         _ => Strict::Off,
     }
 }
@@ -250,9 +248,15 @@ pub fn strict_snapshots(strict: Strict) -> Strict {
 fn strict() -> Strict {
     match STRICT.load(Ordering::SeqCst) {
         1 => Strict::Current,
-        2 => Strict::OldVersions,
         _ => Strict::Off,
     }
+}
+
+pub fn snapshot_reading(
+    session_key: u64,
+    body: &[u8],
+) -> Result<(String, Option<Vec<u8>>, u64), String> {
+    crate::kept::snapshot_reading(session_key, body)
 }
 
 pub fn sections_refused() -> u64 {
@@ -273,7 +277,7 @@ pub(crate) fn refused_sections(refusal: Refusal) {
         VERSIONS_REFUSED.fetch_add(1, Ordering::AcqRel);
     }
     match (strict(), refusal) {
-        (Strict::Off, _) | (Strict::OldVersions, Refusal::Version) => {}
+        (Strict::Off, _) => {}
         (_, refusal) => panic!(
             "gates_snapshot_refused: a resume refused a stored snapshot ({refusal:?}) and folded the gate log instead"
         ),

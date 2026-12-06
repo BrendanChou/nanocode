@@ -36,9 +36,7 @@ pub async fn home_gates(home: &Path) -> Result<SharedGates, StoreError> {
         BUSY,
     )?;
     Ok(Arc::new(
-        nanocode_gatelog::SqlGates::sole(Arc::new(host))
-            .await?
-            .with_snapshots(),
+        nanocode_gatelog::SqlGates::sole(Arc::new(host)).await?,
     ))
 }
 

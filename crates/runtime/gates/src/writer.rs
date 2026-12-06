@@ -414,48 +414,22 @@ impl GateSession {
         &mut self,
         sealed: crate::kept::Sealed,
     ) -> Result<bool, StoreError> {
-        match sealed {
-            crate::kept::Sealed::Body { bytes: body, .. } if !self.chunks.holds() => {
-                self.store.put_snapshot(&self.session, &body).await?;
-                Ok(true)
-            }
-            crate::kept::Sealed::Body { bytes: body, .. } => {
-                let written = self
-                    .store
-                    .put_snapshot_rows(
-                        &self.session,
-                        nanocode_gatelog::SnapshotRows {
-                            head: &body,
-                            rows: &[],
-                            dropped: &[],
-                            cleared: true,
-                        },
-                    )
-                    .await?;
-                if written {
-                    self.chunks = nanocode_gatelog::sections::Chunks::default();
-                }
-                Ok(written)
-            }
-            crate::kept::Sealed::Chunked(sealed) => {
-                let written = self
-                    .store
-                    .put_snapshot_rows(
-                        &self.session,
-                        nanocode_gatelog::SnapshotRows {
-                            head: &sealed.head,
-                            rows: &sealed.rows,
-                            dropped: &sealed.dropped,
-                            cleared: sealed.cleared,
-                        },
-                    )
-                    .await?;
-                if written {
-                    self.chunks = sealed.chunks;
-                }
-                Ok(written)
-            }
+        let written = self
+            .store
+            .put_snapshot_rows(
+                &self.session,
+                nanocode_gatelog::SnapshotRows {
+                    head: &sealed.head,
+                    rows: &sealed.rows,
+                    dropped: &sealed.dropped,
+                    cleared: sealed.cleared,
+                },
+            )
+            .await?;
+        if written {
+            self.chunks = sealed.chunks;
         }
+        Ok(written)
     }
 
     pub const fn store(&self) -> &Arc<dyn GateStore> {

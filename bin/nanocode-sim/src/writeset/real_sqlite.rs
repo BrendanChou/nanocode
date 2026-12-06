@@ -26,7 +26,6 @@ pub enum Mutation {
     StaleClaimed,
     SoleLiveTip,
     TemplateMarkIgnored,
-    SnapshotBeforeRelease,
     RootWrittenEveryGate,
     AtRiskRoundsIgnored,
     AtRiskCancelDropsCost,
@@ -37,7 +36,7 @@ pub enum Mutation {
     TemplateDictUnshipped,
 }
 
-pub const ALL: [Mutation; 17] = [
+pub const ALL: [Mutation; 16] = [
     Mutation::DuplicateCommitted,
     Mutation::FenceUnchecked,
     Mutation::UncertainRetried,
@@ -46,7 +45,6 @@ pub const ALL: [Mutation; 17] = [
     Mutation::StaleClaimed,
     Mutation::SoleLiveTip,
     Mutation::TemplateMarkIgnored,
-    Mutation::SnapshotBeforeRelease,
     Mutation::RootWrittenEveryGate,
     Mutation::AtRiskRoundsIgnored,
     Mutation::AtRiskCancelDropsCost,
@@ -106,7 +104,6 @@ impl Mutation {
             | Self::LiveErrorMasked
             | Self::SoleLiveTip
             | Self::TemplateMarkIgnored
-            | Self::SnapshotBeforeRelease
             | Self::AtRiskRoundsIgnored
             | Self::AtRiskCancelDropsCost
             | Self::DeltaCheckSkipped
@@ -127,7 +124,6 @@ impl Mutation {
             Self::UncertainRetried => gatelog::sim::Mutation::SqliteUncertainRetried,
             Self::SoleLiveTip => gatelog::sim::Mutation::SoleLiveTip,
             Self::TemplateMarkIgnored => gatelog::sim::Mutation::TemplateMarkIgnored,
-            Self::SnapshotBeforeRelease => gatelog::sim::Mutation::SnapshotBeforeRelease,
             Self::AtRiskRoundsIgnored => gatelog::sim::Mutation::AtRiskRoundsIgnored,
             Self::AtRiskCancelDropsCost => gatelog::sim::Mutation::AtRiskCancelDropsCost,
             Self::DeltaCheckSkipped => gatelog::sim::Mutation::DeltaCheckSkipped,
@@ -1854,11 +1850,11 @@ fn claims(run: &mut Run, layout: Layout, binary: bool, limit: Option<u64>) {
     };
     let default = open();
     run.checked(Invariant::D1);
-    if default.keeps_snapshots() {
+    if layout == Layout::Sole && !default.keeps_snapshots() {
         run.fail(
             Invariant::D1,
             format!(
-                "a sole-writer SQL gate store keeps fold snapshots by default while {} is unreleased",
+                "a sole-writer SQL gate store keeps no fold snapshots while every writer writes {}",
                 gatelog::formats::SNAPSHOT_FAMILY
             ),
         );
@@ -1998,7 +1994,6 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     run.count("sqlite_spill_rows", spilled);
 }
 
-
 struct BusyGateSql {
     inner: Arc<super::Lite>,
     busy_left: std::sync::atomic::AtomicU32,
@@ -2036,7 +2031,10 @@ impl nanocode_durability::Sql for BusyGateSql {
         Result<Vec<Vec<Vec<Option<String>>>>, nanocode_durability::StoreError>,
     > {
         Box::pin(async move {
-            let is_write = statements.iter().any(|s| { let q = s.sql.trim_start(); q.starts_with("INSERT") || q.starts_with("UPDATE") || q.starts_with("DELETE") });
+            let is_write = statements.iter().any(|s| {
+                let q = s.sql.trim_start();
+                q.starts_with("INSERT") || q.starts_with("UPDATE") || q.starts_with("DELETE")
+            });
             if is_write {
                 let prev = self.busy_left.try_update(
                     std::sync::atomic::Ordering::SeqCst,
@@ -2068,7 +2066,8 @@ impl gatelog::LiveSink for GateCountingSink {
         let decoded = gatelog::decode(self.key, record).map_err(|err| {
             nanocode_durability::StoreError::Backend(format!("decode gate seq {seq}: {err}"))
         })?;
-        self.gates.push((seq, decoded.header.kind, decoded.entries.len()));
+        self.gates
+            .push((seq, decoded.header.kind, decoded.entries.len()));
         Ok(())
     }
 
@@ -2099,7 +2098,10 @@ async fn check_at_risk_and_busy_dst(run: &mut Run) -> Result<(), String> {
         .map_err(|e| format!("open SqlGates: {e}"))?;
 
     let codec = if (seed & 1) == 0 {
-        gatelog::Codec::Zstd { level: gatelog::Level::new(3).expect("zstd level"), dictionary: gatelog::Dictionary::GATELOG_V1 }
+        gatelog::Codec::Zstd {
+            level: gatelog::Level::new(3).expect("zstd level"),
+            dictionary: gatelog::Dictionary::GATELOG_V1,
+        }
     } else {
         gatelog::Codec::Plain
     };
@@ -2327,9 +2329,10 @@ async fn check_at_risk_and_busy_dst(run: &mut Run) -> Result<(), String> {
     let cost_encoded = cost_writer
         .at_risk()
         .map_err(|e| format!("encode retried cost at_risk: {e:?}"))?;
-    let cost_committed_head = gatelog::GateStore::append(&gates, &session_cost, head_cost, cost_encoded)
-        .await
-        .map_err(|e| format!("append retried cost at_risk: {e:?}"))?;
+    let cost_committed_head =
+        gatelog::GateStore::append(&gates, &session_cost, head_cost, cost_encoded)
+            .await
+            .map_err(|e| format!("append retried cost at_risk: {e:?}"))?;
     cost_writer
         .committed(cost_committed_head)
         .map_err(|e| format!("commit retried cost at_risk: {e:?}"))?;

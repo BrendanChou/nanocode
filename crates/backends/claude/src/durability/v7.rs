@@ -19,8 +19,3 @@ pub(crate) const RECORD_CLEARABLE: u8 = 1 << 1;
 
 pub(crate) const BLOCK_BASH: u16 = 1 << 0;
 pub(crate) const BLOCK_WIRE: u16 = 1 << 1;
-
-#[must_use]
-pub(crate) fn writes_sections() -> bool {
-    crate::sim::sections_released()
-}

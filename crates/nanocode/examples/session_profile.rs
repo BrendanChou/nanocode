@@ -35,11 +35,7 @@ async fn gates(store: &str) -> support::Result<nanocode::gates::SharedGates> {
         use nanocode_store_sql::{PgOptions, PgPool, PgSql};
         let pool = PgPool::new(PgOptions::parse(store)?, 2);
         let host = Arc::new(PgSql::reading(pool.clone(), pool));
-        return Ok(Arc::new(
-            nanocode::gates::log::SqlGates::log(host)
-                .await?
-                .with_snapshots(),
-        ));
+        return Ok(Arc::new(nanocode::gates::log::SqlGates::log(host).await?));
     }
     Ok(nanocode::gates::home_gates(std::path::Path::new(store)).await?)
 }
@@ -143,7 +139,8 @@ async fn sdk(args: &[String]) -> support::Result<()> {
             "{:08x}-{:04x}-7000-8000-{:012x}",
             millis >> 16,
             millis & 0xffff,
-            ((u64::from(now.subsec_nanos()) << 16) ^ u64::from(std::process::id())) & 0xffff_ffff_ffff
+            ((u64::from(now.subsec_nanos()) << 16) ^ u64::from(std::process::id()))
+                & 0xffff_ffff_ffff
         )
     } else {
         args[2].clone()

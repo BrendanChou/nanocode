@@ -209,8 +209,7 @@ pub(super) fn run(seed: u64) -> Result<u64, String> {
                     .await
                     .map_err(|error| error.to_string())
             })??
-            .is_some()
-                && !nanocode_gatelog::sim::written_snapshot_unread();
+            .is_some();
             let used = nanocode_gates::sim::turn_index_uses();
             let index = in_seed(seed, &clock, epoch(&gates, window, &turns, &text))??;
             if sealed && nanocode_gates::sim::turn_index_uses() == used {

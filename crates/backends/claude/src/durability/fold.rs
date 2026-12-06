@@ -1111,8 +1111,6 @@ impl Raw {
     }
 }
 
-const COLD_SNAPSHOT: u8 = 6;
-
 impl ColdRaw<'_> {
     fn index_into(&self, cache: &mut Option<(Arc<ColdBlock>, Vec<u8>)>, indexes: &mut Vec<u8>) {
         if let Some(index) = self.block.known_index(self.slot) {
@@ -1755,7 +1753,6 @@ pub(crate) struct Packing {
     indexes: Vec<u8>,
     ends: Vec<usize>,
     borrowed: Vec<bool>,
-    cold: bool,
     known: u64,
     wired: Vec<Arc<ColdBlock>>,
     full: OnceLock<u64>,
@@ -2812,14 +2809,13 @@ impl ClaudeFold {
         let mut borrowed = Vec::with_capacity(self.messages.len());
         let mut len = (8 + skeleton.len() + 8) as u64;
         let mut cache = None;
-        let cold = nanocode_gatelog::formats::snapshot_writable() >= COLD_SNAPSHOT;
         let mut blocks = HashMap::new();
         let mut last = None;
         let mut wired = Vec::new();
         for kept in self.messages.iter() {
             let before = indexes.len();
-            len += match (cold, &kept) {
-                (true, Kept::Cold(block, slot)) => {
+            len += match &kept {
+                Kept::Cold(block, slot) => {
                     let at = Arc::as_ptr(block);
                     let fresh = blocks.len();
                     let ordinal = match last {
@@ -2860,7 +2856,6 @@ impl ClaudeFold {
             indexes,
             ends,
             borrowed,
-            cold,
             known: len,
             wired,
             full: OnceLock::new(),
@@ -2882,8 +2877,6 @@ impl ClaudeFold {
         write(&(self.messages.len() as u64).to_le_bytes())?;
         let mut cache = None;
         let mut start = 0;
-        let mut blocks = HashMap::new();
-        let mut last = None;
         for ((kept, &end), &borrowed) in self
             .messages
             .iter()
@@ -2896,35 +2889,13 @@ impl ClaudeFold {
                     .expect("a borrowed index stays on its message"),
                 false => &packing.indexes[start..end],
             };
-            match (packing.cold, &kept) {
-                (true, Kept::Cold(block, slot)) => {
-                    let at = Arc::as_ptr(block);
-                    let fresh = blocks.len();
-                    let ordinal = match last {
-                        Some((block, ordinal)) if block == at => ordinal,
-                        _ => *blocks.entry(at).or_insert(fresh),
-                    };
-                    last = Some((at, ordinal));
-                    match ordinal == fresh {
-                        true => {
-                            write(&[PACKED_COLD_BLOCK])?;
-                            write(&block.body())?;
-                        }
-                        false => {
-                            write(&[PACKED_COLD_SLOT])?;
-                            write(
-                                &u32::try_from(ordinal)
-                                    .expect("a fold's cold blocks fit u32")
-                                    .to_le_bytes(),
-                            )?;
-                        }
-                    }
-                    write(&slot.to_le_bytes())?;
-                    write(&(index.len() as u64).to_le_bytes())?;
-                    write(index)?;
-                }
-                _ => kept.pack_with(&mut cache, index, write)?,
+            if matches!(kept, Kept::Cold(..)) {
+                return Err(FoldError::Encode(
+                    "a Claude fold that holds cold blocks keeps them in its fold cold section"
+                        .to_owned(),
+                ));
             }
+            kept.pack_with(&mut cache, index, write)?;
             start = end;
         }
         if let Some(seed) = &self.wire_seed {
@@ -2943,7 +2914,7 @@ impl ClaudeFold {
 
     pub(crate) fn pack_split(
         &self,
-        cold: Option<Arc<FoldCold>>,
+        cold: Arc<FoldCold>,
     ) -> Result<nanocode_durability_core::Split, FoldError> {
         let skeleton = serde_json::to_string(&self.skeleton())
             .map_err(|error| FoldError::Encode(error.to_string()))?;
@@ -2954,16 +2925,6 @@ impl ClaudeFold {
         let mut sections = Vec::new();
         if !self.messages.is_empty() {
             head.push(PACKED_SECTIONED);
-            let cold = match cold {
-                Some(cold) => cold,
-                None => {
-                    assert!(
-                        !crate::durability::v7::writes_sections(),
-                        "a close that builds its fold cold section hands it to the snapshot"
-                    );
-                    Arc::new(FoldCold::of(&self.messages, &self.measure()?, None)?)
-                }
-            };
             sections.push((
                 sections::KIND,
                 cold as Arc<dyn nanocode_durability_core::SectionSource>,
@@ -4848,4 +4809,32 @@ mod fold_messages_iter_tests {
         assert_eq!(it.nth_back(3).as_ref().map(tag), expected.get(15).copied());
         assert_eq!(it.nth(0).as_ref().map(tag), expected.get(8).copied());
     }
+}
+
+#[doc(hidden)]
+pub fn packed_reading_for_sim(seq: u64, packed: &[u8]) -> Result<String, String> {
+    let short = |bytes: &[u8]| {
+        Digest::of(bytes).as_bytes()[..8]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let fold = ClaudeFold::unpack(seq, packed).map_err(|error| error.to_string())?;
+    let json = serde_json::to_vec(&fold.messages).map_err(|error| error.to_string())?;
+    let cold = fold
+        .messages
+        .iter()
+        .filter(|kept| matches!(kept, Kept::Cold(..)))
+        .count();
+    Ok(format!(
+        "messages {} cold {} json {} {} seed {}\n",
+        fold.messages.len(),
+        cold,
+        json.len(),
+        short(&json),
+        fold.wire_seed.as_ref().map_or_else(
+            || "none".to_owned(),
+            |seed| format!("{} {}", seed.len(), short(seed))
+        )
+    ))
 }

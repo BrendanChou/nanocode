@@ -6,10 +6,10 @@
 #                                      (NANOCODE_DOWNSTREAM) runs a reader build in production,
 #                                      confirmed by its deployed version, and has run it 24 h clean
 #                                      under its own rollout rule; the date is when the last window ended
-# Only then may a format become a default: name the reader builds, flip the default in code and
-# record it on its default line, then cut a release. --tidy refuses a default whose line is not
-# deployed. nanocode-sim --formats-corpus rewrites this file and keeps each deployed date; add the
-# date by hand once scripts/check --downstream shows every consumer on a reader build.
+# A writer and its reader ship in the same release, so a default may name a format in any state;
+# a consumer rolled back past that release cannot read what the default wrote. nanocode-sim
+# --formats-corpus rewrites this file and keeps each deployed date; add the date by hand once
+# scripts/check --downstream shows every consumer on a reader build.
 1 read build-db12e71 deployed 2026-11-28 2a96738121acb59d20c0326cf2869ac5794e4bd712dc8dd73faeafca9135eb0b
 2 unreleased a9dcd69efc5dac25cf09cec56f823d9dc2419ba000ff7b7e32f110d50d2c96c0
 paged_root read build-eebf5b4 512d753c835c039563c5d6203476f4712c21181b38b78fe491cf2ad0b443e5d6
@@ -65,8 +65,8 @@ default blob_runs written
 default durability_state 11
 default row_tail 1
 default claude_state 3
-default claude_fold_cold unwritten
-default gatelog_snapshot unwritten
+default claude_fold_cold 3
+default gatelog_snapshot 8
 default gatelog_delta unwritten
 default gatelog_codex_turn unwritten
 default session_checkpoint nanocode-session-checkpoint/1

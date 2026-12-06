@@ -25,20 +25,17 @@ pub enum Mutation {
     FenceUnchecked,
     GateSplit,
     DeferredBaseDropped,
-    SnapshotBeforeRelease,
 }
 
-pub const ALL: [Mutation; 4] = [
+pub const ALL: [Mutation; 3] = [
     Mutation::FenceUnchecked,
     Mutation::GateSplit,
     Mutation::DeferredBaseDropped,
-    Mutation::SnapshotBeforeRelease,
 ];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
         match self {
-            Self::SnapshotBeforeRelease => "sql_log_snapshot_before_release",
             _ => self.crate_mutation().name(),
         }
     }
@@ -48,7 +45,6 @@ impl Mutation {
             Self::FenceUnchecked => Invariant::D4,
             Self::GateSplit => Invariant::D7,
             Self::DeferredBaseDropped => Invariant::D8,
-            Self::SnapshotBeforeRelease => Invariant::D1,
         }
     }
 
@@ -57,7 +53,6 @@ impl Mutation {
             Self::FenceUnchecked => gatelog::sim::Mutation::SqlFenceUnchecked,
             Self::GateSplit => gatelog::sim::Mutation::SqlGateSplit,
             Self::DeferredBaseDropped => gatelog::sim::Mutation::SqlLogDeferredBaseDropped,
-            Self::SnapshotBeforeRelease => gatelog::sim::Mutation::SnapshotBeforeRelease,
         }
     }
 }
@@ -881,13 +876,13 @@ pub fn drive(run: &mut Run, workload: &Workload) {
     let mut store = RealSql::open(run.seed, run.args.mutation);
     gatelog::sim::mutate(mutation);
     run.checked(Invariant::D1);
-    if store.gates.keeps_snapshots() != gatelog::formats::snapshot_default().is_some() {
+    if !store.gates.keeps_snapshots() {
         run.fail(
             Invariant::D1,
             format!(
-                "an append-only log SQL gate store keeps fold snapshots while the registry's default {} is {:?}",
+                "an append-only log SQL gate store keeps no fold snapshots while every writer writes {} {}",
                 gatelog::formats::SNAPSHOT_FAMILY,
-                gatelog::formats::snapshot_default()
+                gatelog::formats::SNAPSHOT_VERSION
             ),
         );
     }

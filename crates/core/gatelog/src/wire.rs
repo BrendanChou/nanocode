@@ -72,7 +72,13 @@ tags!(Status {
     Unknown,
     NotRun
 });
-tags!(ValueKind { Time, Id, Route, ContextNotice, TurnCost });
+tags!(ValueKind {
+    Time,
+    Id,
+    Route,
+    ContextNotice,
+    TurnCost
+});
 tags!(Outcome {
     Completed,
     Failed,
@@ -993,10 +999,6 @@ enum SnapshotSink {
 }
 
 impl SnapshotWriter {
-    fn new(codec: Codec) -> Result<Self, WireError> {
-        Self::opened(codec, vec![single_stream_version(), 0])
-    }
-
     fn opened(codec: Codec, plain: Vec<u8>) -> Result<Self, WireError> {
         let sink = match codec {
             Codec::Plain => SnapshotSink::Plain(plain),
@@ -1039,62 +1041,6 @@ impl SnapshotWriter {
 const SNAPSHOT_WINDOW_LOG: u32 = 20;
 
 const SNAPSHOT_TABLE_LOG: u32 = 15;
-
-fn single_stream_version() -> u8 {
-    crate::formats::snapshot_writable().min(crate::formats::SECTIONED_SNAPSHOT - 1)
-}
-
-pub fn seal_snapshot(session_key: u64, codec: Codec, json: &[u8]) -> Result<Vec<u8>, WireError> {
-    seal_snapshot_with(session_key, codec, |writer| writer.write(json))
-}
-
-pub fn seal_snapshot_with<E: From<WireError>>(
-    session_key: u64,
-    codec: Codec,
-    mut produce: impl FnMut(&mut SnapshotWriter) -> Result<(), E>,
-) -> Result<Vec<u8>, E> {
-    let mut writer = SnapshotWriter::new(codec)?;
-    produce(&mut writer)?;
-    let written = writer.written;
-    let mut body = match writer.sink {
-        SnapshotSink::Plain(body) => body,
-        SnapshotSink::Zstd {
-            encoder,
-            dictionary,
-        } => {
-            let frame = encoder
-                .finish()
-                .map_err(|error| WireError::Codec(error.to_string()))?;
-            if frame.len() + var_len(dictionary.id()) >= written as usize {
-                drop(frame);
-                let mut plain = SnapshotWriter::new(Codec::Plain)?;
-                produce(&mut plain)?;
-                assert_eq!(
-                    plain.written, written,
-                    "a snapshot writes the same bytes each time"
-                );
-                let SnapshotSink::Plain(body) = plain.sink else {
-                    unreachable!("a plain writer keeps its body")
-                };
-                body
-            } else {
-                let mut body = Vec::with_capacity(frame.len() + 16);
-                body.push(single_stream_version());
-                body.push(COMPRESSED);
-                put_var(&mut body, dictionary.id());
-                body.extend_from_slice(&frame);
-                body
-            }
-        }
-    };
-    let check = xxh64(&body, session_key);
-    body.extend_from_slice(&check.to_le_bytes());
-    assert!(
-        body.len() > CHECK_BYTES,
-        "a sealed snapshot holds its check"
-    );
-    Ok(body)
-}
 
 pub fn seal_stream_with<E: From<WireError>>(
     codec: Codec,

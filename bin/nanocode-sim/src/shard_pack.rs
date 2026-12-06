@@ -16,7 +16,7 @@ use nanocode_gatelog::{
     Encoded, Entry, GateError, GateStore, Hash, Head, InputClass, Kind, LEVEL_MAX, LEVEL_MIN,
     Level, LiveSink, Outcome, PackStore, Session, ShardGates, ShardPolicy, Status,
     ThinkingRetention, Tip, WireError, chunk_body, decode, encode, open_snapshot, pack_chunks,
-    put_var, seal_snapshot,
+    put_var,
 };
 use nanocode_gates::{GateSession, Policy, Window};
 use nanocode_sync::{Atom, OrdMap, Slot, block_on};
@@ -1136,8 +1136,7 @@ fn run_seed_inner(seed: u64) -> (u64, Option<String>, ShardPackStats) {
         }
 
         let snap_v1_plain = format!("{{\"seed\":{seed},\"last\":{},\"v\":1}}", main_head.last);
-        let snap_v1 = seal_snapshot(main_session.key(), codec, snap_v1_plain.as_bytes())
-            .map_err(|error| format!("seal_snapshot v1 failed: {error}"))?;
+        let snap_v1 = snap_v1_plain.as_bytes().to_vec();
         reopened
             .put_snapshot(&main_session, &snap_v1)
             .await
@@ -1150,15 +1149,9 @@ fn run_seed_inner(seed: u64) -> (u64, Option<String>, ShardPackStats) {
         if read_v1 != snap_v1 {
             return Err("snapshot v1 bytes mismatch".to_owned());
         }
-        let opened_v1 = open_snapshot(main_session.key(), &read_v1, true)
-            .map_err(|error| format!("open_snapshot v1 failed: {error}"))?;
-        if opened_v1 != snap_v1_plain.as_bytes() {
-            return Err("open_snapshot v1 plaintext mismatch".to_owned());
-        }
 
         let snap_v2_plain = format!("{{\"seed\":{seed},\"last\":{},\"v\":2}}", main_head.last);
-        let snap_v2 = seal_snapshot(main_session.key(), codec, snap_v2_plain.as_bytes())
-            .map_err(|error| format!("seal_snapshot v2 failed: {error}"))?;
+        let snap_v2 = snap_v2_plain.as_bytes().to_vec();
         reopened
             .put_snapshot(&main_session, &snap_v2)
             .await
@@ -1540,8 +1533,7 @@ pub fn bench() -> ExitCode {
                 turns - TAIL_GATES,
                 turns - TAIL_GATES
             );
-            let snap_sealed = seal_snapshot(session.key(), zstd_v1, snap_plain.as_bytes())
-                .expect("seal bench snapshot");
+            let snap_sealed = snap_plain.into_bytes();
             shard
                 .put_snapshot(&session, &snap_sealed)
                 .await

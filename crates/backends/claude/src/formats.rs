@@ -73,7 +73,6 @@ pub fn fold_cold_releases() -> Vec<(u8, Option<&'static str>)> {
 }
 
 #[must_use]
-pub fn fold_cold_written() -> Option<u8> {
-    crate::durability::v7::writes_sections()
-        .then_some(crate::durability::v7::FOLD_COLD_WIRE_VERSION)
+pub const fn fold_cold_writable() -> u8 {
+    crate::durability::v7::FOLD_COLD_WIRE_VERSION
 }
