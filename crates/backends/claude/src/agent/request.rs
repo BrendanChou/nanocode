@@ -110,7 +110,7 @@ pub(super) fn request_response<'a>(
         }
         request.tool_choice = context.force_text.then(|| json!({"type":"none"}));
 
-        let (cleared, floors) = state
+        let cleared = state
             .wire_cleared(
                 messages,
                 context.stamp,
@@ -124,10 +124,7 @@ pub(super) fn request_response<'a>(
                 .wire_profile
                 .map_or_else(|| client.wire_profile(), crate::FrozenWireProfile::view),
         );
-        let floor_loaded = state.load_floor_stored(&cleared.sent, floors).await?;
-        let rendered = render.wire(&mut request, cleared, floors, true);
-        State::unload_stored(floor_loaded);
-        let (mut sent, mut wire, mut imaged) = rendered?;
+        let (mut sent, mut wire, mut imaged) = render.wire(&mut request, cleared, true)?;
         state.sync_wire_lineage(&sent);
         telemetry::record_prompt(
             &nanocode_trace::Span::current(),
@@ -234,7 +231,7 @@ pub(super) fn request_response<'a>(
         if let Some(upgrade) = &upgrade {
             request.tools = upgrade.code_only_tools.clone();
             suffix.push(Message::text(Role::User, &upgrade.notice).into());
-            let (cleared, floors) = state
+            let cleared = state
                 .wire_cleared(
                     messages,
                     None,
@@ -243,10 +240,7 @@ pub(super) fn request_response<'a>(
                     request.cache_control.as_ref(),
                 )
                 .await?;
-            let floor_loaded = state.load_floor_stored(&cleared.sent, floors).await?;
-            let rendered = render.wire(&mut request, cleared, floors, false);
-            State::unload_stored(floor_loaded);
-            (sent, wire, imaged) = rendered?;
+            (sent, wire, imaged) = render.wire(&mut request, cleared, false)?;
             state.sync_wire_lineage(&sent);
 
             recovery = Some(ServerRecovery {
@@ -917,36 +911,14 @@ pub enum ThinkingRetention {
 pub struct RenderPolicy {
     pub(super) model: String,
     pub(super) context_window_tokens: u64,
-    pub(super) clears: bool,
-    pub(super) clearing: Option<(usize, u64)>,
-    pub(super) clearing_cache_floors: bool,
     pub(super) omit_custom_model_thinking: bool,
     pub(super) thinking: ThinkingRetention,
 }
 
 impl RenderPolicy {
-    pub(super) fn cleared(
-        &self,
-        mut messages: history::History,
-        cache: Option<&crate::WireCache>,
-        already_cleared: usize,
-    ) -> (history::History, [Option<usize>; 2], usize) {
+    pub(super) fn prepared(&self, mut messages: history::History) -> history::History {
         if self.thinking == ThinkingRetention::Turn {
             history::strip_closed_thinking(&mut messages);
-        }
-        let mut floors = [None; 2];
-        let mut settled = already_cleared;
-        if self.clears {
-            let (boundaries, next_settled) = clearing::clear_tool_results_cached(
-                &mut messages,
-                self.clearing,
-                cache,
-                already_cleared,
-            );
-            settled = next_settled;
-            if self.clearing_cache_floors {
-                floors = boundaries;
-            }
         }
         if self.omit_custom_model_thinking
             && self
@@ -956,7 +928,7 @@ impl RenderPolicy {
         {
             history::strip_thinking(&mut messages);
         }
-        (messages, floors, settled)
+        messages
     }
 
     pub(super) fn render<'a>(
@@ -992,15 +964,14 @@ pub(crate) fn rendered_wire(
         .map(HistoryMessage::from)
         .collect::<Vec<_>>();
     let cache = crate::WireCache::default();
-    let (cleared, floors, _) = policy.cleared(
-        history::History::from(wire_messages(&messages, &[], request.effort_updates)),
-        Some(&cache),
-        0,
-    );
+    let cleared = policy.prepared(history::History::from(wire_messages(
+        &messages,
+        &[],
+        request.effort_updates,
+    )));
     let (_, wire, _) = policy.render(&cache, profile.view()).wire(
         &mut request,
         WireScratch::from_history(cleared),
-        floors,
         true,
     )?;
     Ok(wire)
@@ -1027,7 +998,6 @@ impl Render<'_> {
         &self,
         request: &mut MessagesRequest,
         mut cleared: WireScratch,
-        floors: [Option<usize>; 2],
         prefix: bool,
     ) -> Result<(WireScratch, crate::PreparedWire, bool)> {
         let subscription = self.profile.uses_subscription();
@@ -1037,20 +1007,10 @@ impl Render<'_> {
         if images > 0 {
             cleared.mark_dirty();
         }
-        let kept = if kept.iter().any(Option::is_some) {
-            kept
-        } else {
-            floors
-        };
-        let rebuild_bug = crate::sim::mutated(crate::sim::Mutation::FloorEditRebuildsWire);
-        let already_marked = !rebuild_bug
-            && cleared.floor_edited
-            && kept == cleared.cleared_floors
-            && kept.iter().any(Option::is_some);
         if cleared.released_system {
             request.release_system_marker_for(subscription);
         }
-        if !already_marked && kept.iter().any(Option::is_some) {
+        if kept.iter().any(Option::is_some) {
             let layout = self
                 .cache
                 .layout_stamped(&cleared.sent, Some(cleared.sent.wire_stamp()));
@@ -1100,7 +1060,7 @@ impl Render<'_> {
                 cleared.record_floor_edit(
                     request.cache_control.as_ref(),
                     released_system,
-                    kept != floors || (rebuild_bug && released_system),
+                    true,
                     first_edited.get(),
                     marked.into_inner(),
                 );

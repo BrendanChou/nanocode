@@ -716,9 +716,6 @@ default_table='
 1 canary_memory_committed_keys_owned canary:1:1 --scenario memory --mutation committed_keys_owned
 1 canary_memory_shelved_keys_whole canary:1:1 --scenario memory --mutation shelved_keys_whole
 1 canary_memory_shared_prefix_cache_key canary:1:1 --scenario memory --mutation shared_prefix_cache_key
-1 canary_memory_clearing_cache_floors_disabled canary:1:1 --scenario memory --mutation clearing_cache_floors_disabled
-1 canary_memory_floor_edit_rebuilds_wire canary:1:1 --scenario memory --mutation floor_edit_rebuilds_wire
-1 canary_memory_wire_stamp_stale canary:1:1 --scenario memory --mutation wire_stamp_stale
 1 canary_memory_wire_typed_kept canary:1:1 --scenario memory --mutation wire_typed_kept
 1 retention_seed_0 pass --scenario retention --seed 0
 1 retention_seed_1 pass --scenario retention --seed 1
@@ -1213,7 +1210,6 @@ default_table='
 1 canary_backend_facts_word_summary_tail_unread canary:8 --scenario backend_facts --mutation word_summary_tail_unread
 1 canary_backend_facts_snapshot_record_stale canary:20 --scenario backend_facts --mutation snapshot_record_stale
 1 canary_backend_facts_history_mirror_stale canary:8 --scenario backend_facts --mutation history_mirror_stale
-1 canary_backend_facts_floor_load_scans_history canary:8 --scenario backend_facts --mutation floor_load_scans_history
 1 canary_backend_facts_history_mirror_shared canary:8 --scenario backend_facts --mutation history_mirror_shared
 1 canary_backend_facts_wire_seed_unverified canary:8 --scenario backend_facts --mutation wire_seed_unverified
 1 canary_backend_facts_snapshot_now_unwritten canary:8 --scenario backend_facts --mutation snapshot_now_unwritten

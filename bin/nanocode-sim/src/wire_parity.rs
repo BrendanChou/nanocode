@@ -11,6 +11,7 @@ use nanocode::claude::{
     WireCache, messages_headers, sim as claude_sim,
 };
 use nanocode_backend_codex::{
+    builtin_tools::check_patch_parity_for_sim,
     client::{
         __private::{
             ManagedSessionState as ConversationState, decode_incomplete_end_turn_for_sim,
@@ -21,9 +22,7 @@ use nanocode_backend_codex::{
         responses::{Continuation, RequestProfile, ResponsesInput, render_json_for_sim},
         transport::{host::HostConnectRequest, translate_for_sim},
     },
-    builtin_tools::check_patch_parity_for_sim,
-    developer_context_for_sim,
-    sim as codex_sim,
+    developer_context_for_sim, sim as codex_sim,
 };
 use nanocode_http::types::header::HeaderMap;
 use serde_json::{Value, json};
@@ -49,7 +48,6 @@ pub enum WireParityMutation {
     CollidePrefixKey,
     CompactionForgetsState,
     DeclineSplicedReplay,
-    UnexpectedToolClearing,
     IgnoreExplicitFiveMinuteTtl,
     MissingGitStatusContext,
     MissingMidConvSystemBeta,
@@ -86,7 +84,6 @@ impl WireParityMutation {
         Self::CollidePrefixKey,
         Self::CompactionForgetsState,
         Self::DeclineSplicedReplay,
-        Self::UnexpectedToolClearing,
         Self::IgnoreExplicitFiveMinuteTtl,
         Self::MissingGitStatusContext,
         Self::MissingMidConvSystemBeta,
@@ -124,7 +121,6 @@ impl WireParityMutation {
             "collide_prefix_key" => Some(Self::CollidePrefixKey),
             "compaction_forgets_state" => Some(Self::CompactionForgetsState),
             "decline_spliced_replay" => Some(Self::DeclineSplicedReplay),
-            "unexpected_tool_clearing" => Some(Self::UnexpectedToolClearing),
             "ignore_explicit_5m_ttl" => Some(Self::IgnoreExplicitFiveMinuteTtl),
             "missing_git_status_context" => Some(Self::MissingGitStatusContext),
             "missing_mid_conv_system_beta" => Some(Self::MissingMidConvSystemBeta),
@@ -164,7 +160,6 @@ impl WireParityMutation {
             Self::CollidePrefixKey => "collide_prefix_key",
             Self::CompactionForgetsState => "compaction_forgets_state",
             Self::DeclineSplicedReplay => "decline_spliced_replay",
-            Self::UnexpectedToolClearing => "unexpected_tool_clearing",
             Self::IgnoreExplicitFiveMinuteTtl => "ignore_explicit_5m_ttl",
             Self::MissingGitStatusContext => "missing_git_status_context",
             Self::MissingMidConvSystemBeta => "missing_mid_conv_system_beta",
@@ -973,26 +968,9 @@ fn check_extended_parity(
         return Err("spliced wire_body dropped literal text".to_owned());
     }
     let _ = rng;
-    let result_count = 16 + (seed as usize % 8);
-    let (cleared, placed_floors) =
-        nanocode::claude::durability::check_spliced_clearing_floors(result_count, 8_000, 4, 1_000)?;
-    if cleared == 0 || placed_floors == 0 {
-        return Err(format!(
-            "spliced clearing floors did not activate (cleared={cleared}, placed={placed_floors})"
-        ));
-    }
-    *digest = fnv(*digest, &(cleared as u64).to_le_bytes());
-
     let elapsed_secs = 360 + (seed % 600);
-    let (default_clears, explicit_5m_outlived, cold_resume_outlived) =
-        nanocode::claude::check_default_clearing_and_ttl(elapsed_secs)?;
-    let default_clears = default_clears || mutation == WireParityMutation::UnexpectedToolClearing;
-    if default_clears {
-        return Err(
-            "default Claude session enabled destructive client-side tool-result clearing"
-                .to_owned(),
-        );
-    }
+    let (explicit_5m_outlived, cold_resume_outlived) =
+        nanocode::claude::check_cache_ttl(elapsed_secs)?;
     let explicit_5m_outlived =
         explicit_5m_outlived || mutation == WireParityMutation::IgnoreExplicitFiveMinuteTtl;
     if explicit_5m_outlived {
@@ -1208,7 +1186,10 @@ fn check_extended_parity(
         ));
     }
     if !probe.binding_refused_detected || !probe.binding_stripped {
-        return Err("Claude thinking-binding-controls 400 fallback did not detect/strip block_binding".to_owned());
+        return Err(
+            "Claude thinking-binding-controls 400 fallback did not detect/strip block_binding"
+                .to_owned(),
+        );
     }
 
     let returns_ms = if mutation == WireParityMutation::RejectFloatBashTimeout {
@@ -1314,7 +1295,10 @@ fn check_extended_parity(
         || nanocode::claude::subscription_wire::CLAUDE_CODE_VERSION != "2.1.337"
         || nanocode::claude::subscription_wire::CLAUDE_CODE_SDK_VERSION != "0.128.0"
     {
-        return Err("Claude upstream/subscription version constants drifted from 2.1.337 / 0.128.0".to_owned());
+        return Err(
+            "Claude upstream/subscription version constants drifted from 2.1.337 / 0.128.0"
+                .to_owned(),
+        );
     }
 
     let fable_ok = mutation != WireParityMutation::FableParityDrift
@@ -1359,14 +1343,19 @@ fn check_codex_harness_parity(
         sol_cfg.context_window_tokens
     };
     if sol_window != 500_000 {
-        return Err(format!("Sol62 default context window expected 500_000, got {sol_window}"));
+        return Err(format!(
+            "Sol62 default context window expected 500_000, got {sol_window}"
+        ));
     }
     if auto_compact_token_limit(Model::Sol62.as_str(), sol_window) != Some(450_000) {
         return Err("Sol62 auto_compact_token_limit expected 450_000".to_owned());
     }
     let astra_cfg = ModelConfig::for_sim(Model::Astra62);
     if astra_cfg.context_window_tokens != 272_000 {
-        return Err(format!("Astra62 default context window expected 272_000, got {}", astra_cfg.context_window_tokens));
+        return Err(format!(
+            "Astra62 default context window expected 272_000, got {}",
+            astra_cfg.context_window_tokens
+        ));
     }
     let mut explicit_cfg = ModelConfig::for_sim(Model::Astra62);
     explicit_cfg.context_window_tokens = 300_000;
@@ -1393,7 +1382,9 @@ fn check_codex_harness_parity(
             err.retry_advice()
         };
         if advised.is_none() {
-            return Err(format!("transient transport error was not retryable: {detail}"));
+            return Err(format!(
+                "transient transport error was not retryable: {detail}"
+            ));
         }
     }
     let invalid_stream = ResponsesError::HttpRequest {
@@ -1458,20 +1449,36 @@ fn check_codex_harness_parity(
         r#"{"type":"response.incomplete","response":{"id":"resp_int","status":"incomplete","incomplete_details":{"reason":"interrupted"},"output":[]}}"#,
     )?;
     if interrupted != Some(false) {
-        return Err(format!("interrupted response.incomplete expected end_turn=Some(false), got {interrupted:?}"));
+        return Err(format!(
+            "interrupted response.incomplete expected end_turn=Some(false), got {interrupted:?}"
+        ));
     }
 
-    let host_req = HostConnectRequest::new("https://example.invalid/responses", "tok", None, false, "sess", None);
+    let host_req = HostConnectRequest::new(
+        "https://example.invalid/responses",
+        "tok",
+        None,
+        false,
+        "sess",
+        None,
+    );
     let http_headers = host_req.http_headers().map_err(|error| error.to_string())?;
     let beta = if mutation == WireParityMutation::DropRemoteCompactionHeader {
         None
     } else {
-        http_headers.get("x-codex-beta-features").and_then(|value| value.to_str().ok())
+        http_headers
+            .get("x-codex-beta-features")
+            .and_then(|value| value.to_str().ok())
     };
     if beta != Some("remote_compaction_v2") {
-        return Err(format!("expected x-codex-beta-features=remote_compaction_v2, got {beta:?}"));
+        return Err(format!(
+            "expected x-codex-beta-features=remote_compaction_v2, got {beta:?}"
+        ));
     }
-    let non_lite_headers = host_req.without_responses_lite().http_headers().map_err(|error| error.to_string())?;
+    let non_lite_headers = host_req
+        .without_responses_lite()
+        .http_headers()
+        .map_err(|error| error.to_string())?;
     if non_lite_headers.get("x-codex-beta-features").is_some() {
         return Err("non-lite request must not emit remote_compaction_v2 header".to_owned());
     }
@@ -1490,7 +1497,10 @@ fn check_codex_harness_parity(
         std::time::Duration::from_secs(30),
     );
     if !updated_spec.description().contains("default 30000 ms") {
-        return Err(format!("exec_spec_yielding failed to update compact description: {}", updated_spec.description()));
+        return Err(format!(
+            "exec_spec_yielding failed to update compact description: {}",
+            updated_spec.description()
+        ));
     }
     #[cfg(unix)]
     {
@@ -1513,14 +1523,19 @@ fn check_codex_harness_parity(
     if !dev_max_json.contains("<multi_agent_mode>")
         || !dev_max_json.contains("Do not spawn sub-agents unless the user")
     {
-        return Err("Codex effort=max with subagents must emit ExplicitRequestOnly <multi_agent_mode>".to_owned());
+        return Err(
+            "Codex effort=max with subagents must emit ExplicitRequestOnly <multi_agent_mode>"
+                .to_owned(),
+        );
     }
     let mut ultra_cfg = ModelConfig::for_sim(Model::Sol62);
     ultra_cfg.thinking = nanocode_backend_codex::client::Thinking::Ultra;
     let dev_ultra_json = serde_json::to_string(&developer_context_for_sim(&ultra_cfg, true))
         .map_err(|error| error.to_string())?;
     if !dev_ultra_json.contains("Proactive multi-agent delegation is active.") {
-        return Err("Codex effort=ultra with subagents must emit Proactive <multi_agent_mode>".to_owned());
+        return Err(
+            "Codex effort=ultra with subagents must emit Proactive <multi_agent_mode>".to_owned(),
+        );
     }
     let dev_no_sub_json = serde_json::to_string(&developer_context_for_sim(&max_cfg, false))
         .map_err(|error| error.to_string())?;
@@ -1534,7 +1549,9 @@ fn check_codex_harness_parity(
         nanocode_subagents::completion_coalesce_delay_for_sim(std::time::Duration::from_secs(3600))
     };
     if coalesced > std::time::Duration::from_secs(15) {
-        return Err(format!("completion_coalesce_delay exceeded 15s cap: {coalesced:?}"));
+        return Err(format!(
+            "completion_coalesce_delay exceeded 15s cap: {coalesced:?}"
+        ));
     }
 
     let max_attempts = if mutation == WireParityMutation::UnboundedRemoteDispatchRetry {
@@ -1543,10 +1560,15 @@ fn check_codex_harness_parity(
         nanocode_agent::MAX_REMOTE_DISPATCH_ATTEMPTS
     };
     if !(4..=16).contains(&max_attempts) {
-        return Err(format!("MAX_REMOTE_DISPATCH_ATTEMPTS out of safe bounds: {max_attempts}"));
+        return Err(format!(
+            "MAX_REMOTE_DISPATCH_ATTEMPTS out of safe bounds: {max_attempts}"
+        ));
     }
 
     stats.prefix_checks += 3;
-    *digest = fnv(*digest, &(coalesced.as_secs() ^ u64::from(max_attempts)).to_le_bytes());
+    *digest = fnv(
+        *digest,
+        &(coalesced.as_secs() ^ u64::from(max_attempts)).to_le_bytes(),
+    );
     Ok(())
 }

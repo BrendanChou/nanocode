@@ -70,7 +70,6 @@ pub enum Mutation {
     SnapshotRecordStale,
     HistoryMirrorStale,
     SnapshotIndexStale,
-    WireStampStale,
     WireTypedKept,
     WireSeedUnverified,
     SnapshotNowUnwritten,
@@ -80,9 +79,6 @@ pub enum Mutation {
     SnapshotSlotsUnchecked,
     SnapshotIndexUnchecked,
     SnapshotColumnsUnchecked,
-    ClearingCacheFloorsDisabled,
-    FloorEditRebuildsWire,
-    FloorLoadScansHistory,
     WireBodyUnkept,
     SnapshotWireUnchecked,
 }
@@ -377,17 +373,4 @@ pub fn zstd_decompressed() -> u64 {
 
 pub(crate) fn record_zstd_decompress() {
     ZSTD_DECOMPRESSED.fetch_add(1, Ordering::AcqRel);
-}
-
-std::thread_local! {
-    static FLOOR_SCANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-#[must_use]
-pub fn floor_scanned_messages() -> u64 {
-    FLOOR_SCANNED.get()
-}
-
-pub(crate) fn floor_scanned(messages: u64) {
-    FLOOR_SCANNED.set(FLOOR_SCANNED.get() + messages);
 }

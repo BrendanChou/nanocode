@@ -6,7 +6,6 @@ use nanocode_gates::{GateSession, Policy, prompt_id, unframed_slices};
 use nanocode_http::types::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 
 use super::Resumed;
-use crate::agent::clearing::{CLEARED, cleared_through, text_result_tokens};
 use crate::{
     ANTHROPIC_VERSION, PreparedWire, SplicedWire, SubscriptionIdentity, ToolResultContent,
     messages_headers,
@@ -156,9 +155,6 @@ fn quoted(out: &mut Vec<u8>, text: &str) -> Option<()> {
 struct Template<'a> {
     agent: bool,
     cache_control: Option<&'a [u8]>,
-    clearing: bool,
-    clearing_floors: bool,
-    clearing_policy: Option<(usize, u64)>,
     context_management: bool,
     effort_updates: bool,
     head: &'a [u8],
@@ -273,24 +269,6 @@ fn template(body: &[u8]) -> Option<Template<'_>> {
         Some(_) => return None,
     };
     let policy = fields(body, field(&rendering, "policy")?)?;
-    let clearing_range = field(&policy, "clearing")?;
-    let clearing_policy = if &body[clearing_range.clone()] == b"null" {
-        None
-    } else {
-        let pair = elements(body, clearing_range)?;
-        let [keep, at_least] = pair.as_slice() else {
-            return None;
-        };
-        let keep = std::str::from_utf8(&body[keep.clone()])
-            .ok()?
-            .parse()
-            .ok()?;
-        let at_least = std::str::from_utf8(&body[at_least.clone()])
-            .ok()?
-            .parse()
-            .ok()?;
-        Some((keep, at_least))
-    };
     let flag = |name: &str| -> Option<bool> {
         match &body[field(&policy, name)?] {
             b"true" => Some(true),
@@ -298,10 +276,11 @@ fn template(body: &[u8]) -> Option<Template<'_>> {
             _ => None,
         }
     };
-    let clearing = flag("clears")?;
+    if field(&policy, "clears").is_some_and(|value| &body[value] != b"false") {
+        return None;
+    }
     let thinking_kept = &body[field(&policy, "thinking")?] == b"\"session\""
         && !flag("omit_custom_model_thinking")?;
-    let clearing_floors = flag("clearing_cache_floors")?;
     let profile = fields(body, field(&rendering, "wire_profile")?)?;
     if &body[field(&profile, "enabled")?] != b"false" {
         return None;
@@ -321,9 +300,6 @@ fn template(body: &[u8]) -> Option<Template<'_>> {
     Some(Template {
         agent: !tool_names.is_empty() || thinking.is_some(),
         cache_control: automatic,
-        clearing,
-        clearing_floors,
-        clearing_policy,
         context_management: present(body, &request, "context_management"),
         effort_updates,
         head,
@@ -354,8 +330,6 @@ fn template(body: &[u8]) -> Option<Template<'_>> {
     })
 }
 
-type Results = Vec<(Range<usize>, u64)>;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Speaker {
     User,
@@ -383,12 +357,7 @@ fn wire_order(speakers: &[Speaker]) -> Vec<usize> {
     order
 }
 
-fn message(
-    bytes: &[u8],
-    range: Range<usize>,
-    results: &mut Results,
-    thinking: &mut bool,
-) -> Option<Speaker> {
+fn message(bytes: &[u8], range: Range<usize>, thinking: &mut bool) -> Option<Speaker> {
     let message = fields(bytes, range)?;
     let [(b"role", role), (b"content", content)] = message.as_slice() else {
         return None;
@@ -423,9 +392,7 @@ fn message(
             ] if &bytes[kind.clone()] == b"\"tool_result\""
                 && matches!(rest, [] | [(b"is_error", _)]) =>
             {
-                if let Some(tokens) = text_result_tokens(&text(bytes, value.clone())?) {
-                    results.push((value.clone(), tokens));
-                }
+                text(bytes, value.clone())?;
             }
             _ => return None,
         }
@@ -456,14 +423,12 @@ struct Queued {
 
 struct Log<'a> {
     arena: Vec<u8>,
-    clearing: bool,
     messages: Vec<Range<usize>>,
     speakers: Vec<Speaker>,
     names: &'a [String],
     open: Option<String>,
     phase: Phase,
     queued: Vec<Queued>,
-    results: Vec<(usize, Range<usize>, u64)>,
     route: Option<String>,
     settled: bool,
     summary: Option<Vec<Vec<u8>>>,
@@ -515,16 +480,7 @@ impl Log<'_> {
     }
 
     fn push(&mut self, message: &[u8]) -> Option<()> {
-        let mut results = Vec::new();
-        let speaker = self::message(message, 0..message.len(), &mut results, &mut self.thinking)?;
-        let at = self.messages.len();
-        if self.clearing {
-            self.results.extend(
-                results
-                    .into_iter()
-                    .map(|(range, tokens)| (at, range, tokens)),
-            );
-        }
+        let speaker = self::message(message, 0..message.len(), &mut self.thinking)?;
         let start = self.arena.len();
         self.arena.extend_from_slice(message);
         self.messages.push(start..self.arena.len());
@@ -617,24 +573,11 @@ impl Log<'_> {
         let speakers = self.speakers.split_off(to);
         self.messages.truncate(from);
         self.speakers.truncate(from);
-        let mut later = Vec::new();
-        self.results.retain(|(at, range, tokens)| {
-            if *at >= to {
-                later.push((*at - to, range.clone(), *tokens));
-            }
-            *at < from
-        });
         for range in messages {
             self.push(&value[range])?;
         }
-        let at = self.messages.len();
         self.messages.extend(tail);
         self.speakers.extend(speakers);
-        self.results.extend(
-            later
-                .into_iter()
-                .map(|(offset, range, tokens)| (at + offset, range, tokens)),
-        );
         Some(())
     }
 
@@ -690,7 +633,6 @@ impl Log<'_> {
         if !matches!(self.phase, Phase::Ready) {
             return None;
         }
-        self.results.clear();
         self.messages.clear();
         self.speakers.clear();
         for message in messages {
@@ -805,10 +747,9 @@ impl Log<'_> {
             _ => Some(crate::agent::DIRECT_TOOL_RESULT_TOKEN_LIMIT),
         };
         let raw_output = &bytes[output_range.clone()];
-        let fits_raw = !self.clearing
-            && limit.is_none_or(|limit| {
-                (raw_output.len().saturating_sub(2) as u64) <= limit.saturating_mul(4)
-            });
+        let fits_raw = limit.is_none_or(|limit| {
+            (raw_output.len().saturating_sub(2) as u64) <= limit.saturating_mul(4)
+        });
         let mut out = Vec::with_capacity(raw_output.len() + target.id.len() + 64);
         out.extend_from_slice(br#"{"type":"tool_result","tool_use_id":"#);
         quoted(&mut out, &target.id)?;
@@ -855,112 +796,9 @@ impl Log<'_> {
         }
         self.arena.extend_from_slice(b"]}");
         let range = start..self.arena.len();
-        if self.clearing {
-            let msg = self.arena[range.clone()].to_vec();
-            self.arena.truncate(start);
-            self.push(&msg)
-        } else {
-            self.push_known(range, Speaker::User, false);
-            Some(())
-        }
-    }
-
-    fn cleared(&mut self, cleared: usize) -> Option<()> {
-        let mut at = 0;
-        while at < cleared {
-            let message = self.results[at].0;
-            let end = at
-                + self.results[at..cleared]
-                    .iter()
-                    .take_while(|result| result.0 == message)
-                    .count();
-            let old_range = self.messages[message].clone();
-            let new_start = self.arena.len();
-            let mut from = 0;
-            for (_, range, _) in &self.results[at..end] {
-                let seg_start = old_range.start + from;
-                let seg_end = old_range.start + range.start;
-                self.arena.extend_from_within(seg_start..seg_end);
-                quoted(&mut self.arena, CLEARED)?;
-                from = range.end;
-            }
-            self.arena
-                .extend_from_within(old_range.start + from..old_range.end);
-            self.messages[message] = new_start..self.arena.len();
-            at = end;
-        }
+        self.push_known(range, Speaker::User, false);
         Some(())
     }
-
-    fn floor_blocks(&self, floors: [Option<usize>; 2]) -> Vec<(usize, usize)> {
-        let mut blocks = Vec::new();
-        for floor in floors.into_iter().flatten() {
-            let limit = floor.min(self.messages.len());
-            let found = (0..limit).rev().find_map(|msg_idx| {
-                let raw = &self.arena[self.messages[msg_idx].clone()];
-                let msg_fields = fields(raw, 0..raw.len())?;
-                let content = field(&msg_fields, "content")?;
-                let items = elements(raw, content)?;
-                items.into_iter().rev().find_map(|item| {
-                    let block = fields(raw, item.clone())?;
-                    let kind = &raw[field(&block, "type")?];
-                    if kind == b"\"thinking\"" || kind == b"\"redacted_thinking\"" {
-                        return None;
-                    }
-                    if kind == b"\"text\""
-                        && field(&block, "text").is_some_and(|value| &raw[value] == b"\"\"")
-                    {
-                        return None;
-                    }
-                    if field(&block, "cache_control").is_some() {
-                        return None;
-                    }
-                    Some((msg_idx, item.end.checked_sub(1)?))
-                })
-            });
-            if let Some(at) = found
-                && !blocks.contains(&at)
-            {
-                blocks.push(at);
-            }
-        }
-        blocks
-    }
-
-    fn apply_floor_blocks(&mut self, blocks: &[(usize, usize)], control: &[u8]) {
-        for &(msg_idx, close) in blocks {
-            let old = self.messages[msg_idx].clone();
-            let new_start = self.arena.len();
-            self.arena.extend_from_within(old.start..old.start + close);
-            self.arena.extend_from_slice(b",\"cache_control\":");
-            self.arena.extend_from_slice(control);
-            self.arena.extend_from_within(old.start + close..old.end);
-            self.messages[msg_idx] = new_start..self.arena.len();
-        }
-    }
-}
-
-fn release_system_marker(system: &[u8]) -> Option<Vec<u8>> {
-    let mut parsed: serde_json::Value = serde_json::from_slice(system).ok()?;
-    let blocks = parsed.as_array_mut()?;
-    let marked = blocks
-        .iter()
-        .filter(|block| block.get("cache_control").is_some())
-        .count();
-    let block = if marked >= 2 {
-        blocks
-            .iter_mut()
-            .filter_map(serde_json::Value::as_object_mut)
-            .find(|block| block.contains_key("cache_control"))?
-    } else {
-        blocks
-            .iter_mut()
-            .rev()
-            .filter_map(serde_json::Value::as_object_mut)
-            .find(|block| block.contains_key("cache_control"))?
-    };
-    block.remove("cache_control");
-    serde_json::to_vec(&parsed).ok()
 }
 
 #[expect(clippy::too_many_lines, reason = "one pass over the live entries")]
@@ -1028,7 +866,10 @@ async fn walk(
                 ValueKind::Route => String::from_utf8(bytes.clone()).ok().map(|model| {
                     log.route = Some(model);
                 }),
-                ValueKind::Time | ValueKind::Id | ValueKind::ContextNotice | ValueKind::TurnCost => Some(()),
+                ValueKind::Time
+                | ValueKind::Id
+                | ValueKind::ContextNotice
+                | ValueKind::TurnCost => Some(()),
             },
             Entry::Summary(content) => {
                 let bytes = gates
@@ -1136,8 +977,7 @@ async fn spliced_inner(
             names.push(name.clone());
         }
     }
-    if !template.clearing
-        && !crate::sim::mutated(crate::sim::Mutation::SplicedPromptDropped)
+    if !crate::sim::mutated(crate::sim::Mutation::SplicedPromptDropped)
         && let Some((snapshot, route_bytes)) = gates.held_exact_fold(
             <crate::durability::ClaudeFold as nanocode_durability_core::DurableFold>::FAMILY,
             <crate::durability::ClaudeFold as nanocode_durability_core::DurableFold>::FORMAT,
@@ -1233,14 +1073,12 @@ async fn spliced_inner(
     let entries = gates.live().map_err(|error| format!("{error:?}"))?.len();
     let mut log = Log {
         arena: Vec::with_capacity(entries.saturating_mul(256)),
-        clearing: template.clearing,
         messages: Vec::with_capacity(entries / 2 + 4),
         speakers: Vec::with_capacity(entries / 2 + 4),
         names: &names,
         open: None,
         phase: Phase::Ready,
         queued: Vec::new(),
-        results: Vec::new(),
         route: None,
         settled: true,
         summary: None,
@@ -1259,51 +1097,9 @@ async fn spliced_inner(
     if log.thinking && !template.thinking_kept {
         return Ok((Resumed::Declined(SHAPE), gates));
     }
-    let mut system_owned = None;
-    let mut system_markers = template.system_markers;
-    let mut placed_floors = 0usize;
-    if template.clearing {
-        let tokens = log
-            .results
-            .iter()
-            .map(|result| result.2)
-            .collect::<Vec<_>>();
-        let (previous, cleared) = cleared_through(&tokens, template.clearing_policy);
-        let floors = if cleared > 0 && template.clearing_floors && template.cache_control.is_some()
-        {
-            if log.speakers.contains(&Speaker::System) {
-                return Ok((Resumed::Declined(SHAPE), gates));
-            }
-            [
-                previous.and_then(|at| log.results.get(at).map(|result| result.0)),
-                log.results.get(cleared).map(|result| result.0),
-            ]
-        } else {
-            [None; 2]
-        };
-        log.cleared(cleared)
-            .ok_or("a cleared tool result does not encode")?;
-        if let Some(control) = template.cache_control
-            && floors.iter().any(Option::is_some)
-        {
-            let blocks = log.floor_blocks(floors);
-            let mut spare = CACHE_BREAKPOINTS.saturating_sub(system_markers + 1);
-            if blocks.len() > spare
-                && system_markers > 0
-                && let Some(system) = template.system
-                && let Some(updated) = release_system_marker(system)
-            {
-                system_owned = Some(updated);
-                system_markers -= 1;
-                spare += 1;
-            }
-            placed_floors = blocks.len().min(spare);
-            log.apply_floor_blocks(&blocks[..placed_floors], control);
-        }
-    }
-    let system_bytes = system_owned.as_deref().or(template.system);
-    let tools_bytes = if template.cache_control.is_some()
-        && system_markers + placed_floors + 2 > CACHE_BREAKPOINTS
+    let system_markers = template.system_markers;
+    let system_bytes = template.system;
+    let tools_bytes = if template.cache_control.is_some() && system_markers + 2 > CACHE_BREAKPOINTS
     {
         template.raw_tools
     } else {
@@ -1386,71 +1182,4 @@ async fn spliced_inner(
         .or_insert(HeaderValue::from_static(ANTHROPIC_VERSION));
     headers.append(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     Ok((Resumed::Rendered { body, headers }, gates))
-}
-
-#[doc(hidden)]
-pub fn check_spliced_clearing_floors(
-    results: usize,
-    bytes_per_result: usize,
-    keep: usize,
-    at_least: u64,
-) -> Result<(usize, usize), String> {
-    let mut log = Log {
-        arena: Vec::new(),
-        clearing: true,
-        messages: Vec::new(),
-        speakers: Vec::new(),
-        names: &[],
-        open: None,
-        phase: Phase::Ready,
-        queued: Vec::new(),
-        results: Vec::new(),
-        route: None,
-        settled: false,
-        summary: None,
-        thinking: true,
-        tool_result_tokens: 20_000,
-    };
-    let payload = "x".repeat(bytes_per_result);
-    for idx in 0..results {
-        let user = format!(
-            "{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"turn {idx}\"}}]}}"
-        );
-        log.push(user.as_bytes()).ok_or("push user failed")?;
-        let asst = format!(
-            "{{\"role\":\"assistant\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"tu_{idx}\",\"name\":\"Read\",\"input\":{{\"path\":\"f{idx}\"}}}}]}}"
-        );
-        log.push(asst.as_bytes()).ok_or("push assistant failed")?;
-        let res = format!(
-            "{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"tu_{idx}\",\"content\":\"{payload}\"}}]}}"
-        );
-        log.push(res.as_bytes()).ok_or("push tool_result failed")?;
-    }
-    let tokens = log
-        .results
-        .iter()
-        .map(|result| result.2)
-        .collect::<Vec<_>>();
-    let (previous, cleared) = cleared_through(&tokens, Some((keep, at_least)));
-    if cleared == 0 {
-        return Err("expected clearing to trigger".to_owned());
-    }
-    let floors = [
-        previous.and_then(|at| log.results.get(at).map(|result| result.0)),
-        log.results.get(cleared).map(|result| result.0),
-    ];
-    log.cleared(cleared).ok_or("log.cleared failed")?;
-    let blocks = log.floor_blocks(floors);
-    let control = br#"{"type":"ephemeral"}"#;
-    let placed = blocks.len().min(CACHE_BREAKPOINTS.saturating_sub(2));
-    log.apply_floor_blocks(&blocks[..placed], control);
-    for msg in &log.messages {
-        let raw = &log.arena[msg.clone()];
-        let parsed: serde_json::Value =
-            serde_json::from_slice(raw).map_err(|error| format!("invalid spliced msg: {error}"))?;
-        if !parsed.is_object() {
-            return Err("spliced message is not a JSON object".to_owned());
-        }
-    }
-    Ok((cleared, placed))
 }

@@ -961,8 +961,6 @@ pub struct ClaudeBuilder {
     result_effort: Option<crate::Effort>,
     stop_at_target: bool,
     tool_result_tokens: Option<std::num::NonZeroU64>,
-    tool_result_clearing: Option<(usize, u64)>,
-    clearing_cache_floors: bool,
     spawn_factory: Option<Arc<dyn AgentFactory>>,
     child_journal: Option<nanocode_agent_core::backend::ChildJournal>,
     host_context: Option<Arc<str>>,
@@ -1079,8 +1077,6 @@ impl ClaudeBuilder {
             result_effort: None,
             stop_at_target: false,
             tool_result_tokens: None,
-            tool_result_clearing: None,
-            clearing_cache_floors: true,
             spawn_factory: None,
             child_journal: None,
             host_context: None,
@@ -1695,16 +1691,6 @@ impl ClaudeBuilder {
 
     pub const fn tool_result_tokens(mut self, limit: std::num::NonZeroU64) -> Self {
         self.tool_result_tokens = Some(limit);
-        self
-    }
-
-    pub const fn tool_result_clearing(mut self, keep: usize, at_least_tokens: u64) -> Self {
-        self.tool_result_clearing = Some((keep, at_least_tokens));
-        self
-    }
-
-    pub const fn clearing_cache_floors(mut self) -> Self {
-        self.clearing_cache_floors = true;
         self
     }
 
@@ -3478,8 +3464,6 @@ struct WireScratch {
     source_len: usize,
     effort_updates: bool,
     changes_any: bool,
-    cleared_entries: usize,
-    cleared_floors: [Option<usize>; 2],
     floor_edited: bool,
     floor_edit_at: Option<usize>,
     floor_control: Option<crate::CacheControl>,
@@ -3497,7 +3481,6 @@ struct WireLineage {
     source_stamp: Option<crate::WireStamp>,
     source_len: usize,
     effort_updates: bool,
-    cleared_entries: usize,
     floor_edited: bool,
 }
 
@@ -4019,8 +4002,6 @@ struct State {
     result_effort: Option<crate::Effort>,
     stop_at_target: bool,
     tool_result_tokens: Option<std::num::NonZeroU64>,
-    tool_result_clearing: Option<(usize, u64)>,
-    clearing_cache_floors: bool,
     working_directory: Option<crate::environment::WorkingDirectory>,
     lifecycle_opened: Atom<Option<String>>,
     subagent_type: Option<String>,
@@ -6233,12 +6214,11 @@ impl State {
         suffix: &[HistoryMessage],
         effort_updates: bool,
         cache_control: Option<&crate::CacheControl>,
-    ) -> Result<(WireScratch, [Option<usize>; 2])> {
+    ) -> Result<WireScratch> {
         let policy = self.render_policy();
         let lineage = *self.wire_lineage.get();
         let current_stamp = crate::WireStamp::new(lineage.list, lineage.edits);
         let mut scratch = self.wire_scratch(current_stamp);
-        let prev_floors = scratch.cleared_floors;
         let prev_floor_edit = scratch.floor_edit_at;
         let prev_sent_len_before = scratch.sent.len();
         if scratch.floor_dirty {
@@ -6260,7 +6240,7 @@ impl State {
                     .parse::<nanocode_agent_core::ClaudeModel>()
                     .is_err())
             && (!scratch.floor_edited || scratch.floor_control.as_ref() == cache_control);
-        let mut clearing_stamp = crate::WireStamp::new(lineage.list, lineage.edits);
+        let prepared_stamp = crate::WireStamp::new(lineage.list, lineage.edits);
         if incremental {
             let prev_sent_len = scratch.sent.len();
             let prev_source_len = scratch.source_len;
@@ -6284,99 +6264,50 @@ impl State {
             }
             self.wire_traits.put(traits);
             if !changes_any {
-                let prev_cleared = scratch.cleared_entries;
                 scratch.sent.begin_edit_batch();
-                let (sent, floors, next_cleared) =
-                    policy.cleared(scratch.sent, Some(&self.wire_cache), prev_cleared);
-                scratch.sent = sent;
-                clearing_stamp = scratch.sent.wire_stamp();
-                if scratch.floor_edited
-                    && floors != scratch.cleared_floors
-                    && !crate::sim::mutated(crate::sim::Mutation::WireStampStale)
-                    && !crate::sim::mutated(crate::sim::Mutation::FloorEditRebuildsWire)
-                    && !scratch.floor_marked.is_empty()
-                {
-                    let stale = std::mem::take(&mut scratch.floor_marked);
-                    scratch.sent.edit_in_place_tracked(|messages, changed| {
-                        let mut first = usize::MAX;
-                        for (msg_idx, block_idx) in stale {
-                            if let Some(entry) = messages.get_mut(msg_idx)
-                                && !entry.is_unloaded()
-                                && entry
-                                    .view()
-                                    .content
-                                    .get(block_idx)
-                                    .is_some_and(crate::ContentBlock::has_cache_control)
-                            {
-                                let mut edited = entry.make_mut();
-                                if let Some(block) = edited.content.get_mut(block_idx)
-                                    && block.clear_cache_control()
-                                {
-                                    *changed = true;
-                                    first = first.min(msg_idx);
-                                }
-                            }
-                        }
-                        ((), first)
-                    });
-                    scratch.floor_edited = false;
-                    scratch.floor_edit_at = None;
-                    scratch.floor_control = None;
-                    scratch.released_system = false;
-                }
-                if !scratch.floor_edited
-                    || floors == scratch.cleared_floors
-                    || crate::sim::mutated(crate::sim::Mutation::WireStampStale)
-                {
-                    if scratch.any_paged {
-                        let uncleared = scratch
-                            .sent
+                scratch.sent = policy.prepared(scratch.sent);
+                if scratch.any_paged {
+                    let uncleared = scratch
+                        .sent
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, message)| message.reaches_wire_uncleared())
+                        .map(|(at, _)| at)
+                        .collect::<Vec<_>>();
+                    if !uncleared.is_empty() {
+                        let policy = self.policy.as_deref().ok_or_else(|| {
+                            NanocodeError::InvalidRequest(
+                                "a paged message needs its session's execution policy".into(),
+                            )
+                        })?;
+                        let paged = uncleared
                             .iter()
-                            .enumerate()
-                            .filter(|(_, message)| message.reaches_wire_uncleared())
-                            .map(|(at, _)| at)
+                            .map(|&at| &scratch.sent[at])
                             .collect::<Vec<_>>();
-                        if !uncleared.is_empty() {
-                            let policy = self.policy.as_deref().ok_or_else(|| {
-                                NanocodeError::InvalidRequest(
-                                    "a paged message needs its session's execution policy".into(),
-                                )
-                            })?;
-                            let paged = uncleared
-                                .iter()
-                                .map(|&at| &scratch.sent[at])
-                                .collect::<Vec<_>>();
-                            let loaded = durable::load_paged(policy, &paged).await?;
-                            for (at, message) in uncleared.into_iter().zip(loaded) {
-                                scratch.sent.replace_at(at, message);
-                            }
-                            scratch.dirty = true;
+                        let loaded = durable::load_paged(policy, &paged).await?;
+                        for (at, message) in uncleared.into_iter().zip(loaded) {
+                            scratch.sent.replace_at(at, message);
                         }
+                        scratch.dirty = true;
                     }
-                    if next_cleared > prev_cleared || scratch.any_paged {
-                        for message in &scratch.sent {
-                            message.mark_wire_cleared();
-                        }
-                    } else {
-                        for message in &scratch.sent[prev_sent_len..] {
-                            message.mark_wire_cleared();
-                        }
+                    for message in &scratch.sent {
+                        message.mark_wire_cleared();
                     }
-                    scratch.source_len = messages.len();
-                    scratch.cleared_entries = next_cleared;
-                    scratch.cleared_floors = floors;
-                    self.wire_lineage.set(WireLineage {
-                        list: lineage.list,
-                        edits: scratch.sent.wire_stamp().edits,
-                        source_stamp,
-                        source_len: messages.len(),
-                        effort_updates,
-                        cleared_entries: next_cleared,
-                        floor_edited: scratch.floor_edited,
-                    });
-                    return Ok((scratch, floors));
+                } else {
+                    for message in &scratch.sent[prev_sent_len..] {
+                        message.mark_wire_cleared();
+                    }
                 }
-                crate::sim::wire_rebuilt();
+                scratch.source_len = messages.len();
+                self.wire_lineage.set(WireLineage {
+                    list: lineage.list,
+                    edits: scratch.sent.wire_stamp().edits,
+                    source_stamp,
+                    source_len: messages.len(),
+                    effort_updates,
+                    floor_edited: scratch.floor_edited,
+                });
+                return Ok(scratch);
             }
         }
         let mut sent = scratch.sent.into_vec();
@@ -6396,9 +6327,9 @@ impl State {
             && messages.len() >= lineage.source_len
             && effort_updates == lineage.effort_updates
         {
-            sent_history.set_stamp(clearing_stamp);
+            sent_history.set_stamp(prepared_stamp);
         }
-        let (mut sent, floors, settled) = policy.cleared(sent_history, Some(&self.wire_cache), 0);
+        let mut sent = policy.prepared(sent_history);
         let mut checks = self.wire_checks.take().unwrap_or_default();
         let known = checks.known_stamped(&sent);
         let uncleared = sent
@@ -6440,8 +6371,7 @@ impl State {
             && !lineage.floor_edited
             && source_stamp == lineage.source_stamp
             && messages.len() >= lineage.source_len
-            && effort_updates == lineage.effort_updates
-            && settled == lineage.cleared_entries;
+            && effort_updates == lineage.effort_updates;
         let can_share = !extends_lineage
             && prev_stamp_matched
             && reusable
@@ -6458,12 +6388,7 @@ impl State {
         };
         let mut next_stamp = crate::WireStamp::new(lineage.list, next_edits);
         if can_share {
-            let shared_floor = prev_floors
-                .into_iter()
-                .chain(floors)
-                .chain(std::iter::once(prev_floor_edit))
-                .flatten()
-                .min()
+            let shared_floor = prev_floor_edit
                 .unwrap_or(prev_sent_len_before)
                 .min(prev_sent_len_before);
             next_stamp.prev_edits = lineage.edits;
@@ -6476,7 +6401,6 @@ impl State {
             source_stamp: reusable.then_some(source_stamp).flatten(),
             source_len: if reusable { messages.len() } else { 0 },
             effort_updates,
-            cleared_entries: settled,
             floor_edited: false,
         });
         let scratch = WireScratch {
@@ -6485,8 +6409,6 @@ impl State {
             source_len: if reusable { messages.len() } else { 0 },
             effort_updates,
             changes_any,
-            cleared_entries: settled,
-            cleared_floors: floors,
             floor_edited: false,
             floor_edit_at: None,
             floor_control: None,
@@ -6496,7 +6418,7 @@ impl State {
             any_paged,
             dirty: !reusable,
         };
-        Ok((scratch, floors))
+        Ok(scratch)
     }
     fn wire_scratch(&self, current_stamp: crate::WireStamp) -> WireScratch {
         let mut kept = self.wire_sent.take().unwrap_or_default();
@@ -6565,10 +6487,6 @@ impl State {
         request::RenderPolicy {
             model: self.model(),
             context_window_tokens: self.context_window_tokens,
-            clears: self.message_thread.is_none() && self.tool_result_clearing.is_some(),
-            clearing: self.tool_result_clearing,
-            clearing_cache_floors: self.clearing_cache_floors
-                && !crate::sim::mutated(crate::sim::Mutation::ClearingCacheFloorsDisabled),
             omit_custom_model_thinking: self.omit_custom_model_thinking,
             thinking: self.thinking_retention,
         }
@@ -8355,9 +8273,7 @@ fn upstream_tool_defaults(content: &mut [ContentBlock]) {
 
 #[cfg(not(target_family = "wasm"))]
 #[doc(hidden)]
-pub fn check_default_clearing_and_ttl(
-    elapsed_secs: u64,
-) -> std::result::Result<(bool, bool, bool), String> {
+pub fn check_cache_ttl(elapsed_secs: u64) -> std::result::Result<(bool, bool), String> {
     let client = nanocode_backend_claude_client::ClaudeClient::messages_api(
         "https://api.anthropic.com",
         "sk-ant-sim",
@@ -8366,13 +8282,6 @@ pub fn check_default_clearing_and_ttl(
     )
     .map_err(|error| error.to_string())?
     .subscription_compatibility();
-    let default_state = assemble::build_inner(ClaudeBuilder::new(Claude::new(
-        client.clone(),
-        "claude-sonnet-4-6",
-    )))
-    .map_err(|error| error.to_string())?
-    .0;
-    let default_clears = default_state.render_policy().clears;
 
     let now_secs = nanocode_platform::unix_millis() / 1000;
     let recorded = now_secs.saturating_sub(elapsed_secs);
@@ -8392,7 +8301,7 @@ pub fn check_default_clearing_and_ttl(
     auto_sub.requested_at.store(recorded, Ordering::SeqCst);
     let cold_resume_outlived = auto_sub.outlived_cache();
 
-    Ok((default_clears, explicit_5m_outlived, cold_resume_outlived))
+    Ok((explicit_5m_outlived, cold_resume_outlived))
 }
 
 #[cfg(not(target_family = "wasm"))]

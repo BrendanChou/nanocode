@@ -681,8 +681,6 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         result_effort: builder.result_effort,
         stop_at_target: builder.stop_at_target,
         tool_result_tokens: builder.tool_result_tokens,
-        tool_result_clearing: builder.tool_result_clearing,
-        clearing_cache_floors: builder.clearing_cache_floors,
         working_directory: working_directory.map(crate::environment::WorkingDirectory::new),
         nested_tools,
         recovery,

@@ -100,9 +100,7 @@ impl Messages {
 
 impl History {
     fn bump_edits(&mut self) {
-        if !crate::sim::mutated(crate::sim::Mutation::WireStampStale) {
-            self.stamp.edits += 1;
-        }
+        self.stamp.edits += 1;
     }
 
     pub(super) const fn wire_stamp(&self) -> WireStamp {
@@ -235,15 +233,6 @@ impl History {
         self.bump_edits();
         self.mirrors = None;
         self.messages.vec()
-    }
-
-    pub(super) fn clear_wire_at(&mut self, index: usize) -> bool {
-        if self[index].has_cleared_bit() {
-            return false;
-        }
-        self.messages.as_mut_slice()[index].clear_wire();
-        self.record_edit_at(index);
-        true
     }
 
     pub(super) fn replace_at(&mut self, index: usize, message: HistoryMessage) {
@@ -1651,10 +1640,6 @@ impl HistoryMessage {
         Self(Arc::clone(&self.0), self.1 | CLEARED_WIRE)
     }
 
-    pub(super) const fn clear_wire(&mut self) {
-        self.1 |= CLEARED_WIRE;
-    }
-
     fn cleared_form(&self) -> Option<Arc<ClearedForm>> {
         if !self.is_cleared() {
             return None;
@@ -1842,59 +1827,6 @@ impl HistoryMessage {
             self.0.record_images_meta(known);
         }
         images
-    }
-
-    pub(super) fn push_result_tokens(
-        &self,
-        message: usize,
-        measure: impl Fn(&crate::ContentBlock) -> Option<u64>,
-        out: &mut Vec<(usize, usize, u64)>,
-    ) {
-        let f = self.0.flags.load(Ordering::Acquire);
-        if f & RESULTS_MASK == RESULTS_TAG_EMPTY {
-            return;
-        }
-        if let Some(hot) = self.0.hot() {
-            let res = hot.results.get_or_init(|| {
-                if hot.typed.load().is_none()
-                    && let Some(content) = hot.content.load_full()
-                    && let Some(json) = content.json()
-                {
-                    if !json.contains("\"tool_result\"") {
-                        return Box::from([]);
-                    }
-                    if let Some(fast) = fast_result_tokens(json) {
-                        return fast;
-                    }
-                }
-                self.0
-                    .typed()
-                    .content
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(block, content)| measure(content).map(|tokens| (block, tokens)))
-                    .collect()
-            });
-            self.0.record_results_meta(res);
-            out.extend(res.iter().map(|&(block, tokens)| (message, block, tokens)));
-            return;
-        }
-        if let Some(json) = self.0.external_json() {
-            if !json.contains("\"tool_result\"") {
-                self.0.record_results_meta(&[]);
-                return;
-            }
-            if let Some(fast) = fast_result_tokens(&json) {
-                self.0.record_results_meta(&fast);
-                out.extend(fast.iter().map(|&(block, tokens)| (message, block, tokens)));
-                return;
-            }
-        }
-        for (block, content) in self.0.typed().content.iter().enumerate() {
-            if let Some(tokens) = measure(content) {
-                out.push((message, block, tokens));
-            }
-        }
     }
 
     pub(super) fn has_companions(&self, check: impl FnOnce(&Message) -> bool) -> bool {

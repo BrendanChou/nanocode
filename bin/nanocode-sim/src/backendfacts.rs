@@ -27,7 +27,6 @@ use crate::rng::{FNV_OFFSET, Rng, fnv};
 
 mod abandoned;
 mod cursor_tools;
-mod floors;
 mod gates;
 mod prefetch;
 mod resend;
@@ -124,7 +123,6 @@ pub enum BackendFactsMutation {
     SnapshotTailsUnplaced,
     ColdSealTakesAll,
     SectionsUnpaged,
-    FloorLoadScansHistory,
     WireBodyUnkept,
     SnapshotWireUnchecked,
     TurnCostUnread,
@@ -133,7 +131,7 @@ pub enum BackendFactsMutation {
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 69] = [
+    pub const ALL: [Self; 68] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -197,7 +195,6 @@ impl BackendFactsMutation {
         Self::SnapshotTailsUnplaced,
         Self::ColdSealTakesAll,
         Self::SectionsUnpaged,
-        Self::FloorLoadScansHistory,
         Self::WireBodyUnkept,
         Self::SnapshotWireUnchecked,
         Self::TurnCostUnread,
@@ -271,7 +268,6 @@ impl BackendFactsMutation {
             Self::SnapshotTailsUnplaced => "snapshot_tails_unplaced",
             Self::ColdSealTakesAll => "cold_seal_takes_all",
             Self::SectionsUnpaged => "sections_unpaged",
-            Self::FloorLoadScansHistory => "floor_load_scans_history",
             Self::WireBodyUnkept => "wire_body_unkept",
             Self::SnapshotWireUnchecked => "snapshot_wire_unchecked",
             Self::TurnCostUnread => "turn_cost_unread",
@@ -1290,10 +1286,6 @@ fn owned_mutation(mutation: BackendFactsMutation) {
             nanocode::claude::sim::Mutation::FoldIndexedMidTurn,
             nanocode_backend_codex::sim::Mutation::None,
         ),
-        BackendFactsMutation::FloorLoadScansHistory => (
-            nanocode::claude::sim::Mutation::FloorLoadScansHistory,
-            nanocode_backend_codex::sim::Mutation::None,
-        ),
         _ => (
             nanocode::claude::sim::Mutation::None,
             nanocode_backend_codex::sim::Mutation::None,
@@ -1391,7 +1383,6 @@ fn run_seed(seed: u64, mutation: BackendFactsMutation) -> Result<u64, String> {
         let standing = standing::run(seed)?;
         let resent = resend::run(seed)?;
         let indexed = turnindex::run(seed)?;
-        let floored = floors::run(seed)?;
         Ok([
             antigravity.to_le_bytes(),
             owned.to_le_bytes(),
@@ -1405,7 +1396,6 @@ fn run_seed(seed: u64, mutation: BackendFactsMutation) -> Result<u64, String> {
             standing.to_le_bytes(),
             resent.to_le_bytes(),
             indexed.to_le_bytes(),
-            floored.to_le_bytes(),
         ]
         .iter()
         .fold(digest, |digest, bytes| fnv(digest, bytes)))

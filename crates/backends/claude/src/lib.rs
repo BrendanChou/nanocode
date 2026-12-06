@@ -10,7 +10,7 @@ pub use nanocode_backend_claude_client::*;
 
 mod environment;
 #[cfg(not(target_family = "wasm"))]
-pub use agent::{ClaudeParityProbe, check_claude_parity, check_default_clearing_and_ttl};
+pub use agent::{ClaudeParityProbe, check_cache_ttl, check_claude_parity};
 pub use environment::{ClaudeEnvironment, format_git_status};
 mod hooks;
 mod instructions;

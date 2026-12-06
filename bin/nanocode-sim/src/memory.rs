@@ -752,15 +752,12 @@ pub enum MemoryMutation {
     DeclineKeepsCommitSize,
     AdmittedRunsUnjoined,
     GatesInputCopied,
-    WireStampStale,
     WireTypedKept,
     SharedPrefixCacheKey,
-    ClearingCacheFloorsDisabled,
-    FloorEditRebuildsWire,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 16] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -775,11 +772,8 @@ impl MemoryMutation {
         Self::DeclineKeepsCommitSize,
         Self::AdmittedRunsUnjoined,
         Self::GatesInputCopied,
-        Self::WireStampStale,
         Self::WireTypedKept,
         Self::SharedPrefixCacheKey,
-        Self::ClearingCacheFloorsDisabled,
-        Self::FloorEditRebuildsWire,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -804,11 +798,8 @@ impl MemoryMutation {
             Self::DeclineKeepsCommitSize => "decline_keeps_commit_size",
             Self::AdmittedRunsUnjoined => "admitted_runs_unjoined",
             Self::GatesInputCopied => "gates_input_copied",
-            Self::WireStampStale => "wire_stamp_stale",
             Self::WireTypedKept => "wire_typed_kept",
             Self::SharedPrefixCacheKey => "shared_prefix_cache_key",
-            Self::ClearingCacheFloorsDisabled => "clearing_cache_floors_disabled",
-            Self::FloorEditRebuildsWire => "floor_edit_rebuilds_wire",
         }
     }
 
@@ -851,11 +842,6 @@ impl MemoryMutation {
                     && entry.case.compact.is_some()
                     && entry.case.budget.is_none()
             }
-            Self::WireStampStale => {
-                !entry.thinking()
-                    && (entry.combo == "claude/paged" || entry.combo == "claude/gates")
-                    && entry.gated()
-            }
             Self::WireTypedKept => {
                 !entry.thinking()
                     && (entry.combo == "claude/memo" || entry.combo == "claude/gates")
@@ -864,15 +850,6 @@ impl MemoryMutation {
             }
             Self::SharedPrefixCacheKey => {
                 entry.combo == "codex/paged" && entry.gated()
-            }
-            Self::ClearingCacheFloorsDisabled => {
-                !entry.thinking() && entry.combo == "claude/paged" && entry.case.budget.is_none() && entry.gated()
-            }
-            Self::FloorEditRebuildsWire => {
-                !entry.thinking()
-                    && entry.combo == "claude/paged"
-                    && entry.case.budget.is_none()
-                    && entry.gated()
             }
         }
     }
@@ -893,7 +870,6 @@ impl MemoryMutation {
             Self::None
             | Self::StepTransientAlloc
             | Self::ContentsCopied => &[],
-            Self::WireStampStale => &["PEAK", "RETAINED"],
             Self::WireTypedKept => &["PEAK", "REOPEN", "RETAINED"],
             Self::BudgetOverrun => &["BUDGET"],
             Self::FactsResident
@@ -908,8 +884,6 @@ impl MemoryMutation {
             Self::CommittedKeysOwned | Self::ShelvedKeysWhole => &["SLOPE"],
             Self::ResumableReadsHistory => &["TRANSIENT", "PEAK"],
             Self::SharedPrefixCacheKey => &["CACHE_KEY"],
-            Self::ClearingCacheFloorsDisabled => &["CACHE_FLOOR"],
-            Self::FloorEditRebuildsWire => &["WIRE_REBUILD"],
         }
     }
 
@@ -931,10 +905,7 @@ impl MemoryMutation {
             }
             Self::BufferRequestBody => ClaudeMutation::BufferRequestBody,
             Self::AdmittedRunsUnjoined => ClaudeMutation::AdmittedRunsUnjoined,
-            Self::WireStampStale => ClaudeMutation::WireStampStale,
             Self::WireTypedKept => ClaudeMutation::WireTypedKept,
-            Self::ClearingCacheFloorsDisabled => ClaudeMutation::ClearingCacheFloorsDisabled,
-            Self::FloorEditRebuildsWire => ClaudeMutation::FloorEditRebuildsWire,
             Self::SharedPrefixCacheKey => ClaudeMutation::None,
         }
     }
@@ -955,11 +926,7 @@ impl MemoryMutation {
             | Self::CommittedKeysOwned
             | Self::GatesInputCopied => LogMutation::None,
             Self::ShelvedKeysWhole => LogMutation::ShelvedKeysWhole,
-            Self::WireStampStale
-            | Self::WireTypedKept
-            | Self::SharedPrefixCacheKey
-            | Self::ClearingCacheFloorsDisabled
-            | Self::FloorEditRebuildsWire => LogMutation::None,
+            Self::WireTypedKept | Self::SharedPrefixCacheKey => LogMutation::None,
         }
     }
 
@@ -2506,24 +2473,11 @@ pub(crate) fn claude_runtime(
         .map_err(|error| format!("claude client: {error}"))?
         .with_transport(ClaudeWire(Arc::clone(model)));
     let threads = THREADS.load(Ordering::Acquire);
-    let clearing = nanocode::claude::sim::mutated(
-        nanocode::claude::sim::Mutation::ClearingCacheFloorsDisabled,
-    ) || nanocode::claude::sim::mutated(nanocode::claude::sim::Mutation::WireStampStale)
-        || nanocode::claude::sim::mutated(
-            nanocode::claude::sim::Mutation::FloorEditRebuildsWire,
-        );
     builder(store, tools)
         .claude(
             nanocode::ClaudeHarness::new(client)
                 .direct_tools_for(|_| true)
-                .configure(move |claude| {
-                    let claude = claude.message_threads(threads);
-                    Ok(if clearing {
-                        claude.tool_result_clearing(12, 20_000)
-                    } else {
-                        claude
-                    })
-                }),
+                .configure(move |claude| Ok(claude.message_threads(threads))),
         )
         .build()
         .map_err(|error| format!("runtime build: {error}"))
