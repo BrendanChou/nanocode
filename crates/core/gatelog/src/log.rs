@@ -66,7 +66,7 @@ const CHUNKS: &str = "SELECT k.at, c.hash, c.body FROM unnest(CAST(string_to_arr
 
 pub(crate) const TEMPLATE: &str = "SELECT body FROM mws_log_template WHERE digest = $1::bytea";
 
-const SNAPSHOT_ROWS_BY_KEYS: &str =
+pub(crate) const SNAPSHOT_ROWS_BY_KEYS: &str =
     "SELECT digest, body FROM mws_log_template WHERE digest = ANY($1::bytea[]) ORDER BY digest";
 
 const PUT_TEMPLATE: &str = "INSERT INTO mws_log_template (digest, body) VALUES ($1::bytea, $2::bytea) ON CONFLICT (digest) DO NOTHING";

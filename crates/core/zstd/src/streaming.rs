@@ -76,28 +76,41 @@ impl StreamingDecoder {
         options: DecoderOptions,
         dictionary: Option<Cow<'static, [u8]>>,
     ) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.decompress_into(frame, options, dictionary, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn decompress_into(
+        &mut self,
+        frame: &[u8],
+        options: DecoderOptions,
+        dictionary: Option<Cow<'static, [u8]>>,
+        dst: &mut Vec<u8>,
+    ) -> Result<()> {
         self.reset_state();
-        self.output.clear();
+        dst.clear();
+        if let Some(capacity) = options.max_output_size
+            && dst.capacity() < capacity
+        {
+            dst.reserve_exact(capacity - dst.len());
+        }
+        mem::swap(&mut self.output, dst);
         self.output_pos = 0;
         self.options = options;
         self.dictionary = dictionary;
-        if let Some(capacity) = options.max_output_size
-            && self.output.capacity() < capacity
-        {
-            self.output.reserve_exact(capacity);
-        }
-        let outcome = self
-            .push(frame)
-            .and_then(|()| self.finish())
-            .map(|()| self.take_output());
+        let outcome = self.push(frame).and_then(|()| self.finish());
+        mem::swap(&mut self.output, dst);
+        self.output.clear();
+        self.output_pos = 0;
         self.reset_state();
-        if self.input.capacity() > 65_536 {
+        if self.input.capacity() > 262_144 {
             self.input = Vec::new();
         }
-        if self.literals_scratch.capacity() > 65_536 {
+        if self.literals_scratch.capacity() > 262_144 {
             self.literals_scratch = Vec::new();
         }
-        if self.output.capacity() > 65_536 {
+        if self.output.capacity() > 262_144 {
             self.output = Vec::new();
         }
         outcome

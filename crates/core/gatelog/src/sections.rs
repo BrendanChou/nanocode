@@ -1281,6 +1281,7 @@ fn open_chunked(session_key: u64, head: &[u8], paging: bool) -> Result<Opened, W
             .ok_or(WireError::Truncated)?;
         let area = inline.get(table_end..).ok_or(WireError::Truncated)?;
         let mut chunks = Vec::with_capacity(chunks_count);
+        let mut seen_seqs = std::collections::HashSet::with_capacity(chunks_count);
         let mut logical = 0_usize;
         let mut tails = 0_usize;
         for index in 0..chunks_count {
@@ -1289,7 +1290,7 @@ fn open_chunked(session_key: u64, head: &[u8], paging: bool) -> Result<Opened, W
             let region = u32::from_le_bytes(word::<4>(inline, base + 4)?);
             let len = u64::from_le_bytes(word::<8>(inline, base + 8)?);
             let check = u64::from_le_bytes(word::<8>(inline, base + 16)?);
-            if seq != TAIL_SEQ && chunks.iter().any(|chunk: &Chunk| chunk.seq == seq) {
+            if seq != TAIL_SEQ && !seen_seqs.insert(seq) {
                 return Err(WireError::Tag {
                     what: "snapshot chunk listed twice",
                     byte: kind,

@@ -1311,29 +1311,48 @@ impl Cold {
                     id_count,
                     ..
                 } if *id_count > 0 => {
-                    let start = *ids_at;
-                    let mut end = start + *id_count as usize * ID_BYTES;
+                    let mut ranges = vec![*ids_at..(*ids_at + *id_count as usize * ID_BYTES)];
                     while let Some(Segment::Paged {
+                        section: next_sec,
                         ids_at: next_at,
                         id_count: next_count,
                         ..
                     }) = self.segments.get(i + 1)
                     {
-                        if *next_count == 0 {
-                            i += 1;
-                            continue;
-                        }
-                        if *next_at != end {
+                        let same = match (section, next_sec) {
+                            (
+                                nanocode_sync::SectionBytes::Paged(a),
+                                nanocode_sync::SectionBytes::Paged(b),
+                            ) => std::sync::Arc::ptr_eq(a, b),
+                            (
+                                nanocode_sync::SectionBytes::Whole(a),
+                                nanocode_sync::SectionBytes::Whole(b),
+                            ) => std::sync::Arc::ptr_eq(a, b),
+                            _ => false,
+                        };
+                        if !same {
                             break;
                         }
-                        end += *next_count as usize * ID_BYTES;
                         i += 1;
+                        if *next_count == 0 {
+                            continue;
+                        }
+                        let next_end = *next_at + *next_count as usize * ID_BYTES;
+                        if let Some(last) = ranges.last_mut()
+                            && last.end == *next_at
+                        {
+                            last.end = next_end;
+                        } else {
+                            ranges.push(*next_at..next_end);
+                        }
                     }
-                    let buf = section
-                        .read(start..end)
+                    let slices = section
+                        .read_ranges(&ranges)
                         .expect("a paged cold segment's ids are readable");
-                    for id in buf.as_chunks::<ID_BYTES>().0 {
-                        visit(*id);
+                    for slice in slices {
+                        for id in slice.as_slice().as_chunks::<ID_BYTES>().0 {
+                            visit(*id);
+                        }
                     }
                 }
                 Segment::External { .. } | Segment::Paged { .. } | Segment::Open(_) => {}

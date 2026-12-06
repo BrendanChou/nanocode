@@ -823,6 +823,34 @@ impl ExternalChunk {
         }
     }
 
+    pub(crate) fn is_wire_store(&self) -> bool {
+        matches!(self.source, ExternalChunkSource::Wire(_))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn spilled_blob(&self) -> Option<&nanocode_sync::ExternalBlob> {
+        match &self.source {
+            ExternalChunkSource::SectionFrame { checks, .. } => checks.spilled.get(),
+            _ => None,
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn record_section_hit(&self, dst: &[u8]) {
+        if let ExternalChunkSource::SectionFrame { checks, .. } = &self.source {
+            let prev = checks
+                .hits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if prev >= 1
+                && spill_wire_chunks()
+                && checks.spilled.get().is_none()
+                && let Some(blob) = nanocode_sync::external_put_uncompressed_raw(dst)
+            {
+                let _ = checks.spilled.set(blob);
+            }
+        }
+    }
+
     pub(crate) fn cached_checks(&self) -> Option<Box<[u64]>> {
         match &self.source {
             ExternalChunkSource::SectionFrame {
@@ -871,18 +899,9 @@ impl ExternalChunk {
                 let plain = inflate(&frame, self.len)?;
                 String::from_utf8(plain).ok().map(Arc::from)
             }
-            ExternalChunkSource::SectionFrame {
-                section,
-                range,
-                checks,
-            } => {
+            ExternalChunkSource::SectionFrame { section, range, .. } => {
                 let frame = section.read(range.clone())?;
                 let plain = inflate(&frame, self.len)?;
-                if checks.checks.get().is_none()
-                    && let Some(computed) = compute_chunk_checks(&plain, &checks.ends)
-                {
-                    let _ = checks.checks.set(computed);
-                }
                 String::from_utf8(plain).ok().map(Arc::from)
             }
         }
@@ -897,24 +916,23 @@ impl ExternalChunk {
                 let frame = blob.read()?;
                 inflate(&frame, self.len)
             }
-            ExternalChunkSource::SectionFrame {
-                section,
-                range,
-                checks,
-            } => {
+            ExternalChunkSource::SectionFrame { section, range, .. } => {
                 let frame = section.read(range.clone())?;
-                let plain = inflate(&frame, self.len)?;
-                if checks.checks.get().is_none()
-                    && let Some(computed) = compute_chunk_checks(&plain, &checks.ends)
-                {
-                    let _ = checks.checks.set(computed);
-                }
-                Some(plain)
+                inflate(&frame, self.len)
             }
         }
     }
 
     pub fn read_bytes_into(&self, dst: &mut Vec<u8>) -> bool {
+        let mut decoder = nanocode_zstd::StreamingDecoder::default();
+        self.read_bytes_into_with(dst, &mut decoder)
+    }
+
+    pub(crate) fn read_bytes_into_with(
+        &self,
+        dst: &mut Vec<u8>,
+        decoder: &mut nanocode_zstd::StreamingDecoder,
+    ) -> bool {
         match &self.source {
             ExternalChunkSource::Wire(store) => {
                 let Some(text) = store.get(self.id) else {
@@ -932,12 +950,7 @@ impl ExternalChunk {
                 let Some(frame) = blob.read() else {
                     return false;
                 };
-                let Some(plain) = inflate(&frame, self.len) else {
-                    return false;
-                };
-                dst.clear();
-                dst.extend_from_slice(&plain);
-                true
+                inflate_with(&frame, self.len, dst, decoder)
             }
             ExternalChunkSource::SectionFrame {
                 section,
@@ -951,13 +964,8 @@ impl ExternalChunk {
                 let Some(frame) = section.read(range.clone()) else {
                     return false;
                 };
-                if !inflate_into(&frame, self.len, dst) {
+                if !inflate_with(&frame, self.len, dst, decoder) {
                     return false;
-                }
-                if checks.checks.get().is_none()
-                    && let Some(computed) = compute_chunk_checks(dst, &checks.ends)
-                {
-                    let _ = checks.checks.set(computed);
                 }
                 let prev = checks
                     .hits
@@ -1111,12 +1119,21 @@ fn inflate(frame: &[u8], size: usize) -> Option<Vec<u8>> {
     (plain.len() == size).then_some(plain)
 }
 
-fn inflate_into(frame: &[u8], size: usize, dst: &mut Vec<u8>) -> bool {
-    let Some(plain) = inflate(frame, size) else {
-        return false;
+pub(crate) fn inflate_with(
+    frame: &[u8],
+    size: usize,
+    dst: &mut Vec<u8>,
+    decoder: &mut nanocode_zstd::StreamingDecoder,
+) -> bool {
+    let options = nanocode_zstd::DecoderOptions {
+        max_output_size: Some(size),
+        single_frame: true,
+        ..nanocode_zstd::DecoderOptions::default()
     };
-    *dst = plain;
-    true
+    if decoder.decompress_into(frame, options, None, dst).is_err() {
+        return false;
+    }
+    dst.len() == size
 }
 
 fn compute_chunk_checks(plain: &[u8], ends: &SealedEnds) -> Option<Box<[u64]>> {
@@ -1150,14 +1167,15 @@ fn next_sealed_id() -> u64 {
     NEXT_SEALED_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+#[derive(Clone)]
 enum SealedEnds {
-    Inline(Box<[u32]>),
+    Inline(Arc<[u32]>),
     External(Arc<nanocode_sync::ExternalBlob>),
 }
 
 impl SealedEnds {
     fn from_ends(ends: &[u32]) -> Self {
-        if nanocode_sync::external_store().is_some() {
+        if ends.len() > 128 && nanocode_sync::external_store().is_some() {
             let mut buf = Vec::with_capacity(ends.len() * 4);
             for &end in ends {
                 buf.extend_from_slice(&end.to_le_bytes());
@@ -1166,7 +1184,7 @@ impl SealedEnds {
                 return Self::External(blob);
             }
         }
-        Self::Inline(ends.into())
+        Self::Inline(Arc::from(ends))
     }
 
     fn ends(&self) -> Option<Vec<u32>> {
@@ -1343,8 +1361,7 @@ impl CachedBody {
         }
         let lengths = inflate(&bytes[lengths_at..seed_at], total.checked_mul(4)?)?;
         let mut body = Self::default();
-        if chunk_store.is_none()
-            && let Some((seed_count, seed_print)) = parse_seed_head(seed)
+        if let Some((seed_count, seed_print)) = parse_seed_head(seed)
             && seed_count >= total
             && seed_count <= messages.len()
         {
@@ -1378,7 +1395,7 @@ impl CachedBody {
                     return None;
                 }
                 let ends_for_chunk = SealedEnds::from_ends(&chunk_ends);
-                let ends_for_body = SealedEnds::from_ends(&chunk_ends);
+                let ends_for_body = ends_for_chunk.clone();
                 let id = next_sealed_id();
                 let handle = Arc::new(ExternalChunk::from_section_frame(
                     id,

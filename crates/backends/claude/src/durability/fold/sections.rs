@@ -88,6 +88,14 @@ struct Decoded {
 }
 
 impl FoldIndex {
+    pub(crate) fn has_index(&self, message: u32) -> bool {
+        if message == UNNAMED {
+            return false;
+        }
+        let (flags, len) = self.records[message as usize];
+        flags & KNOWN != 0 && len > 0
+    }
+
     pub(crate) fn is_known_empty(&self, message: u32) -> bool {
         if message == UNNAMED {
             return false;

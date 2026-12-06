@@ -4,6 +4,22 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 pub trait RowSource: Send + Sync {
     fn read(&self, key: &[u8], out: &mut [u8]) -> bool;
+
+    fn read_many(
+        &self,
+        keys: &[&[u8]],
+        lens: &[usize],
+        sink: &mut (dyn FnMut(usize, Vec<u8>) + Send),
+    ) -> bool {
+        for (idx, (&key, &len)) in keys.iter().zip(lens.iter()).enumerate() {
+            let mut buf = vec![0; len];
+            if !self.read(key, &mut buf) {
+                return false;
+            }
+            sink(idx, buf);
+        }
+        true
+    }
 }
 
 enum Kept {
@@ -33,6 +49,7 @@ struct Cached {
     rows: u64,
     key: Vec<u8>,
     body: Arc<Vec<u8>>,
+    verified: Option<(u64, u64)>,
 }
 
 static NEXT_ROWS: AtomicU64 = AtomicU64::new(1);
@@ -64,24 +81,26 @@ pub fn row_loads() -> u64 {
     ROW_LOADS.load(Ordering::Relaxed)
 }
 
-fn cached(rows: u64, key: &[u8]) -> Option<Arc<Vec<u8>>> {
+fn cached(rows: u64, key: &[u8]) -> Option<(Arc<Vec<u8>>, Option<(u64, u64)>)> {
     let mut cache = locked(&CACHE);
     let at = cache
         .iter()
         .position(|entry| entry.rows == rows && entry.key == key)?;
     let entry = cache.remove(at)?;
     let body = Arc::clone(&entry.body);
+    let verified = entry.verified;
     cache.push_back(entry);
-    Some(body)
+    Some((body, verified))
 }
 
-fn cache(rows: u64, key: &[u8], body: &Arc<Vec<u8>>) {
+fn cache(rows: u64, key: &[u8], body: &Arc<Vec<u8>>, verified: Option<(u64, u64)>) {
     let mut cache = locked(&CACHE);
     cache.retain(|entry| !(entry.rows == rows && entry.key == key));
     cache.push_back(Cached {
         rows,
         key: key.to_vec(),
         body: Arc::clone(body),
+        verified,
     });
     let mut total: usize = cache.iter().map(|entry| entry.body.len()).sum();
     while total > CACHE_BYTES && cache.len() > 1 {
@@ -170,11 +189,12 @@ impl Rows {
     }
 
     fn load(&self, key: &[u8], len: usize, check: Option<RowCheck>) -> Option<Arc<Vec<u8>>> {
-        if let Some(body) = cached(self.id, key) {
+        if let Some((body, verified)) = cached(self.id, key) {
             if body.len() != len {
                 return None;
             }
             if let Some((seed, expected, hash)) = check
+                && verified != Some((seed, expected))
                 && hash(&body, seed) != expected
             {
                 return None;
@@ -185,15 +205,106 @@ impl Rows {
         if !self.source.read(key, &mut body) {
             return None;
         }
-        if let Some((seed, expected, hash)) = check
-            && hash(&body, seed) != expected
-        {
-            return None;
-        }
+        let verified = if let Some((seed, expected, hash)) = check {
+            if hash(&body, seed) != expected {
+                return None;
+            }
+            Some((seed, expected))
+        } else {
+            None
+        };
         ROW_LOADS.fetch_add(1, Ordering::Relaxed);
         let body = Arc::new(body);
-        cache(self.id, key, &body);
+        cache(self.id, key, &body, verified);
         Some(body)
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(crate) fn load_many(
+        &self,
+        reqs: &[(&[u8], usize, Option<RowCheck>)],
+    ) -> Vec<Option<Arc<Vec<u8>>>> {
+        let mut out: Vec<Option<Arc<Vec<u8>>>> = vec![None; reqs.len()];
+        let mut miss_idx = Vec::new();
+        let mut miss_keys = Vec::new();
+        let mut miss_lens = Vec::new();
+        for (idx, &(key, len, check)) in reqs.iter().enumerate() {
+            if let Some((body, verified)) = cached(self.id, key)
+                && body.len() == len
+            {
+                let ok = match check {
+                    Some((seed, expected, hash)) => {
+                        verified == Some((seed, expected)) || hash(&body, seed) == expected
+                    }
+                    None => true,
+                };
+                if ok {
+                    out[idx] = Some(body);
+                    continue;
+                }
+            }
+            miss_idx.push(idx);
+            miss_keys.push(key);
+            miss_lens.push(len);
+        }
+        if miss_idx.is_empty() {
+            return out;
+        }
+        let mut fetched: Vec<Option<Vec<u8>>> = vec![None; miss_idx.len()];
+        let ok = self
+            .source
+            .read_many(&miss_keys, &miss_lens, &mut |at, buf| {
+                if at < fetched.len() {
+                    fetched[at] = Some(buf);
+                }
+            });
+        if !ok {
+            return out;
+        }
+        for (at, maybe) in fetched.into_iter().enumerate() {
+            let Some(bytes) = maybe else {
+                continue;
+            };
+            let idx = miss_idx[at];
+            let (_, len, check) = reqs[idx];
+            if bytes.len() != len {
+                continue;
+            }
+            if let Some((seed, expected, hash)) = check
+                && hash(&bytes, seed) != expected
+            {
+                continue;
+            }
+            ROW_LOADS.fetch_add(1, Ordering::Relaxed);
+            out[idx] = Some(Arc::new(bytes));
+        }
+        out
+    }
+}
+
+pub enum FrameSlice {
+    Vec(Arc<Vec<u8>>, std::ops::Range<usize>),
+    Slice(Arc<[u8]>, std::ops::Range<usize>),
+    Owned(Vec<u8>),
+}
+
+impl FrameSlice {
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Vec(buf, range) => &buf[range.clone()],
+            Self::Slice(buf, range) => &buf[range.clone()],
+            Self::Owned(buf) => buf.as_slice(),
+        }
+    }
+}
+
+impl AsRef<[u8]> for FrameSlice {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
     }
 }
 
@@ -214,6 +325,18 @@ impl RowPart {
 
     pub(crate) const fn len(&self) -> usize {
         self.len
+    }
+
+    pub(crate) fn has_kept(&self) -> bool {
+        self.kept.get().is_some()
+    }
+
+    pub(crate) fn rows_ref(&self) -> &Arc<Rows> {
+        &self.rows
+    }
+
+    pub(crate) fn meta(&self) -> (&[u8], usize, Option<RowCheck>) {
+        (&self.key, self.len, self.check)
     }
 
     pub(crate) fn read_at(&self, at: usize, out: &mut [u8]) -> bool {

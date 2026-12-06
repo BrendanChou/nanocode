@@ -201,6 +201,100 @@ impl<H: Sql + ?Sized + 'static> nanocode_sync::RowSource for SqlRowSource<H> {
         };
         nanocode_platform::block_on(fut).is_ok() && copied
     }
+
+    fn read_many(
+        &self,
+        keys: &[&[u8]],
+        lens: &[usize],
+        sink: &mut (dyn FnMut(usize, Vec<u8>) + Send),
+    ) -> bool {
+        if keys.is_empty() {
+            return true;
+        }
+        let layout = self.layout;
+        let mut count = 0_usize;
+        let fut = async {
+            match layout {
+                Layout::Log(rows) => {
+                    let mut by_key: std::collections::HashMap<&[u8], Vec<usize>> =
+                        std::collections::HashMap::with_capacity(keys.len());
+                    for (idx, &k) in keys.iter().enumerate() {
+                        by_key.entry(k).or_default().push(idx);
+                    }
+                    let statements = [SqlQuery {
+                        sql: crate::log::SNAPSHOT_ROWS_BY_KEYS,
+                        params: vec![SqlParam::BytesArray(keys)],
+                    }];
+                    let mut each = |_: usize, columns: &[Option<&[u8]>]| {
+                        let key = rows.bytes(columns, 0)?;
+                        let body = rows.bytes(columns, 1)?;
+                        if let Some(indices) = by_key.get(key.as_ref()) {
+                            for &idx in indices {
+                                if body.len() == lens[idx] {
+                                    sink(idx, body.as_ref().to_vec());
+                                    count += 1;
+                                }
+                            }
+                        }
+                        Ok(())
+                    };
+                    self.host
+                        .stream(
+                            SqlAccess::Read,
+                            Settle::Durable,
+                            "mws_row_read_many",
+                            &statements,
+                            &mut each,
+                        )
+                        .await
+                }
+                Layout::Sole(rows) | Layout::Sqlite(rows) => {
+                    let hex_keys: Vec<String> = match rows {
+                        Rows::Text => keys.iter().map(|k| hex_encode(k)).collect(),
+                        Rows::Binary => Vec::new(),
+                    };
+                    let sql = match rows {
+                        Rows::Text => crate::sqlite::HEX.template,
+                        Rows::Binary => crate::sqlite::RAW.template,
+                    };
+                    let statements: Vec<SqlQuery<'_>> = match rows {
+                        Rows::Text => hex_keys
+                            .iter()
+                            .map(|text| SqlQuery {
+                                sql,
+                                params: vec![SqlParam::Text(text)],
+                            })
+                            .collect(),
+                        Rows::Binary => keys
+                            .iter()
+                            .map(|&k| SqlQuery {
+                                sql,
+                                params: vec![SqlParam::Bytes(k)],
+                            })
+                            .collect(),
+                    };
+                    let mut each = |statement: usize, columns: &[Option<&[u8]>]| {
+                        let body = crate::sqlite::blob(rows, columns, 0)?;
+                        if statement < lens.len() && body.len() == lens[statement] {
+                            sink(statement, body.into_owned());
+                            count += 1;
+                        }
+                        Ok(())
+                    };
+                    self.host
+                        .stream(
+                            SqlAccess::Read,
+                            Settle::Durable,
+                            "mws_row_read_many",
+                            &statements,
+                            &mut each,
+                        )
+                        .await
+                }
+            }
+        };
+        nanocode_platform::block_on(fut).is_ok() && count == keys.len()
+    }
 }
 
 pub struct SqlGates<H: ?Sized> {

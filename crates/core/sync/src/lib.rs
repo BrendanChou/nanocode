@@ -68,7 +68,7 @@ pub use once_cell::{OnceCell, SetError};
 pub use ordered::{OrdMap, OrdSet};
 #[cfg(not(target_family = "wasm"))]
 pub use reentry::{Claim, Reentry};
-pub use rows::{RowSource, Rows, install_row_source, row_loads, row_parts, row_source};
+pub use rows::{FrameSlice, RowSource, Rows, install_row_source, row_loads, row_parts, row_source};
 pub use semaphore::{
     AcquireError, OwnedSemaphorePermit, Semaphore, SemaphorePermit, TryAcquireError,
 };

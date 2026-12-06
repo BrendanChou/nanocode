@@ -179,6 +179,7 @@ type Statements = Vec<(&'static str, Vec<Value>)>;
 struct Job {
     access: SqlAccess,
     settle: Settle,
+    operation: &'static str,
     statements: Statements,
     reply: Reply,
 }
@@ -257,6 +258,7 @@ impl Sqlite {
         &self,
         access: SqlAccess,
         settle: Settle,
+        operation: &'static str,
         statements: Statements,
     ) -> Result<Receiver, StoreError> {
         let (reply, receiver) = if access == SqlAccess::Read {
@@ -270,6 +272,7 @@ impl Sqlite {
             .send(Request::Run(Job {
                 access,
                 settle,
+                operation,
                 statements,
                 reply,
             }))
@@ -281,6 +284,7 @@ impl Sqlite {
         &'a self,
         access: SqlAccess,
         settle: Settle,
+        operation: &'static str,
         statements: &'a [SqlStatement<'a>],
     ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
         let owned = statements
@@ -293,7 +297,7 @@ impl Sqlite {
                 (statement.sql, params.collect())
             })
             .collect();
-        let answers = self.submit(access, settle, owned);
+        let answers = self.submit(access, settle, operation, owned);
         let count = statements.len();
         Box::pin(async move {
             let mut results: Vec<Vec<SqlRow>> = vec![Vec::new(); count];
@@ -537,12 +541,22 @@ fn serve(
                 let Job {
                     access,
                     settle: _,
+                    operation,
                     statements,
                     reply,
                 } = job;
-                let outcome = pre
-                    .and_then(|()| settled(&connection, &mut current, wanted))
-                    .and_then(|()| run(&connection, access, &statements, &reply));
+                let outcome = if access == SqlAccess::Read
+                    && operation == "mws_row_read_many"
+                    && statements.len() >= 4
+                    && !path.as_os_str().is_empty()
+                    && !sim::mutated(sim::Mutation::ExclusiveLocking)
+                {
+                    pre.and_then(|()| settled(&connection, &mut current, wanted))
+                        .and_then(|()| run_parallel_reads(&path, &statements, &reply))
+                } else {
+                    pre.and_then(|()| settled(&connection, &mut current, wanted))
+                        .and_then(|()| run(&connection, access, &statements, &reply))
+                };
                 drop(statements);
                 if access != SqlAccess::Read {
                     if durable_write {
@@ -661,6 +675,102 @@ fn execute(connection: &Connection, sql: &str) -> Result<(), StoreError> {
         .map(drop)
         .map_err(backend)
 }
+
+fn run_parallel_reads(
+    path: &Path,
+    statements: &[(&'static str, Vec<Value>)],
+    reply: &Reply,
+) -> Result<RowBatch, StoreError> {
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(8)
+        .min(statements.len())
+        .max(1);
+    if workers <= 1 {
+        let connection = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(backend)?;
+        connection
+            .execute_batch("PRAGMA cache_size = -256; PRAGMA mmap_size = 0; PRAGMA query_only = ON;")
+            .map_err(backend)?;
+        return run(&connection, SqlAccess::Read, statements, reply);
+    }
+    let chunk_size = statements.len().div_ceil(workers);
+    let parts: Vec<Result<RowBatch, StoreError>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = statements
+            .chunks(chunk_size)
+            .enumerate()
+            .map(|(chunk_idx, slice)| {
+                let base = chunk_idx * chunk_size;
+                scope.spawn(move || -> Result<RowBatch, StoreError> {
+                    let conn = rusqlite::Connection::open_with_flags(
+                        path,
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                    )
+                    .map_err(backend)?;
+                    conn.execute_batch(
+                        "PRAGMA cache_size = -256; PRAGMA mmap_size = 0; PRAGMA query_only = ON;",
+                    )
+                    .map_err(backend)?;
+                    let mut batch = RowBatch::default();
+                    for (offset, (sql, params)) in slice.iter().enumerate() {
+                        let mut stmt = conn.prepare_cached(sql).map_err(backend)?;
+                        let columns = stmt.column_count();
+                        let mut rows = stmt
+                            .query(params_from_iter(params.iter()))
+                            .map_err(backend)?;
+                        while let Some(row) = rows.next().map_err(backend)? {
+                            let cell_start = batch.cells.len();
+                            batch.cells.reserve(columns);
+                            for column in 0..columns {
+                                let start = batch.data.len();
+                                match row.get_ref(column).map_err(backend)? {
+                                    ValueRef::Null => {
+                                        batch.cells.push(None);
+                                        continue;
+                                    }
+                                    ValueRef::Integer(number) => push_int(&mut batch.data, number),
+                                    ValueRef::Real(number) => {
+                                        batch.data.extend_from_slice(number.to_string().as_bytes());
+                                    }
+                                    ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
+                                        batch.data.extend_from_slice(bytes);
+                                    }
+                                }
+                                batch.cells.push(Some(start..batch.data.len()));
+                            }
+                            batch.rows.push((base + offset, cell_start..batch.cells.len()));
+                        }
+                    }
+                    Ok(batch)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .map_err(|_| StoreError::Backend("parallel SQLite reader panicked".to_owned()))?
+            })
+            .collect()
+    });
+    let mut last = RowBatch::default();
+    for part in parts {
+        let batch = part?;
+        if !batch.rows.is_empty() {
+            if !last.rows.is_empty() {
+                deliver(reply, std::mem::take(&mut last))?;
+            }
+            last = batch;
+        }
+    }
+    Ok(last)
+}
+
 
 fn push_int(out: &mut Vec<u8>, value: i64) {
     let mut buf = [0u8; 20];
@@ -809,19 +919,19 @@ impl Sql for Sqlite {
     fn run<'a>(
         &'a self,
         access: SqlAccess,
-        _operation: &'static str,
+        operation: &'static str,
         statements: &'a [SqlStatement<'a>],
     ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
-        self.text(access, Settle::Durable, statements)
+        self.text(access, Settle::Durable, operation, statements)
     }
 
     fn write<'a>(
         &'a self,
         settle: Settle,
-        _operation: &'static str,
+        operation: &'static str,
         statements: &'a [SqlStatement<'a>],
     ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
-        self.text(SqlAccess::Write, settle, statements)
+        self.text(SqlAccess::Write, settle, operation, statements)
     }
 
     fn dialect(&self) -> nanocode_durability_core::SqlDialect {
@@ -836,7 +946,7 @@ impl Sql for Sqlite {
         &'a self,
         access: SqlAccess,
         settle: Settle,
-        _operation: &'static str,
+        operation: &'static str,
         statements: &'a [SqlQuery<'a>],
         sink: &'a mut dyn SqlSink,
     ) -> StoreFuture<'a, Result<(), StoreError>> {
@@ -844,7 +954,7 @@ impl Sql for Sqlite {
             .iter()
             .map(|statement| (statement.sql, statement.params.iter().map(bound).collect()))
             .collect();
-        let answers = self.submit(access, settle, owned);
+        let answers = self.submit(access, settle, operation, owned);
         Box::pin(
             async move { drain(answers?, |statement, columns| sink.row(statement, columns)).await },
         )

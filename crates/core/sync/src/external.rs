@@ -259,6 +259,151 @@ impl Pages {
         }
         (filled == range.len()).then_some(out)
     }
+
+    #[must_use]
+    pub fn read_ranges(
+        &self,
+        ranges: &[std::ops::Range<usize>],
+    ) -> Option<Vec<crate::FrameSlice>> {
+        let mut carry = None;
+        self.read_ranges_cached(ranges, &mut carry)
+    }
+
+    #[must_use]
+    pub fn read_ranges_cached(
+        &self,
+        ranges: &[std::ops::Range<usize>],
+        carry: &mut Option<(usize, Arc<Vec<u8>>)>,
+    ) -> Option<Vec<crate::FrameSlice>> {
+        if ranges.is_empty() {
+            return Some(Vec::new());
+        }
+        let carry_entry = carry.take();
+        let carry_idx = carry_entry.as_ref().map(|(idx, _)| *idx);
+        let mut row_part_indices: Vec<usize> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut last_row_part: Option<usize> = None;
+        for range in ranges {
+            if range.start > range.end || range.end > self.len {
+                return None;
+            }
+            if range.is_empty() {
+                continue;
+            }
+            let first = self
+                .parts
+                .partition_point(|(at, len, _)| at + len <= range.start);
+            for (offset, (at, _, part)) in self.parts[first..].iter().enumerate() {
+                if *at >= range.end {
+                    break;
+                }
+                let part_idx = first + offset;
+                if let Part::Row(row) = part && !row.has_kept() {
+                    last_row_part = Some(part_idx);
+                    if carry_idx != Some(part_idx) && seen.insert(part_idx) {
+                        row_part_indices.push(part_idx);
+                    }
+                }
+            }
+        }
+        let mut loaded: std::collections::HashMap<usize, Arc<Vec<u8>>> =
+            std::collections::HashMap::with_capacity(row_part_indices.len() + 1);
+        if let Some((idx, body)) = carry_entry {
+            loaded.insert(idx, body);
+        }
+        if !row_part_indices.is_empty() {
+            let mut by_source: Vec<(Arc<crate::Rows>, Vec<usize>)> = Vec::new();
+            for part_idx in row_part_indices {
+                let Part::Row(row) = &self.parts[part_idx].2 else {
+                    continue;
+                };
+                let sid = row.rows_ref().id();
+                if let Some(group) = by_source.iter_mut().find(|(r, _)| r.id() == sid) {
+                    group.1.push(part_idx);
+                } else {
+                    by_source.push((Arc::clone(row.rows_ref()), vec![part_idx]));
+                }
+            }
+            for (rows, group) in by_source {
+                let reqs: Vec<(&[u8], usize, Option<crate::rows::RowCheck>)> = group
+                    .iter()
+                    .map(|&pi| match &self.parts[pi].2 {
+                        Part::Row(row) => row.meta(),
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                let bodies = rows.load_many(&reqs);
+                for (pi, body) in group.into_iter().zip(bodies) {
+                    loaded.insert(pi, body?);
+                }
+            }
+        }
+        if let Some(last_idx) = last_row_part
+            && let Some(body) = loaded.get(&last_idx)
+        {
+            *carry = Some((last_idx, Arc::clone(body)));
+        }
+        let mut out = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            if range.is_empty() {
+                out.push(crate::FrameSlice::Owned(Vec::new()));
+                continue;
+            }
+            let first = self
+                .parts
+                .partition_point(|(at, len, _)| at + len <= range.start);
+            if let Some((at, len, part)) = self.parts.get(first)
+                && range.start >= *at
+                && range.end <= at + len
+            {
+                let from = range.start - at;
+                let to = range.end - at;
+                match part {
+                    Part::Held(bytes) => {
+                        out.push(crate::FrameSlice::Slice(Arc::clone(bytes), from..to));
+                        continue;
+                    }
+                    Part::Row(_) if loaded.contains_key(&first) => {
+                        let body = loaded.get(&first)?;
+                        out.push(crate::FrameSlice::Vec(Arc::clone(body), from..to));
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            let mut buf = vec![0; range.len()];
+            let mut filled = 0;
+            for (offset, (at, len, part)) in self.parts[first..].iter().enumerate() {
+                if *at >= range.end {
+                    break;
+                }
+                let from = range.start.max(*at) - at;
+                let to = range.end.min(at + len) - at;
+                let into = buf.get_mut(filled..filled + (to - from))?;
+                match part {
+                    Part::Held(bytes) => into.copy_from_slice(bytes.get(from..to)?),
+                    Part::External(blob) => {
+                        if !blob.read_at(from, into) {
+                            return None;
+                        }
+                    }
+                    Part::Row(row) => {
+                        if let Some(body) = loaded.get(&(first + offset)) {
+                            into.copy_from_slice(body.get(from..to)?);
+                        } else if !row.read_at(from, into) {
+                            return None;
+                        }
+                    }
+                }
+                filled += to - from;
+            }
+            if filled != range.len() {
+                return None;
+            }
+            out.push(crate::FrameSlice::Owned(buf));
+        }
+        Some(out)
+    }
 }
 
 impl std::fmt::Debug for Pages {
@@ -296,6 +441,34 @@ impl SectionBytes {
         match self {
             Self::Whole(bytes) => bytes.get(range).map(std::borrow::Cow::Borrowed),
             Self::Paged(pages) => pages.read(range).map(std::borrow::Cow::Owned),
+        }
+    }
+
+    #[must_use]
+    pub fn read_ranges(
+        &self,
+        ranges: &[std::ops::Range<usize>],
+    ) -> Option<Vec<crate::FrameSlice>> {
+        let mut carry = None;
+        self.read_ranges_cached(ranges, &mut carry)
+    }
+
+    #[must_use]
+    pub fn read_ranges_cached(
+        &self,
+        ranges: &[std::ops::Range<usize>],
+        carry: &mut Option<(usize, Arc<Vec<u8>>)>,
+    ) -> Option<Vec<crate::FrameSlice>> {
+        match self {
+            Self::Whole(bytes) => ranges
+                .iter()
+                .map(|r| {
+                    bytes
+                        .get(r.clone())
+                        .map(|_| crate::FrameSlice::Slice(Arc::clone(bytes), r.clone()))
+                })
+                .collect(),
+            Self::Paged(pages) => pages.read_ranges_cached(ranges, carry),
         }
     }
 

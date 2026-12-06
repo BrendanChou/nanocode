@@ -1010,9 +1010,12 @@ impl LiveContext {
             }
             directory.push((whole, keys, bytes, last));
         }
-        let mut wholes = HashMap::new();
-        let mut hashes: HashSet<Hash> = unplaced.into_iter().collect();
-        let mut placed = HashMap::new();
+        let total_whole: usize = directory.iter().map(|(w, _, _, _)| *w).sum();
+        let total_keys: usize = directory.iter().map(|(_, k, _, _)| *k).sum();
+        let mut wholes = HashMap::with_capacity(total_whole);
+        let mut hashes: HashSet<Hash> = HashSet::with_capacity(unplaced.len() + total_keys);
+        hashes.extend(unplaced);
+        let mut placed = HashMap::with_capacity(total_keys);
         let mut kept = Vec::with_capacity(runs);
         let mut floor = 0_u64;
         for (whole, keys, bytes, last) in directory {

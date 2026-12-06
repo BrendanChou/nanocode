@@ -494,6 +494,11 @@ fn execute_sequences(
 }
 #[inline(always)]
 fn copy_match(buffer: &mut Vec<u8>, source: usize, length: usize) {
+    let available = buffer.len() - source;
+    if available >= length {
+        buffer.extend_from_within(source..source + length);
+        return;
+    }
     let mut remaining = length;
     while remaining != 0 {
         let span = (buffer.len() - source).min(remaining);

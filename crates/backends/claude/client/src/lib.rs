@@ -4148,12 +4148,335 @@ impl AsRef<[u8]> for JoinedWhole {
 
 struct JoinedSource(Arc<Joined>);
 
+#[cfg(not(target_family = "wasm"))]
+fn spawn_joined_pipeline(
+    joined: Arc<Joined>,
+) -> Option<nanocode_sync::mpsc::Receiver<nanocode_bytes::Bytes>> {
+    let section_count = joined
+        .sealed
+        .iter()
+        .filter(|chunk| {
+            matches!(chunk, wire_cache::SealedChunk::External(ext) if ext.section_frame().is_some() && ext.spilled_blob().is_none())
+        })
+        .count();
+    if section_count < 4 {
+        return None;
+    }
+    enum PrefetchItem {
+        SectionBatch {
+            start_idx: usize,
+            exts: Vec<Arc<wire_cache::ExternalChunk>>,
+            frames: Vec<nanocode_sync::FrameSlice>,
+        },
+        Single(usize),
+    }
+    struct WorkerTask {
+        frames: Arc<Vec<nanocode_sync::FrameSlice>>,
+        exts: Arc<Vec<Arc<wire_cache::ExternalChunk>>>,
+        lo: usize,
+        hi: usize,
+        reply: nanocode_sync::oneshot::Sender<Vec<Vec<u8>>>,
+    }
+    let (tx, rx) = nanocode_sync::mpsc::channel::<nanocode_bytes::Bytes>(16);
+    std::thread::Builder::new()
+        .name("nanocode-wire-stream".to_owned())
+        .spawn(move || {
+            let send = |bytes: nanocode_bytes::Bytes| tx.blocking_send(bytes).is_ok();
+            if !joined.head.is_empty()
+                && !send(nanocode_bytes::Bytes::from_owner(JoinedChunk::Head(
+                    Arc::clone(&joined),
+                )))
+            {
+                return;
+            }
+            let workers = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+                .min(12)
+                .max(1);
+            let batch_limit = 64_usize;
+            let (batch_tx, mut batch_rx) = nanocode_sync::mpsc::channel::<PrefetchItem>(1);
+            let reader_joined = Arc::clone(&joined);
+            let reader_handle = std::thread::Builder::new()
+                .name("nanocode-wire-read".to_owned())
+                .spawn(move || {
+                    let sealed = &reader_joined.sealed;
+                    let mut i = 0_usize;
+                    let mut carry: Option<(usize, Arc<Vec<u8>>)> = None;
+                    let mut last_section: Option<nanocode_sync::SectionBytes> = None;
+                    while i < sealed.len() {
+                        if let wire_cache::SealedChunk::External(ext0) = &sealed[i]
+                            && ext0.spilled_blob().is_none()
+                            && let Some((section, _)) = ext0.section_frame()
+                        {
+                            let same_prev = last_section.as_ref().is_some_and(|prev| match (prev, &section) {
+                                (
+                                    nanocode_sync::SectionBytes::Paged(a),
+                                    nanocode_sync::SectionBytes::Paged(b),
+                                ) => Arc::ptr_eq(a, b),
+                                (
+                                    nanocode_sync::SectionBytes::Whole(a),
+                                    nanocode_sync::SectionBytes::Whole(b),
+                                ) => Arc::ptr_eq(a, b),
+                                _ => false,
+                            });
+                            if !same_prev {
+                                carry = None;
+                                last_section = Some(section.clone());
+                            }
+                            let start_idx = i;
+                            let mut ranges = Vec::with_capacity(batch_limit);
+                            let mut exts = Vec::with_capacity(batch_limit);
+                            while i < sealed.len() && ranges.len() < batch_limit {
+                                let wire_cache::SealedChunk::External(ext) = &sealed[i] else {
+                                    break;
+                                };
+                                if ext.spilled_blob().is_some() {
+                                    break;
+                                }
+                                let Some((sec, range)) = ext.section_frame() else {
+                                    break;
+                                };
+                                let same = match (&section, &sec) {
+                                    (
+                                        nanocode_sync::SectionBytes::Paged(a),
+                                        nanocode_sync::SectionBytes::Paged(b),
+                                    ) => Arc::ptr_eq(a, b),
+                                    (
+                                        nanocode_sync::SectionBytes::Whole(a),
+                                        nanocode_sync::SectionBytes::Whole(b),
+                                    ) => Arc::ptr_eq(a, b),
+                                    _ => false,
+                                };
+                                if !same {
+                                    break;
+                                }
+                                ranges.push(range);
+                                exts.push(Arc::clone(ext));
+                                i += 1;
+                            }
+                            let frames = section
+                                .read_ranges_cached(&ranges, &mut carry)
+                                .expect("section wire frames are readable");
+                            if batch_tx
+                                .blocking_send(PrefetchItem::SectionBatch {
+                                    start_idx,
+                                    exts,
+                                    frames,
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                            continue;
+                        }
+                        if batch_tx.blocking_send(PrefetchItem::Single(i)).is_err() {
+                            return;
+                        }
+                        i += 1;
+                    }
+                })
+                .ok();
+            let mut pool_txs: Vec<nanocode_sync::mpsc::Sender<WorkerTask>> = Vec::new();
+            let mut pool_handles = Vec::new();
+            if workers > 1 {
+                pool_txs.reserve(workers);
+                pool_handles.reserve(workers);
+                for _ in 0..workers {
+                    let (wtx, mut wrx) = nanocode_sync::mpsc::channel::<WorkerTask>(2);
+                    if let Ok(h) = std::thread::Builder::new()
+                        .name("nanocode-wire-dec".to_owned())
+                        .spawn(move || {
+                            let mut dec = nanocode_zstd::StreamingDecoder::default();
+                            while let Some(task) = wrx.blocking_recv() {
+                                let mut local = Vec::with_capacity(task.hi - task.lo);
+                                for idx in task.lo..task.hi {
+                                    let ext = &task.exts[idx];
+                                    let mut plain = Vec::with_capacity(ext.len());
+                                    assert!(
+                                        wire_cache::inflate_with(
+                                            task.frames[idx].as_slice(),
+                                            ext.len(),
+                                            &mut plain,
+                                            &mut dec,
+                                        ),
+                                        "an external wire chunk is readable"
+                                    );
+                                    ext.record_section_hit(&plain);
+                                    local.push(plain);
+                                }
+                                let _ = task.reply.send(local);
+                            }
+                        })
+                    {
+                        pool_txs.push(wtx);
+                        pool_handles.push(h);
+                    }
+                }
+            }
+            let sealed = &joined.sealed;
+            let mut fallback_decoder = nanocode_zstd::StreamingDecoder::default();
+            let mut alive = true;
+            while alive && let Some(item) = batch_rx.blocking_recv() {
+                match item {
+                    PrefetchItem::SectionBatch {
+                        start_idx,
+                        exts,
+                        frames,
+                    } => {
+                        let count = frames.len();
+                        if !pool_txs.is_empty() && count >= 4 {
+                            let frames_arc = Arc::new(frames);
+                            let exts_arc = Arc::new(exts);
+                            let w = pool_txs.len().min(count);
+                            let per = count.div_ceil(w);
+                            let mut replies = Vec::with_capacity(w);
+                            for (wid, wtx) in pool_txs.iter().take(w).enumerate() {
+                                let lo = wid * per;
+                                if lo >= count {
+                                    break;
+                                }
+                                let hi = (lo + per).min(count);
+                                let (rtx, rrx) = nanocode_sync::oneshot::channel();
+                                let _ = wtx.blocking_send(WorkerTask {
+                                    frames: Arc::clone(&frames_arc),
+                                    exts: Arc::clone(&exts_arc),
+                                    lo,
+                                    hi,
+                                    reply: rtx,
+                                });
+                                replies.push(rrx);
+                            }
+                            let mut offset = 0_usize;
+                            for rrx in replies {
+                                if let Ok(chunk_vec) = rrx.blocking_recv() {
+                                    for plain in chunk_vec {
+                                        if start_idx + offset > 0
+                                            && !send(nanocode_bytes::Bytes::from_static(b","))
+                                        {
+                                            alive = false;
+                                            break;
+                                        }
+                                        if !send(nanocode_bytes::Bytes::from(plain)) {
+                                            alive = false;
+                                            break;
+                                        }
+                                        offset += 1;
+                                    }
+                                }
+                                if !alive {
+                                    break;
+                                }
+                            }
+                        } else {
+                            for (offset, (frame, ext)) in frames.iter().zip(exts.iter()).enumerate()
+                            {
+                                let mut plain = Vec::with_capacity(ext.len());
+                                assert!(
+                                    wire_cache::inflate_with(
+                                        frame.as_slice(),
+                                        ext.len(),
+                                        &mut plain,
+                                        &mut fallback_decoder,
+                                    ),
+                                    "an external wire chunk is readable"
+                                );
+                                ext.record_section_hit(&plain);
+                                if start_idx + offset > 0
+                                    && !send(nanocode_bytes::Bytes::from_static(b","))
+                                {
+                                    alive = false;
+                                    break;
+                                }
+                                if !send(nanocode_bytes::Bytes::from(plain)) {
+                                    alive = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    PrefetchItem::Single(i) => {
+                        if i > 0 && !send(nanocode_bytes::Bytes::from_static(b",")) {
+                            alive = false;
+                            break;
+                        }
+                        let bytes = match &sealed[i] {
+                            wire_cache::SealedChunk::Plain(_, text) => {
+                                nanocode_bytes::Bytes::from_owner(JoinedChunk::Sealed(Arc::clone(
+                                    text,
+                                )))
+                            }
+                            wire_cache::SealedChunk::External(ext) => {
+                                let mut plain = Vec::with_capacity(ext.len());
+                                assert!(
+                                    ext.read_bytes_into_with(&mut plain, &mut fallback_decoder),
+                                    "an external wire chunk is readable"
+                                );
+                                nanocode_bytes::Bytes::from(plain)
+                            }
+                        };
+                        if !send(bytes) {
+                            alive = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            drop(pool_txs);
+            drop(batch_rx);
+            if let Some(h) = reader_handle {
+                let _ = h.join();
+            }
+            for h in pool_handles {
+                let _ = h.join();
+            }
+            if !alive {
+                return;
+            }
+            if !joined.messages_tail.is_empty() {
+                if !sealed.is_empty() && !send(nanocode_bytes::Bytes::from_static(b",")) {
+                    return;
+                }
+                if !send(nanocode_bytes::Bytes::from_owner(JoinedChunk::MessagesTail(
+                    Arc::clone(&joined.messages_tail),
+                ))) {
+                    return;
+                }
+            }
+            if !joined.tail.is_empty() {
+                let _ = send(nanocode_bytes::Bytes::from_owner(JoinedChunk::Tail(
+                    Arc::clone(&joined),
+                )));
+            }
+        })
+        .ok()?;
+    Some(rx)
+}
+
 impl transport::layer::BodySource for JoinedSource {
     fn length(&self) -> u64 {
         self.0.len() as u64
     }
 
     fn open(&self) -> transport::layer::BodyChunks {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(rx) = spawn_joined_pipeline(Arc::clone(&self.0)) {
+            struct PipedStream(nanocode_sync::mpsc::Receiver<nanocode_bytes::Bytes>);
+            impl nanocode_sync::Stream for PipedStream {
+                type Item = Result<nanocode_bytes::Bytes, transport::layer::Error>;
+                fn poll_next(
+                    self: std::pin::Pin<&mut Self>,
+                    context: &mut std::task::Context<'_>,
+                ) -> std::task::Poll<Option<Self::Item>> {
+                    match self.get_mut().0.poll_recv(context) {
+                        std::task::Poll::Ready(Some(bytes)) => std::task::Poll::Ready(Some(Ok(bytes))),
+                        std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+                        std::task::Poll::Pending => std::task::Poll::Pending,
+                    }
+                }
+            }
+            return Box::pin(PipedStream(rx));
+        }
         struct ReusableBuf(Arc<Vec<u8>>);
         impl AsRef<[u8]> for ReusableBuf {
             fn as_ref(&self) -> &[u8] {
@@ -4164,6 +4487,7 @@ impl transport::layer::BodySource for JoinedSource {
             joined: Arc<Joined>,
             step: usize,
             scratch: Arc<Vec<u8>>,
+            decoder: nanocode_zstd::StreamingDecoder,
         }
         impl nanocode_sync::Stream for JoinedStream {
             type Item = Result<nanocode_bytes::Bytes, transport::layer::Error>;
@@ -4207,7 +4531,7 @@ impl transport::layer::BodySource for JoinedSource {
                             wire_cache::SealedChunk::External(ext) => {
                                 if let Some(buf) = Arc::get_mut(&mut this.scratch) {
                                     assert!(
-                                        ext.read_bytes_into(buf),
+                                        ext.read_bytes_into_with(buf, &mut this.decoder),
                                         "an external wire chunk is readable"
                                     );
                                     nanocode_bytes::Bytes::from_owner(ReusableBuf(Arc::clone(
@@ -4216,7 +4540,7 @@ impl transport::layer::BodySource for JoinedSource {
                                 } else {
                                     let mut fresh = Vec::with_capacity(ext.len());
                                     assert!(
-                                        ext.read_bytes_into(&mut fresh),
+                                        ext.read_bytes_into_with(&mut fresh, &mut this.decoder),
                                         "an external wire chunk is readable"
                                     );
                                     let next = Arc::new(fresh);
@@ -4263,62 +4587,151 @@ impl transport::layer::BodySource for JoinedSource {
             joined: Arc::clone(&self.0),
             step: 0,
             scratch: Arc::new(Vec::new()),
+            decoder: nanocode_zstd::StreamingDecoder::default(),
         })
     }
 
     fn open_parts(&self) -> transport::layer::BodyParts {
-        let mut parts = Vec::with_capacity(self.0.sealed.len() * 2 + 4);
-        if !self.0.head.is_empty() {
-            parts.push(Ok(transport::layer::BodyPart {
-                bytes: nanocode_bytes::Bytes::from_owner(JoinedChunk::Head(Arc::clone(&self.0))),
-                cache_id: None,
-            }));
-        }
-        for (index, chunk) in self.0.sealed.iter().enumerate() {
-            if index > 0 {
-                parts.push(Ok(transport::layer::BodyPart {
-                    bytes: nanocode_bytes::Bytes::from_static(b","),
-                    cache_id: None,
-                }));
+        struct ReusablePartBuf(Arc<Vec<u8>>);
+        impl AsRef<[u8]> for ReusablePartBuf {
+            fn as_ref(&self) -> &[u8] {
+                self.0.as_slice()
             }
-            match chunk {
-                wire_cache::SealedChunk::Plain(id, text) => {
-                    parts.push(Ok(transport::layer::BodyPart {
-                        bytes: nanocode_bytes::Bytes::from_owner(JoinedChunk::Sealed(Arc::clone(
-                            text,
-                        ))),
-                        cache_id: Some(*id),
-                    }));
+        }
+        struct JoinedPartsStream {
+            joined: Arc<Joined>,
+            step: usize,
+            scratch: Arc<Vec<u8>>,
+            decoder: nanocode_zstd::StreamingDecoder,
+        }
+        impl nanocode_sync::Stream for JoinedPartsStream {
+            type Item = Result<transport::layer::BodyPart, transport::layer::Error>;
+            fn poll_next(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Self::Item>> {
+                let this = self.get_mut();
+                let sealed_len = this.joined.sealed.len();
+                let sealed_steps = sealed_len * 2;
+                loop {
+                    let step = this.step;
+                    this.step += 1;
+                    if step == 0 {
+                        if !this.joined.head.is_empty() {
+                            return std::task::Poll::Ready(Some(Ok(transport::layer::BodyPart {
+                                bytes: nanocode_bytes::Bytes::from_owner(JoinedChunk::Head(
+                                    Arc::clone(&this.joined),
+                                )),
+                                cache_id: None,
+                            })));
+                        }
+                        continue;
+                    }
+                    let rel = step - 1;
+                    if rel < sealed_steps {
+                        let index = rel / 2;
+                        if rel % 2 == 0 {
+                            if index > 0 {
+                                return std::task::Poll::Ready(Some(Ok(
+                                    transport::layer::BodyPart {
+                                        bytes: nanocode_bytes::Bytes::from_static(b","),
+                                        cache_id: None,
+                                    },
+                                )));
+                            }
+                            continue;
+                        }
+                        let part = match &this.joined.sealed[index] {
+                            wire_cache::SealedChunk::Plain(id, text) => {
+                                transport::layer::BodyPart {
+                                    bytes: nanocode_bytes::Bytes::from_owner(JoinedChunk::Sealed(
+                                        Arc::clone(text),
+                                    )),
+                                    cache_id: Some(*id),
+                                }
+                            }
+                            wire_cache::SealedChunk::External(ext) if ext.is_wire_store() => {
+                                transport::layer::BodyPart {
+                                    bytes: nanocode_bytes::Bytes::new(),
+                                    cache_id: Some(ext.id()),
+                                }
+                            }
+                            wire_cache::SealedChunk::External(ext) => {
+                                let bytes = if let Some(buf) = Arc::get_mut(&mut this.scratch) {
+                                    assert!(
+                                        ext.read_bytes_into_with(buf, &mut this.decoder),
+                                        "an external wire chunk is readable"
+                                    );
+                                    nanocode_bytes::Bytes::from_owner(ReusablePartBuf(Arc::clone(
+                                        &this.scratch,
+                                    )))
+                                } else {
+                                    let mut fresh = Vec::with_capacity(ext.len());
+                                    assert!(
+                                        ext.read_bytes_into_with(&mut fresh, &mut this.decoder),
+                                        "an external wire chunk is readable"
+                                    );
+                                    let next = Arc::new(fresh);
+                                    this.scratch = Arc::clone(&next);
+                                    nanocode_bytes::Bytes::from_owner(ReusablePartBuf(next))
+                                };
+                                transport::layer::BodyPart {
+                                    bytes,
+                                    cache_id: None,
+                                }
+                            }
+                        };
+                        return std::task::Poll::Ready(Some(Ok(part)));
+                    }
+                    let tail_step = rel - sealed_steps;
+                    match tail_step {
+                        0 => {
+                            if !this.joined.messages_tail.is_empty() && sealed_len > 0 {
+                                return std::task::Poll::Ready(Some(Ok(
+                                    transport::layer::BodyPart {
+                                        bytes: nanocode_bytes::Bytes::from_static(b","),
+                                        cache_id: None,
+                                    },
+                                )));
+                            }
+                        }
+                        1 => {
+                            if !this.joined.messages_tail.is_empty() {
+                                return std::task::Poll::Ready(Some(Ok(
+                                    transport::layer::BodyPart {
+                                        bytes: nanocode_bytes::Bytes::from_owner(
+                                            JoinedChunk::MessagesTail(Arc::clone(
+                                                &this.joined.messages_tail,
+                                            )),
+                                        ),
+                                        cache_id: None,
+                                    },
+                                )));
+                            }
+                        }
+                        2 => {
+                            if !this.joined.tail.is_empty() {
+                                return std::task::Poll::Ready(Some(Ok(
+                                    transport::layer::BodyPart {
+                                        bytes: nanocode_bytes::Bytes::from_owner(
+                                            JoinedChunk::Tail(Arc::clone(&this.joined)),
+                                        ),
+                                        cache_id: None,
+                                    },
+                                )));
+                            }
+                        }
+                        _ => return std::task::Poll::Ready(None),
+                    }
                 }
-                wire_cache::SealedChunk::External(ext) => {
-                    parts.push(Ok(transport::layer::BodyPart {
-                        bytes: nanocode_bytes::Bytes::new(),
-                        cache_id: Some(ext.id()),
-                    }));
-                }
             }
         }
-        if !self.0.messages_tail.is_empty() {
-            if !self.0.sealed.is_empty() {
-                parts.push(Ok(transport::layer::BodyPart {
-                    bytes: nanocode_bytes::Bytes::from_static(b","),
-                    cache_id: None,
-                }));
-            }
-            parts.push(Ok(transport::layer::BodyPart {
-                bytes: nanocode_bytes::Bytes::from_owner(JoinedChunk::MessagesTail(Arc::clone(
-                    &self.0.messages_tail,
-                ))),
-                cache_id: None,
-            }));
-        }
-        if !self.0.tail.is_empty() {
-            parts.push(Ok(transport::layer::BodyPart {
-                bytes: nanocode_bytes::Bytes::from_owner(JoinedChunk::Tail(Arc::clone(&self.0))),
-                cache_id: None,
-            }));
-        }
-        Box::pin(stream::iter(parts))
+        Box::pin(JoinedPartsStream {
+            joined: Arc::clone(&self.0),
+            step: 0,
+            scratch: Arc::new(Vec::new()),
+            decoder: nanocode_zstd::StreamingDecoder::default(),
+        })
     }
 }
 

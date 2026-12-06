@@ -865,6 +865,13 @@ impl ColdBlock {
         self.known && start == cold.index_ends[idx] as usize
     }
 
+    pub(crate) fn has_index(&self, slot: u16) -> bool {
+        if let Some((index, messages)) = &self.shared {
+            return index.has_index(messages[usize::from(slot)]);
+        }
+        self.index(slot).is_some()
+    }
+
     pub(crate) fn known_index(&self, slot: u16) -> Option<&[u8]> {
         if let Some((index, messages)) = &self.shared {
             return index.get(messages[usize::from(slot)]);
@@ -1655,7 +1662,7 @@ impl Kept {
                         Some(cold.words()),
                         Some(json),
                     )
-                } else if block.index(*slot).is_some() {
+                } else if block.has_index(*slot) {
                     (
                         RestoredMessage::Cold {
                             block: Arc::clone(block),
@@ -3277,6 +3284,8 @@ impl ClaudeFold {
             total_plain = total_plain.saturating_add(plain_len + 1);
         }
         out.reserve(total_plain);
+        let mut decoder = nanocode_zstd::StreamingDecoder::default();
+        let mut plain = Vec::new();
         for chunk_idx in 0..chunk_count {
             let base = 32 + chunk_idx * 24;
             let Ok(frame_at) = usize::try_from(u64::from_le_bytes(
@@ -3299,11 +3308,12 @@ impl ClaudeFold {
                 single_frame: true,
                 ..nanocode_zstd::DecoderOptions::default()
             };
-            let mut decoder = nanocode_zstd::StreamingDecoder::new(options);
-            if decoder.push(&frame).is_err() || decoder.finish().is_err() {
+            if decoder
+                .decompress_into(&frame, options, None, &mut plain)
+                .is_err()
+            {
                 return false;
             }
-            let plain = decoder.take_output();
             if plain.len() != plain_len
                 || memchr::memmem::find(&plain, br#""role":"system""#).is_some()
                 || (!thinking_kept
