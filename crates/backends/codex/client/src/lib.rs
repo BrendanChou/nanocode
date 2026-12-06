@@ -121,8 +121,9 @@ pub mod __private {
 
     pub mod compaction {
         pub use crate::client::session::compaction::{
-            auto_compact_token_limit, context_window_compact_token_limit, install_history,
-            local_trigger, remote_compaction, trigger, trim_tool_outputs_to_fit_context_window,
+            auto_compact_token_limit, context_window_compact_token_limit,
+            default_auto_compact_token_limit, install_history, local_trigger, remote_compaction,
+            trigger, trim_tool_outputs_to_fit_context_window,
         };
     }
 }

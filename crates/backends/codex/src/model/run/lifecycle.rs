@@ -113,7 +113,12 @@ impl ModelRun {
         self.config
             .auto_compact_token_limit
             .map(|limit| limit.min(window))
-            .or(Some(compaction::context_window_compact_token_limit(window)))
+            .or_else(|| {
+                Some(compaction::default_auto_compact_token_limit(
+                    self.model.as_str(),
+                    window,
+                ))
+            })
     }
 
     pub(super) fn compaction_effort(
