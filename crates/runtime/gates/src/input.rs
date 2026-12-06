@@ -102,8 +102,12 @@ pub(crate) fn framed(input: &Input<Box<RawValue>>, unkeyed: u64) -> Framed {
         }
         InputKind::Harness => (
             InputClass::Harness,
-            client_id(InputClass::Harness, &[turn, &ordinal]),
-            false,
+            if crate::sim::mutated(crate::sim::Mutation::HarnessDeduplicated) {
+                client_id(InputClass::Harness, &[turn, &ordinal])
+            } else {
+                client_id(InputClass::Harness, &[turn, input.value.get().as_bytes()])
+            },
+            !crate::sim::mutated(crate::sim::Mutation::HarnessDeduplicated),
         ),
         InputKind::AgentMessage(message) => {
             let AgentMessageInput { from, message_id } = &**message;
@@ -257,7 +261,10 @@ pub fn unframed(class: InputClass, bytes: &[u8]) -> Result<(Input<Box<RawValue>>
             },
             true,
         ),
-        InputClass::Harness => (InputKind::Harness, false),
+        InputClass::Harness => (
+            InputKind::Harness,
+            !crate::sim::mutated(crate::sim::Mutation::HarnessDeduplicated),
+        ),
         InputClass::AgentMessage => {
             let from = reader.text()?;
             let message_id = reader.maybe()?;

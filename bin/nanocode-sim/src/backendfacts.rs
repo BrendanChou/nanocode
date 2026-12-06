@@ -131,10 +131,11 @@ pub enum BackendFactsMutation {
     TurnCostUnread,
     RowsUnretired,
     RowsCopied,
+    HarnessDeduplicated,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 71] = [
+    pub const ALL: [Self; 72] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -206,6 +207,7 @@ impl BackendFactsMutation {
         Self::TurnCostUnread,
         Self::RowsUnretired,
         Self::RowsCopied,
+        Self::HarnessDeduplicated,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -282,6 +284,7 @@ impl BackendFactsMutation {
             Self::TurnCostUnread => "turn_cost_unread",
             Self::RowsUnretired => "rows_unretired",
             Self::RowsCopied => "rows_copied",
+            Self::HarnessDeduplicated => "harness_deduplicated",
         }
     }
 
@@ -1348,6 +1351,9 @@ fn owned_mutation(mutation: BackendFactsMutation) {
         BackendFactsMutation::SectionsUnpaged => nanocode_gatelog::sim::Mutation::SectionsUnpaged,
         BackendFactsMutation::RowsUnretired => nanocode_gatelog::sim::Mutation::RowsUnretired,
         BackendFactsMutation::RowsCopied => nanocode_gatelog::sim::Mutation::RowsCopied,
+        BackendFactsMutation::HarnessDeduplicated => {
+            nanocode_gatelog::sim::Mutation::HarnessDeduplicated
+        }
         _ => nanocode_gatelog::sim::Mutation::None,
     });
     nanocode_gates::sim::mutate(match mutation {
@@ -1373,6 +1379,9 @@ fn owned_mutation(mutation: BackendFactsMutation) {
             nanocode_gates::sim::Mutation::PendingTemplateUnread
         }
         BackendFactsMutation::TurnCostUnread => nanocode_gates::sim::Mutation::TurnCostUnread,
+        BackendFactsMutation::HarnessDeduplicated => {
+            nanocode_gates::sim::Mutation::HarnessDeduplicated
+        }
         _ => nanocode_gates::sim::Mutation::None,
     });
 }

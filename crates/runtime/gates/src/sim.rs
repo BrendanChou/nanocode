@@ -55,10 +55,11 @@ pub enum Mutation {
     AnswersUnread,
     ReplayedUntipped,
     TurnCostUnread,
+    HarnessDeduplicated,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 48] = [
+    pub const ALL: [Self; 49] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -107,6 +108,7 @@ impl Mutation {
         Self::AnswersUnread,
         Self::ReplayedUntipped,
         Self::TurnCostUnread,
+        Self::HarnessDeduplicated,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -159,6 +161,7 @@ impl Mutation {
             Self::AnswersUnread => "gates_answers_unread",
             Self::ReplayedUntipped => "gates_replayed_untipped",
             Self::TurnCostUnread => "gates_turn_cost_unread",
+            Self::HarnessDeduplicated => "gates_harness_deduplicated",
         }
     }
 }
@@ -243,10 +246,12 @@ pub fn strict_snapshots(strict: Strict) -> Strict {
 }
 
 fn strict() -> Strict {
-    STRICT_HERE.get().unwrap_or(match STRICT.load(Ordering::SeqCst) {
-        1 => Strict::Current,
-        _ => Strict::Off,
-    })
+    STRICT_HERE
+        .get()
+        .unwrap_or(match STRICT.load(Ordering::SeqCst) {
+            1 => Strict::Current,
+            _ => Strict::Off,
+        })
 }
 
 pub fn sections_refused() -> u64 {

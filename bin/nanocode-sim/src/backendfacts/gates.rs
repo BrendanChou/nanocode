@@ -100,6 +100,7 @@ struct Shared {
     at_risk: bool,
     between: bool,
     close_compact: bool,
+    code_calls: bool,
     shutdown: bool,
     snapshot: bool,
     snapshots: AtomicU64,
@@ -143,6 +144,7 @@ impl Shared {
             at_risk,
             between,
             close_compact: false,
+            code_calls: false,
             shutdown: false,
             snapshot: false,
             snapshots: AtomicU64::new(0),
@@ -292,7 +294,11 @@ impl HttpTransport for Wire {
             let answered = summarized(&body) + results(&body) / per_round;
             let message = format!("msg_{}_{answered}_{}", self.epoch, results(&body));
             let tokens = if self.shared.compact {
-                COMPACT_TOKENS
+                if self.shared.code_calls && answered != 2 {
+                    PLAIN_TOKENS
+                } else {
+                    COMPACT_TOKENS
+                }
             } else {
                 PLAIN_TOKENS
             };
@@ -496,7 +502,20 @@ fn catalog(shared: Arc<Shared>, board: Option<Arc<ClaudeTasks>>) -> ClaudeTools 
                         .expect("the sim task board takes every task");
                 }
                 shared.ran.update(|ran| ran.push(text.clone()));
-                Ok(ClaudeToolReply::success(ToolResultContent::Text(text)))
+                let mut reply = ClaudeToolReply::success(ToolResultContent::Text(text));
+                if shared.code_calls {
+                    reply.metadata = Some(json!({
+                        "_nanocode_code": {
+                            "calls": [{
+                                "call_id": format!("code-{run}"),
+                                "name": "bash",
+                                "success": true,
+                                "duration_ns": 1
+                            }]
+                        }
+                    }));
+                }
+                Ok(reply)
             }
         })
         .tool_with_context(definition(LOOK, "a read-only tool"), move |_, _| {
@@ -1191,11 +1210,68 @@ pub(super) fn run(seed: u64) -> Result<u64, String> {
         if compact {
             close_carried(seed, &clock, draws)?;
         }
+        code_calls_compacted(seed, &clock)?;
         turn_cost(seed, &clock, draws)?;
         kept::check(seed, &clock, draws)?;
         pages::check(seed, &clock, draws)?;
         Ok(swept)
     })
+}
+
+fn code_calls_compacted(seed: u64, clock: &Arc<Clock>) -> Result<(), String> {
+    let draws = Draws {
+        rounds: 12,
+        reads: false,
+        compact: true,
+        receipts: true,
+        escalate: false,
+        escalated: ESCALATED,
+        at_risk: false,
+        between: false,
+        tasks: false,
+        upstream: false,
+        bulk: false,
+        bounded: false,
+    };
+    let mut ref_shared = Shared::new(draws);
+    Arc::get_mut(&mut ref_shared).expect("unique").code_calls = true;
+    let ref_gates = gates_for(&ref_shared);
+    let ref_wire = Wire {
+        shared: Arc::clone(&ref_shared),
+        epoch: 0,
+        hold: None,
+    };
+    match epoch(seed, clock, &ref_gates, ref_wire, RESPONSE_TIMEOUT) {
+        (Ended::Finished, Some(Ok(text))) if text == DONE => {}
+        outcome => return Err(format!("code_calls reference turn failed: {outcome:?}")),
+    }
+    let live = ref_shared.bodies.read(Clone::clone);
+    let crash = summarized_at(&live).ok_or("code_calls reference turn never compacted")?;
+    let mut shared = Shared::new(draws);
+    Arc::get_mut(&mut shared).expect("unique").code_calls = true;
+    let gates = gates_for(&shared);
+    let held = Wire {
+        shared: Arc::clone(&shared),
+        epoch: 0,
+        hold: Some(crash + 1),
+    };
+    let first = epoch(seed, clock, &gates, held, CRASH_AFTER);
+    if first != (Ended::Crashed, None) {
+        return Err(format!(
+            "code_calls turn never crashed at {crash}: {first:?}"
+        ));
+    }
+    let resumed = Wire {
+        shared: Arc::clone(&shared),
+        epoch: 1,
+        hold: None,
+    };
+    match epoch(seed, clock, &gates, resumed, RESPONSE_TIMEOUT) {
+        (Ended::Finished, Some(Ok(text))) if text == DONE => {}
+        outcome => return Err(format!("code_calls resumed turn failed: {outcome:?}")),
+    }
+    let _ = refold(seed, clock, &gates, &shared)?;
+    Ok(())
 }
 
 fn summarized_at(live: &[String]) -> Option<usize> {

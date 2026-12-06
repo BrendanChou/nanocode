@@ -1168,6 +1168,7 @@ default_table='
 8 backend_facts pass --scenario backend_facts
 2 backend_facts_twice pass --scenario backend_facts --twice
 1 canary_backend_facts_compaction_close_dropped canary:20 --scenario backend_facts --mutation compaction_close_dropped
+1 canary_backend_facts_harness_deduplicated canary:20 --scenario backend_facts --mutation harness_deduplicated
 1 canary_backend_facts_snapshot_frame_unchecked canary:20 --scenario backend_facts --mutation snapshot_frame_unchecked
 1 canary_backend_facts_snapshot_slots_unchecked canary:20 --scenario backend_facts --mutation snapshot_slots_unchecked
 1 canary_backend_facts_snapshot_index_unchecked canary:20 --scenario backend_facts --mutation snapshot_index_unchecked

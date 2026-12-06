@@ -44,10 +44,11 @@ pub enum Mutation {
     SectionsUnpaged,
     RowsUnretired,
     RowsCopied,
+    HarnessDeduplicated,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 41] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -88,6 +89,7 @@ impl Mutation {
         Self::SectionsUnpaged,
         Self::RowsUnretired,
         Self::RowsCopied,
+        Self::HarnessDeduplicated,
     ];
 
     #[must_use]
@@ -134,6 +136,7 @@ impl Mutation {
             Self::SectionsUnpaged => "sections_unpaged",
             Self::RowsUnretired => "rows_unretired",
             Self::RowsCopied => "rows_copied",
+            Self::HarnessDeduplicated => "harness_deduplicated",
         }
     }
 

@@ -33,7 +33,12 @@ impl GateSession {
             .live()
             .iter()
             .flat_map(|live| match &live.entry {
-                Entry::Input { id, .. } => vec![(live.turn, *id)],
+                Entry::Input { class, id, .. }
+                    if *class != InputClass::Harness
+                        || crate::sim::mutated(crate::sim::Mutation::HarnessDeduplicated) =>
+                {
+                    vec![(live.turn, *id)]
+                }
                 Entry::Seen(ids) if crate::sim::mutated(crate::sim::Mutation::SeenUnaged) => {
                     ids.iter().map(|(_, id)| (live.turn, *id)).collect()
                 }

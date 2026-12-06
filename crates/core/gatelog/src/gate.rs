@@ -410,13 +410,22 @@ impl Writer {
         bytes: &[u8],
     ) -> Result<Accepted, WriterError> {
         self.writable()?;
-        let queued = self
-            .pending
-            .entries
-            .iter()
-            .any(|entry| matches!(entry, Entry::Input { id: known, .. } if *known == id));
-        if self.live.seen(&id) || queued {
-            return Ok(Accepted::Duplicate);
+        if class != InputClass::Harness || sim::mutated(Mutation::HarnessDeduplicated) {
+            let queued = self.pending.entries.iter().any(|entry| {
+                matches!(
+                    entry,
+                    Entry::Input {
+                        class: kind,
+                        id: known,
+                        ..
+                    } if (*kind != InputClass::Harness
+                        || sim::mutated(Mutation::HarnessDeduplicated))
+                        && *known == id
+                )
+            });
+            if self.live.seen(&id) || queued {
+                return Ok(Accepted::Duplicate);
+            }
         }
         self.open()?;
         let content = self.place(bytes);
@@ -857,9 +866,7 @@ impl Writer {
         if gate.header.kind == Kind::Compaction {
             return Ok(());
         }
-        if gate.header.kind == Kind::Reply
-            && matches!(entries.last(), Some(Entry::Close(_)))
-        {
+        if gate.header.kind == Kind::Reply && matches!(entries.last(), Some(Entry::Close(_))) {
             entries.pop();
         }
         let compressed = gate.compressed();
