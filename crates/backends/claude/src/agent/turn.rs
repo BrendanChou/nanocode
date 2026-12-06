@@ -300,23 +300,17 @@ fn auto_compact_retain_start(messages: &[HistoryMessage]) -> Option<usize> {
         return None;
     }
     let mut kept_tokens = 0_u64;
-    let mut best_start = None;
     for index in (AUTO_COMPACT_MIN_SUMMARIZED_MESSAGES..messages.len()).rev() {
-        let tokens = messages[index]
-            .with_json(estimate_text_tokens)
-            .unwrap_or(0);
-        if kept_tokens.saturating_add(tokens) > AUTO_COMPACT_KEEP_RECENT_TOKENS {
-            break;
-        }
-        kept_tokens = kept_tokens.saturating_add(tokens);
         let message = &messages[index];
-        if message.role() == Role::User
-            && !message.any_block(|block| matches!(block, ContentBlock::ToolResult { .. }))
-        {
-            best_start = Some(index);
+        kept_tokens = kept_tokens.saturating_add((message.json_len() as u64).div_ceil(4));
+        if kept_tokens > AUTO_COMPACT_KEEP_RECENT_TOKENS {
+            return None;
+        }
+        if message.user_turn_start() {
+            return Some(index);
         }
     }
-    best_start
+    None
 }
 
 pub(super) fn summarize_locked<'a>(
