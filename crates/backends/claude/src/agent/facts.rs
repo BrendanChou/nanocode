@@ -399,6 +399,13 @@ impl State {
         facts.pin().await
     }
 
+    pub(super) async fn render_round(&self, turn: &str, messages: &[HistoryMessage]) -> Result<()> {
+        let Some(facts) = self.facts() else {
+            return Ok(());
+        };
+        self.render_facts(turn, facts, messages).await
+    }
+
     async fn render_facts(
         &self,
         turn: &str,

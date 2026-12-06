@@ -28,6 +28,7 @@ use crate::rng::{FNV_OFFSET, Rng, fnv};
 mod abandoned;
 mod cursor_tools;
 mod gates;
+mod media_compact;
 mod prefetch;
 mod resend;
 mod retry;
@@ -132,10 +133,11 @@ pub enum BackendFactsMutation {
     RowsUnretired,
     RowsCopied,
     HarnessDeduplicated,
+    CompactionUnrendered,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 72] = [
+    pub const ALL: [Self; 73] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -208,6 +210,7 @@ impl BackendFactsMutation {
         Self::RowsUnretired,
         Self::RowsCopied,
         Self::HarnessDeduplicated,
+        Self::CompactionUnrendered,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -285,6 +288,7 @@ impl BackendFactsMutation {
             Self::RowsUnretired => "rows_unretired",
             Self::RowsCopied => "rows_copied",
             Self::HarnessDeduplicated => "harness_deduplicated",
+            Self::CompactionUnrendered => "compaction_unrendered",
         }
     }
 
@@ -1242,6 +1246,10 @@ fn owned_mutation(mutation: BackendFactsMutation) {
             nanocode::claude::sim::Mutation::ResumeSchemaSorted,
             nanocode_backend_codex::sim::Mutation::None,
         ),
+        BackendFactsMutation::CompactionUnrendered => (
+            nanocode::claude::sim::Mutation::CompactionUnrendered,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
         BackendFactsMutation::WordSummaryTailUnread => (
             nanocode::claude::sim::Mutation::WordSummaryTailUnread,
             nanocode_backend_codex::sim::Mutation::None,
@@ -1406,6 +1414,7 @@ fn run_seed(seed: u64, mutation: BackendFactsMutation) -> Result<u64, String> {
         let cursor_tools = cursor_tools::run(seed)?;
         let gated = gates::run(seed)?;
         let retried = retry::run(seed)?;
+        let media = media_compact::run(seed)?;
         let standing = standing::run(seed)?;
         let resent = resend::run(seed)?;
         let indexed = turnindex::run(seed)?;
@@ -1419,6 +1428,7 @@ fn run_seed(seed: u64, mutation: BackendFactsMutation) -> Result<u64, String> {
             cursor_tools.to_le_bytes(),
             gated.to_le_bytes(),
             retried.to_le_bytes(),
+            media.to_le_bytes(),
             standing.to_le_bytes(),
             resent.to_le_bytes(),
             indexed.to_le_bytes(),

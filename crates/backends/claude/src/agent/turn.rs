@@ -328,6 +328,11 @@ pub(super) fn summarize_locked<'a>(
         if messages.is_empty() {
             return Err(unsupported("Claude cannot compact empty history"));
         }
+        if !crate::sim::mutated(crate::sim::Mutation::CompactionUnrendered) {
+            state
+                .render_round(cursor.operation.as_deref().unwrap_or_default(), &messages)
+                .await?;
+        }
         let trigger = match mode {
             CompactionMode::Manual => "manual",
             _ => "auto",
@@ -403,7 +408,10 @@ pub(super) fn summarize_locked<'a>(
             template.effort_updates = false;
             if let Some(output_config) = &mut template.output_config {
                 output_config.effort = Some(crate::Effort::Low);
-            } else if !matches!(recovery_thinking(&template.model), RecoveryThinking::Disabled) {
+            } else if !matches!(
+                recovery_thinking(&template.model),
+                RecoveryThinking::Disabled
+            ) {
                 template.output_config = Some(crate::OutputConfig {
                     effort: Some(crate::Effort::Low),
                     format: None,

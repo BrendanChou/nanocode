@@ -1211,6 +1211,7 @@ default_table='
 1 canary_backend_facts_summary_refusal_forgotten canary:20 --scenario backend_facts --mutation summary_refusal_forgotten
 1 canary_backend_facts_compaction_pace_unrestored canary:20 --scenario backend_facts --mutation compaction_pace_unrestored
 1 canary_backend_facts_compaction_before_replay canary:20 --scenario backend_facts --mutation compaction_before_replay
+1 canary_backend_facts_compaction_unrendered canary:20 --scenario backend_facts --mutation compaction_unrendered
 1 canary_backend_facts_compaction_values_dropped canary:20 --scenario backend_facts --mutation compaction_values_dropped
 1 canary_backend_facts_compaction_route_dropped canary:20 --scenario backend_facts --mutation compaction_route_dropped
 1 canary_backend_facts_compaction_tasks_stale canary:20 --scenario backend_facts --mutation compaction_tasks_stale
