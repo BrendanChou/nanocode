@@ -449,7 +449,9 @@ impl ChatGateway {
 
                 chat.insert("provider".to_owned(), json!({ "require_parameters": true }));
 
-                if chat.get("parallel_tool_calls") == Some(&Value::Bool(false)) {
+                let sequential = chat.get("parallel_tool_calls") == Some(&Value::Bool(false))
+                    && chat.contains_key("tools");
+                if !sequential {
                     chat.remove("parallel_tool_calls");
                 }
             }
