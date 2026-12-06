@@ -380,6 +380,20 @@ impl Router {
     }
 }
 
+async fn parent_settings(
+    parent: &AgentHandle,
+) -> nanocode_agent_core::Result<(ModelSelection, Thinking)> {
+    match parent.settings().await {
+        Ok(settings) => Ok(settings),
+        Err(NanocodeError::UnsupportedCapability { .. }) => {
+            let model = parent.harness_model();
+            let thinking = model.default_thinking();
+            Ok((model, thinking))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 struct RoutedFactory {
     inner: Arc<Router>,
 }
@@ -451,12 +465,10 @@ impl AgentFactory for RoutedFactory {
                                 return remote.spawn(parent, options, host_context).await;
                             }
                             Some(remote) => {
-                                let parent_model = parent.harness_model();
-                                let options = inner.resolve(
-                                    options,
-                                    parent_model.clone(),
-                                    parent_model.default_thinking(),
-                                )?;
+                                let (parent_model, parent_thinking) =
+                                    parent_settings(&parent).await?;
+                                let options =
+                                    inner.resolve(options, parent_model, parent_thinking)?;
                                 return remote.spawn(parent, options, host_context).await;
                             }
                             None if same_family => {
@@ -468,12 +480,8 @@ impl AgentFactory for RoutedFactory {
                         }
                     }
 
-                    let parent_model = parent.harness_model();
-                    let options = inner.resolve(
-                        options,
-                        parent_model.clone(),
-                        parent_model.default_thinking(),
-                    )?;
+                    let (parent_model, parent_thinking) = parent_settings(&parent).await?;
+                    let options = inner.resolve(options, parent_model, parent_thinking)?;
                     inner
                         .construct(Some(parent), options, host_context, Reopen::default())
                         .await

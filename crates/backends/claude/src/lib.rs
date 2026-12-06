@@ -9,6 +9,8 @@ pub mod __private {
 pub use nanocode_backend_claude_client::*;
 
 mod environment;
+#[doc(hidden)]
+pub use agent::images::check_missing_blob_for_sim;
 #[cfg(not(target_family = "wasm"))]
 pub use agent::{ClaudeParityProbe, check_cache_ttl, check_claude_parity};
 pub use environment::{ClaudeEnvironment, format_git_status};

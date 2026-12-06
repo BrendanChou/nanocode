@@ -7,7 +7,11 @@ use nanocode_durability::facts::{
     Base, Decision, EffectResult, Fact, FoldError, Input, InputKind, Intent, IntentTarget,
     ModelOut, OwnedFact,
 };
-use nanocode_tool_host::ToolOutput;
+use nanocode_tool_host::{
+    ToolOutput,
+    contract::{ToolOutputBody, ToolOutputContent},
+};
+use nanocode_types::ImageDetail;
 use serde::Serialize;
 use serde_json::{Value, json, value::RawValue};
 use std::sync::Arc;
@@ -193,6 +197,13 @@ pub(crate) async fn import_base(
     facts.commit(base).await.map(drop)
 }
 
+pub(crate) struct SettledResult {
+    pub(crate) key: &'static str,
+    pub(crate) body: String,
+    pub(crate) parts: Vec<Part>,
+    pub(crate) raw: bool,
+}
+
 pub(crate) fn answer(part: &Part) -> Option<(&'static str, String)> {
     let response = part.function_response.as_ref()?;
     let (key, body) = response.response.as_object()?.iter().next()?;
@@ -200,6 +211,40 @@ pub(crate) fn answer(part: &Part) -> Option<(&'static str, String)> {
         .as_str()
         .map_or_else(|| body.to_string(), str::to_owned);
     Some((if key == "error" { "error" } else { "output" }, body))
+}
+
+fn tool_output(key: &str, text: &str, parts: &[Part]) -> ToolOutput {
+    if parts.is_empty() {
+        return match key {
+            "error" => ToolOutput::error(text),
+            _ => ToolOutput::text(text),
+        };
+    }
+    let mut items = Vec::with_capacity(parts.len() + 1);
+    if !text.is_empty() {
+        items.push(ToolOutputContent::InputText {
+            text: text.to_owned(),
+        });
+    }
+    for part in parts {
+        if let Some(inline) = &part.inline_data {
+            let url = format!("data:{};base64,{}", inline.mime_type, inline.data);
+            if inline.mime_type.starts_with("image/") {
+                items.push(ToolOutputContent::InputImage {
+                    image_url: url,
+                    detail: ImageDetail::Auto,
+                });
+            } else {
+                items.push(ToolOutputContent::InputFile { file_data: url });
+            }
+        }
+    }
+    let mut output = match key {
+        "error" => ToolOutput::error(""),
+        _ => ToolOutput::text(""),
+    };
+    output.output = ToolOutputBody::Content(items);
+    output
 }
 
 impl Inner {
@@ -461,6 +506,7 @@ impl Inner {
         &self,
         call_id: &str,
         (key, body): (&str, &str),
+        parts: &[Part],
         wrapped: Option<&(String, crate::fold::Wrap)>,
         tool_name: Option<&str>,
         tool_duration_ns: Option<u64>,
@@ -479,14 +525,10 @@ impl Inner {
         if !open {
             return Ok(());
         }
-        let wrapped = wrapped.filter(|_| {
-            only && !crate::sim::mutated(crate::sim::Mutation::FactsResultFormatted)
-        });
+        let wrapped = wrapped
+            .filter(|_| only && !crate::sim::mutated(crate::sim::Mutation::FactsResultFormatted));
         let text = wrapped.map_or(body, |(raw, _)| raw.as_str());
-        let output = match key {
-            "error" => ToolOutput::error(text),
-            _ => ToolOutput::text(text),
-        };
+        let output = tool_output(key, text, parts);
         let mut wire = output.into_wire().map_err(policy)?;
         wire.metadata = match wrapped {
             Some((_, wrap)) => Some(wrap.metadata().map_err(policy)?),
@@ -510,10 +552,7 @@ impl Inner {
         facts.commit(fact).await.map(drop)
     }
 
-    pub(crate) async fn settled_result(
-        &self,
-        call_id: &str,
-    ) -> Result<Option<(&'static str, String, bool)>> {
+    pub(crate) async fn settled_result(&self, call_id: &str) -> Result<Option<SettledResult>> {
         let Some(facts) = &self.config.facts else {
             return Ok(None);
         };
@@ -521,9 +560,19 @@ impl Inner {
         facts
             .read(move |fold| {
                 let raw = fold.raw(&id);
-                fold.settled(&id)
-                    .and_then(answer)
-                    .map(|(key, body)| (key, body, raw))
+                let settled = fold.settled(&id)?;
+                let (key, body) = answer(settled)?;
+                let parts = settled
+                    .function_response
+                    .as_ref()
+                    .map(|response| response.parts.clone())
+                    .unwrap_or_default();
+                Some(SettledResult {
+                    key,
+                    body,
+                    parts,
+                    raw,
+                })
             })
             .await
     }
@@ -547,7 +596,8 @@ impl Inner {
             if abandoned.is_some() {
                 facts.refresh().await?;
             }
-            self.fact_result(id, ("error", answer), None, None, None).await?;
+            self.fact_result(id, ("error", answer), &[], None, None, None)
+                .await?;
         }
         Ok(())
     }

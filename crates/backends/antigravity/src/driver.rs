@@ -12,7 +12,7 @@ use nanocode_agent_core::{
     events::{AgentEventKind, AgentEventPublisher, AgentEvents},
     input::{Prompt, PromptInput, UserInput},
 };
-use nanocode_backend_antigravity_client::{Client, Content, FunctionCall, Part};
+use nanocode_backend_antigravity_client::{Client, Content, FunctionCall, InlineData, Part};
 use nanocode_durability::{DurableOwner, EncodedPayload, agent_error};
 use nanocode_sync::{Atom, Signal, watch};
 use serde::{Deserialize, Serialize};
@@ -162,21 +162,79 @@ pub(crate) fn emit(events: &AgentEventPublisher, kind: AgentEventKind, mut value
 }
 
 pub(crate) fn prompt_text(input: &PromptInput) -> String {
+    prompt_parts(input).0
+}
+
+pub(crate) fn prompt_parts(input: &PromptInput) -> (String, Vec<Part>) {
     match input {
-        PromptInput::Text(text) => text.clone(),
-        PromptInput::Content(items) => items
-            .iter()
-            .filter_map(|item| match item {
-                UserInput::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
+        PromptInput::Text(text) => (text.clone(), Vec::new()),
+        PromptInput::Content(items) => {
+            let mut texts = Vec::new();
+            let mut attachments = Vec::new();
+            for item in items {
+                match item {
+                    UserInput::Text { text } => texts.push(text.clone()),
+                    UserInput::Image { image_url, .. } => {
+                        match InlineData::from_data_url(image_url) {
+                            Some(inline) => {
+                                attachments.push(Part::inline_data(inline.mime_type, inline.data));
+                            }
+                            None => texts.push(
+                                "[image omitted: Antigravity requires base64 data URLs for images]"
+                                    .to_owned(),
+                            ),
+                        }
+                    }
+                    UserInput::File {
+                        file_data,
+                        filename,
+                    } => match InlineData::from_data_url(file_data) {
+                        Some(inline) => {
+                            attachments.push(Part::inline_data(inline.mime_type, inline.data));
+                        }
+                        None => texts.push(match filename {
+                            Some(name) => format!(
+                                "[file omitted ({name}): Antigravity requires base64 data URLs for files]"
+                            ),
+                            None => {
+                                "[file omitted: Antigravity requires base64 data URLs for files]"
+                                    .to_owned()
+                            }
+                        }),
+                    },
+                    UserInput::ImageFile { .. } => texts.push(
+                        "[image omitted: Antigravity does not support image file references]"
+                            .to_owned(),
+                    ),
+                    UserInput::LocalImage { path, .. } => texts.push(format!(
+                        "[image omitted: local image path {} must be provided as inline data]",
+                        path.display()
+                    )),
+                    UserInput::Audio { .. } => texts.push(
+                        "[audio omitted: Antigravity does not support audio content]".to_owned(),
+                    ),
+                    UserInput::LocalAudio { path } => texts.push(format!(
+                        "[audio omitted: local audio path {} is not supported by Antigravity]",
+                        path.display()
+                    )),
+                }
+            }
+            (texts.join("\n"), attachments)
+        }
     }
 }
 
 pub(crate) fn response(call: &FunctionCall, key: &str, body: String) -> Part {
-    let mut part = Part::response(call.name.clone(), key, body);
+    response_with_parts(call, key, body, Vec::new())
+}
+
+pub(crate) fn response_with_parts(
+    call: &FunctionCall,
+    key: &str,
+    body: String,
+    parts: Vec<Part>,
+) -> Part {
+    let mut part = Part::response_with_parts(call.name.clone(), key, body, parts);
     if let Some(response) = part.function_response.as_mut() {
         response.id.clone_from(&call.id);
     }
@@ -719,8 +777,18 @@ impl LifecycleBackend for Driver {
         })
     }
 
-    fn set_fast_mode(&self, _enabled: bool) -> BackendFuture<Result<()>> {
-        done()
+    fn set_fast_mode(&self, enabled: bool) -> BackendFuture<Result<()>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            if inner.life() != OPEN {
+                return Err(NanocodeError::AgentStopped);
+            }
+            inner
+                .config
+                .model
+                .capabilities(ModelTransport::Native)
+                .check_fast_mode(enabled)
+        })
     }
 
     fn compact(&self) -> BackendFuture<Result<()>> {

@@ -302,11 +302,25 @@ fn decode<T: serde::de::DeserializeOwned>(
     })
 }
 
-pub(crate) fn answer(output: ToolOutput) -> (&'static str, String) {
-    let text = crate::nanotools::body_text(&output.output);
+pub(crate) struct FoldAnswer {
+    pub(crate) key: &'static str,
+    pub(crate) body: String,
+    pub(crate) parts: Vec<Part>,
+}
+
+pub(crate) fn answer(output: ToolOutput) -> FoldAnswer {
+    let (body, parts) = crate::nanotools::body_parts(&output.output);
     match output.success {
-        true => ("output", text),
-        false => ("error", text),
+        true => FoldAnswer {
+            key: "output",
+            body,
+            parts,
+        },
+        false => FoldAnswer {
+            key: "error",
+            body,
+            parts,
+        },
     }
 }
 
@@ -770,7 +784,9 @@ impl AntigravityFold {
         self.open = Some(out.turn.clone());
         if reply.counters.is_some() {
             self.counters = reply.counters;
-            if let Some(revision) = reply.counters.and_then(|counters| counters.instruction_revision)
+            if let Some(revision) = reply
+                .counters
+                .and_then(|counters| counters.instruction_revision)
             {
                 self.instruction_revision = Some(revision);
             }
@@ -855,9 +871,14 @@ impl AntigravityFold {
         if call.response.is_some() {
             return Err(rejected(seq, "an antigravity tool result arrived twice"));
         }
-        let (key, body) = answer(output);
-        let body = wrap.map_or(body.clone(), |wrap| wrap.render(&body));
-        call.response = Some(crate::driver::response(&call.call, key, body));
+        let answer = answer(output);
+        let body = wrap.map_or(answer.body.clone(), |wrap| wrap.render(&answer.body));
+        call.response = Some(crate::driver::response_with_parts(
+            &call.call,
+            answer.key,
+            body,
+            answer.parts,
+        ));
         call.raw = raw;
         self.settle();
         Ok(())

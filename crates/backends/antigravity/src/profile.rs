@@ -71,16 +71,31 @@ impl Profile {
     }
 
     pub fn with_level(mut self, level: Option<&'static str>) -> Self {
-        if let (Some(level), Thinking::Level(_)) = (level, &self.thinking) {
-            self.thinking = Thinking::Level(level);
-            if self.model.to_ascii_lowercase().starts_with("gemini-4-neon") {
-                let label = match level {
-                    "LOW" | "MINIMAL" => "Low",
-                    "MEDIUM" => "Medium",
-                    "XHIGH" => "Extra High",
-                    _ => "High",
+        let Some(level) = level else {
+            return self;
+        };
+        match &self.thinking {
+            Thinking::Level(_) => {
+                self.thinking = Thinking::Level(level);
+                if self.model.to_ascii_lowercase().starts_with("gemini-4-neon") {
+                    let label = match level {
+                        "LOW" | "MINIMAL" => "Low",
+                        "MEDIUM" => "Medium",
+                        "XHIGH" => "Extra High",
+                        _ => "High",
+                    };
+                    self.display = format!("Gemini 4 Neon ({label})");
+                }
+            }
+            Thinking::Budget(_) => {
+                let budget = match level {
+                    "MINIMAL" => 0,
+                    "LOW" => 1_024,
+                    "MEDIUM" => 2_048,
+                    "XHIGH" => 6_144,
+                    _ => 4_096,
                 };
-                self.display = format!("Gemini 4 Neon ({label})");
+                self.thinking = Thinking::Budget(budget);
             }
         }
         self
@@ -91,6 +106,10 @@ impl Profile {
             Thinking::Level(level) => Json::object([
                 ("includeThoughts", Json::Bool(true)),
                 ("thinkingLevel", Json::str(*level)),
+            ]),
+            Thinking::Budget(0) => Json::object([
+                ("includeThoughts", Json::Bool(false)),
+                ("thinkingBudget", Json::int(0)),
             ]),
             Thinking::Budget(budget) => Json::object([
                 ("includeThoughts", Json::Bool(true)),

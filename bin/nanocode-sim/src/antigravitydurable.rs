@@ -46,8 +46,8 @@ use serde_json::{Value, json};
 use crate::{
     executor::{Clock, Ended},
     rng::{FNV_OFFSET, Rng, fnv},
-    steercarry::{epoch, event_stream},
     sqlstore::SimSql,
+    steercarry::{epoch, event_stream},
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000000a6d01";
@@ -788,7 +788,7 @@ impl nanocode::BackendKind for Gemini {
     }
 }
 
-fn agy_tools() -> Tools {
+pub(crate) fn agy_tools() -> Tools {
     nanocode::antigravity::host_tools(
         std::env::temp_dir(),
         std::env::temp_dir().join("nanocode-sim-antigravity"),
@@ -861,8 +861,8 @@ async fn level_sent(
     thinking: Option<Thinking>,
 ) -> Result<String, String> {
     let wire = Arc::new(Wire::default());
-    let store = nanocode::session_store(kv.store())
-        .map_err(|error| format!("session store: {error}"))?;
+    let store =
+        nanocode::session_store(kv.store()).map_err(|error| format!("session store: {error}"))?;
     let runtime = Nanocode::builder()
         .tools(tools(&wire, None))
         .runner_management(false)

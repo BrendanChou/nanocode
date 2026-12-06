@@ -15,11 +15,42 @@ pub struct Content {
     pub parts: Arc<Vec<Part>>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineData {
+    pub mime_type: String,
+    pub data: String,
+}
+
+impl InlineData {
+    pub fn from_data_url(url: &str) -> Option<Self> {
+        let rest = url
+            .get(..5)
+            .filter(|scheme| scheme.eq_ignore_ascii_case("data:"))
+            .map(|_| &url[5..])?;
+        let (header, data) = rest.split_once(',')?;
+        let mut params = header.split(';');
+        let mime_type = params.next()?.trim();
+        if mime_type.is_empty()
+            || !params.any(|param| param.trim().eq_ignore_ascii_case("base64"))
+            || data.is_empty()
+        {
+            return None;
+        }
+        Some(Self {
+            mime_type: mime_type.to_ascii_lowercase(),
+            data: data.to_owned(),
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Part {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_data: Option<InlineData>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thought: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -45,6 +76,8 @@ pub struct FunctionResponse {
     pub id: Option<String>,
     pub name: String,
     pub response: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<Part>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,12 +136,32 @@ impl Part {
         }
     }
 
+    pub fn inline_data(mime_type: impl Into<String>, data: impl Into<String>) -> Self {
+        Self {
+            inline_data: Some(InlineData {
+                mime_type: mime_type.into(),
+                data: data.into(),
+            }),
+            ..Self::default()
+        }
+    }
+
     pub fn response(name: impl Into<String>, key: &str, body: impl Into<String>) -> Self {
+        Self::response_with_parts(name, key, body, Vec::new())
+    }
+
+    pub fn response_with_parts(
+        name: impl Into<String>,
+        key: &str,
+        body: impl Into<String>,
+        parts: Vec<Part>,
+    ) -> Self {
         Self {
             function_response: Some(FunctionResponse {
                 id: None,
                 name: name.into(),
                 response: serde_json::json!({ key: body.into() }),
+                parts,
             }),
             ..Self::default()
         }
@@ -122,6 +175,15 @@ impl Part {
         let mut fields = Vec::new();
         if let Some(text) = &self.text {
             fields.push(("text".to_owned(), Json::str(text.clone())));
+        }
+        if let Some(inline_data) = &self.inline_data {
+            fields.push((
+                "inlineData".to_owned(),
+                Json::object([
+                    ("mimeType", Json::str(inline_data.mime_type.clone())),
+                    ("data", Json::str(inline_data.data.clone())),
+                ]),
+            ));
         }
         if let Some(call) = &self.function_call {
             let mut call_fields = Vec::new();
@@ -139,6 +201,12 @@ impl Part {
             }
             response_fields.push(("name".to_owned(), Json::str(response.name.clone())));
             response_fields.push(("response".to_owned(), Json::sorted(&response.response)));
+            if !response.parts.is_empty() {
+                response_fields.push((
+                    "parts".to_owned(),
+                    Json::Array(response.parts.iter().map(Self::to_json).collect()),
+                ));
+            }
             fields.push(("functionResponse".to_owned(), Json::Object(response_fields)));
         }
         if let Some(thought) = self.thought {
@@ -155,9 +223,24 @@ impl Part {
         if let Some(text) = &self.text {
             write_text(text, fields.key(b"text")?)?;
         }
+        if let Some(inline_data) = &self.inline_data {
+            let out = fields.key(b"inlineData")?;
+            out.write_all(b"{\"mimeType\":")?;
+            write_text(&inline_data.mime_type, out)?;
+            out.write_all(b", \"data\":")?;
+            write_text(&inline_data.data, out)?;
+            out.write_all(b"}")?;
+        }
         if let Some(call) = &self.function_call {
             let out = fields.key(b"functionCall")?;
-            write_named(out, call.id.as_deref(), &call.name, b"args", &call.args)?;
+            write_named(
+                out,
+                call.id.as_deref(),
+                &call.name,
+                b"args",
+                &call.args,
+                &[],
+            )?;
         }
         if let Some(response) = &self.function_response {
             let out = fields.key(b"functionResponse")?;
@@ -167,6 +250,7 @@ impl Part {
                 &response.name,
                 b"response",
                 &response.response,
+                &response.parts,
             )?;
         }
         if let Some(thought) = self.thought {
@@ -186,6 +270,7 @@ fn write_named<W: Write>(
     name: &str,
     field: &[u8],
     value: &Value,
+    parts: &[Part],
 ) -> io::Result<()> {
     out.write_all(b"{")?;
     if let Some(id) = id {
@@ -199,6 +284,16 @@ fn write_named<W: Write>(
     out.write_all(field)?;
     out.write_all(b"\":")?;
     write_sorted(value, out)?;
+    if !parts.is_empty() {
+        out.write_all(b", \"parts\":[")?;
+        for (index, part) in parts.iter().enumerate() {
+            if index > 0 {
+                out.write_all(b", ")?;
+            }
+            part.write_json(out)?;
+        }
+        out.write_all(b"]")?;
+    }
     out.write_all(b"}")
 }
 
@@ -292,10 +387,12 @@ pub fn merge_parts(chunks: Vec<Part>) -> Vec<Part> {
     for chunk in chunks {
         let joins = chunk.function_call.is_none()
             && chunk.function_response.is_none()
+            && chunk.inline_data.is_none()
             && chunk.text.is_some()
             && merged.last().is_some_and(|last| {
                 last.function_call.is_none()
                     && last.function_response.is_none()
+                    && last.inline_data.is_none()
                     && last.text.is_some()
                     && last.is_thought() == chunk.is_thought()
                     && last.thought_signature.is_none()
@@ -312,6 +409,7 @@ pub fn merge_parts(chunks: Vec<Part>) -> Vec<Part> {
             _ => {
                 if chunk.text.as_deref() == Some("")
                     && chunk.function_call.is_none()
+                    && chunk.inline_data.is_none()
                     && chunk.thought_signature.is_some()
                     && let Some(last) = merged.last_mut()
                     && last.thought_signature.is_none()

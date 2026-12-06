@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::{
     ContentBlock, ToolResultContent, WireMessage,
-    prompt::{IMAGE_URL_UNSUPPORTED, ImageResolution, prepare_base64},
+    prompt::{IMAGE_UNPROCESSABLE, IMAGE_URL_UNSUPPORTED, ImageResolution, prepare_base64},
 };
 use nanocode_agent_core::NanocodeError;
 use nanocode_durability::{BlobUrl, agent_store_error, base64_data_url};
@@ -24,14 +24,23 @@ pub(super) async fn prepare_tool_images(
             Some("url") if is_blob(&block["source"]) => {
                 if images.is_inlined() {
                     let url = block["source"]["url"].as_str().unwrap_or_default();
-                    let data = images
-                        .inline(url)
-                        .await
-                        .map_err(agent_store_error)?
-                        .unwrap_or_default();
-                    let (media_type, data) = base64_data_url(&data).unwrap_or_default();
-                    block["source"] =
-                        json!({"type": "base64", "media_type": media_type, "data": data});
+                    let inlined = images.inline(url).await.map_err(agent_store_error)?;
+                    match inlined.as_deref().and_then(base64_data_url) {
+                        Some((media_type, data)) => {
+                            block["source"] = json!({
+                                "type": "base64",
+                                "media_type": media_type,
+                                "data": data,
+                            });
+                        }
+                        None => {
+                            let mut text = json!({"type": "text", "text": IMAGE_UNPROCESSABLE});
+                            if let Some(control) = block.get("cache_control") {
+                                text["cache_control"] = control.clone();
+                            }
+                            *block = text;
+                        }
+                    }
                 }
             }
             Some("url") => *block = json!({"type": "text", "text": IMAGE_URL_UNSUPPORTED}),
@@ -102,6 +111,7 @@ fn image_sources(message: &crate::Message) -> impl Iterator<Item = &Value> {
     })
 }
 
+#[derive(Clone)]
 enum Rewrite {
     Omit(String),
     Inline(Value),
@@ -301,16 +311,16 @@ pub(super) async fn inline_images(
         if loaded.contains_key(url) {
             continue;
         }
-        let data = images
-            .inline(url)
-            .await
-            .map_err(agent_store_error)?
-            .unwrap_or_default();
-        let (media_type, data) = base64_data_url(&data).unwrap_or_default();
-        loaded.insert(
-            url.to_owned(),
-            json!({"type": "base64", "media_type": media_type, "data": data}),
-        );
+        let inlined = images.inline(url).await.map_err(agent_store_error)?;
+        let replacement = match inlined.as_deref().and_then(base64_data_url) {
+            Some((media_type, data)) => Rewrite::Inline(json!({
+                "type": "base64",
+                "media_type": media_type,
+                "data": data,
+            })),
+            None => Rewrite::Omit(IMAGE_UNPROCESSABLE.to_owned()),
+        };
+        loaded.insert(url.to_owned(), replacement);
     }
     if loaded.is_empty() {
         return Ok(None);
@@ -322,10 +332,55 @@ pub(super) async fn inline_images(
                 .as_str()
                 .and_then(|url| loaded.get(url))
                 .cloned()
-                .map(Rewrite::Inline)
         });
     }
     Ok(Some(messages))
+}
+
+#[doc(hidden)]
+pub async fn check_missing_blob_for_sim() -> std::result::Result<(), String> {
+    let images = ImageHistory::default().inlined();
+    let missing = "nanocode-blob://missing-blob-id";
+    let mut tool_content = ToolResultContent::Blocks(vec![json!({
+        "type": "image",
+        "source": {"type": "url", "url": missing}
+    })]);
+    prepare_tool_images(
+        &mut tool_content,
+        ImageResolution::of("claude-sonnet-4-6"),
+        &images,
+    )
+    .await
+    .map_err(|error| format!("prepare_tool_images failed: {error}"))?;
+    let ToolResultContent::Blocks(blocks) = &tool_content else {
+        return Err("expected tool result blocks".to_owned());
+    };
+    let block = blocks.first().ok_or("missing tool result block")?;
+    if block["type"] != "text" || block["text"] != IMAGE_UNPROCESSABLE {
+        return Err(format!(
+            "expected IMAGE_UNPROCESSABLE text block, got {block}"
+        ));
+    }
+    let message = HistoryMessage::folded(
+        crate::Message::tool_results(vec![ContentBlock::Image {
+            source: json!({"type": "url", "url": missing}),
+            extra: Default::default(),
+        }]),
+        None,
+    );
+    let rewritten = inline_images(&images, &[message])
+        .await
+        .map_err(|error| format!("inline_images failed: {error}"))?
+        .ok_or_else(|| "inline_images returned None for missing blob".to_owned())?;
+    let view = rewritten[0].view();
+    let message = view.message();
+    let Some(ContentBlock::Text { text, .. }) = message.content.first() else {
+        return Err("expected inline_images to emit Text block for missing blob".to_owned());
+    };
+    if text != IMAGE_UNPROCESSABLE {
+        return Err(format!("expected IMAGE_UNPROCESSABLE, got {text}"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

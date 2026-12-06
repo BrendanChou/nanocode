@@ -94,6 +94,7 @@ mod server;
 mod shard_pack;
 #[cfg(unix)]
 mod shellstop;
+mod silent_failures;
 mod slog;
 mod socket;
 mod spawnburst;

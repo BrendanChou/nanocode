@@ -262,6 +262,11 @@ impl AntigravityHarness {
             .as_ref()
             .map(|state| state.state_id().to_owned())
             .or_else(|| spec.options.session_id.clone())
+            .or_else(|| {
+                spec.checkpoint
+                    .as_ref()
+                    .map(|checkpoint| checkpoint.session_id().to_owned())
+            })
             .unwrap_or_else(|| {
                 new_id(&format!(
                     "{}{:?}",

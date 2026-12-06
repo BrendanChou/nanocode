@@ -74,7 +74,9 @@ struct WakeState {
 
 impl WakeState {
     fn armed(&self, key: &str) -> Option<ArmedWake> {
-        self.wakes.get(key).map(|stored| ArmedWake::from(stored.clone()))
+        self.wakes
+            .get(key)
+            .map(|stored| ArmedWake::from(stored.clone()))
     }
 
     fn all(&self) -> BTreeMap<String, ArmedWake> {
@@ -126,14 +128,17 @@ impl GateWakes {
         wakes_max: Option<usize>,
     ) -> Result<Self, StoreError> {
         let wake_session = wake_session(session_id);
-        // Load existing state from the gate store record
         let state = if store.keeps_records() {
             let records = store.records().await?;
-            records
-                .into_iter()
-                .find(|(id, _)| id == wake_session.id())
-                .and_then(|(_, body)| serde_json::from_slice::<WakeState>(&body).ok())
-                .unwrap_or_default()
+            match records.into_iter().find(|(id, _)| id == wake_session.id()) {
+                Some((_, body)) => serde_json::from_slice::<WakeState>(&body).map_err(|error| {
+                    StoreError::Backend(format!(
+                        "corrupt gate wake record for {}: {error}",
+                        wake_session.id()
+                    ))
+                })?,
+                None => WakeState::default(),
+            }
         } else {
             WakeState::default()
         };
@@ -152,8 +157,8 @@ impl GateWakes {
             return Ok(());
         }
         let epoch = self.facts.head_epoch().await.map_err(stored)?;
-        let body = serde_json::to_vec(state)
-            .map_err(|e| StoreError::NotCommitted(e.to_string()))?;
+        let body =
+            serde_json::to_vec(state).map_err(|e| StoreError::NotCommitted(e.to_string()))?;
         self.store
             .put_record_fenced(&self.wake_session, epoch, &body)
             .await
@@ -161,9 +166,8 @@ impl GateWakes {
 
     /// Bytes written by the last persist; useful for measuring cost.
     pub fn last_persist_bytes(&self) -> usize {
-        self.state.read(|s| {
-            serde_json::to_vec(s).map(|b| b.len()).unwrap_or(0)
-        })
+        self.state
+            .read(|s| serde_json::to_vec(s).map(|b| b.len()).unwrap_or(0))
     }
 
     async fn sync_index(&self, state: &WakeState) {
@@ -351,11 +355,7 @@ impl GateWakes {
         }
     }
 
-    async fn complete_fire(
-        &self,
-        key: &str,
-        next: Option<Wake>,
-    ) -> Result<(), WakeError> {
+    async fn complete_fire(&self, key: &str, next: Option<Wake>) -> Result<(), WakeError> {
         let new_state = self.state.update(|state| {
             state.wakes.remove(key);
             state.version += 1;

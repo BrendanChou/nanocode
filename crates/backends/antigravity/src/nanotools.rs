@@ -1,5 +1,5 @@
 use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
-use nanocode_backend_antigravity_client::Json;
+use nanocode_backend_antigravity_client::{InlineData, Json, Part};
 use nanocode_backend_antigravity_tools::READ_FILE_CLAUDE;
 use nanocode_tool_host::contract::{ToolOutputBody, ToolOutputContent};
 use nanocode_tool_host::embedded::{CodeModeObserver, CodeModeUpdate, OwnedToolContext};
@@ -26,6 +26,22 @@ pub struct Notices {
     pub notices: Vec<String>,
     pub busy: bool,
     pub unavailable: bool,
+}
+
+pub(crate) struct ToolCallOutput {
+    pub(crate) text: String,
+    pub(crate) parts: Vec<Part>,
+    pub(crate) truncated: bool,
+}
+
+impl ToolCallOutput {
+    fn error(text: String) -> Self {
+        Self {
+            text,
+            parts: Vec::new(),
+            truncated: false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -231,12 +247,12 @@ impl NanoTools {
         context: ToolContext<'_>,
         events: &AgentEventPublisher,
         model_call_index: u64,
-    ) -> std::result::Result<(String, bool), String> {
+    ) -> std::result::Result<ToolCallOutput, ToolCallOutput> {
         let route = self
             .routes
             .get(name)
             .cloned()
-            .ok_or_else(|| format!("unknown tool {name:?}"))?;
+            .ok_or_else(|| ToolCallOutput::error(format!("unknown tool {name:?}")))?;
         let mut observer = Observer {
             events,
             parent_call_id: context.call_id(),
@@ -249,7 +265,8 @@ impl NanoTools {
                     source,
                     args.get("yield_time_ms"),
                     args.get("max_output_tokens"),
-                )?;
+                )
+                .map_err(ToolCallOutput::error)?;
                 let execution = self
                     .runtime
                     .execute_code_owned_with_updates(
@@ -258,7 +275,7 @@ impl NanoTools {
                         &mut observer,
                     )
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| ToolCallOutput::error(error.to_string()))?;
                 rendered(execution)
             }
             Route::Wait => {
@@ -266,21 +283,26 @@ impl NanoTools {
                     .runtime
                     .wait_for_code_with_updates(&args.to_string(), context, &mut observer)
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| ToolCallOutput::error(error.to_string()))?;
                 rendered(execution)
             }
             Route::Function(target) => {
-                let raw =
-                    serde_json::value::to_raw_value(args).map_err(|error| error.to_string())?;
+                let raw = serde_json::value::to_raw_value(args)
+                    .map_err(|error| ToolCallOutput::error(error.to_string()))?;
                 let output = self
                     .runtime
                     .execute_tool(&target, ToolInput::Function(raw), context)
                     .await
-                    .map_err(|error| error.to_string())?;
-                let text = body_text(&output.output);
+                    .map_err(|error| ToolCallOutput::error(error.to_string()))?;
+                let (text, parts) = body_parts(&output.output);
+                let result = ToolCallOutput {
+                    text,
+                    parts,
+                    truncated: false,
+                };
                 match output.success {
-                    true => Ok((text, false)),
-                    false => Err(text),
+                    true => Ok(result),
+                    false => Err(result),
                 }
             }
         }
@@ -377,7 +399,7 @@ impl NanoTools {
         &self,
         name: &str,
         context: ToolContext<'_>,
-    ) -> Option<std::result::Result<(String, bool), String>> {
+    ) -> Option<std::result::Result<ToolCallOutput, ToolCallOutput>> {
         match self.routes.get(name)? {
             Route::Exec | Route::Wait => {
                 let execution = self.runtime.recover_code(context).await.ok()??;
@@ -385,10 +407,15 @@ impl NanoTools {
             }
             Route::Function(target) => {
                 let output = self.runtime.recover_tool(target, context).await?;
-                let text = body_text(&output.output);
+                let (text, parts) = body_parts(&output.output);
+                let result = ToolCallOutput {
+                    text,
+                    parts,
+                    truncated: false,
+                };
                 Some(match output.success {
-                    true => Ok((text, false)),
-                    false => Err(text),
+                    true => Ok(result),
+                    false => Err(result),
                 })
             }
         }
@@ -423,9 +450,10 @@ fn flatten(definitions: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
 
 fn rendered(
     execution: nanocode_tool_host::embedded::CodeModeExecution,
-) -> std::result::Result<(String, bool), String> {
+) -> std::result::Result<ToolCallOutput, ToolCallOutput> {
     let truncated = execution.truncated;
-    let text = std::iter::once(body_text(&execution.output))
+    let (body, parts) = body_parts(&execution.output);
+    let text = std::iter::once(body)
         .chain(
             execution
                 .notifications
@@ -434,22 +462,62 @@ fn rendered(
         )
         .collect::<Vec<_>>()
         .join("\n\n");
+    let result = ToolCallOutput {
+        text,
+        parts,
+        truncated,
+    };
     match execution.success {
-        true => Ok((text, truncated)),
-        false => Err(text),
+        true => Ok(result),
+        false => Err(result),
     }
 }
 
-pub(crate) fn body_text(body: &ToolOutputBody) -> String {
+pub(crate) fn body_parts(body: &ToolOutputBody) -> (String, Vec<Part>) {
     match body {
-        ToolOutputBody::Text(text) => text.clone(),
-        ToolOutputBody::Content(items) => items
-            .iter()
-            .filter_map(|item| match item {
-                ToolOutputContent::InputText { text } => Some(text.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
+        ToolOutputBody::Text(text) => (text.clone(), Vec::new()),
+        ToolOutputBody::Content(items) => {
+            let mut texts = Vec::new();
+            let mut parts = Vec::new();
+            for item in items {
+                match item {
+                    ToolOutputContent::InputText { text } => texts.push(text.clone()),
+                    ToolOutputContent::InputImage { image_url, .. } => {
+                        match InlineData::from_data_url(image_url) {
+                            Some(inline) => {
+                                parts.push(Part::inline_data(inline.mime_type, inline.data));
+                            }
+                            None => texts.push(
+                                "[image omitted: Antigravity requires base64 data URLs for tool images]"
+                                    .to_owned(),
+                            ),
+                        }
+                    }
+                    ToolOutputContent::InputFile { file_data } => {
+                        match InlineData::from_data_url(file_data) {
+                            Some(inline) => {
+                                parts.push(Part::inline_data(inline.mime_type, inline.data));
+                            }
+                            None => texts.push(
+                                "[file omitted: Antigravity requires base64 data URLs for tool files]"
+                                    .to_owned(),
+                            ),
+                        }
+                    }
+                    ToolOutputContent::InputImageFile { .. } => texts.push(
+                        "[image omitted: Antigravity does not support image file references]"
+                            .to_owned(),
+                    ),
+                    ToolOutputContent::InputAudio { .. } => texts.push(
+                        "[audio omitted: Antigravity does not support audio tool output]"
+                            .to_owned(),
+                    ),
+                    ToolOutputContent::EncryptedContent { .. } => texts.push(
+                        "[encrypted content omitted: unsupported by Antigravity]".to_owned(),
+                    ),
+                }
+            }
+            (texts.join("\n"), parts)
+        }
     }
 }

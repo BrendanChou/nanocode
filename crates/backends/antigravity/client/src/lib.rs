@@ -28,5 +28,6 @@ pub use subscription::{
     SubscriptionStorage, SubscriptionStore,
 };
 pub use wire::{
-    Content, FunctionCall, FunctionResponse, GenerateResponse, Part, Reply, Usage, merge_parts,
+    Content, FunctionCall, FunctionResponse, GenerateResponse, InlineData, Part, Reply, Usage,
+    merge_parts,
 };

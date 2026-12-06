@@ -965,7 +965,7 @@ fn translate(body: &Value, model: Model) -> Result<Translation, ResponsesError> 
                 }
                 let content = item.get("content").unwrap_or(&Value::Null);
                 let content = if vision && role == "user" {
-                    vision_content(content)?
+                    vision_content(content, false, model)?
                 } else {
                     Value::String(text_content(content, false, model)?)
                 };
@@ -1160,7 +1160,7 @@ fn translate(body: &Value, model: Model) -> Result<Translation, ResponsesError> 
                         json!({ "role": "tool", "tool_call_id": call_id, "content": content }),
                     );
                 } else if vision && output.is_array() {
-                    let parts = vision_content(output)?;
+                    let parts = vision_content(output, true, model)?;
                     let parts = parts.as_array().map_or(&[][..], Vec::as_slice);
                     let text = parts
                         .iter()
@@ -1345,6 +1345,71 @@ fn json_text(value: &Value) -> String {
     }
 }
 
+fn omitted_tool_content(kind: &str, part: &Value, model: Model, supports_vision: bool) -> String {
+    let name = model.as_str();
+    match kind {
+        "input_image" if !supports_vision => format!(
+            "[Image omitted: {name} cannot view images. The image remains in the session. \
+             For visual inspection, delegate to an available vision-capable subagent and ask it to return text. \
+             Do not infer image contents or repeat the same screenshot call to view it.]"
+        ),
+        "input_image" if part.get("file_id").is_some() && part.get("image_url").is_none() => {
+            format!(
+                "[Image omitted: {name} chat transport does not support image file references.]"
+            )
+        }
+        "input_image" => {
+            format!(
+                "[Image omitted: {name} chat transport does not support this image format or URL.]"
+            )
+        }
+        "encrypted_content" => {
+            format!("[Encrypted content omitted: {name} does not support encrypted tool output.]")
+        }
+        "input_audio" => {
+            format!("[Audio omitted: {name} does not support audio tool output.]")
+        }
+        "input_file" => {
+            format!("[File omitted: {name} does not support file tool output.]")
+        }
+        _ => {
+            format!("[Unsupported content omitted: {name} does not support {kind:?} tool output.]")
+        }
+    }
+}
+
+fn normalize_image_url(url: &str) -> Option<String> {
+    if url
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        return Some(url.to_owned());
+    }
+    let rest = url
+        .get(..5)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("data:"))
+        .map(|_| &url[5..])?;
+    let (header, data) = rest.split_once(',')?;
+    if data.is_empty() {
+        return None;
+    }
+    let mut params = header.split(';');
+    let mime = params.next()?.trim();
+    let supported_mime = [
+        "image/png",
+        "image/jpeg",
+        "image/jpg",
+        "image/webp",
+        "image/gif",
+    ]
+    .iter()
+    .any(|expected| mime.eq_ignore_ascii_case(expected));
+    if !supported_mime || !params.any(|param| param.trim().eq_ignore_ascii_case("base64")) {
+        return None;
+    }
+    Some(format!("data:{};base64,{data}", mime.to_ascii_lowercase()))
+}
+
 fn text_content(
     content: &Value,
     tool_output: bool,
@@ -1356,18 +1421,12 @@ fn text_content(
             let mut texts = Vec::with_capacity(parts.len());
             for part in parts {
                 let kind = part.get("type").and_then(Value::as_str).unwrap_or_default();
-                if tool_output && kind == "input_image" {
-                    texts.push(
-                        "[Image omitted: GLM-5.3 cannot view images. The image remains in the session. \
-                         For visual inspection, delegate to an available vision-capable subagent and ask it to return text. \
-                         Do not infer image contents or repeat the same screenshot call to view it.]"
-                            .to_owned(),
-                    );
-                    continue;
-                }
                 match (kind, part.get("text").and_then(Value::as_str)) {
                     ("input_text" | "output_text" | "text", Some(text)) => {
                         texts.push(text.to_owned())
+                    }
+                    _ if tool_output => {
+                        texts.push(omitted_tool_content(kind, part, model, false));
                     }
                     _ => return Err(unsupported_content(model)),
                 }
@@ -1381,15 +1440,23 @@ fn text_content(
 fn unsupported_content(model: Model) -> ResponsesError {
     reject(
         "unsupported_content",
-        if matches!(model, Model::Glm53) {
-            "GLM-5.3 accepts text only. Use a vision-capable model for image input, or have a vision-capable subagent return text."
+        if !vision(model) {
+            format!(
+                "{} accepts text only. Use a vision-capable model for image input, or have a vision-capable subagent return text.",
+                model.as_str()
+            )
         } else {
             "This message requires text content; the supplied content type is unsupported."
+                .to_owned()
         },
     )
 }
 
-fn vision_content(content: &Value) -> Result<Value, ResponsesError> {
+fn vision_content(
+    content: &Value,
+    tool_output: bool,
+    model: Model,
+) -> Result<Value, ResponsesError> {
     let parts = match content {
         Value::String(_) => return Ok(content.clone()),
         Value::Array(parts) => parts,
@@ -1413,17 +1480,20 @@ fn vision_content(content: &Value) -> Result<Value, ResponsesError> {
             .get("image_url")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let supported_url = url.starts_with("https://")
-            || ["png", "jpeg", "jpg", "webp", "gif"]
-                .iter()
-                .any(|format| url.starts_with(&format!("data:image/{format};base64,")));
+        let normalized = (kind == "input_image")
+            .then(|| normalize_image_url(url))
+            .flatten();
         let detail = part.get("detail").and_then(Value::as_str);
-        if kind != "input_image"
-            || !supported_url
-            || detail.is_some_and(|detail| !matches!(detail, "auto" | "low" | "high" | "original"))
-        {
+        let valid_detail =
+            detail.is_none_or(|detail| matches!(detail, "auto" | "low" | "high" | "original"));
+        let Some(url) = normalized.filter(|_| valid_detail) else {
+            if tool_output {
+                let notice = omitted_tool_content(kind, part, model, true);
+                out.push(json!({ "type": "text", "text": notice }));
+                continue;
+            }
             return Err(reject("unsupported_content", "unsupported image content"));
-        }
+        };
         let mut image = json!({ "url": url });
         if let Some(detail) = detail {
             image["detail"] = json!(if detail == "original" { "high" } else { detail });

@@ -42,7 +42,8 @@ impl Inner {
             return part;
         };
         let (key, body, _) = self.formatted(&response.name, key, body, Self::now());
-        let mut formatted = Part::response(response.name.clone(), key, body);
+        let mut formatted =
+            Part::response_with_parts(response.name.clone(), key, body, response.parts.clone());
         if let Some(held) = formatted.function_response.as_mut() {
             held.id.clone_from(&response.id);
         }

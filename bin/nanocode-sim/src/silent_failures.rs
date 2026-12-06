@@ -1,0 +1,745 @@
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use nanocode::{
+    Nanocode, PromptRequest, Thinking,
+    antigravity::{AntigravityHarness, Auth, Endpoint, GoogleBuilder, Profile, Route},
+    backend::{Prompt, SpawnOptions},
+    claude::{
+        ContentBlock, ContentDelta, MessageAccumulator, MessageChange, MessageResponse, Role,
+        StopReason, StreamEvent as ClaudeStreamEvent, Usage as ClaudeUsage, UsageDelta,
+        check_missing_blob_for_sim,
+    },
+    oai::{CustomModel, ImageDetail, PromptInput, UserInput},
+};
+use nanocode_agent::{GateHolds, GateWakes};
+use nanocode_backend_antigravity::{AntigravityExtract, InlineData, Part};
+use nanocode_backend_codex::client::{Model as CodexModel, transport::translate_for_sim};
+use nanocode_durability::StoreError;
+use nanocode_gatelog::{Codec, GateStore, MemoryGates, Session, ThinkingRetention};
+use nanocode_gates::{GateConfig, GateFactLog, Policy, SharedGates, Window};
+use nanocode_http::layer::{BoxFuture, Error as HttpError, Request, Response, Sender};
+use nanocode_http::types::StatusCode;
+use nanocode_sync::Atom;
+use nanocode_tool_host::{
+    ToolContext, ToolDefinition, ToolInput, ToolOutput,
+    contract::{Tool, ToolOutputBody, ToolOutputContent, ToolResult},
+};
+use serde_json::{Value, json};
+
+use crate::{
+    antigravitydurable::{Gemini, agy_tools},
+    executor::{Clock, Ended},
+    rng::fnv,
+    sqlstore::SimSql,
+    steercarry::{epoch, event_stream},
+    wire_parity::WireParityStats,
+};
+
+struct ScriptedSender {
+    bodies: Atom<Vec<Value>>,
+    chunks: Atom<VecDeque<Value>>,
+}
+
+impl ScriptedSender {
+    fn new(chunks: Vec<Value>) -> Arc<Self> {
+        Arc::new(Self {
+            bodies: Atom::new(Vec::new()),
+            chunks: Atom::new(chunks.into()),
+        })
+    }
+}
+
+impl Sender for ScriptedSender {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, HttpError>> {
+        Box::pin(async move {
+            let bytes = request.body.collect().await?;
+            let value = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+            self.bodies.update(|bodies| bodies.push(value.clone()));
+            let next = self
+                .chunks
+                .update(VecDeque::pop_front)
+                .unwrap_or_else(|| stop_chunk("fallback"));
+            Ok(sse_response(next))
+        })
+    }
+}
+
+fn sse_response(chunk: Value) -> Response {
+    let body = format!("data: {chunk}\n\n");
+    Response::new(
+        StatusCode::OK,
+        event_stream(),
+        Box::pin(nanocode_sync::stream::once(
+            async move { Ok(body.into_bytes()) },
+        )),
+    )
+}
+
+fn stop_chunk(text: &str) -> Value {
+    json!({
+        "candidates": [{
+            "content": {"role": "model", "parts": [{"text": text}]},
+            "finishReason": "STOP"
+        }],
+        "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+        "modelVersion": "gemini-4-neon"
+    })
+}
+
+fn finish_chunk(parts: Vec<Value>, finish_reason: Option<&str>) -> Value {
+    let mut candidate = json!({"content": {"role": "model", "parts": parts}});
+    if let Some(reason) = finish_reason {
+        candidate["finishReason"] = json!(reason);
+    }
+    json!({
+        "candidates": [candidate],
+        "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+        "modelVersion": "gemini-4-neon"
+    })
+}
+
+fn agy_harness(sender: Arc<dyn Sender>) -> AntigravityHarness {
+    AntigravityHarness::new()
+        .direct_tools_for(|_| true)
+        .endpoint(Endpoint {
+            base_url: "http://silent.sim".to_owned(),
+            auth: Auth::ApiKey("sim".to_owned()),
+            user_agent: "sim".to_owned(),
+            route: Route::GeminiApi,
+            notice: None,
+        })
+        .sender(sender)
+        .app_data(std::env::temp_dir().join("nanocode-sim-silent"))
+}
+
+struct MultimodalTool;
+
+impl Tool for MultimodalTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::function(
+            "inspect_media",
+            "Return multimodal output",
+            json!({"type": "object", "properties": {}}),
+        )
+    }
+
+    fn execute<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _input: ToolInput,
+        _context: ToolContext<'life1>,
+    ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let mut output = ToolOutput::text("");
+            output.output = ToolOutputBody::Content(vec![
+                ToolOutputContent::InputText {
+                    text: "tool caption".to_owned(),
+                },
+                ToolOutputContent::InputImage {
+                    image_url: "DATA:IMAGE/PNG;BASE64,iVBORw0KGgo=".to_owned(),
+                    detail: ImageDetail::Auto,
+                },
+                ToolOutputContent::InputImageFile {
+                    file_id: "file_123".to_owned(),
+                    detail: ImageDetail::Auto,
+                },
+                ToolOutputContent::InputAudio {
+                    audio_url: "data:audio/wav;base64,UklGRg==".to_owned(),
+                },
+                ToolOutputContent::EncryptedContent {
+                    encrypted_content: "enc".to_owned(),
+                },
+            ]);
+            Ok(output)
+        })
+    }
+}
+
+fn build_agy_runtime(
+    kv: &SimSql,
+    sender: Arc<dyn Sender>,
+    with_tool: bool,
+) -> Result<Nanocode, String> {
+    let mut tools_builder = agy_tools().into_builder();
+    if with_tool {
+        tools_builder = tools_builder.tool(MultimodalTool);
+    }
+    let tools = tools_builder
+        .build()
+        .map_err(|error| format!("tools build: {error}"))?;
+    let store =
+        nanocode::session_store(kv.store()).map_err(|error| format!("session store: {error}"))?;
+    Nanocode::builder()
+        .tools(tools)
+        .durability(store)
+        .runner_management(false)
+        .workspace(std::env::temp_dir())
+        .google(agy_harness(sender).model("gemini-4-neon"))
+        .for_backend::<Gemini>()
+        .model("gemini-4-neon")
+        .build()
+        .map_err(|error| format!("runtime build: {error}"))
+}
+
+async fn check_antigravity_resume_session_id(kv: SimSql) -> Result<(), String> {
+    let sender = ScriptedSender::new(vec![stop_chunk("turn one"), stop_chunk("turn two")]);
+    let runtime = build_agy_runtime(&kv, Arc::clone(&sender) as Arc<dyn Sender>, false)?;
+    let (agent, events) = runtime
+        .spawn()
+        .build()
+        .await
+        .map_err(|error| format!("spawn: {error}"))?;
+    drop(events);
+    let original_id = agent.session_id().to_owned();
+    agent
+        .prompt(PromptRequest::new("hello"))
+        .await
+        .map_err(|error| format!("prompt 1: {error}"))?
+        .result()
+        .await
+        .map_err(|error| format!("turn 1: {error}"))?;
+    let checkpoint = agent
+        .checkpoint()
+        .await
+        .map_err(|error| format!("checkpoint: {error}"))?;
+    let (resumed, events2) = runtime
+        .resume(checkpoint)
+        .await
+        .map_err(|error| format!("resume: {error}"))?;
+    drop(events2);
+    if resumed.session_id() != original_id {
+        return Err(format!(
+            "NC-C3-01: resume minted session {} instead of {original_id}",
+            resumed.session_id()
+        ));
+    }
+    resumed
+        .prompt(PromptRequest::new("again"))
+        .await
+        .map_err(|error| format!("prompt 2: {error}"))?
+        .result()
+        .await
+        .map_err(|error| format!("turn 2: {error}"))?;
+    let bodies = sender.bodies.get();
+    if bodies.len() != 2 || bodies[0]["systemInstruction"] != bodies[1]["systemInstruction"] {
+        return Err("NC-C3-01: systemInstruction drifted across resume".to_owned());
+    }
+    Ok(())
+}
+
+async fn check_antigravity_eof_and_blocks(kv: SimSql) -> Result<(), String> {
+    let eof_sender = ScriptedSender::new(vec![finish_chunk(
+        vec![json!({"text": "partial before drop"})],
+        None,
+    )]);
+    let eof_rt = build_agy_runtime(&kv, Arc::clone(&eof_sender) as Arc<dyn Sender>, false)?;
+    let (agent, _events) = eof_rt
+        .spawn()
+        .build()
+        .await
+        .map_err(|error| format!("eof spawn: {error}"))?;
+    let outcome = agent
+        .prompt(PromptRequest::new("eof test"))
+        .await
+        .map_err(|error| format!("eof admit: {error}"))?
+        .result()
+        .await;
+    if outcome.is_ok() {
+        return Err("NC-S2: mid-stream EOF without finishReason succeeded".to_owned());
+    }
+    if eof_sender.bodies.get().len() != 1 {
+        return Err("NC-S2: delivered partial stream should not retry".to_owned());
+    }
+
+    let blocked_sender = ScriptedSender::new(vec![json!({
+        "promptFeedback": {"blockReason": "SAFETY", "blockReasonMessage": "blocked"},
+        "candidates": []
+    })]);
+    let blocked_rt = build_agy_runtime(&kv, Arc::clone(&blocked_sender) as Arc<dyn Sender>, false)?;
+    let (blocked_agent, _events) = blocked_rt
+        .spawn()
+        .build()
+        .await
+        .map_err(|error| format!("blocked spawn: {error}"))?;
+    let blocked_outcome = blocked_agent
+        .prompt(PromptRequest::new("blocked test"))
+        .await
+        .map_err(|error| format!("blocked admit: {error}"))?
+        .result()
+        .await;
+    if blocked_outcome.is_ok() || blocked_sender.bodies.get().len() != 1 {
+        return Err("NC-S1: promptFeedback blockReason must fail immediately".to_owned());
+    }
+    Ok(())
+}
+
+async fn check_antigravity_finish_reasons(kv: SimSql) -> Result<(), String> {
+    for reason in [
+        "SAFETY",
+        "RECITATION",
+        "PROHIBITED_CONTENT",
+        "BLOCKLIST",
+        "SPII",
+        "MALFORMED_FUNCTION_CALL",
+        "UNEXPECTED_TOOL_CALL",
+        "MAX_TOKENS",
+    ] {
+        let sender = ScriptedSender::new(vec![
+            stop_chunk("stale earlier text"),
+            finish_chunk(vec![json!({"text": "cut"})], Some(reason)),
+        ]);
+        let rt = build_agy_runtime(&kv, sender as Arc<dyn Sender>, false)?;
+        let (agent, _events) = rt
+            .spawn()
+            .build()
+            .await
+            .map_err(|error| format!("spawn {reason}: {error}"))?;
+        agent
+            .prompt(PromptRequest::new("turn 1"))
+            .await
+            .map_err(|error| format!("admit 1 {reason}: {error}"))?
+            .result()
+            .await
+            .map_err(|error| format!("turn 1 {reason}: {error}"))?;
+        let second = agent
+            .prompt(PromptRequest::new("turn 2"))
+            .await
+            .map_err(|error| format!("admit 2 {reason}: {error}"))?
+            .result()
+            .await;
+        if second.is_ok() {
+            return Err(format!(
+                "NC-S1: finishReason={reason} without tool calls silently succeeded"
+            ));
+        }
+    }
+
+    let sender = ScriptedSender::new(vec![
+        finish_chunk(
+            vec![json!({"functionCall": {"name": "inspect_media", "args": {}}})],
+            Some("MAX_TOKENS"),
+        ),
+        stop_chunk("done after tool"),
+    ]);
+    let rt = build_agy_runtime(&kv, sender as Arc<dyn Sender>, true)?;
+    let (agent, _events) = rt
+        .spawn()
+        .build()
+        .await
+        .map_err(|error| format!("max_tokens tool spawn: {error}"))?;
+    let outcome = agent
+        .prompt(PromptRequest::new("use tool"))
+        .await
+        .map_err(|error| format!("max_tokens tool admit: {error}"))?
+        .result()
+        .await
+        .map_err(|error| format!("NC-S1: MAX_TOKENS with tool call failed: {error}"))?;
+    if outcome.final_message != "done after tool" {
+        return Err(format!(
+            "NC-S1: unexpected output {:?}",
+            outcome.final_message
+        ));
+    }
+    Ok(())
+}
+
+fn check_antigravity_wire_parity() -> Result<(), String> {
+    let sample = Part::inline_data("image/png", "iVBORw0KGgo=");
+    let mut written = Vec::new();
+    sample
+        .write_json(&mut written)
+        .map_err(|error| error.to_string())?;
+    if String::from_utf8(written).map_err(|error| error.to_string())? != sample.to_json().encode() {
+        return Err(
+            "NC-M1: Part::write_json diverged from Part::to_json for inlineData".to_owned(),
+        );
+    }
+    let resp_part = Part::response_with_parts("view", "output", "ok", vec![sample]);
+    let mut written_resp = Vec::new();
+    resp_part
+        .write_json(&mut written_resp)
+        .map_err(|error| error.to_string())?;
+    if String::from_utf8(written_resp).map_err(|error| error.to_string())?
+        != resp_part.to_json().encode()
+    {
+        return Err(
+            "NC-M1: Part::write_json diverged from Part::to_json for functionResponse.parts"
+                .to_owned(),
+        );
+    }
+    if InlineData::from_data_url("DATA:IMAGE/PNG;BASE64,AAAA").is_none() {
+        return Err("NC-M1: case-insensitive data URL failed".to_owned());
+    }
+    Ok(())
+}
+
+async fn check_antigravity_multimodal(kv: SimSql) -> Result<(), String> {
+    check_antigravity_wire_parity()?;
+    let sender = ScriptedSender::new(vec![
+        finish_chunk(
+            vec![json!({"functionCall": {"name": "inspect_media", "args": {}}})],
+            Some("STOP"),
+        ),
+        stop_chunk("saw media"),
+    ]);
+    let rt = build_agy_runtime(&kv, Arc::clone(&sender) as Arc<dyn Sender>, true)?;
+    let (agent, _events) = rt
+        .spawn()
+        .build()
+        .await
+        .map_err(|error| format!("mm spawn: {error}"))?;
+    let input = PromptInput::Content(vec![
+        UserInput::Text {
+            text: "inspect this".to_owned(),
+        },
+        UserInput::Image {
+            image_url: "DATA:IMAGE/PNG;BASE64,iVBORw0KGgo=".to_owned(),
+            detail: None,
+        },
+        UserInput::ImageFile {
+            file_id: "file_99".to_owned(),
+            detail: None,
+        },
+        UserInput::Audio {
+            audio_url: "https://example.invalid/a.wav".to_owned(),
+        },
+    ]);
+    let mut prompt = Prompt::new("");
+    prompt.instruction = input;
+    agent
+        .prompt(PromptRequest::new(prompt))
+        .await
+        .map_err(|error| format!("mm admit: {error}"))?
+        .result()
+        .await
+        .map_err(|error| format!("mm turn: {error}"))?;
+
+    let bodies = sender.bodies.get();
+    if bodies.len() != 2 {
+        return Err(format!("NC-M1: expected 2 requests, got {}", bodies.len()));
+    }
+    let user_parts = bodies[0]["contents"][0]["parts"]
+        .as_array()
+        .ok_or("NC-M1: missing user parts")?;
+    let user_text = user_parts[0]["text"].as_str().unwrap_or_default();
+    if !user_text.contains("inspect this")
+        || !user_text.contains("image file references")
+        || !user_text.contains("audio")
+    {
+        return Err(format!(
+            "NC-M1: missing user text or omission notices: {user_text}"
+        ));
+    }
+    if user_parts
+        .get(1)
+        .and_then(|part| part.get("inlineData"))
+        .and_then(|data| data.get("mimeType"))
+        .and_then(Value::as_str)
+        != Some("image/png")
+    {
+        return Err(format!(
+            "NC-M1: missing inlineData in user prompt: {user_parts:?}"
+        ));
+    }
+    let resp_parts = bodies[1]["contents"][2]["parts"]
+        .as_array()
+        .ok_or("NC-M1: missing functionResponse parts")?;
+    let fr = &resp_parts[0]["functionResponse"];
+    let fr_text = fr["response"]["output"].as_str().unwrap_or_default();
+    if !fr_text.contains("tool caption")
+        || !fr_text.contains("image file references")
+        || !fr_text.contains("audio")
+        || !fr_text.contains("encrypted")
+    {
+        return Err(format!("NC-M1: missing tool omission notices: {fr_text}"));
+    }
+    if fr["parts"][0]["inlineData"]["mimeType"].as_str() != Some("image/png") {
+        return Err(format!(
+            "NC-M1: missing tool inlineData in functionResponse: {fr}"
+        ));
+    }
+    Ok(())
+}
+
+async fn check_antigravity_fast_mode_and_routed_spawn(kv: SimSql) -> Result<(), String> {
+    let low = Profile::for_model("claude-sonnet-4-6")
+        .with_level(Some("LOW"))
+        .generation(8_192)
+        .encode();
+    let xhigh = Profile::for_model("claude-sonnet-4-6")
+        .with_level(Some("XHIGH"))
+        .generation(8_192)
+        .encode();
+    let minimal = Profile::for_model("claude-sonnet-4-6")
+        .with_level(Some("MINIMAL"))
+        .generation(8_192)
+        .encode();
+    if !low.contains("\"thinkingBudget\":1024")
+        || !xhigh.contains("\"thinkingBudget\":6144")
+        || !minimal.contains("\"includeThoughts\":false")
+    {
+        return Err(format!(
+            "NC-C1-05: budget override failed: {low} / {xhigh} / {minimal}"
+        ));
+    }
+
+    let sender = ScriptedSender::new(Vec::new());
+    let runtime = build_agy_runtime(&kv, sender as Arc<dyn Sender>, false)?;
+    let (parent, _events) = runtime
+        .spawn()
+        .build()
+        .await
+        .map_err(|error| format!("parent spawn: {error}"))?;
+    if parent.set_fast_mode(true).await.is_ok() {
+        return Err("NC-C1-05: Antigravity set_fast_mode(true) must be rejected".to_owned());
+    }
+    parent
+        .set_thinking(Thinking::Low)
+        .await
+        .map_err(|error| format!("set_thinking: {error}"))?;
+    let (child, _child_events) = parent
+        .spawn_with(SpawnOptions::new().provider("antigravity"))
+        .await
+        .map_err(|error| format!("NC-C1-04 spawn_subagent: {error}"))?;
+    let (_, child_thinking, _) = child
+        .settings()
+        .await
+        .map_err(|error| format!("child settings: {error}"))?;
+    if child_thinking != Thinking::Low {
+        return Err(format!(
+            "NC-C1-04: child inherited {child_thinking:?} instead of parent's live Thinking::Low"
+        ));
+    }
+    parent
+        .shutdown()
+        .await
+        .map_err(|error| format!("shutdown: {error}"))?;
+    if !matches!(
+        parent.set_fast_mode(false).await,
+        Err(nanocode::NanocodeError::AgentStopped)
+    ) {
+        return Err("NC-C1-05: set_fast_mode on stopped agent must return AgentStopped".to_owned());
+    }
+    Ok(())
+}
+
+fn check_claude_truncated_thinking() -> Result<(), String> {
+    let mut acc = MessageAccumulator::new(ClaudeStreamEvent::MessageStart {
+        message: MessageResponse {
+            id: "msg_sim".to_owned(),
+            role: Role::Assistant,
+            model: "claude-sonnet-4-6".to_owned(),
+            content: Vec::new(),
+            stop_reason: None,
+            stop_details: None,
+            usage: ClaudeUsage::default(),
+            container: None,
+        },
+    })
+    .map_err(|error| format!("NC-S3 start: {error}"))?;
+    acc.push(ClaudeStreamEvent::ContentBlockStart {
+        index: 0,
+        content_block: ContentBlock::Thinking {
+            thinking: String::new(),
+            signature: String::new(),
+            extra: Default::default(),
+        },
+    })
+    .map_err(|error| format!("NC-S3 block start: {error}"))?;
+    acc.push(ClaudeStreamEvent::ContentBlockDelta {
+        index: 0,
+        delta: ContentDelta::ThinkingDelta {
+            thinking: "reasoning cut off".to_owned(),
+        },
+    })
+    .map_err(|error| format!("NC-S3 delta: {error}"))?;
+    acc.push(ClaudeStreamEvent::MessageDelta {
+        delta: MessageChange {
+            stop_reason: Some(StopReason::MaxTokens),
+            stop_details: None,
+            container: None,
+        },
+        usage: UsageDelta::default(),
+    })
+    .map_err(|error| format!("NC-S3 message delta: {error}"))?;
+    acc.push(ClaudeStreamEvent::MessageStop)
+        .map_err(|error| format!("NC-S3 message stop: {error}"))?;
+    let message = acc
+        .finish()
+        .map_err(|error| format!("NC-S3: truncated thinking failed finish(): {error}"))?;
+    if !matches!(
+        message.content.first(),
+        Some(ContentBlock::Thinking { thinking, .. }) if thinking == "reasoning cut off"
+    ) {
+        return Err("NC-S3: finished message missing truncated thinking block".to_owned());
+    }
+    Ok(())
+}
+
+struct NoGateTools;
+
+impl nanocode_gates::Tools for NoGateTools {
+    fn effect(&self, _name: &str) -> nanocode_turnlog::EffectClass {
+        nanocode_turnlog::EffectClass::None
+    }
+}
+
+async fn check_corrupt_gate_records() -> Result<(), String> {
+    let gates = Arc::new(MemoryGates::new());
+    let shared: SharedGates = Arc::clone(&gates) as SharedGates;
+    let config = Arc::new(GateConfig {
+        store: Arc::clone(&shared),
+        policy: Policy {
+            codec: Codec::Plain,
+            at_risk: Default::default(),
+            seen: Window::Turns(4),
+            thinking: ThinkingRetention::Session,
+        },
+        extract: Arc::new(AntigravityExtract::new(Vec::new())),
+        tools: Arc::new(NoGateTools),
+        workspace: None,
+    });
+    let facts = Arc::new(GateFactLog::new(config, Session::new("sess-corrupt")));
+
+    GateHolds::open(Arc::clone(&facts), Arc::clone(&shared), "sess-missing")
+        .await
+        .map_err(|error| format!("NC-S4: missing hold record should default: {error}"))?;
+    GateWakes::open(
+        Arc::clone(&facts),
+        Arc::clone(&shared),
+        "sess-missing",
+        None,
+    )
+    .await
+    .map_err(|error| format!("NC-S4: missing wake record should default: {error}"))?;
+
+    gates
+        .put_record(&Session::new("nanocode-holds:sess-corrupt"), b"{not-json")
+        .await
+        .map_err(|error| format!("put corrupt hold: {error}"))?;
+    gates
+        .put_record(&Session::new("nanocode-wakes:sess-corrupt"), b"{not-json")
+        .await
+        .map_err(|error| format!("put corrupt wake: {error}"))?;
+
+    if !matches!(
+        GateHolds::open(Arc::clone(&facts), Arc::clone(&shared), "sess-corrupt").await,
+        Err(StoreError::Backend(_))
+    ) {
+        return Err("NC-S4: corrupt hold record must return StoreError::Backend".to_owned());
+    }
+    if !matches!(
+        GateWakes::open(facts, shared, "sess-corrupt", None).await,
+        Err(StoreError::Backend(_))
+    ) {
+        return Err("NC-S4: corrupt wake record must return StoreError::Backend".to_owned());
+    }
+    Ok(())
+}
+
+fn check_codex_chat_multimodal() -> Result<(), String> {
+    let tool_output = json!([
+        {"type": "input_text", "text": "caption"},
+        {"type": "input_image", "image_url": "DATA:IMAGE/PNG;BASE64,iVBORw0KGgo="},
+        {"type": "input_image", "file_id": "file_abc"},
+        {"type": "input_image", "image_url": "http://insecure.invalid/x.png"},
+        {"type": "encrypted_content", "encrypted_content": "secret"}
+    ]);
+    let request = json!({
+        "model": CodexModel::Kimi.as_str(),
+        "instructions": "system",
+        "input": [
+            {"type": "function_call", "call_id": "c1", "name": "view", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": tool_output}
+        ]
+    });
+    let vision_body = translate_for_sim(&request, CodexModel::Kimi)
+        .map_err(|error| format!("NC-M2 vision translate failed: {error}"))?;
+    let vision_text = serde_json::to_string(&vision_body).map_err(|error| error.to_string())?;
+    if !vision_text.contains("data:image/png;base64,iVBORw0KGgo=")
+        || !vision_text.contains(CodexModel::Kimi.as_str())
+        || !vision_text.contains("image file references")
+        || !vision_text.contains("encrypted")
+        || vision_text.contains("GLM-5.3")
+    {
+        return Err(format!("NC-M2 vision output unexpected: {vision_text}"));
+    }
+
+    let text_body = translate_for_sim(&request, CodexModel::Glm53)
+        .map_err(|error| format!("NC-M2 text translate failed: {error}"))?;
+    let text_json = serde_json::to_string(&text_body).map_err(|error| error.to_string())?;
+    if !text_json.contains(CodexModel::Glm53.as_str())
+        || !text_json.contains("encrypted")
+        || text_json.contains("GLM-5.3")
+    {
+        return Err(format!("NC-M2 text-only output unexpected: {text_json}"));
+    }
+    let custom = CodexModel::Custom(CustomModel::new("custom-chat-v1"));
+    let custom_body = translate_for_sim(&request, custom)
+        .map_err(|error| format!("NC-M2 custom translate failed: {error}"))?;
+    let custom_json = serde_json::to_string(&custom_body).map_err(|error| error.to_string())?;
+    if !custom_json.contains("custom-chat-v1") || custom_json.contains("GLM-5.3") {
+        return Err(format!("NC-M2 custom output unexpected: {custom_json}"));
+    }
+    Ok(())
+}
+
+fn run_async<F>(seed: u64, label: &str, build: impl FnOnce(SimSql) -> F) -> Result<(), String>
+where
+    F: Future<Output = Result<(), String>>,
+{
+    let clock = Clock::new();
+    let kv = SimSql::open(seed, &clock);
+    let future = build(kv);
+    match crate::host::entered(seed, &clock, || epoch(seed, &clock, label, future)) {
+        (Ended::Finished, Some(Ok(()))) => Ok(()),
+        (Ended::Finished, Some(Err(error))) => Err(error),
+        (ended, _) => Err(format!("{label}: ended {ended:?} without a result")),
+    }
+}
+
+pub fn verify(seed: u64, stats: &mut WireParityStats, digest: &mut u64) -> Result<(), String> {
+    check_claude_truncated_thinking()?;
+    check_codex_chat_multimodal()?;
+    run_async(
+        seed,
+        "silent_failures resume",
+        check_antigravity_resume_session_id,
+    )?;
+    run_async(
+        seed,
+        "silent_failures eof",
+        check_antigravity_eof_and_blocks,
+    )?;
+    run_async(
+        seed,
+        "silent_failures finish",
+        check_antigravity_finish_reasons,
+    )?;
+    run_async(
+        seed,
+        "silent_failures multimodal",
+        check_antigravity_multimodal,
+    )?;
+    run_async(
+        seed,
+        "silent_failures routed",
+        check_antigravity_fast_mode_and_routed_spawn,
+    )?;
+    run_async(seed, "silent_failures blobs", |_| {
+        check_missing_blob_for_sim()
+    })?;
+    run_async(seed, "silent_failures gates", |_| {
+        check_corrupt_gate_records()
+    })?;
+    stats.prefix_checks += 10;
+    *digest = fnv(*digest, b"silent_failures_v1");
+    Ok(())
+}

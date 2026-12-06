@@ -77,11 +77,15 @@ impl GateHolds {
         let hold_session = hold_session(session_id);
         let state = if store.keeps_records() {
             let records = store.records().await?;
-            records
-                .into_iter()
-                .find(|(id, _)| id == hold_session.id())
-                .and_then(|(_, body)| serde_json::from_slice::<HoldState>(&body).ok())
-                .unwrap_or_default()
+            match records.into_iter().find(|(id, _)| id == hold_session.id()) {
+                Some((_, body)) => serde_json::from_slice::<HoldState>(&body).map_err(|error| {
+                    StoreError::Backend(format!(
+                        "corrupt gate hold record for {}: {error}",
+                        hold_session.id()
+                    ))
+                })?,
+                None => HoldState::default(),
+            }
         } else {
             HoldState::default()
         };
@@ -105,8 +109,8 @@ impl GateHolds {
             return Ok(());
         }
         let epoch = self.facts.head_epoch().await.map_err(stored)?;
-        let body = serde_json::to_vec(state)
-            .map_err(|e| StoreError::NotCommitted(e.to_string()))?;
+        let body =
+            serde_json::to_vec(state).map_err(|e| StoreError::NotCommitted(e.to_string()))?;
         self.store
             .put_record_fenced(&self.hold_session, epoch, &body)
             .await
@@ -114,14 +118,14 @@ impl GateHolds {
 
     /// Bytes written by the last persist.
     pub fn last_persist_bytes(&self) -> usize {
-        self.state.read(|s| {
-            serde_json::to_vec(s).map(|b| b.len()).unwrap_or(0)
-        })
+        self.state
+            .read(|s| serde_json::to_vec(s).map(|b| b.len()).unwrap_or(0))
     }
 
     pub fn declare(&self, tool: impl Into<String>, class: EffectClass) {
         let tool = tool.into();
-        self.effects.update(|effects| effects.insert(tool.clone(), class));
+        self.effects
+            .update(|effects| effects.insert(tool.clone(), class));
     }
 
     pub fn effect_of(&self, tool: &str) -> EffectClass {
@@ -157,7 +161,8 @@ impl HoldLedger for GateHolds {
             let existing = self.state.read(|s| s.holds.contains_key(key));
             if existing {
                 return Err(LedgerError::Hold(HoldError::Answered {
-                    key: key.to_owned(), answered: nanocode_turnlog::Answered::Approved,
+                    key: key.to_owned(),
+                    answered: nanocode_turnlog::Answered::Approved,
                 }));
             }
 
@@ -258,9 +263,7 @@ impl HoldLedger for GateHolds {
     }
 
     fn claim<'a>(&'a self, key: &'a str) -> HostFuture<'a, bool> {
-        Box::pin(async move {
-            self.resolved.update(|resolved| resolved.remove(key))
-        })
+        Box::pin(async move { self.resolved.update(|resolved| resolved.remove(key)) })
     }
 
     fn release<'a>(&'a self, key: &'a str) -> HostFuture<'a, Result<(), LedgerError>> {
@@ -270,9 +273,9 @@ impl HoldLedger for GateHolds {
                 .await
                 .map_err(|e| LedgerError::Journal(stored(e).to_string()))?;
 
-            let changed = self.state.read(|s| {
-                s.holds.get(key).is_some_and(|e| !e.resolved)
-            });
+            let changed = self
+                .state
+                .read(|s| s.holds.get(key).is_some_and(|e| !e.resolved));
 
             if changed {
                 let new_state = self.state.update(|state| {

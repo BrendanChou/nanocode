@@ -1,4 +1,6 @@
-use crate::driver::{Inner, Progress, State, Turn, emit, prompt_text, response};
+use crate::driver::{
+    Inner, Progress, State, Turn, emit, prompt_parts, response, response_with_parts,
+};
 use crate::fold::Wrap;
 use crate::profile::{Profile, SKIP_SIGNATURE, Thinking as ProfileThinking};
 use crate::prompts;
@@ -208,7 +210,29 @@ pub(crate) fn visible(parts: &[Part]) -> String {
         .join("\n")
 }
 
-type Ran = (&'static str, String, Option<(String, Wrap)>, bool);
+struct Ran {
+    key: &'static str,
+    body: String,
+    parts: Vec<Part>,
+    wrapped: Option<(String, Wrap)>,
+    truncated: bool,
+}
+
+fn finish_reason_error(reason: Option<&str>, called: bool) -> Option<NanocodeError> {
+    let reason = reason?;
+    match reason.to_ascii_uppercase().as_str() {
+        "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII" => Some(model_error(
+            &ClientError::Blocked(format!("response stopped with finish_reason={reason}")),
+        )),
+        "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" => Some(model_error(
+            &ClientError::Decode(format!("response stopped with finish_reason={reason}")),
+        )),
+        "MAX_TOKENS" if !called => Some(model_error(&ClientError::Decode(
+            "response truncated by MAX_TOKENS without tool calls".to_owned(),
+        ))),
+        _ => None,
+    }
+}
 
 pub(crate) enum RequestKind<'a> {
     Reply { turn_id: &'a str },
@@ -489,7 +513,7 @@ impl Inner {
             "status": reply
                 .finish_reason
                 .as_deref()
-                .unwrap_or("STOP")
+                .unwrap_or("unknown")
                 .to_ascii_lowercase(),
             "duration_ns": duration_ns,
             "time_to_first_event_ns": first_event_ns,
@@ -645,6 +669,14 @@ impl Inner {
                 return Err(error);
             }
         };
+        if let Some(error) = finish_reason_error(reply.finish_reason.as_deref(), false) {
+            emit(
+                events,
+                AgentEventKind::ModelCompactionFailed,
+                json!({"error": error.to_string()}),
+            );
+            return Err(error);
+        }
         let summary = visible(&reply.parts);
         let keep = self.profile.get().max_user_requests;
         let requests = state.requests[state.requests.len().saturating_sub(keep)..].to_vec();
@@ -699,35 +731,56 @@ impl Inner {
         let created = Self::now();
         let nano = &self.config.nano;
         if !nano.handles(name) {
-            return (
-                "error",
-                format!("Encountered error in tool validation: tool {name:?} not found"),
-                None,
-                false,
-            );
+            return Ran {
+                key: "error",
+                body: format!("Encountered error in tool validation: tool {name:?} not found"),
+                parts: Vec::new(),
+                wrapped: None,
+                truncated: false,
+            };
         }
         let own_format = nano.is_code_mode(name) || nano.is_builtin(name);
-        let (key, body, wrap, cut_by_tool) = match nano
+        let (key, output, wrap) = match nano
             .call(name, args, context, events, model_call_index)
             .await
         {
-            Ok((body, truncated)) if own_format => return ("output", body, None, truncated),
-            Err(error) if own_format => return ("error", error, None, false),
-            Ok((body, truncated)) => (
+            Ok(output) if own_format => {
+                return Ran {
+                    key: "output",
+                    body: output.text,
+                    parts: output.parts,
+                    wrapped: None,
+                    truncated: output.truncated,
+                };
+            }
+            Err(output) if own_format => {
+                return Ran {
+                    key: "error",
+                    body: output.text,
+                    parts: output.parts,
+                    wrapped: None,
+                    truncated: false,
+                };
+            }
+            Ok(output) => (
                 "output",
-                body,
+                output,
                 Wrap::new(with_header(created, Self::now(), ""), true),
-                truncated,
             ),
-            Err(error) => (
+            Err(output) => (
                 "error",
-                error,
+                output,
                 Wrap::new("Encountered error in tool execution: ".to_owned(), false),
-                false,
             ),
         };
-        let (rendered, cut_by_wrap) = wrap.render_checked(&body);
-        (key, rendered, Some((body, wrap)), cut_by_tool || cut_by_wrap)
+        let (rendered, cut_by_wrap) = wrap.render_checked(&output.text);
+        Ran {
+            key,
+            body: rendered,
+            parts: output.parts,
+            wrapped: Some((output.text, wrap)),
+            truncated: output.truncated || cut_by_wrap,
+        }
     }
 
     pub(crate) fn formatted(
@@ -755,24 +808,42 @@ impl Inner {
         }
     }
 
-    async fn recover(&self, name: &str, context: ToolContext<'_>) -> (&'static str, String, bool) {
+    async fn recover(&self, name: &str, context: ToolContext<'_>) -> Ran {
         let nano = &self.config.nano;
         if nano.handles(name)
             && let Some(recovered) = nano.recover(name, context).await
         {
             return match recovered {
-                Ok((body, truncated)) => ("output", body, truncated),
-                Err(error) if nano.is_code_mode(name) || nano.is_builtin(name) => {
-                    ("error", error, false)
-                }
-                Err(error) => (
-                    "error",
-                    format!("Encountered error in tool execution: {error}"),
-                    false,
-                ),
+                Ok(output) => Ran {
+                    key: "output",
+                    body: output.text,
+                    parts: output.parts,
+                    wrapped: None,
+                    truncated: output.truncated,
+                },
+                Err(output) if nano.is_code_mode(name) || nano.is_builtin(name) => Ran {
+                    key: "error",
+                    body: output.text,
+                    parts: output.parts,
+                    wrapped: None,
+                    truncated: false,
+                },
+                Err(output) => Ran {
+                    key: "error",
+                    body: format!("Encountered error in tool execution: {}", output.text),
+                    parts: output.parts,
+                    wrapped: None,
+                    truncated: false,
+                },
             };
         }
-        ("error", MOVED.to_owned(), false)
+        Ran {
+            key: "error",
+            body: MOVED.to_owned(),
+            parts: Vec::new(),
+            wrapped: None,
+            truncated: false,
+        }
     }
 
     fn finish_execution(&self, state: &mut State) {
@@ -816,7 +887,7 @@ impl Inner {
                 });
             }
         }
-        let text = prompt_text(&prompt.instruction);
+        let (text, attachments) = prompt_parts(&prompt.instruction);
         if !state.contents.is_empty() {
             state.step += 1;
         }
@@ -824,11 +895,13 @@ impl Inner {
         let settings = (!state.settings_sent).then(|| profile.display.clone());
         state.settings_sent = true;
         state.requests.push(text.clone());
-        state.push(Content::user(vec![Part::text(prompts::user_request(
+        let mut parts = vec![Part::text(prompts::user_request(
             &text,
             &local_timestamp(Self::now()),
             settings.as_deref(),
-        ))]));
+        ))];
+        parts.extend(attachments);
+        state.push(Content::user(parts));
         state.progress = Progress {
             instruction_revision: prompt.instruction_revision(),
             ..Progress::default()
@@ -1024,12 +1097,7 @@ impl Inner {
         .map_err(agent_error)
     }
 
-    async fn reply(
-        &self,
-        state: &mut State,
-        turn: &Turn,
-        advance: bool,
-    ) -> Result<ReplyOutcome> {
+    async fn reply(&self, state: &mut State, turn: &Turn, advance: bool) -> Result<ReplyOutcome> {
         let events = &turn.events;
         let index = state.progress.calls + 1;
         let step = format!("model-{index}");
@@ -1114,6 +1182,10 @@ impl Inner {
         state.prompt_tokens = reply.usage.prompt_token_count;
         state.step += 1;
         let parts = normalize(reply.parts, self.profile.get().skip_signature);
+        let called = parts.iter().any(|part| part.function_call.is_some());
+        if let Some(error) = finish_reason_error(reply.finish_reason.as_deref(), called) {
+            return Err(error);
+        }
         let message = visible(&parts);
         if !message.is_empty() {
             state.progress.message = message.clone();
@@ -1123,7 +1195,6 @@ impl Inner {
                 json!({"model_call_index": call_index, "item_id": format!("call-{call_index}"), "text": message}),
             );
         }
-        let called = parts.iter().any(|part| part.function_call.is_some());
         if !called && self.reminds() {
             state.streak += 1;
         }
@@ -1139,8 +1210,19 @@ impl Inner {
                 usage: state.progress.usage,
                 instruction_revision: state.progress.instruction_revision,
             };
-            self.fact_model(&turn.id, index, &parts, &ids, (counters, output_tokens), model_timing.as_ref().map(|t| t.duration_ns), model_timing.as_ref().and_then(|t| t.time_to_first_event_ns), model_timing.as_ref().and_then(|t| t.time_to_first_output_ns))
-                .await?;
+            self.fact_model(
+                &turn.id,
+                index,
+                &parts,
+                &ids,
+                (counters, output_tokens),
+                model_timing.as_ref().map(|t| t.duration_ns),
+                model_timing.as_ref().and_then(|t| t.time_to_first_event_ns),
+                model_timing
+                    .as_ref()
+                    .and_then(|t| t.time_to_first_output_ns),
+            )
+            .await?;
         }
         let output = json!({"parts": parts, "usage": reply.usage});
         state.push(Content::model(parts));
@@ -1181,17 +1263,26 @@ impl Inner {
             let unstarted =
                 recover && settled.is_none() && self.undispatched(&call_id, replayed).await?;
             let context = self.context(&call_id, turn, state.progress.instruction_revision);
-            let (key, body, wrapped, truncated) = match settled {
-                Some((key, body, true)) if self.facts_only() => {
+            let ran = match settled {
+                Some(settled) if settled.raw && self.facts_only() => {
                     let (key, body, truncated) =
-                        self.formatted(&call.name, key, body, Self::now());
-                    (key, body, None, truncated)
+                        self.formatted(&call.name, settled.key, settled.body, Self::now());
+                    Ran {
+                        key,
+                        body,
+                        parts: settled.parts,
+                        wrapped: None,
+                        truncated,
+                    }
                 }
-                Some((key, body, _)) => (key, body, None, false),
-                None if recover && !unstarted => {
-                    let (key, body, truncated) = self.recover(&call.name, context).await;
-                    (key, body, None, truncated)
-                }
+                Some(settled) => Ran {
+                    key: settled.key,
+                    body: settled.body,
+                    parts: settled.parts,
+                    wrapped: None,
+                    truncated: false,
+                },
+                None if recover && !unstarted => self.recover(&call.name, context).await,
                 None => {
                     emit(
                         events,
@@ -1220,16 +1311,26 @@ impl Inner {
                     }
                 }
             };
-            self.fact_result(&call_id, (key, &body), wrapped.as_ref(), Some(&call.name), None)
-                .await?;
-            let mut event = json!({"call_id": call_id, "tool": call.name, "result": body, "status": if key == "error" { "failed" } else { "completed" }});
-            if truncated
+            self.fact_result(
+                &call_id,
+                (ran.key, &ran.body),
+                &ran.parts,
+                ran.wrapped.as_ref(),
+                Some(&call.name),
+                None,
+            )
+            .await?;
+            let mut event = json!({"call_id": call_id, "tool": call.name, "result": ran.body, "status": if ran.key == "error" { "failed" } else { "completed" }});
+            if ran.truncated
                 && let Some(object) = event.as_object_mut()
             {
                 object.insert("truncated".to_owned(), Value::Bool(true));
             }
             emit(events, AgentEventKind::ToolResult, event);
-            state.progress.responses.push(response(call, key, body));
+            state
+                .progress
+                .responses
+                .push(response_with_parts(call, ran.key, ran.body, ran.parts));
             if index + 1 < calls.len()
                 && !crate::sim::mutated(crate::sim::Mutation::MovedForgetsResults)
             {
@@ -1310,6 +1411,9 @@ impl Inner {
         let RequestOutcome::Reply(reply, _timing) = reply else {
             return Err(NanocodeError::TurnCancelled);
         };
+        if let Some(error) = finish_reason_error(reply.finish_reason.as_deref(), false) {
+            return Err(error);
+        }
         let text = visible(&reply.parts);
         if text.trim().is_empty() {
             return Err(NanocodeError::InvalidRequest(

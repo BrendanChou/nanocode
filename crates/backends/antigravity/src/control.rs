@@ -1,4 +1,6 @@
-use crate::driver::{CLOSING, Inner, OPEN, STOPPED, State, Steer, Turn, emit, prompt_text};
+use crate::driver::{
+    CLOSING, Inner, OPEN, STOPPED, State, Steer, Turn, emit, prompt_parts, prompt_text,
+};
 use crate::turn::{INTERRUPTED, effort};
 use nanocode_agent_core::{
     ExecutionPolicyDisposition, NanocodeError, Result, TurnResult, TurnUsage,
@@ -767,7 +769,9 @@ impl Inner {
         if self.steer_jobs.send(job).is_err() {
             return Err(stopped());
         }
-        receiver.await.unwrap_or(Err(NanocodeError::TurnNotSteerable))
+        receiver
+            .await
+            .unwrap_or(Err(NanocodeError::TurnNotSteerable))
     }
 
     async fn steer_now(&self, key: u64, id: Option<String>, prompt: Prompt) -> Result<()> {
@@ -1083,13 +1087,14 @@ impl Inner {
             {
                 state.progress.instruction_revision = Some(revision);
             }
-            let text = prompt_text(&steer.prompt.instruction);
+            let (text, attachments) = prompt_parts(&steer.prompt.instruction);
             state.requests.push(text.clone());
             parts.push(Part::text(crate::prompts::user_request(
                 &text,
                 &nanocode_backend_antigravity_tools::local_timestamp(Self::now()),
                 None,
             )));
+            parts.extend(attachments);
             if let Some(index) = steer.index {
                 state.progress.steers.push((index, call));
             }

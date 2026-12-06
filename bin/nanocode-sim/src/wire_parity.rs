@@ -870,6 +870,7 @@ fn run_seed_inner(seed: u64, mutation: WireParityMutation) -> Outcome {
         .and_then(|()| check_codex(seed, &mut rng, mutation, &mut stats, &mut digest))
         .and_then(|()| check_extended_parity(seed, &mut rng, mutation, &mut stats, &mut digest))
         .and_then(|()| check_codex_harness_parity(seed, mutation, &mut stats, &mut digest))
+        .and_then(|()| crate::silent_failures::verify(seed, &mut stats, &mut digest))
         .err();
 
     let shape = format!(

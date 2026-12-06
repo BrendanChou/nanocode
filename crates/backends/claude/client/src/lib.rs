@@ -5808,7 +5808,11 @@ impl MessageAccumulator {
                 continue;
             }
             let block = match block {
-                BlockAccumulator::Text { .. } | BlockAccumulator::ToolUse { .. } if truncated => {
+                BlockAccumulator::Text { .. }
+                | BlockAccumulator::ToolUse { .. }
+                | BlockAccumulator::Thinking { .. }
+                    if truncated =>
+                {
                     block
                 }
                 _ => {
