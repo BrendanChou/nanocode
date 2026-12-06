@@ -73,15 +73,16 @@ pub fn split_read_only_segments_in_background() {
 
 const SPLIT_PAGES: usize = 3;
 
-/// Splits the read-only segments of the object holding nanocode's hot text (.text.hot, which build.rs lays out from
-/// text.order) into SPLIT_PAGES-page runs everywhere but that hot text, and drops the object's relocation table. A
-/// read fault maps up to 64 KiB of the page cache around it, clamped to its mapping: the hot text, which a session
-/// runs nearly all of, keeps whole windows and so takes fewer faults, while a fault in the cold text or the read-only
-/// data maps at most SPLIT_PAGES pages instead of the window around one function or constant. The runs alternate
-/// MADV_DONTDUMP, which only splits the mapping (core dumps leave file-backed text out anyway); unlike the
-/// MADV_RANDOM of split_read_only_segments it keeps readahead, so a binary not yet in the page cache still reads in
-/// large chunks. Runs before main in every dist or lite binary that links this crate on x86_64 Linux (cfg
-/// nanocode_text_order), so hosts that embed nanocode get it as the CLI does.
+/// Drops the file pages the dynamic linker left mapped in the read-only segments of every loaded object and splits
+/// those segments into SPLIT_PAGES-page runs everywhere but nanocode's hot text (.text.hot, which build.rs lays out
+/// from text.order) and the unwind tables. A read fault maps up to 64 KiB of the page cache around it, clamped to its
+/// mapping: the hot text, which a session runs nearly all of, keeps whole windows and so takes fewer faults, while a
+/// fault in the cold text, the read-only data or a shared library maps at most SPLIT_PAGES pages instead of the window
+/// around one function or constant. The unwind tables stay whole: a run there costs a split and saves next to
+/// nothing. The runs alternate MADV_DONTDUMP, which only splits the mapping (core dumps leave file-backed text out
+/// anyway); unlike the MADV_RANDOM of split_read_only_segments it keeps readahead, so a binary not yet in the page
+/// cache still reads in large chunks. Runs before main in every dist or lite binary that links this crate on x86_64
+/// Linux (cfg nanocode_text_order), so hosts that embed nanocode get it as the CLI does.
 #[cfg(nanocode_text_order)]
 pub fn split_cold_segments() {
     unsafe extern "C" {
@@ -105,42 +106,6 @@ static SPLIT_COLD_SEGMENTS: extern "C" fn() = {
     split
 };
 
-/// Drops the pages of an object's relocation table (.rela.dyn): the dynamic linker read all of it to relocate the
-/// object before any constructor ran and nothing reads it again, but its file pages stay mapped.
-#[cfg(nanocode_text_order)]
-unsafe fn release_relocations(object: &libc::dl_phdr_info, headers: &[libc::Elf64_Phdr]) {
-    let base = object.dlpi_addr as usize;
-    let Some(dynamic) = headers
-        .iter()
-        .find(|header| header.p_type == libc::PT_DYNAMIC)
-    else {
-        return;
-    };
-    let (mut table, mut bytes) = (0, 0);
-    let mut entry = (base + dynamic.p_vaddr as usize) as *const libc::Elf64_Dyn;
-    loop {
-        let item = unsafe { *entry };
-        match item.d_tag {
-            libc::DT_NULL => break,
-            libc::DT_RELA => table = item.d_val as usize,
-            libc::DT_RELASZ => bytes = item.d_val as usize,
-            _ => {}
-        }
-        entry = unsafe { entry.add(1) };
-    }
-    if table == 0 || bytes == 0 {
-        return;
-    }
-    // glibc rewrites the dynamic section's addresses to where the object loaded; other loaders leave them relative.
-    let first = if table < base { base + table } else { table };
-    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
-        .expect("the page size is positive");
-    let (from, to) = (first.next_multiple_of(page), (first + bytes) / page * page);
-    if to > from {
-        unsafe { libc::madvise(from as *mut libc::c_void, to - from, libc::MADV_DONTNEED) };
-    }
-}
-
 #[cfg(nanocode_text_order)]
 unsafe extern "C" fn split_cold_object(
     info: *mut libc::dl_phdr_info,
@@ -148,20 +113,22 @@ unsafe extern "C" fn split_cold_object(
     hot: *mut libc::c_void,
 ) -> libc::c_int {
     let [start, end] = unsafe { *hot.cast::<[usize; 2]>() };
-    let object = unsafe { &*info };
-    let headers =
-        unsafe { std::slice::from_raw_parts(object.dlpi_phdr, usize::from(object.dlpi_phnum)) };
-    if !headers.iter().any(|header| {
-        let first = object.dlpi_addr as usize + header.p_vaddr as usize;
-        header.p_type == libc::PT_LOAD && (first..first + header.p_memsz as usize).contains(&start)
-    }) {
-        return 0;
-    }
+    let unwind = unsafe { unwind_tables(&*info) };
     unsafe {
-        release_relocations(object, headers);
         each_read_only_range(info, |first, last, page| {
-            let (skip, resume) = (start / page * page, end.next_multiple_of(page));
-            for (from, to) in [(first, last.min(skip)), (first.max(resume), last)] {
+            libc::madvise(
+                first as *mut libc::c_void,
+                last - first,
+                libc::MADV_DONTNEED,
+            );
+            let mut skips = [
+                (start / page * page, end.next_multiple_of(page)),
+                (unwind.0 / page * page, unwind.1.next_multiple_of(page)),
+            ];
+            skips.sort_unstable();
+            let mut from = first;
+            for (skip, resume) in skips.into_iter().chain([(last, last)]) {
+                let to = skip.clamp(from, last);
                 for at in (from..to).step_by(2 * SPLIT_PAGES * page) {
                     libc::madvise(
                         at as *mut libc::c_void,
@@ -169,10 +136,34 @@ unsafe extern "C" fn split_cold_object(
                         libc::MADV_DONTDUMP,
                     );
                 }
+                from = resume.clamp(from, last);
             }
         });
     }
-    1
+    0
+}
+
+#[cfg(nanocode_text_order)]
+unsafe fn unwind_tables(object: &libc::dl_phdr_info) -> (usize, usize) {
+    let base = object.dlpi_addr as usize;
+    let headers =
+        unsafe { std::slice::from_raw_parts(object.dlpi_phdr, usize::from(object.dlpi_phnum)) };
+    let Some(frames) = headers
+        .iter()
+        .find(|header| header.p_type == libc::PT_GNU_EH_FRAME)
+        .map(|header| base + header.p_vaddr as usize)
+    else {
+        return (0, 0);
+    };
+    headers
+        .iter()
+        .filter(|header| header.p_type == libc::PT_LOAD)
+        .map(|header| {
+            let first = base + header.p_vaddr as usize;
+            (first, first + header.p_filesz as usize)
+        })
+        .find(|&(first, end)| (first..end).contains(&frames))
+        .map_or((0, 0), |(_, end)| (frames, end))
 }
 
 pub fn release_file_pages() {
