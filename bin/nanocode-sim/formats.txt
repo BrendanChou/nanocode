@@ -29,6 +29,7 @@ row_tail 1 read build-b9cf33f deployed 2026-11-28
 claude_state 1 read build-db12e71 deployed 2026-11-28
 claude_state 2 read build-eebf5b4
 claude_state 3 read build-432b8bf deployed 2026-12-02
+claude_fold_cold 2 read build-1d16897
 claude_fold_cold 3 unreleased
 gatelog 1 read build-8afb98b
 gatelog 2 read build-a648294
@@ -41,7 +42,7 @@ gatelog_snapshot 4 read build-6207f41
 gatelog_snapshot 5 read build-5716e5d
 gatelog_snapshot 6 read build-0fff251
 gatelog_snapshot 7 read build-531f44a
-gatelog_snapshot 8 read build-531f44a
+gatelog_snapshot 8 read build-1d16897
 gatelog_snapshot_turns 1 read build-0fff251
 gatelog_delta 1 unreleased
 nanocode_formats_table 1 read build-de300ce deployed 2026-11-28

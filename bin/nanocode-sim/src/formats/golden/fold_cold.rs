@@ -16,7 +16,8 @@ fn versions() -> Vec<String> {
 
 fn write(version: &str) -> Result<Vec<u8>, String> {
     match version {
-        "3" => nanocode::claude::sim::fold_cold_fixture_for_sim(),
+        "2" => nanocode::claude::sim::fold_cold_fixture_for_sim(false),
+        "3" => nanocode::claude::sim::fold_cold_fixture_for_sim(true),
         other => Err(format!("no writer writes claude_fold_cold {other}")),
     }
 }

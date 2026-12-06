@@ -4586,7 +4586,7 @@ pub fn check_spliced_wire_body_literal(literal: &str) -> Result<String, String> 
 
 #[cfg(not(target_family = "wasm"))]
 #[doc(hidden)]
-pub fn fold_cold_fixture_for_sim() -> Result<Vec<u8>, String> {
+pub fn fold_cold_fixture_for_sim(marked: bool) -> Result<Vec<u8>, String> {
     let messages: Vec<Message> = (0..24_usize)
         .map(|at| {
             let role = if at % 2 == 0 {
@@ -4649,7 +4649,7 @@ pub fn fold_cold_fixture_for_sim() -> Result<Vec<u8>, String> {
     let packing = fold.measure().map_err(|error| error.to_string())?;
     let small = crate::sim::loose_blocks_small();
     crate::sim::small_loose_blocks(true);
-    let cold = FoldCold::of(&fold.messages, &packing, Some(&checks));
+    let cold = FoldCold::of(&fold.messages, &packing, marked.then_some(&checks[..]));
     crate::sim::small_loose_blocks(small);
     let cold = cold.map_err(|error| error.to_string())?;
     let mut fixture = Vec::new();

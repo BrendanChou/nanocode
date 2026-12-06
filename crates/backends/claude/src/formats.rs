@@ -59,8 +59,13 @@ pub(crate) fn writes(format: u8) -> bool {
 
 pub const FOLD_COLD_FAMILY: &str = "claude_fold_cold";
 
-const FOLD_COLD_RELEASES: [(u8, Option<&str>); 1] =
-    [(crate::durability::v7::FOLD_COLD_WIRE_VERSION, None)];
+const FOLD_COLD_RELEASES: [(u8, Option<&str>); 2] = [
+    (
+        crate::durability::v7::FOLD_COLD_VERSION,
+        Some("build-1d16897"),
+    ),
+    (crate::durability::v7::FOLD_COLD_WIRE_VERSION, None),
+];
 
 const FOLD_COLD_DEFAULT: Option<u8> = None;
 
