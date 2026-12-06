@@ -1007,7 +1007,8 @@ impl SnapshotWriter {
                     tight.get(),
                     SNAPSHOT_WINDOW_LOG,
                 )
-                .map_err(|error| WireError::Codec(error.to_string()))?;
+                .map_err(|error| WireError::Codec(error.to_string()))?
+                .tables(SNAPSHOT_TABLE_LOG);
                 SnapshotSink::Zstd {
                     encoder,
                     dictionary,
@@ -1036,6 +1037,8 @@ impl SnapshotWriter {
 }
 
 const SNAPSHOT_WINDOW_LOG: u32 = 20;
+
+const SNAPSHOT_TABLE_LOG: u32 = 15;
 
 fn single_stream_version() -> u8 {
     crate::formats::snapshot_writable().min(crate::formats::SECTIONED_SNAPSHOT - 1)

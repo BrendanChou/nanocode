@@ -97,25 +97,37 @@ fn capped(mut chosen: Parameters, window_log: u32) -> Parameters {
     chosen
 }
 
+fn tabled(mut chosen: Parameters, table_log: u32) -> Parameters {
+    chosen.hash_log = chosen.hash_log.min(table_log).max(HASH_LOG_MIN);
+    chosen.chain_log = chosen.chain_log.min(table_log - 1).max(HASH_LOG_MIN);
+    chosen
+}
+
 pub fn compress(content: &[u8], level: i32) -> Result<Vec<u8>> {
     compress_with_dictionary(content, &[], level)
 }
 
 pub fn compress_with_dictionary(content: &[u8], dictionary: &[u8], level: i32) -> Result<Vec<u8>> {
     if dictionary.is_empty() {
-        return compress_joined(content, content.len(), 0, level);
+        return compress_joined(content, content.len(), 0, level, TABLE_LOG_MAX);
     }
     let joined = [dictionary, content].concat();
-    compress_joined(&joined, content.len(), dictionary.len(), level)
+    compress_joined(&joined, content.len(), dictionary.len(), level, TABLE_LOG_MAX)
 }
 
-fn compress_joined(data: &[u8], content: usize, dictionary: usize, level: i32) -> Result<Vec<u8>> {
+fn compress_joined(
+    data: &[u8],
+    content: usize,
+    dictionary: usize,
+    level: i32,
+    table_log: u32,
+) -> Result<Vec<u8>> {
     assert_eq!(
         data.len(),
         content + dictionary,
         "a frame's data is its dictionary and content"
     );
-    let chosen = choose(level, content, dictionary)?;
+    let chosen = tabled(choose(level, content, dictionary)?, table_log);
     let window = 1_usize << chosen.window_log;
     let single_segment = content <= window;
     let mut out =
@@ -140,9 +152,12 @@ const STREAMED_SIZE_AT: usize = 4 + 1 + 1;
 
 const DRAIN_BYTES: usize = 1 << 18;
 
+const TABLE_LOG_MAX: u32 = 32;
+
 pub struct StreamingEncoder {
     level: i32,
     window_log: u32,
+    table_log: u32,
     dictionary: usize,
     data: Vec<u8>,
     held: usize,
@@ -171,11 +186,21 @@ impl StreamingEncoder {
         Ok(Self {
             level,
             window_log,
+            table_log: TABLE_LOG_MAX,
             dictionary: dictionary.len(),
             data,
             held: held + 2 * BLOCK_SIZE_MAX,
             streamed: None,
         })
+    }
+
+    pub fn tables(mut self, table_log: u32) -> Self {
+        assert!(
+            table_log > HASH_LOG_MIN,
+            "a frame's match tables hold more than {HASH_LOG_MIN} bits of hash"
+        );
+        self.table_log = table_log;
+        self
     }
 
     pub const fn content_len(&self) -> u64 {
@@ -207,7 +232,13 @@ impl StreamingEncoder {
     pub fn finish(mut self) -> Result<Vec<u8>> {
         let Some(mut streamed) = self.streamed.take() else {
             let content = self.data.len() - self.dictionary;
-            return compress_joined(&self.data, content, self.dictionary, self.level);
+            return compress_joined(
+                &self.data,
+                content,
+                self.dictionary,
+                self.level,
+                self.table_log,
+            );
         };
         streamed.blocks(&mut self.data, true);
         let size = streamed.drained + (self.data.len() - self.dictionary) as u64;
@@ -219,18 +250,24 @@ impl StreamingEncoder {
 
     fn start(&mut self) -> Result<()> {
         let content = self.data.len() - self.dictionary;
-        let chosen = capped(
-            choose(self.level, 1 << 30, self.dictionary)?,
-            self.window_log,
+        let chosen = tabled(
+            capped(
+                choose(self.level, 1 << 30, self.dictionary)?,
+                self.window_log,
+            ),
+            self.table_log,
         );
         let window = 1_usize << chosen.window_log;
         if content <= window || content + self.dictionary <= 1 << 20 {
             return Ok(());
         }
         assert_eq!(
-            capped(
-                choose(self.level, content, self.dictionary)?,
-                self.window_log
+            tabled(
+                capped(
+                    choose(self.level, content, self.dictionary)?,
+                    self.window_log
+                ),
+                self.table_log
             ),
             chosen,
             "a frame past its window keeps the parameters of any longer frame"
