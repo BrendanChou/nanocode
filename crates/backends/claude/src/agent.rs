@@ -8350,6 +8350,9 @@ pub struct ClaudeParityProbe {
     pub compaction_threshold_1m: u64,
     pub bash_first_covers_models: bool,
     pub image_block_wire_forwarded: bool,
+    pub tool_result_event_redacts_base64: bool,
+    pub cold_max_thinking_wire_ok: bool,
+    pub code_mode_docs_read_image: bool,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -8435,7 +8438,7 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         && matches!(bounded_30k, ToolResultContent::Text(ref s) if s.contains("tokens truncated"));
     let now_secs = nanocode_platform::unix_millis() / 1000;
     let api_cache_state = assemble::build_inner(ClaudeBuilder::new(Claude::new(
-        client,
+        client.clone(),
         "claude-opus-5-5",
     )))
     .map_err(|error| error.to_string())?
@@ -8482,6 +8485,90 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         }),
         ToolResultContent::Text(_) => false,
     };
+    let large_b64 = "B".repeat(200_000);
+    let large_image_reply = crate::claude_tools::reply(
+        nanocode_tools::ToolOutputBody::Content(vec![
+            nanocode_tools::ToolOutputContent::InputImage {
+                image_url: format!("data:image/png;base64,{large_b64}"),
+                detail: nanocode_agent_core::input::ImageDetail::Auto,
+            },
+        ]),
+        true,
+        None,
+        None,
+    );
+    let wire_keeps_full_b64 = match &large_image_reply.content {
+        ToolResultContent::Blocks(blocks) => blocks
+            .first()
+            .and_then(|b| b.pointer("/source/data"))
+            .and_then(Value::as_str)
+            .is_some_and(|d| d.len() == 200_000),
+        ToolResultContent::Text(_) => false,
+    };
+    let sanitized_blocks = match large_image_reply.content {
+        ToolResultContent::Blocks(blocks) => event::sanitize_event_blocks(&blocks),
+        ToolResultContent::Text(_) => Vec::new(),
+    };
+    let sanitized_json = serde_json::to_string(&sanitized_blocks).unwrap_or_default();
+    let tool_result_event_redacts_base64 = wire_keeps_full_b64
+        && sanitized_json.len() < 1024
+        && !sanitized_json.contains("BBBBBBBBBBBB")
+        && sanitized_json.contains(r#""encoded_bytes":200000"#);
+
+    let cold_max_thinking_wire_ok = ["claude-opus-5-5", "claude-sonnet-5-5"]
+        .iter()
+        .all(|model| {
+            let Ok(builder) = ClaudeBuilder::new(Claude::new(client.clone(), *model))
+                .headless(true)
+                .thinking(Thinking::Max)
+            else {
+                return false;
+            };
+            let Ok((state, _, _)) = assemble::build_inner(builder) else {
+                return false;
+            };
+            let req = state.request_template(None, EffortPin::Unpinned);
+            let thinking_ok = req
+                .thinking
+                .as_ref()
+                .and_then(|v| v.get("type"))
+                .and_then(Value::as_str)
+                == Some("adaptive");
+            let effort_ok = req
+                .output_config
+                .as_ref()
+                .and_then(|v| v.effort)
+                == Some(crate::Effort::Max);
+            let profile = crate::FrozenWireProfile::for_sim(false, "sim-cold-max".to_owned());
+            let Ok(prepared) = profile
+                .view()
+                .prepare_cached_wire_stamped::<crate::Message>(&req, &[], false, None, None)
+            else {
+                return false;
+            };
+            let sub_id = nanocode_backend_claude_client::SubscriptionIdentity::default();
+            let headers = nanocode_backend_claude_client::messages_headers(
+                nanocode_http::types::header::HeaderMap::new(),
+                &prepared,
+                Some(&sub_id),
+                "sim-cold-max",
+                false,
+            );
+            let beta_ok = headers.ok().and_then(|h| {
+                h.get("anthropic-beta")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|b| {
+                        b.contains("effort-2025-11-24")
+                            && b.contains("interleaved-thinking-2025-05-14")
+                    })
+            }) == Some(true);
+            thinking_ok && effort_ok && beta_ok
+        });
+
+    let code_mode_docs_read_image = include_str!("../prompts/code_mode.md")
+        .contains("tools.Read({ file_path })")
+        && include_str!("../prompts/code_mode.md").contains("surfaces the image");
+
     Ok(ClaudeParityProbe {
         headless_display,
         interactive_display,
@@ -8502,6 +8589,9 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         compaction_threshold_1m,
         bash_first_covers_models,
         image_block_wire_forwarded,
+        tool_result_event_redacts_base64,
+        cold_max_thinking_wire_ok,
+        code_mode_docs_read_image,
     })
 }
 

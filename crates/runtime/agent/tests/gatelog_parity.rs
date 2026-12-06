@@ -1050,3 +1050,92 @@ fn fallback_cost_derived_from_model_out_when_turn_cost_absent() {
         assert!((cost.expect("hedged fallback cost") - 0.000108).abs() < 1e-12, "got {cost:?}");
     });
 }
+
+// 8. Claude ModelOut round-tripped through Messages Extract + GateLog preserves
+// input_tokens, cached_tokens, cache_write_tokens, and output_tokens without zeroing.
+#[test]
+fn claude_gatelog_preserves_cache_and_output_usage() {
+    use nanocode_agent::durability::facts::{Fact, ModelOut, Value};
+    use nanocode_gates::Messages;
+    let rt = nanocode_executor::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    rt.block_on(async {
+        let store = make_store();
+        let make_log = |store: &Arc<MemoryGates>| {
+            let config = GateConfig {
+                store: Arc::clone(store) as SharedGates,
+                policy: Policy {
+                    codec: Codec::Plain,
+                    at_risk: AtRisk::default(),
+                    seen: Window::Turns(64),
+                    thinking: ThinkingRetention::Session,
+                },
+                extract: Arc::new(Messages::new(vec!["exec".to_owned()])),
+                tools: Arc::new(MinimalTools),
+                workspace: None,
+            };
+            let facts = Arc::new(GateFacts::new(config));
+            facts.log(SESSION_ID)
+        };
+        {
+            let log = GateLog::new_sync_durable(make_log(&store), SESSION_ID)
+                .await
+                .expect("open sync durable");
+            log.submit(&submission("t1")).await.expect("submit");
+            log.start("t1").await.expect("start");
+            let raw = serde_json::value::to_raw_value(&json!({
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-5-5",
+                "stop_reason": "end_turn",
+                "content": [{ "type": "text", "text": "done" }],
+                "usage": {
+                    "input_tokens": 4,
+                    "cache_read_input_tokens": 11487,
+                    "cache_creation_input_tokens": 978,
+                    "output_tokens": 151
+                }
+            }))
+            .expect("raw");
+            log.facts()
+                .append_at_tip(Box::new(move |_unseen, sink| {
+                    sink.append(Fact::ModelOut(ModelOut {
+                        turn: "t1".to_owned(),
+                        response: Value::Inline(raw),
+                        content: None,
+                        replayed: false,
+                        duration_ns: Some(2500),
+                        attempt: None,
+                        time_to_first_event_ns: None,
+                        time_to_first_output_ns: None,
+                    }))
+                }))
+                .await
+                .expect("append model_out");
+            let mut outcome = Map::new();
+            outcome.insert("ok".to_owned(), json!("done"));
+            log.finish("t1", TurnState::Completed, &outcome).await.expect("finish");
+        }
+        let reopened = GateLog::new_sync_durable(make_log(&store), SESSION_ID)
+            .await
+            .expect("reopen sync durable");
+        let page = reopened.page(0, 100).await.expect("page");
+        let completed = page
+            .events
+            .iter()
+            .filter_map(|e| serde_json::from_str::<serde_json::Value>(e.event.get()).ok())
+            .find(|v| v["event"]["type"] == "model.call.completed")
+            .expect("expected model.call.completed event");
+        let usage = &completed["event"]["payload"]["usage"];
+        assert_eq!(completed["event"]["payload"]["model"], "claude-opus-5-5");
+        assert_eq!(usage["input_tokens"], 12469);
+        assert_eq!(usage["input_tokens_details"]["cached_tokens"], 11487);
+        assert_eq!(usage["input_tokens_details"]["cache_write_tokens"], 978);
+        assert_eq!(usage["output_tokens"], 151);
+        assert_eq!(usage["total_tokens"], 12620);
+    });
+}

@@ -176,7 +176,7 @@ struct Text<T> {
 #[serde(rename_all = "snake_case")]
 enum Shown<'a> {
     Text(&'a str),
-    ContentBlocks(&'a [Value]),
+    ContentBlocks(Vec<Value>),
 }
 
 #[derive(Serialize)]
@@ -218,6 +218,31 @@ impl Serialize for Metadata<'_> {
             value => value.serialize(serializer),
         }
     }
+}
+
+pub(super) fn sanitize_event_blocks(blocks: &[Value]) -> Vec<Value> {
+    blocks
+        .iter()
+        .cloned()
+        .map(|mut block| {
+            if block.get("type").and_then(Value::as_str) == Some("image")
+                && let Some(source) = block.get_mut("source").and_then(Value::as_object_mut)
+                && source.get("type").and_then(Value::as_str) == Some("base64")
+                && let Some(data_len) = source
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .map(str::len)
+                    .filter(|len| *len > 256)
+            {
+                source.insert(
+                    "data".to_owned(),
+                    Value::String(format!("[omitted base64: {data_len} bytes]")),
+                );
+                source.insert("encoded_bytes".to_owned(), Value::from(data_len));
+            }
+            block
+        })
+        .collect()
 }
 
 fn encoded_len(value: Option<&Value>) -> usize {
@@ -271,7 +296,7 @@ impl<'a> ToolResult<'a> {
             original_bytes,
             result: match content {
                 ToolResultContent::Text(text) => Shown::Text(text),
-                ToolResultContent::Blocks(blocks) => Shown::ContentBlocks(blocks),
+                ToolResultContent::Blocks(blocks) => Shown::ContentBlocks(sanitize_event_blocks(blocks)),
             },
             structured_result: if large {
                 Cow::Owned(image_reference(structured_result))
@@ -370,5 +395,34 @@ impl<'a> NestedToolResult<'a> {
             started_after_ns: call.get("started_after_ns"),
             parent_call_id: parent,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn sanitize_event_blocks_redacts_large_base64_images_without_mutating_small_blocks() {
+        let payload = "A".repeat(200_000);
+        let blocks = vec![
+            json!({"type": "text", "text": "screenshot captured"}),
+            json!({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": "image/png",
+                    "data": payload,
+                }
+            }),
+        ];
+        let sanitized = sanitize_event_blocks(&blocks);
+        let encoded = serde_json::to_string(&sanitized).unwrap();
+        assert!(encoded.len() < 512, "expected compact event payload, got {} bytes", encoded.len());
+        assert!(!encoded.contains("AAAAAAAAAAAA"));
+        assert_eq!(sanitized[0]["text"], "screenshot captured");
+        assert_eq!(sanitized[1]["source"]["media_type"], "image/png");
+        assert_eq!(sanitized[1]["source"]["encoded_bytes"], 200_000);
     }
 }

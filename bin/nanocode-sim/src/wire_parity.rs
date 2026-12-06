@@ -68,6 +68,9 @@ pub enum WireParityMutation {
     CodexMultiAgentModeMissing,
     UnboundedCompletionCoalesce,
     UnboundedRemoteDispatchRetry,
+    RawBase64InToolResultEvent,
+    DropColdMaxThinking,
+    MissingCodeModeImageDoc,
 }
 
 impl WireParityMutation {
@@ -104,6 +107,9 @@ impl WireParityMutation {
         Self::CodexMultiAgentModeMissing,
         Self::UnboundedCompletionCoalesce,
         Self::UnboundedRemoteDispatchRetry,
+        Self::RawBase64InToolResultEvent,
+        Self::DropColdMaxThinking,
+        Self::MissingCodeModeImageDoc,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -141,6 +147,9 @@ impl WireParityMutation {
             "codex_multi_agent_mode_missing" => Some(Self::CodexMultiAgentModeMissing),
             "unbounded_completion_coalesce" => Some(Self::UnboundedCompletionCoalesce),
             "unbounded_remote_dispatch_retry" => Some(Self::UnboundedRemoteDispatchRetry),
+            "raw_base64_in_tool_result_event" => Some(Self::RawBase64InToolResultEvent),
+            "drop_cold_max_thinking" => Some(Self::DropColdMaxThinking),
+            "missing_code_mode_image_doc" => Some(Self::MissingCodeModeImageDoc),
             _ => None,
         }
     }
@@ -180,6 +189,9 @@ impl WireParityMutation {
             Self::CodexMultiAgentModeMissing => "codex_multi_agent_mode_missing",
             Self::UnboundedCompletionCoalesce => "unbounded_completion_coalesce",
             Self::UnboundedRemoteDispatchRetry => "unbounded_remote_dispatch_retry",
+            Self::RawBase64InToolResultEvent => "raw_base64_in_tool_result_event",
+            Self::DropColdMaxThinking => "drop_cold_max_thinking",
+            Self::MissingCodeModeImageDoc => "missing_code_mode_image_doc",
         }
     }
 
@@ -1209,6 +1221,30 @@ fn check_extended_parity(
     }
     if !probe.image_block_wire_forwarded {
         return Err("Code Mode InputImage did not serialize to an Anthropic base64 image wire block".to_owned());
+    }
+    let event_redacts_b64 = if mutation == WireParityMutation::RawBase64InToolResultEvent {
+        false
+    } else {
+        probe.tool_result_event_redacts_base64
+    };
+    if !event_redacts_b64 {
+        return Err("Claude ToolResult event leaked raw base64 PNG payload instead of redacting it".to_owned());
+    }
+    let cold_max_ok = if mutation == WireParityMutation::DropColdMaxThinking {
+        false
+    } else {
+        probe.cold_max_thinking_wire_ok
+    };
+    if !cold_max_ok {
+        return Err("cold headless Claude Opus/Sonnet 5.5 Thinking::Max lost adaptive/max effort or effort beta header".to_owned());
+    }
+    let docs_read_img = if mutation == WireParityMutation::MissingCodeModeImageDoc {
+        false
+    } else {
+        probe.code_mode_docs_read_image
+    };
+    if !docs_read_img {
+        return Err("prompts/code_mode.md missing tools.Read image surfacing guidance".to_owned());
     }
     let mut head_keepalive = head_plain.clone();
     head_keepalive.max_tokens = 0;
