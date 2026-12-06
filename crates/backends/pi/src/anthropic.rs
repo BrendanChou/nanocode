@@ -14,16 +14,25 @@ pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 pub const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
 const DEFAULT_ANTHROPIC_BETAS: &str =
     "fine-grained-tool-streaming-2025-05-14,interleaved-thinking-2025-05-14";
-const SUBSCRIPTION_ANTHROPIC_BETAS: &str =
-    "claude-code-20250219,oauth-2025-04-20,fine-grained-tool-streaming-2025-05-14,interleaved-thinking-2025-05-14";
+const SUBSCRIPTION_ANTHROPIC_BETAS: &str = "claude-code-20250219,oauth-2025-04-20,fine-grained-tool-streaming-2025-05-14,interleaved-thinking-2025-05-14";
 const CLAUDE_CODE_IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
 const MAX_RETRIES: u32 = 4;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AnthropicEndpoint {
     pub base_url: String,
     pub api_key: Option<String>,
     pub subscription: bool,
+}
+
+impl std::fmt::Debug for AnthropicEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnthropicEndpoint")
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("subscription", &self.subscription)
+            .finish()
+    }
 }
 
 impl Default for AnthropicEndpoint {
@@ -155,10 +164,7 @@ pub fn build_request(
         );
         entry.insert("input_schema".to_owned(), input_schema);
         if index + 1 == tools.len() {
-            entry.insert(
-                "cache_control".to_owned(),
-                json!({ "type": "ephemeral" }),
-            );
+            entry.insert("cache_control".to_owned(), json!({ "type": "ephemeral" }));
         }
         api_tools.push(Value::Object(entry));
     }
@@ -233,10 +239,7 @@ pub fn build_request(
         && let Some(last_block) = blocks.last_mut()
         && let Some(obj) = last_block.as_object_mut()
     {
-        obj.insert(
-            "cache_control".to_owned(),
-            json!({ "type": "ephemeral" }),
-        );
+        obj.insert("cache_control".to_owned(), json!({ "type": "ephemeral" }));
     }
 
     let rendered_messages: Vec<Value> = wire_messages
@@ -442,7 +445,10 @@ impl SseDecoder {
 
 enum InFlightBlock {
     Text(String),
-    Thinking { text: String, signature: String },
+    Thinking {
+        text: String,
+        signature: String,
+    },
     RedactedThinking(String),
     ToolUse {
         id: String,
@@ -509,7 +515,9 @@ impl StreamAccumulator {
                 let index = value
                     .get("index")
                     .and_then(Value::as_u64)
-                    .map_or(self.blocks.len(), |n| usize::try_from(n).unwrap_or(self.blocks.len()));
+                    .map_or(self.blocks.len(), |n| {
+                        usize::try_from(n).unwrap_or(self.blocks.len())
+                    });
                 let block = value.get("content_block").unwrap_or(&Value::Null);
                 let block_type = block.get("type").and_then(Value::as_str).unwrap_or("");
                 let slot = match block_type {
@@ -565,19 +573,13 @@ impl StreamAccumulator {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_owned();
-                        let raw_name = block
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
+                        let raw_name = block.get("name").and_then(Value::as_str).unwrap_or("");
                         let resolved_name = if is_subscription {
                             from_claude_code_name(raw_name, tools)
                         } else {
                             raw_name.to_owned()
                         };
-                        let initial = block
-                            .get("input")
-                            .cloned()
-                            .unwrap_or_else(|| json!({}));
+                        let initial = block.get("input").cloned().unwrap_or_else(|| json!({}));
                         InFlightBlock::ToolUse {
                             id,
                             name: resolved_name,
@@ -640,10 +642,7 @@ impl StreamAccumulator {
                 }
             }
             "message_delta" => {
-                if let Some(reason) = value
-                    .pointer("/delta/stop_reason")
-                    .and_then(Value::as_str)
-                {
+                if let Some(reason) = value.pointer("/delta/stop_reason").and_then(Value::as_str) {
                     self.stop_reason = Some(reason.to_owned());
                 }
                 if let Some(u) = value.get("usage") {
@@ -759,8 +758,9 @@ pub async fn run_stream(
     events: &AgentEventPublisher,
 ) -> Result<PiModelResponse> {
     let url = endpoint.messages_url();
-    let payload = serde_json::to_vec(body)
-        .map_err(|error| NanocodeError::InvalidRequest(format!("serialize Anthropic body: {error}")))?;
+    let payload = serde_json::to_vec(body).map_err(|error| {
+        NanocodeError::InvalidRequest(format!("serialize Anthropic body: {error}"))
+    })?;
 
     let mut attempt = 0u32;
     loop {
@@ -828,7 +828,10 @@ pub async fn run_stream(
                     err_bytes.extend_from_slice(&bytes);
                 }
             }
-            let err_text = String::from_utf8_lossy(&err_bytes);
+            let mut err_text = String::from_utf8_lossy(&err_bytes).into_owned();
+            if let Some(secret) = endpoint.api_key.as_deref().filter(|s| !s.is_empty()) {
+                err_text = err_text.replace(secret, "[REDACTED]");
+            }
             if is_retryable_status(status) && attempt < MAX_RETRIES {
                 attempt += 1;
                 nanocode_platform::sleep(Duration::from_millis(500 * u64::from(1u32 << attempt)))

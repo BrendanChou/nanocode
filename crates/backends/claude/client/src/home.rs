@@ -368,8 +368,8 @@ impl HomeMembers {
         false
     }
 
-    async fn issued(&self, rejected: &HeaderMap) -> bool {
-        self.pool.member_of(rejected).is_some() || self.signed_in().await
+    fn issued(&self, rejected: &HeaderMap) -> bool {
+        self.pool.member_of(rejected).is_some()
     }
 }
 
@@ -455,7 +455,7 @@ impl ClaudeAuthProvider for HomeFirst {
     ) -> ClaudeAuthFuture<'a, Result<bool, ClaudeAuthUnavailable>> {
         Box::pin(async move {
             match self.known() {
-                Some(members) if members.issued(rejected).await => {
+                Some(members) if members.issued(rejected) => {
                     members.pool.recover_unauthorized(rejected).await
                 }
                 _ => self.fallback.recover_unauthorized(rejected).await,
@@ -470,7 +470,7 @@ impl ClaudeAuthProvider for HomeFirst {
     ) -> ClaudeAuthFuture<'a, Result<bool, ClaudeAuthUnavailable>> {
         Box::pin(async move {
             match self.known() {
-                Some(members) if members.issued(rejected).await => {
+                Some(members) if members.issued(rejected) => {
                     members.pool.recover_throttled(rejected, response).await
                 }
                 _ => self.fallback.recover_throttled(rejected, response).await,

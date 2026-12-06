@@ -499,9 +499,16 @@ impl OpenAiAuthSource for GatewayManagedAuth {
     }
 }
 
-#[derive(Debug)]
 struct ApiKeyAuth {
     api_key: Arc<str>,
+}
+
+impl std::fmt::Debug for ApiKeyAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiKeyAuth")
+            .field("api_key", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl OpenAiAuthSource for ApiKeyAuth {

@@ -336,7 +336,11 @@ impl SubscriptionAuth {
                 self.persist(credentials, refreshed).await
             }
             Err(error) => {
-                self.inner.state.set(TokenState::Failed(error.clone()));
+                if error.contains("invalid_grant") || error.contains("sign in again") {
+                    self.inner.state.set(TokenState::Failed(error.clone()));
+                } else {
+                    self.inner.state.set(TokenState::Rejected(credentials));
+                }
                 Err(error)
             }
         }

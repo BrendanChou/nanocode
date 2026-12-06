@@ -1,9 +1,9 @@
 use crate::types::{PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage};
 use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
 use nanocode_agent_core::{NanocodeError, Result, Thinking};
-use nanocode_http::layer::{Request, RequestBody, Sender};
 use nanocode_http::Method;
 use nanocode_http::header::{HeaderMap, HeaderName, HeaderValue};
+use nanocode_http::layer::{Request, RequestBody, Sender};
 use nanocode_sync::StreamExt;
 use nanocode_types::events::EventPayload;
 use serde_json::{Map, Value, json};
@@ -13,12 +13,23 @@ pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 const MAX_RETRIES: u32 = 4;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OpenAiEndpoint {
     pub base_url: String,
     pub api_key: Option<String>,
     pub subscription: bool,
     pub model_prefix: Option<String>,
+}
+
+impl std::fmt::Debug for OpenAiEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAiEndpoint")
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("subscription", &self.subscription)
+            .field("model_prefix", &self.model_prefix)
+            .finish()
+    }
 }
 
 impl Default for OpenAiEndpoint {
@@ -288,7 +299,10 @@ pub fn build_request_body(
         .collect();
 
     let mut body = Map::new();
-    body.insert("model".to_owned(), Value::String(endpoint.wire_model(model)));
+    body.insert(
+        "model".to_owned(),
+        Value::String(endpoint.wire_model(model)),
+    );
     if endpoint.subscription && !system_prompt.is_empty() {
         body.insert(
             "instructions".to_owned(),
@@ -317,10 +331,7 @@ pub fn build_request_body(
                 "summary": "auto",
             }),
         );
-        body.insert(
-            "include".to_owned(),
-            json!(["reasoning.encrypted_content"]),
-        );
+        body.insert("include".to_owned(), json!(["reasoning.encrypted_content"]));
     }
     if endpoint.subscription {
         body.insert("text".to_owned(), json!({ "verbosity": "low" }));
@@ -396,8 +407,9 @@ pub async fn run_stream(
     events: &AgentEventPublisher,
 ) -> Result<PiModelResponse> {
     let url = endpoint.responses_url();
-    let payload = serde_json::to_vec(body)
-        .map_err(|error| NanocodeError::InvalidRequest(format!("serialize OpenAI body: {error}")))?;
+    let payload = serde_json::to_vec(body).map_err(|error| {
+        NanocodeError::InvalidRequest(format!("serialize OpenAI body: {error}"))
+    })?;
 
     let mut attempt = 0u32;
     loop {
@@ -439,8 +451,10 @@ pub async fn run_stream(
             Err(error) => {
                 if attempt < MAX_RETRIES {
                     attempt += 1;
-                    nanocode_platform::sleep(Duration::from_millis(500 * u64::from(1u32 << attempt)))
-                        .await;
+                    nanocode_platform::sleep(Duration::from_millis(
+                        500 * u64::from(1u32 << attempt),
+                    ))
+                    .await;
                     continue;
                 }
                 return Err(NanocodeError::InvalidRequest(format!(
@@ -458,7 +472,10 @@ pub async fn run_stream(
                     err_bytes.extend_from_slice(&bytes);
                 }
             }
-            let err_text = String::from_utf8_lossy(&err_bytes);
+            let mut err_text = String::from_utf8_lossy(&err_bytes).into_owned();
+            if let Some(secret) = endpoint.api_key.as_deref().filter(|s| !s.is_empty()) {
+                err_text = err_text.replace(secret, "[REDACTED]");
+            }
             if is_retryable_status(status) && attempt < MAX_RETRIES {
                 attempt += 1;
                 nanocode_platform::sleep(Duration::from_millis(500 * u64::from(1u32 << attempt)))
@@ -511,7 +528,10 @@ impl StreamAccumulator {
         let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
             return Ok(());
         };
-        let kind = value.get("type").and_then(Value::as_str).unwrap_or_default();
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         match kind {
             "response.output_text.delta" => {
                 if let Some(delta) = value.get("delta").and_then(Value::as_str)

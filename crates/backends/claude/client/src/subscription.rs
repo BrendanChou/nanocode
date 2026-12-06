@@ -565,7 +565,7 @@ impl ClaudeSubscription {
         let mut headers = HeaderMap::new();
         headers.insert("content-type", HeaderValue::from_static("application/json"));
 
-        let mut response = self
+        let mut response = match self
             .request(
                 "POST",
                 &self.inner.config.token_url,
@@ -573,15 +573,32 @@ impl ClaudeSubscription {
                 body.to_string(),
                 30_000,
             )
-            .await?;
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                if let (Some(old), Some(identity)) = (old_token, prior) {
+                    let _ = self
+                        .save(
+                            claim,
+                            State::Ready {
+                                token: old,
+                                identity,
+                            },
+                        )
+                        .await;
+                }
+                return Err(error);
+            }
+        };
 
         if response.status == 400
-            && let Some(old_token) = &old_token
+            && let Some(old) = &old_token
             && provider_error(&response.body).as_deref() == Some("invalid_scope")
         {
             claim = self.save(claim, State::Exchanging).await?;
-            body["scope"] = serde_json::Value::String(old_token.scopes.join(" "));
-            response = self
+            body["scope"] = serde_json::Value::String(old.scopes.join(" "));
+            response = match self
                 .request(
                     "POST",
                     &self.inner.config.token_url,
@@ -589,7 +606,24 @@ impl ClaudeSubscription {
                     body.to_string(),
                     30_000,
                 )
-                .await?;
+                .await
+            {
+                Ok(response) => response,
+                Err(error) => {
+                    if let (Some(old), Some(identity)) = (old_token, prior) {
+                        let _ = self
+                            .save(
+                                claim,
+                                State::Ready {
+                                    token: old,
+                                    identity,
+                                },
+                            )
+                            .await;
+                    }
+                    return Err(error);
+                }
+            };
         }
         if response.status != 200 {
             let error = provider_error(&response.body);
@@ -608,6 +642,17 @@ impl ClaudeSubscription {
             if matches!(response.status, 400 | 401) && error.as_deref() == Some("invalid_grant") {
                 self.save(claim, State::SignedOut).await?;
                 return Err(ClaudeSubscriptionError::LoginRequired);
+            }
+            if let (Some(old), Some(identity)) = (old_token, prior) {
+                let _ = self
+                    .save(
+                        claim,
+                        State::Ready {
+                            token: old,
+                            identity,
+                        },
+                    )
+                    .await;
             }
             return Err(ClaudeSubscriptionError::ProviderRejected);
         }

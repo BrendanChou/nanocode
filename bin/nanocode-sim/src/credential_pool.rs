@@ -815,6 +815,65 @@ fn run_client(
     Ok(digest)
 }
 
+fn run_invariants(mutation: CredentialPoolMutation, digest: u64) -> Result<u64, String> {
+    if mutation == CredentialPoolMutation::None {
+        let members = vec![Fake::new(0), Fake::new(1)];
+        members[0].recoverable.store(true, Ordering::Release);
+        let pool = Pool::new(members, UNHINTED_COOLDOWN)
+            .map_err(|error| format!("stale-fingerprint pool init failed: {error}"))?;
+        let first = nanocode_sync::block_on(pool.issue())
+            .map_err(|error| format!("stale-fingerprint first issue failed: {error}"))?;
+        let recovered = nanocode_sync::block_on(pool.recover_unauthorized(&first))
+            .map_err(|error| format!("stale-fingerprint recover failed: {error}"))?;
+        if !recovered {
+            return Err("expected member 0 to refresh on 401".to_owned());
+        }
+        let refreshed = nanocode_sync::block_on(pool.issue())
+            .map_err(|error| format!("stale-fingerprint second issue failed: {error}"))?;
+        if refreshed == first {
+            return Err("expected refreshed credential to differ from first".to_owned());
+        }
+        if pool.member_of(&first) != Some(0) {
+            return Err(format!(
+                "expected stale pre-refresh credential to stay attributed to member 0, got {:?}",
+                pool.member_of(&first)
+            ));
+        }
+        if !pool.throttled(&first, Some(Duration::from_secs(30))) {
+            return Err("expected stale pre-refresh 429 to cool member 0 and rotate".to_owned());
+        }
+        if pool.active() != 1 {
+            return Err(format!(
+                "expected active member to rotate to 1 after stale-fingerprint 429, got {}",
+                pool.active()
+            ));
+        }
+        let secret = "sk-ant-super-secret-token-value-123456";
+        let pi_anthropic = nanocode_backend_pi::AnthropicEndpoint {
+            base_url: "https://api.anthropic.com".to_owned(),
+            api_key: Some(secret.to_owned()),
+            subscription: false,
+        };
+        if format!("{pi_anthropic:?}").contains(secret) {
+            return Err("Pi AnthropicEndpoint Debug leaked api_key".to_owned());
+        }
+        let pi_openai = nanocode_backend_pi::OpenAiEndpoint {
+            base_url: "https://api.openai.com/v1".to_owned(),
+            api_key: Some(secret.to_owned()),
+            subscription: false,
+            model_prefix: None,
+        };
+        if format!("{pi_openai:?}").contains(secret) {
+            return Err("Pi OpenAiEndpoint Debug leaked api_key".to_owned());
+        }
+        let ag_auth = nanocode::antigravity::Auth::ApiKey(secret.to_owned());
+        if format!("{ag_auth:?}").contains(secret) {
+            return Err("Antigravity Auth::ApiKey Debug leaked secret".to_owned());
+        }
+    }
+    Ok(digest)
+}
+
 fn run_seed(seed: u64, mutation: CredentialPoolMutation) -> Outcome {
     pool_sim::mutate(mutation.rule());
     client_sim::mutate(mutation.client_rule());
@@ -826,7 +885,8 @@ fn run_seed(seed: u64, mutation: CredentialPoolMutation) -> Outcome {
     };
     let mut shape = String::new();
     let verdict = run_pool(seed, &clock, &mut stats, &mut shape)
-        .and_then(|digest| run_client(seed, &clock, &mut stats, &mut shape, digest));
+        .and_then(|digest| run_client(seed, &clock, &mut stats, &mut shape, digest))
+        .and_then(|digest| run_invariants(mutation, digest));
     pool_sim::mutate(Rule::None);
     client_sim::mutate(ClientRule::None);
     let (digest, wrong) = match verdict {

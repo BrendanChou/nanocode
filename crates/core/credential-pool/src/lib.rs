@@ -70,6 +70,7 @@ pub fn is_account_name(name: &str) -> bool {
 struct Slot {
     cooling_until_ms: AtomicU64,
     issued: AtomicU64,
+    previous: AtomicU64,
 }
 
 pub struct Pool<C> {
@@ -128,26 +129,33 @@ impl<C: Credential> Pool<C> {
     #[must_use]
     pub fn member_of(&self, issued: &C::Issued) -> Option<usize> {
         let fingerprint = fingerprint(C::fingerprint(issued).ok()?);
-        self.slots
-            .iter()
-            .position(|slot| slot.issued.load(Ordering::Acquire) == fingerprint)
+        self.slots.iter().position(|slot| {
+            slot.issued.load(Ordering::Acquire) == fingerprint
+                || slot.previous.load(Ordering::Acquire) == fingerprint
+        })
     }
 
     pub async fn issue(&self) -> Result<C::Issued, Exhausted<C::Error>> {
         let mut failures = Vec::new();
         for member in self.order() {
+            let before_cool = self.slots[member].cooling_until_ms.load(Ordering::Acquire);
             let issued = self.members[member].issue().await.and_then(|issued| {
                 let fingerprint = fingerprint(C::fingerprint(&issued)?);
                 if !sim::mutated(sim::Mutation::ForgetsIssuer) {
-                    self.slots[member]
+                    let prev = self.slots[member]
                         .issued
-                        .store(fingerprint, Ordering::Release);
+                        .swap(fingerprint, Ordering::AcqRel);
+                    if prev != 0 && prev != fingerprint {
+                        self.slots[member].previous.store(prev, Ordering::Release);
+                    }
                 }
                 Ok(issued)
             });
             match issued {
                 Ok(issued) => {
-                    self.active.store(member, Ordering::Release);
+                    if self.slots[member].cooling_until_ms.load(Ordering::Acquire) == before_cool {
+                        self.active.store(member, Ordering::Release);
+                    }
                     return Ok(issued);
                 }
                 Err(error) => {

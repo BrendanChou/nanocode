@@ -33,7 +33,7 @@ pub const USER_AGENT_SUBSCRIPTION: &str = "antigravity/cli/1.5.13 (aidev_client;
 pub const PLAN_USER_AGENT: &str = concat!("nanocode/", env!("CARGO_PKG_VERSION"));
 const LISTED_FAILURES: usize = 6;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Auth {
     ApiKey(String),
     Bearer(String),
@@ -41,6 +41,19 @@ pub enum Auth {
     Subscription(SubscriptionAuth),
     Plan(PlanAuth),
     None,
+}
+
+impl std::fmt::Debug for Auth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ApiKey(_) => f.write_str("Auth::ApiKey([REDACTED])"),
+            Self::Bearer(_) => f.write_str("Auth::Bearer([REDACTED])"),
+            Self::Google(_) => f.write_str("Auth::Google([REDACTED])"),
+            Self::Subscription(_) => f.write_str("Auth::Subscription([REDACTED])"),
+            Self::Plan(_) => f.write_str("Auth::Plan([REDACTED])"),
+            Self::None => f.write_str("Auth::None"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -951,7 +964,16 @@ impl Client {
             _ => false,
         };
         let body = collect(response.body).await.unwrap_or_default();
-        let body = String::from_utf8_lossy(&body).into_owned();
+        let mut body = String::from_utf8_lossy(&body).into_owned();
+        if let Some(secret) = token.as_deref().filter(|s| !s.is_empty()) {
+            body = body.replace(secret, "[REDACTED]");
+        }
+        if let Some(secret) = match &self.endpoint.auth {
+            Auth::ApiKey(key) | Auth::Bearer(key) if !key.is_empty() => Some(key.as_str()),
+            _ => None,
+        } {
+            body = body.replace(secret, "[REDACTED]");
+        }
         let failure = classify(status.as_u16(), &body);
         let final_limit = self.endpoint.route == Route::GoogleAiPlan && daily_limit(&body);
         let retry = refreshed

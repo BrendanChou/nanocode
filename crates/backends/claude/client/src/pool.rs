@@ -23,7 +23,8 @@ pub(crate) fn throttle_wait(response: &HeaderMap) -> Option<Duration> {
             (nanocode_platform::UNIX_EPOCH + Duration::from_secs(seconds))
                 .duration_since(nanocode_platform::system_time())
                 .ok()
-        });
+        })
+        .filter(|wait| !wait.is_zero());
     crate::retry_after(response).max(reset)
 }
 
