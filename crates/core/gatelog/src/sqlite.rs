@@ -643,7 +643,8 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 Some((
                     previous,
                     crate::delta::Delta {
-                        plain: Some(plain), ..
+                        row,
+                        plain: Some(plain),
                     },
                 )),
             ) => {
@@ -651,7 +652,11 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 let next = if crate::formats::gate_delta_default()
                     >= Some(crate::formats::GATE_DELTA_WINDOW_VERSION)
                 {
-                    let prev = previous.as_ref().map_or(&[][..], |(_, _, buf)| &**buf);
+                    let prev = if row.is_some() {
+                        previous.as_ref().map_or(&[][..], |(_, _, buf)| &**buf)
+                    } else {
+                        &[][..]
+                    };
                     append_window(prev, &plain)
                 } else {
                     plain
@@ -880,12 +885,17 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 Some((
                     previous,
                     crate::delta::Delta {
-                        plain: Some(plain), ..
+                        row,
+                        plain: Some(plain),
                     },
                 )),
             ) => {
-                let last_len = plain.len();
-                let prev_win = previous.as_ref().map_or(&[][..], |(_, _, buf)| buf.as_ref());
+                let last_len = plain.len().min(crate::delta::DELTA_WINDOW_MAX);
+                let prev_win = if row.is_some() {
+                    previous.as_ref().map_or(&[][..], |(_, _, buf)| buf.as_ref())
+                } else {
+                    &[][..]
+                };
                 let window = crate::delta::append_window(prev_win, &plain);
                 self.deltas
                     .insert(session.key(), (seq, last_len, Arc::from(window)));
