@@ -2739,6 +2739,7 @@ impl WireProfile<'_> {
                 .output_config
                 .as_ref()
                 .is_some_and(|config| config.format.is_some()),
+            cache_keepalive: head.max_tokens == 0,
         })
     }
 
@@ -3245,6 +3246,7 @@ impl ClaudeClient {
             speed: false,
             effort_updates: false,
             structured_outputs: false,
+            cache_keepalive: false,
         }
         .legacy_durable_input()
     }
@@ -3871,6 +3873,10 @@ pub fn messages_headers(
     if wire.structured_outputs && !betas.contains(&STRUCTURED_OUTPUTS_BETA) {
         betas.push(STRUCTURED_OUTPUTS_BETA);
     }
+    const CACHE_KEEPALIVE_BETA: &str = "cache-keepalive-2026-09-03";
+    if wire.cache_keepalive && !betas.contains(&CACHE_KEEPALIVE_BETA) {
+        betas.push(CACHE_KEEPALIVE_BETA);
+    }
     if wire.thread.is_some() && !betas.contains(&MESSAGE_THREADS_BETA) {
         betas.push(MESSAGE_THREADS_BETA);
     }
@@ -3965,6 +3971,7 @@ pub struct PreparedWire {
     speed: bool,
     effort_updates: bool,
     structured_outputs: bool,
+    cache_keepalive: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -4354,6 +4361,7 @@ impl PreparedWire {
             speed: false,
             effort_updates: flags.effort_updates,
             structured_outputs: flags.structured_outputs,
+            cache_keepalive: false,
         }
     }
 

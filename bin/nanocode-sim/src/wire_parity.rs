@@ -1191,6 +1191,48 @@ fn check_extended_parity(
                 .to_owned(),
         );
     }
+    if !probe.api_outlived_cache_upgrades {
+        return Err("API-key Claude session failed to upgrade 5m->1h cache TTL after >5m pause".to_owned());
+    }
+    if probe.opus_48_max_tokens != Some(128_000) {
+        return Err(format!("model_max_tokens(claude-opus-4-8) expected Some(128000), got {:?}", probe.opus_48_max_tokens));
+    }
+    if !probe.retarget_clears_unsupported {
+        return Err("retarget_template_model(claude-opus-4-8) failed to clear unsupported effort_updates/speed".to_owned());
+    }
+    if probe.compaction_threshold_1m > 1_000_000 - 128_000 {
+        return Err(format!("1M compaction threshold {} leaves dead zone below max_tokens", probe.compaction_threshold_1m));
+    }
+    if !probe.bash_first_covers_models {
+        return Err("prompts/bash-first.json missing claude-fable-5-2, claude-mythos-5-2, or claude-sonnet-5-5".to_owned());
+    }
+    if !probe.image_block_wire_forwarded {
+        return Err("Code Mode InputImage did not serialize to an Anthropic base64 image wire block".to_owned());
+    }
+    let mut head_keepalive = head_plain.clone();
+    head_keepalive.max_tokens = 0;
+    let wire_keepalive = profile_api
+        .view()
+        .prepare_cached_wire_stamped(&head_keepalive, &req_plain.messages, false, None, None)
+        .map_err(|e| format!("prepare wire_keepalive: {e}"))?;
+    let keepalive_headers = messages_headers(
+        HeaderMap::new(),
+        &wire_keepalive,
+        None,
+        "sk-ant-api03-test",
+        false,
+    )
+    .map_err(|e| format!("keepalive messages_headers: {e}"))?;
+    let keepalive_beta = keepalive_headers
+        .get("anthropic-beta")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !keepalive_beta.contains("cache-keepalive-2026-09-03") {
+        return Err(format!("max_tokens=0 cache keepalive request missing cache-keepalive-2026-09-03 beta: {keepalive_beta:?}"));
+    }
+    if plain_beta.contains("cache-keepalive-2026-09-03") {
+        return Err(format!("regular max_tokens>0 request unexpectedly emitted cache-keepalive beta: {plain_beta:?}"));
+    }
 
     let returns_ms = if mutation == WireParityMutation::RejectFloatBashTimeout {
         None

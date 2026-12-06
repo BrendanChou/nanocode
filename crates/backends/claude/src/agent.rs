@@ -806,9 +806,8 @@ fn model_max_tokens(model: &str) -> Option<u32> {
     match model {
         "claude-opus-5-5" | "claude-fable-5-5" | "claude-fable-5-2" | "claude-mythos-5-2"
         | "claude-fable-5-1" | "claude-mythos-5-1" | "claude-sonnet-5-5" | "claude-haiku-5-5"
-        | "claude-opus-5" | "claude-sonnet-5" | "claude-opus-4-6" | "claude-sonnet-4-6" => {
-            Some(128_000)
-        }
+        | "claude-opus-5" | "claude-sonnet-5" | "claude-opus-4-8" | "claude-opus-4-7"
+        | "claude-opus-4-6" | "claude-sonnet-4-6" => Some(128_000),
         "claude-haiku-4-5"
         | "claude-haiku-4-5-20251001"
         | "claude-sonnet-4-5"
@@ -5969,7 +5968,6 @@ impl State {
 
     fn outlived_cache(&self) -> bool {
         let outlived = self.automatic_cache
-            && self.client.uses_subscription()
             && !self.cache_one_hour_explicit
             && self.cache_ttl().is_none()
             && self.requested.read(|requested| match requested {
@@ -6012,8 +6010,11 @@ impl State {
     }
 
     fn speed(&self) -> Option<crate::Speed> {
-        let supported = self
-            .model()
+        self.speed_for(&self.model())
+    }
+
+    fn speed_for(&self, model: &str) -> Option<crate::Speed> {
+        let supported = model
             .parse::<nanocode_agent_core::ClaudeModel>()
             .is_ok_and(|model| ModelSelection::Claude(model).supports_fast_mode());
         (supported && self.fast_mode.load(Ordering::SeqCst)).then_some(crate::Speed::Fast)
@@ -6200,12 +6201,26 @@ impl State {
         })
     }
     fn effort_updates_active(&self) -> bool {
+        self.effort_updates_for(&self.model())
+    }
+
+    fn effort_updates_for(&self, model: &str) -> bool {
         !self.client.uses_subscription()
             && !self.thinking_mode.get().disabled()
-            && self
-                .model()
+            && model
                 .parse::<nanocode_agent_core::ClaudeModel>()
                 .is_ok_and(nanocode_agent_core::ClaudeModel::supports_effort_updates)
+    }
+
+    pub(super) fn retarget_template_model(&self, template: &mut MessagesRequest, model: &str) {
+        model.clone_into(&mut template.model);
+        template.effort_updates = self.effort_updates_for(model);
+        template.speed = self.speed_for(model);
+        if self.max_tokens.is_none()
+            && let Some(cap) = model_max_tokens(model)
+        {
+            template.max_tokens = cap;
+        }
     }
     async fn wire_cleared(
         &self,
@@ -6968,11 +6983,20 @@ impl State {
         if let Some(limit) = *self.auto_compact_token_limit.get() {
             return limit.min(self.context_window_tokens);
         }
-        let reserve = DEFAULT_COMPACTION_RESERVED_TOKENS;
         let window = self
             .auto_compact_window_tokens
             .unwrap_or(self.context_window_tokens)
             .min(self.context_window_tokens);
+        let output_reserve = u64::from(
+            self.max_tokens
+                .or_else(|| model_max_tokens(&self.model()))
+                .unwrap_or(0),
+        );
+        let reserve = if window > STANDARD_CONTEXT_WINDOW_TOKENS {
+            DEFAULT_COMPACTION_RESERVED_TOKENS.max(output_reserve.saturating_add(13_000))
+        } else {
+            DEFAULT_COMPACTION_RESERVED_TOKENS
+        };
 
         if window <= reserve {
             return window.saturating_mul(95) / 100;
@@ -8320,6 +8344,12 @@ pub struct ClaudeParityProbe {
     pub code_mode_20k_preserved: bool,
     pub code_mode_30k_truncated: bool,
     pub code_mode_limit_tokens: u64,
+    pub api_outlived_cache_upgrades: bool,
+    pub opus_48_max_tokens: Option<u32>,
+    pub retarget_clears_unsupported: bool,
+    pub compaction_threshold_1m: u64,
+    pub bash_first_covers_models: bool,
+    pub image_block_wire_forwarded: bool,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -8348,7 +8378,7 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
     .map_err(|error| error.to_string())?
     .0;
     let sonnet_state = assemble::build_inner(
-        ClaudeBuilder::new(Claude::new(client, "claude-sonnet-5-5")).headless(true),
+        ClaudeBuilder::new(Claude::new(client.clone(), "claude-sonnet-5-5")).headless(true),
     )
     .map_err(|error| error.to_string())?
     .0;
@@ -8403,6 +8433,55 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         bound_tool_result(ToolResultContent::Text(text_30k), TOOL_RESULT_TOKEN_LIMIT);
     let code_mode_30k_truncated = dropped_30k.is_some()
         && matches!(bounded_30k, ToolResultContent::Text(ref s) if s.contains("tokens truncated"));
+    let now_secs = nanocode_platform::unix_millis() / 1000;
+    let api_cache_state = assemble::build_inner(ClaudeBuilder::new(Claude::new(
+        client,
+        "claude-opus-5-5",
+    )))
+    .map_err(|error| error.to_string())?
+    .0;
+    api_cache_state
+        .requested_at
+        .store(now_secs.saturating_sub(420), Ordering::SeqCst);
+    let api_outlived_cache_upgrades = api_cache_state.outlived_cache();
+    let opus_48_max_tokens = model_max_tokens("claude-opus-4-8");
+    let mut retarget_req = headless_state.request_template(Some(crate::Speed::Fast), EffortPin::Unpinned);
+    headless_state.retarget_template_model(&mut retarget_req, "claude-opus-4-8");
+    let retarget_clears_unsupported = retarget_req.model == "claude-opus-4-8"
+        && !retarget_req.effort_updates
+        && retarget_req.speed.is_none()
+        && retarget_req.max_tokens == 128_000;
+    let compaction_threshold_1m = headless_state.compaction_threshold();
+    let bf = crate::upstream::bash_first();
+    let bash_first_covers_models = [
+        "claude-fable-5-1",
+        "claude-fable-5-2",
+        "claude-mythos-5-2",
+        "claude-sonnet-5-5",
+        "claude-opus-5-5",
+    ]
+    .iter()
+    .all(|m| bf.models.iter().any(|entry| entry.model == *m));
+    let image_reply = crate::claude_tools::reply(
+        nanocode_tools::ToolOutputBody::Content(vec![
+            nanocode_tools::ToolOutputContent::InputImage {
+                image_url: "data:image/png;base64,iVBORw0KGgo=".into(),
+                detail: nanocode_agent_core::input::ImageDetail::Auto,
+            },
+        ]),
+        true,
+        None,
+        None,
+    );
+    let image_block_wire_forwarded = match &image_reply.content {
+        ToolResultContent::Blocks(blocks) => blocks.first().is_some_and(|block| {
+            block.get("type").and_then(Value::as_str) == Some("image")
+                && block.pointer("/source/type").and_then(Value::as_str) == Some("base64")
+                && block.pointer("/source/media_type").and_then(Value::as_str) == Some("image/png")
+                && block.pointer("/source/data").and_then(Value::as_str) == Some("iVBORw0KGgo=")
+        }),
+        ToolResultContent::Text(_) => false,
+    };
     Ok(ClaudeParityProbe {
         headless_display,
         interactive_display,
@@ -8417,6 +8496,12 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         code_mode_20k_preserved: dropped_20k.is_none(),
         code_mode_30k_truncated,
         code_mode_limit_tokens: TOOL_RESULT_TOKEN_LIMIT,
+        api_outlived_cache_upgrades,
+        opus_48_max_tokens,
+        retarget_clears_unsupported,
+        compaction_threshold_1m,
+        bash_first_covers_models,
+        image_block_wire_forwarded,
     })
 }
 

@@ -1202,10 +1202,10 @@ impl State {
         if conversation.escalated
             && let Some(escalation) = &self.escalation
         {
-            escalation.model.clone_into(&mut template.model);
+            self.retarget_template_model(&mut template, &escalation.model);
         }
         if let Some(model) = conversation.fallback_latch.model() {
-            model.clone_into(&mut template.model);
+            self.retarget_template_model(&mut template, model);
         }
         let kept = self.kept_prefix.get();
         let dynamic = match self.dynamic_tools.is_empty() {

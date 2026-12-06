@@ -19,6 +19,7 @@ use nanocode_tool_host::{
 use serde_json::{Value, json};
 
 const SURFACED_DOCUMENTS: usize = 4;
+const SURFACED_IMAGES: usize = 8;
 const HELD_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -975,6 +976,32 @@ fn nested_call(call: &NestedToolCall, input: Value, structured_result: Value) ->
 }
 
 fn code_reply(mut execution: CodeModeExecution, call_id: &str) -> ClaudeToolReply {
+    let emitted_images = match &execution.output {
+        ToolOutputBody::Content(items) => items
+            .iter()
+            .filter_map(|item| match item {
+                ToolOutputContent::InputImage { image_url, .. } => Some(image_url.clone()),
+                _ => None,
+            })
+            .collect::<std::collections::HashSet<_>>(),
+        ToolOutputBody::Text(_) => std::collections::HashSet::new(),
+    };
+    let mut seen_images = emitted_images;
+    let images = execution
+        .nested_calls
+        .iter()
+        .filter(|call| call.name == "Read")
+        .filter_map(|call| match &call.output {
+            ToolOutputBody::Content(items) => Some(items),
+            ToolOutputBody::Text(_) => None,
+        })
+        .flatten()
+        .filter(|item| match item {
+            ToolOutputContent::InputImage { image_url, .. } => seen_images.insert(image_url.clone()),
+            _ => false,
+        })
+        .cloned()
+        .collect::<Vec<_>>();
     let documents = execution
         .nested_calls
         .iter()
@@ -1039,6 +1066,22 @@ fn code_reply(mut execution: CodeModeExecution, call_id: &str) -> ClaudeToolRepl
                 .map(|notification| json!({"type": "text", "text": notification.text})),
         );
     }
+    if !images.is_empty() {
+        if let ToolResultContent::Text(text) = &mut reply.content {
+            let text = match std::mem::take(text) {
+                text if text.is_empty() => "(no text output)".to_owned(),
+                text => text,
+            };
+            reply.content = ToolResultContent::Blocks(vec![json!({"type": "text", "text": text})]);
+        }
+        if let ToolResultContent::Blocks(blocks) = &mut reply.content {
+            let omitted = images.len().saturating_sub(SURFACED_IMAGES);
+            blocks.extend(images.into_iter().take(SURFACED_IMAGES).map(block));
+            if omitted > 0 {
+                blocks.push(json!({"type": "text", "text": format!("[{omitted} more image(s) from inner Read calls not shown — an exec result surfaces at most {SURFACED_IMAGES} images; read fewer images per call]")}));
+            }
+        }
+    }
     if !documents.is_empty() {
         if let ToolResultContent::Text(text) = &mut reply.content {
             let text = match std::mem::take(text) {
@@ -1084,7 +1127,7 @@ fn flatten(definitions: Vec<RuntimeDefinition>) -> Vec<RuntimeDefinition> {
     flat
 }
 
-fn reply(
+pub(crate) fn reply(
     output: ToolOutputBody,
     success: bool,
     metadata: Option<Value>,

@@ -629,7 +629,10 @@ pub(super) fn run_rounds<'a>(
                 }
             };
             let response = match response {
-                Ok(response) => response,
+                Ok(response) => {
+                    cursor.context_recovery_attempted = false;
+                    response
+                }
                 Err(failure)
                     if preempt.is_some()
                         && failure.recovery.is_none()
@@ -772,7 +775,7 @@ pub(super) fn run_rounds<'a>(
                     refusing: &cursor.template.model,
                     scope: state.refusal_fallback_scope,
                 });
-                cursor.template.model = fallback.to_owned();
+                state.retarget_template_model(&mut cursor.template, fallback);
                 conversation.messages.clone_from(&pending);
                 cursor.index = index + 1;
                 state.retain_pending(&mut cursor, &pending);
@@ -840,8 +843,10 @@ pub(super) fn run_rounds<'a>(
                         .into(),
                     );
                     push_user_continuation(&mut pending, REFUSAL_RECOVERY);
-                }
-                if continuing {
+                    if continuing {
+                        push_user_continuation(&mut pending, REFUSAL_CONTINUATION);
+                    }
+                } else {
                     push_user_continuation(&mut pending, REFUSAL_CONTINUATION);
                 }
                 conversation.messages.clone_from(&pending);
@@ -862,7 +867,7 @@ pub(super) fn run_rounds<'a>(
                     main_model = %main,
                     "the refusal fallback model served the refused request; the next request returns to the main model"
                 );
-                cursor.template.model = main;
+                state.retarget_template_model(&mut cursor.template, &main);
             }
             let prior_message_id = previous_message_id.clone();
             previous_message_id = Some(response.id.clone());
@@ -1354,7 +1359,7 @@ pub(super) fn run_rounds<'a>(
                         "escalating the session to its escalation model"
                     );
                     conversation.escalated = true;
-                    cursor.template.model.clone_from(&escalation.model);
+                    state.retarget_template_model(&mut cursor.template, &escalation.model);
                     state.fact_route(&escalation.model).await?;
                 }
 
@@ -1536,18 +1541,10 @@ pub(super) fn run_rounds<'a>(
                     return Err(NanocodeError::TurnCancelled);
                 }
                 cursor.thinking_only_nudged = true;
-                pending.pop();
-                match pending
-                    .iter_mut()
-                    .rev()
-                    .find(|message| message.role() != Role::System)
-                {
-                    Some(message) if message.role() == Role::User => message
-                        .make_mut()
-                        .content
-                        .push(ContentBlock::text(NO_VISIBLE_OUTPUT)),
-                    _ => pending.push(Message::text(Role::User, NO_VISIBLE_OUTPUT).into()),
+                if assistant_view.content.is_empty() {
+                    pending.pop();
                 }
+                pending.push(Message::text(Role::User, NO_VISIBLE_OUTPUT).into());
                 conversation.messages.clone_from(&pending);
                 cursor.index = index + 1;
                 state.retain_pending(&mut cursor, &pending);
