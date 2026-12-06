@@ -20,6 +20,7 @@ const COLLECT_LIVE_DIVISOR: usize = 4;
 /// (allocated, unusable) for N / 4 new pages, which on a long-lived thread holding gigabytes is never.
 const COLLECT_PAGES_MAX: usize = 256;
 const DIRTY_SLICES_MAX: usize = 4;
+const HEAD_RETIRE_SLICES_MIN: usize = 4;
 const SHRINK_IN_PLACE_DIVISOR: usize = 2;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -132,7 +133,10 @@ impl State {
                 return;
             }
             (*page).free_local(block);
-            if (*page).used.get() == 0 && self.heads[(*page).class.get()].get() != page {
+            if (*page).used.get() == 0
+                && (self.heads[(*page).class.get()].get() != page
+                    || (*page).span.get() >= HEAD_RETIRE_SLICES_MIN)
+            {
                 self.retire(page);
             }
         }
