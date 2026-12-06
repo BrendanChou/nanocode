@@ -684,14 +684,6 @@ default_table='
 4 formats pass:8:1 --scenario formats
 1 formats_twice pass:8:1 --scenario formats --twice
 1 canary_formats_writes_unreleased_format canary:8 --scenario formats --mutation writes_unreleased_format
-1 canary_formats_migrate_gates_from_ack canary:8 --scenario formats --mutation migrate_gates_from_ack
-1 canary_formats_migrate_tools_indexed canary:8 --scenario formats --mutation migrate_tools_indexed
-1 canary_formats_migrate_refs_kept canary:8 --scenario formats --mutation migrate_refs_kept
-1 canary_formats_migrate_index_kept canary:8 --scenario formats --mutation migrate_index_kept
-1 canary_formats_migrate_tool_table_dropped canary:8 --scenario formats --mutation migrate_tool_table_dropped
-1 canary_formats_migrate_tool_table_ungated canary:8 --scenario formats --mutation migrate_tool_table_ungated
-1 canary_formats_migrate_record_first canary:8 --scenario formats --mutation migrate_record_first
-1 canary_formats_migrate_reseeded canary:8 --scenario formats --mutation migrate_reseeded
 1 canary_formats_opt_in_ignored canary:8 --scenario formats --mutation opt_in_ignored
 1 canary_formats_unwritten_layout_accepted canary:8 --scenario formats --mutation unwritten_layout_accepted
 1 canary_formats_responded_unsnapshotted canary:32 --scenario formats --mutation responded_unsnapshotted
@@ -823,23 +815,6 @@ default_table='
 1 canary_write_set_gates_preview_forgotten canary:16 --scenario write_set --subject sessions --mutation gates_preview_forgotten
 1 canary_write_set_gates_history_replies_dropped canary:16 --scenario write_set --subject sessions --mutation gates_history_replies_dropped
 1 canary_write_set_runtime_title_value_stale canary:16 --scenario write_set --subject sessions --mutation runtime_title_value_stale
-1 write_set_migrate_native pass --scenario write_set --subject migrate_native
-1 canary_write_set_migrate_record_first canary:16 --scenario write_set --subject migrate_native --mutation migrate_record_first
-1 canary_write_set_migrate_reseeded canary:16 --scenario write_set --subject migrate_native --mutation migrate_reseeded
-1 canary_write_set_migrate_cache_key_unrestored canary:16 --scenario write_set --subject migrate_native --mutation migrate_cache_key_unrestored
-1 canary_write_set_migrate_counters_dropped canary:16 --scenario write_set --subject migrate_native --mutation migrate_counters_dropped
-1 canary_write_set_migrate_turns_dropped canary:16 --scenario write_set --subject migrate_native --mutation migrate_turns_dropped
-1 canary_write_set_migrate_unfinished_dropped canary:16 --scenario write_set --subject migrate_native --mutation migrate_unfinished_dropped
-1 canary_write_set_migrate_unfinished_settled canary:16 --scenario write_set --subject migrate_native --mutation migrate_unfinished_settled
-1 canary_write_set_migrate_rounds_kept canary:16 --scenario write_set --subject migrate_native --mutation migrate_rounds_kept
-1 canary_write_set_migrate_steers_kept canary:16 --scenario write_set --subject migrate_native --mutation migrate_steers_kept
-1 canary_write_set_migrate_steers_dropped canary:16 --scenario write_set --subject migrate_native --mutation migrate_steers_dropped
-1 canary_write_set_migrate_partial_unresumed canary:32 --scenario write_set --subject migrate_native --mutation migrate_partial_unresumed
-1 canary_write_set_migrate_context_unreinjected canary:400 --scenario write_set --subject migrate_native --mutation migrate_context_unreinjected
-1 canary_write_set_migrate_cells_unreplayed canary:64 --scenario write_set --subject migrate_native --mutation gates_cells_unreplayed
-1 canary_write_set_migrate_cells_redispatched canary:64 --scenario write_set --subject migrate_native --mutation gates_cells_redispatched
-1 canary_write_set_migrate_cells_dropped canary:64 --scenario write_set --subject migrate_native --mutation migrate_cells_dropped
-1 canary_write_set_migrate_marker_trusted canary:16 --scenario write_set --subject migrate_native --mutation migrate_marker_trusted
 1 write_set_shard pass --scenario write_set --subject shard
 1 canary_write_set_shard_acks_before_flush canary:16 --scenario write_set --subject shard --mutation shard_acks_before_flush
 1 canary_write_set_shard_row_per_frame canary:16 --scenario write_set --subject shard --mutation shard_row_per_frame

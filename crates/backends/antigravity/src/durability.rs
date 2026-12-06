@@ -503,8 +503,7 @@ fn unfinished_facts(
 }
 
 fn counted(mut counters: crate::fold::Counters) -> Option<crate::fold::Counters> {
-    if counters.executions == 0 || crate::sim::mutated(crate::sim::Mutation::MigrateCountersDropped)
-    {
+    if counters.executions == 0 {
         return None;
     }
     counters.executions -= 1;

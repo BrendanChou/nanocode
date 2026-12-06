@@ -176,21 +176,6 @@ fn header_mut(
 #[cfg(not(nanocode_gates_only))]
 impl Cells {
     #[must_use]
-    pub fn of(journals: Vec<CellJournal>, stored: Option<String>) -> Self {
-        if crate::sim::mutated(crate::sim::Mutation::MigrateCellsDropped) {
-            return Self::default();
-        }
-        Self {
-            cells: journals
-                .into_iter()
-                .map(|journal| (journal.cell_id, vec![whole(journal)]))
-                .collect(),
-            stored,
-            ..Self::default()
-        }
-    }
-
-    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.cells.is_empty() && self.stored.is_none()
     }
@@ -530,34 +515,6 @@ enum Write {
     None,
     Journals,
     Stored,
-}
-
-#[cfg(not(nanocode_gates_only))]
-fn whole(journal: CellJournal) -> CellJournalUpdate {
-    CellJournalUpdate {
-        session_id: journal.session_id,
-        cell_id: journal.cell_id,
-        seq: 0,
-        header: Some(CellJournalHeader {
-            version: journal.version,
-            origin_call_id: journal.origin_call_id,
-            script: journal.script,
-            tools: journal.tools,
-            stored: journal.stored,
-            started_at_ms: journal.started_at_ms,
-            prelude: journal.prelude,
-            yield_time_ms: journal.yield_time_ms,
-            max_output_tokens: journal.max_output_tokens,
-        }),
-        entries_from: 0,
-        entries: journal.entries,
-        calls: journal.calls.into_iter().map(Arc::new).collect(),
-        observer_call_id: journal.observer_call_id,
-        observer_yield_ms: journal.observer_yield_ms,
-        observer_since_ms: journal.observer_since_ms,
-        content_returned: journal.content_returned,
-        finished: journal.finished,
-    }
 }
 
 #[cfg(not(nanocode_gates_only))]

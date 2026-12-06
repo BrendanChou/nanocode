@@ -1235,19 +1235,6 @@ mod store {
                 return Ok(None);
             };
             let turn = turn.to_owned();
-            let rounds = operation.retired_model_calls > 0
-                || operation
-                    .steps
-                    .values()
-                    .filter(|step| step.kind == "model_call")
-                    .count()
-                    > 1;
-            if (rounds && crate::sim::mutated(crate::sim::Mutation::MigrateRoundsKept))
-                || (!operation.steers.is_empty()
-                    && crate::sim::mutated(crate::sim::Mutation::MigrateSteersKept))
-            {
-                return Ok(Some(Unfinished::Unsupported));
-            }
             let input: Value = self.load_payload(id, &operation.input).await?.decode()?;
             let Some(prompt) = prompt_input(&input) else {
                 return Err(Error::InvalidState(format!(
@@ -1293,11 +1280,7 @@ mod store {
                 });
             }
             let mut steers = Vec::with_capacity(operation.steers.len());
-            let dropped = crate::sim::mutated(crate::sim::Mutation::MigrateSteersDropped);
-            for (index, steer) in (operation.retired_steers + 1..)
-                .zip(operation.steers.iter())
-                .filter(|_| !dropped)
-            {
+            for (index, steer) in (operation.retired_steers + 1..).zip(operation.steers.iter()) {
                 steers.push(crate::UnfinishedSteer {
                     index,
                     message_id: steer.message_id.clone(),

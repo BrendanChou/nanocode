@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicU8, Ordering};
 #[repr(u8)]
 pub enum Mutation {
     None,
-    MigrateMarkerTrusted,
     DumpSkipsDecompress,
     DumpSkipsPrecompaction,
 }
@@ -13,7 +12,6 @@ impl Mutation {
     pub const fn name(self) -> &'static str {
         match self {
             Self::None => "none",
-            Self::MigrateMarkerTrusted => "migrate_marker_trusted",
             Self::DumpSkipsDecompress => "dump_skips_decompress",
             Self::DumpSkipsPrecompaction => "dump_skips_precompaction",
         }

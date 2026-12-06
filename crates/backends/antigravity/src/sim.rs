@@ -54,7 +54,6 @@ pub enum Mutation {
     FactsForkOverHistory,
     FactsForkRequestsDropped,
     FactsChildUnrecorded,
-    MigrateCountersDropped,
     ToolSteerWaits,
     ModelSteerWaits,
     SteerBoundaryRaces,

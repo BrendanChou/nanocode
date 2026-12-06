@@ -23,11 +23,8 @@ pub enum Mutation {
     /// The session never forgets a committed record key, so its set grows with the session.
     /// A receipt lookup the sealed index cannot rule out hydrates every sealed page.
     /// The migration keeps a turn that crashed after a tool round on the old store.
-    MigrateRoundsKept,
     /// The migration keeps a turn with steers on the old store.
-    MigrateSteersKept,
     /// The migration drops the steers of an unfinished turn.
-    MigrateSteersDropped,
     /// Spawning a facts-only session the store already holds fails instead of opening it.
     ExistingRefused,
 }
