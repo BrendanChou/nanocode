@@ -364,7 +364,7 @@ fn escape(text: &str) -> Option<(String, usize)> {
     Some((decoded, length))
 }
 
-fn final_input(arguments: &str) -> Option<String> {
+pub(crate) fn final_input(arguments: &str) -> Option<String> {
     match serde_json::from_str::<Value>(arguments) {
         Ok(Value::Object(mut arguments)) => match arguments.remove("input") {
             Some(Value::String(input)) => Some(input),

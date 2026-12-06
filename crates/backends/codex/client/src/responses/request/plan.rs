@@ -272,6 +272,10 @@ impl RequestPlan {
         self.head.len() as u64 + self.input.length + self.tail.len() as u64
     }
 
+    pub(crate) fn head(&self) -> &[u8] {
+        &self.head
+    }
+
     pub(crate) fn materialize(&self) -> Result<String, serde_json::Error> {
         let length = self.length();
         let mut out = Vec::with_capacity(usize::try_from(length).unwrap_or_default());

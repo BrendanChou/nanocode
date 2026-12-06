@@ -26,6 +26,7 @@ mod claude_code;
 mod federation;
 #[cfg(not(target_family = "wasm"))]
 mod home;
+pub mod openai_responses;
 mod pool;
 mod root_region;
 pub mod sim;
@@ -46,6 +47,7 @@ pub use auth::{
 pub use federation::{ClaudeIdentityTokenSource, ClaudeTokenCache, ClaudeWorkloadIdentity};
 #[cfg(not(target_family = "wasm"))]
 pub use home::ClaudeHomeLogin;
+pub use openai_responses::is_openai_model;
 pub use pool::ClaudeAuthPool;
 pub use root_region::{RegionError, RootRegion, checksum as root_region_checksum};
 pub use thread::{
@@ -2703,7 +2705,9 @@ impl WireProfile<'_> {
             || MessageLayout::of(messages),
             |cache| cache.layout_stamped(messages, stamp),
         );
-        if !self.subscription {
+        let openai = openai_responses::is_openai_model(&head.model);
+        let subscription = self.subscription && !openai;
+        if !subscription && !openai {
             head.validate_cache_with(layout)?;
         }
         let wire = self.wire_body(head, messages, streaming, cache, stamp)?;
@@ -2714,7 +2718,9 @@ impl WireProfile<'_> {
             tools: wire.tools,
             digests: wire.digests,
             thread: None,
-            subscription: self.subscription,
+            openai,
+            model: head.model.clone(),
+            subscription,
             streaming,
             agent: !head.tools.is_empty() || head.thinking.is_some(),
             thinking: head.thinking.is_some(),
@@ -2751,7 +2757,7 @@ impl WireProfile<'_> {
         cache: Option<&WireCache>,
         stamp: Option<WireStamp>,
     ) -> Result<WireBody, ClaudeError> {
-        if self.subscription {
+        if self.subscription && !openai_responses::is_openai_model(&head.model) {
             let (body, messages) = subscription_wire::wire(
                 head,
                 messages,
@@ -3152,7 +3158,7 @@ impl ClaudeClient {
     }
 
     pub fn prepare_request(&self, request: &mut MessagesRequest) {
-        if self.subscription_compatibility {
+        if self.subscription_compatibility && !openai_responses::is_openai_model(&request.model) {
             subscription_wire::prepare(request, &self.subscription_identity);
         }
     }
@@ -3305,7 +3311,7 @@ impl ClaudeClient {
         permit: AdmissionPermit,
     ) -> Result<ClaudeStream, ClaudeError> {
         let (response, credentials) = self.post_with_permit(wire, permit.0, false).await?;
-        self.stream_response(response, credentials)
+        self.stream_response_for(wire, response, credentials)
     }
 
     #[doc(hidden)]
@@ -3315,7 +3321,7 @@ impl ClaudeClient {
         permit: AdmissionPermit,
     ) -> Result<ClaudeStream, ClaudeError> {
         let (response, credentials) = self.post_with_permit(wire, permit.0, true).await?;
-        self.stream_response(response, credentials)
+        self.stream_response_for(wire, response, credentials)
     }
 
     pub fn wire_headers(
@@ -3324,6 +3330,14 @@ impl ClaudeClient {
         wire: &PreparedWire,
         hedge: bool,
     ) -> Result<nanocode_http::types::header::HeaderMap, ClaudeError> {
+        if wire.openai {
+            return openai_responses::wire_headers(
+                headers,
+                &self.subscription_session,
+                self.subscription_compatibility,
+                hedge,
+            );
+        }
         messages_headers(
             headers,
             wire,
@@ -3342,6 +3356,30 @@ impl ClaudeClient {
         let mut retried = false;
         let mut throttled = Vec::new();
 
+        let endpoint = if wire.openai {
+            std::borrow::Cow::Owned(openai_responses::endpoint_url(
+                &self.endpoint,
+                self.subscription_compatibility,
+            ))
+        } else {
+            std::borrow::Cow::Borrowed(&*self.endpoint)
+        };
+        let openai_body = if wire.openai {
+            let resolved = if wire.planned() {
+                Some(wire.resolved().await?)
+            } else {
+                None
+            };
+            let active = resolved.as_ref().unwrap_or(wire);
+            Some(openai_responses::build_request_body(
+                active.sent_body().as_bytes(),
+                &self.subscription_session,
+                self.subscription_compatibility,
+                true,
+            )?)
+        } else {
+            None
+        };
         let mut credentials = Vec::<String>::new();
         loop {
             let mut provider_headers = None;
@@ -3385,21 +3423,21 @@ impl ClaudeClient {
                     }
                 }
             }
-            let body = if self.root.is_some() || self.gzip_request_body(wire.sent_len()) {
+            let body = if let Some(bytes) = &openai_body {
+                transport::layer::RequestBody::from(bytes.clone())
+            } else if self.root.is_some() || self.gzip_request_body(wire.sent_len()) {
                 wire.contiguous_request_body()
             } else {
                 wire.request_body()
             };
-            let adopted = if hedge || retried || !wire.streaming {
+            let adopted = if wire.openai || hedge || retried || !wire.streaming {
                 None
             } else {
                 self.adopt_root_region(&body).await
             };
-            if let Some(root) = self
-                .root
-                .as_ref()
-                .filter(|_| wire.agent && wire.streaming && !hedge && adopted.is_none())
-                && let Some(bytes) = body.as_bytes()
+            if let Some(root) = self.root.as_ref().filter(|_| {
+                !wire.openai && wire.agent && wire.streaming && !hedge && adopted.is_none()
+            }) && let Some(bytes) = body.as_bytes()
             {
                 let mut kept = headers.clone();
                 for name in [
@@ -3419,22 +3457,34 @@ impl ClaudeClient {
                 root.sink
                     .store(Some(root_region::encode(&self.endpoint, &kept, bytes)));
             }
-            let gzip = body
-                .as_bytes()
-                .is_some_and(|bytes| self.gzip_request_body(bytes.len()));
+            let gzip = !wire.openai
+                && body
+                    .as_bytes()
+                    .is_some_and(|bytes| self.gzip_request_body(bytes.len()));
+            let anthropic_version = !wire.openai;
             let layer = self.http_layer.as_deref();
             let response = match adopted {
                 Some(response) => response?,
                 None => match &self.http {
                     HttpConnection::Client(client) => {
-                        transport::post(client, &self.endpoint, headers, body, gzip, layer).await?
+                        transport::post(
+                            client,
+                            endpoint.as_ref(),
+                            headers,
+                            body,
+                            gzip,
+                            anthropic_version,
+                            layer,
+                        )
+                        .await?
                     }
                     HttpConnection::Transport(transport) => {
                         transport::post_with(
                             transport.as_ref(),
-                            &self.endpoint,
+                            endpoint.as_ref(),
                             headers,
                             body,
+                            anthropic_version,
                             layer,
                         )
                         .await?
@@ -3539,6 +3589,19 @@ impl ClaudeClient {
         &self,
         wire: &PreparedWire,
     ) -> Result<MessageResponse, ClaudeError> {
+        if wire.openai {
+            let (response, credentials) = self.post(wire).await?;
+            let mut stream =
+                openai_responses::stream_response(response, credentials, wire.model.clone())?;
+            let first = stream
+                .next()
+                .await
+                .transpose()?
+                .ok_or(ClaudeError::IncompleteStream)?;
+            let mut message = collect_stream(first, stream).await?;
+            message.usage.count_iterations();
+            return Ok(message);
+        }
         let mut response: MessageResponse = self.post(wire).await?.0.json().await?;
         for block in &mut response.content {
             self.decode_block(block);
@@ -3555,6 +3618,18 @@ impl ClaudeClient {
     #[doc(hidden)]
     pub async fn stream_prepared(&self, wire: &PreparedWire) -> Result<ClaudeStream, ClaudeError> {
         let (response, credentials) = self.post(wire).await?;
+        self.stream_response_for(wire, response, credentials)
+    }
+
+    fn stream_response_for(
+        &self,
+        wire: &PreparedWire,
+        response: HttpResponse,
+        credentials: Vec<String>,
+    ) -> Result<ClaudeStream, ClaudeError> {
+        if wire.openai {
+            return openai_responses::stream_response(response, credentials, wire.model.clone());
+        }
         self.stream_response(response, credentials)
     }
 
@@ -3687,6 +3762,7 @@ impl ArmedRoot {
                         headers,
                         region.body.into(),
                         false,
+                        true,
                         layer,
                     )
                     .await
@@ -3697,6 +3773,7 @@ impl ArmedRoot {
                         &region.endpoint,
                         headers,
                         region.body.into(),
+                        true,
                         layer,
                     )
                     .await
@@ -3925,6 +4002,8 @@ pub struct PreparedWire {
     tools: Option<Encoding>,
     digests: Option<(nanocode_digest::Hash, nanocode_digest::Hash)>,
     thread: Option<WireBytes>,
+    openai: bool,
+    model: String,
     subscription: bool,
     streaming: bool,
     agent: bool,
@@ -4308,6 +4387,18 @@ impl PreparedWire {
     #[doc(hidden)]
     #[must_use]
     pub fn spliced(body: String, flags: SplicedWire) -> Self {
+        let model = (!body.is_empty())
+            .then(|| {
+                serde_json::from_str::<Value>(&body).ok().and_then(|value| {
+                    value
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+            })
+            .flatten()
+            .unwrap_or_default();
+        let openai = openai_responses::is_openai_model(&model);
         Self {
             body: WireBytes::Whole(Arc::new(body)),
             messages: 0..0,
@@ -4315,6 +4406,8 @@ impl PreparedWire {
             tools: None,
             digests: None,
             thread: None,
+            openai,
+            model,
             subscription: false,
             streaming: true,
             agent: flags.agent,
@@ -4516,7 +4609,9 @@ impl PreparedWire {
     }
 
     const fn wire_name(&self) -> &'static str {
-        if self.subscription {
+        if self.openai {
+            "openai_responses_v1"
+        } else if self.subscription {
             "subscription_wire_v1"
         } else {
             "messages_v1"
@@ -4894,7 +4989,7 @@ const MAX_SSE_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
 type ResponseBytes = transport::HttpBody;
 
-fn redact_error(error: ClaudeError, credentials: &[String]) -> ClaudeError {
+pub(crate) fn redact_error(error: ClaudeError, credentials: &[String]) -> ClaudeError {
     let scrub = |mut text: String| {
         for credential in credentials {
             text = text.replace(credential, "[redacted]");
@@ -4920,9 +5015,9 @@ fn redact_error(error: ClaudeError, credentials: &[String]) -> ClaudeError {
     }
 }
 
-struct SseState {
-    credentials: Vec<String>,
-    response: ResponseBytes,
+pub(crate) struct SseState {
+    pub(crate) credentials: Vec<String>,
+    pub(crate) response: ResponseBytes,
     events: Option<Box<dyn transport::layer::EventHook>>,
     bytes: Vec<u8>,
     data: Option<FrameData>,
@@ -4935,18 +5030,18 @@ struct SseState {
     cursor: usize,
 }
 
-enum FrameData {
+pub(crate) enum FrameData {
     Line(std::ops::Range<usize>),
     Joined(String),
 }
 
-struct Frame {
+pub(crate) struct Frame {
     event_name: Option<std::ops::Range<usize>>,
     data: FrameData,
 }
 
 impl SseState {
-    fn new(
+    pub(crate) fn new(
         response: ResponseBytes,
         credentials: Vec<String>,
         events: Option<Box<dyn transport::layer::EventHook>>,
@@ -4972,7 +5067,14 @@ impl SseState {
             .map_err(|_| ClaudeError::Protocol("invalid UTF-8 SSE line".into()))
     }
 
-    fn handled_event(
+    pub(crate) fn frame_data<'a>(&'a self, frame: &'a Frame) -> Result<&'a str, ClaudeError> {
+        match &frame.data {
+            FrameData::Line(range) => self.text(range.clone()),
+            FrameData::Joined(data) => Ok(data.as_str()),
+        }
+    }
+
+    pub(crate) fn handled_event(
         &mut self,
         frame: &Frame,
     ) -> Result<
@@ -5007,7 +5109,7 @@ impl SseState {
         }
     }
 
-    fn pop_frame(&mut self) -> Result<Option<Frame>, ClaudeError> {
+    pub(crate) fn pop_frame(&mut self) -> Result<Option<Frame>, ClaudeError> {
         loop {
             if self.skip_lf {
                 if self.cursor == self.bytes.len() {
@@ -5091,7 +5193,7 @@ impl SseState {
         }
     }
 
-    fn push(&mut self, chunk: &[u8]) {
+    pub(crate) fn push(&mut self, chunk: &[u8]) {
         let shift = self.frame_start;
         if shift > 0 {
             self.bytes.copy_within(shift.., 0);

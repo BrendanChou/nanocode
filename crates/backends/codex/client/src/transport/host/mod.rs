@@ -124,6 +124,7 @@ pub struct HostConnectRequest<'a> {
     turn_state: Option<&'a str>,
     headers: &'a [super::GatewayHeader],
     responses_lite: bool,
+    plain_headers: bool,
 }
 
 impl<'a> HostConnectRequest<'a> {
@@ -166,12 +167,18 @@ impl<'a> HostConnectRequest<'a> {
             turn_state,
             headers: &[],
             responses_lite: true,
+            plain_headers: false,
         }
     }
 
     #[must_use]
     pub const fn without_responses_lite(mut self) -> Self {
         self.responses_lite = false;
+        self
+    }
+
+    pub(crate) const fn with_plain_headers(mut self) -> Self {
+        self.plain_headers = true;
         self
     }
 
@@ -272,7 +279,11 @@ impl<'a> HostConnectRequest<'a> {
     }
 
     pub fn http_headers(&self) -> Result<HeaderMap, HostError> {
-        let mut headers = self.common_headers()?;
+        let mut headers = if self.plain_headers {
+            HeaderMap::new()
+        } else {
+            self.common_headers()?
+        };
         headers.insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),

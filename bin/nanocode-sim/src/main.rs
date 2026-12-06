@@ -138,6 +138,7 @@ mod wakes;
 mod websocket;
 mod whole;
 mod audit_parity;
+mod cross_provider_parity;
 mod pi_parity;
 mod wire_parity;
 mod wiring;
@@ -219,6 +220,7 @@ use crate::{
     websocket::{WebSocketMutation, WebSocketStats},
     whole::{ChildMode, JournalMutation, StoreKind, WholeOptions, WholeStats, WireKind},
     audit_parity::{AuditParityMutation, AuditParityStats},
+    cross_provider_parity::{CrossProviderParityMutation, CrossProviderParityStats},
     pi_parity::{PiParityMutation, PiParityStats},
     wire_parity::{WireParityMutation, WireParityStats},
     workspacecrash::{WorkspaceCrashMutation, WorkspaceCrashStats},
@@ -309,6 +311,7 @@ enum Scenario {
     Flips,
     Admission,
     AuditParity,
+    CrossProviderParity,
     PiParity,
     WireParity,
     HarnessBisect,
@@ -400,6 +403,7 @@ struct Args {
     flips: FlipsMutation,
     admission: AdmissionMutation,
     audit_parity: AuditParityMutation,
+    cross_provider_parity: CrossProviderParityMutation,
     pi_parity: PiParityMutation,
     wire_parity: WireParityMutation,
     harness_bisect: HarnessBisectMutation,
@@ -420,7 +424,7 @@ type Caught = BTreeMap<Invariant, (u64, u64, (u64, u64))>;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|executor|dns|board|board_shards|controlplane|cost|plog|secrets|wakes|mcp_events|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|credential_pool|held_await|holds|slog|append|spawn_burst|migrated|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory|audit_parity|pi_parity|wire_parity|harness_bisect] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
+        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|executor|dns|board|board_shards|controlplane|cost|plog|secrets|wakes|mcp_events|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|credential_pool|held_await|holds|slog|append|spawn_burst|migrated|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory|audit_parity|cross_provider_parity|pi_parity|wire_parity|harness_bisect] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
        websocket: [--mutation {}]
        http_server: [--mutation {}]
        alloc: [--mutation overstate_size|forget_free|scribble]
@@ -660,6 +664,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut flips = FlipsMutation::None;
     let mut admission = AdmissionMutation::NONE;
     let mut audit_parity = AuditParityMutation::None;
+    let mut cross_provider_parity = CrossProviderParityMutation::None;
     let mut pi_parity = PiParityMutation::None;
     let mut wire_parity = WireParityMutation::None;
     let mut harness_bisect = HarnessBisectMutation::None;
@@ -811,6 +816,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "flips" => Scenario::Flips,
                     "admission" => Scenario::Admission,
                     "audit_parity" => Scenario::AuditParity,
+                    "cross_provider_parity" => Scenario::CrossProviderParity,
                     "pi_parity" => Scenario::PiParity,
                     "wire_parity" => Scenario::WireParity,
                     "harness_bisect" => Scenario::HarnessBisect,
@@ -933,6 +939,9 @@ fn parse_args(args: &[String]) -> Option<Args> {
         (Scenario::Flips, Some(name)) => flips = FlipsMutation::parse(name)?,
         (Scenario::Admission, Some(name)) => admission = AdmissionMutation::parse(name)?,
         (Scenario::AuditParity, Some(name)) => audit_parity = AuditParityMutation::parse(name)?,
+        (Scenario::CrossProviderParity, Some(name)) => {
+            cross_provider_parity = CrossProviderParityMutation::parse(name)?;
+        }
         (Scenario::PiParity, Some(name)) => pi_parity = PiParityMutation::parse(name)?,
         (Scenario::WireParity, Some(name)) => wire_parity = WireParityMutation::parse(name)?,
         (Scenario::HarnessBisect, Some(name)) => {
@@ -1049,6 +1058,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         flips,
         admission,
         audit_parity,
+        cross_provider_parity,
         pi_parity,
         wire_parity,
         harness_bisect,
@@ -1252,6 +1262,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::AuditParity {
         return audit_parity::replay(seed, args.audit_parity);
+    }
+    if args.scenario == Scenario::CrossProviderParity {
+        return cross_provider_parity::replay(seed, args.cross_provider_parity);
     }
     if args.scenario == Scenario::PiParity {
         return pi_parity::replay(seed, args.pi_parity);
@@ -1661,6 +1674,7 @@ fn mutations() -> ExitCode {
     add("flips", FlipsMutation::names());
     add("admission", AdmissionMutation::names());
     add("audit_parity", AuditParityMutation::names());
+    add("cross_provider_parity", CrossProviderParityMutation::names());
     add("pi_parity", PiParityMutation::names());
     add("wire_parity", WireParityMutation::names());
     add("harness_bisect", HarnessBisectMutation::names());
@@ -1767,6 +1781,7 @@ struct Totals {
     flips_totals: FlipsStats,
     admission_totals: AdmissionStats,
     audit_parity_totals: AuditParityStats,
+    cross_provider_parity_totals: CrossProviderParityStats,
     pi_parity_totals: PiParityStats,
     wire_parity_totals: WireParityStats,
     harness_bisect_totals: HarnessBisectStats,
@@ -1853,6 +1868,8 @@ impl Totals {
         self.flips_totals.add(&other.flips_totals);
         self.admission_totals.add(&other.admission_totals);
         self.audit_parity_totals.add(&other.audit_parity_totals);
+        self.cross_provider_parity_totals
+            .add(&other.cross_provider_parity_totals);
         self.pi_parity_totals.add(&other.pi_parity_totals);
         self.wire_parity_totals.add(&other.wire_parity_totals);
         self.harness_bisect_totals.add(&other.harness_bisect_totals);
@@ -2302,6 +2319,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.options.verbose,
             &mut totals.audit_parity_totals,
         ),
+        Scenario::CrossProviderParity => cross_provider_parity::judge(
+            seed,
+            args.cross_provider_parity,
+            args.twice,
+            args.options.verbose,
+            &mut totals.cross_provider_parity_totals,
+        ),
         Scenario::PiParity => pi_parity::judge(
             seed,
             args.pi_parity,
@@ -2627,6 +2651,8 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::Flips && args.flips != FlipsMutation::None)
         || (args.scenario == Scenario::Admission && args.admission != AdmissionMutation::NONE)
         || (args.scenario == Scenario::AuditParity && args.audit_parity != AuditParityMutation::None)
+        || (args.scenario == Scenario::CrossProviderParity
+            && args.cross_provider_parity != CrossProviderParityMutation::None)
         || (args.scenario == Scenario::PiParity && args.pi_parity != PiParityMutation::None)
         || (args.scenario == Scenario::WireParity && args.wire_parity != WireParityMutation::None)
         || (args.scenario == Scenario::HarnessBisect
@@ -2751,6 +2777,7 @@ fn main() -> ExitCode {
         flips_totals,
         admission_totals,
         audit_parity_totals,
+        cross_provider_parity_totals,
         pi_parity_totals,
         wire_parity_totals,
         harness_bisect_totals,
@@ -3346,6 +3373,16 @@ fn main() -> ExitCode {
             args.twice,
             args.audit_parity,
             &audit_parity_totals,
+        );
+    }
+    if args.scenario == Scenario::CrossProviderParity {
+        return cross_provider_parity::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.cross_provider_parity,
+            &cross_provider_parity_totals,
         );
     }
     if args.scenario == Scenario::PiParity {

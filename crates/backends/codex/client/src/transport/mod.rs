@@ -1,3 +1,4 @@
+pub mod anthropic;
 mod api_error;
 pub(crate) mod chat;
 #[cfg(not(target_family = "wasm"))]

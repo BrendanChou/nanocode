@@ -272,7 +272,20 @@ impl ModelConfig {
             self.model_id_prefix = gateway.model_id_prefix_for(model).map(Arc::from);
         }
         self.model = model;
-        if !self.context_window_explicit {
+        if crate::client::transport::anthropic::is_anthropic_model(model.as_str()) {
+            self.responses_transport = ResponsesTransport::Https;
+            self.responses_history = ResponsesHistory::FullReplay;
+            self.store_responses = false;
+            self.websocket_warmup = false;
+            if !self.context_window_explicit {
+                self.context_window_tokens =
+                    if crate::client::transport::anthropic::is_claude_5_model(model.as_str()) {
+                        1_000_000
+                    } else {
+                        model.default_context_window_tokens()
+                    };
+            }
+        } else if !self.context_window_explicit {
             self.context_window_tokens = model.default_context_window_tokens();
         }
     }

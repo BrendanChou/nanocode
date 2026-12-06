@@ -93,23 +93,29 @@ impl Route {
 }
 
 pub fn follows_harness(route: Route, model: &ModelSelection) -> bool {
-    !matches!(route, Route::Boundless | Route::OpenCodeGo)
-        && model.as_claude().is_none()
-        && model
-            .as_codex()
-            .is_none_or(|model| !Model::ALL.contains(&model))
+    match route {
+        Route::Native => model.family().as_str() != nanocode::antigravity::FAMILY,
+        Route::Tempo => {
+            model.as_claude().is_none()
+                && model
+                    .as_codex()
+                    .is_none_or(|model| !Model::ALL.contains(&model))
+        }
+        Route::Boundless | Route::OpenCodeGo => false,
+    }
 }
 
 fn native_model(model: &ModelSelection) -> bool {
-    model.as_claude().is_some()
-        || model
-            .as_codex()
-            .is_some_and(|model| Model::ALL.contains(&model))
+    model.as_str().parse::<ClaudeModel>().is_ok()
+        || Model::known(model.as_str()).is_some_and(|known| Model::ALL.contains(&known))
 }
 
 pub fn on_harness(model: &ModelSelection, family: &nanocode::HarnessFamily) -> ModelSelection {
     let moved = ModelSelection::new(family.clone(), model.as_str());
-    match (moved.as_codex(), moved.as_claude()) {
+    match (
+        moved.as_codex().filter(|known| !known.is_custom()),
+        moved.as_claude(),
+    ) {
         (Some(model), _) => ModelSelection::Codex(model),
         (_, Some(model)) => ModelSelection::Claude(model),
         _ => moved,
@@ -599,6 +605,34 @@ fn env_secret(name: &'static str) -> Option<(&'static str, String)> {
         .map(|value| (name, value))
 }
 
+fn native_openai_responses_endpoint() -> String {
+    match env_secret("OPENAI_BASE_URL").or_else(|| env_secret("NANOCODE_OPENAI_BASE_URL")) {
+        Some((_, base)) => {
+            let trimmed = base.trim().trim_end_matches('/');
+            if trimmed.ends_with("/responses") {
+                trimmed.to_owned()
+            } else {
+                format!("{trimmed}/responses")
+            }
+        }
+        None => "https://api.openai.com/v1/responses".to_owned(),
+    }
+}
+
+fn native_anthropic_base_url() -> String {
+    match env_secret("ANTHROPIC_BASE_URL").or_else(|| env_secret("NANOCODE_ANTHROPIC_BASE_URL")) {
+        Some((_, base)) => {
+            let trimmed = base.trim().trim_end_matches('/');
+            if let Some(stripped) = trimmed.strip_suffix("/messages") {
+                stripped.to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        }
+        None => "https://api.anthropic.com/v1".to_owned(),
+    }
+}
+
 pub fn gateway(args: &GatewayArgs) -> Result<Option<Gateway>> {
     use nanocode::codex::{OpenAiAuth, transport::ResponsesGateway};
     let Some(kind) = args.gateway else {
@@ -848,6 +882,55 @@ impl Host {
         let lean_tool_arguments = config.lean_tool_arguments;
         let go_windows = config.clients.opencode_go.clone();
         let claude_go_windows = config.clients.opencode_go.clone();
+        let codex_anthropic = match env_secret("ANTHROPIC_API_KEY")
+            .or_else(|| env_secret("NANOCODE_ANTHROPIC_API_KEY"))
+        {
+            Some((_, key)) => Some(
+                OpenAi::builder(nanocode::codex::OpenAiAuth::api_key(key.trim().to_owned()))
+                    .api_base_url(native_anthropic_base_url())
+                    .transport(nanocode::codex::transport::ResponsesTransport::Https)
+                    .history(nanocode::codex::transport::ResponsesHistory::FullReplay)
+                    .store(false)
+                    .raw_api_events(false)
+                    .hedging(std::sync::Arc::clone(&hedging))
+                    .build()?,
+            ),
+            None if env_secret("ANTHROPIC_BASE_URL")
+                .or_else(|| env_secret("NANOCODE_ANTHROPIC_BASE_URL"))
+                .is_some() =>
+            {
+                Some(
+                    OpenAi::builder(nanocode::codex::OpenAiAuth::gateway_managed())
+                        .api_base_url(native_anthropic_base_url())
+                        .transport(nanocode::codex::transport::ResponsesTransport::Https)
+                        .history(nanocode::codex::transport::ResponsesHistory::FullReplay)
+                        .store(false)
+                        .raw_api_events(false)
+                        .hedging(std::sync::Arc::clone(&hedging))
+                        .build()?,
+                )
+            }
+            None => None,
+        };
+        let claude_openai = match env_secret("OPENAI_API_KEY")
+            .or_else(|| env_secret("NANOCODE_OPENAI_API_KEY"))
+        {
+            Some((_, key)) => Some(ClaudeClient::with_api_key(
+                native_openai_responses_endpoint(),
+                key.trim().to_owned(),
+            )),
+            None if env_secret("OPENAI_BASE_URL")
+                .or_else(|| env_secret("NANOCODE_OPENAI_BASE_URL"))
+                .is_some() =>
+            {
+                Some(ClaudeClient::with_auth_headers(
+                    ClaudeClient::http_client(),
+                    native_openai_responses_endpoint(),
+                    Default::default(),
+                ))
+            }
+            None => None,
+        };
         let codex = CodexHarness::new(openai)
             .client_for(move |request| match route(request) {
                 Some(Route::Tempo) => tempo_openai.clone(),
@@ -859,6 +942,9 @@ impl Host {
                     Some(Api::Responses) => go_responses.clone(),
                     _ => go_chat.clone(),
                 },
+                Some(Route::Native) | None if request.model.is_anthropic_model() => {
+                    codex_anthropic.clone()
+                }
                 _ => None,
             })
             .direct_tools_for(move |_| codex_direct)
@@ -917,6 +1003,7 @@ impl Host {
         .client_for(move |request| match route(request) {
             Some(Route::Tempo) => tempo_claude.clone(),
             Some(Route::OpenCodeGo) => go_claude.clone(),
+            Some(Route::Native) | None if request.model.is_openai_model() => claude_openai.clone(),
             _ => None,
         })
         .direct_subagents(config.subagents == Subagents::AllModels)

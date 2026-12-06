@@ -360,9 +360,15 @@ impl<F> OpenAiBuilder<F>
 where
     F: ResponsesServiceFactory,
 {
-    pub fn build(self) -> Result<OpenAi<F>, OpenAiError> {
+    pub fn build(mut self) -> Result<OpenAi<F>, OpenAiError> {
         #[cfg(not(target_family = "wasm"))]
         crate::client::transport::install_default_rustls_crypto_provider();
+        if crate::client::transport::anthropic::is_anthropic_model(self.config.model.as_str()) {
+            self.config.responses_transport = ResponsesTransport::Https;
+            self.config.responses_history = ResponsesHistory::FullReplay;
+            self.config.store_responses = false;
+            self.config.websocket_warmup = false;
+        }
         validate(&self.config)?;
         self.factory.validate_config(&self.config)?;
         Ok(OpenAi {

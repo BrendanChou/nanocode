@@ -1373,7 +1373,14 @@ impl ResponsesService {
                 let queue_ns = elapsed_ns(queued_at);
                 nanocode_trace::Span::current().record("request.queue.duration_ns", queue_ns);
                 connection.enter_logical_turn(request.logical_turn);
-                let transport = request.effective_transport(service.config.responses_transport);
+                let anthropic = crate::client::transport::anthropic::is_anthropic_model(
+                    request.model().as_str(),
+                );
+                let transport = if anthropic {
+                    ResponsesTransport::Https
+                } else {
+                    request.effective_transport(service.config.responses_transport)
+                };
                 nanocode_trace::Span::current().record("transport", transport.as_str());
                 if matches!(transport, ResponsesTransport::Https) && connection.socket.is_some() {
                     connection.capture_turn_state();
@@ -1385,7 +1392,7 @@ impl ResponsesService {
                     connection.invalidate(ConnectionPurpose::Reconnect);
                 }
                 if matches!(request.kind, ResponsesAttemptKind::Connect) {
-                    if matches!(transport, ResponsesTransport::Https) {
+                    if matches!(transport, ResponsesTransport::Https) && !anthropic {
                         service
                             .platform
                             .http()
@@ -1431,11 +1438,13 @@ impl ResponsesService {
                 let replaces_websocket = matches!(transport, ResponsesTransport::WebSocket)
                     && connection.socket.is_none()
                     && connection.generation > 0;
-                if matches!(
-                    service.config.responses_history,
-                    ResponsesHistory::FullReplay
-                ) || (matches!(transport, ResponsesTransport::Https)
-                    && !service.config.store_responses)
+                if anthropic
+                    || matches!(
+                        service.config.responses_history,
+                        ResponsesHistory::FullReplay
+                    )
+                    || (matches!(transport, ResponsesTransport::Https)
+                        && !service.config.store_responses)
                     || replaces_websocket
                 {
                     request.force_full_replay();

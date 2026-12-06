@@ -133,6 +133,13 @@ impl OutgoingRequest {
         }
     }
 
+    pub(crate) fn head_str(&self) -> Option<&str> {
+        match self {
+            Self::Text(encoded) => Some(encoded.json()),
+            Self::Plan { plan, .. } => std::str::from_utf8(plan.head()).ok(),
+        }
+    }
+
     pub(crate) fn input_text(&self) -> Result<Option<Cow<'_, str>>, ResponsesError> {
         match self {
             Self::Text(encoded) => {

@@ -32,6 +32,7 @@ pub(crate) async fn post(
     mut headers: nanocode_http::types::HeaderMap,
     body: layer::RequestBody,
     gzip: bool,
+    anthropic_version: bool,
     layer: Option<&dyn Layer>,
 ) -> Result<HttpResponse, HttpError> {
     assert!(!gzip || body.as_bytes().is_some());
@@ -58,11 +59,19 @@ pub(crate) async fn post(
     } else {
         nanocode_http::Body::from(body)
     };
+    if anthropic_version {
+        headers.entry("anthropic-version").or_insert(
+            nanocode_http::types::HeaderValue::from_static(crate::ANTHROPIC_VERSION),
+        );
+    }
+    headers
+        .entry(nanocode_http::types::header::CONTENT_TYPE)
+        .or_insert(nanocode_http::types::HeaderValue::from_static(
+            "application/json",
+        ));
     let request = client
         .post(endpoint)
-        .header("anthropic-version", crate::ANTHROPIC_VERSION)
         .headers(headers)
-        .header("content-type", "application/json")
         .body(body)
         .build()
         .map_err(client_error)?;
@@ -213,10 +222,19 @@ pub(crate) async fn post(
     headers: nanocode_http::types::HeaderMap,
     body: layer::RequestBody,
     gzip: bool,
+    anthropic_version: bool,
     layer: Option<&dyn Layer>,
 ) -> Result<HttpResponse, HttpError> {
     assert!(!gzip);
-    post_with(client.0.as_ref(), endpoint, headers, body, layer).await
+    post_with(
+        client.0.as_ref(),
+        endpoint,
+        headers,
+        body,
+        anthropic_version,
+        layer,
+    )
+    .await
 }
 
 pub(crate) async fn post_with(
@@ -224,17 +242,19 @@ pub(crate) async fn post_with(
     endpoint: &str,
     mut headers: nanocode_http::types::HeaderMap,
     body: layer::RequestBody,
+    anthropic_version: bool,
     layer: Option<&dyn Layer>,
 ) -> Result<HttpResponse, HttpError> {
+    if anthropic_version {
+        headers.entry("anthropic-version").or_insert(
+            nanocode_http::types::HeaderValue::from_static(crate::ANTHROPIC_VERSION),
+        );
+    }
     headers
-        .entry("anthropic-version")
+        .entry(nanocode_http::types::header::CONTENT_TYPE)
         .or_insert(nanocode_http::types::HeaderValue::from_static(
-            crate::ANTHROPIC_VERSION,
+            "application/json",
         ));
-    headers.append(
-        nanocode_http::types::header::CONTENT_TYPE,
-        nanocode_http::types::HeaderValue::from_static("application/json"),
-    );
     let request = layer::Request {
         method: nanocode_http::types::Method::POST,
         url: endpoint.to_owned(),

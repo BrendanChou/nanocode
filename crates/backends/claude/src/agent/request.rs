@@ -324,10 +324,11 @@ pub(super) fn request_response<'a>(
         let sent = Arc::new(sent);
         state.recycle_wire(&sent);
         let outgoing = inlined.as_deref().unwrap_or(&sent);
-        let thread = state
-            .message_thread
-            .as_ref()
-            .filter(|_| context.threaded && !client.uses_subscription());
+        let thread = state.message_thread.as_ref().filter(|_| {
+            context.threaded
+                && !client.uses_subscription()
+                && !crate::openai_responses::is_openai_model(&request.model)
+        });
         let max_attempts = if context.disable_tools { 3 } else { 11 };
         let mut attempt = 0;
         let mut waited = Duration::ZERO;
@@ -925,6 +926,7 @@ impl RenderPolicy {
                 .model
                 .parse::<nanocode_agent_core::ClaudeModel>()
                 .is_err()
+            && !crate::openai_responses::is_openai_model(&self.model)
         {
             history::strip_thinking(&mut messages);
         }
@@ -1000,12 +1002,17 @@ impl Render<'_> {
         mut cleared: WireScratch,
         prefix: bool,
     ) -> Result<(WireScratch, crate::PreparedWire, bool)> {
-        let subscription = self.profile.uses_subscription();
+        let openai = crate::openai_responses::is_openai_model(&request.model);
+        let subscription = self.profile.uses_subscription() && !openai;
         let (sent, kept, images) =
             images::evict_images_cached(self.images, cleared.sent, Some(self.cache));
         cleared.sent = sent;
         if images > 0 {
             cleared.mark_dirty();
+        }
+        if openai {
+            let wire = self.body(request, &cleared.sent, Some(cleared.sent.wire_stamp()))?;
+            return Ok((cleared, wire, images > 0));
         }
         if cleared.released_system {
             request.release_system_marker_for(subscription);

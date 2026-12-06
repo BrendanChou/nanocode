@@ -1,0 +1,1207 @@
+use std::collections::{BTreeMap, VecDeque};
+
+use nanocode_http::types::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
+use nanocode_sync::stream::{self, StreamExt};
+use serde_json::{Map, Value, json};
+
+use crate::{
+    ClaudeError, ClaudeStream, ContentBlock, ContentDelta, FIRST_PARTY_HOST, HEDGE_HEADER,
+    MessageChange, MessageResponse, RawInput, Role, SseState, StopReason, StreamEvent, Usage,
+    UsageDelta, redact_error, transport::HttpResponse,
+};
+
+const OPENAI_RESPONSES_URL: &str = "https://api.openai.com/v1/responses";
+const OPENAI_SUBSCRIPTION_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
+const BILLING_HEADER_PREFIX: &str = "x-anthropic-billing-header:";
+const REASONING_SIGNATURE_PREFIX: &str = "nc_openai_reasoning:";
+const SERVER_TOOL_PREFIXES: [&str; 6] = [
+    "web_search_",
+    "web_fetch_",
+    "tool_search_",
+    "code_execution_",
+    "bash_",
+    "text_editor_",
+];
+
+#[must_use]
+pub fn is_openai_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let name = lower.strip_prefix("openai/").unwrap_or(&lower);
+    if name.starts_with("claude")
+        || name.starts_with("opus")
+        || name.starts_with("sonnet")
+        || name.starts_with("haiku")
+        || name.starts_with("fable")
+        || name.starts_with("mythos")
+        || name.starts_with("@cf/")
+    {
+        return false;
+    }
+    name.starts_with("gpt-")
+        || name.starts_with("o1")
+        || name.starts_with("o3")
+        || name.starts_with("o4")
+        || name.starts_with("codex")
+}
+
+#[must_use]
+pub fn endpoint_url(configured: &str, subscription: bool) -> String {
+    let trimmed = configured.trim();
+    let anthropic_default = trimmed.is_empty()
+        || nanocode_url::Url::parse(trimmed).is_ok_and(|url| {
+            url.host_str()
+                .is_some_and(|host| host.eq_ignore_ascii_case(FIRST_PARTY_HOST))
+        });
+    if anthropic_default {
+        return if subscription {
+            OPENAI_SUBSCRIPTION_RESPONSES_URL.to_owned()
+        } else {
+            OPENAI_RESPONSES_URL.to_owned()
+        };
+    }
+    let base = trimmed
+        .strip_suffix("?beta=true")
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    if base.ends_with("/responses") {
+        base.to_owned()
+    } else if let Some(prefix) = base.strip_suffix("/messages") {
+        format!("{prefix}/responses")
+    } else {
+        format!("{base}/responses")
+    }
+}
+
+pub fn build_request_body(
+    messages_json: &[u8],
+    session_id: &str,
+    subscription: bool,
+    streaming: bool,
+) -> Result<Vec<u8>, ClaudeError> {
+    let value: Value = serde_json::from_slice(messages_json)?;
+    let Value::Object(req) = value else {
+        return Err(ClaudeError::Protocol(
+            "OpenAI Responses request source must be a JSON object".into(),
+        ));
+    };
+    let model = req
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|model| !model.trim().is_empty())
+        .ok_or_else(|| ClaudeError::Protocol("OpenAI Responses request missing model".into()))?;
+    let instructions = extract_instructions(req.get("system"), subscription);
+    let messages = req
+        .get("messages")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let input = translate_messages(messages)?;
+    let tools = translate_tools(req.get("tools"));
+    let tool_choice = translate_tool_choice(req.get("tool_choice"));
+    let thinking_disabled = req
+        .get("thinking")
+        .and_then(|thinking| thinking.get("type"))
+        .and_then(Value::as_str)
+        == Some("disabled");
+
+    let mut body = Map::new();
+    body.insert("model".to_owned(), Value::String(model.to_owned()));
+    if !instructions.is_empty() {
+        body.insert("instructions".to_owned(), Value::String(instructions));
+    }
+    body.insert("input".to_owned(), Value::Array(input));
+    body.insert("store".to_owned(), Value::Bool(false));
+    body.insert("stream".to_owned(), Value::Bool(streaming));
+    if !tools.is_empty() {
+        body.insert("tools".to_owned(), Value::Array(tools));
+        body.insert("parallel_tool_calls".to_owned(), Value::Bool(true));
+    }
+    if let Some(choice) = tool_choice
+        && (body.contains_key("tools") || choice.as_str() == Some("none"))
+    {
+        body.insert("tool_choice".to_owned(), choice);
+    }
+    if !session_id.is_empty() {
+        body.insert(
+            "prompt_cache_key".to_owned(),
+            Value::String(session_id.to_owned()),
+        );
+    }
+    apply_reasoning_fields(&mut body, &req, thinking_disabled);
+    if !subscription
+        && let Some(max_tokens) = req.get("max_tokens").and_then(Value::as_u64)
+        && max_tokens > 0
+    {
+        body.insert(
+            "max_output_tokens".to_owned(),
+            Value::Number(max_tokens.into()),
+        );
+    }
+    serde_json::to_vec(&Value::Object(body)).map_err(ClaudeError::from)
+}
+
+pub fn wire_headers(
+    mut headers: HeaderMap,
+    session_id: &str,
+    subscription: bool,
+    hedge: bool,
+) -> Result<HeaderMap, ClaudeError> {
+    if !headers.contains_key(AUTHORIZATION)
+        && let Some(api_key) = headers.remove("x-api-key")
+    {
+        let key = api_key
+            .to_str()
+            .map_err(|_| ClaudeError::Protocol("invalid x-api-key header value".into()))?
+            .trim();
+        if !key.is_empty() {
+            let mut value = HeaderValue::from_str(&format!("Bearer {key}"))
+                .map_err(|_| ClaudeError::Protocol("invalid OpenAI authorization header".into()))?;
+            value.set_sensitive(true);
+            headers.insert(AUTHORIZATION, value);
+        }
+    } else {
+        headers.remove("x-api-key");
+    }
+    let anthropic_headers: Vec<_> = headers
+        .keys()
+        .filter(|name| name.as_str().starts_with("anthropic-"))
+        .cloned()
+        .collect();
+    for name in anthropic_headers {
+        headers.remove(&name);
+    }
+    headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if subscription {
+        headers.insert("originator", HeaderValue::from_static("codex_cli_rs"));
+        if !session_id.is_empty() {
+            let session = HeaderValue::from_str(session_id)
+                .map_err(|_| ClaudeError::Protocol("invalid OpenAI session_id header".into()))?;
+            headers.insert("session_id", session.clone());
+            headers.insert("thread_id", session);
+        }
+    }
+    if hedge {
+        headers.insert(HEDGE_HEADER, HeaderValue::from_static("1"));
+    }
+    Ok(headers)
+}
+
+pub fn stream_response(
+    mut response: HttpResponse,
+    credentials: Vec<String>,
+    fallback_model: String,
+) -> Result<ClaudeStream, ClaudeError> {
+    let events = response.take_events();
+    let is_sse = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"));
+    if !is_sse {
+        return Err(ClaudeError::Protocol(
+            "expected text/event-stream response".into(),
+        ));
+    }
+    let sse = SseState::new(response.bytes_stream(), credentials, events);
+    let state = OpenAiStream::new(sse, fallback_model);
+    Ok(Box::pin(stream::unfold(Some(state), poll_openai_stream)))
+}
+
+async fn poll_openai_stream(
+    state: Option<OpenAiStream>,
+) -> Option<(Result<StreamEvent, ClaudeError>, Option<OpenAiStream>)> {
+    let mut state = state?;
+    loop {
+        if let Some(item) = state.pending.pop_front() {
+            return match item {
+                Ok(StreamEvent::MessageStop) => {
+                    let mut response = state.sse.response;
+                    nanocode_platform::spawn(async move {
+                        while let Some(Ok(_)) = response.next().await {}
+                    });
+                    Some((Ok(StreamEvent::MessageStop), None))
+                }
+                Err(error) => Some((Err(redact_error(error, &state.sse.credentials)), None)),
+                Ok(event) => Some((Ok(event), Some(state))),
+            };
+        }
+        if state.finished {
+            return None;
+        }
+        match state.step_frame().await {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(error) => return Some((Err(redact_error(error, &state.sse.credentials)), None)),
+        }
+        match state.sse.response.next().await {
+            Some(Ok(chunk)) => state.sse.push(&chunk),
+            None => return Some((Err(ClaudeError::IncompleteStream), None)),
+            Some(Err(error)) => return Some((Err(ClaudeError::Transport(error)), None)),
+        }
+    }
+}
+
+fn apply_reasoning_fields(
+    body: &mut Map<String, Value>,
+    req: &Map<String, Value>,
+    thinking_disabled: bool,
+) {
+    if thinking_disabled {
+        return;
+    }
+    let effort = req
+        .get("output_config")
+        .and_then(|config| config.get("effort"))
+        .and_then(Value::as_str)
+        .filter(|effort| matches!(*effort, "low" | "medium" | "high" | "xhigh" | "max"));
+    if let Some(effort) = effort {
+        body.insert("reasoning".to_owned(), json!({ "effort": effort }));
+    }
+    body.insert("include".to_owned(), json!(["reasoning.encrypted_content"]));
+}
+
+fn extract_instructions(system: Option<&Value>, subscription: bool) -> String {
+    let mut parts = Vec::new();
+    match system {
+        Some(Value::String(text)) => {
+            if !text.starts_with(BILLING_HEADER_PREFIX) && !text.is_empty() {
+                parts.push(text.as_str());
+            }
+        }
+        Some(Value::Array(blocks)) => {
+            for block in blocks {
+                if let Some(text) = block.get("text").and_then(Value::as_str)
+                    && !text.starts_with(BILLING_HEADER_PREFIX)
+                    && !text.is_empty()
+                {
+                    parts.push(text);
+                }
+            }
+        }
+        _ => {}
+    }
+    let joined = parts.join("\n\n");
+    if joined.is_empty() && subscription {
+        "You are a helpful assistant.".to_owned()
+    } else {
+        joined
+    }
+}
+
+fn translate_messages(messages: &[Value]) -> Result<Vec<Value>, ClaudeError> {
+    let mut input = Vec::with_capacity(messages.len());
+    for (msg_idx, message) in messages.iter().enumerate() {
+        let role = message
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let content = message.get("content");
+        match role {
+            "user" => push_user_message(&mut input, content),
+            "assistant" => push_assistant_message(&mut input, msg_idx, content)?,
+            "system" => push_system_message(&mut input, content),
+            _ => {}
+        }
+    }
+    Ok(input)
+}
+
+fn push_system_message(input: &mut Vec<Value>, content: Option<&Value>) {
+    let mut items = Vec::new();
+    match content {
+        Some(Value::String(text)) if !text.is_empty() => {
+            items.push(json!({ "type": "input_text", "text": text }));
+        }
+        Some(Value::Array(blocks)) => {
+            for block in blocks {
+                if block.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(text) = block.get("text").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    items.push(json!({ "type": "input_text", "text": text }));
+                }
+            }
+        }
+        _ => {}
+    }
+    if !items.is_empty() {
+        input.push(json!({ "role": "developer", "content": items }));
+    }
+}
+
+fn push_user_message(input: &mut Vec<Value>, content: Option<&Value>) {
+    match content {
+        Some(Value::String(text)) if !text.is_empty() => {
+            input.push(json!({
+                "role": "user",
+                "content": [{ "type": "input_text", "text": text }],
+            }));
+        }
+        Some(Value::Array(blocks)) => {
+            let mut pending = Vec::new();
+            for block in blocks {
+                push_user_block(input, &mut pending, block);
+            }
+            if !pending.is_empty() {
+                input.push(json!({ "role": "user", "content": pending }));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_user_block(input: &mut Vec<Value>, pending: &mut Vec<Value>, block: &Value) {
+    let kind = block
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match kind {
+        "text" => {
+            if let Some(text) = block.get("text").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                pending.push(json!({ "type": "input_text", "text": text }));
+            }
+        }
+        "image" => {
+            if let Some(image) = translate_image_block(block) {
+                pending.push(image);
+            }
+        }
+        "document" => {
+            if block
+                .get("source")
+                .and_then(|source| source.get("type"))
+                .and_then(Value::as_str)
+                == Some("text")
+                && let Some(data) = block
+                    .get("source")
+                    .and_then(|source| source.get("data"))
+                    .and_then(Value::as_str)
+                && !data.is_empty()
+            {
+                pending.push(json!({ "type": "input_text", "text": data }));
+            }
+        }
+        "tool_result" => {
+            if !pending.is_empty() {
+                input.push(json!({
+                    "role": "user",
+                    "content": std::mem::take(pending),
+                }));
+            }
+            let call_id = block
+                .get("tool_use_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let output = translate_tool_result_content(block.get("content"));
+            input.push(json!({
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": output,
+            }));
+        }
+        _ => {}
+    }
+}
+
+fn push_assistant_message(
+    input: &mut Vec<Value>,
+    msg_idx: usize,
+    content: Option<&Value>,
+) -> Result<(), ClaudeError> {
+    match content {
+        Some(Value::String(text)) if !text.is_empty() => {
+            input.push(assistant_text_item(msg_idx, 0, text));
+        }
+        Some(Value::Array(blocks)) => {
+            for (block_idx, block) in blocks.iter().enumerate() {
+                push_assistant_block(input, msg_idx, block_idx, block)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn push_assistant_block(
+    input: &mut Vec<Value>,
+    msg_idx: usize,
+    block_idx: usize,
+    block: &Value,
+) -> Result<(), ClaudeError> {
+    let kind = block
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match kind {
+        "thinking" => {
+            if let Some(sig) = block.get("signature").and_then(Value::as_str)
+                && let Some(raw) = sig.strip_prefix(REASONING_SIGNATURE_PREFIX)
+                && let Ok(item) = serde_json::from_str::<Value>(raw)
+                && item.is_object()
+            {
+                input.push(item);
+            }
+        }
+        "text" => {
+            if let Some(text) = block.get("text").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                input.push(assistant_text_item(msg_idx, block_idx, text));
+            }
+        }
+        "tool_use" => {
+            let call_id = block.get("id").and_then(Value::as_str).unwrap_or_default();
+            let name = block
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let arguments = match block.get("input") {
+                Some(value) if !value.is_null() => serde_json::to_string(value)?,
+                _ => "{}".to_owned(),
+            };
+            let fc_id = function_call_id(call_id, msg_idx, block_idx);
+            input.push(json!({
+                "type": "function_call",
+                "id": fc_id,
+                "call_id": call_id,
+                "name": name,
+                "arguments": arguments,
+            }));
+        }
+        "compaction" => {
+            if let Some(text) = block.get("content").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                input.push(assistant_text_item(msg_idx, block_idx, text));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn assistant_text_item(msg_idx: usize, block_idx: usize, text: &str) -> Value {
+    json!({
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "id": format!("msg_{msg_idx}_{block_idx}"),
+        "content": [{
+            "type": "output_text",
+            "text": text,
+            "annotations": [],
+        }],
+    })
+}
+
+fn function_call_id(call_id: &str, msg_idx: usize, block_idx: usize) -> String {
+    let id = if call_id.starts_with("fc_") && call_id.len() <= 64 {
+        call_id.to_owned()
+    } else if !call_id.is_empty() && call_id.len() <= 61 {
+        format!("fc_{call_id}")
+    } else if !call_id.is_empty() {
+        let digest = nanocode_digest::blake3(call_id.as_bytes()).to_hex();
+        let prefix = digest.as_str().get(..32).unwrap_or(digest.as_str());
+        format!("fc_{prefix}")
+    } else {
+        format!("fc_{msg_idx}_{block_idx}")
+    };
+    assert!(id.starts_with("fc_"));
+    assert!(id.len() <= 64);
+    id
+}
+
+fn translate_image_block(block: &Value) -> Option<Value> {
+    let source = block.get("source")?.as_object()?;
+    let kind = source.get("type").and_then(Value::as_str)?;
+    let image_url = match kind {
+        "base64" => {
+            let data = source.get("data").and_then(Value::as_str)?;
+            let media_type = source
+                .get("media_type")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("image/png");
+            format!("data:{media_type};base64,{data}")
+        }
+        "url" => source.get("url").and_then(Value::as_str)?.to_owned(),
+        _ => return None,
+    };
+    Some(json!({
+        "type": "input_image",
+        "image_url": image_url,
+        "detail": "auto",
+    }))
+}
+
+fn translate_tool_result_content(content: Option<&Value>) -> Value {
+    match content {
+        None | Some(Value::Null) => Value::String(String::new()),
+        Some(Value::String(text)) => Value::String(text.clone()),
+        Some(Value::Array(blocks)) => translate_tool_result_blocks(blocks),
+        Some(other) => Value::String(other.to_string()),
+    }
+}
+
+fn translate_tool_result_blocks(blocks: &[Value]) -> Value {
+    let has_image = blocks
+        .iter()
+        .any(|block| block.get("type").and_then(Value::as_str) == Some("image"));
+    if has_image {
+        let mut items = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            match block.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if let Some(text) = block.get("text").and_then(Value::as_str)
+                        && !text.is_empty()
+                    {
+                        items.push(json!({ "type": "input_text", "text": text }));
+                    }
+                }
+                Some("image") => {
+                    if let Some(image) = translate_image_block(block) {
+                        items.push(image);
+                    }
+                }
+                _ => {
+                    if let Ok(text) = serde_json::to_string(block) {
+                        items.push(json!({ "type": "input_text", "text": text }));
+                    }
+                }
+            }
+        }
+        return Value::Array(items);
+    }
+    let mut parts = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) == Some("text") {
+            if let Some(text) = block.get("text").and_then(Value::as_str) {
+                parts.push(text.to_owned());
+            }
+        } else if let Ok(text) = serde_json::to_string(block) {
+            parts.push(text);
+        }
+    }
+    Value::String(parts.join("\n"))
+}
+
+fn is_server_tool(tool: &Map<String, Value>) -> bool {
+    tool.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| {
+            SERVER_TOOL_PREFIXES
+                .iter()
+                .any(|prefix| kind.starts_with(prefix))
+        })
+}
+
+fn translate_tools(tools: Option<&Value>) -> Vec<Value> {
+    let Some(items) = tools.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if is_server_tool(obj) {
+            continue;
+        }
+        let Some(name) = obj.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(parameters) = obj.get("input_schema") else {
+            continue;
+        };
+        let description = obj
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        out.push(json!({
+            "type": "function",
+            "name": name,
+            "description": description,
+            "parameters": parameters,
+            "strict": false,
+        }));
+    }
+    out
+}
+
+fn translate_tool_choice(choice: Option<&Value>) -> Option<Value> {
+    let obj = choice?.as_object()?;
+    match obj.get("type").and_then(Value::as_str)? {
+        "auto" => Some(Value::String("auto".to_owned())),
+        "any" => Some(Value::String("required".to_owned())),
+        "none" => Some(Value::String("none".to_owned())),
+        "tool" => {
+            let name = obj.get("name").and_then(Value::as_str)?;
+            Some(json!({ "type": "function", "name": name }))
+        }
+        _ => None,
+    }
+}
+
+struct OpenAiStream {
+    sse: SseState,
+    fallback_model: String,
+    response_id: String,
+    response_model: String,
+    started: bool,
+    finished: bool,
+    next_block_index: usize,
+    active_text_block: Option<usize>,
+    active_thinking_block: Option<usize>,
+    active_tool_block: Option<usize>,
+    tool_by_output: BTreeMap<u64, usize>,
+    tool_by_item_id: BTreeMap<String, usize>,
+    tool_emitted_args: BTreeMap<usize, bool>,
+    open_blocks: BTreeMap<usize, ()>,
+    saw_tool_use: bool,
+    saw_refusal: bool,
+    saw_refusal_delta: bool,
+    saw_text_delta: bool,
+    pending: VecDeque<Result<StreamEvent, ClaudeError>>,
+}
+
+impl OpenAiStream {
+    fn new(sse: SseState, fallback_model: String) -> Self {
+        Self {
+            sse,
+            response_model: fallback_model.clone(),
+            fallback_model,
+            response_id: String::new(),
+            started: false,
+            finished: false,
+            next_block_index: 0,
+            active_text_block: None,
+            active_thinking_block: None,
+            active_tool_block: None,
+            tool_by_output: BTreeMap::new(),
+            tool_by_item_id: BTreeMap::new(),
+            tool_emitted_args: BTreeMap::new(),
+            open_blocks: BTreeMap::new(),
+            saw_tool_use: false,
+            saw_refusal: false,
+            saw_refusal_delta: false,
+            saw_text_delta: false,
+            pending: VecDeque::new(),
+        }
+    }
+
+    async fn step_frame(&mut self) -> Result<bool, ClaudeError> {
+        let Some(frame) = self.sse.pop_frame()? else {
+            return Ok(false);
+        };
+        if let Some(handled) = self.sse.handled_event(&frame)? {
+            handled
+                .await
+                .map_err(|error| ClaudeError::Transport(error.into()))?;
+            return Ok(true);
+        }
+        let raw = self.sse.frame_data(&frame)?.trim().to_owned();
+        if !raw.is_empty() && raw != "[DONE]" {
+            self.handle_event(&raw)?;
+        }
+        Ok(true)
+    }
+
+    fn update_response_meta(&mut self, response: Option<&Value>) {
+        let Some(resp) = response else {
+            return;
+        };
+        if let Some(id) = resp.get("id").and_then(Value::as_str)
+            && !id.is_empty()
+        {
+            id.clone_into(&mut self.response_id);
+        }
+        if let Some(model) = resp.get("model").and_then(Value::as_str)
+            && !model.is_empty()
+        {
+            model.clone_into(&mut self.response_model);
+        }
+    }
+
+    fn ensure_started(&mut self) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        let model = if self.response_model.is_empty() {
+            self.fallback_model.clone()
+        } else {
+            self.response_model.clone()
+        };
+        self.pending.push_back(Ok(StreamEvent::MessageStart {
+            message: MessageResponse {
+                id: self.response_id.clone(),
+                role: Role::Assistant,
+                model,
+                content: Vec::new(),
+                stop_reason: None,
+                stop_details: None,
+                usage: Usage::default(),
+                container: None,
+            },
+        }));
+    }
+
+    fn allocate_block(&mut self, content_block: ContentBlock) -> usize {
+        self.ensure_started();
+        let index = self.next_block_index;
+        self.next_block_index = self.next_block_index.saturating_add(1);
+        self.open_blocks.insert(index, ());
+        self.pending.push_back(Ok(StreamEvent::ContentBlockStart {
+            index,
+            content_block,
+        }));
+        index
+    }
+
+    fn ensure_thinking_block(&mut self) -> usize {
+        if let Some(index) = self.active_thinking_block {
+            return index;
+        }
+        let index = self.allocate_block(ContentBlock::Thinking {
+            thinking: String::new(),
+            signature: String::new(),
+            extra: BTreeMap::new(),
+        });
+        self.active_thinking_block = Some(index);
+        index
+    }
+
+    fn ensure_text_block(&mut self) -> usize {
+        if let Some(index) = self.active_text_block {
+            return index;
+        }
+        let index = self.allocate_block(ContentBlock::Text {
+            text: String::new(),
+            extra: BTreeMap::new(),
+        });
+        self.active_text_block = Some(index);
+        index
+    }
+
+    fn open_tool_block(
+        &mut self,
+        output_index: Option<u64>,
+        item_id: Option<&str>,
+        call_id: String,
+        name: String,
+    ) -> usize {
+        let index = self.allocate_block(ContentBlock::ToolUse {
+            id: call_id,
+            name,
+            input: RawInput::empty_object(),
+            extra: BTreeMap::new(),
+        });
+        self.saw_tool_use = true;
+        self.active_tool_block = Some(index);
+        if let Some(output_index) = output_index {
+            self.tool_by_output.insert(output_index, index);
+        }
+        if let Some(item_id) = item_id
+            && !item_id.is_empty()
+        {
+            self.tool_by_item_id.insert(item_id.to_owned(), index);
+        }
+        index
+    }
+
+    fn close_block(&mut self, index: usize) {
+        if self.open_blocks.remove(&index).is_some() {
+            if self.active_text_block == Some(index) {
+                self.active_text_block = None;
+            }
+            if self.active_thinking_block == Some(index) {
+                self.active_thinking_block = None;
+            }
+            if self.active_tool_block == Some(index) {
+                self.active_tool_block = None;
+            }
+            self.tool_by_output.retain(|_, block| *block != index);
+            self.tool_by_item_id.retain(|_, block| *block != index);
+            self.pending
+                .push_back(Ok(StreamEvent::ContentBlockStop { index }));
+        }
+    }
+
+    fn close_all_open_blocks(&mut self) {
+        let open: Vec<usize> = self.open_blocks.keys().copied().collect();
+        for index in open {
+            self.close_block(index);
+        }
+    }
+
+    fn emit_text_delta(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let index = self.ensure_text_block();
+        self.pending.push_back(Ok(StreamEvent::ContentBlockDelta {
+            index,
+            delta: ContentDelta::TextDelta {
+                text: text.to_owned(),
+            },
+        }));
+    }
+
+    fn emit_thinking_delta(&mut self, thinking: &str) {
+        if thinking.is_empty() {
+            return;
+        }
+        let index = self.ensure_thinking_block();
+        self.pending.push_back(Ok(StreamEvent::ContentBlockDelta {
+            index,
+            delta: ContentDelta::ThinkingDelta {
+                thinking: thinking.to_owned(),
+            },
+        }));
+    }
+
+    fn find_tool_block(&self, output_index: Option<u64>, item_id: Option<&str>) -> Option<usize> {
+        output_index
+            .and_then(|idx| self.tool_by_output.get(&idx).copied())
+            .or_else(|| item_id.and_then(|id| self.tool_by_item_id.get(id).copied()))
+            .or(self.active_tool_block)
+            .filter(|index| self.open_blocks.contains_key(index))
+    }
+
+    fn handle_event(&mut self, raw: &str) -> Result<(), ClaudeError> {
+        let event: Value = serde_json::from_str(raw)?;
+        let kind = event
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        match kind {
+            "response.created" => {
+                self.update_response_meta(event.get("response"));
+                self.ensure_started();
+            }
+            "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary.delta"
+            | "response.reasoning_text.delta" => {
+                if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                    self.emit_thinking_delta(delta);
+                }
+            }
+            "response.output_text.delta" => {
+                if let Some(delta) = event.get("delta").and_then(Value::as_str)
+                    && !delta.is_empty()
+                {
+                    self.saw_text_delta = true;
+                    self.emit_text_delta(delta);
+                }
+            }
+            "response.output_text.done" => {
+                if !self.saw_text_delta
+                    && let Some(text) = event.get("text").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    self.saw_text_delta = true;
+                    self.emit_text_delta(text);
+                }
+            }
+            "response.content_part.added" | "response.refusal.delta" | "response.refusal.done" => {
+                self.handle_refusal_event(kind, &event)
+            }
+            "response.output_item.added" => self.handle_item_added(&event),
+            "response.function_call_arguments.delta" => self.handle_function_args_delta(&event),
+            "response.output_item.done" => self.handle_item_done(&event)?,
+            "response.completed" | "response.incomplete" => self.handle_completed(&event)?,
+            "response.failed" | "error" => return Err(extract_stream_error(&event)),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_refusal_event(&mut self, kind: &str, event: &Value) {
+        match kind {
+            "response.content_part.added" => {
+                if let Some(part) = event.get("part")
+                    && part.get("type").and_then(Value::as_str) == Some("refusal")
+                {
+                    self.saw_refusal = true;
+                    if let Some(text) = part.get("refusal").and_then(Value::as_str)
+                        && !text.is_empty()
+                    {
+                        self.saw_refusal_delta = true;
+                        self.emit_text_delta(text);
+                    }
+                }
+            }
+            "response.refusal.delta" => {
+                self.saw_refusal = true;
+                if let Some(delta) = event.get("delta").and_then(Value::as_str)
+                    && !delta.is_empty()
+                {
+                    self.saw_refusal_delta = true;
+                    self.emit_text_delta(delta);
+                }
+            }
+            "response.refusal.done" => {
+                self.saw_refusal = true;
+                if !self.saw_refusal_delta
+                    && let Some(text) = event.get("refusal").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    self.saw_refusal_delta = true;
+                    self.emit_text_delta(text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_item_added(&mut self, event: &Value) {
+        let Some(item) = event.get("item") else {
+            return;
+        };
+        if item.get("type").and_then(Value::as_str) != Some("function_call") {
+            return;
+        }
+        let output_index = event.get("output_index").and_then(Value::as_u64);
+        let item_id = item.get("id").and_then(Value::as_str);
+        let call_id = item
+            .get("call_id")
+            .and_then(Value::as_str)
+            .or(item_id)
+            .filter(|id| !id.is_empty())
+            .map_or_else(|| format!("call_{}", self.next_block_index), str::to_owned);
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        self.open_tool_block(output_index, item_id, call_id, name);
+    }
+
+    fn handle_function_args_delta(&mut self, event: &Value) {
+        let Some(delta) = event.get("delta").and_then(Value::as_str) else {
+            return;
+        };
+        if delta.is_empty() {
+            return;
+        }
+        let output_index = event.get("output_index").and_then(Value::as_u64);
+        let item_id = event.get("item_id").and_then(Value::as_str);
+        if let Some(index) = self.find_tool_block(output_index, item_id) {
+            self.tool_emitted_args.insert(index, true);
+            self.pending.push_back(Ok(StreamEvent::ContentBlockDelta {
+                index,
+                delta: ContentDelta::InputJsonDelta {
+                    partial_json: delta.to_owned(),
+                },
+            }));
+        }
+    }
+
+    fn handle_item_done(&mut self, event: &Value) -> Result<(), ClaudeError> {
+        let Some(item) = event.get("item") else {
+            return Ok(());
+        };
+        let output_index = event.get("output_index").and_then(Value::as_u64);
+        self.emit_done_item(output_index, item)
+    }
+
+    fn emit_done_item(
+        &mut self,
+        output_index: Option<u64>,
+        item: &Value,
+    ) -> Result<(), ClaudeError> {
+        match item.get("type").and_then(Value::as_str) {
+            Some("reasoning") => {
+                let json = serde_json::to_string(item)?;
+                let index = self.ensure_thinking_block();
+                self.pending.push_back(Ok(StreamEvent::ContentBlockDelta {
+                    index,
+                    delta: ContentDelta::SignatureDelta {
+                        signature: format!("{REASONING_SIGNATURE_PREFIX}{json}"),
+                    },
+                }));
+                self.close_block(index);
+            }
+            Some("function_call") => self.emit_done_function_call(output_index, item),
+            Some("message") => self.emit_done_message(item),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn emit_done_function_call(&mut self, output_index: Option<u64>, item: &Value) {
+        let item_id = item.get("id").and_then(Value::as_str);
+        let index = if let Some(index) = self.find_tool_block(output_index, item_id) {
+            index
+        } else {
+            let call_id = item
+                .get("call_id")
+                .and_then(Value::as_str)
+                .or(item_id)
+                .filter(|id| !id.is_empty())
+                .map_or_else(|| format!("call_{}", self.next_block_index), str::to_owned);
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            self.open_tool_block(output_index, item_id, call_id, name)
+        };
+        if !self.tool_emitted_args.get(&index).copied().unwrap_or(false)
+            && let Some(arguments) = item.get("arguments").and_then(Value::as_str)
+            && !arguments.is_empty()
+        {
+            self.tool_emitted_args.insert(index, true);
+            self.pending.push_back(Ok(StreamEvent::ContentBlockDelta {
+                index,
+                delta: ContentDelta::InputJsonDelta {
+                    partial_json: arguments.to_owned(),
+                },
+            }));
+        }
+        self.close_block(index);
+    }
+
+    fn emit_done_message(&mut self, item: &Value) {
+        if let Some(parts) = item.get("content").and_then(Value::as_array) {
+            for part in parts {
+                if part.get("type").and_then(Value::as_str) == Some("refusal") {
+                    self.saw_refusal = true;
+                }
+            }
+            if !self.saw_text_delta && !self.saw_refusal_delta {
+                for part in parts {
+                    match part.get("type").and_then(Value::as_str) {
+                        Some("output_text") => {
+                            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                                self.emit_text_delta(text);
+                            }
+                        }
+                        Some("refusal") => {
+                            if let Some(text) = part.get("refusal").and_then(Value::as_str) {
+                                self.emit_text_delta(text);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Some(index) = self.active_text_block {
+            self.close_block(index);
+        }
+        self.saw_text_delta = false;
+        self.saw_refusal_delta = false;
+    }
+
+    fn handle_completed(&mut self, event: &Value) -> Result<(), ClaudeError> {
+        let resp = event.get("response");
+        self.update_response_meta(resp);
+        self.ensure_started();
+        self.reconcile_completed_output(resp)?;
+        self.close_all_open_blocks();
+        let usage = extract_usage_delta(resp);
+        let incomplete_reason = resp
+            .and_then(|value| value.get("incomplete_details"))
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str);
+        let stop_reason = if self.saw_refusal || incomplete_reason == Some("content_filter") {
+            StopReason::Refusal
+        } else if incomplete_reason == Some("max_output_tokens") {
+            StopReason::MaxTokens
+        } else if self.saw_tool_use {
+            StopReason::ToolUse
+        } else {
+            StopReason::EndTurn
+        };
+        self.pending.push_back(Ok(StreamEvent::MessageDelta {
+            delta: MessageChange {
+                stop_reason: Some(stop_reason),
+                stop_details: None,
+                container: None,
+            },
+            usage,
+        }));
+        self.pending.push_back(Ok(StreamEvent::MessageStop));
+        self.finished = true;
+        Ok(())
+    }
+
+    fn reconcile_completed_output(&mut self, resp: Option<&Value>) -> Result<(), ClaudeError> {
+        let Some(output) = resp
+            .and_then(|value| value.get("output"))
+            .and_then(Value::as_array)
+        else {
+            return Ok(());
+        };
+        if self.next_block_index == 0 {
+            for (index, item) in output.iter().enumerate() {
+                self.emit_done_item(u64::try_from(index).ok(), item)?;
+            }
+            return Ok(());
+        }
+        for item in output {
+            if let Some(parts) = item.get("content").and_then(Value::as_array)
+                && parts
+                    .iter()
+                    .any(|part| part.get("type").and_then(Value::as_str) == Some("refusal"))
+            {
+                self.saw_refusal = true;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn extract_usage_delta(resp: Option<&Value>) -> UsageDelta {
+    let usage = resp.and_then(|value| value.get("usage"));
+    let total_input = usage
+        .and_then(|value| value.get("input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cached = usage
+        .and_then(|value| value.get("input_tokens_details"))
+        .and_then(|details| details.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let input_tokens = total_input.saturating_sub(cached);
+    let output_tokens = usage
+        .and_then(|value| value.get("output_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    UsageDelta {
+        input_tokens: Some(input_tokens),
+        cache_read_input_tokens: Some(cached),
+        cache_creation_input_tokens: Some(0),
+        output_tokens: Some(output_tokens),
+        cost: None,
+        iterations: Vec::new(),
+    }
+}
+
+fn extract_stream_error(event: &Value) -> ClaudeError {
+    let error = event
+        .get("response")
+        .and_then(|response| response.get("error"))
+        .or_else(|| event.get("error"))
+        .unwrap_or(event);
+    let raw_kind = error
+        .get("code")
+        .and_then(Value::as_str)
+        .or_else(|| error.get("type").and_then(Value::as_str))
+        .unwrap_or("api_error");
+    let kind = match raw_kind {
+        "rate_limit_exceeded" => "rate_limit_error".to_owned(),
+        "server_error" => "api_error".to_owned(),
+        other => other.to_owned(),
+    };
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|message| !message.is_empty())
+        .map_or_else(|| error.to_string(), str::to_owned);
+    ClaudeError::StreamError { kind, message }
+}

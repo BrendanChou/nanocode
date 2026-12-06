@@ -368,7 +368,14 @@ fn effective_model(
     clients: &ModelClients,
 ) -> Result<(Source, ModelSelection)> {
     if let Some(saved) = &defaults.model {
-        return Ok((Source::Saved, model(saved, clients)?.1));
+        let (route, resolved) = model(saved, clients)?;
+        let resolved = match defaults.harness()? {
+            Some(harness) if host::follows_harness(route, &resolved) => {
+                host::on_harness(&resolved, &family(harness))
+            }
+            _ => resolved,
+        };
+        return Ok((Source::Saved, resolved));
     }
     Ok(match defaults.harness()? {
         Some(HarnessArg::Antigravity) => (

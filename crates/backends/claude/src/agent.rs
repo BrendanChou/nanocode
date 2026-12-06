@@ -803,6 +803,9 @@ pub(crate) fn claude_selection(model: &str) -> ModelSelection {
 }
 
 fn model_max_tokens(model: &str) -> Option<u32> {
+    if crate::openai_responses::is_openai_model(model) {
+        return Some(128_000);
+    }
     match model {
         "claude-opus-5-5" | "claude-fable-5-5" | "claude-fable-5-2" | "claude-mythos-5-2"
         | "claude-fable-5-1" | "claude-mythos-5-1" | "claude-sonnet-5-5" | "claude-haiku-5-5"
@@ -874,6 +877,14 @@ fn request_images(model: &str, context_window_tokens: u64) -> ImageWindow {
 }
 
 pub fn default_context_window_tokens(model: &str) -> u64 {
+    if crate::openai_responses::is_openai_model(model) {
+        let normalized = model.trim().to_ascii_lowercase();
+        let stripped = normalized.strip_prefix("openai/").unwrap_or(&normalized);
+        return match stripped {
+            "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6.1-terra" => 500_000,
+            _ => 272_000,
+        };
+    }
     match model {
         "claude-opus-5-5" | "claude-fable-5-5" | "claude-fable-5-2" | "claude-mythos-5-2"
         | "claude-fable-5-1" | "claude-mythos-5-1" | "claude-sonnet-5-5" | "claude-haiku-5-5"
@@ -2596,6 +2607,9 @@ enum RecoveryThinking {
 }
 
 fn refusal_fallback(model: &str, details: Option<&Value>) -> Option<&'static str> {
+    if crate::openai_responses::is_openai_model(model) {
+        return None;
+    }
     let category = details?.get("category")?.as_str()?;
     let fallback = match (model, category) {
         ("claude-opus-5-5", "bio" | "frontier_llm") => "claude-opus-5",
@@ -6253,7 +6267,8 @@ impl State {
                 && policy
                     .model
                     .parse::<nanocode_agent_core::ClaudeModel>()
-                    .is_err())
+                    .is_err()
+                && !crate::openai_responses::is_openai_model(&policy.model))
             && (!scratch.floor_edited || scratch.floor_control.as_ref() == cache_control);
         let prepared_stamp = crate::WireStamp::new(lineage.list, lineage.edits);
         if incremental {
@@ -6380,7 +6395,8 @@ impl State {
                 && policy
                     .model
                     .parse::<nanocode_agent_core::ClaudeModel>()
-                    .is_err());
+                    .is_err()
+                && !crate::openai_responses::is_openai_model(&policy.model));
         let extends_lineage = reusable
             && !any_paged
             && !lineage.floor_edited
@@ -6507,6 +6523,7 @@ impl State {
         }
     }
     fn request_template(&self, speed: Option<crate::Speed>, pin: EffortPin) -> MessagesRequest {
+        let openai = crate::openai_responses::is_openai_model(&self.model());
         let effort_updates = self.effort_updates_active();
         let effort = match pin {
             EffortPin::Pinned(pinned) if effort_updates => pinned,
@@ -6521,7 +6538,7 @@ impl State {
             max_tokens: self.max_tokens.unwrap_or_else(|| {
                 model_max_tokens(&self.model()).expect("model validated by builder")
             }),
-            cache_control: self.automatic_cache.then(|| crate::CacheControl {
+            cache_control: (!openai && self.automatic_cache).then(|| crate::CacheControl {
                 kind: crate::CacheType::Ephemeral,
                 ttl: self.cache_ttl(),
             }),
@@ -6532,14 +6549,17 @@ impl State {
             speed,
             tool_choice: None,
             thinking,
-            context_management: (self.keep_thinking
+            context_management: (!openai
+                && self.keep_thinking
                 && self.thinking_retention == ThinkingRetention::Session
                 && thinks)
                 .then(|| json!({"edits":[{"type":"clear_thinking_20251015","keep":"all"}]})),
             compaction: None,
             diagnostics: self
                 .message_diagnostics
-                .then(|| json!({"previous_message_id":null})),
+                .then_some(!openai)
+                .filter(|enabled| *enabled)
+                .map(|_| json!({"previous_message_id":null})),
             system: self.current_system(),
             messages: Vec::new(),
             container: None,

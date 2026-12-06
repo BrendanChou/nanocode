@@ -20,7 +20,7 @@ const TURN_STATE_HEADER: &str = "x-codex-turn-state";
 const ZSTD_LEVEL: i32 = 3;
 use super::idle::STREAM_IDLE_TIMEOUT;
 
-async fn idle_within<T>(
+pub(super) async fn idle_within<T>(
     timer: &mut super::idle::IdleTimer,
     read: impl std::future::Future<Output = T>,
 ) -> Result<T, ResponsesError> {
@@ -61,6 +61,7 @@ pub(crate) struct ResponsesHttp {
 }
 
 pub(crate) enum ResponsesHttpStream {
+    Anthropic(Box<super::anthropic::AnthropicStream>),
     Chat(Box<super::chat::ChatStream>),
     Sse(SseStream),
 }
@@ -148,6 +149,32 @@ impl ResponsesHttp {
                     gateway
                         .send(client, api_base_url, auth, &request.text()?)
                         .await
+                }
+            };
+        }
+        if super::anthropic::is_anthropic_request(request) {
+            return match self.host.as_deref() {
+                Some(host) => {
+                    super::anthropic::send_host(
+                        host,
+                        api_base_url,
+                        auth,
+                        session_id,
+                        thread_id,
+                        request,
+                    )
+                    .await
+                }
+                None => {
+                    super::anthropic::send(
+                        &self.client,
+                        self.layer.as_deref(),
+                        api_base_url,
+                        auth,
+                        session_id,
+                        request,
+                    )
+                    .await
                 }
             };
         }
@@ -331,7 +358,7 @@ impl ResponsesHttp {
 }
 
 #[cfg(not(target_family = "wasm"))]
-async fn collect_layered(mut body: layer::Body) -> Result<String, layer::Error> {
+pub(super) async fn collect_layered(mut body: layer::Body) -> Result<String, layer::Error> {
     use nanocode_sync::StreamExt;
 
     let mut bytes = Vec::new();
@@ -342,7 +369,7 @@ async fn collect_layered(mut body: layer::Body) -> Result<String, layer::Error> 
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn map_layer_error(error: layer::Error) -> ResponsesError {
+pub(super) fn map_layer_error(error: layer::Error) -> ResponsesError {
     if error.is_interrupted() {
         return ResponsesError::Interrupted {
             detail: error.detail().to_owned(),
@@ -356,6 +383,10 @@ fn map_layer_error(error: layer::Error) -> ResponsesError {
 }
 
 impl ResponsesHttpStream {
+    pub(crate) fn anthropic(stream: super::anthropic::AnthropicStream) -> Self {
+        Self::Anthropic(Box::new(stream))
+    }
+
     pub(crate) fn chat(stream: super::chat::ChatStream) -> Self {
         Self::Chat(Box::new(stream))
     }
@@ -366,6 +397,7 @@ impl ResponsesHttpStream {
 
     pub(crate) async fn next_text(&mut self) -> Result<ReceivedText, ResponsesError> {
         match self {
+            Self::Anthropic(stream) => stream.next_text().await,
             Self::Chat(chat) => chat.next_text().await,
             Self::Sse(sse) => sse.next_text().await,
         }
@@ -373,6 +405,7 @@ impl ResponsesHttpStream {
 
     pub(crate) fn try_next_text(&mut self) -> Result<Option<ReceivedText>, ResponsesError> {
         match self {
+            Self::Anthropic(stream) => Ok(stream.try_next_text()),
             Self::Chat(chat) => Ok(chat.try_next_text()),
             Self::Sse(sse) => sse.buffered_text(),
         }
@@ -640,6 +673,21 @@ impl ResponsesHttp {
                     &request.text()?,
                 )
                 .await;
+        }
+        if super::anthropic::is_anthropic_request(request) {
+            let host = self
+                .host
+                .as_deref()
+                .ok_or(ResponsesError::HostUnavailable)?;
+            return super::anthropic::send_host(
+                host,
+                api_base_url,
+                auth,
+                session_id,
+                thread_id,
+                request,
+            )
+            .await;
         }
         self.send_host(
             api_base_url,
