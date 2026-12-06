@@ -981,6 +981,7 @@ pub struct Assembler {
     session_key: u64,
     state: Assembling,
     paging: bool,
+    rows: Option<(std::sync::Arc<nanocode_sync::Rows>, Vec<u8>)>,
 }
 
 #[derive(Debug)]
@@ -998,6 +999,7 @@ impl Assembler {
             session_key,
             state: Assembling::Empty,
             paging: pages_sections(),
+            rows: None,
         }
     }
 
@@ -1007,6 +1009,7 @@ impl Assembler {
             session_key,
             state: Assembling::Empty,
             paging: false,
+            rows: None,
         }
     }
 
@@ -1060,9 +1063,14 @@ impl Assembler {
         let len = usize::try_from(place.len)
             .unwrap_or(usize::MAX)
             .min(bytes.len());
-        match place.paged {
-            Some(page) => pages[page].1.page(place.at, &bytes[..len]),
-            None => body[place.at..place.at + len].copy_from_slice(&bytes[..len]),
+        match (place.paged, &self.rows) {
+            (Some(page), Some((rows, prefix))) if len == bytes.len() => {
+                pages[page]
+                    .1
+                    .row(place.at, len, rows, [prefix.as_slice(), key].concat());
+            }
+            (Some(page), _) => pages[page].1.page(place.at, &bytes[..len]),
+            (None, _) => body[place.at..place.at + len].copy_from_slice(&bytes[..len]),
         }
         place.filled = true;
     }
@@ -1133,6 +1141,12 @@ impl SnapshotSink for Assembler {
             self.chunk(key, body);
         }
         Ok(())
+    }
+
+    fn rows(&mut self, rows: &std::sync::Arc<nanocode_sync::Rows>, prefix: &[u8]) {
+        if self.paging && !crate::sim::mutated(crate::sim::Mutation::RowsCopied) {
+            self.rows = Some((std::sync::Arc::clone(rows), prefix.to_vec()));
+        }
     }
 }
 

@@ -58,7 +58,8 @@ struct Memory {
 
 #[derive(Default)]
 pub struct MemoryGates {
-    memory: Atom<Memory>,
+    memory: Arc<Atom<Memory>>,
+    rows: std::sync::OnceLock<Arc<nanocode_sync::Rows>>,
     fault: AtomicU8,
     read_gates: AtomicU64,
     read_gate_bytes: AtomicU64,
@@ -103,9 +104,30 @@ impl MemoryGates {
     #[must_use]
     pub fn copied(&self) -> Self {
         Self {
-            memory: Atom::new(self.memory.read(Clone::clone)),
+            memory: Arc::new(Atom::new(self.memory.read(Clone::clone))),
             unkept: self.unkept,
             ..Self::default()
+        }
+    }
+
+    fn rows(&self) -> &Arc<nanocode_sync::Rows> {
+        self.rows.get_or_init(|| {
+            nanocode_sync::Rows::new(Arc::new(MemoryRows(Arc::clone(&self.memory))))
+        })
+    }
+
+    fn rows_lost(&self, id: &str) {
+        let prefix = row_prefix(id);
+        let lost = self.memory.read(|memory| {
+            self.rows().unretired().iter().any(|key| {
+                key.starts_with(&prefix)
+                    && !memory
+                        .snapshot_rows
+                        .contains_key(&(id.to_owned(), key[prefix.len()..].to_vec()))
+            })
+        });
+        if lost {
+            crate::sim::row_lost();
         }
     }
 
@@ -352,6 +374,20 @@ impl GateStore for MemoryGates {
                 return Ok(false);
             }
             let id = session.id().to_owned();
+            if crate::sim::retires_rows() {
+                let rows = self.rows();
+                let prefix = row_prefix(&id);
+                if write.cleared {
+                    rows.retire_prefix(&prefix);
+                }
+                for suffix in write
+                    .dropped
+                    .iter()
+                    .chain(write.rows.iter().map(|(suffix, _)| suffix))
+                {
+                    rows.retire(&[prefix.as_slice(), suffix].concat());
+                }
+            }
             self.memory.update(|memory| {
                 if write.cleared {
                     let held: Vec<_> = memory
@@ -375,6 +411,7 @@ impl GateStore for MemoryGates {
                     );
                 }
             });
+            self.rows_lost(&id);
             Ok(true)
         })
     }
@@ -399,6 +436,7 @@ impl GateStore for MemoryGates {
             if let Some(head) = head {
                 sink.row(&[], &head)?;
             }
+            sink.rows(self.rows(), &row_prefix(&id));
             for (suffix, body) in rows {
                 sink.row(&suffix, &body)?;
             }
@@ -536,5 +574,32 @@ impl GateStore for MemoryGates {
             });
             Ok(())
         })
+    }
+}
+
+fn row_prefix(id: &str) -> Vec<u8> {
+    [id.as_bytes(), &[0xff]].concat()
+}
+
+struct MemoryRows(Arc<Atom<Memory>>);
+
+impl nanocode_sync::RowSource for MemoryRows {
+    fn read(&self, key: &[u8], out: &mut [u8]) -> bool {
+        let Some(split) = key.iter().position(|byte| *byte == 0xff) else {
+            return false;
+        };
+        let Ok(id) = std::str::from_utf8(&key[..split]) else {
+            return false;
+        };
+        let suffix = key[split + 1..].to_vec();
+        self.0.read(
+            |memory| match memory.snapshot_rows.get(&(id.to_owned(), suffix)) {
+                Some(body) if body.len() == out.len() => {
+                    out.copy_from_slice(body);
+                    true
+                }
+                _ => false,
+            },
+        )
     }
 }

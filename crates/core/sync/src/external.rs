@@ -103,6 +103,7 @@ pub fn external_put(bytes: &[u8]) -> Option<Arc<ExternalBlob>> {
 enum Part {
     Held(Arc<[u8]>),
     External(ExternalBlob),
+    Row(Arc<crate::rows::RowPart>),
 }
 
 pub struct Pages {
@@ -137,6 +138,12 @@ impl Pages {
         self.parts.push((at, bytes.len(), part));
     }
 
+    pub fn row(&mut self, at: usize, len: usize, rows: &Arc<crate::Rows>, key: Vec<u8>) {
+        if len > 0 {
+            self.parts.push((at, len, Part::Row(rows.part(key, len))));
+        }
+    }
+
     #[must_use]
     pub fn finished(mut self) -> Option<Self> {
         self.parts.sort_by_key(|(at, _, _)| *at);
@@ -169,6 +176,13 @@ impl Pages {
             match part {
                 Part::Held(bytes) => write(bytes)?,
                 Part::External(blob) => write(&blob.read().ok_or_else(&missing)?)?,
+                Part::Row(row) => {
+                    let mut bytes = vec![0; row.len()];
+                    if !row.read_at(0, &mut bytes) {
+                        return Err(missing());
+                    }
+                    write(&bytes)?;
+                }
             }
         }
         Ok(())
@@ -195,6 +209,11 @@ impl Pages {
                 Part::Held(bytes) => into.copy_from_slice(bytes.get(from..to)?),
                 Part::External(blob) => {
                     if !blob.read_at(from, into) {
+                        return None;
+                    }
+                }
+                Part::Row(row) => {
+                    if !row.read_at(from, into) {
                         return None;
                     }
                 }

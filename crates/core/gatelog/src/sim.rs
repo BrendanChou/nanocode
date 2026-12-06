@@ -44,10 +44,12 @@ pub enum Mutation {
     ColdSealTakesAll,
     TemplateDictUnshipped,
     SectionsUnpaged,
+    RowsUnretired,
+    RowsCopied,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 42] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -88,6 +90,8 @@ impl Mutation {
         Self::ColdSealTakesAll,
         Self::TemplateDictUnshipped,
         Self::SectionsUnpaged,
+        Self::RowsUnretired,
+        Self::RowsCopied,
     ];
 
     #[must_use]
@@ -134,6 +138,8 @@ impl Mutation {
             Self::TemplateDictUnshipped => "template_dict_unshipped",
             Self::ColdSealTakesAll => "cold_seal_takes_all",
             Self::SectionsUnpaged => "sections_unpaged",
+            Self::RowsUnretired => "rows_unretired",
+            Self::RowsCopied => "rows_copied",
         }
     }
 
@@ -155,6 +161,20 @@ pub(crate) fn paged_section() {
 
 pub fn paged_sections() -> u64 {
     PAGED_SECTIONS.load(Ordering::Acquire)
+}
+
+static ROWS_LOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn row_lost() {
+    ROWS_LOST.fetch_add(1, Ordering::AcqRel);
+}
+
+pub fn rows_lost() -> u64 {
+    ROWS_LOST.load(Ordering::Acquire)
+}
+
+pub(crate) fn retires_rows() -> bool {
+    !mutated(Mutation::RowsUnretired)
 }
 
 pub fn mutate(mutation: Mutation) {

@@ -372,6 +372,8 @@ fn resumed_reuses_wire(
     let refused = nanocode_durability_core::sim::snapshots_refused();
     let wired = nanocode::claude::sim::wired_blocks();
     let paged = nanocode_gatelog::sim::paged_sections();
+    let lost = nanocode_gatelog::sim::rows_lost();
+    let parts = nanocode_sync::row_parts();
     finished(
         seed,
         clock,
@@ -391,6 +393,16 @@ fn resumed_reuses_wire(
     {
         return Err(format!(
             "claude_gates_sections_resident: a session resumed from a chunked fold snapshot with an external store ({shape}) held its fold sections in memory instead of paging them"
+        ));
+    }
+    if nanocode_gatelog::sim::rows_lost() > lost {
+        return Err(format!(
+            "claude_gates_rows_unretired: a session resumed from paged snapshot rows ({shape}) still read rows its store had dropped"
+        ));
+    }
+    if nanocode_gatelog::sim::paged_sections() > paged && nanocode_sync::row_parts() == parts {
+        return Err(format!(
+            "claude_gates_rows_copied: a session resumed from a chunked fold snapshot ({shape}) copied its paged sections out of the store's rows instead of reading them in place"
         ));
     }
     if nanocode::claude::sim::fold_cold_wire_released()

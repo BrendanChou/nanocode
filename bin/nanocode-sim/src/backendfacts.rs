@@ -129,10 +129,12 @@ pub enum BackendFactsMutation {
     SnapshotWireUnchecked,
     TurnCostUnflagged,
     TurnCostUnread,
+    RowsUnretired,
+    RowsCopied,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 68] = [
+    pub const ALL: [Self; 70] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -201,6 +203,8 @@ impl BackendFactsMutation {
         Self::SnapshotWireUnchecked,
         Self::TurnCostUnflagged,
         Self::TurnCostUnread,
+        Self::RowsUnretired,
+        Self::RowsCopied,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -274,6 +278,8 @@ impl BackendFactsMutation {
             Self::SnapshotWireUnchecked => "snapshot_wire_unchecked",
             Self::TurnCostUnflagged => "turn_cost_unflagged",
             Self::TurnCostUnread => "turn_cost_unread",
+            Self::RowsUnretired => "rows_unretired",
+            Self::RowsCopied => "rows_copied",
         }
     }
 
@@ -1338,6 +1344,8 @@ fn owned_mutation(mutation: BackendFactsMutation) {
         }
         BackendFactsMutation::ColdSealTakesAll => nanocode_gatelog::sim::Mutation::ColdSealTakesAll,
         BackendFactsMutation::SectionsUnpaged => nanocode_gatelog::sim::Mutation::SectionsUnpaged,
+        BackendFactsMutation::RowsUnretired => nanocode_gatelog::sim::Mutation::RowsUnretired,
+        BackendFactsMutation::RowsCopied => nanocode_gatelog::sim::Mutation::RowsCopied,
         _ => nanocode_gatelog::sim::Mutation::None,
     });
     nanocode_gates::sim::mutate(match mutation {

@@ -246,7 +246,27 @@ impl SnapshotKeys {
     }
 }
 
+fn retire_rows(key: &[u8], write: &SnapshotRows<'_>) {
+    let Some(source) = nanocode_sync::row_source() else {
+        return;
+    };
+    if !crate::sim::retires_rows() {
+        return;
+    }
+    if write.cleared {
+        source.retire_prefix(&[key, &[0]].concat());
+    }
+    for suffix in write
+        .dropped
+        .iter()
+        .chain(write.rows.iter().map(|(suffix, _)| suffix))
+    {
+        source.retire(&[key, suffix.as_slice()].concat());
+    }
+}
+
 const SNAPSHOT_PAGE_ROWS: i64 = 16;
+const SNAPSHOT_ROW_PAGE_ROWS: i64 = 4;
 const SNAPSHOT_WRITE_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 pub(crate) fn snapshot_row(
@@ -1323,6 +1343,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         if !write.fits(&key, 1, self.host.row_bytes_max()) {
             return Ok(false);
         }
+        retire_rows(&key, &write);
         let rows = self.sqlite_rows();
         let statements = statements(rows);
         let sql = SnapshotSql {
@@ -1448,6 +1469,13 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         let rows = self.sqlite_rows();
         let (start, end) = snapshot_rows_range(session);
         let prefix = start.len();
+        let mut page_rows = SNAPSHOT_PAGE_ROWS;
+        if matches!(rows, Rows::Binary)
+            && let Some(source) = nanocode_sync::row_source()
+        {
+            sink.rows(source, &start);
+            page_rows = SNAPSHOT_ROW_PAGE_ROWS;
+        }
         let mut from = start.clone();
         let mut head_row: Option<Row> = None;
         let mut first = true;
@@ -1460,7 +1488,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                     params: vec![
                         SqlParam::Bytes(&from),
                         SqlParam::Bytes(&end),
-                        SqlParam::Int(SNAPSHOT_PAGE_ROWS),
+                        SqlParam::Int(page_rows),
                     ],
                 }];
                 if first && tip {
@@ -1491,7 +1519,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             }
             first = false;
             match last {
-                Some(mut key) if seen == SNAPSHOT_PAGE_ROWS => {
+                Some(mut key) if seen == page_rows => {
                     key.push(0);
                     from = key;
                 }
