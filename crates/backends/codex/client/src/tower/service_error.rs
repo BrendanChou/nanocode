@@ -13,6 +13,7 @@ pub struct ResponsesServiceError {
     pub(crate) retry_advice: Option<RetryAdvice>,
     pub(crate) connection_generation: u32,
     connection_renewal: bool,
+    first_event: bool,
 }
 
 impl ResponsesServiceError {
@@ -30,10 +31,12 @@ impl ResponsesServiceError {
             retry_advice,
             connection_generation,
             connection_renewal: false,
+            first_event: false,
         }
     }
 
     pub(crate) fn with_connection_renewal(mut self, first_event: bool) -> Self {
+        self.first_event = first_event;
         self.connection_renewal = first_event
             && self
                 .responses_error()
@@ -43,6 +46,13 @@ impl ResponsesServiceError {
 
     pub(crate) const fn can_renew_connection(&self) -> bool {
         self.connection_renewal
+    }
+
+    pub(crate) fn throttled_on_first_event(&self) -> Option<Option<Duration>> {
+        match self.responses_error() {
+            Some(error @ ResponsesError::Api { .. }) if self.first_event => error.throttled_for(),
+            _ => None,
+        }
     }
 
     pub(crate) fn responses(

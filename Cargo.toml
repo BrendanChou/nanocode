@@ -6,6 +6,7 @@ members = [
     "crates/core/agent",
     "crates/core/agent-types",
     "crates/core/hedge",
+    "crates/core/credential-pool",
     "crates/core/durability",
     "crates/core/turnlog",
     "crates/core/gatelog",
@@ -141,6 +142,7 @@ publish = true
 nanocode-backend-claude-tools = { version = "0.7.0", path = "crates/backends/claude/tools" }
 nanocode-agent-types = { version = "0.7.0", path = "crates/core/agent-types" }
 nanocode-hedge = { version = "0.7.0", path = "crates/core/hedge" }
+nanocode-credential-pool = { version = "0.7.0", path = "crates/core/credential-pool" }
 nanocode-durability-core = { version = "0.7.0", path = "crates/core/durability" }
 nanocode-turnlog = { version = "0.7.0", path = "crates/core/turnlog" }
 nanocode-gatelog = { version = "0.7.0", path = "crates/core/gatelog" }

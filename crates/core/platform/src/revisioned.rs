@@ -59,6 +59,10 @@ impl Revisioned {
         &self.path
     }
 
+    pub fn current(&self) -> io::Result<u64> {
+        Ok(self.list()?.revisions.into_iter().max().unwrap_or(0))
+    }
+
     pub fn read(&self) -> io::Result<Revision> {
         loop {
             let Some(number) = self.list()?.revisions.into_iter().max() else {

@@ -67,6 +67,25 @@ pub(super) fn api_error_has_code(event: &str, expected: &str) -> bool {
     event.code() == Some(expected)
 }
 
+pub(super) fn api_error_throttle(event: &str) -> Option<Option<std::time::Duration>> {
+    let event: ApiErrorEnvelope = serde_json::from_str(event).ok()?;
+    let error = event.error();
+    let throttled = [event.code(), error.and_then(|error| error.kind.as_deref())]
+        .into_iter()
+        .flatten()
+        .any(|code| {
+            matches!(
+                code,
+                "usage_limit_reached" | "rate_limit_exceeded" | "insufficient_quota"
+            )
+        });
+    throttled.then(|| {
+        error
+            .and_then(|error| error.resets_in_seconds)
+            .map(std::time::Duration::from_secs)
+    })
+}
+
 pub(super) fn api_error_is_connection_expired(event: &str) -> bool {
     let Ok(event) = serde_json::from_str::<ApiErrorEnvelope>(event) else {
         return false;
@@ -322,6 +341,8 @@ struct ApiErrorDetail {
     message: Option<Box<str>>,
     #[serde(default)]
     retry_after: Option<f64>,
+    #[serde(default)]
+    resets_in_seconds: Option<u64>,
 }
 
 #[derive(Deserialize)]

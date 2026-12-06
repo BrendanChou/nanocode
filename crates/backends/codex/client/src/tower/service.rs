@@ -54,6 +54,7 @@ struct ConnectionState {
     logical_turn: Option<u64>,
     credentials: Credentials,
     socket_credentials: Credentials,
+    socket_auth: Option<OpenAiAuthSnapshot>,
 }
 
 struct SentRequest {
@@ -78,6 +79,7 @@ struct EstablishedConnection {
     attempt: u32,
     duration_ns: u64,
     credentials: Credentials,
+    auth: OpenAiAuthSnapshot,
 }
 
 impl ConnectionState {
@@ -92,6 +94,7 @@ impl ConnectionState {
             logical_turn: None,
             credentials: Credentials::new(),
             socket_credentials: Credentials::new(),
+            socket_auth: None,
         }
     }
 
@@ -425,6 +428,39 @@ impl ResponsesService {
                     generation,
                     reason = "websocket_connection_limit_reached",
                     "renewing expired Responses connection before response progress"
+                );
+                self.run_websocket_once(connection, request, started_at)
+                    .await
+            }
+            Err(error) => {
+                let Some((auth, wait)) = connection
+                    .socket_auth
+                    .clone()
+                    .zip(error.throttled_on_first_event())
+                else {
+                    return Err(error);
+                };
+                let rotated = match self.config.auth.recover_throttled(&auth, wait).await {
+                    Ok(rotated) => rotated,
+                    Err(auth_error) => {
+                        nanocode_trace::warn!(
+                            target: "nanocode_codex",
+                            error = %auth_error,
+                            "credential rotation after a throttled first event failed"
+                        );
+                        false
+                    }
+                };
+                if !rotated {
+                    return Err(error);
+                }
+                connection.invalidate(ConnectionPurpose::Reconnect);
+                request.to_mut().force_full_replay();
+                nanocode_trace::info!(
+                    target: "nanocode_codex",
+                    generation,
+                    reason = "credential_throttled",
+                    "rotating to the next pooled credential before response progress"
                 );
                 self.run_websocket_once(connection, request, started_at)
                     .await
@@ -904,9 +940,11 @@ impl ResponsesService {
             attempt,
             duration_ns,
             credentials,
+            auth,
         } = established;
         connection.credentials.extend(&credentials);
         connection.socket_credentials = credentials;
+        connection.socket_auth = Some(auth);
         connection.generation = generation;
         connection.next_purpose = ConnectionPurpose::Reconnect;
         if matches!(
@@ -1004,7 +1042,7 @@ impl ResponsesService {
             .stats
             .connection_duration_ns
             .fetch_add(duration_ns(elapsed), Ordering::Relaxed);
-        let (socket, metadata) = match result {
+        let (socket, metadata, auth) = match result {
             Ok(connection) => connection,
             Err(mut error) => {
                 let mut redaction = self.gateway_credentials();
@@ -1035,6 +1073,7 @@ impl ResponsesService {
             attempt,
             duration_ns: duration_ns(elapsed),
             credentials,
+            auth,
         })
     }
 
@@ -1044,19 +1083,21 @@ impl ResponsesService {
         thread_id: &str,
         turn_state: Option<&str>,
         credentials: &mut Credentials,
-    ) -> Result<(ResponsesSocket, ConnectionMetadata), ResponsesError> {
-        let auth = self.auth_snapshot().await?;
-        credentials.insert(auth.shared_bearer());
-        match platform::connect_socket(
-            &self.platform,
-            &self.config,
-            &auth,
-            session_id,
-            thread_id,
-            turn_state,
-        )
-        .await
-        {
+    ) -> Result<(ResponsesSocket, ConnectionMetadata, OpenAiAuthSnapshot), ResponsesError> {
+        let (auth, result) = self
+            .send_rotating(credentials, |auth| async move {
+                platform::connect_socket(
+                    &self.platform,
+                    &self.config,
+                    &auth,
+                    session_id,
+                    thread_id,
+                    turn_state,
+                )
+                .await
+            })
+            .await?;
+        match result {
             Err(ResponsesError::HandshakeRejected { status: 401, .. })
                 if auth.mode() == OpenAiAuthMode::ChatGpt =>
             {
@@ -1078,8 +1119,9 @@ impl ResponsesService {
                     turn_state,
                 )
                 .await
+                .map(|(socket, metadata)| (socket, metadata, refreshed))
             }
-            result => result,
+            result => result.map(|(socket, metadata)| (socket, metadata, auth)),
         }
     }
 
@@ -1096,6 +1138,38 @@ impl ResponsesService {
             }
         }
         credentials
+    }
+
+    async fn send_rotating<T, Sent: Future<Output = Result<T, ResponsesError>>>(
+        &self,
+        credentials: &mut Credentials,
+        mut send: impl FnMut(OpenAiAuthSnapshot) -> Sent,
+    ) -> Result<(OpenAiAuthSnapshot, Result<T, ResponsesError>), ResponsesError> {
+        let mut throttled = Vec::new();
+        loop {
+            let auth = self.auth_snapshot().await?;
+            credentials.insert(auth.shared_bearer());
+            let result = send(auth.clone()).await;
+            let Err(error) = &result else {
+                return Ok((auth, result));
+            };
+            let Some(wait) = error.throttled_for() else {
+                return Ok((auth, result));
+            };
+            if throttled.contains(auth.shared_bearer())
+                || !self
+                    .config
+                    .auth
+                    .recover_throttled(&auth, wait)
+                    .await
+                    .map_err(|error| ResponsesError::Authorization {
+                        detail: error.to_string(),
+                    })?
+            {
+                return Ok((auth, result));
+            }
+            throttled.push(Arc::clone(auth.shared_bearer()));
+        }
     }
 
     async fn auth_snapshot(&self) -> Result<OpenAiAuthSnapshot, ResponsesError> {

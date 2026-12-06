@@ -284,4 +284,17 @@ impl ClaudeAuthProvider for ClaudeAuthOrKey {
             }
         })
     }
+
+    fn recover_throttled<'a>(
+        &'a self,
+        rejected: &'a HeaderMap,
+        response: &'a HeaderMap,
+    ) -> ClaudeAuthFuture<'a, Result<bool, ClaudeAuthUnavailable>> {
+        Box::pin(async move {
+            if rejected.contains_key("x-api-key") {
+                return Ok(false);
+            }
+            self.first.recover_throttled(rejected, response).await
+        })
+    }
 }

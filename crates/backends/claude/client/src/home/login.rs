@@ -2,10 +2,10 @@ use super::*;
 
 #[inline(never)]
 pub(super) fn start(
+    subscription: ClaudeSubscription,
     paste_fallback: bool,
 ) -> ClaudeAuthFuture<'static, Result<ClaudeHomeLogin, ClaudeSubscriptionError>> {
     Box::pin(async move {
-        let subscription = ClaudeSubscription::home()?;
         let callback = match TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await {
             Ok(listener) => {
                 let port = listener

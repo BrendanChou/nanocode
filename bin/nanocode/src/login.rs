@@ -1,6 +1,6 @@
 use nanocode::{
     claude::{ClaudeHomeLogin, subscription::ClaudeSubscriptionStatus},
-    codex::auth::{ChatGptLogin, chatgpt_auth_file},
+    codex::auth::{ChatGptLogin, chatgpt_account_file, chatgpt_auth_file},
 };
 use nanocode_mpp::tempo_id::{self, DeviceLogin};
 use nanocode_sync::mpsc::{Receiver, UnboundedSender, WeakSender, channel, unbounded_channel};
@@ -16,9 +16,19 @@ impl App {
             .trim()
             .split_once(char::is_whitespace)
             .unwrap_or((argument.trim(), ""));
+        let (provider, account) = match provider.split_once('@') {
+            Some((provider, account)) => (provider, Some(account.to_owned())),
+            None => (provider, None),
+        };
         match provider {
-            "codex" | "chatgpt" | "openai" => self.login_pasting(Pasting::Codex, rest.trim()),
-            "claude" | "anthropic" => self.login_pasting(Pasting::Claude, rest.trim()),
+            "codex" | "chatgpt" | "openai" => {
+                self.login_pasting(Pasting::Codex, account, rest.trim());
+            }
+            "claude" | "anthropic" => self.login_pasting(Pasting::Claude, account, rest.trim()),
+            _ if account.is_some() => self.notice(
+                NoticeLevel::Info,
+                "named accounts work with /login claude@NAME and /login codex@NAME",
+            ),
             "tempo" => {
                 nanocode_platform::spawn_task(tempo(tx));
             }
@@ -59,18 +69,18 @@ impl App {
             }
             _ => self.notice(
                 NoticeLevel::Info,
-                "usage: /login codex|claude|google|antigravity|google-ai-plan|vertex|tempo|opencode",
+                "usage: /login codex[@NAME]|claude[@NAME]|google|antigravity|google-ai-plan|vertex|tempo|opencode",
             ),
         }
     }
 
-    fn login_pasting(&mut self, login: Pasting, callback: &str) {
+    fn login_pasting(&mut self, login: Pasting, account: Option<String>, callback: &str) {
         let pending = match login {
             Pasting::Codex => &mut self.codex_callbacks,
             Pasting::Claude => &mut self.claude_callbacks,
         };
         let waiting = pending.as_ref().and_then(WeakSender::upgrade);
-        let (name, command) = (login.name(), login.command());
+        let (name, command) = (login.name(), login.command(account.as_deref()));
         match (waiting, callback.is_empty()) {
             (Some(callbacks), false) => {
                 if callbacks.try_send(callback.to_owned()).is_err() {
@@ -97,8 +107,8 @@ impl App {
                 let tx = self.tx.clone();
                 nanocode_platform::spawn_task(async move {
                     match login {
-                        Pasting::Codex => codex(tx, receiver).await,
-                        Pasting::Claude => claude(tx, receiver).await,
+                        Pasting::Codex => codex(tx, receiver, account).await,
+                        Pasting::Claude => claude(tx, receiver, account).await,
                     }
                     drop(sender);
                 });
@@ -245,26 +255,38 @@ impl Pasting {
         }
     }
 
-    const fn command(self) -> &'static str {
-        match self {
-            Self::Codex => "/login codex",
-            Self::Claude => "/login claude",
+    fn command(self, account: Option<&str>) -> String {
+        let provider = match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+        };
+        match account {
+            Some(account) => format!("/login {provider}@{account}"),
+            None => format!("/login {provider}"),
         }
     }
 
-    fn instructions(self, url: &str) -> String {
+    fn instructions(self, url: &str, account: Option<&str>) -> String {
         format!(
             "{}\nIf the browser cannot connect to localhost after sign-in, copy its address and \
              paste it here with {} URL.",
             browse(&format!("{} sign-in", self.name()), url),
-            self.command()
+            self.command(account)
         )
     }
 }
 
-async fn codex(tx: UnboundedSender<AppEvent>, mut callbacks: Receiver<String>) {
+async fn codex(
+    tx: UnboundedSender<AppEvent>,
+    mut callbacks: Receiver<String>,
+    account: Option<String>,
+) {
     let notice = |level, text| drop(tx.send(AppEvent::Notice(level, text)));
-    let path = match chatgpt_auth_file() {
+    let path = match &account {
+        Some(account) => chatgpt_account_file(account).map_err(|error| error.to_string()),
+        None => chatgpt_auth_file().map_err(|error| error.to_string()),
+    };
+    let path = match path {
         Ok(path) => path,
         Err(error) => return notice(NoticeLevel::Error, format!("login codex: {error}")),
     };
@@ -275,11 +297,12 @@ async fn codex(tx: UnboundedSender<AppEvent>, mut callbacks: Receiver<String>) {
     let instructions = if login.requires_paste() {
         format!(
             "{}\nLocal callback ports are unavailable. After sign-in, copy the localhost \
-             address from the browser and paste it here with /login codex URL.",
+             address from the browser and paste it here with {} URL.",
             browser_notice("ChatGPT sign-in", login.authorization_url(), false),
+            Pasting::Codex.command(account.as_deref()),
         )
     } else {
-        Pasting::Codex.instructions(login.authorization_url())
+        Pasting::Codex.instructions(login.authorization_url(), account.as_deref())
     };
     notice(NoticeLevel::Info, instructions);
     match login
@@ -289,37 +312,57 @@ async fn codex(tx: UnboundedSender<AppEvent>, mut callbacks: Receiver<String>) {
         Ok(status) => notice(
             NoticeLevel::Info,
             format!(
-                "signed in to ChatGPT as {}",
-                status.email.unwrap_or(status.account_id)
+                "signed in to ChatGPT as {}{}",
+                status.email.unwrap_or(status.account_id),
+                if account.is_some() {
+                    "; restart nanocode to add it to the ChatGPT credential pool"
+                } else {
+                    ""
+                }
             ),
         ),
         Err(error) => notice(NoticeLevel::Error, format!("login codex: {error}")),
     }
 }
 
-async fn claude(tx: UnboundedSender<AppEvent>, mut callbacks: Receiver<String>) {
+async fn claude(
+    tx: UnboundedSender<AppEvent>,
+    mut callbacks: Receiver<String>,
+    account: Option<String>,
+) {
     let notice = |level, text| drop(tx.send(AppEvent::Notice(level, text)));
-    let login = match ClaudeHomeLogin::start_with_paste_fallback().await {
+    let started = match &account {
+        Some(account) => ClaudeHomeLogin::start_account_with_paste_fallback(account).await,
+        None => ClaudeHomeLogin::start_with_paste_fallback().await,
+    };
+    let login = match started {
         Ok(login) => login,
         Err(error) => return notice(NoticeLevel::Error, format!("login claude: {error}")),
     };
     let instructions = if login.requires_paste() {
         format!(
             "{}\nThe local callback listener is unavailable. After sign-in, paste the full \
-             code shown in the browser with /login claude CODE.",
+             code shown in the browser with {} CODE.",
             browse("Claude sign-in", login.authorization_url()),
+            Pasting::Claude.command(account.as_deref()),
         )
     } else {
-        Pasting::Claude.instructions(login.authorization_url())
+        Pasting::Claude.instructions(login.authorization_url(), account.as_deref())
     };
     notice(NoticeLevel::Info, instructions);
     match login
         .complete_with_paste(async move { callbacks.recv().await })
         .await
     {
-        Ok(ClaudeSubscriptionStatus::Authenticated { .. }) => {
-            notice(NoticeLevel::Info, "signed in to Claude".to_owned());
-        }
+        Ok(ClaudeSubscriptionStatus::Authenticated { .. }) => notice(
+            NoticeLevel::Info,
+            match &account {
+                Some(account) => {
+                    format!("signed in to Claude as {account}; it joins the Claude credential pool")
+                }
+                None => "signed in to Claude".to_owned(),
+            },
+        ),
         Ok(status) => notice(
             NoticeLevel::Error,
             format!("login claude ended as {status:?}"),

@@ -408,6 +408,7 @@ dependencies = [
  "memchr",
  "nanocode-agent-types",
  "nanocode-bytes",
+ "nanocode-credential-pool",
  "nanocode-digest",
  "nanocode-executor",
  "nanocode-home",
@@ -482,6 +483,7 @@ dependencies = [
  "nanocode-audio",
  "nanocode-bytes",
  "nanocode-compression",
+ "nanocode-credential-pool",
  "nanocode-digest",
  "nanocode-executor",
  "nanocode-hedge",
@@ -695,6 +697,15 @@ dependencies = [
  "nanocode-agent-types",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "nanocode-credential-pool"
+version = "0.7.0"
+dependencies = [
+ "nanocode-digest",
+ "nanocode-platform",
+ "nanocode-trace",
 ]
 
 [[package]]
@@ -1344,6 +1355,7 @@ dependencies = [
  "nanocode-agent-types",
  "nanocode-backend-antigravity",
  "nanocode-backend-antigravity-tools",
+ "nanocode-backend-claude-client",
  "nanocode-backend-codex",
  "nanocode-board",
  "nanocode-board-sync",
@@ -1352,6 +1364,7 @@ dependencies = [
  "nanocode-code-mode-engine",
  "nanocode-compression",
  "nanocode-cost-fold",
+ "nanocode-credential-pool",
  "nanocode-digest",
  "nanocode-dispatch",
  "nanocode-dispatcher",

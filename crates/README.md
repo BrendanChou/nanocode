@@ -24,6 +24,7 @@
 | `nanocode-live-fold` | Live views as a pure fold: the sync wire frames, views folded from the log into coalesced diffs, diff rings with resume, sealed projections encoded once per access level |
 | `nanocode-partitions` | Partitioned ownership without a leader: stable partition hashing, rendezvous assignment over live nodes, fenced per-partition lease rows and the claim/release plan |
 | `nanocode-hedge` | Hedged first-byte request policy and the primary-versus-hedge race |
+| `nanocode-credential-pool` | A sticky credential pool both backends share: it keeps the active credential and rotates on throttles and rejected logins |
 | `nanocode-agent-core` | Agent lifecycle, handles and session contracts |
 | `nanocode-durability-core` | `StateStore`, content-addressed payloads, the deterministic state machine, `SqlStore`, `RowStore`, `StagedStore`, `BlobStore` |
 | `nanocode-gatelog` | Minimum write set durability (unreleased, opt-in for new sessions): gate records, content-addressed chunks, the live context index, the gate writer rules and the `GateStore` contract |
@@ -65,10 +66,10 @@
 | `nanocode-backend-antigravity-client` | The Gemini wire format, SSE streaming, retries, explicit context caching |
 | `nanocode-backend-antigravity-tools` | Antigravity's engine tools, their declarations and output formats |
 | `nanocode-backend-antigravity` | The Antigravity driver, its pinned prompts, reminders and compaction |
-| `nanocode-backend-claude-client` | The Messages wire format, authentication, the subscription wire, streaming, message threads |
+| `nanocode-backend-claude-client` | The Messages wire format, authentication, credential pools, the subscription wire, streaming, message threads |
 | `nanocode-backend-claude-tools` | Claude's tool definitions and handlers |
 | `nanocode-backend-claude` | The Claude driver, its pinned upstream prompts and tools, durability format |
-| `nanocode-backend-codex-client` | The Responses protocol, ChatGPT and API authentication, WebSocket and HTTPS transports, gateways, pricing |
+| `nanocode-backend-codex-client` | The Responses protocol, ChatGPT and API authentication, credential pools, WebSocket and HTTPS transports, gateways, pricing |
 | `nanocode-backend-codex` | The Codex driver, built-in tools, compaction, durability format |
 
 ## integrations

@@ -13,6 +13,7 @@ description = "Typed Anthropic Messages protocol, authentication and streaming t
 nanocode-bytes.workspace = true
 nanocode-sync.workspace = true
 nanocode-digest.workspace = true
+nanocode-credential-pool.workspace = true
 memchr.workspace = true
 nanocode-agent-types.workspace = true
 nanocode-platform.workspace = true
