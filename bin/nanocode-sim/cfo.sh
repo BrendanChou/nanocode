@@ -995,6 +995,13 @@ default_table='
 1 canary_wire_parity_codex_multi_agent_mode_missing canary:8 --scenario wire_parity --mutation codex_multi_agent_mode_missing
 1 canary_wire_parity_unbounded_completion_coalesce canary:8 --scenario wire_parity --mutation unbounded_completion_coalesce
 1 canary_wire_parity_unbounded_remote_dispatch_retry canary:8 --scenario wire_parity --mutation unbounded_remote_dispatch_retry
+4 harness_bisect pass --scenario harness_bisect
+1 harness_bisect_twice pass --scenario harness_bisect --twice
+1 canary_harness_bisect_drop_cold_thinking_max canary:8 --scenario harness_bisect --mutation drop_cold_thinking_max
+1 canary_harness_bisect_in_place_tool_result_mutation canary:8 --scenario harness_bisect --mutation in_place_tool_result_mutation
+1 canary_harness_bisect_stringify_image_as_text canary:8 --scenario harness_bisect --mutation stringify_image_as_text
+1 canary_harness_bisect_refusal_surface_drift canary:8 --scenario harness_bisect --mutation refusal_surface_drift
+1 canary_harness_bisect_early_stop_without_tool canary:8 --scenario harness_bisect --mutation early_stop_without_tool
 4 admission pass --scenario admission
 1 admission_twice pass --scenario admission --twice
 1 canary_admission_admission_unbounded canary:8 --scenario admission --mutation admission_unbounded
