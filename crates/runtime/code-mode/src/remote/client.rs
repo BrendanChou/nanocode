@@ -597,6 +597,33 @@ fn requested_yield(operation: &RemoteOperation) -> (Duration, bool) {
     {
         return (Duration::ZERO, false);
     }
+    if let RemoteOperation::Call {
+        name,
+        input,
+        context,
+        ..
+    } = operation
+    {
+        let explicit = input.get("yield_time_ms").and_then(yield_value_ms);
+        if name == "exec_command" || name == "write_stdin" {
+            let min_wait = context.tool_settings.min_wait_ms;
+            let ms = match (explicit, min_wait) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(ms) = ms {
+                return (Duration::from_millis(ms.min(MAX_AWAIT_EXTEND_MS)), false);
+            }
+        } else if name == "bash" {
+            let ms = match input.get("timeout").and_then(yield_value_ms) {
+                Some(secs) if secs > 0 => secs.saturating_mul(1_000).min(MAX_AWAIT_EXTEND_MS),
+                _ => FALLBACK_BASH_TIMEOUT_MS,
+            };
+            return (Duration::from_millis(ms), false);
+        }
+    }
     if let Some(ms) = requested
         .as_ref()
         .and_then(|value| value.get("yield_time_ms"))
@@ -617,20 +644,41 @@ fn fallback_bash_extend_ms(update: &Value) -> Option<u64> {
     if update.get("completed").is_some() || update.get("notification").is_some() {
         return None;
     }
-    if update.get("name").and_then(Value::as_str) != Some("Bash") {
-        return None;
-    }
+    let name = update.get("name").and_then(Value::as_str)?;
     let input = update.get("input")?;
-    if input.get("run_in_background").and_then(Value::as_bool) == Some(true) {
-        return None;
+    match name {
+        "Bash" => {
+            if input.get("run_in_background").and_then(Value::as_bool) == Some(true) {
+                return None;
+            }
+            let ms = match input.get("timeout") {
+                None => FALLBACK_BASH_TIMEOUT_MS,
+                Some(timeout) => yield_value_ms(timeout)
+                    .filter(|ms| *ms > 0)?
+                    .min(MAX_AWAIT_EXTEND_MS),
+            };
+            Some(ms)
+        }
+        "bash" => {
+            let ms = match input.get("timeout") {
+                None => FALLBACK_BASH_TIMEOUT_MS,
+                Some(timeout) => yield_value_ms(timeout)
+                    .filter(|secs| *secs > 0)?
+                    .saturating_mul(1_000)
+                    .min(MAX_AWAIT_EXTEND_MS),
+            };
+            Some(ms)
+        }
+        "exec_command" | "write_stdin" => {
+            let ms = input
+                .get("yield_time_ms")
+                .and_then(yield_value_ms)
+                .filter(|ms| *ms > 0)?
+                .min(MAX_AWAIT_EXTEND_MS);
+            Some(ms)
+        }
+        _ => None,
     }
-    let ms = match input.get("timeout") {
-        None => FALLBACK_BASH_TIMEOUT_MS,
-        Some(timeout) => yield_value_ms(timeout)
-            .filter(|ms| *ms > 0)?
-            .min(MAX_AWAIT_EXTEND_MS),
-    };
-    Some(ms)
 }
 
 fn extend_deadline(
@@ -903,35 +951,47 @@ fn prepare_call(
         complete: false,
     };
     let reply = Box::pin(async move {
-        let reply = async {
-            while let Some((frame, from_hand)) = replies.recv().await {
-                match frame {
-                    Frame::Reply { result, .. } => {
-                        if from_hand {
-                            guard
-                                .client
-                                .settle_reply_behind(id, &result, barrier.as_deref());
-                        }
-                        return result
-                            .map_err(replied)?
-                            .ok_or_else(|| error("hand omitted the tool result"));
-                    }
-                    Frame::Update { .. } => {}
-                    _ => return Err(error("unexpected operation reply")),
-                }
-            }
-            Err(error(
-                "remote reply channel closed; operation outcome unknown",
-            ))
-        };
-        guard
+        let mut deadline_at = guard
             .client
-            .deadline(
-                reply,
-                requested.0,
+            .operation_timeout
+            .and_then(|timeout| {
+                nanocode_platform::now().checked_add(timeout.saturating_add(requested.0))
+            });
+        loop {
+            let Some((frame, from_hand)) = recv_within(
+                &mut replies,
+                deadline_at,
                 "remote operation deadline elapsed; outcome unknown; no retry",
             )
             .await?
+            else {
+                return Err(error(
+                    "remote reply channel closed; operation outcome unknown",
+                ));
+            };
+            match frame {
+                Frame::Reply { result, .. } => {
+                    if from_hand {
+                        guard
+                            .client
+                            .settle_reply_behind(id, &result, barrier.as_deref());
+                    }
+                    return result
+                        .map_err(replied)?
+                        .ok_or_else(|| error("hand omitted the tool result"));
+                }
+                Frame::Update { update, .. } => {
+                    if let Some(ms) = update.get("await_ms").and_then(Value::as_u64) {
+                        extend_deadline(
+                            &mut deadline_at,
+                            guard.client.operation_timeout,
+                            Duration::from_millis(ms.min(MAX_AWAIT_EXTEND_MS)),
+                        );
+                    }
+                }
+                _ => return Err(error("unexpected operation reply")),
+            }
+        }
     });
     Ok((frame, (id, registered), reply))
 }
@@ -1669,25 +1729,6 @@ impl Client {
         }
     }
 
-    async fn deadline<T>(
-        &self,
-        reply: impl Future<Output = T>,
-        requested: Duration,
-        elapsed: &str,
-    ) -> Result<T, CodeModeHostError> {
-        let Some(timeout) = self.operation_timeout else {
-            return Ok(reply.await);
-        };
-        match select(
-            pin!(reply),
-            pin!(nanocode_platform::sleep(timeout.saturating_add(requested))),
-        )
-        .await
-        {
-            Either::Left((result, _)) => Ok(result),
-            Either::Right(_) => Err(error(elapsed)),
-        }
-    }
 }
 
 async fn drive(

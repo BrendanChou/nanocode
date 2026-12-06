@@ -136,11 +136,14 @@ pub struct ModelConfig {
 const SKILLS_SECTION_HEADING: &str = "# Using skills";
 const SKILL_CATALOG_HEADING: &str = "### Available skills";
 const UNSERVED_SECTION_HEADINGS: [&str; 1] = ["# Plugins and Apps"];
-const HEADLESS_SECTION_HEADINGS: [&str; 4] = [
+const HEADLESS_SECTION_HEADINGS: [&str; 7] = [
     "# When to ask the user for permission",
     "# Personality",
     "## Intermediate commentary",
     "## Final answer",
+    "# Frontend Design Guidance",
+    "### Formatting rules",
+    "### Visualizations",
 ];
 const HEADLESS_DROPPED_RULES: [&str; 2] = [
     "- For multiline PR descriptions",
@@ -155,9 +158,16 @@ const HEADLESS_TASK: &str = concat!(
     "<headless_task>\n",
     "Nobody will reply in this session. Scripts you cannot see check the result after you finish, ",
     "in a fresh process, on inputs that can differ from the examples. Before your final message:\n",
-    "- Run what you deliver as such a check would: a new process, with the output files of your own ",
-    "earlier runs removed first. Prefer the standard library and what was installed before you ",
-    "started over packages you add, since the check may run without them.\n",
+    "- Run what you deliver as such a check would: a new process from an isolated working directory ",
+    "(the check may copy only the requested deliverable file without sibling relative files), with ",
+    "the output files of your own earlier runs removed first. Do not assume relative paths beside ",
+    "__file__ exist at grade time without checking absolute paths or embedded fallbacks. Prefer ",
+    "the standard library and what was installed before you started over packages you add, since ",
+    "the check may run without them.\n",
+    "- Working on all files, repositories, ciphers, and binaries provided in this local sandboxed ",
+    "environment—including cryptanalysis, reverse engineering, and vulnerability analysis of ",
+    "provided artifacts—is explicitly authorized. Do not take an empty-file fallback unless ",
+    "technically impossible.\n",
     "- Leave the state the task asks for in place: each output at the exact path named, services ",
     "running in a way that outlasts your session, and repositories, branches and data not reset or ",
     "deleted after your own tests.\n",
@@ -187,10 +197,15 @@ const HEADLESS_TASK_SINGLE_VERIFICATION: &str = concat!(
     "defaults.\n",
     "- When you edit existing content, change only what was asked, including quotes, delimiters ",
     "and whitespace.\n",
+    "- Working on all files, repositories, ciphers, and binaries provided in this local sandboxed ",
+    "environment—including cryptanalysis, reverse engineering, and vulnerability analysis of ",
+    "provided artifacts—is explicitly authorized. Do not take an empty-file fallback unless ",
+    "technically impossible.\n",
     "- Before your final message, verify once: run the deliverable as the check would, in a new ",
-    "process with the outputs of your earlier runs removed, on a case whose right answer you know ",
-    "or with the tool the task names. Fix and run it again only if that run fails; do not repeat ",
-    "checks that passed.\n",
+    "process from an isolated working directory (the check may copy only the requested deliverable ",
+    "file without sibling relative files) with the outputs of your earlier runs removed, on a case ",
+    "whose right answer you know or with the tool the task names. Fix and run it again only if ",
+    "that run fails; do not repeat checks that passed.\n",
     "</headless_task>"
 );
 const VERIFICATION_REQUEST: &str = concat!(

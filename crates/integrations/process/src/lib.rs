@@ -604,7 +604,11 @@ impl ShellSessions {
                 );
             }
             let (default, minimum, maximum) = if request.chars.is_empty() {
-                (DEFAULT_POLL_YIELD_MS, MIN_POLL_YIELD_MS, MAX_POLL_YIELD_MS)
+                (
+                    DEFAULT_POLL_YIELD_MS,
+                    DEFAULT_WRITE_YIELD_MS,
+                    MAX_POLL_YIELD_MS,
+                )
             } else {
                 (DEFAULT_WRITE_YIELD_MS, 250, MAX_EXEC_YIELD_MS)
             };

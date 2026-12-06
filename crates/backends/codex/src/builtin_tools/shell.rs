@@ -69,20 +69,32 @@ impl Tool for ExecCommandHandler {
             let output: ToolResult = {
                 let mut arguments = input.decode_json::<ExecCommandArguments>()?;
                 let mut summary = String::new();
-                let patch = match heredoc(&arguments.cmd) {
-                    Ok(patch) => patch,
-                    Err(error) => return Ok(ToolOutput::error(error)),
-                };
-                if let Some((patch, cd, rest)) = patch {
+                loop {
+                    let patch = match heredoc(&arguments.cmd) {
+                        Ok(patch) => patch,
+                        Err(error) => return Ok(ToolOutput::error(error)),
+                    };
+                    let Some((patch, cd, rest)) = patch else {
+                        break;
+                    };
                     let base = self
                         .workspace
                         .join(arguments.workdir.as_deref().unwrap_or_default());
                     let directory = base.join(cd.as_deref().unwrap_or_default());
-                    summary = match self.patches.apply(patch, directory.clone(), context).await {
-                        Ok(summary) => summary,
+                    let applied = match self.patches.apply(patch, directory.clone(), context).await
+                    {
+                        Ok(applied) => applied,
                         Err(error) => return Ok(ToolOutput::error(error)),
                     };
-                    if rest.is_empty() {
+                    if !summary.is_empty() && !summary.ends_with('\n') {
+                        summary.push('\n');
+                    }
+                    summary.push_str(&applied);
+                    if cd.is_some() {
+                        arguments.workdir = Some(directory.to_string_lossy().into_owned());
+                    }
+                    arguments.cmd = rest;
+                    if arguments.cmd.is_empty() {
                         let (direct_limit, output_unit) =
                             output_limit(arguments.max_output_tokens, context);
                         return Ok(shell_execution(
@@ -100,10 +112,6 @@ impl Tool for ExecCommandHandler {
                             output_unit,
                         ));
                     }
-                    if cd.is_some() {
-                        arguments.workdir = Some(directory.to_string_lossy().into_owned());
-                    }
-                    arguments.cmd = rest;
                 }
                 let (direct_limit, output_unit) =
                     output_limit(arguments.max_output_tokens, context);
@@ -114,12 +122,15 @@ impl Tool for ExecCommandHandler {
                     arguments.login,
                     arguments.tty,
                     arguments.yield_time_ms,
-                    arguments.max_output_tokens,
+                    Some(direct_limit),
                 )
                 .with_output_unit(output_unit)
                 .with_min_wait_ms(context.tool_settings().min_wait_ms)
                 .from_caller(context.session_id());
                 let mut result = self.sessions.execute(command, &self.workspace).await;
+                if !summary.is_empty() && !summary.ends_with('\n') && !result.output.is_empty() {
+                    summary.push('\n');
+                }
                 result.output.insert_str(0, &summary);
                 Ok(shell_execution(&result, direct_limit, output_unit))
             };
@@ -166,7 +177,7 @@ impl Tool for WriteStdinHandler {
                     arguments.session_id,
                     arguments.chars,
                     arguments.yield_time_ms,
-                    arguments.max_output_tokens,
+                    Some(direct_limit),
                 )
                 .with_output_unit(output_unit)
                 .with_min_wait_ms(context.tool_settings().min_wait_ms)
@@ -250,12 +261,17 @@ fn shell_response_text(
         sections.push(format!("Original token count: {original_token_count}"));
     }
     sections.push("Output:".to_owned());
-    let (direct_output, _) = redact_and_limit_in(
-        result.output.clone(),
-        &[],
-        effective_token_limit(Some(direct_limit)),
-        output_unit,
-    );
+    let direct_output = if result.original_token_count.is_some() {
+        result.output.clone()
+    } else {
+        redact_and_limit_in(
+            result.output.clone(),
+            &[],
+            effective_token_limit(Some(direct_limit)),
+            output_unit,
+        )
+        .0
+    };
     sections.push(direct_output);
     sections.join("\n")
 }

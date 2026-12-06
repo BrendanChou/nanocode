@@ -97,7 +97,8 @@ const fn reasoning_effort(thinking: Thinking) -> Option<&'static str> {
         Thinking::Low => Some("low"),
         Thinking::Medium => Some("medium"),
         Thinking::High => Some("high"),
-        Thinking::Xhigh | Thinking::Max | Thinking::Ultra => Some("xhigh"),
+        Thinking::Xhigh | Thinking::Ultra => Some("xhigh"),
+        Thinking::Max => Some("max"),
     }
 }
 

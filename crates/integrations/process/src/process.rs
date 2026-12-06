@@ -218,7 +218,7 @@ impl ProcessChild {
                     status = &mut exit => {
                         let status = status.unwrap_or_else(|_| Err(io::Error::other("the shell server stopped")));
                         if status.is_ok() {
-                            let _ = guard.terminate_and_disarm();
+                            guard.disarm();
                         }
                         break status;
                     }

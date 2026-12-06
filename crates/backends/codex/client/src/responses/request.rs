@@ -1181,11 +1181,9 @@ impl RenderTemplate {
                 .is_some_and(|gateway| gateway.sends_custom_tools_as_functions(policy.model)),
             strip_image_detail: matches!(
                 policy.model,
-                crate::client::Model::Sol62
-                    | crate::client::Model::Sol
+                crate::client::Model::Sol
                     | crate::client::Model::Terra
                     | crate::client::Model::Luna
-                    | crate::client::Model::Astra62
                     | crate::client::Model::Astra
                     | crate::client::Model::DaybreakBlue
             ),

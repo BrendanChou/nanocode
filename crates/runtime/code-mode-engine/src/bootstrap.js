@@ -526,7 +526,14 @@
 
     function image(value, detail) {
       if (reader && typeof value === "string" && value && !/^(data|https?):/i.test(value)) {
-        value = invokeToolSync(reader.tool_name, { [reader.image_reader]: value }, false);
+        const readerArgs = { [reader.image_reader]: value };
+        if (reader.tool_name === "view_image" && typeof detail === "string") {
+          const normalized = detail.toLowerCase();
+          if (normalized === "high" || normalized === "original") {
+            readerArgs.detail = normalized;
+          }
+        }
+        value = invokeToolSync(reader.tool_name, readerArgs, false);
       }
       if (Array.isArray(value?.content)) value = value.content;
       if (!Array.isArray(value)) return nativeContent(jsonStringify(normalizeImage(value, detail)));

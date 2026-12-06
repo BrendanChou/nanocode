@@ -502,8 +502,26 @@ fn run_checks_inner(seed: u64, clock: &Arc<Clock>, mutation: PiParityMutation) -
     {
         return Err(format!("OpenAI Responses wire parity failed: {openai_body}"));
     }
-    stats.wire_checks += 4;
+    let openai_max_body = openai::build_request_body(
+        &openai_endpoint,
+        openai::OpenAiRequestOptions {
+            model: "gpt-6.2-astra",
+            session_id: "sess-pi-1",
+            thinking: Thinking::Max,
+            max_output_tokens: Some(32_000),
+        },
+        &prompt,
+        &msgs,
+        &specs,
+    );
+    if openai_max_body.pointer("/reasoning/effort").and_then(Value::as_str) != Some("max") {
+        return Err(format!(
+            "Pi OpenAI Thinking::Max clamped instead of 'max': {openai_max_body}"
+        ));
+    }
+    stats.wire_checks += 5;
     digest = fnv(digest, openai_body.to_string().as_bytes());
+    digest = fnv(digest, openai_max_body.to_string().as_bytes());
 
     let cp_format = PiCheckpointFormat;
     if cp_format.family() != HarnessFamily::new(FAMILY) {

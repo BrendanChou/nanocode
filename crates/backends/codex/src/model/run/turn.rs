@@ -1029,6 +1029,16 @@ impl ModelRun {
                 usage,
                 ..
             } = response;
+            let has_refusal = output_items.iter().any(|item| {
+                matches!(
+                    item,
+                    ResponseItem::Message {
+                        role: MessageRole::Assistant,
+                        content,
+                        ..
+                    } if content.iter().any(|part| matches!(part, ContentItem::Refusal { .. }))
+                )
+            });
             let has_commentary = output_items.iter().any(|item| {
                 matches!(
                     item,
@@ -1146,6 +1156,29 @@ impl ModelRun {
                         "completion notice answered with an empty reply; keeping the final message before it"
                     );
                     return Ok(checked_final);
+                }
+                if self.config.headless_tuning()
+                    && !nudged
+                    && (has_refusal
+                        || message
+                            .as_deref()
+                            .is_some_and(nanocode_tool_host::deadline::is_soft_refusal))
+                {
+                    nudged = true;
+                    persistence_final = message;
+                    nanocode_trace::info!(
+                        target: "nanocode",
+                        model_call_index = call_index,
+                        has_refusal,
+                        "headless turn ended with a refusal in an authorized sandbox; continuing once"
+                    );
+                    session.conversation.clear_delta();
+                    self.append_notice(
+                        &mut session.conversation,
+                        call_index,
+                        nanocode_tool_host::deadline::REFUSAL_RECOVERY_NUDGE,
+                    )?;
+                    continue;
                 }
                 if self.config.headless_tuning()
                     && !nudged

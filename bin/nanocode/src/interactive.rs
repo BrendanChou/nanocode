@@ -268,8 +268,7 @@ pub(super) fn hand(args: HandArgs) -> nanocode_sync::future::BoxFuture<'static, 
             }
             signal = terminated() => {
                 signal?;
-                eprintln!("hand: stopped; what its commands left running is read until it ends");
-                hand_over()?;
+                leave_reader()?;
             }
         }
         Ok(())

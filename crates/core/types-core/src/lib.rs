@@ -295,7 +295,9 @@ impl Model {
     #[must_use]
     pub const fn default_context_window_tokens(self) -> u64 {
         match self {
-            Self::Sol62 | Self::Sol | Self::Terra => SOL_CONTEXT_WINDOW_TOKENS,
+            Self::Sol62 | Self::Sol | Self::Terra | Self::Astra62 | Self::Astra => {
+                SOL_CONTEXT_WINDOW_TOKENS
+            }
             _ => CONTEXT_WINDOW_TOKENS,
         }
     }

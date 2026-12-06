@@ -830,7 +830,7 @@ fn load_for_prompt_bytes(
             encode_image(&dynamic, Format::Png, metadata)?
         }
     } else {
-        let resized = thumbnail(&dynamic, target_width, target_height);
+        let resized = lanczos3(&dynamic, target_width, target_height);
         drop(dynamic);
         encode_image(&resized, preserved_format.unwrap_or(Format::Png), metadata)?
     };

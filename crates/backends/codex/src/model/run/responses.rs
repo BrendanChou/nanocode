@@ -862,13 +862,12 @@ const HEADLESS_EXEC_COMMAND_FIELDS: [&str; 5] = [
     "sandbox_permissions",
     "shell",
 ];
-const HEADLESS_EXEC_DROPPED_LINES: [&str; 6] = [
+const HEADLESS_EXEC_DROPPED_LINES: [&str; 5] = [
     "- `audio(",
     "- `generatedImage(",
     "- `notify(",
     "- `yield_control()`",
     "- Nanocode extension: a call to a name missing from `ALL_TOOLS`",
-    "- Nanocode extension: `image` takes an image file's path",
 ];
 const HEADLESS_EXEC_GLOBALS: [&str; 4] = [
     "`audio(",
@@ -1160,7 +1159,14 @@ fn advance_empty_incomplete_retry(
     max_empty_retries: u32,
     images_omitted: &mut bool,
 ) -> bool {
-    if let Some(omitted) = omit_images(current) {
+    if *empty_retries == 0 && *empty_retries < max_empty_retries {
+        *empty_retries += 1;
+        current.clear_continuation();
+        return true;
+    }
+    if !*images_omitted
+        && let Some(omitted) = omit_images(current)
+    {
         *current = omitted;
         *images_omitted = true;
         return true;
@@ -1258,7 +1264,7 @@ mod tests {
     }
 
     #[test]
-    fn image_prompt_empty_incomplete_omits_images_first() {
+    fn image_prompt_empty_incomplete_retries_with_images_before_omitting() {
         let mut current = continued_request_history(vec![
             ContentItem::input_text("describe"),
             ContentItem::input_image("data:image/png;base64,AAAA"),
@@ -1273,10 +1279,19 @@ mod tests {
             max_retries,
             &mut images_omitted,
         ));
-        assert!(images_omitted);
-        assert_eq!(retries, 0);
+        assert!(!images_omitted);
+        assert_eq!(retries, 1);
         assert_eq!(current.previous_response_id(), None);
         assert_eq!(current.incremental_start(), 0);
+
+        assert!(advance_empty_incomplete_retry(
+            &mut current,
+            &mut retries,
+            max_retries,
+            &mut images_omitted,
+        ));
+        assert!(images_omitted);
+        assert_eq!(retries, 1);
     }
 
     #[test]

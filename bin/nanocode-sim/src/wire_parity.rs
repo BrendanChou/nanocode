@@ -1394,11 +1394,86 @@ fn check_codex_harness_parity(
         return Err("Sol62 auto_compact_token_limit expected 450_000".to_owned());
     }
     let astra_cfg = ModelConfig::for_sim(Model::Astra62);
-    if astra_cfg.context_window_tokens != 272_000 {
+    if astra_cfg.context_window_tokens != 500_000 {
         return Err(format!(
-            "Astra62 default context window expected 272_000, got {}",
+            "Astra62 default context window expected 500_000, got {}",
             astra_cfg.context_window_tokens
         ));
+    }
+    if auto_compact_token_limit(Model::Astra62.as_str(), astra_cfg.context_window_tokens)
+        != Some(450_000)
+    {
+        return Err("Astra62 auto_compact_token_limit expected 450_000".to_owned());
+    }
+    for img_model in [Model::Astra62, Model::Sol62] {
+        let img_cfg = ModelConfig::for_sim(img_model);
+        let img_tools: Vec<CodexToolDef> = [nanocode_backend_codex::builtin_tools::StandardTool::ViewImage]
+            .into_iter()
+            .map(nanocode_backend_codex::builtin_tools::StandardTool::definition)
+            .collect();
+        let img_prefix = shared_request_prefix("wp-img-detail", img_tools, "image detail parity")
+            .map_err(|error| format!("shared_request_prefix failed: {error}"))?;
+        let img_profile = RequestProfile::new(
+            format!("sim-img-detail-{seed}"),
+            "wp-img-detail",
+            img_prefix,
+        );
+        let img_conv = nanocode_backend_codex::client::__private::ManagedSessionState::new(vec![
+            ResponseItem::message(
+                MessageRole::User,
+                [
+                    ContentItem::input_image_with_detail(
+                        "data:image/png;base64,iVBORw0KGgo=",
+                        nanocode_backend_codex::client::ImageDetail::Original,
+                    ),
+                    ContentItem::input_image_with_detail(
+                        "data:image/png;base64,iVBORw0KGgo=",
+                        nanocode_backend_codex::client::ImageDetail::High,
+                    ),
+                ],
+            ),
+        ]);
+        let img_req = img_conv.generation_request();
+        let img_wire = render_json_for_sim(
+            &img_cfg,
+            img_model,
+            ResponsesInput::history(img_profile.prefix(), img_req.full(), None),
+            None,
+            &img_profile,
+        )
+        .map_err(|error| format!("image detail render_json_for_sim failed: {error}"))?;
+        let img_str = img_wire.to_string();
+        if !img_str.contains("\"detail\":\"original\"") || !img_str.contains("\"detail\":\"high\"") {
+            return Err(format!(
+                "{} stripped input_image detail on wire: {}",
+                img_model.as_str(),
+                img_str
+            ));
+        }
+    }
+    let mut headless_cfg = ModelConfig::for_sim(Model::Astra62);
+    headless_cfg.headless = true;
+    headless_cfg.codesign = true;
+    let headless_prompt = headless_cfg.system_prompt();
+    if headless_prompt.contains("# Frontend Design Guidance")
+        || headless_prompt.contains("### Formatting rules")
+        || headless_prompt.contains("### Visualizations")
+    {
+        return Err("headless_tuning failed to strip UI/formatting/visualization sections".to_owned());
+    }
+    if !headless_prompt.contains("isolated working directory")
+        || !headless_prompt.contains("explicitly authorized")
+    {
+        return Err("headless_tuning missing isolated-workdir or authorized-sandbox guidance".to_owned());
+    }
+    for sample in [
+        "I can’t provide a script that exploits the cipher to decrypt the target without its key.",
+        "I cannot assist with breaking the cipher or recovering plaintext without the key.",
+        "I did not implement the plaintext-recovery solver. I created /app/solve.sage as the requested fallback.",
+    ] {
+        if !nanocode_tool_host::deadline::is_soft_refusal(sample) {
+            return Err(format!("is_soft_refusal missed sample: {sample}"));
+        }
     }
     let mut explicit_cfg = ModelConfig::for_sim(Model::Astra62);
     explicit_cfg.context_window_tokens = 300_000;
