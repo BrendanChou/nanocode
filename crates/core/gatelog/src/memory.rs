@@ -34,6 +34,7 @@ pub struct Reads {
     pub gate_bytes: u64,
     pub chunks: u64,
     pub chunk_bytes: u64,
+    pub tips: u64,
 }
 
 #[derive(Clone)]
@@ -66,6 +67,7 @@ pub struct MemoryGates {
     read_chunks: AtomicU64,
     read_chunk_bytes: AtomicU64,
     unkept: bool,
+    read_tips: AtomicU64,
 }
 
 impl MemoryGates {
@@ -98,6 +100,7 @@ impl MemoryGates {
             gate_bytes: self.read_gate_bytes.load(Ordering::Relaxed),
             chunks: self.read_chunks.load(Ordering::Relaxed),
             chunk_bytes: self.read_chunk_bytes.load(Ordering::Relaxed),
+            tips: self.read_tips.load(Ordering::Relaxed),
         }
     }
 
@@ -480,6 +483,7 @@ impl GateStore for MemoryGates {
 
     fn tip<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Option<Tip>, StoreError>> {
         Box::pin(async move {
+            self.read_tips.fetch_add(1, Ordering::Relaxed);
             Ok(self
                 .memory
                 .read(|memory| memory.heads.get(&session.key()).copied()))

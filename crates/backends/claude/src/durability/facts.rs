@@ -309,6 +309,7 @@ impl Owner {
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.synced.clear();
         self.synced_stamp = None;
+        crate::sim::refolded();
         let mut folded = fold_facts::<ClaudeFold>(&*self.log)
             .await
             .map_err(store_error)?;
@@ -389,7 +390,45 @@ impl Owner {
         if !self.log.persists() {
             return Ok(false);
         }
-        self.close().await?;
+        if crate::sim::mutated(crate::sim::Mutation::SnapshotDropsFold) {
+            self.close().await?;
+            return Ok(!self.log.snapshot_due(0, 0).await.map_err(store_error)?);
+        }
+        let Some(folded) = self.folded.take() else {
+            return Ok(false);
+        };
+        let mut folded = match commit_fact_with(&*self.log, folded, |_| Ok(None)).await {
+            Ok((folded, _)) => folded,
+            Err(nanocode_durability::StoreError::NotCommitted(_)) => {
+                fold_facts::<ClaudeFold>(&*self.log)
+                    .await
+                    .map_err(store_error)?
+            }
+            Err(error) => return Err(store_error(error)),
+        };
+        folded.state_mut().seed_wire(self.wire_seed.take());
+        let packing = folded
+            .state()
+            .measure()
+            .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
+        let sections = Sections::of(folded.state(), &packing, self.wire_body.take())?;
+        let deferred = Arc::new(Deferred {
+            folded,
+            packing,
+            sections,
+        });
+        let snapshot = deferred
+            .folded
+            .packed_by(Arc::clone(&deferred) as Arc<dyn PackSource>);
+        let persisted = self.log.persist(snapshot).await;
+        match Arc::try_unwrap(deferred) {
+            Ok(deferred) => self.folded = Some(deferred.folded),
+            Err(_) => {
+                self.synced = SyncedLog::default();
+                self.synced_stamp = None;
+            }
+        }
+        persisted.map_err(store_error)?;
         Ok(!self.log.snapshot_due(0, 0).await.map_err(store_error)?)
     }
 

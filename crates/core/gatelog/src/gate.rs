@@ -143,6 +143,8 @@ pub struct Committed {
     pub head: Head,
     pub kind: Kind,
     pub acked: Vec<ClientId>,
+    pub chunks: Vec<ChunkRow>,
+    pub compressed: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -808,10 +810,11 @@ impl Writer {
                 got: head.last,
             });
         }
+        let compressed = gate.compressed();
         let decoded = Decoded {
             header: gate.header.clone(),
             entries,
-            compressed: gate.compressed(),
+            compressed,
             chunked: !gate.chunks.is_empty(),
         };
         let acked = decoded
@@ -830,6 +833,8 @@ impl Writer {
             head,
             kind: gate.header.kind,
             acked,
+            chunks: gate.chunks,
+            compressed,
         })
     }
 

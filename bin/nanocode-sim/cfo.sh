@@ -1227,6 +1227,9 @@ default_table='
 1 canary_backend_facts_history_mirror_shared canary:8 --scenario backend_facts --mutation history_mirror_shared
 1 canary_backend_facts_wire_seed_unverified canary:8 --scenario backend_facts --mutation wire_seed_unverified
 1 canary_backend_facts_snapshot_now_unwritten canary:8 --scenario backend_facts --mutation snapshot_now_unwritten
+1 canary_backend_facts_snapshot_now_refold canary:8 --scenario backend_facts --mutation snapshot_now_refold
+1 canary_backend_facts_snapshot_now_reads_tip canary:8 --scenario backend_facts --mutation snapshot_now_reads_tip
+1 canary_backend_facts_snapshot_now_priced canary:8 --scenario backend_facts --mutation snapshot_now_priced
 1 canary_backend_facts_snapshot_chunk_unchecked canary:8 --scenario backend_facts --mutation snapshot_chunk_unchecked
 1 canary_backend_facts_snapshot_chunk_generation canary:8 --scenario backend_facts --mutation snapshot_chunk_generation
 1 canary_backend_facts_snapshot_chunk_missing canary:8 --scenario backend_facts --mutation snapshot_chunk_missing

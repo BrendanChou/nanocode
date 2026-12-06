@@ -83,6 +83,7 @@ pub enum Mutation {
     SnapshotWireUnchecked,
     FoldedEffortDropped,
     HeadlessKeepaliveContinues,
+    SnapshotDropsFold,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -356,6 +357,17 @@ pub(crate) fn restored_wire_body(present: bool) {
     if !present {
         RESTORED_WITHOUT_WIRE.fetch_add(1, Ordering::AcqRel);
     }
+}
+
+static REFOLDS: AtomicU64 = AtomicU64::new(0);
+
+#[must_use]
+pub fn refolds() -> u64 {
+    REFOLDS.load(Ordering::Acquire)
+}
+
+pub(crate) fn refolded() {
+    REFOLDS.fetch_add(1, Ordering::AcqRel);
 }
 
 static WIRE_REBUILDS: AtomicU64 = AtomicU64::new(0);

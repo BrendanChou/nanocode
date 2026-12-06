@@ -2,6 +2,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use nanocode_durability_core::StoreError;
+use nanocode_gatelog::ChunkRow;
 use nanocode_gatelog::{
     Accepted, Block, Call, ChunkKey, ChunkSink, ClientId, Codec, Committed, Content, Entry,
     GateError, GateStore, Hash, Head, InputClass, Key, Kind, LiveContext, LiveError, LiveSink,
@@ -92,6 +93,8 @@ pub struct Resumable {
     pub chunks: Vec<(ChunkKey, Vec<u8>)>,
 }
 
+const RECENT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
 pub struct GateSession {
     store: Arc<dyn GateStore>,
     session: Session,
@@ -114,7 +117,10 @@ pub struct GateSession {
     checkpoint_seq: u64,
     checkpoint_bytes: u64,
     snapshot_absent_at: Option<u64>,
-    last_check: Option<u64>,
+    last_check: Option<(u64, Option<u64>)>,
+    due: bool,
+    recent_chunks: Vec<(ChunkRow, Option<u64>)>,
+    recent_bytes: usize,
 }
 
 impl GateSession {
@@ -261,7 +267,7 @@ impl GateSession {
                         !crate::sim::mutated(crate::sim::Mutation::SnapshotUnvalidated);
                     opened.held_entries = (covers, entries);
                     opened.checkpoint_seq = snap_seq;
-                    opened.last_check = tip.check;
+                    opened.last_check = Some((tip.head.last, tip.check));
                     return Ok(Some(opened));
                 }
                 // Snapshot existed in store but could not be decoded/validated: fall through to store.live.
@@ -279,7 +285,7 @@ impl GateSession {
                 if opened.store.reads_snapshots() {
                     opened.snapshot_absent_at = Some(stored.last);
                 }
-                opened.last_check = check_val;
+                opened.last_check = Some((stored.last, check_val));
                 return Ok(Some(opened));
             }
             None => {}
@@ -331,10 +337,6 @@ impl GateSession {
 
     pub(crate) fn take_snapshot_absent_at(&mut self, last: u64) -> bool {
         self.snapshot_absent_at.take() == Some(last)
-    }
-
-    pub(crate) const fn last_check(&self) -> Option<u64> {
-        self.last_check
     }
 
     pub async fn read(
@@ -404,6 +406,9 @@ impl GateSession {
             checkpoint_bytes: 0,
             snapshot_absent_at: None,
             last_check: None,
+            due: false,
+            recent_chunks: Vec::new(),
+            recent_bytes: 0,
         }
     }
 
@@ -508,6 +513,25 @@ impl GateSession {
         self.checkpoint_seq
     }
 
+    pub(crate) async fn head_check(
+        &self,
+        last: u64,
+        root: u64,
+    ) -> Result<Option<Option<u64>>, GatesError> {
+        if let Some((seq, check)) = self.last_check
+            && seq == last
+            && !crate::sim::mutated(crate::sim::Mutation::SnapshotReadsTip)
+        {
+            return Ok(Some(check));
+        }
+        Ok(self
+            .store
+            .tip(&self.session)
+            .await?
+            .filter(|tip| tip.head.last == last && tip.head.root == root)
+            .map(|tip| tip.check))
+    }
+
     pub async fn checkpoint(&mut self) -> Result<bool, GatesError> {
         if !self.store.keeps_snapshots() {
             return Ok(false);
@@ -517,18 +541,13 @@ impl GateSession {
         if head.last == 0 || head.deferred_base > 0 {
             return Ok(false);
         }
-        let Some(tip) = self
-            .store
-            .tip(&self.session)
-            .await?
-            .filter(|tip| tip.head.last == head.last && tip.head.root == head.root)
-        else {
+        let Some(check) = self.head_check(head.last, head.root).await? else {
             return Ok(false);
         };
         let Some(sealed) = crate::kept::Kept::encode_live_only(
-            tip.head.last,
-            tip.head.root,
-            tip.check,
+            head.last,
+            head.root,
+            check,
             self.session.key(),
             self.policy.codec,
             self.writer()?.live(),
@@ -550,19 +569,43 @@ impl GateSession {
         Ok(true)
     }
 
-    pub(crate) fn snapshot_due(&self, gates: u64, bytes: u64) -> Result<bool, GatesError> {
+    pub(crate) fn snapshot_due(&mut self, gates: u64, bytes: u64) -> Result<bool, GatesError> {
         let head = self.writer()?.live().head();
         let since = head.last.saturating_sub(self.checkpoint_seq.max(head.root));
         let by_gates = gates > 0 && since >= gates;
         let by_bytes = bytes > 0 && self.checkpoint_bytes >= bytes;
-        Ok(since > 0
+        self.due = since > 0
             && head.deferred_base == 0
-            && (by_gates || by_bytes || (gates == 0 && bytes == 0)))
+            && (by_gates || by_bytes || (gates == 0 && bytes == 0));
+        Ok(self.due)
+    }
+
+    pub(crate) fn take_due(&mut self) -> bool {
+        std::mem::take(&mut self.due)
+            && !crate::sim::mutated(crate::sim::Mutation::SnapshotDuePriced)
     }
 
     pub(crate) const fn kept_at(&mut self, last: u64) {
         self.checkpoint_seq = last;
         self.checkpoint_bytes = 0;
+    }
+
+    fn keep_recent(&mut self, chunks: Vec<ChunkRow>, compressed: Option<u64>) {
+        if crate::sim::mutated(crate::sim::Mutation::SnapshotReadsTip) {
+            return;
+        }
+        for row in chunks {
+            self.recent_bytes = self.recent_bytes.saturating_add(row.body.len());
+            self.recent_chunks.push((row, compressed));
+        }
+        if self.recent_bytes > RECENT_CHUNK_BYTES {
+            self.recent_chunks.clear();
+            self.recent_bytes = 0;
+        }
+    }
+
+    pub(crate) fn recent_chunk(&self, hash: &Hash) -> Option<&(ChunkRow, Option<u64>)> {
+        self.recent_chunks.iter().find(|(row, _)| row.hash == *hash)
     }
 
     fn referenced(&self) -> Vec<Digest> {
@@ -1088,9 +1131,10 @@ impl GateSession {
                     self.lane = lane;
                     claiming?;
                 }
-                let committed = self.writing()?.committed(head)?;
-                self.last_check = gate_check.flatten();
+                let mut committed = self.writing()?.committed(head)?;
+                self.last_check = gate_check.map(|check| (head.last, check));
                 self.snapshot_absent_at = None;
+                self.keep_recent(std::mem::take(&mut committed.chunks), committed.compressed);
                 self.uploads
                     .retain(|(digest, _)| !templates.contains(digest));
                 if kind == Kind::Compaction

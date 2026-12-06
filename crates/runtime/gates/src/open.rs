@@ -260,6 +260,12 @@ impl GateSession {
         for hash in hashes {
             if let Some(row) = pending.iter().find(|row| row.hash == *hash) {
                 out.push(row.clone());
+            } else if let Some((row, compressed)) = self.recent_chunk(hash) {
+                out.push(ChunkRow {
+                    hash: row.hash,
+                    body: chunk_body(row, *compressed)
+                        .map_err(|error| GatesError::Facts(error.to_string()))?,
+                });
             } else if let Some(key) = live.chunk(hash) {
                 keys.push(key);
             } else {

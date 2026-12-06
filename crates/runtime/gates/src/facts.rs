@@ -968,80 +968,34 @@ impl GateSession {
         }
         let (head_last, head_root) = (head.last, head.root);
         let turns = Some(self.sealed_turns(extract).await?);
-        let known_check = self.last_check();
-        let sealed = if known_check.is_some()
+        let Some(check) = self.head_check(head_last, head_root).await? else {
+            return Ok(false);
+        };
+        let writer = self.writer()?;
+        let live = writer.live();
+        let stored = live.stored();
+        let sealed = Kept {
+            last: head_last,
+            root: head_root,
+            check,
+            template: self.facts.template,
+            route: self.facts.route.clone(),
+            fold: snapshot,
+            turns: turns.clone(),
+        }
+        .encode(
+            self.session().key(),
+            self.policy().codec,
+            live,
+            &self.chunks,
+        )
+        .map_err(GatesError::Facts)?;
+        if !self.take_due()
+            && sealed.required_len >= stored
             && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnpriced)
         {
-            let writer = self.writer()?;
-            let live = writer.live();
-            let stored = live.stored();
-            let sealed = Kept {
-                last: head_last,
-                root: head_root,
-                check: known_check,
-                template: self.facts.template,
-                route: self.facts.route.clone(),
-                fold: snapshot,
-                turns: turns.clone(),
-            }
-            .encode(
-                self.session().key(),
-                self.policy().codec,
-                live,
-                &self.chunks,
-            )
-            .map_err(GatesError::Facts)?;
-            if sealed.required_len >= stored {
-                return Ok(false);
-            }
-            let Some(_tip) = self
-                .store()
-                .tip(self.session())
-                .await?
-                .filter(|tip| {
-                    tip.head.last == head_last
-                        && tip.head.root == head_root
-                        && tip.check == known_check
-                })
-            else {
-                return Ok(false);
-            };
-            sealed
-        } else {
-            let Some(tip) = self
-                .store()
-                .tip(self.session())
-                .await?
-                .filter(|tip| tip.head.last == head_last && tip.head.root == head_root)
-            else {
-                return Ok(false);
-            };
-            let writer = self.writer()?;
-            let live = writer.live();
-            let stored = live.stored();
-            let sealed = Kept {
-                last: tip.head.last,
-                root: tip.head.root,
-                check: tip.check,
-                template: self.facts.template,
-                route: self.facts.route.clone(),
-                fold: snapshot,
-                turns: turns.clone(),
-            }
-            .encode(
-                self.session().key(),
-                self.policy().codec,
-                live,
-                &self.chunks,
-            )
-            .map_err(GatesError::Facts)?;
-            if sealed.required_len >= stored
-                && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnpriced)
-            {
-                return Ok(false);
-            }
-            sealed
-        };
+            return Ok(false);
+        }
         if !self.put_sealed(sealed).await? {
             return Ok(false);
         }

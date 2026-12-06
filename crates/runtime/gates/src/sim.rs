@@ -37,6 +37,8 @@ pub enum Mutation {
     SnapshotUnvalidated,
     SnapshotUnchecked,
     SnapshotUnpriced,
+    SnapshotReadsTip,
+    SnapshotDuePriced,
     CellsUnreplayed,
     CellsRedispatched,
     SteerReadFromOperations,
@@ -56,7 +58,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 48] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -87,6 +89,8 @@ impl Mutation {
         Self::SnapshotUnvalidated,
         Self::SnapshotUnchecked,
         Self::SnapshotUnpriced,
+        Self::SnapshotReadsTip,
+        Self::SnapshotDuePriced,
         Self::CellsUnreplayed,
         Self::CellsRedispatched,
         Self::SteerReadFromOperations,
@@ -137,6 +141,8 @@ impl Mutation {
             Self::SnapshotUnvalidated => "gates_snapshot_unvalidated",
             Self::SnapshotUnchecked => "gates_snapshot_unchecked",
             Self::SnapshotUnpriced => "gates_snapshot_unpriced",
+            Self::SnapshotReadsTip => "gates_snapshot_reads_tip",
+            Self::SnapshotDuePriced => "gates_snapshot_due_priced",
             Self::CellsUnreplayed => "gates_cells_unreplayed",
             Self::CellsRedispatched => "gates_cells_redispatched",
             Self::SteerReadFromOperations => "gates_steer_read_from_operations",

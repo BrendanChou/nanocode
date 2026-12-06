@@ -103,6 +103,8 @@ struct Shared {
     shutdown: bool,
     snapshot: bool,
     snapshots: AtomicU64,
+    snapshot_reads: AtomicU64,
+    turn_reads: AtomicU64,
     tasks: bool,
     upstream: bool,
     bulk: bool,
@@ -144,6 +146,8 @@ impl Shared {
             shutdown: false,
             snapshot: false,
             snapshots: AtomicU64::new(0),
+            snapshot_reads: AtomicU64::new(0),
+            turn_reads: AtomicU64::new(0),
             tasks,
             upstream,
             bulk,
@@ -557,7 +561,10 @@ async fn turn(gates: Arc<MemoryGates>, wire: Wire) -> Result<String, String> {
     let escalate = shared.escalate;
     let board = shared.tasks.then(|| Arc::new(ClaudeTasks::new()));
     let boarded = board.clone();
-    let facts = Arc::new(GateFacts::new(config(gates, Arc::clone(&shared))));
+    let facts = Arc::new(GateFacts::new(config(
+        Arc::clone(&gates),
+        Arc::clone(&shared),
+    )));
     let log = facts.log(SESSION);
     let store = nanocode::session_store(GateStateStore::new(facts))
         .map_err(|error| format!("session store: {error}"))?;
@@ -615,6 +622,9 @@ async fn turn(gates: Arc<MemoryGates>, wire: Wire) -> Result<String, String> {
         false => &[(OPERATION, PROMPT)],
     };
     let mut text = String::new();
+    let read = |reads: nanocode_gatelog::Reads| reads.gates + reads.chunks + reads.tips;
+    let started = read(gates.reads());
+    let mut snapshot_reads = 0;
     for (index, (operation, prompt)) in turns.iter().enumerate() {
         if (index as u64) < shared.turns.load(Ordering::Acquire) {
             continue;
@@ -650,6 +660,7 @@ async fn turn(gates: Arc<MemoryGates>, wire: Wire) -> Result<String, String> {
             .await
             .map_err(|error| format!("claude_gates_close_failed: {error}"))?;
         shared.turns.fetch_add(1, Ordering::AcqRel);
+        let before = read(gates.reads());
         if shared.snapshot
             && agent
                 .snapshot(0, 0)
@@ -658,6 +669,7 @@ async fn turn(gates: Arc<MemoryGates>, wire: Wire) -> Result<String, String> {
         {
             shared.snapshots.fetch_add(1, Ordering::AcqRel);
         }
+        snapshot_reads += read(gates.reads()) - before;
         if shared.close_compact && index == 0 {
             agent
                 .set_auto_compact_token_limit(Some(COMPACT_LIMIT))
@@ -670,6 +682,13 @@ async fn turn(gates: Arc<MemoryGates>, wire: Wire) -> Result<String, String> {
                 .map_err(|error| error.to_string())?;
         }
     }
+    shared
+        .snapshot_reads
+        .fetch_add(snapshot_reads, Ordering::AcqRel);
+    shared.turn_reads.fetch_add(
+        read(gates.reads()) - started - snapshot_reads,
+        Ordering::AcqRel,
+    );
     let misses = nanocode::claude::sim::word_summary_misses();
     if misses > 0 {
         return Err(format!(

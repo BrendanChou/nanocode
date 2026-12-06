@@ -222,7 +222,15 @@ pub(super) fn check(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), S
         ..draws
     };
     paid(seed, clock, paying)?;
-    now(seed, clock, paying)
+    now(seed, clock, paying)?;
+    now(
+        seed,
+        clock,
+        Draws {
+            bulk: false,
+            ..draws
+        },
+    )
 }
 
 fn now(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
@@ -236,6 +244,7 @@ fn now(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
     Arc::get_mut(&mut snapped)
         .expect("one reference to the shared state")
         .snapshot = true;
+    let before = nanocode::claude::sim::refolds();
     finished(
         seed,
         clock,
@@ -243,6 +252,7 @@ fn now(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
         &snapped,
         "two turns, each followed by a snapshot without a shutdown",
     )?;
+    let between = nanocode::claude::sim::refolds();
     let plain = Shared::new(draws);
     finished(
         seed,
@@ -251,6 +261,13 @@ fn now(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
         &plain,
         "two turns without a snapshot",
     )?;
+    let (with_folds, without_folds) =
+        (between - before, nanocode::claude::sim::refolds() - between);
+    if with_folds > without_folds {
+        return Err(format!(
+            "claude_gates_snapshot_now_refolds: a session that took a snapshot between turns without a shutdown ({shape}) folded its fact log {with_folds} times where the same session without it folded {without_folds}"
+        ));
+    }
     let (with, without) = (
         snapped.bodies.read(Clone::clone),
         plain.bodies.read(Clone::clone),
@@ -271,6 +288,20 @@ fn now(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
             "claude_gates_snapshot_now_requests: a session that took a snapshot between turns without a shutdown ({shape}) sent {} requests where the same session without it sent {}",
             with.len(),
             without.len()
+        ));
+    }
+    let (with_reads, without_reads) = (
+        snapped
+            .turn_reads
+            .load(std::sync::atomic::Ordering::Acquire)
+            + snapped
+                .snapshot_reads
+                .load(std::sync::atomic::Ordering::Acquire),
+        plain.turn_reads.load(std::sync::atomic::Ordering::Acquire),
+    );
+    if with_reads > without_reads {
+        return Err(format!(
+            "claude_gates_snapshot_now_reads: a session that took a snapshot between turns without a shutdown ({shape}) read {with_reads} gates, chunks or tips from the store where the same session without it read {without_reads}"
         ));
     }
     let compacted = run_in(seed, clock, refolded(&gates, Arc::clone(&snapped)))??

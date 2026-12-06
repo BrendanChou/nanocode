@@ -105,6 +105,9 @@ pub enum BackendFactsMutation {
     PendingTemplateUnread,
     WireSeedUnverified,
     SnapshotNowUnwritten,
+    SnapshotNowRefold,
+    SnapshotNowReadsTip,
+    SnapshotNowPriced,
     FoldIndexedMidTurn,
     TurnStartPast,
     TurnIndexStale,
@@ -131,7 +134,7 @@ pub enum BackendFactsMutation {
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 68] = [
+    pub const ALL: [Self; 71] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -177,6 +180,9 @@ impl BackendFactsMutation {
         Self::PendingTemplateUnread,
         Self::WireSeedUnverified,
         Self::SnapshotNowUnwritten,
+        Self::SnapshotNowRefold,
+        Self::SnapshotNowReadsTip,
+        Self::SnapshotNowPriced,
         Self::FoldIndexedMidTurn,
         Self::TurnStartPast,
         Self::TurnIndexStale,
@@ -248,6 +254,9 @@ impl BackendFactsMutation {
             Self::HistoryMirrorShared => "history_mirror_shared",
             Self::WireSeedUnverified => "wire_seed_unverified",
             Self::SnapshotNowUnwritten => "snapshot_now_unwritten",
+            Self::SnapshotNowRefold => "snapshot_now_refold",
+            Self::SnapshotNowReadsTip => "snapshot_now_reads_tip",
+            Self::SnapshotNowPriced => "snapshot_now_priced",
             Self::FoldIndexedMidTurn => "fold_indexed_mid_turn",
             Self::WaypointSkipped => "waypoint_skipped",
             Self::PendingTemplateUnread => "pending_template_unread",
@@ -1258,6 +1267,10 @@ fn owned_mutation(mutation: BackendFactsMutation) {
             nanocode::claude::sim::Mutation::SnapshotNowUnwritten,
             nanocode_backend_codex::sim::Mutation::None,
         ),
+        BackendFactsMutation::SnapshotNowRefold => (
+            nanocode::claude::sim::Mutation::SnapshotDropsFold,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
         BackendFactsMutation::SnapshotFrameUnchecked => (
             nanocode::claude::sim::Mutation::SnapshotFrameUnchecked,
             nanocode_backend_codex::sim::Mutation::None,
@@ -1349,6 +1362,10 @@ fn owned_mutation(mutation: BackendFactsMutation) {
         }
         BackendFactsMutation::SnapshotUnchecked => nanocode_gates::sim::Mutation::SnapshotUnchecked,
         BackendFactsMutation::SnapshotUnpriced => nanocode_gates::sim::Mutation::SnapshotUnpriced,
+        BackendFactsMutation::SnapshotNowReadsTip => {
+            nanocode_gates::sim::Mutation::SnapshotReadsTip
+        }
+        BackendFactsMutation::SnapshotNowPriced => nanocode_gates::sim::Mutation::SnapshotDuePriced,
         BackendFactsMutation::WaypointSkipped => nanocode_gates::sim::Mutation::WaypointSkipped,
         BackendFactsMutation::TurnStartPast => nanocode_gates::sim::Mutation::TurnStartPast,
         BackendFactsMutation::TurnIndexStale => nanocode_gates::sim::Mutation::TurnIndexStale,
