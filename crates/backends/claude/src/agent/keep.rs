@@ -73,10 +73,12 @@ impl State {
         }
     }
 
-    fn refresh_due(&self, kept: &KeptRequest) -> Option<Duration> {
+    pub(super) fn refresh_due(&self, kept: &KeptRequest) -> Option<Duration> {
         let one_hour = kept.request.cache_control.as_ref()?.ttl == Some(crate::CacheTtl::OneHour);
-        let continues = self.lineage.depth == 0
-            || matches!(self.lineage.origin, Origin::Fork | Origin::SideConversation);
+        let continues = (!self.headless
+            || crate::sim::mutated(crate::sim::Mutation::HeadlessKeepaliveContinues))
+            && (self.lineage.depth == 0
+                || matches!(self.lineage.origin, Origin::Fork | Origin::SideConversation));
         if !continues && !self.conversation.busy() {
             return None;
         }

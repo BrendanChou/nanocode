@@ -15,6 +15,15 @@ impl ClaudeBuilder {
         policy: Arc<dyn ClaudeExecutionPolicy>,
         restored: crate::durability::Restored,
     ) -> Result<(Self, Vec<u64>, Option<crate::WireStamp>)> {
+        let (mut this, synced, synced_stamp) = self.apply_folded_restored(restored)?;
+        this.policy = Some(policy);
+        Ok((this, synced, synced_stamp))
+    }
+
+    pub(super) fn apply_folded_restored(
+        self,
+        restored: crate::durability::Restored,
+    ) -> Result<(Self, Vec<u64>, Option<crate::WireStamp>)> {
         let crate::durability::Restored {
             mut messages,
             mut words,
@@ -38,6 +47,14 @@ impl ClaudeBuilder {
         this.folded_wire_seed = wire_seed;
         this.folded_wire_body = wire_body;
         this.folded_system = system;
+        let restore_effort = if !this.thinking_explicit
+            && this.effort.is_none()
+            && !crate::sim::mutated(crate::sim::Mutation::FoldedEffortDropped)
+        {
+            effort
+        } else {
+            None
+        };
         let summary = match summary {
             Some(summary) => {
                 messages.remove(0);
@@ -114,8 +131,12 @@ impl ClaudeBuilder {
             && previous_message_id.is_none()
             && container.is_none()
         {
+            if let Some(effort) = restore_effort {
+                this.effort = Some(effort);
+                this.thinking_mode = ThinkingMode::of(true, false);
+            }
             return this
-                .restored_execution_policy(policy, None)
+                .apply_restored(None)
                 .map(|this| (this, Vec::new(), None));
         }
         let messages = restored_history(messages, words, records)?;
@@ -123,6 +144,7 @@ impl ClaudeBuilder {
         let synced_stamp =
             (summary.is_empty() && history.len() == folded).then_some(history.wire_stamp());
         let snapshot = Snapshot {
+            effort: restore_effort,
             conversation: Conversation {
                 messages: history,
                 auto_compaction_suppressed: !summary.is_empty(),
@@ -138,7 +160,7 @@ impl ClaudeBuilder {
             .iter()
             .map(HistoryMessage::wire)
             .collect();
-        this.restored_execution_policy(policy, Some(snapshot))
+        this.apply_restored(Some(snapshot))
             .map(|this| (this, synced, synced_stamp))
     }
 }

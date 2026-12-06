@@ -71,6 +71,8 @@ pub enum WireParityMutation {
     RawBase64InToolResultEvent,
     DropColdMaxThinking,
     MissingCodeModeImageDoc,
+    FoldedEffortDropped,
+    HeadlessKeepaliveContinues,
 }
 
 impl WireParityMutation {
@@ -110,6 +112,8 @@ impl WireParityMutation {
         Self::RawBase64InToolResultEvent,
         Self::DropColdMaxThinking,
         Self::MissingCodeModeImageDoc,
+        Self::FoldedEffortDropped,
+        Self::HeadlessKeepaliveContinues,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -150,6 +154,8 @@ impl WireParityMutation {
             "raw_base64_in_tool_result_event" => Some(Self::RawBase64InToolResultEvent),
             "drop_cold_max_thinking" => Some(Self::DropColdMaxThinking),
             "missing_code_mode_image_doc" => Some(Self::MissingCodeModeImageDoc),
+            "folded_effort_dropped" => Some(Self::FoldedEffortDropped),
+            "headless_keepalive_continues" => Some(Self::HeadlessKeepaliveContinues),
             _ => None,
         }
     }
@@ -192,6 +198,8 @@ impl WireParityMutation {
             Self::RawBase64InToolResultEvent => "raw_base64_in_tool_result_event",
             Self::DropColdMaxThinking => "drop_cold_max_thinking",
             Self::MissingCodeModeImageDoc => "missing_code_mode_image_doc",
+            Self::FoldedEffortDropped => "folded_effort_dropped",
+            Self::HeadlessKeepaliveContinues => "headless_keepalive_continues",
         }
     }
 
@@ -1181,7 +1189,22 @@ fn check_extended_parity(
 
     let timeout_float = 1500.5 + (seed % 5000) as f64;
     let expected_timeout_ms = timeout_float.round() as u64;
+    match mutation {
+        WireParityMutation::FoldedEffortDropped => {
+            claude_sim::mutate(claude_sim::Mutation::FoldedEffortDropped)
+        }
+        WireParityMutation::HeadlessKeepaliveContinues => {
+            claude_sim::mutate(claude_sim::Mutation::HeadlessKeepaliveContinues)
+        }
+        _ => {}
+    }
     let probe = nanocode::claude::check_claude_parity(timeout_float)?;
+    if matches!(
+        mutation,
+        WireParityMutation::FoldedEffortDropped | WireParityMutation::HeadlessKeepaliveContinues
+    ) {
+        claude_sim::mutate(claude_sim::Mutation::None);
+    }
     let headless_display = if mutation == WireParityMutation::HeadlessSummarizedThinking {
         Some("summarized".to_owned())
     } else {
@@ -1245,6 +1268,18 @@ fn check_extended_parity(
     };
     if !docs_read_img {
         return Err("prompts/code_mode.md missing tools.Read image surfacing guidance".to_owned());
+    }
+    if !probe.folded_effort_restored {
+        return Err(
+            "ClaudeBuilder::folded_execution_policy dropped persisted effort on cold resume"
+                .to_owned(),
+        );
+    }
+    if !probe.headless_idle_keepalive_stopped {
+        return Err(
+            "headless idle Claude root session kept scheduling post-turn cache keepalive refreshes"
+                .to_owned(),
+        );
     }
     let mut head_keepalive = head_plain.clone();
     head_keepalive.max_tokens = 0;

@@ -1168,10 +1168,16 @@ impl ClaudeBuilder {
     }
 
     fn restored_execution_policy(
-        mut self,
+        self,
         policy: Arc<dyn ClaudeExecutionPolicy>,
         restored: Option<Snapshot>,
     ) -> Result<Self> {
+        let mut this = self.apply_restored(restored)?;
+        this.policy = Some(policy);
+        Ok(this)
+    }
+
+    fn apply_restored(mut self, restored: Option<Snapshot>) -> Result<Self> {
         if let (Some(configured), Some(stored)) = (&self.restored, &restored)
             && !configured.same_persisted(stored)
         {
@@ -1215,7 +1221,6 @@ impl ClaudeBuilder {
         if let Some(restored) = restored {
             self.restored = Some(Box::new(restored));
         }
-        self.policy = Some(policy);
         Ok(self)
     }
 
@@ -8369,6 +8374,8 @@ pub struct ClaudeParityProbe {
     pub tool_result_event_redacts_base64: bool,
     pub cold_max_thinking_wire_ok: bool,
     pub code_mode_docs_read_image: bool,
+    pub folded_effort_restored: bool,
+    pub headless_idle_keepalive_stopped: bool,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -8585,6 +8592,66 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         .contains("tools.Read({ file_path })")
         && include_str!("../prompts/code_mode.md").contains("surfaces the image");
 
+    let make_restored = |with_message: bool| crate::durability::Restored {
+        messages: if with_message {
+            vec![crate::durability::RestoredMessage::Typed(Message::text(Role::User, "hi"))]
+        } else {
+            Vec::new()
+        },
+        words: if with_message { vec![None] } else { Vec::new() },
+        records: if with_message { vec![None] } else { Vec::new() },
+        round: Vec::new(),
+        previous_message_id: None,
+        container: None,
+        open: None,
+        steers: Vec::new(),
+        model: Some("claude-opus-5-5".into()),
+        effort: Some(crate::Effort::Max),
+        summary: None,
+        tokens: 0,
+        settled: false,
+        answer: None,
+        wire_seed: None,
+        wire_body: None,
+        system: None,
+    };
+    let (restored_builder, _, _) = ClaudeBuilder::new(Claude::new(client.clone(), "claude-opus-5-5"))
+        .apply_folded_restored(make_restored(true))
+        .map_err(|error| error.to_string())?;
+    let restored_state = assemble::build_inner(restored_builder)
+        .map_err(|error| error.to_string())?
+        .0;
+    let (empty_builder, _, _) = ClaudeBuilder::new(Claude::new(client.clone(), "claude-opus-5-5"))
+        .apply_folded_restored(make_restored(false))
+        .map_err(|error| error.to_string())?;
+    let empty_state = assemble::build_inner(empty_builder)
+        .map_err(|error| error.to_string())?
+        .0;
+    let (override_builder, _, _) = ClaudeBuilder::new(Claude::new(client.clone(), "claude-opus-5-5"))
+        .thinking(Thinking::Low)
+        .map_err(|error| error.to_string())?
+        .apply_folded_restored(make_restored(true))
+        .map_err(|error| error.to_string())?;
+    let override_state = assemble::build_inner(override_builder)
+        .map_err(|error| error.to_string())?
+        .0;
+    let folded_effort_restored = *restored_state.effort.get() == Some(crate::Effort::Max)
+        && *empty_state.effort.get() == Some(crate::Effort::Max)
+        && *override_state.effort.get() == Some(crate::Effort::Low);
+    let mut keep_msg = headless_state.request_template(None, EffortPin::Unpinned);
+    keep_msg.cache_control = Some(crate::CacheControl::ephemeral());
+    let keep_req = keep::KeptRequest {
+        request: Arc::new(keep_msg),
+        sent: Arc::new(WireScratch::default()),
+        wire_profile: None,
+        origin: None,
+        reach: Duration::from_millis(10),
+    };
+    let now = nanocode_platform::now();
+    headless_state.requested.set(Some(now));
+    interactive_state.requested.set(Some(now));
+    let headless_idle_keepalive_stopped = headless_state.refresh_due(&keep_req).is_none()
+        && interactive_state.refresh_due(&keep_req).is_some();
     Ok(ClaudeParityProbe {
         headless_display,
         interactive_display,
@@ -8608,6 +8675,8 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         tool_result_event_redacts_base64,
         cold_max_thinking_wire_ok,
         code_mode_docs_read_image,
+        folded_effort_restored,
+        headless_idle_keepalive_stopped,
     })
 }
 
