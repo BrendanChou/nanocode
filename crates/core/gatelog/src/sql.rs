@@ -304,7 +304,7 @@ pub struct SqlGates<H: ?Sized> {
     pub(crate) checked: AtomicBool,
     pub(crate) has_partitioned: AtomicU8,
     pub(crate) known_templates: AtomMap<Hash, ()>,
-    pub(crate) deltas: AtomMap<u64, (u64, usize, Arc<[u8]>)>,
+    pub(crate) deltas: crate::delta::Windows,
     pub(crate) last_stored: AtomMap<u64, u64>,
     pub(crate) spill: AtomicBool,
     #[cfg(not(target_family = "wasm"))]
