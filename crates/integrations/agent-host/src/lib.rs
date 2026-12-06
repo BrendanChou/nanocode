@@ -25,20 +25,12 @@ pub use nanocode_tool_runtime::attachment::{
 mod cell_journals;
 mod computer;
 #[cfg(not(target_family = "wasm"))]
-mod gate_migrate;
-#[cfg(not(target_family = "wasm"))]
-pub use gate_migrate::{Migrated, migrate_sessions};
-#[cfg(not(target_family = "wasm"))]
-mod journal_migrate;
-#[cfg(not(target_family = "wasm"))]
 #[doc(hidden)]
 pub mod sim;
 #[cfg(not(target_family = "wasm"))]
-pub use journal_migrate::migrate_journal;
-#[cfg(not(target_family = "wasm"))]
 mod gate_sessions;
 #[cfg(not(target_family = "wasm"))]
-pub use gate_sessions::{GATES, GateLogs, MIGRATED, gate_sessions, home_gates};
+pub use gate_sessions::{GATES, GateLogs, gate_sessions, home_gates};
 #[cfg(not(target_family = "wasm"))]
 mod log_dump;
 #[cfg(not(target_family = "wasm"))]
@@ -499,43 +491,21 @@ fn default_gates<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinF
         ));
     };
     let first = Arc::clone(first);
-    let marker = home.join(MIGRATED);
     let gates = std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    let runtime = nanocode_executor::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|error| nanocode_durability::StoreError::Backend(error.to_string()))?;
-                    let extract = |family: &nanocode_agent_core::HarnessFamily| {
-                        extracts
-                            .iter()
-                            .find(|(known, _)| known == family)
-                            .map(|(_, extract)| Arc::clone(extract))
-                    };
-                    let formats = |store: &SessionStore| register_formats::<C, A, F>(store);
-                    let (gates, migrated) = runtime.block_on(async {
-                        let gates = home_gates(&home).await?;
-                        let migrated =
-                            migrate_journal(&home, &gates, &marker, &extract, &formats).await?;
-                        Ok::<_, nanocode_durability::Error>((gates, migrated))
-                    })?;
-                    for (session, outcome) in migrated {
-                        if !matches!(
-                            outcome,
-                            Migrated::Seeded | Migrated::Recorded | Migrated::Done
-                        ) {
-                            nanocode_trace::warn!(target: "nanocode", %session, ?outcome, "kept a session on the JSONL journal instead of moving it into the gate log");
-                        }
-                    }
-                    Ok::<_, nanocode_durability::Error>(gates)
-                })
-                .join()
-                .map_err(|_| {
-                    nanocode_durability::StoreError::Backend(
-                        "the JSONL journal migration panicked".to_owned(),
-                    )
-                })?
+        scope
+            .spawn(|| {
+                let runtime = nanocode_executor::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| nanocode_durability::StoreError::Backend(error.to_string()))?;
+                runtime.block_on(async { home_gates(&home).await })
+            })
+            .join()
+            .map_err(|_| {
+                nanocode_durability::StoreError::Backend(
+                    "opening the gate log panicked".to_owned(),
+                )
+            })?
     })?;
     let (_, logs) = gate_sessions(gates, first);
     Ok(Arc::clone(logs.facts()))

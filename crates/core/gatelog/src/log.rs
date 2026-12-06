@@ -103,23 +103,11 @@ const VERIFY_PARTITION: &str = "SELECT (SELECT count(*) FROM mws_gate WHERE sess
 
 const VERIFY_LOG: &str = "SELECT (SELECT count(*) FROM mws_log WHERE session = $1::bigint AND seq >= $2::bigint), (SELECT count(*) FROM mws_log_chunk WHERE session = $1::bigint AND seq >= $2::bigint), (SELECT substring(g.body FROM octet_length(g.body) - 7) FROM mws_log g WHERE g.session = $1::bigint ORDER BY g.seq DESC LIMIT 1)";
 
-const HAS_LEGACY: &str = "SELECT (SELECT EXISTS (SELECT 1 FROM pg_class WHERE relname = 'nanocode_log' AND relkind = 'r')), (SELECT EXISTS (SELECT 1 FROM pg_class WHERE relname = 'nanocode_checkpoint' AND relkind = 'r')), (SELECT EXISTS (SELECT 1 FROM pg_class WHERE relname = 'state_rows' AND relkind = 'r'))";
-
-const HAS_LEGACY_SESSION: &str =
-    "SELECT EXISTS (SELECT 1 FROM nanocode_log WHERE scope = $1::text LIMIT 1)";
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MigratedSession {
     pub gates: u64,
     pub chunks: u64,
     pub verified: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LegacyTables {
-    pub turn_log: bool,
-    pub checkpoint: bool,
-    pub row_store: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1452,10 +1440,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
     ) -> Result<Option<MigratedSession>, StoreError> {
         self.ensure_log().await?;
         if !self.has_partitioned().await? {
-            if self.has_legacy_session(session).await? {
-                return self.migrate_legacy_session(session).await;
-            }
-            return Ok(None);
+                return Ok(None);
         }
         let rows = self.log_rows()?;
         let mut head: Option<(u64, u64, u64, String)> = None;
@@ -1649,137 +1634,6 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             }
         }
         Ok(results)
-    }
-
-    pub async fn has_legacy_session(&self, session: &Session) -> Result<bool, StoreError> {
-        let legacy = self.has_legacy_tables().await?;
-        if !legacy.turn_log {
-            return Ok(false);
-        }
-        self.log_rows()?;
-        let mut found = false;
-        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
-            if let Some(col) = columns.first().copied().flatten() {
-                found = col == b"t" || col == b"\x01" || col == [1];
-            }
-            Ok(())
-        };
-        self.host
-            .stream(
-                SqlAccess::Read,
-                Settle::Durable,
-                "mws_has_legacy_session",
-                &[SqlQuery {
-                    sql: HAS_LEGACY_SESSION,
-                    params: vec![SqlParam::Text(session.id())],
-                }],
-                &mut sink,
-            )
-            .await?;
-        Ok(found)
-    }
-
-    async fn migrate_legacy_session(
-        &self,
-        session: &Session,
-    ) -> Result<Option<MigratedSession>, StoreError> {
-        let migrator = self.legacy.as_ref().ok_or_else(|| {
-            invalid(format!(
-                "session {} has turn log data (nanocode_log) but no gate records;                  set a LegacyMigrator to convert turn-log sessions to gatelog_log",
-                session.id()
-            ))
-        })?;
-        let mut lock_held = false;
-        self.host
-            .stream(
-                SqlAccess::Write,
-                Settle::Durable,
-                "mws_legacy_lock",
-                &[SqlQuery {
-                    sql: "SELECT pg_advisory_lock($1::bigint)",
-                    params: vec![SqlParam::Int(signed(session.key()))],
-                }],
-                &mut |_: usize, _: &[Option<&[u8]>]| {
-                    lock_held = true;
-                    Ok(())
-                },
-            )
-            .await?;
-        if !lock_held {
-            return Err(invalid(
-                "the advisory lock for legacy migration was not acquired",
-            ));
-        }
-        if self.tip_log(session).await?.is_some() {
-            self.host
-                .stream(
-                    SqlAccess::Write,
-                    Settle::Durable,
-                    "mws_legacy_unlock",
-                    &[SqlQuery {
-                        sql: "SELECT pg_advisory_unlock($1::bigint)",
-                        params: vec![SqlParam::Int(signed(session.key()))],
-                    }],
-                    &mut |_: usize, _: &[Option<&[u8]>]| Ok(()),
-                )
-                .await?;
-            return Ok(Some(MigratedSession {
-                gates: 0,
-                chunks: 0,
-                verified: true,
-            }));
-        }
-        let result = migrator.migrate_turn_log(session.id()).await;
-        self.host
-            .stream(
-                SqlAccess::Write,
-                Settle::Durable,
-                "mws_legacy_unlock",
-                &[SqlQuery {
-                    sql: "SELECT pg_advisory_unlock($1::bigint)",
-                    params: vec![SqlParam::Int(signed(session.key()))],
-                }],
-                &mut |_: usize, _: &[Option<&[u8]>]| Ok(()),
-            )
-            .await?;
-        result?;
-        let tip = self.tip_log(session).await?;
-        if tip.is_none() {
-            return Err(invalid(format!(
-                "legacy migration of session {} produced no gate log data",
-                session.id()
-            )));
-        }
-        Ok(Some(MigratedSession {
-            gates: tip.unwrap().head.last,
-            chunks: 0,
-            verified: true,
-        }))
-    }
-
-    pub async fn has_legacy_tables(&self) -> Result<LegacyTables, StoreError> {
-        self.log_rows()?;
-        let mut result = LegacyTables::default();
-        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
-            let is_true = |col: Option<&[u8]>| matches!(col, Some(b"t") | Some(&[1]));
-            result.turn_log = is_true(columns.first().copied().flatten());
-            result.checkpoint = is_true(columns.get(1).copied().flatten());
-            result.row_store = is_true(columns.get(2).copied().flatten());
-            Ok(())
-        };
-        self.host
-            .stream(
-                SqlAccess::Read,
-                Settle::Durable,
-                "mws_has_legacy",
-                &[SqlQuery {
-                    sql: HAS_LEGACY,
-                    params: Vec::new(),
-                }],
-                &mut sink,
-            )
-            .await?;
-        Ok(result)
     }
 }
 

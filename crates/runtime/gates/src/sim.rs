@@ -252,13 +252,6 @@ fn strict() -> Strict {
     }
 }
 
-pub fn snapshot_reading(
-    session_key: u64,
-    body: &[u8],
-) -> Result<(String, Option<Vec<u8>>, u64), String> {
-    crate::kept::snapshot_reading(session_key, body)
-}
-
 pub fn sections_refused() -> u64 {
     SECTIONS_REFUSED.load(Ordering::Acquire)
 }

@@ -25,7 +25,6 @@ durability_state 8 read build-de300ce
 durability_state 9 read build-a0221eb
 durability_state 10 read build-b9cf33f deployed 2026-11-28
 durability_state 11 read build-4de86a6 deployed 2026-12-02
-row_tail 1 read build-b9cf33f deployed 2026-11-28
 claude_state 1 read build-db12e71 deployed 2026-11-28
 claude_state 2 read build-eebf5b4
 claude_state 3 read build-432b8bf deployed 2026-12-02
@@ -35,16 +34,9 @@ gatelog 1 read build-8afb98b
 gatelog 2 read build-a648294
 gatelog_log 1 read build-8afb98b
 gatelog_shard 2 read build-8afb98b
-gatelog_snapshot 1 unreleased
-gatelog_snapshot 2 unreleased
-gatelog_snapshot 3 unreleased
-gatelog_snapshot 4 read build-6207f41
-gatelog_snapshot 5 read build-5716e5d
-gatelog_snapshot 6 read build-0fff251
-gatelog_snapshot 7 read build-531f44a
-gatelog_snapshot 8 read build-1d16897
-gatelog_delta 1 unreleased
-gatelog_codex_turn 1 unreleased
+gatelog_snapshot 8 read build-1d16897 deployed 2026-12-06
+gatelog_delta 1 read build-79b2d1e deployed 2026-12-06
+gatelog_codex_turn 1 read build-79b2d1e deployed 2026-12-06
 gatelog_cells 1 read build-5716e5d
 gatelog_cells 2 read build-37c503f
 context_notice 1 unreleased
@@ -52,7 +44,6 @@ run_config 1 unreleased
 gate_wakes 1 unreleased
 gate_holds 1 unreleased
 session_checkpoint nanocode-session-checkpoint/1 read build-de300ce deployed 2026-11-28
-jsonl_archive 2 read build-d5b21f1 deployed 2026-11-28
 antigravity_state antigravity.v1 read build-3274348 deployed 2026-11-28
 antigravity_state antigravity.v2 read build-db12e71 deployed 2026-11-28
 default row_format 1
@@ -63,14 +54,12 @@ default model_out_refs written
 default index_runs unwritten
 default blob_runs written
 default durability_state 11
-default row_tail 1
 default claude_state 3
 default claude_fold_cold 3
 default gatelog_snapshot 8
-default gatelog_delta unwritten
-default gatelog_codex_turn unwritten
+default gatelog_delta 1
+default gatelog_codex_turn 1
 default session_checkpoint nanocode-session-checkpoint/1
-default jsonl_archive 2
 default antigravity_state antigravity.v2
 default context_notice unwritten
 default run_config unwritten

@@ -2505,12 +2505,6 @@ fn main() -> ExitCode {
     {
         return writeset::native_child(&args[1..]);
     }
-    if args
-        .first()
-        .is_some_and(|flag| flag == "--write-set-migrate-child")
-    {
-        return writeset::migrate_child(&args[1..]);
-    }
     log::install();
     if let Err(error) = host::install() {
         eprintln!("could not install the simulated platform host: {error}");

@@ -10,8 +10,6 @@ use crate::rng::{FNV_OFFSET, Rng, fnv};
 
 mod chains;
 mod purge;
-mod rows_copy;
-pub(crate) mod rows_tail;
 
 const STATES: usize = 3;
 const OWNERS_MIN: u64 = 3;
@@ -1129,16 +1127,6 @@ fn run_seed(seed: u64, mutation: DurableMutation) -> Outcome {
     }
     if world.wrong.is_none()
         && let Err(wrong) = chains::run(seed, mutation)
-    {
-        world.wrong = Some(wrong);
-    }
-    if world.wrong.is_none()
-        && let Err(wrong) = rows_copy::run(seed, mutation)
-    {
-        world.wrong = Some(wrong);
-    }
-    if world.wrong.is_none()
-        && let Err(wrong) = rows_tail::run(seed, mutation)
     {
         world.wrong = Some(wrong);
     }

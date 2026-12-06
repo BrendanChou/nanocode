@@ -208,15 +208,7 @@ struct Call {
 }
 
 #[derive(Deserialize)]
-struct Legacy {
-    #[serde(default)]
-    conversation: Option<LegacySnapshot>,
-    #[serde(flatten)]
-    snapshot: Option<LegacySnapshot>,
-}
-
-#[derive(Deserialize)]
-struct LegacySnapshot {
+struct BaseSnapshot {
     history: Vec<ResponseItem>,
     #[serde(default)]
     request_prefix: Option<Vec<ResponseItem>>,
@@ -588,11 +580,7 @@ impl CodexFold {
         if !self.history.is_empty() || self.template.is_some() {
             return Err(rejected(seq, "a Codex base seeds only an empty fold"));
         }
-        let legacy: Legacy = decode(seq, "checkpoint", base.checkpoint)?;
-        let snapshot = legacy
-            .conversation
-            .or(legacy.snapshot)
-            .ok_or_else(|| rejected(seq, "a Codex checkpoint holds no conversation"))?;
+        let snapshot: BaseSnapshot = decode(seq, "checkpoint", base.checkpoint)?;
         self.history = snapshot.history;
         self.prefix = snapshot.request_prefix.unwrap_or_default();
         self.client_authored = snapshot.client_authored;

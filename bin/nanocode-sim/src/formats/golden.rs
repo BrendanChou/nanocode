@@ -6,11 +6,8 @@ mod gatelog;
 
 pub(crate) use gatelog::{log_gates, shard_gates};
 mod layouts;
-mod row_sessions;
-mod rows;
 mod schema;
 mod session;
-mod snapshot;
 mod state;
 
 use std::{
@@ -40,10 +37,8 @@ pub(super) struct Family {
     pub read: fn(&str, &[u8]) -> Result<String, String>,
 }
 
-const FAMILIES: [Family; 16] = [
+const FAMILIES: [Family; 13] = [
     state::FAMILY,
-    rows::FAMILY,
-    row_sessions::FAMILY,
     layouts::FAMILY,
     session::FAMILY,
     antigravity::FAMILY,
@@ -56,7 +51,6 @@ const FAMILIES: [Family; 16] = [
     gatelog::FAMILY,
     gatelog::LOG,
     gatelog::SHARD,
-    snapshot::FAMILY,
 ];
 
 fn run<T>(label: &str, future: impl Future<Output = Result<T, String>>) -> Result<T, String> {

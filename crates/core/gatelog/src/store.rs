@@ -632,12 +632,6 @@ impl LiveSink for Until<'_> {
     }
 }
 
-pub trait LegacyMigrator: MaybeSend + MaybeSync {
-    fn migrate_turn_log<'a>(
-        &'a self,
-        session_id: &'a str,
-    ) -> StoreFuture<'a, Result<(), StoreError>>;
-}
 
 /// Zero-DB-overhead wrapper around any `GateStore` that records sessions with newly committed
 /// gates in an in-memory dirty set (~50 ns per append, 0 extra SQL/WAL/indexes) so an async

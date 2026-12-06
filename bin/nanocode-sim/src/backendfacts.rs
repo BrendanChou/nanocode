@@ -423,7 +423,7 @@ impl Family for CodexFold {
             .iter()
             .map(|text| json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}))
             .collect::<Vec<_>>();
-        json!({"conversation": {"history": history}})
+        json!({"history": history})
     }
 
     fn response(seq: u64, text: &str, calls: &[String]) -> Value {

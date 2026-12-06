@@ -7,8 +7,6 @@ use nanocode_turnlog::{EffectClass, Effects};
 
 pub const GATES: &str = "gates.sqlite";
 
-pub const MIGRATED: &str = "gates.sqlite.migrated";
-
 const BUSY: Duration = Duration::from_secs(10);
 
 const RESENT_TURNS: u64 = 1;

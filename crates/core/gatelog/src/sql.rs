@@ -10,7 +10,7 @@ use nanocode_sync::AtomMap;
 
 use crate::formats::{FAMILY, LOG_FAMILY};
 use crate::store::{
-    ChunkKey, ChunkSink, GateError, GateStore, Head, LegacyMigrator, LiveSink, Opened, Session,
+    ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Opened, Session,
     SnapshotRows, SnapshotSink, Tip, cells_key,
 };
 use crate::wire::{Encoded, Hash};
@@ -208,7 +208,6 @@ pub struct SqlGates<H: ?Sized> {
     pub(crate) host: Arc<H>,
     pub(crate) slots: AtomMap<u64, i64>,
     pub(crate) checked: AtomicBool,
-    pub(crate) legacy: Option<Arc<dyn LegacyMigrator + Send + Sync>>,
     pub(crate) deltas: AtomMap<u64, (u64, Arc<[u8]>)>,
     pub(crate) spill: AtomicBool,
     #[cfg(not(target_family = "wasm"))]
@@ -250,7 +249,6 @@ impl<H: Sql + ?Sized + 'static> SqlGates<H> {
             host,
             slots: AtomMap::new(),
             checked: AtomicBool::new(true),
-            legacy: None,
             deltas: AtomMap::new(),
             spill: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
@@ -281,7 +279,6 @@ impl<H: Sql + ?Sized + 'static> SqlGates<H> {
             host,
             slots: AtomMap::new(),
             checked: AtomicBool::new(false),
-            legacy: None,
             deltas: AtomMap::new(),
             spill: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
@@ -311,7 +308,6 @@ impl<H: Sql + ?Sized + 'static> SqlGates<H> {
             host,
             slots: AtomMap::new(),
             checked: AtomicBool::new(true),
-            legacy: None,
             deltas: AtomMap::new(),
             spill: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
@@ -321,11 +317,6 @@ impl<H: Sql + ?Sized + 'static> SqlGates<H> {
 }
 
 impl<H: Sql + ?Sized> SqlGates<H> {
-    pub fn with_legacy(mut self, migrator: Arc<dyn LegacyMigrator + Send + Sync>) -> Self {
-        self.legacy = Some(migrator);
-        self
-    }
-
     pub(crate) fn log_rows(&self) -> Result<Rows, StoreError> {
         match self.layout {
             Layout::Log(rows) => Ok(rows),

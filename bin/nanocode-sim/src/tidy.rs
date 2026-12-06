@@ -11,7 +11,6 @@ const SIMULATED: &[&str] = &[
     "crates/core/sync/src",
     "crates/core/turnlog/src",
     "crates/core/websocket/src",
-    "crates/integrations/store-jsonl/src",
     "crates/integrations/store-sql/src",
     "crates/runtime/agent/src",
     "crates/runtime/code-mode-engine/src",
@@ -97,24 +96,6 @@ const ALLOWED: &[Allowed] = &[
         call: "FuturesUnordered",
         uses: 7,
         why: "nanocode-sync's own FuturesUnordered, which keeps futures-util's order: futures polled in the order they were woken; simulated crates still use InOrder",
-    },
-    Allowed {
-        path: "crates/integrations/store-jsonl/src/lib.rs",
-        call: "Instant::now",
-        uses: 5,
-        why: "span durations (append, encode, write, queue wait) timed with the real clock, mostly on the writer's own thread where no host runs; they reach tracing fields only",
-    },
-    Allowed {
-        path: "crates/integrations/store-jsonl/src/lib.rs",
-        call: ".elapsed()",
-        uses: 5,
-        why: "span durations measured from the store's own real-clock Instant::now readings, mostly on its writer's thread; they reach tracing fields only",
-    },
-    Allowed {
-        path: "crates/integrations/store-jsonl/src/lib.rs",
-        call: "thread::Builder",
-        uses: 2,
-        why: "blocking file I/O runs on the store's owning writer and syncer threads behind channels, as AGENTS.md requires",
     },
     Allowed {
         path: "crates/runtime/durability/src/shared_store.rs",
@@ -313,7 +294,6 @@ pub fn check(root: &Path) -> std::io::Result<Vec<String>> {
 const LOCK_FREE_SQL: &[&str] = &[
     "crates/core/turnlog/src/parted/sql.rs",
     "crates/core/durability/src/sql.rs",
-    "crates/core/durability/src/row.rs",
 ];
 const ROW_LOCKS: &[&str] = &[
     "FOR UPDATE",

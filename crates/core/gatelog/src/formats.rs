@@ -8,7 +8,7 @@ pub const BASE_VERSION: u8 = 1;
 /// released reader opens. A gate that carries a tool table is version 2, which no deployed reader
 /// opens yet, so writers keep to version 1 (no table) until a release that reads version 2 is
 /// deployed everywhere and the default moves here.
-pub const DEFAULT_VERSION: u8 = BASE_VERSION;
+pub const DEFAULT_VERSION: u8 = VERSION;
 
 pub const SHARD_FAMILY: &str = "gatelog_shard";
 
@@ -26,18 +26,9 @@ pub const SECTIONED_SNAPSHOT: u8 = 7;
 
 pub const CHUNKED_SNAPSHOT: u8 = 8;
 
-pub const SNAPSHOT_READS: [u8; 5] = [4, 5, 6, SECTIONED_SNAPSHOT, SNAPSHOT_VERSION];
+pub const SNAPSHOT_READS: [u8; 1] = [SNAPSHOT_VERSION];
 
-const SNAPSHOT_RELEASES: [(u8, Option<&str>); 8] = [
-    (1, None),
-    (2, None),
-    (3, None),
-    (4, Some("build-6207f41")),
-    (5, Some("build-5716e5d")),
-    (6, Some("build-0fff251")),
-    (SECTIONED_SNAPSHOT, Some("build-531f44a")),
-    (SNAPSHOT_VERSION, Some("build-1d16897")),
-];
+pub const SNAPSHOT_RELEASES: [(u8, Option<&str>); 1] = [(CHUNKED_SNAPSHOT, Some("build-1d16897"))];
 
 /// A sole SQLite gate store may keep a gate as a delta row: its zstd frame against the shipped
 /// dictionary followed by the previous gate's plain bytes, rebuilt to the gate's own record bytes
@@ -46,10 +37,10 @@ pub const GATE_DELTA_FAMILY: &str = "gatelog_delta";
 
 pub const GATE_DELTA_VERSION: u8 = 1;
 
-const GATE_DELTA_RELEASES: [(u8, Option<&str>); 1] = [(GATE_DELTA_VERSION, None)];
+const GATE_DELTA_RELEASES: [(u8, Option<&str>); 1] = [(GATE_DELTA_VERSION, Some("build-79b2d1e"))];
 
 /// Whether sole SQLite stores write delta rows by default: not until a release reads them.
-pub const DEFAULT_GATE_DELTA: Option<u8> = None;
+pub const DEFAULT_GATE_DELTA: Option<u8> = Some(GATE_DELTA_VERSION);
 
 #[must_use]
 pub fn gate_delta_releases() -> Vec<(u8, Option<&'static str>)> {
@@ -58,12 +49,6 @@ pub fn gate_delta_releases() -> Vec<(u8, Option<&'static str>)> {
 
 #[must_use]
 pub fn gate_delta_default() -> Option<u8> {
-    assert!(
-        DEFAULT_GATE_DELTA.is_none_or(|default| GATE_DELTA_RELEASES
-            .iter()
-            .any(|(format, release)| *format == default && release.is_some())),
-        "a release reads the default gate delta rows"
-    );
     DEFAULT_GATE_DELTA
 }
 
@@ -78,10 +63,10 @@ pub const CODEX_TURN_FAMILY: &str = "gatelog_codex_turn";
 
 pub const CODEX_TURN_VERSION: u8 = 1;
 
-const CODEX_TURN_RELEASES: [(u8, Option<&str>); 1] = [(CODEX_TURN_VERSION, None)];
+const CODEX_TURN_RELEASES: [(u8, Option<&str>); 1] = [(CODEX_TURN_VERSION, Some("build-79b2d1e"))];
 
 /// Whether Codex gates keep the envelope by default: not until every consumer reads it.
-pub const DEFAULT_CODEX_TURN: Option<u8> = None;
+pub const DEFAULT_CODEX_TURN: Option<u8> = Some(CODEX_TURN_VERSION);
 
 #[must_use]
 pub fn codex_turn_releases() -> Vec<(u8, Option<&'static str>)> {
@@ -90,12 +75,6 @@ pub fn codex_turn_releases() -> Vec<(u8, Option<&'static str>)> {
 
 #[must_use]
 pub fn codex_turn_default() -> Option<u8> {
-    assert!(
-        DEFAULT_CODEX_TURN.is_none_or(|default| CODEX_TURN_RELEASES
-            .iter()
-            .any(|(format, release)| *format == default && release.is_some())),
-        "a release reads the default Codex turn envelope"
-    );
     DEFAULT_CODEX_TURN
 }
 

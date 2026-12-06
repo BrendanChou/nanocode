@@ -42,7 +42,7 @@ use crate::{
     subscriber::{Filtered, Registry},
 };
 
-pub const DEFAULT_FILTER: &str = "warn,nanocode=info,nanocode_backend_codex=info,nanocode_backend_claude=info,nanocode_claude=info,nanocode_agent=info,nanocode_code_mode=info,nanocode_subagents=info,nanocode_durability=info,nanocode_store_jsonl=info,nanocode=info";
+pub const DEFAULT_FILTER: &str = "warn,nanocode=info,nanocode_backend_codex=info,nanocode_backend_claude=info,nanocode_claude=info,nanocode_agent=info,nanocode_code_mode=info,nanocode_subagents=info,nanocode_durability=info,nanocode=info";
 pub const METRICS_TARGET: &str = "nc_metrics";
 pub const TUI_TARGET: &str = "nanocode_tui";
 

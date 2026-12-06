@@ -14,9 +14,6 @@ const COMMAND: &str = "nanocode-sim --formats-corpus";
 const DEFAULT: &str = "default";
 const ROW_FORMAT: &str = "row_format";
 const DURABILITY_STATE: &str = "durability_state";
-const ROW_TAIL: &str = "row_tail";
-pub const ROW_TAIL_COLUMN: u8 = 1;
-const ROW_TAIL_RELEASE: &str = "build-b9cf33f";
 const WRITTEN: &str = "written";
 const UNWRITTEN: &str = "unwritten";
 const PROBE: &str = "probe";
@@ -49,18 +46,12 @@ struct Declared {
     released: &'static [(&'static str, &'static str)],
 }
 
-const DECLARED: [Declared; 3] = [
+const DECLARED: [Declared; 2] = [
     Declared {
         name: "session_checkpoint",
         source: "crates/core/agent/src/session/contract.rs",
         declaration: "const CHECKPOINT_FORMAT: &str = ",
         released: &[("nanocode-session-checkpoint/1", "build-de300ce")],
-    },
-    Declared {
-        name: "jsonl_archive",
-        source: "crates/integrations/store-jsonl/src/archive.rs",
-        declaration: "const FORMAT: u8 = ",
-        released: &[("2", "build-d5b21f1")],
     },
     Declared {
         name: "antigravity_state",
@@ -183,10 +174,6 @@ fn readers(root: &Path, text: &mut String) -> std::io::Result<()> {
     for (format, release) in JournalState::state_formats() {
         text.push_str(&format!("{DURABILITY_STATE} {format} {}\n", state(release)));
     }
-    text.push_str(&format!(
-        "{ROW_TAIL} {ROW_TAIL_COLUMN} {}\n",
-        state(Some(ROW_TAIL_RELEASE))
-    ));
     for (format, release) in nanocode::claude::formats::releases() {
         text.push_str(&format!(
             "{} {format} {}\n",
@@ -293,7 +280,6 @@ fn defaults(root: &Path, text: &mut String) -> std::io::Result<()> {
     }
     let state = durability_default().map_err(invalid)?;
     text.push_str(&format!("{DEFAULT} {DURABILITY_STATE} {state}\n"));
-    text.push_str(&format!("{DEFAULT} {ROW_TAIL} {ROW_TAIL_COLUMN}\n"));
     text.push_str(&format!(
         "{DEFAULT} {} {}\n",
         nanocode::claude::formats::FAMILY,

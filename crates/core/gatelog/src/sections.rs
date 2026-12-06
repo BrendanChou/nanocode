@@ -255,7 +255,7 @@ pub fn sectioned(body: &[u8]) -> bool {
 impl<'a> Sections<'a> {
     pub fn open(session_key: u64, body: &'a [u8], verify: bool) -> Result<Self, WireError> {
         let [version] = word::<1>(body, 0)?;
-        if version != crate::formats::SECTIONED_SNAPSHOT || !crate::formats::snapshot_reads(version)
+        if version != crate::formats::SECTIONED_SNAPSHOT
         {
             return Err(WireError::Version(version));
         }

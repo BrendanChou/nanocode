@@ -3218,39 +3218,6 @@ impl ClaudeClient {
         }
     }
 
-    #[doc(hidden)]
-    pub fn durable_request(
-        &self,
-        request: &MessagesRequest,
-    ) -> Result<Box<serde_json::value::RawValue>, ClaudeError> {
-        let wire = self
-            .wire_profile()
-            .wire_body(request, &request.messages, true, None, None)?;
-        PreparedWire {
-            body: wire.body,
-            messages: wire.messages,
-            system: wire.system,
-            tools: wire.tools,
-            digests: wire.digests,
-            thread: None,
-            subscription: self.subscription_compatibility,
-            streaming: true,
-            agent: false,
-            thinking: false,
-            thinking_updates: false,
-            thinking_binding: false,
-            context_management: false,
-            compaction: false,
-            tool_changes: false,
-            mid_conversation_system: false,
-            speed: false,
-            effort_updates: false,
-            structured_outputs: false,
-            cache_keepalive: false,
-        }
-        .legacy_durable_input()
-    }
-
     /// Gives wire the body turn sends: the whole conversation to create a thread, planned from
     /// stored records through cache when it plans bodies, or only the new messages to continue
     /// one, which the caller has loaded.
@@ -4505,89 +4472,6 @@ impl PreparedWire {
         prefix.finalize()
     }
 
-    fn resolved_pieces(&self) -> impl Iterator<Item = &str> {
-        assert!(
-            !self.planned(),
-            "a planned body resolves before reading its messages"
-        );
-        self.pieces().map(|(piece, _)| piece)
-    }
-
-    fn whole_blake3(&self) -> nanocode_digest::Hash {
-        assert!(
-            !self.planned(),
-            "a planned body resolves before hashing its messages"
-        );
-        let mut whole = nanocode_digest::Blake3::new();
-        for (piece, _) in self.pieces() {
-            whole.update(piece.as_bytes());
-        }
-        whole.finalize()
-    }
-
-    pub fn stream_durable_input(&self) -> Result<Box<serde_json::value::RawValue>, ClaudeError> {
-        #[derive(Serialize)]
-        struct Digest<'a> {
-            wire: &'a str,
-            digest: String,
-            bytes: usize,
-            conversation: String,
-            prefix: String,
-        }
-        let (conversation, markers) = self.stream_digests();
-        let prefix = self.prefix_digest();
-        let mut whole = nanocode_digest::Blake3::new();
-        whole
-            .update(prefix.as_bytes())
-            .update(conversation.as_bytes())
-            .update(markers.as_bytes());
-        Ok(serde_json::value::to_raw_value(&Digest {
-            wire: self.wire_name(),
-            digest: whole.finalize().to_hex().to_string(),
-            bytes: self.body.len(),
-            conversation: conversation.to_hex().to_string(),
-            prefix: prefix.to_hex().to_string(),
-        })?)
-    }
-
-    pub fn body_durable_input(&self) -> Result<Box<serde_json::value::RawValue>, ClaudeError> {
-        #[derive(Serialize)]
-        struct Digest<'a> {
-            wire: &'a str,
-            blake3: String,
-            bytes: usize,
-            conversation: String,
-            prefix: String,
-        }
-        let mut prefix = nanocode_digest::Blake3::new();
-        for (piece, kind) in self.pieces() {
-            if kind != wire_plan::Kind::Message {
-                prefix.update(piece.as_bytes());
-            }
-        }
-        Ok(serde_json::value::to_raw_value(&Digest {
-            wire: self.wire_name(),
-            blake3: self.whole_blake3().to_hex().to_string(),
-            bytes: self.body.len(),
-            conversation: self.stream_digests().0.to_hex().to_string(),
-            prefix: prefix.finalize().to_hex().to_string(),
-        })?)
-    }
-
-    pub fn blake3_durable_input(&self) -> Result<Box<serde_json::value::RawValue>, ClaudeError> {
-        #[derive(Serialize)]
-        struct Digest<'a> {
-            wire: &'a str,
-            blake3: String,
-            bytes: usize,
-        }
-        Ok(serde_json::value::to_raw_value(&Digest {
-            wire: self.wire_name(),
-            blake3: self.whole_blake3().to_hex().to_string(),
-            bytes: self.body.len(),
-        })?)
-    }
-
     #[must_use]
     pub fn same_conversation(&self, recorded: &str) -> bool {
         #[derive(Deserialize)]
@@ -4631,20 +4515,6 @@ impl PreparedWire {
         (hasher.finalize(), markers.finalize())
     }
 
-    pub fn sha256_durable_input(&self) -> Result<Box<serde_json::value::RawValue>, ClaudeError> {
-        #[derive(Serialize)]
-        struct Digest<'a> {
-            wire: &'a str,
-            sha256: String,
-            bytes: usize,
-        }
-        Ok(serde_json::value::to_raw_value(&Digest {
-            wire: self.wire_name(),
-            sha256: subscription_wire::hex_sha256(self.resolved_pieces()),
-            bytes: self.body.len(),
-        })?)
-    }
-
     const fn wire_name(&self) -> &'static str {
         if self.subscription {
             "subscription_wire_v1"
@@ -4653,30 +4523,6 @@ impl PreparedWire {
         }
     }
 
-    pub fn legacy_durable_input(&self) -> Result<Box<serde_json::value::RawValue>, ClaudeError> {
-        if !self.streaming {
-            return Err(ClaudeError::Protocol(
-                "durable request inputs record streaming bodies".into(),
-            ));
-        }
-        if self.subscription {
-            #[derive(Serialize)]
-            struct Wire<'a> {
-                subscription_wire_v1: &'a str,
-            }
-            return Ok(serde_json::value::to_raw_value(&Wire {
-                subscription_wire_v1: self.body.whole(),
-            })?);
-        }
-        let request = self
-            .body
-            .whole()
-            .strip_suffix(",\"stream\":true}")
-            .ok_or_else(|| ClaudeError::Protocol("unexpected Messages request body".into()))?;
-        Ok(serde_json::value::RawValue::from_string(format!(
-            "{request}}}"
-        ))?)
-    }
 }
 
 struct WireBody {

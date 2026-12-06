@@ -249,25 +249,6 @@ async fn open_gates(
         nanocode_backend_codex::durability::CodexExtract::new(false, Vec::new()),
     );
     let gates = nanocode_agent_host::home_gates(home).await?;
-    let marker = home.join(nanocode_agent_host::MIGRATED);
-    let codex = |family: &nanocode_agent::HarnessFamily| {
-        (*family == nanocode_agent::HarnessFamily::Codex).then(|| std::sync::Arc::clone(&extract))
-    };
-    let formats = |store: &SessionStore| {
-        <Defaults as nanocode_agent::CheckpointFormats>::register_formats(store)
-    };
-    for (session, outcome) in
-        nanocode_agent_host::migrate_journal(home, &gates, &marker, &codex, &formats).await?
-    {
-        if !matches!(
-            outcome,
-            nanocode_agent_host::Migrated::Seeded
-                | nanocode_agent_host::Migrated::Recorded
-                | nanocode_agent_host::Migrated::Done
-        ) {
-            eprintln!("nc-lite: kept session {session} on the JSONL journal: {outcome:?}");
-        }
-    }
     let (store, gates) = nanocode_agent_host::gate_sessions(gates, extract);
     Ok((nanocode_agent::session_store::<Defaults, _>(store)?, gates))
 }

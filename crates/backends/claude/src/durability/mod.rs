@@ -2478,21 +2478,6 @@ impl ClaudeExecution {
         } else {
             wire
         };
-        for earlier in [
-            PreparedWire::stream_durable_input,
-            PreparedWire::body_durable_input,
-            PreparedWire::blake3_durable_input,
-            PreparedWire::sha256_durable_input,
-            PreparedWire::legacy_durable_input,
-        ] {
-            let earlier = earlier(wire).map_err(crate::agent::provider_error)?;
-            if EncodedPayload::encode(&*earlier)
-                .map_err(agent_error)?
-                .matches_key(step.input.key())
-            {
-                return Ok(Some(earlier));
-            }
-        }
         let recorded = self
             .owner()
             .await?

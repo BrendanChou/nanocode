@@ -1161,9 +1161,7 @@ pub fn home_dir(explicit: Option<&Path>) -> Result<PathBuf> {
 }
 
 async fn home_gates(home: &Path) -> Result<nanocode::gates::SharedGates> {
-    let gates = nanocode_agent_host::home_gates(home).await?;
-    migrate_journal(home, &gates).await?;
-    Ok(gates)
+    Ok(nanocode_agent_host::home_gates(home).await?)
 }
 
 pub async fn open_gate_listing(
@@ -1222,32 +1220,6 @@ fn family_extract(
         }
         _ => None,
     }
-}
-
-async fn migrate_journal(home: &Path, gates: &nanocode::gates::SharedGates) -> Result<()> {
-    let marker = home.join(nanocode_agent_host::MIGRATED);
-    let migrated = nanocode_agent_host::migrate_journal(
-        home,
-        gates,
-        &marker,
-        &family_extract,
-        &<nanocode::Defaults as nanocode::CheckpointFormats>::register_formats,
-    )
-    .await?;
-    for (session, outcome) in &migrated {
-        match outcome {
-            nanocode_agent_host::Migrated::Unsupported(family) => {
-                nanocode_trace::warn!(target: "nanocode", %session, %family, "kept a session whose backend keeps no gate log on the JSONL journal");
-            }
-            nanocode_agent_host::Migrated::Diverged => {
-                nanocode_trace::warn!(target: "nanocode", %session, "the JSONL journal of this session changed after it migrated, so its gate log lacks the turns an older release added");
-            }
-            nanocode_agent_host::Migrated::Seeded
-            | nanocode_agent_host::Migrated::Recorded
-            | nanocode_agent_host::Migrated::Done => {}
-        }
-    }
-    Ok(())
 }
 
 const HAND_RELAY: &str = "wss://nanocode.xyz/api/hands";

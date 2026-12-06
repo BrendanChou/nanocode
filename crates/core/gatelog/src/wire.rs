@@ -1076,40 +1076,6 @@ pub fn seal_stream_with<E: From<WireError>>(
     }
 }
 
-pub fn open_snapshot(session_key: u64, body: &[u8], verify: bool) -> Result<Vec<u8>, WireError> {
-    let split = body
-        .len()
-        .checked_sub(CHECK_BYTES)
-        .ok_or(WireError::Truncated)?;
-    let (sealed, check) = body.split_at(split);
-    let mut stored = [0; CHECK_BYTES];
-    stored.copy_from_slice(check);
-    let stored = u64::from_le_bytes(stored);
-    let computed = xxh64(sealed, session_key);
-    if verify && stored != computed {
-        return Err(WireError::Checksum { stored, computed });
-    }
-    let mut reader = Reader::new(sealed);
-    let version = reader.u8()?;
-    if !crate::formats::snapshot_reads(version) || version >= crate::formats::SECTIONED_SNAPSHOT {
-        return Err(WireError::Version(version));
-    }
-    let flags = reader.u8()?;
-    let dictionary = match flags {
-        0 => None,
-        COMPRESSED => Some(reader.var()?),
-        _ => return Err(WireError::Flags(flags)),
-    };
-    let payload = reader.take(reader.rest() as u64)?;
-    match dictionary {
-        None => Ok(payload.to_vec()),
-        Some(id) => {
-            let dictionary = dictionary::shipped(id).ok_or(WireError::Dictionary(id))?;
-            dictionary::decompress(payload, dictionary, None)
-        }
-    }
-}
-
 const SNAPSHOT_READ_CHUNK: usize = 16 * 1024;
 
 pub struct SnapshotReader<'a> {
@@ -1129,37 +1095,6 @@ enum SnapshotSource<'a> {
 }
 
 impl<'a> SnapshotReader<'a> {
-    pub fn open(session_key: u64, body: &'a [u8], verify: bool) -> Result<Self, WireError> {
-        let split = body
-            .len()
-            .checked_sub(CHECK_BYTES)
-            .ok_or(WireError::Truncated)?;
-        let (sealed, check) = body.split_at(split);
-        let mut stored = [0; CHECK_BYTES];
-        stored.copy_from_slice(check);
-        let stored = u64::from_le_bytes(stored);
-        if verify {
-            let computed = xxh64(sealed, session_key);
-            if stored != computed {
-                return Err(WireError::Checksum { stored, computed });
-            }
-        }
-        let mut reader = Reader::new(sealed);
-        let version = reader.u8()?;
-        if !crate::formats::snapshot_reads(version) || version >= crate::formats::SECTIONED_SNAPSHOT
-        {
-            return Err(WireError::Version(version));
-        }
-        let flags = reader.u8()?;
-        let dictionary = match flags {
-            0 => None,
-            COMPRESSED => Some(reader.var()?),
-            _ => return Err(WireError::Flags(flags)),
-        };
-        let payload = reader.take(reader.rest() as u64)?;
-        Self::frame(payload, dictionary)
-    }
-
     pub fn frame(payload: &'a [u8], dictionary: Option<u64>) -> Result<Self, WireError> {
         let Some(id) = dictionary else {
             return Ok(Self {

@@ -220,11 +220,17 @@ impl SimLogPg {
         params: &[SqlParam<'_>],
     ) -> Result<Vec<Vec<Cell>>, StoreError> {
         let (operation, statement) = match (operation, total, statement) {
-            ("mws_log_snapshot_tip", 3, 0) => ("mws_log_read_format", 0),
+            ("mws_log_snapshot_tip" | "mws_log_snapshot_head_tip", 3, 0) => {
+                ("mws_log_read_format", 0)
+            }
             ("mws_log_snapshot_tip", 3, 1) | ("mws_log_snapshot_tip", 2, 0) => {
                 ("mws_log_snapshot_rows", 0)
             }
-            ("mws_log_snapshot_tip", 3, 2) | ("mws_log_snapshot_tip", 2, 1) => ("mws_log_tip", 0),
+            ("mws_log_snapshot_head_tip", 3, 1) | ("mws_log_snapshot_head_tip", 2, 0) => {
+                ("mws_log_snapshot_head", 0)
+            }
+            ("mws_log_snapshot_tip" | "mws_log_snapshot_head_tip", 3, 2)
+            | ("mws_log_snapshot_tip" | "mws_log_snapshot_head_tip", 2, 1) => ("mws_log_tip", 0),
             _ => (operation, statement),
         };
         self.tables.modify(|tables| match (operation, statement) {
@@ -459,7 +465,7 @@ impl SimLogPg {
                     })
                     .collect())
             }
-            ("mws_log_template", 0) => {
+            ("mws_log_template" | "mws_log_snapshot_head", 0) => {
                 let digest = p_bytes(params, 0)?;
                 let is_snap = digest.starts_with(SNAPSHOT_PREFIX);
                 if is_snap {
@@ -479,7 +485,27 @@ impl SimLogPg {
                     .into_iter()
                     .collect())
             }
-            ("mws_log_snapshot_rows", 0) => {
+            ("mws_log_snapshot_missing", 0) => {
+                let mut keys = p_array(params, 0)?;
+                keys.sort();
+                keys.dedup();
+                self.meter.snapshot_reads.fetch_add(1, Ordering::SeqCst);
+                if self.skip_snapshots.load(Ordering::SeqCst)
+                    || self.defect == SnapDefect::SnapshotSkipped
+                {
+                    return Ok(Vec::new());
+                }
+                Ok(keys
+                    .into_iter()
+                    .filter_map(|digest| {
+                        tables
+                            .templates
+                            .get(&digest)
+                            .map(|body| vec![Cell::Bytes(digest), Cell::Bytes(body.clone())])
+                    })
+                    .collect())
+            }
+            ("mws_log_snapshot_rows" | "mws_snapshot_rows", 0) => {
                 let start = p_bytes(params, 0)?;
                 let end = p_bytes(params, 1)?;
                 self.meter.snapshot_reads.fetch_add(1, Ordering::SeqCst);
@@ -507,6 +533,29 @@ impl SimLogPg {
                 let body = p_bytes(params, 1)?;
                 self.meter.snapshot_writes.fetch_add(1, Ordering::SeqCst);
                 tables.templates.insert(digest, body);
+                Ok(Vec::new())
+            }
+            ("mws_put_snapshot", _) => {
+                self.meter.snapshot_writes.fetch_add(1, Ordering::SeqCst);
+                if let (Ok(names), Ok(bodies)) = (p_array(params, 0), p_array(params, 1)) {
+                    for (digest, body) in names.into_iter().zip(bodies) {
+                        tables.templates.insert(digest, body);
+                    }
+                } else if let Ok(drops) = p_array(params, 0) {
+                    for digest in drops {
+                        tables.templates.remove(&digest);
+                    }
+                } else if let (Ok(start), Ok(end)) = (p_bytes(params, 0), p_bytes(params, 1)) {
+                    let held: Vec<Vec<u8>> = tables
+                        .templates
+                        .keys()
+                        .filter(|digest| **digest >= start && **digest < end)
+                        .cloned()
+                        .collect();
+                    for digest in held {
+                        tables.templates.remove(&digest);
+                    }
+                }
                 Ok(Vec::new())
             }
             ("mws_log_forget", 0) => {

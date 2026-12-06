@@ -105,7 +105,6 @@ members = [
     "crates/integrations/observability",
     "crates/integrations/telemetry",
     "crates/integrations/store-sql",
-    "crates/integrations/store-jsonl",
     "crates/integrations/store-sqlite",
     "crates/integrations/mpp",
     "crates/integrations/s3",
@@ -166,7 +165,6 @@ nanocode-computer = { version = "0.7.0", path = "crates/integrations/computer" }
 nanocode-computer-repl = { version = "0.7.0", path = "crates/integrations/computer-repl" }
 nanocode-tools = { version = "0.7.0", path = "crates/core/tools" }
 nanocode-tool-contracts = { version = "0.7.0", path = "crates/core/tool-contracts" }
-nanocode-store-jsonl = { version = "0.7.0", path = "crates/integrations/store-jsonl" }
 nanocode-store-sqlite = { version = "0.7.0", path = "crates/integrations/store-sqlite" }
 memchr = "2.8.3"
 nanocode-backend-claude = { version = "0.7.0", path = "crates/backends/claude" }
@@ -423,9 +421,6 @@ opt-level = "s"
 [profile.release.package.nanocode-schema]
 opt-level = "s"
 
-[profile.release.package.nanocode-store-jsonl]
-opt-level = "s"
-
 [profile.release.package.nanocode-subagents]
 opt-level = "s"
 
@@ -604,9 +599,6 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.dist.package.nanocode-schema]
-opt-level = "z"
-
-[profile.dist.package.nanocode-store-jsonl]
 opt-level = "z"
 
 [profile.dist.package.nanocode-subagents]

@@ -5,8 +5,6 @@ mod extract;
 mod facts;
 mod input;
 mod kept;
-#[cfg(not(nanocode_gates_only))]
-pub mod migrate;
 mod open;
 mod roots;
 pub mod sim;

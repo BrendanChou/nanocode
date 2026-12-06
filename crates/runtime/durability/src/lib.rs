@@ -51,10 +51,10 @@ pub use nanocode_agent_core::backend::{ContinuationAhead, Prefetched};
 pub use nanocode_durability_core::{
     BlobKey, BlobStore, BlobUrl, BriefFilter, BriefState, ChildPlace, ChildScopes, Colocation,
     Committed, ConcurrentIndex, EncodedPayload, Error, EventCursor, EventHit, EventHits,
-    EventOrder, EventPage, EventQuery, EventRange, Examined, FactLog, FactLogs, IndexedState,
+    EventOrder, EventPage, EventQuery, EventRange, FactLog, FactLogs, IndexedState,
     KnownSummary, ListedState, ListedSummary, Loading, MemoryBudgeted, Migrated,
-    Migration, MissingColumn, OwnedCommit, OwnedState, OwnerId, OwnerToken, PageCodec, PayloadPart,
-    Result, RowStore, Schema, Settle, SharedBlobStore, Sql, SqlAccess, SqlDialect, SqlRow, SqlStatement,
+    Migration, MissingColumn, OwnedCommit, OwnedState, OwnerId, OwnerToken, PayloadPart,
+    Result, Schema, Settle, SharedBlobStore, Sql, SqlAccess, SqlDialect, SqlRow, SqlStatement,
     SqlStore, StagedStore, StagedWrites, StateCommit, StateCursor, StatePage, StateQuery,
     StateReader, StateStore, StateSummary, StoreError, StoreEvent, StoreFuture, StoreHandles,
     StoreRecord, StoreReplacement, StoreUpdate, StoredEvent, StoredState, SummaryFilter,

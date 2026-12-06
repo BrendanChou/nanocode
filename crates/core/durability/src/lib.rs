@@ -3,7 +3,6 @@ mod fact;
 mod fact_log;
 mod migrated;
 mod payload;
-mod row;
 pub mod sim;
 mod sql;
 mod staged;
@@ -25,7 +24,6 @@ pub use fact_log::{
 };
 pub use payload::EncodedPayload;
 pub use text::Text;
-pub use row::{Examined, PageCodec, RowStore};
 pub use migrated::Migrated;
 pub use sql::{
     Collected, ConcurrentIndex, Migration, MissingColumn, Purged, Sql, SqlAccess, SqlDialect, SqlParam,

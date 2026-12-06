@@ -29,7 +29,6 @@ const forbiddenDependencies = {
   "nanocode-tool-contracts": new Set([
     "nanocode-tools", "nanocode-tools-macros", "schemars", "proc-macro-crate", "async-trait",
   ]),
-  "nanocode-store-jsonl": new Set(["rusqlite", "libsqlite3-sys", "nanocode-store-sql", "nanocode-durability"]),
   "nanocode-store-sql": new Set(["nanocode-durability"]),
   "nanocode-agent-config": new Set(["nanocode-agent", "nanocode-subagents"]),
   "nanocode-backend-codex-client": new Set([

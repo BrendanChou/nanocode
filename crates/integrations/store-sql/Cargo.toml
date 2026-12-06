@@ -20,7 +20,6 @@ nanocode-platform.workspace = true
 nanocode-sync.workspace = true
 nanocode-sys.workspace = true
 nanocode-tls.workspace = true
-nanocode-zstd.workspace = true
 rustls.workspace = true
 nanocode-executor.workspace = true
 

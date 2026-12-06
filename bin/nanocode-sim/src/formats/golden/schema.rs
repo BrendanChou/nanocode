@@ -3,7 +3,7 @@ use std::{sync::Mutex, time::Duration};
 use nanocode::session_host::SessionLog;
 use nanocode_digest::blake3;
 use nanocode_durability_core::{
-    RowStore, Schema, Sql, SqlDialect, SqlRow, SqlStatement, SqlStore, StoreError, StoreFuture,
+    Schema, Sql, SqlDialect, SqlRow, SqlStatement, SqlStore, StoreError, StoreFuture,
     migrate_format,
 };
 use nanocode_mcp_events::SqlMcpStore;
@@ -31,7 +31,6 @@ const SEPARATOR: char = '.';
 fn schemas() -> Vec<Schema> {
     let mut schemas = vec![
         SqlStore::<dyn Sql>::SCHEMA,
-        RowStore::<dyn Sql>::SCHEMA,
         SqlLog::<dyn Sql>::SCHEMA,
         SqlParts::<dyn Sql>::SCHEMA,
         WakeIndex::<dyn Sql>::SCHEMA,

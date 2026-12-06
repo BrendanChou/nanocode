@@ -33,12 +33,12 @@ pub use live::{
     Cursor, Entries, GateMeta, LiveColdSource, LiveContext, LiveEntry, LiveError, LiveSections,
     Resume, StreamingLiveSections,
 };
-pub use log::{LegacyTables, MigratedSession, Reclaimed};
+pub use log::{MigratedSession, Reclaimed};
 pub use memory::{Fault, MemoryGates, Meter, Reads};
 pub use shard::{Flushed, PackStore, ShardGates, ShardPolicy, Spilled};
 pub use sql::SqlGates;
 pub use store::{
-    CELLS_PREFIX, ChunkKey, ChunkSink, GateError, GateStore, Head, LegacyMigrator, LiveSink,
+    CELLS_PREFIX, ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink,
     NotifyingGates, Opened, RECORD_PREFIX, Resolution, Session, SnapshotBytes, SnapshotRows,
     SnapshotSink, Tip, cells_key, check, record_key, resolve, snapshot_chunks_range, snapshot_key,
     snapshot_rows_range,
@@ -47,7 +47,6 @@ pub use wire::{
     Block, CHECK_BYTES, CHUNK_ENVELOPE, ChunkRef, ChunkRow, ClientId, Content, Decoded,
     ENTRY_HEADER_MAX, Encoded, Entry, GATE_ENVELOPE_MAX, HASH_BYTES, Hash, Header, ID_BYTES,
     InputClass, Kind, Outcome, SnapshotReader, SnapshotWriter, Status, VARINT_MAX, ValueKind,
-    WireError, chunk_body, decode, decode_entries, encode, entries_body, kept_gates, open_snapshot,
-    pack_chunks, put_entry, put_kept, put_var, seal_stream_with, session_key, unpack_chunks,
-    var_len,
+    WireError, chunk_body, decode, decode_entries, encode, entries_body, kept_gates, pack_chunks, put_entry, put_kept, put_var, seal_stream_with,
+    session_key, unpack_chunks, var_len,
 };

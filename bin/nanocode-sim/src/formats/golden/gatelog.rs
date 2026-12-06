@@ -1172,7 +1172,11 @@ impl LogHost {
                 Self::live_from(tables, params, param_int(params, 1)?, param_int(params, 2)?)
             }
             ("mws_log_tip", 0) => Self::tip(tables, params),
-            ("mws_log_snapshot_tip", _) => match params.first() {
+            (
+                "mws_log_snapshot_rows" | "mws_log_snapshot_head" | "mws_log_snapshot_missing",
+                _,
+            ) => Ok(Vec::new()),
+            ("mws_log_snapshot_tip" | "mws_log_snapshot_head_tip", _) => match params.first() {
                 Some(SqlParam::Text(family)) => Ok(tables
                     .formats
                     .get(*family)

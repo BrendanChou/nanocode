@@ -432,11 +432,8 @@ fn numbered(file: &str) -> String {
         .join("\n")
 }
 
-fn gates_for(shared: &Shared) -> Arc<MemoryGates> {
-    Arc::new(match shared.bounded {
-        true => MemoryGates::without_snapshots(),
-        false => MemoryGates::new(),
-    })
+fn gates_for(_shared: &Shared) -> Arc<MemoryGates> {
+    Arc::new(MemoryGates::new())
 }
 
 fn config(gates: Arc<MemoryGates>, shared: Arc<Shared>) -> GateConfig {

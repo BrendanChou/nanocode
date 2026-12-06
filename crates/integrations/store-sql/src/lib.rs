@@ -1,7 +1,6 @@
 #![cfg(not(target_family = "wasm"))]
 
 mod postgres;
-mod zstd;
 
 pub use postgres::{
     Answering, DatabaseError, Host, Lending, Lent, Notification, PgBounds, PgCancel, PgConnection,
@@ -9,4 +8,3 @@ pub use postgres::{
     answer_within, unacquired,
 };
 pub use postgres::{log_wake, sim};
-pub use zstd::Zstd;

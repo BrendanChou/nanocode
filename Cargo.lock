@@ -279,7 +279,6 @@ dependencies = [
  "nanocode-platform",
  "nanocode-process",
  "nanocode-process-contracts",
- "nanocode-store-jsonl",
  "nanocode-store-sqlite",
  "nanocode-sync",
  "nanocode-tool-contracts",
@@ -1433,7 +1432,6 @@ dependencies = [
  "nanocode-sandbox",
  "nanocode-scope",
  "nanocode-shell",
- "nanocode-store-jsonl",
  "nanocode-store-sql",
  "nanocode-store-sqlite",
  "nanocode-subagents",
@@ -1456,21 +1454,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nanocode-store-jsonl"
-version = "0.7.0"
-dependencies = [
- "nanocode-digest",
- "nanocode-durability-core",
- "nanocode-platform",
- "nanocode-sync",
- "nanocode-sys",
- "nanocode-trace",
- "nanocode-zstd",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "nanocode-store-sql"
 version = "0.7.0"
 dependencies = [
@@ -1485,7 +1468,6 @@ dependencies = [
  "nanocode-sys",
  "nanocode-tls",
  "nanocode-turnlog",
- "nanocode-zstd",
  "rustls",
 ]
 

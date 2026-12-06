@@ -221,26 +221,23 @@ impl Kept {
         pages: &[(u8, Arc<Pages>)],
     ) -> Option<Self> {
         let verify = !verified && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnchecked);
-        if sections::sectioned(body) {
-            let opened = Sections::open(session_key, body, verify).ok()?;
-            let mut reader = opened.reader(sections::HEAD).ok()??;
-            let (mut head, kind, state_len) = read_head(&mut reader)?;
-            sectioned_values(&mut head, &opened)?;
-            let (state, packed) = read_sectioned_state(
-                &mut reader,
-                &opened,
-                session_key,
-                body,
-                kind,
-                state_len,
-                false,
-                pages,
-            )?;
-            return Some(Self::of(head, state, packed));
+        if !sections::sectioned(body) {
+            return None;
         }
-        let mut reader = SnapshotReader::open(session_key, body, verify).ok()?;
-        let (head, kind, state_len) = read_head(&mut reader)?;
-        let (state, packed) = read_state(&mut reader, session_key, body, kind, state_len, false)?;
+        let opened = Sections::open(session_key, body, verify).ok()?;
+        let mut reader = opened.reader(sections::HEAD).ok()??;
+        let (mut head, kind, state_len) = read_head(&mut reader)?;
+        sectioned_values(&mut head, &opened)?;
+        let (state, packed) = read_sectioned_state(
+            &mut reader,
+            &opened,
+            session_key,
+            body,
+            kind,
+            state_len,
+            false,
+            pages,
+        )?;
         Some(Self::of(head, state, packed))
     }
 
@@ -253,51 +250,23 @@ impl Kept {
         pages: &[(u8, Arc<Pages>)],
     ) -> Option<LiveDecoded> {
         let verify = !verified && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnchecked);
-        if sections::sectioned(body) {
-            return match Self::decode_sectioned_live(
-                session_key,
-                body,
-                tip,
-                unvalidated,
-                verify,
-                pages,
-            ) {
-                Ok(decoded) => decoded,
-                Err(refusal) => {
-                    crate::sim::refused_sections(refusal);
-                    None
-                }
-            };
-        }
-        let mut reader = SnapshotReader::open(session_key, body, verify).ok()?;
-        let (head, kind, state_len) = read_head(&mut reader)?;
-        if reader.remaining() <= state_len {
+        if !sections::sectioned(body) {
             return None;
         }
-        let exact =
-            tip.head.last == head.last && tip.head.root == head.root && tip.check == head.check;
-        let at_tip = exact || unvalidated;
-        if !at_tip
-            && (head.last == 0
-                || head.check.is_none()
-                || tip.head.last < head.last
-                || tip.head.root != head.root)
-        {
-            return None;
-        }
-        let live_head = if at_tip {
-            tip.head
-        } else {
-            GateHead {
-                epoch: tip.head.epoch,
-                last: head.last,
-                root: head.root,
-                deferred_base: 0,
+        match Self::decode_sectioned_live(
+            session_key,
+            body,
+            tip,
+            unvalidated,
+            verify,
+            pages,
+        ) {
+            Ok(decoded) => decoded,
+            Err(refusal) => {
+                crate::sim::refused_sections(refusal);
+                None
             }
-        };
-        let (state, packed) = read_state(&mut reader, session_key, body, kind, state_len, true)?;
-        let live = LiveContext::from_kept_reader(live_head, &mut reader).ok()?;
-        Some((Self::of(head, state, packed), at_tip, live))
+        }
     }
 
     fn decode_sectioned_live(
@@ -704,7 +673,7 @@ impl SealedState {
                 .ok_or_else(|| {
                     FoldError::Encode("a sectioned snapshot lost its head".to_owned())
                 })?,
-            None => SnapshotReader::open(self.session_key, &self.body, false).map_err(failed)?,
+            None => return Err(failed(WireError::Truncated)),
         };
         reader
             .skip(self.at)
@@ -834,48 +803,3 @@ impl PackRead for SealedRead<'_> {
     }
 }
 
-pub(crate) fn snapshot_reading(
-    session_key: u64,
-    body: &[u8],
-) -> Result<(String, Option<Vec<u8>>, u64), String> {
-    let short = |bytes: &[u8]| {
-        Digest::of(bytes).as_bytes()[..8]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    };
-    let mut reader =
-        SnapshotReader::open(session_key, body, true).map_err(|error| error.to_string())?;
-    let (_, _, state_len) = read_head(&mut reader).ok_or("the snapshot head does not decode")?;
-    reader.skip(state_len).map_err(|error| error.to_string())?;
-    let live = reader.remaining();
-    let kept = Kept::decode(session_key, body, false, &[]).ok_or("the snapshot does not decode")?;
-    let fold = kept.fold;
-    let packed = match fold.packed {
-        Some(packed) => Some(packed.into_bytes().map_err(|error| error.to_string())?),
-        None => None,
-    };
-    let text = format!(
-        "version {} last {} root {} check {:?} template {} route {} turns {}\nfold {} {} seq {} applied {} values {} state {} {}\npacked {}\nlive {}\n",
-        body.first().copied().unwrap_or_default(),
-        kept.last,
-        kept.root,
-        kept.check,
-        kept.template.is_some(),
-        kept.route.as_ref().map_or(0, Vec::len),
-        kept.turns.is_some(),
-        fold.family,
-        fold.format,
-        fold.seq,
-        fold.applied,
-        fold.values.digests().len(),
-        fold.state.get().len(),
-        short(fold.state.get().as_bytes()),
-        packed.as_ref().map_or_else(
-            || "none".to_owned(),
-            |packed| format!("{} {}", packed.len(), short(packed))
-        ),
-        live,
-    );
-    Ok((text, packed, fold.seq))
-}

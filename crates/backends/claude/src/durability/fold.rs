@@ -4861,30 +4861,3 @@ mod fold_messages_iter_tests {
     }
 }
 
-#[doc(hidden)]
-pub fn packed_reading_for_sim(seq: u64, packed: &[u8]) -> Result<String, String> {
-    let short = |bytes: &[u8]| {
-        Digest::of(bytes).as_bytes()[..8]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    };
-    let fold = ClaudeFold::unpack(seq, packed).map_err(|error| error.to_string())?;
-    let json = serde_json::to_vec(&fold.messages).map_err(|error| error.to_string())?;
-    let cold = fold
-        .messages
-        .iter()
-        .filter(|kept| matches!(kept, Kept::Cold(..)))
-        .count();
-    Ok(format!(
-        "messages {} cold {} json {} {} seed {}\n",
-        fold.messages.len(),
-        cold,
-        json.len(),
-        short(&json),
-        fold.wire_seed.as_ref().map_or_else(
-            || "none".to_owned(),
-            |seed| format!("{} {}", seed.len(), short(seed))
-        )
-    ))
-}

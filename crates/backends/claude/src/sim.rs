@@ -99,9 +99,6 @@ pub use crate::durability::fold::fold_cold_fixture_for_sim;
 #[doc(hidden)]
 pub use crate::durability::fold::fold_cold_reading_for_sim;
 
-#[doc(hidden)]
-pub use crate::durability::fold::packed_reading_for_sim;
-
 pub fn claude_fold_compacted_state_for_sim(
     fold: &crate::durability::ClaudeFold,
 ) -> (bool, bool, u32) {
