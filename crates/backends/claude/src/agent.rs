@@ -8362,6 +8362,7 @@ pub struct ClaudeParityProbe {
     pub fable_has_games_prompt: bool,
     pub sonnet_55_adaptive_label: bool,
     pub float_timeout_returns_within_ms: Option<u64>,
+    pub default_bash_returns_within_ms: Option<u64>,
     pub code_mode_20k_preserved: bool,
     pub code_mode_30k_truncated: bool,
     pub code_mode_limit_tokens: u64,
@@ -8451,6 +8452,9 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
             &json!({"command": "echo ok", "timeout": timeout_float}),
         )
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let default_bash_returns_within_ms = policy
+        .returns_within("Bash", &json!({"command": "echo ok"}))
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     let text_20k = "x".repeat(20_000 * 4);
     let (_, dropped_20k) =
         bound_tool_result(ToolResultContent::Text(text_20k), TOOL_RESULT_TOKEN_LIMIT);
@@ -8471,7 +8475,8 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         .store(now_secs.saturating_sub(420), Ordering::SeqCst);
     let api_outlived_cache_upgrades = api_cache_state.outlived_cache();
     let opus_48_max_tokens = model_max_tokens("claude-opus-4-8");
-    let mut retarget_req = headless_state.request_template(Some(crate::Speed::Fast), EffortPin::Unpinned);
+    let mut retarget_req =
+        headless_state.request_template(Some(crate::Speed::Fast), EffortPin::Unpinned);
     headless_state.retarget_template_model(&mut retarget_req, "claude-opus-4-8");
     let retarget_clears_unsupported = retarget_req.model == "claude-opus-4-8"
         && !retarget_req.effort_updates
@@ -8663,6 +8668,7 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         fable_has_games_prompt: fable_sys.contains("Do build original games,"),
         sonnet_55_adaptive_label: sonnet_state.run_labels().0 == "adaptive",
         float_timeout_returns_within_ms,
+        default_bash_returns_within_ms,
         code_mode_20k_preserved: dropped_20k.is_none(),
         code_mode_30k_truncated,
         code_mode_limit_tokens: TOOL_RESULT_TOKEN_LIMIT,

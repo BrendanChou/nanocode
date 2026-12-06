@@ -88,11 +88,17 @@ pub enum Mutation {
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
 
 #[doc(hidden)]
-pub use crate::agent::images::evict_images_for_sim;
+pub use crate::agent::images::{evict_images_counts_for_sim, evict_images_for_sim};
 
 #[doc(hidden)]
 #[doc(hidden)]
 pub use crate::durability::fold::check_compaction_fold_for_sim;
+
+#[doc(hidden)]
+pub use crate::durability::fold::check_multimodal_tool_output_for_sim;
+
+#[doc(hidden)]
+pub use crate::instructions::headless_exec_description_for_sim;
 
 #[cfg(not(target_family = "wasm"))]
 #[doc(hidden)]

@@ -226,15 +226,24 @@ pub fn evict_images_for_sim(
     messages: Vec<nanocode_backend_claude_client::Message>,
 ) -> ([Option<usize>; 2], usize) {
     let history: History = messages.into_iter().map(HistoryMessage::from).collect();
-    let (_, kept, evicted) = evict_images_cached(ImageWindow::WORKERS_AI, history, None);
-    (kept, evicted)
+    let (_, kept, total, _) = evict_images_cached(ImageWindow::WORKERS_AI, history, None);
+    (kept, total)
+}
+
+#[doc(hidden)]
+pub fn evict_images_counts_for_sim(
+    messages: Vec<nanocode_backend_claude_client::Message>,
+) -> ([Option<usize>; 2], usize, usize) {
+    let history: History = messages.into_iter().map(HistoryMessage::from).collect();
+    let (_, kept, total, evicted) = evict_images_cached(ImageWindow::WORKERS_AI, history, None);
+    (kept, total, evicted)
 }
 
 pub(super) fn evict_images_cached(
     window: ImageWindow,
     mut messages: History,
     cache: Option<&crate::WireCache>,
-) -> (History, [Option<usize>; 2], usize) {
+) -> (History, [Option<usize>; 2], usize, usize) {
     let mut counted = cache
         .and_then(crate::WireCache::images_cache)
         .unwrap_or_default();
@@ -256,7 +265,7 @@ pub(super) fn evict_images_cached(
         if let Some(cache) = cache {
             cache.keep_images(counted);
         }
-        return (messages, [None, None], 0);
+        return (messages, [None, None], 0, 0);
     }
     let evicted = window.evicted(total);
     let earlier = window.evicted(total - counted.last_non_zero());
@@ -285,7 +294,7 @@ pub(super) fn evict_images_cached(
     if let Some(cache) = cache {
         cache.keep_images(counted);
     }
-    (messages, kept, total)
+    (messages, kept, total, evicted)
 }
 
 pub(super) async fn inline_images(

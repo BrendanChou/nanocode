@@ -31,7 +31,7 @@ use std::{
 const STALL_POLL: Duration = Duration::from_secs(5);
 const STALL_SILENCE: Duration = Duration::from_secs(45);
 const STALL_TAIL_BYTES: u64 = 1024;
-const DEADLINE_NOTE: &str = "If the work in progress still needs it, start it again with `run_in_background` and a longer `timeout`. If it already had the longest `timeout` allowed, do not restart it. Either way, report that it was stopped.";
+const DEADLINE_NOTE: &str = "If the work in progress still needs it, start it again with `run_in_background` and a longer `timeout` if allowed, or resume from its saved progress. Either way, report that it was stopped.";
 const OUTPUT_CAP_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const OUTPUT_CAP_MARKER: &str = " [output truncated: exceeded 5GB disk cap] ";
 const ENDS_WITH_TURN: &str = "If it exits while you are still working you will be notified, but it is terminated when you give your final response and no notification can follow that \u{2014} so do not end your turn to wait for it; if you need its result, wait for it before giving your final response.";
@@ -768,6 +768,21 @@ impl Jobs {
             })
         })
     }
+    fn has_background(&self, session: Option<&SessionEnvironment>) -> bool {
+        match session {
+            Some(session) => {
+                let session_id = session.session_id();
+                self.entries.read(|entries| {
+                    entries.jobs.values().any(|job| {
+                        job.owner.as_deref().is_none_or(|owner| owner == session_id)
+                            && job.phase.get() == Phase::Background
+                            && (job.result.borrow().is_some() || !job.abort.is_finished())
+                    })
+                })
+            }
+            None => self.busy(),
+        }
+    }
     async fn noticed(&self, session_id: &str) {
         let mut ended = self.ended.subscribe();
         while self.reportable(session_id).is_empty() {
@@ -858,6 +873,9 @@ async fn run(
 impl BashExecutor for LocalBash {
     fn nested_timeout_ms(&self) -> u64 {
         MAX_TIMEOUT_MS
+    }
+    fn has_background_jobs(&self, session: Option<&SessionEnvironment>) -> bool {
+        self.jobs.has_background(session)
     }
     async fn execute(&self, request: BashRequest) -> Outcome {
         let timeout = Duration::from_millis(request.timeout_ms);

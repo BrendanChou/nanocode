@@ -1004,15 +1004,15 @@ impl Render<'_> {
     ) -> Result<(WireScratch, crate::PreparedWire, bool)> {
         let openai = crate::openai_responses::is_openai_model(&request.model);
         let subscription = self.profile.uses_subscription() && !openai;
-        let (sent, kept, images) =
+        let (sent, kept, total, evicted) =
             images::evict_images_cached(self.images, cleared.sent, Some(self.cache));
         cleared.sent = sent;
-        if images > 0 {
+        if evicted > 0 {
             cleared.mark_dirty();
         }
         if openai {
             let wire = self.body(request, &cleared.sent, Some(cleared.sent.wire_stamp()))?;
-            return Ok((cleared, wire, images > 0));
+            return Ok((cleared, wire, total > 0));
         }
         if cleared.released_system {
             request.release_system_marker_for(subscription);
@@ -1082,7 +1082,7 @@ impl Render<'_> {
                 .map_err(provider_error)?;
         }
         let wire = self.body(request, &cleared.sent, Some(cleared.sent.wire_stamp()))?;
-        Ok((cleared, wire, images > 0))
+        Ok((cleared, wire, total > 0))
     }
 
     pub(super) fn body(

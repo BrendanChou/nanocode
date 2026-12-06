@@ -20,7 +20,7 @@ pub const MAX_TIMEOUT_MS: u64 = 600_000;
 
 pub const DEFAULT_BACKGROUND_TIMEOUT_MS: u64 = 600_000;
 
-pub const MAX_BACKGROUND_TIMEOUT_MS: u64 = 7_200_000;
+pub const MAX_BACKGROUND_TIMEOUT_MS: u64 = 86_400_000;
 
 pub const KILLED_LINE: &str = "[killed]";
 
@@ -142,6 +142,10 @@ pub trait BashExecutor: Send + Sync {
         DEFAULT_TIMEOUT_MS
     }
 
+    fn has_background_jobs(&self, _session: Option<&SessionEnvironment>) -> bool {
+        true
+    }
+
     fn execute_with_background(
         &self,
         request: BashRequest,
@@ -253,6 +257,7 @@ impl<E: BashExecutor> ClaudeBash<E> {
         let nested = call_id.is_some_and(|id| id.contains("/code-"));
         if !background
             && nested
+            && self.executor.has_background_jobs(session.as_ref())
             && let Some(sleep) = leading_sleep(command)
         {
             return Err(format!(

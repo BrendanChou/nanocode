@@ -1003,6 +1003,12 @@ default_table='
 1 canary_wire_parity_unbounded_remote_dispatch_retry canary:8 --scenario wire_parity --mutation unbounded_remote_dispatch_retry
 1 canary_wire_parity_folded_effort_dropped canary:8 --scenario wire_parity --mutation folded_effort_dropped
 1 canary_wire_parity_headless_keepalive_continues canary:8 --scenario wire_parity --mutation headless_keepalive_continues
+1 canary_wire_parity_stringify_multimodal_fact canary:8 --scenario wire_parity --mutation stringify_multimodal_fact
+1 canary_wire_parity_dirty_wire_on_every_image canary:8 --scenario wire_parity --mutation dirty_wire_on_every_image
+1 canary_wire_parity_strip_headless_image_path_doc canary:8 --scenario wire_parity --mutation strip_headless_image_path_doc
+1 canary_wire_parity_short_nested_bash_timeout canary:8 --scenario wire_parity --mutation short_nested_bash_timeout
+1 canary_wire_parity_block_sleep_without_bg_jobs canary:8 --scenario wire_parity --mutation block_sleep_without_bg_jobs
+1 canary_wire_parity_drop_images_on_frame_cut canary:8 --scenario wire_parity --mutation drop_images_on_frame_cut
 4 harness_bisect pass --scenario harness_bisect
 1 harness_bisect_twice pass --scenario harness_bisect --twice
 1 canary_harness_bisect_drop_cold_thinking_max canary:8 --scenario harness_bisect --mutation drop_cold_thinking_max

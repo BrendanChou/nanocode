@@ -41,7 +41,7 @@ pub const LOCAL_CLOSED: &str = "remote connection closed";
 
 const ACK_DELAY: Duration = Duration::from_millis(10);
 const MAX_AWAIT_EXTEND_MS: u64 = 600_000;
-const FALLBACK_BASH_TIMEOUT_MS: u64 = 120_000;
+const FALLBACK_BASH_TIMEOUT_MS: u64 = MAX_AWAIT_EXTEND_MS;
 
 pub type ResumedReply = HostFuture<'static, Result<Option<Value>, CodeModeHostError>>;
 
@@ -707,7 +707,12 @@ async fn recv_within(
     let Some(remaining) = until.checked_duration_since(nanocode_platform::now()) else {
         return Err(error(elapsed));
     };
-    match select(pin!(replies.recv()), pin!(nanocode_platform::sleep(remaining))).await {
+    match select(
+        pin!(replies.recv()),
+        pin!(nanocode_platform::sleep(remaining)),
+    )
+    .await
+    {
         Either::Left((frame, _)) => Ok(frame),
         Either::Right(_) => Err(error(elapsed)),
     }
@@ -1393,8 +1398,12 @@ impl Client {
                         receipt.carried_by(None);
                     }
                     held.update(|held| {
-                        held.receipts
-                            .extend(receipts.iter().cloned().map(|r| (nested_call_id.clone(), r)));
+                        held.receipts.extend(
+                            receipts
+                                .iter()
+                                .cloned()
+                                .map(|r| (nested_call_id.clone(), r)),
+                        );
                     });
                 }
                 if let Some(recorded) = &recorded {
@@ -2069,7 +2078,8 @@ impl RemoteClient {
         client
             .dispatch((frame, text), delivery, Some((id, registered)))
             .map_err(|_| error("remote connection closed; the operation was not dispatched"))?;
-        let elapsed = "remote operation deadline elapsed; outcome unknown; cancellation requested; no retry";
+        let elapsed =
+            "remote operation deadline elapsed; outcome unknown; cancellation requested; no retry";
         let mut deadline_at = client.operation_timeout.and_then(|timeout| {
             nanocode_platform::now().checked_add(timeout.saturating_add(requested))
         });
@@ -2145,9 +2155,7 @@ impl RemoteClient {
                             );
                             continue;
                         }
-                        if default_yield
-                            && let Some(ms) = fallback_bash_extend_ms(&update)
-                        {
+                        if default_yield && let Some(ms) = fallback_bash_extend_ms(&update) {
                             extend_deadline(
                                 &mut deadline_at,
                                 client.operation_timeout,

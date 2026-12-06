@@ -34,7 +34,7 @@ pub use executors::{
 pub use hand::{
     BRAIN_DISCONNECTED, BusyItem, BusyKind, CALL_CANCELLED, DetachedObservers, ExecutorOptions,
     HandActivity, HandBrain, HandCapabilities, HandConnection, HandCore, HandHost, HandSession,
-    HostInfoSource,
+    HostInfoSource, cut_output_for_sim,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use message::websocket;

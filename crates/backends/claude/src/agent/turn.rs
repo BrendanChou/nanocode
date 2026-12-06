@@ -25,16 +25,14 @@ pub(super) fn call_tool<'a>(
         };
         // A recorded input's bytes already lie in the response record, so the event shares them
         // rather than encoding a second copy of a large call's arguments.
-        let shared = recorded
-            .as_ref()
-            .is_some_and(|recorded| {
-                state.emit_shared(
-                    events,
-                    AgentEventKind::ToolCall,
-                    call(std::borrow::Cow::Owned(event::spliced_arguments())),
-                    recorded,
-                )
-            });
+        let shared = recorded.as_ref().is_some_and(|recorded| {
+            state.emit_shared(
+                events,
+                AgentEventKind::ToolCall,
+                call(std::borrow::Cow::Owned(event::spliced_arguments())),
+                recorded,
+            )
+        });
         if !shared {
             state.emit(
                 events,
@@ -173,6 +171,12 @@ pub(super) fn call_tool<'a>(
             is_error = settled_error.unwrap_or(false);
         }
         let tool_duration_ns = u64::try_from(nanocode_platform::elapsed(began).as_nanos()).ok();
+        images::prepare_tool_images(
+            &mut content,
+            crate::prompt::ImageResolution::of(&cursor.template.model),
+            &state.images,
+        )
+        .await?;
         state
             .fact_result(
                 id,
@@ -235,13 +239,6 @@ pub(super) fn call_tool<'a>(
                 });
             }
         }
-        let mut content = content;
-        images::prepare_tool_images(
-            &mut content,
-            crate::prompt::ImageResolution::of(&cursor.template.model),
-            &state.images,
-        )
-        .await?;
         let (content, original_bytes) = match name {
             "Read" => (content, None),
             "exec" | "wait" => bound_tool_result(

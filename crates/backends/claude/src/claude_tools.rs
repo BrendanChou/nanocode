@@ -19,8 +19,9 @@ use nanocode_tool_host::{
 use serde_json::{Value, json};
 
 const SURFACED_DOCUMENTS: usize = 4;
-const SURFACED_IMAGES: usize = 8;
+const SURFACED_IMAGES: usize = 20;
 const HELD_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+const MAX_HELD_ERRORS: u32 = 15;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct InstallMode {
@@ -253,17 +254,24 @@ fn hold_hand_jobs(
             let steer = Option::clone(&steer.get());
             let watches = Arc::clone(&watches);
             async move {
+                let mut errors = 0_u32;
                 loop {
                     let mut wait = watches.left().map_or(wait, |left| left.min(wait));
                     if subagent_hold {
                         wait = wait.min(HELD_POLL);
                     }
                     let jobs = match runtime.hand_notices(&session_id, wait).await {
-                        Ok(jobs) => jobs,
+                        Ok(jobs) => {
+                            errors = 0;
+                            jobs
+                        }
                         Err(error) => {
                             nanocode_trace::warn!(target: "nanocode_claude", %error, "background job notices from the hand are unavailable");
                             if !subagent_hold {
-                                return;
+                                errors += 1;
+                                if errors >= MAX_HELD_ERRORS {
+                                    return;
+                                }
                             }
                             nanocode_platform::sleep(HELD_POLL).await;
                             if steered.has_changed().unwrap_or(true) {
@@ -997,7 +1005,9 @@ fn code_reply(mut execution: CodeModeExecution, call_id: &str) -> ClaudeToolRepl
         })
         .flatten()
         .filter(|item| match item {
-            ToolOutputContent::InputImage { image_url, .. } => seen_images.insert(image_url.clone()),
+            ToolOutputContent::InputImage { image_url, .. } => {
+                seen_images.insert(image_url.clone())
+            }
             _ => false,
         })
         .cloned()

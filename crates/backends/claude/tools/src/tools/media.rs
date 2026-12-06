@@ -13,7 +13,7 @@ use std::{
 
 const MAX_SOURCE: usize = 16 * 1024 * 1024;
 const MAX_IMAGE: usize = 5 * 1024 * 1024;
-const MAX_IMAGE_EDGE: u32 = 2000;
+const MAX_IMAGE_EDGE: u32 = 2576;
 const TARGET_RAW_IMAGE: usize = MAX_IMAGE / 4 * 3;
 const MAX_MEDIA: usize = 20 * 1024 * 1024;
 const MAX_PDF: u64 = 20 * 1024 * 1024;

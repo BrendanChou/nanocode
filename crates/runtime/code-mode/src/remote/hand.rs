@@ -762,25 +762,104 @@ fn reply_text(
     outgoing.encode(&frame)
 }
 
+#[doc(hidden)]
+pub fn cut_output_for_sim(execution: Value, limit: usize) -> Option<Value> {
+    let outgoing = Outgoing::new();
+    outgoing.limit.store(limit, Ordering::Relaxed);
+    let mut frame = Frame::Reply {
+        id: 1,
+        result: Ok(Some(execution)),
+    };
+    let encoded = cut_output(&outgoing, &mut frame)?;
+    let parsed: Frame = serde_json::from_str(&encoded).ok()?;
+    match parsed {
+        Frame::Reply {
+            result: Ok(Some(value)),
+            ..
+        } => Some(value),
+        _ => None,
+    }
+}
+
+fn set_execution_output(frame: &mut Frame, output: Value) {
+    if let Frame::Reply {
+        result: Ok(Some(Value::Object(execution))),
+        ..
+    } = frame
+    {
+        execution.insert("output".into(), output);
+    }
+}
+
+fn format_cut(whole: &str, keep: usize, omitted_media: usize, limit: usize) -> String {
+    let (head, tail) = if keep >= whole.len() {
+        (whole.len(), whole.len())
+    } else {
+        let head = whole.floor_char_boundary(keep / 2);
+        let tail = whole.ceil_char_boundary(whole.len() - (keep - keep / 2));
+        (head, tail)
+    };
+    let omitted = if omitted_media == 0 {
+        String::new()
+    } else {
+        format!(" and {omitted_media} image, audio or file item(s)")
+    };
+    format!(
+        "{}\n…[{} of this output's {} bytes{omitted} were cut here: the result exceeded the connection's max_frame_bytes policy of {limit} bytes. Print less, or write large results to a file and read the part you need.]…\n{}",
+        &whole[..head],
+        tail - head,
+        whole.len(),
+        &whole[tail..]
+    )
+}
+
 fn cut_output(outgoing: &Outgoing, frame: &mut Frame) -> Option<String> {
     let limit = outgoing.limit.load(Ordering::Relaxed);
-    let (whole, media) = match frame {
+    let (whole, media_items) = match frame {
         Frame::Reply {
             result: Ok(Some(Value::Object(execution))),
             ..
         } => match execution.get("output")? {
-            Value::String(text) => (text.clone(), 0),
+            Value::String(text) => (text.clone(), Vec::new()),
             Value::Array(items) => {
-                let texts = items
-                    .iter()
-                    .filter_map(|item| item.get("text").and_then(Value::as_str))
-                    .collect::<Vec<_>>();
-                (texts.join("\n"), items.len() - texts.len())
+                let mut texts = Vec::new();
+                let mut media_items = Vec::new();
+                for item in items {
+                    if let Some(text) = item.get("text").and_then(Value::as_str) {
+                        texts.push(text);
+                    } else {
+                        media_items.push(item.clone());
+                    }
+                }
+                (texts.join("\n"), media_items)
             }
             _ => return None,
         },
         _ => return None,
     };
+    if !media_items.is_empty() && !whole.is_empty() {
+        let mut keep = whole.len();
+        loop {
+            let size = serde_json::to_string(frame).ok()?.len();
+            if size <= limit {
+                return outgoing.encode(frame).ok();
+            }
+            if keep == 0 {
+                break;
+            }
+            keep = keep.saturating_sub(size - limit);
+            let cut = format_cut(&whole, keep, 0, limit);
+            let mut output = Vec::with_capacity(1 + media_items.len());
+            output.push(json!({"type": "input_text", "text": cut}));
+            output.extend(media_items.iter().cloned());
+            set_execution_output(frame, Value::Array(output));
+        }
+    }
+    let media = media_items.len();
+    if media > 0 {
+        let cut = format_cut(&whole, whole.len(), media, limit);
+        set_execution_output(frame, Value::String(cut));
+    }
     let mut keep = whole.len();
     loop {
         let size = serde_json::to_string(frame).ok()?.len();
@@ -791,27 +870,8 @@ fn cut_output(outgoing: &Outgoing, frame: &mut Frame) -> Option<String> {
             return None;
         }
         keep = keep.saturating_sub(size - limit);
-        let head = whole.floor_char_boundary(keep / 2);
-        let tail = whole.ceil_char_boundary(whole.len() - (keep - keep / 2));
-        let omitted = if media == 0 {
-            String::new()
-        } else {
-            format!(" and {media} image, audio or file item(s)")
-        };
-        let cut = format!(
-            "{}\n…[{} of this output's {} bytes{omitted} were cut here: the result exceeded the connection's max_frame_bytes policy of {limit} bytes. Print less, or write large results to a file and read the part you need.]…\n{}",
-            &whole[..head],
-            tail - head,
-            whole.len(),
-            &whole[tail..]
-        );
-        if let Frame::Reply {
-            result: Ok(Some(Value::Object(execution))),
-            ..
-        } = frame
-        {
-            execution.insert("output".into(), Value::String(cut));
-        }
+        let cut = format_cut(&whole, keep, media, limit);
+        set_execution_output(frame, Value::String(cut));
     }
 }
 

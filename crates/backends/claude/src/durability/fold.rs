@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, OnceLock};
 
-use nanocode_agent_core::input::Prompt;
+use nanocode_agent_core::input::{ImageDetail, Prompt};
 use nanocode_durability_core::{
     Base, BlockRef, ContentRef, Decision, Digest, DurableFold, EffectResult, Fact, FoldError,
     Input, InputKind, Intent, IntentTarget, Marker, ModelOut, PackRead, Seen, TurnStatus,
@@ -4367,23 +4367,129 @@ pub(crate) fn tool_output(
 ) -> serde_json::Result<ToolOutputWire> {
     let mut output = match content {
         ToolResultContent::Text(text) => ToolOutput::text(text.clone()),
-        ToolResultContent::Blocks(blocks) => ToolOutput::content(
-            blocks
-                .iter()
-                .map(|block| match block["text"].as_str() {
-                    Some(text) if block["type"] == "text" => ToolOutputContent::InputText {
-                        text: text.to_owned(),
-                    },
-                    _ => ToolOutputContent::InputText {
-                        text: Value::to_string(block),
-                    },
-                })
-                .collect(),
-        ),
+        ToolResultContent::Blocks(blocks) => {
+            ToolOutput::content(blocks.iter().map(tool_output_block).collect())
+        }
     };
     output.success = !is_error;
     output.metadata = metadata.map(serde_json::value::to_raw_value).transpose()?;
     output.into_wire()
+}
+
+fn tool_output_block(block: &Value) -> ToolOutputContent {
+    match block["type"].as_str() {
+        Some("text") => match block["text"].as_str() {
+            Some(text) => ToolOutputContent::InputText {
+                text: text.to_owned(),
+            },
+            None => ToolOutputContent::InputText {
+                text: Value::to_string(block),
+            },
+        },
+        Some("image") => {
+            let source = &block["source"];
+            match source["type"].as_str() {
+                Some("base64") => match (source["media_type"].as_str(), source["data"].as_str()) {
+                    (Some(media_type), Some(data)) => ToolOutputContent::InputImage {
+                        image_url: format!("data:{media_type};base64,{data}"),
+                        detail: ImageDetail::Auto,
+                    },
+                    _ => ToolOutputContent::InputText {
+                        text: Value::to_string(block),
+                    },
+                },
+                Some("url") => match source["url"].as_str() {
+                    Some(url) => ToolOutputContent::InputImage {
+                        image_url: url.to_owned(),
+                        detail: ImageDetail::Auto,
+                    },
+                    None => ToolOutputContent::InputText {
+                        text: Value::to_string(block),
+                    },
+                },
+                _ => ToolOutputContent::InputText {
+                    text: Value::to_string(block),
+                },
+            }
+        }
+        Some("document") => {
+            let source = &block["source"];
+            match source["type"].as_str() {
+                Some("base64") => match (source["media_type"].as_str(), source["data"].as_str()) {
+                    (Some(media_type), Some(data)) => ToolOutputContent::InputFile {
+                        file_data: format!("data:{media_type};base64,{data}"),
+                    },
+                    _ => ToolOutputContent::InputText {
+                        text: Value::to_string(block),
+                    },
+                },
+                Some("url") => match source["url"].as_str() {
+                    Some(url) => ToolOutputContent::InputFile {
+                        file_data: url.to_owned(),
+                    },
+                    None => ToolOutputContent::InputText {
+                        text: Value::to_string(block),
+                    },
+                },
+                _ => ToolOutputContent::InputText {
+                    text: Value::to_string(block),
+                },
+            }
+        }
+        _ => ToolOutputContent::InputText {
+            text: Value::to_string(block),
+        },
+    }
+}
+
+#[doc(hidden)]
+pub fn check_multimodal_tool_output_for_sim() -> Result<(), String> {
+    let blocks = vec![
+        serde_json::json!({"type": "text", "text": "caption"}),
+        serde_json::json!({
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}
+        }),
+        serde_json::json!({
+            "type": "image",
+            "source": {"type": "url", "url": "blob://sha256/abc123"}
+        }),
+        serde_json::json!({
+            "type": "document",
+            "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}
+        }),
+        serde_json::json!({
+            "type": "document",
+            "source": {"type": "url", "url": "https://example.invalid/doc.pdf"}
+        }),
+    ];
+    let content = ToolResultContent::Blocks(blocks.clone());
+    let wire = tool_output(&content, false, None).map_err(|error| error.to_string())?;
+    let decoded = ToolOutput::from_wire(wire).map_err(|error| error.to_string())?;
+    let nanocode_tool_host::contract::ToolOutputBody::Content(items) = &decoded.output else {
+        return Err("multimodal tool_output did not preserve content blocks".to_owned());
+    };
+    if items.len() != blocks.len()
+        || !matches!(&items[0], ToolOutputContent::InputText { text } if text == "caption")
+        || !matches!(&items[1], ToolOutputContent::InputImage { image_url, .. } if image_url == "data:image/png;base64,iVBORw0KGgo=")
+        || !matches!(&items[2], ToolOutputContent::InputImage { image_url, .. } if image_url == "blob://sha256/abc123")
+        || !matches!(&items[3], ToolOutputContent::InputFile { file_data } if file_data == "data:application/pdf;base64,JVBERi0=")
+        || !matches!(&items[4], ToolOutputContent::InputFile { file_data } if file_data == "https://example.invalid/doc.pdf")
+    {
+        return Err(format!("multimodal tool_output corrupted items: {items:?}"));
+    }
+    let reply = crate::claude_tools::tool_reply(decoded)?;
+    if reply.content != content {
+        return Err(format!(
+            "multimodal tool_reply round-trip drifted: {:?}",
+            reply.content
+        ));
+    }
+    let wire_for_rendered = tool_output(&content, false, None).map_err(|error| error.to_string())?;
+    if rendered("call_mm", "Read", wire_for_rendered, 25_000)?.is_some() {
+        return Err("rendered() must return Ok(None) for multimodal tool results".to_owned());
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -4870,4 +4976,3 @@ mod fold_messages_iter_tests {
         assert_eq!(it.nth(0).as_ref().map(tag), expected.get(8).copied());
     }
 }
-

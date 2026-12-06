@@ -1649,7 +1649,14 @@ pub(super) fn run_rounds<'a>(
                             .is_some_and(|deadline| deadline.left() >= min_left)
                     }))
             {
-                if state.hold_turn(&request.key, cancel).await? {
+                let held_steered = state.hold_turn(&request.key, cancel).await?;
+                if state.outlived_cache()
+                    && let Some(control) = &mut cursor.template.cache_control
+                {
+                    control.ttl = state.cache_ttl();
+                    cursor.template.apply_cache_ttl();
+                }
+                if held_steered {
                     cursor.index = index + 1;
                     cursor.output_continuations = 0;
                     state
@@ -1791,6 +1798,12 @@ pub(super) fn run_rounds<'a>(
             }
 
             state.hold_turn(&request.key, cancel).await?;
+            if state.outlived_cache()
+                && let Some(control) = &mut cursor.template.cache_control
+            {
+                control.ttl = state.cache_ttl();
+                cursor.template.apply_cache_ttl();
+            }
             let more_instructions = state
                 .steering()
                 .call(move |turns| {

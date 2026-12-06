@@ -198,6 +198,7 @@ pub(crate) fn install_default_tools_with_providers(
         .build()
         .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
     selected = selected.add_shared_tools(additive)?;
+    let remote_host = selected.has_code_mode_host();
     let delivery = match (handle.origin() == Origin::Subagent, headless, direct) {
         (true, _, _) => crate::claude_bash::Delivery::EndsWithTurn,
         (false, true, true) => crate::claude_bash::Delivery::Merged,
@@ -212,7 +213,7 @@ pub(crate) fn install_default_tools_with_providers(
         workspace,
         handle,
         crate::claude_tools::InstallMode {
-            headless: false,
+            headless: mode.headless && remote_host,
             host_reinvokes_root: mode.host_reinvokes_root,
         },
     )?
@@ -227,21 +228,25 @@ pub(crate) fn install_default_tools_with_providers(
         Some(cwd) => tools.working_directory(cwd),
         None => tools,
     };
-    let tools = match delivery {
-        crate::claude_bash::Delivery::Held => tools.turn_hold(move |_| held.hold()),
-        crate::claude_bash::Delivery::Merged => {
-            let merged = held.clone();
-            tools
-                .turn_hold(move |_| held.hold())
-                .round_notices(move || {
-                    merged
-                        .round_notices()
-                        .iter()
-                        .map(|notice| crate::notification::round_notice(notice))
-                        .collect()
-                })
+    let tools = if remote_host {
+        tools
+    } else {
+        match delivery {
+            crate::claude_bash::Delivery::Held => tools.turn_hold(move |_| held.hold()),
+            crate::claude_bash::Delivery::Merged => {
+                let merged = held.clone();
+                tools
+                    .turn_hold(move |_| held.hold())
+                    .round_notices(move || {
+                        merged
+                            .round_notices()
+                            .iter()
+                            .map(|notice| crate::notification::round_notice(notice))
+                            .collect()
+                    })
+            }
+            _ => tools,
         }
-        _ => tools,
     };
     Ok(
         if !matches!(delivery, crate::claude_bash::Delivery::Prompted) {

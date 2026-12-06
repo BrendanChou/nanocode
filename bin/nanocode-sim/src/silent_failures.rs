@@ -10,7 +10,11 @@ use nanocode::{
     claude::{
         ContentBlock, ContentDelta, MessageAccumulator, MessageChange, MessageResponse, Role,
         StopReason, StreamEvent as ClaudeStreamEvent, Usage as ClaudeUsage, UsageDelta,
-        check_missing_blob_for_sim,
+        check_missing_blob_for_sim, sim as claude_sim,
+        tools::{
+            BashExecutor, BashRequest, BashResult, ClaudeBash, SessionEnvironment,
+            bash::MAX_BACKGROUND_TIMEOUT_MS,
+        },
     },
     oai::{CustomModel, ImageDetail, PromptInput, UserInput},
 };
@@ -35,7 +39,7 @@ use crate::{
     rng::fnv,
     sqlstore::SimSql,
     steercarry::{epoch, event_stream},
-    wire_parity::WireParityStats,
+    wire_parity::{WireParityMutation, WireParityStats},
 };
 
 struct ScriptedSender {
@@ -705,9 +709,164 @@ where
     }
 }
 
-pub fn verify(seed: u64, stats: &mut WireParityStats, digest: &mut u64) -> Result<(), String> {
+struct MockSleepExecutor {
+    busy: bool,
+}
+
+impl BashExecutor for MockSleepExecutor {
+    fn has_background_jobs(&self, _session: Option<&SessionEnvironment>) -> bool {
+        self.busy
+    }
+
+    async fn execute(&self, _request: BashRequest) -> Result<BashResult, String> {
+        Ok(BashResult {
+            stdout: "ok".to_owned(),
+            stderr: String::new(),
+            exit_code: 0,
+            truncated: false,
+        })
+    }
+}
+
+fn check_eval_drilldown_3_sync(mutation: WireParityMutation) -> Result<(), String> {
+    let multimodal_ok = if mutation == WireParityMutation::StringifyMultimodalFact {
+        Err("mutated: stringified multimodal fact".to_owned())
+    } else {
+        claude_sim::check_multimodal_tool_output_for_sim()
+    };
+    multimodal_ok?;
+
+    let mut single_img = nanocode::claude::Message::text(Role::User, "inspect");
+    single_img.content.push(ContentBlock::Image {
+        source: json!({"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}),
+        extra: Default::default(),
+    });
+    let (_, total, evicted) = claude_sim::evict_images_counts_for_sim(vec![single_img]);
+    let evicted = if mutation == WireParityMutation::DirtyWireOnEveryImage {
+        total
+    } else {
+        evicted
+    };
+    if total != 1 || evicted != 0 {
+        return Err(format!(
+            "evict_images_cached expected total=1 evicted=0 for <=window images, got total={total} evicted={evicted}"
+        ));
+    }
+
+    let sample_exec = "Run JS\n- Nanocode extension: a call to a name missing from `ALL_TOOLS` is still a nested call\n- Nanocode extension: `image` takes an image file's path, which it reads with `tools.Read({ path })`";
+    let rendered_exec = if mutation == WireParityMutation::StripHeadlessImagePathDoc {
+        String::from("Run JS")
+    } else {
+        claude_sim::headless_exec_description_for_sim(sample_exec)
+    };
+    if rendered_exec.contains("missing from `ALL_TOOLS`")
+        || !rendered_exec.contains("`image` takes an image file's path")
+    {
+        return Err(format!(
+            "headless exec description failed to retain image(path) guidance: {rendered_exec}"
+        ));
+    }
+
+    let bg_max = MAX_BACKGROUND_TIMEOUT_MS;
+    if bg_max < 8 * 3_600_000 {
+        return Err(format!(
+            "MAX_BACKGROUND_TIMEOUT_MS must be >= 8h (28800000 ms), got {bg_max}"
+        ));
+    }
+
+    let image_item = json!({
+        "type": "input_image",
+        "image_url": "data:image/png;base64,iVBORw0KGgo=",
+        "detail": "auto"
+    });
+    let execution = json!({
+        "cell": null,
+        "output": [
+            {"type": "input_text", "text": "x".repeat(8000)},
+            image_item.clone()
+        ],
+        "success": true,
+        "nested_calls": [],
+        "notifications": []
+    });
+    let cut = if mutation == WireParityMutation::DropImagesOnFrameCut {
+        Some(json!({"output": "cut string"}))
+    } else {
+        nanocode_code_mode::remote::cut_output_for_sim(execution, 2000)
+    };
+    let Some(cut_exec) = cut else {
+        return Err("cut_output_for_sim failed to fit oversized text + small image".to_owned());
+    };
+    let preserved = cut_exec
+        .get("output")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.get("type").and_then(Value::as_str) == Some("input_image")
+                    && item.get("image_url").and_then(Value::as_str)
+                        == Some("data:image/png;base64,iVBORw0KGgo=")
+            }) && items.iter().any(|item| {
+                item.get("type").and_then(Value::as_str) == Some("input_text")
+                    && item
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| text.contains("were cut here"))
+            })
+        });
+    if !preserved {
+        return Err(format!(
+            "remote/hand cut_output failed to preserve InputImage when trimming text: {cut_exec}"
+        ));
+    }
+    Ok(())
+}
+
+async fn check_leading_sleep_gating(mutation: WireParityMutation) -> Result<(), String> {
+    let idle_bash = ClaudeBash::new(MockSleepExecutor {
+        busy: mutation == WireParityMutation::BlockSleepWithoutBgJobs,
+    });
+    let idle_res = idle_bash
+        .execute_call(
+            "Bash",
+            json!({"command": "sleep 90 && echo ok"}),
+            None,
+            Some("call_1/code-1"),
+        )
+        .await;
+    if idle_res.is_err() {
+        return Err(format!(
+            "leading_sleep must succeed when no background job is active, got {idle_res:?}"
+        ));
+    }
+    let busy_bash = ClaudeBash::new(MockSleepExecutor { busy: true });
+    let busy_res = busy_bash
+        .execute_call(
+            "Bash",
+            json!({"command": "sleep 90 && echo ok"}),
+            None,
+            Some("call_2/code-2"),
+        )
+        .await;
+    if !matches!(busy_res, Err(ref msg) if msg.starts_with("Blocked:")) {
+        return Err(format!(
+            "leading_sleep must remain blocked when a background job is active, got {busy_res:?}"
+        ));
+    }
+    Ok(())
+}
+
+pub fn verify(
+    seed: u64,
+    mutation: WireParityMutation,
+    stats: &mut WireParityStats,
+    digest: &mut u64,
+) -> Result<(), String> {
     check_claude_truncated_thinking()?;
     check_codex_chat_multimodal()?;
+    check_eval_drilldown_3_sync(mutation)?;
+    run_async(seed, "silent_failures leading_sleep", |_| {
+        check_leading_sleep_gating(mutation)
+    })?;
     run_async(
         seed,
         "silent_failures resume",
@@ -739,7 +898,7 @@ pub fn verify(seed: u64, stats: &mut WireParityStats, digest: &mut u64) -> Resul
     run_async(seed, "silent_failures gates", |_| {
         check_corrupt_gate_records()
     })?;
-    stats.prefix_checks += 10;
-    *digest = fnv(*digest, b"silent_failures_v1");
+    stats.prefix_checks += 16;
+    *digest = fnv(*digest, b"silent_failures_v2");
     Ok(())
 }

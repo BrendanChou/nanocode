@@ -21,10 +21,8 @@ const HEADLESS_BASH_LINES: [&str; 3] = [
     "\n- GitHub notifies the owner of any",
     "\n- End git commit messages and PR bodies",
 ];
-const HEADLESS_EXEC_LINES: [&str; 2] = [
-    "\n- Nanocode extension: a call to a name missing from `ALL_TOOLS`",
-    "\n- Nanocode extension: `image` takes an image file's path",
-];
+const HEADLESS_EXEC_LINES: [&str; 1] =
+    ["\n- Nanocode extension: a call to a name missing from `ALL_TOOLS`"];
 const HEADLESS_EXEC_GLOBALS: [&str; 4] = [
     "`audio(",
     "`generatedImage(",
@@ -111,6 +109,20 @@ fn headless_tool(definition: &mut crate::ToolDefinition) {
     if description != *definition.description {
         definition.description = description.into();
     }
+}
+
+#[doc(hidden)]
+pub fn headless_exec_description_for_sim(description: &str) -> String {
+    let mut definition = crate::ToolDefinition {
+        name: "exec".to_owned(),
+        description: description.into(),
+        input_schema: serde_json::json!({"type": "object"}).into(),
+        strict: None,
+        defer_loading: false,
+        cache_control: None,
+    };
+    upstream_tool("claude-opus-5-5", false, true, &mut definition);
+    definition.description.to_string()
 }
 
 pub(crate) fn upstream_tool(

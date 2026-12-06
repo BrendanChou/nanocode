@@ -73,6 +73,12 @@ pub enum WireParityMutation {
     MissingCodeModeImageDoc,
     FoldedEffortDropped,
     HeadlessKeepaliveContinues,
+    StringifyMultimodalFact,
+    DirtyWireOnEveryImage,
+    StripHeadlessImagePathDoc,
+    ShortNestedBashTimeout,
+    BlockSleepWithoutBgJobs,
+    DropImagesOnFrameCut,
 }
 
 impl WireParityMutation {
@@ -114,6 +120,12 @@ impl WireParityMutation {
         Self::MissingCodeModeImageDoc,
         Self::FoldedEffortDropped,
         Self::HeadlessKeepaliveContinues,
+        Self::StringifyMultimodalFact,
+        Self::DirtyWireOnEveryImage,
+        Self::StripHeadlessImagePathDoc,
+        Self::ShortNestedBashTimeout,
+        Self::BlockSleepWithoutBgJobs,
+        Self::DropImagesOnFrameCut,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -156,6 +168,12 @@ impl WireParityMutation {
             "missing_code_mode_image_doc" => Some(Self::MissingCodeModeImageDoc),
             "folded_effort_dropped" => Some(Self::FoldedEffortDropped),
             "headless_keepalive_continues" => Some(Self::HeadlessKeepaliveContinues),
+            "stringify_multimodal_fact" => Some(Self::StringifyMultimodalFact),
+            "dirty_wire_on_every_image" => Some(Self::DirtyWireOnEveryImage),
+            "strip_headless_image_path_doc" => Some(Self::StripHeadlessImagePathDoc),
+            "short_nested_bash_timeout" => Some(Self::ShortNestedBashTimeout),
+            "block_sleep_without_bg_jobs" => Some(Self::BlockSleepWithoutBgJobs),
+            "drop_images_on_frame_cut" => Some(Self::DropImagesOnFrameCut),
             _ => None,
         }
     }
@@ -200,6 +218,12 @@ impl WireParityMutation {
             Self::MissingCodeModeImageDoc => "missing_code_mode_image_doc",
             Self::FoldedEffortDropped => "folded_effort_dropped",
             Self::HeadlessKeepaliveContinues => "headless_keepalive_continues",
+            Self::StringifyMultimodalFact => "stringify_multimodal_fact",
+            Self::DirtyWireOnEveryImage => "dirty_wire_on_every_image",
+            Self::StripHeadlessImagePathDoc => "strip_headless_image_path_doc",
+            Self::ShortNestedBashTimeout => "short_nested_bash_timeout",
+            Self::BlockSleepWithoutBgJobs => "block_sleep_without_bg_jobs",
+            Self::DropImagesOnFrameCut => "drop_images_on_frame_cut",
         }
     }
 
@@ -890,7 +914,7 @@ fn run_seed_inner(seed: u64, mutation: WireParityMutation) -> Outcome {
         .and_then(|()| check_codex(seed, &mut rng, mutation, &mut stats, &mut digest))
         .and_then(|()| check_extended_parity(seed, &mut rng, mutation, &mut stats, &mut digest))
         .and_then(|()| check_codex_harness_parity(seed, mutation, &mut stats, &mut digest))
-        .and_then(|()| crate::silent_failures::verify(seed, &mut stats, &mut digest))
+        .and_then(|()| crate::silent_failures::verify(seed, mutation, &mut stats, &mut digest))
         .err();
 
     let shape = format!(
@@ -1228,22 +1252,43 @@ fn check_extended_parity(
         );
     }
     if !probe.api_outlived_cache_upgrades {
-        return Err("API-key Claude session failed to upgrade 5m->1h cache TTL after >5m pause".to_owned());
+        return Err(
+            "API-key Claude session failed to upgrade 5m->1h cache TTL after >5m pause".to_owned(),
+        );
     }
     if probe.opus_48_max_tokens != Some(128_000) {
-        return Err(format!("model_max_tokens(claude-opus-4-8) expected Some(128000), got {:?}", probe.opus_48_max_tokens));
+        return Err(format!(
+            "model_max_tokens(claude-opus-4-8) expected Some(128000), got {:?}",
+            probe.opus_48_max_tokens
+        ));
     }
     if !probe.retarget_clears_unsupported {
         return Err("retarget_template_model(claude-opus-4-8) failed to clear unsupported effort_updates/speed".to_owned());
     }
+    let default_bash_ms = if mutation == WireParityMutation::ShortNestedBashTimeout {
+        Some(120_000)
+    } else {
+        probe.default_bash_returns_within_ms
+    };
+    if default_bash_ms != Some(600_000) {
+        return Err(format!(
+            "ClaudeToolPolicy::returns_within(Bash, omitted timeout) expected Some(600000), got {default_bash_ms:?}"
+        ));
+    }
     if probe.compaction_threshold_1m > 1_000_000 - 128_000 {
-        return Err(format!("1M compaction threshold {} leaves dead zone below max_tokens", probe.compaction_threshold_1m));
+        return Err(format!(
+            "1M compaction threshold {} leaves dead zone below max_tokens",
+            probe.compaction_threshold_1m
+        ));
     }
     if !probe.bash_first_covers_models {
         return Err("prompts/bash-first.json missing claude-fable-5-2, claude-mythos-5-2, or claude-sonnet-5-5".to_owned());
     }
     if !probe.image_block_wire_forwarded {
-        return Err("Code Mode InputImage did not serialize to an Anthropic base64 image wire block".to_owned());
+        return Err(
+            "Code Mode InputImage did not serialize to an Anthropic base64 image wire block"
+                .to_owned(),
+        );
     }
     let event_redacts_b64 = if mutation == WireParityMutation::RawBase64InToolResultEvent {
         false
@@ -1300,10 +1345,14 @@ fn check_extended_parity(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if !keepalive_beta.contains("cache-keepalive-2026-09-03") {
-        return Err(format!("max_tokens=0 cache keepalive request missing cache-keepalive-2026-09-03 beta: {keepalive_beta:?}"));
+        return Err(format!(
+            "max_tokens=0 cache keepalive request missing cache-keepalive-2026-09-03 beta: {keepalive_beta:?}"
+        ));
     }
     if plain_beta.contains("cache-keepalive-2026-09-03") {
-        return Err(format!("regular max_tokens>0 request unexpectedly emitted cache-keepalive beta: {plain_beta:?}"));
+        return Err(format!(
+            "regular max_tokens>0 request unexpectedly emitted cache-keepalive beta: {plain_beta:?}"
+        ));
     }
 
     let returns_ms = if mutation == WireParityMutation::RejectFloatBashTimeout {
