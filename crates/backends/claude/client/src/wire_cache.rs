@@ -1,3 +1,13 @@
+#[cfg(not(target_family = "wasm"))]
+const fn spill_wire_chunks() -> bool {
+    true
+}
+
+#[cfg(target_family = "wasm")]
+const fn spill_wire_chunks() -> bool {
+    false
+}
+
 use std::{
     ops::Range,
     sync::{
@@ -160,6 +170,7 @@ pub(crate) struct Hashed {
     checks_from: usize,
     checks: Vec<u64>,
     checks_hash: Option<nanocode_digest::Xxh64>,
+    planted_chunks: Option<(usize, Vec<Arc<ExternalChunk>>)>,
     ids: Vec<usize>,
     len: usize,
     stamp: Option<WireStamp>,
@@ -318,6 +329,7 @@ impl Hashed {
             mut checks_from,
             mut checks,
             checks_hash: _,
+            mut planted_chunks,
             ids: mut kept,
             marks,
             ..
@@ -359,6 +371,25 @@ impl Hashed {
         if checks_from >= known {
             checks.clear();
             checks_from = known;
+            if known < planted_chunks.as_ref().map_or(0, |(n, _)| *n) {
+                let mut restored = Vec::with_capacity(known);
+                if let Some((_, chunks)) = planted_chunks.take() {
+                    'outer: for chunk in chunks {
+                        if let Some(chunk_checks) = chunk.cached_checks() {
+                            for check in chunk_checks.iter() {
+                                if restored.len() >= known {
+                                    break 'outer;
+                                }
+                                restored.push(*check);
+                            }
+                        }
+                    }
+                }
+                if restored.len() == known {
+                    checks = restored;
+                    checks_from = 0;
+                }
+            }
         } else {
             checks.truncate(known - checks_from);
         }
@@ -487,6 +518,7 @@ impl Hashed {
             checks_from,
             checks,
             checks_hash,
+            planted_chunks,
             ids: kept,
             len,
             stamp,
@@ -504,7 +536,28 @@ impl Hashed {
         let print = match &self.checks_hash {
             Some(hasher) => hasher.finish(),
             None if self.checks_from == 0 => fingerprint(&self.checks),
-            None => return None,
+            None => {
+                let (planted_count, chunks) = self.planted_chunks.as_ref()?;
+                if *planted_count != self.checks_from {
+                    return None;
+                }
+                let mut hasher = nanocode_digest::Xxh64::default();
+                let mut seen = 0_usize;
+                for chunk in chunks {
+                    let chunk_checks = chunk.cached_checks()?;
+                    for check in chunk_checks.iter() {
+                        hasher.update(&check.to_le_bytes());
+                        seen += 1;
+                    }
+                }
+                if seen != self.checks_from {
+                    return None;
+                }
+                for check in &self.checks {
+                    hasher.update(&check.to_le_bytes());
+                }
+                hasher.finish()
+            }
         };
         let latest = self
             .marks
@@ -578,6 +631,46 @@ impl Hashed {
         if count == 0 || count > messages.len() {
             return Ok(None);
         }
+        if let Some(cached) = body
+            && let Some((planted_chunks, sealed_total, seed_count, seed_print)) = cached.planted
+            && seed_count == count
+            && seed_print == print
+            && sealed_total <= count
+            && cached.sealed.len() >= planted_chunks
+            && cached.sealed_messages >= sealed_total
+        {
+            let chunks: Option<Vec<Arc<ExternalChunk>>> = cached.sealed[..planted_chunks]
+                .iter()
+                .map(|chunk| match chunk {
+                    SealedChunk::External(ext) => Some(Arc::clone(ext)),
+                    SealedChunk::Plain(_, _) => None,
+                })
+                .collect();
+            if let Some(chunks) = chunks {
+                let mut tail_checks = Vec::with_capacity(count - sealed_total);
+                for message in &messages[sealed_total..count] {
+                    tail_checks.push(message.wire_check(encode)?);
+                }
+                return Ok(Some(Self {
+                    hashes_from: count,
+                    sent_hashes: Vec::new(),
+                    read_overrides: Vec::new(),
+                    checks_from: sealed_total,
+                    checks: tail_checks,
+                    checks_hash: None,
+                    planted_chunks: Some((sealed_total, chunks)),
+                    ids: messages[..count]
+                        .iter()
+                        .map(|message| pack_id(message.wire_id()))
+                        .collect(),
+                    len: count,
+                    stamp: None,
+                    read,
+                    sent,
+                    marks,
+                }));
+            }
+        }
         let known = body.map_or(&[][..], |cached| cached.checks.as_slice());
         let known = &known[..known.len().min(count)];
         let mut slices = body.map(|cached| cached.message_slices().skip(known.len()));
@@ -601,6 +694,7 @@ impl Hashed {
             checks_from: 0,
             checks,
             checks_hash: None,
+            planted_chunks: None,
             ids: messages[..count]
                 .iter()
                 .map(|message| pack_id(message.wire_id()))
@@ -638,10 +732,22 @@ pub trait WireChunkStore: Send + Sync {
     fn drop_chunk(&self, id: u64);
 }
 
+struct SectionFrameChecks {
+    ends: SealedEnds,
+    checks: std::sync::OnceLock<Box<[u64]>>,
+    hits: std::sync::atomic::AtomicU32,
+    spilled: std::sync::OnceLock<nanocode_sync::ExternalBlob>,
+}
+
 enum ExternalChunkSource {
     Wire(Arc<dyn WireChunkStore>),
     Blob(nanocode_sync::ExternalBlob),
     Frame(Arc<nanocode_sync::ExternalBlob>),
+    SectionFrame {
+        section: nanocode_sync::SectionBytes,
+        range: Range<usize>,
+        checks: Arc<SectionFrameChecks>,
+    },
 }
 
 pub struct ExternalChunk {
@@ -678,9 +784,61 @@ impl ExternalChunk {
         }
     }
 
+    fn from_section_frame(
+        id: u64,
+        section: nanocode_sync::SectionBytes,
+        range: Range<usize>,
+        plain_len: usize,
+        ends: SealedEnds,
+    ) -> Self {
+        Self {
+            id,
+            len: plain_len,
+            source: ExternalChunkSource::SectionFrame {
+                section,
+                range,
+                checks: Arc::new(SectionFrameChecks {
+                    ends,
+                    checks: std::sync::OnceLock::new(),
+                    hits: std::sync::atomic::AtomicU32::new(0),
+                    spilled: std::sync::OnceLock::new(),
+                }),
+            },
+        }
+    }
+
     pub(crate) fn frame_blob(&self) -> Option<Arc<nanocode_sync::ExternalBlob>> {
         match &self.source {
             ExternalChunkSource::Frame(blob) => Some(Arc::clone(blob)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn section_frame(&self) -> Option<(nanocode_sync::SectionBytes, Range<usize>)> {
+        match &self.source {
+            ExternalChunkSource::SectionFrame { section, range, .. } => {
+                Some((section.clone(), range.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn cached_checks(&self) -> Option<Box<[u64]>> {
+        match &self.source {
+            ExternalChunkSource::SectionFrame {
+                section,
+                range,
+                checks,
+            } => {
+                if let Some(existing) = checks.checks.get() {
+                    return Some(existing.clone());
+                }
+                let frame = section.read(range.clone())?;
+                let plain = inflate(&frame, self.len)?;
+                let computed = compute_chunk_checks(&plain, &checks.ends)?;
+                let _ = checks.checks.set(computed.clone());
+                Some(computed)
+            }
             _ => None,
         }
     }
@@ -713,6 +871,20 @@ impl ExternalChunk {
                 let plain = inflate(&frame, self.len)?;
                 String::from_utf8(plain).ok().map(Arc::from)
             }
+            ExternalChunkSource::SectionFrame {
+                section,
+                range,
+                checks,
+            } => {
+                let frame = section.read(range.clone())?;
+                let plain = inflate(&frame, self.len)?;
+                if checks.checks.get().is_none()
+                    && let Some(computed) = compute_chunk_checks(&plain, &checks.ends)
+                {
+                    let _ = checks.checks.set(computed);
+                }
+                String::from_utf8(plain).ok().map(Arc::from)
+            }
         }
     }
 
@@ -724,6 +896,20 @@ impl ExternalChunk {
             ExternalChunkSource::Frame(blob) => {
                 let frame = blob.read()?;
                 inflate(&frame, self.len)
+            }
+            ExternalChunkSource::SectionFrame {
+                section,
+                range,
+                checks,
+            } => {
+                let frame = section.read(range.clone())?;
+                let plain = inflate(&frame, self.len)?;
+                if checks.checks.get().is_none()
+                    && let Some(computed) = compute_chunk_checks(&plain, &checks.ends)
+                {
+                    let _ = checks.checks.set(computed);
+                }
+                Some(plain)
             }
         }
     }
@@ -751,6 +937,38 @@ impl ExternalChunk {
                 };
                 dst.clear();
                 dst.extend_from_slice(&plain);
+                true
+            }
+            ExternalChunkSource::SectionFrame {
+                section,
+                range,
+                checks,
+            } => {
+                if let Some(blob) = checks.spilled.get() {
+                    dst.resize(blob.len(), 0);
+                    return blob.read_at(0, dst);
+                }
+                let Some(frame) = section.read(range.clone()) else {
+                    return false;
+                };
+                if !inflate_into(&frame, self.len, dst) {
+                    return false;
+                }
+                if checks.checks.get().is_none()
+                    && let Some(computed) = compute_chunk_checks(dst, &checks.ends)
+                {
+                    let _ = checks.checks.set(computed);
+                }
+                let prev = checks
+                    .hits
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if prev >= 1
+                    && spill_wire_chunks()
+                    && checks.spilled.get().is_none()
+                    && let Some(blob) = nanocode_sync::external_put_uncompressed_raw(dst)
+                {
+                    let _ = checks.spilled.set(blob);
+                }
                 true
             }
         }
@@ -804,6 +1022,7 @@ fn wire_end(end: usize) -> u32 {
 enum WireBodyFrame {
     Inline(Arc<[u8]>),
     External(Arc<nanocode_sync::ExternalBlob>),
+    Section(nanocode_sync::SectionBytes, Range<usize>),
 }
 
 pub struct WireBodySection {
@@ -868,6 +1087,12 @@ impl WireBodySection {
                     let bytes = blob.read().expect("external wire frame is readable");
                     write(&bytes)?;
                 }
+                WireBodyFrame::Section(section, range) => {
+                    let bytes = section
+                        .read(range.clone())
+                        .expect("section wire frame is readable");
+                    write(&bytes)?;
+                }
             }
         }
         Ok(())
@@ -884,6 +1109,41 @@ fn inflate(frame: &[u8], size: usize) -> Option<Vec<u8>> {
     decoder.finish().ok()?;
     let plain = decoder.take_output();
     (plain.len() == size).then_some(plain)
+}
+
+fn inflate_into(frame: &[u8], size: usize, dst: &mut Vec<u8>) -> bool {
+    let Some(plain) = inflate(frame, size) else {
+        return false;
+    };
+    *dst = plain;
+    true
+}
+
+fn compute_chunk_checks(plain: &[u8], ends: &SealedEnds) -> Option<Box<[u64]>> {
+    let text = std::str::from_utf8(plain).ok()?;
+    let ends = ends.ends()?;
+    let mut out = Vec::with_capacity(ends.len());
+    let mut start = 0_usize;
+    for end in ends {
+        let end = end as usize;
+        if start > 0 && plain.get(start - 1) != Some(&b',') {
+            return None;
+        }
+        out.push(crate::message_check(text.get(start..end)?));
+        start = end + 1;
+    }
+    (start.saturating_sub(1) == plain.len()).then(|| out.into_boxed_slice())
+}
+
+fn parse_seed_head(seed: &[u8]) -> Option<(usize, u64)> {
+    let mut reader = SeedReader(seed);
+    let [tag] = <[u8; 1]>::try_from(reader.take(1)?).ok()?;
+    if tag != SEED_TAG {
+        return None;
+    }
+    let count = usize::try_from(reader.word()?).ok()?;
+    let print = reader.word()?;
+    Some((count, print))
 }
 
 fn next_sealed_id() -> u64 {
@@ -957,6 +1217,7 @@ pub(crate) struct CachedBody {
     tail_ranges: Vec<Range<usize>>,
     ids: Vec<usize>,
     checks: Vec<u64>,
+    planted: Option<(usize, usize, usize, u64)>,
     stamp: Option<WireStamp>,
 }
 
@@ -999,6 +1260,9 @@ impl CachedBody {
 
     pub(crate) fn truncate(&mut self, at: usize) -> usize {
         self.checks.truncate(at);
+        if self.planted.is_some_and(|(_, total, _, _)| at < total) {
+            self.planted = None;
+        }
         let len = self.total_messages();
         if at >= len {
             return len;
@@ -1079,6 +1343,71 @@ impl CachedBody {
         }
         let lengths = inflate(&bytes[lengths_at..seed_at], total.checked_mul(4)?)?;
         let mut body = Self::default();
+        if chunk_store.is_none()
+            && let Some((seed_count, seed_print)) = parse_seed_head(seed)
+            && seed_count >= total
+            && seed_count <= messages.len()
+        {
+            for chunk in 0..chunks {
+                let entry = WIRE_BODY_HEAD + chunk * WIRE_BODY_CHUNK;
+                let first = word(entry + 16)?;
+                let count = word(entry + 20)?;
+                if first != body.sealed_messages || count == 0 || first + count > messages.len() {
+                    return None;
+                }
+                let frame_at = frames_at.checked_add(wide(entry)?)?;
+                let frame_len = word(entry + 8)?;
+                if frame_at.checked_add(frame_len)? > section.len() {
+                    return None;
+                }
+                let plain_len = word(entry + 12)?;
+                let mut chunk_ends = Vec::with_capacity(count);
+                let mut end = 0_usize;
+                for (idx, length) in lengths
+                    .get(first * 4..(first + count) * 4)?
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .enumerate()
+                {
+                    let start = if idx == 0 { 0 } else { end + 1 };
+                    end = start.checked_add(usize::try_from(u32::from_le_bytes(*length)).ok()?)?;
+                    chunk_ends.push(u32::try_from(end).ok()?);
+                }
+                if end != plain_len {
+                    return None;
+                }
+                let ends_for_chunk = SealedEnds::from_ends(&chunk_ends);
+                let ends_for_body = SealedEnds::from_ends(&chunk_ends);
+                let id = next_sealed_id();
+                let handle = Arc::new(ExternalChunk::from_section_frame(
+                    id,
+                    section.clone(),
+                    frame_at..frame_at + frame_len,
+                    plain_len,
+                    ends_for_chunk,
+                ));
+                if !body.sealed.is_empty() {
+                    body.sealed_bytes += 1;
+                }
+                body.sealed_bytes += plain_len;
+                body.sealed_messages += count;
+                body.sealed_counts.push(count);
+                body.sealed_ends.push(ends_for_body);
+                body.frames.push(None);
+                body.ids.extend(
+                    messages[first..first + count]
+                        .iter()
+                        .map(|message| pack_id(message.wire_id())),
+                );
+                body.sealed.push(SealedChunk::External(handle));
+            }
+            if body.sealed_messages == total && !body.sealed.is_empty() {
+                body.planted = Some((body.sealed.len(), total, seed_count, seed_print));
+                return Some(body);
+            }
+            return None;
+        }
         for chunk in 0..chunks {
             let entry = WIRE_BODY_HEAD + chunk * WIRE_BODY_CHUNK;
             let first = word(entry + 16)?;
@@ -1132,6 +1461,19 @@ impl CachedBody {
                     );
                 }
                 SealedChunk::External(handle)
+            } else if chunk_store.is_none()
+                && spill_wire_chunks()
+                && let Some(blob) = nanocode_sync::external_put_uncompressed_raw(&plain_bytes)
+            {
+                let handle = Arc::new(ExternalChunk::from_blob(blob));
+                for (offset, range) in ranges.into_iter().enumerate() {
+                    messages[first + offset].adopt_wire_external(
+                        Arc::clone(&handle),
+                        range.clone(),
+                        &plain_str[range],
+                    );
+                }
+                SealedChunk::External(handle)
             } else {
                 let plain: Arc<str> = Arc::from(String::from_utf8(plain_bytes).ok()?);
                 for (offset, range) in ranges.into_iter().enumerate() {
@@ -1161,7 +1503,12 @@ impl CachedBody {
         (!body.sealed.is_empty()).then_some(body)
     }
 
-    pub(crate) fn try_adopt_chunk<M: WireMessage>(&mut self, messages: &[M], at: usize) -> usize {
+    pub(crate) fn try_adopt_chunk<M: WireMessage>(
+        &mut self,
+        messages: &[M],
+        at: usize,
+        chunk_store: Option<&Arc<dyn WireChunkStore>>,
+    ) -> usize {
         if !self.tail.is_empty() {
             return 0;
         }
@@ -1171,7 +1518,7 @@ impl CachedBody {
         if first.range().start != 0 {
             return 0;
         }
-        let owner = first.owner();
+        let owner = Arc::clone(first.owner());
         if owner.is_empty() {
             return 0;
         }
@@ -1185,7 +1532,7 @@ impl CachedBody {
             let Some(next) = messages.get(at + count).and_then(WireMessage::shared_wire) else {
                 return 0;
             };
-            if !Arc::ptr_eq(next.owner(), owner) || next.range().start != end + 1 {
+            if !Arc::ptr_eq(next.owner(), &owner) || next.range().start != end + 1 {
                 return 0;
             }
             end = next.range().end;
@@ -1200,8 +1547,41 @@ impl CachedBody {
         }
         self.sealed_bytes += owner.len();
         self.sealed_messages += count;
-        self.sealed
-            .push(SealedChunk::Plain(next_sealed_id(), Arc::clone(owner)));
+        let id = next_sealed_id();
+        let sealed =
+            if let Some(store) = chunk_store.filter(|store| store.put(id, owner.as_bytes())) {
+                let handle = Arc::new(ExternalChunk::new(id, owner.len(), Arc::clone(store)));
+                let mut start = 0usize;
+                for (offset, &end_u32) in ends.iter().enumerate() {
+                    let end = end_u32 as usize;
+                    messages[at + offset].adopt_wire_external(
+                        Arc::clone(&handle),
+                        start..end,
+                        &owner[start..end],
+                    );
+                    start = end + 1;
+                }
+                SealedChunk::External(handle)
+            } else if chunk_store.is_none()
+                && spill_wire_chunks()
+                && let Some(blob) = nanocode_sync::external_put_uncompressed_raw(owner.as_bytes())
+            {
+                let handle = Arc::new(ExternalChunk::from_blob(blob));
+                let mut start = 0usize;
+                for (offset, &end_u32) in ends.iter().enumerate() {
+                    let end = end_u32 as usize;
+                    messages[at + offset].adopt_wire_external(
+                        Arc::clone(&handle),
+                        start..end,
+                        &owner[start..end],
+                    );
+                    start = end + 1;
+                }
+                SealedChunk::External(handle)
+            } else {
+                SealedChunk::Plain(id, owner)
+            };
+        self.sealed.push(sealed);
         self.frozen = None;
         self.sealed_counts.push(count);
         self.sealed_ends.push(SealedEnds::from_ends(&ends));
@@ -1336,6 +1716,19 @@ impl CachedBody {
                     );
                 }
                 SealedChunk::External(handle)
+            } else if chunk_store.is_none()
+                && spill_wire_chunks()
+                && let Some(blob) = nanocode_sync::external_put_uncompressed_raw(chunk.as_bytes())
+            {
+                let handle = Arc::new(ExternalChunk::from_blob(blob));
+                for (offset, range) in self.tail_ranges.drain(..).enumerate() {
+                    messages[chunk_start + offset].adopt_wire_external(
+                        Arc::clone(&handle),
+                        range.clone(),
+                        &chunk[range],
+                    );
+                }
+                SealedChunk::External(handle)
             } else {
                 for (offset, range) in self.tail_ranges.drain(..).enumerate() {
                     if let Some(slice) = SharedStr::slice(Arc::clone(&chunk), range) {
@@ -1363,6 +1756,18 @@ impl CachedBody {
             .zip(&self.sealed_ends)
         {
             if first + count <= self.checks.len() {
+                first += count;
+                continue;
+            }
+            if let SealedChunk::External(ext) = chunk
+                && let Some(chunk_checks) = ext.cached_checks()
+                && chunk_checks.len() == count
+            {
+                for (at, &check) in chunk_checks.iter().enumerate() {
+                    if first + at == self.checks.len() {
+                        self.checks.push(check);
+                    }
+                }
                 first += count;
                 continue;
             }
@@ -1405,6 +1810,10 @@ impl CachedBody {
         {
             let (frame_len, wire_frame) = match (held.as_ref(), chunk) {
                 (Some(frame), _) => (frame.len(), WireBodyFrame::Inline(Arc::clone(frame))),
+                (None, SealedChunk::External(ext)) if ext.section_frame().is_some() => {
+                    let (section, range) = ext.section_frame().expect("section frame present");
+                    (range.len(), WireBodyFrame::Section(section, range))
+                }
                 (None, SealedChunk::External(ext)) if ext.frame_blob().is_some() => {
                     let blob = ext.frame_blob().expect("frame blob present");
                     (blob.len(), WireBodyFrame::External(blob))
@@ -1419,7 +1828,8 @@ impl CachedBody {
                     if matches!(chunk, SealedChunk::Plain(_, _)) {
                         *held = Some(Arc::clone(&frame));
                         (len, WireBodyFrame::Inline(frame))
-                    } else if let Some(blob) = nanocode_sync::external_put_raw(&frame) {
+                    } else if let Some(blob) = nanocode_sync::external_put_uncompressed_raw(&frame)
+                    {
                         (len, WireBodyFrame::External(Arc::new(blob)))
                     } else {
                         (len, WireBodyFrame::Inline(frame))
@@ -1874,4 +2284,17 @@ fn remembered<T, Q: Serialize + ?Sized>(
     };
     last.update(|last| *last = Some(Arc::clone(&entry)));
     Ok(entry)
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_chunk_spilling_is_always_on_for_native() {
+        assert!(
+            spill_wire_chunks(),
+            "wire chunk spilling must be unconditionally enabled on native targets"
+        );
+    }
 }

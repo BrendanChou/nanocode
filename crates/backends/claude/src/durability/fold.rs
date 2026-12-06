@@ -624,7 +624,6 @@ impl std::fmt::Debug for ColdBlock {
     }
 }
 
-#[derive(Default)]
 struct ColdBuilder {
     plain: Vec<u8>,
     ends: Vec<u32>,
@@ -636,6 +635,23 @@ struct ColdBuilder {
     index_ends: Vec<u32>,
     known: bool,
     places: Vec<usize>,
+}
+
+impl Default for ColdBuilder {
+    fn default() -> Self {
+        Self {
+            plain: Vec::new(),
+            ends: Vec::new(),
+            words: Vec::new(),
+            output_configs: Vec::new(),
+            results: Vec::new(),
+            units: Vec::new(),
+            indexes: Vec::new(),
+            index_ends: Vec::new(),
+            known: true,
+            places: Vec::new(),
+        }
+    }
 }
 
 impl ColdBuilder {
@@ -685,7 +701,7 @@ impl ColdBuilder {
         };
         let block = if nanocode_sync::external_store().is_some()
             && let Some(blob) =
-                nanocode_sync::external_put_raw(&pack_columns(&columns)).map(Arc::new)
+                nanocode_sync::external_put_uncompressed_raw(&pack_columns(&columns)).map(Arc::new)
         {
             let (indexes, external_indexes) =
                 match nanocode_sync::external_put(&pack_indexes(&self.indexes, &self.index_ends)) {
@@ -976,23 +992,33 @@ impl ColdBlock {
         if let Some(wire) = self.body.as_ref().and_then(|kept| kept.wire.as_ref()) {
             return self.wired_plain(wire);
         }
-        let options = nanocode_zstd::DecoderOptions {
-            max_output_size: Some(self.plain_len as usize),
-            single_frame: true,
-            ..nanocode_zstd::DecoderOptions::default()
+        let run = |cols: &Columns| {
+            let options = nanocode_zstd::DecoderOptions {
+                max_output_size: Some(cols.plain_len as usize),
+                single_frame: true,
+                ..nanocode_zstd::DecoderOptions::default()
+            };
+            let mut decoder = match self.dictionary.is_empty() {
+                true => nanocode_zstd::StreamingDecoder::new(options),
+                false => nanocode_zstd::StreamingDecoder::with_dictionary(
+                    options,
+                    std::borrow::Cow::Borrowed(self.dictionary),
+                ),
+            };
+            decoder
+                .push(&cols.compressed.bytes())
+                .expect("cold block frame decodes");
+            decoder.finish().expect("cold block frame finishes");
+            decoder.take_output()
         };
-        let mut decoder = match self.dictionary.is_empty() {
-            true => nanocode_zstd::StreamingDecoder::new(options),
-            false => nanocode_zstd::StreamingDecoder::with_dictionary(
-                options,
-                std::borrow::Cow::Borrowed(self.dictionary),
-            ),
-        };
-        decoder
-            .push(&self.compressed.bytes())
-            .expect("cold block frame decodes");
-        decoder.finish().expect("cold block frame finishes");
-        decoder.take_output()
+        if let Some(cols) = self.columns.get() {
+            run(cols)
+        } else if self.body.is_some() {
+            let cols = self.read_body();
+            run(&cols)
+        } else {
+            run(self)
+        }
     }
 
     fn slice<'a>(&self, plain: &'a [u8], slot: u16) -> &'a str {
@@ -1089,9 +1115,12 @@ impl Raw {
         let json: Arc<str> = serde_json::to_string(message)
             .expect("a Claude message serializes")
             .into();
+        let index = crate::agent::packed_index(&json, message)
+            .map(Arc::from)
+            .unwrap_or_else(|| Arc::from([]));
         Self {
             words: crate::agent::json_words(&json),
-            index: None,
+            index: Some(index),
             has_output_config: message.output_config.is_some(),
             results: typed_results(message),
             json,
@@ -1557,10 +1586,15 @@ impl Kept {
                 true => raw.parsed().output_config,
                 false => None,
             },
-            Self::Cold(block, slot) => match cold_raw(block, *slot).has_output_config() {
-                true => cold_raw(block, *slot).parsed().output_config,
-                false => None,
-            },
+            Self::Cold(block, slot) => {
+                if block.index(*slot).is_some() {
+                    return None;
+                }
+                match cold_raw(block, *slot).has_output_config() {
+                    true => cold_raw(block, *slot).parsed().output_config,
+                    false => None,
+                }
+            }
             Self::Indexed(_) => None,
         }
     }
@@ -1613,11 +1647,15 @@ impl Kept {
                 Some((message, Some(raw.words), Some(Arc::clone(&raw.json))))
             }
             Self::Cold(block, slot) => {
-                let cold = cold_raw(block, *slot);
-                let (message, record) = if block.is_known_empty(*slot) {
+                let (message, words, record) = if block.is_known_empty(*slot) {
+                    let cold = cold_raw(block, *slot);
                     let json = block.json_at(*slot);
-                    (RestoredMessage::Recorded(Arc::clone(&json)), Some(json))
-                } else {
+                    (
+                        RestoredMessage::Recorded(Arc::clone(&json)),
+                        Some(cold.words()),
+                        Some(json),
+                    )
+                } else if block.index(*slot).is_some() {
                     (
                         RestoredMessage::Cold {
                             block: Arc::clone(block),
@@ -1625,9 +1663,21 @@ impl Kept {
                             index: None,
                         },
                         None,
+                        None,
+                    )
+                } else {
+                    let cold = cold_raw(block, *slot);
+                    (
+                        RestoredMessage::Cold {
+                            block: Arc::clone(block),
+                            slot: *slot,
+                            index: None,
+                        },
+                        Some(cold.words()),
+                        None,
                     )
                 };
-                Some((message, Some(cold.words()), record))
+                Some((message, words, record))
             }
             Self::Indexed(_) => None,
         }
@@ -4459,7 +4509,7 @@ impl ClaudeFold {
             tokens_anchor: self
                 .open
                 .as_ref()
-                .map_or_else(|| self.context_tokens(&self.messages), |open| open.anchor),
+                .map_or_else(|| self.context(), |open| open.anchor),
             suppressed: self.continuing,
             rapid_compactions: self.rapid,
             rounds_since_compaction: self.rounds.saturating_sub(u8::from(self.replays())),

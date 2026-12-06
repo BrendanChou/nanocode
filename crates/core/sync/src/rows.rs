@@ -15,8 +15,11 @@ pub(crate) struct RowPart {
     rows: Arc<Rows>,
     key: Vec<u8>,
     len: usize,
+    check: Option<RowCheck>,
     kept: OnceLock<Kept>,
 }
+
+pub type RowCheck = (u64, u64, fn(&[u8], u64) -> u64);
 
 pub struct Rows {
     id: u64,
@@ -92,6 +95,10 @@ fn forget(rows: u64, key: &[u8]) {
     locked(&CACHE).retain(|entry| !(entry.rows == rows && entry.key == key));
 }
 
+fn forget_prefix(rows: u64, prefix: &[u8]) {
+    locked(&CACHE).retain(|entry| !(entry.rows == rows && entry.key.starts_with(prefix)));
+}
+
 impl Rows {
     #[must_use]
     pub fn new(source: Arc<dyn RowSource>) -> Arc<Self> {
@@ -103,10 +110,20 @@ impl Rows {
     }
 
     pub(crate) fn part(self: &Arc<Self>, key: Vec<u8>, len: usize) -> Arc<RowPart> {
+        self.part_checked(key, len, None)
+    }
+
+    pub(crate) fn part_checked(
+        self: &Arc<Self>,
+        key: Vec<u8>,
+        len: usize,
+        check: Option<RowCheck>,
+    ) -> Arc<RowPart> {
         let part = Arc::new(RowPart {
             rows: Arc::clone(self),
             key: key.clone(),
             len,
+            check,
             kept: OnceLock::new(),
         });
         let mut live = locked(&self.live);
@@ -119,12 +136,12 @@ impl Rows {
 
     pub fn retire(&self, key: &[u8]) {
         let parts = locked(&self.live).remove(key);
-        forget(self.id, key);
         for part in parts.into_iter().flatten() {
             if let Some(part) = part.upgrade() {
                 part.keep();
             }
         }
+        forget(self.id, key);
     }
 
     pub fn retire_prefix(&self, prefix: &[u8]) {
@@ -136,6 +153,7 @@ impl Rows {
         for key in keys {
             self.retire(&key);
         }
+        forget_prefix(self.id, prefix);
     }
 
     #[must_use]
@@ -151,12 +169,25 @@ impl Rows {
             .collect()
     }
 
-    fn load(&self, key: &[u8], len: usize) -> Option<Arc<Vec<u8>>> {
+    fn load(&self, key: &[u8], len: usize, check: Option<RowCheck>) -> Option<Arc<Vec<u8>>> {
         if let Some(body) = cached(self.id, key) {
-            return (body.len() == len).then_some(body);
+            if body.len() != len {
+                return None;
+            }
+            if let Some((seed, expected, hash)) = check
+                && hash(&body, seed) != expected
+            {
+                return None;
+            }
+            return Some(body);
         }
         let mut body = vec![0; len];
         if !self.source.read(key, &mut body) {
+            return None;
+        }
+        if let Some((seed, expected, hash)) = check
+            && hash(&body, seed) != expected
+        {
             return None;
         }
         ROW_LOADS.fetch_add(1, Ordering::Relaxed);
@@ -171,10 +202,10 @@ impl RowPart {
         if self.kept.get().is_some() {
             return;
         }
-        let Some(body) = self.rows.load(&self.key, self.len) else {
+        let Some(body) = self.rows.load(&self.key, self.len, self.check) else {
             return;
         };
-        let kept = match crate::external_put_raw(&body) {
+        let kept = match crate::external_put_uncompressed_raw(&body) {
             Some(blob) => Kept::External(blob),
             None => Kept::Held(body),
         };
@@ -195,7 +226,7 @@ impl RowPart {
                 true
             }
             Some(Kept::External(blob)) => blob.read_at(at, out),
-            None => match self.rows.load(&self.key, self.len) {
+            None => match self.rows.load(&self.key, self.len, self.check) {
                 Some(body) => {
                     out.copy_from_slice(&body[at..end]);
                     true
@@ -226,5 +257,83 @@ impl std::fmt::Debug for Rows {
             .debug_struct("Rows")
             .field("id", &self.id)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn xor_hash(bytes: &[u8], seed: u64) -> u64 {
+        let mut h = seed;
+        for &b in bytes {
+            h = h.rotate_left(7) ^ u64::from(b);
+        }
+        h
+    }
+
+    #[test]
+    fn row_part_checked_lazy_reads_and_rejects_corrupt_chunk() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let payload = b"0123456789abcdef_lazy_chunk_payload".to_vec();
+        let expected = xor_hash(&payload, 42);
+        let stored = Arc::new(Mutex::new(payload.clone()));
+
+        struct TestSource {
+            reads: Arc<AtomicUsize>,
+            stored: Arc<Mutex<Vec<u8>>>,
+        }
+
+        impl RowSource for TestSource {
+            fn read(&self, _key: &[u8], out: &mut [u8]) -> bool {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                let bytes = self.stored.lock().unwrap();
+                if bytes.len() != out.len() {
+                    return false;
+                }
+                out.copy_from_slice(&bytes);
+                true
+            }
+        }
+
+        let rows = Rows::new(Arc::new(TestSource {
+            reads: Arc::clone(&reads),
+            stored: Arc::clone(&stored),
+        }));
+
+        let mut pages = crate::Pages::new(payload.len());
+        pages.row_checked(
+            0,
+            payload.len(),
+            &rows,
+            b"chunk-0".to_vec(),
+            Some((42, expected, xor_hash)),
+        );
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            0,
+            "binding a checked row must be lazy"
+        );
+
+        let slice = pages.read(10..22).expect("valid checked chunk reads");
+        assert_eq!(&slice, &payload[10..22]);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+
+        // Corrupt the backing row and retire cached copy: checksum verification must reject it.
+        rows.retire(b"chunk-0");
+        stored.lock().unwrap()[0] ^= 0xff;
+        let mut bad_pages = crate::Pages::new(payload.len());
+        bad_pages.row_checked(
+            0,
+            payload.len(),
+            &rows,
+            b"chunk-0".to_vec(),
+            Some((42, expected, xor_hash)),
+        );
+        assert!(
+            bad_pages.read(0..8).is_none(),
+            "corrupted chunk must fail checksum"
+        );
     }
 }

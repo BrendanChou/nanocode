@@ -52,7 +52,8 @@ pub use blocking::block_on;
 pub use budget::{Budget, Evict, Reservation, TooLarge};
 pub use external::{
     ExternalBlob, ExternalStore, Pages, SectionBytes, external_put, external_put_raw,
-    external_store, install_external_store,
+    external_put_uncompressed, external_put_uncompressed_raw, external_store,
+    install_external_store,
 };
 pub use future::FutureExt;
 pub use in_order::{InOrder, join_in_order, try_join_in_order};

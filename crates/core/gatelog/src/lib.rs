@@ -30,7 +30,8 @@ pub use gate::{
     ThinkingRetention, Turn, TurnGate, Writer, WriterError, key,
 };
 pub use live::{
-    Cursor, Entries, GateMeta, LiveContext, LiveEntry, LiveError, LiveSections, Resume,
+    Cursor, Entries, GateMeta, LiveColdSource, LiveContext, LiveEntry, LiveError, LiveSections,
+    Resume, StreamingLiveSections,
 };
 pub use log::{LegacyTables, MigratedSession, Reclaimed};
 pub use memory::{Fault, MemoryGates, Meter, Reads};

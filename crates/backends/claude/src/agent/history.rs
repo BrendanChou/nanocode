@@ -677,7 +677,7 @@ fn words(json: &str) -> u16 {
 #[derive(Clone)]
 struct Stored {
     key: OnceLock<Arc<str>>,
-    length: u32,
+    length: OnceLock<u32>,
     digests: OnceLock<Box<MessageDigests>>,
     layout: MessageLayout,
     words: u16,
@@ -741,6 +741,18 @@ fn resident(json: &str) -> bool {
 static UNLOADED: LazyLock<Weak<str>> = LazyLock::new(|| Arc::downgrade(&Arc::from("")));
 
 impl Stored {
+    fn length(&self) -> u32 {
+        *self.length.get_or_init(|| {
+            if let Some(loaded) = &self.loaded {
+                u32::try_from(loaded.len()).expect("a loaded record fits u32")
+            } else if let Some(cold) = &self.cold {
+                u32::try_from(cold.block.len_at(cold.slot)).expect("a cold record fits u32")
+            } else {
+                0
+            }
+        })
+    }
+
     fn digests(&self) -> MessageDigests {
         **self
             .digests
@@ -824,7 +836,7 @@ impl Stored {
             .expect("a stored message is read only while its record is loaded");
         assert_eq!(
             owner.len(),
-            self.length as usize,
+            self.length() as usize,
             "a loaded record has its indexed length"
         );
         owner
@@ -1221,7 +1233,7 @@ impl Entry {
         };
         Some(Stored {
             key: OnceLock::from(Arc::from(record.key())),
-            length,
+            length: OnceLock::from(length),
             digests: OnceLock::from(Box::new(MessageDigests::of(&owner))),
             layout: <Message as WireMessage>::layout(typed),
             words: words(&owner),
@@ -1991,7 +2003,7 @@ impl HistoryMessage {
         };
         assert_eq!(
             owner.len(),
-            stored.length as usize,
+            stored.length() as usize,
             "an index has its record's length"
         );
         assert!(
@@ -2089,7 +2101,7 @@ impl HistoryMessage {
         if let Some(owner) = &owner {
             assert_eq!(
                 owner.len(),
-                stored.length as usize,
+                stored.length() as usize,
                 "a loaded record has its indexed length"
             );
         }
@@ -2698,8 +2710,10 @@ impl WireMessage for HistoryMessage {
                 false => Arc::from([]),
             };
             match stored.resident() {
-                Some(owner) => PlannedMessage::held(key, owner, stored.length, splices),
-                None => PlannedMessage::cached(key, Weak::clone(&UNLOADED), stored.length, splices),
+                Some(owner) => PlannedMessage::held(key, owner, stored.length(), splices),
+                None => {
+                    PlannedMessage::cached(key, Weak::clone(&UNLOADED), stored.length(), splices)
+                }
             }
         }) {
             return Some(planned);
@@ -2758,7 +2772,7 @@ impl WireMessage for HistoryMessage {
                     Some(loaded) => **loaded == *slice.as_str(),
                     None => self.0.flags.load(Ordering::Acquire) & OWNER_ENCODED != 0,
                 };
-                if stored.length as usize != slice.len() || !same {
+                if stored.length() as usize != slice.len() || !same {
                     return;
                 }
             }
@@ -2822,7 +2836,7 @@ impl WireMessage for HistoryMessage {
                     Some(loaded) => **loaded == *json,
                     None => self.0.flags.load(Ordering::Acquire) & OWNER_ENCODED != 0,
                 };
-                if stored.length as usize != json.len() || !same {
+                if stored.length() as usize != json.len() || !same {
                     return;
                 }
             }
@@ -3425,7 +3439,7 @@ struct IndexHead {
 }
 
 impl<'a> IndexReader<'a> {
-    fn head(&mut self, length: u32) -> Option<IndexHead> {
+    fn head(&mut self, length: Option<u32>) -> Option<IndexHead> {
         let role = match self.array::<1>()? {
             [0] => Role::User,
             [1] => Role::Assistant,
@@ -3484,12 +3498,12 @@ impl<'a> IndexReader<'a> {
         Some((count, Vec::with_capacity(capacity)))
     }
 
-    fn splices(&mut self, length: u32) -> Option<Vec<Splice>> {
+    fn splices(&mut self, length: Option<u32>) -> Option<Vec<Splice>> {
         let (count, mut splices) = self.counted(8)?;
         for _ in 0..count {
             let (start, end) = (self.u32()?, self.u32()?);
             if start > end
-                || end > length
+                || length.is_some_and(|length| end > length)
                 || splices.last().is_some_and(|last: &Splice| last.end > start)
             {
                 return None;
@@ -3606,25 +3620,25 @@ pub(crate) fn packed_index(json: &Arc<str>, message: &Message) -> Option<Vec<u8>
 
 impl HistoryMessage {
     pub(super) fn unpacked(json: Arc<str>, words: u32, index: &[u8]) -> Option<Self> {
-        Self::unpacked_from(Some(json), None, words, index)
+        Self::unpacked_from(Some(json), None, Some(words), index)
     }
 
-    pub(super) fn unpacked_cold(cold: ColdSlot, words: u32, index: &[u8]) -> Option<Self> {
+    pub(super) fn unpacked_cold(cold: ColdSlot, words: Option<u32>, index: &[u8]) -> Option<Self> {
         Self::unpacked_from(None, Some(cold), words, index)
     }
 
     fn unpacked_from(
         json: Option<Arc<str>>,
         cold: Option<ColdSlot>,
-        words: u32,
+        words: Option<u32>,
         index: &[u8],
     ) -> Option<Self> {
-        if words & WORDS_KNOWN == 0 {
+        if words.is_some_and(|words| words & WORDS_KNOWN == 0) {
             return None;
         }
-        let length = match (&json, &cold) {
-            (Some(json), _) => json.len(),
-            (None, Some(cold)) => cold.block.len_at(cold.slot),
+        let known_length = match (&json, &cold) {
+            (Some(json), _) => Some(u32::try_from(json.len()).ok()?),
+            (None, Some(_)) => None,
             (None, None) => return None,
         };
         let mut reader = IndexReader(index);
@@ -3638,8 +3652,8 @@ impl HistoryMessage {
             companions,
             paged,
             splices,
-        } = reader.head(u32::try_from(length).ok()?)?;
-        let length = u32::try_from(length).ok()?;
+        } = reader.head(known_length)?;
+        let words = words.unwrap_or(u32::from(stored_words) | WORDS_KNOWN);
         let results = reader.results()?;
         let tool_uses = reader.tool_uses()?;
         if !reader.0.is_empty() || splices.len() != results.len() {
@@ -3657,7 +3671,7 @@ impl HistoryMessage {
         }
         let stored = Stored {
             key: key.map_or_else(OnceLock::new, OnceLock::from),
-            length,
+            length: known_length.map_or_else(OnceLock::new, OnceLock::from),
             digests: OnceLock::new(),
             layout,
             words: stored_words,

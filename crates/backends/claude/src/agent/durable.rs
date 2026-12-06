@@ -203,29 +203,31 @@ fn restored_history(
                         "a packed Claude history index does not decode".into(),
                     )
                 }),
-            crate::durability::RestoredMessage::Cold { block, slot, index } => words
-                .and_then(|words| {
-                    let Some(index) = index.as_deref().or_else(|| block.index(slot)) else {
-                        let json = block.json_at(slot);
-                        let parsed: Message = serde_json::from_str(&json).ok()?;
-                        return match crate::agent::packed_index(&json, &parsed) {
-                            Some(index) => HistoryMessage::unpacked(json, words, &index),
-                            None => Some(
-                                HistoryMessage::folded(parsed, Some(json)).with_words(Some(words)),
-                            ),
-                        };
-                    };
+            crate::durability::RestoredMessage::Cold { block, slot, index } => {
+                let result = if let Some(index) = index.as_deref().or_else(|| block.index(slot)) {
                     HistoryMessage::unpacked_cold(
                         history::ColdSlot::new(Arc::clone(&block), slot),
                         words,
                         index,
                     )
-                })
-                .ok_or_else(|| {
+                } else {
+                    words.and_then(|words| {
+                        let json = block.json_at(slot);
+                        let parsed: Message = serde_json::from_str(&json).ok()?;
+                        match crate::agent::packed_index(&json, &parsed) {
+                            Some(index) => HistoryMessage::unpacked(json, words, &index),
+                            None => Some(
+                                HistoryMessage::folded(parsed, Some(json)).with_words(Some(words)),
+                            ),
+                        }
+                    })
+                };
+                result.ok_or_else(|| {
                     NanocodeError::InvalidRequest(
                         "a cold Claude history index does not decode".into(),
                     )
-                }),
+                })
+            }
         })
         .collect::<Result<Vec<_>>>()?;
     let mut history = history;

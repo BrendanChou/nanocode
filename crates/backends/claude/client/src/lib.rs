@@ -4853,7 +4853,7 @@ fn api_body<M: WireMessage>(
     let body_known = cached.known_stamped(messages, stamp);
     let mut at = cached.truncate(body_known);
     while at < messages.len() {
-        let adopted = cached.try_adopt_chunk(messages, at);
+        let adopted = cached.try_adopt_chunk(messages, at, chunk_store);
         if adopted > 0 {
             at += adopted;
             continue;

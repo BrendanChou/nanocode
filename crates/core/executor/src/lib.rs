@@ -25,7 +25,9 @@ pub use net::{Source, TcpListener, TcpStream, ToSocketAddrs, lookup_host};
 pub use net::{UnixDatagram, UnixListener, UnixStream};
 pub use reactor::{Direction, Ready};
 pub use remote::{Boxed, spawn_with};
-pub use runtime::{Builder, EnterGuard, Handle, Runtime, TryCurrentError, spawn, spawn_blocking};
+pub use runtime::{
+    Builder, EnterGuard, Handle, Runtime, TryCurrentError, block_on_io, spawn, spawn_blocking,
+};
 pub use sys::AsRaw;
 pub use task::{AbortHandle, Id, JoinError, JoinHandle, id, try_id, yield_now};
 pub use time::{Elapsed, Sleep, sleep, sleep_until, timeout, timeout_at};

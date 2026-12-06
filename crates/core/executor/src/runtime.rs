@@ -523,11 +523,7 @@ fn park_on<F: Future>(future: F) -> F::Output {
         }
         while !parked.notified.swap(false, Ordering::Acquire) {
             if let Some(reactor) = reactor {
-                if reactor.try_turn(
-                    None,
-                    || parked.notified.load(Ordering::SeqCst),
-                    || {},
-                ) {
+                if reactor.try_turn(None, || parked.notified.load(Ordering::SeqCst), || {}) {
                     continue;
                 }
                 reactor.park_for_driver(|| parked.notified.load(Ordering::SeqCst));
@@ -540,6 +536,41 @@ fn park_on<F: Future>(future: F) -> F::Output {
         reactor.set_caller_prefers(false);
     }
     output
+}
+
+/// Drive a single future to completion synchronously while still polling the shared I/O reactor.
+///
+/// Unlike Handle::block_on, this may be called from inside an active runtime thread (for example
+/// from a synchronous lazy-load callback on a native SQL/Postgres store) without deadlocking the
+/// reactor when the current thread holds the driver slot.
+pub fn block_on_io<F: Future>(future: F) -> F::Output {
+    let reactor = reactor::shared().ok();
+    let parked = Arc::new(Parked {
+        thread: std::thread::current(),
+        notified: AtomicBool::new(false),
+        reactor,
+    });
+    let waker = Waker::from(parked.clone());
+    let mut context = Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        {
+            let _budget = Budget::enter();
+            if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+                return output;
+            }
+        }
+        while !parked.notified.swap(false, Ordering::Acquire) {
+            if let Some(reactor) = reactor {
+                if reactor.try_turn(None, || parked.notified.load(Ordering::SeqCst), || {}) {
+                    continue;
+                }
+                reactor.park_for_driver(|| parked.notified.load(Ordering::SeqCst));
+            } else {
+                std::thread::park();
+            }
+        }
+    }
 }
 
 pub struct Builder {

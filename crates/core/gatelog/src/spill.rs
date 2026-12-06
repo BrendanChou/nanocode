@@ -6,7 +6,7 @@ mod native {
     use nanocode_sync::{Atom, AtomMap, ExternalStore};
 
     const SHARDS: usize = 64;
-    const RAM_CAP: usize = 8 * 1024 * 1024;
+    const RAM_CAP: usize = 2 * 1024 * 1024;
     const COMPRESS_MIN: usize = 1024;
     const COMPRESS_LEVEL: i32 = 1;
     const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
@@ -94,7 +94,7 @@ mod native {
         },
     }
 
-    struct NativeExternalStore {
+    pub(super) struct NativeExternalStore {
         shards: [AtomMap<u64, Slot>; SHARDS],
         ram_bytes: AtomicUsize,
         #[cfg(unix)]
@@ -102,13 +102,18 @@ mod native {
     }
 
     impl NativeExternalStore {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self {
                 shards: std::array::from_fn(|_| AtomMap::new()),
                 ram_bytes: AtomicUsize::new(0),
                 #[cfg(unix)]
                 active: Atom::new(Weak::new()),
             }
+        }
+
+        #[cfg(test)]
+        pub(super) fn ram_bytes(&self) -> usize {
+            self.ram_bytes.load(Ordering::Relaxed)
         }
 
         fn shard(&self, id: u64) -> &AtomMap<u64, Slot> {
@@ -232,6 +237,10 @@ mod native {
         fn put(&self, id: u64, bytes: &[u8]) -> bool {
             let (payload, compressed) = prepare(bytes);
             self.put_inner(id, payload.as_ref(), compressed, false)
+        }
+
+        fn put_uncompressed(&self, id: u64, bytes: &[u8]) -> bool {
+            self.put_inner(id, bytes, false, true)
         }
 
         fn get(&self, id: u64) -> Option<Vec<u8>> {
@@ -501,3 +510,26 @@ pub fn spill_snapshot_chunk(_bytes: &[u8]) -> Option<SpilledChunk> {
 
 #[cfg(target_family = "wasm")]
 pub fn install_native_external_store() {}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use nanocode_sync::ExternalStore;
+
+    #[test]
+    fn native_put_uncompressed_roundtrips_and_reads_slices_without_ram() {
+        let store = super::native::NativeExternalStore::new();
+        let payload: Vec<u8> = (0..131_072).map(|i| (i % 251) as u8).collect();
+        assert!(store.put_uncompressed(7, &payload));
+        assert_eq!(
+            store.ram_bytes(),
+            0,
+            "put_uncompressed must write straight to SpillFile without consuming RAM_CAP"
+        );
+        assert_eq!(store.get(7).as_deref(), Some(payload.as_slice()));
+        let mut slice = vec![0_u8; 4096];
+        assert!(store.read_at(7, 65_536, &mut slice));
+        assert_eq!(&slice[..], &payload[65_536..65_536 + 4096]);
+        store.drop_blob(7);
+        assert!(store.get(7).is_none());
+    }
+}

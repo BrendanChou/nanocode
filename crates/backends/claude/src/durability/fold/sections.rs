@@ -317,6 +317,10 @@ pub(super) fn restore(
         .iter()
         .map(|entry| vec![UNNAMED; usize::from(entry.slots)])
         .collect();
+    let mut clearables: Vec<Vec<u64>> = table
+        .iter()
+        .map(|entry| vec![0_u64; usize::from(entry.slots).div_ceil(64)])
+        .collect();
     let mut kept = Vec::with_capacity(count);
     let mut places = Vec::with_capacity(count);
     let mut lens = Vec::with_capacity(count);
@@ -345,6 +349,15 @@ pub(super) fn restore(
                         return Err(malformed(seq, "record inside its block's slots"));
                     }
                     None => {}
+                }
+                if flags & CLEARABLE != 0 {
+                    let s = usize::from(slot);
+                    if let Some(word) = clearables
+                        .get_mut(block)
+                        .and_then(|bits| bits.get_mut(s / 64))
+                    {
+                        *word |= 1_u64 << (s % 64);
+                    }
                 }
                 places.push((message, block, slot));
                 kept.push(Kept::Indexed(None));
@@ -395,7 +408,8 @@ pub(super) fn restore(
     let blocks: Vec<Arc<ColdBlock>> = table
         .iter()
         .zip(names)
-        .map(|(entry, named)| {
+        .zip(clearables)
+        .map(|((entry, named), clearable)| {
             let start = frames_at + entry.frame_at;
             Arc::new(ColdBlock::kept(
                 KeptBody {
@@ -403,7 +417,7 @@ pub(super) fn restore(
                     slots: entry.slots,
                     plain_len: entry.plain_len,
                     bash: entry.bash,
-                    clearable: Box::new([]),
+                    clearable: clearable.into_boxed_slice(),
                     wire: entry.wire.then(|| {
                         Arc::clone(wire.as_ref().expect("a wire block has its request body"))
                     }),

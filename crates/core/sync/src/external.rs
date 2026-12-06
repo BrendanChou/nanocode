@@ -4,6 +4,10 @@ use std::sync::{Arc, OnceLock};
 pub trait ExternalStore: Send + Sync {
     fn put(&self, id: u64, bytes: &[u8]) -> bool;
 
+    fn put_uncompressed(&self, id: u64, bytes: &[u8]) -> bool {
+        self.put(id, bytes)
+    }
+
     fn get(&self, id: u64) -> Option<Vec<u8>>;
 
     fn read_at(&self, id: u64, at: usize, out: &mut [u8]) -> bool {
@@ -100,6 +104,25 @@ pub fn external_put(bytes: &[u8]) -> Option<Arc<ExternalBlob>> {
     external_put_raw(bytes).map(Arc::new)
 }
 
+#[must_use]
+pub fn external_put_uncompressed_raw(bytes: &[u8]) -> Option<ExternalBlob> {
+    let store = EXTERNAL_STORE.get()?;
+    let id = NEXT_BLOB_ID.fetch_add(1, Ordering::Relaxed);
+    if !store.put_uncompressed(id, bytes) {
+        return None;
+    }
+    Some(ExternalBlob {
+        id,
+        len: bytes.len(),
+        store: Arc::clone(store),
+    })
+}
+
+#[must_use]
+pub fn external_put_uncompressed(bytes: &[u8]) -> Option<Arc<ExternalBlob>> {
+    external_put_uncompressed_raw(bytes).map(Arc::new)
+}
+
 enum Part {
     Held(Arc<[u8]>),
     External(ExternalBlob),
@@ -131,7 +154,7 @@ impl Pages {
         if bytes.is_empty() {
             return;
         }
-        let part = match external_put_raw(bytes) {
+        let part = match external_put_uncompressed_raw(bytes) {
             Some(blob) => Part::External(blob),
             None => Part::Held(Arc::from(bytes)),
         };
@@ -141,6 +164,20 @@ impl Pages {
     pub fn row(&mut self, at: usize, len: usize, rows: &Arc<crate::Rows>, key: Vec<u8>) {
         if len > 0 {
             self.parts.push((at, len, Part::Row(rows.part(key, len))));
+        }
+    }
+
+    pub fn row_checked(
+        &mut self,
+        at: usize,
+        len: usize,
+        rows: &Arc<crate::Rows>,
+        key: Vec<u8>,
+        check: Option<crate::rows::RowCheck>,
+    ) {
+        if len > 0 {
+            self.parts
+                .push((at, len, Part::Row(rows.part_checked(key, len, check))));
         }
     }
 

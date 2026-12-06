@@ -64,7 +64,10 @@ const SESSION_TIPS: &str = "SELECT o.id, coalesce((SELECT g.seq FROM mws_log g W
 
 const CHUNKS: &str = "SELECT k.at, c.hash, c.body FROM unnest(CAST(string_to_array($2::text, ',') AS BIGINT[]), CAST(string_to_array($3::text, ',') AS INTEGER[])) WITH ORDINALITY AS k(seq, ord, at) JOIN mws_log_chunk c ON c.session = $1::bigint AND c.seq = k.seq AND c.ord = k.ord ORDER BY k.at";
 
-const TEMPLATE: &str = "SELECT body FROM mws_log_template WHERE digest = $1::bytea";
+pub(crate) const TEMPLATE: &str = "SELECT body FROM mws_log_template WHERE digest = $1::bytea";
+
+const SNAPSHOT_ROWS_BY_KEYS: &str =
+    "SELECT digest, body FROM mws_log_template WHERE digest = ANY($1::bytea[]) ORDER BY digest";
 
 const PUT_TEMPLATE: &str = "INSERT INTO mws_log_template (digest, body) VALUES ($1::bytea, $2::bytea) ON CONFLICT (digest) DO NOTHING";
 
@@ -870,6 +873,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         if !write.fits(&key, 1, self.host.row_bytes_max()) {
             return Ok(false);
         }
+        self.retire_store_rows(&key, &write);
         let total_row_bytes: usize = write.rows.iter().map(|(_, body)| body.len()).sum();
         if total_row_bytes <= BATCH_BYTES || write.rows.len() <= 1 {
             let (start, end) = snapshot_chunks_range(session);
@@ -1026,6 +1030,52 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         let (start, end) = snapshot_rows_range(session);
         let prefix = start.len();
         let rows = self.log_rows()?;
+        let mut from = start.clone();
+        if let Some(source) = self.row_source() {
+            sink.rows(&source, &start);
+            let mut found_head = false;
+            {
+                let mut each = |_: usize, columns: &[Option<&[u8]>]| {
+                    found_head = true;
+                    sink.row(&[], &rows.bytes(columns, 0)?)
+                };
+                self.log_query(
+                    SqlAccess::Read,
+                    Settle::Durable,
+                    "mws_log_snapshot_head",
+                    TEMPLATE,
+                    vec![SqlParam::Bytes(&start)],
+                    &mut each,
+                )
+                .await?;
+            }
+            if !found_head {
+                return Ok(());
+            }
+            if let Some(missing) = sink.lazy_rows(&source, &start) {
+                if !missing.is_empty() {
+                    let slices: Vec<&[u8]> = missing.iter().map(Vec::as_slice).collect();
+                    let mut each = |_: usize, columns: &[Option<&[u8]>]| {
+                        let digest = rows.bytes(columns, 0)?;
+                        let suffix = digest.get(prefix..).ok_or_else(|| {
+                            invalid("a snapshot row's key is shorter than its session's")
+                        })?;
+                        sink.row(suffix, &rows.bytes(columns, 1)?)
+                    };
+                    self.log_query(
+                        SqlAccess::Read,
+                        Settle::Durable,
+                        "mws_log_snapshot_missing",
+                        SNAPSHOT_ROWS_BY_KEYS,
+                        vec![SqlParam::BytesArray(&slices)],
+                        &mut each,
+                    )
+                    .await?;
+                }
+                return Ok(());
+            }
+            from.push(0);
+        }
         let mut each = |_: usize, columns: &[Option<&[u8]>]| {
             let digest = rows.bytes(columns, 0)?;
             let suffix = digest
@@ -1038,7 +1088,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             Settle::Durable,
             "mws_log_snapshot_rows",
             SNAPSHOT_ROWS,
-            vec![SqlParam::Bytes(&start), SqlParam::Bytes(&end)],
+            vec![SqlParam::Bytes(&from), SqlParam::Bytes(&end)],
             &mut each,
         )
         .await
@@ -1054,6 +1104,165 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         let key = signed(session.key());
         let rows = self.log_rows()?;
         let known = u64::from(LOG_VERSION);
+        let source = self.row_source();
+        if let Some(ref source) = source {
+            sink.rows(source, &start);
+        }
+        let mut from = start.clone();
+        if let Some(ref source) = source {
+            let mut found_head = false;
+            let mut read: Option<Tip> = None;
+            let mut done_head = false;
+            if !self.checked.load(Ordering::Acquire) {
+                let statements = [
+                    SqlQuery {
+                        sql: READ_FORMAT_LOG,
+                        params: vec![SqlParam::Text(LOG_FAMILY)],
+                    },
+                    SqlQuery {
+                        sql: TEMPLATE,
+                        params: vec![SqlParam::Bytes(&start)],
+                    },
+                    SqlQuery {
+                        sql: TIP,
+                        params: vec![SqlParam::Int(key)],
+                    },
+                ];
+                let mut format_ok = false;
+                let mut each = |statement: usize, columns: &[Option<&[u8]>]| match statement {
+                    0 => {
+                        let stored = unsigned(rows.int(columns, 0)?);
+                        if stored > known {
+                            return Err(StoreError::UnsupportedFormat {
+                                component: LOG_FAMILY,
+                                stored,
+                                known: u32::from(LOG_VERSION),
+                            });
+                        }
+                        if stored == known {
+                            format_ok = true;
+                        }
+                        Ok(())
+                    }
+                    1 => {
+                        if !format_ok {
+                            return Ok(());
+                        }
+                        found_head = true;
+                        sink.row(&[], &rows.bytes(columns, 0)?)
+                    }
+                    2 => {
+                        if !format_ok {
+                            return Ok(());
+                        }
+                        if read.is_some() {
+                            return Err(invalid("mws_log_tip answered more than one row"));
+                        }
+                        read = Some(Self::parse_tip_log(rows, columns)?);
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                };
+                match self
+                    .host
+                    .stream(
+                        SqlAccess::Read,
+                        Settle::Durable,
+                        "mws_log_snapshot_head_tip",
+                        &statements,
+                        &mut each,
+                    )
+                    .await
+                {
+                    Ok(()) if format_ok => {
+                        self.checked.store(true, Ordering::Release);
+                        done_head = true;
+                    }
+                    Err(error @ StoreError::UnsupportedFormat { .. }) => return Err(error),
+                    Ok(()) | Err(_) => {
+                        self.ensure_log().await?;
+                    }
+                }
+            }
+            if !done_head {
+                let statements = [
+                    SqlQuery {
+                        sql: TEMPLATE,
+                        params: vec![SqlParam::Bytes(&start)],
+                    },
+                    SqlQuery {
+                        sql: TIP,
+                        params: vec![SqlParam::Int(key)],
+                    },
+                ];
+                let mut each = |statement: usize, columns: &[Option<&[u8]>]| match statement {
+                    0 => {
+                        found_head = true;
+                        sink.row(&[], &rows.bytes(columns, 0)?)
+                    }
+                    1 => {
+                        if read.is_some() {
+                            return Err(invalid("mws_log_tip answered more than one row"));
+                        }
+                        read = Some(Self::parse_tip_log(rows, columns)?);
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                };
+                self.host
+                    .stream(
+                        SqlAccess::Read,
+                        Settle::Durable,
+                        "mws_log_snapshot_head_tip",
+                        &statements,
+                        &mut each,
+                    )
+                    .await?;
+            }
+            if !found_head {
+                return Ok(read);
+            }
+            if let Some(missing) = sink.lazy_rows(source, &start) {
+                if !missing.is_empty() {
+                    let slices: Vec<&[u8]> = missing.iter().map(Vec::as_slice).collect();
+                    let mut each = |_: usize, columns: &[Option<&[u8]>]| {
+                        let digest = rows.bytes(columns, 0)?;
+                        let suffix = digest.get(prefix..).ok_or_else(|| {
+                            invalid("a snapshot row's key is shorter than its session's")
+                        })?;
+                        sink.row(suffix, &rows.bytes(columns, 1)?)
+                    };
+                    self.log_query(
+                        SqlAccess::Read,
+                        Settle::Durable,
+                        "mws_log_snapshot_missing",
+                        SNAPSHOT_ROWS_BY_KEYS,
+                        vec![SqlParam::BytesArray(&slices)],
+                        &mut each,
+                    )
+                    .await?;
+                }
+                return Ok(read);
+            }
+            from.push(0);
+            let mut each = |_: usize, columns: &[Option<&[u8]>]| {
+                let digest = rows.bytes(columns, 0)?;
+                let suffix = digest
+                    .get(prefix..)
+                    .ok_or_else(|| invalid("a snapshot row's key is shorter than its session's"))?;
+                sink.row(suffix, &rows.bytes(columns, 1)?)
+            };
+            self.log_query(
+                SqlAccess::Read,
+                Settle::Durable,
+                "mws_log_snapshot_rows",
+                SNAPSHOT_ROWS,
+                vec![SqlParam::Bytes(&from), SqlParam::Bytes(&end)],
+                &mut each,
+            )
+            .await?;
+            return Ok(read);
+        }
         if !self.checked.load(Ordering::Acquire) {
             let statements = [
                 SqlQuery {

@@ -7,8 +7,8 @@ use nanocode_durability_core::{
 };
 use nanocode_gatelog::sections::{self, Assembled, Assembler, Chunks, Section, Sections};
 use nanocode_gatelog::{
-    Codec, GateStore, Hash, Head as GateHead, LiveContext, LiveError, LiveSections, Session,
-    SnapshotReader, SnapshotSink, SnapshotWriter, Tip, WireError,
+    Codec, GateStore, Hash, Head as GateHead, LiveContext, LiveError, Session, SnapshotReader,
+    SnapshotSink, SnapshotWriter, StreamingLiveSections, Tip, WireError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -142,7 +142,7 @@ impl Kept {
             turns: None,
         };
         let head = serde_json::to_vec(&head).map_err(|error| error.to_string())?;
-        let Some(parts) = live.sections() else {
+        let Some(parts) = live.sections_streaming() else {
             return Ok(None);
         };
         let state = State::Json(b"null".to_vec());
@@ -208,7 +208,7 @@ impl Kept {
             codec,
             (&head, values),
             &state,
-            live.sections(),
+            live.sections_streaming(),
             sections,
             (live, chunks),
         )
@@ -345,10 +345,19 @@ impl Kept {
             return Err(broken);
         }
         let state = reader.read_vec(live_len).map_err(|_| broken)?;
-        let cold = opened
-            .unpacked(sections::GATELOG_COLD, session_key)
-            .map_err(|_| broken)?
-            .ok_or(broken)?;
+        let cold = match pages
+            .iter()
+            .find(|(kind, _)| *kind == sections::GATELOG_COLD)
+        {
+            Some((_, pages)) => SectionBytes::Paged(Arc::clone(pages)),
+            None => {
+                let bytes = opened
+                    .unpacked(sections::GATELOG_COLD, session_key)
+                    .map_err(|_| broken)?
+                    .ok_or(broken)?;
+                SectionBytes::Whole(Arc::<[u8]>::from(bytes.as_ref()))
+            }
+        };
         let index = opened
             .unpacked(sections::GATELOG_INDEX, session_key)
             .map_err(|_| broken)?
@@ -363,20 +372,23 @@ impl Kept {
                 deferred_base: 0,
             }
         };
-        let live =
-            LiveContext::from_sections(live_head, &state, &cold, &index).map_err(|error| {
-                match error {
-                    LiveError::Version { .. } => Refusal::Version,
-                    _ => broken,
-                }
-            })?;
+        let live = LiveContext::from_sections_paged(live_head, &state, &cold, &index).map_err(
+            |error| match error {
+                LiveError::Version { .. } => Refusal::Version,
+                _ => broken,
+            },
+        )?;
         for kind in [
             sections::GATELOG_COLD,
             sections::GATELOG_INDEX,
             sections::FOLD_COLD,
         ] {
             if let Some(entry) = opened.entry(kind) {
-                live.stored_section(kind, (entry.codec == sections::RAW).then_some(entry.len));
+                let len = pages
+                    .iter()
+                    .find(|(k, _)| *k == kind)
+                    .map_or(entry.len, |(_, p)| p.len());
+                live.stored_section(kind, (entry.codec == sections::RAW).then_some(len));
             }
         }
         Ok(Some((Self::of(head, fold, packed), at_tip, live)))
@@ -427,13 +439,15 @@ fn seal_sectioned(
     codec: Codec,
     (head, values): (&[u8], Vec<u8>),
     state: &State,
-    live: Option<LiveSections>,
+    live: Option<StreamingLiveSections>,
     fold: Vec<(u8, Arc<dyn SectionSource>)>,
     (context, chunks): (&LiveContext, &Chunks),
 ) -> Result<Sealed, String> {
     let live = live.unwrap_or_default();
     let cold_regions = live.cold_regions();
     let index_regions = live.index_regions();
+    let cold_len = usize::try_from(live.cold.section_len()).unwrap_or(usize::MAX);
+    let cold_source: Arc<dyn SectionSource> = Arc::clone(&live.cold) as Arc<dyn SectionSource>;
     let pack = |kind: u8, plain: Vec<u8>| {
         if context.stays_raw(kind, plain.len()) {
             return Ok(Section::raw(kind, plain));
@@ -454,7 +468,7 @@ fn seal_sectioned(
     let pre_chunk = {
         let mut raw_total = first
             .len()
-            .saturating_add(live.cold.len())
+            .saturating_add(cold_len)
             .saturating_add(live.index.len())
             .saturating_add(values.len());
         for (_, source) in &fold {
@@ -463,18 +477,16 @@ fn seal_sectioned(
         }
         sections::chunks_pay(raw_total)
     };
-    let cold_raw = (!pre_chunk && !context.stays_raw(sections::GATELOG_COLD, live.cold.len()))
-        .then(|| live.cold.clone());
     let index_raw = (!pre_chunk
         && !index_regions.is_empty()
         && !context.stays_raw(sections::GATELOG_INDEX, live.index.len()))
     .then(|| live.index.clone());
     let mut all = vec![
         first,
-        if pre_chunk {
-            Section::raw(sections::GATELOG_COLD, live.cold)
+        if pre_chunk || context.stays_raw(sections::GATELOG_COLD, cold_len) {
+            Section::sourced(sections::GATELOG_COLD, Arc::clone(&cold_source))
         } else {
-            pack(sections::GATELOG_COLD, live.cold)?
+            pack(sections::GATELOG_COLD, live.cold.to_vec())?
         },
         if pre_chunk && !index_regions.is_empty() {
             Section::raw(sections::GATELOG_INDEX, live.index)
@@ -523,14 +535,12 @@ fn seal_sectioned(
     }
     let total: usize = all.iter().map(Section::len).sum();
     if sections::chunks_pay(total) {
-        let (mut cold_raw, mut index_raw) = (cold_raw, index_raw);
+        let mut index_raw = index_raw;
         for section in &mut all {
             let flags = section.flags;
             if section.kind == sections::GATELOG_COLD {
-                let raw = cold_raw
-                    .take()
-                    .unwrap_or_else(|| std::mem::take(&mut section.bytes));
-                *section = Section::raw(sections::GATELOG_COLD, raw).regions(cold_regions.clone());
+                *section = Section::sourced(sections::GATELOG_COLD, Arc::clone(&cold_source))
+                    .regions(cold_regions.clone());
             } else if section.kind == sections::VALUES {
                 let raw = std::mem::take(&mut section.bytes);
                 *section = Section::raw(sections::VALUES, raw).regions(vec![sections::Region {

@@ -62,7 +62,7 @@ pub(crate) struct Statements {
     sole_spill: &'static str,
     spill: &'static str,
     spilled: &'static str,
-    template: &'static str,
+    pub(crate) template: &'static str,
     per_byte: u64,
 }
 
@@ -242,25 +242,6 @@ impl SnapshotKeys {
             params: vec![SqlParam::Bytes(key), SqlParam::Bytes(body.as_ref())],
         }));
         queries
-    }
-}
-
-fn retire_rows(key: &[u8], write: &SnapshotRows<'_>) {
-    let Some(source) = nanocode_sync::row_source() else {
-        return;
-    };
-    if !crate::sim::retires_rows() {
-        return;
-    }
-    if write.cleared {
-        source.retire_prefix(&[key, &[0]].concat());
-    }
-    for suffix in write
-        .dropped
-        .iter()
-        .chain(write.rows.iter().map(|(suffix, _)| suffix))
-    {
-        source.retire(&[key, suffix.as_slice()].concat());
     }
 }
 
@@ -1337,7 +1318,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         if !write.fits(&key, 1, self.host.row_bytes_max()) {
             return Ok(false);
         }
-        retire_rows(&key, &write);
+        self.retire_store_rows(&key, &write);
         let rows = self.sqlite_rows();
         let statements = statements(rows);
         let sql = SnapshotSql {
@@ -1464,15 +1445,74 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         let (start, end) = snapshot_rows_range(session);
         let prefix = start.len();
         let mut page_rows = SNAPSHOT_PAGE_ROWS;
-        if matches!(rows, Rows::Binary)
-            && let Some(source) = nanocode_sync::row_source()
-        {
-            sink.rows(source, &start);
-            page_rows = SNAPSHOT_ROW_PAGE_ROWS;
-        }
         let mut from = start.clone();
         let mut head_row: Option<Row> = None;
         let mut first = true;
+        if let Some(source) = self.row_source() {
+            sink.rows(&source, &start);
+            page_rows = SNAPSHOT_ROW_PAGE_ROWS;
+            let mut found_head = false;
+            {
+                let mut statements_now = vec![SqlQuery {
+                    sql: statements(rows).template,
+                    params: vec![SqlParam::Bytes(&start)],
+                }];
+                if tip {
+                    statements_now.push(self.head_query(session));
+                }
+                let mut each = |statement: usize, columns: &[Option<&[u8]>]| match statement {
+                    0 => {
+                        found_head = true;
+                        sink.row(&[], &blob(rows, columns, 0)?)
+                    }
+                    1 => {
+                        if head_row.is_some() {
+                            return Err(invalid("mws_tip answered more than one row"));
+                        }
+                        head_row = Some(Row::read(rows, columns)?);
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                };
+                self.batch(
+                    SqlAccess::Read,
+                    "mws_snapshot_head",
+                    &statements_now,
+                    &mut each,
+                )
+                .await?;
+            }
+            if !found_head {
+                return Ok(head_row);
+            }
+            if let Some(missing) = sink.lazy_rows(&source, &start) {
+                if !missing.is_empty() {
+                    let statements_now: Vec<SqlQuery<'_>> = missing
+                        .iter()
+                        .map(|key| SqlQuery {
+                            sql: statements(rows).template,
+                            params: vec![SqlParam::Bytes(key)],
+                        })
+                        .collect();
+                    let mut each = |statement: usize, columns: &[Option<&[u8]>]| {
+                        let suffix = missing[statement].get(prefix..).ok_or_else(|| {
+                            invalid("a snapshot row's key is shorter than its session's")
+                        })?;
+                        sink.row(suffix, &blob(rows, columns, 0)?)
+                    };
+                    self.batch(
+                        SqlAccess::Read,
+                        "mws_snapshot_missing",
+                        &statements_now,
+                        &mut each,
+                    )
+                    .await?;
+                }
+                return Ok(head_row);
+            }
+            from.push(0);
+            first = false;
+        }
         loop {
             let mut seen = 0_i64;
             let mut last: Option<Vec<u8>> = None;

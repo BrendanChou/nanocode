@@ -323,6 +323,10 @@ pub fn spawn_joined<T: Send + 'static>(
 }
 
 #[track_caller]
+pub fn block_on<F: Future>(future: F) -> F::Output {
+    nanocode_executor::block_on_io(future)
+}
+
 pub fn spawn_blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> nanocode_executor::JoinHandle<T> {

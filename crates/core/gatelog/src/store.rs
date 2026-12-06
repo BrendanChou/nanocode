@@ -191,6 +191,14 @@ pub trait SnapshotSink: MaybeSend {
     fn row(&mut self, key: &[u8], body: &[u8]) -> Result<(), StoreError>;
 
     fn rows(&mut self, _rows: &std::sync::Arc<nanocode_sync::Rows>, _prefix: &[u8]) {}
+
+    fn lazy_rows(
+        &mut self,
+        _rows: &std::sync::Arc<nanocode_sync::Rows>,
+        _prefix: &[u8],
+    ) -> Option<Vec<Vec<u8>>> {
+        None
+    }
 }
 
 #[derive(Debug)]

@@ -1148,6 +1148,51 @@ impl SnapshotSink for Assembler {
             self.rows = Some((std::sync::Arc::clone(rows), prefix.to_vec()));
         }
     }
+
+    fn lazy_rows(
+        &mut self,
+        rows: &std::sync::Arc<nanocode_sync::Rows>,
+        prefix: &[u8],
+    ) -> Option<Vec<Vec<u8>>> {
+        if !self.paging
+            || crate::sim::mutated(crate::sim::Mutation::RowsCopied)
+            || crate::sim::mutated(crate::sim::Mutation::SnapshotChunkUnchecked)
+            || crate::sim::mutated(crate::sim::Mutation::SnapshotChunkGeneration)
+            || crate::sim::mutated(crate::sim::Mutation::SnapshotChunkMissing)
+            || crate::sim::sections_verified()
+        {
+            return None;
+        }
+        let (places, pages) = match &mut self.state {
+            Assembling::Plain(_) | Assembling::Refused | Assembling::Unread => {
+                return Some(Vec::new());
+            }
+            Assembling::Chunked { places, pages, .. } => (places, pages),
+            Assembling::Empty => return None,
+        };
+        let mut missing = Vec::new();
+        for place in places.iter_mut() {
+            if place.filled {
+                continue;
+            }
+            let suffix = chunk_key(place.kind, place.generation, place.seq);
+            let full_key = [prefix, suffix.as_slice()].concat();
+            if let Some(page) = place.paged {
+                let len = usize::try_from(place.len).ok()?;
+                pages[page].1.row_checked(
+                    place.at,
+                    len,
+                    rows,
+                    full_key,
+                    Some((self.session_key, place.check, xxh64)),
+                );
+                place.filled = true;
+            } else {
+                missing.push(full_key);
+            }
+        }
+        Some(missing)
+    }
 }
 
 #[must_use]
@@ -1285,7 +1330,10 @@ fn open_chunked(session_key: u64, head: &[u8], paging: bool) -> Result<Opened, W
     }
     let generation = generation_seen.unwrap_or(0);
     let pageable = |kind: u8, flags: u8, codec: u8| {
-        paging && codec == RAW && matches!(kind, FOLD_COLD | WIRE_BODY) && flags & CHUNKED != 0
+        paging
+            && codec == RAW
+            && matches!(kind, FOLD_COLD | WIRE_BODY | GATELOG_COLD)
+            && flags & CHUNKED != 0
     };
     let total = parts
         .iter()

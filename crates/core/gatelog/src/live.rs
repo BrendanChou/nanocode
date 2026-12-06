@@ -117,7 +117,8 @@ impl GateTurns {
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let off = mid * 16;
-            let start = u64::from_le_bytes(bytes[off..off + 8].try_into().expect("turn start")) as usize;
+            let start =
+                u64::from_le_bytes(bytes[off..off + 8].try_into().expect("turn start")) as usize;
             if start <= at {
                 lo = mid + 1;
             } else {
@@ -217,7 +218,10 @@ impl GateKinds {
     fn push(&mut self, kind: Kind) {
         self.tail.push(kind);
         if self.tail.len() >= GATE_KIND_PAGE && nanocode_sync::external_store().is_some() {
-            let buf: Vec<u8> = self.tail[..GATE_KIND_PAGE].iter().map(|k| k.byte()).collect();
+            let buf: Vec<u8> = self.tail[..GATE_KIND_PAGE]
+                .iter()
+                .map(|k| k.byte())
+                .collect();
             if let Some(blob) = nanocode_sync::external_put(&buf) {
                 self.pages.push(blob);
                 self.tail.drain(..GATE_KIND_PAGE);
@@ -316,6 +320,8 @@ impl Gates {
             gates: self,
             front: 0,
             back: self.len(),
+            kind_page: None,
+            turn_page: None,
         }
     }
 
@@ -356,13 +362,66 @@ pub struct GatesIter<'a> {
     gates: &'a Gates,
     front: usize,
     back: usize,
+    kind_page: Option<(usize, Vec<u8>)>,
+    turn_page: Option<(usize, Vec<(usize, u64)>)>,
 }
 
 impl GatesIter<'_> {
-    fn at(&self, at: usize) -> GateMeta {
-        self.gates
-            .get(at)
-            .expect("a gate index lies inside the gates")
+    fn kind_at(&mut self, at: usize) -> Kind {
+        let sealed = self.gates.kinds.pages.len() * GATE_KIND_PAGE;
+        if at >= sealed {
+            return self.gates.kinds.tail[at - sealed];
+        }
+        let page = at / GATE_KIND_PAGE;
+        let offset = at % GATE_KIND_PAGE;
+        if self.kind_page.as_ref().is_none_or(|(p, _)| *p != page) {
+            let bytes = self.gates.kinds.pages[page]
+                .read()
+                .expect("external gate kinds page is readable");
+            self.kind_page = Some((page, bytes));
+        }
+        let byte = self.kind_page.as_ref().expect("kind page cached").1[offset];
+        Kind::from_byte(byte).expect("valid cached gate kind")
+    }
+
+    fn turn_at(&mut self, at: usize) -> u64 {
+        if let Some(&(first, _)) = self.gates.turns.tail.first()
+            && at >= first
+        {
+            return run_at(&self.gates.turns.tail, at);
+        }
+        let idx = self
+            .gates
+            .turns
+            .pages
+            .partition_point(|&(start, _)| start <= at)
+            - 1;
+        if self.turn_page.as_ref().is_none_or(|(p, _)| *p != idx) {
+            let bytes = self.gates.turns.pages[idx]
+                .1
+                .read()
+                .expect("external gate turns page is readable");
+            let mut runs = Vec::with_capacity(bytes.len() / 16);
+            for chunk in bytes.chunks_exact(16) {
+                let start =
+                    u64::from_le_bytes(chunk[0..8].try_into().expect("turn start")) as usize;
+                let value = u64::from_le_bytes(chunk[8..16].try_into().expect("turn value"));
+                runs.push((start, value));
+            }
+            self.turn_page = Some((idx, runs));
+        }
+        run_at(&self.turn_page.as_ref().expect("turn page cached").1, at)
+    }
+
+    fn at(&mut self, at: usize) -> GateMeta {
+        let kind = self.kind_at(at);
+        GateMeta {
+            seq: self.gates.first + at as u64,
+            kind,
+            epoch: run_at(&self.gates.epochs, at),
+            turn: self.turn_at(at),
+            compressed: run_at(&self.gates.compressed, at),
+        }
     }
 }
 
@@ -484,7 +543,7 @@ const KEPT_CHUNK: usize = 64 * 1024;
 
 mod sections;
 
-pub use sections::LiveSections;
+pub use sections::{LiveColdSource, LiveSections, StreamingLiveSections};
 
 const SEEN_HOT_MAX: usize = 512;
 const SEEN_BLOOM_WORDS: usize = 1024;
@@ -509,8 +568,10 @@ impl Eq for SeenSet {}
 
 impl SeenSet {
     fn bloom_bits(id: &ClientId) -> (usize, usize) {
-        let a = u64::from_le_bytes(id[0..8].try_into().expect("client id low")) as usize & SEEN_BLOOM_MASK;
-        let b = u64::from_le_bytes(id[8..16].try_into().expect("client id high")) as usize & SEEN_BLOOM_MASK;
+        let a = u64::from_le_bytes(id[0..8].try_into().expect("client id low")) as usize
+            & SEEN_BLOOM_MASK;
+        let b = u64::from_le_bytes(id[8..16].try_into().expect("client id high")) as usize
+            & SEEN_BLOOM_MASK;
         (a, b)
     }
 
@@ -522,17 +583,23 @@ impl SeenSet {
     }
 
     fn bloom_may_contain(&self, id: &ClientId) -> bool {
-        let Some(words) = self.bloom.as_deref() else { return false; };
+        let Some(words) = self.bloom.as_deref() else {
+            return false;
+        };
         let (a, b) = Self::bloom_bits(id);
         (words[a >> 6] & (1_u64 << (a & 63)) != 0) && (words[b >> 6] & (1_u64 << (b & 63)) != 0)
     }
 
     fn external_contains(&self, id: &ClientId) -> bool {
-        let Some(blob) = &self.external else { return false; };
+        let Some(blob) = &self.external else {
+            return false;
+        };
         if !self.bloom_may_contain(id) {
             return false;
         }
-        let Some(bytes) = blob.read() else { return false; };
+        let Some(bytes) = blob.read() else {
+            return false;
+        };
         let mut lo = 0;
         let mut hi = self.external_len;
         while lo < hi {
@@ -548,9 +615,7 @@ impl SeenSet {
     }
 
     fn contains(&self, id: &ClientId) -> bool {
-        self.hot.contains(id)
-            || self.cold.binary_search(id).is_ok()
-            || self.external_contains(id)
+        self.hot.contains(id) || self.cold.binary_search(id).is_ok() || self.external_contains(id)
     }
 
     fn insert(&mut self, id: ClientId) {
@@ -583,7 +648,9 @@ impl SeenSet {
     }
 
     fn compact(&mut self) {
-        if self.hot.is_empty() && (self.cold.is_empty() || nanocode_sync::external_store().is_none()) {
+        if self.hot.is_empty()
+            && (self.cold.is_empty() || nanocode_sync::external_store().is_none())
+        {
             return;
         }
         if nanocode_sync::external_store().is_some() {
@@ -752,6 +819,19 @@ enum Segment {
         plain: usize,
         compressed: bool,
     },
+    Paged {
+        section: nanocode_sync::SectionBytes,
+        gates: std::sync::Arc<nanocode_sync::ExternalBlob>,
+        frame_at: usize,
+        frame_len: u32,
+        ids_at: usize,
+        id_count: u32,
+        first_gate: u32,
+        gate_count: u32,
+        first_entry: u32,
+        plain: usize,
+        compressed: bool,
+    },
 }
 
 fn lift_ids(bytes: &mut [u8]) -> Vec<ClientId> {
@@ -916,7 +996,7 @@ impl Cold {
             Ok(frame) if frame.len() < bytes.len() - bytes.len() / 8 => {
                 let external = can_externalize
                     .then(|| pack_external_segment(&self.gates, &ids, &frame))
-                    .and_then(|packed| nanocode_sync::external_put(&packed));
+                    .and_then(|packed| nanocode_sync::external_put_uncompressed(&packed));
                 if let Some(blob) = external {
                     *last = Segment::External {
                         blob,
@@ -942,7 +1022,7 @@ impl Cold {
                 place_ids(bytes, &ids).expect("a lifted segment takes its ids back");
                 let external = can_externalize
                     .then(|| pack_external_segment(&self.gates, &[], bytes))
-                    .and_then(|packed| nanocode_sync::external_put(&packed));
+                    .and_then(|packed| nanocode_sync::external_put_uncompressed(&packed));
                 if let Some(blob) = external {
                     *last = Segment::External {
                         blob,
@@ -970,6 +1050,11 @@ impl Cold {
                 first_gate,
                 gate_count,
                 ..
+            }
+            | Segment::Paged {
+                first_gate,
+                gate_count,
+                ..
             } => *first_gate + *gate_count <= target,
             _ => false,
         })
@@ -979,45 +1064,98 @@ impl Cold {
         if plain.segment == Some(segment) {
             return;
         }
-        let Segment::External {
-            blob,
-            gate_count,
-            id_count,
-            plain: len,
-            compressed,
-            ..
-        } = &self.segments[segment as usize]
-        else {
-            unreachable!("external segment index points to an external segment");
-        };
-        let raw = blob
-            .read()
-            .expect("an external cold segment is readable");
-        let count = *gate_count as usize;
-        let header_len = count * EXTERNAL_COLD_GATE_BYTES;
-        let ids_len = *id_count as usize * ID_BYTES;
-        plain.gates = unpack_external_gates(&raw[..header_len], count);
-        let frame = &raw[header_len + ids_len..];
-        plain.bytes = if *compressed {
-            let mut decoded =
-                dictionary::decompress(frame, SEGMENT_DICTIONARY, Some(*len as u64))
+        match &self.segments[segment as usize] {
+            Segment::External {
+                blob,
+                gate_count,
+                id_count,
+                plain: len,
+                compressed,
+                ..
+            } => {
+                let raw = blob.read().expect("an external cold segment is readable");
+                let count = *gate_count as usize;
+                let header_len = count * EXTERNAL_COLD_GATE_BYTES;
+                let ids_len = *id_count as usize * ID_BYTES;
+                plain.gates = unpack_external_gates(&raw[..header_len], count);
+                let frame = &raw[header_len + ids_len..];
+                plain.bytes = if *compressed {
+                    let mut decoded = dictionary::decompress(
+                        frame,
+                        SEGMENT_DICTIONARY,
+                        Some(*len as u64),
+                    )
                     .unwrap_or_else(|error| {
                         panic!(
                             "an external sealed segment decompresses as it was compressed: {error}"
                         )
                     });
-            if *id_count > 0 {
-                let ids = raw[header_len..header_len + ids_len]
-                    .as_chunks::<ID_BYTES>()
-                    .0;
-                place_ids(&mut decoded, ids).unwrap_or_else(|error| {
-                    panic!("an external sealed segment's ids fill its id slots: {error}")
-                });
+                    if *id_count > 0 {
+                        let ids = raw[header_len..header_len + ids_len]
+                            .as_chunks::<ID_BYTES>()
+                            .0;
+                        place_ids(&mut decoded, ids).unwrap_or_else(|error| {
+                            panic!("an external sealed segment's ids fill its id slots: {error}")
+                        });
+                    }
+                    decoded
+                } else {
+                    frame.to_vec()
+                };
             }
-            decoded
-        } else {
-            frame.to_vec()
-        };
+            Segment::Paged {
+                section,
+                gates,
+                frame_at,
+                frame_len,
+                ids_at,
+                id_count,
+                first_gate,
+                gate_count,
+                plain: len,
+                compressed,
+                ..
+            } => {
+                let count = *gate_count as usize;
+                let header_len = count * EXTERNAL_COLD_GATE_BYTES;
+                let mut gate_buf = vec![0_u8; header_len];
+                assert!(
+                    gates.read_at(
+                        *first_gate as usize * EXTERNAL_COLD_GATE_BYTES,
+                        &mut gate_buf
+                    ),
+                    "paged cold segment gates are readable"
+                );
+                plain.gates = unpack_external_gates(&gate_buf, count);
+                let frame = section
+                    .read(*frame_at..*frame_at + *frame_len as usize)
+                    .expect("a paged cold segment frame is readable");
+                plain.bytes = if *compressed {
+                    let mut decoded = dictionary::decompress(
+                        &frame,
+                        SEGMENT_DICTIONARY,
+                        Some(*len as u64),
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!("a paged sealed segment decompresses as it was compressed: {error}")
+                    });
+                    if *id_count > 0 {
+                        let ids_len = *id_count as usize * ID_BYTES;
+                        let ids_raw = section
+                            .read(*ids_at..*ids_at + ids_len)
+                            .expect("a paged cold segment's ids are readable");
+                        let ids = ids_raw.as_chunks::<ID_BYTES>().0;
+                        place_ids(&mut decoded, ids).unwrap_or_else(|error| {
+                            panic!("a paged sealed segment's ids fill its id slots: {error}")
+                        });
+                    }
+                    decoded
+                } else {
+                    frame.into_owned()
+                };
+            }
+            _ => unreachable!("external segment index points to an external or paged segment"),
+        }
         plain.segment = Some(segment);
     }
 
@@ -1029,20 +1167,27 @@ impl Cold {
                 .gates
                 .partition_point(|gate| gate.first as usize <= index)
                 - 1;
-            return (self.external_gates + local, self.gates[local].first as usize);
+            return (
+                self.external_gates + local,
+                self.gates[local].first as usize,
+            );
         }
         let ext_count = self
             .segments
             .iter()
-            .take_while(|segment| matches!(segment, Segment::External { .. }))
-            .count();
-        let seg = self.segments[..ext_count]
-            .partition_point(|segment| match segment {
-                Segment::External { first_entry, .. } => *first_entry as usize <= index,
-                _ => false,
+            .take_while(|segment| {
+                matches!(segment, Segment::External { .. } | Segment::Paged { .. })
             })
-            - 1;
-        let Segment::External { first_gate, .. } = &self.segments[seg] else {
+            .count();
+        let seg = self.segments[..ext_count].partition_point(|segment| match segment {
+            Segment::External { first_entry, .. } | Segment::Paged { first_entry, .. } => {
+                *first_entry as usize <= index
+            }
+            _ => false,
+        }) - 1;
+        let (Segment::External { first_gate, .. } | Segment::Paged { first_gate, .. }) =
+            &self.segments[seg]
+        else {
             unreachable!("external entry belongs to an external segment");
         };
         self.load_external(seg as u32, plain);
@@ -1050,13 +1195,18 @@ impl Cold {
             .gates
             .partition_point(|gate| gate.first as usize <= index)
             - 1;
-        (*first_gate as usize + local, plain.gates[local].first as usize)
+        (
+            *first_gate as usize + local,
+            plain.gates[local].first as usize,
+        )
     }
 
     fn body<'a>(&'a self, gate: usize, plain: &'a mut Plain) -> &'a [u8] {
         if gate < self.external_gates {
             let seg = self.external_segment_for(gate);
-            let Segment::External { first_gate, .. } = &self.segments[seg] else {
+            let (Segment::External { first_gate, .. } | Segment::Paged { first_gate, .. }) =
+                &self.segments[seg]
+            else {
                 unreachable!("external gate belongs to an external segment");
             };
             let local = gate - *first_gate as usize;
@@ -1092,7 +1242,7 @@ impl Cold {
                 }
                 plain.bytes.as_slice()
             }
-            Segment::External { .. } => {
+            Segment::External { .. } | Segment::Paged { .. } => {
                 unreachable!("non-external gate does not reference an external segment")
             }
         };
@@ -1105,23 +1255,34 @@ impl Cold {
         }
         if gate < self.external_gates {
             let seg = self.external_segment_for(gate);
-            let Segment::External {
-                blob, first_gate, ..
-            } = &self.segments[seg]
-            else {
-                return None;
+            let mut buf = [0_u8; 8];
+            let ok = match &self.segments[seg] {
+                Segment::External {
+                    blob, first_gate, ..
+                } => {
+                    let local = gate - *first_gate as usize;
+                    let at = local * EXTERNAL_COLD_GATE_BYTES + 16;
+                    blob.read_at(at, &mut buf)
+                }
+                Segment::Paged { gates, .. } => {
+                    let at = gate * EXTERNAL_COLD_GATE_BYTES + 16;
+                    gates.read_at(at, &mut buf)
+                }
+                _ => return None,
             };
-            let raw = blob.read()?;
-            let local = gate - *first_gate as usize;
-            let at = local * EXTERNAL_COLD_GATE_BYTES + 16;
-            let inline = u64::from_le_bytes(raw[at..at + 8].try_into().ok()?);
+            if !ok {
+                return None;
+            }
+            let inline = u64::from_le_bytes(buf);
             return Some((inline >> entry) & 1 == 1);
         }
         Some((self.gates[gate - self.external_gates].inline >> entry) & 1 == 1)
     }
 
     fn for_each_sealed_id(&self, mut visit: impl FnMut(ClientId)) {
-        for segment in &self.segments {
+        let mut i = 0;
+        while i < self.segments.len() {
+            let segment = &self.segments[i];
             match segment {
                 Segment::Sealed { ids, .. } => {
                     for id in ids.iter() {
@@ -1134,15 +1295,50 @@ impl Cold {
                     id_count,
                     ..
                 } if *id_count > 0 => {
-                    let raw = blob.read().expect("an external cold segment is readable");
                     let start = *gate_count as usize * EXTERNAL_COLD_GATE_BYTES;
-                    let end = start + *id_count as usize * ID_BYTES;
-                    for id in raw[start..end].as_chunks::<ID_BYTES>().0 {
+                    let mut buf = vec![0_u8; *id_count as usize * ID_BYTES];
+                    assert!(
+                        blob.read_at(start, &mut buf),
+                        "an external cold segment's ids are readable"
+                    );
+                    for id in buf.as_chunks::<ID_BYTES>().0 {
                         visit(*id);
                     }
                 }
-                Segment::External { .. } | Segment::Open(_) => {}
+                Segment::Paged {
+                    section,
+                    ids_at,
+                    id_count,
+                    ..
+                } if *id_count > 0 => {
+                    let start = *ids_at;
+                    let mut end = start + *id_count as usize * ID_BYTES;
+                    while let Some(Segment::Paged {
+                        ids_at: next_at,
+                        id_count: next_count,
+                        ..
+                    }) = self.segments.get(i + 1)
+                    {
+                        if *next_count == 0 {
+                            i += 1;
+                            continue;
+                        }
+                        if *next_at != end {
+                            break;
+                        }
+                        end += *next_count as usize * ID_BYTES;
+                        i += 1;
+                    }
+                    let buf = section
+                        .read(start..end)
+                        .expect("a paged cold segment's ids are readable");
+                    for id in buf.as_chunks::<ID_BYTES>().0 {
+                        visit(*id);
+                    }
+                }
+                Segment::External { .. } | Segment::Paged { .. } | Segment::Open(_) => {}
             }
+            i += 1;
         }
     }
 }
@@ -1449,11 +1645,7 @@ impl LiveContext {
                 cursor.held = self.cold_gate(gate, &mut cursor.plain);
                 cursor.gate = Some(gate);
             }
-            return cursor
-                .held
-                .get(index - first)
-                .cloned()
-                .map(Cow::Owned);
+            return cursor.held.get(index - first).cloned().map(Cow::Owned);
         };
         self.entries.get(hot).map(Cow::Borrowed)
     }

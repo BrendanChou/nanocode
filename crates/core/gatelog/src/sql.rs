@@ -4,6 +4,8 @@ use std::sync::atomic::AtomicBool;
 use nanocode_durability_core::{
     Migration, Schema, Sql, SqlDialect, StoreError, StoreFuture, migrate_format,
 };
+#[cfg(not(target_family = "wasm"))]
+use nanocode_durability_core::{Settle, SqlAccess, SqlParam, SqlQuery};
 use nanocode_sync::AtomMap;
 
 use crate::formats::{FAMILY, LOG_FAMILY};
@@ -44,6 +46,17 @@ fn nibble(digit: u8) -> Result<u8, StoreError> {
         b'A'..=b'F' => Ok(digit - b'A' + 10),
         _ => Err(invalid("a bytea column is not hex")),
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 pub(crate) fn unhex(digits: &[u8]) -> Result<Vec<u8>, StoreError> {
@@ -130,6 +143,66 @@ enum Layout {
     Sqlite(Rows),
 }
 
+#[cfg(not(target_family = "wasm"))]
+struct SqlRowSource<H: Sql + ?Sized> {
+    host: Arc<H>,
+    layout: Layout,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<H: Sql + ?Sized + 'static> nanocode_sync::RowSource for SqlRowSource<H> {
+    fn read(&self, key: &[u8], out: &mut [u8]) -> bool {
+        let mut copied = false;
+        let layout = self.layout;
+        let fut = async {
+            let hex_key = match layout {
+                Layout::Sole(Rows::Text) | Layout::Sqlite(Rows::Text) => Some(hex_encode(key)),
+                _ => None,
+            };
+            let sql = match layout {
+                Layout::Log(_) => crate::log::TEMPLATE,
+                Layout::Sole(Rows::Text) | Layout::Sqlite(Rows::Text) => {
+                    crate::sqlite::HEX.template
+                }
+                Layout::Sole(Rows::Binary) | Layout::Sqlite(Rows::Binary) => {
+                    crate::sqlite::RAW.template
+                }
+            };
+            let param = match &hex_key {
+                Some(text) => SqlParam::Text(text),
+                None => SqlParam::Bytes(key),
+            };
+            let statements = [SqlQuery {
+                sql,
+                params: vec![param],
+            }];
+            let mut each = |_: usize, columns: &[Option<&[u8]>]| {
+                let body = match layout {
+                    Layout::Log(rows) => rows.bytes(columns, 0)?,
+                    Layout::Sole(rows) | Layout::Sqlite(rows) => {
+                        crate::sqlite::blob(rows, columns, 0)?
+                    }
+                };
+                if body.len() == out.len() {
+                    out.copy_from_slice(&body);
+                    copied = true;
+                }
+                Ok(())
+            };
+            self.host
+                .stream(
+                    SqlAccess::Read,
+                    Settle::Durable,
+                    "mws_row_read",
+                    &statements,
+                    &mut each,
+                )
+                .await
+        };
+        nanocode_platform::block_on(fut).is_ok() && copied
+    }
+}
+
 pub struct SqlGates<H: ?Sized> {
     layout: Layout,
     pub(crate) host: Arc<H>,
@@ -138,6 +211,8 @@ pub struct SqlGates<H: ?Sized> {
     pub(crate) legacy: Option<Arc<dyn LegacyMigrator + Send + Sync>>,
     pub(crate) deltas: AtomMap<u64, (u64, Arc<[u8]>)>,
     pub(crate) spill: AtomicBool,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) row_reader: Option<Arc<nanocode_sync::Rows>>,
 }
 
 impl<H: ?Sized> SqlGates<H> {
@@ -152,7 +227,7 @@ impl<H: ?Sized> SqlGates<H> {
     };
 }
 
-impl<H: Sql + ?Sized> SqlGates<H> {
+impl<H: Sql + ?Sized + 'static> SqlGates<H> {
     pub async fn sole(host: Arc<H>) -> Result<Self, StoreError> {
         crate::install_native_external_store();
         if host.dialect() != SqlDialect::Sqlite {
@@ -164,14 +239,22 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         } else {
             Rows::Text
         };
+        let layout = Layout::Sole(rows);
+        #[cfg(not(target_family = "wasm"))]
+        let row_reader = Some(nanocode_sync::Rows::new(Arc::new(SqlRowSource {
+            host: Arc::clone(&host),
+            layout,
+        })));
         Ok(Self {
-            layout: Layout::Sole(rows),
+            layout,
             host,
             slots: AtomMap::new(),
             checked: AtomicBool::new(true),
             legacy: None,
             deltas: AtomMap::new(),
             spill: AtomicBool::new(false),
+            #[cfg(not(target_family = "wasm"))]
+            row_reader,
         })
     }
 
@@ -187,14 +270,22 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         } else {
             Rows::Text
         };
+        let layout = Layout::Log(rows);
+        #[cfg(not(target_family = "wasm"))]
+        let row_reader = Some(nanocode_sync::Rows::new(Arc::new(SqlRowSource {
+            host: Arc::clone(&host),
+            layout,
+        })));
         Ok(Self {
-            layout: Layout::Log(rows),
+            layout,
             host,
             slots: AtomMap::new(),
             checked: AtomicBool::new(false),
             legacy: None,
             deltas: AtomMap::new(),
             spill: AtomicBool::new(false),
+            #[cfg(not(target_family = "wasm"))]
+            row_reader,
         })
     }
 
@@ -209,17 +300,27 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         } else {
             Rows::Text
         };
+        let layout = Layout::Sqlite(rows);
+        #[cfg(not(target_family = "wasm"))]
+        let row_reader = Some(nanocode_sync::Rows::new(Arc::new(SqlRowSource {
+            host: Arc::clone(&host),
+            layout,
+        })));
         Ok(Self {
-            layout: Layout::Sqlite(rows),
+            layout,
             host,
             slots: AtomMap::new(),
             checked: AtomicBool::new(true),
             legacy: None,
             deltas: AtomMap::new(),
             spill: AtomicBool::new(false),
+            #[cfg(not(target_family = "wasm"))]
+            row_reader,
         })
     }
+}
 
+impl<H: Sql + ?Sized> SqlGates<H> {
     pub fn with_legacy(mut self, migrator: Arc<dyn LegacyMigrator + Send + Sync>) -> Self {
         self.legacy = Some(migrator);
         self
@@ -241,6 +342,45 @@ impl<H: Sql + ?Sized> SqlGates<H> {
     pub(crate) const fn sqlite_rows(&self) -> Rows {
         match self.layout {
             Layout::Log(rows) | Layout::Sole(rows) | Layout::Sqlite(rows) => rows,
+        }
+    }
+
+    pub(crate) fn row_source(&self) -> Option<Arc<nanocode_sync::Rows>> {
+        if let Some(global) = nanocode_sync::row_source() {
+            return Some(Arc::clone(global));
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.row_reader.clone()
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            None
+        }
+    }
+
+    pub(crate) fn retire_store_rows(&self, key: &[u8], write: &SnapshotRows<'_>) {
+        if !crate::sim::retires_rows() {
+            return;
+        }
+        let retire_one = |source: &nanocode_sync::Rows| {
+            if write.cleared {
+                source.retire_prefix(&[key, &[0]].concat());
+            }
+            for suffix in write
+                .dropped
+                .iter()
+                .chain(write.rows.iter().map(|(suffix, _)| suffix))
+            {
+                source.retire(&[key, suffix.as_slice()].concat());
+            }
+        };
+        if let Some(global) = nanocode_sync::row_source() {
+            retire_one(global);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(local) = &self.row_reader {
+            retire_one(local);
         }
     }
 
