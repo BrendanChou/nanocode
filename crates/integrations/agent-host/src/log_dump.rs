@@ -332,10 +332,8 @@ fn format_content(
         Content::Chunks { total, chunks: refs } => {
             let mut combined = Vec::with_capacity((*total).min(16 * 1024 * 1024) as usize);
             let mut complete = true;
-            let skip_decompress = crate::sim::mutated(crate::sim::Mutation::DumpSkipsDecompress);
             for chunk in refs {
                 match chunks.get(&chunk.hash) {
-                    Some(body) if skip_decompress => combined.extend_from_slice(body),
                     Some(body) => {
                         let row = ChunkRow {
                             hash: chunk.hash,

@@ -11,7 +11,7 @@ use crate::sim::{self, Mutation};
 use crate::store::{Head, Session};
 use crate::wire::{
     Block, ChunkRow, ClientId, Content, Decoded, Encoded, Entry, Hash, Header, ID_BYTES,
-    InputClass, Kind, Outcome, Status, ValueKind, WireError, chunk_body, encode,
+    InputClass, Kind, Outcome, Status, ValueKind, WireError, encode,
 };
 
 machine! {
@@ -767,18 +767,7 @@ impl Writer {
                 ..sending.gate.header.clone()
             };
             if header != sending.gate.header {
-                let compressed = sending.gate.compressed();
-                let chunks = sending
-                    .gate
-                    .chunks
-                    .iter()
-                    .map(|row| {
-                        chunk_body(row, compressed).map(|body| ChunkRow {
-                            hash: row.hash,
-                            body,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                let chunks = sending.gate.plain_chunks().to_vec();
                 sending.gate = encode(
                     self.session.key(),
                     header,
@@ -851,7 +840,7 @@ impl Writer {
             head,
             kind: gate.header.kind,
             acked,
-            chunks: gate.chunks,
+            chunks: gate.into_plain_chunks(),
             compressed,
         })
     }
@@ -872,14 +861,7 @@ impl Writer {
         if gate.header.kind == Kind::Reply && matches!(entries.last(), Some(Entry::Close(_))) {
             entries.pop();
         }
-        let compressed = gate.compressed();
-        let mut rows = Vec::with_capacity(gate.chunks.len());
-        for row in &gate.chunks {
-            rows.push(ChunkRow {
-                hash: row.hash,
-                body: chunk_body(row, compressed)?,
-            });
-        }
+        let rows = gate.into_plain_chunks();
         let restored_rounds = entries
             .iter()
             .filter(|entry| matches!(entry, Entry::Output { .. }))

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use nanocode_durability_core::{
     Migration, Settle, Sql, SqlAccess, SqlParam, SqlQuery, SqlSink, StoreError, migrate_format,
@@ -15,7 +16,7 @@ use crate::store::{
     SnapshotRows, SnapshotSink, Tip, check, resolve, snapshot_chunks_range, snapshot_key,
     snapshot_rows_range,
 };
-use crate::wire::{CHECK_BYTES, Encoded, HASH_BYTES, Hash, Kind};
+use crate::wire::{CHECK_BYTES, Encoded, FRAME_HASH, GateChunks, HASH_BYTES, Hash, Kind};
 
 const SCHEMA_LOG: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS mws_log_owner (session BIGINT PRIMARY KEY, epoch BIGINT NOT NULL, id TEXT NOT NULL)",
@@ -81,7 +82,8 @@ const GATES_AFTER: &str = "WITH h AS MATERIALIZED (SELECT o.epoch, (SELECT coale
 
 const SESSION_TIPS: &str = "SELECT o.id, coalesce((SELECT g.seq FROM mws_log g WHERE g.session = o.session ORDER BY g.seq DESC LIMIT 1), 0) FROM mws_log_owner o ORDER BY o.id";
 
-const CHUNKS: &str = "SELECT k.at, c.hash, c.body FROM unnest(CAST(string_to_array($2::text, ',') AS BIGINT[]), CAST(string_to_array($3::text, ',') AS INTEGER[])) WITH ORDINALITY AS k(seq, ord, at) JOIN mws_log_chunk c ON c.session = $1::bigint AND c.seq = k.seq AND c.ord = k.ord ORDER BY k.at";
+/// The chunk rows the keys name, and for a framed gate the one row holding all its chunks.
+const CHUNKS: &str = "SELECT DISTINCT ON (c.seq, c.ord) c.seq, c.ord, c.hash, c.body FROM unnest(CAST(string_to_array($2::text, ',') AS BIGINT[]), CAST(string_to_array($3::text, ',') AS INTEGER[])) AS k(seq, ord) JOIN mws_log_chunk c ON c.session = $1::bigint AND c.seq = k.seq AND (c.ord = k.ord OR (c.ord = 0 AND c.hash = $4::bytea)) ORDER BY c.seq, c.ord";
 
 pub(crate) const TEMPLATE: &str = "SELECT body FROM mws_log_template WHERE digest = $1::bytea";
 
@@ -1299,24 +1301,20 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             .collect::<Vec<_>>()
             .join(",");
         let rows = self.log_rows()?;
-        let mut read = 0;
+        let mut stored: BTreeMap<u64, Vec<(u32, Hash, Vec<u8>)>> = BTreeMap::new();
         let mut chunks = |_: usize, columns: &[Option<&[u8]>]| {
-            let at = unsigned(rows.int(columns, 0)?);
-            let chunk = usize::try_from(at)
-                .ok()
-                .filter(|&at| at == read + 1)
-                .and_then(|at| keys.get(at - 1))
-                .ok_or_else(|| StoreError::NotCommitted("a chunk row is missing".to_owned()))?;
-            let stored: Hash = rows
-                .bytes(columns, 1)?
+            let seq = unsigned(rows.int(columns, 0)?);
+            let ord = u32::try_from(rows.int(columns, 1)?)
+                .map_err(|_| invalid("a chunk ordinal is past u32"))?;
+            let hash: Hash = rows
+                .bytes(columns, 2)?
                 .as_ref()
                 .try_into()
                 .map_err(|_| invalid(format!("a chunk hash is not {HASH_BYTES} bytes")))?;
-            if stored != chunk.hash {
-                return Err(invalid("a chunk row holds another hash"));
-            }
-            sink.chunk(*chunk, &rows.bytes(columns, 2)?)?;
-            read += 1;
+            stored
+                .entry(seq)
+                .or_default()
+                .push((ord, hash, rows.bytes(columns, 3)?.into_owned()));
             Ok(())
         };
         self.log_query(
@@ -1328,14 +1326,47 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 SqlParam::Int(signed(session.key())),
                 SqlParam::Text(&seqs),
                 SqlParam::Text(&ords),
+                SqlParam::Bytes(&FRAME_HASH),
             ],
             &mut chunks,
         )
         .await?;
-        if read != keys.len() {
+        let mut framed: BTreeMap<u64, GateChunks<'_>> = BTreeMap::new();
+        for (seq, rows) in &stored {
+            if let Some((_, _, body)) = rows
+                .iter()
+                .find(|(ord, hash, _)| *ord == 0 && *hash == FRAME_HASH)
+            {
+                framed.insert(
+                    *seq,
+                    GateChunks::framed(body).map_err(|error| invalid(error.to_string()))?,
+                );
+            }
+        }
+        let mut missing = 0;
+        for chunk in keys {
+            let found = match framed.get(&chunk.seq) {
+                Some(gate) => usize::try_from(chunk.ord)
+                    .ok()
+                    .and_then(|ord| gate.get(ord)),
+                None => stored.get(&chunk.seq).and_then(|rows| {
+                    rows.iter()
+                        .find(|(ord, _, _)| *ord == chunk.ord)
+                        .map(|(_, hash, body)| (*hash, body.as_slice()))
+                }),
+            };
+            let Some((hash, body)) = found else {
+                missing += 1;
+                continue;
+            };
+            if hash != chunk.hash {
+                return Err(invalid("a chunk row holds another hash"));
+            }
+            sink.chunk(*chunk, body)?;
+        }
+        if missing > 0 {
             return Err(StoreError::NotCommitted(format!(
-                "{} of {} chunk rows are missing",
-                keys.len() - read,
+                "{missing} of {} chunk rows are missing",
                 keys.len()
             )));
         }
@@ -2294,7 +2325,26 @@ impl<'s> LiveRows<'s> {
                 if key.seq <= self.skip || self.replay {
                     return Ok(());
                 }
-                return self.sink.chunk(key, &self.rows.bytes(columns, 4)?);
+                let body = self.rows.bytes(columns, 4)?;
+                if key.hash != FRAME_HASH {
+                    return self.sink.chunk(key, &body);
+                }
+                let gate = GateChunks::framed(&body).map_err(|error| invalid(error.to_string()))?;
+                for ord in 0..gate.len() {
+                    if let Some((hash, plain)) = gate.get(ord) {
+                        let ord = u32::try_from(ord)
+                            .map_err(|_| invalid("a chunk ordinal is past u32"))?;
+                        self.sink.chunk(
+                            ChunkKey {
+                                seq: key.seq,
+                                ord,
+                                hash,
+                            },
+                            plain,
+                        )?;
+                    }
+                }
+                return Ok(());
             }
             other => return Err(invalid(format!("the live read answered part {other}"))),
         }

@@ -13,7 +13,8 @@ use crate::store::{
     snapshot_chunks_range, snapshot_key, snapshot_rows_range,
 };
 use crate::wire::{
-    CHECK_BYTES, Encoded, Hash, Kind, open_template, pack_chunks, seal_template, unpack_chunks,
+    CHECK_BYTES, Encoded, GateChunks, Hash, Kind, open_template, pack_chunks, seal_template,
+    unpack_chunks,
 };
 
 pub(crate) const CREATE_SPILL: &str = "CREATE TABLE IF NOT EXISTS mws_spill (gate INTEGER NOT NULL, piece INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (gate, piece)) WITHOUT ROWID";
@@ -1582,19 +1583,21 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             )
             .await?;
         }
-        let mut framed: BTreeMap<u64, Vec<(Hash, &[u8])>> = BTreeMap::new();
+        let mut gates: BTreeMap<u64, GateChunks<'_>> = BTreeMap::new();
         for (seq, bytes) in &packed {
-            framed.insert(
+            gates.insert(
                 *seq,
-                unpack_chunks(bytes).map_err(|error| invalid(error.to_string()))?,
+                unpack_chunks(bytes)
+                    .and_then(GateChunks::open)
+                    .map_err(|error| invalid(error.to_string()))?,
             );
         }
         for chunk in keys {
-            let (hash, body) = framed
+            let (hash, body) = gates
                 .get(&chunk.seq)
-                .and_then(|frames| frames.get(usize::try_from(chunk.ord).ok()?))
+                .and_then(|gate| gate.get(usize::try_from(chunk.ord).ok()?))
                 .ok_or_else(|| StoreError::NotCommitted("a chunk row is missing".to_owned()))?;
-            if *hash != chunk.hash {
+            if hash != chunk.hash {
                 return Err(invalid("a chunk row holds another hash"));
             }
             sink.chunk(*chunk, body)?;

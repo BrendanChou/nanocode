@@ -82,6 +82,21 @@ pub fn codex_turns_written() -> bool {
     codex_turn_default().is_some() || crate::sim::codex_turns_released()
 }
 
+/// A compressed gate keeps its new chunks as one row: their hashes and plain lengths, then one
+/// zstd frame of the chunks end to end, so each compresses against the ones before it. The gate's
+/// flags mark it framed and its chunks read back plain; gates written before keep one zstd frame
+/// per chunk row, and readers keep reading those while deployed stores hold them.
+pub const GATE_FRAME_FAMILY: &str = "gatelog_frame";
+
+pub const GATE_FRAME_VERSION: u8 = 1;
+
+const GATE_FRAME_RELEASES: [(u8, Option<&str>); 1] = [(GATE_FRAME_VERSION, None)];
+
+#[must_use]
+pub fn gate_frame_releases() -> Vec<(u8, Option<&'static str>)> {
+    GATE_FRAME_RELEASES.to_vec()
+}
+
 pub const TEMPLATE_VERSION: u8 = 1;
 
 pub const CELLS_FAMILY: &str = "gatelog_cells";

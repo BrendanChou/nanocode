@@ -230,6 +230,13 @@ fn readers(root: &Path, text: &mut String) -> std::io::Result<()> {
             state(release)
         ));
     }
+    for (format, release) in nanocode_gatelog::formats::gate_frame_releases() {
+        text.push_str(&format!(
+            "{} {format} {}\n",
+            nanocode_gatelog::formats::GATE_FRAME_FAMILY,
+            state(release)
+        ));
+    }
     for (format, release) in nanocode_gatelog::formats::cells_releases() {
         text.push_str(&format!(
             "{} {format} {}\n",
@@ -306,6 +313,11 @@ fn defaults(root: &Path, text: &mut String) -> std::io::Result<()> {
         nanocode_gatelog::formats::CODEX_TURN_FAMILY,
         nanocode_gatelog::formats::codex_turn_default()
             .map_or_else(|| UNWRITTEN.to_owned(), |format| format.to_string())
+    ));
+    text.push_str(&format!(
+        "{DEFAULT} {} {}\n",
+        nanocode_gatelog::formats::GATE_FRAME_FAMILY,
+        nanocode_gatelog::formats::GATE_FRAME_VERSION
     ));
     for format in &DECLARED {
         text.push_str(&format!(

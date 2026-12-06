@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
@@ -8,7 +9,7 @@ use crate::store::{
     ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Session, SnapshotRows, SnapshotSink,
     Tip, check,
 };
-use crate::wire::{Encoded, Hash};
+use crate::wire::{Encoded, FRAME_HASH, GateChunks, Hash};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -258,20 +259,42 @@ impl MemoryGates {
         sink: &mut dyn ChunkSink,
     ) -> Result<(), StoreError> {
         let memory = self.memory.get();
+        let missing = || StoreError::NotCommitted("a chunk row is missing".to_owned());
+        let mut framed: BTreeMap<u64, GateChunks<'_>> = BTreeMap::new();
         for chunk in keys {
-            let stored = memory
+            let first = memory
                 .chunks
-                .get(&(session.key(), chunk.seq, chunk.ord))
-                .ok_or_else(|| StoreError::NotCommitted("a chunk row is missing".to_owned()))?;
-            if stored.hash != chunk.hash {
+                .get(&(session.key(), chunk.seq, 0))
+                .ok_or_else(missing)?;
+            let (hash, body) = if first.hash == FRAME_HASH {
+                if !framed.contains_key(&chunk.seq) {
+                    self.read_chunks.fetch_add(1, Ordering::Relaxed);
+                    self.read_chunk_bytes
+                        .fetch_add(first.body.len() as u64, Ordering::Relaxed);
+                    let gate = GateChunks::framed(&first.body)
+                        .map_err(|error| StoreError::Backend(error.to_string()))?;
+                    framed.insert(chunk.seq, gate);
+                }
+                framed
+                    .get(&chunk.seq)
+                    .and_then(|gate| gate.get(usize::try_from(chunk.ord).ok()?))
+                    .ok_or_else(missing)?
+            } else {
+                let stored = memory
+                    .chunks
+                    .get(&(session.key(), chunk.seq, chunk.ord))
+                    .ok_or_else(missing)?;
+                self.read_chunks.fetch_add(1, Ordering::Relaxed);
+                self.read_chunk_bytes
+                    .fetch_add(stored.body.len() as u64, Ordering::Relaxed);
+                (stored.hash, &stored.body[..])
+            };
+            if hash != chunk.hash {
                 return Err(StoreError::Backend(
                     "a chunk row holds another hash".to_owned(),
                 ));
             }
-            self.read_chunks.fetch_add(1, Ordering::Relaxed);
-            self.read_chunk_bytes
-                .fetch_add(stored.body.len() as u64, Ordering::Relaxed);
-            sink.chunk(*chunk, &stored.body)?;
+            sink.chunk(*chunk, body)?;
         }
         Ok(())
     }

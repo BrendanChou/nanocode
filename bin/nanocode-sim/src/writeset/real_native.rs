@@ -37,11 +37,10 @@ pub enum Mutation {
     ExclusiveLocking,
     ReadSwitchesSync,
     AtRiskRoundsIgnored,
-    DumpSkipsDecompress,
     DumpSkipsPrecompaction,
 }
 
-pub const ALL: [Mutation; 14] = [
+pub const ALL: [Mutation; 13] = [
     Mutation::OrderedAcknowledged,
     Mutation::WalDiscarded,
     Mutation::ReplyBeforeGate,
@@ -54,7 +53,6 @@ pub const ALL: [Mutation; 14] = [
     Mutation::ExclusiveLocking,
     Mutation::ReadSwitchesSync,
     Mutation::AtRiskRoundsIgnored,
-    Mutation::DumpSkipsDecompress,
     Mutation::DumpSkipsPrecompaction,
 ];
 
@@ -100,7 +98,6 @@ impl Mutation {
             Self::ExclusiveLocking => "native_exclusive_locking",
             Self::ReadSwitchesSync => "native_read_switches_sync",
             Self::AtRiskRoundsIgnored => "native_at_risk_rounds_ignored",
-            Self::DumpSkipsDecompress => "native_dump_skips_decompress",
             Self::DumpSkipsPrecompaction => "native_dump_skips_precompaction",
         }
     }
@@ -123,7 +120,6 @@ impl Mutation {
             | Self::ExclusiveLocking
             | Self::ReadSwitchesSync
             | Self::AtRiskRoundsIgnored
-            | Self::DumpSkipsDecompress
             | Self::DumpSkipsPrecompaction => Invariant::D6,
         }
     }
@@ -840,9 +836,7 @@ fn check_wal_at_risk_jsonl_dst(run: &mut Run, root: &Path) {
     } else {
         nanocode_gatelog::sim::Mutation::None
     };
-    let host_mut = if run.is(super::WriteSetMutation::Native(Mutation::DumpSkipsDecompress)) {
-        nanocode_agent_host::sim::Mutation::DumpSkipsDecompress
-    } else if run.is(super::WriteSetMutation::Native(Mutation::DumpSkipsPrecompaction)) {
+    let host_mut = if run.is(super::WriteSetMutation::Native(Mutation::DumpSkipsPrecompaction)) {
         nanocode_agent_host::sim::Mutation::DumpSkipsPrecompaction
     } else {
         nanocode_agent_host::sim::Mutation::None

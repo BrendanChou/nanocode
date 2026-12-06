@@ -581,22 +581,28 @@ impl SimLogPg {
                 let session = p_int(params, 0)?;
                 let seqs = parse_list(p_text(params, 1)?)?;
                 let ords = parse_list(p_text(params, 2)?)?;
-                Ok(seqs
-                    .iter()
-                    .zip(&ords)
-                    .enumerate()
-                    .filter_map(|(at, (seq, ord))| {
-                        tables
-                            .chunks
-                            .get(&(session, *seq, *ord))
-                            .map(|(hash, body)| {
-                                self.meter.chunks_read.fetch_add(1, Ordering::SeqCst);
-                                vec![
-                                    Cell::Int(at as i64 + 1),
-                                    Cell::Bytes(hash.clone()),
-                                    Cell::Bytes(body.clone()),
-                                ]
-                            })
+                let frame = p_bytes(params, 3)?;
+                let mut picked = std::collections::BTreeMap::new();
+                for (seq, ord) in seqs.iter().zip(&ords) {
+                    if let Some((hash, body)) = tables.chunks.get(&(session, *seq, *ord)) {
+                        picked.insert((*seq, *ord), (hash, body));
+                    }
+                    if let Some((hash, body)) = tables.chunks.get(&(session, *seq, 0))
+                        && *hash == frame
+                    {
+                        picked.insert((*seq, 0), (hash, body));
+                    }
+                }
+                Ok(picked
+                    .into_iter()
+                    .map(|((seq, ord), (hash, body))| {
+                        self.meter.chunks_read.fetch_add(1, Ordering::SeqCst);
+                        vec![
+                            Cell::Int(seq),
+                            Cell::Int(ord),
+                            Cell::Bytes(hash.clone()),
+                            Cell::Bytes(body.clone()),
+                        ]
                     })
                     .collect())
             }

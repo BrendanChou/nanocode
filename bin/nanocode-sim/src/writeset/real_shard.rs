@@ -2096,6 +2096,7 @@ fn encoded(seq: u64, root: bool, bytes: Vec<u8>, chunks: &[Chunk]) -> gatelog::E
         plain: bytes.len(),
         bytes,
         plain_bytes: None,
+        opened: Vec::new(),
         chunks: chunks
             .iter()
             .map(|chunk| gatelog::ChunkRow {

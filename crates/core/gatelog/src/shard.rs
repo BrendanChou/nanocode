@@ -21,9 +21,9 @@ use crate::store::{
     Tip, check, snapshot_key, snapshot_rows_range,
 };
 use crate::wire::{
-    Encoded, HASH_BYTES, Hash, Kind, UnwrappedGate, pack_chunks, put_var, rewrap_chunks,
-    rewrap_compressed_gate, take_var, unpack_chunks, unwrap_chunks, unwrap_compressed_gate,
-    var_len,
+    Encoded, GateChunks, HASH_BYTES, Hash, Kind, UnwrappedGate, pack_chunks, put_var,
+    rewrap_chunks, rewrap_compressed_gate, take_var, unpack_chunks, unwrap_chunks,
+    unwrap_compressed_gate, var_len,
 };
 
 macro_rules! shard_table {
@@ -3028,19 +3028,21 @@ impl<H: Sql + ?Sized> ShardGates<H> {
                 read => break read?,
             }
         };
-        let mut framed: BTreeMap<u64, Vec<(Hash, &[u8])>> = BTreeMap::new();
+        let mut gates: BTreeMap<u64, GateChunks<'_>> = BTreeMap::new();
         for (seq, bytes) in &packed {
-            framed.insert(
+            gates.insert(
                 *seq,
-                unpack_chunks(bytes).map_err(|error| invalid(error.to_string()))?,
+                unpack_chunks(bytes)
+                    .and_then(GateChunks::open)
+                    .map_err(|error| invalid(error.to_string()))?,
             );
         }
         for chunk in keys {
-            let (hash, body) = framed
+            let (hash, body) = gates
                 .get(&chunk.seq)
-                .and_then(|frames| frames.get(usize::try_from(chunk.ord).ok()?))
+                .and_then(|gate| gate.get(usize::try_from(chunk.ord).ok()?))
                 .ok_or_else(|| StoreError::NotCommitted("a chunk row is missing".to_owned()))?;
-            if *hash != chunk.hash {
+            if hash != chunk.hash {
                 return Err(invalid("a chunk row holds another hash"));
             }
             sink.chunk(*chunk, body)?;

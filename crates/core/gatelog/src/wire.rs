@@ -19,7 +19,11 @@ const SESSION_KEY_BYTES: usize = 8;
 const KIND_BITS: u8 = 0b11;
 const COMPRESSED: u8 = 1 << 2;
 const CHUNKED: u8 = 1 << 3;
-const FLAGS_KNOWN: u8 = KIND_BITS | COMPRESSED | CHUNKED;
+const FRAMED: u8 = 1 << 4;
+const FLAGS_KNOWN: u8 = KIND_BITS | COMPRESSED | CHUNKED | FRAMED;
+/// The hash of the one chunk row a framed gate stores: every new chunk of the gate in one zstd
+/// frame. No blake3 digest is all zeros, so the row never shadows a chunk.
+pub const FRAME_HASH: Hash = [0; HASH_BYTES];
 const TEMPLATE_MARK: u8 = 0x00;
 const VARINT_PAYLOAD_BITS: u32 = 7;
 const VARINT_MORE: u8 = 1 << VARINT_PAYLOAD_BITS;
@@ -256,18 +260,42 @@ pub struct ChunkRow {
 pub struct Encoded {
     pub header: Header,
     pub bytes: Vec<u8>,
+    /// The chunk rows the store keeps: one framed row for a compressed gate.
     pub chunks: Vec<ChunkRow>,
+    /// A framed gate's chunks before framing; empty when `chunks` holds them plain.
+    pub opened: Vec<ChunkRow>,
     pub plain: usize,
     pub plain_bytes: Option<(u8, Vec<u8>)>,
 }
 
 impl Encoded {
+    /// The gate's new chunks, plain, in ordinal order.
+    #[must_use]
+    pub fn plain_chunks(&self) -> &[ChunkRow] {
+        if self.opened.is_empty() {
+            &self.chunks
+        } else {
+            &self.opened
+        }
+    }
+
+    #[must_use]
+    pub fn into_plain_chunks(self) -> Vec<ChunkRow> {
+        if self.opened.is_empty() {
+            self.chunks
+        } else {
+            self.opened
+        }
+    }
+
+    /// The dictionary the chunk rows a reader gets back are compressed with: none for a framed
+    /// gate, whose stores open the frame and hand out plain chunks.
     #[must_use]
     pub fn compressed(&self) -> Option<u64> {
         let mut reader = Reader::new(&self.bytes);
         let _version = reader.u8().ok()?;
         let flags = reader.u8().ok()?;
-        if flags & COMPRESSED == 0 {
+        if flags & COMPRESSED == 0 || flags & FRAMED != 0 {
             return None;
         }
         let _epoch = reader.var().ok()?;
@@ -281,6 +309,8 @@ impl Encoded {
 pub struct Decoded {
     pub header: Header,
     pub entries: Vec<Entry>,
+    /// The dictionary each stored chunk row is compressed with, for gates written before chunks
+    /// were framed; none for a framed gate, whose chunks stores hand out plain.
     pub compressed: Option<u64>,
     pub chunked: bool,
 }
@@ -641,17 +671,12 @@ pub fn encode(
             }
         }
     };
-    let chunks = match codec {
-        Codec::Plain => chunks,
-        Codec::Zstd { level, dictionary } => chunks
-            .into_iter()
-            .map(|row| {
-                dictionary::compress(&row.body, dictionary, level).map(|body| ChunkRow {
-                    hash: row.hash,
-                    body,
-                })
-            })
-            .collect::<Result<_, _>>()?,
+    let (chunks, opened) = match codec {
+        Codec::Zstd { level, dictionary } if !chunks.is_empty() => {
+            flags |= FRAMED;
+            (vec![frame_chunks(&chunks, dictionary, level)?], chunks)
+        }
+        _ => (chunks, Vec::new()),
     };
     let mut bytes = Vec::with_capacity(GATE_ENVELOPE_MAX + body.len());
     bytes.push(
@@ -677,6 +702,7 @@ pub fn encode(
         header,
         bytes,
         chunks,
+        opened,
         plain: plain_len,
         plain_bytes: kept_plain,
     })
@@ -981,7 +1007,7 @@ pub fn decode(session_key: u64, bytes: &[u8]) -> Result<Decoded, WireError> {
             turn,
         },
         entries,
-        compressed,
+        compressed: compressed.filter(|_| flags & FRAMED == 0),
         chunked: flags & CHUNKED != 0,
     })
 }
@@ -1578,6 +1604,103 @@ pub fn unpack_chunks(packed: &[u8]) -> Result<Vec<(Hash, &[u8])>, WireError> {
     Ok(rows)
 }
 
+/// One stored row holding every new chunk of a gate: the dictionary id, the chunk count, each
+/// chunk's hash and plain length, then one zstd frame of the chunks laid end to end. One frame
+/// compresses each chunk against the ones before it, which separate frames cannot.
+fn frame_chunks(
+    rows: &[ChunkRow],
+    dictionary: Dictionary,
+    level: Level,
+) -> Result<ChunkRow, WireError> {
+    let mut plain = Vec::with_capacity(rows.iter().map(|row| row.body.len()).sum());
+    for row in rows {
+        plain.extend_from_slice(&row.body);
+    }
+    let frame = dictionary::compress(&plain, dictionary, level)?;
+    let mut body = Vec::with_capacity(
+        var_len(dictionary.id())
+            + var_len(rows.len() as u64)
+            + rows.len() * CHUNK_ENVELOPE
+            + frame.len(),
+    );
+    put_var(&mut body, dictionary.id());
+    put_var(&mut body, rows.len() as u64);
+    for row in rows {
+        body.extend_from_slice(&row.hash);
+        put_var(&mut body, row.body.len() as u64);
+    }
+    body.extend_from_slice(&frame);
+    Ok(ChunkRow {
+        hash: FRAME_HASH,
+        body,
+    })
+}
+
+/// A gate's stored chunk rows by ordinal, a framed row opened into the plain chunks it holds.
+pub enum GateChunks<'a> {
+    Rows(Vec<(Hash, &'a [u8])>),
+    Framed {
+        plain: Vec<u8>,
+        chunks: Vec<(Hash, usize, usize)>,
+    },
+}
+
+impl<'a> GateChunks<'a> {
+    pub fn open(rows: Vec<(Hash, &'a [u8])>) -> Result<Self, WireError> {
+        match rows.as_slice() {
+            [(hash, body)] if *hash == FRAME_HASH => Self::framed(body),
+            _ => Ok(Self::Rows(rows)),
+        }
+    }
+
+    pub fn framed(body: &[u8]) -> Result<Self, WireError> {
+        let mut reader = Reader::new(body);
+        let id = reader.var()?;
+        let dictionary = dictionary::shipped(id).ok_or(WireError::Dictionary(id))?;
+        let count = usize::try_from(reader.var()?).map_err(|_| WireError::Truncated)?;
+        let mut chunks = Vec::with_capacity(count.min(reader.rest() / (HASH_BYTES + 1)));
+        let mut total = 0_usize;
+        for _ in 0..count {
+            let hash = reader.array::<HASH_BYTES>()?;
+            let len = usize::try_from(reader.var()?).map_err(|_| WireError::Truncated)?;
+            let end = total.checked_add(len).ok_or(WireError::Truncated)?;
+            chunks.push((hash, total, end));
+            total = end;
+        }
+        let plain = dictionary::decompress(&body[reader.at..], dictionary, Some(total as u64))?;
+        if plain.len() != total {
+            return Err(WireError::Length {
+                declared: total as u64,
+                actual: plain.len() as u64,
+            });
+        }
+        Ok(Self::Framed { plain, chunks })
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Rows(rows) => rows.len(),
+            Self::Framed { chunks, .. } => chunks.len(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[must_use]
+    pub fn get(&self, ord: usize) -> Option<(Hash, &[u8])> {
+        match self {
+            Self::Rows(rows) => rows.get(ord).map(|(hash, body)| (*hash, *body)),
+            Self::Framed { plain, chunks } => chunks
+                .get(ord)
+                .map(|(hash, start, end)| (*hash, &plain[*start..*end])),
+        }
+    }
+}
+
 pub fn chunk_body(row: &ChunkRow, compressed: Option<u64>) -> Result<Vec<u8>, WireError> {
     let body = match compressed {
         None => row.body.clone(),
@@ -1638,7 +1761,7 @@ pub(crate) fn decode_plain(
             turn,
         },
         entries,
-        compressed: (flags & COMPRESSED != 0).then_some(dictionary),
+        compressed: (flags & COMPRESSED != 0 && flags & FRAMED == 0).then_some(dictionary),
         chunked: flags & CHUNKED != 0,
     })
 }

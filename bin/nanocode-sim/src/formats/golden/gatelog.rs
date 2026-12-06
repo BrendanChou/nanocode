@@ -1138,17 +1138,22 @@ impl LogHost {
         let session = param_int(params, 0)?;
         let seqs = list(param_text(params, 1)?)?;
         let ords = list(param_text(params, 2)?)?;
-        Ok(seqs
-            .iter()
-            .zip(&ords)
-            .enumerate()
-            .filter_map(|(at, (seq, ord))| {
-                tables
-                    .chunks
-                    .get(&(session, *seq, *ord))
-                    .map(|(hash, body)| {
-                        vec![int(at as i64 + 1), Some(hash.clone()), Some(body.clone())]
-                    })
+        let frame = param_bytes(params, 3)?;
+        let mut rows = BTreeMap::new();
+        for (seq, ord) in seqs.iter().zip(&ords) {
+            if let Some((hash, body)) = tables.chunks.get(&(session, *seq, *ord)) {
+                rows.insert((*seq, *ord), (hash, body));
+            }
+            if let Some((hash, body)) = tables.chunks.get(&(session, *seq, 0))
+                && *hash == frame
+            {
+                rows.insert((*seq, 0), (hash, body));
+            }
+        }
+        Ok(rows
+            .into_iter()
+            .map(|((seq, ord), (hash, body))| {
+                vec![int(seq), int(ord), Some(hash.clone()), Some(body.clone())]
             })
             .collect())
     }
