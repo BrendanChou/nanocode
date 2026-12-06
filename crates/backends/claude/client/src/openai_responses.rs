@@ -119,6 +119,8 @@ pub fn build_request_body(
         && (body.contains_key("tools") || choice.as_str() == Some("none"))
     {
         body.insert("tool_choice".to_owned(), choice);
+    } else if body.contains_key("tools") {
+        body.insert("tool_choice".to_owned(), Value::String("auto".to_owned()));
     }
     if !session_id.is_empty() {
         body.insert(
@@ -171,13 +173,22 @@ pub fn wire_headers(
     }
     headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers
+        .entry(nanocode_http::types::header::USER_AGENT)
+        .or_insert(HeaderValue::from_static(concat!(
+            "nanocode/",
+            env!("CARGO_PKG_VERSION")
+        )));
     if subscription {
         headers.insert("originator", HeaderValue::from_static("codex_cli_rs"));
         if !session_id.is_empty() {
             let session = HeaderValue::from_str(session_id)
                 .map_err(|_| ClaudeError::Protocol("invalid OpenAI session_id header".into()))?;
             headers.insert("session_id", session.clone());
-            headers.insert("thread_id", session);
+            headers.insert("session-id", session.clone());
+            headers.insert("thread_id", session.clone());
+            headers.insert("thread-id", session.clone());
+            headers.insert("x-client-request-id", session);
         }
     }
     if hedge {
@@ -234,9 +245,38 @@ async fn poll_openai_stream(
             Ok(false) => {}
             Err(error) => return Some((Err(redact_error(error, &state.sse.credentials)), None)),
         }
+        if state.eof_flushed {
+            let error = if !state.saw_any_bytes {
+                ClaudeError::StreamError {
+                    kind: "empty_response".to_owned(),
+                    message: "OpenAI Responses returned an empty 200 stream".to_owned(),
+                }
+            } else {
+                ClaudeError::IncompleteStream
+            };
+            return Some((Err(error), None));
+        }
         match state.sse.response.next().await {
-            Some(Ok(chunk)) => state.sse.push(&chunk),
-            None => return Some((Err(ClaudeError::IncompleteStream), None)),
+            Some(Ok(chunk)) => {
+                if !chunk.is_empty() {
+                    state.saw_any_bytes = true;
+                }
+                state.sse.push(&chunk);
+            }
+            None => {
+                state.eof_flushed = true;
+                if state.saw_any_bytes {
+                    state.sse.push(b"\n\n");
+                    continue;
+                }
+                return Some((
+                    Err(ClaudeError::StreamError {
+                        kind: "empty_response".to_owned(),
+                        message: "OpenAI Responses returned an empty 200 stream".to_owned(),
+                    }),
+                    None,
+                ));
+            }
             Some(Err(error)) => return Some((Err(ClaudeError::Transport(error)), None)),
         }
     }
@@ -439,9 +479,10 @@ fn push_assistant_block(
         "thinking" => {
             if let Some(sig) = block.get("signature").and_then(Value::as_str)
                 && let Some(raw) = sig.strip_prefix(REASONING_SIGNATURE_PREFIX)
-                && let Ok(item) = serde_json::from_str::<Value>(raw)
-                && item.is_object()
+                && let Ok(mut item) = serde_json::from_str::<Value>(raw)
+                && let Some(object) = item.as_object_mut()
             {
+                object.remove("status");
                 input.push(item);
             }
         }
@@ -652,6 +693,8 @@ struct OpenAiStream {
     response_model: String,
     started: bool,
     finished: bool,
+    saw_any_bytes: bool,
+    eof_flushed: bool,
     next_block_index: usize,
     active_text_block: Option<usize>,
     active_thinking_block: Option<usize>,
@@ -676,6 +719,8 @@ impl OpenAiStream {
             response_id: String::new(),
             started: false,
             finished: false,
+            saw_any_bytes: false,
+            eof_flushed: false,
             next_block_index: 0,
             active_text_block: None,
             active_thinking_block: None,
@@ -912,7 +957,7 @@ impl OpenAiStream {
             "response.output_item.added" => self.handle_item_added(&event),
             "response.function_call_arguments.delta" => self.handle_function_args_delta(&event),
             "response.output_item.done" => self.handle_item_done(&event)?,
-            "response.completed" | "response.incomplete" => self.handle_completed(&event)?,
+            "response.completed" | "response.done" | "response.incomplete" => self.handle_completed(&event)?,
             "response.failed" | "error" => return Err(extract_stream_error(&event)),
             _ => {}
         }

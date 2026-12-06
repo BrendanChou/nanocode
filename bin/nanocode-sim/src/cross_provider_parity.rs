@@ -1071,8 +1071,57 @@ async fn check_claude_openai_streams(
         ));
     }
 
+    let done_no_trailing_blank = format!(
+        "data: {}\n\ndata: {}",
+        json!({ "type": "response.output_text.delta", "delta": "done-ok" }),
+        json!({
+            "type": "response.done",
+            "response": {
+                "id": "resp_done1",
+                "model": "gpt-6.2-astra",
+                "status": "completed",
+                "usage": { "input_tokens": 12, "output_tokens": 4 }
+            }
+        }),
+    );
+    let done_events = collect_claude_stream(done_no_trailing_blank, "gpt-6.2-astra").await?;
+    let done_stop = done_events.iter().find_map(|ev| match ev {
+        StreamEvent::MessageDelta { delta, .. } => delta.stop_reason,
+        _ => None,
+    });
+    if done_stop != Some(StopReason::EndTurn) {
+        return Err(format!(
+            "response.done without trailing blank line did not emit EndTurn: {done_stop:?}"
+        ));
+    }
+
+    let mut empty_headers = nanocode_http::types::header::HeaderMap::new();
+    empty_headers.insert(
+        nanocode_http::types::header::CONTENT_TYPE,
+        nanocode_http::types::header::HeaderValue::from_static("text/event-stream"),
+    );
+    let empty_resp = nanocode_backend_claude_client::transport::HttpResponse::new(
+        nanocode_http::StatusCode::OK,
+        empty_headers,
+        Box::pin(nanocode_sync::stream::empty()),
+    );
+    let mut empty_stream = openai_responses::stream_response(
+        empty_resp,
+        Vec::new(),
+        "gpt-6.2-astra".to_owned(),
+    )
+    .map_err(|error| format!("stream_response failed on empty body: {error}"))?;
+    match empty_stream.next().await {
+        Some(Err(error)) if !error.is_transient() => {}
+        other => {
+            return Err(format!(
+                "empty 200 stream must fail fast with non-transient error, got {other:?}"
+            ));
+        }
+    }
+
     digest = fnv(digest, b"claude_openai_streams_ok");
-    Ok((digest, 4))
+    Ok((digest, 6))
 }
 
 async fn run_claude_openai_e2e_one(
