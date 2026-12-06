@@ -2352,24 +2352,23 @@ pub fn report(
     mutation: CrossProviderParityMutation,
     totals: &CrossProviderParityStats,
 ) -> ExitCode {
-    let count = seeds.end - seeds.start;
-    let label = mutation.name();
     println!(
-        "summary scenario=cross_provider_parity seeds={}..{} count={count} passed={passed} failed={failed} twice={twice} mutation={label} claude_openai_wire={} claude_openai_stream={} claude_openai_e2e={} codex_anthropic_wire={} codex_anthropic_stream={} codex_anthropic_e2e={} model_selection_cells={}",
+        "RESULT seeds={}..{} scenario=cross_provider_parity mutation={} passed={passed} failed={failed} twice={twice} stats={totals:?}",
         seeds.start,
         seeds.end,
-        totals.claude_openai_wire,
-        totals.claude_openai_stream,
-        totals.claude_openai_e2e,
-        totals.codex_anthropic_wire,
-        totals.codex_anthropic_stream,
-        totals.codex_anthropic_e2e,
-        totals.model_selection_cells,
+        mutation.name()
     );
-    if failed == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+    match mutation {
+        CrossProviderParityMutation::None if failed == 0 => ExitCode::SUCCESS,
+        CrossProviderParityMutation::None => ExitCode::FAILURE,
+        _ if failed > 0 => {
+            println!("MUTATION {} caught by {failed} seeds", mutation.name());
+            ExitCode::SUCCESS
+        }
+        _ => {
+            println!("MUTATION {} NOT caught", mutation.name());
+            ExitCode::FAILURE
+        }
     }
 }
 
