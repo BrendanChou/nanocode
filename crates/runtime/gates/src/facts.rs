@@ -2433,6 +2433,7 @@ impl FactLogs for GateFacts {
             let passes = log
                 .visit(move |facts| {
                     let mut passes: Vec<(String, Option<String>)> = Vec::new();
+                    let mut compacting = false;
                     for fact in facts {
                         match fact {
                             Fact::Input(input)
@@ -2442,7 +2443,15 @@ impl FactLogs for GateFacts {
                                     passes.push((input.turn.clone(), None));
                                 }
                             }
+                            Fact::Decision(Decision::Backend(body))
+                                if extract.decided(body) == Decided::Compaction =>
+                            {
+                                compacting = true;
+                            }
                             Fact::ModelOut(out) => {
+                                if std::mem::take(&mut compacting) {
+                                    continue;
+                                }
                                 if let (Some((_, answer)), Value::Inline(response)) =
                                     (passes.last_mut(), &out.response)
                                 {

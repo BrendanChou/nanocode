@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use nanocode_durability::{StoreError, StoreFuture};
 use nanocode_gatelog::Block;
-use nanocode_gates::{Extract, GateFacts, used};
+use nanocode_gates::{Decided, Extract, GateFacts, used};
 use nanocode_subagents::facts::{Calls, Host, Probe, Use};
 use serde_json::{Value, value::RawValue};
 
@@ -46,6 +46,10 @@ impl Calls for Extracted {
                 .into_bytes()),
             other => Err(format!("a tool output holds no text: {other}")),
         }
+    }
+
+    fn compaction(&self, decision: &RawValue) -> bool {
+        self.0.decided(decision) == Decided::Compaction
     }
 }
 

@@ -5,8 +5,8 @@ use std::{
 
 use nanocode_agent_core::usage::{UsdAmount, usd_number};
 use nanocode_durability_core::{
-    AgentMessageInput, Append, Digest, Fact, FactLog, FactLogs, Input, InputKind, Marker, Outcome,
-    Replay, StoreError, StoreFuture, StoredFact, TurnStatus, Value,
+    AgentMessageInput, Append, Decision, Digest, Fact, FactLog, FactLogs, Input, InputKind, Marker,
+    Outcome, Replay, StoreError, StoreFuture, StoredFact, TurnStatus, Value,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -34,6 +34,10 @@ pub trait Calls: Send + Sync {
     fn uses(&self, response: &RawValue) -> Result<Vec<Use>, String>;
 
     fn bytes(&self, output: &RawValue) -> Result<Vec<u8>, String>;
+
+    fn compaction(&self, _decision: &RawValue) -> bool {
+        false
+    }
 }
 
 pub trait Probe: Send + Sync {
@@ -550,6 +554,7 @@ struct Session {
     output: serde_json::Value,
     submitted: Option<u64>,
     settled: Option<(u64, serde_json::Value)>,
+    compacting: bool,
 }
 
 fn read(
@@ -646,6 +651,7 @@ impl Session {
         output: serde_json::Value::Null,
         submitted: None,
         settled: None,
+        compacting: false,
         }
     }
 }
@@ -700,7 +706,17 @@ fn read_fact<'a>(
                 _ => {}
             }
         }
+        Fact::Decision(Decision::Backend(body)) => {
+            if calls.compaction(body)
+                && !mutated(Mutation::FactsCompactionReadAsModelOut)
+            {
+                session.compacting = true;
+            }
+        }
         Fact::ModelOut(out) => {
+            if std::mem::take(&mut session.compacting) {
+                return Ok(());
+            }
             let uses = calls
                 .uses(values.get(&out.response)?)
                 .map_err(|error| invalid("holds a model output it cannot read", error))?;
@@ -719,6 +735,7 @@ fn read_fact<'a>(
             turn,
             status: TurnStatus::Finished { .. },
         }) => {
+            session.compacting = false;
             session.finished += 1;
             session.closed.insert(turn.clone());
         }

@@ -11,8 +11,8 @@ use std::{
 };
 
 use nanocode_durability_core::{
-    BlockRef, EffectResult, Fact, FactLog, Input, Intent, IntentTarget, Marker, ModelOut, Outcome,
-    StoreError, StoreFuture, StoredFact, TurnStatus, Value,
+    BlockRef, Decision, EffectResult, Fact, FactLog, Input, InputKind, Intent, IntentTarget,
+    Marker, ModelOut, Outcome, StoreError, StoreFuture, StoredFact, TurnStatus, Value,
 };
 use nanocode_gatelog::{
     AtRisk, Block, ChunkKey, ChunkSink, Codec, Content, Encoded, Entry, GateError, GateStore, Hash,
@@ -27,7 +27,7 @@ use nanocode::{
     },
 };
 use nanocode_backend_codex::durability::CodexExtract;
-use nanocode_gates::{Extract, GateConfig, GateFacts, Messages, Policy, Tools, Window};
+use nanocode_gates::{Decided, Extract, GateConfig, GateFacts, Messages, Policy, Tools, Window};
 use nanocode_subagents::facts::{self, Calls, ChildOf, Recovered, SEND, SPAWN, Tree, Use};
 use nanocode_subagents::sim::Mutation as Crate;
 use nanocode_tool_host::effects::{EffectClass, Recovered as Recovery};
@@ -67,9 +67,10 @@ pub enum Mutation {
     GeminiResultFormatted,
     ListingResumes,
     UnlistedUsesDropped,
+    CompactionReadAsModelOut,
 }
 
-pub const ALL: [Mutation; 23] = [
+pub const ALL: [Mutation; 24] = [
     Mutation::MessageUnkeyed,
     Mutation::SpawnUnprobed,
     Mutation::TreeFromResults,
@@ -93,6 +94,7 @@ pub const ALL: [Mutation; 23] = [
     Mutation::GeminiResultFormatted,
     Mutation::ListingResumes,
     Mutation::UnlistedUsesDropped,
+    Mutation::CompactionReadAsModelOut,
 ];
 
 impl Mutation {
@@ -121,6 +123,7 @@ impl Mutation {
             Self::GeminiResultFormatted => "subagents_gemini_result_formatted",
             Self::ListingResumes => "subagents_listing_resumes",
             Self::UnlistedUsesDropped => "subagents_unlisted_uses_dropped",
+            Self::CompactionReadAsModelOut => "subagents_compaction_read_as_model_out",
         }
     }
 
@@ -128,7 +131,9 @@ impl Mutation {
         match self {
             Self::MessageUnkeyed => Invariant::D3,
             Self::SpawnUnprobed => Invariant::D3,
-            Self::TreeFromResults | Self::UnlistedUsesDropped => Invariant::D1,
+            Self::TreeFromResults
+            | Self::UnlistedUsesDropped
+            | Self::CompactionReadAsModelOut => Invariant::D1,
             Self::TurnUnlogged => Invariant::D1,
             Self::ChildUnkeyed => Invariant::D1,
             Self::ReopenRestarts | Self::ListingResumes => Invariant::D3,
@@ -168,6 +173,7 @@ impl Mutation {
             Self::BatchIdsRandom => Crate::FactsSpawnIdsRandom,
             Self::SpawnsUnread => Crate::FactsSpawnsUnread,
             Self::ListingResumes => Crate::FactsListingResumes,
+            Self::CompactionReadAsModelOut => Crate::FactsCompactionReadAsModelOut,
             Self::ChildInMemory
             | Self::CodexChildInMemory
             | Self::UnlistedUsesDropped
@@ -263,6 +269,7 @@ pub const COVERAGE: &[&str] = &[
     "subagents_live_fork_unrecorded",
     "subagents_live_crash_before_spawn_record",
     "subagents_live_crash_after_spawn_record",
+    "subagents_compacted_reopened",
 ];
 
 const SCOPE: &str = "write-set-subagents";
@@ -453,6 +460,10 @@ impl Calls for Uses {
 
     fn bytes(&self, output: &RawValue) -> Result<Vec<u8>, String> {
         self.0.result(output).map(|(_, bytes)| bytes)
+    }
+
+    fn compaction(&self, decision: &RawValue) -> bool {
+        self.0.decided(decision) == Decided::Compaction
     }
 }
 
@@ -1671,6 +1682,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     live_plan.listed = run.seed & 2 == 0;
     live_scenario(run, &live_plan, Family::of(run.seed))?;
     live_scenario(run, &live_plan, Family::Gemini)?;
+    compacted_scenario(run, &live_plan)?;
     run.count("subagents_children", plan.agents.len() as u64);
     run.count("subagents_sends", plan.sends.len() as u64);
     run.count("subagents_appends", total);
@@ -3773,5 +3785,218 @@ fn live_scenario(run: &mut Run, plan: &Plan, family: Family) -> Result<(), Strin
             ),
         );
     }
+    Ok(())
+}
+
+fn compacted_facts(memory: &Arc<MemoryGates>, family: Family, listed: bool) -> Arc<GateFacts> {
+    Arc::new(GateFacts::new(GateConfig {
+        store: Arc::clone(memory) as Arc<dyn GateStore>,
+        policy: Policy {
+            codec: Codec::Plain,
+            at_risk: AtRisk { max: None },
+            seen: Window::Turns(SEEN_TURNS),
+            thinking: ThinkingRetention::Session,
+        },
+        extract: family.extract(listed),
+        tools: Arc::new(LiveEffects),
+        workspace: None,
+    }))
+}
+
+fn compacted_payload(family: Family) -> (serde_json::Value, serde_json::Value) {
+    match family {
+        Family::Codex => (
+            json!({"compacting": {"prefix": []}}),
+            json!({
+                "output": [{
+                    "type": "function_call",
+                    "id": "fc_stale",
+                    "call_id": "call_stale",
+                    "name": SEND,
+                    "arguments": "{\"agent_id\":1,\"message\":\"stale\"}"
+                }]
+            }),
+        ),
+        Family::Gemini => (
+            json!({"compacting": {"requests": []}}),
+            json!({"text": "compacted summary", "counters": null}),
+        ),
+        Family::Claude => (
+            json!({"compacting": {"retained": 0}}),
+            json!({
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "call_stale",
+                    "name": SEND,
+                    "input": {"agent_id": 1, "message": "stale"}
+                }]
+            }),
+        ),
+    }
+}
+
+async fn write_compacted(writer: &GateFacts, family: Family) -> Result<(), String> {
+    let (decision, summary) = compacted_payload(family);
+    let warmup = "turn-warmup".to_owned();
+    put_live(
+        writer,
+        ROOT,
+        Fact::Input(Input {
+            turn: warmup.clone(),
+            kind: InputKind::Prompt,
+            value: Value::Inline(raw(&json!({"instruction": "warmup"}))?),
+            metadata: Value::Inline(raw(&json!({}))?),
+            hand: None,
+            first: None,
+            session_id: None,
+            item_id: None,
+        }),
+    )
+    .await?;
+    put_live(
+        writer,
+        ROOT,
+        Fact::Decision(Decision::Backend(raw(&json!({"template": true}))?)),
+    )
+    .await?;
+    let warmed = put_live(
+        writer,
+        ROOT,
+        Fact::ModelOut(ModelOut {
+            turn: warmup.clone(),
+            response: Value::Inline(raw(&family.said("ready"))?),
+            content: None,
+            duration_ns: None,
+            attempt: None,
+            replayed: false,
+            time_to_first_event_ns: None,
+            time_to_first_output_ns: None,
+        }),
+    )
+    .await?;
+    put_live(
+        writer,
+        ROOT,
+        Fact::Marker(Marker::Status {
+            turn: warmup,
+            status: TurnStatus::Finished {
+                outcome: Outcome::Completed,
+                last: warmed,
+                result: raw(&json!({}))?,
+                cost_usd: None,
+            },
+        }),
+    )
+    .await?;
+    let turn = ROOT_TURN.to_owned();
+    put_live(
+        writer,
+        ROOT,
+        Fact::Input(Input {
+            turn: turn.clone(),
+            kind: InputKind::Prompt,
+            value: Value::Inline(raw(&json!({"instruction": "compact"}))?),
+            metadata: Value::Inline(raw(&json!({}))?),
+            hand: None,
+            first: None,
+            session_id: None,
+            item_id: None,
+        }),
+    )
+    .await?;
+    put_live(
+        writer,
+        ROOT,
+        Fact::Decision(Decision::Backend(raw(&decision)?)),
+    )
+    .await?;
+    put_live(
+        writer,
+        ROOT,
+        Fact::ModelOut(ModelOut {
+            turn: turn.clone(),
+            response: Value::Inline(raw(&summary)?),
+            content: None,
+            duration_ns: None,
+            attempt: None,
+            replayed: false,
+            time_to_first_event_ns: None,
+            time_to_first_output_ns: None,
+        }),
+    )
+    .await?;
+    let live = [(
+        "call_live".to_owned(),
+        SEND,
+        json!({"agent_id": 1, "message": "after compaction"}),
+    )];
+    let last = put_live(
+        writer,
+        ROOT,
+        Fact::ModelOut(ModelOut {
+            turn: turn.clone(),
+            response: Value::Inline(raw(&family.called(&live))?),
+            content: None,
+            duration_ns: None,
+            attempt: None,
+            replayed: false,
+            time_to_first_event_ns: None,
+            time_to_first_output_ns: None,
+        }),
+    )
+    .await?;
+    put_live(
+        writer,
+        ROOT,
+        Fact::Marker(Marker::Status {
+            turn,
+            status: TurnStatus::Finished {
+                outcome: Outcome::Completed,
+                last,
+                result: raw(&json!({}))?,
+                cost_usd: None,
+            },
+        }),
+    )
+    .await
+    .map(drop)
+}
+
+async fn run_compacted(family: Family, listed: bool) -> Result<(), String> {
+    let memory = Arc::new(MemoryGates::new());
+    let writer = compacted_facts(&memory, family, listed);
+    write_compacted(&writer, family).await?;
+    drop(writer);
+    let reopened = compacted_facts(&memory, family, listed);
+    let tree = facts::rebuild(
+        &*reopened,
+        &*nanocode::gates::gate_children(&reopened).calls,
+        None,
+        ROOT,
+        false,
+    )
+    .await
+    .map_err(|error| format!("rebuild compacted {family:?} tree: {error}"))?;
+    let calls: Vec<&str> = tree.sends.iter().map(|send| send.call.as_str()).collect();
+    if calls != ["call_live"] {
+        return Err(format!(
+            "compacted {family:?} tree recorded {calls:?}, expected [\"call_live\"]"
+        ));
+    }
+    Ok(())
+}
+
+fn compacted_scenario(run: &mut Run, plan: &Plan) -> Result<(), String> {
+    let clock = Clock::new();
+    for family in [Family::Codex, Family::Gemini, Family::Claude] {
+        finished(
+            &format!("reopening compacted {family:?} facts-only tree"),
+            crate::host::entered(run.seed, &clock, || {
+                epoch(run.seed, &clock, run_compacted(family, plan.listed))
+            }),
+        )?;
+    }
+    run.cover("subagents_compacted_reopened");
     Ok(())
 }
