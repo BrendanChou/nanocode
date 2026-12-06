@@ -5,7 +5,7 @@ use crate::prompts::{
     DEFAULT_KEEP_RECENT_TOKENS, DEFAULT_RESERVE_TOKENS, SUMMARIZATION_PROMPT,
     SUMMARIZATION_SYSTEM_PROMPT, SystemPromptOptions, build_system_prompt,
 };
-use crate::tools::{builtin_tool_specs, tool_output_to_pi_content};
+use crate::tools::tool_output_to_pi_content;
 use crate::types::{
     PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage, ProviderKind,
     default_context_window, default_max_output_tokens, estimate_messages_tokens,
@@ -38,6 +38,7 @@ const CLOSING: u8 = 1;
 const STOPPED: u8 = 2;
 
 const MAX_ROUNDS_PER_TURN: usize = 256;
+const MAX_CONSECUTIVE_IDENTICAL_TOOL_ERRORS: usize = 8;
 const ANTHROPIC_DEFAULT_AUTO_COMPACT_CAP: u64 = 190_000;
 const ANTHROPIC_LONG_CONTEXT_THRESHOLD: u64 = 200_000;
 const EMPTY_TURN_RECOVERY_PROMPT: &str = "Your previous response contained no output or tool calls. Continue working on the task or provide your final verified summary.";
@@ -208,8 +209,30 @@ fn prompt_to_contents(prompt: &Prompt) -> Vec<PiContent> {
     blocks
 }
 
-fn collect_tool_specs(runtime: &ToolRuntime, session_id: &str) -> Vec<PiToolSpec> {
-    let mut specs = Vec::new();
+#[derive(Clone, Copy)]
+enum ToolRoute {
+    Direct,
+    ClaudeBash,
+    ClaudeRead,
+    ClaudeWrite,
+    ClaudeEdit,
+    CodexExecCommand,
+}
+
+fn pi_spec(name: &str) -> Option<PiToolSpec> {
+    Some(PiToolSpec {
+        name: name.to_owned(),
+        description: nanocode_backend_pi_tools::description(name)?.to_owned(),
+        parameters: nanocode_backend_pi_tools::parameters(name)?,
+    })
+}
+
+fn collect_tool_specs(
+    runtime: &ToolRuntime,
+    session_id: &str,
+) -> (Vec<PiToolSpec>, std::collections::HashMap<String, ToolRoute>) {
+    let mut raw = Vec::new();
+    let mut names = std::collections::HashSet::new();
     for def in runtime.model_specs(session_id) {
         if let ToolDefinition::Function {
             name,
@@ -218,19 +241,214 @@ fn collect_tool_specs(runtime: &ToolRuntime, session_id: &str) -> Vec<PiToolSpec
             ..
         } = def
         {
+            let name_str = name.to_string();
+            if name_str == "hands" {
+                continue;
+            }
             let schema = serde_json::to_value(&parameters)
                 .unwrap_or_else(|_| json!({ "type": "object", "properties": {} }));
-            specs.push(PiToolSpec {
-                name: name.to_string(),
+            names.insert(name_str.clone());
+            raw.push(PiToolSpec {
+                name: name_str,
                 description: description.to_string(),
                 parameters: schema,
             });
         }
     }
-    if specs.is_empty() {
-        return builtin_tool_specs();
+
+    let mut specs = Vec::new();
+    let mut routes = std::collections::HashMap::new();
+    let mut hidden_aliases = std::collections::HashSet::new();
+
+    let has_native_pi = crate::tools::HAND_TOOLS
+        .iter()
+        .any(|name| names.contains(*name));
+
+    if has_native_pi {
+        for upper in ["Bash", "Read", "Edit", "Write", "exec_command"] {
+            hidden_aliases.insert(upper);
+        }
+    } else {
+        let mappings: [(&str, &str, ToolRoute); 4] = [
+            ("read", "Read", ToolRoute::ClaudeRead),
+            ("bash", "Bash", ToolRoute::ClaudeBash),
+            ("edit", "Edit", ToolRoute::ClaudeEdit),
+            ("write", "Write", ToolRoute::ClaudeWrite),
+        ];
+        for (pi_name, hand_name, route) in mappings {
+            if names.contains(hand_name) {
+                if let Some(spec) = pi_spec(pi_name) {
+                    specs.push(spec);
+                    routes.insert(pi_name.to_owned(), route);
+                    hidden_aliases.insert(hand_name);
+                }
+            } else if pi_name == "bash" && names.contains("exec_command") {
+                if let Some(spec) = pi_spec("bash") {
+                    specs.push(spec);
+                    routes.insert("bash".to_owned(), ToolRoute::CodexExecCommand);
+                    hidden_aliases.insert("exec_command");
+                }
+            }
+        }
+        if routes.contains_key("bash") {
+            hidden_aliases.insert("exec_command");
+        }
     }
-    specs
+
+    for spec in raw {
+        if hidden_aliases.contains(spec.name.as_str()) || routes.contains_key(&spec.name) {
+            continue;
+        }
+        routes.insert(spec.name.clone(), ToolRoute::Direct);
+        specs.push(spec);
+    }
+
+    (specs, routes)
+}
+
+async fn run_one_tool(
+    runtime: &ToolRuntime,
+    target: &str,
+    args: &Value,
+    call_ctx: ToolContext<'_>,
+) -> std::result::Result<(Vec<PiContent>, bool), String> {
+    let raw_args = serde_json::value::to_raw_value(args).unwrap_or_else(|_| {
+        serde_json::value::RawValue::from_string("{}".to_owned())
+            .unwrap_or_else(|_| unreachable!())
+    });
+    match runtime
+        .execute_tool(target, ToolInput::Function(raw_args), call_ctx)
+        .await
+    {
+        Ok(output) => Ok(tool_output_to_pi_content(&output)),
+        Err(error) => Ok((
+            vec![PiContent::Text {
+                text: error.to_string(),
+            }],
+            true,
+        )),
+    }
+}
+
+async fn execute_routed_tool(
+    runtime: &ToolRuntime,
+    route: ToolRoute,
+    name: &str,
+    arguments: &Value,
+    ctx: ToolContext<'_>,
+) -> std::result::Result<(Vec<PiContent>, bool), String> {
+
+    match route {
+        ToolRoute::Direct => run_one_tool(runtime, name, arguments, ctx).await,
+        ToolRoute::ClaudeBash => {
+            let mut mapped = serde_json::Map::new();
+            if let Some(cmd) = arguments.get("command").and_then(Value::as_str) {
+                mapped.insert("command".to_owned(), Value::String(cmd.to_owned()));
+            }
+            if let Some(secs) = arguments.get("timeout").and_then(Value::as_f64)
+                && secs.is_finite()
+                && secs > 0.0
+            {
+                let ms = (secs * 1000.0).clamp(1000.0, 600_000.0) as u64;
+                mapped.insert("timeout".to_owned(), Value::Number(ms.into()));
+            }
+            run_one_tool(runtime, "Bash", &Value::Object(mapped), ctx).await
+        }
+        ToolRoute::CodexExecCommand => {
+            let mut mapped = serde_json::Map::new();
+            if let Some(cmd) = arguments.get("command").and_then(Value::as_str) {
+                mapped.insert("cmd".to_owned(), Value::String(cmd.to_owned()));
+            }
+            if let Some(secs) = arguments.get("timeout").and_then(Value::as_f64)
+                && secs.is_finite()
+                && secs > 0.0
+            {
+                let ms = (secs * 1000.0).clamp(1000.0, 30_000.0) as u64;
+                mapped.insert("yield_time_ms".to_owned(), Value::Number(ms.into()));
+            }
+            run_one_tool(runtime, "exec_command", &Value::Object(mapped), ctx).await
+        }
+        ToolRoute::ClaudeRead => {
+            let mut mapped = serde_json::Map::new();
+            if let Some(path) = arguments.get("path").and_then(Value::as_str) {
+                mapped.insert("file_path".to_owned(), Value::String(path.to_owned()));
+            }
+            if let Some(offset) = arguments.get("offset") {
+                mapped.insert("offset".to_owned(), offset.clone());
+            }
+            if let Some(limit) = arguments.get("limit") {
+                mapped.insert("limit".to_owned(), limit.clone());
+            }
+            run_one_tool(runtime, "Read", &Value::Object(mapped), ctx).await
+        }
+        ToolRoute::ClaudeWrite => {
+            let mut mapped = serde_json::Map::new();
+            if let Some(path) = arguments.get("path").and_then(Value::as_str) {
+                mapped.insert("file_path".to_owned(), Value::String(path.to_owned()));
+            }
+            if let Some(content) = arguments.get("content").and_then(Value::as_str) {
+                mapped.insert("content".to_owned(), Value::String(content.to_owned()));
+            }
+            run_one_tool(runtime, "Write", &Value::Object(mapped), ctx).await
+        }
+        ToolRoute::ClaudeEdit => {
+            let path = arguments
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let mut pairs: Vec<(String, String)> = Vec::new();
+            if let Some(edits) = arguments.get("edits").and_then(Value::as_array) {
+                for entry in edits {
+                    let old_text = entry
+                        .get("oldText")
+                        .or_else(|| entry.get("old_string"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let new_text = entry
+                        .get("newText")
+                        .or_else(|| entry.get("new_string"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    pairs.push((old_text, new_text));
+                }
+            } else if let Some(old_text) = arguments
+                .get("oldText")
+                .or_else(|| arguments.get("old_string"))
+                .and_then(Value::as_str)
+            {
+                let new_text = arguments
+                    .get("newText")
+                    .or_else(|| arguments.get("new_string"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                pairs.push((old_text.to_owned(), new_text.to_owned()));
+            }
+            if pairs.is_empty() {
+                return Ok((
+                    vec![PiContent::Text {
+                        text: "edit requires non-empty edits array".to_owned(),
+                    }],
+                    true,
+                ));
+            }
+            let mut combined = Vec::new();
+            for (old_text, new_text) in pairs {
+                let mapped = json!({
+                    "file_path": path,
+                    "old_string": old_text,
+                    "new_string": new_text,
+                });
+                let (content, is_err) = run_one_tool(runtime, "Edit", &mapped, ctx.clone()).await?;
+                combined.extend(content);
+                if is_err {
+                    return Ok((combined, true));
+                }
+            }
+            Ok((combined, false))
+        }
+    }
 }
 
 fn emit_event(events: &AgentEventPublisher, kind: AgentEventKind, payload: Value) {
@@ -527,7 +745,7 @@ impl Inner {
             });
         }
 
-        let specs = collect_tool_specs(&self.config.runtime, &self.config.session_id);
+        let (specs, tool_routes) = collect_tool_specs(&self.config.runtime, &self.config.session_id);
         let system_prompt = self.system_prompt(&specs);
         let context_window = effective_auto_compact_window(
             *self.auto_compact.get(),
@@ -546,6 +764,8 @@ impl Inner {
             "Pi turn reached maximum tool rounds ({MAX_ROUNDS_PER_TURN}) without completing"
         )));
         let mut empty_nudged = false;
+        let mut last_tool_error: Option<String> = None;
+        let mut consecutive_tool_errors: usize = 0;
 
         for _round in 0..MAX_ROUNDS_PER_TURN {
             if cancel.is_fired() || self.life() != OPEN {
@@ -689,6 +909,8 @@ impl Inner {
             }
 
             let mut cancelled_at: Option<usize> = None;
+            let mut round_all_errors = true;
+            let mut round_error_sig = String::new();
             for (idx, call) in tool_calls.iter().enumerate() {
                 if cancel.is_fired() || self.life() != OPEN {
                     outcome = Err(NanocodeError::TurnCancelled);
@@ -725,11 +947,6 @@ impl Inner {
                         true,
                     )
                 } else {
-                    let raw_args = serde_json::value::to_raw_value(&call.arguments)
-                        .unwrap_or_else(|_| {
-                            serde_json::value::RawValue::from_string("{}".to_owned())
-                                .unwrap_or_else(|_| unreachable!())
-                        });
                     let ctx = ToolContext::new(
                         self.model_name(),
                         &self.config.session_id,
@@ -739,18 +956,22 @@ impl Inner {
                     )
                     .with_turn_id(Some(&turn_id))
                     .with_root_session_id(Some(&self.config.lineage.root_session_id));
-                    let tool_fut = self.config.runtime.execute_tool(
+                    let route = tool_routes
+                        .get(&call.name)
+                        .copied()
+                        .unwrap_or(ToolRoute::Direct);
+                    let tool_fut = execute_routed_tool(
+                        &self.config.runtime,
+                        route,
                         &call.name,
-                        ToolInput::Function(raw_args),
+                        &call.arguments,
                         ctx,
                     );
                     let cancel_tool = cancel.wait();
                     match select(Box::pin(tool_fut), Box::pin(cancel_tool)).await {
-                        Either::Left((Ok(output), _)) => tool_output_to_pi_content(&output),
+                        Either::Left((Ok(result), _)) => result,
                         Either::Left((Err(error), _)) => (
-                            vec![PiContent::Text {
-                                text: error.to_string(),
-                            }],
+                            vec![PiContent::Text { text: error }],
                             true,
                         ),
                         Either::Right(((), _)) => {
@@ -775,6 +996,25 @@ impl Inner {
                     }),
                 );
 
+                if is_error {
+                    let preview = result_content
+                        .iter()
+                        .filter_map(|block| match block {
+                            PiContent::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .next()
+                        .unwrap_or_default();
+                    let cut = preview.floor_char_boundary(preview.len().min(160));
+                    if !round_error_sig.is_empty() {
+                        round_error_sig.push('|');
+                    }
+                    round_error_sig.push_str(&call.name);
+                    round_error_sig.push(':');
+                    round_error_sig.push_str(&preview[..cut]);
+                } else {
+                    round_all_errors = false;
+                }
                 messages.push(PiMessage::ToolResult {
                     tool_call_id: call.id.clone(),
                     tool_name: call.name.clone(),
@@ -782,6 +1022,27 @@ impl Inner {
                     is_error,
                 });
                 self.messages.set(messages.clone());
+            }
+
+            if cancelled_at.is_none() {
+                if round_all_errors && !round_error_sig.is_empty() {
+                    if last_tool_error.as_deref() == Some(round_error_sig.as_str()) {
+                        consecutive_tool_errors += 1;
+                    } else {
+                        last_tool_error = Some(round_error_sig);
+                        consecutive_tool_errors = 1;
+                    }
+                    if consecutive_tool_errors >= MAX_CONSECUTIVE_IDENTICAL_TOOL_ERRORS {
+                        outcome = Err(NanocodeError::InvalidRequest(format!(
+                            "Pi aborted after {consecutive_tool_errors} consecutive identical tool errors: {}",
+                            last_tool_error.as_deref().unwrap_or_default()
+                        )));
+                        break;
+                    }
+                } else {
+                    last_tool_error = None;
+                    consecutive_tool_errors = 0;
+                }
             }
 
             if let Some(from_idx) = cancelled_at {

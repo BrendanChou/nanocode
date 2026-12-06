@@ -2276,6 +2276,9 @@ fn run_checks(
                 inner_digest = fnv(inner_digest, &d5.to_le_bytes());
                 inner_digest = fnv(inner_digest, &d6.to_le_bytes());
 
+                let d7 = check_pi_pinned_hand_adapter_and_breaker(seed, &clock).await?;
+                inner_digest = fnv(inner_digest, &d7.to_le_bytes());
+
                 Ok::<_, String>((inner_digest, c_stream, 2, x_stream, 2))
             }
             .await;
@@ -2370,3 +2373,304 @@ pub fn report(
     }
 }
 
+async fn check_pi_pinned_hand_adapter_and_breaker(seed: u64, clock: &Arc<Clock>) -> Result<u64, String> {
+    use nanocode::pi::{OpenAiEndpoint, PiBuilder, PiHarness};
+    use nanocode_http::{
+        StatusCode,
+        header::{CONTENT_TYPE, HeaderMap, HeaderValue},
+        layer::{BoxFuture as HttpBoxFuture, Error as HttpError, Request, Response, Sender},
+    };
+    use nanocode_tool_host::{
+        Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, contract::ToolError,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct StubUpperTool {
+        name: &'static str,
+        seen: Arc<nanocode_sync::Atom<Vec<String>>>,
+    }
+
+    impl Tool for StubUpperTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition::function(
+                self.name,
+                format!("stub {}", self.name),
+                json!({ "type": "object", "properties": {}, "additionalProperties": true }),
+            )
+        }
+
+        fn execute<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            input: ToolInput,
+            _context: ToolContext<'life1>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<ToolOutput, ToolError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let raw = match input {
+                ToolInput::Function(raw) => raw.get().to_owned(),
+                _ => String::new(),
+            };
+            let entry = format!("{}:{raw}", self.name);
+            let mut next = (*self.seen.get()).clone();
+            next.push(entry.clone());
+            self.seen.set(next);
+            Box::pin(async move { Ok(ToolOutput::text(format!("ok:{entry}"))) })
+        }
+    }
+
+    struct ScriptedPiSender {
+        turn: AtomicUsize,
+        seen_tools: Arc<nanocode_sync::Atom<Vec<Vec<String>>>>,
+        loop_mode: bool,
+    }
+
+    impl Sender for ScriptedPiSender {
+        fn send(&self, request: Request) -> HttpBoxFuture<'_, Result<Response, HttpError>> {
+            let step = self.turn.fetch_add(1, Ordering::Relaxed);
+            let bytes = request.body.as_bytes().map_or(&[][..], |v| v.as_ref());
+            let tool_names: Vec<String> = serde_json::from_slice::<Value>(bytes)
+                .ok()
+                .and_then(|v| v.get("tools").and_then(Value::as_array).cloned())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_owned))
+                .collect();
+            let mut next = (*self.seen_tools.get()).clone();
+            next.push(tool_names);
+            self.seen_tools.set(next);
+            let loop_mode = self.loop_mode;
+            Box::pin(async move {
+                let sse = if loop_mode {
+                    format!(
+                        "data: {}\n\ndata: {}\n\n",
+                        json!({
+                            "type": "response.output_item.done",
+                            "item": {
+                                "type": "function_call",
+                                "id": format!("fc_{step}"),
+                                "call_id": format!("call_{step}"),
+                                "name": "nonexistent_tool",
+                                "arguments": "{}"
+                            }
+                        }),
+                        json!({
+                            "type": "response.completed",
+                            "response": {
+                                "id": format!("resp_{step}"),
+                                "model": "gpt-6.2-sol",
+                                "status": "completed",
+                                "usage": { "input_tokens": 20, "output_tokens": 14 }
+                            }
+                        })
+                    )
+                } else if step == 0 {
+                    format!(
+                        "data: {}\n\ndata: {}\n\n",
+                        json!({
+                            "type": "response.output_item.done",
+                            "item": {
+                                "type": "function_call",
+                                "id": "fc_0",
+                                "call_id": "call_0",
+                                "name": "bash",
+                                "arguments": r#"{"command":"echo hi","timeout":5}"#
+                            }
+                        }),
+                        json!({
+                            "type": "response.completed",
+                            "response": {
+                                "id": "resp_0",
+                                "model": "gpt-6.2-sol",
+                                "status": "completed",
+                                "usage": { "input_tokens": 30, "output_tokens": 18 }
+                            }
+                        })
+                    )
+                } else {
+                    format!(
+                        "data: {}\n\ndata: {}\n\n",
+                        json!({
+                            "type": "response.output_item.done",
+                            "item": {
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{ "type": "output_text", "text": "done-via-adapter" }]
+                            }
+                        }),
+                        json!({
+                            "type": "response.completed",
+                            "response": {
+                                "id": "resp_1",
+                                "model": "gpt-6.2-sol",
+                                "status": "completed",
+                                "usage": { "input_tokens": 40, "output_tokens": 10 }
+                            }
+                        })
+                    )
+                };
+                let mut headers = HeaderMap::new();
+                headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+                let body = nanocode_sync::stream::iter(vec![Ok(sse.into_bytes())]);
+                Ok(Response::new(StatusCode::OK, headers, Box::pin(body)))
+            })
+        }
+    }
+
+    let seen_calls = Arc::new(nanocode_sync::Atom::new(Vec::<String>::new()));
+    let seen_tools = Arc::new(nanocode_sync::Atom::new(Vec::<Vec<String>>::new()));
+    let tools = nanocode::Tools::builder()
+        .without_defaults()
+        .tool(StubUpperTool {
+            name: "hands",
+            seen: Arc::clone(&seen_calls),
+        })
+        .tool(StubUpperTool {
+            name: "Bash",
+            seen: Arc::clone(&seen_calls),
+        })
+        .tool(StubUpperTool {
+            name: "Read",
+            seen: Arc::clone(&seen_calls),
+        })
+        .tool(StubUpperTool {
+            name: "Write",
+            seen: Arc::clone(&seen_calls),
+        })
+        .tool(StubUpperTool {
+            name: "Edit",
+            seen: Arc::clone(&seen_calls),
+        })
+        .build()
+        .map_err(|e| format!("build tools: {e}"))?;
+
+    let sender = Arc::new(ScriptedPiSender {
+        turn: AtomicUsize::new(0),
+        seen_tools: Arc::clone(&seen_tools),
+        loop_mode: false,
+    });
+    let harness = PiHarness::new()
+        .openai(OpenAiEndpoint {
+            base_url: "https://api.openai.com/v1".to_owned(),
+            api_key: Some("test-key".to_owned()),
+            subscription: false,
+            model_prefix: None,
+        })
+        .sender(sender)
+        .tools(tools);
+    let kv1 = SimSql::open(seed ^ 0x1111, clock);
+    let store1 = nanocode::session_store(kv1.store()).map_err(|e| format!("store1: {e}"))?;
+    let nc = nanocode::Nanocode::builder()
+        .runner_management(false)
+        .durability(store1)
+        .pi(harness)
+        .for_backend::<nanocode::pi::Pi>()
+        .model("gpt-6.2-sol".to_owned())
+        .workspace("/workspace")
+        .build()
+        .map_err(|e| format!("build nc: {e}"))?;
+    let (agent, events) = nc
+        .spawn()
+        .thinking(Thinking::Max)
+        .build()
+        .await
+        .map_err(|e| format!("open pi adapter session: {e}"))?;
+    drop(events);
+    let turn = agent
+        .prompt("run echo hi")
+        .await
+        .map_err(|e| format!("prompt pi adapter turn: {e}"))?
+        .result()
+        .await
+        .map_err(|e| format!("run pi adapter turn: {e}"))?;
+    if turn.final_message != "done-via-adapter" {
+        return Err(format!("unexpected pi adapter final message: {}", turn.final_message));
+    }
+    let advertised = seen_tools.get();
+    let first_tools = advertised
+        .first()
+        .ok_or_else(|| "pi adapter sent no tool specs".to_owned())?;
+    if first_tools.iter().any(|name| name == "hands" || name == "Bash") {
+        return Err(format!("pi adapter leaked hands/Bash: {first_tools:?}"));
+    }
+    for expected in ["read", "bash", "edit", "write"] {
+        if !first_tools.iter().any(|name| name == expected) {
+            return Err(format!("pi adapter missing {expected}: {first_tools:?}"));
+        }
+    }
+    let calls = seen_calls.get();
+    if !calls
+        .iter()
+        .any(|c| c.starts_with("Bash:") && c.contains("echo hi") && c.contains("5000"))
+    {
+        return Err(format!("pi bash call did not translate to Bash(timeout=5000): {calls:?}"));
+    }
+
+    let empty_tools = nanocode::Tools::builder()
+        .without_defaults()
+        .build()
+        .map_err(|e| format!("empty tools: {e}"))?;
+    let breaker_seen = Arc::new(nanocode_sync::Atom::new(Vec::<Vec<String>>::new()));
+    let breaker_sender = Arc::new(ScriptedPiSender {
+        turn: AtomicUsize::new(0),
+        seen_tools: Arc::clone(&breaker_seen),
+        loop_mode: true,
+    });
+    let breaker_harness = PiHarness::new()
+        .openai(OpenAiEndpoint {
+            base_url: "https://api.openai.com/v1".to_owned(),
+            api_key: Some("test-key".to_owned()),
+            subscription: false,
+            model_prefix: None,
+        })
+        .sender(Arc::clone(&breaker_sender) as Arc<dyn Sender>)
+        .tools(empty_tools);
+    let kv2 = SimSql::open(seed ^ 0x2222, clock);
+    let store2 = nanocode::session_store(kv2.store()).map_err(|e| format!("store2: {e}"))?;
+    let nc2 = nanocode::Nanocode::builder()
+        .runner_management(false)
+        .durability(store2)
+        .pi(breaker_harness)
+        .for_backend::<nanocode::pi::Pi>()
+        .model("gpt-6.2-sol".to_owned())
+        .workspace("/workspace")
+        .build()
+        .map_err(|e| format!("build nc2: {e}"))?;
+    let (agent2, events2) = nc2
+        .spawn()
+        .thinking(Thinking::Max)
+        .build()
+        .await
+        .map_err(|e| format!("open pi breaker session: {e}"))?;
+    drop(events2);
+    let breaker_res = agent2
+        .prompt("trigger breaker")
+        .await
+        .map_err(|e| format!("prompt pi breaker turn: {e}"))?
+        .result()
+        .await;
+    if breaker_res.is_ok() {
+        return Err("pi circuit breaker must abort consecutive identical tool errors".to_owned());
+    }
+    let rounds = breaker_sender.turn.load(Ordering::Relaxed);
+    if rounds != 8 {
+        return Err(format!("pi circuit breaker must stop at 8 rounds, ran {rounds}"));
+    }
+    if breaker_seen
+        .get()
+        .first()
+        .is_some_and(|list| !list.is_empty())
+    {
+        return Err("pi with empty ToolRuntime must not advertise fake builtin tools".to_owned());
+    }
+
+    Ok(fnv(seed ^ 0x5069_6164, b"pi_pinned_hand_adapter_and_breaker_ok"))
+}

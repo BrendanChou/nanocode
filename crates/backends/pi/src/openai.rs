@@ -189,7 +189,11 @@ pub fn build_request_body(
                 for block in content {
                     match block {
                         PiContent::ReasoningItem { item } => {
-                            input.push(item.clone());
+                            let mut cleaned = item.clone();
+                            if let Some(object) = cleaned.as_object_mut() {
+                                object.remove("status");
+                            }
+                            input.push(cleaned);
                         }
                         PiContent::Text { text } if !text.is_empty() => {
                             text_parts.push(json!({
@@ -427,6 +431,10 @@ pub async fn run_stream(
         {
             headers.insert(HeaderName::from_static("authorization"), val);
         }
+        headers.insert(
+            HeaderName::from_static("user-agent"),
+            HeaderValue::from_static(concat!("nanocode/", env!("CARGO_PKG_VERSION"))),
+        );
         if endpoint.subscription {
             headers.insert(
                 HeaderName::from_static("originator"),
@@ -435,7 +443,10 @@ pub async fn run_stream(
             if !session_id.is_empty()
                 && let Ok(val) = HeaderValue::from_str(session_id)
             {
-                headers.insert(HeaderName::from_static("session_id"), val);
+                headers.insert(HeaderName::from_static("session_id"), val.clone());
+                headers.insert(HeaderName::from_static("session-id"), val.clone());
+                headers.insert(HeaderName::from_static("thread-id"), val.clone());
+                headers.insert(HeaderName::from_static("x-client-request-id"), val);
             }
         }
 
@@ -557,7 +568,7 @@ impl StreamAccumulator {
                     self.push_output_item(item);
                 }
             }
-            "response.completed" | "response.incomplete" => {
+            "response.completed" | "response.done" | "response.incomplete" => {
                 if let Some(resp) = value.get("response") {
                     self.apply_response_summary(resp);
                 }
