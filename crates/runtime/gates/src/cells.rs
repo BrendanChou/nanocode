@@ -49,6 +49,9 @@ pub struct Cells {
     held: BTreeMap<String, BTreeSet<u32>>,
     /// Slot rows to write before the rows that name them.
     pending: Vec<(String, u32, String)>,
+    /// The pending slots whose row this writer neither read nor wrote, which
+    /// may already hold the value when a reopened session places it again.
+    unverified: BTreeSet<(String, u32)>,
     split: bool,
 }
 
@@ -113,13 +116,6 @@ struct Journals {
 
 #[cfg(not(nanocode_gates_only))]
 #[derive(Serialize)]
-struct InlineRef<'a> {
-    cells: &'a BTreeMap<u64, Vec<CellJournalUpdate>>,
-    stored: &'a Option<String>,
-}
-
-#[cfg(not(nanocode_gates_only))]
-#[derive(Serialize)]
 struct JournalsRef<'a> {
     cells: &'a BTreeMap<u64, Vec<CellJournalUpdate>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -147,13 +143,6 @@ fn slot_session(session_id: &str, name: &str, slot: u32) -> Session {
         let _ = write!(id, "{byte:02x}");
     }
     Session::new(id)
-}
-
-/// Whether writers emit format 2: only once a release reads it and
-/// `formats::DEFAULT_CELLS` names it, so a rollback still reads every row.
-#[cfg(not(nanocode_gates_only))]
-fn split_written() -> bool {
-    nanocode_gatelog::formats::cells_default() == Some(CELLS_VERSION)
 }
 
 #[cfg(not(nanocode_gates_only))]
@@ -273,20 +262,6 @@ impl Cells {
         Ok(versioned(&json.map_err(|error| error.to_string())?))
     }
 
-    /// The journals row of format 1, stored values inline, which writers emit
-    /// until `formats::DEFAULT_CELLS` names format 2.
-    pub fn encode_inline(&self) -> Result<Vec<u8>, String> {
-        let json = serde_json::to_vec(&InlineRef {
-            cells: &self.cells,
-            stored: &self.stored,
-        })
-        .map_err(|error| error.to_string())?;
-        let mut body = Vec::with_capacity(1 + json.len());
-        body.push(CELLS_INLINE_VERSION);
-        body.extend_from_slice(&json);
-        Ok(body)
-    }
-
     /// The stored row of format 2, placing the current values in slots, or
     /// None while the session has no stored values.
     fn encode_stored(&mut self) -> Result<Option<Vec<u8>>, String> {
@@ -340,10 +315,15 @@ impl Cells {
                 .map(|(_, slot, _)| *slot),
         );
         let slot = (0..).find(|slot| !busy.contains(slot)).unwrap_or(u32::MAX);
-        self.known
+        if self
+            .known
             .entry(name.to_owned())
             .or_default()
-            .insert(slot, digest);
+            .insert(slot, digest)
+            .is_none()
+        {
+            self.unverified.insert((name.to_owned(), slot));
+        }
         self.pending.push((name.to_owned(), slot, text));
         slot
     }
@@ -770,17 +750,6 @@ async fn persist<S: GateStore + ?Sized>(
     cells: &mut Cells,
     write: Write,
 ) -> Result<(), String> {
-    if !split_written() {
-        if matches!(write, Write::None) {
-            return Ok(());
-        }
-        let body = cells.encode_inline()?;
-        cells.split = false;
-        return store
-            .put_cells(id, &body)
-            .await
-            .map_err(|error| error.to_string());
-    }
     let journals = matches!(write, Write::Journals) || !cells.split;
     let stored = matches!(write, Write::Stored) || !cells.split;
     if !journals && !stored {
@@ -793,11 +762,19 @@ async fn persist<S: GateStore + ?Sized>(
         None
     };
     for (name, slot, text) in std::mem::take(&mut cells.pending) {
+        let session = slot_session(id.id(), &name, slot);
+        let body = versioned(text.as_bytes());
+        if cells.unverified.remove(&(name, slot))
+            && store
+                .cells(&session)
+                .await
+                .map_err(|error| error.to_string())?
+                .is_some_and(|stored| stored == body)
+        {
+            continue;
+        }
         store
-            .put_cells(
-                &slot_session(id.id(), &name, slot),
-                &versioned(text.as_bytes()),
-            )
+            .put_cells(&session, &body)
             .await
             .map_err(|error| error.to_string())?;
     }
