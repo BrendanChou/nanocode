@@ -730,7 +730,13 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         if gate.header.epoch != head.epoch || seq != head.next() {
             return Err(self.fenced_sqlite(session).await);
         }
-        if expected.epoch > 0 && self.slots.get(&session.key()).is_some() {
+        if expected.epoch > 0 {
+            if self.slots.get(&session.key()).is_none() {
+                let claimed = self.claim_sqlite(session).await.map_err(GateError::Backend)?;
+                if claimed.last != expected.last || claimed.root != expected.root {
+                    return Err(GateError::Fenced { head: claimed });
+                }
+            }
             return self.append_sqlite(session, head, gate, templates).await;
         }
         let at = i64::try_from(seq)
