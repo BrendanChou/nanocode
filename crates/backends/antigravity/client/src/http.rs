@@ -23,6 +23,10 @@ pub const USER_AGENT_VERTEX_EXPRESS: &str = "antigravity/cli/1.5.13 (aidev_clien
 pub const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 pub const VERTEX_GLOBAL_BASE_URL: &str = "https://aiplatform.googleapis.com";
 pub const VERTEX_GLOBAL_LOCATION: &str = "global";
+const VERTEX_US_BASE_URL: &str = "https://aiplatform.us.rep.googleapis.com";
+const VERTEX_US_LOCATION: &str = "us";
+const VERTEX_EU_BASE_URL: &str = "https://aiplatform.eu.rep.googleapis.com";
+const VERTEX_EU_LOCATION: &str = "eu";
 pub const SETUP_COMMAND: &str = "nanocode setup google";
 pub const ADC_LOGIN_COMMAND: &str = "gcloud auth application-default login";
 pub const SERVICE_DISABLED_BACKOFF: [Duration; 2] =
@@ -405,6 +409,8 @@ fn enabled(value: Option<String>) -> bool {
 pub fn vertex_base_url(location: &str) -> String {
     match location {
         VERTEX_GLOBAL_LOCATION => VERTEX_GLOBAL_BASE_URL.to_owned(),
+        VERTEX_US_LOCATION => VERTEX_US_BASE_URL.to_owned(),
+        VERTEX_EU_LOCATION => VERTEX_EU_BASE_URL.to_owned(),
         location => format!("https://{location}-aiplatform.googleapis.com"),
     }
 }
