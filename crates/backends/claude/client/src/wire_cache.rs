@@ -962,7 +962,7 @@ impl ExternalChunk {
                 true
             }
             ExternalChunkSource::Blob(blob) => {
-                dst.resize(blob.len(), 0);
+                sized(dst, blob.len());
                 blob.read_at(0, dst)
             }
             ExternalChunkSource::Frame(blob) => {
@@ -977,7 +977,7 @@ impl ExternalChunk {
                 checks,
             } => {
                 if let Some(blob) = checks.spilled.get() {
-                    dst.resize(blob.len(), 0);
+                    sized(dst, blob.len());
                     return blob.read_at(0, dst);
                 }
                 let Some(frame) = section.read(range.clone()) else {
@@ -999,6 +999,14 @@ impl ExternalChunk {
                 true
             }
         }
+    }
+}
+
+fn sized(dst: &mut Vec<u8>, len: usize) {
+    if dst.capacity() < len {
+        *dst = vec![0; len];
+    } else {
+        dst.resize(len, 0);
     }
 }
 

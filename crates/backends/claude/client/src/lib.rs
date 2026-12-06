@@ -4556,7 +4556,7 @@ impl transport::layer::BodySource for JoinedSource {
                                         &this.scratch,
                                     )))
                                 } else {
-                                    let mut fresh = Vec::with_capacity(ext.len());
+                                    let mut fresh = Vec::new();
                                     assert!(
                                         ext.read_bytes_into_with(&mut fresh, &mut this.decoder),
                                         "an external wire chunk is readable"
@@ -4684,7 +4684,7 @@ impl transport::layer::BodySource for JoinedSource {
                                         &this.scratch,
                                     )))
                                 } else {
-                                    let mut fresh = Vec::with_capacity(ext.len());
+                                    let mut fresh = Vec::new();
                                     assert!(
                                         ext.read_bytes_into_with(&mut fresh, &mut this.decoder),
                                         "an external wire chunk is readable"
