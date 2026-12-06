@@ -15,12 +15,47 @@ use crate::ImageDetail;
 
 pub const DEFAULT_TOOL_OUTPUT_TOKENS: usize = usize::MAX;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub enum ToolOutputBody {
     Text(String),
 
     Content(Vec<ToolOutputContent>),
+}
+
+impl<'de> Deserialize<'de> for ToolOutputBody {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Body;
+
+        impl<'de> serde::de::Visitor<'de> for Body {
+            type Value = ToolOutputBody;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("tool output text or content items")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
+                Ok(ToolOutputBody::Text(text.to_owned()))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, text: String) -> Result<Self::Value, E> {
+                Ok(ToolOutputBody::Text(text))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut items: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut content = Vec::with_capacity(items.size_hint().unwrap_or(0).min(64));
+                while let Some(item) = items.next_element()? {
+                    content.push(item);
+                }
+                Ok(ToolOutputBody::Content(content))
+            }
+        }
+
+        deserializer.deserialize_any(Body)
+    }
 }
 
 impl ToolOutputBody {

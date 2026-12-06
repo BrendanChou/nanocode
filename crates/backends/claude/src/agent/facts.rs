@@ -884,7 +884,9 @@ impl State {
         let output = crate::durability::tool_output_raw(content, is_error, metadata)
             .map_err(provider_error)?;
         let status_str = if is_error { "failed" } else { "completed" };
-        let structured_raw = tool_structured_result.map(|v| raw(v)).transpose()?;
+        let structured_raw = tool_structured_result
+            .map(|v| raw(v).map(std::sync::Arc::from))
+            .transpose()?;
         let fact = Fact::EffectResult(EffectResult {
             call_id: id.to_owned(),
             output,

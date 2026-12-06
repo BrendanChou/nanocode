@@ -214,7 +214,7 @@ pub struct EffectResult<V> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub structured_result: Option<Box<RawValue>>,
+    pub structured_result: Option<std::sync::Arc<RawValue>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1106,7 +1106,7 @@ impl<F: DurableFold> Folded<F> {
     pub fn commit(
         mut self,
         sink: &mut impl FactSink,
-        fact: OwnedFact<F::Decision>,
+        fact: &OwnedFact<F::Decision>,
     ) -> Result<(Self, u64), FoldError> {
         let next = sink.next();
         assert!(

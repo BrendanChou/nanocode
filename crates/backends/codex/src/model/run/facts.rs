@@ -445,7 +445,7 @@ pub(super) async fn fact_result(
     };
     let structured_raw = match &completed.structured_result {
         serde_json::Value::Null => None,
-        value => Some(raw(value)?),
+        value => Some(std::sync::Arc::from(raw(value)?)),
     };
     let fact = Fact::EffectResult(EffectResult {
         call_id: completed.call_id.clone(),

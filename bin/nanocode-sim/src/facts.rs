@@ -431,7 +431,7 @@ impl World {
         let committed = writing(&self.log, move |writing| {
             let unsealed = writing.fold().next_fact();
             let (folded, seq) = folded
-                .commit(writing, fact)
+                .commit(writing, &fact)
                 .map_err(failed("commit a fact"))?;
             let facts = logged(writing)?;
             let logged = crate::facts::logged_blobs(writing, &facts)?;

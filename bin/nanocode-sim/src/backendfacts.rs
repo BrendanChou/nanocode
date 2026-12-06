@@ -713,7 +713,7 @@ impl<F: Family> World<F> {
             .expect("the world holds a fold between steps");
         let committed = crate::facts::writing(&self.log, move |writing| {
             let (folded, seq) = folded
-                .commit(writing, fact)
+                .commit(writing, &fact)
                 .map_err(failed("commit a fact"))?;
             let facts = crate::facts::logged(writing)?;
             let blobs = crate::facts::logged_blobs(writing, &facts)?;

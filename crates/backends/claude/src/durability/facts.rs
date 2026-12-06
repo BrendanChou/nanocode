@@ -325,21 +325,20 @@ impl Owner {
     }
 
     async fn commit(&mut self, fact: OwnedFact<super::ClaudeDecision>) -> Result<u64> {
+        let fact = std::sync::Arc::new(fact);
         let seq = self.commit_with(move |_| Ok(Some(fact))).await?;
         seq.ok_or_else(|| {
             NanocodeError::InvalidRequest("a Claude fact decided before its append".into())
         })
     }
 
-    async fn commit_with<D>(&mut self, decide: D) -> Result<Option<u64>>
+    async fn commit_with<D, P>(&mut self, decide: D) -> Result<Option<u64>>
     where
-        D: FnOnce(
-                &ClaudeFold,
-            )
-                -> std::result::Result<Option<OwnedFact<super::ClaudeDecision>>, FoldError>
+        D: FnOnce(&ClaudeFold) -> std::result::Result<Option<P>, FoldError>
             + Clone
             + Send
             + 'static,
+        P: std::borrow::Borrow<OwnedFact<super::ClaudeDecision>>,
     {
         let folded = self.taken().await?;
         let at = folded.seq();
@@ -439,7 +438,7 @@ impl Owner {
         let Some(folded) = self.folded.take() else {
             return Ok(());
         };
-        let folded = match commit_fact_with(&*self.log, folded, |_| Ok(None)).await {
+        let folded = match commit_fact_with(&*self.log, folded, |_| Ok(None::<OwnedFact<_>>)).await {
             Ok((folded, _)) => folded,
             Err(nanocode_durability::StoreError::NotCommitted(_)) => {
                 fold_facts::<ClaudeFold>(&*self.log)

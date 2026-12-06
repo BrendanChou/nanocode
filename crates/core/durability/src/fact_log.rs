@@ -296,7 +296,7 @@ where
     ))
 }
 
-pub async fn commit_fact_with<F, D>(
+pub async fn commit_fact_with<F, D, P>(
     log: &dyn FactLog,
     folded: Folded<F>,
     decide: D,
@@ -304,7 +304,8 @@ pub async fn commit_fact_with<F, D>(
 where
     F: DurableFold + Send + 'static,
     F::Decision: Send + 'static,
-    D: FnOnce(&F) -> Result<Option<OwnedFact<F::Decision>>, FoldError> + Send + 'static,
+    D: FnOnce(&F) -> Result<Option<P>, FoldError> + Send + 'static,
+    P: std::borrow::Borrow<OwnedFact<F::Decision>>,
 {
     let (slot, mut committed) = nanocode_sync::oneshot::channel();
     let after = folded.seq();
@@ -321,7 +322,7 @@ where
                 return Ok(seq);
             };
             let mut forward = Forward(sink);
-            let (mut folded, seq) = folded.commit(&mut forward, fact)?;
+            let (mut folded, seq) = folded.commit(&mut forward, fact.borrow())?;
             if forward.cache_due() {
                 folded = folded.cache(&mut forward)?;
             }
