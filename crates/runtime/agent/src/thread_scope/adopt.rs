@@ -275,7 +275,7 @@ impl Pointers {
         Self {
             retired: fold.retired_tags().collect(),
             last_fact: fold.next_fact() - 1,
-            blobs: fold.values().digests().to_vec(),
+            blobs: fold.values().iter().copied().collect(),
             states: fold.fact_states().map(str::to_owned).collect(),
         }
     }

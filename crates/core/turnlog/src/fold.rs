@@ -668,10 +668,10 @@ fn blob_page_of(key: &str) -> Result<Option<u32>, StoreError> {
         .map_err(|error| invalid(format!("blob page key {key:?} does not decode: {error}")))
 }
 
-fn blob_rows(digests: &[Digest], seqs: &[u64]) -> String {
+fn blob_rows<'a>(digests: impl Iterator<Item = &'a Digest>, seqs: &[u64]) -> String {
     use std::fmt::Write as _;
-    let mut rows = String::with_capacity(digests.len() * BLOB_ROW);
-    for (digest, seq) in digests.iter().zip(seqs) {
+    let mut rows = String::with_capacity(seqs.len() * BLOB_ROW);
+    for (digest, seq) in digests.zip(seqs) {
         for byte in digest.as_bytes() {
             write!(rows, "{byte:02x}").expect("a string takes every write");
         }
@@ -679,7 +679,7 @@ fn blob_rows(digests: &[Digest], seqs: &[u64]) -> String {
     }
     assert_eq!(
         rows.len(),
-        digests.len() * BLOB_ROW,
+        seqs.len() * BLOB_ROW,
         "blob rows are fixed-width"
     );
     rows
@@ -4038,9 +4038,13 @@ impl Fold {
         }
         let (digests, seqs) = blob_entries(page, value)?;
         let first = page as usize * BLOB_PAGE_ROWS;
-        let held = self.values.digests().get(first..first + BLOB_PAGE_ROWS);
+        let held = self.values.len() >= first + BLOB_PAGE_ROWS
+            && self
+                .values
+                .range(first..first + BLOB_PAGE_ROWS)
+                .eq(&digests);
         let placed = self.blob_seqs.get(first..first + BLOB_PAGE_ROWS);
-        if held != Some(digests.as_slice()) || placed != Some(seqs.as_slice()) {
+        if !held || placed != Some(seqs.as_slice()) {
             return Err(invalid(format!(
                 "blob page {page} differs from the blobs the log interned"
             )));
@@ -4104,11 +4108,7 @@ impl Fold {
         }
         Some(Record::Stored {
             key: blob_page_key(self.blob_pages),
-            value: blob_rows(
-                &self.values.digests()[first..end],
-                &self.blob_seqs[first..end],
-            )
-            .into(),
+            value: blob_rows(self.values.range(first..end), &self.blob_seqs[first..end]).into(),
         })
     }
 
@@ -5803,7 +5803,7 @@ impl Fold {
                 }
                 self.blob_pages = *pages;
                 self.blob_cold = (*pages > 0).then(|| ColdBlobs {
-                    tail: values.digests().to_vec(),
+                    tail: values.iter().copied().collect(),
                     seqs: blob_seqs.clone(),
                     pending: Vec::new(),
                 });
@@ -5832,7 +5832,6 @@ impl Fold {
                 }
                 self.folded_through = *through;
                 self.values = values.clone();
-                self.values.reindex();
                 if self.blob_cold.is_some() {
                     self.values = Values::default();
                     self.blob_seqs.clear();
@@ -6397,7 +6396,10 @@ impl Fold {
         take(Record::Folded {
             through: self.next_fact() - 1,
             values: if paged {
-                Values::of(self.values.digests()[first..].to_vec())
+                self.values
+                    .range(first..self.values.len())
+                    .copied()
+                    .collect()
             } else {
                 self.values.clone()
             },

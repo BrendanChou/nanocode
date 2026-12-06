@@ -59,9 +59,9 @@ pub(crate) struct DigestLog {
 }
 
 impl DigestLog {
-    fn from_slice(digests: &[Digest]) -> Self {
+    fn from_values(values: &Values) -> Self {
         let mut log = Self::default();
-        for &digest in digests {
+        for &digest in values.iter() {
             log.push(digest);
         }
         log
@@ -100,12 +100,12 @@ impl DigestLog {
         self.tail.clear();
     }
 
-    fn equals_slice(&self, other: &[Digest]) -> bool {
+    fn equals_values(&self, other: &Values) -> bool {
         let sealed = self.pages.len() * DIGEST_PAGE;
         if sealed + self.tail.len() != other.len() {
             return false;
         }
-        if self.tail.as_slice() != &other[sealed..] {
+        if !other.range(sealed..other.len()).eq(&self.tail) {
             return false;
         }
         for (page, blob) in self.pages.iter().enumerate() {
@@ -113,7 +113,7 @@ impl DigestLog {
                 return false;
             };
             let base = page * DIGEST_PAGE;
-            for (slot, digest) in other[base..base + DIGEST_PAGE].iter().enumerate() {
+            for (slot, digest) in other.range(base..base + DIGEST_PAGE).enumerate() {
                 if bytes.get(slot * 32..slot * 32 + 32) != Some(digest.as_bytes().as_slice()) {
                     return false;
                 }
@@ -926,7 +926,7 @@ impl GateSession {
             .walked_from(base, covers, state, entries, extract, tools)
             .await?;
         self.turns = turns;
-        let digests = DigestLog::from_slice(fold.values.digests());
+        let digests = DigestLog::from_values(&fold.values);
         self.facts = FactState {
             blobs: digests.clone(),
             ..state
@@ -962,7 +962,7 @@ impl GateSession {
             && self.unresolved()?.is_empty()
             && self.facts.between_turns()
             && self.log.last == snapshot.seq
-            && self.facts.blobs.equals_slice(snapshot.values.digests());
+            && self.facts.blobs.equals_values(&snapshot.values);
         if !settled {
             return Ok(false);
         }

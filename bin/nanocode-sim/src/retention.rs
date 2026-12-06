@@ -522,10 +522,10 @@ fn run(seed: u64, stats: &mut RetentionStats, digest: &mut u64) -> Result<(), St
         ));
     }
     check(&log, &finished, stats)?;
-    let interned = ready(log.read(|fold| fold.values().digests().to_vec()));
+    let interned: Vec<_> = ready(log.read(|fold| fold.values().iter().copied().collect()));
     drop(log);
     let reopened = open(&memory, retain, rows)?;
-    let read = ready(reopened.read(|fold| fold.values().digests().to_vec()));
+    let read: Vec<_> = ready(reopened.read(|fold| fold.values().iter().copied().collect()));
     if read != interned {
         return Err(format!(
             "a reopen reads {} blobs, but the writer interned {}",

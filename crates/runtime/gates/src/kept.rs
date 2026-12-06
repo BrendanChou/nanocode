@@ -251,8 +251,8 @@ impl Kept {
         live: &LiveContext,
         chunks: &Chunks,
     ) -> Result<Sealed, String> {
-        let values = std::mem::take(&mut self.fold.values)
-            .digests()
+        let values = std::mem::take(&mut self.fold.values);
+        let values = values
             .iter()
             .flat_map(|digest| *digest.as_bytes())
             .collect();

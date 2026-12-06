@@ -1,4 +1,8 @@
-use std::collections::BTreeMap;
+use std::{
+    fmt, mem,
+    ops::Range,
+    sync::{Arc, OnceLock},
+};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 use serde_json::value::RawValue;
@@ -518,86 +522,196 @@ pub trait FactSink {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(transparent)]
+const VALUES_PAGE: usize = 512;
+
+#[derive(Default)]
 pub struct Values {
-    digests: Vec<Digest>,
-    #[serde(skip)]
-    known: BTreeMap<Digest, BlobRef>,
+    pages: Vec<Arc<[Digest]>>,
+    tail: Vec<Digest>,
+    known: OnceLock<Known>,
+}
+
+#[derive(Default)]
+struct Known {
+    slots: Vec<u32>,
+    held: usize,
+}
+
+impl Known {
+    fn built(values: &Values) -> Self {
+        let mut known = Self::default();
+        known.rebuild(values, values.len());
+        known
+    }
+
+    fn rebuild(&mut self, values: &Values, through: usize) {
+        self.slots = vec![0; (through * 2).max(64).next_power_of_two()];
+        self.held = 0;
+        for (index, digest) in values.iter().take(through).enumerate() {
+            self.place(digest, blob_index(index), values);
+        }
+    }
+
+    fn find(&self, digest: &Digest, values: &Values) -> Result<usize, usize> {
+        let mask = self.slots.len() - 1;
+        let mut at = slot_hash(digest) & mask;
+        loop {
+            match self.slots[at] {
+                0 => return Err(at),
+                held if values.digest(BlobRef(held - 1)) == Some(digest) => return Ok(at),
+                _ => at = (at + 1) & mask,
+            }
+        }
+    }
+
+    fn place(&mut self, digest: &Digest, index: u32, values: &Values) {
+        match self.find(digest, values) {
+            Ok(at) => self.slots[at] = index + 1,
+            Err(at) => {
+                self.slots[at] = index + 1;
+                self.held += 1;
+            }
+        }
+    }
+
+    fn insert(&mut self, digest: &Digest, index: u32, values: &Values) {
+        if (self.held + 1) * 4 > self.slots.len() * 3 {
+            self.rebuild(values, index as usize);
+        }
+        self.place(digest, index, values);
+    }
+
+    fn get(&self, digest: &Digest, values: &Values) -> Option<BlobRef> {
+        let at = self.find(digest, values).ok()?;
+        Some(BlobRef(self.slots[at] - 1))
+    }
+}
+
+fn slot_hash(digest: &Digest) -> usize {
+    let mut head = [0; 8];
+    head.copy_from_slice(&digest.as_bytes()[..8]);
+    u64::from_le_bytes(head) as usize
+}
+
+impl Clone for Values {
+    fn clone(&self) -> Self {
+        Self {
+            pages: self.pages.clone(),
+            tail: self.tail.clone(),
+            known: OnceLock::new(),
+        }
+    }
+}
+
+impl fmt::Debug for Values {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl Serialize for Values {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter())
+    }
+}
+
+impl<'de> Deserialize<'de> for Values {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::<Digest>::deserialize(deserializer).map(Self::of)
+    }
+}
+
+impl FromIterator<Digest> for Values {
+    fn from_iter<I: IntoIterator<Item = Digest>>(digests: I) -> Self {
+        let mut values = Self::default();
+        for digest in digests {
+            values.push(digest);
+        }
+        values
+    }
 }
 
 impl Values {
     #[must_use]
     pub fn of(digests: Vec<Digest>) -> Self {
-        let mut values = Self {
-            digests,
-            known: BTreeMap::new(),
-        };
-        values.reindex();
-        values
+        digests.into_iter().collect()
     }
 
     #[must_use]
     pub fn digest(&self, blob: BlobRef) -> Option<&Digest> {
-        self.digests.get(blob.0 as usize)
+        let index = blob.0 as usize;
+        let sealed = self.pages.len() * VALUES_PAGE;
+        match self.pages.get(index / VALUES_PAGE) {
+            Some(page) => page.get(index % VALUES_PAGE),
+            None => self.tail.get(index - sealed),
+        }
     }
 
     #[must_use]
     pub fn blob(&self, digest: &Digest) -> Option<BlobRef> {
-        self.known.get(digest).copied()
+        self.known
+            .get_or_init(|| Known::built(self))
+            .get(digest, self)
     }
 
     #[must_use]
-    pub fn len(&self) -> usize {
-        self.digests.len()
+    pub const fn len(&self) -> usize {
+        self.pages.len() * VALUES_PAGE + self.tail.len()
+    }
+
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Digest> + '_ {
+        self.pages
+            .iter()
+            .flat_map(|page| page.iter())
+            .chain(&self.tail)
+    }
+
+    pub fn range(&self, range: Range<usize>) -> impl Iterator<Item = &Digest> + '_ {
+        range.map_while(|index| self.digest(BlobRef(blob_index(index))))
     }
 
     #[must_use]
-    pub fn digests(&self) -> &[Digest] {
-        &self.digests
+    pub const fn is_empty(&self) -> bool {
+        self.pages.is_empty() && self.tail.is_empty()
     }
 
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.digests.is_empty()
-    }
-
-    pub fn caught_up(&mut self, seq: u64, log: &Values) -> Result<(), FoldError> {
-        let held = self.digests.len();
-        let last = held.checked_sub(1);
-        if log.digests.len() < held
-            || last.is_some_and(|last| log.digests[last] != self.digests[last])
-        {
+    pub fn caught_up(&mut self, seq: u64, log: &Self) -> Result<(), FoldError> {
+        let held = self.len();
+        let last = held.checked_sub(1).map(|last| BlobRef(blob_index(last)));
+        if log.len() < held || last.is_some_and(|last| log.digest(last) != self.digest(last)) {
             return Err(FoldError::Decode {
                 seq,
                 reason: format!(
                     "a fold of {held} blobs is not a prefix of the log's {}",
-                    log.digests.len()
+                    log.len()
                 ),
             });
         }
-        for digest in &log.digests[held..] {
+        for digest in log.range(held..log.len()) {
             self.intern(*digest);
         }
         Ok(())
     }
 
-    pub fn reindex(&mut self) {
-        self.known = self
-            .digests
-            .iter()
-            .enumerate()
-            .map(|(index, digest)| (*digest, BlobRef(blob_index(index))))
-            .collect();
+    fn push(&mut self, digest: Digest) {
+        if self.tail.capacity() == 0 {
+            self.tail.reserve_exact(VALUES_PAGE);
+        }
+        self.tail.push(digest);
+        if self.tail.len() == VALUES_PAGE {
+            self.pages.push(Arc::from(mem::take(&mut self.tail)));
+        }
     }
 
     fn intern(&mut self, digest: Digest) -> (BlobRef, bool) {
-        if let Some(blob) = self.known.get(&digest) {
-            return (*blob, false);
+        if let Some(blob) = self.blob(&digest) {
+            return (blob, false);
         }
-        let blob = BlobRef(blob_index(self.digests.len()));
-        self.digests.push(digest);
-        self.known.insert(digest, blob);
+        let blob = BlobRef(blob_index(self.len()));
+        let mut known = self.known.take().unwrap_or_default();
+        self.push(digest);
+        known.insert(&digest, blob.0, self);
+        self.known = OnceLock::from(known);
         (blob, true)
     }
 
@@ -940,8 +1054,7 @@ impl<F: DurableFold> Folded<F> {
     }
 
     #[must_use]
-    pub fn over(mut values: Values) -> Self {
-        values.reindex();
+    pub fn over(values: Values) -> Self {
         let folded = Self {
             state: F::default(),
             seq: 0,
@@ -1029,8 +1142,7 @@ impl<F: DurableFold> Folded<F> {
                 })?
             }
         };
-        let mut values = snapshot.values;
-        values.reindex();
+        let values = snapshot.values;
         let seq = snapshot.seq;
         let applied = snapshot.applied;
         let folded = Self {
