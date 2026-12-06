@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU8};
 
 use nanocode_durability_core::{
     Migration, Schema, Sql, SqlDialect, StoreError, StoreFuture, migrate_format,
@@ -10,7 +10,7 @@ use nanocode_sync::AtomMap;
 
 use crate::formats::{FAMILY, LOG_FAMILY};
 use crate::store::{
-    ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Opened, Session,
+    ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Opened, OpenedLive, Session,
     SnapshotRows, SnapshotSink, Tip, cells_key,
 };
 use crate::wire::{Encoded, Hash};
@@ -302,6 +302,8 @@ pub struct SqlGates<H: ?Sized> {
     pub(crate) host: Arc<H>,
     pub(crate) slots: AtomMap<u64, i64>,
     pub(crate) checked: AtomicBool,
+    pub(crate) has_partitioned: AtomicU8,
+    pub(crate) known_templates: AtomMap<Hash, ()>,
     pub(crate) deltas: AtomMap<u64, (u64, Arc<[u8]>)>,
     pub(crate) spill: AtomicBool,
     #[cfg(not(target_family = "wasm"))]
@@ -343,6 +345,8 @@ impl<H: Sql + ?Sized + 'static> SqlGates<H> {
             host,
             slots: AtomMap::new(),
             checked: AtomicBool::new(true),
+            has_partitioned: AtomicU8::new(0),
+            known_templates: AtomMap::new(),
             deltas: AtomMap::new(),
             spill: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
@@ -373,6 +377,8 @@ impl<H: Sql + ?Sized + 'static> SqlGates<H> {
             host,
             slots: AtomMap::new(),
             checked: AtomicBool::new(false),
+            has_partitioned: AtomicU8::new(0),
+            known_templates: AtomMap::new(),
             deltas: AtomMap::new(),
             spill: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
@@ -402,6 +408,8 @@ impl<H: Sql + ?Sized + 'static> SqlGates<H> {
             host,
             slots: AtomMap::new(),
             checked: AtomicBool::new(true),
+            has_partitioned: AtomicU8::new(0),
+            known_templates: AtomMap::new(),
             deltas: AtomMap::new(),
             spill: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
@@ -691,15 +699,98 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
             }
             let mut missing = Vec::with_capacity(uploads.len());
             for (digest, body) in uploads {
-                let stored = self.template(digest).await.map_err(GateError::Backend)?;
-                if stored.is_none() {
+                if self.known_templates.get(digest).is_none() {
                     missing.push((
                         digest,
                         Self::sealed_template(body).map_err(GateError::Backend)?,
                     ));
                 }
             }
-            self.append_sqlite(session, head, gate, &missing).await
+            let committed = self.append_sqlite(session, head, gate, &missing).await?;
+            for (digest, _) in &missing {
+                self.known_templates.insert(**digest, ());
+            }
+            Ok(committed)
+        })
+    }
+
+    fn next_epoch(&self, current: u64) -> Option<u64> {
+        if crate::sim::mutated(crate::sim::Mutation::SqlGateSplit)
+            || crate::sim::mutated(crate::sim::Mutation::SqlFenceUnchecked)
+            || crate::sim::mutated(crate::sim::Mutation::SqliteFenceUnchecked)
+            || crate::sim::mutated(crate::sim::Mutation::SqliteDuplicateCommitted)
+            || crate::sim::mutated(crate::sim::Mutation::SqliteUncertainRetried)
+        {
+            return None;
+        }
+        match self.layout {
+            Layout::Sole(_) => Some(1),
+            Layout::Log(_) => current.checked_add(1),
+            Layout::Sqlite(_) => None,
+        }
+    }
+
+    fn claim_and_append<'a>(
+        &'a self,
+        session: &'a Session,
+        expected: Head,
+        gate: &'a Encoded,
+        templates: &'a [Hash],
+        uploads: &'a [(Hash, &'a [u8])],
+    ) -> StoreFuture<'a, Result<Head, GateError>> {
+        Box::pin(async move {
+            match self.layout {
+                Layout::Log(_) => {
+                    self.claim_and_append_log(session, expected, gate, templates, uploads)
+                        .await
+                }
+                Layout::Sole(_) => {
+                    let mut missing = Vec::with_capacity(uploads.len());
+                    for (digest, body) in uploads {
+                        if self.known_templates.get(digest).is_none() {
+                            missing.push((
+                                digest,
+                                Self::sealed_template(body).map_err(GateError::Backend)?,
+                            ));
+                        }
+                    }
+                    let committed = self
+                        .claim_and_append_sqlite(session, expected, gate, &missing)
+                        .await?;
+                    for (digest, _) in &missing {
+                        self.known_templates.insert(**digest, ());
+                    }
+                    Ok(committed)
+                }
+                Layout::Sqlite(_) => {
+                    let claimed = self.claim_sqlite(session).await.map_err(GateError::Backend)?;
+                    if claimed.last != expected.last || claimed.root != expected.root {
+                        return Err(GateError::Fenced { head: claimed });
+                    }
+                    let head = Head {
+                        deferred_base: expected.deferred_base,
+                        ..claimed
+                    };
+                    self.append_templated(session, head, gate, templates, uploads)
+                        .await
+                }
+            }
+        })
+    }
+
+    fn open_live<'a>(
+        &'a self,
+        session: &'a Session,
+        snapshot: &'a mut dyn SnapshotSink,
+        live: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<OpenedLive, StoreError>> {
+        Box::pin(async move {
+            match self.layout {
+                Layout::Log(_) => self.open_live_log(session, snapshot, live).await,
+                Layout::Sole(_) | Layout::Sqlite(_) => {
+                    self.open_live_sqlite(session, snapshot, live).await
+                }
+            }
         })
     }
 

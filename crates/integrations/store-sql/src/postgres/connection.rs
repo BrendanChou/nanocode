@@ -157,12 +157,13 @@ struct Answer {
 
 impl PgConnection {
     pub async fn connect(options: &PgOptions) -> Result<Self, PgError> {
-        Self::connect_reusing(options, &Reuse::default()).await
+        Self::connect_reusing(options, &Reuse::default(), None).await
     }
 
     pub(super) async fn connect_reusing(
         options: &PgOptions,
         reuse: &Reuse,
+        initial_bounds: Option<PgBounds>,
     ) -> Result<Self, PgError> {
         let stream = Stream::connect(options, &reuse.tls).await?;
         let mut connection = Self {
@@ -177,7 +178,7 @@ impl PgConnection {
             phase: Phase::Busy,
             bounds: None,
         };
-        connection.start(options, reuse).await?;
+        connection.start(options, reuse, initial_bounds).await?;
         connection.phase = Phase::Ready;
         Ok(connection)
     }
@@ -204,8 +205,30 @@ impl PgConnection {
         self.bounds = None;
     }
 
-    async fn start(&mut self, options: &PgOptions, reuse: &Reuse) -> Result<(), PgError> {
-        let parameters = options.startup()?;
+    async fn start(
+        &mut self,
+        options: &PgOptions,
+        reuse: &Reuse,
+        initial_bounds: Option<PgBounds>,
+    ) -> Result<(), PgError> {
+        let mut parameters = options.startup()?;
+        let bound_values = initial_bounds
+            .filter(|_| {
+                !options.settings.iter().any(|(name, _)| {
+                    matches!(
+                        name.as_str(),
+                        "statement_timeout"
+                            | "lock_timeout"
+                            | "idle_in_transaction_session_timeout"
+                    )
+                })
+            })
+            .map(|bounds| (bounds, bounds.settings()));
+        if let Some((_, settings)) = &bound_values {
+            parameters.push(("statement_timeout", settings[0].as_str()));
+            parameters.push(("lock_timeout", settings[1].as_str()));
+            parameters.push(("idle_in_transaction_session_timeout", settings[2].as_str()));
+        }
         self.out.clear();
         wire::startup(&mut self.out, &parameters)?;
         self.flush().await?;
@@ -220,7 +243,12 @@ impl PgConnection {
                 }
                 tag::PARAMETER_STATUS | tag::NOTICE => {}
                 tag::ERROR => return Err(PgError::Database(body.error()?)),
-                tag::READY => return Ok(()),
+                tag::READY => {
+                    if let Some((bounds, _)) = bound_values {
+                        self.bounds = Some(bounds);
+                    }
+                    return Ok(());
+                }
                 code => return Err(unexpected(code, "starting a session")),
             }
         }
@@ -390,9 +418,12 @@ impl PgConnection {
             .then(|| bounds.map(PgBounds::settings))
             .flatten();
         let implicit = matches!(settle, Settle::Durable) && work.len() == 1 && bounds.is_some();
-        let mut begin_storage = [bare(""), bare(""), bare("")];
+        let local_bounds = need_bounds && !implicit && self.bounds.is_some();
+        let mut begin_storage = [bare(""), bare(""), bare(""), bare("")];
         let mut begin_len = 0;
-        if let Some(settings) = &settings {
+        if let Some(settings) = &settings
+            && !local_bounds
+        {
             begin_storage[begin_len] = SqlStatement {
                 sql: BOUND_SESSION,
                 params: settings.iter().map(String::as_str).collect(),
@@ -404,6 +435,15 @@ impl PgConnection {
         } else {
             begin_storage[begin_len] = bare(BEGIN);
             begin_len += 1;
+            if let Some(settings) = &settings
+                && local_bounds
+            {
+                begin_storage[begin_len] = SqlStatement {
+                    sql: BOUND_LOCAL,
+                    params: settings.iter().map(String::as_str).collect(),
+                };
+                begin_len += 1;
+            }
             if matches!(settle, Settle::Ordered) {
                 begin_storage[begin_len] = bare(UNSYNCED);
                 begin_len += 1;
@@ -414,7 +454,7 @@ impl PgConnection {
             .pipeline(&begin_storage[..begin_len], work, after)
             .await?;
         if let Some(error) = answer.error {
-            if need_bounds {
+            if need_bounds && !local_bounds {
                 self.bounds = None;
             }
             if answer.status != IDLE {
@@ -428,7 +468,7 @@ impl PgConnection {
                 answer.status as char
             ))));
         }
-        if need_bounds {
+        if need_bounds && !local_bounds {
             self.bounds = bounds;
         }
         Ok(answer)

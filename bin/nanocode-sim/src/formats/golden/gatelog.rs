@@ -1186,6 +1186,123 @@ impl LogHost {
                 Some(SqlParam::Bytes(_)) => Ok(Vec::new()),
                 _ => Self::tip(tables, params),
             },
+            ("mws_log_open_live", 0) => {
+                let session = param_int(params, 0)?;
+                let snap_key = param_bytes(params, 1)?;
+                let checked_query = params.len() == 4;
+                let mut out: Vec<Vec<Cell>> = Vec::new();
+                if checked_query {
+                    let family = param_text(params, 2)?;
+                    let expected_ver = param_int(params, 3)?;
+                    let Some(&ver) = tables.formats.get(family) else {
+                        return Err(StoreError::Backend(
+                            "relation nanocode_formats does not exist".to_owned(),
+                        ));
+                    };
+                    out.push(vec![int(ver), None, None, None, None, None, int(-2), None]);
+                    if ver != expected_ver {
+                        return Ok(out);
+                    }
+                }
+                let snap = tables.templates.get(&snap_key).cloned();
+                if let Some(ref body) = snap {
+                    out.push(vec![None, None, None, None, Some(body.clone()), None, int(-1), None]);
+                }
+                if let Some((epoch, _)) = tables.owners.get(&session) {
+                    let last = tables.last(session);
+                    let root = tables.root(session);
+                    out.push(vec![int(*epoch), int(last), int(root), None, None, None, int(0), None]);
+                    if last > 0 {
+                        if snap.is_some() {
+                            if let Some((body, _)) = tables.log.get(&(session, last)) {
+                                out.push(vec![None, None, None, int(last), Some(body.clone()), None, None, None]);
+                            }
+                        } else {
+                            let floor = root.max(1);
+                            let mut seen_tpl = std::collections::BTreeSet::new();
+                            let mut gates_out = Vec::new();
+                            for (&(s_id, seq), (body, tpls)) in tables.log.range((session, floor)..=(session, last)) {
+                                if s_id != session { continue; }
+                                if let Some(tpls) = tpls {
+                                    for d in tpls {
+                                        seen_tpl.insert(d.clone());
+                                    }
+                                }
+                                gates_out.push((seq, body.clone()));
+                            }
+                            for d in seen_tpl {
+                                if let Some(body) = tables.templates.get(&d) {
+                                    out.push(vec![None, None, None, None, Some(body.clone()), Some(d), int(1), None]);
+                                }
+                            }
+                            for (seq, body) in gates_out {
+                                out.push(vec![None, None, None, int(seq), Some(body), None, None, None]);
+                            }
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            ("mws_log_claim_gate", 0) => {
+                let session = param_int(params, 0)?;
+                let id = param_text(params, 1)?;
+                let (fresh, single_col, seq, deferred, body, hashes, bodies, named, digests, texts, exp_epoch, exp_last, exp_root) =
+                    match params.len() {
+                        3 => (true, true, 1, 0, param_bytes(params, 2)?, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0, 0, 0),
+                        6 => (true, true, 1, 0, param_bytes(params, 2)?, Vec::new(), Vec::new(), param_array(params, 3)?, param_array(params, 4)?, param_array(params, 5)?, 0, 0, 0),
+                        7 => (false, true, param_int(params, 2)?, 0, param_bytes(params, 3)?, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), param_int(params, 4)?, param_int(params, 5)?, param_int(params, 6)?),
+                        11 => (true, false, param_int(params, 2)?, param_int(params, 3)?, param_bytes(params, 4)?, param_array(params, 5)?, param_array(params, 6)?, param_array(params, 7)?, param_array(params, 8)?, param_array(params, 9)?, 0, 0, 0),
+                        14 => (false, false, param_int(params, 2)?, param_int(params, 3)?, param_bytes(params, 4)?, param_array(params, 5)?, param_array(params, 6)?, param_array(params, 7)?, param_array(params, 8)?, param_array(params, 9)?, param_int(params, 11)?, param_int(params, 12)?, param_int(params, 13)?),
+                        n => return Err(StoreError::Backend(format!("unexpected mws_log_claim_gate params {n}"))),
+                    };
+                let ok_owner = if fresh {
+                    if tables.owners.contains_key(&session) || seq != 1 {
+                        false
+                    } else {
+                        tables.owners.insert(session, (1, id.to_owned()));
+                        true
+                    }
+                } else {
+                    match tables.owners.get(&session).cloned() {
+                        Some((ep, owner))
+                            if owner == id
+                                && ep == exp_epoch
+                                && tables.last(session) == exp_last
+                                && tables.root(session) == exp_root =>
+                        {
+                            tables.owners.insert(session, (ep + 1, owner));
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                let landed = ok_owner
+                    && !tables.log.contains_key(&(session, seq))
+                    && (seq == 1 || tables.log.contains_key(&(session, seq - 1)));
+                if !landed {
+                    return Ok(vec![if single_col {
+                        vec![int(0)]
+                    } else {
+                        vec![int(0), int(0), int(0)]
+                    }]);
+                }
+                tables
+                    .log
+                    .insert((session, seq), (body, (!named.is_empty()).then_some(named)));
+                let bases = i64::from(deferred > 0 && tables.bases.insert((session, deferred)));
+                let chunks = hashes.len() as i64;
+                for (ord, (hash, chunk)) in hashes.into_iter().zip(bodies).enumerate() {
+                    tables.chunks.insert((session, seq, ord as i64), (hash, chunk));
+                }
+                for (digest, text) in digests.into_iter().zip(texts) {
+                    tables.templates.entry(digest).or_insert(text);
+                }
+                Ok(vec![if single_col {
+                    vec![int(1)]
+                } else {
+                    vec![int(1), int(bases), int(chunks)]
+                }])
+            }
             ("mws_log_gate", 0) => Self::gate(tables, params),
             ("mws_log_chunks", 0) => Self::chunks(tables, params),
             ("mws_log_template", 0) => Ok(tables

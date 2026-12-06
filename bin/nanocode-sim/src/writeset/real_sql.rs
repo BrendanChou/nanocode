@@ -200,7 +200,7 @@ impl SimPg {
     }
 
     fn count(&self, operation: &str, statements: usize) {
-        if operation == "mws_gate" || operation == "mws_log_gate" {
+        if matches!(operation, "mws_gate" | "mws_log_gate" | "mws_log_claim_gate") {
             self.calls.gates.fetch_add(1, Ordering::SeqCst);
             self.calls
                 .gate_statements
@@ -293,6 +293,100 @@ impl SimPg {
                 let mut row = head_row(head);
                 row.push(last.map_or(Cell::Null, Cell::Bytes));
                 Ok(vec![row])
+            }
+            "mws_log_open_live" => {
+                let checked_query = match params {
+                    Params::Typed(t) => t.len() == 4,
+                    Params::Text(t) => t.len() == 4,
+                };
+                let mut rows = Vec::new();
+                if checked_query {
+                    let version = self.calls.version.load(Ordering::SeqCst);
+                    if version == 0 {
+                        return Err(StoreError::Backend(
+                            "relation nanocode_formats does not exist".to_owned(),
+                        ));
+                    }
+                    rows.push(vec![
+                        Cell::Int(version), Cell::Null, Cell::Null, Cell::Null,
+                        Cell::Null, Cell::Null, Cell::Int((-2_i64) as u64), Cell::Null,
+                    ]);
+                }
+                let head = store.head().map_err(|Crashed| self.crashed())?;
+                let Some(head) = head else {
+                    return Ok(rows);
+                };
+                let mut hrow = head_row(head);
+                hrow.extend([Cell::Null, Cell::Null, Cell::Null, Cell::Int(0), Cell::Null]);
+                rows.push(hrow);
+                if head.last > 0 {
+                    let mut gates = Vec::new();
+                    let mut fork = store.fork();
+                    let _ = fork.live(&mut |seq, bytes| {
+                        gates.push((seq, bytes.to_vec()));
+                    });
+                    for (seq, body) in gates {
+                        rows.push(vec![
+                            Cell::Null, Cell::Null, Cell::Null, Cell::Int(seq),
+                            Cell::Bytes(body), Cell::Null, Cell::Null, Cell::Null,
+                        ]);
+                    }
+                }
+                Ok(rows)
+            }
+            "mws_log_claim_gate" => {
+                let n = match params {
+                    Params::Typed(t) => t.len(),
+                    Params::Text(t) => t.len(),
+                };
+                let (fresh, single_col, seq, deferred_base, body, hashes, bodies, exp_epoch, exp_last, exp_root) =
+                    match n {
+                        3 => (true, true, 1, 0, params.bytes(2), Vec::new(), Vec::new(), 0, 0, 0),
+                        6 => (true, true, 1, 0, params.bytes(2), Vec::new(), Vec::new(), 0, 0, 0),
+                        7 => (false, true, params.int(2), 0, params.bytes(3), Vec::new(), Vec::new(), params.int(4), params.int(5), params.int(6)),
+                        11 => (true, false, params.int(2), params.int(3), params.bytes(4), params.bytes_array(5), params.bytes_array(6), 0, 0, 0),
+                        14 => (false, false, params.int(2), params.int(3), params.bytes(4), params.bytes_array(5), params.bytes_array(6), params.int(11), params.int(12), params.int(13)),
+                        _ => return Err(StoreError::Backend(format!("unexpected mws_log_claim_gate params {n}"))),
+                    };
+                let cur = store.head().map_err(|Crashed| self.crashed())?;
+                let ok_claim = if fresh {
+                    cur.is_none()
+                } else {
+                    cur.is_some_and(|h| h.epoch == exp_epoch && h.last == exp_last && h.root == exp_root)
+                };
+                if !ok_claim {
+                    return Ok(vec![if single_col {
+                        vec![Cell::Int(0)]
+                    } else {
+                        vec![Cell::Int(0), Cell::Int(0), Cell::Int(0)]
+                    }]);
+                }
+                let claimed = store.claim().map_err(|Crashed| self.crashed())?;
+                let compaction = body.first() != Some(&0x44)
+                    && body
+                        .get(1)
+                        .is_some_and(|b| b & 0b11 == gatelog::Kind::Compaction.byte());
+                let gate = Gate {
+                    epoch: claimed.epoch,
+                    seq,
+                    root: compaction,
+                    base: Some(deferred_base),
+                    body,
+                    hashes,
+                    bodies,
+                };
+                Ok(self
+                    .gate(store, gate)?
+                    .into_iter()
+                    .map(|[gates, chunks]| {
+                        let bases = if gates == 1 && deferred_base > 0 { 1 } else { 0 };
+                        if single_col {
+                            vec![Cell::Int(gates)]
+                        } else {
+                            vec![Cell::Int(gates), Cell::Int(bases), Cell::Int(chunks)]
+                        }
+                    })
+                    .collect())
             }
             "mws_log_gate" => {
                 let simple = matches!(params, Params::Typed(typed) if typed.len() == 4)

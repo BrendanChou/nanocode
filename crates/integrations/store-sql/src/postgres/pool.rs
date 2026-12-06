@@ -73,7 +73,11 @@ impl PgPool {
         shared
             .lending
             .lend(shared.limits.acquire, PgConnection::is_ready, || {
-                PgConnection::connect_reusing(&shared.options, &shared.reuse)
+                PgConnection::connect_reusing(
+                    &shared.options,
+                    &shared.reuse,
+                    (shared.limits.read == shared.limits.write).then_some(shared.limits.read),
+                )
             })
             .await
             .map_err(|Elapsed| PgError::Busy)?

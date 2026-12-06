@@ -230,6 +230,7 @@ pub struct Writer {
     pending: Pending,
     sending: Option<Sending>,
     previous: Option<Entry>,
+    predicted_epoch: Option<u64>,
 }
 
 const fn retains_turn(live: &LiveContext) -> bool {
@@ -271,6 +272,7 @@ impl Writer {
             pending: Pending::default(),
             sending: None,
             previous,
+            predicted_epoch: None,
         }
     }
 
@@ -700,11 +702,15 @@ impl Writer {
         self.send(Kind::Compaction, then)
     }
 
+    pub fn predict_epoch(&mut self, epoch: Option<u64>) {
+        self.predicted_epoch = epoch;
+    }
+
     fn send(&mut self, kind: Kind, then: Turn) -> Result<&Encoded, WriterError> {
         let head = self.live.head();
         let header = Header {
             kind,
-            epoch: head.epoch,
+            epoch: self.predicted_epoch.unwrap_or(head.epoch),
             seq: head.next(),
             turn: self.ordinal,
         };
@@ -742,6 +748,7 @@ impl Writer {
     }
 
     pub fn claimed(&mut self, head: Head) -> Result<(), WriterError> {
+        self.predicted_epoch = None;
         if let Some(sending) = &mut self.sending {
             let header = Header {
                 epoch: head.epoch,

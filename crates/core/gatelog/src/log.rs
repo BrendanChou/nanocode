@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use nanocode_durability_core::{
     Migration, Settle, Sql, SqlAccess, SqlParam, SqlQuery, SqlSink, StoreError, migrate_format,
+    migrate_format_after_miss,
 };
 
 use std::sync::atomic::Ordering;
@@ -10,8 +11,9 @@ use crate::delta::{DELTA_MARK, Undelta, Undone, keyframe_floor, keyframed};
 use crate::formats::{LOG_FAMILY, LOG_VERSION};
 use crate::sql::{Rows, SqlGates, invalid, signed, unsigned};
 use crate::store::{
-    ChunkKey, ChunkSink, GateError, Head, LiveSink, Opened, Resolution, Session, SnapshotRows,
-    SnapshotSink, Tip, check, resolve, snapshot_chunks_range, snapshot_key, snapshot_rows_range,
+    ChunkKey, ChunkSink, GateError, Head, LiveSink, Opened, OpenedLive, Resolution, Session,
+    SnapshotRows, SnapshotSink, Tip, check, resolve, snapshot_chunks_range, snapshot_key,
+    snapshot_rows_range,
 };
 use crate::wire::{CHECK_BYTES, Encoded, HASH_BYTES, Hash, Kind};
 
@@ -28,6 +30,10 @@ const SCHEMA_LOG: &[&str] = &[
     "CREATE OR REPLACE FUNCTION mws_log_claim(s bigint, who text, f bigint) RETURNS TABLE (claimed bigint, last_seq bigint, root_seq bigint) LANGUAGE plpgsql VOLATILE AS $claim$ BEGIN IF NOT EXISTS (SELECT 1 FROM nanocode_formats n WHERE n.component = 'gatelog_log' AND n.version = f) THEN RAISE EXCEPTION 'mws_log_claim: the gatelog_log format is not %', f; END IF; PERFORM pg_advisory_xact_lock(s); INSERT INTO mws_log_owner AS o (session, epoch, id) VALUES (s, 1, who) ON CONFLICT (session) DO UPDATE SET epoch = o.epoch + 1 WHERE o.id = excluded.id RETURNING o.epoch INTO claimed; IF claimed IS NULL THEN RETURN; END IF; SELECT coalesce(max(l.seq), 0) INTO last_seq FROM mws_log l WHERE l.session = s; SELECT coalesce(max(b.seq), 0) INTO root_seq FROM mws_log_base b WHERE b.session = s; RETURN NEXT; END $claim$",
 ];
 
+const PART_FORMAT: i64 = -2;
+
+const PART_SNAPSHOT: i64 = -1;
+
 const PART_HEAD: i64 = 0;
 
 const PART_TEMPLATE: i64 = 1;
@@ -41,14 +47,27 @@ pub(crate) const MIGRATIONS: [Migration; 1] = [Migration {
     adopt: None,
 }];
 
-const CLAIM: &str =
-    "SELECT claimed, last_seq, root_seq FROM mws_log_claim($1::bigint, $2::text, $3::bigint)";
+const CLAIM: &str = "WITH chk AS (SELECT 1 / (SELECT count(*) FROM nanocode_formats n WHERE n.component = 'gatelog_log' AND n.version = $3::bigint) AS ok), l AS (SELECT pg_advisory_xact_lock($1::bigint) FROM chk), owner AS (INSERT INTO mws_log_owner AS o (session, epoch, id) SELECT $1::bigint, 1, $2::text FROM l ON CONFLICT (session) DO UPDATE SET epoch = o.epoch + 1 WHERE o.id = excluded.id RETURNING o.epoch) SELECT o.epoch, coalesce((SELECT max(g.seq) FROM mws_log g WHERE g.session = $1::bigint), 0), coalesce((SELECT max(b.seq) FROM mws_log_base b WHERE b.session = $1::bigint), 0) FROM owner o";
 
 const TIP: &str = "SELECT o.epoch, coalesce(l.seq, 0), (SELECT coalesce(max(b.seq), 0) FROM mws_log_base b WHERE b.session = o.session), l.tail FROM mws_log_owner o LEFT JOIN LATERAL (SELECT g.seq, substring(g.body FROM octet_length(g.body) - 7) AS tail FROM mws_log g WHERE g.session = o.session ORDER BY g.seq DESC LIMIT 1) l ON true WHERE o.session = $1::bigint";
 
-const GATE_SIMPLE: &str = "WITH f AS (SELECT mws_log_fence($1::bigint, $2::bigint) AS held), g AS (INSERT INTO mws_log (session, seq, body) SELECT $1::bigint, $3::bigint, $4::bytea FROM f WHERE f.held AND NOT EXISTS (SELECT 1 FROM mws_log p WHERE p.session = $1::bigint AND p.seq = $3::bigint) AND ($3::bigint = 1 OR EXISTS (SELECT 1 FROM mws_log p WHERE p.session = $1::bigint AND p.seq = $3::bigint - 1)) RETURNING 1) SELECT count(*) FROM g";
+const GATE_SIMPLE: &str = "WITH l AS (SELECT pg_advisory_xact_lock_shared($1::bigint) WHERE (1 / CASE WHEN current_setting('transaction_isolation') = 'read committed' THEN 1 ELSE 0 END) = 1), f AS (SELECT EXISTS (SELECT 1 FROM mws_log_owner o WHERE o.session = $1::bigint AND o.epoch = $2::bigint) AS held FROM l), g AS (INSERT INTO mws_log (session, seq, body) SELECT $1::bigint, $3::bigint, $4::bytea FROM f WHERE f.held AND NOT EXISTS (SELECT 1 FROM mws_log p WHERE p.session = $1::bigint AND p.seq = $3::bigint) AND ($3::bigint = 1 OR EXISTS (SELECT 1 FROM mws_log p WHERE p.session = $1::bigint AND p.seq = $3::bigint - 1)) RETURNING 1) SELECT count(*) FROM g";
 
-const GATE: &str = "WITH f AS (SELECT mws_log_fence($1::bigint, $2::bigint) AS held), g AS (INSERT INTO mws_log (session, seq, body, templates) SELECT $1::bigint, $3::bigint, $5::bytea, CASE WHEN cardinality($8::bytea[]) = 0 THEN NULL ELSE $8::bytea[] END FROM f WHERE f.held AND NOT EXISTS (SELECT 1 FROM mws_log p WHERE p.session = $1::bigint AND p.seq = $3::bigint) AND ($3::bigint = 1 OR EXISTS (SELECT 1 FROM mws_log p WHERE p.session = $1::bigint AND p.seq = $3::bigint - 1)) RETURNING seq), b AS (INSERT INTO mws_log_base (session, seq) SELECT $1::bigint, $4::bigint FROM g WHERE $4::bigint > 0 RETURNING 1), c AS (INSERT INTO mws_log_chunk (session, seq, ord, hash, body) SELECT $1::bigint, g.seq, CAST(u.ord AS integer) - 1, u.hash, u.body FROM g, unnest($6::bytea[], $7::bytea[]) WITH ORDINALITY AS u(hash, body, ord) RETURNING 1), t AS (INSERT INTO mws_log_template (digest, body) SELECT u.digest, u.body FROM g, unnest($9::bytea[], $10::bytea[]) AS u(digest, body) ON CONFLICT (digest) DO NOTHING RETURNING 1) SELECT (SELECT count(*) FROM g), (SELECT count(*) FROM b), (SELECT count(*) FROM c)";
+const GATE: &str = "WITH l AS (SELECT pg_advisory_xact_lock_shared($1::bigint) WHERE (1 / CASE WHEN current_setting('transaction_isolation') = 'read committed' THEN 1 ELSE 0 END) = 1), f AS (SELECT EXISTS (SELECT 1 FROM mws_log_owner o WHERE o.session = $1::bigint AND o.epoch = $2::bigint) AS held FROM l), g AS (INSERT INTO mws_log (session, seq, body, templates) SELECT $1::bigint, $3::bigint, $5::bytea, CASE WHEN cardinality($8::bytea[]) = 0 THEN NULL ELSE $8::bytea[] END FROM f WHERE f.held AND NOT EXISTS (SELECT 1 FROM mws_log p WHERE p.session = $1::bigint AND p.seq = $3::bigint) AND ($3::bigint = 1 OR EXISTS (SELECT 1 FROM mws_log p WHERE p.session = $1::bigint AND p.seq = $3::bigint - 1)) RETURNING seq), b AS (INSERT INTO mws_log_base (session, seq) SELECT $1::bigint, $4::bigint FROM g WHERE $4::bigint > 0 RETURNING 1), c AS (INSERT INTO mws_log_chunk (session, seq, ord, hash, body) SELECT $1::bigint, g.seq, CAST(u.ord AS integer) - 1, u.hash, u.body FROM g, unnest($6::bytea[], $7::bytea[]) WITH ORDINALITY AS u(hash, body, ord) RETURNING 1), t AS (INSERT INTO mws_log_template (digest, body) SELECT u.digest, u.body FROM g, unnest($9::bytea[], $10::bytea[]) AS u(digest, body) ON CONFLICT (digest) DO NOTHING RETURNING 1) SELECT (SELECT count(*) FROM g), (SELECT count(*) FROM b), (SELECT count(*) FROM c)";
+
+const CLAIM_AND_GATE_FRESH_SIMPLE: &str = "WITH l AS (SELECT pg_advisory_xact_lock($1::bigint) WHERE (1 / CASE WHEN current_setting('transaction_isolation') = 'read committed' THEN 1 ELSE 0 END) = 1), owner AS (INSERT INTO mws_log_owner (session, epoch, id) SELECT $1::bigint, 1, $2::text FROM l ON CONFLICT (session) DO NOTHING RETURNING epoch), g AS (INSERT INTO mws_log (session, seq, body, templates) SELECT $1::bigint, 1, $3::bytea, CASE WHEN cardinality($4::bytea[]) = 0 THEN NULL ELSE $4::bytea[] END FROM owner ON CONFLICT (session, seq) DO NOTHING RETURNING 1), t AS (INSERT INTO mws_log_template (digest, body) SELECT u.digest, u.body FROM g, unnest($5::bytea[], $6::bytea[]) AS u(digest, body) ON CONFLICT (digest) DO NOTHING RETURNING 1) SELECT count(*) FROM g";
+
+const CLAIM_AND_GATE_FRESH_PLAIN: &str = "WITH l AS (SELECT pg_advisory_xact_lock($1::bigint) WHERE (1 / CASE WHEN current_setting('transaction_isolation') = 'read committed' THEN 1 ELSE 0 END) = 1), owner AS (INSERT INTO mws_log_owner (session, epoch, id) SELECT $1::bigint, 1, $2::text FROM l ON CONFLICT (session) DO NOTHING RETURNING epoch), g AS (INSERT INTO mws_log (session, seq, body) SELECT $1::bigint, 1, $3::bytea FROM owner ON CONFLICT (session, seq) DO NOTHING RETURNING 1) SELECT count(*) FROM g";
+
+const CLAIM_AND_GATE_EXISTING_SIMPLE: &str = "WITH l AS (SELECT pg_advisory_xact_lock($1::bigint) WHERE (1 / CASE WHEN current_setting('transaction_isolation') = 'read committed' THEN 1 ELSE 0 END) = 1), cur AS (SELECT o.epoch, coalesce((SELECT max(x.seq) FROM mws_log x WHERE x.session = $1::bigint), 0) AS last_seq, coalesce((SELECT max(x.seq) FROM mws_log_base x WHERE x.session = $1::bigint), 0) AS root_seq FROM l, mws_log_owner o WHERE o.session = $1::bigint AND o.id = $2::text), owner AS (UPDATE mws_log_owner o SET epoch = o.epoch + 1 FROM cur WHERE o.session = $1::bigint AND cur.epoch = $5::bigint AND cur.last_seq = $6::bigint AND cur.root_seq = $7::bigint RETURNING o.epoch), g AS (INSERT INTO mws_log (session, seq, body) SELECT $1::bigint, $3::bigint, $4::bytea FROM owner WHERE NOT EXISTS (SELECT 1 FROM mws_log p WHERE p.session = $1::bigint AND p.seq = $3::bigint) AND ($3::bigint = 1 OR EXISTS (SELECT 1 FROM mws_log p WHERE p.session = $1::bigint AND p.seq = $3::bigint - 1)) RETURNING 1) SELECT count(*) FROM g";
+
+const CLAIM_AND_GATE_FRESH: &str = "WITH chk AS (SELECT 1 / (SELECT count(*) FROM nanocode_formats n WHERE n.component = 'gatelog_log' AND n.version = $11::bigint) AS ok WHERE (1 / CASE WHEN current_setting('transaction_isolation') = 'read committed' THEN 1 ELSE 0 END) = 1), l AS (SELECT pg_advisory_xact_lock($1::bigint) FROM chk), owner AS (INSERT INTO mws_log_owner (session, epoch, id) SELECT $1::bigint, 1, $2::text FROM l ON CONFLICT (session) DO NOTHING RETURNING epoch), g AS (INSERT INTO mws_log (session, seq, body, templates) SELECT $1::bigint, $3::bigint, $5::bytea, CASE WHEN cardinality($8::bytea[]) = 0 THEN NULL ELSE $8::bytea[] END FROM owner WHERE $3::bigint = 1 ON CONFLICT (session, seq) DO NOTHING RETURNING seq), b AS (INSERT INTO mws_log_base (session, seq) SELECT $1::bigint, $4::bigint FROM g WHERE $4::bigint > 0 RETURNING 1), c AS (INSERT INTO mws_log_chunk (session, seq, ord, hash, body) SELECT $1::bigint, g.seq, CAST(u.ord AS integer) - 1, u.hash, u.body FROM g, unnest($6::bytea[], $7::bytea[]) WITH ORDINALITY AS u(hash, body, ord) RETURNING 1), t AS (INSERT INTO mws_log_template (digest, body) SELECT u.digest, u.body FROM g, unnest($9::bytea[], $10::bytea[]) AS u(digest, body) ON CONFLICT (digest) DO NOTHING RETURNING 1) SELECT (SELECT count(*) FROM g), (SELECT count(*) FROM b), (SELECT count(*) FROM c)";
+
+const CLAIM_AND_GATE_EXISTING: &str = "WITH chk AS (SELECT 1 / (SELECT count(*) FROM nanocode_formats n WHERE n.component = 'gatelog_log' AND n.version = $11::bigint) AS ok WHERE (1 / CASE WHEN current_setting('transaction_isolation') = 'read committed' THEN 1 ELSE 0 END) = 1), l AS (SELECT pg_advisory_xact_lock($1::bigint) FROM chk), cur AS (SELECT o.epoch, coalesce((SELECT x.seq FROM mws_log x WHERE x.session = $1::bigint ORDER BY x.seq DESC LIMIT 1), 0) AS last_seq, coalesce((SELECT x.seq FROM mws_log_base x WHERE x.session = $1::bigint ORDER BY x.seq DESC LIMIT 1), 0) AS root_seq FROM l, mws_log_owner o WHERE o.session = $1::bigint AND o.id = $2::text), owner AS (UPDATE mws_log_owner o SET epoch = o.epoch + 1 FROM cur WHERE o.session = $1::bigint AND cur.epoch = $12::bigint AND cur.last_seq = $13::bigint AND cur.root_seq = $14::bigint RETURNING o.epoch), g AS (INSERT INTO mws_log (session, seq, body, templates) SELECT $1::bigint, $3::bigint, $5::bytea, CASE WHEN cardinality($8::bytea[]) = 0 THEN NULL ELSE $8::bytea[] END FROM owner WHERE NOT EXISTS (SELECT 1 FROM mws_log p WHERE p.session = $1::bigint AND p.seq = $3::bigint) AND ($3::bigint = 1 OR EXISTS (SELECT 1 FROM mws_log p WHERE p.session = $1::bigint AND p.seq = $3::bigint - 1)) RETURNING seq), b AS (INSERT INTO mws_log_base (session, seq) SELECT $1::bigint, $4::bigint FROM g WHERE $4::bigint > 0 RETURNING 1), c AS (INSERT INTO mws_log_chunk (session, seq, ord, hash, body) SELECT $1::bigint, g.seq, CAST(u.ord AS integer) - 1, u.hash, u.body FROM g, unnest($6::bytea[], $7::bytea[]) WITH ORDINALITY AS u(hash, body, ord) RETURNING 1), t AS (INSERT INTO mws_log_template (digest, body) SELECT u.digest, u.body FROM g, unnest($9::bytea[], $10::bytea[]) AS u(digest, body) ON CONFLICT (digest) DO NOTHING RETURNING 1) SELECT (SELECT count(*) FROM g), (SELECT count(*) FROM b), (SELECT count(*) FROM c)";
+
+const OPEN_LIVE_CHECKED: &str = "WITH fmt AS MATERIALIZED (SELECT version::bigint AS ver FROM nanocode_formats WHERE component = $3::text), snap AS MATERIALIZED (SELECT body FROM mws_log_template WHERE digest = $2::bytea AND EXISTS (SELECT 1 FROM fmt WHERE ver = $4::bigint)), h AS MATERIALIZED (SELECT o.epoch, coalesce((SELECT max(g.seq) FROM mws_log g WHERE g.session = o.session), 0) AS last, coalesce((SELECT max(b.seq) FROM mws_log_base b WHERE b.session = o.session), 0) AS root FROM mws_log_owner o WHERE o.session = $1::bigint AND EXISTS (SELECT 1 FROM fmt WHERE ver = $4::bigint)), g AS MATERIALIZED (SELECT l.seq, l.body, l.templates FROM h JOIN mws_log l ON l.session = $1::bigint WHERE h.last > 0 AND ((EXISTS (SELECT 1 FROM snap) AND l.seq = h.last) OR (NOT EXISTS (SELECT 1 FROM snap) AND l.seq >= CASE WHEN h.root > 0 THEN h.root ELSE 1 END AND l.seq <= h.last))) SELECT ver AS epoch, NULL::bigint AS last, NULL::bigint AS root, NULL::bigint AS seq, NULL::bytea AS body, NULL::bytea AS hash, -2::bigint AS part, NULL::bigint AS ord FROM fmt UNION ALL SELECT NULL, NULL, NULL, NULL, snap.body, NULL, -1, NULL FROM snap UNION ALL SELECT h.epoch, h.last, h.root, NULL, NULL, NULL, 0, NULL FROM h UNION ALL SELECT NULL, NULL, NULL, NULL, t.body, t.digest, 1, NULL FROM mws_log_template t WHERE NOT EXISTS (SELECT 1 FROM snap) AND EXISTS (SELECT 1 FROM g WHERE t.digest = ANY(g.templates)) UNION ALL SELECT NULL, NULL, NULL, g.seq, g.body, NULL, NULL, NULL FROM g ORDER BY part NULLS LAST, seq";
+
+const OPEN_LIVE: &str = "WITH snap AS MATERIALIZED (SELECT body FROM mws_log_template WHERE digest = $2::bytea), h AS MATERIALIZED (SELECT o.epoch, coalesce((SELECT max(g.seq) FROM mws_log g WHERE g.session = o.session), 0) AS last, coalesce((SELECT max(b.seq) FROM mws_log_base b WHERE b.session = o.session), 0) AS root FROM mws_log_owner o WHERE o.session = $1::bigint), g AS MATERIALIZED (SELECT l.seq, l.body, l.templates FROM h JOIN mws_log l ON l.session = $1::bigint WHERE h.last > 0 AND ((EXISTS (SELECT 1 FROM snap) AND l.seq = h.last) OR (NOT EXISTS (SELECT 1 FROM snap) AND l.seq >= CASE WHEN h.root > 0 THEN h.root ELSE 1 END AND l.seq <= h.last))) SELECT NULL::bigint AS epoch, NULL::bigint AS last, NULL::bigint AS root, NULL::bigint AS seq, snap.body AS body, NULL::bytea AS hash, -1::bigint AS part, NULL::bigint AS ord FROM snap UNION ALL SELECT h.epoch, h.last, h.root, NULL, NULL, NULL, 0, NULL FROM h UNION ALL SELECT NULL, NULL, NULL, NULL, t.body, t.digest, 1, NULL FROM mws_log_template t WHERE NOT EXISTS (SELECT 1 FROM snap) AND EXISTS (SELECT 1 FROM g WHERE t.digest = ANY(g.templates)) UNION ALL SELECT NULL, NULL, NULL, g.seq, g.body, NULL, NULL, NULL FROM g ORDER BY part NULLS LAST, seq";
 
 const SEQ_MAX: u64 = i64::MAX.unsigned_abs();
 
@@ -141,6 +160,18 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         migrate_format(self.host.as_ref(), LOG_FAMILY, &MIGRATIONS).await?;
         self.checked.store(true, Ordering::Release);
         Ok(())
+    }
+
+    async fn ensure_log_after_miss(&self) -> Result<bool, StoreError> {
+        if self.checked.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let fresh = migrate_format_after_miss(self.host.as_ref(), LOG_FAMILY, &MIGRATIONS).await?;
+        self.checked.store(true, Ordering::Release);
+        if fresh {
+            self.has_partitioned.store(1, Ordering::Release);
+        }
+        Ok(fresh)
     }
 
     async fn log_ints<const N: usize>(
@@ -444,6 +475,456 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 "gate {seq} landed {landed} gate rows"
             )))),
         }
+    }
+
+    pub(crate) async fn claim_and_append_log(
+        &self,
+        session: &Session,
+        expected: Head,
+        gate: &Encoded,
+        templates: &[Hash],
+        uploads: &[(Hash, &[u8])],
+    ) -> Result<Head, GateError> {
+        let next_epoch = expected.epoch.checked_add(1).ok_or_else(|| {
+            GateError::Backend(invalid("session epoch overflowed"))
+        })?;
+        let seq = gate.header.seq;
+        let head = Head {
+            epoch: next_epoch,
+            ..expected
+        };
+        if gate.header.epoch != next_epoch || seq != head.next() {
+            return Err(self.fenced_log(session).await);
+        }
+        let deferred = if gate.header.kind == Kind::Compaction {
+            0_i64
+        } else {
+            signed(head.deferred_base)
+        };
+        let rows = self.log_rows().map_err(GateError::Backend)?;
+        let delta = crate::formats::gate_deltas_written().then(|| {
+            let whole = (keyframed(seq)
+                && !crate::sim::mutated(crate::sim::Mutation::DeltaKeyframeSkipped))
+                || (gate.header.kind == Kind::Compaction
+                    && !crate::sim::mutated(crate::sim::Mutation::DeltaCompactionChained));
+            let previous = self
+                .deltas
+                .get(&session.key())
+                .filter(|(at, _)| !whole && at.checked_add(1) == Some(seq));
+            crate::delta::encode(
+                session.key(),
+                &gate.bytes,
+                previous.as_ref().map(|(_, plain)| &**plain),
+            )
+        });
+        let stored: &[u8] = delta
+            .as_ref()
+            .and_then(|delta| delta.row.as_deref())
+            .unwrap_or(&gate.bytes);
+        let simple = gate.chunks.is_empty() && deferred == 0 && self.checked.load(Ordering::Acquire);
+        let hashes: Vec<&[u8]> = gate.chunks.iter().map(|row| row.hash.as_slice()).collect();
+        let bodies: Vec<&[u8]> = gate.chunks.iter().map(|row| row.body.as_slice()).collect();
+        let named: Vec<&[u8]> = templates.iter().map(<[u8; HASH_BYTES]>::as_slice).collect();
+        let digests: Vec<&[u8]> = uploads
+            .iter()
+            .map(|(digest, _)| digest.as_slice())
+            .collect();
+        let texts: Vec<&[u8]> = uploads.iter().map(|(_, body)| *body).collect();
+        let (sql, params, single_col) = if simple && expected.epoch == 0 && seq == 1 && templates.is_empty() && uploads.is_empty() {
+            (
+                CLAIM_AND_GATE_FRESH_PLAIN,
+                vec![
+                    SqlParam::Int(signed(session.key())),
+                    SqlParam::Text(session.id()),
+                    SqlParam::Bytes(stored),
+                ],
+                true,
+            )
+        } else if simple && expected.epoch == 0 && seq == 1 {
+            (
+                CLAIM_AND_GATE_FRESH_SIMPLE,
+                vec![
+                    SqlParam::Int(signed(session.key())),
+                    SqlParam::Text(session.id()),
+                    SqlParam::Bytes(stored),
+                    SqlParam::BytesArray(&named),
+                    SqlParam::BytesArray(&digests),
+                    SqlParam::BytesArray(&texts),
+                ],
+                true,
+            )
+        } else if simple && expected.epoch > 0 && templates.is_empty() && uploads.is_empty() {
+            (
+                CLAIM_AND_GATE_EXISTING_SIMPLE,
+                vec![
+                    SqlParam::Int(signed(session.key())),
+                    SqlParam::Text(session.id()),
+                    SqlParam::Int(signed(seq)),
+                    SqlParam::Bytes(stored),
+                    SqlParam::Int(signed(expected.epoch)),
+                    SqlParam::Int(signed(expected.last)),
+                    SqlParam::Int(signed(expected.root)),
+                ],
+                true,
+            )
+        } else if expected.epoch == 0 {
+            (
+                CLAIM_AND_GATE_FRESH,
+                vec![
+                    SqlParam::Int(signed(session.key())),
+                    SqlParam::Text(session.id()),
+                    SqlParam::Int(signed(seq)),
+                    SqlParam::Int(deferred),
+                    SqlParam::Bytes(stored),
+                    SqlParam::BytesArray(&hashes),
+                    SqlParam::BytesArray(&bodies),
+                    SqlParam::BytesArray(&named),
+                    SqlParam::BytesArray(&digests),
+                    SqlParam::BytesArray(&texts),
+                    SqlParam::Int(i64::from(LOG_VERSION)),
+                ],
+                false,
+            )
+        } else {
+            (
+                CLAIM_AND_GATE_EXISTING,
+                vec![
+                    SqlParam::Int(signed(session.key())),
+                    SqlParam::Text(session.id()),
+                    SqlParam::Int(signed(seq)),
+                    SqlParam::Int(deferred),
+                    SqlParam::Bytes(stored),
+                    SqlParam::BytesArray(&hashes),
+                    SqlParam::BytesArray(&bodies),
+                    SqlParam::BytesArray(&named),
+                    SqlParam::BytesArray(&digests),
+                    SqlParam::BytesArray(&texts),
+                    SqlParam::Int(i64::from(LOG_VERSION)),
+                    SqlParam::Int(signed(expected.epoch)),
+                    SqlParam::Int(signed(expected.last)),
+                    SqlParam::Int(signed(expected.root)),
+                ],
+                false,
+            )
+        };
+        let mut answer = None;
+        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
+            if single_col {
+                answer = Some([unsigned(rows.int(columns, 0)?), 0, 0]);
+            } else {
+                let mut counts = [0; 3];
+                for (at, count) in counts.iter_mut().enumerate() {
+                    *count = unsigned(rows.int(columns, at)?);
+                }
+                answer = Some(counts);
+            }
+            Ok(())
+        };
+        let ran = self
+            .log_query(
+                SqlAccess::Write,
+                Settle::Durable,
+                "mws_log_claim_gate",
+                sql,
+                params,
+                &mut sink,
+            )
+            .await;
+        match (&ran, answer.map(|[gates, _, _]| gates), delta) {
+            (
+                Ok(()),
+                Some(1),
+                Some(crate::delta::Delta {
+                    plain: Some(plain), ..
+                }),
+            ) => {
+                self.deltas
+                    .insert(session.key(), (seq, std::sync::Arc::from(plain)));
+            }
+            (_, _, None) => {}
+            _ => {
+                self.deltas.remove_if(&session.key(), |_| true);
+            }
+        }
+        match ran {
+            Ok(()) => {}
+            Err(StoreError::Unadmitted { .. } | StoreError::Queued { .. }) => {
+                return Err(GateError::Backend(StoreError::NotCommitted(
+                    "the gate was never sent".to_owned(),
+                )));
+            }
+            Err(_) => return Err(GateError::Uncertain),
+        }
+        let [gates, bases, chunks] = answer
+            .ok_or_else(|| GateError::Backend(invalid("the gate statement answered no row")))?;
+        let base = u64::from(deferred > 0);
+        match gates {
+            1 if chunks == gate.chunks.len() as u64 && bases == base => {
+                Ok(head.after_log(gate.header.kind, seq))
+            }
+            1 => Err(GateError::Backend(invalid(format!(
+                "gate {seq} landed {chunks} of {} chunk rows and {bases} of {base} base rows",
+                gate.chunks.len()
+            )))),
+            0 => {
+                let tip = self
+                    .tip_log(session)
+                    .await
+                    .map_err(|_| GateError::Uncertain)?
+                    .ok_or_else(|| {
+                        GateError::Backend(StoreError::NotCommitted(
+                            "the session was never claimed".to_owned(),
+                        ))
+                    })?;
+                match resolve(gate, head, tip) {
+                    Resolution::Committed(_) => Ok(head.after_log(gate.header.kind, seq)),
+                    Resolution::Retry | Resolution::Fenced(_) => {
+                        Err(GateError::Fenced { head: tip.head })
+                    }
+                }
+            }
+            landed => Err(GateError::Backend(invalid(format!(
+                "gate {seq} landed {landed} gate rows"
+            )))),
+        }
+    }
+
+    pub(crate) async fn open_live_log(
+        &self,
+        session: &Session,
+        snapshot: &mut dyn SnapshotSink,
+        live_sink: &mut dyn LiveSink,
+    ) -> Result<OpenedLive, StoreError> {
+        let (start, end) = snapshot_rows_range(session);
+        let prefix = start.len();
+        let key = signed(session.key());
+        let rows = self.log_rows()?;
+        let known = u64::from(LOG_VERSION);
+        let source = self.row_source();
+        if let Some(ref source) = source {
+            snapshot.rows(source, &start);
+        }
+        let checked = self.checked.load(Ordering::Acquire);
+        let mut found_snap = false;
+        let mut tip: Option<Tip> = None;
+        let mut format_ok = checked;
+        let mut live_rows = LiveRows::new(session.key(), rows, live_sink);
+        let ran = if !checked {
+            let statements = [SqlQuery {
+                sql: OPEN_LIVE_CHECKED,
+                params: vec![
+                    SqlParam::Int(key),
+                    SqlParam::Bytes(&start),
+                    SqlParam::Text(LOG_FAMILY),
+                    SqlParam::Int(i64::from(LOG_VERSION)),
+                ],
+            }];
+            let mut each = |_: usize, columns: &[Option<&[u8]>]| {
+                let part = match columns.get(6).copied().flatten() {
+                    Some(_) => rows.int(columns, 6)?,
+                    None => PART_GATE,
+                };
+                match part {
+                    PART_FORMAT => {
+                        let stored = unsigned(rows.int(columns, 0)?);
+                        if stored > known {
+                            return Err(StoreError::UnsupportedFormat {
+                                component: LOG_FAMILY,
+                                stored,
+                                known: u32::from(LOG_VERSION),
+                            });
+                        }
+                        if stored == known {
+                            format_ok = true;
+                        }
+                        Ok(())
+                    }
+                    PART_SNAPSHOT => {
+                        found_snap = true;
+                        snapshot.row(&[], &rows.bytes(columns, 4)?)
+                    }
+                    PART_HEAD => {
+                        let head = rows.head(columns)?;
+                        tip = Some(Tip { head, check: None });
+                        if !found_snap {
+                            live_rows.row(columns)?;
+                        }
+                        Ok(())
+                    }
+                    PART_GATE => {
+                        let seq = unsigned(rows.int(columns, 3)?);
+                        if let Some(ref mut t) = tip
+                            && seq == t.head.last
+                        {
+                            let body = rows.bytes(columns, 4)?;
+                            if body.len() < CHECK_BYTES {
+                                return Err(invalid(format!(
+                                    "gate {} is shorter than its check",
+                                    t.head.last
+                                )));
+                            }
+                            t.check = check(&body[body.len() - CHECK_BYTES..]);
+                        }
+                        if !found_snap {
+                            live_rows.row(columns)?;
+                        }
+                        Ok(())
+                    }
+                    _ => {
+                        if !found_snap {
+                            live_rows.row(columns)?;
+                        }
+                        Ok(())
+                    }
+                }
+            };
+            self.host
+                .stream(
+                    SqlAccess::Read,
+                    Settle::Durable,
+                    "mws_log_open_live",
+                    &statements,
+                    &mut each,
+                )
+                .await
+        } else {
+            let statements = [SqlQuery {
+                sql: OPEN_LIVE,
+                params: vec![SqlParam::Int(key), SqlParam::Bytes(&start)],
+            }];
+            let mut each = |_: usize, columns: &[Option<&[u8]>]| {
+                let part = match columns.get(6).copied().flatten() {
+                    Some(_) => rows.int(columns, 6)?,
+                    None => PART_GATE,
+                };
+                match part {
+                    PART_SNAPSHOT => {
+                        found_snap = true;
+                        snapshot.row(&[], &rows.bytes(columns, 4)?)
+                    }
+                    PART_HEAD => {
+                        let head = rows.head(columns)?;
+                        tip = Some(Tip { head, check: None });
+                        if !found_snap {
+                            live_rows.row(columns)?;
+                        }
+                        Ok(())
+                    }
+                    PART_GATE => {
+                        let seq = unsigned(rows.int(columns, 3)?);
+                        if let Some(ref mut t) = tip
+                            && seq == t.head.last
+                        {
+                            let body = rows.bytes(columns, 4)?;
+                            if body.len() < CHECK_BYTES {
+                                return Err(invalid(format!(
+                                    "gate {} is shorter than its check",
+                                    t.head.last
+                                )));
+                            }
+                            t.check = check(&body[body.len() - CHECK_BYTES..]);
+                        }
+                        if !found_snap {
+                            live_rows.row(columns)?;
+                        }
+                        Ok(())
+                    }
+                    _ => {
+                        if !found_snap {
+                            live_rows.row(columns)?;
+                        }
+                        Ok(())
+                    }
+                }
+            };
+            self.host
+                .stream(
+                    SqlAccess::Read,
+                    Settle::Durable,
+                    "mws_log_open_live",
+                    &statements,
+                    &mut each,
+                )
+                .await
+        };
+        if !checked {
+            match ran {
+                Ok(()) if format_ok => {
+                    self.checked.store(true, Ordering::Release);
+                }
+                Err(error @ StoreError::UnsupportedFormat { .. }) => return Err(error),
+                Ok(()) | Err(_) => {
+                    if self.ensure_log_after_miss().await? {
+                        return Ok(OpenedLive::Absent);
+                    }
+                    // Retry now that schema is ensured.
+                    return Box::pin(self.open_live_log(session, snapshot, live_sink)).await;
+                }
+            }
+        } else {
+            ran?;
+        }
+        if found_snap {
+            if let Some(tip) = tip {
+                if let Some(ref source) = source {
+                    if let Some(missing) = snapshot.lazy_rows(source, &start) {
+                        if !missing.is_empty() {
+                            let slices: Vec<&[u8]> = missing.iter().map(Vec::as_slice).collect();
+                            let mut each = |_: usize, columns: &[Option<&[u8]>]| {
+                                let digest = rows.bytes(columns, 0)?;
+                                let suffix = digest.get(prefix..).ok_or_else(|| {
+                                    invalid("a snapshot row's key is shorter than its session's")
+                                })?;
+                                snapshot.row(suffix, &rows.bytes(columns, 1)?)
+                            };
+                            self.log_query(
+                                SqlAccess::Read,
+                                Settle::Durable,
+                                "mws_log_snapshot_missing",
+                                SNAPSHOT_ROWS_BY_KEYS,
+                                vec![SqlParam::BytesArray(&slices)],
+                                &mut each,
+                            )
+                            .await?;
+                        }
+                        return Ok(OpenedLive::Snapshot(tip));
+                    }
+                }
+                let mut from = start;
+                from.push(0);
+                let mut each = |_: usize, columns: &[Option<&[u8]>]| {
+                    let digest = rows.bytes(columns, 0)?;
+                    let suffix = digest.get(prefix..).ok_or_else(|| {
+                        invalid("a snapshot row's key is shorter than its session's")
+                    })?;
+                    snapshot.row(suffix, &rows.bytes(columns, 1)?)
+                };
+                self.log_query(
+                    SqlAccess::Read,
+                    Settle::Durable,
+                    "mws_log_snapshot_rows",
+                    SNAPSHOT_ROWS,
+                    vec![SqlParam::Bytes(&from), SqlParam::Bytes(&end)],
+                    &mut each,
+                )
+                .await?;
+                return Ok(OpenedLive::Snapshot(tip));
+            }
+        }
+        let Some(tip) = tip else {
+            if self.has_partitioned.load(Ordering::Acquire) != 1 {
+                if let Ok(Some(_)) = self.migrate_session(session).await {
+                    let head = self.live_log_once(session, live_sink).await?;
+                    return Ok(OpenedLive::Live(head, None));
+                }
+            }
+            return Ok(OpenedLive::Absent);
+        };
+        if tip.head.last == 0 {
+            return Ok(OpenedLive::Live(tip.head, None));
+        }
+        let head = live_rows.finish()?;
+        Ok(OpenedLive::Live(head, tip.check))
     }
 
     async fn fenced_log(&self, session: &Session) -> GateError {
@@ -1412,6 +1893,11 @@ impl<H: Sql + ?Sized> SqlGates<H> {
 
     pub async fn has_partitioned(&self) -> Result<bool, StoreError> {
         self.log_rows()?;
+        match self.has_partitioned.load(Ordering::Acquire) {
+            1 => return Ok(false),
+            2 => return Ok(true),
+            _ => {}
+        }
         let mut found = false;
         let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
             if let Some(col) = columns.first().copied().flatten() {
@@ -1431,6 +1917,8 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 &mut sink,
             )
             .await?;
+        self.has_partitioned
+            .store(if found { 2 } else { 1 }, Ordering::Release);
         Ok(found)
     }
 

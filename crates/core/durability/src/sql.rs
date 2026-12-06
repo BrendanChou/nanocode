@@ -450,6 +450,21 @@ pub async fn migrate_format<H: Sql + ?Sized>(
         .map(drop)
 }
 
+pub async fn migrate_format_after_miss<H: Sql + ?Sized>(
+    host: &H,
+    component: &'static str,
+    migrations: &[Migration],
+) -> Result<bool, StoreError> {
+    assert!(!migrations.is_empty(), "a format has at least one version");
+    if !crate::sim::mutated(crate::sim::Mutation::MigrationReordered)
+        && create_fresh(host, component, migrations, &[]).await.is_some()
+    {
+        return Ok(true);
+    }
+    migrate_format(host, component, migrations).await?;
+    Ok(false)
+}
+
 pub async fn migrate_format_then<H: Sql + ?Sized>(
     host: &H,
     component: &'static str,
@@ -642,6 +657,9 @@ async fn read_current<H: Sql + ?Sized>(
     Ok(Some(probed))
 }
 
+const FORMAT_ABSENT_POSTGRES: &str =
+    "SELECT 1 / CASE WHEN EXISTS (SELECT 1 FROM nanocode_formats WHERE component = $1::text) THEN 0 ELSE 1 END";
+
 async fn create_fresh<H: Sql + ?Sized>(
     host: &H,
     component: &'static str,
@@ -652,41 +670,79 @@ async fn create_fresh<H: Sql + ?Sized>(
         return None;
     }
     let dialect = host.dialect();
-    assert_eq!(
-        dialect,
-        SqlDialect::Sqlite,
-        "only SQLite creates a fresh schema in one batch"
-    );
+    let final_version = migrations.len().to_string();
     let versions: Vec<String> = (1..=migrations.len()).map(|at| at.to_string()).collect();
-    let schema = migrations
-        .iter()
-        .zip(&versions)
-        .flat_map(|(migration, version)| {
-            migration.statements[dialect as usize]
-                .iter()
-                .map(|sql| SqlStatement {
-                    sql,
-                    params: Vec::new(),
-                })
-                .chain([statement(dialect, &WRITE_FORMAT, vec![component, version])])
-        });
-    let statements: Vec<_> = [
-        statement(dialect, &CREATE_FORMATS, Vec::new()),
-        SqlStatement {
-            sql: FORMAT_ABSENT_SQLITE,
-            params: vec![component],
-        },
-    ]
-    .into_iter()
-    .chain(schema)
-    .chain(then.iter().cloned())
-    .collect();
+    let statements: Vec<_> = match dialect {
+        SqlDialect::Sqlite => {
+            let schema =
+                migrations
+                    .iter()
+                    .zip(&versions)
+                    .flat_map(|(migration, version)| {
+                        migration.statements[dialect as usize]
+                            .iter()
+                            .map(|sql| SqlStatement {
+                                sql,
+                                params: Vec::new(),
+                            })
+                            .chain([statement(dialect, &WRITE_FORMAT, vec![component, version])])
+                    });
+            [
+                statement(dialect, &CREATE_FORMATS, Vec::new()),
+                SqlStatement {
+                    sql: FORMAT_ABSENT_SQLITE,
+                    params: vec![component],
+                },
+            ]
+            .into_iter()
+            .chain(schema)
+            .chain(then.iter().cloned())
+            .collect()
+        }
+        SqlDialect::Postgres => {
+            let _ = &final_version;
+            let schema =
+                migrations
+                    .iter()
+                    .zip(&versions)
+                    .flat_map(|(migration, version)| {
+                        migration.statements[dialect as usize]
+                            .iter()
+                            .map(|sql| SqlStatement {
+                                sql,
+                                params: Vec::new(),
+                            })
+                            .chain([statement(dialect, &WRITE_FORMAT, vec![component, version])])
+                    });
+            [
+                statement(dialect, &CREATE_FORMATS, Vec::new()),
+                SqlStatement {
+                    sql: FORMAT_ABSENT_POSTGRES,
+                    params: vec![component],
+                },
+            ]
+            .into_iter()
+            .chain(schema)
+            .chain(then.iter().cloned())
+            .collect()
+        }
+    };
     let mut results = schema_batch(host, &statements).await.ok()?;
     assert_eq!(
         results.len(),
         statements.len(),
         "each statement answers in the batch"
     );
+    if dialect == SqlDialect::Postgres
+        && results
+            .get(1)
+            .and_then(|rows| rows.first())
+            .and_then(|row| row.first())
+            .and_then(Option::as_deref)
+            != Some("1")
+    {
+        return None;
+    }
     Some(results.split_off(statements.len() - then.len()))
 }
 

@@ -43,6 +43,15 @@ impl GateTask {
         Ok(Self { actor })
     }
 
+    pub(crate) fn from_session(
+        session: GateSession,
+        workspace: Option<Arc<dyn Workspace>>,
+    ) -> Result<Self, GatesError> {
+        let opened = session.with_workspace(workspace);
+        let actor = Actor::spawn(opened).map_err(|_| GatesError::Stopped)?;
+        Ok(Self { actor })
+    }
+
     pub async fn open_resumed(
         store: Arc<dyn GateStore>,
         session: Session,

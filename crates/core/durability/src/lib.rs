@@ -27,7 +27,7 @@ pub use text::Text;
 pub use migrated::Migrated;
 pub use sql::{
     Collected, ConcurrentIndex, Migration, MissingColumn, Purged, Sql, SqlAccess, SqlDialect, SqlParam,
-    Schema, SqlQuery, SqlRow, SqlSink, SqlStatement, SqlStore, Unreachable, build_index_concurrently, drop_index_concurrently, migrate_format,
+    Schema, SqlQuery, SqlRow, SqlSink, SqlStatement, SqlStore, Unreachable, build_index_concurrently, drop_index_concurrently, migrate_format, migrate_format_after_miss,
     migrate_format_then,
 };
 pub use staged::{StagedStore, StagedWrites};

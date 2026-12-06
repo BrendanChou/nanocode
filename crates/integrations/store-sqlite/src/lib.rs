@@ -234,7 +234,12 @@ impl Sqlite {
         assert!(row_bytes_max > 0);
         let (jobs, receiver) = unbounded::channel();
         let db_path = path.to_path_buf();
-        let unsynced_header = fresh && synchronous == Synchronous::Full;
+        let unsynced_header = if fresh && synchronous == Synchronous::Full {
+            sync_header(path)?;
+            false
+        } else {
+            false
+        };
         std::thread::Builder::new()
             .name("nanocode-sqlite".to_owned())
             .spawn(move || {

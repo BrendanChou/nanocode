@@ -116,6 +116,13 @@ pub struct Opened {
     pub stored: Result<Head, StoreError>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenedLive {
+    Absent,
+    Snapshot(Tip),
+    Live(Head, Option<u64>),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GateError {
     Fenced { head: Head },
@@ -352,6 +359,91 @@ pub trait GateStore: MaybeSend + MaybeSync {
 
     fn reads_snapshots(&self) -> bool {
         self.keeps_snapshots()
+    }
+
+    fn next_epoch(&self, _current: u64) -> Option<u64> {
+        None
+    }
+
+    fn claim_and_append<'a>(
+        &'a self,
+        session: &'a Session,
+        expected: Head,
+        gate: &'a Encoded,
+        templates: &'a [Hash],
+        uploads: &'a [(Hash, &'a [u8])],
+    ) -> StoreFuture<'a, Result<Head, GateError>> {
+        Box::pin(async move {
+            let claimed = self.claim(session).await.map_err(GateError::Backend)?;
+            if claimed.last != expected.last || claimed.root != expected.root {
+                return Err(GateError::Fenced { head: claimed });
+            }
+            let head = Head {
+                deferred_base: expected.deferred_base,
+                ..claimed
+            };
+            self.append_templated(session, head, gate, templates, uploads)
+                .await
+        })
+    }
+
+    fn open_live<'a>(
+        &'a self,
+        session: &'a Session,
+        snapshot: &'a mut dyn SnapshotSink,
+        live: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<OpenedLive, StoreError>> {
+        Box::pin(async move {
+            if self.reads_snapshots() {
+                struct Track<'a> {
+                    inner: &'a mut dyn SnapshotSink,
+                    saw_head: bool,
+                }
+                impl SnapshotSink for Track<'_> {
+                    fn row(&mut self, key: &[u8], body: &[u8]) -> Result<(), StoreError> {
+                        if key.is_empty() {
+                            self.saw_head = true;
+                        }
+                        self.inner.row(key, body)
+                    }
+                    fn rows(&mut self, source: &std::sync::Arc<nanocode_sync::Rows>, prefix: &[u8]) {
+                        self.inner.rows(source, prefix);
+                    }
+                    fn lazy_rows(
+                        &mut self,
+                        source: &std::sync::Arc<nanocode_sync::Rows>,
+                        prefix: &[u8],
+                    ) -> Option<Vec<Vec<u8>>> {
+                        self.inner.lazy_rows(source, prefix)
+                    }
+                }
+                let mut track = Track {
+                    inner: snapshot,
+                    saw_head: false,
+                };
+                let tip = self.snapshot_rows_and_tip(session, &mut track).await?;
+                if track.saw_head
+                    && let Some(tip) = tip
+                {
+                    return Ok(OpenedLive::Snapshot(tip));
+                }
+                let Some(tip) = tip else {
+                    return Ok(OpenedLive::Absent);
+                };
+                if tip.head.last == 0 {
+                    return Ok(OpenedLive::Live(tip.head, tip.check));
+                }
+                let head = self.live(session, live).await?;
+                return Ok(OpenedLive::Live(head, tip.check));
+            }
+            match self.live(session, live).await {
+                Ok(head) => Ok(OpenedLive::Live(head, None)),
+                Err(error) => match self.tip(session).await {
+                    Ok(None) => Ok(OpenedLive::Absent),
+                    _ => Err(error),
+                },
+            }
+        })
     }
 
     fn put_snapshot<'a>(

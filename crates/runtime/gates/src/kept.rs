@@ -7,8 +7,8 @@ use nanocode_durability_core::{
 };
 use nanocode_gatelog::sections::{self, Assembled, Assembler, Chunks, Section, Sections};
 use nanocode_gatelog::{
-    Codec, GateStore, Hash, Head as GateHead, LiveContext, LiveError, Session, SnapshotReader,
-    SnapshotSink, SnapshotWriter, StreamingLiveSections, Tip, WireError,
+    Codec, GateStore, Hash, Head as GateHead, LiveContext, LiveError, LiveSink, OpenedLive,
+    Session, SnapshotReader, SnapshotSink, SnapshotWriter, StreamingLiveSections, Tip, WireError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -44,6 +44,43 @@ pub(crate) async fn read_snapshot(
         crate::sim::refused_sections(refusal);
     }
     Ok(assembled)
+}
+
+pub(crate) enum OpenedSnapshotOrLive {
+    Absent,
+    Snapshot(Option<Assembled>, Tip),
+    Live(GateHead, Option<u64>),
+}
+
+pub(crate) async fn open_snapshot_or_live(
+    store: &dyn GateStore,
+    session: &Session,
+    live: &mut dyn LiveSink,
+) -> Result<OpenedSnapshotOrLive, StoreError> {
+    let mut assembler = Assembler::new(session.key());
+    let opened = if crate::sim::mutated(crate::sim::Mutation::SnapshotHeadMisread) {
+        let mut misread = Misread(&mut assembler);
+        store.open_live(session, &mut misread, live).await?
+    } else {
+        store.open_live(session, &mut assembler, live).await?
+    };
+    match opened {
+        OpenedLive::Absent => Ok(OpenedSnapshotOrLive::Absent),
+        OpenedLive::Live(head, check) => Ok(OpenedSnapshotOrLive::Live(head, check)),
+        OpenedLive::Snapshot(tip) => {
+            let opened_snap = assembler.opened();
+            let refusal = if assembler.unread() {
+                Refusal::Version
+            } else {
+                Refusal::Broken
+            };
+            let assembled = assembler.finish();
+            if opened_snap && assembled.is_none() {
+                crate::sim::refused_sections(refusal);
+            }
+            Ok(OpenedSnapshotOrLive::Snapshot(assembled, tip))
+        }
+    }
 }
 
 pub(crate) async fn read_snapshot_and_tip(

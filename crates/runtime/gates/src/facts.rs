@@ -856,6 +856,12 @@ impl GateSession {
             ),
             None => {
                 self.held_verified = false;
+                let current_last = self.writer()?.live().head().last;
+                if self.take_snapshot_absent_at(current_last)
+                    && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnvalidated)
+                {
+                    return Ok(());
+                }
                 let Some(assembled) =
                     crate::kept::read_snapshot(&**self.store(), self.session()).await?
                 else {
@@ -962,38 +968,80 @@ impl GateSession {
         }
         let (head_last, head_root) = (head.last, head.root);
         let turns = Some(self.sealed_turns(extract).await?);
-        let Some(tip) = self
-            .store()
-            .tip(self.session())
-            .await?
-            .filter(|tip| tip.head.last == head_last && tip.head.root == head_root)
-        else {
-            return Ok(false);
-        };
-        let writer = self.writer()?;
-        let live = writer.live();
-        let stored = live.stored();
-        let sealed = Kept {
-            last: tip.head.last,
-            root: tip.head.root,
-            check: tip.check,
-            template: self.facts.template,
-            route: self.facts.route.clone(),
-            fold: snapshot,
-            turns: turns.clone(),
-        }
-        .encode(
-            self.session().key(),
-            self.policy().codec,
-            live,
-            &self.chunks,
-        )
-        .map_err(GatesError::Facts)?;
-        if sealed.required_len >= stored
+        let known_check = self.last_check();
+        let sealed = if known_check.is_some()
             && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnpriced)
         {
-            return Ok(false);
-        }
+            let writer = self.writer()?;
+            let live = writer.live();
+            let stored = live.stored();
+            let sealed = Kept {
+                last: head_last,
+                root: head_root,
+                check: known_check,
+                template: self.facts.template,
+                route: self.facts.route.clone(),
+                fold: snapshot,
+                turns: turns.clone(),
+            }
+            .encode(
+                self.session().key(),
+                self.policy().codec,
+                live,
+                &self.chunks,
+            )
+            .map_err(GatesError::Facts)?;
+            if sealed.required_len >= stored {
+                return Ok(false);
+            }
+            let Some(_tip) = self
+                .store()
+                .tip(self.session())
+                .await?
+                .filter(|tip| {
+                    tip.head.last == head_last
+                        && tip.head.root == head_root
+                        && tip.check == known_check
+                })
+            else {
+                return Ok(false);
+            };
+            sealed
+        } else {
+            let Some(tip) = self
+                .store()
+                .tip(self.session())
+                .await?
+                .filter(|tip| tip.head.last == head_last && tip.head.root == head_root)
+            else {
+                return Ok(false);
+            };
+            let writer = self.writer()?;
+            let live = writer.live();
+            let stored = live.stored();
+            let sealed = Kept {
+                last: tip.head.last,
+                root: tip.head.root,
+                check: tip.check,
+                template: self.facts.template,
+                route: self.facts.route.clone(),
+                fold: snapshot,
+                turns: turns.clone(),
+            }
+            .encode(
+                self.session().key(),
+                self.policy().codec,
+                live,
+                &self.chunks,
+            )
+            .map_err(GatesError::Facts)?;
+            if sealed.required_len >= stored
+                && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnpriced)
+            {
+                return Ok(false);
+            }
+            sealed
+        };
         if !self.put_sealed(sealed).await? {
             return Ok(false);
         }
@@ -1710,6 +1758,7 @@ pub struct GateFactLog {
     session: Session,
     task: OnceCell<GateTask>,
     last: AtomicU64,
+    absent_at_replay: std::sync::atomic::AtomicBool,
     frontier: Frontier,
     pub(crate) keys: Arc<AtomMap<String, Key>>,
     index: Option<Arc<SessionIndex>>,
@@ -1743,6 +1792,7 @@ impl GateFactLog {
             session,
             task: OnceCell::new(),
             last: AtomicU64::new(0),
+            absent_at_replay: std::sync::atomic::AtomicBool::new(false),
             frontier: frontier(),
             keys: Arc::new(AtomMap::new()),
             index: None,
@@ -1806,6 +1856,7 @@ impl GateFactLog {
     }
 
     pub async fn task(&self) -> Result<&GateTask, GatesError> {
+        self.absent_at_replay.store(false, Ordering::Release);
         self.task
             .get_or_try_init(|| async {
                 let task = GateTask::open(
@@ -1821,12 +1872,36 @@ impl GateFactLog {
             .await
     }
 
+    async fn task_for_append(&self, after: Option<u64>) -> Result<&GateTask, GatesError> {
+        if self.task.get().is_none()
+            && after.is_none_or(|a| a == 0)
+            && self.config.store.next_epoch(0).is_some()
+            && self.absent_at_replay.swap(false, Ordering::AcqRel)
+        {
+            return self
+                .task
+                .get_or_try_init(|| async {
+                    let fresh = crate::writer::GateSession::fresh(
+                        Arc::clone(&self.config.store) as Arc<dyn GateStore>,
+                        self.session.clone(),
+                        self.config.policy,
+                    );
+                    let task = GateTask::from_session(fresh, self.config.workspace.clone())?;
+                    task.tool_uses(self.extract()).await?;
+                    Ok(task)
+                })
+                .await;
+        }
+        self.task().await
+    }
+
     pub async fn task_resumed(
         &self,
         live: nanocode_gatelog::LiveContext,
         prefetched: Vec<(nanocode_gatelog::Hash, Vec<u8>)>,
         prefetched_chunks: Vec<(nanocode_gatelog::ChunkKey, Vec<u8>)>,
     ) -> Result<&GateTask, GatesError> {
+        self.absent_at_replay.store(false, Ordering::Release);
         self.task
             .get_or_try_init(|| async {
                 let task = GateTask::open_resumed(
@@ -1912,23 +1987,48 @@ impl GateFactLog {
         reader: &Frontier,
         wanted: Option<(&str, u32)>,
     ) -> Result<(Replay, u64), StoreError> {
-        if self.task.get().is_none()
+        let task = if self.task.get().is_none()
             && !crate::sim::mutated(crate::sim::Mutation::ReplayedUntipped)
-            && self.config.store.tip(&self.session).await?.is_none()
-            && self.task.get().is_none()
         {
-            reader.store(0, Ordering::Release);
-            self.last.store(0, Ordering::Release);
-            return Ok((
-                Replay {
-                    snapshot: None,
-                    facts: Vec::new(),
-                    blobs: BTreeMap::new(),
-                },
-                0,
-            ));
-        }
-        let task = self.task().await.map_err(stored)?;
+            match crate::writer::GateSession::open_if_present(
+                self.config.store.clone(),
+                self.session.clone(),
+                self.config.policy,
+            )
+            .await
+            .map_err(stored)?
+            {
+                None if self.task.get().is_none() => {
+                    self.absent_at_replay.store(true, Ordering::Release);
+                    reader.store(0, Ordering::Release);
+                    self.last.store(0, Ordering::Release);
+                    return Ok((
+                        Replay {
+                            snapshot: None,
+                            facts: Vec::new(),
+                            blobs: BTreeMap::new(),
+                        },
+                        0,
+                    ));
+                }
+                Some(opened) => {
+                    let workspace = self.config.workspace.clone();
+                    let mut slot = Some(opened);
+                    self.task
+                        .get_or_try_init(|| async {
+                            let session = slot.take().expect("open_if_present session once");
+                            let task = GateTask::from_session(session, workspace)?;
+                            task.tool_uses(self.extract()).await?;
+                            Ok(task)
+                        })
+                        .await
+                        .map_err(stored)?
+                }
+                None => self.task().await.map_err(stored)?,
+            }
+        } else {
+            self.task().await.map_err(stored)?
+        };
         let (replay, last) = task
             .replay(
                 Arc::clone(reader),
@@ -2065,7 +2165,7 @@ impl GateFactLog {
         after: Option<u64>,
         write: Append,
     ) -> Result<u64, StoreError> {
-        let task = self.task().await.map_err(stored)?;
+        let task = self.task_for_append(after).await.map_err(stored)?;
         let prompted: Arc<Slot<Option<String>>> = Arc::new(Slot::default());
         let seen = Arc::clone(&prompted);
         let write: Append = Box::new(move |replay, sink| {

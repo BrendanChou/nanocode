@@ -357,6 +357,7 @@ enum Statement {
     FormatAbsent,
     WriteFormat,
     Enrol,
+    EnrolReturning,
     MoveRootSole,
     MoveRoot,
     Gate,
@@ -367,6 +368,7 @@ enum Statement {
     Chunked,
     Spilled,
     Live,
+    LiveIfNoSnap,
     LiveAfter,
     LiveRange,
     GatesAfter,
@@ -389,6 +391,8 @@ impl Statement {
             Self::FormatAbsent
         } else if sql.starts_with("INSERT INTO nanocode_formats") {
             Self::WriteFormat
+        } else if sql.starts_with("INSERT INTO mws_root") && sql.contains("RETURNING") {
+            Self::EnrolReturning
         } else if sql.starts_with("INSERT INTO mws_root") {
             Self::Enrol
         } else if sql.starts_with("UPDATE mws_root SET root = CAST(?2") {
@@ -421,6 +425,8 @@ impl Statement {
             }
         } else if sql.starts_with("SELECT CAST(g.id - m.slot") && sql.contains("?4") {
             Self::GatesAfter
+        } else if sql.starts_with("SELECT CAST(g.id - m.slot") && sql.contains("NOT EXISTS (SELECT 1 FROM mws_template") {
+            Self::LiveIfNoSnap
         } else if sql.starts_with("SELECT CAST(g.id - m.slot") {
             Self::Live
         } else if sql.contains("FROM mws_template WHERE digest") {
@@ -553,8 +559,9 @@ impl Tables {
                 self.formats.insert(params.text(0), params.text(1));
                 Ok(Vec::new())
             }
-            Statement::Enrol => {
+            Statement::Enrol | Statement::EnrolReturning => {
                 let key = params.int(0);
+                let mut inserted = None;
                 if !self.roots.contains_key(&key) {
                     let slot = self.roots.values().map(|root| root.slot).max().unwrap_or(0) + 1;
                     self.roots.insert(
@@ -565,8 +572,15 @@ impl Tables {
                             id: params.text(1),
                         },
                     );
+                    inserted = Some(slot);
                 }
-                Ok(Vec::new())
+                if kind == Statement::EnrolReturning
+                    && let Some(slot) = inserted
+                {
+                    Ok(vec![vec![Cell::Int(slot)]])
+                } else {
+                    Ok(Vec::new())
+                }
             }
             Statement::MoveRootSole => {
                 if let Some(root) = self.roots.get_mut(&params.int(0)) {
@@ -639,11 +653,17 @@ impl Tables {
                 ]])
             }
             Statement::Live
+            | Statement::LiveIfNoSnap
             | Statement::LiveAfter
             | Statement::LiveRange
             | Statement::GatesAfter
             | Statement::LiveTip => {
                 span(1);
+                if kind == Statement::LiveIfNoSnap
+                    && self.templates.contains_key(params.blob(2).as_slice())
+                {
+                    return Ok(Vec::new());
+                }
                 let Some(root) = self.roots.get(&params.int(0)) else {
                     return Ok(Vec::new());
                 };
@@ -792,8 +812,9 @@ impl State {
         settle: Option<Settle>,
         statements: &[(&'static str, Params<'_>)],
     ) -> Result<Vec<Vec<Vec<Cell>>>, StoreError> {
-        let gate = (operation == "mws_gate").then(|| self.gate_of(statements));
-        if let Some((seq, kind, _)) = &gate
+        let gate = matches!(operation, "mws_gate" | "mws_claim_gate").then(|| self.gate_of(statements));
+        if operation == "mws_gate"
+            && let Some((seq, kind, _)) = &gate
             && *kind != Kind::Compaction
         {
             let mut root_writes = statements
@@ -843,9 +864,12 @@ impl State {
                 Settle::Durable
             };
             match operation {
-                "mws_gate" if settle != Settle::Durable => {
+                "mws_gate" | "mws_claim_gate" if settle != Settle::Durable => {
                     self.write_amp
                         .push("mws_gate did not request Settle::Durable".to_owned());
+                }
+                "mws_claim_gate" if self.sole => {
+                    self.points.insert("sqlite_sole_ordered_meta");
                 }
                 "mws_claim" | "mws_put_template" | "mws_put_snapshot" => {
                     if settle != expected {
@@ -860,13 +884,17 @@ impl State {
             }
         }
         let trace = &mut self.traces[conn];
-        if matches!(operation, "mws_tip" | "mws_claim" | "mws_live")
+        if matches!(operation, "mws_tip" | "mws_claim" | "mws_live" | "mws_open_live")
             && trace.unresolved.take().is_some()
         {
             self.points.insert("sqlite_head_read");
         }
         let fault = match operation {
-            "mws_gate" => trace.gate.take(),
+            "mws_claim_gate" if std::mem::take(&mut trace.claim_lost) => {
+                self.points.insert("sqlite_claim_lost");
+                Some(Fault::Before)
+            }
+            "mws_gate" | "mws_claim_gate" => trace.gate.take(),
             "mws_tip" if std::mem::take(&mut trace.tip_lost) => {
                 self.points.insert("sqlite_tip_lost");
                 Some(Fault::Before)
@@ -875,7 +903,7 @@ impl State {
                 self.points.insert("sqlite_claim_lost");
                 Some(Fault::After)
             }
-            "mws_live" if std::mem::take(&mut trace.live_lost) => {
+            "mws_live" | "mws_open_live" if std::mem::take(&mut trace.live_lost) => {
                 self.points.insert("sqlite_live_lost");
                 Some(Fault::Before)
             }

@@ -7,7 +7,7 @@ const LONG_MATCH: u32 = 8;
 const REPEAT_OFFSETS_START: [u32; 3] = [1, 4, 8];
 pub(crate) const MATCH_MIN: usize = 3;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Strategy {
     Fast,
     DoubleFast,
@@ -142,6 +142,7 @@ pub(crate) struct Matcher {
     short: Vec<u32>,
     distance_max: usize,
     base: u32,
+    last_len: u32,
 }
 
 impl Matcher {
@@ -165,13 +166,126 @@ impl Matcher {
             short,
             distance_max,
             base: 0,
+            last_len: 0,
         }
     }
 
+    pub(crate) fn prepare(
+        &mut self,
+        strategy: Strategy,
+        hash_log: u32,
+        chain_log: u32,
+        match_min: u32,
+        distance_max: usize,
+        data_len: usize,
+    ) {
+        self.strategy = strategy;
+        self.hash_log = hash_log;
+        self.chain_log = chain_log;
+        self.match_bytes = match_min.clamp(4, 7);
+        self.distance_max = distance_max;
+        let long_len = 1_usize << hash_log;
+        let short_len = match strategy {
+            Strategy::Fast => 0,
+            Strategy::DoubleFast => 1_usize << chain_log,
+        };
+        let next_base = self
+            .base
+            .checked_add(self.last_len)
+            .and_then(|v| v.checked_add(1));
+        let fits = next_base
+            .and_then(|b| b.checked_add(u32::try_from(data_len).ok()?))
+            .is_some_and(|end| end < u32::MAX / 2);
+        if self.base == 0 || !fits || long_len > self.long.len() || short_len > self.short.len() {
+            self.long.clear();
+            self.long.resize(long_len, 0);
+            self.short.clear();
+            if short_len > 0 {
+                self.short.resize(short_len, 0);
+            }
+            self.base = 1;
+        } else {
+            self.long.truncate(long_len);
+            self.short.truncate(short_len);
+            self.base = next_base.unwrap();
+        }
+        self.last_len = u32::try_from(data_len).unwrap_or(u32::MAX / 2);
+    }
+
+    pub(crate) fn prepare_exact_zero(
+        &mut self,
+        strategy: Strategy,
+        hash_log: u32,
+        chain_log: u32,
+        match_min: u32,
+        distance_max: usize,
+    ) {
+        self.strategy = strategy;
+        self.hash_log = hash_log;
+        self.chain_log = chain_log;
+        self.match_bytes = match_min.clamp(4, 7);
+        self.distance_max = distance_max;
+        let long_len = 1_usize << hash_log;
+        let short_len = match strategy {
+            Strategy::Fast => 0,
+            Strategy::DoubleFast => 1_usize << chain_log,
+        };
+        self.long.clear();
+        self.long.resize(long_len, 0);
+        self.short.clear();
+        if short_len > 0 {
+            self.short.resize(short_len, 0);
+        }
+        self.base = 0;
+        self.last_len = 0;
+    }
+
+    pub(crate) fn apply_sparse(&mut self, long_entries: &[(u16, u16)], short_entries: &[(u16, u16)]) {
+        let base = self.base;
+        let long = &mut self.long[..];
+        let long_mask = long.len() - 1;
+        for &(slot, pos) in long_entries {
+            long[(slot as usize) & long_mask] = u32::from(pos).wrapping_add(base);
+        }
+        if !short_entries.is_empty() {
+            let short = &mut self.short[..];
+            let short_mask = short.len() - 1;
+            for &(slot, pos) in short_entries {
+                short[(slot as usize) & short_mask] = u32::from(pos).wrapping_add(base);
+            }
+        }
+    }
+
+    pub(crate) fn collect_sparse(&self) -> (Vec<(u16, u16)>, Vec<(u16, u16)>) {
+        let base = self.base;
+        let mut long_entries = Vec::new();
+        for (slot, &val) in self.long.iter().enumerate() {
+            if val >= base {
+                let pos = val - base;
+                long_entries.push((slot as u16, pos as u16));
+            }
+        }
+        let mut short_entries = Vec::new();
+        for (slot, &val) in self.short.iter().enumerate() {
+            if val >= base {
+                let pos = val - base;
+                short_entries.push((slot as u16, pos as u16));
+            }
+        }
+        (long_entries, short_entries)
+    }
+
     pub(crate) fn prime(&mut self, data: &[u8], end: usize) {
+        self.prime_range(data, 0, end);
+    }
+
+    pub(crate) fn prime_range(&mut self, data: &[u8], start: usize, end: usize) {
         let base = self.base;
         let last = end.min(data.len().saturating_sub(HASH_READ_SIZE));
-        for position in 0..last {
+        if start >= last {
+            return;
+        }
+        for position in start..last {
             let word = read64(data, position);
             match self.strategy {
                 Strategy::Fast => {

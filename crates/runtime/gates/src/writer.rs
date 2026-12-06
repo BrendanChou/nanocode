@@ -113,6 +113,8 @@ pub struct GateSession {
     checkpoint_every_bytes: u64,
     checkpoint_seq: u64,
     checkpoint_bytes: u64,
+    snapshot_absent_at: Option<u64>,
+    last_check: Option<u64>,
 }
 
 impl GateSession {
@@ -144,20 +146,143 @@ impl GateSession {
         session: Session,
         policy: Policy,
     ) -> Result<Self, GatesError> {
-        if store.reads_snapshots()
-            && let Some((kept, covers, live, prefetched, prefetched_chunks, chunks)) =
-                Self::kept_live(&*store, &session).await
-        {
-            let snap_seq = kept.last;
-            let entries = live.len();
-            let mut opened =
-                Self::over(store, session, policy, live, prefetched, prefetched_chunks);
-            opened.chunks = chunks;
-            opened.held = Some(kept);
-            opened.held_verified = !crate::sim::mutated(crate::sim::Mutation::SnapshotUnvalidated);
-            opened.held_entries = (covers, entries);
-            opened.checkpoint_seq = snap_seq;
-            return Ok(opened);
+        Ok(Self::open_inner(store, session, policy, false)
+            .await?
+            .expect("open_inner with absent_none=false always returns Some"))
+    }
+
+    pub(crate) async fn open_if_present(
+        store: Arc<dyn GateStore>,
+        session: Session,
+        policy: Policy,
+    ) -> Result<Option<Self>, GatesError> {
+        Self::open_inner(store, session, policy, true).await
+    }
+
+    pub(crate) fn fresh(store: Arc<dyn GateStore>, session: Session, policy: Policy) -> Self {
+        let live = LiveContext::new(Head::default());
+        let mut opened = Self::over(store, session, policy, live, Vec::new(), Vec::new());
+        opened.snapshot_absent_at = Some(0);
+        opened
+    }
+
+    async fn open_inner(
+        store: Arc<dyn GateStore>,
+        session: Session,
+        policy: Policy,
+        absent_none: bool,
+    ) -> Result<Option<Self>, GatesError> {
+        let mut resume = Resume::new(session.key());
+        let opened = if store.reads_snapshots() {
+            match crate::kept::open_snapshot_or_live(&*store, &session, &mut resume).await {
+                Ok(opened) => Some(opened),
+                Err(error) => {
+                    let tip = store.tip(&session).await;
+                    if let Ok(None) = tip {
+                        if absent_none {
+                            return Ok(None);
+                        }
+                        let live = LiveContext::new(Head::default());
+                        return Ok(Some(Self::over(
+                            store,
+                            session,
+                            policy,
+                            live,
+                            Vec::new(),
+                            Vec::new(),
+                        )));
+                    }
+                    if crate::sim::mutated(crate::sim::Mutation::LiveErrorMasked)
+                        && let Ok(Some(tip)) = tip
+                        && let Err(live) = resume.finish(tip.head)
+                    {
+                        return Err(GatesError::Live(live));
+                    }
+                    return Err(GatesError::Store(error));
+                }
+            }
+        } else {
+            match store.open_live(&session, &mut NoopSnapshotSink, &mut resume).await {
+                Ok(nanocode_gatelog::OpenedLive::Absent) => {
+                    Some(crate::kept::OpenedSnapshotOrLive::Absent)
+                }
+                Ok(nanocode_gatelog::OpenedLive::Live(head, check_val)) => {
+                    Some(crate::kept::OpenedSnapshotOrLive::Live(head, check_val))
+                }
+                Ok(nanocode_gatelog::OpenedLive::Snapshot(_)) => None,
+                Err(error) => {
+                    let tip = store.tip(&session).await;
+                    if let Ok(None) = tip {
+                        if absent_none {
+                            return Ok(None);
+                        }
+                        let live = LiveContext::new(Head::default());
+                        return Ok(Some(Self::over(
+                            store,
+                            session,
+                            policy,
+                            live,
+                            Vec::new(),
+                            Vec::new(),
+                        )));
+                    }
+                    if crate::sim::mutated(crate::sim::Mutation::LiveErrorMasked)
+                        && let Ok(Some(tip)) = tip
+                        && let Err(live) = resume.finish(tip.head)
+                    {
+                        return Err(GatesError::Live(live));
+                    }
+                    return Err(GatesError::Store(error));
+                }
+            }
+        };
+        match opened {
+            Some(crate::kept::OpenedSnapshotOrLive::Absent) => {
+                if absent_none {
+                    return Ok(None);
+                }
+                let live = LiveContext::new(Head::default());
+                let mut opened = Self::over(store, session, policy, live, Vec::new(), Vec::new());
+                opened.snapshot_absent_at = Some(0);
+                return Ok(Some(opened));
+            }
+            Some(crate::kept::OpenedSnapshotOrLive::Snapshot(assembled, tip)) => {
+                if let Some(assembled) = assembled
+                    && let Some((kept, covers, live, prefetched, prefetched_chunks, chunks)) =
+                        Self::finish_kept_live(&*store, &session, assembled, tip).await
+                {
+                    let snap_seq = kept.last;
+                    let entries = live.len();
+                    let mut opened =
+                        Self::over(store, session, policy, live, prefetched, prefetched_chunks);
+                    opened.chunks = chunks;
+                    opened.held = Some(kept);
+                    opened.held_verified =
+                        !crate::sim::mutated(crate::sim::Mutation::SnapshotUnvalidated);
+                    opened.held_entries = (covers, entries);
+                    opened.checkpoint_seq = snap_seq;
+                    opened.last_check = tip.check;
+                    return Ok(Some(opened));
+                }
+                // Snapshot existed in store but could not be decoded/validated: fall through to store.live.
+            }
+            Some(crate::kept::OpenedSnapshotOrLive::Live(stored, check_val)) => {
+                let prefetched = resume.take_templates();
+                let prefetched_chunks = resume.take_chunks();
+                let live = if stored.last == 0 {
+                    LiveContext::new(stored)
+                } else {
+                    resume.finish(stored)?
+                };
+                let mut opened =
+                    Self::over(store, session, policy, live, prefetched, prefetched_chunks);
+                if opened.store.reads_snapshots() {
+                    opened.snapshot_absent_at = Some(stored.last);
+                }
+                opened.last_check = check_val;
+                return Ok(Some(opened));
+            }
+            None => {}
         }
         let mut resume = Resume::new(session.key());
         let stored = match store.live(&session, &mut resume).await {
@@ -165,15 +290,18 @@ impl GateSession {
             Err(error) => {
                 let tip = store.tip(&session).await;
                 if let Ok(None) = tip {
+                    if absent_none {
+                        return Ok(None);
+                    }
                     let live = LiveContext::new(Head::default());
-                    return Ok(Self::over(
+                    return Ok(Some(Self::over(
                         store,
                         session,
                         policy,
                         live,
                         Vec::new(),
                         Vec::new(),
-                    ));
+                    )));
                 }
                 if crate::sim::mutated(crate::sim::Mutation::LiveErrorMasked)
                     && let Ok(Some(tip)) = tip
@@ -191,14 +319,22 @@ impl GateSession {
         } else {
             resume.finish(stored)?
         };
-        Ok(Self::over(
+        Ok(Some(Self::over(
             store,
             session,
             policy,
             live,
             prefetched,
             prefetched_chunks,
-        ))
+        )))
+    }
+
+    pub(crate) fn take_snapshot_absent_at(&mut self, last: u64) -> bool {
+        self.snapshot_absent_at.take() == Some(last)
+    }
+
+    pub(crate) const fn last_check(&self) -> Option<u64> {
+        self.last_check
     }
 
     pub async fn read(
@@ -235,8 +371,16 @@ impl GateSession {
         prefetched: Vec<(Hash, Vec<u8>)>,
         prefetched_chunks: Vec<(ChunkKey, Vec<u8>)>,
     ) -> Self {
-        let writer = Writer::new(session.clone(), live, policy.codec, policy.at_risk)
+        let predicted = if !crate::sim::mutated(crate::sim::Mutation::StaleClaimed)
+            && !crate::sim::mutated(crate::sim::Mutation::ClaimUnchecked)
+        {
+            store.next_epoch(live.head().epoch)
+        } else {
+            None
+        };
+        let mut writer = Writer::new(session.clone(), live, policy.codec, policy.at_risk)
             .with_thinking(policy.thinking);
+        writer.predict_epoch(predicted);
         Self {
             store,
             session,
@@ -258,6 +402,8 @@ impl GateSession {
             checkpoint_every_bytes: 0,
             checkpoint_seq: 0,
             checkpoint_bytes: 0,
+            snapshot_absent_at: None,
+            last_check: None,
         }
     }
 
@@ -279,6 +425,22 @@ impl GateSession {
                 return None;
             }
         };
+        Self::finish_kept_live(store, session, assembled, tip).await
+    }
+
+    async fn finish_kept_live(
+        store: &dyn GateStore,
+        session: &Session,
+        assembled: nanocode_gatelog::sections::Assembled,
+        tip: nanocode_gatelog::Tip,
+    ) -> Option<(
+        crate::kept::Kept,
+        usize,
+        LiveContext,
+        Vec<(Hash, Vec<u8>)>,
+        Vec<(ChunkKey, Vec<u8>)>,
+        nanocode_gatelog::sections::Chunks,
+    )> {
         let unvalidated = crate::sim::mutated(crate::sim::Mutation::SnapshotUnvalidated);
         let (kept, at_tip, live) = crate::kept::Kept::decode_live(
             session.key(),
@@ -836,7 +998,25 @@ impl GateSession {
         Ok(())
     }
     pub async fn flush(&mut self) -> Result<Committed, GatesError> {
-        self.claim().await?;
+        let combined = match &self.lane {
+            Lane::Reading(writer) if writer.sending().is_some() => {
+                if !crate::sim::mutated(crate::sim::Mutation::StaleClaimed)
+                    && !crate::sim::mutated(crate::sim::Mutation::ClaimUnchecked)
+                {
+                    let read = writer.live().head();
+                    self.store.next_epoch(read.epoch).and_then(|next_epoch| {
+                        let gate = writer.sending()?;
+                        (gate.header.epoch == next_epoch).then_some((read, next_epoch))
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if combined.is_none() {
+            self.claim().await?;
+        }
         let (resolution, templates, kind, gate_len, gate_check) = {
             let writer = match &self.lane {
                 Lane::Reading(writer) | Lane::Writing(writer) => writer,
@@ -845,7 +1025,13 @@ impl GateSession {
             let gate = writer
                 .sending()
                 .ok_or(GatesError::Writer(WriterError::NotSending))?;
-            let before = writer.live().head();
+            let before = match combined {
+                Some((read, next_epoch)) => Head {
+                    epoch: next_epoch,
+                    ..read
+                },
+                None => writer.live().head(),
+            };
             let templates = writer.sending_templates().to_vec();
             let kind = gate.header.kind;
             let gate_len = gate.bytes.len() as u64;
@@ -856,10 +1042,18 @@ impl GateSession {
                 .filter(|(digest, _)| templates.contains(digest))
                 .map(|(digest, body)| (*digest, body.as_slice()))
                 .collect();
-            let appended = self
-                .store
-                .append_templated(&self.session, before, gate, &templates, &uploads)
-                .await;
+            let appended = match combined {
+                Some((read, _)) => {
+                    self.store
+                        .claim_and_append(&self.session, read, gate, &templates, &uploads)
+                        .await
+                }
+                None => {
+                    self.store
+                        .append_templated(&self.session, before, gate, &templates, &uploads)
+                        .await
+                }
+            };
             drop(uploads);
             let resolution = match appended {
                 Ok(head) => Resolution::Committed(head),
@@ -878,7 +1072,25 @@ impl GateSession {
         };
         match resolution {
             Resolution::Committed(head) => {
+                if let Some((read, next_epoch)) = combined {
+                    let claimed = Head {
+                        epoch: next_epoch,
+                        ..read
+                    };
+                    let (lane, claiming) =
+                        match std::mem::replace(&mut self.lane, Lane::Fenced(claimed)) {
+                            Lane::Reading(mut writer) => match writer.claimed(claimed) {
+                                Ok(()) => (Lane::Writing(writer), Ok(())),
+                                Err(error) => (Lane::Reading(writer), Err(error)),
+                            },
+                            other => (other, Ok(())),
+                        };
+                    self.lane = lane;
+                    claiming?;
+                }
                 let committed = self.writing()?.committed(head)?;
+                self.last_check = gate_check.flatten();
+                self.snapshot_absent_at = None;
                 self.uploads
                     .retain(|(digest, _)| !templates.contains(digest));
                 if kind == Kind::Compaction
@@ -1017,6 +1229,14 @@ struct Prefetching(Vec<(ChunkKey, Vec<u8>)>);
 impl ChunkSink for Prefetching {
     fn chunk(&mut self, key: ChunkKey, body: &[u8]) -> Result<(), StoreError> {
         self.0.push((key, body.to_vec()));
+        Ok(())
+    }
+}
+
+struct NoopSnapshotSink;
+
+impl nanocode_gatelog::SnapshotSink for NoopSnapshotSink {
+    fn row(&mut self, _key: &[u8], _body: &[u8]) -> Result<(), StoreError> {
         Ok(())
     }
 }

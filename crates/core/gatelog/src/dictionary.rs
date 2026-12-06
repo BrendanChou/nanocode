@@ -1,7 +1,11 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 
-use nanocode_zstd::{DecoderOptions, FrameHeader, StreamingDecoder, parse_frame_header};
+use std::sync::OnceLock;
+
+use nanocode_zstd::{
+    DecoderOptions, FrameHeader, PreparedDictionary, StreamingDecoder, parse_frame_header,
+};
 
 use crate::wire::WireError;
 
@@ -117,13 +121,26 @@ pub enum Codec {
     },
 }
 
+fn prepared(dictionary: Dictionary) -> Option<&'static PreparedDictionary> {
+    static GATELOG: OnceLock<PreparedDictionary> = OnceLock::new();
+    static TEMPLATE: OnceLock<PreparedDictionary> = OnceLock::new();
+    match dictionary.id {
+        GATELOG_V1 => Some(GATELOG.get_or_init(|| PreparedDictionary::new(Dictionary::GATELOG_V1.bytes))),
+        TEMPLATE_V1 => Some(TEMPLATE.get_or_init(|| PreparedDictionary::new(Dictionary::TEMPLATE_V1.bytes))),
+        _ => None,
+    }
+}
+
 pub(crate) fn compress(
     plain: &[u8],
     dictionary: Dictionary,
     level: Level,
 ) -> Result<Vec<u8>, WireError> {
-    nanocode_zstd::compress_with_dictionary(plain, dictionary.bytes(), level.get())
-        .map_err(|error| WireError::Codec(error.to_string()))
+    let result = match prepared(dictionary) {
+        Some(dict) => dict.compress(plain, level.get()),
+        None => nanocode_zstd::compress_with_dictionary(plain, dictionary.bytes(), level.get()),
+    };
+    result.map_err(|error| WireError::Codec(error.to_string()))
 }
 
 pub(crate) fn streaming(dictionary: Dictionary, size: u64) -> Result<StreamingDecoder, WireError> {

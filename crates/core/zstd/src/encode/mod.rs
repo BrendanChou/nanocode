@@ -5,6 +5,10 @@ mod literals;
 mod matcher;
 mod sequences;
 
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
 use crate::{
     block::{BLOCK_HEADER_SIZE, BLOCK_SIZE_MAX, BlockType},
     error::{Error, Result},
@@ -103,6 +107,178 @@ fn tabled(mut chosen: Parameters, table_log: u32) -> Parameters {
     chosen
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PrimedKey {
+    strategy: Strategy,
+    hash_log: u32,
+    chain_log: u32,
+    match_min: u32,
+}
+
+struct PrimedTables {
+    long: Vec<(u16, u16)>,
+    short: Vec<(u16, u16)>,
+    primed_end: usize,
+}
+
+pub struct PreparedDictionary {
+    bytes: &'static [u8],
+    hits: AtomicUsize,
+    primed: Mutex<Vec<(PrimedKey, Arc<PrimedTables>)>>,
+}
+
+impl PreparedDictionary {
+    #[must_use]
+    pub const fn new(bytes: &'static [u8]) -> Self {
+        Self {
+            bytes,
+            hits: AtomicUsize::new(0),
+            primed: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn tables(&self, key: PrimedKey) -> Arc<PrimedTables> {
+        let mut guard = self.primed.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, tables)) = guard.iter().find(|(k, _)| *k == key) {
+            return Arc::clone(tables);
+        }
+        let mut matcher = Matcher::new(key.strategy, key.hash_log, key.chain_log, key.match_min, 0);
+        matcher.prepare(
+            key.strategy,
+            key.hash_log,
+            key.chain_log,
+            key.match_min,
+            0,
+            self.bytes.len(),
+        );
+        let primed_end = self.bytes.len().saturating_sub(8);
+        matcher.prime_range(self.bytes, 0, primed_end);
+        let (long, short) = matcher.collect_sparse();
+        let tables = Arc::new(PrimedTables {
+            long,
+            short,
+            primed_end,
+        });
+        guard.push((key, Arc::clone(&tables)));
+        tables
+    }
+
+    pub fn compress(&self, content: &[u8], level: i32) -> Result<Vec<u8>> {
+        let dictionary = self.bytes;
+        if dictionary.is_empty() {
+            return compress(content, level);
+        }
+        let chosen = tabled(choose(level, content.len(), dictionary.len())?, TABLE_LOG_MAX);
+        let window = 1_usize << chosen.window_log;
+        let single_segment = content.len() <= window;
+        let mut out = Vec::with_capacity(
+            content.len().min(BLOCK_SIZE_MAX) + BLOCK_HEADER_SIZE + FRAME_HEADER_MAX,
+        );
+        write_frame_header(&mut out, content.len() as u64, chosen.window_log, single_segment);
+        let total_len = dictionary.len() + content.len();
+        let distance_max = if single_segment { total_len } else { window };
+        let key = PrimedKey {
+            strategy: chosen.strategy,
+            hash_log: chosen.hash_log,
+            chain_log: chosen.chain_log,
+            match_min: chosen.match_min,
+        };
+        let dict_ptr = dictionary.as_ptr() as usize;
+        let dict_len = dictionary.len();
+        let can_sparse = content.len() >= 8
+            && dict_len <= usize::from(u16::MAX)
+            && chosen.hash_log <= 16
+            && chosen.chain_log <= 16
+            && self.hits.fetch_add(1, Ordering::Relaxed) >= 1;
+        SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let tables = if can_sparse {
+                let found = match &scratch.last_primed {
+                    Some((ptr, len, cached_key, tables))
+                        if *ptr == dict_ptr && *len == dict_len && *cached_key == key =>
+                    {
+                        Arc::clone(tables)
+                    }
+                    _ => {
+                        let tables = self.tables(key);
+                        scratch.last_primed = Some((dict_ptr, dict_len, key, Arc::clone(&tables)));
+                        tables
+                    }
+                };
+                Some(found)
+            } else {
+                None
+            };
+            if scratch.cached_dict != Some((dict_ptr, dict_len)) {
+                scratch.data.clear();
+                scratch.data.reserve(total_len);
+                scratch.data.extend_from_slice(dictionary);
+                scratch.cached_dict = Some((dict_ptr, dict_len));
+            } else {
+                scratch.data.truncate(dict_len);
+            }
+            scratch.data.extend_from_slice(content);
+            let EncodeScratch { data, encoder, .. } = &mut *scratch;
+            let encoder = get_encoder(encoder, chosen, distance_max, content.len().min(BLOCK_SIZE_MAX));
+            encoder.matcher.prepare(
+                chosen.strategy,
+                chosen.hash_log,
+                chosen.chain_log,
+                chosen.match_min,
+                distance_max,
+                data.len(),
+            );
+            if let Some(tables) = &tables {
+                encoder.matcher.apply_sparse(&tables.long, &tables.short);
+                encoder
+                    .matcher
+                    .prime_range(data, tables.primed_end, dict_len);
+            } else {
+                encoder.matcher.prime(data, dict_len);
+            }
+            let frame_start = out.len();
+            encoder.blocks(&mut out, data, dict_len);
+            let blocks = content.len().div_ceil(BLOCK_SIZE_MAX).max(1);
+            assert!(
+                out.len() - frame_start <= content.len() + blocks * BLOCK_HEADER_SIZE,
+                "a frame is never larger than its raw blocks"
+            );
+            if chosen.hash_log > 13 || chosen.strategy == Strategy::DoubleFast || content.len() > 8 * 1024 {
+                scratch.encoder = None;
+            }
+            if scratch.data.capacity() > 16 * 1024 {
+                scratch.data = Vec::new();
+                scratch.cached_dict = None;
+            }
+        });
+        Ok(out)
+    }
+}
+
+#[derive(Default)]
+struct EncodeScratch {
+    data: Vec<u8>,
+    cached_dict: Option<(usize, usize)>,
+    last_primed: Option<(usize, usize, PrimedKey, Arc<PrimedTables>)>,
+    encoder: Option<Encoder>,
+}
+
+fn get_encoder(
+    slot: &mut Option<Encoder>,
+    chosen: Parameters,
+    distance_max: usize,
+    block_max: usize,
+) -> &mut Encoder {
+    let encoder = slot.get_or_insert_with(|| Encoder::new(chosen, distance_max, block_max));
+    encoder.emitter.reset();
+    encoder.sequences.reset();
+    encoder
+}
+
+thread_local! {
+    static SCRATCH: RefCell<EncodeScratch> = RefCell::new(EncodeScratch::default());
+}
+
 pub fn compress(content: &[u8], level: i32) -> Result<Vec<u8>> {
     compress_with_dictionary(content, &[], level)
 }
@@ -111,8 +287,48 @@ pub fn compress_with_dictionary(content: &[u8], dictionary: &[u8], level: i32) -
     if dictionary.is_empty() {
         return compress_joined(content, content.len(), 0, level, TABLE_LOG_MAX);
     }
-    let joined = [dictionary, content].concat();
-    compress_joined(&joined, content.len(), dictionary.len(), level, TABLE_LOG_MAX)
+    let chosen = tabled(choose(level, content.len(), dictionary.len())?, TABLE_LOG_MAX);
+    let window = 1_usize << chosen.window_log;
+    let single_segment = content.len() <= window;
+    let mut out = Vec::with_capacity(
+        content.len().min(BLOCK_SIZE_MAX) + BLOCK_HEADER_SIZE + FRAME_HEADER_MAX,
+    );
+    write_frame_header(&mut out, content.len() as u64, chosen.window_log, single_segment);
+    let total_len = dictionary.len() + content.len();
+    let distance_max = if single_segment { total_len } else { window };
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.cached_dict = None;
+        scratch.data.clear();
+        scratch.data.reserve(total_len);
+        scratch.data.extend_from_slice(dictionary);
+        scratch.data.extend_from_slice(content);
+        let EncodeScratch { data, encoder, .. } = &mut *scratch;
+        let encoder = get_encoder(encoder, chosen, distance_max, content.len().min(BLOCK_SIZE_MAX));
+        encoder.matcher.prepare(
+            chosen.strategy,
+            chosen.hash_log,
+            chosen.chain_log,
+            chosen.match_min,
+            distance_max,
+            data.len(),
+        );
+        encoder.matcher.prime(data, dictionary.len());
+        let frame_start = out.len();
+        encoder.blocks(&mut out, data, dictionary.len());
+        let blocks = content.len().div_ceil(BLOCK_SIZE_MAX).max(1);
+        assert!(
+            out.len() - frame_start <= content.len() + blocks * BLOCK_HEADER_SIZE,
+            "a frame is never larger than its raw blocks"
+        );
+        if chosen.hash_log > 13 || chosen.strategy == Strategy::DoubleFast || content.len() > 8 * 1024 {
+            scratch.encoder = None;
+        }
+        if scratch.data.capacity() > 16 * 1024 {
+            scratch.data = Vec::new();
+        }
+    });
+    Ok(out)
 }
 
 fn compress_joined(
@@ -134,15 +350,28 @@ fn compress_joined(
         Vec::with_capacity(content.min(BLOCK_SIZE_MAX) + BLOCK_HEADER_SIZE + FRAME_HEADER_MAX);
     write_frame_header(&mut out, content as u64, chosen.window_log, single_segment);
     let distance_max = if single_segment { data.len() } else { window };
-    let mut encoder = Encoder::new(chosen, distance_max, content.min(BLOCK_SIZE_MAX));
-    encoder.matcher.prime(data, dictionary);
-    let frame_start = out.len();
-    encoder.blocks(&mut out, data, dictionary);
-    let blocks = content.div_ceil(BLOCK_SIZE_MAX).max(1);
-    assert!(
-        out.len() - frame_start <= content + blocks * BLOCK_HEADER_SIZE,
-        "a frame is never larger than its raw blocks"
-    );
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let encoder = get_encoder(&mut scratch.encoder, chosen, distance_max, content.min(BLOCK_SIZE_MAX));
+        encoder.matcher.prepare_exact_zero(
+            chosen.strategy,
+            chosen.hash_log,
+            chosen.chain_log,
+            chosen.match_min,
+            distance_max,
+        );
+        encoder.matcher.prime(data, dictionary);
+        let frame_start = out.len();
+        encoder.blocks(&mut out, data, dictionary);
+        let blocks = content.div_ceil(BLOCK_SIZE_MAX).max(1);
+        assert!(
+            out.len() - frame_start <= content + blocks * BLOCK_HEADER_SIZE,
+            "a frame is never larger than its raw blocks"
+        );
+        if chosen.hash_log > 13 || chosen.strategy == Strategy::DoubleFast || content > 8 * 1024 {
+            scratch.encoder = None;
+        }
+    });
     Ok(out)
 }
 

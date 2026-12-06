@@ -14,7 +14,7 @@ mod xxhash;
 
 pub use block::{BlockHeader, BlockType};
 pub use decode::DecoderOptions;
-pub use encode::{LEVELS_SUPPORTED, StreamingEncoder, compress, compress_with_dictionary};
+pub use encode::{LEVELS_SUPPORTED, PreparedDictionary, StreamingEncoder, compress, compress_with_dictionary};
 pub use error::{Error, Result};
 pub use frame::{FrameHeader, parse_frame_header};
 pub use streaming::StreamingDecoder;
