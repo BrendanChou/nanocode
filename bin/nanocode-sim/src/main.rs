@@ -671,10 +671,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
             }
             "--sections" => nanocode::claude::sim::release_sections(true),
             "--external" => crate::external::install(),
-            "--fold-wire" => {
-                nanocode::claude::sim::release_fold_cold_wire(true);
-                nanocode::claude::sim::small_loose_blocks(true);
-            }
+            "--small-loose-blocks" => nanocode::claude::sim::small_loose_blocks(true),
             "--delta-gates" => nanocode_gatelog::sim::release_gate_deltas(true),
             "--codex-turns" => nanocode_gatelog::sim::release_codex_turns(true),
             "--seed-lines" => seed_lines = true,

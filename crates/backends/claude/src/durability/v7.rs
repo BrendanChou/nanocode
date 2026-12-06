@@ -24,9 +24,3 @@ pub(crate) const BLOCK_WIRE: u16 = 1 << 1;
 pub(crate) fn writes_sections() -> bool {
     crate::sim::sections_released()
 }
-
-#[must_use]
-pub(crate) fn writes_fold_cold_wire() -> bool {
-    crate::formats::fold_cold_default().is_some_and(|version| version >= FOLD_COLD_WIRE_VERSION)
-        || crate::sim::fold_cold_wire_released()
-}

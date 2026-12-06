@@ -405,8 +405,7 @@ fn resumed_reuses_wire(
             "claude_gates_rows_copied: a session resumed from a chunked fold snapshot ({shape}) copied its paged sections out of the store's rows instead of reading them in place"
         ));
     }
-    if nanocode::claude::sim::fold_cold_wire_released()
-        && nanocode::claude::sim::wired_blocks() == wired
+    if nanocode::claude::sim::loose_blocks_small() && nanocode::claude::sim::wired_blocks() == wired
     {
         return Err(format!(
             "claude_gates_fold_wire_unused: a session resumed with its retained request body ({shape}) closed without keeping any fold cold block as request body messages"

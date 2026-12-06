@@ -1178,9 +1178,9 @@ default_table='
 1 canary_backend_facts_snapshot_tails_unplaced canary:16 --scenario backend_facts --sections --snapshot-write 8 --mutation snapshot_tails_unplaced
 1 canary_backend_facts_wire_body_unkept canary:16 --scenario backend_facts --sections --snapshot-write 8 --mutation wire_body_unkept
 2 backend_facts_snapshot_v8 pass --scenario backend_facts --snapshot-write 8 --sections
+2 backend_facts_snapshot_v8_small_blocks pass --scenario backend_facts --snapshot-write 8 --sections --small-loose-blocks
 2 backend_facts_snapshot_v8_unread pass --scenario backend_facts --snapshot-write 8 --sections --snapshot-unread 8
-2 backend_facts_snapshot_v8_fold_wire pass --scenario backend_facts --snapshot-write 8 --sections --fold-wire
-1 canary_backend_facts_snapshot_wire_unchecked canary:16 --scenario backend_facts --sections --snapshot-write 8 --fold-wire --mutation snapshot_wire_unchecked
+1 canary_backend_facts_snapshot_wire_unchecked canary:16 --scenario backend_facts --sections --snapshot-write 8 --small-loose-blocks --mutation snapshot_wire_unchecked
 1 canary_backend_facts_cold_seal_takes_all canary:16 --scenario backend_facts --external --sections --snapshot-write 8 --mutation cold_seal_takes_all
 1 canary_backend_facts_sections_unpaged canary:16 --scenario backend_facts --external --sections --snapshot-write 8 --mutation sections_unpaged
 1 canary_backend_facts_rows_unretired canary:16 --scenario backend_facts --external --sections --snapshot-write 8 --mutation rows_unretired

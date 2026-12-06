@@ -302,7 +302,7 @@ fn defaults(root: &Path, text: &mut String) -> std::io::Result<()> {
     text.push_str(&format!(
         "{DEFAULT} {} {}\n",
         nanocode::claude::formats::FOLD_COLD_FAMILY,
-        nanocode::claude::formats::fold_cold_default()
+        nanocode::claude::formats::fold_cold_written()
             .map_or_else(|| UNWRITTEN.to_owned(), |format| format.to_string())
     ));
     text.push_str(&format!(

@@ -307,9 +307,6 @@ impl Drop for KeepTask {
 
 static SECTIONS_RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-static FOLD_COLD_WIRE_RELEASED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 static WIRED_BLOCKS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn record_wired(blocks: usize) {
@@ -328,17 +325,9 @@ pub fn small_loose_blocks(small: bool) {
     SMALL_LOOSE_BLOCKS.store(small, Ordering::Release);
 }
 
-pub(crate) fn loose_blocks_small() -> bool {
-    SMALL_LOOSE_BLOCKS.load(Ordering::Acquire)
-}
-
-pub fn release_fold_cold_wire(released: bool) {
-    FOLD_COLD_WIRE_RELEASED.store(released, Ordering::Release);
-}
-
 #[must_use]
-pub fn fold_cold_wire_released() -> bool {
-    FOLD_COLD_WIRE_RELEASED.load(Ordering::Acquire)
+pub fn loose_blocks_small() -> bool {
+    SMALL_LOOSE_BLOCKS.load(Ordering::Acquire)
 }
 
 pub fn release_sections(released: bool) {
