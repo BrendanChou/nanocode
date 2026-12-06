@@ -363,15 +363,17 @@ pub(crate) fn restored_wire_body(present: bool) {
     }
 }
 
-static REFOLDS: AtomicU64 = AtomicU64::new(0);
+std::thread_local! {
+    static REFOLDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[must_use]
 pub fn refolds() -> u64 {
-    REFOLDS.load(Ordering::Acquire)
+    REFOLDS.get()
 }
 
 pub(crate) fn refolded() {
-    REFOLDS.fetch_add(1, Ordering::AcqRel);
+    REFOLDS.set(REFOLDS.get() + 1);
 }
 
 static WIRE_REBUILDS: AtomicU64 = AtomicU64::new(0);
