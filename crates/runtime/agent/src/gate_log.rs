@@ -333,7 +333,11 @@ fn rebuilt(index: TurnIndex) -> Result<(Vec<TurnRecord>, u64), StoreError> {
             record.state = held.outcome.as_ref().map_or(TurnState::Running, state_of);
             record.note = held.note;
             if let Some(last) = held.last_seq {
-                let body = result_body(&record, record.state, &Map::new())?;
+                let mut fields = Map::new();
+                if let Some(error) = held.error {
+                    fields.insert("error".to_owned(), Json::String(error));
+                }
+                let body = result_body(&record, record.state, &fields)?;
                 record.last_seq = Some(last);
                 record.result = Some(body);
             }
@@ -1134,6 +1138,8 @@ struct RunCompletedPayload<'a> {
     status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     cost_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1845,7 +1851,7 @@ fn derive_events(
         }
         Fact::Marker(Marker::Status {
             turn,
-            status: TurnStatus::Finished { last, outcome, cost_usd, .. },
+            status: TurnStatus::Finished { last, outcome, result, cost_usd },
         }) => {
             let status_str = match outcome {
                 FactOutcome::Completed => "completed",
@@ -1863,6 +1869,7 @@ fn derive_events(
                     request_id: turn,
                     status: status_str,
                     cost_usd: (*cost_usd).or_else(|| paging.estimated_cost(turn)),
+                    error: finished_error(result),
                 },
             );
             vec![body.map(|body| logged(event_cursor, Some(turn), at, body))]
@@ -2010,6 +2017,7 @@ struct Archived {
     state: Option<TurnState>,
     note: Option<String>,
     last: Option<u64>,
+    error: Option<String>,
 }
 
 impl Archived {
@@ -2035,10 +2043,11 @@ impl Archived {
                 if turn == wanted && self.prompt.is_some() =>
             {
                 match status {
-                    TurnStatus::Finished { outcome, last, .. } => {
+                    TurnStatus::Finished { outcome, last, result, .. } => {
                         self.state = Some(state_of(outcome));
                         self.note = None;
                         self.last = Some(*last);
+                        self.error = finished_error(result);
                         return ControlFlow::Break(());
                     }
                     TurnStatus::Interrupted { note } => self.note = Some(note.clone()),
@@ -2072,7 +2081,11 @@ impl Archived {
         record.state = self.state.unwrap_or(TurnState::Running);
         record.note = self.note;
         if let Some(last) = self.last {
-            let body = result_body(&record, record.state, &Map::new())?;
+            let mut fields = Map::new();
+            if let Some(error) = self.error {
+                fields.insert("error".to_owned(), Json::String(error));
+            }
+            let body = result_body(&record, record.state, &fields)?;
             record.last_seq = Some(last);
             record.result = Some(body);
         }
@@ -2640,6 +2653,17 @@ impl DurableTurns for GateTurns {
 }
 
 
+
+fn finished_error(result: &RawValue) -> Option<String> {
+    #[derive(Deserialize)]
+    struct ErrorField {
+        error: Option<String>,
+    }
+    serde_json::from_str::<ErrorField>(result.get())
+        .ok()
+        .and_then(|field| field.error)
+        .filter(|error| !error.is_empty())
+}
 
 fn finished_cost_usd(fields: &Map<String, Json>) -> Option<f64> {
     fields

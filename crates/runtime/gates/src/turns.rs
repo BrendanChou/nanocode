@@ -30,6 +30,8 @@ pub struct IndexedTurn {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// The turns a session host keeps, and the event sequence its turn facts reach.
@@ -68,6 +70,7 @@ impl TurnIndex {
                     outcome: None,
                     note: None,
                     last_seq: None,
+                    error: None,
                 });
             }
             Fact::Marker(Marker::Status { turn, status }) => {
@@ -75,11 +78,12 @@ impl TurnIndex {
                     return;
                 };
                 match status {
-                    TurnStatus::Finished { outcome, .. } => {
+                    TurnStatus::Finished { outcome, result, .. } => {
                         self.seq += 1;
                         held.outcome = Some(*outcome);
                         held.note = None;
                         held.last_seq = Some(self.seq);
+                        held.error = finished_error(result);
                         self.retire(window);
                     }
                     TurnStatus::Interrupted { note } => held.note = Some(note.clone()),
@@ -118,6 +122,17 @@ impl TurnIndex {
     pub fn digest(&self) -> String {
         serde_json::to_string(self).expect("a turn index serializes")
     }
+}
+
+fn finished_error(result: &RawValue) -> Option<String> {
+    #[derive(Deserialize)]
+    struct ErrorField {
+        error: Option<String>,
+    }
+    serde_json::from_str::<ErrorField>(result.get())
+        .ok()
+        .and_then(|field| field.error)
+        .filter(|error| !error.is_empty())
 }
 
 /// Where a walk of the live gates' turn facts stands between two entries: the turn the last

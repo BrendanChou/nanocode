@@ -4862,13 +4862,20 @@ fn unsupported(message: &str) -> NanocodeError {
     NanocodeError::InvalidRequest(message.into())
 }
 fn request_too_large(error: &NanocodeError) -> bool {
-    matches!(error, NanocodeError::Response(_)) && error.to_string().contains("request_too_large")
+    if !matches!(error, NanocodeError::Response(_)) {
+        return false;
+    }
+    let text = error.to_string();
+    text.contains("request_too_large") || text.contains("context_length_exceeded")
 }
 fn unsigned_thinking(error: &NanocodeError) -> bool {
-    matches!(error, NanocodeError::Response(_))
-        && error
-            .to_string()
-            .contains("Invalid `signature` in `thinking` block")
+    if !matches!(error, NanocodeError::Response(_)) {
+        return false;
+    }
+    let text = error.to_string();
+    text.contains("Invalid `signature` in `thinking` block")
+        || text.contains("Items are not persisted when store is set to false")
+        || (text.contains("encrypted_content") && text.contains("reasoning"))
 }
 fn refused_thinking_binding(error: &NanocodeError) -> bool {
     if !matches!(error, NanocodeError::Response(_)) {

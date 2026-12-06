@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use nanocode_http::types::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use nanocode_sync::stream::{self, StreamExt};
@@ -337,7 +337,7 @@ fn translate_messages(messages: &[Value]) -> Result<Vec<Value>, ClaudeError> {
             _ => {}
         }
     }
-    Ok(input)
+    Ok(reconcile_input_items(input))
 }
 
 fn push_system_message(input: &mut Vec<Value>, content: Option<&Value>) {
@@ -472,10 +472,8 @@ fn push_assistant_block(
         "thinking" => {
             if let Some(sig) = block.get("signature").and_then(Value::as_str)
                 && let Some(raw) = sig.strip_prefix(REASONING_SIGNATURE_PREFIX)
-                && let Ok(mut item) = serde_json::from_str::<Value>(raw)
-                && let Some(object) = item.as_object_mut()
+                && let Some(item) = sanitize_reasoning_item(raw)
             {
-                object.remove("status");
                 input.push(item);
             }
         }
@@ -548,12 +546,189 @@ fn function_call_id(call_id: &str, msg_idx: usize, block_idx: usize) -> String {
     id
 }
 
+fn sanitize_reasoning_item(raw: &str) -> Option<Value> {
+    let mut item = serde_json::from_str::<Value>(raw).ok()?;
+    let object = item.as_object_mut()?;
+    if object.get("type").and_then(Value::as_str) != Some("reasoning") {
+        return None;
+    }
+    object.remove("status");
+    if matches!(object.get("content"), Some(Value::Null)) {
+        object.remove("content");
+    }
+    if !matches!(object.get("summary"), Some(Value::Array(_))) {
+        object.insert("summary".to_owned(), Value::Array(Vec::new()));
+    }
+    let has_encrypted = object
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.is_empty());
+    if has_encrypted {
+        if object
+            .get("id")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            object.remove("id");
+        }
+        return Some(item);
+    }
+    object.remove("encrypted_content");
+    object.remove("id");
+    let has_summary = object
+        .get("summary")
+        .and_then(Value::as_array)
+        .is_some_and(|summary| !summary.is_empty());
+    let has_content = object
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|content| !content.is_empty());
+    if !has_summary && !has_content {
+        return None;
+    }
+    Some(item)
+}
+
+fn disambiguate_item_id(id: &str, seen: &mut BTreeSet<String>, counter: &mut usize) -> String {
+    if seen.insert(id.to_owned()) {
+        return id.to_owned();
+    }
+    loop {
+        *counter += 1;
+        let suffix = format!("_{}", *counter);
+        let max_prefix = 64usize.saturating_sub(suffix.len());
+        let mut prefix: String = id.chars().take(max_prefix).collect();
+        while prefix.ends_with('_') {
+            prefix.pop();
+        }
+        let candidate = if prefix.is_empty() {
+            format!("item{}", *counter)
+        } else {
+            format!("{prefix}{suffix}")
+        };
+        if seen.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+}
+
+fn reconcile_input_items(input: Vec<Value>) -> Vec<Value> {
+    let mut open_calls: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut matched_calls: BTreeSet<usize> = BTreeSet::new();
+    let mut matched_outputs: BTreeSet<usize> = BTreeSet::new();
+
+    for (idx, item) in input.iter().enumerate() {
+        match item.get("type").and_then(Value::as_str) {
+            Some("function_call") => {
+                if let Some(call_id) = item.get("call_id").and_then(Value::as_str)
+                    && !call_id.is_empty()
+                {
+                    open_calls.entry(call_id.to_owned()).or_default().push(idx);
+                }
+            }
+            Some("function_call_output") => {
+                if let Some(call_id) = item.get("call_id").and_then(Value::as_str)
+                    && let Some(indices) = open_calls.get_mut(call_id)
+                    && !indices.is_empty()
+                {
+                    let call_idx = indices.remove(0);
+                    matched_calls.insert(call_idx);
+                    matched_outputs.insert(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::with_capacity(input.len());
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+    let mut seen_call_ids: BTreeSet<String> = BTreeSet::new();
+    let mut id_counter = 0usize;
+    let mut pending_synthetic_outputs: Vec<String> = Vec::new();
+
+    for (idx, mut item) in input.into_iter().enumerate() {
+        let kind = item
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if kind != "function_call" && !pending_synthetic_outputs.is_empty() {
+            for call_id in pending_synthetic_outputs.drain(..) {
+                out.push(json!({
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": "(no output)",
+                }));
+            }
+        }
+        match kind.as_str() {
+            "reasoning" => {
+                if let Some(id) = item.get("id").and_then(Value::as_str)
+                    && !id.is_empty()
+                    && !seen_ids.insert(id.to_owned())
+                {
+                    continue;
+                }
+                out.push(item);
+            }
+            "function_call" => {
+                let call_id = item
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if call_id.is_empty() || !seen_call_ids.insert(call_id.clone()) {
+                    continue;
+                }
+                if let Some(object) = item.as_object_mut()
+                    && let Some(id) = object.get("id").and_then(Value::as_str).map(str::to_owned)
+                    && !id.is_empty()
+                {
+                    let unique = disambiguate_item_id(&id, &mut seen_ids, &mut id_counter);
+                    object.insert("id".to_owned(), Value::String(unique));
+                }
+                out.push(item);
+                if !matched_calls.contains(&idx) {
+                    pending_synthetic_outputs.push(call_id);
+                }
+            }
+            "function_call_output" => {
+                if matched_outputs.contains(&idx) {
+                    out.push(item);
+                }
+            }
+            _ => {
+                if let Some(object) = item.as_object_mut()
+                    && let Some(id) = object.get("id").and_then(Value::as_str).map(str::to_owned)
+                    && !id.is_empty()
+                {
+                    let unique = disambiguate_item_id(&id, &mut seen_ids, &mut id_counter);
+                    object.insert("id".to_owned(), Value::String(unique));
+                }
+                out.push(item);
+            }
+        }
+    }
+
+    for call_id in pending_synthetic_outputs {
+        out.push(json!({
+            "type": "function_call_output",
+            "call_id": call_id,
+            "output": "(no output)",
+        }));
+    }
+    out
+}
+
 fn translate_image_block(block: &Value) -> Option<Value> {
     let source = block.get("source")?.as_object()?;
     let kind = source.get("type").and_then(Value::as_str)?;
     let image_url = match kind {
         "base64" => {
-            let data = source.get("data").and_then(Value::as_str)?;
+            let data = source
+                .get("data")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())?;
             let media_type = source
                 .get("media_type")
                 .and_then(Value::as_str)
@@ -561,7 +736,11 @@ fn translate_image_block(block: &Value) -> Option<Value> {
                 .unwrap_or("image/png");
             format!("data:{media_type};base64,{data}")
         }
-        "url" => source.get("url").and_then(Value::as_str)?.to_owned(),
+        "url" => source
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())?
+            .to_owned(),
         _ => return None,
     };
     Some(json!({
@@ -696,6 +875,7 @@ struct OpenAiStream {
     tool_by_item_id: BTreeMap<String, usize>,
     tool_emitted_args: BTreeMap<usize, bool>,
     open_blocks: BTreeMap<usize, ()>,
+    seen_reasoning_ids: BTreeSet<String>,
     saw_tool_use: bool,
     saw_refusal: bool,
     saw_refusal_delta: bool,
@@ -722,6 +902,7 @@ impl OpenAiStream {
             tool_by_item_id: BTreeMap::new(),
             tool_emitted_args: BTreeMap::new(),
             open_blocks: BTreeMap::new(),
+            seen_reasoning_ids: BTreeSet::new(),
             saw_tool_use: false,
             saw_refusal: false,
             saw_refusal_delta: false,
@@ -1053,6 +1234,12 @@ impl OpenAiStream {
     ) -> Result<(), ClaudeError> {
         match item.get("type").and_then(Value::as_str) {
             Some("reasoning") => {
+                if let Some(id) = item.get("id").and_then(Value::as_str)
+                    && !id.is_empty()
+                    && !self.seen_reasoning_ids.insert(id.to_owned())
+                {
+                    return Ok(());
+                }
                 let json = serde_json::to_string(item)?;
                 let index = self.ensure_thinking_block();
                 self.pending.push_back(Ok(StreamEvent::ContentBlockDelta {

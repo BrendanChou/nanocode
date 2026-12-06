@@ -947,6 +947,7 @@ default_table='
 1 cross_provider_parity_twice pass --scenario cross_provider_parity --twice
 1 canary_cross_provider_parity_claude_openai_effort_drift canary:8 --scenario cross_provider_parity --mutation claude_openai_effort_drift
 1 canary_cross_provider_parity_claude_openai_refusal_drift canary:8 --scenario cross_provider_parity --mutation claude_openai_refusal_drift
+1 canary_cross_provider_parity_claude_openai_sanitize_drift canary:8 --scenario cross_provider_parity --mutation claude_openai_sanitize_drift
 1 canary_cross_provider_parity_codex_anthropic_cache_drift canary:8 --scenario cross_provider_parity --mutation codex_anthropic_cache_drift
 1 canary_cross_provider_parity_codex_anthropic_freeform_drift canary:8 --scenario cross_provider_parity --mutation codex_anthropic_freeform_drift
 1 wire_parity_twice pass --scenario wire_parity --twice

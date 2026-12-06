@@ -61,6 +61,7 @@ pub enum CrossProviderParityMutation {
     None,
     ClaudeOpenAiEffortDrift,
     ClaudeOpenAiRefusalDrift,
+    ClaudeOpenAiSanitizeDrift,
     CodexAnthropicCacheDrift,
     CodexAnthropicFreeformDrift,
 }
@@ -71,6 +72,7 @@ impl CrossProviderParityMutation {
             "none" => Some(Self::None),
             "claude_openai_effort_drift" => Some(Self::ClaudeOpenAiEffortDrift),
             "claude_openai_refusal_drift" => Some(Self::ClaudeOpenAiRefusalDrift),
+            "claude_openai_sanitize_drift" => Some(Self::ClaudeOpenAiSanitizeDrift),
             "codex_anthropic_cache_drift" => Some(Self::CodexAnthropicCacheDrift),
             "codex_anthropic_freeform_drift" => Some(Self::CodexAnthropicFreeformDrift),
             _ => None,
@@ -82,6 +84,7 @@ impl CrossProviderParityMutation {
             Self::None => "none",
             Self::ClaudeOpenAiEffortDrift => "claude_openai_effort_drift",
             Self::ClaudeOpenAiRefusalDrift => "claude_openai_refusal_drift",
+            Self::ClaudeOpenAiSanitizeDrift => "claude_openai_sanitize_drift",
             Self::CodexAnthropicCacheDrift => "codex_anthropic_cache_drift",
             Self::CodexAnthropicFreeformDrift => "codex_anthropic_freeform_drift",
         }
@@ -91,6 +94,7 @@ impl CrossProviderParityMutation {
         [
             "claude_openai_effort_drift",
             "claude_openai_refusal_drift",
+            "claude_openai_sanitize_drift",
             "codex_anthropic_cache_drift",
             "codex_anthropic_freeform_drift",
         ]
@@ -835,6 +839,139 @@ fn check_claude_openai_wire(
         *digest = fnv(*digest, &raw_sub);
         stats.claude_openai_wire += 2;
     }
+
+    let unbound_empty_reasoning = json!({
+        "type": "reasoning",
+        "id": "rs_unbound_empty",
+        "summary": [],
+        "content": null,
+        "encrypted_content": null,
+        "status": "completed"
+    });
+    let unbound_summary_reasoning = json!({
+        "type": "reasoning",
+        "id": "rs_unbound_summary",
+        "summary": [{ "type": "summary_text", "text": "brief thought" }],
+        "content": null,
+        "encrypted_content": null,
+        "status": "completed"
+    });
+    let valid_encrypted_reasoning = json!({
+        "type": "reasoning",
+        "id": "rs_dup_1",
+        "summary": [{ "type": "summary_text", "text": "encrypted thought" }],
+        "content": null,
+        "encrypted_content": format!("enc_valid_{seed}"),
+        "status": "completed"
+    });
+    let sanitize_req = json!({
+        "model": "gpt-6.2-sol",
+        "max_tokens": 4096,
+        "system": "You are a precise assistant.",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "start" },
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "" } },
+                    { "type": "tool_result", "tool_use_id": "call_orphan_before", "content": "stale result" }
+                ]
+            },
+            {
+                "role": "assistant",
+                "content": [
+                    { "type": "text", "text": "before reasoning" },
+                    { "type": "thinking", "thinking": "", "signature": format!("nc_openai_reasoning:{unbound_empty_reasoning}") },
+                    { "type": "thinking", "thinking": "brief thought", "signature": format!("nc_openai_reasoning:{unbound_summary_reasoning}") },
+                    { "type": "thinking", "thinking": "encrypted thought", "signature": format!("nc_openai_reasoning:{valid_encrypted_reasoning}") },
+                    { "type": "thinking", "thinking": "encrypted thought", "signature": format!("nc_openai_reasoning:{valid_encrypted_reasoning}") },
+                    { "type": "tool_use", "id": "call_paired_1", "name": "read_file", "input": { "path": "a.rs" } },
+                    { "type": "tool_use", "id": "call_orphan_use", "name": "read_file", "input": { "path": "b.rs" } }
+                ]
+            },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "tool_result", "tool_use_id": "call_paired_1", "content": "first output" },
+                    { "type": "tool_result", "tool_use_id": "call_paired_1", "content": "duplicate output" },
+                    { "type": "tool_result", "tool_use_id": "call_orphan_after", "content": "unknown output" }
+                ]
+            }
+        ]
+    });
+    let sanitize_bytes = serde_json::to_vec(&sanitize_req)
+        .map_err(|error| format!("encode sanitize_req: {error}"))?;
+    let sanitize_raw = openai_responses::build_request_body(&sanitize_bytes, "sess-sanitize", true, true)
+        .map_err(|error| format!("build_request_body(sanitize): {error}"))?;
+    let mut sanitize_body: Value = serde_json::from_slice(&sanitize_raw)
+        .map_err(|error| format!("parse sanitize_body: {error}"))?;
+    if mutation == CrossProviderParityMutation::ClaudeOpenAiSanitizeDrift
+        && let Some(input) = sanitize_body.get_mut("input").and_then(Value::as_array_mut)
+    {
+        input.push(unbound_empty_reasoning);
+    }
+    let sanitize_input = sanitize_body
+        .get("input")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "sanitize_body missing input array".to_owned())?;
+    let mut seen_reasoning_ids = std::collections::BTreeSet::new();
+    let mut fc_ids = Vec::new();
+    let mut fco_ids = Vec::new();
+    let mut first_assistant_text_pos = None;
+    let mut first_reasoning_pos = None;
+    for (pos, item) in sanitize_input.iter().enumerate() {
+        let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind == "message" && item.get("role").and_then(Value::as_str) == Some("assistant") && first_assistant_text_pos.is_none() {
+            first_assistant_text_pos = Some(pos);
+        }
+        if kind == "reasoning" {
+            if first_reasoning_pos.is_none() {
+                first_reasoning_pos = Some(pos);
+            }
+            if item.get("content").is_some_and(Value::is_null) {
+                return Err(format!("reasoning item leaked null content: {item}"));
+            }
+            if item.get("encrypted_content").is_some_and(Value::is_null) {
+                return Err(format!("reasoning item leaked null encrypted_content: {item}"));
+            }
+            let has_enc = item.get("encrypted_content").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+            if !has_enc && item.get("id").is_some() {
+                return Err(format!("unbound reasoning item kept id under store=false: {item}"));
+            }
+            if let Some(id) = item.get("id").and_then(Value::as_str) && !seen_reasoning_ids.insert(id.to_owned()) {
+                return Err(format!("duplicate reasoning item id in input: {id}"));
+            }
+            if !has_enc && item.get("summary").and_then(Value::as_array).is_none_or(Vec::is_empty) {
+                return Err(format!("empty unbound reasoning item not dropped: {item}"));
+            }
+        }
+        if kind == "function_call" {
+            if let Some(cid) = item.get("call_id").and_then(Value::as_str) {
+                fc_ids.push(cid.to_owned());
+            }
+        }
+        if kind == "function_call_output" {
+            if let Some(cid) = item.get("call_id").and_then(Value::as_str) {
+                fco_ids.push(cid.to_owned());
+            }
+        }
+        if let Some(content) = item.get("content").and_then(Value::as_array) {
+            for part in content {
+                if part.get("type").and_then(Value::as_str) == Some("input_image") {
+                    return Err(format!("empty base64 image was not dropped: {part}"));
+                }
+            }
+        }
+    }
+    if first_assistant_text_pos.is_none() || first_reasoning_pos.is_none() || first_assistant_text_pos >= first_reasoning_pos {
+        return Err(format!("assistant text before reasoning was reordered: text={first_assistant_text_pos:?} reasoning={first_reasoning_pos:?}"));
+    }
+    let expected_calls = vec!["call_paired_1".to_owned(), "call_orphan_use".to_owned()];
+    if fc_ids != expected_calls || fco_ids.len() != 2 || !fco_ids.contains(&"call_paired_1".to_owned()) || !fco_ids.contains(&"call_orphan_use".to_owned()) {
+        return Err(format!("function_call / function_call_output reconciliation failed: fc={fc_ids:?} fco={fco_ids:?}"));
+    }
+    *digest = fnv(*digest, &sanitize_raw);
+    stats.claude_openai_wire += 1;
 
     Ok(())
 }
