@@ -129,8 +129,9 @@ pub fn build_request_body(
         );
     }
     apply_reasoning_fields(&mut body, &req, thinking_disabled);
-    if !subscription
-        && let Some(max_tokens) = req.get("max_tokens").and_then(Value::as_u64)
+    if subscription {
+        body.insert("text".to_owned(), json!({ "verbosity": "low" }));
+    } else if let Some(max_tokens) = req.get("max_tokens").and_then(Value::as_u64)
         && max_tokens > 0
     {
         body.insert(
@@ -203,17 +204,6 @@ pub fn stream_response(
     fallback_model: String,
 ) -> Result<ClaudeStream, ClaudeError> {
     let events = response.take_events();
-    let is_sse = response
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"));
-    if !is_sse {
-        return Err(ClaudeError::Protocol(
-            "expected text/event-stream response".into(),
-        ));
-    }
     let sse = SseState::new(response.bytes_stream(), credentials, events);
     let state = OpenAiStream::new(sse, fallback_model);
     Ok(Box::pin(stream::unfold(Some(state), poll_openai_stream)))
@@ -296,7 +286,10 @@ fn apply_reasoning_fields(
         .and_then(Value::as_str)
         .filter(|effort| matches!(*effort, "low" | "medium" | "high" | "xhigh" | "max"));
     if let Some(effort) = effort {
-        body.insert("reasoning".to_owned(), json!({ "effort": effort }));
+        body.insert(
+            "reasoning".to_owned(),
+            json!({ "effort": effort, "summary": "auto" }),
+        );
     }
     body.insert("include".to_owned(), json!(["reasoning.encrypted_content"]));
 }
@@ -1249,4 +1242,48 @@ fn extract_stream_error(event: &Value) -> ClaudeError {
         .filter(|message| !message.is_empty())
         .map_or_else(|| error.to_string(), str::to_owned);
     ClaudeError::StreamError { kind, message }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nanocode_http::types::StatusCode;
+
+    #[test]
+    fn subscription_body_includes_reasoning_summary_and_text_verbosity() {
+        let req = json!({
+            "model": "gpt-6.2-sol",
+            "max_tokens": 1024,
+            "messages": [{"role": "user", "content": "hello"}],
+            "output_config": {"effort": "high"}
+        });
+        let raw = serde_json::to_vec(&req).expect("serialize request");
+        let built = build_request_body(&raw, "sess_1", true, true).expect("request body builds");
+        let body: Value = serde_json::from_slice(&built).expect("parse built body");
+        assert_eq!(body["reasoning"]["effort"], "high");
+        assert_eq!(body["reasoning"]["summary"], "auto");
+        assert_eq!(body["text"]["verbosity"], "low");
+    }
+
+    #[test]
+    fn stream_response_accepts_non_sse_content_type_header() {
+        let sse = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-sol\"}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-sol\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n"
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+        let response = HttpResponse::new(
+            StatusCode::OK,
+            headers,
+            Box::pin(stream::iter([Ok(sse.as_bytes().to_vec())])),
+        );
+        let stream = stream_response(response, Vec::new(), "gpt-6.2-sol".to_owned())
+            .expect("stream_response should not reject non-SSE content-type header");
+        drop(stream);
+    }
 }

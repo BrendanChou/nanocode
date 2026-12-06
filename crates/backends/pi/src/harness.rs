@@ -4,6 +4,7 @@ use crate::anthropic::AnthropicEndpoint;
 use crate::driver::{Driver, DriverConfig, decode_checkpoint_messages};
 use crate::durability::{FAMILY, PiCheckpointFormat, decode_messages};
 use crate::extract::PiExtract;
+use crate::fold::PiFold;
 #[cfg(not(target_family = "wasm"))]
 use crate::openai::DEFAULT_OPENAI_BASE_URL;
 use crate::openai::OpenAiEndpoint;
@@ -17,7 +18,7 @@ use nanocode_agent_core::{
     backend::{AgentFactory, BackendFuture, BackendRuntime},
     events::AgentEvents,
 };
-use nanocode_durability::{CheckpointFormat, agent_error};
+use nanocode_durability::{CheckpointFormat, agent_error, facts::fold_facts};
 use nanocode_http::layer::Sender;
 use nanocode_process_contracts::ShellExecutor;
 use nanocode_tool_host::runtime::ToolRuntime;
@@ -328,21 +329,56 @@ impl RuntimeBackend for PiHarness {
                 .working_directory(&session_id)?
                 .map_or(workspace, Arc::from);
 
-            let (durable, durable_journal, durable_store, stored_messages) =
+            let (durable, durable_journal, durable_store, fact_log, initial_fold, stored_messages) =
                 match spec.durable_state.take() {
                     Some(state) => {
                         let journal = state.child_journal();
                         let store = state.shared_store();
-                        let (owner, checkpoint) =
-                            state.acquire_agent().await.map_err(agent_error)?;
-                        let msgs = checkpoint
-                            .as_ref()
-                            .and_then(|encoded| encoded.decode::<serde_json::Value>().ok())
-                            .map(|val| decode_messages(&val))
-                            .unwrap_or_default();
-                        (Some(Arc::new(owner)), Some(journal), Some(store), msgs)
+                        let facts = state.facts();
+                        let initial_fold = match &facts {
+                            Some(log) => {
+                                Some(
+                                    fold_facts::<PiFold>(log.as_ref())
+                                        .await
+                                        .map_err(|error| agent_error(error.into()))?,
+                                )
+                            }
+                            None => None,
+                        };
+                        if state.facts_only() && facts.is_some() {
+                            let msgs = initial_fold
+                                .as_ref()
+                                .map(|folded| folded.state().messages.clone())
+                                .unwrap_or_default();
+                            (None, Some(journal), Some(store), facts, initial_fold, msgs)
+                        } else {
+                            let (owner, checkpoint) =
+                                state.acquire_agent().await.map_err(agent_error)?;
+                            let checkpoint_msgs = checkpoint
+                                .as_ref()
+                                .and_then(|encoded| encoded.decode::<serde_json::Value>().ok())
+                                .map(|val| decode_messages(&val))
+                                .unwrap_or_default();
+                            let fold_msgs = initial_fold
+                                .as_ref()
+                                .map(|folded| folded.state().messages.clone())
+                                .unwrap_or_default();
+                            let msgs = if !fold_msgs.is_empty() {
+                                fold_msgs
+                            } else {
+                                checkpoint_msgs
+                            };
+                            (
+                                Some(Arc::new(owner)),
+                                Some(journal),
+                                Some(store),
+                                facts,
+                                initial_fold,
+                                msgs,
+                            )
+                        }
                     }
-                    None => (None, None, None, Vec::new()),
+                    None => (None, None, None, None, None, Vec::new()),
                 };
 
             let initial_messages = if !stored_messages.is_empty() {
@@ -441,6 +477,8 @@ impl RuntimeBackend for PiHarness {
                 runtime: tool_runtime,
                 handle,
                 durable,
+                fact_log,
+                initial_fold,
                 initial_messages,
             });
 

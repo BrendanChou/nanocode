@@ -9,7 +9,12 @@ pub struct PiExtract {
 
 impl PiExtract {
     #[must_use]
-    pub const fn new(tools: Vec<String>) -> Self {
+    pub fn new(mut tools: Vec<String>) -> Self {
+        for name in crate::tools::HAND_TOOLS {
+            if !tools.iter().any(|existing| existing == name) {
+                tools.push((*name).to_owned());
+            }
+        }
         Self { tools }
     }
 

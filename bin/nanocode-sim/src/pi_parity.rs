@@ -647,6 +647,133 @@ fn run_checks_inner(seed: u64, clock: &Arc<Clock>, mutation: PiParityMutation) -
     stats.durability_checks += 1;
     digest = fnv(digest, final_msg.as_bytes());
 
+    // 10. PiExtract includes canonical HAND_TOOLS even when remote tools are uppercase-only,
+    //     and PiFold replays ModelOut + EffectResult for mid-turn crash resume without duplicating User.
+    {
+        use nanocode_backend_pi::{PiContent, PiDecision, PiExtract, PiFold, PiModelResponse, PiUsage};
+        use nanocode_durability::facts::{
+            BlockRef, Decision, DurableFold, EffectResult, Fact, Folded, Intent, IntentTarget,
+            ModelOut,
+        };
+        use nanocode_gates::Extract;
+
+        let extract = PiExtract::new(vec!["Bash".to_owned(), "Read".to_owned()]);
+        let reply = PiModelResponse {
+            content: vec![
+                PiContent::ToolCall {
+                    id: "call_1".to_owned(),
+                    name: "bash".to_owned(),
+                    arguments: serde_json::json!({"command": "echo hi"}),
+                },
+                PiContent::ToolCall {
+                    id: "call_2".to_owned(),
+                    name: "read".to_owned(),
+                    arguments: serde_json::json!({"path": "a.txt"}),
+                },
+            ],
+            usage: PiUsage {
+                input_tokens: 100,
+                output_tokens: 25,
+                cached_input_tokens: 40,
+                cache_write_input_tokens: 0,
+                reasoning_output_tokens: 10,
+            },
+            stop_reason: Some("tool_use".to_owned()),
+            reported_model: Some("gpt-6.2-sol".to_owned()),
+        };
+        let raw = serde_json::value::to_raw_value(&reply)
+            .map_err(|e| format!("pi extract raw encode failed: {e}"))?;
+        let extracted = extract
+            .blocks(raw.as_ref())
+            .map_err(|e| format!("PiExtract::blocks failed: {e}"))?;
+        if extracted.blocks.len() != 3 {
+            return Err(format!(
+                "PiExtract::blocks expected 3 blocks (native + 2 tool_uses), got {}",
+                extracted.blocks.len()
+            ));
+        }
+        let intended0 = extract
+            .intended(&extracted.blocks, 1)
+            .ok_or_else(|| "PiExtract::intended(1) missing".to_owned())?;
+        let intended1 = extract
+            .intended(&extracted.blocks, 2)
+            .ok_or_else(|| "PiExtract::intended(2) missing".to_owned())?;
+        if intended0.tool != "bash"
+            || intended0.block != 0
+            || intended1.tool != "read"
+            || intended1.block != 1
+        {
+            return Err(format!(
+                "PiExtract::intended mismatch: ({}, {}) ({}, {})",
+                intended0.tool, intended0.block, intended1.tool, intended1.block
+            ));
+        }
+
+        let mut fold = PiFold::default();
+        let f1 = Fact::Decision(Decision::Backend(PiDecision::TurnStarted {
+            request_id: "req-1".to_owned(),
+            prompt: vec![PiContent::Text {
+                text: "fix bug".to_owned(),
+            }],
+            steers: Vec::new(),
+        }));
+        let f2: Fact<Box<serde_json::value::RawValue>, PiDecision> = Fact::ModelOut(ModelOut {
+            turn: "req-1".to_owned(),
+            response: raw,
+            content: None,
+            duration_ns: Some(1_000),
+            attempt: None,
+            time_to_first_event_ns: None,
+            time_to_first_output_ns: None,
+            replayed: false,
+        });
+        let f3: Fact<Box<serde_json::value::RawValue>, PiDecision> = Fact::Intent(Intent {
+            turn: Some("req-1".to_owned()),
+            call_id: "call_1".to_owned(),
+            tool: "bash".to_owned(),
+            target: IntentTarget::ToolUse(BlockRef {
+                model_out: 2,
+                block: 0,
+            }),
+        });
+        let out1 = serde_json::value::to_raw_value(&serde_json::json!({
+            "tool_name": "bash",
+            "content": [{"type": "text", "text": "hi"}],
+            "is_error": false,
+            "success": true,
+        }))
+        .map_err(|e| e.to_string())?;
+        let f4: Fact<Box<serde_json::value::RawValue>, PiDecision> =
+            Fact::EffectResult(EffectResult {
+                call_id: "call_1".to_owned(),
+                output: out1,
+                duration_ns: Some(500),
+                status: Some("completed".to_owned()),
+                tool: Some("bash".to_owned()),
+                structured_result: None,
+            });
+        fold.apply(1, f1.seen()).map_err(|e| e.to_string())?;
+        fold.apply(2, f2.seen()).map_err(|e| e.to_string())?;
+        fold.apply(3, f3.seen()).map_err(|e| e.to_string())?;
+        fold.apply(4, f4.seen()).map_err(|e| e.to_string())?;
+        let pending = fold.pending_tool_calls();
+        if fold.active_turn.as_deref() != Some("req-1")
+            || fold.messages.len() != 3
+            || pending.len() != 1
+            || pending[0].id != "call_2"
+        {
+            return Err(format!(
+                "PiFold mid-turn resume mismatch: active={:?} msgs={} pending={:?}",
+                fold.active_turn,
+                fold.messages.len(),
+                pending
+            ));
+        }
+        let _ = Folded::<PiFold>::default();
+        stats.durability_checks += 2;
+        digest = fnv(digest, b"pi_fold_mid_turn_resume_ok");
+    }
+
     Ok((digest, stats))
 }
 

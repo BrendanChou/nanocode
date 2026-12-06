@@ -1203,10 +1203,13 @@ fn parse_usage(response: &RawValue) -> ParsedUsage {
             .get("output_tokens")
             .and_then(Json::as_u64)
             .unwrap_or(0);
-        let claude_cache = usage.get("cache_read_input_tokens").is_some()
-            || usage.get("cache_creation_input_tokens").is_some();
+        let exclusive_cache = usage.get("cache_read_input_tokens").is_some()
+            || usage.get("cache_creation_input_tokens").is_some()
+            || usage.get("cached_input_tokens").is_some()
+            || usage.get("cache_write_input_tokens").is_some();
         let cached = usage
             .get("cache_read_input_tokens")
+            .or_else(|| usage.get("cached_input_tokens"))
             .or_else(|| {
                 usage
                     .get("input_tokens_details")
@@ -1216,6 +1219,7 @@ fn parse_usage(response: &RawValue) -> ParsedUsage {
             .unwrap_or(0);
         let cache_write = usage
             .get("cache_creation_input_tokens")
+            .or_else(|| usage.get("cache_write_input_tokens"))
             .or_else(|| {
                 usage
                     .get("input_tokens_details")
@@ -1223,7 +1227,7 @@ fn parse_usage(response: &RawValue) -> ParsedUsage {
             })
             .and_then(Json::as_u64)
             .unwrap_or(0);
-        let total_input = if claude_cache {
+        let total_input = if exclusive_cache {
             input.saturating_add(cached).saturating_add(cache_write)
         } else {
             input
@@ -1231,10 +1235,13 @@ fn parse_usage(response: &RawValue) -> ParsedUsage {
         let output_tokens_details = usage
             .get("output_tokens_details")
             .and_then(|d| d.get("reasoning_tokens"))
+            .or_else(|| usage.get("reasoning_output_tokens"))
             .and_then(Json::as_u64)
+            .filter(|tokens| *tokens > 0 || usage.get("output_tokens_details").is_some())
             .map(|reasoning_tokens| OutputTokensDetails { reasoning_tokens });
         let model = obj
             .get("model")
+            .or_else(|| obj.get("reported_model"))
             .and_then(Json::as_str)
             .map(str::to_owned);
         let stop = obj
@@ -1324,6 +1331,7 @@ fn estimate_model_out_cost(response: &RawValue, fallback_model: Option<&str>) ->
     let obj: Json = serde_json::from_str(response.get()).ok()?;
     let model_str = obj
         .get("model")
+        .or_else(|| obj.get("reported_model"))
         .and_then(Json::as_str)
         .or(fallback_model);
 
@@ -1355,6 +1363,7 @@ fn estimate_model_out_cost(response: &RawValue, fallback_model: Option<&str>) ->
             let input_tokens = usage.get("input_tokens").and_then(Json::as_u64).unwrap_or(0);
             let cache_read_input_tokens = usage
                 .get("cache_read_input_tokens")
+                .or_else(|| usage.get("cached_input_tokens"))
                 .and_then(Json::as_u64)
                 .unwrap_or(0);
             let output_tokens = usage
@@ -1377,6 +1386,7 @@ fn estimate_model_out_cost(response: &RawValue, fallback_model: Option<&str>) ->
                     (
                         usage
                             .get("cache_creation_input_tokens")
+                            .or_else(|| usage.get("cache_write_input_tokens"))
                             .and_then(Json::as_u64)
                             .unwrap_or(0),
                         0,
@@ -1401,7 +1411,7 @@ fn estimate_model_out_cost(response: &RawValue, fallback_model: Option<&str>) ->
             if matches!(codex_model, Model::Custom(_) | Model::DaybreakBlue) {
                 return None;
             }
-            let input_tokens = usage.get("input_tokens").and_then(Json::as_u64).unwrap_or(0);
+            let raw_input = usage.get("input_tokens").and_then(Json::as_u64).unwrap_or(0);
             let output_tokens = usage
                 .get("output_tokens")
                 .and_then(Json::as_u64)
@@ -1409,13 +1419,24 @@ fn estimate_model_out_cost(response: &RawValue, fallback_model: Option<&str>) ->
             let cached_tokens = usage
                 .get("input_tokens_details")
                 .and_then(|d| d.get("cached_tokens"))
+                .or_else(|| usage.get("cached_input_tokens"))
                 .and_then(Json::as_u64)
                 .unwrap_or(0);
             let cache_write_tokens = usage
                 .get("input_tokens_details")
                 .and_then(|d| d.get("cache_write_tokens"))
+                .or_else(|| usage.get("cache_write_input_tokens"))
                 .and_then(Json::as_u64)
                 .unwrap_or(0);
+            let exclusive_cache = usage.get("cached_input_tokens").is_some()
+                || usage.get("cache_write_input_tokens").is_some();
+            let input_tokens = if exclusive_cache {
+                raw_input
+                    .saturating_add(cached_tokens)
+                    .saturating_add(cache_write_tokens)
+            } else {
+                raw_input
+            };
             let service_tier = match obj.get("service_tier").and_then(Json::as_str) {
                 Some("priority") => ServiceTier::Priority,
                 Some("fast") => ServiceTier::Fast,
@@ -1438,10 +1459,22 @@ fn estimate_model_out_cost(response: &RawValue, fallback_model: Option<&str>) ->
         if let Some(cost) = estimate_gemini_cost(
             model_str,
             GeminiTokens {
-                input_tokens: usage.get("input_tokens").and_then(Json::as_u64).unwrap_or(0),
+                input_tokens: {
+                    let raw_input = usage.get("input_tokens").and_then(Json::as_u64).unwrap_or(0);
+                    let cached = usage
+                        .get("cached_input_tokens")
+                        .and_then(Json::as_u64)
+                        .unwrap_or(0);
+                    if usage.get("cached_input_tokens").is_some() {
+                        raw_input.saturating_add(cached)
+                    } else {
+                        raw_input
+                    }
+                },
                 cached_input_tokens: usage
                     .get("input_tokens_details")
                     .and_then(|d| d.get("cached_tokens"))
+                    .or_else(|| usage.get("cached_input_tokens"))
                     .and_then(Json::as_u64)
                     .unwrap_or(0),
                 output_tokens: usage
@@ -2706,5 +2739,33 @@ mod usage_tests {
         }))
         .unwrap();
         assert_eq!(finished_cost_usd(&nested_num), Some(0.5));
+    }
+
+    #[test]
+    fn parse_usage_and_cost_support_pi_model_response_shape() {
+        let raw = serde_json::value::to_raw_value(&serde_json::json!({
+            "content": [{ "type": "text", "text": "done" }],
+            "usage": {
+                "input_tokens": 100,
+                "cached_input_tokens": 50,
+                "cache_write_input_tokens": 10,
+                "output_tokens": 25,
+                "reasoning_output_tokens": 8
+            },
+            "stop_reason": "end_turn",
+            "reported_model": "gpt-6.2-astra"
+        }))
+        .unwrap();
+        let parsed = parse_usage(&raw);
+        let json = serde_json::to_value(&parsed.usage).unwrap();
+        assert_eq!(parsed.model.as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(parsed.stop_reason.as_deref(), Some("end_turn"));
+        assert_eq!(json["input_tokens"], 160);
+        assert_eq!(json["input_tokens_details"]["cached_tokens"], 50);
+        assert_eq!(json["input_tokens_details"]["cache_write_tokens"], 10);
+        assert_eq!(json["output_tokens"], 25);
+        assert_eq!(json["output_tokens_details"]["reasoning_tokens"], 8);
+        assert_eq!(json["total_tokens"], 185);
+        assert!(estimate_model_out_cost(&raw, None).is_some());
     }
 }

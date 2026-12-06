@@ -502,20 +502,46 @@ pub async fn run_stream(
         let mut decoder = SseDecoder::default();
         let mut body_stream = response.body;
         let mut state = StreamAccumulator::default();
+        let mut stream_err: Option<NanocodeError> = None;
 
         while let Some(chunk) = body_stream.next().await {
-            let bytes = chunk.map_err(|error| {
-                NanocodeError::InvalidRequest(format!("Pi OpenAI stream read failed: {error}"))
-            })?;
-            for data in decoder.push(&bytes) {
-                state.handle_sse(&data, events)?;
+            match chunk {
+                Ok(bytes) => {
+                    for data in decoder.push(&bytes) {
+                        state.handle_sse(&data, events)?;
+                    }
+                }
+                Err(error) => {
+                    stream_err = Some(NanocodeError::InvalidRequest(format!(
+                        "Pi OpenAI stream read failed: {error}"
+                    )));
+                    break;
+                }
             }
+        }
+        if let Some(error) = stream_err {
+            if attempt < MAX_RETRIES {
+                attempt += 1;
+                nanocode_platform::sleep(Duration::from_millis(500 * u64::from(1u32 << attempt)))
+                    .await;
+                continue;
+            }
+            return Err(error);
         }
         for data in decoder.finish() {
             state.handle_sse(&data, events)?;
         }
 
-        return state.finish();
+        match state.finish() {
+            Ok(result) => return Ok(result),
+            Err(_error) if attempt < MAX_RETRIES => {
+                attempt += 1;
+                nanocode_platform::sleep(Duration::from_millis(500 * u64::from(1u32 << attempt)))
+                    .await;
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
     }
 }
 
