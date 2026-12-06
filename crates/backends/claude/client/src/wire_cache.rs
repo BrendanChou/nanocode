@@ -1,16 +1,3 @@
-#[cfg(not(target_family = "wasm"))]
-fn spill_wire_chunks() -> bool {
-    static SPILL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SPILL.get_or_init(|| {
-        std::env::var("NC_SPILL_WIRE").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    })
-}
-
-#[cfg(target_family = "wasm")]
-fn spill_wire_chunks() -> bool {
-    false
-}
-
 use std::{
     ops::Range,
     sync::{
@@ -1145,19 +1132,6 @@ impl CachedBody {
                     );
                 }
                 SealedChunk::External(handle)
-            } else if chunk_store.is_none()
-                && spill_wire_chunks()
-                && let Some(blob) = nanocode_sync::external_put_raw(&plain_bytes)
-            {
-                let handle = Arc::new(ExternalChunk::from_blob(blob));
-                for (offset, range) in ranges.into_iter().enumerate() {
-                    messages[first + offset].adopt_wire_external(
-                        Arc::clone(&handle),
-                        range.clone(),
-                        &plain_str[range],
-                    );
-                }
-                SealedChunk::External(handle)
             } else {
                 let plain: Arc<str> = Arc::from(String::from_utf8(plain_bytes).ok()?);
                 for (offset, range) in ranges.into_iter().enumerate() {
@@ -1354,19 +1328,6 @@ impl CachedBody {
         let sealed =
             if let Some(store) = chunk_store.filter(|store| store.put(id, chunk.as_bytes())) {
                 let handle = Arc::new(ExternalChunk::new(id, chunk.len(), Arc::clone(store)));
-                for (offset, range) in self.tail_ranges.drain(..).enumerate() {
-                    messages[chunk_start + offset].adopt_wire_external(
-                        Arc::clone(&handle),
-                        range.clone(),
-                        &chunk[range],
-                    );
-                }
-                SealedChunk::External(handle)
-            } else if chunk_store.is_none()
-                && spill_wire_chunks()
-                && let Some(blob) = nanocode_sync::external_put_raw(chunk.as_bytes())
-            {
-                let handle = Arc::new(ExternalChunk::from_blob(blob));
                 for (offset, range) in self.tail_ranges.drain(..).enumerate() {
                     messages[chunk_start + offset].adopt_wire_external(
                         Arc::clone(&handle),
