@@ -1205,11 +1205,12 @@ impl Raw {
         let json: Arc<str> = serde_json::to_string(message)
             .expect("a Claude message serializes")
             .into();
-        let index = crate::agent::packed_index(&json, message)
+        let scanned = crate::agent::scan(&json);
+        let index = crate::agent::packed_index(&json, message, scanned)
             .map(Arc::from)
             .unwrap_or_else(|| Arc::from([]));
         Self {
-            words: crate::agent::json_words(&json),
+            words: scanned.json_words(),
             index: Some(index),
             has_output_config: message.output_config.is_some(),
             results: typed_results(message),
@@ -1238,7 +1239,7 @@ impl ColdRaw<'_> {
         }
         let json = self.json_cached(cache);
         let parsed: Message = serde_json::from_str(&json).expect("a cold Claude message parses");
-        if let Some(index) = crate::agent::packed_index(&json, &parsed) {
+        if let Some(index) = crate::agent::packed_index(&json, &parsed, crate::agent::scan(&json)) {
             indexes.extend_from_slice(&index);
         }
     }
@@ -1725,7 +1726,11 @@ impl Kept {
                     },
                     None => {
                         let parsed = raw.parsed();
-                        match crate::agent::packed_index(&raw.json, &parsed) {
+                        match crate::agent::packed_index(
+                            &raw.json,
+                            &parsed,
+                            crate::agent::scan(&raw.json),
+                        ) {
                             Some(index) => RestoredMessage::Packed {
                                 json: Arc::clone(&raw.json),
                                 index: index.into(),
@@ -1784,7 +1789,7 @@ impl Kept {
                 let json: Arc<str> = serde_json::to_string(&boxed.0)
                     .map_err(|error| FoldError::Encode(error.to_string()))?
                     .into();
-                let index = crate::agent::packed_index(&json, &boxed.0);
+                let index = crate::agent::packed_index(&json, &boxed.0, crate::agent::scan(&json));
                 (json.len(), index)
             }
             Self::Raw(raw) => {
@@ -1792,7 +1797,11 @@ impl Kept {
                     indexes.extend_from_slice(index);
                     return Ok((1 + 4 + 8 + raw.json.len() + 8 + index.len()) as u64);
                 }
-                let index = crate::agent::packed_index(&raw.json, &raw.parsed());
+                let index = crate::agent::packed_index(
+                    &raw.json,
+                    &raw.parsed(),
+                    crate::agent::scan(&raw.json),
+                );
                 (raw.json.len(), index)
             }
             Self::Cold(block, slot) => match block.known_index(*slot) {
@@ -1805,7 +1814,10 @@ impl Kept {
                     let json = cold_raw(block, *slot).json_cached(cache);
                     let parsed: Message =
                         serde_json::from_str(&json).expect("a cold Claude message parses");
-                    (json.len(), crate::agent::packed_index(&json, &parsed))
+                    (
+                        json.len(),
+                        crate::agent::packed_index(&json, &parsed, crate::agent::scan(&json)),
+                    )
                 }
             },
         };

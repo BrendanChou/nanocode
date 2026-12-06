@@ -128,6 +128,7 @@ impl Text {
 #[derive(Clone, Debug)]
 struct Keyed {
     key: Arc<str>,
+    whole: bool,
 }
 
 impl serde::Serialize for EncodedPayload {
@@ -243,19 +244,34 @@ fn close_group(
 }
 
 fn keyed(json: &str) -> Keyed {
-    if json.len() < INLINE_BYTES {
+    if whole_keyed(json) {
         return Keyed {
             key: record_key(json).into(),
+            whole: true,
         };
     }
     Keyed {
         key: record_key(&Layout::of(json).root).into(),
+        whole: false,
     }
+}
+
+const fn whole_keyed(json: &str) -> bool {
+    json.len() < INLINE_BYTES
 }
 
 impl EncodedPayload {
     pub fn key(&self) -> &str {
         self.shared_key()
+    }
+
+    pub fn keyed_by_whole_hash(&self) -> bool {
+        match &self.body {
+            Body::Reference(_) => false,
+            Body::Content { json, keyed } => keyed
+                .get()
+                .map_or_else(|| whole_keyed(json.json()), |keyed| keyed.whole),
+        }
     }
 
     fn shared_key(&self) -> &Arc<str> {
@@ -432,7 +448,7 @@ impl EncodedPayload {
     pub fn keyed(key: Arc<str>, json: Arc<str>) -> Self {
         Self::of(Body::Content {
             json: Text::Json(json),
-            keyed: Arc::new(OnceLock::from(Keyed { key })),
+            keyed: Arc::new(OnceLock::from(Keyed { key, whole: false })),
         })
     }
 
@@ -967,6 +983,7 @@ impl EncodedPayload {
                 json,
                 keyed: Arc::new(OnceLock::from(Keyed {
                     key: Arc::clone(value.shared_key()),
+                    whole: false,
                 })),
             }));
         }

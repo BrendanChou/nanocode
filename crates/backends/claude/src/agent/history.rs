@@ -506,7 +506,18 @@ const PAGED_MARK: u32 = 1 << 17;
 const STORED_MARK: u32 = 1 << 18;
 const HAS_OUTPUT_MARK: u32 = 1 << 19;
 
-static ESCAPED_WORDS: LazyLock<[String; WORDS.len()]> = LazyLock::new(|| {
+const SHARED_STEM: &str = "tool_";
+
+struct Scanner {
+    stem: Finder<'static>,
+    stemmed: Vec<(u32, usize, &'static str)>,
+    plain: Vec<(u32, Finder<'static>)>,
+    escaped: Vec<(u32, Finder<'static>, Finder<'static>)>,
+    resident_bits: u32,
+    resident_extra: Vec<Finder<'static>>,
+}
+
+static SCANNER: LazyLock<Scanner> = LazyLock::new(|| {
     assert!(
         WORDS
             .iter()
@@ -514,33 +525,104 @@ static ESCAPED_WORDS: LazyLock<[String; WORDS.len()]> = LazyLock::new(|| {
             .all(|(at, word)| word_at(word) == Some(at)),
         "every word maps to its own bit"
     );
-    WORDS.map(|word| {
-        let escaped = serde_json::to_string(word).expect("a word serializes");
-        escaped[1..escaped.len() - 1].to_owned()
-    })
+    let mut scanner = Scanner {
+        stem: Finder::new(SHARED_STEM),
+        stemmed: Vec::new(),
+        plain: Vec::new(),
+        escaped: Vec::new(),
+        resident_bits: 0,
+        resident_extra: Vec::new(),
+    };
+    for (at, word) in WORDS.iter().enumerate() {
+        let bit = 1 << at;
+        let encoded = serde_json::to_string(word).expect("a word serializes");
+        let escaped = &encoded[1..encoded.len() - 1];
+        match word.find(SHARED_STEM) {
+            Some(offset) => {
+                assert_eq!(escaped, *word, "a stemmed word needs no escape");
+                scanner.stemmed.push((bit, offset, word));
+            }
+            None if escaped == *word => scanner.plain.push((bit, Finder::new(word))),
+            None => {
+                scanner
+                    .escaped
+                    .push((bit, Finder::new(word), Finder::new(escaped).into_owned()))
+            }
+        }
+    }
+    for word in RESIDENT {
+        match word_at(word) {
+            Some(at) => scanner.resident_bits |= 1 << at,
+            None => scanner.resident_extra.push(Finder::new(word)),
+        }
+    }
+    scanner
 });
 
-static ESCAPED_FINDERS: LazyLock<[Finder<'static>; WORDS.len()]> =
-    LazyLock::new(|| ESCAPED_WORDS.each_ref().map(Finder::new));
+#[derive(Clone, Copy)]
+pub(crate) struct Scan {
+    raw: u32,
+    escaped: u32,
+    resident: bool,
+}
 
-static FINDERS: LazyLock<[Finder<'static>; WORDS.len()]> = LazyLock::new(|| WORDS.map(Finder::new));
+impl Scan {
+    pub(crate) const fn json_words(self) -> u32 {
+        self.escaped | WORDS_KNOWN
+    }
+}
 
-fn found(finders: &[Finder<'static>; WORDS.len()], json: &str) -> u32 {
-    let words = finders
-        .iter()
-        .enumerate()
-        .filter(|(_, finder)| finder.find(json.as_bytes()).is_some())
-        .fold(0, |words, (at, _)| words | 1 << at);
-    assert!(words < 1 << WORDS.len(), "a word mask names only words");
-    words
+pub(crate) fn scan(json: &str) -> Scan {
+    let scanner = &*SCANNER;
+    let bytes = json.as_bytes();
+    let mut raw = 0;
+    let mut escaped = 0;
+    for (bit, finder) in &scanner.plain {
+        if finder.find(bytes).is_some() {
+            raw |= bit;
+            escaped |= bit;
+        }
+    }
+    for (bit, word, encoded) in &scanner.escaped {
+        if word.find(bytes).is_some() {
+            raw |= bit;
+        }
+        if encoded.find(bytes).is_some() {
+            escaped |= bit;
+        }
+    }
+    let stemmed = scanner.stemmed.iter().fold(0, |bits, (bit, ..)| bits | bit);
+    let mut found = 0;
+    for at in scanner.stem.find_iter(bytes) {
+        for &(bit, offset, word) in &scanner.stemmed {
+            if at >= offset && bytes[at - offset..].starts_with(word.as_bytes()) {
+                found |= bit;
+            }
+        }
+        if found == stemmed {
+            break;
+        }
+    }
+    raw |= found;
+    escaped |= found;
+    let resident = raw & scanner.resident_bits != 0
+        || scanner
+            .resident_extra
+            .iter()
+            .any(|finder| finder.find(bytes).is_some());
+    Scan {
+        raw,
+        escaped,
+        resident,
+    }
 }
 
 pub(crate) fn json_words(json: &str) -> u32 {
-    escaped_words(json) | WORDS_KNOWN
+    scan(json).json_words()
 }
 
 fn escaped_words(json: &str) -> u32 {
-    found(&ESCAPED_FINDERS, json)
+    scan(json).escaped
 }
 
 const ALL_WORDS: u32 = (1 << WORDS.len()) - 1;
@@ -681,10 +763,6 @@ impl WireChecks {
     }
 }
 
-fn words(json: &str) -> u16 {
-    u16::try_from(found(&FINDERS, json)).expect("the words fit a u16 mask")
-}
-
 #[derive(Clone)]
 struct Stored {
     key: OnceLock<Arc<str>>,
@@ -740,13 +818,8 @@ const RESIDENT: [&str; 9] = [
     "\"document\"",
 ];
 
-static RESIDENT_FINDERS: LazyLock<[Finder<'static>; RESIDENT.len()]> =
-    LazyLock::new(|| RESIDENT.map(Finder::new));
-
 fn resident(json: &str) -> bool {
-    RESIDENT_FINDERS
-        .iter()
-        .any(|finder| finder.find(json.as_bytes()).is_some())
+    scan(json).resident
 }
 
 static UNLOADED: LazyLock<Weak<str>> = LazyLock::new(|| Arc::downgrade(&Arc::from("")));
@@ -1178,7 +1251,7 @@ impl Entry {
     }
 
     fn indexed(&self, record: &EncodedPayload, typed: &Message) -> Option<Stored> {
-        self.indexed_for(record, typed, true)
+        self.indexed_for(record, typed, true, scan, |json| Some(MessageDigests::of(json)))
     }
 
     fn indexed_for(
@@ -1186,6 +1259,8 @@ impl Entry {
         record: &EncodedPayload,
         typed: &Message,
         require_bulk: bool,
+        scanned: impl FnOnce(&str) -> Scan,
+        digest: impl Fn(&str) -> Option<MessageDigests>,
     ) -> Option<Stored> {
         let owner = record.shared_json().ok()?;
         let length = u32::try_from(owner.len()).ok()?;
@@ -1237,21 +1312,32 @@ impl Entry {
                         .iter()
                         .all(|block| matches!(block, ContentBlock::ToolResult { .. }));
                 (
-                    Some(MessageDigests::of(&written)),
+                    Some(digest(&written)),
                     pages.then(|| Arc::from(written)),
                 )
             }
         };
+        let digests = digest(&owner);
+        let key = match &digests {
+            None if record.keyed_by_whole_hash() => OnceLock::new(),
+            _ => OnceLock::from(Arc::from(record.key())),
+        };
+        let cleared = match &digests {
+            Some(_) => OnceLock::from(cleared.map(|cleared| {
+                Box::new(cleared.expect("a digested message digests its cleared form"))
+            })),
+            None => OnceLock::new(),
+        };
         Some(Stored {
-            key: OnceLock::from(Arc::from(record.key())),
+            key,
             length: OnceLock::from(length),
-            digests: OnceLock::from(Box::new(MessageDigests::of(&owner))),
+            digests: digests.map_or_else(OnceLock::new, |digests| OnceLock::from(Box::new(digests))),
             layout: <Message as WireMessage>::layout(typed),
-            words: words(&owner),
+            words: u16::try_from(scanned(&owner).raw).expect("the words fit a u16 mask"),
             turn_start: crate::is_user_turn_start(typed),
             compacted: <Message as WireMessage>::compacted(typed),
             splices,
-            cleared: OnceLock::from(cleared.map(Box::new)),
+            cleared,
             is_paged: paged.is_some(),
             paged: paged.map_or_else(OnceLock::new, OnceLock::from),
             tool_uses: typed
@@ -3585,8 +3671,8 @@ fn derived_key(digests: &MessageDigests) -> String {
     format!("b3:{}", digests.sent().to_hex())
 }
 
-pub(crate) fn packed_index(json: &Arc<str>, message: &Message) -> Option<Vec<u8>> {
-    if message.output_config.is_some() || resident(json) {
+pub(crate) fn packed_index(json: &Arc<str>, message: &Message, scanned: Scan) -> Option<Vec<u8>> {
+    if message.output_config.is_some() || scanned.resident {
         return None;
     }
     let role = match message.role {
@@ -3595,7 +3681,8 @@ pub(crate) fn packed_index(json: &Arc<str>, message: &Message) -> Option<Vec<u8>
         Role::System => return None,
     };
     let entry = Entry::new(message, None, None);
-    let stored = entry.indexed_for(&EncodedPayload::from_json(Arc::clone(json)), message, false)?;
+    let record = EncodedPayload::from_json(Arc::clone(json));
+    let stored = entry.indexed_for(&record, message, false, |_| scanned, |_| None)?;
     let layout = stored.layout.packed()?;
     let hot = entry.hot()?;
     let results = hot.results.get()?;
@@ -3609,7 +3696,7 @@ pub(crate) fn packed_index(json: &Arc<str>, message: &Message) -> Option<Vec<u8>
         "an index knows its companions"
     );
     let mut index = vec![role];
-    let derived = *stored.key() == *derived_key(&stored.digests());
+    let derived = record.keyed_by_whole_hash();
     index.push(u8::from(!derived));
     if !derived {
         put_index_text(&mut index, &stored.key())?;
@@ -3623,8 +3710,8 @@ pub(crate) fn packed_index(json: &Arc<str>, message: &Message) -> Option<Vec<u8>
     ));
     index.push(u8::from(stored.is_paged));
     assert_eq!(
-        stored.cleared().is_some(),
-        !results.is_empty(),
+        stored.splices.is_empty(),
+        results.is_empty(),
         "an index clears exactly the messages with results"
     );
     index.extend_from_slice(&u32::try_from(stored.splices.len()).ok()?.to_le_bytes());

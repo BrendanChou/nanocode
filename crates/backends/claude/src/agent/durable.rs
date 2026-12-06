@@ -236,7 +236,8 @@ fn restored_history(
                     words.and_then(|words| {
                         let json = block.json_at(slot);
                         let parsed: Message = serde_json::from_str(&json).ok()?;
-                        match crate::agent::packed_index(&json, &parsed) {
+                        match crate::agent::packed_index(&json, &parsed, crate::agent::scan(&json))
+                        {
                             Some(index) => HistoryMessage::unpacked(json, words, &index),
                             None => Some(
                                 HistoryMessage::folded(parsed, Some(json)).with_words(Some(words)),

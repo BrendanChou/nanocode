@@ -30,7 +30,7 @@ mod event;
 mod factory;
 mod facts;
 mod history;
-pub(crate) use history::{json_words, packed_index};
+pub(crate) use history::{json_words, packed_index, scan};
 pub(crate) mod images;
 mod keep;
 mod owner;
@@ -75,9 +75,18 @@ use std::{
     time::Duration,
 };
 
-pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
+pub(crate) const TOOL_RESULT_TOKEN_LIMIT: u64 = 25_000;
+pub(crate) const DIRECT_TOOL_RESULT_TOKEN_LIMIT: u64 = 25_000;
+const RETRY_BASE_MS: u64 = 500;
+const RETRY_CAP_MS: u64 = 32_000;
+const RETRY_JITTER_PERCENT: u64 = 25;
+const THROTTLED_ATTEMPTS: u32 = 10;
+const THROTTLED_WAIT: Duration = Duration::from_secs(180);
+const CACHE_LIFETIME: Duration = Duration::from_secs(5 * 60);
+const HOUR_CACHE_LIFETIME: Duration = Duration::from_secs(60 * 60);
+
+fn utf16_units(bytes: &[u8]) -> usize {
     const HIGH: u64 = 0x8080_8080_8080_8080;
-    let bytes = text.as_bytes();
     let mut words = bytes.chunks_exact(8);
     let mut continuations = 0_usize;
     let mut four = 0_usize;
@@ -90,43 +99,79 @@ pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
         continuations += usize::from(byte & 0xC0 == 0x80);
         four += usize::from(byte >= 0xF0);
     }
-    ((bytes.len() - continuations + four) as u64).div_ceil(4)
+    bytes.len() - continuations + four
 }
 
-pub(crate) const TOOL_RESULT_TOKEN_LIMIT: u64 = 25_000;
-pub(crate) const DIRECT_TOOL_RESULT_TOKEN_LIMIT: u64 = 25_000;
-const RETRY_BASE_MS: u64 = 500;
-const RETRY_CAP_MS: u64 = 32_000;
-const RETRY_JITTER_PERCENT: u64 = 25;
-const THROTTLED_ATTEMPTS: u32 = 10;
-const THROTTLED_WAIT: Duration = Duration::from_secs(180);
-const CACHE_LIFETIME: Duration = Duration::from_secs(5 * 60);
-const HOUR_CACHE_LIFETIME: Duration = Duration::from_secs(60 * 60);
-
-fn truncate_middle(text: &str, max_tokens: u64) -> String {
-    let total = estimate_text_tokens(text);
-    if total <= max_tokens {
-        return text.to_owned();
+const fn char_units(byte: u8) -> usize {
+    if byte & 0xC0 == 0x80 {
+        0
+    } else if byte >= 0xF0 {
+        2
+    } else {
+        1
     }
-    let side = usize::try_from(max_tokens.saturating_mul(2)).unwrap_or(usize::MAX);
+}
+
+fn head_end(bytes: &[u8], side: usize) -> usize {
     let mut units = 0;
-    let head = text
-        .char_indices()
-        .find(|(_, c)| {
-            units += c.len_utf16();
-            units > side
-        })
-        .map_or(text.len(), |(end, _)| end);
-    units = 0;
-    let tail = text
-        .char_indices()
-        .rev()
-        .find(|(_, c)| {
-            units += c.len_utf16();
-            units > side
-        })
-        .map_or(0, |(start, c)| start + c.len_utf8())
-        .max(head);
+    let mut at = 0;
+    while let Some(word) = bytes.get(at..at + 8) {
+        let more = utf16_units(word);
+        if units + more > side {
+            break;
+        }
+        units += more;
+        at += 8;
+    }
+    while let Some(&byte) = bytes.get(at) {
+        units += char_units(byte);
+        if units > side {
+            return at;
+        }
+        at += 1;
+    }
+    bytes.len()
+}
+
+fn tail_start(bytes: &[u8], side: usize) -> usize {
+    let mut units = 0;
+    let mut at = bytes.len();
+    while at >= 8 {
+        let more = utf16_units(&bytes[at - 8..at]);
+        if units + more > side {
+            break;
+        }
+        units += more;
+        at -= 8;
+    }
+    let mut end = at;
+    while bytes.get(end).is_some_and(|&byte| byte & 0xC0 == 0x80) {
+        end += 1;
+    }
+    while at > 0 {
+        at -= 1;
+        let byte = bytes[at];
+        if byte & 0xC0 == 0x80 {
+            continue;
+        }
+        units += char_units(byte);
+        if units > side {
+            return end;
+        }
+        end = at;
+    }
+    0
+}
+
+pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
+    (utf16_units(text.as_bytes()) as u64).div_ceil(4)
+}
+
+fn truncate_middle(text: &str, total: u64, max_tokens: u64) -> String {
+    let side = usize::try_from(max_tokens.saturating_mul(2)).unwrap_or(usize::MAX);
+    let bytes = text.as_bytes();
+    let head = head_end(bytes, side);
+    let tail = tail_start(bytes, side).max(head);
     format!(
         "{}…{} tokens truncated…{}",
         &text[..head],
@@ -150,12 +195,13 @@ pub(crate) fn bound_tool_result(
 ) -> (ToolResultContent, Option<usize>) {
     match content {
         ToolResultContent::Text(text) => {
-            if estimate_text_tokens(&text) <= limit {
+            let total = estimate_text_tokens(&text);
+            if total <= limit {
                 return (ToolResultContent::Text(text), None);
             }
             let original = text.len();
             (
-                ToolResultContent::Text(truncate_middle(&text, limit)),
+                ToolResultContent::Text(truncate_middle(&text, total, limit)),
                 Some(original),
             )
         }
@@ -182,7 +228,7 @@ pub(crate) fn bound_tool_result(
                 let tokens = estimate_text_tokens(text);
                 if tokens > remaining {
                     truncated = true;
-                    block["text"] = truncate_middle(text, remaining).into();
+                    block["text"] = truncate_middle(text, tokens, remaining).into();
                 }
                 remaining = remaining.saturating_sub(tokens);
                 bounded_blocks.push(block);
