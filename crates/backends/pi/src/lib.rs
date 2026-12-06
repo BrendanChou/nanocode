@@ -8,6 +8,7 @@ pub mod prompts;
 pub mod tools;
 pub mod types;
 
+pub use anthropic::{AnthropicEndpoint, DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_ANTHROPIC_VERSION};
 pub use durability::{FAMILY, FORMAT, PiCheckpointFormat, PiCheckpointPayload};
 pub use extract::PiExtract;
 pub use harness::{DEFAULT_MODEL, PiHarness, native_sender};

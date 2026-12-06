@@ -1,4 +1,4 @@
-use crate::anthropic;
+use crate::anthropic::{self, AnthropicEndpoint};
 use crate::durability::{FAMILY, PiCheckpointPayload, decode_messages, prompt_messages};
 use crate::openai::{self, OpenAiEndpoint};
 use crate::prompts::{
@@ -21,7 +21,6 @@ use nanocode_agent_core::{
     events::{AgentEventKind, AgentEventPublisher, AgentEvents},
     input::{Prompt, PromptInput, PromptMessage, UserInput},
 };
-use nanocode_backend_claude_client::ClaudeClient;
 use nanocode_durability::{DurableOwner, EncodedPayload, agent_error};
 use nanocode_http::layer::Sender;
 use nanocode_sync::future::{Either, select};
@@ -50,8 +49,8 @@ pub struct DriverConfig {
     pub context_window: Option<u64>,
     pub auto_compact_window: Option<u64>,
     pub append_system_prompt: Option<String>,
-    pub claude: Option<ClaudeClient>,
-    pub claude_subscription: bool,
+    pub anthropic: Option<AnthropicEndpoint>,
+    pub anthropic_sender: Option<Arc<dyn Sender>>,
     pub openai: Option<OpenAiEndpoint>,
     pub sender: Option<Arc<dyn Sender>>,
     pub runtime: ToolRuntime,
@@ -243,9 +242,19 @@ impl Inner {
             .unwrap_or_else(|| default_max_output_tokens(model));
         match self.provider_kind() {
             ProviderKind::Anthropic => {
-                let client = self.config.claude.as_ref().ok_or_else(|| {
+                let sender = self
+                    .config
+                    .anthropic_sender
+                    .as_ref()
+                    .or(self.config.sender.as_ref())
+                    .ok_or_else(|| {
+                        NanocodeError::InvalidRequest(
+                            "Pi backend requires an HTTP sender for Anthropic models".into(),
+                        )
+                    })?;
+                let endpoint = self.config.anthropic.as_ref().ok_or_else(|| {
                     NanocodeError::InvalidRequest(
-                        "Pi backend requires an Anthropic client for Claude models (set ANTHROPIC_API_KEY or configure providers.claude)".into(),
+                        "Pi backend requires an Anthropic endpoint for Claude models (set ANTHROPIC_API_KEY or configure providers.claude)".into(),
                     )
                 })?;
                 let request = anthropic::build_request(
@@ -255,16 +264,9 @@ impl Inner {
                     specs,
                     thinking,
                     max_tokens,
-                    self.config.claude_subscription,
+                    endpoint.subscription,
                 );
-                anthropic::run_stream(
-                    client,
-                    &request,
-                    specs,
-                    self.config.claude_subscription,
-                    events,
-                )
-                .await
+                anthropic::run_stream(sender.as_ref(), endpoint, &request, specs, events).await
             }
             ProviderKind::OpenAi => {
                 let sender = self.config.sender.as_ref().ok_or_else(|| {

@@ -1,3 +1,6 @@
+#[cfg(not(target_family = "wasm"))]
+use crate::anthropic::DEFAULT_ANTHROPIC_BASE_URL;
+use crate::anthropic::AnthropicEndpoint;
 use crate::driver::{Driver, DriverConfig, decode_checkpoint_messages};
 use crate::durability::{FAMILY, PiCheckpointFormat, decode_messages};
 use crate::extract::PiExtract;
@@ -14,7 +17,6 @@ use nanocode_agent_core::{
     backend::{AgentFactory, BackendFuture, BackendRuntime},
     events::AgentEvents,
 };
-use nanocode_backend_claude_client::ClaudeClient;
 use nanocode_durability::{CheckpointFormat, agent_error};
 use nanocode_http::layer::Sender;
 use nanocode_process_contracts::ShellExecutor;
@@ -93,20 +95,23 @@ pub fn native_sender() -> Result<Arc<dyn Sender>> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn default_claude_client() -> Option<ClaudeClient> {
+fn default_anthropic_endpoint() -> Option<AnthropicEndpoint> {
     let key = std::env::var("ANTHROPIC_API_KEY")
         .ok()
         .filter(|val| !val.trim().is_empty())?;
-    let base = std::env::var("ANTHROPIC_BASE_URL")
+    let base_url = std::env::var("ANTHROPIC_BASE_URL")
         .ok()
         .filter(|val| !val.trim().is_empty())
-        .unwrap_or_else(|| "https://api.anthropic.com".to_owned());
-    let endpoint = format!("{}/v1/messages", base.trim_end_matches('/'));
-    Some(ClaudeClient::new(ClaudeClient::http_client(), endpoint, key))
+        .unwrap_or_else(|| DEFAULT_ANTHROPIC_BASE_URL.to_owned());
+    Some(AnthropicEndpoint {
+        base_url,
+        api_key: Some(key),
+        subscription: false,
+    })
 }
 
 #[cfg(target_family = "wasm")]
-fn default_claude_client() -> Option<ClaudeClient> {
+fn default_anthropic_endpoint() -> Option<AnthropicEndpoint> {
     None
 }
 
@@ -150,8 +155,8 @@ fn default_shell(
 
 #[derive(Clone, Default)]
 pub struct PiHarness {
-    claude: Option<ClaudeClient>,
-    claude_subscription: bool,
+    anthropic: Option<AnthropicEndpoint>,
+    anthropic_sender: Option<Arc<dyn Sender>>,
     openai: Option<OpenAiEndpoint>,
     sender: Option<Arc<dyn Sender>>,
     workspace: Option<Arc<std::path::Path>>,
@@ -175,14 +180,14 @@ impl PiHarness {
     }
 
     #[must_use]
-    pub fn claude(mut self, client: ClaudeClient) -> Self {
-        self.claude = Some(client);
+    pub fn anthropic(mut self, endpoint: AnthropicEndpoint) -> Self {
+        self.anthropic = Some(endpoint);
         self
     }
 
     #[must_use]
-    pub const fn claude_subscription(mut self, subscription: bool) -> Self {
-        self.claude_subscription = subscription;
+    pub fn anthropic_sender(mut self, sender: Arc<dyn Sender>) -> Self {
+        self.anthropic_sender = Some(sender);
         self
     }
 
@@ -406,12 +411,13 @@ impl RuntimeBackend for PiHarness {
             let tool_runtime =
                 ToolRuntime::new_with_tools(workspace.to_path_buf(), Vec::new(), &selected_tools);
 
-            let claude = harness.claude.clone().or_else(default_claude_client);
+            let anthropic = harness.anthropic.clone().or_else(default_anthropic_endpoint);
             let openai = harness.openai.clone().or_else(default_openai_endpoint);
             let sender = match harness.sender.clone() {
                 Some(sender) => Some(sender),
                 None => native_sender().ok(),
             };
+            let anthropic_sender = harness.anthropic_sender.clone().or_else(|| sender.clone());
 
             let append_system_prompt = harness
                 .instructions
@@ -428,8 +434,8 @@ impl RuntimeBackend for PiHarness {
                 context_window: harness.context_window_tokens,
                 auto_compact_window: harness.auto_compact_window_tokens,
                 append_system_prompt,
-                claude,
-                claude_subscription: harness.claude_subscription,
+                anthropic,
+                anthropic_sender,
                 openai,
                 sender,
                 runtime: tool_runtime,

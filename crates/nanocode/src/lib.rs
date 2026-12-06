@@ -48,7 +48,8 @@ pub mod antigravity {
 #[cfg(not(nanocode_claude_only))]
 pub mod pi {
     pub use nanocode_backend_pi::{
-        ADDITIONAL_TOOLS_NOTE, BASH_DESCRIPTION, ContextFile, DEFAULT_CODEX_BASE_URL,
+        ADDITIONAL_TOOLS_NOTE, AnthropicEndpoint, BASH_DESCRIPTION, ContextFile,
+        DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_ANTHROPIC_VERSION, DEFAULT_CODEX_BASE_URL,
         DEFAULT_KEEP_RECENT_TOKENS, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, DEFAULT_MODEL,
         DEFAULT_OPENAI_BASE_URL, DEFAULT_RESERVE_TOKENS, EDIT_DESCRIPTION, EditItem,
         ExtraToolPrompt, FAMILY, FORMAT, HAND_TOOLS, LocalFiles, NAMES, OpenAiEndpoint, PREAMBLE,
@@ -470,7 +471,7 @@ pub mod prelude {
     #[cfg(not(nanocode_claude_only))]
     pub use crate::antigravity::{AntigravityHarness, GoogleBuilder, GoogleConfig};
     #[cfg(not(nanocode_claude_only))]
-    pub use crate::pi::{OpenAiEndpoint, PiBuilder, PiHarness};
+    pub use crate::pi::{AnthropicEndpoint, OpenAiEndpoint, PiBuilder, PiHarness};
     pub use crate::durability::{MemoryStore, SessionStore};
     #[cfg(not(nanocode_claude_only))]
     pub use crate::{CodexBuilder, OpenAi};

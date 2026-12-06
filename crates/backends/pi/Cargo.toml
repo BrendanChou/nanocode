@@ -10,7 +10,6 @@ publish.workspace = true
 description = "Pi 1.8.0 coding agent backend for nanocode supporting both Anthropic Messages (Claude) and OpenAI Responses (GPT-6.2)"
 
 [dependencies]
-nanocode-backend-claude-client.workspace = true
 nanocode-backend-pi-tools.workspace = true
 nanocode-agent-config.workspace = true
 nanocode-agent-core.workspace = true

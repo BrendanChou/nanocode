@@ -427,9 +427,11 @@ fn run_checks_inner(seed: u64, clock: &Arc<Clock>, mutation: PiParityMutation) -
         true,
     );
     if mutation == PiParityMutation::AnthropicWireDrift {
-        anthropic_req.thinking = None;
+        if let Some(obj) = anthropic_req.as_object_mut() {
+            obj.remove("thinking");
+        }
     }
-    let anthropic_json = serde_json::to_value(&anthropic_req).map_err(|e| e.to_string())?;
+    let anthropic_json = anthropic_req;
     let sys_arr = anthropic_json
         .get("system")
         .and_then(Value::as_array)

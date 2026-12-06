@@ -1,17 +1,54 @@
 use crate::types::{PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage};
 use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
 use nanocode_agent_core::{NanocodeError, Result, Thinking};
-use nanocode_backend_claude_client::{
-    CacheControl, ClaudeClient, ClaudeToolSpec, ContentBlock, ContentDelta, Effort, Message,
-    MessagesRequest, OutputConfig, RawInput, Role, StreamEvent, ToolDefinition, ToolResultContent,
-};
+use nanocode_http::Method;
+use nanocode_http::header::{HeaderMap, HeaderName, HeaderValue};
+use nanocode_http::layer::{Request, RequestBody, Sender};
 use nanocode_sync::StreamExt;
 use nanocode_types::events::EventPayload;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::time::Duration;
 
+pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
+pub const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
+const DEFAULT_ANTHROPIC_BETAS: &str =
+    "fine-grained-tool-streaming-2025-05-14,interleaved-thinking-2025-05-14";
+const SUBSCRIPTION_ANTHROPIC_BETAS: &str =
+    "claude-code-20250219,oauth-2025-04-20,fine-grained-tool-streaming-2025-05-14,interleaved-thinking-2025-05-14";
 const CLAUDE_CODE_IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
+const MAX_RETRIES: u32 = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnthropicEndpoint {
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub subscription: bool,
+}
+
+impl Default for AnthropicEndpoint {
+    fn default() -> Self {
+        Self {
+            base_url: DEFAULT_ANTHROPIC_BASE_URL.to_owned(),
+            api_key: None,
+            subscription: false,
+        }
+    }
+}
+
+impl AnthropicEndpoint {
+    #[must_use]
+    pub fn messages_url(&self) -> String {
+        let trimmed = self.base_url.trim_end_matches('/');
+        if trimmed.contains("/v1/messages") {
+            trimmed.to_owned()
+        } else if self.subscription {
+            format!("{trimmed}/v1/messages?beta=true")
+        } else {
+            format!("{trimmed}/v1/messages")
+        }
+    }
+}
 
 #[must_use]
 pub fn to_claude_code_name(name: &str) -> String {
@@ -60,14 +97,14 @@ fn normalize_tool_call_id(id: &str) -> String {
     }
 }
 
-const fn map_effort(thinking: Thinking) -> Option<Effort> {
+const fn map_effort(thinking: Thinking) -> Option<&'static str> {
     match thinking {
         Thinking::None => None,
-        Thinking::Low => Some(Effort::Low),
-        Thinking::Medium => Some(Effort::Medium),
-        Thinking::High => Some(Effort::High),
-        Thinking::Xhigh => Some(Effort::Xhigh),
-        Thinking::Max | Thinking::Ultra => Some(Effort::Max),
+        Thinking::Low => Some("low"),
+        Thinking::Medium => Some("medium"),
+        Thinking::High => Some("high"),
+        Thinking::Xhigh => Some("xhigh"),
+        Thinking::Max | Thinking::Ultra => Some("max"),
     }
 }
 
@@ -80,7 +117,7 @@ pub fn build_request(
     thinking: Thinking,
     max_tokens: u32,
     is_subscription: bool,
-) -> MessagesRequest {
+) -> Value {
     let mut system_blocks: Vec<Value> = Vec::new();
     if is_subscription {
         system_blocks.push(json!({
@@ -97,47 +134,47 @@ pub fn build_request(
         }));
     }
 
-    let mut api_tools: Vec<ClaudeToolSpec> = Vec::with_capacity(tools.len());
+    let mut api_tools: Vec<Value> = Vec::with_capacity(tools.len());
     for (index, tool) in tools.iter().enumerate() {
         let wire_name = if is_subscription {
             to_claude_code_name(&tool.name)
         } else {
             tool.name.clone()
         };
-        let input_schema = serde_json::from_value(tool.parameters.clone())
-            .unwrap_or_else(|_| nanocode_types::responses::JsonSchema::from(json!({ "type": "object", "properties": {} })));
-        let cache_control = if index + 1 == tools.len() {
-            Some(CacheControl::ephemeral())
+        let input_schema = if tool.parameters.is_object() {
+            tool.parameters.clone()
         } else {
-            None
+            json!({ "type": "object", "properties": {} })
         };
-        api_tools.push(ClaudeToolSpec::Client(ToolDefinition {
-            name: wire_name,
-            description: Arc::from(tool.description.as_str()),
-            input_schema,
-            cache_control,
-            strict: None,
-            defer_loading: false,
-        }));
+        let mut entry = Map::new();
+        entry.insert("name".to_owned(), Value::String(wire_name));
+        entry.insert(
+            "description".to_owned(),
+            Value::String(tool.description.clone()),
+        );
+        entry.insert("input_schema".to_owned(), input_schema);
+        if index + 1 == tools.len() {
+            entry.insert(
+                "cache_control".to_owned(),
+                json!({ "type": "ephemeral" }),
+            );
+        }
+        api_tools.push(Value::Object(entry));
     }
 
-    let mut wire_messages: Vec<Message> = Vec::new();
+    let mut wire_messages: Vec<(&'static str, Vec<Value>)> = Vec::new();
     let mut idx = 0usize;
     while idx < messages.len() {
         match &messages[idx] {
             PiMessage::User { content } => {
                 let blocks = convert_user_blocks(content);
                 if !blocks.is_empty() {
-                    if let Some(last) = wire_messages.last_mut()
-                        && matches!(last.role, Role::User)
+                    if let Some((role, existing)) = wire_messages.last_mut()
+                        && *role == "user"
                     {
-                        last.content.extend(blocks);
+                        existing.extend(blocks);
                     } else {
-                        wire_messages.push(Message {
-                            role: Role::User,
-                            content: blocks,
-                            output_config: None,
-                        });
+                        wire_messages.push(("user", blocks));
                     }
                 }
                 idx += 1;
@@ -145,16 +182,12 @@ pub fn build_request(
             PiMessage::Assistant { content, .. } => {
                 let blocks = convert_assistant_blocks(content, is_subscription);
                 if !blocks.is_empty() {
-                    wire_messages.push(Message {
-                        role: Role::Assistant,
-                        content: blocks,
-                        output_config: None,
-                    });
+                    wire_messages.push(("assistant", blocks));
                 }
                 idx += 1;
             }
             PiMessage::ToolResult { .. } => {
-                let mut result_blocks: Vec<ContentBlock> = Vec::new();
+                let mut result_blocks: Vec<Value> = Vec::new();
                 while idx < messages.len() {
                     let PiMessage::ToolResult {
                         tool_call_id,
@@ -166,100 +199,101 @@ pub fn build_request(
                         break;
                     };
                     let inner = convert_tool_result_content(content);
-                    let mut extra = BTreeMap::new();
-                    if *is_error {
-                        extra.insert("is_error".to_owned(), Value::Bool(true));
-                    }
-                    result_blocks.push(ContentBlock::ToolResult {
-                        tool_use_id: normalize_tool_call_id(tool_call_id),
-                        content: inner,
-                        is_error: Some(*is_error),
-                        extra,
-                    });
+                    let mut block = Map::new();
+                    block.insert("type".to_owned(), Value::String("tool_result".to_owned()));
+                    block.insert(
+                        "tool_use_id".to_owned(),
+                        Value::String(normalize_tool_call_id(tool_call_id)),
+                    );
+                    block.insert("content".to_owned(), inner);
+                    block.insert("is_error".to_owned(), Value::Bool(*is_error));
+                    result_blocks.push(Value::Object(block));
                     idx += 1;
                 }
                 if !result_blocks.is_empty() {
-                    if let Some(last) = wire_messages.last_mut()
-                        && matches!(last.role, Role::User)
+                    if let Some((role, existing)) = wire_messages.last_mut()
+                        && *role == "user"
                     {
-                        last.content.extend(result_blocks);
+                        existing.extend(result_blocks);
                     } else {
-                        wire_messages.push(Message::tool_results(result_blocks));
+                        wire_messages.push(("user", result_blocks));
                     }
                 }
             }
         }
     }
 
-    if let Some(last_user) = wire_messages
+    if let Some((_, blocks)) = wire_messages
         .iter_mut()
         .rev()
-        .find(|msg| matches!(msg.role, Role::User))
-        && let Some(last_block) = last_user.content.last_mut()
+        .find(|(role, _)| *role == "user")
+        && let Some(last_block) = blocks.last_mut()
+        && let Some(obj) = last_block.as_object_mut()
     {
-        attach_ephemeral_cache(last_block);
+        obj.insert(
+            "cache_control".to_owned(),
+            json!({ "type": "ephemeral" }),
+        );
     }
 
-    let (thinking_param, output_config) = match map_effort(thinking) {
-        Some(effort) => (
-            Some(json!({ "type": "adaptive", "display": "summarized" })),
-            Some(OutputConfig {
-                effort: Some(effort),
-                format: None,
-            }),
-        ),
-        None => (Some(json!({ "type": "disabled" })), None),
-    };
+    let rendered_messages: Vec<Value> = wire_messages
+        .into_iter()
+        .map(|(role, content)| {
+            json!({
+                "role": role,
+                "content": content,
+            })
+        })
+        .collect();
 
-    MessagesRequest {
-        model: model.to_owned(),
-        max_tokens,
-        cache_control: None,
-        output_config,
-        speed: None,
-        tool_choice: None,
-        thinking: thinking_param,
-        context_management: None,
-        compaction: None,
-        diagnostics: None,
-        system: (!system_blocks.is_empty()).then(|| Arc::new(Value::Array(system_blocks))),
-        messages: wire_messages,
-        container: None,
-        tools: api_tools,
-        effort_updates: false,
+    let mut body = Map::new();
+    body.insert("model".to_owned(), Value::String(model.to_owned()));
+    body.insert(
+        "max_tokens".to_owned(),
+        Value::Number(serde_json::Number::from(max_tokens)),
+    );
+    body.insert("stream".to_owned(), Value::Bool(true));
+    if !system_blocks.is_empty() {
+        body.insert("system".to_owned(), Value::Array(system_blocks));
     }
-}
-
-fn attach_ephemeral_cache(block: &mut ContentBlock) {
-    let marker = json!({ "type": "ephemeral" });
-    match block {
-        ContentBlock::Text { extra, .. }
-        | ContentBlock::Image { extra, .. }
-        | ContentBlock::ToolResult { extra, .. } => {
-            extra.insert("cache_control".to_owned(), marker);
+    body.insert("messages".to_owned(), Value::Array(rendered_messages));
+    if !api_tools.is_empty() {
+        body.insert("tools".to_owned(), Value::Array(api_tools));
+    }
+    match map_effort(thinking) {
+        Some(effort) => {
+            body.insert(
+                "thinking".to_owned(),
+                json!({ "type": "adaptive", "display": "summarized" }),
+            );
+            body.insert("output_config".to_owned(), json!({ "effort": effort }));
         }
-        _ => {}
+        None => {
+            body.insert("thinking".to_owned(), json!({ "type": "disabled" }));
+        }
     }
+
+    Value::Object(body)
 }
 
-fn convert_user_blocks(content: &[PiContent]) -> Vec<ContentBlock> {
+fn convert_user_blocks(content: &[PiContent]) -> Vec<Value> {
     let mut blocks = Vec::new();
     for item in content {
         match item {
             PiContent::Text { text } => {
                 if !text.is_empty() {
-                    blocks.push(ContentBlock::text(text.clone()));
+                    blocks.push(json!({ "type": "text", "text": text }));
                 }
             }
             PiContent::Image { mime_type, data } => {
-                blocks.push(ContentBlock::Image {
-                    source: json!({
+                blocks.push(json!({
+                    "type": "image",
+                    "source": {
                         "type": "base64",
                         "media_type": mime_type,
                         "data": data,
-                    }),
-                    extra: BTreeMap::new(),
-                });
+                    }
+                }));
             }
             _ => {}
         }
@@ -267,13 +301,13 @@ fn convert_user_blocks(content: &[PiContent]) -> Vec<ContentBlock> {
     blocks
 }
 
-fn convert_assistant_blocks(content: &[PiContent], is_subscription: bool) -> Vec<ContentBlock> {
+fn convert_assistant_blocks(content: &[PiContent], is_subscription: bool) -> Vec<Value> {
     let mut blocks = Vec::new();
     for item in content {
         match item {
             PiContent::Text { text } => {
                 if !text.is_empty() {
-                    blocks.push(ContentBlock::text(text.clone()));
+                    blocks.push(json!({ "type": "text", "text": text }));
                 }
             }
             PiContent::Thinking {
@@ -281,20 +315,20 @@ fn convert_assistant_blocks(content: &[PiContent], is_subscription: bool) -> Vec
                 signature,
             } => {
                 if let Some(sig) = signature.as_deref().filter(|s| !s.is_empty()) {
-                    blocks.push(ContentBlock::Thinking {
-                        thinking: thinking.clone(),
-                        signature: sig.to_owned(),
-                        extra: BTreeMap::new(),
-                    });
+                    blocks.push(json!({
+                        "type": "thinking",
+                        "thinking": thinking,
+                        "signature": sig,
+                    }));
                 } else if !thinking.is_empty() {
-                    blocks.push(ContentBlock::text(thinking.clone()));
+                    blocks.push(json!({ "type": "text", "text": thinking }));
                 }
             }
             PiContent::RedactedThinking { data } => {
-                blocks.push(ContentBlock::RedactedThinking {
-                    data: data.clone(),
-                    extra: BTreeMap::new(),
-                });
+                blocks.push(json!({
+                    "type": "redacted_thinking",
+                    "data": data,
+                }));
             }
             PiContent::ToolCall {
                 id,
@@ -306,13 +340,17 @@ fn convert_assistant_blocks(content: &[PiContent], is_subscription: bool) -> Vec
                 } else {
                     name.clone()
                 };
-                let raw = RawInput::from_value(arguments);
-                blocks.push(ContentBlock::ToolUse {
-                    id: normalize_tool_call_id(id),
-                    name: wire_name,
-                    input: raw,
-                    extra: BTreeMap::new(),
-                });
+                let input = if arguments.is_object() {
+                    arguments.clone()
+                } else {
+                    json!({})
+                };
+                blocks.push(json!({
+                    "type": "tool_use",
+                    "id": normalize_tool_call_id(id),
+                    "name": wire_name,
+                    "input": input,
+                }));
             }
             _ => {}
         }
@@ -320,7 +358,7 @@ fn convert_assistant_blocks(content: &[PiContent], is_subscription: bool) -> Vec
     blocks
 }
 
-fn convert_tool_result_content(content: &[PiContent]) -> ToolResultContent {
+fn convert_tool_result_content(content: &[PiContent]) -> Value {
     let has_image = content.iter().any(|c| matches!(c, PiContent::Image { .. }));
     if !has_image {
         let joined = content
@@ -331,7 +369,7 @@ fn convert_tool_result_content(content: &[PiContent]) -> ToolResultContent {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        return ToolResultContent::Text(joined);
+        return Value::String(joined);
     }
     let blocks: Vec<Value> = content
         .iter()
@@ -348,7 +386,57 @@ fn convert_tool_result_content(content: &[PiContent]) -> ToolResultContent {
             _ => None,
         })
         .collect();
-    ToolResultContent::Blocks(blocks)
+    Value::Array(blocks)
+}
+
+#[derive(Default)]
+struct SseDecoder {
+    pending: Vec<u8>,
+    data: String,
+    has_data: bool,
+}
+
+impl SseDecoder {
+    fn push(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.pending.extend_from_slice(bytes);
+        let mut out = Vec::new();
+        while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
+            let mut line: Vec<u8> = self.pending.drain(..=end).collect();
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            self.line(&String::from_utf8_lossy(&line), &mut out);
+        }
+        out
+    }
+
+    fn finish(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.pending.is_empty() {
+            let line = String::from_utf8_lossy(&std::mem::take(&mut self.pending)).into_owned();
+            self.line(line.trim_end_matches('\r'), &mut out);
+        }
+        self.line("", &mut out);
+        out
+    }
+
+    fn line(&mut self, line: &str, out: &mut Vec<String>) {
+        if line.is_empty() {
+            if self.has_data {
+                out.push(std::mem::take(&mut self.data));
+                self.has_data = false;
+            }
+            return;
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            if self.has_data {
+                self.data.push('\n');
+            }
+            self.data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+            self.has_data = true;
+        }
+    }
 }
 
 enum InFlightBlock {
@@ -364,56 +452,92 @@ enum InFlightBlock {
     Other,
 }
 
-fn publish_json(events: &AgentEventPublisher, kind: AgentEventKind, payload: Value) {
-    if let Ok(encoded) = EventPayload::encode(&payload) {
-        let _ = events.publish_next(kind, encoded);
-    }
+#[derive(Default)]
+struct StreamAccumulator {
+    blocks: BTreeMap<usize, InFlightBlock>,
+    usage: PiUsage,
+    stop_reason: Option<String>,
+    reported_model: Option<String>,
 }
 
-pub async fn run_stream(
-    client: &ClaudeClient,
-    request: &MessagesRequest,
-    tools: &[PiToolSpec],
-    is_subscription: bool,
-    events: &AgentEventPublisher,
-) -> Result<PiModelResponse> {
-    let mut stream = client
-        .stream(request)
-        .await
-        .map_err(|error| NanocodeError::InvalidRequest(format!("Pi Anthropic request failed: {error}")))?;
-
-    let mut blocks: BTreeMap<usize, InFlightBlock> = BTreeMap::new();
-    let mut usage = PiUsage::default();
-    let mut stop_reason: Option<String> = None;
-    let mut reported_model: Option<String> = None;
-
-    while let Some(item) = stream.next().await {
-        let event = item
-            .map_err(|error| NanocodeError::InvalidRequest(format!("Pi Anthropic stream failed: {error}")))?;
-        match event {
-            StreamEvent::MessageStart { message } => {
-                reported_model = Some(message.model);
-                usage.input_tokens = message.usage.input_tokens;
-                usage.cached_input_tokens = message.usage.cache_read_input_tokens;
-                usage.cache_write_input_tokens = message.usage.cache_creation_input_tokens;
-                usage.output_tokens = message.usage.output_tokens;
+impl StreamAccumulator {
+    fn handle_sse(
+        &mut self,
+        data: &str,
+        tools: &[PiToolSpec],
+        is_subscription: bool,
+        events: &AgentEventPublisher,
+    ) -> Result<()> {
+        let trimmed = data.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            return Ok(());
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            return Ok(());
+        };
+        let Some(kind) = value.get("type").and_then(Value::as_str) else {
+            return Ok(());
+        };
+        match kind {
+            "message_start" => {
+                if let Some(message) = value.get("message") {
+                    if let Some(model) = message.get("model").and_then(Value::as_str) {
+                        self.reported_model = Some(model.to_owned());
+                    }
+                    if let Some(u) = message.get("usage") {
+                        self.usage.input_tokens = u
+                            .get("input_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(self.usage.input_tokens);
+                        self.usage.cached_input_tokens = u
+                            .get("cache_read_input_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(self.usage.cached_input_tokens);
+                        self.usage.cache_write_input_tokens = u
+                            .get("cache_creation_input_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(self.usage.cache_write_input_tokens);
+                        self.usage.output_tokens = u
+                            .get("output_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(self.usage.output_tokens);
+                    }
+                }
             }
-            StreamEvent::ContentBlockStart {
-                index,
-                content_block,
-            } => {
-                let slot = match content_block {
-                    ContentBlock::Text { text, .. } => {
+            "content_block_start" => {
+                let index = value
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .map_or(self.blocks.len(), |n| usize::try_from(n).unwrap_or(self.blocks.len()));
+                let block = value.get("content_block").unwrap_or(&Value::Null);
+                let block_type = block.get("type").and_then(Value::as_str).unwrap_or("");
+                let slot = match block_type {
+                    "text" => {
+                        let text = block
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
                         if !text.is_empty() {
-                            publish_json(events, AgentEventKind::AssistantDelta, json!({ "delta": text }));
+                            publish_json(
+                                events,
+                                AgentEventKind::AssistantDelta,
+                                json!({ "delta": text }),
+                            );
                         }
                         InFlightBlock::Text(text)
                     }
-                    ContentBlock::Thinking {
-                        thinking,
-                        signature,
-                        ..
-                    } => {
+                    "thinking" => {
+                        let thinking = block
+                            .get("thinking")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let signature = block
+                            .get("signature")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
                         if !thinking.is_empty() {
                             publish_json(
                                 events,
@@ -426,18 +550,33 @@ pub async fn run_stream(
                             signature,
                         }
                     }
-                    ContentBlock::RedactedThinking { data, .. } => {
+                    "redacted_thinking" => {
+                        let data = block
+                            .get("data")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
                         InFlightBlock::RedactedThinking(data)
                     }
-                    ContentBlock::ToolUse {
-                        id, name, input, ..
-                    } => {
+                    "tool_use" => {
+                        let id = block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let raw_name = block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
                         let resolved_name = if is_subscription {
-                            from_claude_code_name(&name, tools)
+                            from_claude_code_name(raw_name, tools)
                         } else {
-                            name
+                            raw_name.to_owned()
                         };
-                        let initial = input.to_value();
+                        let initial = block
+                            .get("input")
+                            .cloned()
+                            .unwrap_or_else(|| json!({}));
                         InFlightBlock::ToolUse {
                             id,
                             name: resolved_name,
@@ -447,120 +586,260 @@ pub async fn run_stream(
                     }
                     _ => InFlightBlock::Other,
                 };
-                blocks.insert(index, slot);
+                self.blocks.insert(index, slot);
             }
-            StreamEvent::ContentBlockDelta { index, delta } => {
-                if let Some(slot) = blocks.get_mut(&index) {
-                    match (slot, delta) {
-                        (InFlightBlock::Text(buf), ContentDelta::TextDelta { text }) => {
-                            if !text.is_empty() {
-                                publish_json(
-                                    events,
-                                    AgentEventKind::AssistantDelta,
-                                    json!({ "delta": text }),
-                                );
+            "content_block_delta" => {
+                let Some(index) = value
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                else {
+                    return Ok(());
+                };
+                let delta = value.get("delta").unwrap_or(&Value::Null);
+                let delta_type = delta.get("type").and_then(Value::as_str).unwrap_or("");
+                if let Some(slot) = self.blocks.get_mut(&index) {
+                    match (slot, delta_type) {
+                        (InFlightBlock::Text(buf), "text_delta") => {
+                            if let Some(text) = delta.get("text").and_then(Value::as_str) {
+                                if !text.is_empty() {
+                                    publish_json(
+                                        events,
+                                        AgentEventKind::AssistantDelta,
+                                        json!({ "delta": text }),
+                                    );
+                                }
+                                buf.push_str(text);
                             }
-                            buf.push_str(&text);
                         }
-                        (
-                            InFlightBlock::Thinking { text, .. },
-                            ContentDelta::ThinkingDelta { thinking },
-                        ) => {
-                            if !thinking.is_empty() {
-                                publish_json(
-                                    events,
-                                    AgentEventKind::ReasoningSummaryDelta,
-                                    json!({ "delta": thinking }),
-                                );
+                        (InFlightBlock::Thinking { text, .. }, "thinking_delta") => {
+                            if let Some(chunk) = delta.get("thinking").and_then(Value::as_str) {
+                                if !chunk.is_empty() {
+                                    publish_json(
+                                        events,
+                                        AgentEventKind::ReasoningSummaryDelta,
+                                        json!({ "delta": chunk }),
+                                    );
+                                }
+                                text.push_str(chunk);
                             }
-                            text.push_str(&thinking);
                         }
-                        (
-                            InFlightBlock::Thinking { signature, .. },
-                            ContentDelta::SignatureDelta { signature: sig },
-                        ) => {
-                            signature.push_str(&sig);
+                        (InFlightBlock::Thinking { signature, .. }, "signature_delta") => {
+                            if let Some(sig) = delta.get("signature").and_then(Value::as_str) {
+                                signature.push_str(sig);
+                            }
                         }
-                        (
-                            InFlightBlock::ToolUse { partial_json, .. },
-                            ContentDelta::InputJsonDelta { partial_json: chunk },
-                        ) => {
-                            partial_json.push_str(&chunk);
+                        (InFlightBlock::ToolUse { partial_json, .. }, "input_json_delta") => {
+                            if let Some(chunk) = delta.get("partial_json").and_then(Value::as_str) {
+                                partial_json.push_str(chunk);
+                            }
                         }
                         _ => {}
                     }
                 }
             }
-            StreamEvent::MessageDelta { delta, usage: u } => {
-                if let Some(reason) = delta.stop_reason {
-                    stop_reason = Some(format!("{reason:?}"));
+            "message_delta" => {
+                if let Some(reason) = value
+                    .pointer("/delta/stop_reason")
+                    .and_then(Value::as_str)
+                {
+                    self.stop_reason = Some(reason.to_owned());
                 }
-                if let Some(v) = u.input_tokens {
-                    usage.input_tokens = v;
-                }
-                if let Some(v) = u.cache_read_input_tokens {
-                    usage.cached_input_tokens = v;
-                }
-                if let Some(v) = u.cache_creation_input_tokens {
-                    usage.cache_write_input_tokens = v;
-                }
-                if let Some(v) = u.output_tokens {
-                    usage.output_tokens = v;
+                if let Some(u) = value.get("usage") {
+                    if let Some(v) = u.get("input_tokens").and_then(Value::as_u64) {
+                        self.usage.input_tokens = v;
+                    }
+                    if let Some(v) = u.get("cache_read_input_tokens").and_then(Value::as_u64) {
+                        self.usage.cached_input_tokens = v;
+                    }
+                    if let Some(v) = u.get("cache_creation_input_tokens").and_then(Value::as_u64) {
+                        self.usage.cache_write_input_tokens = v;
+                    }
+                    if let Some(v) = u.get("output_tokens").and_then(Value::as_u64) {
+                        self.usage.output_tokens = v;
+                    }
                 }
             }
-            StreamEvent::Error { error } => {
+            "error" => {
+                let err_kind = value
+                    .pointer("/error/type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("error");
+                let err_msg = value
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or(trimmed);
                 return Err(NanocodeError::InvalidRequest(format!(
-                    "Pi Anthropic stream error ({}): {}",
-                    error.kind, error.message
+                    "Pi Anthropic stream error ({err_kind}): {err_msg}"
                 )));
             }
-            StreamEvent::ContentBlockStop { .. }
-            | StreamEvent::MessageStop
-            | StreamEvent::Ping
-            | StreamEvent::Other => {}
+            _ => {}
         }
+        Ok(())
     }
 
-    let mut content = Vec::with_capacity(blocks.len());
-    for (_, slot) in blocks {
-        match slot {
-            InFlightBlock::Text(text) => {
-                content.push(PiContent::Text { text });
-            }
-            InFlightBlock::Thinking { text, signature } => {
-                content.push(PiContent::Thinking {
-                    thinking: text,
-                    signature: (!signature.is_empty()).then_some(signature),
-                });
-            }
-            InFlightBlock::RedactedThinking(data) => {
-                content.push(PiContent::RedactedThinking { data });
-            }
-            InFlightBlock::ToolUse {
-                id,
-                name,
-                partial_json,
-                initial,
-            } => {
-                let arguments = if partial_json.trim().is_empty() {
-                    initial
-                } else {
-                    serde_json::from_str::<Value>(&partial_json).unwrap_or(initial)
-                };
-                content.push(PiContent::ToolCall {
+    fn finish(self) -> PiModelResponse {
+        let mut content = Vec::with_capacity(self.blocks.len());
+        for (_, slot) in self.blocks {
+            match slot {
+                InFlightBlock::Text(text) => {
+                    content.push(PiContent::Text { text });
+                }
+                InFlightBlock::Thinking { text, signature } => {
+                    content.push(PiContent::Thinking {
+                        thinking: text,
+                        signature: (!signature.is_empty()).then_some(signature),
+                    });
+                }
+                InFlightBlock::RedactedThinking(data) => {
+                    content.push(PiContent::RedactedThinking { data });
+                }
+                InFlightBlock::ToolUse {
                     id,
                     name,
-                    arguments,
-                });
+                    partial_json,
+                    initial,
+                } => {
+                    let arguments = if partial_json.trim().is_empty() {
+                        initial
+                    } else {
+                        serde_json::from_str::<Value>(&partial_json).unwrap_or(initial)
+                    };
+                    content.push(PiContent::ToolCall {
+                        id,
+                        name,
+                        arguments,
+                    });
+                }
+                InFlightBlock::Other => {}
             }
-            InFlightBlock::Other => {}
+        }
+
+        PiModelResponse {
+            content,
+            usage: self.usage,
+            stop_reason: self.stop_reason,
+            reported_model: self.reported_model,
         }
     }
+}
 
-    Ok(PiModelResponse {
-        content,
-        usage,
-        stop_reason,
-        reported_model,
-    })
+fn publish_json(events: &AgentEventPublisher, kind: AgentEventKind, payload: Value) {
+    if let Ok(encoded) = EventPayload::encode(&payload) {
+        let _ = events.publish_next(kind, encoded);
+    }
+}
+
+fn is_retryable_status(status: u16) -> bool {
+    status == 408 || status == 429 || status == 529 || (500..=599).contains(&status)
+}
+
+pub async fn run_stream(
+    sender: &dyn Sender,
+    endpoint: &AnthropicEndpoint,
+    body: &Value,
+    tools: &[PiToolSpec],
+    events: &AgentEventPublisher,
+) -> Result<PiModelResponse> {
+    let url = endpoint.messages_url();
+    let payload = serde_json::to_vec(body)
+        .map_err(|error| NanocodeError::InvalidRequest(format!("serialize Anthropic body: {error}")))?;
+
+    let mut attempt = 0u32;
+    loop {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        );
+        headers.insert(
+            HeaderName::from_static("accept"),
+            HeaderValue::from_static("text/event-stream"),
+        );
+        headers.insert(
+            HeaderName::from_static("anthropic-version"),
+            HeaderValue::from_static(DEFAULT_ANTHROPIC_VERSION),
+        );
+        headers.insert(
+            HeaderName::from_static("anthropic-beta"),
+            HeaderValue::from_static(if endpoint.subscription {
+                SUBSCRIPTION_ANTHROPIC_BETAS
+            } else {
+                DEFAULT_ANTHROPIC_BETAS
+            }),
+        );
+        if let Some(api_key) = endpoint.api_key.as_deref().filter(|key| !key.is_empty()) {
+            if endpoint.subscription || api_key.contains("sk-ant-oat") {
+                if let Ok(val) = HeaderValue::from_str(&format!("Bearer {api_key}")) {
+                    headers.insert(HeaderName::from_static("authorization"), val);
+                }
+            } else if let Ok(val) = HeaderValue::from_str(api_key) {
+                headers.insert(HeaderName::from_static("x-api-key"), val);
+            }
+        }
+
+        let request = Request {
+            method: Method::POST,
+            url: url.clone(),
+            headers,
+            body: RequestBody::from(payload.clone()),
+        };
+
+        let response = match sender.send(request).await {
+            Ok(resp) => resp,
+            Err(error) => {
+                if attempt < MAX_RETRIES {
+                    attempt += 1;
+                    nanocode_platform::sleep(Duration::from_millis(
+                        500 * u64::from(1u32 << attempt),
+                    ))
+                    .await;
+                    continue;
+                }
+                return Err(NanocodeError::InvalidRequest(format!(
+                    "Pi Anthropic request failed: {error}"
+                )));
+            }
+        };
+
+        let status = response.status.as_u16();
+        if status >= 400 {
+            let mut err_bytes = Vec::new();
+            let mut body_stream = response.body;
+            while let Some(chunk) = body_stream.next().await {
+                if let Ok(bytes) = chunk {
+                    err_bytes.extend_from_slice(&bytes);
+                }
+            }
+            let err_text = String::from_utf8_lossy(&err_bytes);
+            if is_retryable_status(status) && attempt < MAX_RETRIES {
+                attempt += 1;
+                nanocode_platform::sleep(Duration::from_millis(500 * u64::from(1u32 << attempt)))
+                    .await;
+                continue;
+            }
+            return Err(NanocodeError::InvalidRequest(format!(
+                "Pi Anthropic messages answered {status}: {}",
+                err_text.chars().take(500).collect::<String>()
+            )));
+        }
+
+        let mut decoder = SseDecoder::default();
+        let mut body_stream = response.body;
+        let mut state = StreamAccumulator::default();
+
+        while let Some(chunk) = body_stream.next().await {
+            let bytes = chunk.map_err(|error| {
+                NanocodeError::InvalidRequest(format!("Pi Anthropic stream read failed: {error}"))
+            })?;
+            for data in decoder.push(&bytes) {
+                state.handle_sse(&data, tools, endpoint.subscription, events)?;
+            }
+        }
+        for data in decoder.finish() {
+            state.handle_sse(&data, tools, endpoint.subscription, events)?;
+        }
+
+        return Ok(state.finish());
+    }
 }
