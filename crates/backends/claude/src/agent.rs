@@ -76,11 +76,10 @@ use std::{
 };
 
 pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
-    let units = if text.is_ascii() {
-        text.len()
-    } else {
-        text.encode_utf16().count()
-    };
+    let units: usize = text
+        .bytes()
+        .map(|byte| usize::from((byte as i8) >= -0x40) + usize::from(byte >= 0xF0))
+        .sum();
     (units as u64).div_ceil(4)
 }
 
