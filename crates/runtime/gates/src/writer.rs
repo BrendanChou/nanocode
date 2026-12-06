@@ -4,7 +4,7 @@ use std::sync::Arc;
 use nanocode_durability_core::StoreError;
 use nanocode_gatelog::ChunkRow;
 use nanocode_gatelog::{
-    Accepted, Block, Call, ChunkKey, ChunkSink, ClientId, Codec, Committed, Content, Entry,
+    Accepted, Block, Call, ChunkKey, ChunkSink, ClientId, Codec, Committed, Content, Cursor, Entry,
     GateError, GateStore, Hash, Head, InputClass, Key, Kind, LiveContext, LiveError, LiveSink,
     Outcome, Resolution, Resume, Session, Status, ValueKind, Writer, WriterError, check, decode,
     resolve,
@@ -119,6 +119,8 @@ pub struct GateSession {
     snapshot_absent_at: Option<u64>,
     last_check: Option<(u64, Option<u64>)>,
     due: bool,
+    snapshots_between_turns: Option<bool>,
+    recent_entries: usize,
     recent_chunks: Vec<(ChunkRow, Option<u64>)>,
     recent_bytes: usize,
 }
@@ -407,6 +409,8 @@ impl GateSession {
             snapshot_absent_at: None,
             last_check: None,
             due: false,
+            snapshots_between_turns: None,
+            recent_entries: 0,
             recent_chunks: Vec::new(),
             recent_bytes: 0,
         }
@@ -574,6 +578,7 @@ impl GateSession {
         let since = head.last.saturating_sub(self.checkpoint_seq.max(head.root));
         let by_gates = gates > 0 && since >= gates;
         let by_bytes = bytes > 0 && self.checkpoint_bytes >= bytes;
+        self.snapshots_between_turns = Some(true);
         self.due = since > 0
             && head.deferred_base == 0
             && (by_gates || by_bytes || (gates == 0 && bytes == 0));
@@ -602,6 +607,14 @@ impl GateSession {
         if crate::sim::mutated(crate::sim::Mutation::SnapshotReadsTip) {
             return;
         }
+        if self.snapshots_between_turns.is_none() && self.prompted_after_close() {
+            self.snapshots_between_turns = Some(false);
+            self.recent_chunks = Vec::new();
+            self.recent_bytes = 0;
+        }
+        if self.snapshots_between_turns == Some(false) {
+            return;
+        }
         for row in chunks {
             self.recent_bytes = self.recent_bytes.saturating_add(row.body.len());
             self.recent_chunks.push((row, compressed));
@@ -610,6 +623,37 @@ impl GateSession {
             self.recent_chunks.clear();
             self.recent_bytes = 0;
         }
+    }
+
+    fn prompted_after_close(&mut self) -> bool {
+        let Ok(writer) = self.writer() else {
+            return false;
+        };
+        let live = writer.live();
+        let len = live.len();
+        let from = if self.recent_entries <= len {
+            self.recent_entries
+        } else {
+            0
+        };
+        let Some((close, _)) = live.last_close() else {
+            self.recent_entries = len;
+            return false;
+        };
+        let mut at = Cursor::default();
+        let prompted = (from.max(close + 1)..len).any(|index| {
+            live.get(index, &mut at).is_some_and(|entry| {
+                matches!(
+                    entry.entry,
+                    Entry::Input {
+                        class: InputClass::Prompt,
+                        ..
+                    }
+                )
+            })
+        });
+        self.recent_entries = len;
+        prompted
     }
 
     pub(crate) fn recent_chunk(&self, hash: &Hash) -> Option<&(ChunkRow, Option<u64>)> {
