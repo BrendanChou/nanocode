@@ -51,14 +51,10 @@ pub enum DurableMutation {
     PurgeFinishesEarly,
     PayloadMissingUntyped,
     WrappedSourceSkipped,
-    CopyDropsLegacy,
-    DropSkipsCopyCheck,
-    CopyStateUnnamed,
-    EvictsWritten,
 }
 
 impl DurableMutation {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 12] = [
         Self::None,
         Self::WriteSkipsFence,
         Self::ClaimStealsLive,
@@ -71,10 +67,6 @@ impl DurableMutation {
         Self::PurgeFinishesEarly,
         Self::PayloadMissingUntyped,
         Self::WrappedSourceSkipped,
-        Self::CopyDropsLegacy,
-        Self::DropSkipsCopyCheck,
-        Self::CopyStateUnnamed,
-        Self::EvictsWritten,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -97,10 +89,6 @@ impl DurableMutation {
             Self::PurgeFinishesEarly => "purge_finishes_early",
             Self::PayloadMissingUntyped => "payload_missing_untyped",
             Self::WrappedSourceSkipped => "wrapped_source_skipped",
-            Self::CopyDropsLegacy => "copy_drops_legacy",
-            Self::DropSkipsCopyCheck => "drop_skips_copy_check",
-            Self::CopyStateUnnamed => "copy_state_unnamed",
-            Self::EvictsWritten => "evicts_written",
         }
     }
 

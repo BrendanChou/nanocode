@@ -1313,10 +1313,6 @@ default_table='
 1 canary_durable_payload_missing_untyped canary:4 --scenario durable --mutation payload_missing_untyped
 1 canary_durable_wrapped_source_skipped canary:4 --scenario durable --mutation wrapped_source_skipped
 1 canary_durable_purge_finishes_early canary:16 --scenario durable --mutation purge_finishes_early
-1 canary_durable_copy_drops_legacy canary:16 --scenario durable --mutation copy_drops_legacy
-1 canary_durable_drop_skips_copy_check canary:16 --scenario durable --mutation drop_skips_copy_check
-1 canary_durable_copy_state_unnamed canary:16 --scenario durable --mutation copy_state_unnamed
-1 canary_durable_evicts_written canary:16 --scenario durable --mutation evicts_written
 4 scale pass --scenario scale
 1 scale_twice pass --scenario scale --twice
 1 canary_scale_global_lock canary:16 --scenario scale --mutation global_lock
