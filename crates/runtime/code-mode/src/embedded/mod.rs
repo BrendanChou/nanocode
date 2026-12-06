@@ -429,6 +429,9 @@ impl<T: CodeModeHost + ?Sized> CodeModeHost for std::sync::Arc<T> {
     fn carries_barrier(&self) -> bool {
         (**self).carries_barrier()
     }
+    fn quiet(&self, session_id: &str) -> bool {
+        (**self).quiet(session_id)
+    }
     fn tool_definitions(&self, session_id: &str) -> Result<Vec<ToolDefinition>, CodeModeHostError> {
         (**self).tool_definitions(session_id)
     }

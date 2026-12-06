@@ -361,6 +361,23 @@ impl CodeModeHost for LocalCells {
         })
     }
 
+    fn recover_with_local_tools<'a>(
+        &'a self,
+        context: ToolContext<'a>,
+        tools: Vec<Arc<dyn Tool>>,
+    ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
+        let session = self.session(context.session_id());
+        let toolset = self.toolset(tools.clone());
+        let owned = OwnedToolContext::from_context(context);
+        Box::pin(async move {
+            self.adopt(context, tools).await;
+            Ok(session
+                .runtime
+                .recover_with_updates(toolset, owned, &mut IgnoreCodeModeUpdates)
+                .await)
+        })
+    }
+
     fn adopt<'a>(
         &'a self,
         context: ToolContext<'a>,

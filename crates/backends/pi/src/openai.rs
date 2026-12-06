@@ -124,7 +124,7 @@ pub fn build_request_body(
         max_output_tokens,
     } = options;
     let mut input: Vec<Value> = Vec::new();
-    if !system_prompt.is_empty() {
+    if !system_prompt.is_empty() && !endpoint.subscription {
         input.push(json!({
             "role": "developer",
             "content": system_prompt,
@@ -158,6 +158,7 @@ pub fn build_request_body(
             }
             PiMessage::Assistant { content, .. } => {
                 let mut text_parts: Vec<Value> = Vec::new();
+                let mut segment_idx = 0usize;
                 for block in content {
                     match block {
                         PiContent::ReasoningItem { item } => {
@@ -176,12 +177,18 @@ pub fn build_request_body(
                             arguments,
                         } => {
                             if !text_parts.is_empty() {
+                                let msg_id = if segment_idx == 0 {
+                                    format!("msg_{msg_idx}")
+                                } else {
+                                    format!("msg_{msg_idx}_{segment_idx}")
+                                };
+                                segment_idx += 1;
                                 input.push(json!({
                                     "type": "message",
                                     "role": "assistant",
                                     "content": std::mem::take(&mut text_parts),
                                     "status": "completed",
-                                    "id": format!("msg_{msg_idx}"),
+                                    "id": msg_id,
                                 }));
                             }
                             let (call_id, item_id) = split_call_and_item_id(id);
@@ -199,12 +206,17 @@ pub fn build_request_body(
                     }
                 }
                 if !text_parts.is_empty() {
+                    let msg_id = if segment_idx == 0 {
+                        format!("msg_{msg_idx}")
+                    } else {
+                        format!("msg_{msg_idx}_{segment_idx}")
+                    };
                     input.push(json!({
                         "type": "message",
                         "role": "assistant",
                         "content": text_parts,
                         "status": "completed",
-                        "id": format!("msg_{msg_idx}"),
+                        "id": msg_id,
                     }));
                 }
             }
@@ -263,7 +275,7 @@ pub fn build_request_body(
                 "type": "function",
                 "name": tool.name,
                 "description": tool.description,
-                "parameters": tool.parameters,
+                "parameters": crate::types::canonicalize_json(tool.parameters.clone()),
                 "strict": false,
             })
         })
@@ -271,6 +283,12 @@ pub fn build_request_body(
 
     let mut body = Map::new();
     body.insert("model".to_owned(), Value::String(endpoint.wire_model(model)));
+    if endpoint.subscription && !system_prompt.is_empty() {
+        body.insert(
+            "instructions".to_owned(),
+            Value::String(system_prompt.to_owned()),
+        );
+    }
     body.insert("store".to_owned(), Value::Bool(false));
     body.insert("stream".to_owned(), Value::Bool(true));
     body.insert("input".to_owned(), Value::Array(input));
@@ -324,7 +342,7 @@ impl SseDecoder {
         while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
             let mut line: Vec<u8> = self.pending.drain(..=end).collect();
             line.pop();
-            if line.last() == Some(&b'\n') {
+            if line.last() == Some(&b'\r') {
                 line.pop();
             }
             self.line(&String::from_utf8_lossy(&line), &mut out);
@@ -336,7 +354,7 @@ impl SseDecoder {
         let mut out = Vec::new();
         if !self.pending.is_empty() {
             let line = String::from_utf8_lossy(&std::mem::take(&mut self.pending)).into_owned();
-            self.line(line.trim_end_matches('\n'), &mut out);
+            self.line(line.trim_end_matches('\r'), &mut out);
         }
         self.line("", &mut out);
         out
@@ -463,7 +481,7 @@ pub async fn run_stream(
             state.handle_sse(&data, events)?;
         }
 
-        return Ok(state.finish());
+        return state.finish();
     }
 }
 
@@ -475,6 +493,7 @@ struct StreamAccumulator {
     stop_reason: Option<String>,
     reported_model: Option<String>,
     saw_output_item: bool,
+    saw_refusal: bool,
 }
 
 impl StreamAccumulator {
@@ -561,6 +580,9 @@ impl StreamAccumulator {
                     for part in parts {
                         if let Some(t) = part.get("text").and_then(Value::as_str) {
                             text.push_str(t);
+                        } else if let Some(refusal) = part.get("refusal").and_then(Value::as_str) {
+                            self.saw_refusal = true;
+                            text.push_str(refusal);
                         }
                     }
                     if !text.is_empty() {
@@ -588,8 +610,16 @@ impl StreamAccumulator {
                     .get("arguments")
                     .and_then(Value::as_str)
                     .unwrap_or("{}");
-                let arguments = serde_json::from_str::<Value>(args_raw)
-                    .unwrap_or_else(|_| Value::Object(Map::new()));
+                let arguments = match serde_json::from_str::<Value>(args_raw) {
+                    Ok(Value::Object(map)) => Value::Object(map),
+                    Ok(_) => crate::types::unparsed_tool_arguments(
+                        args_raw,
+                        "tool arguments must be a JSON object",
+                    ),
+                    Err(error) => {
+                        crate::types::unparsed_tool_arguments(args_raw, &error.to_string())
+                    }
+                };
                 self.content.push(PiContent::ToolCall {
                     id: combined_id,
                     name,
@@ -634,17 +664,25 @@ impl StreamAccumulator {
         }
     }
 
-    fn finish(mut self) -> PiModelResponse {
+    fn finish(mut self) -> Result<PiModelResponse> {
+        if self.stop_reason.is_none() {
+            return Err(NanocodeError::InvalidRequest(
+                "Pi OpenAI stream ended before response.completed".into(),
+            ));
+        }
         if self.content.is_empty() && !self.streamed_text.is_empty() {
             self.content.push(PiContent::Text {
                 text: self.streamed_text,
             });
         }
-        PiModelResponse {
+        if self.saw_refusal {
+            self.stop_reason = Some("refusal".to_owned());
+        }
+        Ok(PiModelResponse {
             content: self.content,
             usage: self.usage,
             stop_reason: self.stop_reason,
             reported_model: self.reported_model,
-        }
+        })
     }
 }

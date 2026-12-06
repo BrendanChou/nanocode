@@ -236,7 +236,7 @@ fn restored_output(primary: &FunctionOutputBody) -> Option<ToolOutputBody> {
 
 pub(super) struct NestedToolEventObserver<'a> {
     events: &'a EventSink,
-    tool_call_indices: &'a HashMap<Box<str>, u32>,
+    tool_call_indices: &'a std::collections::BTreeMap<Box<str>, u32>,
     pub(super) progress: &'a Swap<ActiveToolProgress>,
     fallback_call_index: u32,
     parent_call_id: &'a str,
@@ -509,7 +509,7 @@ fn logged_top_level_result(
 
 pub(super) struct DetachedNestedToolEvents {
     events: EventSink,
-    tool_call_indices: HashMap<Box<str>, u32>,
+    tool_call_indices: std::collections::BTreeMap<Box<str>, u32>,
     progress: Swap<ActiveToolProgress>,
     parent_call_id: String,
 }
@@ -517,7 +517,7 @@ pub(super) struct DetachedNestedToolEvents {
 impl DetachedNestedToolEvents {
     pub(super) fn new(
         events: EventSink,
-        tool_call_indices: HashMap<Box<str>, u32>,
+        tool_call_indices: std::collections::BTreeMap<Box<str>, u32>,
         parent_call_id: &str,
     ) -> Self {
         Self {
@@ -553,7 +553,7 @@ impl CodeModeObserver for DetachedNestedToolEvents {
 
 pub(super) struct TurnTeardownEvents<'a> {
     events: &'a EventSink,
-    tool_call_indices: &'a HashMap<Box<str>, u32>,
+    tool_call_indices: &'a std::collections::BTreeMap<Box<str>, u32>,
     active: Vec<Arc<Swap<ActiveToolProgress>>>,
     progress: Swap<ActiveToolProgress>,
     pub(super) terminated: Vec<(String, String)>,
@@ -562,7 +562,7 @@ pub(super) struct TurnTeardownEvents<'a> {
 impl<'a> TurnTeardownEvents<'a> {
     pub(super) fn new(
         events: &'a EventSink,
-        tool_call_indices: &'a HashMap<Box<str>, u32>,
+        tool_call_indices: &'a std::collections::BTreeMap<Box<str>, u32>,
         active: &[ActiveToolCall],
     ) -> Self {
         Self {
@@ -1246,7 +1246,7 @@ impl ModelRun {
         tools: &ToolRuntime,
         images: &ImageHistory,
         events: &EventSink,
-        tool_call_indices: &HashMap<Box<str>, u32>,
+        tool_call_indices: &std::collections::BTreeMap<Box<str>, u32>,
         call_index: u32,
         call: CodeCall,
         history: Option<Arc<SharedHistory>>,

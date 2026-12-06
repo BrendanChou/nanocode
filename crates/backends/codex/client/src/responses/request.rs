@@ -1028,26 +1028,16 @@ fn inspect_tool_definitions(tools: &[ToolDefinition], saw_tool: &mut bool, has_e
 
 fn sorted(value: serde_json::Value) -> serde_json::Value {
     match value {
-        serde_json::Value::Object(map) => serde_json::Value::Object(
-            map.into_iter()
-                .map(|(key, value)| {
-                    let value = match value {
-                        serde_json::Value::Object(properties) if key == "properties" => {
-                            let mut entries = properties.into_iter().collect::<Vec<_>>();
-                            entries.sort_by(|(left, _), (right, _)| left.cmp(right));
-                            serde_json::Value::Object(
-                                entries
-                                    .into_iter()
-                                    .map(|(name, schema)| (name, sorted(schema)))
-                                    .collect(),
-                            )
-                        }
-                        other => sorted(other),
-                    };
-                    (key, value)
-                })
-                .collect(),
-        ),
+        serde_json::Value::Object(map) => {
+            let mut entries = map.into_iter().collect::<Vec<_>>();
+            entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+            serde_json::Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key, sorted(value)))
+                    .collect(),
+            )
+        }
         serde_json::Value::Array(items) => {
             serde_json::Value::Array(items.into_iter().map(sorted).collect())
         }

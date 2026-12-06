@@ -123,15 +123,16 @@ pub fn build_request(
         system_blocks.push(json!({
             "type": "text",
             "text": CLAUDE_CODE_IDENTITY,
-            "cache_control": { "type": "ephemeral" }
         }));
     }
     if !system_prompt.is_empty() {
         system_blocks.push(json!({
             "type": "text",
             "text": system_prompt,
-            "cache_control": { "type": "ephemeral" }
         }));
+    }
+    if let Some(Value::Object(last)) = system_blocks.last_mut() {
+        last.insert("cache_control".to_owned(), json!({ "type": "ephemeral" }));
     }
 
     let mut api_tools: Vec<Value> = Vec::with_capacity(tools.len());
@@ -142,7 +143,7 @@ pub fn build_request(
             tool.name.clone()
         };
         let input_schema = if tool.parameters.is_object() {
-            tool.parameters.clone()
+            crate::types::canonicalize_json(tool.parameters.clone())
         } else {
             json!({ "type": "object", "properties": {} })
         };
@@ -206,7 +207,9 @@ pub fn build_request(
                         Value::String(normalize_tool_call_id(tool_call_id)),
                     );
                     block.insert("content".to_owned(), inner);
-                    block.insert("is_error".to_owned(), Value::Bool(*is_error));
+                    if *is_error {
+                        block.insert("is_error".to_owned(), Value::Bool(true));
+                    }
                     result_blocks.push(Value::Object(block));
                     idx += 1;
                 }
@@ -320,8 +323,6 @@ fn convert_assistant_blocks(content: &[PiContent], is_subscription: bool) -> Vec
                         "thinking": thinking,
                         "signature": sig,
                     }));
-                } else if !thinking.is_empty() {
-                    blocks.push(json!({ "type": "text", "text": thinking }));
                 }
             }
             PiContent::RedactedThinking { data } => {
@@ -678,7 +679,7 @@ impl StreamAccumulator {
         Ok(())
     }
 
-    fn finish(self) -> PiModelResponse {
+    fn finish(self) -> Result<PiModelResponse> {
         let mut content = Vec::with_capacity(self.blocks.len());
         for (_, slot) in self.blocks {
             match slot {
@@ -703,7 +704,17 @@ impl StreamAccumulator {
                     let arguments = if partial_json.trim().is_empty() {
                         initial
                     } else {
-                        serde_json::from_str::<Value>(&partial_json).unwrap_or(initial)
+                        match serde_json::from_str::<Value>(&partial_json) {
+                            Ok(Value::Object(map)) => Value::Object(map),
+                            Ok(_) => crate::types::unparsed_tool_arguments(
+                                &partial_json,
+                                "tool input must be a JSON object",
+                            ),
+                            Err(error) => crate::types::unparsed_tool_arguments(
+                                &partial_json,
+                                &error.to_string(),
+                            ),
+                        }
                     };
                     content.push(PiContent::ToolCall {
                         id,
@@ -715,12 +726,18 @@ impl StreamAccumulator {
             }
         }
 
-        PiModelResponse {
+        if self.stop_reason.is_none() {
+            return Err(NanocodeError::InvalidRequest(
+                "Pi Anthropic stream ended without stop_reason".into(),
+            ));
+        }
+
+        Ok(PiModelResponse {
             content,
             usage: self.usage,
             stop_reason: self.stop_reason,
             reported_model: self.reported_model,
-        }
+        })
     }
 }
 
@@ -840,6 +857,6 @@ pub async fn run_stream(
             state.handle_sse(&data, tools, endpoint.subscription, events)?;
         }
 
-        return Ok(state.finish());
+        return state.finish();
     }
 }

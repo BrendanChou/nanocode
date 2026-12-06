@@ -435,6 +435,18 @@ impl AgentFactory for ChildFactory {
         Box::pin(async move { settings })
     }
 
+    fn reasoning_mode(&self, parent: AgentHandle) -> BackendFuture<Result<ReasoningMode>> {
+        let mode = self
+            .children()
+            .ok()
+            .and_then(|children| children.children.get(parent.session_id()))
+            .map(|child| child.reasoning_mode)
+            .ok_or_else(|| {
+                NanocodeError::InvalidRequest(format!("no remote child {}", parent.session_id()))
+            });
+        Box::pin(async move { mode })
+    }
+
     fn restore(
         &self,
         _parent: AgentHandle,

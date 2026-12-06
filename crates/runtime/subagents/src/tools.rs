@@ -192,8 +192,10 @@ impl SpawnAgentTask {
                 ));
             }
         };
-        let mut options =
-            SpawnOptions::new().reasoning_mode(self.reasoning_mode.unwrap_or_default());
+        let mut options = SpawnOptions::new();
+        if let Some(mode) = self.reasoning_mode {
+            options = options.reasoning_mode(mode);
+        }
         if let Some(model) = self.model {
             let routed = providers.unwrap_or_default().iter().find_map(|provider| {
                 let id = model
@@ -272,14 +274,14 @@ fn listed_family(provider: &SpawnProvider, model: &str) -> Option<HarnessFamily>
 fn inferred_harness(parent: Option<HarnessFamily>, model: &str) -> std::io::Result<HarnessFamily> {
     let parent = parent
         .ok_or_else(|| std::io::Error::other("a model requires a backend selection or parent"))?;
-    if !HarnessFamily::builtin().contains(&parent) {
-        return Ok(parent);
-    }
     if Model::known(model).is_some() {
         return Ok(HarnessFamily::Codex);
     }
     if model.parse::<ClaudeModel>().is_ok() {
         return Ok(HarnessFamily::Claude);
+    }
+    if model.to_ascii_lowercase().starts_with("gemini-") {
+        return Ok(HarnessFamily::new("antigravity"));
     }
     Ok(parent)
 }
@@ -900,14 +902,20 @@ pub(crate) async fn reopened_facts(
     registry.load_providers().await;
     let providers = registry.spawn_policy().providers;
     let host_context = registry.host_context_for_session(root_session_id).await;
+    let mut families = std::collections::BTreeMap::new();
+    families.insert(root_session_id.to_owned(), parent.harness_family());
     for child in &tree.children {
         if !child.acknowledged && !child.started {
             continue;
         }
+        let immediate_parent_family = families
+            .get(&child.of.parent)
+            .cloned()
+            .unwrap_or_else(|| parent.harness_family());
         let (task, options, budget) = match child.origin {
             crate::facts::Origin::Call => {
                 serde_json::from_slice::<SpawnAgentTask>(&child.input)?
-                    .into_parts_with_parent(Some(parent.harness_family()), providers.as_deref())?
+                    .into_parts_with_parent(Some(immediate_parent_family.clone()), providers.as_deref())?
             }
             crate::facts::Origin::Spawned { .. } => {
                 let spawn = serde_json::from_slice::<crate::facts::Spawn>(&child.input)?;
@@ -931,6 +939,12 @@ pub(crate) async fn reopened_facts(
             )
         };
         let contract = OutputContract::compile(&task.output_schema)?;
+        let child_family = options
+            .selected_harness_model()
+            .map(|m| m.family())
+            .or_else(|| options.selected_harness())
+            .unwrap_or(immediate_parent_family);
+        families.insert(child.state.clone(), child_family);
         let descriptor = AgentDescriptor {
             id: child.of.agent_id,
             session_id: child.state.clone(),

@@ -242,8 +242,15 @@ fn call_tool_result(content: &[ToolOutputContent], structured: Option<Value>) ->
         .iter()
         .filter_map(|item| match item {
             ToolOutputContent::InputText { text } => Some(json!({"type": "text", "text": text})),
-            ToolOutputContent::InputImage { image_url, .. } => {
-                Some(media_block("image", image_url))
+            ToolOutputContent::InputImage { image_url, detail } => {
+                let mut block = media_block("image", image_url);
+                if let Value::Object(map) = &mut block {
+                    map.insert(
+                        "_meta".to_owned(),
+                        json!({"codex/imageDetail": detail}),
+                    );
+                }
+                Some(block)
             }
             ToolOutputContent::InputAudio { audio_url } => Some(media_block("audio", audio_url)),
             ToolOutputContent::InputImageFile { file_id, detail } => {

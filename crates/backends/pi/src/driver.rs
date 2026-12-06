@@ -217,10 +217,25 @@ impl Inner {
 
     fn system_prompt(&self, specs: &[PiToolSpec]) -> String {
         let selected_tools = specs.iter().map(|spec| spec.name.clone()).collect();
+        let extra_tools = specs
+            .iter()
+            .filter(|spec| nanocode_backend_pi_tools::prompt_snippet(&spec.name).is_none())
+            .map(|spec| crate::prompts::ExtraToolPrompt {
+                name: spec.name.clone(),
+                snippet: spec
+                    .description
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned(),
+                guidelines: Vec::new(),
+            })
+            .collect();
         build_system_prompt(&SystemPromptOptions {
             cwd: self.config.workspace.to_string_lossy().into_owned(),
             selected_tools,
-            extra_tools: Vec::new(),
+            extra_tools,
             append_system_prompt: self.config.append_system_prompt.clone(),
             context_files: Vec::new(),
             custom_prompt: None,
@@ -233,6 +248,7 @@ impl Inner {
         messages: &[PiMessage],
         specs: &[PiToolSpec],
         thinking: Thinking,
+        session_id_override: Option<&str>,
         events: &AgentEventPublisher,
     ) -> Result<PiModelResponse> {
         let model = self.model_name();
@@ -279,11 +295,12 @@ impl Inner {
                         "Pi backend requires an OpenAI endpoint for GPT models (set OPENAI_API_KEY or configure providers.codex)".into(),
                     )
                 })?;
+                let wire_session_id = session_id_override.unwrap_or(&self.config.session_id);
                 let body = openai::build_request_body(
                     endpoint,
                     openai::OpenAiRequestOptions {
                         model,
-                        session_id: &self.config.session_id,
+                        session_id: wire_session_id,
                         thinking,
                         max_output_tokens: Some(max_tokens),
                     },
@@ -294,7 +311,7 @@ impl Inner {
                 openai::run_stream(
                     sender.as_ref(),
                     endpoint,
-                    &self.config.session_id,
+                    wire_session_id,
                     &body,
                     events,
                 )
@@ -378,12 +395,14 @@ impl Inner {
         let prompt = format!(
             "<conversation>\n{transcript}\n</conversation>\n\n{SUMMARIZATION_PROMPT}"
         );
+        let compact_session = format!("{}:compact", self.config.session_id);
         let summary_resp = self
             .call_model(
                 SUMMARIZATION_SYSTEM_PROMPT,
                 &[PiMessage::user_text(prompt)],
                 &[],
                 Thinking::Low,
+                Some(&compact_session),
                 events,
             )
             .await?;
@@ -457,13 +476,10 @@ impl Inner {
 
         let mut total_usage = PiUsage::default();
         let mut final_message = String::new();
-        let mut outcome: Result<TurnResult> = Ok(TurnResult {
-            request_id: prompt.request_id.clone(),
-            turn_id: Some(turn_id.clone()),
-            final_message: String::new(),
-            usage: None,
-            boundary: None,
-        });
+        let mut outcome: Result<TurnResult> = Err(NanocodeError::InvalidRequest(format!(
+            "Pi turn reached maximum tool rounds ({MAX_ROUNDS_PER_TURN}) without completing"
+        )));
+        let mut empty_nudged = false;
 
         for _round in 0..MAX_ROUNDS_PER_TURN {
             if cancel.is_fired() || self.life() != OPEN {
@@ -486,8 +502,14 @@ impl Inner {
             }
 
             let thinking = self.thinking();
-            let model_fut =
-                self.call_model(&system_prompt, &messages, &specs, thinking, &events);
+            let model_fut = self.call_model(
+                &system_prompt,
+                &messages,
+                &specs,
+                thinking,
+                None,
+                &events,
+            );
             let cancel_fut = cancel.wait();
             let response = match select(Box::pin(model_fut), Box::pin(cancel_fut)).await {
                 Either::Left((res, _)) => match res {
@@ -505,20 +527,63 @@ impl Inner {
 
             total_usage.accumulate(&response.usage);
 
+            let stop_lower = response
+                .stop_reason
+                .as_deref()
+                .map(str::to_ascii_lowercase);
             let tool_calls = response.tool_calls();
             let text = response.text();
-            messages.push(PiMessage::Assistant {
-                content: response.content.clone(),
-                model: response
-                    .reported_model
-                    .clone()
-                    .or_else(|| Some(self.model_name().to_owned())),
-                provider: Some(provider),
-            });
+            let has_visible_content = !text.trim().is_empty() || !tool_calls.is_empty();
 
-            self.messages.set(messages.clone());
+            if matches!(stop_lower.as_deref(), Some("refusal")) {
+                outcome = Err(NanocodeError::InvalidRequest(if text.trim().is_empty() {
+                    "Pi model refused the request".into()
+                } else {
+                    format!("Pi model refused the request: {}", text.trim())
+                }));
+                break;
+            }
+
+            if !response.content.is_empty() && has_visible_content {
+                messages.push(PiMessage::Assistant {
+                    content: response.content.clone(),
+                    model: response
+                        .reported_model
+                        .clone()
+                        .or_else(|| Some(self.model_name().to_owned())),
+                    provider: Some(provider),
+                });
+                self.messages.set(messages.clone());
+            }
 
             if tool_calls.is_empty() {
+                if matches!(stop_lower.as_deref(), Some("pauseturn" | "pause_turn")) {
+                    continue;
+                }
+                if matches!(
+                    stop_lower.as_deref(),
+                    Some("maxtokens" | "max_tokens" | "incomplete")
+                ) {
+                    outcome = Err(NanocodeError::InvalidRequest(format!(
+                        "Pi model output truncated before completion (stop_reason={})",
+                        response.stop_reason.as_deref().unwrap_or("unknown")
+                    )));
+                    break;
+                }
+                if text.trim().is_empty() {
+                    if !empty_nudged {
+                        empty_nudged = true;
+                        messages.push(PiMessage::user_text(
+                            "Your previous response contained no visible output or tool calls. Please provide your answer or call a tool.",
+                        ));
+                        self.messages.set(messages.clone());
+                        continue;
+                    }
+                    outcome = Err(NanocodeError::InvalidRequest(
+                        "Pi model returned an empty response with no tool calls".into(),
+                    ));
+                    break;
+                }
                 final_message = text;
                 let turn_usage = total_usage.to_turn_usage(None);
                 outcome = Ok(TurnResult {
@@ -531,14 +596,13 @@ impl Inner {
                 break;
             }
 
-            for call in tool_calls {
+            let mut cancelled_at: Option<usize> = None;
+            for (idx, call) in tool_calls.iter().enumerate() {
                 if cancel.is_fired() || self.life() != OPEN {
                     outcome = Err(NanocodeError::TurnCancelled);
+                    cancelled_at = Some(idx);
                     break;
                 }
-
-                let raw_args = serde_json::value::to_raw_value(&call.arguments)
-                    .unwrap_or_else(|_| serde_json::value::RawValue::from_string("{}".to_owned()).unwrap_or_else(|_| unreachable!()));
 
                 emit_event(
                     &events,
@@ -550,23 +614,45 @@ impl Inner {
                     }),
                 );
 
-                let ctx = ToolContext::new(
-                    self.model_name(),
-                    &self.config.session_id,
-                    &call.id,
-                    &[],
-                    0,
-                )
-                .with_turn_id(Some(&turn_id))
-                .with_root_session_id(Some(&self.config.lineage.root_session_id));
                 let tool_started = nanocode_platform::now();
-                let tool_fut = self.config.runtime.execute_tool(
-                    &call.name,
-                    ToolInput::Function(raw_args),
-                    ctx,
-                );
-                let cancel_tool = cancel.wait();
-                let (result_content, is_error) =
+                let (result_content, is_error) = if let Some(unparsed) = call
+                    .arguments
+                    .get(crate::types::UNPARSED_TOOL_ARGUMENTS_KEY)
+                {
+                    let err_msg = unparsed
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("invalid JSON arguments");
+                    (
+                        vec![PiContent::Text {
+                            text: format!(
+                                "Malformed JSON arguments for tool '{}': {err_msg}. Retry with valid JSON object arguments.",
+                                call.name
+                            ),
+                        }],
+                        true,
+                    )
+                } else {
+                    let raw_args = serde_json::value::to_raw_value(&call.arguments)
+                        .unwrap_or_else(|_| {
+                            serde_json::value::RawValue::from_string("{}".to_owned())
+                                .unwrap_or_else(|_| unreachable!())
+                        });
+                    let ctx = ToolContext::new(
+                        self.model_name(),
+                        &self.config.session_id,
+                        &call.id,
+                        &[],
+                        0,
+                    )
+                    .with_turn_id(Some(&turn_id))
+                    .with_root_session_id(Some(&self.config.lineage.root_session_id));
+                    let tool_fut = self.config.runtime.execute_tool(
+                        &call.name,
+                        ToolInput::Function(raw_args),
+                        ctx,
+                    );
+                    let cancel_tool = cancel.wait();
                     match select(Box::pin(tool_fut), Box::pin(cancel_tool)).await {
                         Either::Left((Ok(output), _)) => tool_output_to_pi_content(&output),
                         Either::Left((Err(error), _)) => (
@@ -577,9 +663,11 @@ impl Inner {
                         ),
                         Either::Right(((), _)) => {
                             outcome = Err(NanocodeError::TurnCancelled);
+                            cancelled_at = Some(idx);
                             break;
                         }
-                    };
+                    }
+                };
                 let tool_duration_ns =
                     u64::try_from(nanocode_platform::elapsed(tool_started).as_nanos())
                         .unwrap_or(u64::MAX);
@@ -596,15 +684,26 @@ impl Inner {
                 );
 
                 messages.push(PiMessage::ToolResult {
-                    tool_call_id: call.id,
-                    tool_name: call.name,
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
                     content: result_content,
                     is_error,
                 });
                 self.messages.set(messages.clone());
             }
 
-            if outcome.is_err() {
+            if let Some(from_idx) = cancelled_at {
+                for call in &tool_calls[from_idx..] {
+                    messages.push(PiMessage::ToolResult {
+                        tool_call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        content: vec![PiContent::Text {
+                            text: "Tool call cancelled before completion.".to_owned(),
+                        }],
+                        is_error: true,
+                    });
+                }
+                self.messages.set(messages.clone());
                 break;
             }
         }
@@ -854,6 +953,7 @@ impl LifecycleBackend for Driver {
             let mut msgs = (*inner.messages.get()).clone();
             msgs.push(PiMessage::user_text(text));
             inner.messages.set(msgs);
+            inner.persist_checkpoint().await?;
             Ok(AgentSessionContext::from_backend(
                 inner.config.workspace.to_string_lossy().into_owned(),
                 Vec::new(),

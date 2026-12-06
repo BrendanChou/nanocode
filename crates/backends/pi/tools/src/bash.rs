@@ -105,9 +105,9 @@ pub async fn run(
 
     if truncation.truncated {
         let temp_path = temp_output_path();
-        let saved_path = match files.write(&temp_path, &full_output).await {
-            Ok(()) => temp_path.display().to_string(),
-            Err(_) => temp_path.display().to_string(),
+        let full_output_note = match files.write(&temp_path, &full_output).await {
+            Ok(()) => format!("Full output: {}", temp_path.display()),
+            Err(_) => "Full output could not be saved to disk".to_owned(),
         };
         let start_line = truncation.total_lines - truncation.output_lines + 1;
         let end_line = truncation.total_lines;
@@ -120,17 +120,17 @@ pub async fn run(
                     .map_or(0, str::len),
             );
             output_text.push_str(&format!(
-                "\n\n[Showing last {} of line {end_line} (line is {last_line_size}). Full output: {saved_path}]",
+                "\n\n[Showing last {} of line {end_line} (line is {last_line_size}). {full_output_note}]",
                 format_size(truncation.output_bytes)
             ));
         } else if truncation.truncated_by == Some(TruncatedBy::Lines) {
             output_text.push_str(&format!(
-                "\n\n[Showing lines {start_line}-{end_line} of {}. Full output: {saved_path}]",
+                "\n\n[Showing lines {start_line}-{end_line} of {}. {full_output_note}]",
                 truncation.total_lines
             ));
         } else {
             output_text.push_str(&format!(
-                "\n\n[Showing lines {start_line}-{end_line} of {} ({} limit). Full output: {saved_path}]",
+                "\n\n[Showing lines {start_line}-{end_line} of {} ({} limit). {full_output_note}]",
                 truncation.total_lines,
                 format_size(DEFAULT_MAX_BYTES)
             ));

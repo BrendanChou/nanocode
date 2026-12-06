@@ -448,8 +448,11 @@ impl EmbeddedToolRuntime {
     }
 
     #[must_use]
-    pub const fn supports_parallel_tool_calls(&self, _name: &str) -> bool {
-        false
+    pub fn supports_parallel_tool_calls(&self, name: &str) -> bool {
+        self.local
+            .iter()
+            .find(|tool| &*tool.name == name)
+            .is_some_and(|tool| tool.handler.supports_parallel_tool_calls())
     }
 
     fn hidden_host_tool(&self, name: &str) -> bool {

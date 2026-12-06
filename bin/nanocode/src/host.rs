@@ -947,11 +947,20 @@ impl Host {
                 None => builder,
             })
         });
+        let mut pi = nanocode::pi::PiHarness::new().headless(config.headless);
+        if let Some(tokens) = config.max_output_tokens {
+            pi = pi.max_output_tokens(tokens);
+        }
+        if let Some(tokens) = config.context_window {
+            pi = pi.context_window_tokens(tokens);
+        }
+        let google = nanocode::antigravity::AntigravityHarness::from(config.google.clone())
+            .direct_subagents(config.subagents == Subagents::AllModels);
         let mut builder = Nanocode::builder()
             .openai(codex)
             .claude(claude)
-            .google(config.google.clone())
-            .pi(nanocode::pi::PiHarness::new())
+            .google(google)
+            .pi(pi)
             .workspace(config.workspace.clone())
             .tool_environment(config.clients.tool_environment.clone())
             .direct_code_tools(config.direct_tools.clone());

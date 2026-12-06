@@ -271,7 +271,7 @@ pub(crate) struct WaitArguments {
     pub(crate) yield_time_ms: Option<u64>,
     #[serde(default, deserialize_with = "optional_integer")]
     pub(crate) max_tokens: Option<usize>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_bool")]
     pub(crate) terminate: bool,
 }
 
@@ -313,9 +313,22 @@ pub(crate) fn token_budget(tokens: u64) -> usize {
 fn requested_yield<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<u64>, D::Error> {
-    integer_value(&<Value as serde::Deserialize>::deserialize(deserializer)?)
-        .map(Some)
-        .map_err(serde::de::Error::custom)
+    match <Value as serde::Deserialize>::deserialize(deserializer)? {
+        Value::Null => Ok(None),
+        value => integer_value(&value)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
+}
+
+fn optional_bool<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    match <Value as serde::Deserialize>::deserialize(deserializer)? {
+        Value::Null => Ok(false),
+        Value::Bool(flag) => Ok(flag),
+        other => Err(serde::de::Error::custom(format!(
+            "expected a boolean, got {other}"
+        ))),
+    }
 }
 
 pub fn source_with_options<'a>(
@@ -416,7 +429,7 @@ pub fn wait_budgeted(input: &str, tokens: usize) -> std::borrow::Cow<'_, str> {
 pub fn wait_yielding(input: &str, after: std::time::Duration) -> std::borrow::Cow<'_, str> {
     match serde_json::from_str(input) {
         Ok(Value::Object(mut arguments))
-            if !arguments.contains_key("yield_time_ms")
+            if arguments.get("yield_time_ms").is_none_or(Value::is_null)
                 && arguments.get("terminate") != Some(&Value::Bool(true)) =>
         {
             arguments.insert("yield_time_ms".into(), yield_ms(after));

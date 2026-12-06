@@ -1002,6 +1002,18 @@ default_table='
 1 canary_harness_bisect_stringify_image_as_text canary:8 --scenario harness_bisect --mutation stringify_image_as_text
 1 canary_harness_bisect_refusal_surface_drift canary:8 --scenario harness_bisect --mutation refusal_surface_drift
 1 canary_harness_bisect_early_stop_without_tool canary:8 --scenario harness_bisect --mutation early_stop_without_tool
+4 audit_parity pass --scenario audit_parity
+1 audit_parity_twice pass --scenario audit_parity --twice
+1 canary_audit_parity_schema_order_variance canary:8 --scenario audit_parity --mutation schema_order_variance
+1 canary_audit_parity_pi_crlf_sse canary:8 --scenario audit_parity --mutation pi_crlf_sse
+1 canary_audit_parity_pi_duplicate_is_error canary:8 --scenario audit_parity --mutation pi_duplicate_is_error
+1 canary_audit_parity_pi_cache_breakpoints canary:8 --scenario audit_parity --mutation pi_cache_breakpoints
+1 canary_audit_parity_pi_malformed_tool_json canary:8 --scenario audit_parity --mutation pi_malformed_tool_json
+1 canary_audit_parity_pi_bad_stop_reason canary:8 --scenario audit_parity --mutation pi_bad_stop_reason
+1 canary_audit_parity_pi_subscription_instructions canary:8 --scenario audit_parity --mutation pi_subscription_instructions
+1 canary_audit_parity_pi_bash_failed_spill canary:8 --scenario audit_parity --mutation pi_bash_failed_spill
+1 canary_audit_parity_code_mode_wait_nulls canary:8 --scenario audit_parity --mutation code_mode_wait_nulls
+1 canary_audit_parity_arc_quiet_and_image_detail canary:8 --scenario audit_parity --mutation arc_quiet_and_image_detail
 4 admission pass --scenario admission
 1 admission_twice pass --scenario admission --twice
 1 canary_admission_admission_unbounded canary:8 --scenario admission --mutation admission_unbounded

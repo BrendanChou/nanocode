@@ -293,6 +293,39 @@ pub fn estimate_messages_tokens(messages: &[PiMessage]) -> u64 {
     u64::try_from(chars.div_ceil(4)).unwrap_or(u64::MAX)
 }
 
+pub const UNPARSED_TOOL_ARGUMENTS_KEY: &str = "__piUnparsedToolArguments";
+
+#[must_use]
+pub fn unparsed_tool_arguments(raw: &str, error: &str) -> Value {
+    let preview: String = raw.chars().take(512).collect();
+    serde_json::json!({
+        UNPARSED_TOOL_ARGUMENTS_KEY: {
+            "error": error,
+            "raw": preview,
+            "len": raw.len(),
+        }
+    })
+}
+
+#[must_use]
+pub fn canonicalize_json(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(String, Value)> = map.into_iter().collect();
+            entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+            let mut sorted = serde_json::Map::with_capacity(entries.len());
+            for (key, val) in entries {
+                sorted.insert(key, canonicalize_json(val));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => {
+            Value::Array(items.into_iter().map(canonicalize_json).collect())
+        }
+        other => other,
+    }
+}
+
 fn estimate_block_chars(block: &PiContent) -> usize {
     match block {
         PiContent::Text { text } => text.len(),

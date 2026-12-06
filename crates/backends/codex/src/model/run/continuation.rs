@@ -37,7 +37,7 @@ struct CurrentExecution {
     warmup_cost: Option<crate::client::pricing::EstimatedUsdCost>,
     context_window_tokens: u64,
     force_compaction: bool,
-    tool_call_indices: HashMap<Box<str>, u32>,
+    tool_call_indices: std::collections::BTreeMap<Box<str>, u32>,
 }
 
 mod stored_stats {

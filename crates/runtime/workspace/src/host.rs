@@ -192,21 +192,31 @@ impl ShellExecutor for Workspace {
             };
             let (exit_code, note) = status(&finished);
             let mut output = finished.ran.stdout;
-            output.extend_from_slice(&finished.ran.stderr);
+            if !finished.ran.stderr.is_empty() {
+                if !output.is_empty() && !output.ends_with(b"\n") {
+                    output.push(b'\n');
+                }
+                output.extend_from_slice(&finished.ran.stderr);
+            }
             if let Some(note) = note {
+                if !output.is_empty() && !output.ends_with(b"\n") {
+                    output.push(b'\n');
+                }
                 output.extend_from_slice(note.as_bytes());
                 output.push(b'\n');
             }
             let output = String::from_utf8_lossy(&output).into_owned();
             let limit = effective_token_limit(command.max_output_tokens);
-            let (output, _) = redact_and_limit_in(output, &[], limit, command.output_unit);
+            let raw_tokens = output.len().div_ceil(4);
+            let (output, truncated) =
+                redact_and_limit_in(output, &[], limit, command.output_unit);
             ExecCommandResult {
                 error: None,
                 chunk_id: None,
                 wall_time_seconds: started.elapsed().as_secs_f64(),
                 exit_code: Some(exit_code),
                 session_id: None,
-                original_token_count: None,
+                original_token_count: truncated.then_some(raw_tokens),
                 output,
                 time_left_seconds: None,
             }
