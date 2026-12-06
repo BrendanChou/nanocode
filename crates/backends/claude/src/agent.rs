@@ -6105,9 +6105,13 @@ impl State {
         (reasoning_mode, effort)
     }
     fn run_labels(&self) -> (&'static str, String) {
-        let reasoning_mode = if matches!(
+        let reasoning_mode = if self.thinking_mode.get().disabled() {
+            "disabled"
+        } else if matches!(
             self.model().as_str(),
-            "claude-opus-5-5"
+            "claude-opus-4-6"
+                | "claude-sonnet-4-6"
+                | "claude-opus-5-5"
                 | "claude-sonnet-5-5"
                 | "claude-haiku-5-5"
                 | "claude-fable-5-5"
@@ -6191,7 +6195,9 @@ impl State {
                     .ok()
                     .and_then(|model| model.as_claude()),
                 Some(
-                    nanocode_agent_core::ClaudeModel::Opus55
+                    nanocode_agent_core::ClaudeModel::Opus46
+                        | nanocode_agent_core::ClaudeModel::Sonnet46
+                        | nanocode_agent_core::ClaudeModel::Opus55
                         | nanocode_agent_core::ClaudeModel::Sonnet55
                         | nanocode_agent_core::ClaudeModel::Haiku55
                         | nanocode_agent_core::ClaudeModel::Fable55

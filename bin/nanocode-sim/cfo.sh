@@ -1020,6 +1020,12 @@ default_table='
 1 canary_audit_parity_pi_bash_failed_spill canary:8 --scenario audit_parity --mutation pi_bash_failed_spill
 1 canary_audit_parity_code_mode_wait_nulls canary:8 --scenario audit_parity --mutation code_mode_wait_nulls
 1 canary_audit_parity_arc_quiet_and_image_detail canary:8 --scenario audit_parity --mutation arc_quiet_and_image_detail
+1 canary_audit_parity_agy_gemini2_thinking_budget canary:8 --scenario audit_parity --mutation agy_gemini2_thinking_budget
+1 canary_audit_parity_agy_plan_multimodal_and_schema canary:8 --scenario audit_parity --mutation agy_plan_multimodal_and_schema
+1 canary_audit_parity_agy_session_id_affinity canary:8 --scenario audit_parity --mutation agy_session_id_affinity
+1 canary_audit_parity_agy_signature_only_chunk canary:8 --scenario audit_parity --mutation agy_signature_only_chunk
+1 canary_audit_parity_claude_non_object_tool_json_and_ctx_trunc canary:8 --scenario audit_parity --mutation claude_non_object_tool_json_and_ctx_trunc
+1 canary_audit_parity_claude_fable55_and_web_trunc canary:8 --scenario audit_parity --mutation claude_fable55_and_web_trunc
 4 admission pass --scenario admission
 1 admission_twice pass --scenario admission --twice
 1 canary_admission_admission_unbounded canary:8 --scenario admission --mutation admission_unbounded

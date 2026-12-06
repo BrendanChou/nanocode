@@ -57,9 +57,17 @@ impl Profile {
                 ..base
             };
         }
-        if lower.starts_with("gemini-3") || lower.starts_with("gemini-2") {
+        if lower.starts_with("gemini-3") {
             return Self {
                 display: display_name(model),
+                compaction_limit: 256_000,
+                ..base
+            };
+        }
+        if lower.starts_with("gemini-2") {
+            return Self {
+                display: display_name(model),
+                thinking: Thinking::Budget(4_096),
                 compaction_limit: 256_000,
                 ..base
             };

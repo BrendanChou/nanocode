@@ -407,7 +407,7 @@ pub fn merge_parts(chunks: Vec<Part>) -> Vec<Part> {
                 }
             }
             _ => {
-                if chunk.text.as_deref() == Some("")
+                if chunk.text.as_deref().is_none_or(str::is_empty)
                     && chunk.function_call.is_none()
                     && chunk.inline_data.is_none()
                     && chunk.thought_signature.is_some()

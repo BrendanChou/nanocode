@@ -198,6 +198,19 @@ pub(crate) fn normalize(parts: Vec<Part>, skip: bool) -> Vec<Part> {
         }
         out.push(part);
     }
+    if let Some(sig) = carry {
+        if let Some(last) = out.last_mut()
+            && last.thought_signature.is_none()
+        {
+            last.thought_signature = Some(sig);
+        } else {
+            out.push(Part {
+                thought: Some(true),
+                thought_signature: Some(sig),
+                ..Part::default()
+            });
+        }
+    }
     out
 }
 
@@ -677,7 +690,20 @@ impl Inner {
             );
             return Err(error);
         }
+        state.calls = state.calls.saturating_add(1);
+        let has_tool_call = reply.parts.iter().any(|part| part.function_call.is_some());
         let summary = visible(&reply.parts);
+        if has_tool_call || summary.trim().is_empty() {
+            let error = NanocodeError::InvalidRequest(
+                "Antigravity compaction returned an empty or tool-calling reply".into(),
+            );
+            emit(
+                events,
+                AgentEventKind::ModelCompactionFailed,
+                json!({"error": error.to_string()}),
+            );
+            return Err(error);
+        }
         let keep = self.profile.get().max_user_requests;
         let requests = state.requests[state.requests.len().saturating_sub(keep)..].to_vec();
         let text = prompts::context_summary(
@@ -1225,7 +1251,9 @@ impl Inner {
             .await?;
         }
         let output = json!({"parts": parts, "usage": reply.usage});
-        state.push(Content::model(parts));
+        if !parts.is_empty() && (called || !message.trim().is_empty()) {
+            state.push(Content::model(parts));
+        }
         self.finish_model(state, &step, &output).await?;
         Ok(match called {
             true => ReplyOutcome::Called,

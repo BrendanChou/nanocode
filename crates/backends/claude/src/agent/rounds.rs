@@ -1258,6 +1258,7 @@ pub(super) fn run_rounds<'a>(
                         };
                     }
                 }
+                let appended_start = pending.len();
                 pending.push(Message::tool_results(results).into());
                 for steered in read_between {
                     State::read_steers(&mut cursor, &mut pending, steered);
@@ -1325,19 +1326,17 @@ pub(super) fn run_rounds<'a>(
                 conversation.summary.clear();
                 conversation.pending_continuation = true;
                 conversation.advance_boundary();
+                let appended_tokens: u64 = pending[appended_start..]
+                    .iter()
+                    .map(|msg| msg.with_json(estimate_text_tokens).unwrap_or(0))
+                    .fold(0u64, u64::saturating_add);
                 conversation.active_context_tokens = response
                     .usage
                     .input_tokens
                     .saturating_add(response.usage.cache_read_input_tokens)
                     .saturating_add(response.usage.cache_creation_input_tokens)
                     .saturating_add(response.usage.output_tokens)
-                    .saturating_add(
-                        pending
-                            .last()
-                            .expect("tool result was appended")
-                            .with_json(estimate_text_tokens)
-                            .unwrap_or(0),
-                    );
+                    .saturating_add(appended_tokens);
 
                 if let Some(escalation) = &state.escalation
                     && !conversation.escalated

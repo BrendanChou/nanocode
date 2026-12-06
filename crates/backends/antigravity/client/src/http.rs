@@ -858,17 +858,19 @@ impl Sender for NativeSender {
     }
 }
 
+fn session_identity(identity: &str) -> String {
+    let hash = identity
+        .bytes()
+        .fold(0xcbf29ce484222325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        });
+    (hash as i64).to_string()
+}
+
 impl Client {
     pub fn new(endpoint: Endpoint, sender: Arc<dyn Sender>) -> Self {
-        let subscription_session = matches!(endpoint.route, Route::Antigravity { .. }).then(|| {
-            let session_identity = "";
-            let hash = session_identity
-                .bytes()
-                .fold(0xcbf29ce484222325_u64, |hash, byte| {
-                    (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
-                });
-            (hash as i64).to_string()
-        });
+        let subscription_session =
+            matches!(endpoint.route, Route::Antigravity { .. }).then(|| session_identity(""));
         Self {
             endpoint,
             sender,
@@ -1047,13 +1049,20 @@ impl Client {
         if request.contains_key("cachedContent") {
             return Err(subscription_cached_content());
         }
-        let session = self
-            .subscription_session
-            .as_ref()
-            .expect("subscription session");
+        let cascade = request
+            .get("labels")
+            .and_then(|labels| labels.get("cascade_id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(session_identity);
+        let session = cascade
+            .as_deref()
+            .or(self.subscription_session.as_deref())
+            .expect("subscription session")
+            .to_owned();
         request
             .entry("sessionId")
-            .or_insert_with(|| Value::String(session.clone()));
+            .or_insert_with(|| Value::String(session));
         let labels = request.get("labels");
         let trajectory = labels
             .and_then(|labels| labels.get("trajectory_id"))

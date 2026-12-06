@@ -142,6 +142,14 @@ fn json_schema(value: Value) -> Value {
                     ("type", Value::String(kind)) => {
                         (key, Value::String(kind.to_ascii_lowercase()))
                     }
+                    (
+                        "minItems" | "maxItems" | "minLength" | "maxLength" | "minProperties"
+                        | "maxProperties",
+                        Value::String(text),
+                    ) => match text.parse::<u64>() {
+                        Ok(number) => (key, Value::Number(number.into())),
+                        Err(_) => (key, Value::String(text)),
+                    },
                     (_, value) => (key, json_schema(value)),
                 })
                 .collect(),
@@ -251,18 +259,45 @@ fn user(
                             response.name
                         ))
                     })?;
+                let mut result = response.response.clone();
+                let media: Vec<Value> = response
+                    .parts
+                    .iter()
+                    .filter_map(|p| {
+                        p.inline_data.as_ref().map(|blob| {
+                            json!({
+                                "type": "image",
+                                "mime_type": blob.mime_type,
+                                "data": blob.data,
+                            })
+                        })
+                    })
+                    .collect();
+                if !media.is_empty()
+                    && let Some(obj) = result.as_object_mut()
+                {
+                    obj.insert("parts".to_owned(), Value::Array(media));
+                }
                 steps.push(json!({
                     "type": "function_result",
                     "call_id": call_id,
                     "name": response.name,
-                    "result": response.response,
+                    "result": result,
                 }));
             }
             (None, Some(value)) => texts.push(text(value)),
             (None, None) => {
-                return Err(invalid(
-                    "a user part is neither text nor a function response",
-                ));
+                if let Some(blob) = &part.inline_data {
+                    texts.push(json!({
+                        "type": "image",
+                        "mime_type": blob.mime_type,
+                        "data": blob.data,
+                    }));
+                } else {
+                    return Err(invalid(
+                        "a user part is neither text, inline data nor a function response",
+                    ));
+                }
             }
         }
     }
@@ -336,9 +371,25 @@ fn model(
                 (_, _) => steps.push(json!({"type": "model_output", "content": [text(value)]})),
             },
             (None, None) => {
-                return Err(invalid(
-                    "a model part is neither text, a thought nor a function call",
-                ));
+                if let Some(blob) = &part.inline_data {
+                    let media = json!({
+                        "type": "image",
+                        "mime_type": blob.mime_type,
+                        "data": blob.data,
+                    });
+                    match (steps.len() > start, steps.last_mut()) {
+                        (true, Some(last)) if last["type"] == "model_output" => {
+                            if let Some(Value::Array(content)) = last.get_mut("content") {
+                                content.push(media);
+                            }
+                        }
+                        (_, _) => steps.push(json!({"type": "model_output", "content": [media]})),
+                    }
+                } else {
+                    return Err(invalid(
+                        "a model part is neither text, inline data, a thought nor a function call",
+                    ));
+                }
             }
         }
     }

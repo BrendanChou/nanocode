@@ -5436,12 +5436,7 @@ impl BlockAccumulator {
                 } else {
                     match Self::canonical_object(fragments) {
                         Ok(input) => input,
-                        Err((_, None)) => {
-                            return Err(ClaudeError::Protocol(
-                                "tool input must be a JSON object".into(),
-                            ));
-                        }
-                        Err((fragments, Some(_))) => {
+                        Err((fragments, _)) => {
                             let mut units = 0;
                             let raw: String = fragments
                                 .chars()
@@ -5749,7 +5744,10 @@ impl MessageAccumulator {
             }
             return Err(ClaudeError::Protocol("missing final stop_reason".into()));
         }
-        let truncated = message.stop_reason == Some(StopReason::MaxTokens);
+        let truncated = matches!(
+            message.stop_reason,
+            Some(StopReason::MaxTokens | StopReason::ModelContextWindowExceeded)
+        );
         let refused = message.stop_reason == Some(StopReason::Refusal);
         for (index, block) in active {
             if refused {

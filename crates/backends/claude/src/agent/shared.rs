@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
 use nanocode_agent_core::{NanocodeError, Result};
-use nanocode_tool_host::{Tool, ToolContext, ToolInput, contract::ToolOutputBody};
+use nanocode_tool_host::{Tool, ToolContext, ToolInput};
 use serde_json::Value;
 
 use super::{ClaudeToolInvocation, ClaudeToolReply, Handler};
-use crate::{ToolDefinition, ToolResultContent};
+use crate::ToolDefinition;
 
 pub(super) fn bridge<T: Tool>(tool: T) -> Result<(ToolDefinition, Handler)> {
     bridge_shared(Arc::new(tool))
@@ -59,22 +59,16 @@ async fn execute<T: Tool + ?Sized>(
         .map_err(|error| error.to_string())?
         .into_wire()
         .map_err(|error| error.to_string())?;
-    let text = match output.output {
-        ToolOutputBody::Text(text) => text,
-        ToolOutputBody::Content(content) => {
-            serde_json::to_string(&content).map_err(|error| error.to_string())?
-        }
-    };
     let decode = |value: Option<Box<serde_json::value::RawValue>>| {
         value
             .map(|value| serde_json::from_str(value.get()))
             .transpose()
             .map_err(|error| error.to_string())
     };
-    Ok(ClaudeToolReply {
-        content: ToolResultContent::Text(text),
-        is_error: !output.success,
-        metadata: decode(output.metadata)?,
-        structured_result: decode(output.structured_result)?,
-    })
+    Ok(crate::claude_tools::reply(
+        output.output,
+        output.success,
+        decode(output.metadata)?,
+        decode(output.structured_result)?,
+    ))
 }

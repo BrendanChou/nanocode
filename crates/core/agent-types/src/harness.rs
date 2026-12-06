@@ -137,6 +137,7 @@ impl ClaudeModel {
             Self::Opus55
                 | Self::Sonnet55
                 | Self::Haiku55
+                | Self::Fable55
                 | Self::Fable52
                 | Self::Mythos52
                 | Self::Fable51

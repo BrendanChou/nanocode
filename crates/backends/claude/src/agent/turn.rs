@@ -442,12 +442,17 @@ pub(super) fn summarize_locked<'a>(
                                     previous_message_id: context.previous_message_id.as_deref(),
                                     template: Some(&template),
                                     wire_profile: cursor.wire_profile.as_ref(),
-                                    effect: if stripped_thinking {
-                                        effect.map(|effect| effect.scoped("unsigned-thinking"))
-                                    } else if stripped_binding {
-                                        effect.map(|effect| effect.scoped("no-thinking-binding"))
-                                    } else {
-                                        effect
+                                    effect: match (stripped_thinking, stripped_binding) {
+                                        (true, true) => effect.map(|effect| {
+                                            effect.scoped("unsigned-thinking-no-thinking-binding")
+                                        }),
+                                        (true, false) => {
+                                            effect.map(|effect| effect.scoped("unsigned-thinking"))
+                                        }
+                                        (false, true) => {
+                                            effect.map(|effect| effect.scoped("no-thinking-binding"))
+                                        }
+                                        (false, false) => effect,
                                     },
                                     journal: None,
                                     threaded: false,

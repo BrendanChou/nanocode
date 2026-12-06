@@ -49,6 +49,7 @@ enum Route {
     Function(String),
     Exec,
     Wait,
+    Freeform(String),
 }
 
 struct Observer<'a> {
@@ -207,8 +208,26 @@ impl NanoTools {
                 ToolDefinition::Custom {
                     name, description, ..
                 } => {
-                    let declared = declaration(&name, &description, exec_schema());
-                    add(name.to_string(), declared, Route::Exec);
+                    if &*name == "exec" {
+                        let declared = declaration(&name, &description, exec_schema());
+                        add(name.to_string(), declared, Route::Exec);
+                    } else {
+                        let declared = declaration(
+                            &name,
+                            &description,
+                            json!({
+                                "type": "OBJECT",
+                                "properties": {
+                                    "input": {
+                                        "type": "STRING",
+                                        "description": "Raw freeform input for the tool."
+                                    }
+                                },
+                                "required": ["input"]
+                            }),
+                        );
+                        add(name.to_string(), declared, Route::Freeform(name.to_string()));
+                    }
                 }
                 _ => {}
             }
@@ -260,7 +279,11 @@ impl NanoTools {
         };
         match route {
             Route::Exec => {
-                let source = args.get("code").and_then(Value::as_str).unwrap_or_default();
+                let Some(source) = args.get("code").and_then(Value::as_str) else {
+                    return Err(ToolCallOutput::error(
+                        "exec requires a string 'code' argument".to_owned(),
+                    ));
+                };
                 let code = nanocode_tool_host::code_mode::source_with_options(
                     source,
                     args.get("yield_time_ms"),
@@ -277,6 +300,28 @@ impl NanoTools {
                     .await
                     .map_err(|error| ToolCallOutput::error(error.to_string()))?;
                 rendered(execution)
+            }
+            Route::Freeform(target) => {
+                let Some(input) = args.get("input").and_then(Value::as_str) else {
+                    return Err(ToolCallOutput::error(format!(
+                        "{target} requires a string 'input' argument"
+                    )));
+                };
+                let output = self
+                    .runtime
+                    .execute_tool(&target, ToolInput::Freeform(input.to_owned()), context)
+                    .await
+                    .map_err(|error| ToolCallOutput::error(error.to_string()))?;
+                let (text, parts) = body_parts(&output.output);
+                let result = ToolCallOutput {
+                    text,
+                    parts,
+                    truncated: false,
+                };
+                match output.success {
+                    true => Ok(result),
+                    false => Err(result),
+                }
             }
             Route::Wait => {
                 let execution = self
@@ -405,7 +450,7 @@ impl NanoTools {
                 let execution = self.runtime.recover_code(context).await.ok()??;
                 Some(rendered(execution))
             }
-            Route::Function(target) => {
+            Route::Function(target) | Route::Freeform(target) => {
                 let output = self.runtime.recover_tool(target, context).await?;
                 let (text, parts) = body_parts(&output.output);
                 let result = ToolCallOutput {

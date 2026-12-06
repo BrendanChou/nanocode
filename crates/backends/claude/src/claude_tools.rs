@@ -1055,8 +1055,13 @@ fn code_reply(mut execution: CodeModeExecution, call_id: &str) -> ClaudeToolRepl
     if !execution.notifications.is_empty()
         && let ToolResultContent::Text(text) = &mut reply.content
     {
-        reply.content =
-            ToolResultContent::Blocks(vec![json!({"type": "text", "text": std::mem::take(text)})]);
+        let body = std::mem::take(text);
+        let initial = if body.is_empty() {
+            Vec::new()
+        } else {
+            vec![json!({"type": "text", "text": body})]
+        };
+        reply.content = ToolResultContent::Blocks(initial);
     }
     if let ToolResultContent::Blocks(blocks) = &mut reply.content {
         blocks.extend(
@@ -1173,6 +1178,19 @@ fn block(item: ToolOutputContent) -> Value {
                 .strip_prefix("data:")
                 .and_then(|rest| rest.split_once(";base64,"))
             {
+                Some((media_type, data)) if media_type == "text/plain" => {
+                    match nanocode_sys::base64::STANDARD.decode(data) {
+                        Ok(bytes) => json!({
+                            "type": "document",
+                            "source": {
+                                "type": "text",
+                                "media_type": "text/plain",
+                                "data": String::from_utf8_lossy(&bytes),
+                            },
+                        }),
+                        Err(_) => json!({"type": "text", "text": file_data}),
+                    }
+                }
                 Some((media_type, data)) => json!({
                     "type": "document",
                     "source": {"type": "base64", "media_type": media_type, "data": data},

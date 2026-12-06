@@ -94,16 +94,27 @@ fn cleared_through(tokens: &[u64], keep: u32, at_least_tokens: u64) -> usize {
     cleared
 }
 
+fn response_media_tokens(parts: &[nanocode_backend_antigravity_client::Part]) -> u64 {
+    parts
+        .iter()
+        .filter_map(|part| part.inline_data.as_ref())
+        .map(|blob| (blob.data.len() as u64) / 4 + 256)
+        .fold(0u64, u64::saturating_add)
+}
+
 fn clearable_positions(contents: &[Content]) -> (Vec<(usize, usize)>, Vec<u64>) {
     let mut entries = Vec::new();
     let mut tokens = Vec::new();
     for (content_index, content) in contents.iter().enumerate() {
         for (part_index, part) in content.parts.iter().enumerate() {
-            if let Some(response) = part.function_response.as_ref()
-                && let Some(count) = response_tokens(&response.response)
-            {
-                entries.push((content_index, part_index));
-                tokens.push(count);
+            if let Some(response) = part.function_response.as_ref() {
+                let text_tokens = response_tokens(&response.response).unwrap_or(0);
+                let media_tokens = response_media_tokens(&response.parts);
+                let total = text_tokens.saturating_add(media_tokens);
+                if total > 0 {
+                    entries.push((content_index, part_index));
+                    tokens.push(total);
+                }
             }
         }
     }
@@ -121,6 +132,7 @@ fn apply_clearing(contents: &[Content], entries: &[(usize, usize)]) -> Vec<Conte
             && let Some(response) = part.function_response.as_mut()
         {
             response.response = clear_value(&response.response);
+            response.parts.clear();
         }
     }
     assert!(out.len() == contents.len());

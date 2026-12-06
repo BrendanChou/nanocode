@@ -4,7 +4,18 @@ use nanocode::pi::{
     PiBuilder, PiContent, PiHarness, PiMessage, PiToolSpec, ProviderKind, anthropic,
     openai::{self, OpenAiEndpoint, OpenAiRequestOptions},
 };
-use nanocode_agent_core::Thinking;
+use nanocode::antigravity::{
+    Auth as AgyAuth, Client as AgyClient, Endpoint as AgyEndpoint, Profile as AgyProfile,
+    Route as AgyRoute,
+};
+use nanocode::claude_tools::web::{
+    ApprovedWebProvider, ClaudeWeb, WebFetchRequest, WebSearchRequest,
+};
+use nanocode_agent_core::{ClaudeModel, Thinking};
+use nanocode_backend_claude_client::{
+    ContentBlock, ContentDelta, MessageAccumulator, MessageChange, MessageResponse, StopReason,
+    StreamEvent,
+};
 use nanocode_backend_pi::types::UNPARSED_TOOL_ARGUMENTS_KEY;
 use nanocode_backend_pi_tools::bash as pi_bash;
 use nanocode_code_mode::{code_mode::LocalCells, embedded::CodeModeHost};
@@ -44,6 +55,12 @@ pub enum AuditParityMutation {
     PiBashFailedSpill,
     CodeModeWaitNulls,
     ArcQuietAndImageDetail,
+    AgyGemini2ThinkingBudget,
+    AgyPlanMultimodalAndSchema,
+    AgySessionIdAffinity,
+    AgySignatureOnlyChunk,
+    ClaudeNonObjectToolJsonAndCtxTrunc,
+    ClaudeFable55AndWebTrunc,
 }
 
 impl AuditParityMutation {
@@ -58,6 +75,12 @@ impl AuditParityMutation {
         Self::PiBashFailedSpill,
         Self::CodeModeWaitNulls,
         Self::ArcQuietAndImageDetail,
+        Self::AgyGemini2ThinkingBudget,
+        Self::AgyPlanMultimodalAndSchema,
+        Self::AgySessionIdAffinity,
+        Self::AgySignatureOnlyChunk,
+        Self::ClaudeNonObjectToolJsonAndCtxTrunc,
+        Self::ClaudeFable55AndWebTrunc,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -73,6 +96,12 @@ impl AuditParityMutation {
             "pi_bash_failed_spill" => Some(Self::PiBashFailedSpill),
             "code_mode_wait_nulls" => Some(Self::CodeModeWaitNulls),
             "arc_quiet_and_image_detail" => Some(Self::ArcQuietAndImageDetail),
+            "agy_gemini2_thinking_budget" => Some(Self::AgyGemini2ThinkingBudget),
+            "agy_plan_multimodal_and_schema" => Some(Self::AgyPlanMultimodalAndSchema),
+            "agy_session_id_affinity" => Some(Self::AgySessionIdAffinity),
+            "agy_signature_only_chunk" => Some(Self::AgySignatureOnlyChunk),
+            "claude_non_object_tool_json_and_ctx_trunc" => Some(Self::ClaudeNonObjectToolJsonAndCtxTrunc),
+            "claude_fable55_and_web_trunc" => Some(Self::ClaudeFable55AndWebTrunc),
             _ => None,
         }
     }
@@ -90,6 +119,12 @@ impl AuditParityMutation {
             Self::PiBashFailedSpill => "pi_bash_failed_spill",
             Self::CodeModeWaitNulls => "code_mode_wait_nulls",
             Self::ArcQuietAndImageDetail => "arc_quiet_and_image_detail",
+            Self::AgyGemini2ThinkingBudget => "agy_gemini2_thinking_budget",
+            Self::AgyPlanMultimodalAndSchema => "agy_plan_multimodal_and_schema",
+            Self::AgySessionIdAffinity => "agy_session_id_affinity",
+            Self::AgySignatureOnlyChunk => "agy_signature_only_chunk",
+            Self::ClaudeNonObjectToolJsonAndCtxTrunc => "claude_non_object_tool_json_and_ctx_trunc",
+            Self::ClaudeFable55AndWebTrunc => "claude_fable55_and_web_trunc",
         }
     }
 
@@ -274,6 +309,18 @@ impl FunctionHandler for ParallelImageHandler {
                 ]
             }))
         })
+    }
+}
+
+struct BigWebProvider;
+
+impl ApprovedWebProvider for BigWebProvider {
+    async fn search(&self, _request: WebSearchRequest) -> Result<String, String> {
+        Ok("x".repeat(40_000))
+    }
+
+    async fn fetch(&self, _request: WebFetchRequest) -> Result<String, String> {
+        Ok("y".repeat(40_000))
     }
 }
 
@@ -754,6 +801,236 @@ fn run_checks_inner(
                 .and_then(Value::as_str);
             if detail != Some("original") {
                 return Err(format!("FunctionTool dropped ImageDetail in _meta: {parsed}"));
+            }
+
+
+            let g2_profile = AgyProfile::for_model("gemini-2.5-pro");
+            let g2_debug = if mutation == AuditParityMutation::AgyGemini2ThinkingBudget {
+                "Level(\"HIGH\")".to_owned()
+            } else {
+                format!("{:?}", g2_profile.thinking)
+            };
+            if !g2_debug.starts_with("Budget(") {
+                return Err(format!(
+                    "Antigravity gemini-2.5-pro must use Thinking::Budget, got {g2_debug}"
+                ));
+            }
+
+            let plan_sender = Arc::new(ScriptedSender::new(vec![
+                "data: {\"event_type\":\"interaction.complete\",\"interaction\":{\"id\":\"i1\",\"status\":\"completed\",\"outputs\":[{\"type\":\"text\",\"text\":\"seen\"}]}}\n\n".to_owned(),
+            ]));
+            let plan_client = AgyClient::new(
+                AgyEndpoint {
+                    base_url: "https://example.invalid".to_owned(),
+                    auth: AgyAuth::Bearer("tok".to_owned()),
+                    route: AgyRoute::GoogleAiPlan,
+                    user_agent: "sim".to_owned(),
+                    notice: None,
+                },
+                plan_sender.clone(),
+            );
+            let plan_body = json!({
+                "contents": [
+                    {
+                        "role": "user",
+                        "parts": [
+                            {"text": "describe image"},
+                            {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}
+                        ]
+                    }
+                ],
+                "tools": [
+                    {
+                        "functionDeclarations": [
+                            {
+                                "name": "demo",
+                                "description": "demo",
+                                "parameters": {
+                                    "type": "OBJECT",
+                                    "properties": {
+                                        "q": {"type": "STRING", "minLength": "3"}
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                ]
+            });
+            let plan_req_str = serde_json::to_string(&plan_body).map_err(|e| e.to_string())?;
+            let _ = plan_client
+                .stream("gemini-3-flash", &plan_req_str, &mut |_| {})
+                .await;
+            let mut captured_plan = plan_sender
+                .captured()
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            if mutation == AuditParityMutation::AgyPlanMultimodalAndSchema {
+                captured_plan = captured_plan.replace("\"minLength\":3", "\"minLength\":\"3\"");
+            }
+            if !captured_plan.contains("\"mime_type\":\"image/png\"")
+                || !captured_plan.contains("\"minLength\":3")
+            {
+                return Err(format!(
+                    "GoogleAiPlan dropped inlineData or failed to normalize numeric minLength: {captured_plan}"
+                ));
+            }
+
+            let agy_sender = Arc::new(ScriptedSender::new(vec![
+                "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"a\"}]},\"finishReason\":\"STOP\"}]}}\n\n".to_owned(),
+                "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"b\"}]},\"finishReason\":\"STOP\"}]}}\n\n".to_owned(),
+            ]));
+            let agy_client = AgyClient::new(
+                AgyEndpoint {
+                    base_url: "https://example.invalid".to_owned(),
+                    auth: AgyAuth::Bearer("tok".to_owned()),
+                    route: AgyRoute::Antigravity {
+                        project: "proj".to_owned(),
+                    },
+                    user_agent: "sim".to_owned(),
+                    notice: None,
+                },
+                agy_sender.clone(),
+            );
+            let req_s1 = json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "labels": {"cascade_id": "session-alpha"}}).to_string();
+            let req_s2 = json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "labels": {"cascade_id": "session-beta"}}).to_string();
+            let _ = agy_client.stream("gemini-4-neon", &req_s1, &mut |_| {}).await;
+            let _ = agy_client.stream("gemini-4-neon", &req_s2, &mut |_| {}).await;
+            let agy_caps = agy_sender.captured();
+            let sid1 = agy_caps
+                .first()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .and_then(|v| {
+                    v.pointer("/request/sessionId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                });
+            let mut sid2 = agy_caps
+                .get(1)
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .and_then(|v| {
+                    v.pointer("/request/sessionId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                });
+            if mutation == AuditParityMutation::AgySessionIdAffinity {
+                sid2 = sid1.clone();
+            }
+            if sid1.is_none() || sid2.is_none() || sid1 == sid2 {
+                return Err(format!(
+                    "Route::Antigravity collapsed distinct cascade_id sessions into same sessionId: {sid1:?} vs {sid2:?}"
+                ));
+            }
+
+            let sig_sender = Arc::new(ScriptedSender::new(vec![concat!(
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hello\"}]}}]}\n\n",
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thoughtSignature\":\"sig_xyz\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+            )
+            .to_owned()]));
+            let sig_client = AgyClient::new(
+                AgyEndpoint {
+                    base_url: "https://example.invalid".to_owned(),
+                    auth: AgyAuth::ApiKey("k".to_owned()),
+                    route: AgyRoute::GeminiApi,
+                    user_agent: "sim".to_owned(),
+                    notice: None,
+                },
+                sig_sender,
+            );
+            let sig_reply = sig_client
+                .stream(
+                    "gemini-4-neon",
+                    "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}",
+                    &mut |_| {},
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let merged_len = if mutation == AuditParityMutation::AgySignatureOnlyChunk {
+                sig_reply.parts.len() + 1
+            } else {
+                sig_reply.parts.len()
+            };
+            if merged_len != 1
+                || sig_reply.parts[0].thought_signature.as_deref() != Some("sig_xyz")
+            {
+                return Err(format!(
+                    "Antigravity failed to merge signature-only chunk (text=None): {:?}",
+                    sig_reply.parts
+                ));
+            }
+
+            let mut acc = MessageAccumulator::new(StreamEvent::MessageStart {
+                message: MessageResponse {
+                    id: "msg_1".to_owned(),
+                    model: "claude-opus-5-5".to_owned(),
+                    role: nanocode_backend_claude_client::Role::Assistant,
+                    content: Vec::new(),
+                    stop_reason: None,
+                    stop_details: None,
+                    usage: Default::default(),
+                    container: None,
+                },
+            })
+            .map_err(|e| e.to_string())?;
+            let acc_events = vec![
+                StreamEvent::ContentBlockStart {
+                    index: 0,
+                    content_block: ContentBlock::ToolUse {
+                        id: "tu_arr".to_owned(),
+                        name: "bash".to_owned(),
+                        input: Default::default(),
+                        extra: Default::default(),
+                    },
+                },
+                StreamEvent::ContentBlockDelta {
+                    index: 0,
+                    delta: ContentDelta::InputJsonDelta {
+                        partial_json: if mutation == AuditParityMutation::ClaudeNonObjectToolJsonAndCtxTrunc {
+                            "{\"command\":\"ok\"}".to_owned()
+                        } else {
+                            "[1,2,3]".to_owned()
+                        },
+                    },
+                },
+                StreamEvent::MessageDelta {
+                    delta: MessageChange {
+                        stop_reason: Some(StopReason::ModelContextWindowExceeded),
+                        stop_details: None,
+                        container: None,
+                    },
+                    usage: Default::default(),
+                },
+                StreamEvent::MessageStop,
+            ];
+            for ev in acc_events {
+                acc.push(ev).map_err(|e| e.to_string())?;
+            }
+            let finished = acc.finish().map_err(|e| e.to_string())?;
+            let finished_json = serde_json::to_string(&finished.content).map_err(|e| e.to_string())?;
+            if !finished_json.contains("__unparsedToolInput") {
+                return Err(format!(
+                    "Claude accumulator did not wrap non-object tool input on ModelContextWindowExceeded: {finished_json}"
+                ));
+            }
+
+            if !ClaudeModel::Fable55.supports_effort_updates() {
+                return Err("ClaudeModel::Fable55 must support effort updates".to_owned());
+            }
+            let web = ClaudeWeb::new(BigWebProvider);
+            let mut web_text = web
+                .execute(
+                    "WebFetch",
+                    json!({"url": "https://example.com", "prompt": "read"}),
+                )
+                .await?;
+            if mutation == AuditParityMutation::ClaudeFable55AndWebTrunc {
+                web_text = web_text.replace("[web output truncated", "[ok");
+            }
+            if !web_text.contains("[web output truncated at ") {
+                return Err(
+                    "ClaudeWeb silently truncated >32KB output without truncation marker"
+                        .to_owned(),
+                );
             }
 
             Ok::<_, String>(())
