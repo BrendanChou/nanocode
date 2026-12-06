@@ -801,7 +801,32 @@ inherits = "profiling"
 
 [profile.wasm]
 inherits = "release"
-lto = "off"
 opt-level = "z"
+lto = "fat"
+codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+[profile.wasm.package.djs-core]
+opt-level = 3
+
+[profile.wasm.package.memchr]
+opt-level = 3
+
+[profile.wasm.package.nanocode-compression]
+opt-level = 3
+
+[profile.wasm.package.nanocode-digest]
+opt-level = 3
+
+[profile.wasm.package.nanocode-gatelog]
+opt-level = 3
+
+[profile.wasm.package.nanocode-gates]
+opt-level = "s"
+
+[profile.wasm.package.nanocode-zstd]
+opt-level = 3
+
+[profile.wasm.package.serde_json]
+opt-level = "s"
