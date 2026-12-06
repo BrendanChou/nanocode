@@ -1753,27 +1753,32 @@ where
     W: ?Sized + io::Write,
     F: ?Sized + Formatter,
 {
-    let mut bytes = value.as_bytes();
+    let bytes = value.as_bytes();
 
+    let mut start = 0;
     let mut i = 0;
     while i < bytes.len() {
-        let (string_run, rest) = bytes.split_at(i);
-        let (&byte, rest) = rest.split_first().unwrap();
-
+        if let Some(word) = bytes.get(i..i + 8) {
+            let word = u64::from_le_bytes([
+                word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7],
+            ]);
+            if !word_needs_escape(word) {
+                i += 8;
+                continue;
+            }
+        }
+        let byte = bytes[i];
         let escape = ESCAPE[byte as usize];
-
         i += 1;
         if escape == 0 {
             continue;
         }
 
-        bytes = rest;
-        i = 0;
-
-        let string_run = unsafe { str::from_utf8_unchecked(string_run) };
-        if !string_run.is_empty() {
+        if start < i - 1 {
+            let string_run = unsafe { str::from_utf8_unchecked(&bytes[start..i - 1]) };
             tri!(formatter.write_string_fragment(writer, string_run));
         }
+        start = i;
 
         let char_escape = match escape {
             self::BB => CharEscape::Backspace,
@@ -1789,12 +1794,25 @@ where
         tri!(formatter.write_char_escape(writer, char_escape));
     }
 
-    let string_run = unsafe { str::from_utf8_unchecked(bytes) };
-    if string_run.is_empty() {
+    if start == bytes.len() {
         return Ok(());
     }
-
+    let string_run = unsafe { str::from_utf8_unchecked(&bytes[start..]) };
     formatter.write_string_fragment(writer, string_run)
+}
+
+#[inline]
+fn word_needs_escape(word: u64) -> bool {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    #[inline]
+    fn zero(v: u64) -> u64 {
+        v.wrapping_sub(ONES) & !v
+    }
+    let control = word.wrapping_sub(ONES * 0x20) & !word;
+    let quote = zero(word ^ (ONES * u64::from(b'"')));
+    let backslash = zero(word ^ (ONES * u64::from(b'\\')));
+    (control | quote | backslash) & HIGH != 0
 }
 
 const BB: u8 = b'b'; // \x08
