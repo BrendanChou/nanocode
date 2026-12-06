@@ -592,7 +592,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut long_thread = LongThreadMutation::None;
     let mut retention = RetentionMutation::None;
     let mut request_close = RequestCloseMutation::None;
-    let mut steer_carry_gatelog = false;
+    let steer_carry_gatelog = false;
 
     let mut host_interrupt = HostInterruptMutation::None;
     let mut host_interrupt_gatelog = false;

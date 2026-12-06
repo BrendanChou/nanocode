@@ -2106,7 +2106,6 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
             };
             let form = if self.session().await?.memory_budget().is_bounded()
                 && lazy != format::Lazy::Whole
-                && !crate::sim::mutated(crate::sim::Mutation::RestoredOwnersHeld)
             {
                 format::Messages::Referenced
             } else {

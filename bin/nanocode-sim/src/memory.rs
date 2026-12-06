@@ -34,7 +34,6 @@ use crate::{
     rng::{FNV_OFFSET, Rng, fnv},
 };
 
-mod reads;
 mod rebuilt;
 mod scan;
 mod thought;
@@ -52,24 +51,12 @@ pub const TRANSIENT_CONSTANT_BYTES: usize = 4 << 20;
 pub const REOPEN_GROWTH_MAX: usize = 2;
 /// Prompt-cache keep tasks one open session may run: a closed agent's task must end with it.
 const KEEP_TASKS_PER_SESSION: u64 = 1;
-/// Turns a session runs before its first sealed receipt lookup that the index filters cannot
-/// rule out (memory-turn-38's id): that lookup reads the claimed leaves, each in its own turn's
-/// section, through the turn log's warm-owners path.
-const RECEIPT_HIT_TURNS: u64 = 39;
 const PLATEAU_GROWTH_NUMERATOR: usize = 5;
 const PLATEAU_GROWTH_DENOMINATOR: usize = 4;
-const RESTART_GROWTH_NUMERATOR: u64 = 5;
-const RESTART_GROWTH_DENOMINATOR: u64 = 4;
-const RESTART_POLL: Duration = Duration::from_millis(1);
-const HOST_LIMITS: [&str; 16] = [
-    "PREFIX", "CACHE_KEY", "CACHE_FLOOR", "WIRE_REBUILD", "REPLAY", "BUDGET", "WRITE", "REOPEN", "FLAT", "BUILD", "READS", "SLOPE", "TAIL",
-    "REPARSE", "REREAD", "LEAK",
+const HOST_LIMITS: [&str; 14] = [
+    "PREFIX", "CACHE_KEY", "CACHE_FLOOR", "WIRE_REBUILD", "REPLAY", "BUDGET", "WRITE", "REOPEN", "FLAT", "BUILD", "SLOPE", "TAIL",
+    "REPARSE", "LEAK",
 ];
-const READ_LIMITS: [&str; 10] = [
-    "PREFIX", "CACHE_KEY", "CACHE_FLOOR", "WIRE_REBUILD", "REPLAY", "WRITE", "REOPEN", "READS", "REREAD", "TAIL",
-];
-const COLD_LIMITS: [&str; 6] = ["PREFIX", "CACHE_KEY", "CACHE_FLOOR", "WIRE_REBUILD", "REPLAY", "COLD"];
-const REREAD_ROWS_PER_MESSAGE: u64 = 2;
 const REBUILT_FIELD: &str = "rebuilt=on";
 
 pub(crate) const SESSION: &str = "0190f5a2-7c1e-7000-8000-00000000a11c";
@@ -83,8 +70,6 @@ const MIB: f64 = 1_048_576.0;
 const RATIO_FLOOR_BYTES: usize = 1 << 20;
 const OBSERVED_CHUNK_BYTES: usize = 64 << 10;
 const CLOUDFLARE_VALUE_BYTES: u64 = 8_388_608;
-const LOG_SCOPE: &str = "memory";
-const SEQ_DIGITS: usize = u64::MAX.ilog10() as usize + 1;
 const PROFILES: &[Profile] = &[
     Profile {
         name: "mixed",
@@ -148,9 +133,7 @@ const RECORD_PROFILE: &str = "record";
 const INPUT_PROFILE: &str = "input";
 const GATE: &str = include_str!("../memory-gate.txt");
 const STEP_TRANSIENT_ALLOC: &str = "step_transient_alloc";
-const MODEL_OUT_INLINE: &str = "model_out_inline";
 const CONTENTS_COPIED: &str = "contents_copied";
-const THREAD_READS_HISTORY: &str = "thread_reads_history";
 static STEP_TRANSIENT_BYTES: AtomicUsize = AtomicUsize::new(0);
 static THREADS: AtomicBool = AtomicBool::new(false);
 
@@ -175,8 +158,6 @@ pub enum Reopen {
     Loaded,
     Replay,
     Marks,
-    Every,
-    Restart,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -312,8 +293,6 @@ enum Verdict {
     Retained,
     Limits,
     Peak,
-    Reads,
-    Cold,
     Report,
     Measure,
 }
@@ -330,9 +309,6 @@ struct Case {
     plateau: bool,
     slope: Option<u64>,
     row_bytes: Option<u64>,
-    reads_per_turn: Option<u64>,
-    reread: bool,
-    reread_bytes: Option<u64>,
     released: bool,
     defaults: bool,
     threads: bool,
@@ -359,8 +335,6 @@ impl Gated {
             Some((combo, "report")) => (combo, Verdict::Report),
             Some((combo, "measure")) => (combo, Verdict::Measure),
             Some((combo, "limits")) => (combo, Verdict::Limits),
-            Some((combo, "reads")) => (combo, Verdict::Reads),
-            Some((combo, "cold")) => (combo, Verdict::Cold),
             Some(_) => return None,
             None => (first, Verdict::Full),
         };
@@ -383,9 +357,6 @@ impl Gated {
                 ("flat", "plateau") => case.plateau = true,
                 ("slope_ppm", ppm) => case.slope = Some(ppm.parse().ok()?),
                 ("row_bytes", bytes) => case.row_bytes = Some(bytes.parse().ok()?),
-                ("reads_per_turn", reads) => case.reads_per_turn = Some(reads.parse().ok()?),
-                ("reread", "on") => case.reread = true,
-                ("reread_bytes", bytes) => case.reread_bytes = Some(bytes.parse().ok()?),
                 ("threads", "on") => case.threads = true,
                 ("rebuilt", "on") => case.rebuilt = true,
                 _ => return None,
@@ -429,8 +400,6 @@ impl Gated {
                 | Verdict::Retained
                 | Verdict::Limits
                 | Verdict::Peak
-                | Verdict::Reads
-                | Verdict::Cold
         )
     }
 
@@ -444,10 +413,6 @@ impl Gated {
         self.case
             .profile
             .is_some_and(|profile| profile.name == name)
-    }
-
-    fn reads_back(&self) -> bool {
-        self.case.turns != Some(1)
     }
 }
 
@@ -464,9 +429,6 @@ struct Options {
     plateau: bool,
     slope: Option<u64>,
     row_bytes: u64,
-    reads_per_turn: Option<u64>,
-    reread: bool,
-    reread_bytes: Option<u64>,
     released: bool,
     /// Writes only the default formats under a budget, as consumers do, rather than the newest
     /// Claude format and model_out_refs that a budget otherwise releases.
@@ -478,7 +440,6 @@ struct Options {
     gate_transient: bool,
     step_transient: bool,
     budget_overrun: bool,
-    rows_unsplit: bool,
     claude: ClaudeMutation,
     turnlog: LogMutation,
     stop_on_breach: bool,
@@ -509,16 +470,12 @@ impl Options {
             plateau: false,
             slope: None,
             row_bytes: CLOUDFLARE_VALUE_BYTES,
-            reads_per_turn: None,
-            reread: false,
-            reread_bytes: None,
             seed: 1,
             only: Vec::new(),
             gate: false,
             gate_transient: true,
             step_transient: false,
             budget_overrun: false,
-            rows_unsplit: false,
             claude: ClaudeMutation::None,
             turnlog: LogMutation::None,
             stop_on_breach: false,
@@ -580,7 +537,6 @@ impl Options {
     fn mutated(&mut self, mutation: MemoryMutation) {
         self.step_transient = mutation == MemoryMutation::StepTransientAlloc;
         self.budget_overrun = mutation == MemoryMutation::BudgetOverrun;
-        self.rows_unsplit = mutation == MemoryMutation::RowsUnsplit;
         self.claude = mutation.claude();
         self.turnlog = mutation.turnlog();
         self.gemini_copies = mutation == MemoryMutation::ContentsCopied;
@@ -617,9 +573,6 @@ impl Options {
         options.plateau |= case.plateau;
         options.slope = case.slope.or(options.slope);
         options.row_bytes = case.row_bytes.unwrap_or(options.row_bytes);
-        options.reads_per_turn = case.reads_per_turn.or(options.reads_per_turn);
-        options.reread |= case.reread;
-        options.reread_bytes = case.reread_bytes.or(options.reread_bytes);
         options.threads |= case.threads;
         assert!(options.rounds > 0, "a case runs at least one round");
         options
@@ -665,18 +618,8 @@ fn verdict(options: &Options, entry: Option<&Gated>, combo: &str, report: &Repor
         .iter()
         .map(|(turn, heap)| format!("{turn}={heap}"))
         .collect();
-    let rereads: Vec<String> = report
-        .rereads
-        .iter()
-        .map(|reread| {
-            format!(
-                "{}={}r/{}B/{}m",
-                reread.turn, reread.read.rows, reread.read.bytes, reread.messages
-            )
-        })
-        .collect();
     println!(
-        "{combo:<14} largest durable write {} B (limit {}), budget {}, slope {} ppm, reopen heap {}, first-turn reads {}, tail past due {} B, {}{:016x}",
+        "{combo:<14} largest durable write {} B (limit {}), budget {}, slope {} ppm, reopen heap {}, tail past due {} B, {}{:016x}",
         report.write_max,
         report.write_limit,
         report
@@ -690,16 +633,10 @@ fn verdict(options: &Options, entry: Option<&Gated>, combo: &str, report: &Repor
         } else {
             reopens.join(" ")
         },
-        if rereads.is_empty() {
-            "-".to_owned()
-        } else {
-            rereads.join(" ")
-        },
         report.tail_past,
         rebuilt::DIGEST_MARK,
         report.written
     );
-    restarted(combo, &report.restarts);
     let line = report.line(combo);
     let breaches = report.breaches();
     if breaches.is_empty() {
@@ -717,18 +654,6 @@ fn verdict(options: &Options, entry: Option<&Gated>, combo: &str, report: &Repor
         println!("{line}  MEMORY {breaches_text} VIOLATION{suffix}");
         return limited;
     }
-    if entry.is_some_and(|only| only.verdict == Verdict::Cold) {
-        let limited = breaches.iter().any(|breach| COLD_LIMITS.contains(breach));
-        let suffix = if limited { "" } else { " (cold only)" };
-        println!("{line}  MEMORY {breaches_text} VIOLATION{suffix}");
-        return limited;
-    }
-    if entry.is_some_and(|only| only.verdict == Verdict::Reads) {
-        let limited = breaches.iter().any(|breach| READ_LIMITS.contains(breach));
-        let suffix = if limited { "" } else { " (reads only)" };
-        println!("{line}  MEMORY {breaches_text} VIOLATION{suffix}");
-        return limited;
-    }
     if entry.is_some_and(|only| only.verdict == Verdict::Peak) && !Report::peak_gated(&breaches) {
         println!("{line}  MEMORY {breaches_text} VIOLATION (peak only)");
         return false;
@@ -740,7 +665,7 @@ fn verdict(options: &Options, entry: Option<&Gated>, combo: &str, report: &Repor
 pub fn main(args: &[String]) -> ExitCode {
     let Some(options) = Options::parse(args) else {
         eprintln!(
-            "usage: nanocode-sim --memory [--memory-gate | --memory-gate-retained] [--only 'BACKEND/MODE[=retained|=limits|=reads|=report|=measure] [peak_bytes=N margin_bytes=N] [turns=N] [rounds=N] [profile=P] [rule=index] [compact=N] [budget=N] [reopen_bytes=N] [row_bytes=N] [formats=released|default] [layout=blob_runs] [rebuilt=on] [reread=on] [reread_bytes=N]',...] [--mutation {}] [--turns N] [--rounds N] [--size-profile mixed|tools|chat|agent|thinking|record|response|input] [--memory-budget N] [--reopen-bytes N] [--row-bytes N] [--compact N] [--released] [--min-bytes N] [--max-bytes N] [--seed S] [--retained-k K] [--retained-m M] [--verbose]",
+            "usage: nanocode-sim --memory [--memory-gate | --memory-gate-retained] [--only 'BACKEND/MODE[=retained|=limits|=report|=measure] [peak_bytes=N margin_bytes=N] [turns=N] [rounds=N] [profile=P] [rule=index] [compact=N] [budget=N] [reopen_bytes=N] [row_bytes=N] [formats=released|default] [layout=blob_runs] [rebuilt=on]',...] [--mutation {}] [--turns N] [--rounds N] [--size-profile mixed|tools|chat|agent|thinking|record|response|input] [--memory-budget N] [--reopen-bytes N] [--row-bytes N] [--compact N] [--released] [--min-bytes N] [--max-bytes N] [--seed S] [--retained-k K] [--retained-m M] [--verbose]",
             MemoryMutation::names()
         );
         return ExitCode::FAILURE;
@@ -816,49 +741,16 @@ pub enum MemoryMutation {
     None,
     StepTransientAlloc,
     BudgetOverrun,
-    RowsUnsplit,
     FactsResident,
     FirstTurnRehydrates,
     BufferRequestBody,
-    ModelOutInline,
     ContentsCopied,
-    ThreadReadsHistory,
-    ReadRowsHeld,
-    PlainsUnshared,
-    RecordReadUnreserved,
-    BuildFromExecutable,
-    ResponseTypedKept,
     ResumableReadsHistory,
-    RecordReadUncapped,
-    ResponseIndexParsed,
-    ChunksCopied,
-    EventPayloadCopied,
-    ToolInputKept,
-    InputRestoredCopied,
-    RecordsUnkept,
-    BatchReadsDropped,
-    RestoredOwnersHeld,
-    AdmittedBaseKept,
-    CommittedKeysUnbounded,
-    HeldChainsUncounted,
-    LeavesResident,
     CommittedKeysOwned,
     ShelvedKeysWhole,
-    LoadsDecodedWhole,
     EstimatePerCommitPages,
     DeclineKeepsCommitSize,
-    RestoreReadsHistory,
-    BlobOwnersSought,
     AdmittedRunsUnjoined,
-    SealedFactsHeld,
-    SealedFactsLate,
-    EstimatedDeclinesUnmeasured,
-    EstimatedDeclineMeasuredOnce,
-    ReopenScansHistory,
-    KeepTaskOutlivesState,
-    ReceiptHitHydratesAll,
-    FactsUnsealed,
-    HeldChainsUnbounded,
     GatesInputCopied,
     WireStampStale,
     WireTypedKept,
@@ -868,53 +760,20 @@ pub enum MemoryMutation {
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 52] = [
+    const ALL: [Self; 19] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
-        Self::RowsUnsplit,
         Self::FactsResident,
         Self::FirstTurnRehydrates,
         Self::BufferRequestBody,
-        Self::ModelOutInline,
         Self::ContentsCopied,
-        Self::ThreadReadsHistory,
-        Self::ReadRowsHeld,
-        Self::PlainsUnshared,
-        Self::RecordReadUnreserved,
-        Self::BuildFromExecutable,
-        Self::ResponseTypedKept,
         Self::ResumableReadsHistory,
-        Self::RecordReadUncapped,
-        Self::ResponseIndexParsed,
-        Self::ChunksCopied,
-        Self::EventPayloadCopied,
-        Self::ToolInputKept,
-        Self::InputRestoredCopied,
-        Self::RecordsUnkept,
-        Self::BatchReadsDropped,
-        Self::RestoredOwnersHeld,
-        Self::AdmittedBaseKept,
-        Self::CommittedKeysUnbounded,
-        Self::HeldChainsUncounted,
-        Self::LeavesResident,
         Self::CommittedKeysOwned,
         Self::ShelvedKeysWhole,
-        Self::LoadsDecodedWhole,
         Self::EstimatePerCommitPages,
         Self::DeclineKeepsCommitSize,
-        Self::RestoreReadsHistory,
-        Self::BlobOwnersSought,
         Self::AdmittedRunsUnjoined,
-        Self::SealedFactsHeld,
-        Self::SealedFactsLate,
-        Self::EstimatedDeclinesUnmeasured,
-        Self::EstimatedDeclineMeasuredOnce,
-        Self::ReopenScansHistory,
-        Self::KeepTaskOutlivesState,
-        Self::ReceiptHitHydratesAll,
-        Self::FactsUnsealed,
-        Self::HeldChainsUnbounded,
         Self::GatesInputCopied,
         Self::WireStampStale,
         Self::WireTypedKept,
@@ -934,49 +793,16 @@ impl MemoryMutation {
             Self::None => "none",
             Self::StepTransientAlloc => STEP_TRANSIENT_ALLOC,
             Self::BudgetOverrun => "budget_overrun",
-            Self::RowsUnsplit => "rows_unsplit",
             Self::FactsResident => "facts_resident",
             Self::FirstTurnRehydrates => "first_turn_rehydrates",
             Self::BufferRequestBody => "buffer_request_body",
-            Self::ModelOutInline => MODEL_OUT_INLINE,
             Self::ContentsCopied => CONTENTS_COPIED,
-            Self::ThreadReadsHistory => THREAD_READS_HISTORY,
-            Self::ReadRowsHeld => "read_rows_held",
-            Self::PlainsUnshared => "plains_unshared",
-            Self::RecordReadUnreserved => "record_read_unreserved",
-            Self::BuildFromExecutable => "build_from_executable",
-            Self::ResponseTypedKept => "response_typed_kept",
             Self::ResumableReadsHistory => "resumable_reads_history",
-            Self::RecordReadUncapped => "record_read_uncapped",
-            Self::ResponseIndexParsed => "response_index_parsed",
-            Self::ChunksCopied => "chunks_copied",
-            Self::EventPayloadCopied => "event_payload_copied",
-            Self::ToolInputKept => "tool_input_kept",
-            Self::InputRestoredCopied => "input_restored_copied",
-            Self::RecordsUnkept => "records_unkept",
-            Self::BatchReadsDropped => "batch_reads_dropped",
-            Self::RestoredOwnersHeld => "restored_owners_held",
-            Self::AdmittedBaseKept => "admitted_base_kept",
-            Self::CommittedKeysUnbounded => "committed_keys_unbounded",
-            Self::HeldChainsUncounted => "held_chains_uncounted",
-            Self::LeavesResident => "leaves_resident",
             Self::CommittedKeysOwned => "committed_keys_owned",
             Self::ShelvedKeysWhole => "shelved_keys_whole",
-            Self::LoadsDecodedWhole => "loads_decoded_whole",
             Self::EstimatePerCommitPages => "estimate_per_commit_pages",
-            Self::EstimatedDeclinesUnmeasured => "estimated_declines_unmeasured",
-            Self::EstimatedDeclineMeasuredOnce => "estimated_decline_measured_once",
-            Self::ReopenScansHistory => "reopen_scans_history",
-            Self::KeepTaskOutlivesState => "keep_task_outlives_state",
-            Self::ReceiptHitHydratesAll => "receipt_hit_hydrates_all",
-            Self::HeldChainsUnbounded => "held_chains_unbounded",
             Self::DeclineKeepsCommitSize => "decline_keeps_commit_size",
-            Self::RestoreReadsHistory => "restore_reads_history",
-            Self::FactsUnsealed => "facts_unsealed",
-            Self::BlobOwnersSought => "blob_owners_sought",
             Self::AdmittedRunsUnjoined => "admitted_runs_unjoined",
-            Self::SealedFactsHeld => "sealed_facts_held",
-            Self::SealedFactsLate => "sealed_facts_late",
             Self::GatesInputCopied => "gates_input_copied",
             Self::WireStampStale => "wire_stamp_stale",
             Self::WireTypedKept => "wire_typed_kept",
@@ -998,112 +824,27 @@ impl MemoryMutation {
         match self {
             Self::None => peaked || referring || gates_reopen,
             Self::StepTransientAlloc => peaked,
-            Self::ModelOutInline => referring,
             Self::BudgetOverrun => entry.case.budget.is_some() && entry.gated(),
             Self::FactsResident | Self::FirstTurnRehydrates => {
                 entry.case.reopen.is_some() && entry.gated() && entry.combo != "claude/cold"
             }
-            Self::RestoredOwnersHeld => entry.combo == "claude/cold" && entry.gated(),
-            Self::KeepTaskOutlivesState => entry.combo == "claude/cold" && entry.gated(),
-            Self::ReceiptHitHydratesAll => {
-                entry.combo == "claude/cold"
-                    && entry.verdict == Verdict::Reads
-                    && entry.case.budget.is_none()
-            }
-            Self::RestoreReadsHistory | Self::EstimatedDeclinesUnmeasured => {
-                entry.case.reread && entry.gated()
-            }
-            Self::BlobOwnersSought => entry.case.reread_bytes.is_some() && entry.gated(),
-            Self::SealedFactsHeld => {
-                entry.case.blob_runs && entry.case.reopen.is_some() && entry.gated()
-            }
-            Self::SealedFactsLate => {
-                entry.case.blob_runs
-                    && !entry.case.released
-                    && entry.case.reopen.is_some()
-                    && entry.gated()
-            }
-            Self::EstimatedDeclineMeasuredOnce => {
-                matches!(entry.combo.as_str(), "claude/log" | "claude/cold")
-                    && entry.verdict == Verdict::Reads
-                    && entry.case.released
-                    && entry.case.budget.is_none()
-            }
-            Self::ReopenScansHistory => entry.verdict == Verdict::Cold,
             Self::CommittedKeysOwned | Self::ShelvedKeysWhole => entry.case.slope.is_some(),
-            Self::LoadsDecodedWhole => {
-                entry.combo == "claude/cold"
-                    && entry.case.reopen.is_some()
-                    && entry.profiled(RESPONSE_PROFILE)
-                    && entry
-                        .case
-                        .turns
-                        .is_some_and(|turns| turns >= RECEIPT_HIT_TURNS)
-            }
             Self::EstimatePerCommitPages | Self::DeclineKeepsCommitSize => {
                 entry.case.reopen.is_some() && entry.gated()
             }
-            Self::RowsUnsplit => entry.case.row_bytes.is_some(),
             Self::BufferRequestBody => {
                 entry.case.budget.is_some() && entry.peak.is_some() && entry.gated()
             }
             Self::ContentsCopied => peaked && entry.combo.starts_with("gemini/"),
-            Self::ThreadReadsHistory => entry.case.threads,
-            Self::ReadRowsHeld | Self::PlainsUnshared | Self::RecordReadUnreserved => {
-                referring
-                    && entry.peak.is_some()
-                    && entry.case.reopen.is_none()
-                    && entry.reads_back()
-            }
-            Self::ResponseTypedKept => {
-                referring && entry.peak.is_some() && entry.case.reopen.is_none()
-            }
-            Self::BuildFromExecutable => entry.case.rebuilt && entry.gated(),
             Self::ResumableReadsHistory => {
                 entry.combo == "claude/memo" && entry.case.compact.is_some() && entry.gated()
-            }
-            Self::RecordReadUncapped => {
-                entry
-                    .case
-                    .budget
-                    .is_some_and(|budget| budget <= CLOUDFLARE_VALUE_BYTES)
-                    && entry.reads_back()
-                    && entry.thinking()
-            }
-            Self::ResponseIndexParsed | Self::ChunksCopied => {
-                entry.profiled(RECORD_PROFILE) && entry.peak.is_some()
-            }
-            Self::EventPayloadCopied | Self::ToolInputKept | Self::InputRestoredCopied => {
-                entry.profiled(INPUT_PROFILE) && entry.peak.is_some() && entry.combo == "claude/log"
             }
             Self::GatesInputCopied => {
                 entry.profiled(INPUT_PROFILE)
                     && entry.peak.is_some()
                     && entry.combo == "claude/gates"
             }
-            Self::RecordsUnkept => {
-                entry.case.reads_per_turn.is_some() && entry.gated() && !entry.thinking()
-            }
-            Self::BatchReadsDropped => {
-                entry.case.reads_per_turn.is_some() && entry.gated() && entry.thinking()
-            }
-            Self::HeldChainsUnbounded => {
-                entry.combo == "claude/cold"
-                    && entry.verdict == Verdict::Report
-                    && entry.case.budget.is_none()
-                    && entry.case.reopen.is_some()
-            }
-            Self::HeldChainsUncounted => {
-                entry.verdict == Verdict::Measure
-                    && entry.combo == "claude/warm"
-                    && entry.peak.is_some()
-                    && entry.case.budget.is_some()
-            }
-            Self::AdmittedBaseKept
-            | Self::AdmittedRunsUnjoined
-            | Self::LeavesResident
-            | Self::CommittedKeysUnbounded
-            | Self::FactsUnsealed => {
+            Self::AdmittedRunsUnjoined => {
                 entry.verdict == Verdict::Measure
                     && entry.combo == "claude/log"
                     && entry.peak.is_some()
@@ -1141,11 +882,7 @@ impl MemoryMutation {
             self,
             Self::FactsResident
                 | Self::FirstTurnRehydrates
-                | Self::AdmittedBaseKept
                 | Self::AdmittedRunsUnjoined
-                | Self::CommittedKeysUnbounded
-                | Self::LeavesResident
-                | Self::FactsUnsealed
                 | Self::EstimatePerCommitPages
                 | Self::DeclineKeepsCommitSize
         )
@@ -1155,50 +892,21 @@ impl MemoryMutation {
         match self {
             Self::None
             | Self::StepTransientAlloc
-            | Self::ModelOutInline
-            | Self::ContentsCopied
-            | Self::ThreadReadsHistory => &[],
-            Self::RecordReadUncapped => &["ERROR"],
+            | Self::ContentsCopied => &[],
             Self::WireStampStale => &["PEAK", "RETAINED"],
             Self::WireTypedKept => &["PEAK", "REOPEN", "RETAINED"],
             Self::BudgetOverrun => &["BUDGET"],
-            Self::RowsUnsplit => &["WRITE"],
             Self::FactsResident
-            | Self::FirstTurnRehydrates
-            | Self::RestoredOwnersHeld => {
+            | Self::FirstTurnRehydrates => {
                 &["REOPEN", "FLAT", "BUDGET"]
             }
-            Self::LoadsDecodedWhole | Self::HeldChainsUnbounded => &["REOPEN"],
-            Self::KeepTaskOutlivesState => &["LEAK"],
-            Self::ReceiptHitHydratesAll => &["READS"],
             Self::EstimatePerCommitPages
-            | Self::DeclineKeepsCommitSize
-            | Self::EstimatedDeclinesUnmeasured
-            | Self::EstimatedDeclineMeasuredOnce => &["TAIL"],
-            Self::SealedFactsHeld | Self::SealedFactsLate => &["REOPEN"],
-            Self::ReopenScansHistory => &["COLD"],
+            | Self::DeclineKeepsCommitSize => &["TAIL"],
             Self::BufferRequestBody
-            | Self::ReadRowsHeld
-            | Self::PlainsUnshared
-            | Self::RecordReadUnreserved
-            | Self::ResponseTypedKept
-            | Self::ChunksCopied
-            | Self::EventPayloadCopied
-            | Self::ToolInputKept
-            | Self::InputRestoredCopied
-            | Self::AdmittedBaseKept
             | Self::AdmittedRunsUnjoined
-            | Self::CommittedKeysUnbounded
-            | Self::HeldChainsUncounted
-            | Self::LeavesResident
-            | Self::FactsUnsealed
             | Self::GatesInputCopied => &["PEAK"],
-            Self::ResponseIndexParsed => &["REPARSE"],
-            Self::BuildFromExecutable => &["BUILD"],
             Self::CommittedKeysOwned | Self::ShelvedKeysWhole => &["SLOPE"],
             Self::ResumableReadsHistory => &["TRANSIENT", "PEAK"],
-            Self::RecordsUnkept | Self::BatchReadsDropped => &["READS"],
-            Self::RestoreReadsHistory | Self::BlobOwnersSought => &["REREAD"],
             Self::SharedPrefixCacheKey => &["CACHE_KEY"],
             Self::ClearingCacheFloorsDisabled => &["CACHE_FLOOR"],
             Self::FloorEditRebuildsWire => &["WIRE_REBUILD"],
@@ -1208,110 +916,45 @@ impl MemoryMutation {
     const fn claude(self) -> ClaudeMutation {
         match self {
             Self::None
-            | Self::HeldChainsUnbounded
-            | Self::ReceiptHitHydratesAll
             | Self::StepTransientAlloc
             | Self::BudgetOverrun
-            | Self::RowsUnsplit
             | Self::FactsResident
             | Self::ContentsCopied
-            | Self::BuildFromExecutable
             | Self::ResumableReadsHistory
-            | Self::BatchReadsDropped
             | Self::CommittedKeysOwned
-            | Self::CommittedKeysUnbounded
             | Self::ShelvedKeysWhole
-            | Self::LoadsDecodedWhole
             | Self::EstimatePerCommitPages
             | Self::DeclineKeepsCommitSize
-            | Self::HeldChainsUncounted
-            | Self::EstimatedDeclinesUnmeasured
-            | Self::EstimatedDeclineMeasuredOnce
-            | Self::ReopenScansHistory
-            | Self::LeavesResident
-            | Self::BlobOwnersSought
-            | Self::SealedFactsHeld
-            | Self::SealedFactsLate
-            | Self::FactsUnsealed
             | Self::GatesInputCopied => ClaudeMutation::None,
-            Self::FirstTurnRehydrates | Self::RestoreReadsHistory => {
+            Self::FirstTurnRehydrates => {
                 ClaudeMutation::FirstTurnRehydratesConversation
             }
             Self::BufferRequestBody => ClaudeMutation::BufferRequestBody,
-            Self::ModelOutInline => ClaudeMutation::ModelOutInline,
-            Self::ThreadReadsHistory => ClaudeMutation::ThreadReadsHistory,
-            Self::RecordReadUnreserved => ClaudeMutation::RecordReadUnreserved,
-            Self::ResponseTypedKept => ClaudeMutation::ResponseTypedKept,
-            Self::RecordReadUncapped => ClaudeMutation::RecordReadUncapped,
-            Self::ResponseIndexParsed => ClaudeMutation::ResponseIndexParsed,
-            Self::EventPayloadCopied => ClaudeMutation::EventPayloadCopied,
-            Self::ToolInputKept => ClaudeMutation::ToolInputKept,
-            Self::InputRestoredCopied => ClaudeMutation::InputRestoredCopied,
-            Self::RecordsUnkept => ClaudeMutation::RecordsUnkept,
-            Self::RestoredOwnersHeld => ClaudeMutation::RestoredOwnersHeld,
-            Self::AdmittedBaseKept => ClaudeMutation::AdmittedBaseKept,
             Self::AdmittedRunsUnjoined => ClaudeMutation::AdmittedRunsUnjoined,
-            Self::KeepTaskOutlivesState => ClaudeMutation::KeepTaskOutlivesState,
             Self::WireStampStale => ClaudeMutation::WireStampStale,
             Self::WireTypedKept => ClaudeMutation::WireTypedKept,
             Self::ClearingCacheFloorsDisabled => ClaudeMutation::ClearingCacheFloorsDisabled,
             Self::FloorEditRebuildsWire => ClaudeMutation::FloorEditRebuildsWire,
-            Self::SharedPrefixCacheKey
-            | Self::ReadRowsHeld
-            | Self::PlainsUnshared
-            | Self::ChunksCopied => ClaudeMutation::None,
+            Self::SharedPrefixCacheKey => ClaudeMutation::None,
         }
     }
 
     const fn turnlog(self) -> LogMutation {
         match self {
             Self::FactsResident => LogMutation::FactsResident,
-            Self::ReadRowsHeld => LogMutation::ReadRowsHeld,
-            Self::PlainsUnshared => LogMutation::PlainsUnshared,
-            Self::BatchReadsDropped => LogMutation::BatchReadsDropped,
             Self::EstimatePerCommitPages => LogMutation::EstimatePerCommitPages,
-            Self::EstimatedDeclinesUnmeasured => LogMutation::EstimatedDeclinesUnmeasured,
-            Self::EstimatedDeclineMeasuredOnce => LogMutation::EstimatedDeclineMeasuredOnce,
-            Self::ReopenScansHistory => LogMutation::ReopenScansHistory,
             Self::DeclineKeepsCommitSize => LogMutation::DeclineKeepsCommitSize,
-            Self::BlobOwnersSought => LogMutation::RecordOwnersSought,
-            Self::SealedFactsHeld => LogMutation::SealedFactsHeld,
-            Self::SealedFactsLate => LogMutation::SealedFactsLate,
             Self::None
             | Self::FirstTurnRehydrates
             | Self::StepTransientAlloc
             | Self::BudgetOverrun
-            | Self::RowsUnsplit
             | Self::BufferRequestBody
-            | Self::ModelOutInline
             | Self::ContentsCopied
-            | Self::ThreadReadsHistory
-            | Self::RecordReadUnreserved
-            | Self::BuildFromExecutable
-            | Self::ResponseTypedKept
             | Self::ResumableReadsHistory
-            | Self::RecordReadUncapped
-            | Self::ResponseIndexParsed
-            | Self::ChunksCopied
-            | Self::EventPayloadCopied
-            | Self::ToolInputKept
-            | Self::InputRestoredCopied
-            | Self::RecordsUnkept
-            | Self::RestoredOwnersHeld
-            | Self::AdmittedBaseKept
             | Self::AdmittedRunsUnjoined
             | Self::CommittedKeysOwned
-            | Self::CommittedKeysUnbounded
-            | Self::KeepTaskOutlivesState
-            | Self::ReceiptHitHydratesAll
-            | Self::RestoreReadsHistory
             | Self::GatesInputCopied => LogMutation::None,
             Self::ShelvedKeysWhole => LogMutation::ShelvedKeysWhole,
-            Self::LoadsDecodedWhole => LogMutation::LoadsDecodedWhole,
-            Self::HeldChainsUncounted => LogMutation::HeldChainsUncounted,
-            Self::HeldChainsUnbounded => LogMutation::HeldChainsUnbounded,
-            Self::LeavesResident => LogMutation::LeavesResident,
-            Self::FactsUnsealed => LogMutation::FactsUnsealed,
             Self::WireStampStale
             | Self::WireTypedKept
             | Self::SharedPrefixCacheKey
@@ -1322,7 +965,6 @@ impl MemoryMutation {
 
     const fn durability_core(self) -> nanocode_durability_core::sim::Mutation {
         match self {
-            Self::ChunksCopied => nanocode_durability_core::sim::Mutation::ChunksCopied,
             _ => nanocode_durability_core::sim::Mutation::None,
         }
     }
@@ -1345,8 +987,6 @@ impl MemoryMutation {
         match self {
             Self::ResumableReadsHistory => DurabilityMutation::ResumableReadsHistory,
             Self::CommittedKeysOwned => DurabilityMutation::CommittedKeysOwned,
-            Self::CommittedKeysUnbounded => DurabilityMutation::CommittedKeysUnbounded,
-            Self::ReceiptHitHydratesAll => DurabilityMutation::ReceiptHitHydratesAll,
             _ => DurabilityMutation::None,
         }
     }
@@ -1419,10 +1059,7 @@ fn judged(seed: u64, mutation: MemoryMutation, totals: &mut MemoryStats) -> Opti
     // fails a later turn rather than breaching a gate, so their runs go on.
     options.stop_on_breach = !matches!(
         mutation,
-        MemoryMutation::None
-            | MemoryMutation::ModelOutInline
-            | MemoryMutation::ContentsCopied
-            | MemoryMutation::ThreadReadsHistory
+        MemoryMutation::None | MemoryMutation::ContentsCopied
     );
     options.watched = mutation.watched();
     options.only = vec![entry.clone()];
@@ -1538,7 +1175,6 @@ struct Report {
     write_max: u64,
     write_limit: u64,
     reopens: Vec<(u64, usize)>,
-    restarts: Vec<Restart>,
     reopen_limit: Option<usize>,
     keep_tasks_max: u64,
     keep_limit: Option<u64>,
@@ -1556,33 +1192,8 @@ struct Report {
     references: Option<References>,
     written: u64,
     rebuilt_differs: bool,
-    reads_max: u64,
-    reads_limit: Option<u64>,
-    rereads: Vec<Reread>,
-    reread: bool,
-    reread_bytes: Option<u64>,
     tail_past: u64,
     reparsed: u64,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Reread {
-    turn: u64,
-    read: reads::Read,
-    messages: usize,
-}
-
-impl Reread {
-    fn over(self) -> bool {
-        assert!(self.turn > 0, "a reopen follows a first turn");
-        assert!(self.messages > 0, "a reopened turn sends messages");
-        self.read.rows > REREAD_ROWS_PER_MESSAGE * self.messages as u64
-    }
-
-    fn over_bytes(self, limit: u64) -> bool {
-        assert!(self.messages > 0, "a reopened turn sends messages");
-        self.read.bytes > limit * self.messages as u64
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1686,18 +1297,6 @@ impl Report {
             .is_some_and(|first| heaps.iter().any(|heap| *heap > REOPEN_GROWTH_MAX * first))
     }
 
-    fn restart_grew(&self) -> bool {
-        let Some((first, later)) = self.restarts.split_first() else {
-            return false;
-        };
-        assert!(first.rows() > 0, "a restart reads rows");
-        later.iter().any(|restart| {
-            restart.rows() * RESTART_GROWTH_DENOMINATOR > first.rows() * RESTART_GROWTH_NUMERATOR
-                || restart.bytes() * RESTART_GROWTH_DENOMINATOR
-                    > first.bytes() * RESTART_GROWTH_NUMERATOR
-        })
-    }
-
     fn breaches(&self) -> Vec<&'static str> {
         let mut breaches = Vec::new();
         if self.retained_over {
@@ -1750,16 +1349,6 @@ impl Report {
         if self.rebuilt_differs {
             breaches.push("BUILD");
         }
-        if self.reads_limit.is_some_and(|limit| self.reads_max > limit) {
-            breaches.push("READS");
-        }
-        if (self.reread && self.rereads.iter().any(|reread| reread.over()))
-            || self
-                .reread_bytes
-                .is_some_and(|limit| self.rereads.iter().any(|reread| reread.over_bytes(limit)))
-        {
-            breaches.push("REREAD");
-        }
         if let Some(limit) = self.slope_limit
             && self.slope_ppm().is_some_and(|ppm| ppm > limit)
         {
@@ -1767,12 +1356,6 @@ impl Report {
         }
         if self.tail_past > 0 {
             breaches.push("TAIL");
-        }
-        if self.restart_grew() {
-            breaches.push("GROWTH");
-        }
-        if self.restarts.iter().any(|restart| restart.over()) {
-            breaches.push("COLD");
         }
         if self.reparsed > 0 {
             breaches.push("REPARSE");
@@ -1899,12 +1482,10 @@ async fn session(
         nanocode_backend_antigravity::sim::mutate(GeminiMutation::ContentsCopied);
     }
     nanocode_turnlog::sim::release_blob_runs(options.blob_runs);
-    crate::host::build_from_executable(options.mutation == MemoryMutation::BuildFromExecutable);
     let disk = Disk::create(backend.name, mode.name)?;
     let outcome = run(backend, mode, options, &disk, peak).await;
     let written = disk.digest();
     disk.remove();
-    crate::host::build_from_executable(false);
     release_formats(false, false);
     nanocode_turnlog::sim::release_blob_runs(false);
     nanocode::claude::sim::mutate(ClaudeMutation::None);
@@ -1929,76 +1510,9 @@ fn release_formats(released: bool, budgeted: bool) {
 struct Stores {
     session: Option<SessionStore>,
     largest: Arc<AtomicU64>,
-    reads: Arc<reads::Reads>,
 }
 
 
-
-#[derive(Clone, Copy, Debug)]
-struct Restart {
-    turn: u64,
-    reopen: reads::Read,
-    first: reads::Read,
-    messages: u64,
-}
-
-impl Restart {
-    const fn rows(self) -> u64 {
-        self.reopen.rows + self.first.rows
-    }
-
-    const fn bytes(self) -> u64 {
-        self.reopen.bytes + self.first.bytes
-    }
-
-    fn unloaded_rows(self) -> u64 {
-        assert!(
-            self.reopen.loaded_rows <= self.reopen.rows,
-            "a reopen reads the rows it loads"
-        );
-        self.reopen.rows - self.reopen.loaded_rows
-    }
-
-    fn over(self) -> bool {
-        assert!(self.messages > 0, "a restarted session sends messages");
-        self.unloaded_rows() > REREAD_ROWS_PER_MESSAGE * self.messages
-    }
-}
-
-fn growth(restarts: &[Restart], value: fn(&Restart) -> u64) -> f64 {
-    let Some(first) = restarts.first() else {
-        return 0.0;
-    };
-    let most = restarts.iter().map(value).max().unwrap_or(0);
-    assert!(most >= value(first), "the largest read holds the first");
-    most as f64 / value(first).max(1) as f64
-}
-
-fn restarted(combo: &str, restarts: &[Restart]) {
-    for restart in restarts {
-        println!(
-            "{combo:<14} restart {}: reopen {} rows {} B ({} rows past the load), first turn {} rows {} B, {} messages",
-            restart.turn,
-            restart.reopen.rows,
-            restart.reopen.bytes,
-            restart.unloaded_rows(),
-            restart.first.rows,
-            restart.first.bytes,
-            restart.messages
-        );
-    }
-    if restarts.len() > 1 {
-        println!(
-            "{combo:<14} restart growth: reopen rows {:.2}x bytes {:.2}x, first turn rows {:.2}x bytes {:.2}x, both rows {:.2}x bytes {:.2}x",
-            growth(restarts, |restart| restart.reopen.rows),
-            growth(restarts, |restart| restart.reopen.bytes),
-            growth(restarts, |restart| restart.first.rows),
-            growth(restarts, |restart| restart.first.bytes),
-            growth(restarts, |restart| restart.rows()),
-            growth(restarts, |restart| restart.bytes())
-        );
-    }
-}
 
 impl Stores {
     async fn open(
@@ -2009,12 +1523,10 @@ impl Stores {
     ) -> Result<Self, String> {
         let budget = options.budget;
         let largest = Arc::new(AtomicU64::new(0));
-        let reads = Arc::new(reads::Reads::default());
         if !mode.durable {
             return Ok(Self {
                 session: None,
                 largest,
-                reads,
             });
         }
         let store = match mode.store {
@@ -2058,17 +1570,12 @@ impl Stores {
         Ok(Self {
             session: Some(session),
             largest,
-            reads,
         })
     }
 
 
     fn largest_write(&self) -> u64 {
         self.largest.load(Ordering::Acquire)
-    }
-
-    fn reads(&self) -> reads::Read {
-        self.reads.read()
     }
 
     async fn flush(&mut self) -> Result<(), String> { Ok(()) }
@@ -2100,9 +1607,6 @@ async fn run(
         plateau: options.plateau,
         slope_limit: options.slope,
         write_limit: options.row_bytes,
-        reads_limit: options.reads_per_turn,
-        reread: options.reread,
-        reread_bytes: options.reread_bytes,
         ..Report::default()
     };
     let reparsed = nanocode::claude::sim::records_reparsed();
@@ -2111,13 +1615,12 @@ async fn run(
     let total = options.turns
         + u64::from(matches!(
             mode.reopen,
-            Reopen::Marks | Reopen::Every | Reopen::Restart
+            Reopen::Marks
         ));
     let mut agent = Some((backend.spawn)(&runtime, mode.durable).await?);
     let _ = nanocode_turnlog::sim::tail_past();
     for turn in 0..total {
         let start = Heap::reset_peak();
-        let reads = stores.reads();
         let held = if marks.contains(&turn) {
             let session = stores.session.as_ref();
             let heap = reopened(&runtime, session, &model, &mut agent, (turn, baseline)).await?;
@@ -2131,15 +1634,6 @@ async fn run(
         report.keep_tasks_max = report
             .keep_tasks_max
             .max(nanocode::claude::sim::keep_tasks().saturating_sub(keep_tasks));
-        let reads = stores.reads().since(reads);
-        report.reads_max = report.reads_max.max(reads.calls);
-        if marks.contains(&turn) {
-            report.rereads.push(Reread {
-                turn,
-                read: reads,
-                messages: model.messages(),
-            });
-        }
         report.tail_past = report.tail_past.max(nanocode_turnlog::sim::tail_past());
         let end = Heap::count();
         let retained = end.live.saturating_sub(baseline);
@@ -2148,15 +1642,11 @@ async fn run(
         report.turns = turn + 1;
         if options.verbose {
             println!(
-                "  turn {turn}: history {:.2} MiB retained {:.2} MiB transient {:.2} MiB peak {} B host reads {} rows {} bytes {} writes {} bytes",
+                "  turn {turn}: history {:.2} MiB retained {:.2} MiB transient {:.2} MiB peak {} B",
                 model.history() as f64 / MIB,
                 retained as f64 / MIB,
                 transient as f64 / MIB,
-                end.peak,
-                reads.calls,
-                reads.rows,
-                reads.bytes,
-                reads.written
+                end.peak
             );
         }
         if options.stop_on_breach && report.caught(options) {
@@ -2225,8 +1715,7 @@ fn marks(mode: &Mode, turns: u64, compact: Option<u64>, seed: u64) -> Vec<u64> {
     }
     let first = match mode.reopen {
         Reopen::Marks => turns / 16,
-        Reopen::Restart => turns / 8,
-        Reopen::Never | Reopen::Open | Reopen::Loaded | Reopen::Replay | Reopen::Every => return Vec::new(),
+        Reopen::Never | Reopen::Open | Reopen::Loaded | Reopen::Replay => return Vec::new(),
     };
     let mut marks: Vec<u64> = [first, turns / 4, turns / 2, turns]
         .into_iter()

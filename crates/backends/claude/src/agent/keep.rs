@@ -228,8 +228,6 @@ impl Drop for State {
     /// Otherwise a dropped agent's task sleeps out the cache lifetime (up to an hour), holding
     /// its future, its wait on kept_changed and the agent's allocation through its weak handle.
     fn drop(&mut self) {
-        if !crate::sim::mutated(crate::sim::Mutation::KeepTaskOutlivesState) {
-            self.kept_changed.notify_waiters();
-        }
+        self.kept_changed.notify_waiters();
     }
 }

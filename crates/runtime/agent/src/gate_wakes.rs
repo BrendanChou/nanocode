@@ -12,7 +12,7 @@ use serde_json::{Map, Value, value::RawValue};
 use crate::{
     durability::StoreError,
     log_common::{Fire, Heard, WakeError},
-    session_log::{LoggedEvent, Submission, TurnRecord, now, submission_digest},
+    session_log::Submission,
 };
 
 const WAKE_RECORD_PREFIX: &str = "nanocode-wakes:";
@@ -327,7 +327,7 @@ impl GateWakes {
                 self.complete_fire(key, next).await?;
                 Ok(Fire::Taken(record))
             }
-            crate::session_log::Submitted::Accepted { record, event: _ } => {
+            crate::session_log::Submitted::Accepted { record: _, event: _ } => {
                 let had_next = next.is_some();
                 self.complete_fire(key, next).await?;
                 // Start the turn

@@ -28,8 +28,6 @@ pub(crate) trait Delegates: Send + Sync + 'static {
     fn tools(&self) -> Arc<dyn DelegationTools>;
 }
 
-pub(crate) type Open = fn(Wiring) -> (Arc<dyn Delegates>, SubagentUpdates);
-
 pub(crate) struct Wiring {
     pub(crate) continuation: bool,
     pub(crate) limit: usize,

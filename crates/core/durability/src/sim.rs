@@ -26,7 +26,6 @@ pub enum Mutation {
     RowsCopyStateUnnamed,
     ContentRefDropped,
     RowsEvictsWritten,
-    ChunksCopied,
     StateFormatForgotten,
     MigrationReordered,
     ReadServesAhead,
@@ -40,10 +39,6 @@ pub fn mutate(mutation: Mutation) {
 
 pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
-}
-
-pub(crate) fn chunks_copied() -> bool {
-    mutated(Mutation::ChunksCopied)
 }
 
 std::thread_local! {

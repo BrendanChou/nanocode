@@ -68,8 +68,6 @@ const TEMPLATE: &str = "SELECT body FROM mws_log_template WHERE digest = $1::byt
 
 const PUT_TEMPLATE: &str = "INSERT INTO mws_log_template (digest, body) VALUES ($1::bytea, $2::bytea) ON CONFLICT (digest) DO NOTHING";
 
-const PUT_SNAPSHOT_ROWS: &str = "WITH d AS (DELETE FROM mws_log_template WHERE ($3::bigint = 1 AND digest >= $4::bytea AND digest < $5::bytea) OR digest = ANY($6::bytea[]) RETURNING 1), p AS (INSERT INTO mws_log_template (digest, body) SELECT u.digest, u.body FROM unnest($1::bytea[], $2::bytea[]) AS u (digest, body) ON CONFLICT (digest) DO UPDATE SET body = excluded.body RETURNING 1) SELECT (SELECT count(*) FROM d), (SELECT count(*) FROM p)";
-
 const SNAPSHOT_ROWS: &str = "SELECT digest, body FROM mws_log_template WHERE digest >= $1::bytea AND digest < $2::bytea ORDER BY digest";
 
 const READ_FORMAT_LOG: &str = "SELECT version FROM nanocode_formats WHERE component = $1::text";

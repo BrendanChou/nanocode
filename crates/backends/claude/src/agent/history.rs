@@ -2314,9 +2314,7 @@ impl HistoryMessage {
         record: EncodedPayload,
         indexed: bool,
     ) -> (Self, MessageView<'static>, Vec<ToolInput>) {
-        if crate::sim::mutated(crate::sim::Mutation::ResponseTypedKept)
-            || crate::sim::mutated(crate::sim::Mutation::WireTypedKept)
-        {
+        if crate::sim::mutated(crate::sim::Mutation::WireTypedKept) {
             let recorded = Self::recorded(message, record);
             let view = recorded.view();
             let inputs = tool_inputs(&view);
@@ -2332,7 +2330,6 @@ impl HistoryMessage {
             entry.flags.fetch_or(INDEXED_AT_RECORD, Ordering::AcqRel);
         }
         if indexed
-            && !crate::sim::mutated(crate::sim::Mutation::ResponseIndexParsed)
             && let Some(content) = entry.content()
             && let Content::Full(full) = &*content
             && full.1.is_none()
@@ -2354,11 +2351,7 @@ impl HistoryMessage {
                 }
                 ContentBlock::RedactedThinking { data, .. } => drop(std::mem::take(data)),
                 ContentBlock::ToolUse { input, .. } => inputs.push(ToolInput {
-                    value: if crate::sim::mutated(crate::sim::Mutation::ToolInputKept) {
-                        input.clone()
-                    } else {
-                        std::mem::take(input)
-                    },
+                    value: std::mem::take(input),
                     recorded: recorded.next().flatten(),
                 }),
                 _ => {}
@@ -2404,8 +2397,7 @@ const SHARED_INPUT_RECORD: usize = 64 * 1024;
 /// up their parsed inputs, which [`restore_inputs`] reads back from the record: the encoding, its
 /// owner and a large parsed input are never all held at once. Whether it shed them.
 pub(super) fn shed_inputs(json: &str, message: &mut Message) -> bool {
-    if json.len() < SHARED_INPUT_RECORD || crate::sim::mutated(crate::sim::Mutation::ToolInputKept)
-    {
+    if json.len() < SHARED_INPUT_RECORD {
         return false;
     }
     let mut shed = false;
@@ -2432,11 +2424,7 @@ pub(super) fn restore_inputs(
     });
     for (index, (input, recorded)) in uses.zip(recorded).enumerate() {
         if let Some(recorded) = recorded {
-            *input = if crate::sim::mutated(crate::sim::Mutation::InputRestoredCopied) {
-                crate::RawInput::from_string(recorded.to_string())?
-            } else {
-                crate::RawInput::shared(recorded)?
-            };
+            *input = crate::RawInput::shared(recorded)?;
             continue;
         }
         if whole.is_none() {

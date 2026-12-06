@@ -21,9 +21,7 @@ pub enum Mutation {
     /// The session keeps every committed record key as a string.
     CommittedKeysOwned,
     /// The session never forgets a committed record key, so its set grows with the session.
-    CommittedKeysUnbounded,
     /// A receipt lookup the sealed index cannot rule out hydrates every sealed page.
-    ReceiptHitHydratesAll,
     /// The migration keeps a turn that crashed after a tool round on the old store.
     MigrateRoundsKept,
     /// The migration keeps a turn with steers on the old store.

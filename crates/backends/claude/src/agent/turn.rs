@@ -27,7 +27,6 @@ pub(super) fn call_tool<'a>(
         // rather than encoding a second copy of a large call's arguments.
         let shared = recorded
             .as_ref()
-            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::EventPayloadCopied))
             .is_some_and(|recorded| {
                 state.emit_shared(
                     events,

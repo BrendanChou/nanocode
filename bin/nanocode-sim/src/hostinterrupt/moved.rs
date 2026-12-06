@@ -7,9 +7,7 @@ use std::{
 };
 
 use nanocode::{
-    ClaudeClient, Nanocode, PromptRequest, Thinking, Tools,
-    claude::transport::SenderTransport,
-    durability::SessionStore,
+    Nanocode,
     http::{BoxFuture, Error, Request, Response, Sender},
 };
 use serde_json::{Value, json};
@@ -58,21 +56,12 @@ impl Ending {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Prefetch {
-    Off,
-    Request,
-    AheadNone,
-    AheadRead,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Case {
     children: u64,
     waits: bool,
     cut: Cut,
     ending: Ending,
-    prefetch: Prefetch,
     steers: bool,
     discard_delay_ms: u64,
 }
@@ -93,18 +82,11 @@ impl Case {
             Ending::Cancelled,
             Ending::Released,
         ][usize::try_from(rng.below(4)).unwrap_or(0)];
-        let prefetch = [
-            Prefetch::Off,
-            Prefetch::Request,
-            Prefetch::AheadNone,
-            Prefetch::AheadRead,
-        ][usize::try_from(rng.below(4)).unwrap_or(0)];
         Self {
             children,
             waits,
             cut,
             ending,
-            prefetch,
             steers: rng.below(2) == 0,
             discard_delay_ms: rng.below(DISCARD_DELAY_MS_MAX + 1),
         }

@@ -1227,12 +1227,7 @@ impl Chains {
         crate::sim::chains_held(held_chains_bytes(self.held.len()));
         let budget = self.plains.budget.clone();
         if !budget.is_bounded() {
-            if !crate::sim::mutated(crate::sim::Mutation::HeldChainsUnbounded) {
-                self.hold_unbudgeted(keyframe);
-            }
-            return;
-        }
-        if crate::sim::mutated(crate::sim::Mutation::HeldChainsUncounted) {
+            self.hold_unbudgeted(keyframe);
             return;
         }
         let reserved = self.held_reserved.get_or_insert_with(|| budget.empty());
@@ -1334,9 +1329,6 @@ impl Chains {
                 self.plains.budget.is_bounded(),
                 "only a budgeted stored read keeps its chains past its job"
             );
-            if crate::sim::mutated(crate::sim::Mutation::ReadRowsHeld) {
-                return;
-            }
             if self.keeps_reads() {
                 self.park_reads();
             } else {
@@ -1348,17 +1340,12 @@ impl Chains {
         self.reheld();
         self.touched.clear();
         self.plains.clear();
-        if self.plains.budget.is_bounded()
-            && !crate::sim::mutated(crate::sim::Mutation::ReadRowsHeld)
-        {
+        if self.plains.budget.is_bounded() {
             self.reads = Reads::default();
         }
     }
 
     fn keeps_reads(&mut self) -> bool {
-        if crate::sim::mutated(crate::sim::Mutation::BatchReadsDropped) {
-            return false;
-        }
         let budget = self.plains.budget.clone();
         self.reads.reserved(&budget)
     }
@@ -1452,10 +1439,9 @@ impl Plains {
 
     fn bytes_max(&self) -> usize {
         match self.budget.bytes_max() {
-            Some(bytes_max) if !crate::sim::mutated(crate::sim::Mutation::PlainsUnshared) => {
+            Some(bytes_max) => {
                 usize::try_from(bytes_max / PLAINS_IN_BUDGET).expect("a budget share fits usize")
             }
-            Some(bytes_max) => usize::try_from(bytes_max).expect("a budget fits usize"),
             None => PLAIN_BYTES_MAX,
         }
     }
@@ -1786,9 +1772,6 @@ const SEALED_FACT_SHARE: usize = 8;
 const SEALED_FACT_BYTES_MAX: usize = 1 << 19;
 
 fn sealed_facts_held(snapshot: usize) -> usize {
-    if crate::sim::mutated(crate::sim::Mutation::SealedFactsLate) {
-        return snapshot;
-    }
     (snapshot / SEALED_FACT_SHARE).min(SEALED_FACT_BYTES_MAX)
 }
 
@@ -2519,13 +2502,12 @@ async fn load_many(
         let leaves = fold.section_leaves(&order);
         group_leaves_of(host, scope, fold, stats, chains, leaves).await?;
     }
-    let whole = crate::sim::mutated(crate::sim::Mutation::LoadsDecodedWhole);
     let mut fetched = 0;
     let mut decoded = BTreeMap::new();
     let mut bytes = 0;
     let mut taken = vec![false; owners.len()];
     for (index, owner) in owners.iter().enumerate() {
-        if bytes >= LOAD_DECODED_BYTES_MAX && !whole {
+        if bytes >= LOAD_DECODED_BYTES_MAX {
             break;
         }
         taken[index] = true;
@@ -2816,8 +2798,7 @@ fn packed(
 }
 
 fn sealing_due(writer: &Writer, rows: Option<usize>) -> bool {
-    let sealed =
-        writer.fold.blob_runs() && !crate::sim::mutated(crate::sim::Mutation::SealedFactsHeld);
+    let sealed = writer.fold.blob_runs();
     let bounded = (writer.chains.plains.budget.is_bounded() && !sealed) || rows.is_some();
     let held = if sealed {
         sealed_facts_held(writer.snapshot).max(writer.state)
@@ -2828,9 +2809,7 @@ fn sealing_due(writer: &Writer, rows: Option<usize>) -> bool {
         held >= writer.state,
         "resident facts seal past the larger of the snapshot and its head"
     );
-    !bounded
-        && !crate::sim::mutated(crate::sim::Mutation::FactsUnsealed)
-        && writer.fold.hot_fact_bytes() > held
+    !bounded && writer.fold.hot_fact_bytes() > held
 }
 
 fn boundary_due(writer: &Writer, rows: Option<usize>) -> bool {
@@ -3151,20 +3130,6 @@ const fn snapshot_level(due: bool, bound: bool) -> i32 {
     }
 }
 
-async fn scanned_from_snapshot(
-    host: &dyn LogHost,
-    scope: &str,
-) -> Result<Vec<(u64, String)>, StoreError> {
-    let mut rows = host.scan(scope, FIRST_ROW, i64::MAX.unsigned_abs()).await?;
-    let snapshot = rows.iter().rposition(|(_, body)| {
-        crate::stamps::tagged_row(body)
-            .ok()
-            .and_then(|row| row.chars().next())
-            == Some(codec::SNAPSHOT)
-    });
-    Ok(rows.split_off(snapshot.unwrap_or(0)))
-}
-
 pub struct Follower {
     decoded: History,
     first: Option<u64>,
@@ -3193,11 +3158,7 @@ impl Follower {
         scope: Arc<str>,
         within: Option<Duration>,
     ) -> Result<Self, StoreError> {
-        let stored = if crate::sim::mutated(crate::sim::Mutation::ReopenScansHistory) {
-            scanned_from_snapshot(&*host, &scope).await?
-        } else {
-            host.load(&scope).await?
-        };
+        let stored = host.load(&scope).await?;
         let mut follower = Self {
             decoded: History::default(),
             first: None,
@@ -3671,15 +3632,12 @@ impl Writer {
         if reopened && tail >= ratio * rewrite {
             return true;
         }
-        let scaled = estimated
-            && !self.fold.blob_runs()
-            && !crate::sim::mutated(crate::sim::Mutation::EstimatedDeclineMeasuredOnce);
+        let scaled = estimated && !self.fold.blob_runs();
         let unscaled = self.snapshot + self.tail > ratio * least
             && tail >= cost.map_or(0, |cost| cost * least)
             && tail >= ratio * floor;
         if estimated
             && ((scaled && unscaled) || (reopened && !self.remeasured))
-            && !crate::sim::mutated(crate::sim::Mutation::EstimatedDeclinesUnmeasured)
         {
             self.remeasured = true;
             assert!(
@@ -5040,7 +4998,7 @@ impl Writing {
             };
             values.extend(self.stored_batch(&batch[..taken]).await?);
             drop(reserved);
-            if !crate::sim::mutated(crate::sim::Mutation::ReadRowsHeld) && !self.keeps_reads() {
+            if !self.keeps_reads() {
                 self.writer.chains.reads = Reads::default();
             }
             start += taken;
@@ -5049,9 +5007,7 @@ impl Writing {
             values.len() == owners.len(),
             "a budgeted read returns one value per owner"
         );
-        if !crate::sim::mutated(crate::sim::Mutation::PlainsUnshared) {
-            self.writer.chains.plains.keep_touched();
-        }
+        self.writer.chains.plains.keep_touched();
         self.writer.chains.streamed = true;
         Ok(values)
     }

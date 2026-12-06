@@ -25,7 +25,6 @@ use nanocode_sync::Atom;
 use serde_json::json;
 
 use crate::{
-    disk::Disk,
     executor::{Clock, Ended},
     rng::{FNV_OFFSET, fnv},
     steercarry::{epoch, event_stream},
@@ -43,7 +42,6 @@ const STEER_MARK: &str = "READMARK";
 const LATE_ID: &str = "steer-late";
 const LATE_TEXT: &str = "LATEMARK check the totals";
 const IDS: [&str; 2] = [STEER_ID, LATE_ID];
-const THREAD: &str = "steer-read";
 const SCOPE: &str = "steer-read";
 const EPOCHS_MAX: u64 = 3;
 const POLL: Duration = Duration::from_millis(5);
@@ -217,7 +215,6 @@ impl InboxHost for Host {
 
 struct Media {
     kv: SimSql,
-    disk: Arc<Disk>,
     sql: Arc<crate::slog::Store>,
 }
 
@@ -390,7 +387,6 @@ fn judged(
 fn media(seed: u64, clock: &Arc<Clock>) -> Media {
     Media {
         kv: SimSql::open(seed, clock),
-        disk: Disk::new(),
         sql: Arc::new(crate::slog::Store::default()),
     }
 }

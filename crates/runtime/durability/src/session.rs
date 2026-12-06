@@ -890,8 +890,7 @@ impl Driver {
                     && !matches!(
                         command,
                         Command::IdentifiedSteerAccepted { .. } | Command::SteerReceipt { .. }
-                    )
-                    && !crate::sim::mutated(crate::sim::Mutation::ReceiptHitHydratesAll) =>
+                    ) =>
             {
                 let operation_id = operation_id.to_owned();
                 match self
@@ -5713,9 +5712,6 @@ impl CommittedKeys {
     }
 
     fn persisted(&mut self) {
-        if crate::sim::mutated(crate::sim::Mutation::CommittedKeysUnbounded) {
-            return;
-        }
         self.persists += 1;
         if self.persists >= ROTATE_PERSISTS {
             self.previous = std::mem::take(&mut self.current);

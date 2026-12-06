@@ -115,10 +115,6 @@ impl World {
         });
     }
 
-    pub fn request_for(&self, response: &str) -> Option<Value> {
-        self.with(|state| state.requests.get(response).cloned())
-    }
-
     pub fn sent(&self, label: &str, message: u64) {
         self.with(|state| {
             state

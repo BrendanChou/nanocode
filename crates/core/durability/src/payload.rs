@@ -114,9 +114,6 @@ impl Text {
     }
 
     fn chunk(&self, range: std::ops::Range<usize>) -> crate::Text {
-        if crate::sim::chunks_copied() {
-            return self.json()[range].into();
-        }
         match self {
             Self::Json(json) => crate::Text::slice(json, range),
             Self::Record(record) => crate::Text::slice(record, range.start + 1..range.end + 1),

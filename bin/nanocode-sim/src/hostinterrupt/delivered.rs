@@ -11,22 +11,19 @@ use nanocode::{
     },
     durability::SessionStore,
     http::{BoxFuture, Error, Request, Response, Sender},
-    session_host::{TurnRecord, TurnState},
+    session_host::TurnState,
 };
 use nanocode_sync::Atom;
 use serde_json::{Value, json};
 
 use super::{
-    Backend, Reply, TOOL, claude_events, codex_events, final_message,
-    gemini_events,
+    Backend, Reply, TOOL, claude_events, codex_events, gemini_events,
 };
 use crate::{
     rng::{FNV_OFFSET, Rng, fnv},
     steercarry::event_stream,
 };
 
-pub(super) const BACKENDS: [Backend; 2] = [Backend::Claude, Backend::Gemini];
-const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000000057a4";
 pub(super) const EARLIER: &str = "EARLIER say hello";
 const EARLIER_ANSWER: &str = "hello";
 pub(super) const MAIN: &str = "DELIVERED look the value up until done";
@@ -311,13 +308,6 @@ impl nanocode::FunctionHandler for Lookup {
             Ok(Value::String(FOUND.to_owned()))
         })
     }
-}
-
-fn request_ids(plan: &Plan) -> Vec<String> {
-    (0..plan.earlier)
-        .map(|turn| format!("delivered-earlier-{turn}"))
-        .chain([MAIN_ID.to_owned(), NEXT_ID.to_owned()])
-        .collect()
 }
 
 pub(super) struct Lived {

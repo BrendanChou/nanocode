@@ -1,6 +1,5 @@
 pub(crate) const FOLD_COLD_KIND: u8 = 3;
 pub(crate) const WIRE_BODY_KIND: u8 = 4;
-pub(crate) const SNAPSHOT_SECTIONS: u8 = 7;
 
 pub(crate) const FOLD_COLD_VERSION: u8 = 2;
 pub(crate) const FOLD_COLD_GROUPED: u8 = 2;

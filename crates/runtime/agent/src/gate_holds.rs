@@ -5,8 +5,7 @@ use nanocode_gatelog::Session;
 use nanocode_gates::{GateFactLog, GatesError, SharedGates};
 use nanocode_sync::Atom;
 use nanocode_tool_host::{
-    ToolOutput,
-    effects::{Carried, EffectCall, EffectGate, RemoteBarrier},
+    effects::{Carried, RemoteBarrier},
     embedded::HostFuture,
     hold::{Answer, HoldCall, HoldError, HoldLedger, LedgerError, Resumption, Running},
 };

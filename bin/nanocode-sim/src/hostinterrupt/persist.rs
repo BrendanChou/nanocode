@@ -7,7 +7,6 @@ use std::{
 };
 
 use nanocode::{
-    Nanocode, PromptRequest, Thinking, Tools,
     codex::transport::host::{
         ConnectedHost, HostConnectRequest, HostError, HostFuture, HostHttpResponse, HostTransport,
         send_http,
@@ -17,7 +16,6 @@ use nanocode::{
 
 use super::{BASE_URL, Reply, codex_events, identified::codex_exec};
 use crate::{
-    disk::Disk,
     executor::{Clock, Ended},
     steercarry::{epoch, event_stream},
 };

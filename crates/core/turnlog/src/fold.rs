@@ -2104,11 +2104,7 @@ impl Fold {
         records
             .iter()
             .filter_map(owner_of)
-            .filter(|owner| match self.owners.get(*owner) {
-                Some(Owner::Waiting { .. }) => true,
-                None => crate::sim::mutated(crate::sim::Mutation::RecordOwnersSought),
-                Some(_) => false,
-            })
+            .filter(|owner| matches!(self.owners.get(*owner), Some(Owner::Waiting { .. })))
             .collect()
     }
 
@@ -2845,9 +2841,6 @@ impl Fold {
     }
 
     fn evict_leaves(&mut self) {
-        if crate::sim::mutated(crate::sim::Mutation::LeavesResident) {
-            return;
-        }
         let Some(&last) = self.leaves.keys().next_back() else {
             return;
         };
@@ -4334,9 +4327,6 @@ impl Fold {
 
     pub(crate) fn seal_boundary(&mut self, row: u64, keep: u64, keep_fact: u64) {
         self.seal(row, keep);
-        if crate::sim::mutated(crate::sim::Mutation::FactsUnsealed) {
-            return;
-        }
         self.seal_facts(row, keep_fact);
         assert!(
             self.facts.is_empty() || self.fact_base + 1 >= keep_fact.min(self.next_fact()),

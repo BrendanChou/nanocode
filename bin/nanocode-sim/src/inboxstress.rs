@@ -25,7 +25,7 @@ use nanocode::{
 use nanocode_agent::GateLog;
 use nanocode_gatelog::{Codec, MemoryGates};
 use nanocode_agent::TurnLog as _;
-use nanocode_gates::{GateConfig, GateFacts, GateStateStore, SharedGates, Window};
+use nanocode_gates::{GateConfig, GateFacts, GateStateStore, SharedGates};
 use nanocode_sync::Atom;
 use serde_json::{Map, Value, json};
 

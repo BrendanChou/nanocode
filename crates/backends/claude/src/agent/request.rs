@@ -364,19 +364,6 @@ pub(super) fn request_response<'a>(
 
             let turn = match thread {
                 Some(thread) => {
-                    if crate::sim::mutated(crate::sim::Mutation::ThreadReadsHistory) {
-                        let encode = |message: &Message| {
-                            serde_json::to_string(message).map_err(ClaudeError::from)
-                        };
-                        for message in outgoing.iter() {
-                            drop(
-                                nanocode_backend_claude_client::WireMessage::encoded(
-                                    message, false, &encode,
-                                )
-                                .map_err(provider_error)?,
-                            );
-                        }
-                    }
                     let turn = thread
                         .read(|thread| thread.plan(&request, outgoing, nanocode_platform::now()))
                         .map_err(provider_error)?;

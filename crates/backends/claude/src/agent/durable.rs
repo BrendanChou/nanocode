@@ -924,7 +924,7 @@ impl State {
             tool_uses: Vec::new(),
             texts: Vec::new(),
         };
-        let share = bytes_max / BODY_READS_IN_BUDGET / read_bytes_per_value_byte().max(1);
+        let share = bytes_max / BODY_READS_IN_BUDGET / RECORD_READ_BYTES_PER_VALUE_BYTE;
         let mut batch = RestoreBatch {
             count: 1,
             largest: 0,
@@ -2527,7 +2527,6 @@ struct ToolIds {
     unadmitted: BTreeSet<Arc<str>>,
     base: BaseRecord,
     dropped: Vec<Arc<str>>,
-    kept: BTreeSet<Arc<str>>,
 }
 
 impl ToolIds {
@@ -2539,17 +2538,10 @@ impl ToolIds {
         }
     }
 
-    fn based<'a>(&mut self, ids: impl Iterator<Item = &'a str>) {
-        self.base = BaseRecord::Stale;
-        if crate::sim::mutated(crate::sim::Mutation::AdmittedBaseKept) {
-            self.kept.extend(ids.map(Arc::from));
-        }
-    }
-
     fn unlisted(&mut self, id: &str, admitted: &history::AdmittedIds) {
         match admitted.position(id) {
             Some(position) if position < self.mark => {
-                self.based(std::iter::once(id));
+                self.base = BaseRecord::Stale;
             }
             Some(_) => {
                 self.recent.insert(id.into());
@@ -2572,7 +2564,6 @@ impl ToolIds {
                 self.recent.remove(id);
                 if position < self.mark {
                     self.base = BaseRecord::Stale;
-                    self.kept.remove(id);
                 }
             } else {
                 self.unadmitted.insert(id.into());
@@ -2617,8 +2608,8 @@ impl ToolIds {
         assert!(mark >= self.mark, "a settled mark never moves back");
         self.mark = mark;
         if !self.recent.is_empty() {
-            let recent = std::mem::take(&mut self.recent);
-            self.based(recent.iter().map(|id| &**id));
+            self.recent.clear();
+            self.base = BaseRecord::Stale;
         }
         assert!(self.recent.is_empty(), "a settle leaves no recent tool ids");
     }
@@ -2659,18 +2650,8 @@ const RESTORE_BATCH_GROWTH: usize = 2;
 const RECORD_READ_BYTES_PER_VALUE_BYTE: u64 = 4;
 const RECORD_READ_IN_BUDGET: u64 = 2;
 
-fn read_bytes_per_value_byte() -> u64 {
-    if crate::sim::mutated(crate::sim::Mutation::RecordReadUnreserved) {
-        return 0;
-    }
-    RECORD_READ_BYTES_PER_VALUE_BYTE
-}
-
 fn read_cost(bytes: u64, bytes_max: u64) -> u64 {
-    let cost = bytes.saturating_mul(read_bytes_per_value_byte());
-    if crate::sim::mutated(crate::sim::Mutation::RecordReadUncapped) {
-        return cost;
-    }
+    let cost = bytes.saturating_mul(RECORD_READ_BYTES_PER_VALUE_BYTE);
     let capped = cost.min(bytes_max / RECORD_READ_IN_BUDGET);
     assert!(
         capped <= bytes_max,
@@ -2710,8 +2691,7 @@ impl StoredRecords {
     }
 
     fn spilled(&self) -> bool {
-        crate::sim::mutated(crate::sim::Mutation::RecordsUnkept)
-            || self.spilled.load(std::sync::atomic::Ordering::Acquire)
+        self.spilled.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn kept(&self, keys: &[Arc<str>]) -> Vec<Option<Arc<str>>> {
@@ -2792,7 +2772,7 @@ impl crate::RecordSource for StoredRecords {
             .bytes_max()
             .expect("stored records read under a bounded budget")
             / BODY_READS_IN_BUDGET
-            / read_bytes_per_value_byte().max(1)
+            / RECORD_READ_BYTES_PER_VALUE_BYTE
     }
 
     fn hold(

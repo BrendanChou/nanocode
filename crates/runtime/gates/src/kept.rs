@@ -28,13 +28,6 @@ pub(crate) enum Sealed {
 }
 
 impl Sealed {
-    pub(crate) const fn len(&self) -> u64 {
-        match self {
-            Self::Body { bytes, .. } => bytes.len() as u64,
-            Self::Chunked(sealed) => sealed.len,
-        }
-    }
-
     pub(crate) const fn required_len(&self) -> u64 {
         match self {
             Self::Body { required_len, .. } => *required_len,

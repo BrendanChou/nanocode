@@ -9,7 +9,7 @@ use crate::{
     faults::Profile,
     dlog::{
         Call, Class, Decision, EventId, Kind, Log, Origin, Outcome, Phase, Point, Protections,
-        Record, Reply, Row, Scan, ScopeState, Status, Tool, TurnDurability, decode,
+        Record, Reply, Row, Scan, ScopeState, Status, Tool, TurnDurability,
     },
     gatelog_sim::GateLogPolicy,
     rng::{FNV_OFFSET, Rng, fnv},

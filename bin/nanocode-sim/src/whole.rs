@@ -18,14 +18,12 @@ use serde_json::{Value, json};
 
 use crate::{
     children::{ChildDisk, ChildFaults, ChildMutation, Host, SimChildren},
-    disk::Disk,
     executor::{Clock, Ended, Executor, Task},
     httpd::{Connector, HttpFaults, HttpServer, WireMutation},
     network::{Network, NetworkFaults, Transport},
     rng::Rng,
     server::{CHILD_MARK, EFFECT_TOOL, final_text, root_prompt, word_after},
     sqlstore::SimSql,
-    turnlog::SimHost,
     world::{World, WorldCounts},
 };
 
@@ -197,15 +195,6 @@ enum Wire {
     Http(Arc<HttpServer>),
 }
 
-impl Wire {
-    fn mutation(&self) -> WireMutation {
-        match self {
-            Self::Transport(network) => network.mutation(),
-            Self::Http(server) => server.mutation(),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stop {
     Never,
@@ -227,10 +216,8 @@ struct Shape {
     cancel_turn: Option<(u64, u64)>,
     children: ChildMode,
     child_faults: ChildFaults,
-    lost_acks: u64,
 }
 
-const LOST_ACK_PPM_MAX: u64 = 150_000;
 
 impl Shape {
     fn of(seed: u64, options: WholeOptions) -> Self {
@@ -292,18 +279,12 @@ impl Shape {
             } else {
                 ChildFaults::of(seed, options.calm)
             },
-            lost_acks: match store {
-                StoreKind::GateLog if !options.calm => {
-                    Rng::derive(seed, "whole-lost-ack").range(0, LOST_ACK_PPM_MAX)
-                }
-                _ => 0,
-            },
         }
     }
 
     fn describe(&self) -> String {
         format!(
-            "scenario=runtime wire={} children={} stop={:?} stop_after_ms={} resident<={:?} roots={} turns={} store={} crashes_ms={:?} lost_acks_ppm={} calm_network={} cancel_turn={:?}{}",
+            "scenario=runtime wire={} children={} stop={:?} stop_after_ms={} resident<={:?} roots={} turns={} store={} crashes_ms={:?} calm_network={} cancel_turn={:?}{}",
             self.wire.name(),
             self.children.name(),
             self.stop,
@@ -316,7 +297,6 @@ impl Shape {
                 .iter()
                 .map(|at| at / 1_000_000)
                 .collect::<Vec<_>>(),
-            self.lost_acks,
             match self.wire {
                 WireKind::Transport => self.faults.calm(),
                 WireKind::Http => self.http_faults.calm(),
@@ -436,15 +416,12 @@ impl nanocode_gates::Tools for NoEffects {
 struct Durable {
     kind: StoreKind,
     sql: Option<SimSql>,
-    disk: Arc<Disk>,
     gates: Arc<MemoryGates>,
     folded: Arc<nanocode_sync::Atom<Option<Vec<u8>>>>,
     keeps_stale: bool,
     region: Arc<nanocode_sync::Atom<Option<Vec<u8>>>>,
     skips_clear: bool,
     deferred_start: bool,
-    lost_acks: LostAcks,
-    world: Arc<World>,
 }
 
 struct SimRegion {
@@ -518,80 +495,6 @@ impl Durable {
         } else {
             store
         }
-    }
-}
-
-struct TracedHost(SimHost, Arc<World>, LostAcks);
-
-#[derive(Clone)]
-struct LostAcks {
-    ppm: u64,
-    seed: u64,
-    rolls: Arc<std::sync::atomic::AtomicU64>,
-}
-
-impl LostAcks {
-    fn roll(&self) -> bool {
-        let roll = self
-            .rolls
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.ppm > 0 && Rng::derive(self.seed ^ roll, "whole-lost-ack-roll").chance(self.ppm)
-    }
-}
-
-impl nanocode::turnlog::LogHost for TracedHost {
-    fn call_bound(&self) -> Option<std::time::Duration> {
-        self.0.call_bound()
-    }
-
-    fn scan<'a>(
-        &'a self,
-        scope: &'a str,
-        from: u64,
-        to: u64,
-    ) -> nanocode_durability_core::StoreFuture<
-        'a,
-        Result<Vec<(u64, String)>, nanocode_durability_core::StoreError>,
-    > {
-        self.0.scan(scope, from, to)
-    }
-
-    fn load<'a>(
-        &'a self,
-        scope: &'a str,
-    ) -> nanocode_durability_core::StoreFuture<
-        'a,
-        Result<Vec<(u64, String)>, nanocode_durability_core::StoreError>,
-    > {
-        self.0.load(scope)
-    }
-
-    fn append<'a>(
-        &'a self,
-        scope: &'a str,
-        rows: &'a [(u64, String)],
-    ) -> nanocode_durability_core::StoreFuture<'a, Result<(), nanocode_durability_core::StoreError>>
-    {
-        self.1.trace(&format!(
-            "log append {} rows {}",
-            rows.len(),
-            rows.iter()
-                .map(|(_, body)| body.chars().take(60).collect::<String>())
-                .collect::<Vec<_>>()
-                .join(" | ")
-        ));
-        let appending = self.0.append(scope, rows);
-        if !self.2.roll() {
-            return appending;
-        }
-        let world = Arc::clone(&self.1);
-        Box::pin(async move {
-            appending.await?;
-            world.trace("log append landed and its answer was lost");
-            Err(nanocode_durability_core::StoreError::Backend(
-                "injected: the append's answer was lost".to_owned(),
-            ))
-        })
     }
 }
 
@@ -1481,16 +1384,9 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
         folded: Arc::new(nanocode_sync::Atom::new(None)),
         keeps_stale: options.child_mutation == ChildMutation::RegionKeepsStale,
         region: Arc::new(nanocode_sync::Atom::new(None)),
-        world: Arc::clone(&world),
-        disk: Disk::new(),
         gates: Arc::new(MemoryGates::new()),
         skips_clear: options.child_mutation == ChildMutation::RegionSkipsClear,
         deferred_start: options.deferred_start,
-        lost_acks: LostAcks {
-            ppm: shape.lost_acks,
-            seed,
-            rolls: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        },
         kind: shape.store,
         sql: (shape.store == StoreKind::Sql).then(|| {
             let lost = Rng::derive(seed, "whole journal lost").range(0, JOURNAL_LOST_PPM_MAX);

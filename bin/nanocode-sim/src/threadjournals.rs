@@ -11,7 +11,6 @@ use serde_json::json;
 use crate::rng::Rng;
 use crate::threadscope::{ThreadScopeStats, World, driven, flag};
 
-const THREAD: &str = "journals";
 const OPS: Range<u64> = 40..160;
 const SESSIONS: u64 = 2;
 const CELLS: u64 = 3;
