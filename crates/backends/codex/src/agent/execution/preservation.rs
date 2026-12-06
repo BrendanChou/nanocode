@@ -78,6 +78,7 @@ impl BeforeCompactionRequest {
                 let part = match (role, part) {
                     (MessageRole::User, ContentItem::InputText { text })
                     | (MessageRole::Assistant, ContentItem::OutputText { text, .. })
+                    | (MessageRole::Assistant, ContentItem::Refusal { refusal: text })
                         if !text.is_empty() =>
                     {
                         text

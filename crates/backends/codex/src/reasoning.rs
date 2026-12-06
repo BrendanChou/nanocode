@@ -156,7 +156,7 @@ impl ReasoningState {
             *self = Self::default();
             return None;
         }
-        if matches!(self.pin, ReasoningPin::Compacted) {
+        if matches!(self.pin, ReasoningPin::Unset | ReasoningPin::Compacted) {
             self.pin(model, selected, supported);
             return None;
         }
@@ -189,5 +189,82 @@ impl ReasoningState {
     pub(crate) fn compacted(&mut self) {
         self.pin = ReasoningPin::Compacted;
         self.latest_override = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::Model;
+    use crate::client::responses::ResponseItem;
+
+    #[test]
+    fn sampling_update_pins_unset_without_emitting_configuration_update() {
+        let mut state = ReasoningState::default();
+        let update = state.sampling_update(Model::Sol62, Thinking::High, true, 0);
+        assert!(update.is_none());
+        assert_eq!(
+            state.request_effort(Model::Sol62, Thinking::High, true),
+            Thinking::High
+        );
+        assert_eq!(
+            state.effective_effort(Model::Sol62, Thinking::High, true),
+            Thinking::High
+        );
+    }
+
+    #[test]
+    fn sampling_update_emits_only_when_active_effort_changes() {
+        let mut state = ReasoningState::default();
+        assert!(
+            state
+                .sampling_update(Model::Sol62, Thinking::High, true, 0)
+                .is_none()
+        );
+        assert!(
+            state
+                .sampling_update(Model::Sol62, Thinking::High, true, 2)
+                .is_none()
+        );
+
+        let update = state
+            .sampling_update(Model::Sol62, Thinking::Max, true, 4)
+            .expect("effort change after active baseline emits configuration_update");
+        assert!(matches!(update, ResponseItem::ConfigurationUpdate { .. }));
+        assert_eq!(
+            state.request_effort(Model::Sol62, Thinking::Max, true),
+            Thinking::High
+        );
+        assert_eq!(
+            state.effective_effort(Model::Sol62, Thinking::Max, true),
+            Thinking::Max
+        );
+        assert!(
+            state
+                .sampling_update(Model::Sol62, Thinking::Max, true, 5)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn sampling_update_repins_compacted_without_emitting_configuration_update() {
+        let mut state = ReasoningState::default();
+        assert!(
+            state
+                .sampling_update(Model::Sol62, Thinking::High, true, 0)
+                .is_none()
+        );
+        state.compacted();
+
+        let update = state.sampling_update(Model::Sol62, Thinking::Medium, true, 2);
+        assert!(update.is_none());
+        assert_eq!(
+            state.request_effort(Model::Sol62, Thinking::Medium, true),
+            Thinking::Medium
+        );
+        assert_eq!(
+            state.effective_effort(Model::Sol62, Thinking::Medium, true),
+            Thinking::Medium
+        );
     }
 }

@@ -227,7 +227,8 @@ fn content_text(content: &[crate::client::ContentItem]) -> String {
         .iter()
         .map(|item| match item {
             crate::client::ContentItem::InputText { text }
-            | crate::client::ContentItem::OutputText { text, .. } => text.to_string(),
+            | crate::client::ContentItem::OutputText { text, .. }
+            | crate::client::ContentItem::Refusal { refusal: text } => text.to_string(),
             crate::client::ContentItem::InputImage { .. }
             | crate::client::ContentItem::InputImageFile { .. } => "[image]".to_owned(),
             crate::client::ContentItem::InputAudio { .. } => "[audio]".to_owned(),

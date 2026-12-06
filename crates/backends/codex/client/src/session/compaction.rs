@@ -107,10 +107,44 @@ pub(crate) fn remove_first_item(items: &mut Vec<ResponseItem>) {
     if items.is_empty() {
         return;
     }
-    let removed = items.remove(0);
+    let anchor_len = anchor_prefix_len(items);
+    let remove_index = if anchor_len < items.len() {
+        anchor_len
+    } else {
+        0
+    };
+    let removed = items.remove(remove_index);
     if let Some(call_id) = paired_call_id(&removed) {
         items.retain(|item| paired_call_id(item) != Some(call_id));
     }
+}
+
+fn anchor_prefix_len(items: &[ResponseItem]) -> usize {
+    let mut seen_task_user = false;
+    let mut count = 0;
+    for item in items {
+        match item {
+            ResponseItem::Message {
+                role: crate::client::MessageRole::Developer,
+                ..
+            } => count += 1,
+            ResponseItem::Message {
+                role: crate::client::MessageRole::User,
+                ..
+            } => {
+                if is_contextual_user_message(item) {
+                    count += 1;
+                } else if !seen_task_user {
+                    seen_task_user = true;
+                    count += 1;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    count
 }
 
 fn paired_call_id(item: &ResponseItem) -> Option<&str> {
@@ -456,7 +490,9 @@ fn message_text_token_count(item: &ResponseItem) -> usize {
 
 fn content_text(content: &ContentItem) -> Option<&str> {
     match content {
-        ContentItem::InputText { text } | ContentItem::OutputText { text, .. } => Some(text),
+        ContentItem::InputText { text }
+        | ContentItem::OutputText { text, .. }
+        | ContentItem::Refusal { refusal: text } => Some(text),
         ContentItem::InputImage { .. }
         | ContentItem::InputImageFile { .. }
         | ContentItem::InputAudio { .. } => None,
@@ -471,7 +507,9 @@ fn truncate_message_text(mut item: ResponseItem, max_tokens: usize) -> Option<Re
     let mut truncated = Vec::with_capacity(content.len());
     for mut content_item in std::mem::take(content) {
         match &mut content_item {
-            ContentItem::InputText { text } | ContentItem::OutputText { text, .. } => {
+            ContentItem::InputText { text }
+            | ContentItem::OutputText { text, .. }
+            | ContentItem::Refusal { refusal: text } => {
                 if remaining == 0 {
                     continue;
                 }
@@ -583,4 +621,124 @@ fn original_image_bytes_estimate(image_url: &str) -> Option<usize> {
 
 const fn approx_tokens(bytes: usize) -> usize {
     bytes.saturating_add(APPROX_BYTES_PER_TOKEN - 1) / APPROX_BYTES_PER_TOKEN
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::MessageRole;
+
+    fn msg(role: MessageRole, text: &str) -> ResponseItem {
+        let part = match role {
+            MessageRole::Assistant => ContentItem::output_text(text),
+            _ => ContentItem::input_text(text),
+        };
+        ResponseItem::message(role, [part])
+    }
+
+    fn json_vec(items: &[ResponseItem]) -> Vec<serde_json::Value> {
+        items
+            .iter()
+            .map(|item| serde_json::to_value(item).expect("serializes"))
+            .collect()
+    }
+
+    #[test]
+    fn remove_first_item_preserves_leading_anchors_and_drops_paired_tool_calls() {
+        let dev = msg(MessageRole::Developer, "developer instructions");
+        let env = msg(
+            MessageRole::User,
+            "<environment_context>\ncwd=/tmp\n</environment_context>",
+        );
+        let task = msg(MessageRole::User, "fix the bug");
+        let assistant = msg(MessageRole::Assistant, "investigating");
+        let call: ResponseItem = serde_json::from_value(serde_json::json!({
+            "type": "function_call",
+            "call_id": "call_1",
+            "name": "exec_command",
+            "arguments": "{}"
+        }))
+        .expect("function_call deserializes");
+        let output = ResponseItem::function_call_output(
+            "call_1".to_owned(),
+            FunctionOutputBody::Text("ok".into()),
+        );
+        let followup = msg(MessageRole::User, "next step");
+        let final_assistant = msg(MessageRole::Assistant, "done");
+
+        let mut history = vec![
+            dev.clone(),
+            env.clone(),
+            task.clone(),
+            assistant,
+            call,
+            output,
+            followup.clone(),
+            final_assistant.clone(),
+        ];
+
+        remove_first_item(&mut history);
+        assert_eq!(history.len(), 7);
+        assert_eq!(
+            json_vec(&history[..3]),
+            json_vec(&[dev.clone(), env.clone(), task.clone()])
+        );
+        assert!(matches!(history[3], ResponseItem::FunctionCall { .. }));
+
+        remove_first_item(&mut history);
+        assert_eq!(
+            json_vec(&history),
+            json_vec(&[
+                dev.clone(),
+                env.clone(),
+                task.clone(),
+                followup,
+                final_assistant.clone(),
+            ])
+        );
+
+        remove_first_item(&mut history);
+        assert_eq!(
+            json_vec(&history),
+            json_vec(&[dev.clone(), env.clone(), task.clone(), final_assistant])
+        );
+
+        remove_first_item(&mut history);
+        assert_eq!(
+            json_vec(&history),
+            json_vec(&[dev, env.clone(), task.clone()])
+        );
+
+        remove_first_item(&mut history);
+        assert_eq!(json_vec(&history), json_vec(&[env, task]));
+    }
+
+    #[test]
+    fn remove_first_item_falls_back_to_index_zero_when_only_anchors_remain() {
+        let dev = msg(MessageRole::Developer, "developer instructions");
+        let task = msg(MessageRole::User, "only task");
+        let mut history = vec![dev, task.clone()];
+
+        remove_first_item(&mut history);
+        assert_eq!(json_vec(&history), json_vec(&[task]));
+
+        remove_first_item(&mut history);
+        assert!(history.is_empty());
+    }
+
+    #[test]
+    fn refusal_contributes_to_model_visible_len_and_session_output_text() {
+        let refusal = ResponseItem::message(
+            MessageRole::Assistant,
+            [ContentItem::refusal("refused response")],
+        );
+        assert_eq!(
+            estimate::model_visible_len(&refusal),
+            "refused response".len()
+        );
+        assert_eq!(
+            super::super::response::output_text(&[refusal]),
+            "refused response"
+        );
+    }
 }

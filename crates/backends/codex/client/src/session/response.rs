@@ -886,18 +886,21 @@ pub(super) fn estimate_cost(
     }
 }
 
-fn output_text(items: &[ResponseItem]) -> String {
+pub(super) fn output_text(items: &[ResponseItem]) -> String {
     items
         .iter()
         .filter_map(|item| {
             let ResponseItem::Message { content, .. } = item else {
                 return None;
             };
-            Some(content.iter().filter_map(|content| {
-                let ContentItem::OutputText { text, .. } = content else {
-                    return None;
-                };
-                Some(text.as_ref())
+            Some(content.iter().filter_map(|content| match content {
+                ContentItem::OutputText { text, .. } | ContentItem::Refusal { refusal: text } => {
+                    Some(text.as_ref())
+                }
+                ContentItem::InputText { .. }
+                | ContentItem::InputImage { .. }
+                | ContentItem::InputImageFile { .. }
+                | ContentItem::InputAudio { .. } => None,
             }))
         })
         .flatten()

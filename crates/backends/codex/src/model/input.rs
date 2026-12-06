@@ -1,5 +1,5 @@
 use crate::client::{
-    ModelConfig, Prompt, PromptMessageRole,
+    ModelConfig, Prompt, PromptMessageRole, Thinking,
     responses::{
         ContentItem, FunctionOutputBody, FunctionOutputContent, MessageRole, ResponseItem,
     },
@@ -12,12 +12,16 @@ use super::context::{ContextSnapshot, HOST_INSTRUCTIONS_ID_PREFIX, permissions_i
 
 pub(in crate::model) fn task_input(
     config: &ModelConfig,
+    thinking: Thinking,
     prompt: &Prompt,
     user_content: Vec<ContentItem>,
     context: &ContextSnapshot,
     has_subagents: bool,
 ) -> Vec<ResponseItem> {
-    let mut input = vec![developer_context(config, has_subagents), context.full_item()];
+    let mut input = vec![
+        developer_context(config, thinking, has_subagents),
+        context.full_item(),
+    ];
     input.extend(prompt_messages(prompt, user_content));
     input
 }
@@ -100,11 +104,14 @@ const PROACTIVE_MULTI_AGENT_MODE: &str = concat!(
     "</multi_agent_mode>"
 );
 
-pub(in crate::model) const MULTI_AGENT_MODES: [&str; 2] =
-    [EXPLICIT_REQUEST_ONLY_MULTI_AGENT_MODE, PROACTIVE_MULTI_AGENT_MODE];
+pub(in crate::model) const MULTI_AGENT_MODES: [&str; 2] = [
+    EXPLICIT_REQUEST_ONLY_MULTI_AGENT_MODE,
+    PROACTIVE_MULTI_AGENT_MODE,
+];
 
 pub(in crate::model) fn developer_context(
     config: &ModelConfig,
+    thinking: Thinking,
     has_subagents: bool,
 ) -> ResponseItem {
     let mut text = format!(
@@ -115,7 +122,7 @@ pub(in crate::model) fn developer_context(
     .trim_end()
     .to_owned();
     if has_subagents {
-        let mode = match config.thinking {
+        let mode = match thinking {
             crate::client::Thinking::Ultra => PROACTIVE_MULTI_AGENT_MODE,
             _ => EXPLICIT_REQUEST_ONLY_MULTI_AGENT_MODE,
         };
@@ -130,7 +137,7 @@ pub(in crate::model) fn developer_context(
 
 #[doc(hidden)]
 pub fn developer_context_for_sim(config: &ModelConfig, has_subagents: bool) -> ResponseItem {
-    developer_context(config, has_subagents)
+    developer_context(config, config.thinking, has_subagents)
 }
 
 pub(in crate::model) fn host_context(instructions: String) -> ResponseItem {
@@ -216,5 +223,30 @@ fn function_output(output: ToolOutputBody) -> FunctionOutputBody {
                 })
                 .collect(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::Model;
+
+    #[test]
+    fn developer_context_uses_live_thinking_instead_of_stale_config() {
+        let mut config = ModelConfig::for_sim(Model::Sol62);
+        config.thinking = Thinking::Max;
+
+        let live_ultra = developer_context(&config, Thinking::Ultra, true);
+        let live_ultra_json = serde_json::to_string(&live_ultra).expect("serializes");
+        assert!(live_ultra_json.contains("Proactive multi-agent delegation is active."));
+
+        let sim_max = developer_context_for_sim(&config, true);
+        let sim_max_json = serde_json::to_string(&sim_max).expect("serializes");
+        assert!(sim_max_json.contains("Do not spawn sub-agents unless the user"));
+
+        config.thinking = Thinking::Ultra;
+        let live_high = developer_context(&config, Thinking::High, true);
+        let live_high_json = serde_json::to_string(&live_high).expect("serializes");
+        assert!(live_high_json.contains("Do not spawn sub-agents unless the user"));
     }
 }

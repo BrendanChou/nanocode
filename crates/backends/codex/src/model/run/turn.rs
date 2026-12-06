@@ -510,12 +510,14 @@ impl ModelRun {
         let host_instructions = self.config.host_instructions();
         if let Some(update) = session.context.update(current_context) {
             if update.full {
-                session
-                    .conversation
-                    .append_canonical_context(
-                        developer_context(&self.config, session.tools.contains("spawn_agent")),
-                        update.item,
-                    );
+                session.conversation.append_canonical_context(
+                    developer_context(
+                        &self.config,
+                        self.thinking,
+                        session.tools.contains("spawn_agent"),
+                    ),
+                    update.item,
+                );
                 session
                     .context
                     .observe_host_instructions(&host_instructions);
@@ -616,6 +618,7 @@ impl ModelRun {
             );
             let mut history = task_input(
                 &self.config,
+                self.thinking,
                 &task,
                 user_content,
                 &context_snapshot,
@@ -955,6 +958,7 @@ impl ModelRun {
         let mut nudged = false;
         let mut finish_check = FinishCheck::Due;
         let mut persistence_final = None;
+        let mut commentary_only_loops = 0_usize;
         let mut acted = resumed;
         loop {
             let call_index = self.stats.model_calls + 1;
@@ -1035,15 +1039,13 @@ impl ModelRun {
                     }
                 )
             });
-            let end_turn = if code_calls.is_empty()
-                && end_turn.is_none()
-                && final_message.is_none()
-                && has_commentary
-            {
-                Some(false)
-            } else {
-                end_turn
-            };
+            let end_turn = resolve_commentary_end_turn(
+                end_turn,
+                !code_calls.is_empty(),
+                final_message.is_some(),
+                has_commentary,
+                &mut commentary_only_loops,
+            );
             let previous_history = session.conversation.shared_history();
             session
                 .conversation
@@ -1372,5 +1374,65 @@ impl FinishCheck {
             }
             Self::Settled => None,
         }
+    }
+}
+
+const MAX_CONSECUTIVE_COMMENTARY_LOOPS: usize = 4;
+
+const fn resolve_commentary_end_turn(
+    end_turn: Option<bool>,
+    has_code_calls: bool,
+    has_final_message: bool,
+    has_commentary: bool,
+    commentary_only_loops: &mut usize,
+) -> Option<bool> {
+    if !has_code_calls && !has_final_message && has_commentary {
+        if *commentary_only_loops < MAX_CONSECUTIVE_COMMENTARY_LOOPS {
+            *commentary_only_loops += 1;
+            return Some(false);
+        }
+        return match end_turn {
+            Some(false) => None,
+            other => other,
+        };
+    }
+    *commentary_only_loops = 0;
+    end_turn
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commentary_only_loop_is_capped_at_four_and_resets_on_progress() {
+        let mut loops = 0;
+        for expected in 1..=4 {
+            assert_eq!(
+                resolve_commentary_end_turn(None, false, false, true, &mut loops),
+                Some(false)
+            );
+            assert_eq!(loops, expected);
+        }
+        assert_eq!(
+            resolve_commentary_end_turn(None, false, false, true, &mut loops),
+            None
+        );
+        assert_eq!(
+            resolve_commentary_end_turn(Some(false), false, false, true, &mut loops),
+            None
+        );
+        assert_eq!(loops, 4);
+
+        assert_eq!(
+            resolve_commentary_end_turn(None, true, false, true, &mut loops),
+            None
+        );
+        assert_eq!(loops, 0);
+        assert_eq!(
+            resolve_commentary_end_turn(None, false, false, true, &mut loops),
+            Some(false)
+        );
+        assert_eq!(loops, 1);
     }
 }

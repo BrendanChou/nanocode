@@ -178,7 +178,7 @@ impl ModelRun {
                 let canonical_context = snapshot.full_item();
                 conversation.install_mid_turn_compaction(
                     item,
-                    developer_context(&self.config, has_subagents),
+                    developer_context(&self.config, self.thinking, has_subagents),
                     canonical_context,
                     factory.profile().prefix(),
                 );
@@ -550,9 +550,7 @@ impl ModelRun {
                             let Some(source) = error.responses_error() else {
                                 return Err(error);
                             };
-                            if source.is_context_window_exceeded()
-                                && history.remove_first_item()
-                            {
+                            if source.is_context_window_exceeded() && history.remove_first_item() {
                                 continue;
                             }
                             if source.retry_advice().is_some() {

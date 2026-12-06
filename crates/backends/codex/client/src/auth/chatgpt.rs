@@ -166,7 +166,7 @@ impl ChatGptLogin {
         login::start_with_issuer(auth_file.into(), AUTH_ISSUER, true).await
     }
 
-    pub fn requires_paste(&self) -> bool {
+    pub const fn requires_paste(&self) -> bool {
         self.listener.is_none()
     }
 

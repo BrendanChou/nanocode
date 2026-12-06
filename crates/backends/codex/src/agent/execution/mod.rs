@@ -236,6 +236,7 @@ pub trait ExecutionPolicy: Send + Sync {
         })
     }
 
+    #[allow(clippy::type_complexity)]
     fn carry_steers<'a>(
         &'a self,
         _operation_id: String,
@@ -434,7 +435,7 @@ impl ExecutionConfig {
         self.policy = Some(ExecutionPolicyRecipe::PerAgent(factory));
     }
 
-    pub(crate) fn for_facts_child(&self) -> Self {
+    pub(crate) const fn for_facts_child(&self) -> Self {
         Self {
             platform: self.platform.for_new_thread(),
             policy: None,

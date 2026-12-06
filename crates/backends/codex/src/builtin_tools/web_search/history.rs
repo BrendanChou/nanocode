@@ -64,7 +64,8 @@ fn is_context_item(item: &ContentItem) -> bool {
         ContentItem::InputImage { .. }
         | ContentItem::InputImageFile { .. }
         | ContentItem::InputAudio { .. }
-        | ContentItem::OutputText { .. } => false,
+        | ContentItem::OutputText { .. }
+        | ContentItem::Refusal { .. } => false,
     }
 }
 
@@ -82,7 +83,9 @@ fn truncate_assistant_text(messages: &mut Vec<ResponseItem>, max_tokens: usize) 
             return true;
         }
         content.retain_mut(|part| {
-            let ContentItem::OutputText { text, .. } = part else {
+            let (ContentItem::OutputText { text, .. } | ContentItem::Refusal { refusal: text }) =
+                part
+            else {
                 return true;
             };
             if remaining == 0 {

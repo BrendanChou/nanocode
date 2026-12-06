@@ -785,9 +785,7 @@ fn apply_chunks(
     let last = original_lines.len().saturating_sub(1);
     for (index, (line, ending)) in original_lines.into_iter().zip(line_endings).enumerate() {
         rendered.push_str(&line);
-        if index < last {
-            rendered.push_str(ending.unwrap_or(preferred_ending).as_str());
-        } else if trailing_newline {
+        if index < last || trailing_newline {
             rendered.push_str(ending.unwrap_or(preferred_ending).as_str());
         }
     }
@@ -818,7 +816,9 @@ pub fn check_patch_parity_for_sim() -> Result<(), String> {
         return Err("tab-stripped <<- heredoc not recognized".to_owned());
     };
     if !body.contains("*** Begin Patch") || !rest.is_empty() {
-        return Err(format!("unexpected tab-stripped heredoc: body={body:?} rest={rest:?}"));
+        return Err(format!(
+            "unexpected tab-stripped heredoc: body={body:?} rest={rest:?}"
+        ));
     }
     Ok(())
 }

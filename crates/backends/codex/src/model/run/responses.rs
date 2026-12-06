@@ -228,14 +228,19 @@ impl ModelRun {
                 .with_input_trace(trace.clone());
             let preparation_ns = elapsed_ns(started_at);
             let mut outcome = self.client.execute(request).instrument(span.clone()).await;
-            if let Err(error) = &outcome
+            let mut empty_retries = 0_u32;
+            let max_empty_retries = STREAM_MAX_RETRIES.min(2);
+            while let Err(error) = &outcome
                 && error
                     .responses_error()
                     .is_some_and(ResponsesError::is_empty_incomplete)
-                && let Some(omitted) = omit_images(&current)
+                && advance_empty_incomplete_retry(
+                    &mut current,
+                    &mut empty_retries,
+                    max_empty_retries,
+                    &mut images_omitted,
+                )
             {
-                current = omitted;
-                images_omitted = true;
                 let request = build(&inline_images(&self.images, current.clone()).await?)
                     .with_input_trace(trace.clone());
                 outcome = self.client.execute(request).instrument(span.clone()).await;
@@ -247,15 +252,7 @@ impl ModelRun {
                 && let Some(items) = error.responses_error().and_then(ResponsesError::cut_output)
             {
                 cuts += 1;
-                let answered = items
-                    .iter()
-                    .any(|item| !matches!(item, ResponseItem::Reasoning { .. }));
-                for item in items {
-                    if answered {
-                        cut.push(item.clone());
-                    }
-                    current.push(item);
-                }
+                append_cut_output(&mut current, &mut cut, items);
                 let request = build(&inline_images(&self.images, current.clone()).await?)
                     .with_input_trace(trace.clone());
                 outcome = self.client.execute(request).instrument(span.clone()).await;
@@ -1154,5 +1151,154 @@ fn intact_output_call_id(item: &ResponseItem) -> Option<&str> {
             }
         }
         _ => None,
+    }
+}
+
+fn advance_empty_incomplete_retry(
+    current: &mut RequestHistory,
+    empty_retries: &mut u32,
+    max_empty_retries: u32,
+    images_omitted: &mut bool,
+) -> bool {
+    if let Some(omitted) = omit_images(current) {
+        *current = omitted;
+        *images_omitted = true;
+        return true;
+    }
+    if *empty_retries < max_empty_retries {
+        *empty_retries += 1;
+        current.clear_continuation();
+        return true;
+    }
+    false
+}
+
+fn append_cut_output(
+    current: &mut RequestHistory,
+    cut: &mut Vec<ResponseItem>,
+    items: Vec<ResponseItem>,
+) {
+    current.clear_continuation();
+    let answered = items
+        .iter()
+        .any(|item| !matches!(item, ResponseItem::Reasoning { .. }));
+    for item in items {
+        if answered {
+            cut.push(item.clone());
+        }
+        current.push(item);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::responses::{ContentItem, MessageRole};
+
+    fn continued_request_history(user_content: Vec<ContentItem>) -> RequestHistory {
+        let mut managed =
+            ManagedSessionState::new(vec![ResponseItem::message(MessageRole::User, user_content)]);
+        let first = managed.generation_request();
+        managed
+            .complete_generation(
+                first,
+                Some("resp_prev".to_owned()),
+                vec![ResponseItem::message(
+                    MessageRole::Assistant,
+                    [ContentItem::output_text("ok")],
+                )],
+                None,
+                true,
+            )
+            .expect("complete first");
+        managed.commit().expect("commit first");
+        managed.append([ResponseItem::message(
+            MessageRole::User,
+            [ContentItem::input_text("follow up")],
+        )]);
+        managed.generation_request()
+    }
+
+    #[test]
+    fn text_only_empty_incomplete_clears_continuation_and_caps_at_two_retries() {
+        let mut current = continued_request_history(vec![ContentItem::input_text("hello")]);
+        assert_eq!(current.previous_response_id(), Some("resp_prev"));
+        assert!(current.incremental_start() > 0);
+
+        let mut retries = 0;
+        let mut images_omitted = false;
+        let max_retries = STREAM_MAX_RETRIES.min(2);
+
+        assert!(advance_empty_incomplete_retry(
+            &mut current,
+            &mut retries,
+            max_retries,
+            &mut images_omitted,
+        ));
+        assert_eq!(retries, 1);
+        assert!(!images_omitted);
+        assert_eq!(current.previous_response_id(), None);
+        assert_eq!(current.incremental_start(), 0);
+
+        assert!(advance_empty_incomplete_retry(
+            &mut current,
+            &mut retries,
+            max_retries,
+            &mut images_omitted,
+        ));
+        assert_eq!(retries, 2);
+
+        assert!(!advance_empty_incomplete_retry(
+            &mut current,
+            &mut retries,
+            max_retries,
+            &mut images_omitted,
+        ));
+        assert_eq!(retries, 2);
+    }
+
+    #[test]
+    fn image_prompt_empty_incomplete_omits_images_first() {
+        let mut current = continued_request_history(vec![
+            ContentItem::input_text("describe"),
+            ContentItem::input_image("data:image/png;base64,AAAA"),
+        ]);
+        let mut retries = 0;
+        let mut images_omitted = false;
+        let max_retries = STREAM_MAX_RETRIES.min(2);
+
+        assert!(advance_empty_incomplete_retry(
+            &mut current,
+            &mut retries,
+            max_retries,
+            &mut images_omitted,
+        ));
+        assert!(images_omitted);
+        assert_eq!(retries, 0);
+        assert_eq!(current.previous_response_id(), None);
+        assert_eq!(current.incremental_start(), 0);
+    }
+
+    #[test]
+    fn append_cut_output_clears_continuation_before_pushing_items() {
+        let mut current = continued_request_history(vec![ContentItem::input_text("hello")]);
+        assert_eq!(current.previous_response_id(), Some("resp_prev"));
+        assert!(current.incremental_start() > 0);
+
+        let mut cut = Vec::new();
+        let partial = ResponseItem::message(
+            MessageRole::Assistant,
+            [ContentItem::output_text("partial")],
+        );
+        let initial_len = current.full().len();
+        append_cut_output(&mut current, &mut cut, vec![partial.clone()]);
+
+        assert_eq!(current.previous_response_id(), None);
+        assert_eq!(current.incremental_start(), 0);
+        assert_eq!(current.full().len(), initial_len + 1);
+        assert_eq!(
+            serde_json::to_value(&cut).expect("serializes"),
+            serde_json::to_value(&[partial]).expect("serializes")
+        );
     }
 }

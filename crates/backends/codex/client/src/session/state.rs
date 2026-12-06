@@ -481,11 +481,15 @@ impl RequestHistory {
         self.full.push(item);
     }
 
+    pub fn clear_continuation(&mut self) {
+        self.incremental_start = 0;
+        self.previous_response_id = None;
+    }
+
     pub fn replace_from(&mut self, start: usize, items: Vec<ResponseItem>, continued: bool) {
         self.full.replace_suffix(start, items);
         if !continued {
-            self.incremental_start = 0;
-            self.previous_response_id = None;
+            self.clear_continuation();
         }
     }
 
@@ -510,8 +514,7 @@ impl RequestHistory {
             context_window_tokens,
         );
         if rewritten > 0 {
-            self.incremental_start = 0;
-            self.previous_response_id = None;
+            self.clear_continuation();
         }
     }
 }

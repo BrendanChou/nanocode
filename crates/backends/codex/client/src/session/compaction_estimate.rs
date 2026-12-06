@@ -4,9 +4,9 @@ pub(super) fn model_visible_len(item: &ResponseItem) -> usize {
         ResponseItem::Message { content, .. } => content
             .iter()
             .map(|part| match part {
-                ContentItem::InputText { text } | ContentItem::OutputText { text, .. } => {
-                    text.len()
-                }
+                ContentItem::InputText { text }
+                | ContentItem::OutputText { text, .. }
+                | ContentItem::Refusal { refusal: text } => text.len(),
                 ContentItem::InputImage { image_url, detail } => image_bytes(image_url, *detail),
                 ContentItem::InputImageFile { detail, .. } => image_file_bytes(*detail),
                 ContentItem::InputAudio { audio_url } => audio_bytes(audio_url),

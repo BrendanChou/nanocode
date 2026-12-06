@@ -996,6 +996,36 @@ fn top_level_tools(
     to_raw_value(&tools).ok()
 }
 
+fn has_direct_mode_tools(canonical: ResponsesInput<'_>) -> bool {
+    let mut saw_tool = false;
+    let mut has_exec = false;
+    for item in canonical.iter() {
+        if let ResponseItem::AdditionalTools { tools, .. } = item {
+            inspect_tool_definitions(tools, &mut saw_tool, &mut has_exec);
+        }
+    }
+    saw_tool && !has_exec
+}
+
+fn inspect_tool_definitions(tools: &[ToolDefinition], saw_tool: &mut bool, has_exec: &mut bool) {
+    for tool in tools {
+        match tool {
+            ToolDefinition::Function { name, .. } | ToolDefinition::Custom { name, .. } => {
+                *saw_tool = true;
+                if &**name == "exec" {
+                    *has_exec = true;
+                }
+            }
+            ToolDefinition::Namespace { tools, .. } => {
+                inspect_tool_definitions(tools, saw_tool, has_exec);
+            }
+            ToolDefinition::ToolSearch { .. } | ToolDefinition::WebSearch { .. } => {
+                *saw_tool = true;
+            }
+        }
+    }
+}
+
 fn sorted(value: serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::Object(map) => serde_json::Value::Object(
@@ -1437,7 +1467,7 @@ impl<'a> ResponseCreate<'a> {
             .top_level_tools
             .then(|| top_level_tools(canonical, request_input.custom_tools_as_functions))
             .flatten();
-        let parallel_tool_calls = !template.lite;
+        let parallel_tool_calls = !template.lite || has_direct_mode_tools(canonical);
         Self {
             template,
             previous_response_id,
@@ -1584,4 +1614,104 @@ pub fn render_json_for_sim(
     let create = ResponseCreate::render(config, policy, canonical, continuation, profile, None)?;
     let body = create.encode()?;
     serde_json::from_str(&body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::__private::shared_request_prefix;
+    use crate::client::{MessageRole, Model};
+    use nanocode_types::responses::CustomToolFormat;
+
+    fn render_parallel_tool_calls(model: Model, tools: Vec<ToolDefinition>) -> bool {
+        let config = ModelConfig::for_sim(model);
+        let prefix =
+            shared_request_prefix("cache-key", tools, "system prompt").expect("prefix serializes");
+        let profile = RequestProfile::new("session-1", "cache-key", prefix);
+        let template = RenderTemplate::resolve(
+            &config,
+            model,
+            config.thinking,
+            config.service_tier,
+            &profile,
+        )
+        .expect("template resolves");
+        let user = [ResponseItem::message(
+            MessageRole::User,
+            [ContentItem::input_text("hello")],
+        )];
+        let encoded = template
+            .render(ResponsesInput::new(profile.prefix(), &user, None), None, 1)
+            .expect("request renders");
+        let payload: serde_json::Value = serde_json::from_str(&encoded).expect("valid json");
+        let first = payload["parallel_tool_calls"]
+            .as_bool()
+            .expect("parallel_tool_calls boolean");
+        let continued = template
+            .render(
+                ResponsesInput::new(profile.prefix(), &user, None),
+                Some(("resp_prev", profile.prefix().len())),
+                2,
+            )
+            .expect("continuation request renders");
+        let continued_payload: serde_json::Value =
+            serde_json::from_str(&continued).expect("valid json");
+        assert_eq!(
+            continued_payload["parallel_tool_calls"].as_bool(),
+            Some(first)
+        );
+        first
+    }
+
+    #[test]
+    fn lite_models_use_parallel_tool_calls_only_in_direct_mode() {
+        let code_mode_tools = vec![
+            ToolDefinition::custom(
+                "exec",
+                "run js",
+                CustomToolFormat::grammar("lark", "start: /.+/"),
+            ),
+            ToolDefinition::function(
+                "wait",
+                "wait for cell",
+                serde_json::json!({"type": "object", "properties": {}}),
+            ),
+        ];
+        let direct_mode_tools = vec![
+            ToolDefinition::function(
+                "exec_command",
+                "run command",
+                serde_json::json!({"type": "object", "properties": {}}),
+            ),
+            ToolDefinition::custom(
+                "apply_patch",
+                "edit files",
+                CustomToolFormat::grammar("lark", "start: /.+/"),
+            ),
+        ];
+        let namespaced_code_mode = vec![ToolDefinition::namespace(
+            DEFAULT_FUNCTION_NAMESPACE,
+            "",
+            code_mode_tools.clone(),
+        )];
+        let namespaced_direct_mode = vec![ToolDefinition::namespace(
+            DEFAULT_FUNCTION_NAMESPACE,
+            "",
+            direct_mode_tools.clone(),
+        )];
+
+        for model in [Model::Sol62, Model::Astra62] {
+            assert!(!render_parallel_tool_calls(model, code_mode_tools.clone()));
+            assert!(!render_parallel_tool_calls(
+                model,
+                namespaced_code_mode.clone()
+            ));
+            assert!(render_parallel_tool_calls(model, direct_mode_tools.clone()));
+            assert!(render_parallel_tool_calls(
+                model,
+                namespaced_direct_mode.clone()
+            ));
+            assert!(!render_parallel_tool_calls(model, Vec::new()));
+        }
+    }
 }

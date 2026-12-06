@@ -12,6 +12,7 @@ pub(super) fn retryable_api_error_received(
     event: &str,
     received: RetryReceipt,
 ) -> Option<(&'static str, Option<RetryAfter>)> {
+    let raw_event = event;
     let event: ApiErrorEnvelope = serde_json::from_str(event).ok()?;
     let error = event.error();
     let code = event.code();
@@ -20,8 +21,15 @@ pub(super) fn retryable_api_error_received(
     if event.is_terminal() {
         return None;
     }
-    if event.event_type.as_deref() == Some("response.incomplete") && event.has_resumable_max_output() {
-        return None;
+    if event.event_type.as_deref() == Some("response.incomplete")
+        && event.incomplete_reason() == Some("max_output_tokens")
+    {
+        if super::error::is_empty_incomplete_event(raw_event)
+            || super::error::cut_output_event(raw_event).is_some()
+        {
+            return None;
+        }
+        return Some(("incomplete_max_output_tokens", None));
     }
     let class = match (event.event_type.as_deref(), discriminator) {
         (Some("response.incomplete"), _) => "api_incomplete",
@@ -65,6 +73,12 @@ pub(super) fn api_error_has_code(event: &str, expected: &str) -> bool {
         return false;
     };
     event.code() == Some(expected)
+}
+
+pub(super) fn api_error_is_content_filter(event: &str) -> bool {
+    serde_json::from_str::<ApiErrorEnvelope>(event)
+        .ok()
+        .is_some_and(|event| event.is_content_filter())
 }
 
 pub(super) fn api_error_throttle(event: &str) -> Option<Option<std::time::Duration>> {
@@ -249,10 +263,11 @@ struct ApiErrorEnvelope {
 
 impl ApiErrorEnvelope {
     fn is_terminal(&self) -> bool {
-        [self.code.as_deref(), self.event_type.as_deref()]
-            .into_iter()
-            .flatten()
-            .any(is_terminal_response_failure)
+        self.is_content_filter()
+            || [self.code.as_deref(), self.event_type.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(is_terminal_response_failure)
             || [
                 self.error.as_ref(),
                 self.response
@@ -292,24 +307,18 @@ impl ApiErrorEnvelope {
             .or_else(|| self.error().and_then(|error| error.code.as_deref()))
     }
 
-    fn has_resumable_max_output(&self) -> bool {
-        let Some(response) = self.response.as_ref() else {
-            return false;
-        };
-        let reason = response
+    fn incomplete_reason(&self) -> Option<&str> {
+        self.response
+            .as_ref()?
             .incomplete_details
-            .as_ref()
-            .and_then(|details| details.reason.as_deref());
-        if reason != Some("max_output_tokens") {
-            return false;
-        }
-        let Some(items) = response.output.as_ref() else {
-            return false;
-        };
-        !items.is_empty()
-            && items.iter().all(|item| {
-                matches!(item["type"].as_str(), Some("reasoning" | "message"))
-            })
+            .as_ref()?
+            .reason
+            .as_deref()
+    }
+
+    fn is_content_filter(&self) -> bool {
+        self.event_type.as_deref() == Some("response.incomplete")
+            && self.incomplete_reason() == Some("content_filter")
     }
 }
 
@@ -319,8 +328,6 @@ struct ApiErrorResponse {
     error: Option<ApiErrorDetail>,
     #[serde(default)]
     incomplete_details: Option<ApiIncompleteDetails>,
-    #[serde(default)]
-    output: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Deserialize)]

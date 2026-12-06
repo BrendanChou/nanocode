@@ -5,9 +5,9 @@ use super::{
 
 pub(super) fn content_tokens(item: &ContentItem) -> usize {
     match item {
-        ContentItem::InputText { text } | ContentItem::OutputText { text, .. } => {
-            approx_tokens(text.len())
-        }
+        ContentItem::InputText { text }
+        | ContentItem::OutputText { text, .. }
+        | ContentItem::Refusal { refusal: text } => approx_tokens(text.len()),
         ContentItem::InputImage { image_url, detail } => {
             approx_tokens(if *detail == Some(ImageDetail::Original) {
                 original_image_bytes_estimate(image_url).unwrap_or(RESIZED_IMAGE_BYTES_ESTIMATE)
@@ -66,7 +66,9 @@ pub(super) fn truncate_message(mut item: ResponseItem, max_tokens: usize) -> Opt
         }
         let mut part = content.pop()?;
         match &mut part {
-            ContentItem::InputText { text } | ContentItem::OutputText { text, .. } => {
+            ContentItem::InputText { text }
+            | ContentItem::OutputText { text, .. }
+            | ContentItem::Refusal { refusal: text } => {
                 if remaining == 0 {
                     continue;
                 }

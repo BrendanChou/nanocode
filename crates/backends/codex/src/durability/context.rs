@@ -94,7 +94,9 @@ fn assistant_text(item: &ResponseItem) -> Option<String> {
         content
             .iter()
             .filter_map(|part| match part {
-                ContentItem::OutputText { text, .. } => Some(&**text),
+                ContentItem::OutputText { text, .. } | ContentItem::Refusal { refusal: text } => {
+                    Some(&**text)
+                }
                 _ => None,
             })
             .collect(),

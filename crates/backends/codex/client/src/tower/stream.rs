@@ -405,6 +405,8 @@ struct WireEvent<'a> {
     #[serde(borrow)]
     text: Option<&'a RawValue>,
     #[serde(borrow)]
+    refusal: Option<&'a RawValue>,
+    #[serde(borrow)]
     summary_index: Option<&'a RawValue>,
     #[serde(borrow)]
     content_index: Option<&'a RawValue>,
@@ -540,7 +542,7 @@ fn optional<'a, T: Deserialize<'a>>(
 fn decode_wire_event(raw: &str, responses: bool) -> Result<DecodedEvent<'_>, serde_json::Error> {
     let event = serde_json::from_str::<WireEvent<'_>>(raw)?;
     Ok(match event.kind.as_ref() {
-        "response.output_text.delta" => {
+        "response.output_text.delta" | "response.refusal.delta" => {
             let delta = required_text(event.delta, "delta")?;
             let response =
                 responses.then(|| ResponseEvent::OutputTextDelta(delta.clone().into_owned()));
@@ -654,6 +656,13 @@ fn decode_wire_event(raw: &str, responses: bool) -> Result<DecodedEvent<'_>, ser
             StreamEvent::TextDone {
                 output_index: optional(event.output_index)?,
                 text: required(event.text, "text")?,
+            },
+            None,
+        ),
+        "response.refusal.done" => (
+            StreamEvent::TextDone {
+                output_index: optional(event.output_index)?,
+                text: required(event.refusal, "refusal")?,
             },
             None,
         ),
@@ -1514,7 +1523,9 @@ fn last_output_text(items: &[ResponseItem]) -> &str {
                 return None;
             };
             content.iter().rev().find_map(|part| match part {
-                ContentItem::OutputText { text, .. } => Some(text.as_ref()),
+                ContentItem::OutputText { text, .. } | ContentItem::Refusal { refusal: text } => {
+                    Some(text.as_ref())
+                }
                 ContentItem::InputText { .. }
                 | ContentItem::InputImage { .. }
                 | ContentItem::InputImageFile { .. }
@@ -1558,7 +1569,9 @@ pub fn decode_incomplete_end_turn_for_sim(raw: &str) -> Result<Option<bool>, Str
 
 fn output_text(content: &[ContentItem]) -> Cow<'_, str> {
     let mut parts = content.iter().filter_map(|part| match part {
-        ContentItem::OutputText { text, .. } => Some(text.as_ref()),
+        ContentItem::OutputText { text, .. } | ContentItem::Refusal { refusal: text } => {
+            Some(text.as_ref())
+        }
         ContentItem::InputText { .. }
         | ContentItem::InputImage { .. }
         | ContentItem::InputImageFile { .. }
@@ -1574,6 +1587,77 @@ fn output_text(content: &[ContentItem]) -> Cow<'_, str> {
             text.push_str(second);
             text.extend(parts);
             Cow::Owned(text)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusal_content_item_deserializes_and_extracts() {
+        let item: ContentItem =
+            serde_json::from_str(r#"{"type":"refusal","refusal":"I cannot help with that."}"#)
+                .expect("refusal content item deserializes");
+        assert!(matches!(
+            item,
+            ContentItem::Refusal { ref refusal } if &**refusal == "I cannot help with that."
+        ));
+        assert_eq!(
+            output_text(std::slice::from_ref(&item)),
+            "I cannot help with that."
+        );
+
+        let items = vec![ResponseItem::Message {
+            id: None,
+            status: None,
+            phase: Some(MessagePhase::FinalAnswer),
+            role: MessageRole::Assistant,
+            content: vec![item],
+            internal_chat_message_metadata_passthrough: None,
+        }];
+        assert_eq!(last_output_text(&items), "I cannot help with that.");
+        assert_eq!(
+            final_message(&items).as_deref(),
+            Some("I cannot help with that.")
+        );
+    }
+
+    #[test]
+    fn refusal_delta_and_done_decode_as_text_events() {
+        let (delta_event, delta_resp) = decode_wire_event(
+            r#"{"type":"response.refusal.delta","output_index":0,"delta":"Cannot comply"}"#,
+            true,
+        )
+        .expect("refusal delta decodes");
+        assert!(matches!(
+            delta_event,
+            StreamEvent::TextDelta {
+                output_index: Some(0),
+                ref delta,
+            } if delta == "Cannot comply"
+        ));
+        assert!(matches!(
+            delta_resp,
+            Some(ResponseEvent::OutputTextDelta(ref text)) if text == "Cannot comply"
+        ));
+
+        let (done_event, done_resp) = decode_wire_event(
+            r#"{"type":"response.refusal.done","output_index":0,"refusal":"Cannot comply."}"#,
+            true,
+        )
+        .expect("refusal done decodes");
+        assert!(done_resp.is_none());
+        match done_event {
+            StreamEvent::TextDone {
+                output_index: Some(0),
+                text,
+            } => {
+                let decoded: Text<'_> = serde_json::from_str(text.get()).expect("valid string");
+                assert_eq!(decoded.0, "Cannot comply.");
+            }
+            _ => panic!("expected TextDone for response.refusal.done"),
         }
     }
 }
