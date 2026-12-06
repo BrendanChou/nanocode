@@ -1951,6 +1951,27 @@ impl GateLog {
             .await
     }
 
+    async fn compacted_away(&self, request_id: &str) -> Result<Option<TurnRecord>, StoreError> {
+        let task = self.facts.task().await.map_err(refused)?;
+        if !task.seen(prompt_id(request_id)).await.map_err(refused)? {
+            return Ok(None);
+        }
+        Ok(Some(TurnRecord {
+            request_id: request_id.to_owned(),
+            state: TurnState::Completed,
+            digest: String::new(),
+            prompt: None,
+            hand: None,
+            metadata: raw(&Map::new())?,
+            cancel_requested: false,
+            note: None,
+            first_seq: 0,
+            last_seq: None,
+            result: None,
+            retry: None,
+        }))
+    }
+
     async fn archived(&self, request_id: &str) -> Result<Option<TurnRecord>, StoreError> {
         let wanted = request_id.to_owned();
         let found = self
@@ -2328,7 +2349,10 @@ impl TurnLog for GateLog {
             match held {
                 Some(record) => Ok(Some(record)),
                 None if sim::mutated(sim::Mutation::ArchivedTurnUnread) => Ok(None),
-                None => self.archived(request_id).await,
+                None => match self.archived(request_id).await? {
+                    Some(record) => Ok(Some(record)),
+                    None => self.compacted_away(request_id).await,
+                },
             }
         })
     }

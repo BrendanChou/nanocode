@@ -1070,7 +1070,7 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
             .map_err(|e| format!("wa publish reply1: {e:?}"))?;
 
         let comp = wa
-            .compact([0u8; 32], b"compacted after turn 1", Vec::new(), Vec::new(), &[])
+            .compact([0u8; 32], b"compacted after turn 1", Vec::new(), (Vec::new(), Vec::new()), &[])
             .map_err(|e| format!("wa encode compact: {e:?}"))?;
         head_a = nanocode_gatelog::GateStore::append(&gates, &session_a, head_a, comp)
             .await
