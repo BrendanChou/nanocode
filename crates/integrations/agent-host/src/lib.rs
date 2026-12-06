@@ -26,7 +26,6 @@ mod cell_journals;
 mod computer;
 #[cfg(not(target_family = "wasm"))]
 #[doc(hidden)]
-pub mod sim;
 #[cfg(not(target_family = "wasm"))]
 mod gate_sessions;
 #[cfg(not(target_family = "wasm"))]

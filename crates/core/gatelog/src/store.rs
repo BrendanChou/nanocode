@@ -646,9 +646,8 @@ pub trait GateStore: MaybeSend + MaybeSync {
         })
     }
 
-    /// Stream up to `limit` gates with `seq > after` in sequence order, including gates before
-    /// `head.root` so an async search projector never skips pre-compaction turns when compaction
-    /// advances `head.root` ahead of the projector cursor.
+    /// Stream up to `limit` gates with `seq > after` in sequence order, from `head.root` when
+    /// `after` is below it: a compaction retires the gates before its root.
     fn gates_after<'a>(
         &'a self,
         session: &'a Session,

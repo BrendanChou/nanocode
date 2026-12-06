@@ -37,10 +37,9 @@ pub enum Mutation {
     ExclusiveLocking,
     ReadSwitchesSync,
     AtRiskRoundsIgnored,
-    DumpSkipsPrecompaction,
 }
 
-pub const ALL: [Mutation; 13] = [
+pub const ALL: [Mutation; 12] = [
     Mutation::OrderedAcknowledged,
     Mutation::WalDiscarded,
     Mutation::ReplyBeforeGate,
@@ -53,7 +52,6 @@ pub const ALL: [Mutation; 13] = [
     Mutation::ExclusiveLocking,
     Mutation::ReadSwitchesSync,
     Mutation::AtRiskRoundsIgnored,
-    Mutation::DumpSkipsPrecompaction,
 ];
 
 pub const COVERAGE: &[&str] = &[
@@ -98,7 +96,6 @@ impl Mutation {
             Self::ExclusiveLocking => "native_exclusive_locking",
             Self::ReadSwitchesSync => "native_read_switches_sync",
             Self::AtRiskRoundsIgnored => "native_at_risk_rounds_ignored",
-            Self::DumpSkipsPrecompaction => "native_dump_skips_precompaction",
         }
     }
 
@@ -119,8 +116,7 @@ impl Mutation {
             | Self::CacheUnbounded
             | Self::ExclusiveLocking
             | Self::ReadSwitchesSync
-            | Self::AtRiskRoundsIgnored
-            | Self::DumpSkipsPrecompaction => Invariant::D6,
+            | Self::AtRiskRoundsIgnored => Invariant::D6,
         }
     }
 
@@ -836,16 +832,9 @@ fn check_wal_at_risk_jsonl_dst(run: &mut Run, root: &Path) {
     } else {
         nanocode_gatelog::sim::Mutation::None
     };
-    let host_mut = if run.is(super::WriteSetMutation::Native(Mutation::DumpSkipsPrecompaction)) {
-        nanocode_agent_host::sim::Mutation::DumpSkipsPrecompaction
-    } else {
-        nanocode_agent_host::sim::Mutation::None
-    };
     nanocode_gatelog::sim::mutate(gl_mut);
-    nanocode_agent_host::sim::mutate(host_mut);
     let res = run_wal_at_risk_jsonl_dst(root, run.seed);
     nanocode_gatelog::sim::mutate(nanocode_gatelog::sim::Mutation::None);
-    nanocode_agent_host::sim::mutate(nanocode_agent_host::sim::Mutation::None);
     match res {
         Ok(()) => run.cover("native_wal_at_risk_jsonl"),
         Err(error) => run.fail(Invariant::D6, error),
@@ -869,7 +858,7 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
     let big_expected = String::from_utf8(big_payload.clone())
         .map_err(|e| format!("utf8 big payload: {e}"))?;
 
-    let (expected_a_gates, expected_b_gates) = block_on(async {
+    let (expected_a_gates, root_a, expected_b_gates, early) = block_on(async {
         let writer_sql = std::sync::Arc::new(
             nanocode_store_sqlite::Sqlite::waiting(
                 &db,
@@ -1063,6 +1052,17 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
         wa.published()
             .map_err(|e| format!("wa publish reply1: {e:?}"))?;
 
+        let mut early = Vec::new();
+        let dumped = nanocode_agent_host::dump_jsonl(
+            &nanocode_agent_host::DumpOptions {
+                db: db.clone(),
+                session: Some(sess_a.clone()),
+            },
+            &mut early,
+        )
+        .await
+        .map_err(|e| format!("pre-compaction dump_jsonl failed: {e}"));
+        let early = dumped.map(|_| scanned_dump(&String::from_utf8_lossy(&early), &big_expected));
         let comp = wa
             .compact([0u8; 32], b"compacted after turn 1", Vec::new(), (Vec::new(), Vec::new()), &[])
             .map_err(|e| format!("wa encode compact: {e:?}"))?;
@@ -1137,7 +1137,12 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
         r1.join().map_err(|_| "r1 WAL reader thread panicked".to_owned())?;
         r2.join().map_err(|_| "r2 WAL contender thread panicked".to_owned())?;
         let _ = writer_sql.close().await;
-        Ok::<(u64, u64), String>((head_a.last, head_b.last))
+        Ok::<(u64, u64, u64, Result<(bool, bool, bool), String>), String>((
+            head_a.last,
+            head_a.root,
+            head_b.last,
+            early,
+        ))
     })?;
 
     if let Some(err) = reader_error.get().as_ref().clone() {
@@ -1159,12 +1164,13 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
         let _ = std::fs::remove_dir_all(&dir);
         return Err(format!("dump_jsonl expected 2 sessions, got {}", stats.sessions));
     }
-    if stats.gates != expected_a_gates + expected_b_gates {
+    let kept_a = expected_a_gates + 1 - root_a.max(1);
+    if stats.gates != kept_a + expected_b_gates {
         let _ = std::fs::remove_dir_all(&dir);
         return Err(format!(
             "dump_jsonl gate count mismatch: got {} expected {}",
             stats.gates,
-            expected_a_gates + expected_b_gates
+            kept_a + expected_b_gates
         ));
     }
 
@@ -1219,7 +1225,7 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
             stats.entries, parsed_entries
         ));
     }
-    let want_a: std::collections::BTreeSet<u64> = (1..=expected_a_gates).collect();
+    let want_a: std::collections::BTreeSet<u64> = (root_a.max(1)..=expected_a_gates).collect();
     if seqs_a != want_a {
         return Err(format!("session A seqs {:?} != expected {:?}", seqs_a, want_a));
     }
@@ -1227,14 +1233,32 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
     if seqs_b != want_b {
         return Err(format!("session B seqs {:?} != expected {:?}", seqs_b, want_b));
     }
-    if !found_pre_compact_prompt {
-        return Err("dump_jsonl dropped pre-compaction prompt gate".to_owned());
+    if found_pre_compact_prompt || found_big_plain || found_at_risk_gate {
+        return Err("dump_jsonl read gates its compaction retired".to_owned());
     }
-    if !found_big_plain {
+    let (early_prompt, early_big, early_at_risk) = early?;
+    if !early_prompt {
+        return Err("dump_jsonl dropped the pre-compaction prompt gate".to_owned());
+    }
+    if !early_big {
         return Err("dump_jsonl failed to decompress 80 KiB zstd chunked tool result".to_owned());
     }
-    if !found_at_risk_gate {
+    if !early_at_risk {
         return Err("dump_jsonl missing at_risk checkpoint gate".to_owned());
     }
     Ok(())
+}
+
+fn scanned_dump(text: &str, big: &str) -> (bool, bool, bool) {
+    let (mut prompt, mut chunked, mut at_risk) = (false, false, false);
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let content = v["entry"]["content"].as_str();
+        prompt |= v["kind"].as_str() == Some("input") && content == Some("pre-compact turn");
+        chunked |= v["kind"].as_str() == Some("result") && content == Some(big);
+        at_risk |= v["gate_kind"].as_str() == Some("at_risk");
+    }
+    (prompt, chunked, at_risk)
 }

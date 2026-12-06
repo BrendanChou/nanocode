@@ -43,12 +43,13 @@ pub enum Mutation {
     TemplateDictUnshipped,
     SectionsUnpaged,
     RowsUnretired,
+    CompactionRowsKept,
     RowsCopied,
     HarnessDeduplicated,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 42] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -88,6 +89,7 @@ impl Mutation {
         Self::TemplateDictUnshipped,
         Self::SectionsUnpaged,
         Self::RowsUnretired,
+        Self::CompactionRowsKept,
         Self::RowsCopied,
         Self::HarnessDeduplicated,
     ];
@@ -135,6 +137,7 @@ impl Mutation {
             Self::ColdSealTakesAll => "cold_seal_takes_all",
             Self::SectionsUnpaged => "sections_unpaged",
             Self::RowsUnretired => "rows_unretired",
+            Self::CompactionRowsKept => "compaction_rows_kept",
             Self::RowsCopied => "rows_copied",
             Self::HarnessDeduplicated => "harness_deduplicated",
         }

@@ -34,9 +34,10 @@ pub enum Mutation {
     DeltaCompactionChained,
     SpillUnprobed,
     TemplateDictUnshipped,
+    RowsKept,
 }
 
-pub const ALL: [Mutation; 16] = [
+pub const ALL: [Mutation; 17] = [
     Mutation::DuplicateCommitted,
     Mutation::FenceUnchecked,
     Mutation::UncertainRetried,
@@ -53,6 +54,7 @@ pub const ALL: [Mutation; 16] = [
     Mutation::DeltaCompactionChained,
     Mutation::SpillUnprobed,
     Mutation::TemplateDictUnshipped,
+    Mutation::RowsKept,
 ];
 
 pub const COVERAGE: &[&str] = &[
@@ -63,6 +65,7 @@ pub const COVERAGE: &[&str] = &[
     "sqlite_chunked",
     "sqlite_spilled",
     "sqlite_compacted",
+    "sqlite_rows_retired",
     "sqlite_fault_before",
     "sqlite_fault_unadmitted",
     "sqlite_fault_within",
@@ -113,7 +116,7 @@ impl Mutation {
             | Self::TemplateDictUnshipped => Invariant::D1,
             Self::FenceUnchecked | Self::ClaimUnchecked | Self::StaleClaimed => Invariant::D4,
             Self::UncertainRetried => Invariant::D3,
-            Self::RootWrittenEveryGate => Invariant::D6,
+            Self::RootWrittenEveryGate | Self::RowsKept => Invariant::D6,
         }
     }
 
@@ -131,6 +134,7 @@ impl Mutation {
             Self::DeltaCompactionChained => gatelog::sim::Mutation::DeltaCompactionChained,
             Self::SpillUnprobed => gatelog::sim::Mutation::SpillUnprobed,
             Self::TemplateDictUnshipped => gatelog::sim::Mutation::TemplateDictUnshipped,
+            Self::RowsKept => gatelog::sim::Mutation::CompactionRowsKept,
             Self::LiveErrorMasked
             | Self::ClaimUnchecked
             | Self::StaleClaimed
@@ -373,11 +377,23 @@ enum Statement {
     LiveTip,
     Template,
     PutTemplate,
+    RetireGates,
+    RetireSpill,
+    RetireGatesBelow,
+    RetireSpillBelow,
 }
 
 impl Statement {
     fn of(sql: &str) -> Self {
-        let kind = if sql.starts_with("CREATE TABLE") && sql.contains("mws_spill") {
+        let kind = if sql.starts_with("DELETE FROM mws_gate WHERE id >= CAST(?1") {
+            Self::RetireGatesBelow
+        } else if sql.starts_with("DELETE FROM mws_spill WHERE gate >= CAST(?1") {
+            Self::RetireSpillBelow
+        } else if sql.starts_with("DELETE FROM mws_gate") {
+            Self::RetireGates
+        } else if sql.starts_with("DELETE FROM mws_spill") {
+            Self::RetireSpill
+        } else if sql.starts_with("CREATE TABLE") && sql.contains("mws_spill") {
             Self::CreateSpill
         } else if sql.starts_with("CREATE TABLE") {
             Self::Create
@@ -468,7 +484,15 @@ impl Statement {
     const fn writes_rows(self) -> bool {
         matches!(
             self,
-            Self::Gate | Self::SoleGate | Self::Spill | Self::SoleSpill | Self::PutTemplate
+            Self::Gate
+                | Self::SoleGate
+                | Self::Spill
+                | Self::SoleSpill
+                | Self::PutTemplate
+                | Self::RetireGates
+                | Self::RetireSpill
+                | Self::RetireGatesBelow
+                | Self::RetireSpillBelow
         )
     }
 }
@@ -541,7 +565,13 @@ impl Tables {
             Statement::SpillPresent => Ok(vec![vec![Cell::Text(
                 u8::from(self.spill_table).to_string(),
             )]]),
-            Statement::Spill | Statement::SoleSpill | Statement::Spilled if !self.spill_table => {
+            Statement::Spill
+            | Statement::SoleSpill
+            | Statement::Spilled
+            | Statement::RetireSpill
+            | Statement::RetireSpillBelow
+                if !self.spill_table =>
+            {
                 Err(StoreError::Backend("no such table: mws_spill".to_owned()))
             }
             Statement::ReadFormat => Ok(self
@@ -580,6 +610,40 @@ impl Tables {
                     Ok(Vec::new())
                 }
             }
+            Statement::RetireGatesBelow | Statement::RetireSpillBelow => {
+                let (from, to) = (params.int(0), params.int(1));
+                if kind == Statement::RetireGatesBelow {
+                    let retired: Vec<i64> = self.gates.range(from..to).map(|(id, _)| *id).collect();
+                    if !retired.is_empty() {
+                        points.insert("sqlite_rows_retired");
+                    }
+                    for id in retired {
+                        self.gates.remove(&id);
+                    }
+                } else {
+                    self.spill.retain(|(gate, _), _| *gate < from || *gate >= to);
+                }
+                Ok(Vec::new())
+            }
+            Statement::RetireGates | Statement::RetireSpill => {
+                span(1);
+                let Some(root) = self.roots.get(&params.int(0)) else {
+                    return Ok(Vec::new());
+                };
+                let (from, to) = (root.slot * SPAN, root.slot * SPAN + root.root);
+                if kind == Statement::RetireGates {
+                    let retired: Vec<i64> = self.gates.range(from..to).map(|(id, _)| *id).collect();
+                    if !retired.is_empty() {
+                        points.insert("sqlite_rows_retired");
+                    }
+                    for id in retired {
+                        self.gates.remove(&id);
+                    }
+                } else {
+                    self.spill.retain(|(gate, _), _| *gate < from || *gate >= to);
+                }
+                Ok(Vec::new())
+            }
             Statement::MoveRootSole => {
                 if let Some(root) = self.roots.get_mut(&params.int(0)) {
                     root.root = params.int(1);
@@ -606,7 +670,15 @@ impl Tables {
                 Ok(vec![vec![Cell::Text(id.to_string())]])
             }
             Statement::SoleGate => {
-                let answer = self.insert_gate(params.int(0), params.blob(1), params.blob(2));
+                let id = params.int(0);
+                let end = (id / SPAN + 1) * SPAN;
+                if self.gates.range(id + 1..end).next().is_some() {
+                    points.insert("sqlite_duplicate_id");
+                    return Err(StoreError::Backend(
+                        "NOT NULL constraint failed: mws_gate.body".to_owned(),
+                    ));
+                }
+                let answer = self.insert_gate(id, params.blob(1), params.blob(2));
                 if answer.is_err() {
                     points.insert("sqlite_duplicate_id");
                 }
@@ -1314,8 +1386,33 @@ impl Sim<'_> {
         let mut ids = BTreeSet::new();
         self.run.checked(Invariant::D4);
         self.run.checked(Invariant::D2);
+        let enrolled = i64::from_ne_bytes(key.to_ne_bytes());
+        let floor = self.db.with(|state| {
+            state
+                .tables
+                .roots
+                .get(&enrolled)
+                .map_or(1, |root| u64::try_from(root.root.max(1)).expect("a positive root"))
+        });
+        let index = |seq: u64| {
+            seq.checked_sub(floor)
+                .and_then(|at| rows.get(usize::try_from(at).ok()?))
+        };
+        self.run.checked(Invariant::D6);
+        if let Some((first, _)) = rows.first()
+            && *first < floor
+        {
+            self.run.fail(
+                Invariant::D6,
+                format!(
+                    "the store still holds gates {first} through {} below the compaction root {floor}",
+                    floor - 1
+                ),
+            );
+            return;
+        }
         for (at, (seq, gate)) in rows.iter().enumerate() {
-            let expected = at as u64 + 1;
+            let expected = floor + at as u64;
             let decoded = match gatelog::decode(key, &gate.body) {
                 Ok(decoded) => decoded,
                 Err(error) => {
@@ -1348,8 +1445,8 @@ impl Sim<'_> {
             }
         }
         self.run.checked(Invariant::D1);
-        for (seq, sent) in &self.acked {
-            let held = rows.get(usize::try_from(*seq).expect("a seq fits") - 1);
+        for (seq, sent) in self.acked.range(floor..) {
+            let held = index(*seq);
             if held.is_none_or(|(_, gate)| *gate.body != sent.body[..]) {
                 self.run.fail(
                     Invariant::D1,
@@ -1364,7 +1461,6 @@ impl Sim<'_> {
                 );
             }
         }
-        let enrolled = i64::from_ne_bytes(key.to_ne_bytes());
         let unclaimed = self
             .db
             .with(|state| !state.tables.roots.contains_key(&enrolled));
@@ -1384,15 +1480,12 @@ impl Sim<'_> {
                 return;
             }
         };
-        let tip = rows.len() as u64;
+        let tip = rows.last().map_or(0, |(seq, _)| *seq);
         let first = head.first();
         let matches = head.last == tip
             && live.0.len() as u64 == tip + 1 - first.min(tip + 1)
             && live.0.iter().zip(first..).all(|((seq, bytes), want)| {
-                *seq == want
-                    && rows
-                        .get(usize::try_from(want).expect("a seq fits") - 1)
-                        .is_some_and(|(_, gate)| *gate.body == bytes[..])
+                *seq == want && index(want).is_some_and(|(_, gate)| *gate.body == bytes[..])
             });
         if !matches {
             self.run.fail(
@@ -1414,10 +1507,7 @@ impl Sim<'_> {
                 .and_then(|_| block_on(store.live_after(&session, after, &mut later)));
             let same = |got: &[(u64, Vec<u8>)]| {
                 got.iter().all(|(seq, bytes)| {
-                    *seq > after
-                        && rows
-                            .get(usize::try_from(*seq).expect("a seq fits") - 1)
-                            .is_some_and(|(_, gate)| *gate.body == bytes[..])
+                    *seq > after && index(*seq).is_some_and(|(_, gate)| *gate.body == bytes[..])
                 })
             };
             if read.is_err() || history.0.is_empty() || !same(&history.0) || !same(&later.0) {
@@ -1433,9 +1523,7 @@ impl Sim<'_> {
             }
         }
         if head.root > 0 {
-            let root = rows
-                .get(usize::try_from(head.root).expect("a seq fits") - 1)
-                .and_then(|(_, gate)| gatelog::decode(key, &gate.body).ok());
+            let root = index(head.root).and_then(|(_, gate)| gatelog::decode(key, &gate.body).ok());
             if root.is_none_or(|root| root.header.kind != Kind::Compaction) {
                 self.run.fail(
                     Invariant::D1,

@@ -144,8 +144,6 @@ async fn dump_session(
 ) -> Result<(u64, u64), StoreError> {
     const DUMP_BATCH: u64 = 64;
     let session = Session::new(session_id);
-    let precompaction_skipped =
-        crate::sim::mutated(crate::sim::Mutation::DumpSkipsPrecompaction);
     let mut resolved: BTreeMap<(u64, u64), Vec<u8>> = BTreeMap::new();
     let mut tools: Vec<String> = Vec::new();
     let mut total_gates = 0_u64;
@@ -157,26 +155,30 @@ async fn dump_session(
             gates: Vec::new(),
             chunks: BTreeMap::new(),
         };
-        if precompaction_skipped {
-            gates.live(&session, &mut collector).await?;
-        } else {
-            gates
-                .gates_after(&session, after, DUMP_BATCH, &mut collector)
-                .await?;
-        }
-        if collector.gates.is_empty() {
+        gates
+            .gates_after(&session, after, DUMP_BATCH, &mut collector)
+            .await?;
+        let Some(first) = collector.gates.first().map(|gate| gate.header.seq) else {
             break;
-        }
-        for gate in &collector.gates {
-            after = after.max(gate.header.seq);
-        }
+        };
         let missing = collect_missing_chunks(&collector.gates, &collector.chunks);
         if !missing.is_empty() {
             let mut fetched = ChunkCollector {
                 chunks: std::mem::take(&mut collector.chunks),
             };
-            gates.chunks(&session, &missing, &mut fetched).await?;
+            if let Err(error) = gates.chunks(&session, &missing, &mut fetched).await {
+                match gates.tip(&session).await? {
+                    Some(tip) if tip.head.root > first => {
+                        after = tip.head.root - 1;
+                        continue;
+                    }
+                    _ => return Err(error),
+                }
+            }
             collector.chunks = fetched.chunks;
+        }
+        for gate in &collector.gates {
+            after = after.max(gate.header.seq);
         }
         let (g, e) = write_session_entries(
             session_id,
@@ -188,9 +190,6 @@ async fn dump_session(
         )?;
         total_gates = total_gates.saturating_add(g);
         total_entries = total_entries.saturating_add(e);
-        if precompaction_skipped {
-            break;
-        }
     }
     Ok((total_gates, total_entries))
 }
