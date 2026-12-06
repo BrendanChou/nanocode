@@ -958,7 +958,6 @@ impl GateSession {
         let writer = self.writer()?;
         let head = writer.live().head();
         let settled = writer.pending().is_empty()
-            && !writer.live().has_summary()
             && self.unresolved()?.is_empty()
             && self.facts.between_turns()
             && self.log.last == snapshot.seq

@@ -1722,11 +1722,6 @@ impl LiveContext {
     }
 
     #[must_use]
-    pub const fn has_summary(&self) -> bool {
-        self.tally.summaries > 0
-    }
-
-    #[must_use]
     pub const fn last_close(&self) -> Option<(usize, Outcome)> {
         self.tally.last_close
     }
