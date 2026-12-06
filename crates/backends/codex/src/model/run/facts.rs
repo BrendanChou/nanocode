@@ -443,8 +443,14 @@ pub(super) async fn fact_result(
     } else {
         "failed"
     };
+    let derived = match (&completed.output, &completed.structured_result) {
+        (ToolOutputBody::Text(text), serde_json::Value::String(value)) => text == value,
+        (ToolOutputBody::Text(_), _) => false,
+        (ToolOutputBody::Content(_), value) => completed.output.structured_result() == *value,
+    };
     let structured_raw = match &completed.structured_result {
         serde_json::Value::Null => None,
+        _ if derived => None,
         value => Some(std::sync::Arc::from(raw(value)?)),
     };
     let fact = Fact::EffectResult(EffectResult {
