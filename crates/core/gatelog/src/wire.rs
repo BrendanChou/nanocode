@@ -1359,10 +1359,7 @@ impl<'a> SnapshotReader<'a> {
 }
 
 pub fn seal_template(body: &[u8], level: Level) -> Result<Option<Vec<u8>>, WireError> {
-    let dictionary = match crate::formats::template_dict_written() {
-        true => Dictionary::TEMPLATE_V1,
-        false => Dictionary::NONE,
-    };
+    let dictionary = Dictionary::TEMPLATE_V1;
     let mut sealed = vec![TEMPLATE_MARK, crate::formats::TEMPLATE_VERSION];
     put_var(&mut sealed, dictionary.id());
     let frame = nanocode_zstd::compress_with_dictionary(body, dictionary.bytes(), level.get())

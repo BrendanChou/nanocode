@@ -43,51 +43,6 @@ const SNAPSHOT_RELEASES: [(u8, Option<&str>); 8] = [
 
 pub const DEFAULT_SNAPSHOT: Option<u8> = None;
 
-/// A fold snapshot's head may carry the turn index through its live gates (a session host's turn
-/// records and event sequence, and where the walk of the gates' turn facts stopped), so a reopened
-/// session folds only the gates after it. A reader that does not know the field ignores it and
-/// folds every turn fact; one that knows it uses it only while the live gates still start and end
-/// where the index says.
-pub const SNAPSHOT_TURNS_FAMILY: &str = "gatelog_snapshot_turns";
-
-pub const SNAPSHOT_TURNS_VERSION: u8 = 1;
-
-const SNAPSHOT_TURNS_RELEASES: [(u8, Option<&str>); 1] =
-    [(SNAPSHOT_TURNS_VERSION, Some("build-0fff251"))];
-
-/// Whether sessions write the turn index by default: not until a release reads it.
-pub const DEFAULT_SNAPSHOT_TURNS: Option<u8> = None;
-
-#[must_use]
-pub fn snapshot_turns_releases() -> Vec<(u8, Option<&'static str>)> {
-    let formats = SNAPSHOT_TURNS_RELEASES.to_vec();
-    assert_eq!(
-        formats.last().map(|(format, _)| *format),
-        Some(SNAPSHOT_TURNS_VERSION),
-        "the newest fold snapshot turn index is registered last"
-    );
-    formats
-}
-
-#[must_use]
-pub fn snapshot_turns_default() -> Option<u8> {
-    assert!(
-        DEFAULT_SNAPSHOT_TURNS.is_none_or(|default| SNAPSHOT_TURNS_RELEASES
-            .iter()
-            .any(|(format, release)| *format == default && release.is_some())),
-        "a release reads the default fold snapshot turn index"
-    );
-    DEFAULT_SNAPSHOT_TURNS
-}
-
-/// Whether a session's fold snapshot carries its turn index: by default once a release reads
-/// it, or wherever a simulator or benchmark released it with
-/// [crate::sim::release_snapshot_turns].
-#[must_use]
-pub fn snapshot_turns_written() -> bool {
-    snapshot_turns_default().is_some() || crate::sim::snapshot_turns_released()
-}
-
 /// A sole SQLite gate store may keep a gate as a delta row: its zstd frame against the shipped
 /// dictionary followed by the previous gate's plain bytes, rebuilt to the gate's own record bytes
 /// on read. Gates whose sequence is 1 modulo 32 and compaction gates stay whole.
@@ -153,102 +108,7 @@ pub fn codex_turns_written() -> bool {
     codex_turn_default().is_some() || crate::sim::codex_turns_released()
 }
 
-/// A sole SQLite gate store whose fresh schema leaves out `mws_spill`: a writer creates the table the
-/// first time it spills a gate, and a reader reads spilled pieces only after finding the table.
-pub const LAZY_SPILL_FAMILY: &str = "gatelog_lazy_spill";
-
-pub const LAZY_SPILL_VERSION: u8 = 1;
-
-const LAZY_SPILL_RELEASES: [(u8, Option<&str>); 1] = [(LAZY_SPILL_VERSION, None)];
-
-pub const DEFAULT_LAZY_SPILL: Option<u8> = None;
-
-#[must_use]
-pub fn lazy_spill_releases() -> Vec<(u8, Option<&'static str>)> {
-    LAZY_SPILL_RELEASES.to_vec()
-}
-
-#[must_use]
-pub fn lazy_spill_default() -> Option<u8> {
-    assert!(
-        DEFAULT_LAZY_SPILL.is_none_or(|default| LAZY_SPILL_RELEASES
-            .iter()
-            .any(|(format, release)| *format == default && release.is_some())),
-        "a release reads the default lazy spill schema"
-    );
-    DEFAULT_LAZY_SPILL
-}
-
-#[must_use]
-pub fn lazy_spill_written() -> bool {
-    lazy_spill_default().is_some() || crate::sim::lazy_spill_released()
-}
-
-pub const TURN_COST_FAMILY: &str = "gatelog_turn_cost";
-
-pub const TURN_COST_VERSION: u8 = 1;
-
-const TURN_COST_RELEASES: [(u8, Option<&str>); 1] = [(TURN_COST_VERSION, None)];
-
-pub const DEFAULT_TURN_COST: Option<u8> = None;
-
-#[must_use]
-pub fn turn_cost_releases() -> Vec<(u8, Option<&'static str>)> {
-    TURN_COST_RELEASES.to_vec()
-}
-
-#[must_use]
-pub fn turn_cost_default() -> Option<u8> {
-    assert!(
-        DEFAULT_TURN_COST.is_none_or(|default| TURN_COST_RELEASES
-            .iter()
-            .any(|(format, release)| *format == default && release.is_some())),
-        "a release reads the default turn cost value"
-    );
-    DEFAULT_TURN_COST
-}
-
-#[must_use]
-pub fn turn_costs_written() -> bool {
-    turn_cost_default().is_some() || crate::sim::turn_costs_released()
-}
-
-pub const TEMPLATE_DICT_FAMILY: &str = "gatelog_template_dict";
-
-pub const TEMPLATE_DICT_VERSION: u8 = 1;
-
-const TEMPLATE_DICT_RELEASES: [(u8, Option<&str>); 1] = [(TEMPLATE_DICT_VERSION, None)];
-
-pub const DEFAULT_TEMPLATE_DICT: Option<u8> = None;
-
-#[must_use]
-pub fn template_dict_releases() -> Vec<(u8, Option<&'static str>)> {
-    TEMPLATE_DICT_RELEASES.to_vec()
-}
-
-#[must_use]
-pub fn template_dict_default() -> Option<u8> {
-    assert!(
-        DEFAULT_TEMPLATE_DICT.is_none_or(|default| TEMPLATE_DICT_RELEASES
-            .iter()
-            .any(|(format, release)| *format == default && release.is_some())),
-        "a release reads the default template dictionary"
-    );
-    DEFAULT_TEMPLATE_DICT
-}
-
-#[must_use]
-pub fn template_dict_written() -> bool {
-    template_dict_default().is_some() || crate::sim::template_dict_released()
-}
-
-pub const TEMPLATE_FAMILY: &str = "gatelog_template";
-
 pub const TEMPLATE_VERSION: u8 = 1;
-
-pub const DEFAULT_TEMPLATE: Option<u8> = None;
-
-const TEMPLATE_RELEASES: [(u8, Option<&str>); 1] = [(TEMPLATE_VERSION, Some("build-e60586f"))];
 
 pub const CELLS_FAMILY: &str = "gatelog_cells";
 
@@ -373,29 +233,4 @@ pub fn log_releases() -> Vec<(u8, Option<&'static str>)> {
         "the newest append-only gate log format is registered last"
     );
     formats
-}
-
-#[must_use]
-pub fn template_releases() -> Vec<(u8, Option<&'static str>)> {
-    let formats = TEMPLATE_RELEASES.to_vec();
-    assert_eq!(
-        formats.last().map(|(format, _)| *format),
-        Some(TEMPLATE_VERSION),
-        "the newest gate log template encoding is registered last"
-    );
-    formats
-}
-
-#[must_use]
-pub fn template_writable() -> Option<u8> {
-    if crate::sim::formats_released() || crate::sim::templates_released() {
-        return Some(TEMPLATE_VERSION);
-    }
-    assert!(
-        DEFAULT_TEMPLATE.is_none_or(|default| TEMPLATE_RELEASES
-            .iter()
-            .any(|(format, release)| *format == default && release.is_some())),
-        "a release reads the default template encoding"
-    );
-    DEFAULT_TEMPLATE
 }

@@ -1036,15 +1036,13 @@ async fn costs_checked(gates: &MemoryGates, shared: Arc<Shared>) -> Result<(), S
     if costs.is_empty() {
         return Err("claude_gates_turn_cost: the reopened gate log finished no turn".to_owned());
     }
-    let written = nanocode_gatelog::formats::turn_costs_written();
-    let expected = written.then_some(TURN_COST).map(f64::to_bits);
-    match costs.iter().find(|cost| cost.map(f64::to_bits) != expected) {
+    match costs
+        .iter()
+        .find(|cost| cost.map(f64::to_bits) != Some(TURN_COST.to_bits()))
+    {
         None => Ok(()),
-        Some(cost) if written => Err(format!(
-            "claude_gates_turn_cost_lost: a finished turn's cost read back from the gate log as {cost:?}, not {TURN_COST}"
-        )),
         Some(cost) => Err(format!(
-            "claude_gates_turn_cost_unflagged: with gatelog_turn_cost unwritten the gate log held a turn cost, read back as {cost:?}"
+            "claude_gates_turn_cost_lost: a finished turn's cost read back from the gate log as {cost:?}, not {TURN_COST}"
         )),
     }
 }

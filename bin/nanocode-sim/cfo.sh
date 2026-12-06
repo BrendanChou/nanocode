@@ -309,18 +309,9 @@ default_table='
 1 canary_steer_carry_codex_render_turn_dropped canary:20 --scenario steer_carry --mutation codex_render_turn_dropped
 1 canary_steer_carry_codex_extract_unshifted canary:20 --scenario steer_carry --mutation codex_extract_unshifted
 2 steer_carry_codex_turns pass --scenario steer_carry --codex-turns
-2 write_set_sqlite_lean pass --scenario write_set --subject sqlite --templates --keyed-formats
-2 write_set_sqlite_template_dict pass --scenario write_set --subject sqlite --templates --template-dict
-1 canary_write_set_sqlite_template_dict_unshipped canary:16 --scenario write_set --subject sqlite --templates --template-dict --mutation template_dict_unshipped
-2 write_set_sqlite_lazy_spill pass --scenario write_set --subject sqlite --lazy-spill
-1 write_set_native_lazy_spill pass --scenario write_set --subject native --lazy-spill
-1 canary_write_set_sqlite_spill_unprobed canary:32 --scenario write_set --subject sqlite --lazy-spill --mutation spill_unprobed
-2 backend_facts_turn_costs pass --scenario backend_facts --turn-costs
-1 canary_backend_facts_turn_cost_unread canary:20 --scenario backend_facts --turn-costs --mutation turn_cost_unread
-1 canary_backend_facts_turn_cost_unflagged canary:20 --scenario backend_facts --mutation turn_cost_unflagged
-1 write_set_native_lean pass --scenario write_set --subject native --templates --keyed-formats
-1 backend_facts_lean pass --scenario backend_facts --templates --keyed-formats
-1 migrated_lean pass --scenario migrated --templates --keyed-formats
+1 canary_write_set_sqlite_template_dict_unshipped canary:16 --scenario write_set --subject sqlite --mutation template_dict_unshipped
+1 canary_write_set_sqlite_spill_unprobed canary:32 --scenario write_set --subject sqlite --mutation spill_unprobed
+1 canary_backend_facts_turn_cost_unread canary:20 --scenario backend_facts --mutation turn_cost_unread
 1 canary_steer_carry_codex_turn_envelope_dropped canary:20 --scenario steer_carry --codex-turns --mutation codex_turn_envelope_dropped
 1 canary_steer_carry_gate_dropped canary:8 --scenario steer_carry --mutation carry_gate_dropped
 1 canary_runtime_gates_unhooked canary:4 --scenario steer_carry --mutation runtime_gates_unhooked

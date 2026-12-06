@@ -1,6 +1,6 @@
 sql_schema session_log 3
 sqlite
-  CREATE TABLE IF NOT EXISTS nanocode_formats (component TEXT PRIMARY KEY, version INTEGER NOT NULL)
+  CREATE TABLE IF NOT EXISTS nanocode_formats (component TEXT PRIMARY KEY, version INTEGER NOT NULL) WITHOUT ROWID
   CREATE TABLE IF NOT EXISTS log_parts (key TEXT PRIMARY KEY, data TEXT NOT NULL)
   CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, scope TEXT NOT NULL, request_id TEXT, body TEXT NOT NULL, created_at INTEGER NOT NULL)
   CREATE TABLE IF NOT EXISTS turns (scope TEXT NOT NULL, request_id TEXT NOT NULL, digest TEXT NOT NULL, status TEXT NOT NULL, prompt TEXT, hand TEXT, metadata TEXT NOT NULL, cancel_requested INTEGER NOT NULL DEFAULT 0, note TEXT, first_seq INTEGER NOT NULL, last_seq INTEGER, retry TEXT, PRIMARY KEY (scope, request_id)) WITHOUT ROWID

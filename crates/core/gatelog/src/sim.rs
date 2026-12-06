@@ -195,19 +195,6 @@ pub(crate) fn sections_verified() -> bool {
     SECTIONS_VERIFIED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-static SNAPSHOT_TURNS_RELEASED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Lets every session in this process write the fold snapshot turn index before its default
-/// flips, for simulators and benchmarks; production processes never call it.
-pub fn release_snapshot_turns(released: bool) {
-    SNAPSHOT_TURNS_RELEASED.store(released, std::sync::atomic::Ordering::SeqCst);
-}
-
-pub(crate) fn snapshot_turns_released() -> bool {
-    SNAPSHOT_TURNS_RELEASED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 std::thread_local! {
     static FORMATS_RELEASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -294,48 +281,4 @@ pub fn release_codex_turns(released: bool) {
 
 pub(crate) fn codex_turns_released() -> bool {
     CODEX_TURNS_RELEASED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-static TEMPLATES_RELEASED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-pub fn release_templates(released: bool) {
-    TEMPLATES_RELEASED.store(released, std::sync::atomic::Ordering::SeqCst);
-}
-
-pub(crate) fn templates_released() -> bool {
-    TEMPLATES_RELEASED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-static LAZY_SPILL_RELEASED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-pub fn release_lazy_spill(released: bool) {
-    LAZY_SPILL_RELEASED.store(released, std::sync::atomic::Ordering::SeqCst);
-}
-
-pub(crate) fn lazy_spill_released() -> bool {
-    LAZY_SPILL_RELEASED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-static TURN_COSTS_RELEASED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-pub fn release_turn_costs(released: bool) {
-    TURN_COSTS_RELEASED.store(released, std::sync::atomic::Ordering::SeqCst);
-}
-
-pub(crate) fn turn_costs_released() -> bool {
-    TURN_COSTS_RELEASED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-static TEMPLATE_DICT_RELEASED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-pub fn release_template_dict(released: bool) {
-    TEMPLATE_DICT_RELEASED.store(released, std::sync::atomic::Ordering::SeqCst);
-}
-
-pub(crate) fn template_dict_released() -> bool {
-    TEMPLATE_DICT_RELEASED.load(std::sync::atomic::Ordering::Relaxed)
 }

@@ -741,10 +741,7 @@ impl GateSession {
                 if self.facts.turn.is_empty() && self.facts.replied == turn {
                     return Ok(());
                 }
-                if let Some(cost) = cost_usd.filter(|_| {
-                    nanocode_gatelog::formats::turn_costs_written()
-                        || crate::sim::mutated(crate::sim::Mutation::TurnCostUnflagged)
-                }) {
+                if let Some(cost) = cost_usd {
                     self.value(ValueKind::TurnCost, cost.to_le_bytes().to_vec())?;
                 }
                 self.reply(closing(&outcome)).await?;
@@ -939,11 +936,7 @@ impl GateSession {
             return Ok(false);
         }
         let (head_last, head_root) = (head.last, head.root);
-        let turns = if nanocode_gatelog::formats::snapshot_turns_written() {
-            Some(self.sealed_turns(extract).await?)
-        } else {
-            None
-        };
+        let turns = Some(self.sealed_turns(extract).await?);
         let Some(tip) = self
             .store()
             .tip(self.session())

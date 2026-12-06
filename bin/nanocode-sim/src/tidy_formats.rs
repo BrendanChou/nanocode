@@ -229,13 +229,6 @@ fn readers(root: &Path, text: &mut String) -> std::io::Result<()> {
             state(release)
         ));
     }
-    for (format, release) in nanocode_gatelog::formats::snapshot_turns_releases() {
-        text.push_str(&format!(
-            "{} {format} {}\n",
-            nanocode_gatelog::formats::SNAPSHOT_TURNS_FAMILY,
-            state(release)
-        ));
-    }
     for (format, release) in nanocode_gatelog::formats::gate_delta_releases() {
         text.push_str(&format!(
             "{} {format} {}\n",
@@ -243,45 +236,10 @@ fn readers(root: &Path, text: &mut String) -> std::io::Result<()> {
             state(release)
         ));
     }
-    for (format, release) in nanocode_durability_core::formats_table_releases() {
-        text.push_str(&format!(
-            "{} {format} {}\n",
-            nanocode_durability_core::FORMATS_TABLE_FAMILY,
-            state(release)
-        ));
-    }
-    for (format, release) in nanocode_gatelog::formats::lazy_spill_releases() {
-        text.push_str(&format!(
-            "{} {format} {}\n",
-            nanocode_gatelog::formats::LAZY_SPILL_FAMILY,
-            state(release)
-        ));
-    }
-    for (format, release) in nanocode_gatelog::formats::turn_cost_releases() {
-        text.push_str(&format!(
-            "{} {format} {}\n",
-            nanocode_gatelog::formats::TURN_COST_FAMILY,
-            state(release)
-        ));
-    }
     for (format, release) in nanocode_gatelog::formats::codex_turn_releases() {
         text.push_str(&format!(
             "{} {format} {}\n",
             nanocode_gatelog::formats::CODEX_TURN_FAMILY,
-            state(release)
-        ));
-    }
-    for (format, release) in nanocode_gatelog::formats::template_dict_releases() {
-        text.push_str(&format!(
-            "{} {format} {}\n",
-            nanocode_gatelog::formats::TEMPLATE_DICT_FAMILY,
-            state(release)
-        ));
-    }
-    for (format, release) in nanocode_gatelog::formats::template_releases() {
-        text.push_str(&format!(
-            "{} {format} {}\n",
-            nanocode_gatelog::formats::TEMPLATE_FAMILY,
             state(release)
         ));
     }
@@ -355,38 +313,8 @@ fn defaults(root: &Path, text: &mut String) -> std::io::Result<()> {
     ));
     text.push_str(&format!(
         "{DEFAULT} {} {}\n",
-        nanocode_gatelog::formats::SNAPSHOT_TURNS_FAMILY,
-        nanocode_gatelog::formats::snapshot_turns_default()
-            .map_or_else(|| UNWRITTEN.to_owned(), |format| format.to_string())
-    ));
-    text.push_str(&format!(
-        "{DEFAULT} {} {}\n",
         nanocode_gatelog::formats::GATE_DELTA_FAMILY,
         nanocode_gatelog::formats::gate_delta_default()
-            .map_or_else(|| UNWRITTEN.to_owned(), |format| format.to_string())
-    ));
-    text.push_str(&format!(
-        "{DEFAULT} {} {}\n",
-        nanocode_durability_core::FORMATS_TABLE_FAMILY,
-        nanocode_durability_core::formats_table_default()
-            .map_or_else(|| "1".to_owned(), |format| format.to_string())
-    ));
-    text.push_str(&format!(
-        "{DEFAULT} {} {}\n",
-        nanocode_gatelog::formats::LAZY_SPILL_FAMILY,
-        nanocode_gatelog::formats::lazy_spill_default()
-            .map_or_else(|| UNWRITTEN.to_owned(), |format| format.to_string())
-    ));
-    text.push_str(&format!(
-        "{DEFAULT} {} {}\n",
-        nanocode_gatelog::formats::TEMPLATE_DICT_FAMILY,
-        nanocode_gatelog::formats::template_dict_default()
-            .map_or_else(|| UNWRITTEN.to_owned(), |format| format.to_string())
-    ));
-    text.push_str(&format!(
-        "{DEFAULT} {} {}\n",
-        nanocode_gatelog::formats::TURN_COST_FAMILY,
-        nanocode_gatelog::formats::turn_cost_default()
             .map_or_else(|| UNWRITTEN.to_owned(), |format| format.to_string())
     ));
     text.push_str(&format!(

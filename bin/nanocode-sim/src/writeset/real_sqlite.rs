@@ -81,7 +81,6 @@ pub const COVERAGE: &[&str] = &[
     "sqlite_reconciled",
     "sqlite_reopened",
     "sqlite_template_sealed",
-    "sqlite_template_raw",
     "sqlite_gate_single_row",
     "sqlite_sole_ordered_meta",
     "sqlite_reply_resent",
@@ -1763,7 +1762,7 @@ impl Sim<'_> {
     }
 }
 
-fn templated(run: &mut Run, db: &Arc<SimDb>, layout: Layout, binary: bool, released: bool) {
+fn templated(run: &mut Run, db: &Arc<SimDb>, layout: Layout, binary: bool) {
     let digest = gatelog::hash(TEMPLATE_BODY);
     let Some(stored) = db.with(|state| state.tables.templates.get(digest.as_slice()).cloned())
     else {
@@ -1771,21 +1770,17 @@ fn templated(run: &mut Run, db: &Arc<SimDb>, layout: Layout, binary: bool, relea
     };
     run.checked(Invariant::D1);
     let raw = stored.as_ref() == TEMPLATE_BODY;
-    run.cover(if raw {
-        "sqlite_template_raw"
-    } else {
-        "sqlite_template_sealed"
-    });
-    if raw == released {
+    if raw {
         run.fail(
             Invariant::D1,
             format!(
-                "a template written with the template encoding {} is stored as {} bytes of a {}-byte body",
-                if released { "released" } else { "held" },
+                "a template is stored as {} bytes of a {}-byte body, not sealed",
                 stored.len(),
                 TEMPLATE_BODY.len()
             ),
         );
+    } else {
+        run.cover("sqlite_template_sealed");
     }
     let id = db.with(|state| {
         state.traces.push(Trace::default());
@@ -1946,13 +1941,7 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     sim.drive(writers);
     let (acked, fenced, restarts) = (sim.acked.len() as u64, sim.fenced, sim.restarts);
     drop(sim);
-    templated(
-        run,
-        &db,
-        layout,
-        binary,
-        gatelog::formats::template_writable().is_some(),
-    );
+    templated(run, &db, layout, binary);
     gatelog::sim::release_formats(false);
     if let Err(error) = block_on(check_at_risk_and_busy_dst(run)) {
         run.fail(Invariant::D1, error);

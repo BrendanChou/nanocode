@@ -127,14 +127,13 @@ pub enum BackendFactsMutation {
     FloorLoadScansHistory,
     WireBodyUnkept,
     SnapshotWireUnchecked,
-    TurnCostUnflagged,
     TurnCostUnread,
     RowsUnretired,
     RowsCopied,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 70] = [
+    pub const ALL: [Self; 69] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -201,7 +200,6 @@ impl BackendFactsMutation {
         Self::FloorLoadScansHistory,
         Self::WireBodyUnkept,
         Self::SnapshotWireUnchecked,
-        Self::TurnCostUnflagged,
         Self::TurnCostUnread,
         Self::RowsUnretired,
         Self::RowsCopied,
@@ -276,7 +274,6 @@ impl BackendFactsMutation {
             Self::FloorLoadScansHistory => "floor_load_scans_history",
             Self::WireBodyUnkept => "wire_body_unkept",
             Self::SnapshotWireUnchecked => "snapshot_wire_unchecked",
-            Self::TurnCostUnflagged => "turn_cost_unflagged",
             Self::TurnCostUnread => "turn_cost_unread",
             Self::RowsUnretired => "rows_unretired",
             Self::RowsCopied => "rows_copied",
@@ -1366,7 +1363,6 @@ fn owned_mutation(mutation: BackendFactsMutation) {
         BackendFactsMutation::PendingTemplateUnread => {
             nanocode_gates::sim::Mutation::PendingTemplateUnread
         }
-        BackendFactsMutation::TurnCostUnflagged => nanocode_gates::sim::Mutation::TurnCostUnflagged,
         BackendFactsMutation::TurnCostUnread => nanocode_gates::sim::Mutation::TurnCostUnread,
         _ => nanocode_gates::sim::Mutation::None,
     });

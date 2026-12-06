@@ -250,47 +250,9 @@ pub struct Schema {
 }
 
 const CREATE_FORMATS: Dialects = [
-    "CREATE TABLE IF NOT EXISTS nanocode_formats (component TEXT PRIMARY KEY, version INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS nanocode_formats (component TEXT PRIMARY KEY, version INTEGER NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS nanocode_formats (component TEXT PRIMARY KEY, version BIGINT NOT NULL)",
 ];
-const CREATE_FORMATS_KEYED: Dialects = [
-    "CREATE TABLE IF NOT EXISTS nanocode_formats (component TEXT PRIMARY KEY, version INTEGER NOT NULL) WITHOUT ROWID",
-    CREATE_FORMATS[1],
-];
-
-/// The format of the `nanocode_formats` table a fresh SQLite database creates: 1 a rowid table with an
-/// index on `component`, 2 a table keyed by `component` (`WITHOUT ROWID`), one B-tree and one page fewer.
-/// Every reader runs the same statements on either, so a build of either writer reads both.
-pub const FORMATS_TABLE_FAMILY: &str = "nanocode_formats_table";
-
-pub const FORMATS_TABLE_VERSION: u8 = 2;
-
-const FORMATS_TABLE_RELEASES: [(u8, Option<&str>); 2] = [
-    (1, Some("build-de300ce")),
-    (FORMATS_TABLE_VERSION, Some("build-de300ce")),
-];
-
-pub const DEFAULT_FORMATS_TABLE: Option<u8> = None;
-
-#[must_use]
-pub fn formats_table_releases() -> Vec<(u8, Option<&'static str>)> {
-    FORMATS_TABLE_RELEASES.to_vec()
-}
-
-#[must_use]
-pub fn formats_table_default() -> Option<u8> {
-    DEFAULT_FORMATS_TABLE
-}
-
-fn create_formats() -> &'static Dialects {
-    if formats_table_default() == Some(FORMATS_TABLE_VERSION)
-        || crate::sim::keyed_formats_released()
-    {
-        &CREATE_FORMATS_KEYED
-    } else {
-        &CREATE_FORMATS
-    }
-}
 const FORMAT_ABSENT_SQLITE: &str = "SELECT json(CASE WHEN EXISTS (SELECT 1 FROM nanocode_formats WHERE component = ?1) THEN 'the component has a format' ELSE 'null' END)";
 const READ_FORMAT: Dialects = [
     "SELECT CAST(version AS TEXT) FROM nanocode_formats WHERE component = ?1",
@@ -570,7 +532,7 @@ async fn migrate_once<H: Sql + ?Sized>(
         return Ok(created);
     }
     let check: Vec<_> = [
-        statement(dialect, create_formats(), Vec::new()),
+        statement(dialect, &CREATE_FORMATS, Vec::new()),
         statement(dialect, &READ_FORMAT, vec![component]),
     ]
     .into_iter()
@@ -709,7 +671,7 @@ async fn create_fresh<H: Sql + ?Sized>(
                 .chain([statement(dialect, &WRITE_FORMAT, vec![component, version])])
         });
     let statements: Vec<_> = [
-        statement(dialect, create_formats(), Vec::new()),
+        statement(dialect, &CREATE_FORMATS, Vec::new()),
         SqlStatement {
             sql: FORMAT_ABSENT_SQLITE,
             params: vec![component],

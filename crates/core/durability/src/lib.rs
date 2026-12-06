@@ -30,7 +30,7 @@ pub use migrated::Migrated;
 pub use sql::{
     Collected, ConcurrentIndex, Migration, MissingColumn, Purged, Sql, SqlAccess, SqlDialect, SqlParam,
     Schema, SqlQuery, SqlRow, SqlSink, SqlStatement, SqlStore, Unreachable, build_index_concurrently, drop_index_concurrently, migrate_format,
-    migrate_format_then, FORMATS_TABLE_FAMILY, FORMATS_TABLE_VERSION, formats_table_default, formats_table_releases,
+    migrate_format_then,
 };
 pub use staged::{StagedStore, StagedWrites};
 pub use state::{

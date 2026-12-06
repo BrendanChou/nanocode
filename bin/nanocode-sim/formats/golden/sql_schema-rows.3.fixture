@@ -1,6 +1,6 @@
 sql_schema rows 3
 sqlite
-  CREATE TABLE IF NOT EXISTS nanocode_formats (component TEXT PRIMARY KEY, version INTEGER NOT NULL)
+  CREATE TABLE IF NOT EXISTS nanocode_formats (component TEXT PRIMARY KEY, version INTEGER NOT NULL) WITHOUT ROWID
   CREATE TABLE IF NOT EXISTS state_rows (id TEXT PRIMARY KEY, owner TEXT NOT NULL, fence INTEGER NOT NULL, revision INTEGER NOT NULL, payload TEXT, tail TEXT NOT NULL, pages INTEGER NOT NULL)
   CREATE TABLE IF NOT EXISTS state_pages (id TEXT NOT NULL, page INTEGER NOT NULL, keys TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (id, page))
   INSERT INTO nanocode_formats (component, version) VALUES (?1, CAST(?2 AS INTEGER)) ON CONFLICT (component) DO UPDATE SET version = excluded.version -- rows, 1

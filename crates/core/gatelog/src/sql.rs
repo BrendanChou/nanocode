@@ -159,12 +159,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         if host.dialect() != SqlDialect::Sqlite {
             return Err(invalid("a sole writer's gate layout runs only on SQLite"));
         }
-        let migrations = if crate::formats::lazy_spill_written() {
-            &LAZY_MIGRATIONS
-        } else {
-            &MIGRATIONS
-        };
-        migrate_format(host.as_ref(), FAMILY, migrations).await?;
+        migrate_format(host.as_ref(), FAMILY, &LAZY_MIGRATIONS).await?;
         let rows = if host.binary_rows() {
             Rows::Binary
         } else {

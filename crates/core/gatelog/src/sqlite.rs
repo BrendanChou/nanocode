@@ -6,7 +6,6 @@ use nanocode_durability_core::{Settle, Sql, SqlAccess, SqlParam, SqlQuery, SqlSi
 
 use crate::delta::{DELTA_MARK, Undelta, Undone, keyframe_floor, keyframed};
 use crate::dictionary::Level;
-use crate::formats::template_writable;
 use crate::sql::{Rows, SqlGates, invalid, present, signed, unhex, unsigned};
 use crate::store::{
     ChunkKey, ChunkSink, GateError, Head, LiveSink, RECORD_END, RECORD_PREFIX, Resolution, Session,
@@ -1202,12 +1201,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
     }
 
     pub(crate) fn sealed_template(body: &[u8]) -> Result<Vec<u8>, StoreError> {
-        let sealed = match template_writable() {
-            Some(_) => {
-                seal_template(body, Level::MIN).map_err(|error| invalid(error.to_string()))?
-            }
-            None => None,
-        };
+        let sealed = seal_template(body, Level::MIN).map_err(|error| invalid(error.to_string()))?;
         Ok(sealed.unwrap_or_else(|| body.to_vec()))
     }
 
