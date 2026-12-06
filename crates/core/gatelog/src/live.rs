@@ -217,10 +217,10 @@ impl GateKinds {
     fn push(&mut self, kind: Kind) {
         self.tail.push(kind);
         if self.tail.len() >= GATE_KIND_PAGE && nanocode_sync::external_store().is_some() {
-            let buf: Vec<u8> = self.tail.iter().map(|k| k.byte()).collect();
+            let buf: Vec<u8> = self.tail[..GATE_KIND_PAGE].iter().map(|k| k.byte()).collect();
             if let Some(blob) = nanocode_sync::external_put(&buf) {
                 self.pages.push(blob);
-                self.tail.clear();
+                self.tail.drain(..GATE_KIND_PAGE);
             }
         }
     }
