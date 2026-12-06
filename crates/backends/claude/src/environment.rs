@@ -142,6 +142,20 @@ pub(crate) fn fable_5_2_prompt(model: &str, codesign: bool) -> bool {
     codesign && registry_model(model, &["claude-fable-5-2"]).is_some()
 }
 
+pub(crate) fn finishing_work_prompt(model: &str, codesign: bool) -> bool {
+    codesign
+        && registry_model(
+            model,
+            &[
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+                "claude-fable-5-2",
+                "claude-mythos-5-2",
+            ],
+        )
+        .is_some()
+}
+
 const GIT_STATUS_LIMIT: usize = 2000;
 
 #[must_use]

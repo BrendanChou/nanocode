@@ -1,5 +1,7 @@
 use crate::tools::SessionEnvironment;
 use serde_json::{Value, json};
+use std::borrow::Cow;
+use std::fmt::Write as _;
 
 pub const MAX_COMMAND_BYTES: usize = 1024 * 1024;
 
@@ -7,7 +9,7 @@ pub const MAX_DESCRIPTION_BYTES: usize = 1024;
 
 pub const MAX_STREAM_BYTES: usize = 30_000;
 
-pub const NESTED_STREAM_BYTES: usize = 128 * 1024;
+pub const NESTED_STREAM_BYTES: usize = 48 * 1024;
 
 const PREVIEW_UNITS: usize = 2_000;
 
@@ -382,14 +384,14 @@ pub fn bounded_output(
     stream_bytes: usize,
     kept: Option<(&str, u64)>,
 ) -> (String, String, bool) {
-    let (stdout, stdout_cut) = cap_utf8(&result.stdout, stream_bytes);
-    let (stderr, stderr_cut) = cap_utf8(&result.stderr, stream_bytes);
+    let (stdout, stdout_cut) = cap_head_tail(&result.stdout, stream_bytes);
+    let (stderr, stderr_cut) = cap_head_tail(&result.stderr, stream_bytes);
     let truncated = result.truncated || stdout_cut || stderr_cut;
     let stderr_cut = stderr_cut || (result.truncated && stderr.len() >= stream_bytes);
     let stdout_cut = stdout_cut || (truncated && (!stderr_cut || stdout.len() >= stream_bytes));
     (
-        with_cut_notice("stdout", stdout, stdout_cut, kept),
-        with_cut_notice("stderr", stderr, stderr_cut, kept),
+        with_cut_notice("stdout", &stdout, stdout_cut, kept),
+        with_cut_notice("stderr", &stderr, stderr_cut, kept),
         truncated,
     )
 }
@@ -480,4 +482,93 @@ fn cap_utf8(value: &str, max: usize) -> (&str, bool) {
         return (value, false);
     }
     (&value[..value.floor_char_boundary(max)], true)
+}
+
+fn cap_head_tail(value: &str, max: usize) -> (Cow<'_, str>, bool) {
+    if value.len() <= max {
+        return (Cow::Borrowed(value), false);
+    }
+    let marker_reserve = format!("\n...[truncated {} bytes]...\n", value.len()).len();
+    if max <= marker_reserve + 8 {
+        return (Cow::Borrowed(&value[..value.floor_char_boundary(max)]), true);
+    }
+    let budget = max - marker_reserve;
+    let head_budget = budget / 4;
+    let tail_budget = budget - head_budget;
+    let head_end = value.floor_char_boundary(head_budget);
+    let tail_start = value.ceil_char_boundary(value.len().saturating_sub(tail_budget));
+    if head_end >= tail_start {
+        return (Cow::Borrowed(&value[..value.floor_char_boundary(max)]), true);
+    }
+    let omitted = tail_start - head_end;
+    let mut out = String::with_capacity(head_end + (value.len() - tail_start) + marker_reserve);
+    out.push_str(&value[..head_end]);
+    let _ = write!(out, "\n...[truncated {omitted} bytes]...\n");
+    out.push_str(&value[tail_start..]);
+    (Cow::Owned(out), true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_stream_bytes_is_48k() {
+        assert_eq!(NESTED_STREAM_BYTES, 48 * 1024);
+    }
+
+    #[test]
+    fn cap_head_tail_preserves_short_text_without_allocating() {
+        let (out, cut) = cap_head_tail("hello world", 64);
+        assert!(!cut);
+        assert!(matches!(out, Cow::Borrowed("hello world")));
+    }
+
+    #[test]
+    fn cap_head_tail_keeps_quarter_head_and_three_quarter_tail() {
+        let head = format!("HEAD_START:{}\n", "a".repeat(200));
+        let middle = "m".repeat(2_000);
+        let tail = format!("\n{}TAIL_ERROR: assertion failed", "z".repeat(400));
+        let input = format!("{head}{middle}{tail}");
+        let (out, cut) = cap_head_tail(&input, 600);
+        assert!(cut);
+        assert!(out.len() <= 600);
+        assert!(out.starts_with("HEAD_START:"));
+        assert!(out.ends_with("TAIL_ERROR: assertion failed"));
+        assert!(out.contains("\n...[truncated "));
+        assert!(out.contains(" bytes]...\n"));
+        let (before, after) = out.split_once("\n...[truncated ").unwrap();
+        let (_, tail_part) = after.split_once(" bytes]...\n").unwrap();
+        assert!(tail_part.len() > before.len() * 2);
+    }
+
+    #[test]
+    fn cap_head_tail_handles_multibyte_utf8_boundaries() {
+        let input = "é".repeat(500);
+        let (out, cut) = cap_head_tail(&input, 120);
+        assert!(cut);
+        assert!(out.len() <= 120);
+        assert!(out.starts_with('é'));
+        assert!(out.ends_with('é'));
+    }
+
+    #[test]
+    fn bounded_output_retains_tail_failure_lines() {
+        let stdout = format!(
+            "compiling crate...\n{}\nerror[E0308]: mismatched types\n",
+            "verbose log line\n".repeat(300)
+        );
+        let result = BashResult {
+            stdout,
+            stderr: String::new(),
+            exit_code: 1,
+            truncated: false,
+        };
+        let (out, err, truncated) = bounded_output(&result, 400, None);
+        assert!(truncated);
+        assert!(err.is_empty());
+        assert!(out.contains("compiling crate..."));
+        assert!(out.contains("error[E0308]: mismatched types"));
+        assert!(out.contains("\n...[truncated "));
+    }
 }

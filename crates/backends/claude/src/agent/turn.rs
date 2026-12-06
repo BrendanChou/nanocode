@@ -292,6 +292,33 @@ pub(super) fn call_tool<'a>(
     })
 }
 
+const AUTO_COMPACT_KEEP_RECENT_TOKENS: u64 = 20_000;
+const AUTO_COMPACT_MIN_SUMMARIZED_MESSAGES: usize = 4;
+
+fn auto_compact_retain_start(messages: &[HistoryMessage]) -> Option<usize> {
+    if messages.len() <= AUTO_COMPACT_MIN_SUMMARIZED_MESSAGES {
+        return None;
+    }
+    let mut kept_tokens = 0_u64;
+    let mut best_start = None;
+    for index in (AUTO_COMPACT_MIN_SUMMARIZED_MESSAGES..messages.len()).rev() {
+        let tokens = messages[index]
+            .with_json(estimate_text_tokens)
+            .unwrap_or(0);
+        if kept_tokens.saturating_add(tokens) > AUTO_COMPACT_KEEP_RECENT_TOKENS {
+            break;
+        }
+        kept_tokens = kept_tokens.saturating_add(tokens);
+        let message = &messages[index];
+        if message.role() == Role::User
+            && !message.any_block(|block| matches!(block, ContentBlock::ToolResult { .. }))
+        {
+            best_start = Some(index);
+        }
+    }
+    best_start
+}
+
 pub(super) fn summarize_locked<'a>(
     state: &'a State,
     context: &'a mut Conversation,
@@ -343,6 +370,10 @@ pub(super) fn summarize_locked<'a>(
                 })
                 .unwrap_or(messages.len());
             messages.vec_mut().split_off(start)
+        } else if matches!(mode, CompactionMode::Automatic) {
+            auto_compact_retain_start(&messages)
+                .map(|start| messages.vec_mut().split_off(start))
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -373,6 +404,16 @@ pub(super) fn summarize_locked<'a>(
                         format: None,
                     });
                 }
+            }
+        } else if matches!(mode, CompactionMode::Automatic) {
+            template.effort_updates = false;
+            if let Some(output_config) = &mut template.output_config {
+                output_config.effort = Some(crate::Effort::Low);
+            } else if !matches!(recovery_thinking(&template.model), RecoveryThinking::Disabled) {
+                template.output_config = Some(crate::OutputConfig {
+                    effort: Some(crate::Effort::Low),
+                    format: None,
+                });
             }
         }
         let served = if matches!(mode, CompactionMode::ContextRecovery)
@@ -779,4 +820,75 @@ pub(super) fn accept_steer<'a>(
             .send_modify(|generation| *generation = generation.wrapping_add(1));
         Ok(true)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user_msg(text: &str) -> HistoryMessage {
+        Message::text(Role::User, text).into()
+    }
+
+    fn asst_msg(text: &str) -> HistoryMessage {
+        Message::text(Role::Assistant, text).into()
+    }
+
+    fn tool_result_msg(id: &str, text: &str) -> HistoryMessage {
+        Message::tool_results(vec![ContentBlock::tool_result_content(
+            id,
+            ToolResultContent::Text(text.to_owned()),
+            false,
+        )])
+        .into()
+    }
+
+    #[test]
+    fn auto_compact_retain_start_keeps_recent_user_boundary_and_min_four_prefix() {
+        let short = vec![
+            user_msg("u0"),
+            asst_msg("a1"),
+            user_msg("u2"),
+            asst_msg("a3"),
+        ];
+        assert_eq!(auto_compact_retain_start(&short), None);
+
+        let msgs = vec![
+            user_msg("u0"),
+            asst_msg("a1"),
+            user_msg("u2"),
+            asst_msg("a3"),
+            user_msg("u4"),
+            asst_msg("a5"),
+            tool_result_msg("t1", "ok"),
+            asst_msg("a7"),
+        ];
+        assert_eq!(auto_compact_retain_start(&msgs), Some(4));
+    }
+
+    #[test]
+    fn auto_compact_retain_start_never_splits_on_tool_result_and_respects_budget() {
+        let only_tool_results = vec![
+            user_msg("u0"),
+            asst_msg("a1"),
+            tool_result_msg("t1", "r1"),
+            asst_msg("a3"),
+            tool_result_msg("t2", "r2"),
+            asst_msg("a5"),
+        ];
+        assert_eq!(auto_compact_retain_start(&only_tool_results), None);
+
+        let big = "x".repeat(25_000 * 4);
+        let over_budget = vec![
+            user_msg("u0"),
+            asst_msg("a1"),
+            user_msg("u2"),
+            asst_msg("a3"),
+            user_msg(&big),
+            asst_msg("a5"),
+            user_msg("recent"),
+            asst_msg("done"),
+        ];
+        assert_eq!(auto_compact_retain_start(&over_budget), Some(6));
+    }
 }

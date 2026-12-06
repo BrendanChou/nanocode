@@ -136,6 +136,7 @@ struct SystemShape {
     code_only: bool,
     opus_5_5: bool,
     fable_5_2: bool,
+    finishing_work: bool,
     upstream_context: bool,
     headless: bool,
     total_tokens: bool,
@@ -158,6 +159,7 @@ pub(crate) fn default_system_blocks(
         code_only,
         opus_5_5: crate::environment::opus_5_5_prompt(model, codesign),
         fable_5_2: crate::environment::fable_5_2_prompt(model, codesign),
+        finishing_work: crate::environment::finishing_work_prompt(model, codesign),
         upstream_context,
         headless,
         total_tokens: crate::environment::total_tokens_reminder(model, codesign),
@@ -198,6 +200,8 @@ fn render_system_blocks(shape: &SystemShape) -> Vec<serde_json::Value> {
         }
         if shape.fable_5_2 {
             text.push_str(FABLE_5_2_IDENTITY);
+        }
+        if shape.finishing_work {
             text.push_str(FABLE_5_2_FINISHING);
         }
         if shape.total_tokens {
@@ -309,5 +313,42 @@ mod tests {
             4
         );
         request.validate_cache_control().unwrap();
+    }
+
+    #[test]
+    fn finishing_work_applies_to_opus_sonnet_fable_and_mythos() {
+        let text_of = |model: &str, codesign: bool| -> String {
+            default_system_blocks(false, model, codesign, false, true)
+                .iter()
+                .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        for model in [
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-fable-5-2",
+            "claude-mythos-5-2",
+        ] {
+            let sys = text_of(model, true);
+            assert!(
+                sys.contains("# Finishing work")
+                    && sys.contains("Edit works there without a prior Read"),
+                "{model} should include finishing work prompt"
+            );
+            assert_eq!(
+                sys.contains("This iteration of Claude is Claude Fable 5.2"),
+                model == "claude-fable-5-2",
+                "Fable 5.2 identity should only apply to claude-fable-5-2, not {model}"
+            );
+        }
+
+        let haiku = text_of("claude-haiku-5-5", true);
+        assert!(!haiku.contains("# Finishing work"));
+        assert!(!haiku.contains("This iteration of Claude is Claude Fable 5.2"));
+
+        let opus_no_codesign = text_of("claude-opus-5-5", false);
+        assert!(!opus_no_codesign.contains("# Finishing work"));
     }
 }

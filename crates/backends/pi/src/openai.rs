@@ -91,14 +91,29 @@ fn split_call_and_item_id(id: &str) -> (String, String) {
     }
 }
 
-const fn reasoning_effort(thinking: Thinking) -> Option<&'static str> {
+fn reasoning_effort(model: &str, thinking: Thinking) -> Option<&'static str> {
     match thinking {
         Thinking::None => None,
         Thinking::Low => Some("low"),
         Thinking::Medium => Some("medium"),
         Thinking::High => Some("high"),
-        Thinking::Xhigh | Thinking::Ultra => Some("xhigh"),
+        Thinking::Xhigh => Some("xhigh"),
         Thinking::Max => Some("max"),
+        Thinking::Ultra => {
+            if model.to_ascii_lowercase().contains("gpt-6.2") {
+                Some("max")
+            } else {
+                Some("xhigh")
+            }
+        }
+    }
+}
+
+fn assistant_message_id(msg_idx: usize, part_idx: usize) -> String {
+    if part_idx == 0 {
+        format!("msg_{msg_idx}")
+    } else {
+        format!("msg_{msg_idx}_{part_idx}")
     }
 }
 
@@ -159,7 +174,7 @@ pub fn build_request_body(
             }
             PiMessage::Assistant { content, .. } => {
                 let mut text_parts: Vec<Value> = Vec::new();
-                let mut segment_idx = 0usize;
+                let mut part_idx: usize = 0;
                 for block in content {
                     match block {
                         PiContent::ReasoningItem { item } => {
@@ -178,19 +193,14 @@ pub fn build_request_body(
                             arguments,
                         } => {
                             if !text_parts.is_empty() {
-                                let msg_id = if segment_idx == 0 {
-                                    format!("msg_{msg_idx}")
-                                } else {
-                                    format!("msg_{msg_idx}_{segment_idx}")
-                                };
-                                segment_idx += 1;
                                 input.push(json!({
                                     "type": "message",
                                     "role": "assistant",
                                     "content": std::mem::take(&mut text_parts),
                                     "status": "completed",
-                                    "id": msg_id,
+                                    "id": assistant_message_id(msg_idx, part_idx),
                                 }));
+                                part_idx += 1;
                             }
                             let (call_id, item_id) = split_call_and_item_id(id);
                             let args_str = serde_json::to_string(arguments)
@@ -207,17 +217,12 @@ pub fn build_request_body(
                     }
                 }
                 if !text_parts.is_empty() {
-                    let msg_id = if segment_idx == 0 {
-                        format!("msg_{msg_idx}")
-                    } else {
-                        format!("msg_{msg_idx}_{segment_idx}")
-                    };
                     input.push(json!({
                         "type": "message",
                         "role": "assistant",
                         "content": text_parts,
                         "status": "completed",
-                        "id": msg_id,
+                        "id": assistant_message_id(msg_idx, part_idx),
                     }));
                 }
             }
@@ -304,7 +309,7 @@ pub fn build_request_body(
             Value::String(session_id.to_owned()),
         );
     }
-    if let Some(effort) = reasoning_effort(thinking) {
+    if let Some(effort) = reasoning_effort(model, thinking) {
         body.insert(
             "reasoning".to_owned(),
             json!({
@@ -355,7 +360,7 @@ impl SseDecoder {
         let mut out = Vec::new();
         if !self.pending.is_empty() {
             let line = String::from_utf8_lossy(&std::mem::take(&mut self.pending)).into_owned();
-            self.line(line.trim_end_matches('\r'), &mut out);
+            self.line(line.trim_end_matches(['\r', '\n']), &mut out);
         }
         self.line("", &mut out);
         out
@@ -685,5 +690,112 @@ impl StreamAccumulator {
             stop_reason: self.stop_reason,
             reported_model: self.reported_model,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_decoder_handles_crlf_frames_and_trailing_cr() {
+        let mut decoder = SseDecoder::default();
+        let first = decoder.push(b"data: {\"a\":1}\r\n\r\ndata: {\"b\":2}\r");
+        assert_eq!(first, vec![r#"{"a":1}"#]);
+
+        let second = decoder.push(b"\n\r\ndata: {\"c\":3}\r");
+        assert_eq!(second, vec![r#"{"b":2}"#]);
+
+        let final_events = decoder.finish();
+        assert_eq!(final_events, vec![r#"{"c":3}"#]);
+    }
+
+    #[test]
+    fn build_request_body_emits_unique_ids_for_multipart_assistant_messages() {
+        let endpoint = OpenAiEndpoint::default();
+        let messages = vec![
+            PiMessage::user_text("Run checks"),
+            PiMessage::Assistant {
+                content: vec![
+                    PiContent::Text {
+                        text: "Checking first...".to_owned(),
+                    },
+                    PiContent::ToolCall {
+                        id: "call_1".to_owned(),
+                        name: "bash".to_owned(),
+                        arguments: json!({ "command": "echo 1" }),
+                    },
+                    PiContent::Text {
+                        text: "Checking second...".to_owned(),
+                    },
+                    PiContent::ToolCall {
+                        id: "call_2".to_owned(),
+                        name: "bash".to_owned(),
+                        arguments: json!({ "command": "echo 2" }),
+                    },
+                    PiContent::Text {
+                        text: "Done checking.".to_owned(),
+                    },
+                ],
+                model: Some("gpt-6.2-astra".to_owned()),
+                provider: None,
+            },
+        ];
+
+        let body = build_request_body(
+            &endpoint,
+            OpenAiRequestOptions {
+                model: "gpt-6.2-astra",
+                session_id: "sess-1",
+                thinking: Thinking::High,
+                max_output_tokens: Some(1024),
+            },
+            "",
+            &messages,
+            &[],
+        );
+
+        let ids: Vec<&str> = body["input"]
+            .as_array()
+            .expect("input array")
+            .iter()
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("message"))
+            .filter_map(|item| item.get("id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(ids, vec!["msg_1", "msg_1_1", "msg_1_2"]);
+    }
+
+    #[test]
+    fn reasoning_effort_allows_max_on_gpt_6_2_and_clamps_older_models() {
+        assert_eq!(reasoning_effort("gpt-6.2-astra", Thinking::Max), Some("max"));
+        assert_eq!(reasoning_effort("gpt-6.2-sol", Thinking::Ultra), Some("max"));
+        assert_eq!(
+            reasoning_effort("openai/gpt-6.2-astra", Thinking::Max),
+            Some("max")
+        );
+        assert_eq!(
+            reasoning_effort("gpt-6.2-astra", Thinking::Xhigh),
+            Some("xhigh")
+        );
+        assert_eq!(reasoning_effort("gpt-5.4", Thinking::Max), Some("max"));
+        assert_eq!(reasoning_effort("o3", Thinking::Ultra), Some("xhigh"));
+
+        let endpoint = OpenAiEndpoint::default();
+        let body = build_request_body(
+            &endpoint,
+            OpenAiRequestOptions {
+                model: "gpt-6.2-astra",
+                session_id: "sess-max",
+                thinking: Thinking::Max,
+                max_output_tokens: None,
+            },
+            "",
+            &[PiMessage::user_text("hi")],
+            &[],
+        );
+        assert_eq!(
+            body.pointer("/reasoning/effort").and_then(Value::as_str),
+            Some("max")
+        );
     }
 }

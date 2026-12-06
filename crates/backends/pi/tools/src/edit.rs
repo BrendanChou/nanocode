@@ -9,6 +9,13 @@ pub struct EditItem {
     pub new_text: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedEdit {
+    old_text: String,
+    new_text: String,
+    replace_all: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LineEnding {
     Lf,
@@ -110,17 +117,25 @@ fn count_occurrences(haystack: &str, needle: &str) -> usize {
     haystack.matches(needle).count()
 }
 
-fn parse_edit_object(value: &Value) -> Option<EditItem> {
+fn parse_replace_all_opt(map: &serde_json::Map<String, Value>) -> Option<bool> {
+    map.get("replaceAll")
+        .or_else(|| map.get("replace_all"))
+        .and_then(Value::as_bool)
+}
+
+fn parse_resolved_edit_object(value: &Value, default_replace_all: bool) -> Option<ResolvedEdit> {
     let map = value.as_object()?;
     let old_text = map.get("oldText")?.as_str()?;
     let new_text = map.get("newText")?.as_str()?;
-    Some(EditItem {
+    let replace_all = parse_replace_all_opt(map).unwrap_or(default_replace_all);
+    Some(ResolvedEdit {
         old_text: old_text.to_owned(),
         new_text: new_text.to_owned(),
+        replace_all,
     })
 }
 
-pub fn prepare_edit_arguments(args: &Value) -> Result<(String, Vec<EditItem>), String> {
+fn prepare_resolved_edits(args: &Value) -> Result<(String, Vec<ResolvedEdit>), String> {
     let Some(map) = args.as_object() else {
         return Err("Edit tool input is invalid. Expected an object.".to_owned());
     };
@@ -129,6 +144,7 @@ pub fn prepare_edit_arguments(args: &Value) -> Result<(String, Vec<EditItem>), S
         .and_then(Value::as_str)
         .ok_or_else(|| "Missing required parameter: path".to_owned())?
         .to_owned();
+    let default_replace_all = parse_replace_all_opt(map).unwrap_or(false);
 
     if let Some(edits_val) = map.get("edits") {
         let resolved_val = match edits_val {
@@ -140,7 +156,7 @@ pub fn prepare_edit_arguments(args: &Value) -> Result<(String, Vec<EditItem>), S
             Value::Array(array) => {
                 let mut parsed = Vec::with_capacity(array.len());
                 for item in &array {
-                    let edit = parse_edit_object(item).ok_or_else(|| {
+                    let edit = parse_resolved_edit_object(item, default_replace_all).ok_or_else(|| {
                         "Edit tool input is invalid. Each edit must have string oldText and newText.".to_owned()
                     })?;
                     parsed.push(edit);
@@ -148,7 +164,7 @@ pub fn prepare_edit_arguments(args: &Value) -> Result<(String, Vec<EditItem>), S
                 parsed
             }
             Value::Object(_) => {
-                let edit = parse_edit_object(&resolved_val).ok_or_else(|| {
+                let edit = parse_resolved_edit_object(&resolved_val, default_replace_all).ok_or_else(|| {
                     "Edit tool input is invalid. Each edit must have string oldText and newText.".to_owned()
                 })?;
                 vec![edit]
@@ -166,9 +182,10 @@ pub fn prepare_edit_arguments(args: &Value) -> Result<(String, Vec<EditItem>), S
     ) {
         return Ok((
             path,
-            vec![EditItem {
+            vec![ResolvedEdit {
                 old_text: old_text.to_owned(),
                 new_text: new_text.to_owned(),
+                replace_all: default_replace_all,
             }],
         ));
     }
@@ -176,7 +193,31 @@ pub fn prepare_edit_arguments(args: &Value) -> Result<(String, Vec<EditItem>), S
     Err("Edit tool input is invalid. edits must contain at least one replacement.".to_owned())
 }
 
+pub fn prepare_edit_arguments(args: &Value) -> Result<(String, Vec<EditItem>), String> {
+    let (path, edits) = prepare_resolved_edits(args)?;
+    let items = edits
+        .into_iter()
+        .map(|edit| EditItem {
+            old_text: edit.old_text,
+            new_text: edit.new_text,
+        })
+        .collect();
+    Ok((path, items))
+}
+
 pub fn apply_edits(raw_content: &str, path: &str, edits: &[EditItem]) -> Result<String, String> {
+    let resolved: Vec<ResolvedEdit> = edits
+        .iter()
+        .map(|edit| ResolvedEdit {
+            old_text: edit.old_text.clone(),
+            new_text: edit.new_text.clone(),
+            replace_all: false,
+        })
+        .collect();
+    apply_resolved_edits(raw_content, path, &resolved)
+}
+
+fn apply_resolved_edits(raw_content: &str, path: &str, edits: &[ResolvedEdit]) -> Result<String, String> {
     if edits.is_empty() {
         return Err("Edit tool input is invalid. edits must contain at least one replacement.".to_owned());
     }
@@ -207,6 +248,50 @@ pub fn apply_edits(raw_content: &str, path: &str, edits: &[EditItem]) -> Result<
             } else {
                 format!("edits[{index}].oldText must not be empty in {path}.")
             });
+        }
+
+        if edit.replace_all {
+            let exact_indices: Vec<usize> = normalized_content
+                .match_indices(&normalized_old)
+                .map(|(pos, _)| pos)
+                .collect();
+            if !exact_indices.is_empty() {
+                for pos in exact_indices {
+                    matched.push(MatchedEdit {
+                        edit_index: index,
+                        match_index: pos,
+                        match_length: normalized_old.len(),
+                        new_text: normalized_new.clone(),
+                    });
+                }
+            } else {
+                let fuzzy_old = normalize_for_fuzzy_match(&normalized_old);
+                let fuzzy_indices: Vec<usize> = if fuzzy_old.is_empty() {
+                    Vec::new()
+                } else {
+                    fuzzy_content
+                        .match_indices(&fuzzy_old)
+                        .map(|(pos, _)| pos)
+                        .collect()
+                };
+                if fuzzy_indices.is_empty() {
+                    return Err(if edits.len() == 1 {
+                        format!("Could not find the exact text in {path}. The old text must match exactly including all whitespace and newlines.")
+                    } else {
+                        format!("Could not find edits[{index}] in {path}. The oldText must match exactly including all whitespace and newlines.")
+                    });
+                }
+                use_fuzzy_base = true;
+                for pos in fuzzy_indices {
+                    matched.push(MatchedEdit {
+                        edit_index: index,
+                        match_index: pos,
+                        match_length: fuzzy_old.len(),
+                        new_text: normalized_new.clone(),
+                    });
+                }
+            }
+            continue;
         }
 
         let fuzzy_old = normalize_for_fuzzy_match(&normalized_old);
@@ -246,17 +331,41 @@ pub fn apply_edits(raw_content: &str, path: &str, edits: &[EditItem]) -> Result<
             let normalized_old = normalize_to_lf(&edit.old_text);
             let normalized_new = normalize_to_lf(&edit.new_text);
             let fuzzy_old = normalize_for_fuzzy_match(&normalized_old);
-            let Some(pos) = base_content.find(&fuzzy_old) else {
-                return Err(format!(
-                    "Could not find edits[{index}] in {path}. The oldText must match exactly including all whitespace and newlines."
-                ));
-            };
-            matched.push(MatchedEdit {
-                edit_index: index,
-                match_index: pos,
-                match_length: fuzzy_old.len(),
-                new_text: normalized_new,
-            });
+            if edit.replace_all {
+                let fuzzy_indices: Vec<usize> = if fuzzy_old.is_empty() {
+                    Vec::new()
+                } else {
+                    base_content
+                        .match_indices(&fuzzy_old)
+                        .map(|(pos, _)| pos)
+                        .collect()
+                };
+                if fuzzy_indices.is_empty() {
+                    return Err(format!(
+                        "Could not find edits[{index}] in {path}. The oldText must match exactly including all whitespace and newlines."
+                    ));
+                }
+                for pos in fuzzy_indices {
+                    matched.push(MatchedEdit {
+                        edit_index: index,
+                        match_index: pos,
+                        match_length: fuzzy_old.len(),
+                        new_text: normalized_new.clone(),
+                    });
+                }
+            } else {
+                let Some(pos) = base_content.find(&fuzzy_old) else {
+                    return Err(format!(
+                        "Could not find edits[{index}] in {path}. The oldText must match exactly including all whitespace and newlines."
+                    ));
+                };
+                matched.push(MatchedEdit {
+                    edit_index: index,
+                    match_index: pos,
+                    match_length: fuzzy_old.len(),
+                    new_text: normalized_new,
+                });
+            }
         }
     }
 
@@ -293,13 +402,44 @@ pub fn apply_edits(raw_content: &str, path: &str, edits: &[EditItem]) -> Result<
 }
 
 pub async fn run(files: &dyn FileHost, cwd: &Path, args: &Value) -> Result<String, String> {
-    let (raw_path, edits) = prepare_edit_arguments(args)?;
+    let (raw_path, edits) = prepare_resolved_edits(args)?;
     let absolute_path = resolve_to_cwd(&raw_path, cwd);
     let raw_content = files
         .read(&absolute_path)
         .await?
         .ok_or_else(|| format!("File not found: {raw_path}"))?;
-    let updated = apply_edits(&raw_content, &raw_path, &edits)?;
+    let updated = apply_resolved_edits(&raw_content, &raw_path, &edits)?;
     files.write(&absolute_path, &updated).await?;
     Ok(format!("Successfully replaced {} block(s) in {raw_path}.", edits.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn replace_all_replaces_every_occurrence_when_requested() {
+        let (_, edits) = prepare_resolved_edits(&json!({
+            "path": "a.txt",
+            "edits": [
+                { "oldText": "foo", "newText": "bar", "replaceAll": true }
+            ]
+        }))
+        .expect("parse replaceAll edit");
+        let updated = apply_resolved_edits("foo baz foo\nfoo", "a.txt", &edits)
+            .expect("apply replaceAll");
+        assert_eq!(updated, "bar baz bar\nbar");
+
+        let (_, snake_edits) = prepare_resolved_edits(&json!({
+            "path": "a.txt",
+            "oldText": "foo",
+            "newText": "qux",
+            "replace_all": true
+        }))
+        .expect("parse legacy replace_all edit");
+        let updated = apply_resolved_edits("foo foo", "a.txt", &snake_edits)
+            .expect("apply legacy replace_all");
+        assert_eq!(updated, "qux qux");
+    }
 }

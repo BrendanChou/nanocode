@@ -611,6 +611,45 @@ fn check_codex_refusal_surface(
     if headers.get("x-codex-beta-features").is_none() {
         return Err("Codex responses-lite missing x-codex-beta-features header".to_owned());
     }
+
+    // Wave 4B lock: live formal-crypto bisection proved 6 consumer-chat sections of sol-6.2.md
+    // cause GPT-6.2 Astra/Sol refusals. Verify headless_tuning strips all 6 + skip-tests rule.
+    for model in [Model::Astra62, Model::Sol62] {
+        let mut hcfg = ModelConfig::for_sim(model);
+        hcfg.codesign = true;
+        hcfg.headless = mutation != HarnessBisectMutation::RefusalSurfaceDrift;
+        let prompt = hcfg.base_system_prompt();
+        for toxic in [
+            "# Personality",
+            "# When to ask the user for permission",
+            "# Frontend Design Guidance",
+            "# Working with the user",
+            "# Using skills",
+            "# Plugins and Apps",
+            "Skip new tests unless requested",
+        ] {
+            if prompt.contains(toxic) {
+                return Err(format!(
+                    "Codex headless prompt for {model:?} still contains toxic/refusal clause {toxic:?}"
+                ));
+            }
+        }
+        if prompt.len() >= 10_500 {
+            return Err(format!(
+                "Codex headless prompt for {model:?} bloated to {} bytes (must stay < 10500)",
+                prompt.len()
+            ));
+        }
+        for required in ["# Rules for getting work done", "# Autonomy and persistence"] {
+            if !prompt.contains(required) {
+                return Err(format!(
+                    "Codex headless prompt for {model:?} missing operational section {required:?}"
+                ));
+            }
+        }
+        *digest = fnv(*digest, prompt.as_bytes());
+    }
+
     stats.refusal_surface_checks += 1;
     *digest = fnv(*digest, dev_json.as_bytes());
     Ok(())
@@ -644,6 +683,16 @@ fn check_early_stop_guard(
             "commentary-only assistant turn terminated early: {ended_early:?}"
         ));
     }
+
+    // Wave 4B lock: Claude 1M models cap default auto-compaction below the 200k 2x pricing cliff.
+    let parity = nanocode::claude::check_claude_parity(120_000.0)?;
+    if parity.compaction_threshold_1m > 190_000 {
+        return Err(format!(
+            "Claude 1M default compaction threshold {} exceeds 190k cost-cliff cap",
+            parity.compaction_threshold_1m
+        ));
+    }
+
     stats.early_stop_checks += 1;
     *digest = fnv(*digest, &seed.to_le_bytes());
     Ok(())

@@ -443,7 +443,7 @@ impl ClaudeWorkspaceFiles {
             return Err(super::text_files::NOT_READ.into());
         }
         if existed && let Some(seen) = seen {
-            if matches!(seen.view, View::Truncated) {
+            if self.read_first && matches!(seen.view, View::Truncated) {
                 return Err(super::text_files::NOT_READ.into());
             }
             if modified(&path).is_some_and(|modified| modified > seen.modified) {
@@ -511,7 +511,7 @@ impl ClaudeWorkspaceFiles {
                 && !matches!(seen.view, View::Whole(known) | View::Current(known) if known == current)
         });
         let (updated, _) = match edit.apply(&content) {
-            Err(_) if stale && edit.changes() && !edit.creates() => {
+            Err(_) if self.read_first && stale && edit.changes() && !edit.creates() => {
                 return Err(super::text_files::MODIFIED_SINCE_READ.into());
             }
             applied => applied?,

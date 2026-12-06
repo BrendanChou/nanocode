@@ -38,6 +38,61 @@ const CLOSING: u8 = 1;
 const STOPPED: u8 = 2;
 
 const MAX_ROUNDS_PER_TURN: usize = 256;
+const ANTHROPIC_DEFAULT_AUTO_COMPACT_CAP: u64 = 190_000;
+const ANTHROPIC_LONG_CONTEXT_THRESHOLD: u64 = 200_000;
+const EMPTY_TURN_RECOVERY_PROMPT: &str = "Your previous response contained no output or tool calls. Continue working on the task or provide your final verified summary.";
+const INCOMPLETE_TURN_NUDGE_PROMPT: &str = "You indicated work is still unfinished or unverified. Diagnose the blocker and complete and verify the remaining work before finishing.";
+
+const fn usage_input_tokens(usage: &PiUsage) -> u64 {
+    usage
+        .input_tokens
+        .saturating_add(usage.cached_input_tokens)
+        .saturating_add(usage.cache_write_input_tokens)
+}
+
+const fn calibrated_tokens(est_now: u64, last_input_tokens: u64, last_est_tokens: u64) -> u64 {
+    if last_input_tokens > 0 {
+        last_input_tokens.saturating_add(est_now.saturating_sub(last_est_tokens))
+    } else {
+        est_now
+    }
+}
+
+const fn effective_auto_compact_window(
+    auto_compact_window: Option<u64>,
+    configured_context_window: Option<u64>,
+    default_window: u64,
+    provider: ProviderKind,
+) -> u64 {
+    if let Some(explicit) = auto_compact_window {
+        return explicit;
+    }
+    let window = match configured_context_window {
+        Some(configured) => configured,
+        None => default_window,
+    };
+    if matches!(provider, ProviderKind::Anthropic) && window > ANTHROPIC_LONG_CONTEXT_THRESHOLD {
+        ANTHROPIC_DEFAULT_AUTO_COMPACT_CAP
+    } else {
+        window
+    }
+}
+
+fn turn_recovery_prompt(
+    text: &str,
+    empty_recovered: &mut bool,
+    incomplete_nudged: &mut bool,
+) -> Option<&'static str> {
+    if text.trim().is_empty() && !*empty_recovered {
+        *empty_recovered = true;
+        return Some(EMPTY_TURN_RECOVERY_PROMPT);
+    }
+    if !*incomplete_nudged && nanocode_tool_host::deadline::admits_incomplete(text) {
+        *incomplete_nudged = true;
+        return Some(INCOMPLETE_TURN_NUDGE_PROMPT);
+    }
+    None
+}
 
 pub struct DriverConfig {
     pub session_id: String,
@@ -81,6 +136,8 @@ pub struct Inner {
     active: Atom<Option<ActiveTurn>>,
     steers: Atom<Vec<PendingSteer>>,
     turn_counter: AtomicU64,
+    last_input_tokens: AtomicU64,
+    last_est_tokens: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -105,6 +162,8 @@ impl Driver {
                 active: Atom::new(None),
                 steers: Atom::new(Vec::new()),
                 turn_counter: AtomicU64::new(0),
+                last_input_tokens: AtomicU64::new(0),
+                last_est_tokens: AtomicU64::new(0),
             }),
         }
     }
@@ -470,10 +529,17 @@ impl Inner {
 
         let specs = collect_tool_specs(&self.config.runtime, &self.config.session_id);
         let system_prompt = self.system_prompt(&specs);
-        let context_window = (*self.auto_compact.get())
-            .or(self.config.context_window)
-            .unwrap_or_else(|| default_context_window(self.model_name()));
+        let context_window = effective_auto_compact_window(
+            *self.auto_compact.get(),
+            self.config.context_window,
+            default_context_window(self.model_name()),
+            provider,
+        );
 
+        let mut last_input_tokens = self.last_input_tokens.load(Ordering::Acquire);
+        let mut last_est_tokens = self.last_est_tokens.load(Ordering::Acquire);
+        let mut empty_recovered = false;
+        let mut incomplete_nudged = false;
         let mut total_usage = PiUsage::default();
         let mut final_message = String::new();
         let mut outcome: Result<TurnResult> = Err(NanocodeError::InvalidRequest(format!(
@@ -494,11 +560,20 @@ impl Inner {
                 });
             }
 
-            let est_tokens = estimate_messages_tokens(&messages);
+            let mut est_now = estimate_messages_tokens(&messages);
+            let est_tokens = calibrated_tokens(est_now, last_input_tokens, last_est_tokens);
             if context_window > DEFAULT_RESERVE_TOKENS
                 && est_tokens > context_window.saturating_sub(DEFAULT_RESERVE_TOKENS)
             {
                 let _ = self.compact_messages(&mut messages, &events).await;
+                let after_est = estimate_messages_tokens(&messages);
+                if after_est < est_now {
+                    est_now = after_est;
+                    last_input_tokens = 0;
+                    last_est_tokens = 0;
+                    self.last_input_tokens.store(0, Ordering::Release);
+                    self.last_est_tokens.store(0, Ordering::Release);
+                }
             }
 
             let thinking = self.thinking();
@@ -526,6 +601,15 @@ impl Inner {
             };
 
             total_usage.accumulate(&response.usage);
+            let reported_input = usage_input_tokens(&response.usage);
+            if reported_input > 0 {
+                last_input_tokens = reported_input;
+                last_est_tokens = est_now;
+                self.last_input_tokens
+                    .store(last_input_tokens, Ordering::Release);
+                self.last_est_tokens
+                    .store(last_est_tokens, Ordering::Release);
+            }
 
             let stop_lower = response
                 .stop_reason
@@ -573,6 +657,7 @@ impl Inner {
                 if text.trim().is_empty() {
                     if !empty_nudged {
                         empty_nudged = true;
+                        empty_recovered = true;
                         messages.push(PiMessage::user_text(
                             "Your previous response contained no visible output or tool calls. Please provide your answer or call a tool.",
                         ));
@@ -583,6 +668,13 @@ impl Inner {
                         "Pi model returned an empty response with no tool calls".into(),
                     ));
                     break;
+                }
+                if let Some(recovery_prompt) =
+                    turn_recovery_prompt(&text, &mut empty_recovered, &mut incomplete_nudged)
+                {
+                    messages.push(PiMessage::user_text(recovery_prompt));
+                    self.messages.set(messages.clone());
+                    continue;
                 }
                 final_message = text;
                 let turn_usage = total_usage.to_turn_usage(None);
@@ -930,6 +1022,8 @@ impl LifecycleBackend for Driver {
             let mut msgs = (*inner.messages.get()).clone();
             inner.compact_messages(&mut msgs, &events).await?;
             inner.messages.set(msgs);
+            inner.last_input_tokens.store(0, Ordering::Release);
+            inner.last_est_tokens.store(0, Ordering::Release);
             inner.persist_checkpoint().await
         })
     }
@@ -1012,4 +1106,95 @@ pub fn decode_checkpoint_messages(checkpoint: &SessionCheckpoint) -> Vec<PiMessa
         .ok()
         .map(|val| decode_messages(&val))
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calibrated_tokens_uses_reported_input_plus_delta_and_falls_back_to_est() {
+        assert_eq!(calibrated_tokens(5_000, 0, 0), 5_000);
+        assert_eq!(calibrated_tokens(12_000, 45_000, 10_000), 47_000);
+        assert_eq!(calibrated_tokens(8_000, 45_000, 10_000), 45_000);
+
+        let usage = PiUsage {
+            input_tokens: 10_000,
+            cached_input_tokens: 80_000,
+            cache_write_input_tokens: 5_000,
+            output_tokens: 4_000,
+            reasoning_output_tokens: 1_000,
+        };
+        assert_eq!(usage_input_tokens(&usage), 95_000);
+    }
+
+    #[test]
+    fn effective_auto_compact_window_caps_anthropic_long_context_unless_explicit() {
+        assert_eq!(
+            effective_auto_compact_window(None, None, 1_000_000, ProviderKind::Anthropic),
+            190_000
+        );
+        assert_eq!(
+            effective_auto_compact_window(None, Some(500_000), 1_000_000, ProviderKind::Anthropic),
+            190_000
+        );
+        assert_eq!(
+            effective_auto_compact_window(None, Some(200_000), 1_000_000, ProviderKind::Anthropic),
+            200_000
+        );
+        assert_eq!(
+            effective_auto_compact_window(Some(250_000), None, 1_000_000, ProviderKind::Anthropic),
+            250_000
+        );
+        assert_eq!(
+            effective_auto_compact_window(None, None, 400_000, ProviderKind::OpenAi),
+            400_000
+        );
+    }
+
+    #[test]
+    fn turn_recovery_handles_empty_and_incomplete_turns_once_each() {
+        let mut empty_recovered = false;
+        let mut incomplete_nudged = false;
+
+        assert_eq!(
+            turn_recovery_prompt("   \n\t ", &mut empty_recovered, &mut incomplete_nudged),
+            Some(EMPTY_TURN_RECOVERY_PROMPT)
+        );
+        assert!(empty_recovered);
+        assert!(!incomplete_nudged);
+        assert_eq!(
+            turn_recovery_prompt("", &mut empty_recovered, &mut incomplete_nudged),
+            None
+        );
+
+        assert_eq!(
+            turn_recovery_prompt(
+                "I updated the parser, but I haven't verified the tests yet.",
+                &mut empty_recovered,
+                &mut incomplete_nudged
+            ),
+            Some(INCOMPLETE_TURN_NUDGE_PROMPT)
+        );
+        assert!(incomplete_nudged);
+        assert_eq!(
+            turn_recovery_prompt(
+                "I haven't verified the tests yet.",
+                &mut empty_recovered,
+                &mut incomplete_nudged
+            ),
+            None
+        );
+
+        let mut fresh_empty = false;
+        let mut fresh_incomplete = false;
+        assert_eq!(
+            turn_recovery_prompt(
+                "Updated openai.rs and verified all checks pass.",
+                &mut fresh_empty,
+                &mut fresh_incomplete
+            ),
+            None
+        );
+    }
 }

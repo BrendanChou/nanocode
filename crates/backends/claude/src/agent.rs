@@ -865,6 +865,7 @@ pub enum RefusalFallbackScope {
 }
 
 const STANDARD_CONTEXT_WINDOW_TOKENS: u64 = 200_000;
+const DEFAULT_LONG_CONTEXT_AUTO_COMPACT_WINDOW_TOKENS: u64 = 190_000;
 
 fn request_images(model: &str, context_window_tokens: u64) -> ImageWindow {
     if model.starts_with("@cf/") {
@@ -7006,28 +7007,17 @@ impl State {
             .collect()
     }
     fn compaction_threshold(&self) -> u64 {
-        if let Some(limit) = *self.auto_compact_token_limit.get() {
-            return limit.min(self.context_window_tokens);
-        }
-        let window = self
-            .auto_compact_window_tokens
-            .unwrap_or(self.context_window_tokens)
-            .min(self.context_window_tokens);
         let output_reserve = u64::from(
             self.max_tokens
                 .or_else(|| model_max_tokens(&self.model()))
                 .unwrap_or(0),
         );
-        let reserve = if window > STANDARD_CONTEXT_WINDOW_TOKENS {
-            DEFAULT_COMPACTION_RESERVED_TOKENS.max(output_reserve.saturating_add(13_000))
-        } else {
-            DEFAULT_COMPACTION_RESERVED_TOKENS
-        };
-
-        if window <= reserve {
-            return window.saturating_mul(95) / 100;
-        }
-        window - reserve
+        compute_compaction_threshold(
+            self.context_window_tokens,
+            *self.auto_compact_token_limit.get(),
+            self.auto_compact_window_tokens,
+            output_reserve,
+        )
     }
     async fn compact_locked(
         &self,
@@ -8662,4 +8652,57 @@ mod durable_prompt_tests {
                 .contains("durable Claude prompt envelope is missing its prompt")
         );
     }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn compaction_threshold_caps_default_1m_window_and_respects_overrides() {
+        // Default 1M models cap at 190k - 33k = 157k (safely under Anthropic's 200k 2x cliff)
+        assert_eq!(
+            compute_compaction_threshold(1_000_000, None, None, 128_000),
+            157_000
+        );
+        // Explicit auto_compact_window_tokens still overrides the 190k cap
+        assert_eq!(
+            compute_compaction_threshold(1_000_000, None, Some(500_000), 128_000),
+            500_000 - (128_000 + 13_000)
+        );
+        // Explicit auto_compact_token_limit still overrides
+        assert_eq!(
+            compute_compaction_threshold(1_000_000, Some(400_000), None, 128_000),
+            400_000
+        );
+        // Standard 200k models preserve 200k - 33k = 167k
+        assert_eq!(
+            compute_compaction_threshold(STANDARD_CONTEXT_WINDOW_TOKENS, None, None, 64_000),
+            STANDARD_CONTEXT_WINDOW_TOKENS - DEFAULT_COMPACTION_RESERVED_TOKENS
+        );
+    }
+}
+
+pub(crate) fn compute_compaction_threshold(
+    context_window_tokens: u64,
+    auto_compact_token_limit: Option<u64>,
+    auto_compact_window_tokens: Option<u64>,
+    output_reserve: u64,
+) -> u64 {
+    if let Some(limit) = auto_compact_token_limit {
+        return limit.min(context_window_tokens);
+    }
+    let default_window = if context_window_tokens > STANDARD_CONTEXT_WINDOW_TOKENS {
+        DEFAULT_LONG_CONTEXT_AUTO_COMPACT_WINDOW_TOKENS
+    } else {
+        context_window_tokens
+    };
+    let window = auto_compact_window_tokens
+        .unwrap_or(default_window)
+        .min(context_window_tokens);
+    let reserve = if window > STANDARD_CONTEXT_WINDOW_TOKENS {
+        DEFAULT_COMPACTION_RESERVED_TOKENS.max(output_reserve.saturating_add(13_000))
+    } else {
+        DEFAULT_COMPACTION_RESERVED_TOKENS
+    };
+    if window <= reserve {
+        return window.saturating_mul(95) / 100;
+    }
+    window - reserve
 }

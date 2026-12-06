@@ -136,23 +136,18 @@ pub struct ModelConfig {
 const SKILLS_SECTION_HEADING: &str = "# Using skills";
 const SKILL_CATALOG_HEADING: &str = "### Available skills";
 const UNSERVED_SECTION_HEADINGS: [&str; 1] = ["# Plugins and Apps"];
-const HEADLESS_SECTION_HEADINGS: [&str; 7] = [
+const HEADLESS_SECTION_HEADINGS: [&str; 6] = [
     "# When to ask the user for permission",
     "# Personality",
     "## Intermediate commentary",
     "## Final answer",
     "# Frontend Design Guidance",
-    "### Formatting rules",
-    "### Visualizations",
+    "# Working with the user",
 ];
-const HEADLESS_DROPPED_RULES: [&str; 2] = [
+const HEADLESS_DROPPED_RULES: [&str; 3] = [
     "- For multiline PR descriptions",
     "- Keep implementation details out of product",
-];
-const HEADLESS_USER_SECTION: &str = "# Working with the user";
-const HEADLESS_USER_PARAGRAPHS: [&str; 2] = [
-    "When you run out of context",
-    "Compaction does not end the task",
+    "Skip new tests unless requested",
 ];
 const HEADLESS_TASK: &str = concat!(
     "<headless_task>\n",
@@ -238,25 +233,6 @@ fn without_sections(prompt: &str, headings: &[&str]) -> String {
     let trimmed = kept.trim_end().len();
     kept.truncate(trimmed);
     kept
-}
-
-fn keep_section_paragraphs(prompt: &str, heading: &str, starts: &[&str]) -> String {
-    let mut inside = false;
-    let mut kept = Vec::new();
-    for paragraph in prompt.split("\n\n") {
-        let first = paragraph.lines().next().unwrap_or_default();
-        if let Some(level) = heading_level(first) {
-            if level == 1 {
-                inside = first == heading;
-            }
-            kept.push(paragraph);
-            continue;
-        }
-        if !inside || starts.iter().any(|start| paragraph.starts_with(start)) {
-            kept.push(paragraph);
-        }
-    }
-    kept.join("\n\n")
 }
 
 impl ModelConfig {
@@ -363,16 +339,15 @@ impl ModelConfig {
         } else {
             base
         };
-        if !self.headless_tuning() || !base.lines().any(|line| line == HEADLESS_USER_SECTION) {
+        if !self.headless_tuning() {
             return base;
         }
-        let kept = keep_section_paragraphs(&base, HEADLESS_USER_SECTION, &HEADLESS_USER_PARAGRAPHS);
         Cow::Owned(
-            kept.split_inclusive('\n')
+            base.split_inclusive('\n')
                 .filter(|line| {
                     !HEADLESS_DROPPED_RULES
                         .iter()
-                        .any(|rule| line.starts_with(rule))
+                        .any(|rule| line.contains(rule))
                 })
                 .collect(),
         )
@@ -515,6 +490,50 @@ impl ModelConfig {
             model_system_prompts: Vec::new(),
             model_cyber_access_programs: Vec::new(),
             additional_instructions: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headless_tuning_strips_toxic_sections_and_skip_tests_rule_for_sol62_and_astra62() {
+        for model in [Model::Astra62, Model::Sol62] {
+            let mut config = ModelConfig::for_sim(model);
+            assert!(!config.headless_tuning());
+            let interactive = config.base_system_prompt();
+            assert!(interactive.contains("# Working with the user"));
+            assert!(interactive.contains("# Frontend Design Guidance"));
+            assert!(interactive.contains("Skip new tests unless requested"));
+
+            config.headless = true;
+            assert!(config.headless_tuning());
+            let prompt = config.base_system_prompt();
+            for heading in HEADLESS_SECTION_HEADINGS {
+                assert!(
+                    !prompt.contains(heading),
+                    "expected headless prompt for {model:?} to strip {heading}"
+                );
+            }
+            assert!(!prompt.contains("Skip new tests unless requested"));
+            assert!(
+                prompt.len() < 10_500,
+                "expected headless prompt for {model:?} < 10_500 bytes, got {}",
+                prompt.len()
+            );
+            for preserved in [
+                "# Rules for getting work done",
+                "# Autonomy and persistence",
+                "# Coding Style",
+                "# Other instructions:",
+            ] {
+                assert!(
+                    prompt.contains(preserved),
+                    "expected headless prompt for {model:?} to preserve {preserved}"
+                );
+            }
         }
     }
 }

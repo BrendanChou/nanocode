@@ -1,4 +1,5 @@
 use serde_json::Value;
+use std::fmt::Write as _;
 
 const MAX_READ_BYTES: u64 = 262_144;
 const MAX_READ_TOKENS: usize = 25_000;
@@ -319,13 +320,48 @@ impl<'a> Edit<'a> {
     }
 
     fn replace(&self, content: &str, old: &str, new: &str) -> Result<(String, usize), String> {
-        if !content.contains(old)
-            && let Some(actual) = quoted(content, old)
-        {
-            assert_ne!(actual, old);
-            return self.replace_exact(content, actual, new);
+        if !content.contains(old) {
+            if let Some(actual) = quoted(content, old) {
+                assert_ne!(actual, old);
+                return self.replace_exact(content, actual, new);
+            }
+            if let Some(updated) = self.replace_fuzzy(content, old, new) {
+                return Ok(updated);
+            }
         }
         self.replace_exact(content, old, new)
+    }
+
+    fn replace_fuzzy(
+        &self,
+        content: &str,
+        old: &str,
+        new: &str,
+    ) -> Option<(String, usize)> {
+        let (wanted, _) = normalize_fuzzy_mapped(old);
+        if wanted.is_empty() {
+            return None;
+        }
+        let (normalized, byte_spans) = normalize_fuzzy_mapped(content);
+        let spans: Vec<(usize, usize)> = normalized
+            .match_indices(&wanted)
+            .map(|(start, matched)| {
+                let end = start + matched.len();
+                (byte_spans[start].0, byte_spans[end - 1].1)
+            })
+            .collect();
+        if spans.is_empty() || (spans.len() != 1 && !self.replace_all) {
+            return None;
+        }
+        let mut updated = String::with_capacity(content.len());
+        let mut cursor = 0;
+        for (start, end) in &spans {
+            updated.push_str(&content[cursor..*start]);
+            updated.push_str(new);
+            cursor = *end;
+        }
+        updated.push_str(&content[cursor..]);
+        Some((updated, spans.len()))
     }
 
     fn replace_exact(
@@ -336,10 +372,12 @@ impl<'a> Edit<'a> {
     ) -> Result<(String, usize), String> {
         let count = content.matches(old).count();
         if count == 0 {
-            return Err(format!(
-                "String to replace not found in file.\nString: {}",
-                self.old
-            ));
+            let mut message = format!("String to replace not found in file.\nString: {}", self.old);
+            if let Some(excerpt) = nearest_excerpt(content, self.old) {
+                message.push_str("\n\nNearest matching lines in file:\n");
+                message.push_str(&excerpt);
+            }
+            return Err(message);
         }
         if count != 1 && !self.replace_all {
             return Err(format!(
@@ -391,6 +429,126 @@ fn quoted<'c>(content: &'c str, old: &str) -> Option<&'c str> {
     let begin = offsets.nth(start)?;
     let end = offsets.nth(length - 1)?;
     content.get(begin..end)
+}
+
+const fn is_horizontal_space(ch: char) -> bool {
+    matches!(
+        ch,
+        ' ' | '\t' | '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+    )
+}
+
+const fn fuzzy_char(ch: char) -> char {
+    match ch {
+        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
+        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
+        '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+        '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
+        other => other,
+    }
+}
+
+fn normalize_fuzzy_mapped(text: &str) -> (String, Vec<(usize, usize)>) {
+    let mut normalized = String::with_capacity(text.len());
+    let mut byte_spans = Vec::with_capacity(text.len());
+    let mut offset = 0;
+    for segment in text.split_inclusive('\n') {
+        let (line_raw, has_nl) = match segment.strip_suffix('\n') {
+            Some(without_nl) => (without_nl, true),
+            None => (segment, false),
+        };
+        let body = line_raw.strip_suffix('\r').unwrap_or(line_raw);
+        let trimmed = body.trim_end_matches(is_horizontal_space);
+        for (rel, ch) in trimmed.char_indices() {
+            let orig_start = offset + rel;
+            let orig_end = orig_start + ch.len_utf8();
+            let mapped = fuzzy_char(ch);
+            let before = normalized.len();
+            normalized.push(mapped);
+            for _ in before..normalized.len() {
+                byte_spans.push((orig_start, orig_end));
+            }
+        }
+        if has_nl {
+            let nl_start = offset + body.len();
+            let nl_end = offset + segment.len();
+            normalized.push('\n');
+            byte_spans.push((nl_start, nl_end));
+        }
+        offset += segment.len();
+    }
+    (normalized, byte_spans)
+}
+
+fn line_tokens(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for part in line
+        .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+        .filter(|part| !part.is_empty())
+    {
+        let lowered = part.to_ascii_lowercase();
+        if !tokens.contains(&lowered) {
+            tokens.push(lowered);
+        }
+    }
+    if !tokens.is_empty() {
+        return tokens;
+    }
+    for part in line.split_whitespace() {
+        let lowered = part.to_ascii_lowercase();
+        if !tokens.contains(&lowered) {
+            tokens.push(lowered);
+        }
+    }
+    tokens
+}
+
+fn nearest_excerpt(content: &str, old: &str) -> Option<String> {
+    const MAX_EXCERPT_LINES: usize = 6;
+    const MAX_EXCERPT_CHARS: usize = 500;
+
+    let target_line = old.lines().find(|line| !line.trim().is_empty())?;
+    let target_tokens = line_tokens(target_line);
+    if target_tokens.is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let mut best: Option<(usize, usize)> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        let tokens = line_tokens(line);
+        let overlap = target_tokens
+            .iter()
+            .filter(|token| tokens.contains(token))
+            .count();
+        if overlap > 0 && best.is_none_or(|(_, best_score)| overlap > best_score) {
+            best = Some((idx, overlap));
+        }
+    }
+    let (best_idx, _) = best?;
+    let window = MAX_EXCERPT_LINES.min(lines.len());
+    let start = best_idx
+        .saturating_sub(2)
+        .min(lines.len().saturating_sub(window));
+    let end = (start + window).min(lines.len());
+    let mut excerpt = String::new();
+    for (offset, line) in lines[start..end].iter().enumerate() {
+        if !excerpt.is_empty() {
+            excerpt.push('\n');
+        }
+        let _ = write!(excerpt, "{}\t{line}", start + offset + 1);
+    }
+    if excerpt.chars().count() > MAX_EXCERPT_CHARS {
+        let cut = excerpt
+            .char_indices()
+            .nth(MAX_EXCERPT_CHARS - 3)
+            .map_or(excerpt.len(), |(idx, _)| idx);
+        excerpt.truncate(cut);
+        excerpt.push_str("...");
+    }
+    Some(excerpt)
 }
 
 const UNCHANGED: &str = "No changes to make: old_string and new_string are exactly the same.";
@@ -475,5 +633,61 @@ pub fn written(shown: &str, existed: bool) -> String {
         format!("The file {shown} has been updated successfully.{FILE_STATE}")
     } else {
         format!("File created successfully at: {shown}{FILE_STATE}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn edit_input(old: &str, new: &str, replace_all: bool) -> Value {
+        json!({
+            "old_string": old,
+            "new_string": new,
+            "replace_all": replace_all,
+        })
+    }
+
+    #[test]
+    fn fuzzy_edit_recovers_trailing_whitespace_unicode_dashes_and_spaces() {
+        let content = "fn demo() {   \n    // a \u{2014} b\u{00A0}c\n    let x = 1;\n}\n";
+        let input = edit_input(
+            "fn demo() {\n    // a - b c\n    let x = 1;",
+            "fn demo() {\n    // a - b c\n    let x = 2;",
+            false,
+        );
+        let edit = Edit::parse(&input).unwrap();
+        let (updated, count) = edit.apply(content).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(updated, "fn demo() {\n    // a - b c\n    let x = 2;\n}\n");
+    }
+
+    #[test]
+    fn fuzzy_edit_preserves_crlf_and_handles_replace_all() {
+        let content = "alpha \u{2013} 1  \r\nbeta\r\nalpha \u{2212} 1\t\r\n";
+        let single_input = edit_input("alpha - 1", "gamma", false);
+        let single = Edit::parse(&single_input).unwrap();
+        assert!(single.apply(content).is_err());
+
+        let all_input = edit_input("alpha - 1", "gamma", true);
+        let all = Edit::parse(&all_input).unwrap();
+        let (updated, count) = all.apply(content).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(updated, "gamma  \r\nbeta\r\ngamma\t\r\n");
+    }
+
+    #[test]
+    fn missing_edit_keeps_prefix_and_appends_nearest_numbered_excerpt() {
+        let content = "line 1\nline 2\nfn compute_threshold(window: u64) -> u64 {\n    window - 33_000\n}\nline 6\nline 7\nline 8\n";
+        let input = edit_input("fn compute_threshold(win: u64) -> u64 {", "fn changed() {", false);
+        let edit = Edit::parse(&input).unwrap();
+        let err = edit.apply(content).unwrap_err();
+        assert!(err.starts_with("String to replace not found in file.\nString: fn compute_threshold(win: u64) -> u64 {"));
+        assert!(err.contains("Nearest matching lines in file:\n"));
+        assert!(err.contains("3\tfn compute_threshold(window: u64) -> u64 {"));
+        let excerpt = err.split_once("Nearest matching lines in file:\n").unwrap().1;
+        assert!(excerpt.lines().count() <= 6);
+        assert!(excerpt.chars().count() <= 500);
     }
 }

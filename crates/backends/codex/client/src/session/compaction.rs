@@ -29,7 +29,32 @@ const ORIGINAL_IMAGE_MAX_PATCHES: usize = 10_000;
 const ORIGINAL_IMAGE_ESTIMATE_CACHE_SIZE: usize = 32;
 pub const CONTEXT_WINDOW_TRUNCATED_OUTPUT_MESSAGE: &str =
     "Output exceeded the available model context and was truncated";
-pub const SUMMARIZATION_PROMPT: &str = "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.\n\nInclude:\n- Current progress and key decisions made\n- Important context, constraints, or user preferences\n- What remains to be done (clear next steps)\n- Any critical data, examples, or references needed to continue\n\nBe concise, structured, and focused on helping the next LLM seamlessly continue the work.\n";
+pub const SUMMARIZATION_PROMPT: &str = concat!(
+    "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a structured handoff summary ",
+    "for another LLM that will resume the task.\n\n",
+    "Use this EXACT format:\n\n",
+    "## Goal\n",
+    "[What the task is trying to accomplish, including all explicit deliverables.]\n\n",
+    "## Constraints & Preferences\n",
+    "- [Any constraints, preferences, or requirements]\n",
+    "- [Or \"(none)\" if none]\n\n",
+    "## Progress\n",
+    "### Done\n",
+    "- [x] [Completed tasks/changes]\n\n",
+    "### In Progress\n",
+    "- [ ] [Current work]\n\n",
+    "### Blocked\n",
+    "- [Issues preventing progress, if any]\n\n",
+    "## Key Decisions\n",
+    "- **[Decision]**: [Brief rationale]\n\n",
+    "## Next Steps\n",
+    "1. [Ordered list of what should happen next]\n\n",
+    "## Critical Context\n",
+    "- [Exact file paths, commands run, failing test names, and verbatim error messages]\n",
+    "- [Or \"(none)\" if none]\n\n",
+    "Keep each section concise and factual. Preserve exact file paths, commands run, ",
+    "failing test names, function names, and verbatim error messages.\n",
+);
 pub const SUMMARY_PREFIX: &str = "Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:";
 
 #[derive(Clone, Default)]
@@ -552,7 +577,7 @@ pub fn truncate_middle_with_token_budget(text: &str, max_tokens: usize) -> Strin
         return widest;
     }
     let kept = max_bytes - widest.len();
-    let left_budget = kept / 2;
+    let left_budget = kept.saturating_mul(3) / 10;
     let right_budget = kept - left_budget;
     let prefix_end = text.floor_char_boundary(left_budget);
     let suffix_start = text
@@ -740,5 +765,41 @@ mod tests {
             super::super::response::output_text(&[refusal]),
             "refused response"
         );
+    }
+
+    #[test]
+    fn summarization_prompt_has_structured_handoff_sections() {
+        for section in [
+            "## Goal",
+            "## Constraints & Preferences",
+            "## Progress",
+            "### Done",
+            "### In Progress",
+            "### Blocked",
+            "## Key Decisions",
+            "## Next Steps",
+            "## Critical Context",
+        ] {
+            assert!(
+                SUMMARIZATION_PROMPT.contains(section),
+                "missing section {section}"
+            );
+        }
+    }
+
+    #[test]
+    fn truncate_middle_with_token_budget_uses_30_70_tail_bias() {
+        let head = "H".repeat(1_000);
+        let tail = "T".repeat(1_000);
+        let input = format!("{head}{tail}");
+        let truncated = truncate_middle_with_token_budget(&input, 100);
+        let marker_start = truncated.find('…').expect("truncation marker present");
+        let marker_end = truncated.rfind('…').expect("closing ellipsis present") + '…'.len_utf8();
+        let kept_head = &truncated[..marker_start];
+        let kept_tail = &truncated[marker_end..];
+        assert!(kept_head.bytes().all(|byte| byte == b'H'));
+        assert!(kept_tail.bytes().all(|byte| byte == b'T'));
+        assert!(kept_tail.len() > kept_head.len() * 2);
+        assert!(truncated.len() <= 100 * APPROX_BYTES_PER_TOKEN);
     }
 }

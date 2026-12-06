@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -700,15 +700,21 @@ fn split_lines_with_endings(text: &str) -> (Vec<String>, Vec<Option<LineEnding>>
     (lines, endings, preferred)
 }
 
+const DIAGNOSTIC_CONTEXT_LINES: usize = 8;
+const DIAGNOSTIC_EXCERPT_MAX_CHARS: usize = 600;
+
 fn apply_chunks(
     original: &str,
     chunks: &[UpdateFileChunk],
     path: &Path,
     lenient: bool,
 ) -> Result<String, String> {
-    let trailing_newline = original.ends_with('\n') || original.ends_with('\r');
-    let (mut original_lines, mut line_endings, preferred_ending) =
-        split_lines_with_endings(original);
+    let (has_bom, body) = match original.strip_prefix('\u{FEFF}') {
+        Some(stripped) => (true, stripped),
+        None => (false, original),
+    };
+    let trailing_newline = body.ends_with('\n') || body.ends_with('\r');
+    let (mut original_lines, mut line_endings, preferred_ending) = split_lines_with_endings(body);
 
     let mut lenient_error = None;
     let mut replacements = Vec::new();
@@ -742,13 +748,7 @@ fn apply_chunks(
             continue;
         }
 
-        let error = || {
-            format!(
-                "Failed to find expected lines in {}:\n{}",
-                path.display(),
-                chunk.old_lines.join("\n")
-            )
-        };
+        let error = || format_missing_lines_error(path, &chunk.old_lines, &original_lines);
         let (found, old_lines, new_lines) = match locate(
             &original_lines,
             chunk,
@@ -781,7 +781,10 @@ fn apply_chunks(
         original_lines.splice(start..start + old_len, new_lines);
         line_endings.splice(start..start + old_len, inserted_endings);
     }
-    let mut rendered = String::new();
+    let mut rendered = String::with_capacity(original.len());
+    if has_bom {
+        rendered.push('\u{FEFF}');
+    }
     let last = original_lines.len().saturating_sub(1);
     for (index, (line, ending)) in original_lines.into_iter().zip(line_endings).enumerate() {
         rendered.push_str(&line);
@@ -790,6 +793,79 @@ fn apply_chunks(
         }
     }
     Ok(rendered)
+}
+
+fn format_missing_lines_error(
+    path: &Path,
+    old_lines: &[String],
+    original_lines: &[String],
+) -> String {
+    let mut message = format!(
+        "Failed to find expected lines in {}:\n{}",
+        path.display(),
+        old_lines.join("\n")
+    );
+    if let Some(hint) = closest_region_hint(original_lines, old_lines) {
+        message.push_str("\n\n");
+        message.push_str(&hint);
+    }
+    message
+}
+
+fn line_tokens(line: &str) -> BTreeSet<&str> {
+    let mut tokens: BTreeSet<&str> = line
+        .split(|character: char| !character.is_alphanumeric() && character != '_')
+        .filter(|token| !token.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        tokens.extend(line.split_whitespace());
+    }
+    tokens
+}
+
+fn closest_region_hint(original_lines: &[String], old_lines: &[String]) -> Option<String> {
+    if original_lines.is_empty() {
+        return None;
+    }
+    let target_tokens = old_lines
+        .iter()
+        .map(|line| line_tokens(line))
+        .find(|tokens| !tokens.is_empty())?;
+    let mut best_index = 0;
+    let mut best_score = 0;
+    for (index, line) in original_lines.iter().enumerate() {
+        let candidate = line_tokens(line);
+        let score = target_tokens.intersection(&candidate).count();
+        if score > best_score {
+            best_score = score;
+            best_index = index;
+        }
+    }
+    if best_score == 0 {
+        return None;
+    }
+    let end = (best_index.saturating_sub(3) + DIAGNOSTIC_CONTEXT_LINES).min(original_lines.len());
+    let start = end.saturating_sub(DIAGNOSTIC_CONTEXT_LINES);
+    let mut excerpt = format!("Closest matching lines (around line {}):", best_index + 1);
+    for (offset, line) in original_lines[start..end].iter().enumerate() {
+        let line_no = start + offset + 1;
+        let _ = std::fmt::Write::write_fmt(&mut excerpt, format_args!("\n{line_no}: {line}"));
+    }
+    Some(truncate_chars(excerpt, DIAGNOSTIC_EXCERPT_MAX_CHARS))
+}
+
+fn truncate_chars(mut text: String, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text;
+    }
+    let keep = max_chars.saturating_sub(3);
+    if let Some((cutoff, _)) = text.char_indices().nth(keep) {
+        text.truncate(cutoff);
+        if max_chars >= 3 {
+            text.push_str("...");
+        }
+    }
+    text
 }
 
 #[doc(hidden)]
@@ -880,4 +956,85 @@ fn push_summary_line(summary: &mut String, operation: char, path: &Path) {
     summary.push(' ');
     summary.push_str(&path.to_string_lossy());
     summary.push('\n');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_chunks_preserves_utf8_bom_on_line_one_edits() {
+        let patch = "*** Begin Patch\n*** Update File: bom.txt\n@@\n-first\n+FIRST\n*** End Patch";
+        let parsed = parser::parse_patch(patch).expect("patch parses");
+        let Hunk::UpdateFile { chunks, .. } = &parsed.hunks[0] else {
+            panic!("expected update hunk");
+        };
+        let lf = apply_chunks(
+            "\u{FEFF}first\nsecond\n",
+            chunks,
+            Path::new("bom.txt"),
+            false,
+        )
+        .expect("LF BOM patch succeeds");
+        assert_eq!(lf, "\u{FEFF}FIRST\nsecond\n");
+
+        let crlf = apply_chunks(
+            "\u{FEFF}first\r\nsecond\r\n",
+            chunks,
+            Path::new("bom.txt"),
+            false,
+        )
+        .expect("CRLF BOM patch succeeds");
+        assert_eq!(crlf, "\u{FEFF}FIRST\r\nsecond\r\n");
+    }
+
+    #[test]
+    fn apply_chunks_mismatch_includes_bounded_closest_region_hint() {
+        let patch = "*** Begin Patch\n*** Update File: sample.rs\n@@\n-fn process_order(user_id: u64, total: u64) {\n+fn process_order(user_id: u64, total: u64) -> bool {\n*** End Patch";
+        let parsed = parser::parse_patch(patch).expect("patch parses");
+        let Hunk::UpdateFile { chunks, .. } = &parsed.hunks[0] else {
+            panic!("expected update hunk");
+        };
+        let mut lines: Vec<String> = (1..=12).map(|n| format!("let filler_{n} = {n};")).collect();
+        lines[7] = "fn process_order(user_id: u64, amount: u64) {".to_owned();
+        let original = format!("{}\n", lines.join("\n"));
+
+        let err = apply_chunks(&original, chunks, Path::new("sample.rs"), false)
+            .expect_err("mismatch should fail");
+        let expected_prefix = "Failed to find expected lines in sample.rs:\nfn process_order(user_id: u64, total: u64) {";
+        assert!(err.starts_with(expected_prefix), "unexpected error: {err}");
+        let hint = err
+            .strip_prefix(expected_prefix)
+            .and_then(|rest| rest.strip_prefix("\n\n"))
+            .expect("diagnostic hint appended");
+        assert!(hint.contains("8: fn process_order(user_id: u64, amount: u64) {"));
+        assert!(hint.chars().count() <= DIAGNOSTIC_EXCERPT_MAX_CHARS);
+        let excerpt_lines = hint.lines().skip(1).count();
+        assert!(excerpt_lines <= DIAGNOSTIC_CONTEXT_LINES);
+    }
+
+    #[test]
+    fn apply_chunks_mismatch_hint_truncates_long_lines_to_600_chars() {
+        let patch = "*** Begin Patch\n*** Update File: wide.txt\n@@\n-target_token mismatch_value\n+target_token fixed\n*** End Patch";
+        let parsed = parser::parse_patch(patch).expect("patch parses");
+        let Hunk::UpdateFile { chunks, .. } = &parsed.hunks[0] else {
+            panic!("expected update hunk");
+        };
+        let wide_line = format!("target_token {}", "x".repeat(250));
+        let original = (0..10)
+            .map(|_| wide_line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let err = apply_chunks(&original, chunks, Path::new("wide.txt"), false)
+            .expect_err("mismatch should fail");
+        let expected_prefix =
+            "Failed to find expected lines in wide.txt:\ntarget_token mismatch_value";
+        let hint = err
+            .strip_prefix(expected_prefix)
+            .and_then(|rest| rest.strip_prefix("\n\n"))
+            .expect("diagnostic hint appended");
+        assert!(hint.chars().count() <= DIAGNOSTIC_EXCERPT_MAX_CHARS);
+        assert!(hint.ends_with("..."));
+    }
 }
