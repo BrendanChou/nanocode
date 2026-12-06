@@ -748,38 +748,6 @@ impl Endpoint {
         }
     }
 
-    pub fn cache_collection(&self) -> Option<String> {
-        match &self.route {
-            Route::GeminiApi | Route::Gateway => Some("/v1beta/cachedContents".to_owned()),
-            Route::Vertex { project, location } => Some(format!(
-                "/v1/projects/{project}/locations/{location}/cachedContents"
-            )),
-            Route::VertexExpress | Route::Antigravity { .. } | Route::GoogleAiPlan => None,
-        }
-    }
-
-    pub fn cache_model(&self, model: &str) -> String {
-        match &self.route {
-            Route::Vertex { project, location } => {
-                format!("projects/{project}/locations/{location}/publishers/google/models/{model}")
-            }
-            Route::GeminiApi
-            | Route::Gateway
-            | Route::VertexExpress
-            | Route::Antigravity { .. }
-            | Route::GoogleAiPlan => {
-                format!("models/{model}")
-            }
-        }
-    }
-
-    pub fn resource_path(&self, name: &str) -> String {
-        match self.route.is_vertex() {
-            true => format!("/v1/{name}"),
-            false => format!("/v1beta/{name}"),
-        }
-    }
-
     async fn authorized_headers(&self) -> Result<(HeaderMap, Option<String>), ClientError> {
         let mut headers = self.headers();
         let token = match &self.auth {
@@ -1229,9 +1197,6 @@ impl Client {
         if model.starts_with("gemini-2") && facts.thinking_level {
             return Err(gemini_2_thinking_level());
         }
-        if facts.cached {
-            return Err(subscription_cached_content());
-        }
         let session = self
             .subscription_session
             .as_ref()
@@ -1534,7 +1499,6 @@ enum Hint<'a> {
 
 #[derive(Clone, Debug, Default)]
 pub struct BodyFacts {
-    pub cached: bool,
     pub thinking_level: bool,
     pub trajectory: Option<Trajectory>,
 }

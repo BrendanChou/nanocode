@@ -7,7 +7,7 @@ use nanocode_agent_core::{
     backend::BackendFuture,
 };
 use nanocode_backend_antigravity_client::{
-    CacheConfig, Endpoint, GoogleConfig, RetryPolicy, Sender,
+    Endpoint, GoogleConfig, RetryPolicy, Sender,
 };
 use nanocode_durability::CheckpointFormat;
 use nanocode_process_contracts::ShellExecutor;
@@ -24,7 +24,6 @@ pub struct AntigravityHarness {
     endpoint: Option<Endpoint>,
     google: GoogleConfig,
     retry: Option<RetryPolicy>,
-    cache: CacheConfig,
     model: Option<String>,
     workspace: Option<Arc<Path>>,
     app_data: Option<std::path::PathBuf>,
@@ -70,12 +69,6 @@ impl AntigravityHarness {
     #[must_use]
     pub const fn retry(mut self, retry: RetryPolicy) -> Self {
         self.retry = Some(retry);
-        self
-    }
-
-    #[must_use]
-    pub const fn explicit_cache(mut self, cache: CacheConfig) -> Self {
-        self.cache = cache;
         self
     }
 
@@ -230,7 +223,7 @@ impl AntigravityHarness {
         use crate::request::{Ids, Prefix};
         use nanocode_agent_config::configuration::{AgentTools, DelegationAuthority};
         use nanocode_agent_core::{AgentHandle, backend::BackendRuntime};
-        use nanocode_backend_antigravity_client::{Client, ExplicitCache};
+        use nanocode_backend_antigravity_client::Client;
         use nanocode_tool_contracts::ToolCollection as _;
         use nanocode_tool_host::{ToolExposure, runtime::ToolRuntime};
         let invalid = |error: String| NanocodeError::InvalidRequest(error);
@@ -525,13 +518,6 @@ impl AntigravityHarness {
             system.push_str(&crate::prompts::session_information(&app_data, &session));
         }
         let prefix = Prefix::new(&system, &nano.declarations);
-        let mut cache_config = self.cache;
-        if std::env::var("NANOCODE_ANTIGRAVITY_EXPLICIT_CACHE").is_ok_and(|value| value == "1") {
-            cache_config.enabled = true;
-        }
-        let cache = cache_config
-            .enabled
-            .then(|| Arc::new(ExplicitCache::new(cache_config)));
         let ids = Ids {
             cascade: session.clone(),
             trajectory: new_id(&format!("trajectory{session}")),
@@ -555,7 +541,6 @@ impl AntigravityHarness {
             thinking,
             session,
             host_context: spec.host_context,
-            cache,
             logs,
             notice,
             durable: owner,

@@ -42,7 +42,6 @@ pub struct Request<'a> {
     pub contents: &'a Arc<Vec<Content>>,
     pub extra: Option<&'a Content>,
     pub prefix: &'a Prefix,
-    pub cached: Option<&'a str>,
     pub profile: &'a Profile,
     pub ids: &'a Ids,
     pub step: u64,
@@ -59,7 +58,6 @@ impl Request<'_> {
 
     pub fn facts(&self) -> BodyFacts {
         BodyFacts {
-            cached: self.cached.is_some(),
             thinking_level: matches!(self.profile.thinking, Thinking::Level(_)),
             trajectory: self.labels.then(|| Trajectory {
                 cascade: self.ids.cascade.clone(),
@@ -71,18 +69,10 @@ impl Request<'_> {
 
     fn tail(&self) -> String {
         let mut out = String::from("]");
-        match self.cached {
-            Some(name) => {
-                out.push_str(", \"cachedContent\":");
-                Json::str(name).write(&mut out);
-            }
-            None => {
-                out.push_str(", \"systemInstruction\":");
-                self.prefix.system.write(&mut out);
-                out.push_str(", \"tools\":");
-                self.prefix.tools.write(&mut out);
-            }
-        }
+        out.push_str(", \"systemInstruction\":");
+        self.prefix.system.write(&mut out);
+        out.push_str(", \"tools\":");
+        self.prefix.tools.write(&mut out);
         if let Some(labels) = self.labels() {
             out.push_str(", \"labels\":");
             labels.write(&mut out);

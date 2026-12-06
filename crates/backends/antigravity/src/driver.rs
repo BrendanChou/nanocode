@@ -12,7 +12,7 @@ use nanocode_agent_core::{
     events::{AgentEventKind, AgentEventPublisher, AgentEvents},
     input::{Prompt, PromptInput, UserInput},
 };
-use nanocode_backend_antigravity_client::{Client, Content, ExplicitCache, FunctionCall, Part};
+use nanocode_backend_antigravity_client::{Client, Content, FunctionCall, Part};
 use nanocode_durability::{DurableOwner, EncodedPayload, agent_error};
 use nanocode_sync::{Atom, Signal, watch};
 use serde::{Deserialize, Serialize};
@@ -34,7 +34,6 @@ pub struct Config {
     pub thinking: Thinking,
     pub session: String,
     pub host_context: Option<Arc<str>>,
-    pub cache: Option<Arc<ExplicitCache>>,
     pub logs: Option<PathBuf>,
     pub notice: Option<String>,
     pub durable: Option<DurableOwner>,

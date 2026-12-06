@@ -29,7 +29,7 @@ pub use facts::AntigravityFacts;
 pub use fold::{AntigravityDecision, AntigravityFold};
 pub use harness::{AntigravityHarness, DEFAULT_MODEL, FAMILY};
 pub use nanocode_backend_antigravity_client::{
-    Auth, AuthMethod, CacheConfig, Client, ClientError, Discovery, Endpoint, Failure, GoogleAuth,
+    Auth, AuthMethod, Client, ClientError, Discovery, Endpoint, Failure, GoogleAuth,
     GoogleConfig, PLAN_CALLBACK_PATH, PLAN_CLIENT_ID_VAR, PLAN_CLIENT_SECRET_VAR,
     PLAN_LOGIN_COMMAND, PLAN_STATE_FILE, PLAN_USER_AGENT, PlanAuth, PlanClient, PlanCredentials,
     PlanLogin, PlanStorage, PlanStore, Probe, Project, ProjectSource, Projects, RetryPolicy, Route,
