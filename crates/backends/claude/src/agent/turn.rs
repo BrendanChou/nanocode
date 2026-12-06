@@ -177,6 +177,9 @@ pub(super) fn call_tool<'a>(
             &state.images,
         )
         .await?;
+        let structured_result = structured_result.filter(|value| {
+            !matches!((&content, value), (ToolResultContent::Text(text), Value::String(value)) if text == value)
+        });
         state
             .fact_result(
                 id,

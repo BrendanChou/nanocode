@@ -884,7 +884,6 @@ impl State {
             .map_err(provider_error)?;
         let status_str = if is_error { "failed" } else { "completed" };
         let structured_raw = tool_structured_result
-            .filter(|value| !matches!((content, value), (ToolResultContent::Text(text), Value::String(value)) if text == value))
             .map(|v| raw(v).map(std::sync::Arc::from))
             .transpose()?;
         let fact = Fact::EffectResult(EffectResult {
