@@ -23,7 +23,6 @@ pub enum Mutation {
     CompactionCloseDropped,
     GateVersionForgotten,
     SqlLogDeferredBaseDropped,
-    TableBeforeRelease,
     SoleLiveTip,
     TemplateMarkIgnored,
     SnapshotColdUnchecked,
@@ -48,7 +47,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 40] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -68,7 +67,6 @@ impl Mutation {
         Self::CompactionCloseDropped,
         Self::GateVersionForgotten,
         Self::SqlLogDeferredBaseDropped,
-        Self::TableBeforeRelease,
         Self::SoleLiveTip,
         Self::TemplateMarkIgnored,
         Self::SnapshotColdUnchecked,
@@ -115,7 +113,6 @@ impl Mutation {
             Self::CompactionCloseDropped => "compaction_close_dropped",
             Self::GateVersionForgotten => "gate_version_forgotten",
             Self::SqlLogDeferredBaseDropped => "sql_log_deferred_base_dropped",
-            Self::TableBeforeRelease => "table_before_release",
             Self::SoleLiveTip => "sole_live_tip",
             Self::TemplateMarkIgnored => "template_mark_ignored",
             Self::SnapshotColdUnchecked => "snapshot_cold_unchecked",
@@ -190,25 +187,6 @@ pub fn verify_sections(verified: bool) {
 
 pub(crate) fn sections_verified() -> bool {
     SECTIONS_VERIFIED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-std::thread_local! {
-    static FORMATS_RELEASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Lets this thread's writers write every registered gate record version, as a build would once
-/// the newest one is released and deployed; production threads never call it.
-pub fn release_formats(released: bool) {
-    FORMATS_RELEASED.set(released);
-    assert_eq!(
-        FORMATS_RELEASED.get(),
-        released,
-        "a seed's thread holds the gate log formats it released"
-    );
-}
-
-pub(crate) fn formats_released() -> bool {
-    FORMATS_RELEASED.get()
 }
 
 static SNAPSHOTS_INLINE_BELOW: std::sync::atomic::AtomicUsize =

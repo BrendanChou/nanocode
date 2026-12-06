@@ -403,42 +403,6 @@ async fn intended(
         .collect())
 }
 
-struct Versions(u64, Vec<u8>);
-
-impl nanocode_gatelog::LiveSink for Versions {
-    fn head(
-        &mut self,
-        _head: nanocode_gatelog::Head,
-    ) -> Result<(), nanocode_durability_core::StoreError> {
-        Ok(())
-    }
-
-    fn gate(
-        &mut self,
-        _seq: u64,
-        record: &[u8],
-    ) -> Result<(), nanocode_durability_core::StoreError> {
-        self.0 += 1;
-        self.1.extend(record.first());
-        Ok(())
-    }
-}
-
-pub(crate) async fn tabled(store: &dyn GateStore, session: &str) -> Result<(u64, u64), String> {
-    let session = Session::new(session);
-    let mut versions = Versions(0, Vec::new());
-    store
-        .live(&session, &mut versions)
-        .await
-        .map_err(|error| format!("gate log of {} unreadable: {error}", session.id()))?;
-    let tabled = versions
-        .1
-        .iter()
-        .filter(|version| **version == nanocode_gatelog::formats::VERSION)
-        .count() as u64;
-    Ok((versions.0, tabled))
-}
-
 async fn tables(store: &dyn GateStore, session: &str) -> Result<Vec<Vec<String>>, String> {
     let session = Session::new(session);
     let mut resume = Resume::new(session.key());
@@ -602,23 +566,14 @@ fn lanes(effect: EffectClass) -> Lanes {
     }
 }
 
-/// The tool table rides in gate record version 2, which no deployed reader opens. Until version 2
-/// is the default, gate_table runs once with the formats released (the table must be recorded and
-/// resolve renamed tools) and once as a production build runs: every backend's tool turns must
-/// then write version-1 gates only, so a rollback to any released build still opens the session.
 pub fn check(seed: u64) -> Result<u64, String> {
-    nanocode_gatelog::sim::release_formats(true);
-    let released = released(seed);
-    nanocode_gatelog::sim::release_formats(false);
-    let released = released?;
-    Ok(released + held(seed)?)
+    Ok(released(seed)? + held(seed)?)
 }
 
 fn held(seed: u64) -> Result<u64, String> {
     let clock = &Clock::new();
     crate::host::enter(seed, clock);
-    let default = nanocode_gatelog::formats::DEFAULT_VERSION;
-    let label = format!("gate_table held at gatelog {default}");
+    let label = "gate_table held".to_owned();
     let lanes = lanes(EffectClass::External);
     let media = match Rng::derive(seed, "gate_table held").pick(2) {
         0 => Media::Memory(Arc::new(MemoryGates::new())),
@@ -640,17 +595,6 @@ fn held(seed: u64) -> Result<u64, String> {
                 lane.backend
             ));
             continue;
-        }
-        let recorded = block_on(tables(store.as_ref(), lane.session))?;
-        let (written, versioned) = block_on(tabled(store.as_ref(), lane.session))?;
-        if default < nanocode_gatelog::formats::VERSION
-            && (!recorded.is_empty() || versioned > 0 || written == 0)
-        {
-            wrong.push(format!(
-                "{:?} wrote gate record version {} (tool tables {recorded:?}) while the default is {default}, which every released reader refuses",
-                lane.backend,
-                nanocode_gatelog::formats::VERSION
-            ));
         }
     }
     if !wrong.is_empty() {

@@ -345,7 +345,6 @@ default_table='
 1 canary_steer_carry_gates_native_result_dropped canary:16 --scenario steer_carry --mutation gates_native_result_dropped
 1 canary_steer_carry_gates_native_uses_unreconciled canary:16 --scenario steer_carry --mutation gates_native_uses_unreconciled
 1 canary_steer_carry_gates_tool_table_dropped canary:8 --scenario steer_carry --mutation gates_tool_table_dropped
-1 canary_steer_carry_gates_table_before_release canary:8 --scenario steer_carry --mutation gates_table_before_release
 1 canary_steer_carry_gates_cells_unreplayed canary:4 --scenario steer_carry --mutation gates_cells_unreplayed
 1 canary_steer_carry_gates_cells_redispatched canary:4 --scenario steer_carry --mutation gates_cells_redispatched
 1 canary_steer_carry_gates_steer_read_from_operations canary:4 --scenario steer_carry --mutation gates_steer_read_from_operations

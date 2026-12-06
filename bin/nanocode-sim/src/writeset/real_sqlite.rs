@@ -175,8 +175,6 @@ const GATES_PER_TURN: u64 = 2;
 const ATTEMPTS_MAX: u64 = GATES_PER_TURN * SENDS_MAX;
 const OPENS_MAX: u64 = 2;
 const TEMPLATE_BODY: &[u8] = br#"{"model":"write_set","max_tokens":4096,"system":[{"type":"text","text":"write_set sqlite template: answer each gated prompt, call the gated tool when asked, and answer each gated prompt again once the gated tool replies"}],"tools":[{"name":"exec","description":"run the gated tool for the write set","input_schema":{"type":"object","properties":{"command":{"type":"string","description":"the gated command"}},"required":["command"]}},{"name":"look","description":"look at the gated tool's output for the write set","input_schema":{"type":"object","properties":{"path":{"type":"string","description":"the gated path"}},"required":["path"]}}]}"#;
-const TEMPLATES_SCOPE: &str = "write_set_sqlite_templates";
-const RELEASE_ODDS: u64 = 2;
 const UNIQUE_GATE: &str = "UNIQUE constraint failed: mws_gate.id";
 const UNIQUE_SPILL: &str = "UNIQUE constraint failed: mws_spill.gate, mws_spill.piece";
 const TOO_BIG: &str = "string or blob too big";
@@ -1918,7 +1916,6 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     let binary = rng.below(BINARY_ODDS) == 0;
     let limit = (rng.below(SPILL_ODDS) == 0).then_some(ROW_LIMIT);
     let writers = WRITERS;
-    let released = Rng::derive(run.seed, TEMPLATES_SCOPE).below(RELEASE_ODDS) == 0;
     let session = gatelog::Session::new(SESSION);
     let db = Arc::new(SimDb {
         state: Slot::new(Some(State {
@@ -1948,7 +1945,6 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     gatelog::sim::mutate(mutation);
     nanocode_gates::sim::mutate(gates);
     claims(run, layout, binary, limit);
-    gatelog::sim::release_formats(released);
     let mut sim = Sim {
         run,
         db: Arc::clone(&db),
@@ -1966,7 +1962,6 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     let (acked, fenced, restarts) = (sim.acked.len() as u64, sim.fenced, sim.restarts);
     drop(sim);
     templated(run, &db, layout, binary);
-    gatelog::sim::release_formats(false);
     if let Err(error) = block_on(check_at_risk_and_busy_dst(run)) {
         run.fail(Invariant::D1, error);
     }

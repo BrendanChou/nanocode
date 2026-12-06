@@ -251,12 +251,9 @@ fn sessions_written(store: &Arc<dyn GateStore>) -> Result<(), String> {
 const TOOL_TABLE: [&str; 2] = ["golden_read", "golden_write"];
 
 fn sessions_tabled(store: &Arc<dyn GateStore>) -> Result<(), String> {
-    gatelog::sim::release_formats(true);
-    let written = SESSIONS.iter().try_for_each(|(name, coding)| {
+    SESSIONS.iter().try_for_each(|(name, coding)| {
         block_on(session_written(Arc::clone(store), name, *coding, true))
-    });
-    gatelog::sim::release_formats(false);
-    written
+    })
 }
 
 struct Chunks(Vec<(ChunkKey, Vec<u8>)>);

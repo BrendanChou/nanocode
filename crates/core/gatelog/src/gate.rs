@@ -465,10 +465,7 @@ impl Writer {
     ) -> Result<bool, WriterError> {
         self.writable()?;
         self.open()?;
-        // A log that already holds a table only opens under a version-2 reader, so it keeps its
-        // tables current; any other log stays version 1 until version 2 is the default.
-        if (crate::formats::writable() >= crate::formats::VERSION || self.live.tools().is_some())
-            && let Some(names) = self.live.indexed()
+        if let Some(names) = self.live.indexed()
             && blocks
                 .iter()
                 .any(|block| matches!(block, Block::ToolUse { .. }))

@@ -122,14 +122,13 @@ pub enum CarryMutation {
     GatesNativeResultDropped,
     GatesNativeUsesUnreconciled,
     GatesToolTableDropped,
-    GatesTableBeforeRelease,
     GatesCellsUnreplayed,
     GatesCellsRedispatched,
     GatesSteerReadFromOperations,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 60] = [
+    const ALL: [Self; 59] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -186,7 +185,6 @@ impl CarryMutation {
         Self::GatesNativeResultDropped,
         Self::GatesNativeUsesUnreconciled,
         Self::GatesToolTableDropped,
-        Self::GatesTableBeforeRelease,
         Self::GatesCellsUnreplayed,
         Self::GatesCellsRedispatched,
         Self::GatesSteerReadFromOperations,
@@ -256,7 +254,6 @@ impl CarryMutation {
             Self::GatesNativeResultDropped => "gates_native_result_dropped",
             Self::GatesNativeUsesUnreconciled => "gates_native_uses_unreconciled",
             Self::GatesToolTableDropped => "gates_tool_table_dropped",
-            Self::GatesTableBeforeRelease => "gates_table_before_release",
             Self::GatesCellsUnreplayed => "gates_cells_unreplayed",
             Self::GatesCellsRedispatched => "gates_cells_redispatched",
             Self::GatesSteerReadFromOperations => "gates_steer_read_from_operations",
@@ -337,7 +334,6 @@ impl CarryMutation {
             | Self::GatesNativeResultDropped
             | Self::GatesNativeUsesUnreconciled
             | Self::GatesToolTableDropped
-            | Self::GatesTableBeforeRelease
             | Self::GatesCellsUnreplayed
             | Self::GatesCellsRedispatched
             | Self::GatesSteerReadFromOperations
@@ -366,7 +362,6 @@ impl CarryMutation {
 
     const fn gatelog(self) -> nanocode_gatelog::sim::Mutation {
         match self {
-            Self::GatesTableBeforeRelease => nanocode_gatelog::sim::Mutation::TableBeforeRelease,
             _ => nanocode_gatelog::sim::Mutation::None,
         }
     }
@@ -1276,7 +1271,6 @@ async fn carry_turn(
         | CarryMutation::GatesNativeResultDropped
         | CarryMutation::GatesNativeUsesUnreconciled
         | CarryMutation::GatesToolTableDropped
-        | CarryMutation::GatesTableBeforeRelease
         | CarryMutation::GatesCellsUnreplayed
         | CarryMutation::GatesCellsRedispatched
         | CarryMutation::GatesSteerReadFromOperations
