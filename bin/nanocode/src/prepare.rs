@@ -38,6 +38,7 @@ pub(super) fn prepare<'a>(
         let requested_harness = args
             .harness
             .or_else(|| saved_harness.filter(|_| args.model.is_none()));
+        let pi = requested_harness == Some(crate::HarnessArg::Pi);
         let antigravity = match requested_harness {
             Some(harness) => harness == crate::HarnessArg::Antigravity,
             None => requested_model
@@ -45,6 +46,7 @@ pub(super) fn prepare<'a>(
                 .is_some_and(|model| model.starts_with("gemini-")),
         };
         if !antigravity
+            && !pi
             && requested_model
                 .as_deref()
                 .is_none_or(|model| clients.resolve(model).is_err())
@@ -52,6 +54,14 @@ pub(super) fn prepare<'a>(
             clients.listed().await?;
         }
         let (route, model) = match (&requested_model, requested_harness) {
+            (model, _) if pi => (
+                host::Route::Native,
+                nanocode::pi::PiHarness::selection(
+                    model
+                        .clone()
+                        .unwrap_or_else(|| nanocode::pi::DEFAULT_MODEL.to_owned()),
+                ),
+            ),
             (model, _) if antigravity => (
                 host::Route::Native,
                 nanocode::antigravity::AntigravityHarness::selection(

@@ -526,6 +526,7 @@ fn family(harness: HarnessArg) -> nanocode::HarnessFamily {
         HarnessArg::Codex => nanocode::HarnessFamily::Codex,
         HarnessArg::Claude => nanocode::HarnessFamily::Claude,
         HarnessArg::Antigravity => nanocode::HarnessFamily::new(nanocode::antigravity::FAMILY),
+        HarnessArg::Pi => nanocode::HarnessFamily::new(nanocode::pi::FAMILY),
     }
 }
 

@@ -36,6 +36,7 @@ nanocode-agent-core.workspace = true
 nanocode-code-mode = { path = "../runtime/code-mode", version = "0.7.0", optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+nanocode-process.workspace = true
 nanocode-computer = { workspace = true, optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
@@ -62,6 +63,7 @@ nanocode-log-query-runtime.workspace = true
 [target.'cfg(not(nanocode_claude_only))'.dependencies]
 nanocode-backend-codex.workspace = true
 nanocode-backend-antigravity.workspace = true
+nanocode-backend-pi.workspace = true
 
 [features]
 default = ["code-mode", "local-cells", "cua", "subagents"]

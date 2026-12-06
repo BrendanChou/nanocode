@@ -46,6 +46,51 @@ pub mod antigravity {
     }
 }
 #[cfg(not(nanocode_claude_only))]
+pub mod pi {
+    pub use nanocode_backend_pi::{
+        ADDITIONAL_TOOLS_NOTE, BASH_DESCRIPTION, ContextFile, DEFAULT_CODEX_BASE_URL,
+        DEFAULT_KEEP_RECENT_TOKENS, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, DEFAULT_MODEL,
+        DEFAULT_OPENAI_BASE_URL, DEFAULT_RESERVE_TOKENS, EDIT_DESCRIPTION, EditItem,
+        ExtraToolPrompt, FAMILY, FORMAT, HAND_TOOLS, LocalFiles, NAMES, OpenAiEndpoint, PREAMBLE,
+        PiCheckpointFormat, PiCheckpointPayload, PiContent, PiExtract, PiHarness, PiMessage,
+        PiModelResponse, PiToolCall, PiToolSpec, PiUsage, ProviderKind, READ_DESCRIPTION,
+        ReadOutput, SUMMARIZATION_PROMPT, SUMMARIZATION_SYSTEM_PROMPT, SystemPromptOptions,
+        ToolRunOutput, TruncatedBy, TruncationResult, UPDATE_SUMMARIZATION_PROMPT,
+        WRITE_DESCRIPTION, anthropic, apply_edits, build_system_prompt, builtin_tool_specs,
+        default_context_window, default_max_output_tokens, description, estimate_messages_tokens,
+        expand_path, format_size, host_tools, local_tools, native_sender,
+        normalize_for_fuzzy_match, openai, parameters, prepare_edit_arguments, prompt_guidelines,
+        prompt_snippet, resolve_to_cwd, truncate_head, truncate_string_to_bytes_from_end,
+        truncate_tail,
+    };
+
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub struct Pi;
+
+    impl crate::BackendKind for Pi {
+        type Model = String;
+
+        fn backend_id() -> crate::BackendId {
+            crate::BackendId::new(FAMILY)
+        }
+
+        fn model_id(model: &Self::Model) -> &str {
+            model.as_str()
+        }
+    }
+
+    pub trait PiBuilder {
+        #[must_use]
+        fn pi(self, harness: impl Into<PiHarness>) -> Self;
+    }
+
+    impl<B> PiBuilder for crate::NanocodeBuilder<B> {
+        fn pi(self, harness: impl Into<PiHarness>) -> Self {
+            self.harness(harness.into())
+        }
+    }
+}
+#[cfg(not(nanocode_claude_only))]
 pub use nanocode_backend_codex::CodexHarness;
 pub type Harness = nanocode_agent::Harness<Defaults>;
 pub type HarnessBuilder = nanocode_agent::HarnessBuilder<Defaults>;
@@ -108,11 +153,22 @@ pub mod hand {
         files: HandFiles,
     ) -> Result<crate::Tools, crate::NanocodeError> {
         let directory = directory.into();
-        crate::claude::hand_tools_with(directory.clone(), files)?
+        let pi_tools = crate::pi::local_tools(
+            directory.clone(),
+            std::sync::Arc::new(nanocode_process::ShellSessions::with_environment(std::sync::Arc::new(Vec::new()))),
+        )
+        .map_err(|error| crate::NanocodeError::InvalidRequest(error.to_string()))?;
+        let base = crate::claude::hand_tools_with(directory.clone(), files)?
             .into_builder()
             .add(crate::tools::WorkspaceTools::with_jobs(directory))
             .build()
-            .map_err(|error| crate::NanocodeError::InvalidRequest(error.to_string()))
+            .map_err(|error| crate::NanocodeError::InvalidRequest(error.to_string()))?;
+        use nanocode_tools::ToolCollection;
+        let mut combined = base;
+        for tool in pi_tools.registered_tools() {
+            combined = combined.add_shared_tool(std::sync::Arc::clone(tool)).map_err(|error| crate::NanocodeError::InvalidRequest(error.to_string()))?;
+        }
+        Ok(combined)
     }
 
     pub fn connect(
@@ -193,7 +249,26 @@ type CodexBackend = CodexHarness;
 #[cfg(nanocode_claude_only)]
 type CodexBackend = Absent<ClaudeHarness>;
 #[cfg(not(nanocode_claude_only))]
-type Formats = antigravity::AntigravityHarness;
+#[derive(Clone, Default)]
+pub struct BuiltinExtraFormats;
+
+#[cfg(not(nanocode_claude_only))]
+impl nanocode_agent_config::configuration::BuiltinFormats for BuiltinExtraFormats {
+    fn builtin_formats() -> Vec<std::sync::Arc<dyn durability::CheckpointFormat>> {
+        let mut formats = <antigravity::AntigravityHarness as nanocode_agent_config::configuration::BuiltinFormats>::builtin_formats();
+        formats.extend(<pi::PiHarness as nanocode_agent_config::configuration::BuiltinFormats>::builtin_formats());
+        formats
+    }
+
+    fn gate_extracts() -> Vec<(BackendId, std::sync::Arc<dyn nanocode_gates::Extract>)> {
+        let mut extracts = <antigravity::AntigravityHarness as nanocode_agent_config::configuration::BuiltinFormats>::gate_extracts();
+        extracts.extend(<pi::PiHarness as nanocode_agent_config::configuration::BuiltinFormats>::gate_extracts());
+        extracts
+    }
+}
+
+#[cfg(not(nanocode_claude_only))]
+type Formats = BuiltinExtraFormats;
 #[cfg(nanocode_claude_only)]
 type Formats = ();
 pub type Defaults = nanocode_agent_host::Defaults<CodexBackend, ClaudeHarness, Formats>;
@@ -290,6 +365,8 @@ pub mod gates {
     pub use nanocode_agent::gate_children;
     #[cfg(not(nanocode_claude_only))]
     pub use nanocode_backend_antigravity::AntigravityExtract;
+    #[cfg(not(nanocode_claude_only))]
+    pub use nanocode_backend_pi::PiExtract;
     pub use nanocode_backend_claude::durability::ClaudeExtract;
     #[cfg(not(nanocode_claude_only))]
     pub use nanocode_backend_codex::durability::CodexExtract;
@@ -392,6 +469,8 @@ pub mod prelude {
     pub use crate::AgentEvents;
     #[cfg(not(nanocode_claude_only))]
     pub use crate::antigravity::{AntigravityHarness, GoogleBuilder, GoogleConfig};
+    #[cfg(not(nanocode_claude_only))]
+    pub use crate::pi::{OpenAiEndpoint, PiBuilder, PiHarness};
     pub use crate::durability::{MemoryStore, SessionStore};
     #[cfg(not(nanocode_claude_only))]
     pub use crate::{CodexBuilder, OpenAi};

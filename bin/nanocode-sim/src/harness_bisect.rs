@@ -3,7 +3,7 @@ use std::{ops::Range, process::ExitCode, sync::Arc};
 use nanocode::claude::{
     CacheControl, CacheTtl, ClaudeToolSpec, ContentBlock, Effort, FrozenWireProfile, Message,
     MessageLayout, MessagesRequest, OutputConfig, Role, ToolDefinition as ClaudeToolDef,
-    ToolResultContent, WireCache, check_default_clearing_and_ttl, messages_headers,
+    ToolResultContent, WireCache, check_cache_ttl, messages_headers,
 };
 use nanocode_backend_codex::{
     builtin_tools::StandardTool,
@@ -286,9 +286,9 @@ fn check_append_only_cache_prefix(
     stats: &mut HarnessBisectStats,
     digest: &mut u64,
 ) -> Result<(), String> {
-    let (default_clears, _, _) = check_default_clearing_and_ttl(420)?;
-    if default_clears {
-        return Err("default Claude session enabled in-place tool-result clearing".to_owned());
+    let (explicit_5m_outlived, _) = check_cache_ttl(420)?;
+    if explicit_5m_outlived {
+        return Err("explicit 5m cache TTL unexpectedly outlived 420s".to_owned());
     }
 
     let turns = 32 + (rng.draw() % 12) as usize;

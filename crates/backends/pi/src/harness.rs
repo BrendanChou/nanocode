@@ -1,0 +1,445 @@
+use crate::driver::{Driver, DriverConfig, decode_checkpoint_messages};
+use crate::durability::{FAMILY, PiCheckpointFormat, decode_messages};
+use crate::extract::PiExtract;
+#[cfg(not(target_family = "wasm"))]
+use crate::openai::DEFAULT_OPENAI_BASE_URL;
+use crate::openai::OpenAiEndpoint;
+use crate::tools::local_tools;
+use nanocode_agent_config::configuration::{
+    AgentResult, BuiltinFormats, RuntimeBackend, RuntimeRequest,
+};
+use nanocode_agent_core::{
+    Agent, AgentHandle, BackendId, ForkRequest, HarnessFamily, Lineage, ModelSelection,
+    NanocodeError, Origin, Result, SpawnOptions, Thinking,
+    backend::{AgentFactory, BackendFuture, BackendRuntime},
+    events::AgentEvents,
+};
+use nanocode_backend_claude_client::ClaudeClient;
+use nanocode_durability::{CheckpointFormat, agent_error};
+use nanocode_http::layer::Sender;
+use nanocode_process_contracts::ShellExecutor;
+use nanocode_tool_host::runtime::ToolRuntime;
+use nanocode_tool_host::{ToolExposure, Tools};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
+
+struct UnsupportedFactory;
+
+impl AgentFactory for UnsupportedFactory {
+    fn spawn(
+        &self,
+        _parent: AgentHandle,
+        _options: SpawnOptions,
+        _host_context: Option<Arc<str>>,
+    ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
+        Box::pin(async {
+            Err(NanocodeError::UnsupportedCapability {
+                capability: "spawn",
+            })
+        })
+    }
+
+    fn fork(
+        &self,
+        _parent: AgentHandle,
+        _request: ForkRequest,
+    ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
+        Box::pin(async {
+            Err(NanocodeError::UnsupportedCapability {
+                capability: "fork",
+            })
+        })
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+struct NativeSender(nanocode_http::Client);
+
+#[cfg(not(target_family = "wasm"))]
+impl Sender for NativeSender {
+    fn send(
+        &self,
+        request: nanocode_http::layer::Request,
+    ) -> nanocode_http::layer::BoxFuture<
+        '_,
+        std::result::Result<nanocode_http::layer::Response, nanocode_http::layer::Error>,
+    > {
+        Box::pin(async move {
+            nanocode_http::ClientSender::new(&self.0)
+                .send(request)
+                .await
+        })
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn native_sender() -> Result<Arc<dyn Sender>> {
+    nanocode_tls::install_default_rustls_crypto_provider();
+    let http = nanocode_http::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .read_timeout(std::time::Duration::from_secs(600))
+        .build()
+        .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
+    Ok(Arc::new(NativeSender(http)))
+}
+
+#[cfg(target_family = "wasm")]
+pub fn native_sender() -> Result<Arc<dyn Sender>> {
+    Err(NanocodeError::InvalidRequest(
+        "the pi harness on wasm needs a host sender: PiHarness::sender".into(),
+    ))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn default_claude_client() -> Option<ClaudeClient> {
+    let key = std::env::var("ANTHROPIC_API_KEY")
+        .ok()
+        .filter(|val| !val.trim().is_empty())?;
+    let base = std::env::var("ANTHROPIC_BASE_URL")
+        .ok()
+        .filter(|val| !val.trim().is_empty())
+        .unwrap_or_else(|| "https://api.anthropic.com".to_owned());
+    let endpoint = format!("{}/v1/messages", base.trim_end_matches('/'));
+    Some(ClaudeClient::new(ClaudeClient::http_client(), endpoint, key))
+}
+
+#[cfg(target_family = "wasm")]
+fn default_claude_client() -> Option<ClaudeClient> {
+    None
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn default_openai_endpoint() -> Option<OpenAiEndpoint> {
+    let key = std::env::var("OPENAI_API_KEY")
+        .ok()
+        .filter(|val| !val.trim().is_empty())?;
+    let base_url = std::env::var("OPENAI_BASE_URL")
+        .ok()
+        .filter(|val| !val.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_OPENAI_BASE_URL.to_owned());
+    Some(OpenAiEndpoint {
+        base_url,
+        api_key: Some(key),
+        subscription: false,
+        model_prefix: None,
+    })
+}
+
+#[cfg(target_family = "wasm")]
+fn default_openai_endpoint() -> Option<OpenAiEndpoint> {
+    None
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn default_shell(
+    services: &dyn nanocode_agent_config::configuration::HostServices,
+) -> Result<Arc<dyn ShellExecutor>> {
+    Ok(services.process_executors().shell(Vec::new()))
+}
+
+#[cfg(target_family = "wasm")]
+fn default_shell(
+    _services: &dyn nanocode_agent_config::configuration::HostServices,
+) -> Result<Arc<dyn ShellExecutor>> {
+    Err(NanocodeError::InvalidRequest(
+        "the pi harness on wasm needs its tools from the host: pi::host_tools".into(),
+    ))
+}
+
+#[derive(Clone, Default)]
+pub struct PiHarness {
+    claude: Option<ClaudeClient>,
+    claude_subscription: bool,
+    openai: Option<OpenAiEndpoint>,
+    sender: Option<Arc<dyn Sender>>,
+    workspace: Option<Arc<std::path::Path>>,
+    tools: Option<Tools>,
+    instructions: Option<String>,
+    max_output_tokens: Option<u32>,
+    context_window_tokens: Option<u64>,
+    auto_compact_window_tokens: Option<u64>,
+    headless: bool,
+}
+
+impl PiHarness {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn selection(model: impl Into<String>) -> ModelSelection {
+        ModelSelection::new(HarnessFamily::new(FAMILY), model)
+    }
+
+    #[must_use]
+    pub fn claude(mut self, client: ClaudeClient) -> Self {
+        self.claude = Some(client);
+        self
+    }
+
+    #[must_use]
+    pub const fn claude_subscription(mut self, subscription: bool) -> Self {
+        self.claude_subscription = subscription;
+        self
+    }
+
+    #[must_use]
+    pub fn openai(mut self, endpoint: OpenAiEndpoint) -> Self {
+        self.openai = Some(endpoint);
+        self
+    }
+
+    #[must_use]
+    pub fn sender(mut self, sender: Arc<dyn Sender>) -> Self {
+        self.sender = Some(sender);
+        self
+    }
+
+    #[must_use]
+    pub fn workspace(mut self, workspace: impl Into<PathBuf>) -> Self {
+        self.workspace = Some(Arc::from(workspace.into()));
+        self
+    }
+
+    #[must_use]
+    pub fn tools(mut self, tools: Tools) -> Self {
+        self.tools = Some(tools);
+        self
+    }
+
+    #[must_use]
+    pub fn instructions(mut self, instructions: impl Into<String>) -> Self {
+        let text = instructions.into();
+        if !text.trim().is_empty() {
+            self.instructions = Some(text);
+        }
+        self
+    }
+
+    #[must_use]
+    pub const fn max_output_tokens(mut self, tokens: u32) -> Self {
+        self.max_output_tokens = Some(tokens);
+        self
+    }
+
+    #[must_use]
+    pub const fn context_window_tokens(mut self, tokens: u64) -> Self {
+        self.context_window_tokens = Some(tokens);
+        self
+    }
+
+    #[must_use]
+    pub const fn auto_compact_window_tokens(mut self, tokens: Option<u64>) -> Self {
+        self.auto_compact_window_tokens = tokens;
+        self
+    }
+
+    #[must_use]
+    pub const fn headless(mut self, headless: bool) -> Self {
+        self.headless = headless;
+        self
+    }
+}
+
+impl BuiltinFormats for PiHarness {
+    fn builtin_formats() -> Vec<Arc<dyn CheckpointFormat>> {
+        vec![Arc::new(PiCheckpointFormat)]
+    }
+
+    fn gate_extracts() -> Vec<(BackendId, Arc<dyn nanocode_gates::Extract>)> {
+        vec![(
+            BackendId::new(FAMILY),
+            Arc::new(PiExtract::new(
+                crate::tools::HAND_TOOLS
+                    .iter()
+                    .map(|name| (*name).to_owned())
+                    .collect(),
+            )),
+        )]
+    }
+}
+
+impl RuntimeBackend for PiHarness {
+    fn id(&self) -> BackendId {
+        BackendId::new(FAMILY)
+    }
+
+    fn is_harness(&self) -> bool {
+        true
+    }
+
+    fn default_model(&self) -> ModelSelection {
+        Self::selection(DEFAULT_MODEL)
+    }
+
+    fn default_thinking(&self) -> Option<Thinking> {
+        Some(Thinking::High)
+    }
+
+    fn validate_model(&self, model: &str) -> Result<()> {
+        if model.trim().is_empty() {
+            return Err(NanocodeError::InvalidRequest(
+                "Pi model identifier must not be empty".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn checkpoint_format(&self) -> Option<Arc<dyn CheckpointFormat>> {
+        Some(Arc::new(PiCheckpointFormat))
+    }
+
+    fn gate_extract(&self, tools: Vec<String>) -> Option<Arc<dyn nanocode_gates::Extract>> {
+        Some(Arc::new(PiExtract::new(tools)))
+    }
+
+    fn build(&self, request: RuntimeRequest) -> BackendFuture<AgentResult> {
+        let harness = self.clone();
+        Box::pin(async move {
+            let RuntimeRequest {
+                request: mut spec,
+                settings,
+                defaults,
+                workspace,
+                services,
+                ..
+            } = request;
+
+            let workspace = harness.workspace.clone().unwrap_or(workspace);
+            let settings = settings.or(&defaults);
+            let model = spec.model.clone();
+            let session_id = spec
+                .durable_state
+                .as_ref()
+                .map(|state| state.state_id().to_owned())
+                .or_else(|| spec.options.session_id.clone())
+                .unwrap_or_else(|| format!("pi-{}", nanocode_platform::uuid_v4()));
+
+            let workspace = spec
+                .spawn_factory
+                .working_directory(&session_id)?
+                .map_or(workspace, Arc::from);
+
+            let (durable, durable_journal, durable_store, stored_messages) =
+                match spec.durable_state.take() {
+                    Some(state) => {
+                        let journal = state.child_journal();
+                        let store = state.shared_store();
+                        let (owner, checkpoint) =
+                            state.acquire_agent().await.map_err(agent_error)?;
+                        let msgs = checkpoint
+                            .as_ref()
+                            .and_then(|encoded| encoded.decode::<serde_json::Value>().ok())
+                            .map(|val| decode_messages(&val))
+                            .unwrap_or_default();
+                        (Some(Arc::new(owner)), Some(journal), Some(store), msgs)
+                    }
+                    None => (None, None, None, Vec::new()),
+                };
+
+            let initial_messages = if !stored_messages.is_empty() {
+                stored_messages
+            } else if let Some(checkpoint) = &spec.checkpoint {
+                decode_checkpoint_messages(checkpoint)
+            } else {
+                Vec::new()
+            };
+
+            let lineage = spec
+                .checkpoint
+                .as_ref()
+                .map(|checkpoint| checkpoint.lineage().clone())
+                .or_else(|| {
+                    spec.parent.as_ref().map(|parent| {
+                        Lineage::new(
+                            parent.root_session_id(),
+                            Some(parent.session_id().to_owned()),
+                            Origin::Subagent,
+                            1,
+                        )
+                    })
+                })
+                .unwrap_or_else(|| Lineage::root(session_id.clone()));
+
+            let (backend_runtime, events) = BackendRuntime::new(session_id.clone());
+            let handle = AgentHandle::new(
+                session_id.clone(),
+                model.clone(),
+                Arc::new(UnsupportedFactory),
+            )
+            .with_root_session_id(lineage.root_session_id.clone())
+            .with_origin(lineage.origin)
+            .with_spawn_factory(spec.spawn_factory.clone())
+            .with_child_journal(durable_journal);
+
+            let selected_tools = if let Some(tools) = harness.tools.clone() {
+                tools
+            } else if let Some(tools) = settings.tools.as_ref() {
+                tools
+                    .materialize(handle.clone())
+                    .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?
+            } else {
+                let shell = default_shell(services.as_ref())?;
+                local_tools(workspace.to_path_buf(), shell)
+                    .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?
+            };
+
+            let selected_tools = services
+                .prepare_tools(
+                    &handle,
+                    selected_tools,
+                    durable_store,
+                )
+                .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
+
+            let selected_tools = selected_tools
+                .into_builder()
+                .exposure(ToolExposure::DirectOnly)
+                .build()
+                .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?
+                .for_session(&handle.session_environment())
+                .for_backend(handle.session_id(), FAMILY);
+
+            let tool_runtime =
+                ToolRuntime::new_with_tools(workspace.to_path_buf(), Vec::new(), &selected_tools);
+
+            let claude = harness.claude.clone().or_else(default_claude_client);
+            let openai = harness.openai.clone().or_else(default_openai_endpoint);
+            let sender = match harness.sender.clone() {
+                Some(sender) => Some(sender),
+                None => native_sender().ok(),
+            };
+
+            let append_system_prompt = harness
+                .instructions
+                .clone()
+                .or_else(|| settings.instructions.as_deref().map(str::to_owned));
+
+            let driver = Driver::new(DriverConfig {
+                session_id,
+                lineage,
+                workspace: workspace.to_path_buf(),
+                model,
+                thinking: spec.thinking,
+                max_output_tokens: harness.max_output_tokens,
+                context_window: harness.context_window_tokens,
+                auto_compact_window: harness.auto_compact_window_tokens,
+                append_system_prompt,
+                claude,
+                claude_subscription: harness.claude_subscription,
+                openai,
+                sender,
+                runtime: tool_runtime,
+                handle,
+                durable,
+                initial_messages,
+            });
+
+            let agent = backend_runtime.bind(driver);
+            Ok((agent, events))
+        })
+    }
+}

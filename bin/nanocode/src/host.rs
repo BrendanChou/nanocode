@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use nanocode::antigravity::GoogleBuilder;
+use nanocode::pi::PiBuilder;
 use nanocode::{
     ClaudeHarness, ClaudeModel, CodexHarness, Model, ModelSelection, Nanocode, OpenAi, Runner,
     RunnerServerConfig, ServiceTier, Thinking,
@@ -950,6 +951,7 @@ impl Host {
             .openai(codex)
             .claude(claude)
             .google(config.google.clone())
+            .pi(nanocode::pi::PiHarness::new())
             .workspace(config.workspace.clone())
             .tool_environment(config.clients.tool_environment.clone())
             .direct_code_tools(config.direct_tools.clone());

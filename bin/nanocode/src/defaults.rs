@@ -339,6 +339,8 @@ fn harness_of(family: &nanocode::HarnessFamily) -> HarnessArg {
         HarnessArg::Claude
     } else if family.as_str() == nanocode::antigravity::FAMILY {
         HarnessArg::Antigravity
+    } else if family.as_str() == nanocode::pi::FAMILY {
+        HarnessArg::Pi
     } else {
         HarnessArg::Codex
     }
@@ -374,6 +376,10 @@ fn effective_model(
             nanocode::antigravity::AntigravityHarness::selection(
                 nanocode::antigravity::DEFAULT_MODEL,
             ),
+        ),
+        Some(HarnessArg::Pi) => (
+            Source::Harness,
+            nanocode::pi::PiHarness::selection(nanocode::pi::DEFAULT_MODEL),
         ),
         Some(harness) => (Source::Harness, clients.default_model(&family(harness))?),
         None => (

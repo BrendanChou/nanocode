@@ -1,0 +1,179 @@
+use crate::types::{PiContent, PiMessage};
+use nanocode_agent_core::{
+    HarnessFamily, ModelSelection, SessionCheckpoint, Thinking, input::PromptMessage,
+};
+use nanocode_durability::{
+    AdmittedTurn, CheckpointFormat, EncodedPayload, Result as DurableResult, SessionRecord,
+    TranscriptItem,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+pub const FAMILY: &str = "pi";
+pub const FORMAT: &str = "pi.v1";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PiCheckpointPayload {
+    pub format: String,
+    pub model: String,
+    pub thinking: String,
+    pub messages: Vec<PiMessage>,
+}
+
+impl PiCheckpointPayload {
+    #[must_use]
+    pub fn new(model: String, thinking: Thinking, messages: Vec<PiMessage>) -> Self {
+        Self {
+            format: FORMAT.to_owned(),
+            model,
+            thinking: thinking_str(thinking).to_owned(),
+            messages,
+        }
+    }
+
+    #[must_use]
+    pub fn to_value(&self) -> Value {
+        serde_json::to_value(self).unwrap_or_else(|_| json!({ "format": FORMAT }))
+    }
+}
+
+#[must_use]
+pub const fn thinking_str(thinking: Thinking) -> &'static str {
+    match thinking {
+        Thinking::None => "none",
+        Thinking::Low => "low",
+        Thinking::Medium => "medium",
+        Thinking::High => "high",
+        Thinking::Xhigh => "xhigh",
+        Thinking::Max | Thinking::Ultra => "max",
+    }
+}
+
+#[must_use]
+pub fn parse_thinking(raw: &str) -> Option<Thinking> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" => Some(Thinking::None),
+        "low" | "minimal" => Some(Thinking::Low),
+        "medium" => Some(Thinking::Medium),
+        "high" => Some(Thinking::High),
+        "xhigh" => Some(Thinking::Xhigh),
+        "max" => Some(Thinking::Max),
+        "ultra" => Some(Thinking::Ultra),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub fn decode_messages(checkpoint: &Value) -> Vec<PiMessage> {
+    checkpoint
+        .get("messages")
+        .and_then(|val| serde_json::from_value::<Vec<PiMessage>>(val.clone()).ok())
+        .unwrap_or_default()
+}
+
+#[must_use]
+pub fn prompt_messages(messages: &[PiMessage]) -> Vec<PromptMessage> {
+    let mut out = Vec::new();
+    for msg in messages {
+        match msg {
+            PiMessage::User { content } => {
+                let text = join_text(content);
+                if !text.is_empty() {
+                    out.push(PromptMessage::user(text));
+                }
+            }
+            PiMessage::Assistant { content, .. } => {
+                let text = join_text(content);
+                if !text.is_empty() {
+                    out.push(PromptMessage::assistant(text));
+                }
+            }
+            PiMessage::ToolResult { .. } => {}
+        }
+    }
+    out
+}
+
+fn join_text(content: &[PiContent]) -> String {
+    content
+        .iter()
+        .filter_map(|block| match block {
+            PiContent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub struct PiCheckpointFormat;
+
+impl CheckpointFormat for PiCheckpointFormat {
+    fn family(&self) -> HarnessFamily {
+        HarnessFamily::new(FAMILY)
+    }
+
+    fn owns(&self, checkpoint: &Value) -> bool {
+        checkpoint.get("format").and_then(Value::as_str) == Some(FORMAT)
+    }
+
+    fn encode(&self, checkpoint: Value) -> DurableResult<EncodedPayload> {
+        EncodedPayload::encode(&checkpoint)
+    }
+
+    fn session_checkpoint(
+        &self,
+        record: &SessionRecord,
+        checkpoint: Value,
+    ) -> DurableResult<SessionCheckpoint> {
+        let model = checkpoint
+            .get("model")
+            .and_then(Value::as_str)
+            .map(|name| ModelSelection::new(HarnessFamily::new(FAMILY), name))
+            .unwrap_or_else(|| record.model.clone());
+        let thinking = checkpoint
+            .get("thinking")
+            .and_then(Value::as_str)
+            .and_then(parse_thinking)
+            .unwrap_or(Thinking::High);
+        Ok(SessionCheckpoint::native(
+            record.session_id.clone(),
+            model,
+            thinking,
+            record.lineage.clone(),
+            record.session_id.clone(),
+            None,
+            true,
+            checkpoint,
+        ))
+    }
+
+    fn thinking(&self, _record: &SessionRecord, checkpoint: &Value) -> DurableResult<Thinking> {
+        Ok(checkpoint
+            .get("thinking")
+            .and_then(Value::as_str)
+            .and_then(parse_thinking)
+            .unwrap_or(Thinking::High))
+    }
+
+    fn transcript(&self, checkpoint: &Value, _turns: &[AdmittedTurn<'_>]) -> Vec<TranscriptItem> {
+        let mut items = Vec::new();
+        for msg in decode_messages(checkpoint) {
+            match msg {
+                PiMessage::User { content } => {
+                    let text = join_text(&content);
+                    if !text.is_empty() {
+                        items.push(TranscriptItem::User(text));
+                    }
+                }
+                PiMessage::Assistant { content, .. } => {
+                    let text = join_text(&content);
+                    if !text.is_empty() {
+                        items.push(TranscriptItem::Assistant(text));
+                    }
+                }
+                PiMessage::ToolResult { .. } => {}
+            }
+        }
+        items
+    }
+}

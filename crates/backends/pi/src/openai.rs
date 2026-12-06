@@ -1,0 +1,650 @@
+use crate::types::{PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage};
+use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
+use nanocode_agent_core::{NanocodeError, Result, Thinking};
+use nanocode_http::layer::{Request, RequestBody, Sender};
+use nanocode_http::Method;
+use nanocode_http::header::{HeaderMap, HeaderName, HeaderValue};
+use nanocode_sync::StreamExt;
+use nanocode_types::events::EventPayload;
+use serde_json::{Map, Value, json};
+use std::time::Duration;
+
+pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+pub const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
+const MAX_RETRIES: u32 = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenAiEndpoint {
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub subscription: bool,
+    pub model_prefix: Option<String>,
+}
+
+impl Default for OpenAiEndpoint {
+    fn default() -> Self {
+        Self {
+            base_url: DEFAULT_OPENAI_BASE_URL.to_owned(),
+            api_key: None,
+            subscription: false,
+            model_prefix: None,
+        }
+    }
+}
+
+impl OpenAiEndpoint {
+    #[must_use]
+    pub fn responses_url(&self) -> String {
+        let trimmed = self.base_url.trim_end_matches('/');
+        if trimmed.ends_with("/responses") {
+            trimmed.to_owned()
+        } else {
+            format!("{trimmed}/responses")
+        }
+    }
+
+    #[must_use]
+    pub fn wire_model(&self, model: &str) -> String {
+        match self.model_prefix.as_deref() {
+            Some(prefix) if !prefix.is_empty() && !model.starts_with(&format!("{prefix}/")) => {
+                format!("{prefix}/{model}")
+            }
+            _ => model.to_owned(),
+        }
+    }
+}
+
+fn normalize_id_part(part: &str) -> String {
+    let mut sanitized: String = part
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    while sanitized.ends_with('_') {
+        sanitized.pop();
+    }
+    if sanitized.is_empty() {
+        "call".to_owned()
+    } else {
+        sanitized
+    }
+}
+
+fn split_call_and_item_id(id: &str) -> (String, String) {
+    if let Some((call_id, item_id)) = id.split_once('|') {
+        let call = normalize_id_part(call_id);
+        let mut item = normalize_id_part(item_id);
+        if !item.starts_with("fc_") {
+            item = normalize_id_part(&format!("fc_{item}"));
+        }
+        (call, item)
+    } else {
+        let call = normalize_id_part(id);
+        let item = normalize_id_part(&format!("fc_{call}"));
+        (call, item)
+    }
+}
+
+const fn reasoning_effort(thinking: Thinking) -> Option<&'static str> {
+    match thinking {
+        Thinking::None => None,
+        Thinking::Low => Some("low"),
+        Thinking::Medium => Some("medium"),
+        Thinking::High => Some("high"),
+        Thinking::Xhigh | Thinking::Max | Thinking::Ultra => Some("xhigh"),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct OpenAiRequestOptions<'a> {
+    pub model: &'a str,
+    pub session_id: &'a str,
+    pub thinking: Thinking,
+    pub max_output_tokens: Option<u32>,
+}
+
+#[must_use]
+pub fn build_request_body(
+    endpoint: &OpenAiEndpoint,
+    options: OpenAiRequestOptions<'_>,
+    system_prompt: &str,
+    messages: &[PiMessage],
+    tools: &[PiToolSpec],
+) -> Value {
+    let OpenAiRequestOptions {
+        model,
+        session_id,
+        thinking,
+        max_output_tokens,
+    } = options;
+    let mut input: Vec<Value> = Vec::new();
+    if !system_prompt.is_empty() {
+        input.push(json!({
+            "role": "developer",
+            "content": system_prompt,
+        }));
+    }
+
+    for (msg_idx, msg) in messages.iter().enumerate() {
+        match msg {
+            PiMessage::User { content } => {
+                let parts: Vec<Value> = content
+                    .iter()
+                    .filter_map(|block| match block {
+                        PiContent::Text { text } if !text.is_empty() => Some(json!({
+                            "type": "input_text",
+                            "text": text,
+                        })),
+                        PiContent::Image { mime_type, data } => Some(json!({
+                            "type": "input_image",
+                            "detail": "auto",
+                            "image_url": format!("data:{mime_type};base64,{data}"),
+                        })),
+                        _ => None,
+                    })
+                    .collect();
+                if !parts.is_empty() {
+                    input.push(json!({
+                        "role": "user",
+                        "content": parts,
+                    }));
+                }
+            }
+            PiMessage::Assistant { content, .. } => {
+                let mut text_parts: Vec<Value> = Vec::new();
+                for block in content {
+                    match block {
+                        PiContent::ReasoningItem { item } => {
+                            input.push(item.clone());
+                        }
+                        PiContent::Text { text } if !text.is_empty() => {
+                            text_parts.push(json!({
+                                "type": "output_text",
+                                "text": text,
+                                "annotations": [],
+                            }));
+                        }
+                        PiContent::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                        } => {
+                            if !text_parts.is_empty() {
+                                input.push(json!({
+                                    "type": "message",
+                                    "role": "assistant",
+                                    "content": std::mem::take(&mut text_parts),
+                                    "status": "completed",
+                                    "id": format!("msg_{msg_idx}"),
+                                }));
+                            }
+                            let (call_id, item_id) = split_call_and_item_id(id);
+                            let args_str = serde_json::to_string(arguments)
+                                .unwrap_or_else(|_| "{}".to_owned());
+                            input.push(json!({
+                                "type": "function_call",
+                                "id": item_id,
+                                "call_id": call_id,
+                                "name": name,
+                                "arguments": args_str,
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+                if !text_parts.is_empty() {
+                    input.push(json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": text_parts,
+                        "status": "completed",
+                        "id": format!("msg_{msg_idx}"),
+                    }));
+                }
+            }
+            PiMessage::ToolResult {
+                tool_call_id,
+                content,
+                ..
+            } => {
+                let (call_id, _) = split_call_and_item_id(tool_call_id);
+                let text = content
+                    .iter()
+                    .filter_map(|block| match block {
+                        PiContent::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let has_images = content
+                    .iter()
+                    .any(|block| matches!(block, PiContent::Image { .. }));
+                let output_val = if !has_images {
+                    Value::String(if text.is_empty() {
+                        "(no output)".to_owned()
+                    } else {
+                        text
+                    })
+                } else {
+                    let mut parts = Vec::new();
+                    if !text.is_empty() {
+                        parts.push(json!({ "type": "input_text", "text": text }));
+                    }
+                    for block in content {
+                        if let PiContent::Image { mime_type, data } = block {
+                            parts.push(json!({
+                                "type": "input_image",
+                                "detail": "auto",
+                                "image_url": format!("data:{mime_type};base64,{data}"),
+                            }));
+                        }
+                    }
+                    Value::Array(parts)
+                };
+                input.push(json!({
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": output_val,
+                }));
+            }
+        }
+    }
+
+    let wire_tools: Vec<Value> = tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "type": "function",
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.parameters,
+                "strict": false,
+            })
+        })
+        .collect();
+
+    let mut body = Map::new();
+    body.insert("model".to_owned(), Value::String(endpoint.wire_model(model)));
+    body.insert("store".to_owned(), Value::Bool(false));
+    body.insert("stream".to_owned(), Value::Bool(true));
+    body.insert("input".to_owned(), Value::Array(input));
+    if !wire_tools.is_empty() {
+        body.insert("tools".to_owned(), Value::Array(wire_tools));
+        body.insert("tool_choice".to_owned(), Value::String("auto".to_owned()));
+        body.insert("parallel_tool_calls".to_owned(), Value::Bool(true));
+    }
+    if !session_id.is_empty() {
+        body.insert(
+            "prompt_cache_key".to_owned(),
+            Value::String(session_id.to_owned()),
+        );
+    }
+    if let Some(effort) = reasoning_effort(thinking) {
+        body.insert(
+            "reasoning".to_owned(),
+            json!({
+                "effort": effort,
+                "summary": "auto",
+            }),
+        );
+        body.insert(
+            "include".to_owned(),
+            json!(["reasoning.encrypted_content"]),
+        );
+    }
+    if endpoint.subscription {
+        body.insert("text".to_owned(), json!({ "verbosity": "low" }));
+    } else if let Some(max_tokens) = max_output_tokens {
+        body.insert(
+            "max_output_tokens".to_owned(),
+            Value::Number(serde_json::Number::from(max_tokens)),
+        );
+    }
+
+    Value::Object(body)
+}
+
+#[derive(Default)]
+struct SseDecoder {
+    pending: Vec<u8>,
+    data: String,
+    has_data: bool,
+}
+
+impl SseDecoder {
+    fn push(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.pending.extend_from_slice(bytes);
+        let mut out = Vec::new();
+        while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
+            let mut line: Vec<u8> = self.pending.drain(..=end).collect();
+            line.pop();
+            if line.last() == Some(&b'\n') {
+                line.pop();
+            }
+            self.line(&String::from_utf8_lossy(&line), &mut out);
+        }
+        out
+    }
+
+    fn finish(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.pending.is_empty() {
+            let line = String::from_utf8_lossy(&std::mem::take(&mut self.pending)).into_owned();
+            self.line(line.trim_end_matches('\n'), &mut out);
+        }
+        self.line("", &mut out);
+        out
+    }
+
+    fn line(&mut self, line: &str, out: &mut Vec<String>) {
+        if line.is_empty() {
+            if self.has_data {
+                out.push(std::mem::take(&mut self.data));
+                self.has_data = false;
+            }
+            return;
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            if self.has_data {
+                self.data.push('\n');
+            }
+            self.data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+            self.has_data = true;
+        }
+    }
+}
+
+fn is_retryable_status(status: u16) -> bool {
+    status == 408 || status == 429 || (500..=599).contains(&status)
+}
+
+pub async fn run_stream(
+    sender: &dyn Sender,
+    endpoint: &OpenAiEndpoint,
+    session_id: &str,
+    body: &Value,
+    events: &AgentEventPublisher,
+) -> Result<PiModelResponse> {
+    let url = endpoint.responses_url();
+    let payload = serde_json::to_vec(body)
+        .map_err(|error| NanocodeError::InvalidRequest(format!("serialize OpenAI body: {error}")))?;
+
+    let mut attempt = 0u32;
+    loop {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        );
+        headers.insert(
+            HeaderName::from_static("accept"),
+            HeaderValue::from_static("text/event-stream"),
+        );
+        if let Some(api_key) = endpoint.api_key.as_deref().filter(|key| !key.is_empty())
+            && let Ok(val) = HeaderValue::from_str(&format!("Bearer {api_key}"))
+        {
+            headers.insert(HeaderName::from_static("authorization"), val);
+        }
+        if endpoint.subscription {
+            headers.insert(
+                HeaderName::from_static("originator"),
+                HeaderValue::from_static("pi"),
+            );
+            if !session_id.is_empty()
+                && let Ok(val) = HeaderValue::from_str(session_id)
+            {
+                headers.insert(HeaderName::from_static("session_id"), val);
+            }
+        }
+
+        let request = Request {
+            method: Method::POST,
+            url: url.clone(),
+            headers,
+            body: RequestBody::from(payload.clone()),
+        };
+
+        let response = match sender.send(request).await {
+            Ok(resp) => resp,
+            Err(error) => {
+                if attempt < MAX_RETRIES {
+                    attempt += 1;
+                    nanocode_platform::sleep(Duration::from_millis(500 * u64::from(1u32 << attempt)))
+                        .await;
+                    continue;
+                }
+                return Err(NanocodeError::InvalidRequest(format!(
+                    "Pi OpenAI request failed: {error}"
+                )));
+            }
+        };
+
+        let status = response.status.as_u16();
+        if status >= 400 {
+            let mut err_bytes = Vec::new();
+            let mut body_stream = response.body;
+            while let Some(chunk) = body_stream.next().await {
+                if let Ok(bytes) = chunk {
+                    err_bytes.extend_from_slice(&bytes);
+                }
+            }
+            let err_text = String::from_utf8_lossy(&err_bytes);
+            if is_retryable_status(status) && attempt < MAX_RETRIES {
+                attempt += 1;
+                nanocode_platform::sleep(Duration::from_millis(500 * u64::from(1u32 << attempt)))
+                    .await;
+                continue;
+            }
+            return Err(NanocodeError::InvalidRequest(format!(
+                "Pi OpenAI responses answered {status}: {}",
+                err_text.chars().take(500).collect::<String>()
+            )));
+        }
+
+        let mut decoder = SseDecoder::default();
+        let mut body_stream = response.body;
+        let mut state = StreamAccumulator::default();
+
+        while let Some(chunk) = body_stream.next().await {
+            let bytes = chunk.map_err(|error| {
+                NanocodeError::InvalidRequest(format!("Pi OpenAI stream read failed: {error}"))
+            })?;
+            for data in decoder.push(&bytes) {
+                state.handle_sse(&data, events)?;
+            }
+        }
+        for data in decoder.finish() {
+            state.handle_sse(&data, events)?;
+        }
+
+        return Ok(state.finish());
+    }
+}
+
+#[derive(Default)]
+struct StreamAccumulator {
+    content: Vec<PiContent>,
+    streamed_text: String,
+    usage: PiUsage,
+    stop_reason: Option<String>,
+    reported_model: Option<String>,
+    saw_output_item: bool,
+}
+
+impl StreamAccumulator {
+    fn handle_sse(&mut self, data: &str, events: &AgentEventPublisher) -> Result<()> {
+        let trimmed = data.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            return Ok(());
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            return Ok(());
+        };
+        let kind = value.get("type").and_then(Value::as_str).unwrap_or_default();
+        match kind {
+            "response.output_text.delta" => {
+                if let Some(delta) = value.get("delta").and_then(Value::as_str)
+                    && !delta.is_empty()
+                {
+                    self.streamed_text.push_str(delta);
+                    if let Ok(encoded) = EventPayload::encode(&json!({ "delta": delta })) {
+                        let _ = events.publish_next(AgentEventKind::AssistantDelta, encoded);
+                    }
+                }
+            }
+            "response.reasoning_summary_text.delta" => {
+                if let Some(delta) = value.get("delta").and_then(Value::as_str)
+                    && !delta.is_empty()
+                    && let Ok(encoded) = EventPayload::encode(&json!({ "delta": delta }))
+                {
+                    let _ = events.publish_next(AgentEventKind::ReasoningSummaryDelta, encoded);
+                }
+            }
+            "response.output_item.done" => {
+                if let Some(item) = value.get("item") {
+                    self.saw_output_item = true;
+                    self.push_output_item(item);
+                }
+            }
+            "response.completed" | "response.incomplete" => {
+                if let Some(resp) = value.get("response") {
+                    self.apply_response_summary(resp);
+                }
+            }
+            "response.failed" => {
+                let message = value
+                    .get("response")
+                    .and_then(|r| r.get("error"))
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("OpenAI response failed");
+                return Err(NanocodeError::InvalidRequest(format!(
+                    "Pi OpenAI response failed: {message}"
+                )));
+            }
+            "error" => {
+                let message = value
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        value
+                            .get("error")
+                            .and_then(|e| e.get("message"))
+                            .and_then(Value::as_str)
+                    })
+                    .unwrap_or("OpenAI stream error");
+                return Err(NanocodeError::InvalidRequest(format!(
+                    "Pi OpenAI error: {message}"
+                )));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn push_output_item(&mut self, item: &Value) {
+        let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
+        match item_type {
+            "reasoning" => {
+                self.content
+                    .push(PiContent::ReasoningItem { item: item.clone() });
+            }
+            "message" => {
+                if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                    let mut text = String::new();
+                    for part in parts {
+                        if let Some(t) = part.get("text").and_then(Value::as_str) {
+                            text.push_str(t);
+                        }
+                    }
+                    if !text.is_empty() {
+                        self.content.push(PiContent::Text { text });
+                    }
+                }
+            }
+            "function_call" => {
+                let call_id = item
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("call");
+                let item_id = item.get("id").and_then(Value::as_str).unwrap_or("");
+                let combined_id = if item_id.is_empty() {
+                    call_id.to_owned()
+                } else {
+                    format!("{call_id}|{item_id}")
+                };
+                let name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let args_raw = item
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .unwrap_or("{}");
+                let arguments = serde_json::from_str::<Value>(args_raw)
+                    .unwrap_or_else(|_| Value::Object(Map::new()));
+                self.content.push(PiContent::ToolCall {
+                    id: combined_id,
+                    name,
+                    arguments,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_response_summary(&mut self, resp: &Value) {
+        if let Some(model) = resp.get("model").and_then(Value::as_str) {
+            self.reported_model = Some(model.to_owned());
+        }
+        if let Some(status) = resp.get("status").and_then(Value::as_str) {
+            self.stop_reason = Some(status.to_owned());
+        }
+        if !self.saw_output_item
+            && let Some(output) = resp.get("output").and_then(Value::as_array)
+        {
+            for item in output {
+                self.push_output_item(item);
+            }
+        }
+        if let Some(u) = resp.get("usage") {
+            let total_input = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+            let cached = u
+                .get("input_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let output = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+            let reasoning = u
+                .get("output_tokens_details")
+                .and_then(|d| d.get("reasoning_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            self.usage.input_tokens = total_input.saturating_sub(cached);
+            self.usage.cached_input_tokens = cached;
+            self.usage.output_tokens = output;
+            self.usage.reasoning_output_tokens = reasoning;
+        }
+    }
+
+    fn finish(mut self) -> PiModelResponse {
+        if self.content.is_empty() && !self.streamed_text.is_empty() {
+            self.content.push(PiContent::Text {
+                text: self.streamed_text,
+            });
+        }
+        PiModelResponse {
+            content: self.content,
+            usage: self.usage,
+            stop_reason: self.stop_reason,
+            reported_model: self.reported_model,
+        }
+    }
+}

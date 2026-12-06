@@ -119,16 +119,18 @@ pub enum HarnessArg {
     Codex,
     Claude,
     Antigravity,
+    Pi,
 }
 
 impl HarnessArg {
-    const ALL: [Self; 3] = [Self::Codex, Self::Claude, Self::Antigravity];
+    const ALL: [Self; 4] = [Self::Codex, Self::Claude, Self::Antigravity, Self::Pi];
 
     pub fn named(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "codex" | "openai" | "chatgpt" => Some(Self::Codex),
             "claude" | "anthropic" => Some(Self::Claude),
             "antigravity" | "google" | "gemini" => Some(Self::Antigravity),
+            "pi" => Some(Self::Pi),
             _ => None,
         }
     }
@@ -138,13 +140,17 @@ impl HarnessArg {
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::Antigravity => "antigravity",
+            Self::Pi => "pi",
         }
     }
-    const CHOICES: [Choice; 3] = [
+    const CHOICES: [Choice; 4] = [
         Choice::new("codex").help("OpenAI Codex models (ChatGPT login)"),
         Choice::new("claude").help("Anthropic Claude models (Claude Code login)"),
         Choice::new("antigravity").help(
             "Google Antigravity's engine on Gemini models (nanocode login google for a subscription, GEMINI_API_KEY, AGY_LLM_GATEWAY_URL, or Vertex AI after nanocode setup google)",
+        ),
+        Choice::new("pi").help(
+            "Pi 1.8.0 prompt and tool harness running on Claude or OpenAI/GPT models",
         ),
     ];
 }

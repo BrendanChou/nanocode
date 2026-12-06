@@ -1,0 +1,697 @@
+use std::{
+    collections::BTreeMap,
+    ops::Range,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::Arc,
+};
+
+use nanocode::pi::{
+    BASH_DESCRIPTION, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, EDIT_DESCRIPTION, EditItem, FAMILY,
+    FORMAT, HAND_TOOLS, OpenAiEndpoint, PiCheckpointFormat, PiCheckpointPayload, PiContent,
+    PiExtract, PiHarness, PiMessage, PiModelResponse, PiUsage, ProviderKind, READ_DESCRIPTION,
+    ReadOutput, SystemPromptOptions, TruncatedBy, WRITE_DESCRIPTION, anthropic, apply_edits,
+    build_system_prompt, builtin_tool_specs, description, format_size, host_tools, openai,
+    parameters, prepare_edit_arguments, truncate_head, truncate_tail,
+};
+use nanocode_agent_core::{HarnessFamily, Thinking};
+use nanocode_durability::CheckpointFormat;
+use nanocode_gates::Extract;
+use nanocode_http::{
+    StatusCode,
+    header::HeaderMap,
+    layer::{BoxFuture, Error as HttpError, Request, Response, Sender},
+};
+use nanocode_process_contracts::{
+    ExecCommand, ExecCommandResult, FileHost, ProcessFuture, ShellExecutor, WriteStdin,
+};
+use nanocode_sync::Atom;
+use serde_json::{Value, json, value::RawValue};
+
+use crate::{executor::{Clock, Executor, Task}, host, rng::{FNV_OFFSET, Rng, fnv}, sqlstore::SimSql};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PiParityMutation {
+    #[default]
+    None,
+    PromptDrift,
+    ToolSchemaDrift,
+    TruncationDrift,
+    EditFuzzyDrift,
+    AnthropicWireDrift,
+    OpenAiWireDrift,
+}
+
+impl PiParityMutation {
+    pub const ALL: &'static [Self] = &[
+        Self::PromptDrift,
+        Self::ToolSchemaDrift,
+        Self::TruncationDrift,
+        Self::EditFuzzyDrift,
+        Self::AnthropicWireDrift,
+        Self::OpenAiWireDrift,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::PromptDrift => "prompt_drift",
+            Self::ToolSchemaDrift => "tool_schema_drift",
+            Self::TruncationDrift => "truncation_drift",
+            Self::EditFuzzyDrift => "edit_fuzzy_drift",
+            Self::AnthropicWireDrift => "anthropic_wire_drift",
+            Self::OpenAiWireDrift => "openai_wire_drift",
+        }
+    }
+
+    pub fn names() -> String {
+        Self::ALL
+            .iter()
+            .map(|entry| entry.name())
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|entry| entry.name() == raw)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PiParityStats {
+    pub prompt_checks: u64,
+    pub schema_checks: u64,
+    pub tool_checks: u64,
+    pub wire_checks: u64,
+    pub durability_checks: u64,
+}
+
+impl PiParityStats {
+    pub const fn add(&mut self, other: &Self) {
+        self.prompt_checks += other.prompt_checks;
+        self.schema_checks += other.schema_checks;
+        self.tool_checks += other.tool_checks;
+        self.wire_checks += other.wire_checks;
+        self.durability_checks += other.durability_checks;
+    }
+}
+
+struct MemFiles {
+    files: Atom<BTreeMap<PathBuf, Vec<u8>>>,
+}
+
+impl MemFiles {
+    fn new() -> Self {
+        Self {
+            files: Atom::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl FileHost for MemFiles {
+    fn read<'a>(&'a self, path: &'a Path) -> ProcessFuture<'a, Result<Option<String>, String>> {
+        Box::pin(async move {
+            let map = self.files.get();
+            map.get(path)
+                .map(|bytes| String::from_utf8(bytes.clone()).map_err(|e| e.to_string()))
+                .transpose()
+        })
+    }
+
+    fn write<'a>(
+        &'a self,
+        path: &'a Path,
+        contents: &'a str,
+    ) -> ProcessFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let mut map = (*self.files.get()).clone();
+            map.insert(path.to_path_buf(), contents.as_bytes().to_vec());
+            self.files.set(map);
+            Ok(())
+        })
+    }
+
+    fn remove<'a>(&'a self, path: &'a Path) -> ProcessFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let mut map = (*self.files.get()).clone();
+            map.remove(path);
+            self.files.set(map);
+            Ok(())
+        })
+    }
+
+    fn append<'a>(
+        &'a self,
+        path: &'a Path,
+        contents: &'a str,
+    ) -> ProcessFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let mut map = (*self.files.get()).clone();
+            map.entry(path.to_path_buf())
+                .or_default()
+                .extend_from_slice(contents.as_bytes());
+            self.files.set(map);
+            Ok(())
+        })
+    }
+
+    fn read_bytes<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> ProcessFuture<'a, Result<Option<Vec<u8>>, String>> {
+        Box::pin(async move { Ok(self.files.get().get(path).cloned()) })
+    }
+
+    fn write_bytes<'a>(
+        &'a self,
+        path: &'a Path,
+        bytes: &'a [u8],
+    ) -> ProcessFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let mut map = (*self.files.get()).clone();
+            map.insert(path.to_path_buf(), bytes.to_vec());
+            self.files.set(map);
+            Ok(())
+        })
+    }
+}
+
+struct MockShell;
+
+impl ShellExecutor for MockShell {
+    fn execute<'a>(
+        &'a self,
+        request: ExecCommand,
+        _workspace: &'a Path,
+    ) -> ProcessFuture<'a, ExecCommandResult> {
+        Box::pin(async move {
+            let mut out = ExecCommandResult::failed(std::time::Duration::ZERO, String::new());
+            out.error = None;
+            if request.script.contains("exit 7") {
+                out.output = "boom\n".to_owned();
+                out.exit_code = Some(7);
+            } else if request.script.contains("seq 2500") {
+                let mut lines = String::new();
+                for i in 1..=2500 {
+                    lines.push_str(&format!("line-{i}\n"));
+                }
+                out.output = lines;
+                out.exit_code = Some(0);
+            } else {
+                out.output = format!("ran: {}", request.script);
+                out.exit_code = Some(0);
+            }
+            out
+        })
+    }
+
+    fn write_stdin(&self, _request: WriteStdin) -> ProcessFuture<'_, ExecCommandResult> {
+        Box::pin(async { ExecCommandResult::failed(std::time::Duration::ZERO, String::new()) })
+    }
+
+    fn terminate_all(&self) -> ProcessFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+struct ScriptedOpenAiSender {
+    turns: Atom<Vec<String>>,
+    captured_bodies: Atom<Vec<Value>>,
+}
+
+impl ScriptedOpenAiSender {
+    fn new(sse_replies: Vec<String>) -> Self {
+        Self {
+            turns: Atom::new(sse_replies),
+            captured_bodies: Atom::new(Vec::new()),
+        }
+    }
+
+    fn captured(&self) -> Vec<Value> {
+        (*self.captured_bodies.get()).clone()
+    }
+}
+
+impl Sender for ScriptedOpenAiSender {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, HttpError>> {
+        Box::pin(async move {
+            if let Some(body_bytes) = request.body.as_bytes()
+                && let Ok(parsed) = serde_json::from_slice::<Value>(body_bytes)
+            {
+                let mut list = (*self.captured_bodies.get()).clone();
+                list.push(parsed);
+                self.captured_bodies.set(list);
+            }
+            let mut remaining = (*self.turns.get()).clone();
+            let sse = if remaining.is_empty() {
+                String::new()
+            } else {
+                remaining.remove(0)
+            };
+            self.turns.set(remaining);
+            let stream = nanocode_sync::stream::iter(vec![Ok(sse.into_bytes())]);
+            Ok(Response::new(StatusCode::OK, HeaderMap::new(), Box::pin(stream)))
+        })
+    }
+}
+
+const EXPECTED_PI_1_8_0_PROMPT: &str = "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.\n\n<tools>\n- read: Read file contents\n- bash: Execute bash commands (ls, grep, find, etc.)\n- edit: Make precise file edits with exact text replacement, including multiple disjoint edits in one call\n- write: Create or overwrite files\n\nAdditional tools may be available.\n</tools>\n\n<rules>\n- Use bash for file operations like ls, rg, find\n- Use read to examine files instead of cat or sed.\n- You can inspect PI_* environment variables for current model and session details.\n- Use edit for targeted changes. Batch changes to one file in a single call.\n- Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.\n- Use write only for new files or complete rewrites.\n- Be concise in your responses\n- Show file paths clearly when working with files\n</rules>\n\n<cwd>\n/workspace\n</cwd>";
+
+fn run_checks(seed: u64, mutation: PiParityMutation) -> Result<(u64, PiParityStats), String> {
+    let clock = Arc::new(Clock::new());
+    host::entered(seed, &clock, || run_checks_inner(seed, &clock, mutation))
+}
+
+fn run_checks_inner(seed: u64, clock: &Arc<Clock>, mutation: PiParityMutation) -> Result<(u64, PiParityStats), String> {
+    let mut stats = PiParityStats::default();
+    let mut digest = fnv(FNV_OFFSET, &seed.to_le_bytes());
+
+    let mut prompt = build_system_prompt(&SystemPromptOptions {
+        cwd: "/workspace".to_owned(),
+        selected_tools: HAND_TOOLS.iter().map(|s| (*s).to_owned()).collect(),
+        extra_tools: Vec::new(),
+        append_system_prompt: None,
+        context_files: Vec::new(),
+        custom_prompt: None,
+    });
+    if mutation == PiParityMutation::PromptDrift {
+        prompt.push_str(" drift");
+    }
+    if prompt != EXPECTED_PI_1_8_0_PROMPT {
+        return Err(format!(
+            "Pi 1.8.0 system prompt drift:\nexpected:\n{EXPECTED_PI_1_8_0_PROMPT}\ngot:\n{prompt}"
+        ));
+    }
+    stats.prompt_checks += 1;
+    digest = fnv(digest, prompt.as_bytes());
+
+    let specs = builtin_tool_specs();
+    let expected_names = ["read", "bash", "edit", "write"];
+    let actual_names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+    if actual_names != expected_names {
+        return Err(format!("Pi 1.8.0 tool names mismatch: {actual_names:?}"));
+    }
+    if description("read") != Some(READ_DESCRIPTION)
+        || description("bash") != Some(BASH_DESCRIPTION)
+        || description("edit") != Some(EDIT_DESCRIPTION)
+        || description("write") != Some(WRITE_DESCRIPTION)
+    {
+        return Err("Pi 1.8.0 tool description mismatch".to_owned());
+    }
+    let mut edit_schema = parameters("edit").ok_or_else(|| "missing edit schema".to_owned())?;
+    if mutation == PiParityMutation::ToolSchemaDrift {
+        edit_schema = json!({ "type": "object" });
+    }
+    let required = edit_schema
+        .get("required")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "edit schema missing required array".to_owned())?;
+    if required != &vec![json!("path"), json!("edits")] {
+        return Err(format!("edit schema required mismatch: {required:?}"));
+    }
+    let item_req = edit_schema
+        .pointer("/properties/edits/items/required")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "edit items missing required array".to_owned())?;
+    if item_req != &vec![json!("oldText"), json!("newText")] {
+        return Err(format!("edit items required mismatch: {item_req:?}"));
+    }
+    stats.schema_checks += 4;
+    digest = fnv(digest, edit_schema.to_string().as_bytes());
+
+    let many_lines = (1..=2500)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let head_limit = if mutation == PiParityMutation::TruncationDrift {
+        1000
+    } else {
+        DEFAULT_MAX_LINES
+    };
+    let head = truncate_head(&many_lines, head_limit, DEFAULT_MAX_BYTES);
+    if !head.truncated
+        || head.truncated_by != Some(TruncatedBy::Lines)
+        || head.output_lines != DEFAULT_MAX_LINES
+        || head.total_lines != 2500
+    {
+        return Err(format!("truncate_head parity failed: {head:?}"));
+    }
+    let tail = truncate_tail(&many_lines, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
+    if !tail.truncated
+        || tail.truncated_by != Some(TruncatedBy::Lines)
+        || tail.output_lines != DEFAULT_MAX_LINES
+        || !tail.content.ends_with("line 2500")
+    {
+        return Err(format!("truncate_tail parity failed: {tail:?}"));
+    }
+    if format_size(51_200) != "50.0KB" || format_size(512) != "512B" {
+        return Err("format_size parity failed".to_owned());
+    }
+    stats.tool_checks += 3;
+
+    let crlf_bom = "\u{FEFF}let a = \u{201C}hello\u{201D};\r\nlet b = 2;\r\n";
+    let fuzzy_old = if mutation == PiParityMutation::EditFuzzyDrift {
+        "NON_EXISTENT_TEXT"
+    } else {
+        "let a = \"hello\";   "
+    };
+    let edited = apply_edits(
+        crlf_bom,
+        "demo.ts",
+        &[EditItem {
+            old_text: fuzzy_old.to_owned(),
+            new_text: "let a = \"world\";".to_owned(),
+        }],
+    )?;
+    if edited != "\u{FEFF}let a = \"world\";\r\nlet b = 2;\r\n" {
+        return Err(format!("edit fuzzy/CRLF/BOM parity failed: {edited:?}"));
+    }
+    let overlap_err = apply_edits(
+        "abcdef",
+        "x.txt",
+        &[
+            EditItem {
+                old_text: "abcd".to_owned(),
+                new_text: "1".to_owned(),
+            },
+            EditItem {
+                old_text: "cdef".to_owned(),
+                new_text: "2".to_owned(),
+            },
+        ],
+    );
+    if !overlap_err
+        .err()
+        .is_some_and(|msg| msg.contains("overlap in x.txt"))
+    {
+        return Err("edit overlap detection failed".to_owned());
+    }
+    let (_, legacy_edits) = prepare_edit_arguments(&json!({
+        "path": "a.txt",
+        "oldText": "foo",
+        "newText": "bar"
+    }))?;
+    if legacy_edits.len() != 1 || legacy_edits[0].old_text != "foo" {
+        return Err("edit legacy argument coercion failed".to_owned());
+    }
+    stats.tool_checks += 3;
+
+    let msgs = vec![
+        PiMessage::user_text("Inspect README.md"),
+        PiMessage::Assistant {
+            content: vec![PiContent::ToolCall {
+                id: "call_1".to_owned(),
+                name: "read".to_owned(),
+                arguments: json!({ "path": "README.md" }),
+            }],
+            model: Some("claude-opus-5-5".to_owned()),
+            provider: Some(ProviderKind::Anthropic),
+        },
+        PiMessage::ToolResult {
+            tool_call_id: "call_1".to_owned(),
+            tool_name: "read".to_owned(),
+            content: vec![PiContent::Text {
+                text: "hello".to_owned(),
+            }],
+            is_error: false,
+        },
+    ];
+
+    let mut anthropic_req = anthropic::build_request(
+        "claude-opus-5-5",
+        &prompt,
+        &msgs,
+        &specs,
+        Thinking::High,
+        64_000,
+        true,
+    );
+    if mutation == PiParityMutation::AnthropicWireDrift {
+        anthropic_req.thinking = None;
+    }
+    let anthropic_json = serde_json::to_value(&anthropic_req).map_err(|e| e.to_string())?;
+    let sys_arr = anthropic_json
+        .get("system")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Anthropic system must be array of text blocks".to_owned())?;
+    if sys_arr.len() != 2
+        || sys_arr[0].get("text").and_then(Value::as_str)
+            != Some("You are Claude Code, Anthropic's official CLI for Claude.")
+        || sys_arr[1].get("text").and_then(Value::as_str) != Some(EXPECTED_PI_1_8_0_PROMPT)
+        || sys_arr[1].pointer("/cache_control/type").and_then(Value::as_str) != Some("ephemeral")
+    {
+        return Err(format!("Anthropic subscription system parity failed: {sys_arr:?}"));
+    }
+    if anthropic_json.pointer("/thinking/type").and_then(Value::as_str) != Some("adaptive")
+        || anthropic_json.pointer("/output_config/effort").and_then(Value::as_str) != Some("high")
+    {
+        return Err(format!("Anthropic adaptive thinking parity failed: {anthropic_json}"));
+    }
+    let tool_arr = anthropic_json
+        .get("tools")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Anthropic tools missing".to_owned())?;
+    if tool_arr.len() != 4
+        || tool_arr[0].get("name").and_then(Value::as_str) != Some("Read")
+        || tool_arr[3].pointer("/cache_control/type").and_then(Value::as_str) != Some("ephemeral")
+    {
+        return Err(format!("Anthropic OAuth tool remapping / cache_control failed: {tool_arr:?}"));
+    }
+    if anthropic::from_claude_code_name("Read", &specs) != "read" {
+        return Err("Anthropic reverse tool name mapping failed".to_owned());
+    }
+    stats.wire_checks += 4;
+    digest = fnv(digest, anthropic_json.to_string().as_bytes());
+
+    let openai_endpoint = OpenAiEndpoint {
+        base_url: "https://api.openai.com/v1".to_owned(),
+        api_key: Some("test-key".to_owned()),
+        subscription: false,
+        model_prefix: None,
+    };
+    let mut openai_body = openai::build_request_body(
+        &openai_endpoint,
+        openai::OpenAiRequestOptions {
+            model: "gpt-6.2-astra",
+            session_id: "sess-pi-1",
+            thinking: Thinking::Xhigh,
+            max_output_tokens: Some(32_000),
+        },
+        &prompt,
+        &msgs,
+        &specs,
+    );
+    if mutation == PiParityMutation::OpenAiWireDrift {
+        if let Some(obj) = openai_body.as_object_mut() {
+            obj.insert("instructions".to_owned(), Value::String(prompt.clone()));
+        }
+    }
+    if openai_body.get("instructions").is_some() {
+        return Err("OpenAI Responses must keep system prompt in leading developer item, not top-level instructions".to_owned());
+    }
+    if openai_body.pointer("/input/0/role").and_then(Value::as_str) != Some("developer")
+        || openai_body.pointer("/input/0/content").and_then(Value::as_str) != Some(EXPECTED_PI_1_8_0_PROMPT)
+        || openai_body.get("store").and_then(Value::as_bool) != Some(false)
+        || openai_body.get("stream").and_then(Value::as_bool) != Some(true)
+        || openai_body.get("parallel_tool_calls").and_then(Value::as_bool) != Some(true)
+        || openai_body.pointer("/reasoning/effort").and_then(Value::as_str) != Some("xhigh")
+        || openai_body.pointer("/tools/0/strict").and_then(Value::as_bool) != Some(false)
+        || openai_body.get("prompt_cache_key").and_then(Value::as_str) != Some("sess-pi-1")
+    {
+        return Err(format!("OpenAI Responses wire parity failed: {openai_body}"));
+    }
+    stats.wire_checks += 4;
+    digest = fnv(digest, openai_body.to_string().as_bytes());
+
+    let cp_format = PiCheckpointFormat;
+    if cp_format.family() != HarnessFamily::new(FAMILY) {
+        return Err("PiCheckpointFormat family mismatch".to_owned());
+    }
+    let payload = PiCheckpointPayload::new("gpt-6.2-astra".to_owned(), Thinking::Xhigh, msgs.clone());
+    let val = payload.to_value();
+    if !cp_format.owns(&val) || val.get("format").and_then(Value::as_str) != Some(FORMAT) {
+        return Err("PiCheckpointFormat owns() failed".to_owned());
+    }
+    let extract = PiExtract::new(HAND_TOOLS.iter().map(|s| (*s).to_owned()).collect());
+    let model_resp = PiModelResponse {
+        content: vec![PiContent::ToolCall {
+            id: "tc_1".to_owned(),
+            name: "bash".to_owned(),
+            arguments: json!({ "command": "echo hi" }),
+        }],
+        usage: PiUsage {
+            input_tokens: 100,
+            cached_input_tokens: 50,
+            cache_write_input_tokens: 0,
+            output_tokens: 25,
+            reasoning_output_tokens: 10,
+        },
+        stop_reason: Some("tool_use".to_owned()),
+        reported_model: Some("gpt-6.2-astra".to_owned()),
+    };
+    let raw_resp = RawValue::from_string(serde_json::to_string(&model_resp).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let extracted = extract.blocks(&raw_resp)?;
+    let roundtrip = extract.response(&extracted.blocks)?;
+    if roundtrip.get() != raw_resp.get() {
+        return Err("PiExtract roundtrip mismatch".to_owned());
+    }
+    if extract.intended(&extracted.blocks, 1).map(|i| i.tool) != Some("bash".to_owned()) {
+        return Err("PiExtract intended tool mismatch".to_owned());
+    }
+    stats.durability_checks += 3;
+
+    let files = Arc::new(MemFiles::new());
+    let shell = Arc::new(MockShell);
+    let sse_turn_1 = concat!(
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_w1\",\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"hello.txt\\\",\\\"content\\\":\\\"hi pi\\\"}\"}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":20},\"output_tokens\":15,\"output_tokens_details\":{\"reasoning_tokens\":5}}}}\n\n",
+    ).to_owned();
+    let sse_turn_2 = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"All done!\"}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"All done!\"}]}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"usage\":{\"input_tokens\":120,\"input_tokens_details\":{\"cached_tokens\":80},\"output_tokens\":8,\"output_tokens_details\":{\"reasoning_tokens\":0}}}}\n\n",
+    ).to_owned();
+    let sender = Arc::new(ScriptedOpenAiSender::new(vec![sse_turn_1, sse_turn_2]));
+    let tools = host_tools(PathBuf::from("/workspace"), files.clone(), shell)
+        .map_err(|e| e.to_string())?;
+    let harness = PiHarness::new()
+        .openai(openai_endpoint)
+        .sender(sender.clone())
+        .workspace("/workspace")
+        .tools(tools);
+
+    let e2e_result = std::cell::RefCell::new(None);
+    let step_probe = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let step_ref = Arc::clone(&step_probe);
+    let mut executor = Executor::new(Arc::clone(clock), Rng::derive(seed, "pi_parity"));
+    let task: Task<'_> = Box::pin(async {
+        let res = async {
+        use nanocode::pi::PiBuilder;
+        let kv = SimSql::open(seed, clock);
+        let store = nanocode::session_store(kv.store()).map_err(|e| e.to_string())?;
+        let runtime = nanocode::Nanocode::builder()
+            .runner_management(false)
+            .durability(store)
+            .pi(harness)
+            .for_backend::<nanocode::pi::Pi>()
+            .model("gpt-6.2-astra".to_owned())
+            .workspace("/workspace")
+            .build()
+            .map_err(|e| e.to_string())?;
+        let step = Arc::clone(&step_ref);
+        step.store(1, std::sync::atomic::Ordering::Relaxed);
+        let (agent, events) = runtime
+            .spawn()
+            .thinking(Thinking::High)
+            .build()
+            .await
+            .map_err(|e| e.to_string())?;
+        step.store(2, std::sync::atomic::Ordering::Relaxed);
+        drop(events);
+        let turn = agent
+            .prompt("Write hello.txt")
+            .await
+            .map_err(|e| e.to_string())?;
+        step.store(3, std::sync::atomic::Ordering::Relaxed);
+        let result = turn.result().await.map_err(|e| e.to_string())?;
+        step.store(4, std::sync::atomic::Ordering::Relaxed);
+        let read_back = nanocode_backend_pi_tools::read::run(
+            files.as_ref(),
+            Path::new("/workspace"),
+            &json!({ "path": "hello.txt" }),
+        )
+        .await?;
+        let text = match read_back {
+            ReadOutput::Text(t) => t,
+            ReadOutput::Image { text, .. } => text,
+        };
+        let _ = agent.shutdown().await;
+            Ok::<_, String>((result.final_message, text, sender.captured().len()))
+        }
+        .await;
+        e2e_result.replace(Some(res));
+    });
+    let ended = executor.run(vec![task], Some(clock.now_ns() + 30_000_000_000));
+    while !host::spawned().is_empty() {}
+    let (final_msg, written_content, captured_len) = e2e_result
+        .into_inner()
+        .ok_or_else(|| format!("PiHarness E2E task did not complete (ended={ended:?}, step={}, captured={})", step_probe.load(std::sync::atomic::Ordering::Relaxed), sender.captured().len()))??;
+
+    if final_msg != "All done!" || written_content != "hi pi" || captured_len != 2 {
+        return Err(format!(
+            "PiHarness E2E tool loop failed: final={final_msg:?} file={written_content:?} calls={captured_len}"
+        ));
+    }
+    stats.tool_checks += 2;
+    stats.durability_checks += 1;
+    digest = fnv(digest, final_msg.as_bytes());
+
+    Ok((digest, stats))
+}
+
+pub fn judge(
+    seed: u64,
+    mutation: PiParityMutation,
+    twice: bool,
+    verbose: bool,
+    totals: &mut PiParityStats,
+) -> Option<String> {
+    let first = run_checks(seed, mutation);
+    match first {
+        Ok((digest, stats)) => {
+            totals.add(&stats);
+            if verbose {
+                println!("seed {seed} digest {digest:016x} pi_parity stats={stats:?}");
+            }
+            if !twice {
+                return None;
+            }
+            match run_checks(seed, mutation) {
+                Ok((second_digest, _)) if second_digest == digest => None,
+                Ok((second_digest, _)) => Some(format!(
+                    "pi_parity :: nondeterminism: digest {digest:016x} then {second_digest:016x}"
+                )),
+                Err(error) => Some(format!("pi_parity :: {error}")),
+            }
+        }
+        Err(error) => Some(format!("pi_parity :: {error}")),
+    }
+}
+
+pub fn replay(seed: u64, mutation: PiParityMutation) -> String {
+    let mut command = format!("nanocode-sim --scenario pi_parity --seed {seed}");
+    if mutation != PiParityMutation::None {
+        command.push_str(" --mutation ");
+        command.push_str(mutation.name());
+    }
+    command
+}
+
+pub fn report(
+    seeds: &Range<u64>,
+    passed: u64,
+    failed: u64,
+    twice: bool,
+    mutation: PiParityMutation,
+    totals: &PiParityStats,
+) -> ExitCode {
+    println!(
+        "RESULT seeds={}..{} scenario=pi_parity mutation={} passed={passed} failed={failed} twice={twice} stats={totals:?}",
+        seeds.start,
+        seeds.end,
+        mutation.name()
+    );
+    match mutation {
+        PiParityMutation::None if failed == 0 => ExitCode::SUCCESS,
+        PiParityMutation::None => ExitCode::FAILURE,
+        _ if failed > 0 => {
+            println!("MUTATION {} caught by {failed} seeds", mutation.name());
+            ExitCode::SUCCESS
+        }
+        _ => {
+            println!("MUTATION {} NOT caught", mutation.name());
+            ExitCode::FAILURE
+        }
+    }
+}
