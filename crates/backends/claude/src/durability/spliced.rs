@@ -804,7 +804,6 @@ impl Log<'_> {
 #[expect(clippy::too_many_lines, reason = "one pass over the live entries")]
 async fn walk(
     gates: &GateSession,
-    digest: nanocode_gatelog::Hash,
     log: &mut Log<'_>,
 ) -> Result<Option<()>, String> {
     let live = gates.live().map_err(|error| format!("{error:?}"))?;
@@ -830,7 +829,10 @@ async fn walk(
             log.settled = false;
         }
         let applied = match entry {
-            Entry::Template(found) => (*found == digest).then(|| log.route = None),
+            Entry::Template(_) => {
+                log.route = None;
+                Some(())
+            }
             Entry::Input { class, content, .. } => {
                 if matches!(content, Content::Workspace { .. }) {
                     return Ok(None);
@@ -1085,7 +1087,7 @@ async fn spliced_inner(
         thinking: false,
         tool_result_tokens: template.tool_result_tokens,
     };
-    if walk(&gates, digest, &mut log).await?.is_none()
+    if walk(&gates, &mut log).await?.is_none()
         || log.open.is_some()
         || !log.settled
         || !log.queued.is_empty()

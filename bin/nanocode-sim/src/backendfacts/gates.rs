@@ -50,6 +50,7 @@ const TASKS_SCOPE: &str = "backend-facts-gates-tasks";
 const UPSTREAM_SCOPE: &str = "backend-facts-gates-upstream";
 const BOUNDED_SCOPE: &str = "backend-facts-gates-bounded";
 const BULK_SCOPE: &str = "backend-facts-gates-bulk";
+const RETARGET_SCOPE: &str = "backend-facts-gates-retarget";
 const BULK_BYTES: usize = 2 * 1024;
 const LETTERS: u64 = 26;
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000005a7e03";
@@ -57,6 +58,7 @@ const OPERATION: &str = "gated-turn";
 const NEXT_OPERATION: &str = "gated-turn-next";
 const MODEL: &str = "claude-haiku-5-5";
 const ESCALATED: &str = "claude-opus-4-6";
+const ROUTED: &str = "claude-opus-5-5";
 const TOOL: &str = "exec";
 const LOOK: &str = "look";
 const PROMPT: &str = "run the gated tool rounds";
@@ -94,6 +96,7 @@ struct Shared {
     compact: bool,
     receipts: bool,
     escalate: bool,
+    escalated: &'static str,
     at_risk: bool,
     between: bool,
     close_compact: bool,
@@ -120,6 +123,7 @@ impl Shared {
             compact,
             receipts,
             escalate,
+            escalated,
             at_risk,
             between,
             tasks,
@@ -133,6 +137,7 @@ impl Shared {
             compact,
             receipts,
             escalate,
+            escalated,
             at_risk,
             between,
             close_compact: false,
@@ -432,8 +437,11 @@ fn numbered(file: &str) -> String {
         .join("\n")
 }
 
-fn gates_for(_shared: &Shared) -> Arc<MemoryGates> {
-    Arc::new(MemoryGates::new())
+fn gates_for(shared: &Shared) -> Arc<MemoryGates> {
+    Arc::new(match shared.bounded {
+        true => MemoryGates::without_snapshots(),
+        false => MemoryGates::new(),
+    })
 }
 
 fn config(gates: Arc<MemoryGates>, shared: Arc<Shared>) -> GateConfig {
@@ -574,7 +582,7 @@ async fn turn(gates: Arc<MemoryGates>, wire: Wire) -> Result<String, String> {
     let builder = Claude::builder(client, MODEL).session_id(SESSION);
     let builder = match escalate {
         true => builder.escalate(Escalation {
-            model: ESCALATED.to_owned(),
+            model: shared.escalated.to_owned(),
             trigger: EscalationTrigger::ContextTokens(std::num::NonZeroU64::MIN),
         }),
         false => builder,
@@ -973,6 +981,7 @@ struct Draws {
     compact: bool,
     receipts: bool,
     escalate: bool,
+    escalated: &'static str,
     at_risk: bool,
     between: bool,
     tasks: bool,
@@ -1133,6 +1142,10 @@ pub(super) fn run(seed: u64) -> Result<u64, String> {
         compact,
         receipts: !compact || rng.below(COMPACT_ODDS) != 0,
         escalate: rng.below(COMPACT_ODDS) != 0,
+        escalated: match Rng::derive(seed, RETARGET_SCOPE).below(2) {
+            0 => ESCALATED,
+            _ => ROUTED,
+        },
         at_risk: rng.below(2) == 1,
         between: false,
         tasks: Rng::derive(seed, TASKS_SCOPE).below(2) == 1,
@@ -1196,7 +1209,7 @@ fn sweep(seed: u64, clock: &Arc<Clock>, rng: &mut Rng, draws: Draws) -> Result<u
             .filter(|after| *after < live.len()),
     );
     crashes.extend(summarized_at(&live));
-    crashes.extend(live.iter().position(|body| body.contains(ESCALATED)));
+    crashes.extend(live.iter().position(|body| body.contains(draws.escalated)));
     crashes.extend(live.len().checked_sub(1));
     crashes.sort_unstable();
     crashes.dedup();
@@ -1219,6 +1232,7 @@ fn crash_and_resume(
         compact,
         receipts,
         escalate,
+        escalated,
         at_risk,
         between,
         tasks,
@@ -1227,7 +1241,7 @@ fn crash_and_resume(
         bounded,
     } = draws;
     let shape = format!(
-        "rounds {rounds}, crash at request {crash} of {}, reads {reads}, compact {compact}, receipts {receipts}, escalate {escalate}, at risk {at_risk}, between turns {between}, tasks {tasks}, upstream {upstream}, bounded {bounded}",
+        "rounds {rounds}, crash at request {crash} of {}, reads {reads}, compact {compact}, receipts {receipts}, escalate {escalate} to {escalated}, at risk {at_risk}, between turns {between}, tasks {tasks}, upstream {upstream}, bounded {bounded}",
         live.len()
     );
     let shared = Shared::new(draws);
