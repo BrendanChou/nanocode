@@ -310,15 +310,17 @@ impl Drop for KeepTask {
     }
 }
 
-static WIRED_BLOCKS: AtomicU64 = AtomicU64::new(0);
+std::thread_local! {
+    static WIRED_BLOCKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 pub(crate) fn record_wired(blocks: usize) {
-    WIRED_BLOCKS.fetch_add(blocks as u64, Ordering::AcqRel);
+    WIRED_BLOCKS.set(WIRED_BLOCKS.get() + blocks as u64);
 }
 
 #[must_use]
 pub fn wired_blocks() -> u64 {
-    WIRED_BLOCKS.load(Ordering::Acquire)
+    WIRED_BLOCKS.get()
 }
 
 static SMALL_LOOSE_BLOCKS: std::sync::atomic::AtomicBool =
@@ -346,16 +348,18 @@ pub fn sections_written() -> [u64; 8] {
     SECTIONS.each_ref().map(|held| held.load(Ordering::Relaxed))
 }
 
-static RESTORED_WITHOUT_WIRE: AtomicU64 = AtomicU64::new(0);
+std::thread_local! {
+    static RESTORED_WITHOUT_WIRE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[must_use]
 pub fn restored_without_wire_body() -> u64 {
-    RESTORED_WITHOUT_WIRE.load(Ordering::Acquire)
+    RESTORED_WITHOUT_WIRE.get()
 }
 
 pub(crate) fn restored_wire_body(present: bool) {
     if !present {
-        RESTORED_WITHOUT_WIRE.fetch_add(1, Ordering::AcqRel);
+        RESTORED_WITHOUT_WIRE.set(RESTORED_WITHOUT_WIRE.get() + 1);
     }
 }
 

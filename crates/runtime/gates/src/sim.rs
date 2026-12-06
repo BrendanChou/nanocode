@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use nanocode_workspace_fs::Digest;
 
@@ -176,7 +176,9 @@ pub fn mutated(mutation: Mutation) -> bool {
 pub use crate::waypoints::WAYPOINTS;
 
 static TURN_INDEX_VERIFIED: AtomicBool = AtomicBool::new(false);
-static TURN_INDEX_USES: AtomicU64 = AtomicU64::new(0);
+std::thread_local! {
+    static TURN_INDEX_USES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// Makes every session that reads its turns from a fold snapshot's turn index also fold every
 /// turn fact and fail when the two differ.
@@ -190,18 +192,25 @@ pub(crate) fn turn_index_verified() -> bool {
 
 /// How many times a session read its turns from a fold snapshot's turn index.
 pub fn turn_index_uses() -> u64 {
-    TURN_INDEX_USES.load(Ordering::Acquire)
+    TURN_INDEX_USES.get()
 }
 
 pub(crate) fn turn_index_used() {
-    TURN_INDEX_USES.fetch_add(1, Ordering::AcqRel);
+    TURN_INDEX_USES.set(TURN_INDEX_USES.get() + 1);
 }
 
-static WAYPOINT_CAP: AtomicU64 = AtomicU64::new(WAYPOINTS);
-static RELEASED_WALKS: AtomicU64 = AtomicU64::new(0);
-static SECTIONS_REFUSED: AtomicU64 = AtomicU64::new(0);
-static VERSIONS_REFUSED: AtomicU64 = AtomicU64::new(0);
-static READS_FAILED: AtomicU64 = AtomicU64::new(0);
+std::thread_local! {
+    static WAYPOINT_CAP: std::cell::Cell<u64> = const { std::cell::Cell::new(WAYPOINTS) };
+}
+std::thread_local! {
+    static RELEASED_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+std::thread_local! {
+    static SECTIONS_REFUSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+std::thread_local! {
+    static VERSIONS_REFUSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 static STRICT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(Strict::Off as u8);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,36 +226,41 @@ pub enum Strict {
     Current,
 }
 
+std::thread_local! {
+    static STRICT_HERE: std::cell::Cell<Option<Strict>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets how every thread that holds no setting of its own treats a refused snapshot.
+pub fn strict_by_default(strict: Strict) {
+    STRICT.store(strict as u8, Ordering::SeqCst);
+}
+
+/// Sets how this thread treats a refused snapshot and returns what it was.
 pub fn strict_snapshots(strict: Strict) -> Strict {
-    match STRICT.swap(strict as u8, Ordering::SeqCst) {
-        1 => Strict::Current,
-        _ => Strict::Off,
-    }
+    let was = self::strict();
+    STRICT_HERE.set(Some(strict));
+    was
 }
 
 fn strict() -> Strict {
-    match STRICT.load(Ordering::SeqCst) {
+    STRICT_HERE.get().unwrap_or(match STRICT.load(Ordering::SeqCst) {
         1 => Strict::Current,
         _ => Strict::Off,
-    }
+    })
 }
 
 pub fn sections_refused() -> u64 {
-    SECTIONS_REFUSED.load(Ordering::Acquire)
+    SECTIONS_REFUSED.get()
 }
 
 pub fn versions_refused() -> u64 {
-    VERSIONS_REFUSED.load(Ordering::Acquire)
-}
-
-pub fn snapshot_reads_failed() -> u64 {
-    READS_FAILED.load(Ordering::Acquire)
+    VERSIONS_REFUSED.get()
 }
 
 pub(crate) fn refused_sections(refusal: Refusal) {
-    SECTIONS_REFUSED.fetch_add(1, Ordering::AcqRel);
+    SECTIONS_REFUSED.set(SECTIONS_REFUSED.get() + 1);
     if refusal == Refusal::Version {
-        VERSIONS_REFUSED.fetch_add(1, Ordering::AcqRel);
+        VERSIONS_REFUSED.set(VERSIONS_REFUSED.get() + 1);
     }
     match (strict(), refusal) {
         (Strict::Off, _) => {}
@@ -257,7 +271,6 @@ pub(crate) fn refused_sections(refusal: Refusal) {
 }
 
 pub(crate) fn snapshot_read_failed(error: &dyn std::fmt::Display) {
-    READS_FAILED.fetch_add(1, Ordering::AcqRel);
     assert!(
         strict() == Strict::Off,
         "gates_snapshot_read_failed: a resume could not read its stored snapshot ({error}) and folded the gate log instead"
@@ -266,19 +279,19 @@ pub(crate) fn snapshot_read_failed(error: &dyn std::fmt::Display) {
 
 pub fn cap_waypoints(count: u64) {
     assert!(count > 0, "a session keeps at least one waypoint");
-    WAYPOINT_CAP.store(count, Ordering::SeqCst);
+    WAYPOINT_CAP.set(count);
 }
 
 pub(crate) fn waypoints() -> u64 {
-    WAYPOINT_CAP.load(Ordering::Relaxed)
+    WAYPOINT_CAP.get()
 }
 
 pub fn released_walks() -> u64 {
-    RELEASED_WALKS.load(Ordering::Acquire)
+    RELEASED_WALKS.get()
 }
 
 pub(crate) fn walked_released() {
-    RELEASED_WALKS.fetch_add(1, Ordering::AcqRel);
+    RELEASED_WALKS.set(RELEASED_WALKS.get() + 1);
 }
 
 pub(crate) fn viewed(workspace: &dyn Workspace, path: &str, digest: Digest) -> Digest {

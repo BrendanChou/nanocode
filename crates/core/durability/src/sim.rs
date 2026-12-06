@@ -1,13 +1,15 @@
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
-static SNAPSHOTS_REFUSED: AtomicU64 = AtomicU64::new(0);
+std::thread_local! {
+    static SNAPSHOTS_REFUSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 pub fn snapshots_refused() -> u64 {
-    SNAPSHOTS_REFUSED.load(Ordering::Acquire)
+    SNAPSHOTS_REFUSED.get()
 }
 
 pub fn refused_snapshot() {
-    SNAPSHOTS_REFUSED.fetch_add(1, Ordering::AcqRel);
+    SNAPSHOTS_REFUSED.set(SNAPSHOTS_REFUSED.get() + 1);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

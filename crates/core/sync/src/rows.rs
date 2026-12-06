@@ -53,7 +53,9 @@ struct Cached {
 }
 
 static NEXT_ROWS: AtomicU64 = AtomicU64::new(1);
-static ROW_PARTS: AtomicU64 = AtomicU64::new(0);
+std::thread_local! {
+    static ROW_PARTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 static ROW_LOADS: AtomicU64 = AtomicU64::new(0);
 static SQL_ROWS: OnceLock<Arc<Rows>> = OnceLock::new();
 static CACHE: Mutex<VecDeque<Cached>> = Mutex::new(VecDeque::new());
@@ -73,7 +75,7 @@ pub fn row_source() -> Option<&'static Arc<Rows>> {
 
 #[must_use]
 pub fn row_parts() -> u64 {
-    ROW_PARTS.load(Ordering::Relaxed)
+    ROW_PARTS.get()
 }
 
 #[must_use]
@@ -149,7 +151,7 @@ impl Rows {
         let parts = live.entry(key).or_default();
         parts.retain(|part| part.strong_count() > 0);
         parts.push(Arc::downgrade(&part));
-        ROW_PARTS.fetch_add(1, Ordering::Relaxed);
+        ROW_PARTS.set(ROW_PARTS.get() + 1);
         part
     }
 

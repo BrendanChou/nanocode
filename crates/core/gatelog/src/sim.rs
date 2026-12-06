@@ -147,24 +147,28 @@ impl Mutation {
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
 
-static PAGED_SECTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+std::thread_local! {
+    static PAGED_SECTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 pub(crate) fn paged_section() {
-    PAGED_SECTIONS.fetch_add(1, Ordering::AcqRel);
+    PAGED_SECTIONS.set(PAGED_SECTIONS.get() + 1);
 }
 
 pub fn paged_sections() -> u64 {
-    PAGED_SECTIONS.load(Ordering::Acquire)
+    PAGED_SECTIONS.get()
 }
 
-static ROWS_LOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+std::thread_local! {
+    static ROWS_LOST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 pub(crate) fn row_lost() {
-    ROWS_LOST.fetch_add(1, Ordering::AcqRel);
+    ROWS_LOST.set(ROWS_LOST.get() + 1);
 }
 
 pub fn rows_lost() -> u64 {
-    ROWS_LOST.load(Ordering::Acquire)
+    ROWS_LOST.get()
 }
 
 pub(crate) fn retires_rows() -> bool {

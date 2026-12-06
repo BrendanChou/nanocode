@@ -680,7 +680,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     #[cfg(unix)]
     let mut egress = egress::EgressMutation::None;
     nanocode_gatelog::sim::verify_sections(true);
-    nanocode_gates::sim::strict_snapshots(nanocode_gates::sim::Strict::Current);
+    nanocode_gates::sim::strict_by_default(nanocode_gates::sim::Strict::Current);
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
         match flag.as_str() {
