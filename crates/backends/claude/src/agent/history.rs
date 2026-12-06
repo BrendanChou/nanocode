@@ -235,6 +235,16 @@ impl History {
         self.messages.vec()
     }
 
+    pub(super) fn push_before_tail(&mut self, run: usize, message: HistoryMessage) {
+        self.push(message);
+        if run == 0 {
+            return;
+        }
+        let at = self.len() - 1 - run;
+        self.messages.as_mut_slice()[at..].rotate_right(1);
+        self.record_edit_at(at);
+    }
+
     pub(super) fn replace_at(&mut self, index: usize, message: HistoryMessage) {
         self.messages.as_mut_slice()[index] = message;
         self.record_edit_at(index);

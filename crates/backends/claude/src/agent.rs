@@ -882,7 +882,9 @@ pub fn default_context_window_tokens(model: &str) -> u64 {
         let normalized = model.trim().to_ascii_lowercase();
         let stripped = normalized.strip_prefix("openai/").unwrap_or(&normalized);
         return match stripped {
-            "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6.1-terra" => 500_000,
+            "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6.1-terra" => {
+                500_000
+            }
             _ => 272_000,
         };
     }
@@ -3482,7 +3484,6 @@ struct WireScratch {
     source_stamp: Option<crate::WireStamp>,
     source_len: usize,
     effort_updates: bool,
-    changes_any: bool,
     floor_edited: bool,
     floor_edit_at: Option<usize>,
     floor_control: Option<crate::CacheControl>,
@@ -3599,6 +3600,20 @@ fn wire_messages_into(
             at += 1;
         }
     }
+}
+
+fn place_appended(sent: &mut history::History, message: HistoryMessage) -> usize {
+    let run = if message.role() == Role::User {
+        sent.iter()
+            .rev()
+            .take_while(|sent| sent.role() == Role::System && !sent.is_effort_update())
+            .count()
+    } else {
+        0
+    };
+    let at = sent.len() - run;
+    sent.push_before_tail(run, message);
+    at
 }
 
 fn has_result_companions(message: &Message) -> bool {
@@ -6273,7 +6288,6 @@ impl State {
             && scratch.source_len <= messages.len()
             && suffix.is_empty()
             && scratch.effort_updates == effort_updates
-            && !scratch.changes_any
             && policy.thinking != ThinkingRetention::Turn
             && !(policy.omit_custom_model_thinking
                 && policy
@@ -6288,25 +6302,33 @@ impl State {
             let prev_source_len = scratch.source_len;
             let mut traits = self.wire_traits.take().unwrap_or_default();
             let _ = traits.read_stamped(messages, source_stamp);
-            let mut changes_any = false;
+            let mut first_placed = prev_sent_len;
+            scratch.sent.begin_edit_batch();
             for (offset, message) in messages[prev_source_len..].iter().enumerate() {
                 let kind = traits.at(prev_source_len + offset);
                 if !effort_updates && kind & WireTraits::EFFORT_UPDATE != 0 {
                     continue;
                 }
-                if kind & WireTraits::CHANGES != 0 {
-                    changes_any = true;
-                    break;
-                }
                 let separated = (kind & WireTraits::COMPANIONS != 0)
                     .then(|| separated_result_companions(message));
                 let placed = separated.as_ref().unwrap_or(message);
                 scratch.any_paged |= placed.paged_original().is_some();
-                scratch.sent.push(placed.clone());
+                first_placed = first_placed.min(place_appended(&mut scratch.sent, placed.clone()));
             }
             self.wire_traits.put(traits);
-            if !changes_any {
-                scratch.sent.begin_edit_batch();
+            if crate::sim::request_bodies_verified() {
+                let rebuilt = wire_messages(messages, suffix, effort_updates);
+                if !rebuilt
+                    .iter()
+                    .map(HistoryMessage::role)
+                    .eq(scratch.sent.iter().map(HistoryMessage::role))
+                {
+                    return Err(NanocodeError::InvalidRequest(
+                        "an appended wire list orders its messages unlike the rebuilt one".into(),
+                    ));
+                }
+            }
+            {
                 scratch.sent = policy.prepared(scratch.sent);
                 if scratch.any_paged {
                     let uncleared = scratch
@@ -6336,7 +6358,7 @@ impl State {
                         message.mark_wire_cleared();
                     }
                 } else {
-                    for message in &scratch.sent[prev_sent_len..] {
+                    for message in &scratch.sent[first_placed..] {
                         message.mark_wire_cleared();
                     }
                 }
@@ -6401,7 +6423,6 @@ impl State {
         self.wire_checks.put(checks);
         let reusable = suffix.is_empty()
             && source_stamp.is_some()
-            && !changes_any
             && policy.thinking != ThinkingRetention::Turn
             && !(policy.omit_custom_model_thinking
                 && policy
@@ -6410,6 +6431,7 @@ impl State {
                     .is_err()
                 && !crate::openai_responses::is_openai_model(&policy.model));
         let extends_lineage = reusable
+            && !changes_any
             && !any_paged
             && !lineage.floor_edited
             && source_stamp == lineage.source_stamp
@@ -6418,6 +6440,7 @@ impl State {
         let can_share = !extends_lineage
             && prev_stamp_matched
             && reusable
+            && !changes_any
             && !any_paged
             && source_stamp == lineage.source_stamp
             && messages.len() >= lineage.source_len
@@ -6451,7 +6474,6 @@ impl State {
             source_stamp: reusable.then_some(source_stamp).flatten(),
             source_len: if reusable { messages.len() } else { 0 },
             effort_updates,
-            changes_any,
             floor_edited: false,
             floor_edit_at: None,
             floor_control: None,
@@ -8562,11 +8584,8 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
                 .and_then(|v| v.get("type"))
                 .and_then(Value::as_str)
                 == Some("adaptive");
-            let effort_ok = req
-                .output_config
-                .as_ref()
-                .and_then(|v| v.effort)
-                == Some(crate::Effort::Max);
+            let effort_ok =
+                req.output_config.as_ref().and_then(|v| v.effort) == Some(crate::Effort::Max);
             let profile = crate::FrozenWireProfile::for_sim(false, "sim-cold-max".to_owned());
             let Ok(prepared) = profile
                 .view()
@@ -8599,7 +8618,10 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
 
     let make_restored = |with_message: bool| crate::durability::Restored {
         messages: if with_message {
-            vec![crate::durability::RestoredMessage::Typed(Message::text(Role::User, "hi"))]
+            vec![crate::durability::RestoredMessage::Typed(Message::text(
+                Role::User,
+                "hi",
+            ))]
         } else {
             Vec::new()
         },
@@ -8620,9 +8642,10 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         wire_body: None,
         system: None,
     };
-    let (restored_builder, _, _) = ClaudeBuilder::new(Claude::new(client.clone(), "claude-opus-5-5"))
-        .apply_folded_restored(make_restored(true))
-        .map_err(|error| error.to_string())?;
+    let (restored_builder, _, _) =
+        ClaudeBuilder::new(Claude::new(client.clone(), "claude-opus-5-5"))
+            .apply_folded_restored(make_restored(true))
+            .map_err(|error| error.to_string())?;
     let restored_state = assemble::build_inner(restored_builder)
         .map_err(|error| error.to_string())?
         .0;
@@ -8632,11 +8655,12 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
     let empty_state = assemble::build_inner(empty_builder)
         .map_err(|error| error.to_string())?
         .0;
-    let (override_builder, _, _) = ClaudeBuilder::new(Claude::new(client.clone(), "claude-opus-5-5"))
-        .thinking(Thinking::Low)
-        .map_err(|error| error.to_string())?
-        .apply_folded_restored(make_restored(true))
-        .map_err(|error| error.to_string())?;
+    let (override_builder, _, _) =
+        ClaudeBuilder::new(Claude::new(client.clone(), "claude-opus-5-5"))
+            .thinking(Thinking::Low)
+            .map_err(|error| error.to_string())?
+            .apply_folded_restored(make_restored(true))
+            .map_err(|error| error.to_string())?;
     let override_state = assemble::build_inner(override_builder)
         .map_err(|error| error.to_string())?
         .0;
@@ -8703,6 +8727,39 @@ fn decode_claude_durable_prompt(input: Value) -> Result<Prompt> {
 #[cfg(test)]
 mod durable_prompt_tests {
     use super::*;
+
+    #[test]
+    fn appended_wire_messages_match_the_rebuilt_order() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..200 {
+            let mut messages = Vec::new();
+            let mut sent = history::History::default();
+            for at in 0..24 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let role = match seed % 4 {
+                    0 | 1 => Role::User,
+                    2 => Role::Assistant,
+                    _ => Role::System,
+                };
+                let message = HistoryMessage::from(Message::text(role, at.to_string()));
+                messages.push(message.clone());
+                place_appended(&mut sent, message);
+                let rebuilt = wire_messages(&messages, &[], true);
+                let text = |message: &HistoryMessage| {
+                    (
+                        message.role(),
+                        serde_json::to_string(&*message.view()).unwrap(),
+                    )
+                };
+                assert!(
+                    rebuilt.iter().map(text).eq(sent.iter().map(text)),
+                    "an appended wire list keeps the rebuilt order"
+                );
+            }
+        }
+    }
 
     #[test]
     fn decode_claude_durable_prompt_accepts_envelope_and_raw_prompt() {
