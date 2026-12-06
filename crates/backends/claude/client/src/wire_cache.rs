@@ -729,6 +729,10 @@ pub trait WireChunkStore: Send + Sync {
 
     fn get(&self, id: u64) -> Option<Arc<str>>;
 
+    fn read_range(&self, id: u64, range: Range<usize>) -> Option<String> {
+        self.get(id)?.get(range).map(str::to_owned)
+    }
+
     fn drop_chunk(&self, id: u64);
 }
 
@@ -1241,6 +1245,19 @@ impl ExternalChunk {
                 let frame = section.read(range.clone())?;
                 let plain = inflate(&frame, self.len)?;
                 String::from_utf8(plain).ok().map(Arc::from)
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn read_range(&self, range: Range<usize>) -> Option<String> {
+        match &self.source {
+            ExternalChunkSource::Wire(store) => store.read_range(self.id, range),
+            ExternalChunkSource::Blob(_)
+            | ExternalChunkSource::Frame(_)
+            | ExternalChunkSource::Compact(_)
+            | ExternalChunkSource::SectionFrame { .. } => {
+                self.read()?.get(range).map(str::to_owned)
             }
         }
     }

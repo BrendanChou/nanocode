@@ -433,8 +433,9 @@ enum Content {
 }
 
 fn read_external(chunk: &crate::ExternalChunk, start: u32, end: u32) -> String {
-    let whole = chunk.read().expect("an external wire chunk is readable");
-    whole[start as usize..end as usize].to_owned()
+    chunk
+        .read_range(start as usize..end as usize)
+        .expect("an external wire chunk is readable")
 }
 
 fn compress_wire(bytes: &[u8]) -> Arc<[u8]> {
