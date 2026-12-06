@@ -913,14 +913,17 @@ impl ExternalChunk {
 
     #[must_use]
     pub fn read_range(&self, range: Range<usize>) -> Option<String> {
-        match &self.source {
-            ExternalChunkSource::Wire(store) => store.read_range(self.id, range),
-            ExternalChunkSource::Blob(_)
-            | ExternalChunkSource::Frame(_)
-            | ExternalChunkSource::SectionFrame { .. } => {
-                self.read()?.get(range).map(str::to_owned)
+        let bytes = match &self.source {
+            ExternalChunkSource::Wire(store) => return store.read_range(self.id, range),
+            ExternalChunkSource::Blob(blob) => {
+                let mut bytes = vec![0; range.end.checked_sub(range.start)?];
+                blob.read_at(range.start, &mut bytes).then_some(bytes)?
             }
-        }
+            ExternalChunkSource::Frame(_) | ExternalChunkSource::SectionFrame { .. } => {
+                self.read_bytes()?.get(range)?.to_vec()
+            }
+        };
+        String::from_utf8(bytes).ok()
     }
 
     #[must_use]
