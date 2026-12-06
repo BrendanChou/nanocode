@@ -564,6 +564,31 @@ impl GateSession {
         Ok(facts)
     }
 
+    pub(crate) async fn walked_from(
+        &mut self,
+        base: u64,
+        from: usize,
+        state: FactState,
+        count: usize,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+    ) -> Result<(Vec<OwnedFact<Box<RawValue>>>, FactState), GatesError> {
+        let mut walk = Walk {
+            state,
+            ..Walk::new(base)
+        };
+        let track_outputs = self.workspace.is_some();
+        let last_close = self.writer()?.live().last_close().map(|(index, _)| index);
+        let mut facts = Vec::new();
+        for index in from..count {
+            let keep_reads = track_outputs && last_close.is_none_or(|close| index > close);
+            self.walked(&mut walk, index, keep_reads, extract, tools, &mut facts)
+                .await?;
+        }
+        walk.summarize(&mut facts);
+        Ok((facts, walk.state))
+    }
+
     async fn rebuild_entries(
         &mut self,
         base: u64,

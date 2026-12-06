@@ -106,6 +106,7 @@ pub struct GateSession {
     prefetched_chunks: Vec<(ChunkKey, Vec<u8>)>,
     pub(crate) held: Option<crate::kept::Kept>,
     pub(crate) held_verified: bool,
+    pub(crate) held_entries: (usize, usize),
     pub(crate) turns: Option<crate::turns::SnapshotTurns>,
     pub(crate) chunks: nanocode_gatelog::sections::Chunks,
     checkpoint_every_gates: u64,
@@ -144,16 +145,17 @@ impl GateSession {
         policy: Policy,
     ) -> Result<Self, GatesError> {
         if store.reads_snapshots()
-            && let Some((kept, snap_seq, live, prefetched, prefetched_chunks, chunks)) =
+            && let Some((kept, covers, live, prefetched, prefetched_chunks, chunks)) =
                 Self::kept_live(&*store, &session).await
         {
+            let snap_seq = kept.last;
+            let entries = live.len();
             let mut opened =
                 Self::over(store, session, policy, live, prefetched, prefetched_chunks);
             opened.chunks = chunks;
-            let verified =
-                kept.is_some() && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnvalidated);
-            opened.held = kept;
-            opened.held_verified = verified;
+            opened.held = Some(kept);
+            opened.held_verified = !crate::sim::mutated(crate::sim::Mutation::SnapshotUnvalidated);
+            opened.held_entries = (covers, entries);
             opened.checkpoint_seq = snap_seq;
             return Ok(opened);
         }
@@ -249,6 +251,7 @@ impl GateSession {
             prefetched_chunks,
             held: None,
             held_verified: false,
+            held_entries: (0, 0),
             turns: None,
             chunks: nanocode_gatelog::sections::Chunks::default(),
             checkpoint_every_gates: 0,
@@ -262,8 +265,8 @@ impl GateSession {
         store: &dyn GateStore,
         session: &Session,
     ) -> Option<(
-        Option<crate::kept::Kept>,
-        u64,
+        crate::kept::Kept,
+        usize,
         LiveContext,
         Vec<(Hash, Vec<u8>)>,
         Vec<(ChunkKey, Vec<u8>)>,
@@ -277,7 +280,7 @@ impl GateSession {
             }
         };
         let unvalidated = crate::sim::mutated(crate::sim::Mutation::SnapshotUnvalidated);
-        let (kept, snap_seq, snap_root, live) = crate::kept::Kept::decode_live(
+        let (kept, at_tip, live) = crate::kept::Kept::decode_live(
             session.key(),
             &assembled.body,
             tip,
@@ -286,14 +289,16 @@ impl GateSession {
             &assembled.pages,
         )?;
         let chunks = assembled.chunks;
-        if kept.is_some() {
+        let covers = live.len();
+        if at_tip {
             assert_eq!(
                 live.head().last,
                 tip.head.last,
                 "a kept live context ends at the tip"
             );
-            return Some((kept, snap_seq, live, Vec::new(), Vec::new(), chunks));
+            return Some((kept, covers, live, Vec::new(), Vec::new(), chunks));
         }
+        let (snap_seq, snap_root) = (kept.last, kept.root);
         let mut tail = TailResume::new(session.key(), live, snap_seq, snap_root);
         let stored = store.live_after(session, snap_seq, &mut tail).await.ok()?;
         if stored.root != snap_root || stored.last < snap_seq {
@@ -310,8 +315,8 @@ impl GateSession {
             "a partially replayed live context ends at the tip"
         );
         Some((
-            None,
-            snap_seq,
+            kept,
+            covers,
             tail.live,
             tail.templates,
             tail.chunks,

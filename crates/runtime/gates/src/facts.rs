@@ -838,12 +838,22 @@ impl GateSession {
         Ok(())
     }
 
-    async fn restored(&mut self, family: &str, format: u32) -> Result<(), GatesError> {
+    async fn restored(
+        &mut self,
+        family: &str,
+        format: u32,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+    ) -> Result<(), GatesError> {
         if !self.store().reads_snapshots() {
             return Ok(());
         }
-        let (kept, verified) = match self.held.take() {
-            Some(kept) => (kept, std::mem::replace(&mut self.held_verified, false)),
+        let (kept, verified, (covers, opened)) = match self.held.take() {
+            Some(kept) => (
+                kept,
+                std::mem::replace(&mut self.held_verified, false),
+                std::mem::take(&mut self.held_entries),
+            ),
             None => {
                 self.held_verified = false;
                 let Some(assembled) =
@@ -859,7 +869,7 @@ impl GateSession {
                 ) else {
                     return Ok(());
                 };
-                (kept, false)
+                (kept, false, (0, 0))
             }
         };
         if kept.fold.family != family || kept.fold.format != format {
@@ -871,7 +881,13 @@ impl GateSession {
         if !writer.pending().is_empty() || !self.unresolved()?.is_empty() {
             return Ok(());
         }
-        if !crate::sim::mutated(crate::sim::Mutation::SnapshotUnvalidated)
+        let behind = verified
+            && covers < opened
+            && opened == entries
+            && kept.last < head.last
+            && head.root == kept.root;
+        if !behind
+            && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnvalidated)
             && !(verified && head.last == kept.last && head.root == kept.root)
         {
             let tip = self.store().tip(self.session()).await?;
@@ -893,20 +909,29 @@ impl GateSession {
             turns,
             ..
         } = kept;
-        self.turns = turns;
-        let digests = DigestLog::from_slice(fold.values.digests());
-        self.facts = FactState {
-            blobs: digests.clone(),
+        let base = fold.seq;
+        let covers = if behind { covers } else { entries };
+        let state = FactState {
             template,
             route,
             ..FactState::default()
         };
+        let (walked, state) = self
+            .walked_from(base, covers, state, entries, extract, tools)
+            .await?;
+        self.turns = turns;
+        let digests = DigestLog::from_slice(fold.values.digests());
+        self.facts = FactState {
+            blobs: digests.clone(),
+            ..state
+        };
         self.log = FactSeq {
-            last: fold.seq,
-            floor: fold.seq,
-            retained: Retained::Kept { entries },
+            last: base + walked.len() as u64,
+            floor: base,
+            retained: Retained::Kept { entries: covers },
             digests,
             kept: Some(fold),
+            tail: (base + 1..).zip(walked.into_iter().map(inlined)).collect(),
             ..FactSeq::default()
         };
         self.prefetched_done();
@@ -1043,6 +1068,7 @@ impl GateSession {
         }
         let (entries, tail, last, turns) = if matches!(self.log.retained, Retained::Unread)
             && let Some(held) = self.held.as_ref()
+            && self.held_entries == (writer.live().len(), writer.live().len())
             && writer.pending().is_empty()
             && self.log.tail.is_empty()
         {
@@ -1126,7 +1152,7 @@ impl GateSession {
     ) -> Result<(Replay, u64), GatesError> {
         if let Some((family, format)) = wanted {
             if matches!(self.log.retained, Retained::Unread) {
-                self.restored(family, format).await?;
+                self.restored(family, format, extract, tools).await?;
             }
             if matches!(self.log.retained, Retained::Kept { .. })
                 && self.log.trimmed.is_none()
@@ -1265,6 +1291,8 @@ impl GateSession {
         };
         if matches!(self.log.retained, Retained::Unread)
             && self.held.is_some()
+            && self.held_entries.0 == self.held_entries.1
+            && self.held_entries.1 == self.writer()?.live().len()
             && self.log.trimmed.is_none()
             && self.writer()?.pending().is_empty()
             && self.log.tail.is_empty()

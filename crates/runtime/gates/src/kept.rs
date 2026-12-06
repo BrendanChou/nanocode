@@ -70,7 +70,7 @@ pub(crate) async fn read_snapshot_and_tip(
     Ok(assembled.zip(tip))
 }
 
-type LiveDecoded = (Option<Kept>, u64, u64, LiveContext);
+type LiveDecoded = (Kept, bool, LiveContext);
 
 struct Misread<'a>(&'a mut Assembler);
 
@@ -251,7 +251,7 @@ impl Kept {
         unvalidated: bool,
         verified: bool,
         pages: &[(u8, Arc<Pages>)],
-    ) -> Option<(Option<Self>, u64, u64, LiveContext)> {
+    ) -> Option<LiveDecoded> {
         let verify = !verified && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnchecked);
         if sections::sectioned(body) {
             return match Self::decode_sectioned_live(
@@ -276,34 +276,28 @@ impl Kept {
         }
         let exact =
             tip.head.last == head.last && tip.head.root == head.root && tip.check == head.check;
-        if exact || unvalidated {
-            let (state, packed) =
-                read_state(&mut reader, session_key, body, kind, state_len, true)?;
-            let live = LiveContext::from_kept_reader(tip.head, &mut reader).ok()?;
-            let (snap_seq, snap_root) = (head.last, head.root);
-            return Some((
-                Some(Self::of(head, state, packed)),
-                snap_seq,
-                snap_root,
-                live,
-            ));
-        }
-        if head.last == 0
-            || head.check.is_none()
-            || tip.head.last < head.last
-            || tip.head.root != head.root
+        let at_tip = exact || unvalidated;
+        if !at_tip
+            && (head.last == 0
+                || head.check.is_none()
+                || tip.head.last < head.last
+                || tip.head.root != head.root)
         {
             return None;
         }
-        let snap_head = GateHead {
-            epoch: tip.head.epoch,
-            last: head.last,
-            root: head.root,
-            deferred_base: 0,
+        let live_head = if at_tip {
+            tip.head
+        } else {
+            GateHead {
+                epoch: tip.head.epoch,
+                last: head.last,
+                root: head.root,
+                deferred_base: 0,
+            }
         };
-        reader.skip(state_len).ok()?;
-        let live = LiveContext::from_kept_reader(snap_head, &mut reader).ok()?;
-        Some((None, head.last, head.root, live))
+        let (state, packed) = read_state(&mut reader, session_key, body, kind, state_len, true)?;
+        let live = LiveContext::from_kept_reader(live_head, &mut reader).ok()?;
+        Some((Self::of(head, state, packed), at_tip, live))
     }
 
     fn decode_sectioned_live(
@@ -324,31 +318,25 @@ impl Kept {
         sectioned_values(&mut head, &opened).ok_or(broken)?;
         let exact =
             tip.head.last == head.last && tip.head.root == head.root && tip.check == head.check;
+        let at_tip = exact || unvalidated;
         let partial = !(head.last == 0
             || head.check.is_none()
             || tip.head.last < head.last
             || tip.head.root != head.root);
-        if !(exact || unvalidated || partial) {
+        if !(at_tip || partial) {
             return Ok(None);
         }
-        let restored = if exact || unvalidated {
-            Some(
-                read_sectioned_state(
-                    &mut reader,
-                    &opened,
-                    session_key,
-                    body,
-                    kind,
-                    state_len,
-                    true,
-                    pages,
-                )
-                .ok_or(broken)?,
-            )
-        } else {
-            reader.skip(state_len).map_err(|_| broken)?;
-            None
-        };
+        let (fold, packed) = read_sectioned_state(
+            &mut reader,
+            &opened,
+            session_key,
+            body,
+            kind,
+            state_len,
+            true,
+            pages,
+        )
+        .ok_or(broken)?;
         let live_len = reader.read_u64().map_err(|_| broken)?;
         if live_len == 0 {
             return Ok(None);
@@ -365,14 +353,15 @@ impl Kept {
             .unpacked(sections::GATELOG_INDEX, session_key)
             .map_err(|_| broken)?
             .ok_or(broken)?;
-        let live_head = match restored {
-            Some(_) => tip.head,
-            None => GateHead {
+        let live_head = if at_tip {
+            tip.head
+        } else {
+            GateHead {
                 epoch: tip.head.epoch,
                 last: head.last,
                 root: head.root,
                 deferred_base: 0,
-            },
+            }
         };
         let live =
             LiveContext::from_sections(live_head, &state, &cold, &index).map_err(|error| {
@@ -390,9 +379,7 @@ impl Kept {
                 live.stored_section(kind, (entry.codec == sections::RAW).then_some(entry.len));
             }
         }
-        let (snap_seq, snap_root) = (head.last, head.root);
-        let kept = restored.map(|(state, packed)| Self::of(head, state, packed));
-        Ok(Some((kept, snap_seq, snap_root, live)))
+        Ok(Some((Self::of(head, fold, packed), at_tip, live)))
     }
 
     fn of(head: Head, state: Box<RawValue>, packed: Option<Packed>) -> Self {
