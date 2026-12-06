@@ -366,7 +366,7 @@ pub(super) fn summarize_locked<'a>(
             messages.vec_mut().split_off(start)
         } else if matches!(mode, CompactionMode::Automatic) {
             auto_compact_retain_start(&messages)
-                .map(|start| messages.vec_mut().split_off(start))
+                .map(|start| messages[start..].to_vec())
                 .unwrap_or_default()
         } else {
             Vec::new()
