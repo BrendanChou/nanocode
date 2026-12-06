@@ -831,9 +831,9 @@ impl ExternalChunk {
         matches!(self.source, ExternalChunkSource::Wire(_))
     }
 
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn spilled_blob(&self) -> Option<&nanocode_sync::ExternalBlob> {
         match &self.source {
+            ExternalChunkSource::Blob(blob) => Some(blob),
             ExternalChunkSource::SectionFrame { checks, .. } => checks.spilled.get(),
             _ => None,
         }
@@ -1002,7 +1002,7 @@ impl ExternalChunk {
     }
 }
 
-fn sized(dst: &mut Vec<u8>, len: usize) {
+pub(crate) fn sized(dst: &mut Vec<u8>, len: usize) {
     if dst.capacity() < len {
         *dst = vec![0; len];
     } else {

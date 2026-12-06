@@ -4165,6 +4165,147 @@ impl AsRef<[u8]> for JoinedWhole {
 
 struct JoinedSource(Arc<Joined>);
 
+const BODY_PIECE: usize = 16 * 1024;
+
+struct ScratchBytes(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for ScratchBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+struct JoinedParts {
+    joined: Arc<Joined>,
+    step: usize,
+    at: usize,
+    by_ref: bool,
+    scratch: Arc<Vec<u8>>,
+    decoder: nanocode_zstd::StreamingDecoder,
+}
+
+type PartPoll =
+    std::task::Poll<Option<Result<transport::layer::BodyPart, transport::layer::Error>>>;
+
+fn ready_part(bytes: nanocode_bytes::Bytes, cache_id: Option<u64>) -> PartPoll {
+    std::task::Poll::Ready(Some(Ok(transport::layer::BodyPart { bytes, cache_id })))
+}
+
+impl JoinedParts {
+    fn new(joined: Arc<Joined>, by_ref: bool) -> Self {
+        Self {
+            joined,
+            step: 0,
+            at: 0,
+            by_ref,
+            scratch: Arc::new(Vec::new()),
+            decoder: nanocode_zstd::StreamingDecoder::default(),
+        }
+    }
+
+    fn read_external(&mut self, ext: &wire_cache::ExternalChunk) -> nanocode_bytes::Bytes {
+        if Arc::get_mut(&mut self.scratch).is_none() {
+            self.scratch = Arc::new(Vec::new());
+        }
+        let buf = Arc::make_mut(&mut self.scratch);
+        if let Some(blob) = ext.spilled_blob() {
+            let end = blob.len().min(self.at + BODY_PIECE);
+            wire_cache::sized(buf, end - self.at);
+            assert!(
+                blob.read_at(self.at, buf),
+                "a spilled wire chunk is readable"
+            );
+            if end < blob.len() {
+                self.at = end;
+                self.step -= 1;
+            } else {
+                self.at = 0;
+            }
+        } else {
+            assert!(
+                ext.read_bytes_into_with(buf, &mut self.decoder),
+                "an external wire chunk is readable"
+            );
+        }
+        nanocode_bytes::Bytes::from_owner(ScratchBytes(Arc::clone(&self.scratch)))
+    }
+}
+
+impl nanocode_sync::Stream for JoinedParts {
+    type Item = Result<transport::layer::BodyPart, transport::layer::Error>;
+
+    fn poll_next(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> PartPoll {
+        let this = self.get_mut();
+        let joined = Arc::clone(&this.joined);
+        let sealed_steps = joined.sealed.len() * 2;
+        loop {
+            let step = this.step;
+            this.step += 1;
+            if step == 0 {
+                if !joined.head.is_empty() {
+                    return ready_part(
+                        nanocode_bytes::Bytes::from_owner(JoinedChunk::Head(Arc::clone(&joined))),
+                        None,
+                    );
+                }
+                continue;
+            }
+            let rel = step - 1;
+            if rel < sealed_steps {
+                let index = rel / 2;
+                if rel.is_multiple_of(2) {
+                    if index > 0 {
+                        return ready_part(nanocode_bytes::Bytes::from_static(b","), None);
+                    }
+                    continue;
+                }
+                return match &joined.sealed[index] {
+                    wire_cache::SealedChunk::Plain(id, text) => ready_part(
+                        nanocode_bytes::Bytes::from_owner(JoinedChunk::Sealed(Arc::clone(text))),
+                        Some(*id),
+                    ),
+                    wire_cache::SealedChunk::External(ext)
+                        if this.by_ref && ext.is_wire_store() =>
+                    {
+                        ready_part(nanocode_bytes::Bytes::new(), Some(ext.id()))
+                    }
+                    wire_cache::SealedChunk::External(ext) => {
+                        ready_part(this.read_external(ext), None)
+                    }
+                };
+            }
+            match rel - sealed_steps {
+                0 => {
+                    if !joined.messages_tail.is_empty() && !joined.sealed.is_empty() {
+                        return ready_part(nanocode_bytes::Bytes::from_static(b","), None);
+                    }
+                }
+                1 => {
+                    if !joined.messages_tail.is_empty() {
+                        return ready_part(
+                            nanocode_bytes::Bytes::from_owner(JoinedChunk::MessagesTail(
+                                Arc::clone(&joined.messages_tail),
+                            )),
+                            None,
+                        );
+                    }
+                }
+                2 => {
+                    if !joined.tail.is_empty() {
+                        return ready_part(
+                            nanocode_bytes::Bytes::from_owner(JoinedChunk::Tail(Arc::clone(
+                                &joined,
+                            ))),
+                            None,
+                        );
+                    }
+                }
+                _ => return std::task::Poll::Ready(None),
+            }
+        }
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn spawn_joined_pipeline(
     joined: Arc<Joined>,
@@ -4494,262 +4635,13 @@ impl transport::layer::BodySource for JoinedSource {
             }
             return Box::pin(PipedStream(rx));
         }
-        struct ReusableBuf(Arc<Vec<u8>>);
-        impl AsRef<[u8]> for ReusableBuf {
-            fn as_ref(&self) -> &[u8] {
-                self.0.as_slice()
-            }
-        }
-        struct JoinedStream {
-            joined: Arc<Joined>,
-            step: usize,
-            scratch: Arc<Vec<u8>>,
-            decoder: nanocode_zstd::StreamingDecoder,
-        }
-
-        impl nanocode_sync::Stream for JoinedStream {
-            type Item = Result<nanocode_bytes::Bytes, transport::layer::Error>;
-            fn poll_next(
-                self: std::pin::Pin<&mut Self>,
-                _: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<Option<Self::Item>> {
-                let this = self.get_mut();
-                let sealed_len = this.joined.sealed.len();
-                let sealed_steps = sealed_len * 2;
-                loop {
-                    let step = this.step;
-                    this.step += 1;
-                    if step == 0 {
-                        if !this.joined.head.is_empty() {
-                            return std::task::Poll::Ready(Some(Ok(
-                                nanocode_bytes::Bytes::from_owner(JoinedChunk::Head(Arc::clone(
-                                    &this.joined,
-                                ))),
-                            )));
-                        }
-                        continue;
-                    }
-                    let rel = step - 1;
-                    if rel < sealed_steps {
-                        let index = rel / 2;
-                        if rel % 2 == 0 {
-                            if index > 0 {
-                                return std::task::Poll::Ready(Some(Ok(
-                                    nanocode_bytes::Bytes::from_static(b","),
-                                )));
-                            }
-                            continue;
-                        }
-                        let bytes = match &this.joined.sealed[index] {
-                            wire_cache::SealedChunk::Plain(_, text) => {
-                                nanocode_bytes::Bytes::from_owner(JoinedChunk::Sealed(Arc::clone(
-                                    text,
-                                )))
-                            }
-                            wire_cache::SealedChunk::External(ext) => {
-                                if let Some(buf) = Arc::get_mut(&mut this.scratch) {
-                                    assert!(
-                                        ext.read_bytes_into_with(buf, &mut this.decoder),
-                                        "an external wire chunk is readable"
-                                    );
-                                    nanocode_bytes::Bytes::from_owner(ReusableBuf(Arc::clone(
-                                        &this.scratch,
-                                    )))
-                                } else {
-                                    let mut fresh = Vec::new();
-                                    assert!(
-                                        ext.read_bytes_into_with(&mut fresh, &mut this.decoder),
-                                        "an external wire chunk is readable"
-                                    );
-                                    let next = Arc::new(fresh);
-                                    this.scratch = Arc::clone(&next);
-                                    nanocode_bytes::Bytes::from_owner(ReusableBuf(next))
-                                }
-                            }
-                        };
-                        return std::task::Poll::Ready(Some(Ok(bytes)));
-                    }
-                    let tail_step = rel - sealed_steps;
-                    match tail_step {
-                        0 => {
-                            if !this.joined.messages_tail.is_empty() && sealed_len > 0 {
-                                return std::task::Poll::Ready(Some(Ok(
-                                    nanocode_bytes::Bytes::from_static(b","),
-                                )));
-                            }
-                        }
-                        1 => {
-                            if !this.joined.messages_tail.is_empty() {
-                                return std::task::Poll::Ready(Some(Ok(
-                                    nanocode_bytes::Bytes::from_owner(JoinedChunk::MessagesTail(
-                                        Arc::clone(&this.joined.messages_tail),
-                                    )),
-                                )));
-                            }
-                        }
-                        2 => {
-                            if !this.joined.tail.is_empty() {
-                                return std::task::Poll::Ready(Some(Ok(
-                                    nanocode_bytes::Bytes::from_owner(JoinedChunk::Tail(
-                                        Arc::clone(&this.joined),
-                                    )),
-                                )));
-                            }
-                        }
-                        _ => return std::task::Poll::Ready(None),
-                    }
-                }
-            }
-        }
-        Box::pin(JoinedStream {
-            joined: Arc::clone(&self.0),
-            step: 0,
-            scratch: Arc::new(Vec::new()),
-            decoder: nanocode_zstd::StreamingDecoder::default(),
-        })
+        Box::pin(
+            JoinedParts::new(Arc::clone(&self.0), false).map(|part| part.map(|part| part.bytes)),
+        )
     }
 
     fn open_parts(&self) -> transport::layer::BodyParts {
-        struct ReusablePartBuf(Arc<Vec<u8>>);
-        impl AsRef<[u8]> for ReusablePartBuf {
-            fn as_ref(&self) -> &[u8] {
-                self.0.as_slice()
-            }
-        }
-        struct JoinedPartsStream {
-            joined: Arc<Joined>,
-            step: usize,
-            scratch: Arc<Vec<u8>>,
-            decoder: nanocode_zstd::StreamingDecoder,
-        }
-        impl nanocode_sync::Stream for JoinedPartsStream {
-            type Item = Result<transport::layer::BodyPart, transport::layer::Error>;
-            fn poll_next(
-                self: std::pin::Pin<&mut Self>,
-                _: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<Option<Self::Item>> {
-                let this = self.get_mut();
-                let sealed_len = this.joined.sealed.len();
-                let sealed_steps = sealed_len * 2;
-                loop {
-                    let step = this.step;
-                    this.step += 1;
-                    if step == 0 {
-                        if !this.joined.head.is_empty() {
-                            return std::task::Poll::Ready(Some(Ok(transport::layer::BodyPart {
-                                bytes: nanocode_bytes::Bytes::from_owner(JoinedChunk::Head(
-                                    Arc::clone(&this.joined),
-                                )),
-                                cache_id: None,
-                            })));
-                        }
-                        continue;
-                    }
-                    let rel = step - 1;
-                    if rel < sealed_steps {
-                        let index = rel / 2;
-                        if rel % 2 == 0 {
-                            if index > 0 {
-                                return std::task::Poll::Ready(Some(Ok(
-                                    transport::layer::BodyPart {
-                                        bytes: nanocode_bytes::Bytes::from_static(b","),
-                                        cache_id: None,
-                                    },
-                                )));
-                            }
-                            continue;
-                        }
-                        let part = match &this.joined.sealed[index] {
-                            wire_cache::SealedChunk::Plain(id, text) => {
-                                transport::layer::BodyPart {
-                                    bytes: nanocode_bytes::Bytes::from_owner(JoinedChunk::Sealed(
-                                        Arc::clone(text),
-                                    )),
-                                    cache_id: Some(*id),
-                                }
-                            }
-                            wire_cache::SealedChunk::External(ext) if ext.is_wire_store() => {
-                                transport::layer::BodyPart {
-                                    bytes: nanocode_bytes::Bytes::new(),
-                                    cache_id: Some(ext.id()),
-                                }
-                            }
-                            wire_cache::SealedChunk::External(ext) => {
-                                let bytes = if let Some(buf) = Arc::get_mut(&mut this.scratch) {
-                                    assert!(
-                                        ext.read_bytes_into_with(buf, &mut this.decoder),
-                                        "an external wire chunk is readable"
-                                    );
-                                    nanocode_bytes::Bytes::from_owner(ReusablePartBuf(Arc::clone(
-                                        &this.scratch,
-                                    )))
-                                } else {
-                                    let mut fresh = Vec::new();
-                                    assert!(
-                                        ext.read_bytes_into_with(&mut fresh, &mut this.decoder),
-                                        "an external wire chunk is readable"
-                                    );
-                                    let next = Arc::new(fresh);
-                                    this.scratch = Arc::clone(&next);
-                                    nanocode_bytes::Bytes::from_owner(ReusablePartBuf(next))
-                                };
-                                transport::layer::BodyPart {
-                                    bytes,
-                                    cache_id: None,
-                                }
-                            }
-                        };
-                        return std::task::Poll::Ready(Some(Ok(part)));
-                    }
-                    let tail_step = rel - sealed_steps;
-                    match tail_step {
-                        0 => {
-                            if !this.joined.messages_tail.is_empty() && sealed_len > 0 {
-                                return std::task::Poll::Ready(Some(Ok(
-                                    transport::layer::BodyPart {
-                                        bytes: nanocode_bytes::Bytes::from_static(b","),
-                                        cache_id: None,
-                                    },
-                                )));
-                            }
-                        }
-                        1 => {
-                            if !this.joined.messages_tail.is_empty() {
-                                return std::task::Poll::Ready(Some(Ok(
-                                    transport::layer::BodyPart {
-                                        bytes: nanocode_bytes::Bytes::from_owner(
-                                            JoinedChunk::MessagesTail(Arc::clone(
-                                                &this.joined.messages_tail,
-                                            )),
-                                        ),
-                                        cache_id: None,
-                                    },
-                                )));
-                            }
-                        }
-                        2 => {
-                            if !this.joined.tail.is_empty() {
-                                return std::task::Poll::Ready(Some(Ok(
-                                    transport::layer::BodyPart {
-                                        bytes: nanocode_bytes::Bytes::from_owner(
-                                            JoinedChunk::Tail(Arc::clone(&this.joined)),
-                                        ),
-                                        cache_id: None,
-                                    },
-                                )));
-                            }
-                        }
-                        _ => return std::task::Poll::Ready(None),
-                    }
-                }
-            }
-        }
-        Box::pin(JoinedPartsStream {
-            joined: Arc::clone(&self.0),
-            step: 0,
-            scratch: Arc::new(Vec::new()),
-            decoder: nanocode_zstd::StreamingDecoder::default(),
-        })
+        Box::pin(JoinedParts::new(Arc::clone(&self.0), true))
     }
 }
 
