@@ -1318,6 +1318,21 @@ pub struct MessageLayout {
     system_message: bool,
 }
 
+fn has_layout_marker(json: &str) -> bool {
+    const MARKERS: [&[u8]; 5] = [
+        b"\"cache_control\"",
+        b"\"thinking\"",
+        b"\"redacted_thinking\"",
+        b"\"text\":\"\"",
+        b"\"text\": ",
+    ];
+    let bytes = json.as_bytes();
+    memchr::memchr_iter(b'"', bytes).any(|at| {
+        let rest = &bytes[at..];
+        MARKERS.iter().any(|marker| rest.starts_with(marker))
+    })
+}
+
 impl MessageLayout {
     #[must_use]
     pub const fn plain_eligible() -> Self {
@@ -1345,13 +1360,7 @@ impl MessageLayout {
             Role::Assistant => json.starts_with("{\"role\":\"assistant\",\"content\":[{"),
             Role::System => false,
         };
-        if prefix_ok
-            && !json.contains("\"cache_control\"")
-            && !json.contains("\"thinking\"")
-            && !json.contains("\"redacted_thinking\"")
-            && !json.contains("\"text\":\"\"")
-            && !json.contains("\"text\": ")
-        {
+        if prefix_ok && !has_layout_marker(json) {
             return Some(Self::plain_eligible());
         }
         None

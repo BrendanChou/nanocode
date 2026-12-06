@@ -76,11 +76,21 @@ use std::{
 };
 
 pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
-    let units: usize = text
-        .bytes()
-        .map(|byte| usize::from((byte as i8) >= -0x40) + usize::from(byte >= 0xF0))
-        .sum();
-    (units as u64).div_ceil(4)
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let bytes = text.as_bytes();
+    let mut words = bytes.chunks_exact(8);
+    let mut continuations = 0_usize;
+    let mut four = 0_usize;
+    for word in &mut words {
+        let word = u64::from_le_bytes(word.try_into().expect("an eight-byte chunk"));
+        continuations += (word & !(word << 1) & HIGH).count_ones() as usize;
+        four += (word & (word << 1) & (word << 2) & (word << 3) & HIGH).count_ones() as usize;
+    }
+    for &byte in words.remainder() {
+        continuations += usize::from(byte & 0xC0 == 0x80);
+        four += usize::from(byte >= 0xF0);
+    }
+    ((bytes.len() - continuations + four) as u64).div_ceil(4)
 }
 
 pub(crate) const TOOL_RESULT_TOKEN_LIMIT: u64 = 25_000;
