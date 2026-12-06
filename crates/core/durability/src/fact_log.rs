@@ -38,7 +38,10 @@ pub trait FactLogs: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
-    fn history(&self, _state: String) -> StoreFuture<'_, Result<Option<serde_json::Value>, StoreError>> {
+    fn history(
+        &self,
+        _state: String,
+    ) -> StoreFuture<'_, Result<Option<serde_json::Value>, StoreError>> {
         Box::pin(async { Ok(None) })
     }
 

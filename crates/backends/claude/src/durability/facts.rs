@@ -396,15 +396,16 @@ impl Owner {
         let Some(folded) = self.folded.take() else {
             return Ok(false);
         };
-        let mut folded = match commit_fact_with(&*self.log, folded, |_| Ok(None)).await {
-            Ok((folded, _)) => folded,
-            Err(nanocode_durability::StoreError::NotCommitted(_)) => {
-                fold_facts::<ClaudeFold>(&*self.log)
-                    .await
-                    .map_err(store_error)?
-            }
-            Err(error) => return Err(store_error(error)),
-        };
+        let mut folded =
+            match commit_fact_with(&*self.log, folded, |_| Ok(None::<OwnedFact<_>>)).await {
+                Ok((folded, _)) => folded,
+                Err(nanocode_durability::StoreError::NotCommitted(_)) => {
+                    fold_facts::<ClaudeFold>(&*self.log)
+                        .await
+                        .map_err(store_error)?
+                }
+                Err(error) => return Err(store_error(error)),
+            };
         folded.state_mut().seed_wire(self.wire_seed.take());
         let packing = folded
             .state()
@@ -438,7 +439,8 @@ impl Owner {
         let Some(folded) = self.folded.take() else {
             return Ok(());
         };
-        let folded = match commit_fact_with(&*self.log, folded, |_| Ok(None::<OwnedFact<_>>)).await {
+        let folded = match commit_fact_with(&*self.log, folded, |_| Ok(None::<OwnedFact<_>>)).await
+        {
             Ok((folded, _)) => folded,
             Err(nanocode_durability::StoreError::NotCommitted(_)) => {
                 fold_facts::<ClaudeFold>(&*self.log)

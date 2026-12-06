@@ -159,7 +159,8 @@ impl Owner {
         let Some(folded) = self.folded.take() else {
             return Ok(());
         };
-        let folded = match commit_fact_with(&*self.log, folded, |_| Ok(None::<OwnedFact<_>>)).await {
+        let folded = match commit_fact_with(&*self.log, folded, |_| Ok(None::<OwnedFact<_>>)).await
+        {
             Ok((folded, _)) => folded,
             Err(nanocode_durability::StoreError::NotCommitted(_)) => {
                 fold_facts::<AntigravityFold>(&*self.log)
@@ -272,10 +273,8 @@ impl AntigravityFacts {
     }
 
     pub(crate) async fn pin(&self) -> Result<()> {
-        self.run(|owner| {
-            Box::pin(async move { owner.log.pin().await.map_err(store_error) })
-        })
-        .await?
+        self.run(|owner| Box::pin(async move { owner.log.pin().await.map_err(store_error) }))
+            .await?
     }
 
     pub(crate) async fn refresh(&self) -> Result<()> {

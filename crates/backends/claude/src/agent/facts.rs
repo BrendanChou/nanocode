@@ -659,8 +659,7 @@ impl State {
             return Ok(());
         }
         let referred = match record {
-            Some(record) if facts.refers().await? =>
-            {
+            Some(record) if facts.refers().await? => {
                 Some(crate::durability::content_ref(record).map_err(provider_error)?)
             }
             _ => None,
